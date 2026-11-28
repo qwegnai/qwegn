@@ -1,0 +1,25 @@
+{
+  "name": "qwegn",
+  "owner": {
+    "name": "QwegnAI"
+  },
+  "metadata": {
+    "description": "Local Apple Silicon MCP & System-1 developer skills powered by Qwegn",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "qwegn-mcp",
+      "description": "Screened multi-repo & PDF Cognitive Vault v2 recall, pre-exec shell & prompt-injection safety rails, lossless context compaction with episodic recovery, and 14 ms System-1 orchestration over Qwegn MCP.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/qwegn-mcp-setup",
+        "./skills/qwegn-vault",
+        "./skills/qwegn-guard",
+        "./skills/qwegn-compaction-and-episodic",
+        "./skills/qwegn-orchestrate"
+      ]
+    }
+  ]
+}

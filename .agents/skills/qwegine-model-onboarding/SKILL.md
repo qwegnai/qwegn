@@ -4,6 +4,8 @@ description: >-
   Use when onboarding a new HuggingFace model architecture or variant to Qwegn
   (config decoding, capability structs, QWP1 packer adapters, 2-layer PyTorch
   oracles, synthetic E2E tests, and pack qualification).
+metadata:
+  internal: "true"
 ---
 
 # Qwegn New Model Onboarding & Oracle Runbook

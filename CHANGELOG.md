@@ -14,6 +14,9 @@ release-preparation commit, which renames `[Unreleased]` to the new
 
 ## [Unreleased]
 
+### Changed
+- **Standard `npx skills` Packaging for Qwegn MCP Skills & Human-Friendly `README.md` (`skills/`, `.agents/skills/`, `.claude-plugin/marketplace.json`, `Scripts/lint_skills.py`, `README.md`)**: Flattened the 5 external developer Qwegn MCP skills (`qwegn-mcp-setup`, `qwegn-vault`, `qwegn-guard`, `qwegn-compaction-and-episodic`, `qwegn-orchestrate`) and `skills/README.md` to top-level `skills/` with `.claude-plugin/marketplace.json` so `npx skills add qwegnai/qwegn -g` and Claude Code plugin marketplaces discover only the public MCP suite; marked all 9 internal contributor runbooks in `.agents/skills/` with `metadata.internal: "true"` enforced by `Scripts/lint_skills.py` rule `S9`; updated `qwegn-mcp-setup` to cover both co-resident HTTP/proxy (`qwg serve`) and standalone stdio (`qwg mcp -m d1-2B-bf16`) modes; and reorganized `README.md` with a Table of Contents, streamlined Quick Start, server `curl` smoke, and Qwegn MCP + Agent Skills installation and use-case reference.
+
 ## [0.45.0] - 2026-11-28
 
 Ships native GPU stochastic (`T > 0`) speculative MTP verification with batched Leviathan–Chen rejection sampling, fixes the Apple7–Apple9 (`M1`/`M2`/`M3`) LSA `MTLCompilerService` compiler crash and threadgroup WAR barrier races (`#2`), adopts the uniform `QWP` quantization naming convention (`Law 35`), and adds the `GigaChat4-37B-A4B-QWP_4` 12-suite peer evaluation card.

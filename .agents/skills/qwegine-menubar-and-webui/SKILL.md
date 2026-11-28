@@ -6,6 +6,8 @@ description: >-
   QGProcessorLogoView), the offline QWServer WebUI (/ui, controlbar.html,
   Chat, #modal-memory-pack, QWDashboardViewModel), or menu bar / dashboard parity
   and honesty tests.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Menu Bar (`Qwegn.app`) & Offline WebUI (`/ui`) Runbook

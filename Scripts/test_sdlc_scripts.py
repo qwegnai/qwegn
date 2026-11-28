@@ -17,6 +17,8 @@ import log_papercut  # noqa: E402
 VALID_SKILL = """---
 name: sample-skill
 description: "Use when verifying sample behavior."
+metadata:
+  internal: "true"
 ---
 
 # Sample Skill
@@ -135,6 +137,41 @@ class SkillLinterTests(unittest.TestCase):
             rc, out = self._run_lint(root)
             self.assertEqual(rc, 1)
             self.assertIn("S8", out)
+
+    def test_s9_internal_vs_public_skill_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            no_internal = VALID_SKILL.replace('metadata:\n  internal: "true"\n', "")
+            self._make_repo(root, no_internal)
+            rc, out = self._run_lint(root)
+            self.assertEqual(rc, 1)
+            self.assertIn("S9", out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Scripts").mkdir(parents=True, exist_ok=True)
+            (root / "Scripts" / "lint_skills.py").write_text("# ok\n", encoding="utf-8")
+            pub = root / "skills" / "pub-skill"
+            pub.mkdir(parents=True, exist_ok=True)
+            public_skill = VALID_SKILL.replace("sample-skill", "pub-skill").replace(
+                'metadata:\n  internal: "true"\n', ""
+            )
+            (pub / "SKILL.md").write_text(public_skill, encoding="utf-8")
+            rc = lint_skills.main(["--repo-root", str(root), str(root / "skills")])
+            self.assertEqual(rc, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Scripts").mkdir(parents=True, exist_ok=True)
+            (root / "Scripts" / "lint_skills.py").write_text("# ok\n", encoding="utf-8")
+            nested = root / "skills" / "group" / "pub-skill"
+            nested.mkdir(parents=True, exist_ok=True)
+            (nested / "SKILL.md").write_text(VALID_SKILL.replace("sample-skill", "pub-skill"), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = lint_skills.main(["--repo-root", str(root), str(root / "skills")])
+            self.assertEqual(rc, 1)
+            self.assertIn("S9", buf.getvalue())
 
 
 class PapercutTests(unittest.TestCase):

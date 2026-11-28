@@ -5,6 +5,8 @@ description: >-
   GDN, MLA/HCA/QSA, small-prefill tiles), researching or packing quantization
   formats and codebook LUTs (HQ*, AQ*, SHVQ*, VQ*, QNGRAM), tuning speculative
   drafters (DFlash 2, DSpine, MTP, ECHO), or auditing UMA scratch residency.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Metal Kernel, Roofline & Quantization Runbook

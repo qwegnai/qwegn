@@ -5,6 +5,8 @@ description: >-
   decision models (QWDecision, QWDecisionPackEngine, d1-2B, QWCognitiveRails),
   decision HTTP/MCP APIs (/v1/decisions, /v1/systemone, /v1/qwegn, /v1/embeddings,
   /v1/rerank, /v1/cognitive/*, /mcp), dual-slot UMA sizing, or decision evals.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn System-1 Decision Models, Cognitive Rails & Compliance Runbook

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skill hygiene linter for .agents/skills and skills/ (S1-S7)."""
+"""Skill hygiene linter for .agents/skills and skills/ (S1-S9)."""
 import argparse
 import re
 import sys
@@ -58,6 +58,20 @@ def parse_frontmatter(lines: list[str]) -> tuple[dict[str, str], int, list[str]]
                 i += 1
             joiner = "\n" if val.startswith("|") else " "
             meta[key] = joiner.join(block).strip()
+            continue
+        if val == "":
+            i += 1
+            while i < end and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                sub = lines[i].strip()
+                if sub and not sub.startswith("#"):
+                    sm = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", sub)
+                    if sm:
+                        sval = sm.group(2).strip()
+                        if len(sval) >= 2 and sval[0] == sval[-1] and sval[0] in ('"', "'"):
+                            sval = sval[1:-1]
+                        meta[f"{key}.{sm.group(1)}"] = sval
+                i += 1
+            meta[key] = ""
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1]
@@ -170,6 +184,22 @@ def lint_skill_file(skill_path: Path, repo_root: Path) -> list[str]:
         errs.append("S7 raw Jinja tag ('{%' or '{{') forbidden in SKILL.md (Law 24)")
     if FORBIDDEN_BRAND_RE.search(text):
         errs.append("S8 non-Qwegn external naming forbidden in SKILL.md (Law 34: use qwg_*/qwegn-*)")
+    try:
+        rel_parts = skill_path.resolve().relative_to(repo_root.resolve()).parts
+    except ValueError:
+        rel_parts = ()
+    if rel_parts[:2] == (".agents", "skills"):
+        if meta.get("metadata.internal") != "true":
+            errs.append(
+                'S9 .agents/skills entry must set metadata.internal: "true" '
+                "to stay hidden from external npx skills installs"
+            )
+    elif rel_parts[:1] == ("skills",):
+        if len(rel_parts) != 3 or meta.get("metadata.internal") == "true":
+            errs.append(
+                "S9 public skill must live at skills/<name>/SKILL.md "
+                "without metadata.internal"
+            )
     return [f"{skill_path}: {e}" for e in errs]
 
 

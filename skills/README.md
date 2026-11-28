@@ -1,0 +1,57 @@
+# Qwegn MCP Developer Skills
+
+Git-tracked agent skills enabling local coding and research harnesses (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, **Zed**, **Hermes**, **OMP**) to invoke Qwegn's `POST /mcp` / `qwg mcp` and System-1 endpoints (`4` model-invoked skills + `1` user-invoked setup checklist, `14` cohesive MCP tools `<= 16` ceiling).
+
+## 1. Install via `npx skills` (Recommended)
+
+```bash
+# Install all 5 Qwegn MCP skills globally across your coding agents
+npx skills add qwegnai/qwegn -g
+
+# Browse available skills or install specific skills to selected agents
+npx skills add qwegnai/qwegn --list
+npx skills add qwegnai/qwegn -g --skill qwegn-vault --skill qwegn-guard -a claude-code -a codex
+```
+
+**Claude Code Plugin Marketplace (Alternative):**
+
+```bash
+/plugin marketplace add qwegnai/qwegn
+/plugin install qwegn-mcp@qwegn
+```
+
+<details>
+<summary>Manual Copy Fallbacks (Hermes, OMP, or repo-local <code>.agents/skills/</code>)</summary>
+
+```bash
+# Hermes (~/.hermes/skills/)
+cp -R skills/qwegn-* ~/.hermes/skills/
+
+# OMP / oh-my-pi (~/.omp/agent/skills/)
+mkdir -p ~/.omp/agent/skills && cp -R skills/qwegn-* ~/.omp/agent/skills/
+
+# Portable repo-local (.agents/skills/)
+cp -R skills/qwegn-* ./.agents/skills/
+```
+
+</details>
+
+## 2. Skill Inventory & Use Cases
+
+| Skill | Invocation | Description & Developer Use Case | Qwegn MCP Tools |
+| :--- | :---: | :--- | :--- |
+| [`qwegn-mcp-setup`](./qwegn-mcp-setup/SKILL.md) | **User-only** (`/qwegn-mcp-setup`) | **Setup & Health Check:** Wire `qwg serve` (`POST /mcp`) or standalone `qwg mcp -m d1-2B-bf16` into your coding harness, index Vault v2 packs, and smoke-test sidecar health (`0` idle context tokens). | `qwg_status`, `qwg_vault_status`, `qwg_vault_mount` |
+| [`qwegn-vault`](./qwegn-vault/SKILL.md) | Model | **Multi-Repo & PDF Recon:** Query mounted codebases, `1-hop` AST declaration slices, and `#pN` PDF/Markdown specs with default prompt-injection screening before running blind `grep` loops. | `qwg_vault_mount`, `qwg_vault_query`, `qwg_vault_status`, `qwg_search_enough` |
+| [`qwegn-guard`](./qwegn-guard/SKILL.md) | Model | **Safety & Injection Rails:** Classify mutating, destructive, or network shell commands (`allow`/`confirm`/`deny`) before execution and filter untrusted web/RAG chunks before context injection. | `qwg_guard`, `qwg_rerank_screen` |
+| [`qwegn-compaction-and-episodic`](./qwegn-compaction-and-episodic/SKILL.md) | Model | **Zero-Amnesia Compaction:** Shrink long transcripts via calibrated `keep`/`summarize`/`drop` turn selection while recovering exact commit SHAs, paths, and errors from a `0o600` local BM25 store. | `qwg_compact_select`, `qwg_episodic_recover` |
+| [`qwegn-orchestrate`](./qwegn-orchestrate/SKILL.md) | Model | **System-1 Orchestration (`< 15 ms`):** Supervise async workers without blind polling, shortlist 30+ skill catalogs, route model tiers with a sticky `>= 32K` KV guard, and evaluate closed-set rubrics. | `qwg_supervise`, `qwg_skill_select`, `qwg_route_turn`, `qwg_decide`, `qwg_ask` |
+
+## 3. Minimal `AGENTS.md` / `CLAUDE.md` Pointer Snippet
+
+```markdown
+## Local Qwegn MCP Substrate (`qwegn`)
+- **Recon first (`qwegn-vault`):** Start unfamiliar repo or PDF/spec lookups with `qwg_vault_query` (default-screened, `expand_ast_hops: 1`); mount secondary repos/docs via `qwg_vault_mount`.
+- **Gate mutations & untrusted text (`qwegn-guard`):** Pass exact mutating/network shell strings to `qwg_guard`; screen external chunks via `qwg_rerank_screen`.
+- **Zero-amnesia context (`qwegn-compaction-and-episodic`):** Compact via `qwg_compact_select` (`archive_session_id` set); recover dropped SHAs/errors via `qwg_episodic_recover`.
+- **Supervise & route (`qwegn-orchestrate`):** Poll workers via `qwg_supervise`, shortlist skills via `qwg_skill_select`, route tiers via `qwg_route_turn`, score rubrics via `qwg_decide`.
+```

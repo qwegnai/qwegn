@@ -4,6 +4,8 @@ description: >-
   Use when generating or updating SVG/PNG benchmark or architecture infographics
   in assets/ or ~/.qwg/models/*/media/, rasterizing Retina previews for visual
   checks, verifying QWP1 container headers, or syncing Hugging Face model cards.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Infographics, Pack Headers & Model Card Sync

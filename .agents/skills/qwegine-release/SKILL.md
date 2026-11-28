@@ -2,6 +2,8 @@
 name: qwegine-release
 description: "Execute an owner-requested Qwegn version bump, local build/codesign, GitHub release verification, and cleanup."
 disable-model-invocation: true
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Release Preparation, Publish & Verification (`/qwegine-release`)

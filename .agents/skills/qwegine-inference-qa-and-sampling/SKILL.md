@@ -6,6 +6,8 @@ description: >-
   speculative decoding (MTPVerification, DFlash 2, DSpine, .ngram, PLD),
   thinking budgets, constrained/tool decoding, or running live QWServer /
   llmprobe / 1M-context QA.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Inference Coherence, Sampling, `llmprobe` & Multi-Knob QA

@@ -2,6 +2,8 @@
 name: qwegine-skill-workshop
 description: "Triage agent papercuts, lint skills, run paired ABBA trajectory evals, and ablate/retire stale skills."
 disable-model-invocation: true
+metadata:
+  internal: "true"
 ---
 
 # Qwegn Skill Workshop (`/qwegine-skill-workshop`)

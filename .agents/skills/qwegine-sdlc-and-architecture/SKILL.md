@@ -4,6 +4,8 @@ description: >-
   Use when starting a Qwegn worktree task, designing a new feature/subsystem,
   running a pre-coding YAGNI/architecture critic, delegating read-only
   subagents, or logging SDLC/tool friction.
+metadata:
+  internal: "true"
 ---
 
 # Qwegn SDLC, Architecture Gate & Papercut Runbook
