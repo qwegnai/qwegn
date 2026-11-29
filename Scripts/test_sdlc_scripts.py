@@ -10,8 +10,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_basis  # noqa: E402
+import check_metallib_target  # noqa: E402
+import lint_metal_dispatches  # noqa: E402
 import lint_package_dag  # noqa: E402
 import lint_skills  # noqa: E402
+import lint_style  # noqa: E402
 import log_papercut  # noqa: E402
 
 VALID_SKILL = """---
@@ -261,6 +264,156 @@ class CICacheAndDAGResilienceTests(unittest.TestCase):
             script.write_text("# v2\n", encoding="utf-8")
             k3 = check_basis.compute_basis_cache_key(mroot, cc, script_path=script)
             self.assertNotEqual(k2, k3)
+
+    def test_s11_public_surfaces_reject_internal_operator_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            docs = root / "docs"
+            assets.mkdir()
+            docs.mkdir()
+            clean_svg = assets / "clean.svg"
+            clean_svg.write_text("<svg><text>EvalPlus · Inspect AI</text></svg>\n", encoding="utf-8")
+            (docs / "open-source-standards.md").write_text("Rule: /Users/alice allowed here\n", encoding="utf-8")
+            self.assertEqual(lint_style.check_public_surfaces((str(assets), str(docs))), [])
+
+            bad_svg = assets / "bad.svg"
+            bad_svg.write_text("<svg><text>~/Developer/ai/bench</text></svg>\n", encoding="utf-8")
+            errs = lint_style.check_public_surfaces((str(assets), str(docs)))
+            self.assertEqual(len(errs), 1)
+            self.assertIn("S11 internal host/operator path forbidden", errs[0])
+
+
+class MetalGateTests(unittest.TestCase):
+    def test_lint_metal_dispatches_safe_and_unsafe_patterns(self) -> None:
+        safe_swift = """
+        import Metal
+        func encodeSafe(_ enc: any MTLComputeCommandEncoder, pso: any MTLComputePipelineState, n: Int) {
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: pso.clampedSimdThreads(1024), height: 1, depth: 1),
+                                            pipeline: pso)
+            enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(256, n), height: 1, depth: 1))
+        }
+        """
+        self.assertEqual(lint_metal_dispatches.check_swift_source(Path("Sources/Safe.swift"), safe_swift), [])
+
+        unsafe_512 = """
+        func bad512(_ enc: any MTLComputeCommandEncoder) {
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+        }
+        """
+        errs_512 = lint_metal_dispatches.check_swift_source(Path("Sources/Bad512.swift"), unsafe_512)
+        self.assertEqual(len(errs_512), 1)
+        self.assertIn("512 > 256", errs_512[0])
+
+        unsafe_gqa = """
+        func badGQA(_ enc: any MTLComputeCommandEncoder, gqaRatio: Int) {
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1))
+        }
+        """
+        errs_gqa = lint_metal_dispatches.check_swift_source(Path("Sources/BadGQA.swift"), unsafe_gqa)
+        self.assertEqual(len(errs_gqa), 1)
+        self.assertIn("dynamic threadgroup width", errs_gqa[0])
+
+        # Unrelated guard earlier in the same function must NOT whitelist subsequent unguarded dispatch.
+        unrelated_guard = """
+        func badLeak(_ enc: any MTLComputeCommandEncoder,
+                     psoA: any MTLComputePipelineState,
+                     psoB: any MTLComputePipelineState,
+                     gqa: Int) {
+            if psoA.effectiveMaxThreadsPerThreadgroup >= 256 {
+                enc.setComputePipelineState(psoA)
+            }
+            enc.setComputePipelineState(psoB)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 64 * gqa, height: 1, depth: 1))
+        }
+        """
+        errs_leak = lint_metal_dispatches.check_swift_source(Path("Sources/Leak.swift"), unrelated_guard)
+        self.assertEqual(len(errs_leak), 1)
+        self.assertIn("dynamic threadgroup width", errs_leak[0])
+
+        # Guarding a variable name in funcA must NOT whitelist the same variable name in funcB.
+        cross_func_leak = """
+        func funcA(width: Int, pso: any MTLComputePipelineState) throws {
+            guard width <= pso.effectiveMaxThreadsPerThreadgroup else { return }
+        }
+        func funcB(_ enc: any MTLComputeCommandEncoder, width: Int, pso: any MTLComputePipelineState) {
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        }
+        """
+        errs_cross = lint_metal_dispatches.check_swift_source(Path("Sources/CrossFunc.swift"), cross_func_leak)
+        self.assertEqual(len(errs_cross), 1)
+        self.assertIn("dynamic threadgroup width", errs_cross[0])
+
+    def test_parse_metallib_sections_splits_lo_and_hi_fc(self) -> None:
+        sample = """
+        Section {
+          Name: FUNCTION_LIST
+          Functions [
+            Function {
+              Name: k_lo
+              PrivateMetadataOffset: 0x0
+              ModuleOffset: 0x10
+              ModuleSize: 0x20
+            }
+            Function {
+              Name: k_hi
+              PrivateMetadataOffset: 0x90
+              ModuleOffset: 0x30
+              ModuleSize: 0x40
+            }
+          ]
+        }
+        Section {
+          Name: PUBLIC_METADATA
+          PublicMetadata [
+            PublicMetadata {
+              DataSize: 0x10
+            }
+            PublicMetadata {
+              DataSize: 0x20
+              FunctionConstants [
+                FunctionConstant {
+                  Name: QW_FC_BITS
+                  Type: METALLIB_UINT_DATA_TYPE (0x21)
+                  Index: 3
+                  Required: Yes
+                }
+              ]
+            }
+          ]
+        }
+        Section {
+          Name: PRIVATE_METADATA
+          Address: 0x100
+          Size: 0x100
+        }
+        Section {
+          Name: MODULE_LIST
+          Address: 0x200
+          Size: 0x200
+          Offset: 0x200
+        }
+        """
+        mod_off, priv_size, funcs = check_metallib_target.parse_metallib_sections(sample)
+        self.assertEqual(mod_off, 0x200)
+        self.assertEqual(priv_size, 0x100)
+        self.assertEqual(len(funcs), 2)
+        self.assertEqual(funcs[0].name, "k_lo")
+        self.assertEqual(funcs[0].constants, ())
+        self.assertEqual(funcs[1].name, "k_hi")
+        self.assertGreaterEqual(funcs[1].priv_off, priv_size // 2)
+        self.assertEqual(funcs[1].constants, (("QW_FC_BITS", "METALLIB_UINT_DATA_TYPE", 3),))
+        spec = check_metallib_target.fc_specialization_entry(*funcs[1].constants[0])
+        self.assertEqual(spec["value_type"], "ConstantUInt")
+        self.assertEqual(spec["value"], {"data": 4})
 
 
 if __name__ == "__main__":

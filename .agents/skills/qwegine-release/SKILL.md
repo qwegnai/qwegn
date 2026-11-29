@@ -18,13 +18,15 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 2. **Synchronize Version & Zero-Mention Release Notes:**
    - Pick patch/minor/major per accumulated changes since the last tag. In one release-preparation commit, update: `Sources/Foundation/QWCore/QWVersion.swift`, `CHANGELOG.md` (rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`; add `### Cumulative Highlights Since Previous Public Release (vA.B.C -> vX.Y.Z)` if multiple versions accumulated), `README.md` (badge, table, BibTeX), `CITATION.cff`, `assets/qwegn_engine_bento.svg` (top pill + footer), and `docs/tuning.md`.
    - Confirm zero bare `@[A-Za-z0-9_.-]+` tokens exist in `CHANGELOG.md` (write `at 4K`, `at 1M`, `Observable` — never `@4K` or `@MainActor`).
-3. **Run Full Gate, Build & `CFBundle` Codesign Verification:**
+3. **Pre-Release Read-Only Swarm Audit (`Law 19`):**
+   - Before tagging, run parallel read-only reviewers across `<lastTag>..HEAD` covering (a) Metal/LSA barriers & `check_metallib_target.py`, (b) runtime parity, `Law 25` pointer hoisting & `Law 18` clean trunk, and (c) `CHANGELOG.md` completeness, zero bare `@` mentions, and zero `$HOME` leaks. Fix any `FAIL` in a worktree and re-audit to `VERDICT: PASS`.
+4. **Run Full Gate, Build & `CFBundle` Codesign Verification:**
    - Park `Qwegn.app` / `qwg serve` (`pgrep -fl "qwg|Qwegn"`), then run `make ci && make test && make build` (`make test` prints exact XCTest counts, whereas `Scripts/ci.sh` tails 5 lines).
    - Verify `.build/release/qwg --version`, `.build/release/Qwegn.app/Contents/MacOS/qwg --version`, and nested `Contents/Resources/*.bundle` normalization (`Scripts/build_app.sh` / `Scripts/build_pkg.sh`) via:
      ```bash
      /usr/bin/codesign --verify --deep --strict .build/release/Qwegn.app
      ```
-4. **Publish & Verify GitHub-Compiled Release Artifacts (`.github/workflows/release.yml`):**
+5. **Publish & Verify GitHub-Compiled Release Artifacts (`.github/workflows/release.yml`):**
    - Run `./Scripts/publish_release.sh` (only pass `--skip-ci` after `--dry-run` on an already-gated commit if a GPU co-runner cannot pause), then watch both workflows:
      ```bash
      gh run watch <run-id> --repo qwegnai/qwegn --exit-status
@@ -34,7 +36,8 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
      2. `xcrun -sdk macosx metal-readobj --headers` confirms `PlatformMajor: 26`, `PlatformMinor: 2`+ on `kernel.metallib`, `kernel_std.metallib`, and `Qwegn.app/Contents/Resources/kernel.metallib`, matching GitHub's `metalfe-` string.
      3. `pkgutil --expand-full` (`find pkg_expanded -name "kernel*.metallib"`) matches `.tar.gz` SHA-256 byte-for-byte.
      4. Extracted `qwg --version` == `X.Y.Z` and passes a quiet-GPU NAX probe + `serve` smoke via `QW_METALLIB=<extracted>/kernel.metallib`.
-5. **Cleanup (Never Delete `out/llmprobe/*.json`):**
+6. **Reply to Linked Issues & Clean Up (Never Delete `out/llmprobe/*.json`):**
+   - After `release.yml` and post-`--clobber` checks pass, reply to resolved GitHub issues with concise root-cause + fix details and `https://github.com/qwegnai/qwegn/releases/tag/vX.Y.Z`, with **no** AI-generated disclaimer/banner; leave the issue open for reporter confirmation unless asked to close.
    - Delete only your own `.worktrees/<task>` + feature branch, clean `/tmp/relcheck` while preserving `out/llmprobe/*.json`, and optionally prune superseded upstream BF16 caches (`hf cache rm model/<org>/<repo> --dry-run` then `--yes`).
 
 ## Error Recovery
@@ -46,3 +49,4 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 | `release.yml` fails *after* public tag push | Never force-push public tags: fix in a worktree, bump patch `X.Y.(Z+1)`, publish the new tag, and mark the broken release `--prerelease`. |
 | `release.yml` succeeds but `ci.yml` fails on `main` (or `master` moved ahead) | Fix in clean worktree, pass local `make ci`, apply only that diff via `git -C <master> show --format= <FIX_SHA> | git -C ~/Developer/ai/qwegine-publish apply`, verify `0` `$HOME` leaks, push `main` only. |
 | Bare `@` token triggers unintended GitHub contributor mention | Strip/reword bare `@<token>` in `CHANGELOG.md` before tagging (`rg -n '@[A-Za-z0-9_.-]+' CHANGELOG.md`). |
+| `./Scripts/publish_release.sh` missing in worktree or `master` advanced mid-run | `Scripts/publish_release.sh` is local-only in primary checkout; validate regex notes in the worktree, run `publish_release.sh` from primary `master`, and re-check `git log -2 master` right before creating the release worktree. |

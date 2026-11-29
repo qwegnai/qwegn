@@ -116,7 +116,7 @@ extension TelemetryObservable {
     }
 
     public func revealModelsFolder() {
-        let url = QWPaths.modelsDirectoryURL
+        let url = settings.resolvedModelsDirectoryURL
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: url.path)
     }

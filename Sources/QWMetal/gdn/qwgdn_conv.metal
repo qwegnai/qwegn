@@ -197,6 +197,9 @@ kernel void qwg_gdn_conv_headnorm_rows(
     const uint h = tg;
     const uint totalHeads = 2u * QW_GDN_QK_HEADS + QW_GDN_V_HEADS;
     if (h >= totalHeads) return;
+    const bool captureRaw = (R & 0x80000000u) == 0u;
+    const bool captureControls = (R & 0x40000000u) == 0u;
+    const uint rowCount = R & 0x3FFFFFFFu;
     const uint c = h * 128u + tid;
 
     half p0 = stIn[c];
@@ -213,9 +216,9 @@ kernel void qwg_gdn_conv_headnorm_rows(
     threadgroup float part[4];
     const float scale = (h < QW_GDN_QK_HEADS) ? 0.08838834764831845f : 1.0f;
 
-    for (uint r = 0u; r < R; ++r) {
+    for (uint r = 0u; r < rowCount; ++r) {
         const half p3 = x[(size_t)r * xStride + c];
-        if (rawCapture != nullptr) {
+        if (captureRaw && rawCapture != nullptr) {
             rawCapture[(size_t)r * QW_GDN_C + c] = p3;
         }
         float acc = b;
@@ -237,7 +240,7 @@ kernel void qwg_gdn_conv_headnorm_rows(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float total = part[0] + part[1] + part[2] + part[3];
             y[(size_t)r * QW_GDN_C + c] = half(v * rsqrt(total + 1e-6f) * scale);
-            if (r + 1u < R) {
+            if (r + 1u < rowCount) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         } else {
@@ -249,8 +252,8 @@ kernel void qwg_gdn_conv_headnorm_rows(
     stOut[QW_GDN_C + c] = p1;
     stOut[2u * QW_GDN_C + c] = p2;
 
-    if (h == 0u && tid < QW_GDN_V_HEADS && controls != nullptr) {
-        for (uint r = 0u; r < R; ++r) {
+    if (h == 0u && tid < QW_GDN_V_HEADS && captureControls && controls != nullptr) {
+        for (uint r = 0u; r < rowCount; ++r) {
             betasCapture[(size_t)r * QW_GDN_V_HEADS + tid] = controls[(size_t)r * (2u * QW_GDN_V_HEADS) + tid];
             glogCapture[(size_t)r * QW_GDN_V_HEADS + tid]  = controls[(size_t)r * (2u * QW_GDN_V_HEADS) + QW_GDN_V_HEADS + tid];
         }
@@ -274,10 +277,12 @@ kernel void qwg_gdn_conv_headnorm(const device half* x       [[buffer(0)]],   //
                                   device float* glog         [[buffer(11)]],
                                   uint tid  [[thread_index_in_threadgroup]],
                                   uint3 tg  [[threadgroup_position_in_grid]]) {   // (chBand, tokBand, 0)
+    const bool hasAb32 = (T & 0x80000000u) == 0u;
+    const uint tokCount = T & 0x7FFFFFFFu;
     const uint c0 = tg.x * QW_BANDCH + tid * 8u;    // lane's 8 channels
     const uint t0 = tg.y * QW_TOKB;
-    if (t0 >= T || c0 >= QW_GDN_C) { return; }
-    const uint t1 = min(t0 + QW_TOKB, T);
+    if (t0 >= tokCount || c0 >= QW_GDN_C) { return; }
+    const uint t1 = min(t0 + QW_TOKB, tokCount);
 
     #define QW_SRC_FUSED(u, dst) {                                        \
         if ((u) < 3u) {                                                   \
@@ -358,11 +363,11 @@ kernel void qwg_gdn_conv_headnorm(const device half* x       [[buffer(0)]],   //
         }
     }
 
-    if (t1 == T && (T <= QW_TOKB || stIn != stOut)) {
+    if (t1 == tokCount && (tokCount <= QW_TOKB || stIn != stOut)) {
         half s0[8], s1[8], s2r[8];
-        QW_SRC_FUSED(T + 0u, s0)
-        QW_SRC_FUSED(T + 1u, s1)
-        QW_SRC_FUSED(T + 2u, s2r)
+        QW_SRC_FUSED(tokCount + 0u, s0)
+        QW_SRC_FUSED(tokCount + 1u, s1)
+        QW_SRC_FUSED(tokCount + 2u, s2r)
         device half* so = stOut + c0;
         for (uint j = 0; j < 8u; j++) so[j] = s0[j];
         so = stOut + QW_GDN_C + c0;
@@ -371,7 +376,7 @@ kernel void qwg_gdn_conv_headnorm(const device half* x       [[buffer(0)]],   //
         for (uint j = 0; j < 8u; j++) so[j] = s2r[j];
     }
 
-    if (gdnY32 != nullptr && (tg.x * 32u) < QW_GDN_V_HEADS) {
+    if (hasAb32 && gdnY32 != nullptr && (tg.x * 32u) < QW_GDN_V_HEADS) {
         const uint h = tg.x * 32u + tid;
         if (h < QW_GDN_V_HEADS) {
             const float al = aLog[h];

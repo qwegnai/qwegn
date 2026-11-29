@@ -169,24 +169,24 @@ public final class QWAttnSinkRel: @unchecked Sendable {
     internal let psoPrefillSparseF16: (any MTLComputePipelineState)?
     internal let psoPrefillSparseQ8: (any MTLComputePipelineState)?
     internal let psoPrefillSparseQ4: (any MTLComputePipelineState)?
-    private let psoDecodeF16: any MTLComputePipelineState
-    private let psoDecodeQ8: any MTLComputePipelineState
-    private let psoDecodeQ4: any MTLComputePipelineState
-    private let psoDecodeBatchF16: any MTLComputePipelineState
-    private let psoDecodeBatchQ8: any MTLComputePipelineState
-    private let psoDecodeBatchQ4: any MTLComputePipelineState
-    private let psoDecodeBatch8F16: any MTLComputePipelineState
-    private let psoDecodeBatch8Q8: any MTLComputePipelineState
-    private let psoDecodeBatch8Q4: any MTLComputePipelineState
-    private let psoDecodeBatch4F16: any MTLComputePipelineState
-    private let psoDecodeBatch4Q8: any MTLComputePipelineState
-    private let psoDecodeBatch4Q4: any MTLComputePipelineState
-    internal let psoDecodeSparseF16: any MTLComputePipelineState
-    internal let psoDecodeSparseQ8: any MTLComputePipelineState
-    internal let psoDecodeSparseQ4: any MTLComputePipelineState
+    private let psoDecodeF16: (any MTLComputePipelineState)?
+    private let psoDecodeQ8: (any MTLComputePipelineState)?
+    private let psoDecodeQ4: (any MTLComputePipelineState)?
+    private let psoDecodeBatchF16: (any MTLComputePipelineState)?
+    private let psoDecodeBatchQ8: (any MTLComputePipelineState)?
+    private let psoDecodeBatchQ4: (any MTLComputePipelineState)?
+    private let psoDecodeBatch8F16: (any MTLComputePipelineState)?
+    private let psoDecodeBatch8Q8: (any MTLComputePipelineState)?
+    private let psoDecodeBatch8Q4: (any MTLComputePipelineState)?
+    private let psoDecodeBatch4F16: (any MTLComputePipelineState)?
+    private let psoDecodeBatch4Q8: (any MTLComputePipelineState)?
+    private let psoDecodeBatch4Q4: (any MTLComputePipelineState)?
+    internal let psoDecodeSparseF16: (any MTLComputePipelineState)?
+    internal let psoDecodeSparseQ8: (any MTLComputePipelineState)?
+    internal let psoDecodeSparseQ4: (any MTLComputePipelineState)?
     internal let psoCombine: any MTLComputePipelineState
 
-    public init(hal: QWHal) throws {
+    public init(hal: QWHal, kvMode: QWKVMode? = nil) throws {
         self.hal = hal
         guard let dummy = hal.device.makeBuffer(length: 256, options: .storageModeShared) else {
             throw QWAttnSinkRelError.badShape("failed to allocate 256-byte dummy buffer")
@@ -194,31 +194,35 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         memset(dummy.contents(), 0, 256)
         self.dummyRegion = QWMRegion(buffer: dummy, base: 0, length: 256)
 
-        self.psoDecodeF16 = try hal.pipeline(Self.decodeKernelName(.f16))
-        self.psoDecodeQ8 = try hal.pipeline(Self.decodeKernelName(.q8))
-        self.psoDecodeQ4 = try hal.pipeline(Self.decodeKernelName(.q4))
-        self.psoDecodeBatchF16 = try hal.pipeline(Self.decodeBatchKernelName(.f16))
-        self.psoDecodeBatchQ8 = try hal.pipeline(Self.decodeBatchKernelName(.q8))
-        self.psoDecodeBatchQ4 = try hal.pipeline(Self.decodeBatchKernelName(.q4))
-        self.psoDecodeBatch8F16 = try hal.pipeline(Self.decodeBatch8KernelName(.f16))
-        self.psoDecodeBatch8Q8 = try hal.pipeline(Self.decodeBatch8KernelName(.q8))
-        self.psoDecodeBatch8Q4 = try hal.pipeline(Self.decodeBatch8KernelName(.q4))
-        self.psoDecodeBatch4F16 = try hal.pipeline(Self.decodeBatch4KernelName(.f16))
-        self.psoDecodeBatch4Q8 = try hal.pipeline(Self.decodeBatch4KernelName(.q8))
-        self.psoDecodeBatch4Q4 = try hal.pipeline(Self.decodeBatch4KernelName(.q4))
-        self.psoDecodeSparseF16 = try hal.pipeline(Self.decodeSparseKernelName(.f16))
-        self.psoDecodeSparseQ8 = try hal.pipeline(Self.decodeSparseKernelName(.q8))
-        self.psoDecodeSparseQ4 = try hal.pipeline(Self.decodeSparseKernelName(.q4))
+        let needF16 = kvMode == nil || kvMode == .f16
+        let needQ8 = kvMode == nil || kvMode == .q8
+        let needQ4 = kvMode == nil || kvMode == .q4
+
+        self.psoDecodeF16 = needF16 ? try hal.pipeline(Self.decodeKernelName(.f16)) : nil
+        self.psoDecodeQ8 = needQ8 ? try hal.pipeline(Self.decodeKernelName(.q8)) : nil
+        self.psoDecodeQ4 = needQ4 ? try hal.pipeline(Self.decodeKernelName(.q4)) : nil
+        self.psoDecodeBatchF16 = needF16 ? try hal.pipeline(Self.decodeBatchKernelName(.f16)) : nil
+        self.psoDecodeBatchQ8 = needQ8 ? try hal.pipeline(Self.decodeBatchKernelName(.q8)) : nil
+        self.psoDecodeBatchQ4 = needQ4 ? try hal.pipeline(Self.decodeBatchKernelName(.q4)) : nil
+        self.psoDecodeBatch8F16 = needF16 ? try hal.pipeline(Self.decodeBatch8KernelName(.f16)) : nil
+        self.psoDecodeBatch8Q8 = needQ8 ? try hal.pipeline(Self.decodeBatch8KernelName(.q8)) : nil
+        self.psoDecodeBatch8Q4 = needQ4 ? try hal.pipeline(Self.decodeBatch8KernelName(.q4)) : nil
+        self.psoDecodeBatch4F16 = needF16 ? try hal.pipeline(Self.decodeBatch4KernelName(.f16)) : nil
+        self.psoDecodeBatch4Q8 = needQ8 ? try hal.pipeline(Self.decodeBatch4KernelName(.q8)) : nil
+        self.psoDecodeBatch4Q4 = needQ4 ? try hal.pipeline(Self.decodeBatch4KernelName(.q4)) : nil
+        self.psoDecodeSparseF16 = needF16 ? try hal.pipeline(Self.decodeSparseKernelName(.f16)) : nil
+        self.psoDecodeSparseQ8 = needQ8 ? try hal.pipeline(Self.decodeSparseKernelName(.q8)) : nil
+        self.psoDecodeSparseQ4 = needQ4 ? try hal.pipeline(Self.decodeSparseKernelName(.q4)) : nil
         self.psoCombine = try hal.pipeline(Self.combineKernelName)
 
         let useNAX = hal.caps.isMetal4TensorCapable
         if useNAX || hal.caps.supportsSimdgroupMMA {
-            self.psoPrefillF16 = try hal.pipeline(Self.prefillKernelName(.f16, useNAX: useNAX))
-            self.psoPrefillQ8 = try hal.pipeline(Self.prefillKernelName(.q8, useNAX: useNAX))
-            self.psoPrefillQ4 = try hal.pipeline(Self.prefillKernelName(.q4, useNAX: useNAX))
-            self.psoPrefillSparseF16 = try hal.pipeline(Self.prefillSparseKernelName(.f16, useNAX: useNAX))
-            self.psoPrefillSparseQ8 = try hal.pipeline(Self.prefillSparseKernelName(.q8, useNAX: useNAX))
-            self.psoPrefillSparseQ4 = try hal.pipeline(Self.prefillSparseKernelName(.q4, useNAX: useNAX))
+            self.psoPrefillF16 = needF16 ? try hal.pipeline(Self.prefillKernelName(.f16, useNAX: useNAX)) : nil
+            self.psoPrefillQ8 = needQ8 ? try hal.pipeline(Self.prefillKernelName(.q8, useNAX: useNAX)) : nil
+            self.psoPrefillQ4 = needQ4 ? try hal.pipeline(Self.prefillKernelName(.q4, useNAX: useNAX)) : nil
+            self.psoPrefillSparseF16 = needF16 ? try hal.pipeline(Self.prefillSparseKernelName(.f16, useNAX: useNAX)) : nil
+            self.psoPrefillSparseQ8 = needQ8 ? try hal.pipeline(Self.prefillSparseKernelName(.q8, useNAX: useNAX)) : nil
+            self.psoPrefillSparseQ4 = needQ4 ? try hal.pipeline(Self.prefillSparseKernelName(.q4, useNAX: useNAX)) : nil
         } else {
             self.psoPrefillF16 = nil
             self.psoPrefillQ8 = nil
@@ -227,6 +231,28 @@ public final class QWAttnSinkRel: @unchecked Sendable {
             self.psoPrefillSparseQ8 = nil
             self.psoPrefillSparseQ4 = nil
         }
+    }
+
+    /// Returns whether `64 * gqa` threads fit the prefill pipeline's effective threadgroup ceiling.
+    public func supportsPrefill(mode: QWKVMode, gqa: Int) -> Bool {
+        let pso: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoPrefillF16
+        case .q8:  psoPrefillQ8
+        case .q4:  psoPrefillQ4
+        }
+        guard gqa > 0, let pso else { return false }
+        return 64 * gqa <= pso.effectiveMaxThreadsPerThreadgroup
+    }
+
+    /// Returns whether `64 * gqa` threads fit the sparse prefill pipeline's effective threadgroup ceiling.
+    public func supportsPrefillSparse(mode: QWKVMode, gqa: Int) -> Bool {
+        let pso: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoPrefillSparseF16
+        case .q8:  psoPrefillSparseQ8
+        case .q4:  psoPrefillSparseQ4
+        }
+        guard gqa > 0, let pso else { return false }
+        return 64 * gqa <= pso.effectiveMaxThreadsPerThreadgroup
     }
 
     static func prefillKernelName(_ mode: QWKVMode, useNAX: Bool = true) -> String {
@@ -362,42 +388,48 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         case .q8:  psoPrefillQ8
         case .q4:  psoPrefillQ4
         }
-        guard let pso else {
+        if let pso { return pso }
+        let useNAX = hal.caps.isMetal4TensorCapable
+        guard useNAX || hal.caps.supportsSimdgroupMMA else {
             throw QWAttnSinkRelError.unsupportedHardware("Sink/rel prefill requires Apple7+ simdgroup or Apple10+ NAX hardware")
         }
-        return pso
+        return try hal.pipeline(Self.prefillKernelName(mode, useNAX: useNAX))
     }
 
-    private func decodePipeline(_ mode: QWKVMode) -> any MTLComputePipelineState {
-        switch mode {
-        case .f16: return psoDecodeF16
-        case .q8:  return psoDecodeQ8
-        case .q4:  return psoDecodeQ4
+    private func decodePipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {
+        let cached: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoDecodeF16
+        case .q8:  psoDecodeQ8
+        case .q4:  psoDecodeQ4
         }
+        return try cached ?? hal.pipeline(Self.decodeKernelName(mode))
     }
 
-    private func decodeBatchPipeline(_ mode: QWKVMode) -> any MTLComputePipelineState {
-        switch mode {
-        case .f16: return psoDecodeBatchF16
-        case .q8:  return psoDecodeBatchQ8
-        case .q4:  return psoDecodeBatchQ4
+    private func decodeBatchPipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {
+        let cached: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoDecodeBatchF16
+        case .q8:  psoDecodeBatchQ8
+        case .q4:  psoDecodeBatchQ4
         }
+        return try cached ?? hal.pipeline(Self.decodeBatchKernelName(mode))
     }
 
-    private func decodeBatch8Pipeline(_ mode: QWKVMode) -> any MTLComputePipelineState {
-        switch mode {
-        case .f16: return psoDecodeBatch8F16
-        case .q8:  return psoDecodeBatch8Q8
-        case .q4:  return psoDecodeBatch8Q4
+    private func decodeBatch8Pipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {
+        let cached: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoDecodeBatch8F16
+        case .q8:  psoDecodeBatch8Q8
+        case .q4:  psoDecodeBatch8Q4
         }
+        return try cached ?? hal.pipeline(Self.decodeBatch8KernelName(mode))
     }
 
-    private func decodeBatch4Pipeline(_ mode: QWKVMode) -> any MTLComputePipelineState {
-        switch mode {
-        case .f16: return psoDecodeBatch4F16
-        case .q8:  return psoDecodeBatch4Q8
-        case .q4:  return psoDecodeBatch4Q4
+    private func decodeBatch4Pipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {
+        let cached: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoDecodeBatch4F16
+        case .q8:  psoDecodeBatch4Q8
+        case .q4:  psoDecodeBatch4Q4
         }
+        return try cached ?? hal.pipeline(Self.decodeBatch4KernelName(mode))
     }
 
     private func validateTensor(
@@ -616,11 +648,20 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         out.bind(enc, index: 9)
         enc.setBytes(&params, length: MemoryLayout<MetalParams>.stride, index: 10)
 
-        let numTiles = (T + 31) / 32
+        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
+        let numTiles = (T + tileRows - 1) / tileRows
         let gqa = config.nH / config.nKV
-        enc.dispatchThreadgroups(
+        let tgWidth = 64 * gqa
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        guard tgWidth <= limit else {
+            throw QWAttnSinkRelError.unsupportedHardware(
+                "prefill threadgroup \(tgWidth) (64 * gqa \(gqa)) exceeds PSO limit \(limit)"
+            )
+        }
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: numTiles, height: config.nKV, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 64 * gqa, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
+            pipeline: pso
         )
     }
 
@@ -696,7 +737,7 @@ public final class QWAttnSinkRel: @unchecked Sendable {
             config: config, T: T, posOffset: posOffset, kvLen: resolvedKVLen,
             ringCap: kv.ringCap, splits: resolvedSplits, splitSpan: effectiveSplitSpan
         )
-        let decodePSO = useBatch4
+        let decodePSO = try useBatch4
             ? decodeBatch4Pipeline(config.kvMode)
             : (useBatch8
                 ? decodeBatch8Pipeline(config.kvMode)
@@ -719,14 +760,16 @@ public final class QWAttnSinkRel: @unchecked Sendable {
             let gChunks = (gqa + 3) / 4
             var tm = Self.packTreeMeta(treeMeta)
             enc.setBytes(&tm, length: MemoryLayout<MetalTreeMeta>.stride, index: 13)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: resolvedSplits, height: config.nKV * gChunks, depth: (useBatch4 || useBatch8) ? 1 : (T + 15) / 16),
-                threadsPerThreadgroup: MTLSize(width: useBatch4 ? 128 : 256, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: useBatch4 ? 128 : 256, height: 1, depth: 1),
+                pipeline: decodePSO
             )
         } else {
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: resolvedSplits, height: config.nKV, depth: T),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: decodePSO
             )
         }
 
@@ -738,9 +781,10 @@ public final class QWAttnSinkRel: @unchecked Sendable {
             bindOptionalTensor(gate, active: config.hasOutGate, enc: enc, index: 2)
             out.bind(enc, index: 3)
             enc.setBytes(&params, length: MemoryLayout<MetalParams>.stride, index: 4)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: config.nH, height: T, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: psoCombine
             )
         }
     }

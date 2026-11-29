@@ -305,7 +305,24 @@ public struct SettingsView: View {
     // MARK: - 2. Model & Weights Section
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            settingsGroup(title: "Model Selection (~/.qwg/models)", icon: "cpu") {
+            settingsGroup(title: "Model Selection (\(draftSettings.modelsDir))", icon: "cpu") {
+                VStack(alignment: .leading, spacing: 4) {
+                    SettingsRowLabel(text: "Models Directory:", key: "modelsDir")
+                    HStack(spacing: 8) {
+                        TextField("~/.qwg/models", text: $draftSettings.modelsDir)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Browse...") {
+                            selectModelsDirectory()
+                        }
+                    }
+                    if let note = QWSettingsCoherence.effectNote(for: "modelsDir") {
+                        Text(note)
+                            .font(TelemetryTheme.ui(11))
+                            .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 formRow(label: "Installed Model:", key: "modelName") {
                     HStack(spacing: 8) {
                         Picker("", selection: $draftSettings.modelName) {

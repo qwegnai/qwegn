@@ -38,9 +38,9 @@ public final class QWGDNPrefill {
     public var solveBackend: SolveBackend
 
     private let hal: QWHal
-    private let psoSolve: any MTLComputePipelineState
-    private let psoScan: any MTLComputePipelineState
-    private let psoNorm: any MTLComputePipelineState
+    private let psoSolve: (any MTLComputePipelineState)?
+    private let psoScan: (any MTLComputePipelineState)?
+    private let psoNorm: (any MTLComputePipelineState)?
     /// EXP-9 sub-item 1 (opt-in, NOT shipping default): register-resident
     /// recurrence, lazily resolved so callers that never opt in pay nothing.
     private var cachedRegRes: (any MTLComputePipelineState)?
@@ -53,7 +53,7 @@ public final class QWGDNPrefill {
     }
 
     public init(hal: QWHal, scanBackend: ScanBackend = .hybrid, solveBackend: SolveBackend = .scalar,
-                normSigmoid: Bool? = nil, gateScale: Float? = nil) throws {
+                normSigmoid: Bool? = nil, gateScale: Float? = nil, enabled: Bool = true) throws {
         self.hal = hal
         self.solveBackend = solveBackend
         switch scanBackend {
@@ -68,9 +68,15 @@ public final class QWGDNPrefill {
             self.scanThreadsPerThreadgroup = 128
         }
         self.kernelNameSolve = solveBackend.rawValue
-        self.psoSolve = try hal.pipeline(self.kernelNameSolve)
-        self.psoScan = try hal.pipeline(self.kernelNameScan)
-        self.psoNorm = try hal.pipeline("qwg_gdn_prefill_norm", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
+        if enabled {
+            self.psoSolve = try hal.pipeline(self.kernelNameSolve)
+            self.psoScan = try hal.pipeline(self.kernelNameScan)
+            self.psoNorm = try hal.pipeline("qwg_gdn_prefill_norm", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
+        } else {
+            self.psoSolve = nil
+            self.psoScan = nil
+            self.psoNorm = nil
+        }
     }
 
     private var instVHeads: Int { max(1, hal.geometry.gdnVHeads) }
@@ -114,35 +120,61 @@ public final class QWGDNPrefill {
         let chunks = (T + L - 1) / L
 
         let effectiveSolveKernel = solveKernelName ?? solveBackend?.rawValue ?? self.solveBackend.rawValue
+        let activeSolvePSO: any MTLComputePipelineState
         if effectiveSolveKernel == self.kernelNameSolve {
-            enc.setComputePipelineState(psoSolve)
+            guard let psoSolve else { throw QWGDNPrefillError.badShape("QWGDNPrefill disabled") }
+            activeSolvePSO = psoSolve
         } else {
-            enc.setComputePipelineState(try hal.pipeline(effectiveSolveKernel))
+            activeSolvePSO = try hal.pipeline(effectiveSolveKernel)
         }
+        guard let psoNorm else { throw QWGDNPrefillError.badShape("QWGDNPrefill disabled") }
+        guard hd <= activeSolvePSO.effectiveMaxThreadsPerThreadgroup,
+              hd <= psoNorm.effectiveMaxThreadsPerThreadgroup else {
+            throw QWGDNPrefillError.badShape("headDim \(hd) exceeds prefill PSO limit")
+        }
+        enc.setComputePipelineState(activeSolvePSO)
         y.bind(enc, index: 0); betas.bind(enc, index: 1); glog.bind(enc, index: 2)
         U.bind(enc, index: 3); W.bind(enc, index: 4); A.bind(enc, index: 5); B.bind(enc, index: 6)
         enc.setBytes(&tU, length: 4, index: 7); enc.setBytes(&lU, length: 4, index: 8)
-        enc.dispatchThreadgroups(MTLSize(width: chunks, height: vh, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: chunks, height: vh, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
+            pipeline: activeSolvePSO
+        )
 
-        if let kn = kernelName { enc.setComputePipelineState(try hal.pipeline(kn)) }
-        else { enc.setComputePipelineState(psoScan) }
+        let activeScanPSO: any MTLComputePipelineState
+        if let kn = kernelName {
+            activeScanPSO = try hal.pipeline(kn)
+        } else {
+            guard let psoScan else { throw QWGDNPrefillError.badShape("QWGDNPrefill disabled") }
+            activeScanPSO = psoScan
+        }
+        guard scanThreadsPerThreadgroup <= activeScanPSO.effectiveMaxThreadsPerThreadgroup else {
+            throw QWGDNPrefillError.badShape("scan TPTG \(scanThreadsPerThreadgroup) exceeds PSO limit")
+        }
+        enc.setComputePipelineState(activeScanPSO)
         y.bind(enc, index: 0)
         U.bind(enc, index: 1); W.bind(enc, index: 2); A.bind(enc, index: 3); B.bind(enc, index: 4)
         glog.bind(enc, index: 5)
         state.bind(enc, index: 6)            // IN PLACE
         oScratch.bind(enc, index: 7)
         enc.setBytes(&tU, length: 4, index: 8); enc.setBytes(&lU, length: 4, index: 9)
-        enc.dispatchThreadgroups(MTLSize(width: vh, height: 8, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: scanThreadsPerThreadgroup, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: vh, height: 8, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: scanThreadsPerThreadgroup, height: 1, depth: 1),
+            pipeline: activeScanPSO
+        )
 
         enc.setComputePipelineState(psoNorm)
         oScratch.bind(enc, index: 0)
         z.bind(enc, index: 1)
         w.bind(enc, index: 2)
         o.bind(enc, index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: T * vh, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: T * vh, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
+            pipeline: psoNorm
+        )
     }
 
     /// EXP-9 sub-item 1: 192-TG zero-barrier register-resident recurrence
@@ -165,20 +197,32 @@ public final class QWGDNPrefill {
         else { throw QWGDNPrefillError.badShape("regres T=\(T) y=\(y.shape.elementCount)") }
 
         var tU = UInt32(T)
-        enc.setComputePipelineState(try regResPipeline())
+        let regPSO = try regResPipeline()
+        guard let psoNorm else { throw QWGDNPrefillError.badShape("QWGDNPrefill disabled") }
+        guard hd <= regPSO.effectiveMaxThreadsPerThreadgroup,
+              hd <= psoNorm.effectiveMaxThreadsPerThreadgroup else {
+            throw QWGDNPrefillError.badShape("headDim \(hd) exceeds regres PSO limit")
+        }
+        enc.setComputePipelineState(regPSO)
         y.bind(enc, index: 0); betas.bind(enc, index: 1); glog.bind(enc, index: 2)
         state.bind(enc, index: 3)        // IN PLACE
         oScratch.bind(enc, index: 4)
         enc.setBytes(&tU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: vh, height: 4, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: vh, height: 4, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
+            pipeline: regPSO
+        )
 
         enc.setComputePipelineState(psoNorm)
         oScratch.bind(enc, index: 0)
         z.bind(enc, index: 1)
         w.bind(enc, index: 2)
         o.bind(enc, index: 3)
-        enc.dispatchThreadgroups(MTLSize(width: T * vh, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: T * vh, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
+            pipeline: psoNorm
+        )
     }
 }

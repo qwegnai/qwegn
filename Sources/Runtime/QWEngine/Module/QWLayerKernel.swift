@@ -136,15 +136,19 @@ public struct QWLayerDecodeContext {
     let layer: Int
     /// The layer's weights.
     let weights: QWEngineDriver.LayerW
+    /// Optional activation trace step index when `QW_TRACE_ACTIVATIONS=1`.
+    let traceStep: Int?
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
-         session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW) {
+         session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
+         traceStep: Int? = nil) {
         self.driver = driver
         self._enc = enc
         self.session = session
         self.position = position
         self.layer = layer
         self.weights = weights
+        self.traceStep = traceStep
     }
 }
 
@@ -170,11 +174,14 @@ public struct QWLayerPrefillContext {
     let mode: GDNPrefillMode
     /// Trailing DFlash/DSpine prefill capture slice for this chunk, or `nil` when outside the ring window.
     let dflashCapture: QWDFlashConfig.PrefillCaptureSlice?
+    /// Optional activation trace step index when `QW_TRACE_ACTIVATIONS=1`.
+    let traceStep: Int?
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
          session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
          rows: Int, mode: GDNPrefillMode,
-         dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = nil) {
+         dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = nil,
+         traceStep: Int? = nil) {
         self.driver = driver
         self._enc = enc
         self.session = session
@@ -184,5 +191,6 @@ public struct QWLayerPrefillContext {
         self.rows = rows
         self.mode = mode
         self.dflashCapture = dflashCapture
+        self.traceStep = traceStep
     }
 }

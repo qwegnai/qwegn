@@ -18,7 +18,8 @@
         "./skills/qwegn-vault",
         "./skills/qwegn-guard",
         "./skills/qwegn-compaction-and-episodic",
-        "./skills/qwegn-orchestrate"
+        "./skills/qwegn-orchestrate",
+        "./skills/qwegn-bug-report"
       ]
     }
   ]

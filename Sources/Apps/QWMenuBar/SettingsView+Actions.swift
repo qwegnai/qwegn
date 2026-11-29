@@ -24,7 +24,9 @@ extension SettingsView {
         // not mean the model is gone.
         if !discoveredModels.contains(where: { $0.name == draftSettings.modelName }) {
             let expandedPack = draftSettings.modelPackPath.expandingTildePath
-            let inModelsFolder = expandedPack.isEmpty || expandedPack.hasPrefix(QWPaths.modelsDirectoryPath)
+            let inModelsFolder = expandedPack.isEmpty
+                || expandedPack.hasPrefix(draftSettings.resolvedModelsDirectoryURL.path)
+                || expandedPack.hasPrefix(QWPaths.modelsDirectoryPath)
             if let configured = discoveredModels.first(where: { $0.packPath == expandedPack }) {
                 draftSettings.modelAlias = draftSettings.alias(for: draftSettings.modelName)
                 discoveredModels.insert(DiscoveredModel(name: draftSettings.modelName, packPath: configured.packPath), at: 0)
@@ -95,8 +97,18 @@ extension SettingsView {
         }
     }
 
+    func selectModelsDirectory() {
+        guard let url = chooseFilePanel(
+            canChooseFiles: false,
+            canChooseDirectories: true,
+            message: "Choose the folder where downloaded models are stored"
+        ) else { return }
+        draftSettings.modelsDir = url.path
+        refreshDiscoveredModels()
+    }
+
     func revealModelsFolderInFinder() {
-        let url = QWPaths.modelsDirectoryURL
+        let url = draftSettings.resolvedModelsDirectoryURL
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: url.path)
     }

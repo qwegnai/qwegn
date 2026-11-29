@@ -19,7 +19,9 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         let html = try Self.readResource("controlbar.html")
         let baseCSS = try Self.readResource("css/base.css")
         let panelsCSS = try Self.readResource("css/panels.css")
+        let modelsCSS = try Self.readResource("css/models.css")
         let stateJS = try Self.readResource("js/state.js")
+        let modelsHubJS = try Self.readResource("js/models-hub.js")
         let actionsJS = try Self.readResource("js/actions.js")
 
         // Offline guarantee & 800-line ceiling across updated WebUI resources.
@@ -27,7 +29,9 @@ final class QWModernWebPlatformParityTests: XCTestCase {
             ("controlbar.html", html),
             ("css/base.css", baseCSS),
             ("css/panels.css", panelsCSS),
+            ("css/models.css", modelsCSS),
             ("js/state.js", stateJS),
+            ("js/models-hub.js", modelsHubJS),
             ("js/actions.js", actionsJS),
         ] {
             let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count

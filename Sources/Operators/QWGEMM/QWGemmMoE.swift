@@ -104,13 +104,14 @@ extension QWGemm {
                                         slotMap: any MTLBuffer, out: QWTensorValue, count: Int,
                                         experts: Int, residentExperts: Int) throws {
         precondition(experts <= 1024, "the span map holds 1024 experts")
-        enc.setComputePipelineState(try hal.pipeline("qwg_moe_span_ids"))
+        let pso = try hal.pipeline("qwg_moe_span_ids")
+        enc.setComputePipelineState(pso)
         ids.bind(enc, index: 0)
         enc.setBuffer(slotMap, offset: 0, index: 1)
         out.bind(enc, index: 2)
         enc.setUInt32s(count, experts, residentExperts, startIndex: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: pso.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     /// Routed gate_up with one output row per simdgroup (4 simdgroups = 128 threads = 4 rows per TG),

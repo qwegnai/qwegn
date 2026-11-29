@@ -181,9 +181,10 @@ extension OperatorSuites {
                               enc.setBytes(&k, length: 4, index: 5)
                               enc.setBuffer(keysHi, offset: 0, index: 6)
                               enc.setBuffer(keysLo, offset: 0, index: 7)
-                              enc.dispatchThreadgroups(
+                              enc.dispatchCheckedThreadgroups(
                                   MTLSize(width: headSlots, height: 1, depth: 1),
-                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                  pipeline: psoHead)
                               enc.memoryBarrier(scope: .buffers)
                               enc.setComputePipelineState(psoFin)
                               enc.setBuffer(keysHi, offset: 0, index: 0)
@@ -191,9 +192,10 @@ extension OperatorSuites {
                               enc.setBuffer(token, offset: 0, index: 2)
                               var slots = UInt32(headSlots)
                               enc.setBytes(&slots, length: 4, index: 3)
-                              enc.dispatchThreadgroups(
+                              enc.dispatchCheckedThreadgroups(
                                   MTLSize(width: 1, height: 1, depth: 1),
-                                  threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                  threadsPerThreadgroup: MTLSize(width: psoFin.clampedSimdThreads(1024), height: 1, depth: 1),
+                                  pipeline: psoFin)
                           })
 
         // The fragmented path: the logits, then a separate argmax.
@@ -210,18 +212,20 @@ extension OperatorSuites {
                                    enc.setBytes(&k, length: 4, index: 5)
                                    // Production's `handQ4gV4` geometry: four
                                    // rows per threadgroup, 128 threads.
-                                   enc.dispatchThreadgroups(
+                                   enc.dispatchCheckedThreadgroups(
                                        MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                       threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                       pipeline: psoGemv)
                                    enc.setComputePipelineState(psoArgmax)
                                    enc.setBuffer(logits, offset: 0, index: 0)
                                    enc.setBuffer(keysHi, offset: 0, index: 1)
                                    enc.setBuffer(keysLo, offset: 0, index: 2)
                                    var n2 = UInt32(rows)
                                    enc.setBytes(&n2, length: 4, index: 3)
-                                   enc.dispatchThreadgroups(
+                                   enc.dispatchCheckedThreadgroups(
                                        MTLSize(width: argmaxSlots, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                       threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                       pipeline: psoArgmax)
                                    enc.memoryBarrier(scope: .buffers)
                                    enc.setComputePipelineState(psoFin)
                                    enc.setBuffer(keysHi, offset: 0, index: 0)
@@ -229,9 +233,10 @@ extension OperatorSuites {
                                    enc.setBuffer(token, offset: 0, index: 2)
                                    var slots = UInt32(argmaxSlots)
                                    enc.setBytes(&slots, length: 4, index: 3)
-                                   enc.dispatchThreadgroups(
+                                   enc.dispatchCheckedThreadgroups(
                                        MTLSize(width: 1, height: 1, depth: 1),
-                                       threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                       threadsPerThreadgroup: MTLSize(width: psoFin.clampedSimdThreads(1024), height: 1, depth: 1),
+                                       pipeline: psoFin)
                                })
 
         // The FlashNext path: f32 activations, sixteen rows folded into one
@@ -253,9 +258,10 @@ extension OperatorSuites {
                               enc.setBytes(&scale, length: 4, index: 6)
                               enc.setBuffer(keysHi, offset: 0, index: 7)
                               enc.setBuffer(keysLo, offset: 0, index: 8)
-                              enc.dispatchThreadgroups(
+                              enc.dispatchCheckedThreadgroups(
                                   MTLSize(width: flashSlots, height: 1, depth: 1),
-                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                  pipeline: psoFlash)
                               enc.memoryBarrier(scope: .buffers)
                               enc.setComputePipelineState(psoFin)
                               enc.setBuffer(keysHi, offset: 0, index: 0)
@@ -263,9 +269,10 @@ extension OperatorSuites {
                               enc.setBuffer(token, offset: 0, index: 2)
                               var slots = UInt32(flashSlots)
                               enc.setBytes(&slots, length: 4, index: 3)
-                              enc.dispatchThreadgroups(
+                              enc.dispatchCheckedThreadgroups(
                                   MTLSize(width: 1, height: 1, depth: 1),
-                                  threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                  threadsPerThreadgroup: MTLSize(width: psoFin.clampedSimdThreads(1024), height: 1, depth: 1),
+                                  pipeline: psoFin)
                           })
         return try race(hal: hal, suite: OperatorSuite.lmHead, rows: rows, cols: cols,
                         racers: [fused, fragmented, flash],

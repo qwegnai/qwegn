@@ -102,24 +102,33 @@ public final class QWGDNConv {
 
     public let geometry: QWModelGeometry
     private let hal: QWHal
-    private let pso: any MTLComputePipelineState
-    private let psoT1Headnorm: any MTLComputePipelineState
-    private let psoBatchT1Headnorm: any MTLComputePipelineState
-    private let psoRowsHeadnorm: any MTLComputePipelineState
-    private let psoHeadnormPrefill: any MTLComputePipelineState
-    private let psoRotate: any MTLComputePipelineState
+    private let pso: (any MTLComputePipelineState)?
+    private let psoT1Headnorm: (any MTLComputePipelineState)?
+    private let psoBatchT1Headnorm: (any MTLComputePipelineState)?
+    private let psoRowsHeadnorm: (any MTLComputePipelineState)?
+    private let psoHeadnormPrefill: (any MTLComputePipelineState)?
+    private let psoRotate: (any MTLComputePipelineState)?
     private let zeroSlab: MTLBuffer                    // optional-bias & zero-ring stand-in
     public let zeroRing: QWTensorValue
 
-    public init(hal: QWHal, geometry: QWModelGeometry) throws {
+    public init(hal: QWHal, geometry: QWModelGeometry, enabled: Bool = true) throws {
         self.geometry = geometry
         self.hal = hal
-        self.pso = try hal.pipeline("qwg_gdn_conv")
-        self.psoT1Headnorm = try hal.pipeline("qwg_gdn_conv_headnorm_t1")
-        self.psoBatchT1Headnorm = try hal.pipeline("qwg_gdn_conv_headnorm_batch")
-        self.psoRowsHeadnorm = try hal.pipeline("qwg_gdn_conv_headnorm_rows")
-        self.psoHeadnormPrefill = try hal.pipeline("qwg_gdn_conv_headnorm")
-        self.psoRotate = try hal.pipeline("qwg_gdn_conv_rotate")
+        if enabled {
+            self.pso = try hal.pipeline("qwg_gdn_conv")
+            self.psoT1Headnorm = try hal.pipeline("qwg_gdn_conv_headnorm_t1")
+            self.psoBatchT1Headnorm = try hal.pipeline("qwg_gdn_conv_headnorm_batch")
+            self.psoRowsHeadnorm = try hal.pipeline("qwg_gdn_conv_headnorm_rows")
+            self.psoHeadnormPrefill = try hal.pipeline("qwg_gdn_conv_headnorm")
+            self.psoRotate = try hal.pipeline("qwg_gdn_conv_rotate")
+        } else {
+            self.pso = nil
+            self.psoT1Headnorm = nil
+            self.psoBatchT1Headnorm = nil
+            self.psoRowsHeadnorm = nil
+            self.psoHeadnormPrefill = nil
+            self.psoRotate = nil
+        }
         // Metal does not zero-initialise new buffers: the nil-bias & pos==0 ring paths read this slab, so it must be cleared.
         let ch = max(1, geometry.gdnQKVChannels)
         let ringBytes = QWGDNConv.stateRows * ch * 2
@@ -152,7 +161,8 @@ public final class QWGDNConv {
     }
 
     private func rotate(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue,
-                        input: QWTensorValue, output: QWTensorValue, T: Int) {
+                        input: QWTensorValue, output: QWTensorValue, T: Int) throws {
+        guard let psoRotate else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.memoryBarrier(scope: .buffers)
         enc.setComputePipelineState(psoRotate)
         x.bind(enc, index: 0)
@@ -182,6 +192,7 @@ public final class QWGDNConv {
         else { throw QWGDNConvError.badShape("T=\(T): x/y \(x.shape.elementCount)/\(y.shape.elementCount) need \(s.xy)") }
         let inplace = try validateStateAliasing(stIn, stOut)
 
+        guard let pso else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.setComputePipelineState(pso)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
@@ -196,7 +207,7 @@ public final class QWGDNConv {
         enc.dispatchThreadgroups(
             MTLSize(width: ch / Self.chPerBand, height: bands, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        if inplace && T > Self.tokBand { rotate(enc, x: x, input: stIn, output: stOut, T: T) }
+        if inplace && T > Self.tokBand { try rotate(enc, x: x, input: stIn, output: stOut, T: T) }
     }
 
     /// Encode T=1 causal conv1d with fused HeadNorm for Q and K heads.
@@ -215,6 +226,7 @@ public final class QWGDNConv {
         else { throw QWGDNConvError.badShape("T=1: x/y \(x.shape.elementCount)/\(y.shape.elementCount) need \(s.xy)") }
         _ = try validateStateAliasing(stIn, stOut)
 
+        guard let psoT1Headnorm else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.setComputePipelineState(psoT1Headnorm)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
@@ -248,6 +260,7 @@ public final class QWGDNConv {
             enc, rows: rows, expectedElements: s.state, dtype: .f16, alignment: 2,
             stateAt: stateAt, badShapeError: { QWGDNConvError.badShape($0) })
         var xsU = UInt32(xStride), ysU = UInt32(yStride)
+        guard let psoBatchT1Headnorm else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.setComputePipelineState(psoBatchT1Headnorm)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
@@ -257,8 +270,9 @@ public final class QWGDNConv {
         enc.setBytes(&ptrs, length: MemoryLayout<QWGDNBatchPtrTable8>.stride, index: 4)
         enc.setBytes(&xsU, length: 4, index: 5)
         enc.setBytes(&ysU, length: 4, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: ch / 128, height: 1, depth: rows),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: ch / 128, height: 1, depth: rows),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoBatchT1Headnorm)
     }
 
     public func encodeBatchT1WithHeadnorm(_ enc: any MTLComputeCommandEncoder,
@@ -294,6 +308,7 @@ public final class QWGDNConv {
         else { throw QWGDNConvError.badShape("rows=\(rows): x/y \(x.shape.elementCount)/\(y.shape.elementCount)") }
         _ = try validateStateAliasing(stIn, stOut)
 
+        guard let psoRowsHeadnorm else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.setComputePipelineState(psoRowsHeadnorm)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
@@ -303,19 +318,23 @@ public final class QWGDNConv {
         y.bind(enc, index: 4)
         stOut.bind(enc, index: 5)
         var rU = UInt32(rows), strideU = UInt32(effectiveStride)
-        enc.setBytes(&rU, length: 4, index: 6)
-        enc.setBytes(&strideU, length: 4, index: 7)
         if let rawCapture { rawCapture.bind(enc, index: 8) }
-        else { enc.setBuffer(nil, offset: 0, index: 8) }
+        else { rU |= 0x8000_0000; enc.setBuffer(zeroSlab, offset: 0, index: 8) }
         if let controls, let betasCapture, let glogCapture {
             controls.bind(enc, index: 9)
             betasCapture.bind(enc, index: 10)
             glogCapture.bind(enc, index: 11)
         } else {
-            enc.setBuffer(nil, offset: 0, index: 9)
+            rU |= 0x4000_0000
+            enc.setBuffer(zeroSlab, offset: 0, index: 9)
+            enc.setBuffer(zeroSlab, offset: 0, index: 10)
+            enc.setBuffer(zeroSlab, offset: 0, index: 11)
         }
-        enc.dispatchThreadgroups(MTLSize(width: ch / 128, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.setBytes(&rU, length: 4, index: 6)
+        enc.setBytes(&strideU, length: 4, index: 7)
+        enc.dispatchCheckedThreadgroups(MTLSize(width: ch / 128, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoRowsHeadnorm)
     }
 
     /// Encode prefill causal conv1d with fused HeadNorm for Q and K heads.
@@ -341,6 +360,7 @@ public final class QWGDNConv {
         else { throw QWGDNConvError.badShape("T=\(T): x/y \(x.shape.elementCount)/\(y.shape.elementCount) need \(s.xy)") }
         let inplace = try validateStateAliasing(stIn, stOut)
 
+        guard let psoHeadnormPrefill else { throw QWGDNConvError.badShape("QWGDNConv disabled") }
         enc.setComputePipelineState(psoHeadnormPrefill)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
@@ -350,7 +370,6 @@ public final class QWGDNConv {
         y.bind(enc, index: 4)
         stOut.bind(enc, index: 5)
         var tU = UInt32(T)
-        enc.setBytes(&tU, length: 4, index: 6)
         if let gdnY32, let aLog, let dtBias, let betas, let glog {
             guard gdnY32.shape.elementCount >= T * 2 * max(1, geometry.gdnVHeads) else {
                 throw QWGDNConvError.badShape("T=\(T): compact ab32 \(gdnY32.shape.elementCount) < \(T * 2 * max(1, geometry.gdnVHeads))")
@@ -361,12 +380,19 @@ public final class QWGDNConv {
             betas.bind(enc, index: 10)
             glog.bind(enc, index: 11)
         } else {
-            enc.setBuffer(nil, offset: 0, index: 7)
+            tU |= 0x8000_0000
+            enc.setBuffer(zeroSlab, offset: 0, index: 7)
+            enc.setBuffer(zeroSlab, offset: 0, index: 8)
+            enc.setBuffer(zeroSlab, offset: 0, index: 9)
+            enc.setBuffer(zeroSlab, offset: 0, index: 10)
+            enc.setBuffer(zeroSlab, offset: 0, index: 11)
         }
+        enc.setBytes(&tU, length: 4, index: 6)
         let bands = (T + Self.tokBand - 1) / Self.tokBand
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: ch / Self.chPerBand, height: bands, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        if inplace && T > Self.tokBand { rotate(enc, x: x, input: stIn, output: stOut, T: T) }
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: psoHeadnormPrefill)
+        if inplace && T > Self.tokBand { try rotate(enc, x: x, input: stIn, output: stOut, T: T) }
     }
 }

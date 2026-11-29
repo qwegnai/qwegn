@@ -101,10 +101,12 @@ kernel void qwg_gdn_recurrent_f32(
         device const float* nw     [[buffer(5)]],   // [128] f32 norm weight
         device float*       out    [[buffer(6)]],   // [48 * 128] f32 gated norm + H_32 out
         uint3 tg                   [[threadgroup_position_in_grid]],
-        uint  tid                  [[thread_index_in_threadgroup]]) {
+        uint  tid                  [[thread_index_in_threadgroup]],
+        uint3 tptg3                [[threads_per_threadgroup]]) {
     const uint h = tg.x;                 // v-head 0..47
     const uint c = tid & 127u;           // v-column (32 consecutive per SG)
     const uint kch = tid >> 7u;          // k-chunk 0..7
+    const uint kChunks = max(1u, tptg3.x >> 7u);
     const uint i = h / 3u;               // KEY head it shares
     const float beta = betas[h];
     const float eg = exp(glog[h]);
@@ -114,7 +116,6 @@ kernel void qwg_gdn_recurrent_f32(
     threadgroup float2 red[1024];
     threadgroup float rho_shared;
     threadgroup float redNorm[4];
-    const uint k0 = kch * QW_GDN_F32_KC;
 
     if (tid < 32u) {
         device const float4* k4 = (device const float4*)krow;
@@ -130,17 +131,34 @@ kernel void qwg_gdn_recurrent_f32(
     }
 
     float sreg[QW_GDN_F32_KC];
-    float kvp = 0.0f;
-    float up  = 0.0f;
-    #pragma unroll
-    for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
-        const uint k = k0 + j;
-        const float s = S[k * 128u + c] * eg;
-        sreg[j] = s;
-        kvp = fma(s, float(krow[k]), kvp);
-        up  = fma(s, float(qrow[k]), up);
+    if (kChunks == 8u) {
+        const uint k0 = kch * QW_GDN_F32_KC;
+        float kvp = 0.0f;
+        float up  = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+            const uint k = k0 + j;
+            const float s = S[k * 128u + c] * eg;
+            sreg[j] = s;
+            kvp = fma(s, float(krow[k]), kvp);
+            up  = fma(s, float(qrow[k]), up);
+        }
+        red[tid] = float2(kvp, up);
+    } else {
+        for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+            const uint tk0 = tile * QW_GDN_F32_KC;
+            float kvp = 0.0f;
+            float up  = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = tk0 + j;
+                const float s = S[k * 128u + c] * eg;
+                kvp = fma(s, float(krow[k]), kvp);
+                up  = fma(s, float(qrow[k]), up);
+            }
+            red[tile * 128u + c] = float2(kvp, up);
+        }
     }
-    red[tid] = float2(kvp, up);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float2 kv_u = float2(0.0f, 0.0f);
@@ -159,10 +177,22 @@ kernel void qwg_gdn_recurrent_f32(
         }
     }
 
-    #pragma unroll
-    for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
-        const uint k = k0 + j;
-        S[k * 128u + c] = sreg[j] + float(krow[k]) * delta;
+    if (kChunks == 8u) {
+        const uint k0 = kch * QW_GDN_F32_KC;
+        #pragma unroll
+        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+            const uint k = k0 + j;
+            S[k * 128u + c] = sreg[j] + float(krow[k]) * delta;
+        }
+    } else {
+        for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+            const uint tk0 = tile * QW_GDN_F32_KC;
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = tk0 + j;
+                S[k * 128u + c] = (S[k * 128u + c] * eg) + float(krow[k]) * delta;
+            }
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -404,13 +434,15 @@ kernel void qwg_gdn_recurrent_rows_f32(
         device float*       stateRow1 [[buffer(10)]],  // [48][128][128] post-row-1 slot (or 8-slot ring base)
         device float*       stateRow2 [[buffer(11)]],  // [48][128][128] post-row-2 slot
         uint3 tg                      [[threadgroup_position_in_grid]],
-        uint  tid                     [[thread_index_in_threadgroup]]) {
+        uint  tid                     [[thread_index_in_threadgroup]],
+        uint3 tptg3                   [[threads_per_threadgroup]]) {
     const uint R = rPacked & 0xFFu;
     const uint sp0 = (rPacked >> 8u) & 7u;
     const bool hasRing = (rPacked & 0x8000u) != 0u;
     const uint h = tg.x;                 // v-head 0..47
     const uint c = tid & 127u;           // v-column
     const uint kch = tid >> 7u;          // k-chunk 0..7
+    const uint kChunks = max(1u, tptg3.x >> 7u);
     const uint i = h / 3u;               // KEY head it shares
     const uint k0 = kch * QW_GDN_F32_KC;
     const uint64_t hOff = (uint64_t)h * 16384u;
@@ -421,12 +453,15 @@ kernel void qwg_gdn_recurrent_rows_f32(
     device float* SOuts[4] = { S1, S2, S3, S0 };
 
     float sreg[QW_GDN_F32_KC];
-    #pragma unroll
-    for (uint j = 0u; j < QW_GDN_F32_KC; ++j) sreg[j] = S0[(k0 + j) * 128u + c];
+    if (kChunks == 8u) {
+        #pragma unroll
+        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) sreg[j] = S0[(k0 + j) * 128u + c];
+    }
 
     threadgroup float2 red[1024];
     threadgroup float rho_shared;
     threadgroup float redNorm[4];
+    device const float* SPrev = S0;
 
     for (uint t = 0u; t < R; ++t) {
         device const float* yT = y + (uint64_t)t * 10240u;
@@ -448,17 +483,33 @@ kernel void qwg_gdn_recurrent_rows_f32(
             }
         }
 
-        float kvp = 0.0f;
-        float up  = 0.0f;
-        #pragma unroll
-        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
-            const uint k = k0 + j;
-            const float s = sreg[j] * eg;
-            sreg[j] = s;
-            kvp = fma(s, float(krow[k]), kvp);
-            up  = fma(s, float(qrow[k]), up);
+        if (kChunks == 8u) {
+            float kvp = 0.0f;
+            float up  = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = k0 + j;
+                const float s = sreg[j] * eg;
+                sreg[j] = s;
+                kvp = fma(s, float(krow[k]), kvp);
+                up  = fma(s, float(qrow[k]), up);
+            }
+            red[tid] = float2(kvp, up);
+        } else {
+            for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+                const uint tk0 = tile * QW_GDN_F32_KC;
+                float kvp = 0.0f;
+                float up  = 0.0f;
+                #pragma unroll
+                for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                    const uint k = tk0 + j;
+                    const float s = SPrev[k * 128u + c] * eg;
+                    kvp = fma(s, float(krow[k]), kvp);
+                    up  = fma(s, float(qrow[k]), up);
+                }
+                red[tile * 128u + c] = float2(kvp, up);
+            }
         }
-        red[tid] = float2(kvp, up);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float2 kv_u = float2(0.0f, 0.0f);
@@ -477,16 +528,27 @@ kernel void qwg_gdn_recurrent_rows_f32(
             }
         }
 
-        #pragma unroll
-        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
-            const uint k = k0 + j;
-            sreg[j] = sreg[j] + float(krow[k]) * delta;
-        }
         device float* SOut = hasRing
             ? (stateRow1 + (uint64_t)((sp0 + t + 1u) & 7u) * (48u * 16384u) + hOff)
             : SOuts[t & 3u];
-        #pragma unroll
-        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) SOut[(k0 + j) * 128u + c] = sreg[j];
+        if (kChunks == 8u) {
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = k0 + j;
+                sreg[j] = sreg[j] + float(krow[k]) * delta;
+                SOut[k * 128u + c] = sreg[j];
+            }
+        } else {
+            for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+                const uint tk0 = tile * QW_GDN_F32_KC;
+                #pragma unroll
+                for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                    const uint k = tk0 + j;
+                    SOut[k * 128u + c] = (SPrev[k * 128u + c] * eg) + float(krow[k]) * delta;
+                }
+            }
+            SPrev = SOut;
+        }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (kch == 0u) {

@@ -32,7 +32,7 @@ kernel void qwg_gemm_q4g_sg_gdn_inproj(device const Block_HQ4_G32* blocks [[buff
                                        uint  lid      [[thread_index_in_threadgroup]],
                                        uint  simd_gid [[simdgroup_index_in_threadgroup]]) {
     threadgroup QWSGTileMem tgMem;
-    qmm_t_sg_dual_impl<64, 64, 2, 2, half, true, true, false>(
+    qmm_t_sg_dual_impl<32, 64, 2, 2, half, true, true, false>(
         (const device char*)blocks, x, qkv16, y32,
         int(K), int(N), int(M), int(K), int(N), tg, lid, simd_gid, tgMem, z16);
 }

@@ -220,6 +220,7 @@ extension QWEngineDriver {
         try Self.validateMTPVerifyHeadQ4(enabled: verifyHeadQ4Enabled, draftHead: draftHeadEnabled)
         let explicitDFlashPack = dflashDraftPackPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedDFlashPackPath: String = {
+            guard mtpDrafts > 0 else { return "" }
             if let path = explicitDFlashPack, !path.isEmpty {
                 return path
             }
@@ -238,6 +239,7 @@ extension QWEngineDriver {
             mtpBackendResolved = .dspark
         }
         let resolvedDSparkPackPath: String? = {
+            guard mtpDrafts > 0 else { return nil }
             if let envPath = environment["QW_DSPARK_DRAFT_PACK"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
                 return envPath
             }
@@ -245,6 +247,7 @@ extension QWEngineDriver {
                explicit.hasSuffix("dspark.qwp") {
                 return explicit
             }
+            guard targetDescriptor?.dsparkConfig != nil else { return nil }
             return QWModelDescriptor.DSparkConfig.resolvePackURL(near: packPath)?.path
         }()
         if mtpBackendResolved == .dspark && mtpDrafts > 0 {

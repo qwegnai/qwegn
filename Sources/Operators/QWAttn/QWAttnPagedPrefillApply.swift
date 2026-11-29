@@ -23,22 +23,26 @@ public final class QWAttnPagedPrefill: Sendable {
     private let psoSparseQ8: (any MTLComputePipelineState)?
     private let psoSparseQ4: (any MTLComputePipelineState)?
 
-    public init(hal: QWHal, geometry: QWModelGeometry) throws {
+    public init(hal: QWHal, geometry: QWModelGeometry, kvMode: QWKVMode? = nil, enabled: Bool = true) throws {
         self.geometry = geometry
         self.hal = hal
         let useNAX = hal.caps.isMetal4TensorCapable
-        if useNAX || hal.caps.supportsSimdgroupMMA {
+        if enabled && (useNAX || hal.caps.supportsSimdgroupMMA) {
             let tag = useNAX ? "nax" : "mma"
-            self.psoF16 = try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair")
-            self.psoQ8 = try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair_q8")
-            self.psoQ4 = try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair_q4")
             let hd128 = geometry.headDim <= 128
-            self.psoSparseF16 = try hal.pipeline(
-                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128" : "qwg_attn_prefill_paged_\(tag)_sparse_pair")
-            self.psoSparseQ8 = try hal.pipeline(
-                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128_q8" : "qwg_attn_prefill_paged_\(tag)_sparse_pair_q8")
-            self.psoSparseQ4 = try hal.pipeline(
-                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128_q4" : "qwg_attn_prefill_paged_\(tag)_sparse_pair_q4")
+            let pairHDTag = (!useNAX && hd128) ? "_hd128" : ""
+            let wantF16 = kvMode == nil || kvMode == .f16
+            let wantQ8 = kvMode == nil || kvMode == .q8
+            let wantQ4 = kvMode == nil || kvMode == .q4
+            self.psoF16 = wantF16 ? try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair\(pairHDTag)") : nil
+            self.psoQ8 = wantQ8 ? try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair\(pairHDTag)_q8") : nil
+            self.psoQ4 = wantQ4 ? try hal.pipeline("qwg_attn_prefill_paged_\(tag)_pair\(pairHDTag)_q4") : nil
+            self.psoSparseF16 = wantF16 ? try hal.pipeline(
+                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128" : "qwg_attn_prefill_paged_\(tag)_sparse_pair") : nil
+            self.psoSparseQ8 = wantQ8 ? try hal.pipeline(
+                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128_q8" : "qwg_attn_prefill_paged_\(tag)_sparse_pair_q8") : nil
+            self.psoSparseQ4 = wantQ4 ? try hal.pipeline(
+                hd128 ? "qwg_attn_prefill_paged_\(tag)_sparse_pair_hd128_q4" : "qwg_attn_prefill_paged_\(tag)_sparse_pair_q4") : nil
         } else {
             self.psoF16 = nil
             self.psoQ8 = nil
@@ -47,6 +51,25 @@ public final class QWAttnPagedPrefill: Sendable {
             self.psoSparseQ8 = nil
             self.psoSparseQ4 = nil
         }
+    }
+
+    /// Returns whether `64 * gqaRatio` threads fit `pso.effectiveMaxThreadsPerThreadgroup`.
+    public static func supportsGQA(_ gqaRatio: Int, pso: any MTLComputePipelineState) -> Bool {
+        gqaRatio > 0 && gqaRatio <= 16 && 64 * gqaRatio <= pso.effectiveMaxThreadsPerThreadgroup
+    }
+
+    /// Returns whether the configured geometry and KV mode fit this pipeline's threadgroup ceiling.
+    public func supportsPrefill(mode: QWKVMode, sparse: Bool = false) -> Bool {
+        let maybePSO: (any MTLComputePipelineState)? = switch (mode, sparse) {
+        case (.f16, false): psoF16
+        case (.q8, false):  psoQ8
+        case (.q4, false):  psoQ4
+        case (.f16, true):  psoSparseF16
+        case (.q8, true):   psoSparseQ8
+        case (.q4, true):   psoSparseQ4
+        }
+        guard let pso = maybePSO else { return false }
+        return Self.supportsGQA(geometry.gqaRatio, pso: pso)
     }
 
     /// Encode paged FlashAttention over the KV cache.
@@ -103,14 +126,24 @@ public final class QWAttnPagedPrefill: Sendable {
         enc.setBytes(&tU, length: 4, index: 7)
         enc.setBytes(&swU, length: 4, index: 8)
 
-        let numTiles = (T + 31) / 32
+        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
+        let numTiles = (T + tileRows - 1) / tileRows
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
         guard gqaRatio <= 16 else {
             throw QWAttnPagedPrefillError.badShape("gqaRatio \(gqaRatio) exceeds 16")
         }
+        let tgWidth = 64 * gqaRatio
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        guard tgWidth <= limit else {
+            throw QWAttnPagedPrefillError.badShape(
+                "paged prefill threadgroup \(tgWidth) (64 * gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
+        }
         let totalThreadgroups = numTiles * geometry.kvHeads
-        enc.dispatchThreadgroups(MTLSize(width: totalThreadgroups, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: totalThreadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 
     /// Encode LSA sparse paged FlashAttention over `blockList` + local chunk tail.
@@ -167,13 +200,23 @@ public final class QWAttnPagedPrefill: Sendable {
         blockCount.bind(enc, index: 9)
         enc.setBytes(&strideU, length: 4, index: 10)
 
-        let numTiles = (T + 31) / 32
+        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
+        let numTiles = (T + tileRows - 1) / tileRows
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
         guard gqaRatio <= 16 else {
             throw QWAttnPagedPrefillError.badShape("gqaRatio \(gqaRatio) exceeds 16")
         }
+        let tgWidth = 64 * gqaRatio
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        guard tgWidth <= limit else {
+            throw QWAttnPagedPrefillError.badShape(
+                "paged prefill threadgroup \(tgWidth) (64 * gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
+        }
         let totalThreadgroups = numTiles * geometry.kvHeads
-        enc.dispatchThreadgroups(MTLSize(width: totalThreadgroups, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: totalThreadgroups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 }

@@ -41,7 +41,7 @@
         threadgroup QWSGTileMem tgMem;                                                         \
         DECL_TG                                                                                \
         PREP_TG                                                                                \
-        qmm_t_sg_dual_impl<64, 64, 2, 2, half, true, true, false, BITS, GROUP, true, HAS_TG>(  \
+        qmm_t_sg_dual_impl<32, 64, 2, 2, half, true, true, false, BITS, GROUP, true, HAS_TG>(  \
             blocks, x, qkv16, y32, int(K), int(N), int(M), int(K), int(N),                     \
             tg, lid, simd_gid, tgMem, z16, nullptr, LUT_PTR);                                  \
     }                                                                                          \

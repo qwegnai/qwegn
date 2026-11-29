@@ -589,6 +589,8 @@ final class QWInkling2KernelParityTests: XCTestCase {
         let pBlendB = try hal.pipeline("qwg_ink2_ctrl_blend_norm_batch")
         let pDownNaxB = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_ink2_ctrl_down_nax_batch") : nil
         let pFgNaxB = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_ink2_ctrl_fg_blend_nax_batch") : nil
+        let pDownSgB = hal.caps.supportsSimdgroupMMA ? try hal.pipeline("qwg_ink2_ctrl_down_sg_batch") : nil
+        let pFgSgB = hal.caps.supportsSimdgroupMMA ? try hal.pipeline("qwg_ink2_ctrl_fg_blend_sg_batch") : nil
 
         var row0T1: [Float]?
         for T in [1, 8, 16, 32, 64, 130] {
@@ -613,6 +615,45 @@ final class QWInkling2KernelParityTests: XCTestCase {
                 gainElemOff: (UInt32(partElems), UInt32(3 * partElems), UInt32(5 * partElems), 0),
                 normElemOff: (0, UInt32(H), UInt32(2 * H), 0)
             )
+            let assertMatchesCPU: ([Float]) -> Void = { got in
+                for b in 0..<nb {
+                    for t in 0..<T {
+                        let sBase = (b * maxT + t) * H
+                        var sx = 0.0, sm = 0.0
+                        for d in 0..<H {
+                            let xv = Double(xAll[sBase + d]), mv = Double(msgAll[sBase + d])
+                            sx += xv * xv; sm += mv * mv
+                        }
+                        let ix = 1.0 / sqrt(sx / Double(H) + Double(eps)), im = 1.0 / sqrt(sm / Double(H) + Double(eps))
+                        var pair = [Double](repeating: 0, count: 2 * H)
+                        for d in 0..<H {
+                            pair[d] = Double(R.roundBF16(Double(xAll[sBase + d]) * ix))
+                            pair[H + d] = Double(R.roundBF16(Double(msgAll[sBase + d]) * im))
+                        }
+                        var hid = [Double](repeating: 0, count: rank)
+                        for r in 0..<rank {
+                            var s = 0.0
+                            for k in 0..<(2 * H) { s += pair[k] * Double(downF[b][r * 2 * H + k]) }
+                            hid[r] = s
+                        }
+                        var outV = [Double](repeating: 0, count: H)
+                        var sb = 0.0
+                        for d in 0..<H {
+                            var fd = 0.0, gd = 0.0
+                            for r in 0..<rank {
+                                fd += hid[r] * Double(fgF[b][d * rank + r])
+                                gd += hid[r] * Double(fgF[b][(H + d) * rank + r])
+                            }
+                            let v = (1.0 - tanh(fd)) * Double(xAll[sBase + d]) + tanh(gd) * Double(msgAll[sBase + d])
+                            outV[d] = v; sb += v * v
+                        }
+                        let ib = 1.0 / sqrt(sb / Double(H) + Double(eps))
+                        for d in 0..<H {
+                            XCTAssertEqual(got[(b * T + t) * H + d], R.roundBF16(outV[d] * ib * Double(normF[b][d])), accuracy: 2e-2)
+                        }
+                    }
+                }
+            }
             if T <= 16 {
                 try runCmd(hal) { enc in
                     enc.setComputePipelineState(pPackB)
@@ -647,101 +688,72 @@ final class QWInkling2KernelParityTests: XCTestCase {
                         }
                     }
                 }
-            } else if let pDownNaxB, let pFgNaxB {
-                try runCmd(hal) { enc in
-                    enc.setComputePipelineState(pPackB)
-                    enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
-                    enc.setBuffer(pairBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                    enc.setComputePipelineState(pDownNaxB)
-                    enc.setBuffer(pairBuf, offset: 0, index: 0); enc.setBuffer(bDown, offset: 0, index: 1)
-                    enc.setBuffer(hidBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: (rank + 63) / 64, height: (T + 63) / 64, depth: nb),
-                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                    enc.setComputePipelineState(pFgNaxB)
-                    enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
-                    enc.setBuffer(hidBuf, offset: 0, index: 2); enc.setBuffer(bFG, offset: 0, index: 3)
-                    enc.setBuffer(outF32Buf, offset: 0, index: 4); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 5)
-                    enc.dispatchThreadgroups(MTLSize(width: (H + 31) / 32, height: (T + 63) / 64, depth: nb),
-                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                    enc.setComputePipelineState(pRmsB)
-                    enc.setBuffer(outF32Buf, offset: 0, index: 0); enc.setBuffer(bNormW, offset: 0, index: 1)
-                    enc.setBuffer(outBF16Buf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                }
+                assertMatchesCPU(got)
             } else {
-                try runCmd(hal) { enc in
-                    enc.setComputePipelineState(pPackB)
-                    enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
-                    enc.setBuffer(pairBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                var ranAny = false
+                for (pDown, pFg) in [(pDownNaxB, pFgNaxB), (pDownSgB, pFgSgB)] {
+                    guard let pDown, let pFg else { continue }
+                    ranAny = true
+                    try runCmd(hal) { enc in
+                        enc.setComputePipelineState(pPackB)
+                        enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
+                        enc.setBuffer(pairBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                        enc.setComputePipelineState(pDown)
+                        enc.setBuffer(pairBuf, offset: 0, index: 0); enc.setBuffer(bDown, offset: 0, index: 1)
+                        enc.setBuffer(hidBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: (rank + 63) / 64, height: (T + 63) / 64, depth: nb),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        enc.setComputePipelineState(pFg)
+                        enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
+                        enc.setBuffer(hidBuf, offset: 0, index: 2); enc.setBuffer(bFG, offset: 0, index: 3)
+                        enc.setBuffer(outF32Buf, offset: 0, index: 4); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: (H + 31) / 32, height: (T + 63) / 64, depth: nb),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        enc.setComputePipelineState(pRmsB)
+                        enc.setBuffer(outF32Buf, offset: 0, index: 0); enc.setBuffer(bNormW, offset: 0, index: 1)
+                        enc.setBuffer(outBF16Buf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    assertMatchesCPU(R.floatsFromBF16Buffer(outBF16Buf, count: nb * T * H))
                 }
-                let pairs = R.floatsFromBF16Buffer(pairBuf, count: nb * T * 2 * H)
-                var fgInputs = [Float](repeating: 0, count: nb * T * 2 * H)
-                for b in 0..<nb {
-                    for t in 0..<T {
-                        var hVec = [Double](repeating: 0, count: rank)
-                        for r in 0..<rank {
-                            var s = 0.0
-                            for k in 0..<(2 * H) { s += Double(pairs[(b * T + t) * 2 * H + k]) * Double(downF[b][r * 2 * H + k]) }
-                            hVec[r] = s
+                if !ranAny {
+                    try runCmd(hal) { enc in
+                        enc.setComputePipelineState(pPackB)
+                        enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
+                        enc.setBuffer(pairBuf, offset: 0, index: 2); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    let pairs = R.floatsFromBF16Buffer(pairBuf, count: nb * T * 2 * H)
+                    var fgInputs = [Float](repeating: 0, count: nb * T * 2 * H)
+                    for b in 0..<nb {
+                        for t in 0..<T {
+                            var hVec = [Double](repeating: 0, count: rank)
+                            for r in 0..<rank {
+                                var s = 0.0
+                                for k in 0..<(2 * H) { s += Double(pairs[(b * T + t) * 2 * H + k]) * Double(downF[b][r * 2 * H + k]) }
+                                hVec[r] = s
+                            }
+                            for d in 0..<(2 * H) {
+                                var s = 0.0
+                                for r in 0..<rank { s += hVec[r] * Double(fgF[b][d * rank + r]) }
+                                fgInputs[(b * T + t) * 2 * H + d] = Float(s)
+                            }
                         }
-                        for d in 0..<(2 * H) {
-                            var s = 0.0
-                            for r in 0..<rank { s += hVec[r] * Double(fgF[b][d * rank + r]) }
-                            fgInputs[(b * T + t) * 2 * H + d] = Float(s)
-                        }
                     }
-                }
-                _ = fgInputs.withUnsafeBytes { memcpy(outF32Buf.contents(), $0.baseAddress!, $0.count) }
-                try runCmd(hal) { enc in
-                    enc.setComputePipelineState(pBlendB)
-                    enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
-                    enc.setBuffer(outF32Buf, offset: 0, index: 2); enc.setBuffer(bNormW, offset: 0, index: 3)
-                    enc.setBuffer(outBF16Buf, offset: 0, index: 4); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 5)
-                    enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                }
-            }
-            let got = R.floatsFromBF16Buffer(outBF16Buf, count: nb * T * H)
-            for b in 0..<nb {
-                for t in 0..<T {
-                    let sBase = (b * maxT + t) * H
-                    var sx = 0.0, sm = 0.0
-                    for d in 0..<H {
-                        let xv = Double(xAll[sBase + d]), mv = Double(msgAll[sBase + d])
-                        sx += xv * xv; sm += mv * mv
+                    _ = fgInputs.withUnsafeBytes { memcpy(outF32Buf.contents(), $0.baseAddress!, $0.count) }
+                    try runCmd(hal) { enc in
+                        enc.setComputePipelineState(pBlendB)
+                        enc.setBuffer(bx, offset: 0, index: 0); enc.setBuffer(bmsg, offset: 0, index: 1)
+                        enc.setBuffer(outF32Buf, offset: 0, index: 2); enc.setBuffer(bNormW, offset: 0, index: 3)
+                        enc.setBuffer(outBF16Buf, offset: 0, index: 4); enc.setBytes(&bp, length: MemoryLayout<CtrlBatchParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: T, height: nb, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                     }
-                    let ix = 1.0 / sqrt(sx / Double(H) + Double(eps)), im = 1.0 / sqrt(sm / Double(H) + Double(eps))
-                    var pair = [Double](repeating: 0, count: 2 * H)
-                    for d in 0..<H {
-                        pair[d] = Double(R.roundBF16(Double(xAll[sBase + d]) * ix))
-                        pair[H + d] = Double(R.roundBF16(Double(msgAll[sBase + d]) * im))
-                    }
-                    var hid = [Double](repeating: 0, count: rank)
-                    for r in 0..<rank {
-                        var s = 0.0
-                        for k in 0..<(2 * H) { s += pair[k] * Double(downF[b][r * 2 * H + k]) }
-                        hid[r] = s
-                    }
-                    var outV = [Double](repeating: 0, count: H)
-                    var sb = 0.0
-                    for d in 0..<H {
-                        var fd = 0.0, gd = 0.0
-                        for r in 0..<rank {
-                            fd += hid[r] * Double(fgF[b][d * rank + r])
-                            gd += hid[r] * Double(fgF[b][(H + d) * rank + r])
-                        }
-                        let v = (1.0 - tanh(fd)) * Double(xAll[sBase + d]) + tanh(gd) * Double(msgAll[sBase + d])
-                        outV[d] = v; sb += v * v
-                    }
-                    let ib = 1.0 / sqrt(sb / Double(H) + Double(eps))
-                    for d in 0..<H {
-                        XCTAssertEqual(got[(b * T + t) * H + d], R.roundBF16(outV[d] * ib * Double(normF[b][d])), accuracy: 2e-2)
-                    }
+                    assertMatchesCPU(R.floatsFromBF16Buffer(outBF16Buf, count: nb * T * H))
                 }
             }
         }

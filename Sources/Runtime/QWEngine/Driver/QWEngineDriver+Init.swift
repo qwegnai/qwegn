@@ -418,34 +418,40 @@ extension QWEngineDriver {
     }
 
     private static func prewarmBatchedDecodePipelines(
-        hal: QWHal, geometry: QWModelGeometry, layersW: [LayerW], headAQ4: Bool, hasMLA: Bool
+        hal: QWHal, geometry: QWModelGeometry, layersW: [LayerW],
+        headStorage: QWHeadStorage, headAQ4: Bool, hasMLA: Bool
     ) throws {
-        // Always prewarm B=2..8 batched head pipelines before hal.freezePipelines().
-        for m in 2...8 {
-            _ = try hal.pipeline("qwg_head_f16_m\(m)")
-            _ = try hal.pipeline("qwg_head_q4g_m\(m)", isAQ4: headAQ4)
-            _ = try hal.pipeline("qwg_head_q4g_argmax_m\(m)", isAQ4: headAQ4)
-            if m >= 4 {
-                _ = try hal.pipeline("qwg_head_q4g_rp_m\(m)", isAQ4: headAQ4)
+        var specs: [QWHalPipelineSpec] = []
+        switch headStorage {
+        case .f16:
+            for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_m\(m)")) }
+        case .bf16:
+            break
+        case .q4g:
+            for m in 2...8 {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: headAQ4))
+                specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: headAQ4))
+                if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_rp_m\(m)", isAQ4: headAQ4)) }
             }
         }
         guard geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil else {
+            try hal.prewarm(specs: specs)
             return
         }
         for m in 2...8 {
-            _ = try hal.pipeline("qwm_mlp_gate_up_m\(m)")
-            _ = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)")
-            _ = try hal.pipeline("qwm_mlp_down_m\(m)")
+            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_m\(m)"))
+            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)"))
+            specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)"))
             if m >= 4 {
-                _ = try hal.pipeline("qwm_mlp_gate_up_rp_m\(m)")
-                _ = try hal.pipeline("qwm_mlp_down_rp_m\(m)")
+                specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_rp_m\(m)"))
+                specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)"))
             }
         }
         var mlpAQ4Prewarmed = false
         var seenGemms = Set<String>()
         var seenAqDecode = Set<String>()
         var seenAqSilu = Set<String>()
-        func prewarmWeight(_ w: QWWeightView) throws {
+        func addWeight(_ w: QWWeightView) {
             let useNAX = hal.caps.isMetal4TensorCapable
             guard hal.caps.supportsSimdgroupMMA else { return }
             switch w.containerKind {
@@ -456,19 +462,19 @@ extension QWEngineDriver {
                                                          isSHVQ: w.containerKind.isSHVQ,
                                                          useNAX: useNAX),
                       seenGemms.insert(name).inserted else { return }
-                _ = try hal.pipeline(name)
+                specs.append(QWHalPipelineSpec(name: name))
             }
         }
-        func prewarmBatchedProj(_ w: QWWeightView) throws {
+        func addBatchedProj(_ w: QWWeightView) {
             if QWMTPBatchedMLP.usesQ4GMKernel(w) {
                 if w.containerKind != .incumbentHQ4G32 && !mlpAQ4Prewarmed {
                     for m in 2...8 {
-                        _ = try hal.pipeline("qwm_mlp_gate_up_m\(m)", isAQ4: true)
-                        _ = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true)
-                        _ = try hal.pipeline("qwm_mlp_down_m\(m)", isAQ4: true)
+                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_m\(m)", isAQ4: true))
+                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true))
+                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)", isAQ4: true))
                         if m >= 4 {
-                            _ = try hal.pipeline("qwm_mlp_gate_up_rp_m\(m)", isAQ4: true)
-                            _ = try hal.pipeline("qwm_mlp_down_rp_m\(m)", isAQ4: true)
+                            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_rp_m\(m)", isAQ4: true))
+                            specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)", isAQ4: true))
                         }
                     }
                     mlpAQ4Prewarmed = true
@@ -477,46 +483,48 @@ extension QWEngineDriver {
                                                            group: w.containerKind.groupSize,
                                                            isSHVQ: w.containerKind.isSHVQ),
                       seenAqDecode.insert(name).inserted {
-                _ = try hal.pipeline(name)
+                specs.append(QWHalPipelineSpec(name: name))
             }
         }
         var gdnHQ4Prewarmed = false
         var gdnAQ4Prewarmed = false
         var seenGdnInProj = Set<String>()
         for lw in layersW {
-            try prewarmWeight(lw.gu.view)
-            try prewarmWeight(lw.down)
+            addWeight(lw.gu.view)
+            addWeight(lw.down)
             if lw.moe == nil {
                 let gu = lw.gu.view
                 if QWMTPBatchedMLP.usesQ4GMKernel(gu) {
-                    try prewarmBatchedProj(gu)
+                    addBatchedProj(gu)
                 } else if let name = QWGemmAQ.siluPairKernelName(bits: gu.bits, group: gu.groupSize, isSHVQ: gu.isSHVQ),
                           seenAqSilu.insert(name).inserted {
-                    _ = try hal.pipeline(name)
+                    specs.append(QWHalPipelineSpec(name: name))
                 }
-                try prewarmBatchedProj(lw.down)
+                addBatchedProj(lw.down)
             }
             if let a = lw.attn {
-                try prewarmWeight(a.qkvProj)
-                try prewarmWeight(a.o)
-                try prewarmBatchedProj(a.qkvProj)
-                try prewarmBatchedProj(a.o)
+                addWeight(a.qkvProj)
+                addWeight(a.o)
+                addBatchedProj(a.qkvProj)
+                addBatchedProj(a.o)
                 if let mla = a.mla {
-                    try prewarmWeight(mla.qBProj)
-                    try prewarmWeight(mla.kvBProj)
-                    try prewarmBatchedProj(mla.qBProj)
-                    try prewarmBatchedProj(mla.kvBProj)
+                    addWeight(mla.qBProj)
+                    addWeight(mla.kvBProj)
+                    if !hasMLA {
+                        addBatchedProj(mla.qBProj)
+                        addBatchedProj(mla.kvBProj)
+                    }
                 }
             }
             if let g = lw.gdn {
-                try prewarmWeight(g.inProj)
-                if geometry.gdnVectorDecay { try prewarmBatchedProj(g.inProj) }
+                addWeight(g.inProj)
+                if geometry.gdnVectorDecay { addBatchedProj(g.inProj) }
                 if let fgb = g.fgbProj {
-                    try prewarmWeight(fgb)
-                    try prewarmBatchedProj(fgb)
+                    addWeight(fgb)
+                    addBatchedProj(fgb)
                 }
-                try prewarmWeight(g.out)
-                try prewarmBatchedProj(g.out)
+                addWeight(g.out)
+                addBatchedProj(g.out)
                 if !geometry.gdnVectorDecay {
                     let v = g.inProj
                     switch v.containerKind {
@@ -524,8 +532,8 @@ extension QWEngineDriver {
                         let isAQ4 = v.containerKind != .incumbentHQ4G32
                         if (isAQ4 && !gdnAQ4Prewarmed) || (!isAQ4 && !gdnHQ4Prewarmed) {
                             for m in 2...8 {
-                                _ = try hal.pipeline("qwm_gdn_projection_m\(m)", isAQ4: isAQ4)
-                                if m >= 4 { _ = try hal.pipeline("qwm_gdn_projection_rp_m\(m)", isAQ4: isAQ4) }
+                                specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_m\(m)", isAQ4: isAQ4))
+                                if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_rp_m\(m)", isAQ4: isAQ4)) }
                             }
                             if isAQ4 { gdnAQ4Prewarmed = true } else { gdnHQ4Prewarmed = true }
                         }
@@ -533,30 +541,37 @@ extension QWEngineDriver {
                         if let name = QWGemmAQ.gdnInProjDecodeKernelName(bits: bits, group: group,
                                                                          isSHVQ: v.containerKind.isSHVQ),
                            seenGdnInProj.insert(name).inserted {
-                            _ = try hal.pipeline(name)
+                            specs.append(QWHalPipelineSpec(name: name))
                         }
                     }
                 }
             }
         }
+        try hal.prewarm(specs: specs)
     }
 
     static func buildMTPVerificationResources(
         geometry: QWModelGeometry, hal: QWHal, asub: QWSubAllocator, gsub: QWSubAllocator,
         attnDecode: QWAttnDecode?, attnLayers: [Int], gdnLayerCount: Int,
-        mlaOperator: QWMLAAttnOperator?, layersW: [LayerW],
+        mlaOperator: QWMLAAttnOperator?, layersW: [LayerW], headStorage: QWHeadStorage,
         mtpWeights: MTPWeights?, echoWeights: EchoDraftWeights?, dflashDrafter: QWDFlashDrafter?,
         mtpDrafts: Int, effectiveMaxTokens: Int, maxT: Int, mtpPartialsOff: Int, pCarveBytes: Int,
         headIsQ4g: Bool, verifyHeadQ4Enabled: Bool, useGroupedNAX: Bool,
         scratch: Scratch, ropeApply: QWRopeApply, effectiveRopeRows: Int, kvMode: QWKVMode
     ) throws -> MTPVerificationResources {
-        let headAQ4 = (hal.weightBasis == .standard)
-            || (layersW.first.map { $0.gu.view.containerKind != .incumbentHQ4G32 } ?? false)
-        try Self.prewarmBatchedDecodePipelines(hal: hal, geometry: geometry, layersW: layersW,
-                                               headAQ4: headAQ4, hasMLA: mlaOperator != nil)
+        let headAQ4: Bool = {
+            if case .q4g(let hw) = headStorage { return !hw.view.isIncumbentContainer }
+            return false
+        }()
+        try Self.prewarmBatchedDecodePipelines(
+            hal: hal, geometry: geometry, layersW: layersW,
+            headStorage: headStorage, headAQ4: headAQ4, hasMLA: mlaOperator != nil)
         guard mtpDrafts > 0 else {
+            let sharedBatchMLP: QWMTPBatchedMLP? = Self.sharedBatchMLPFixedBytes(geometry: geometry, mtpDrafts: 0) > 0
+                ? try QWMTPBatchedMLP(geometry: geometry, hal: hal, allocator: asub, rows: QWBatchHeadScratch.maxBatchRows)
+                : nil
             return MTPVerificationResources(
-                gdnReplayCheckpoint: nil, verifyWindow: nil, mtpBatchedMLP: nil,
+                gdnReplayCheckpoint: nil, verifyWindow: nil, mtpBatchedMLP: sharedBatchMLP,
                 mtpBatchedTrunk: nil, mtpSharedAttentionPartials: nil, mtpScratch: nil,
                 mtpPromptEmbeddings: nil, mtpDraftEncoder: nil, echoDrafter: nil)
         }

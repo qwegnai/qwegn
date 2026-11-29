@@ -129,8 +129,8 @@ final class QWGemmApple9SGTests: XCTestCase {
             let (_, xRef32TV, _) = try makeBuf(hal, xVals.map { Float($0) })
 
             for m in mSizes {
-                let bm = m <= 16 ? 16 : (m <= 32 ? 32 : 64)
-                let mode = m <= 16 ? 0x2000_0000 : (m <= 32 ? 0x4000_0000 : 0)
+                let bm = m <= 16 ? 16 : 32
+                let mode = m <= 16 ? 0x2000_0000 : 0x4000_0000
                 let (cb, enc) = try XCTUnwrap(hal.begin())
                 var ended = false
                 defer { if !ended { enc.endEncoding() } }
@@ -219,7 +219,7 @@ final class QWGemmApple9SGTests: XCTestCase {
         let geom = QWModelGeometry.qwen38_27b
         let gdnHal = try makeHal(basis: .rotated, geometry: geom)
         let nTotal = geom.gdnTotalN, qkvC = geom.gdnQKVChannels, zC = geom.gdnZChannels, abC = max(1, nTotal - qkvC - zC)
-        let gm = 19, gk = 128
+        let gm = 45, gk = 128
         let gxVals = (0..<(gm * gk)).map { Float16(sin(Double($0) * 0.09) * 0.3) }
         let (_, gxTV, _) = try makeBuf(gdnHal, gxVals)
         let gwTV = try weightTensor(gdnHal, makeHQ4Data(rows: nTotal, k: gk))
@@ -231,11 +231,11 @@ final class QWGemmApple9SGTests: XCTestCase {
         enc2.setComputePipelineState(try gdnHal.pipeline("qwg_gemm_q4g_sg"))
         enc2.bindTensors(gwTV, gxTV, fullTV, fullTV, startIndex: 0)
         enc2.setUInt32s(gm | 0x4000_0000, nTotal, gk, startIndex: 4); enc2.setUInt32s(gk, nTotal, startIndex: 9)
-        enc2.dispatchThreadgroups(MTLSize(width: (nTotal + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc2.dispatchThreadgroups(MTLSize(width: (nTotal + 63) / 64, height: (gm + 31) / 32, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         enc2.setComputePipelineState(try gdnHal.pipeline("qwg_gemm_q4g_sg_gdn_inproj"))
         enc2.bindTensors(gwTV, gxTV, qkvTV, baTV, startIndex: 0)
         enc2.setUInt32s(gm, nTotal, gk, startIndex: 4); zTV.bind(enc2, index: 7)
-        enc2.dispatchThreadgroups(MTLSize(width: (nTotal + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc2.dispatchThreadgroups(MTLSize(width: (nTotal + 63) / 64, height: (gm + 31) / 32, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         gdnHal.end(cb2, enc2); cb2.waitUntilCompleted()
         XCTAssertNil(cb2.error)
         let fP = fullBuf.contents().assumingMemoryBound(to: Float16.self)

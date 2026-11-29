@@ -152,6 +152,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             weightReservedBytes: weightReservedBytes,
             steadyAllocations: steadyAllocs,
             pipelineSeconds: QWHalPSOStats.seconds,
+            loadTiming: standardState?.loadTiming,
             detailLines: lines,
             weightFormat: weightFormat.name,
             weightFormatDeclineReason: weightFormatDeclineReason

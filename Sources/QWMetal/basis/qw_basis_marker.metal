@@ -18,3 +18,6 @@ kernel void qwg_basis_marker(device uint* out [[buffer(0)]]) {
     if (out != nullptr) out[0] = 1u;
 }
 #endif
+
+kernel void qw_keepalive_nop() {}
+

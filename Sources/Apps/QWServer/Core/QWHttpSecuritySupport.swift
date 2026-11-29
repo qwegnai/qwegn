@@ -158,6 +158,35 @@ public enum QWHttpSecurity {
         }
     }
 
+    public static func validateSafeModelsDirectory(
+        _ rawDir: String,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let trimmed = rawDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            throw QWMetadataValidationError("modelsDir must not be empty")
+        }
+        let expanded = trimmed.expandingTildePath
+        let rawURL = URL(fileURLWithPath: expanded, isDirectory: true)
+        guard !isInsideAppBundle(rawURL) else {
+            throw QWMetadataValidationError("modelsDir must not reside inside an application bundle")
+        }
+        let resolvedURL = rawURL.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedURL.path != "/", !isInsideAppBundle(resolvedURL) else {
+            throw QWMetadataValidationError("modelsDir '\(resolvedURL.path)' is not permitted")
+        }
+        for blocked in blockedSystemLogPrefixes {
+            if resolvedURL.path == blocked || resolvedURL.path.hasPrefix(blocked + "/") {
+                throw QWMetadataValidationError("modelsDir '\(resolvedURL.path)' is inside a protected system path")
+            }
+        }
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue {
+            throw QWMetadataValidationError("modelsDir '\(resolvedURL.path)' exists and is not a directory")
+        }
+        return resolvedURL
+    }
+
     public static func validateSafeLogDirectory(
         _ rawDir: String,
         createIfInQwgRoot: Bool = false,

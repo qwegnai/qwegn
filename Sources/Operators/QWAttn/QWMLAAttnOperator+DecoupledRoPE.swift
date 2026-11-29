@@ -226,6 +226,7 @@ extension QWMLAAttnOperator {
         let kvAW = mlaW.kvAGatedNorm?.weight ?? mlaW.kvANormW
         let tgHBytes = ((max(512, max(qLoraRank, kvLoraRank)) * 2 + 15) & ~15)
 
+        guard let psoDSALatentPrep else { return }
         enc.setComputePipelineState(psoDSALatentPrep)
         mlaLatentScratch.bind(enc, index: 0)
         qAW.bind(enc, index: 1)
@@ -252,7 +253,7 @@ extension QWMLAAttnOperator {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
         let effDense = isLayerDenseOnly(mlaW, state: ls)
-        if !effDense, idxHeads > 0, idxDim > 0 {
+        if !effDense, idxHeads > 0, idxDim > 0, let psoGateWeightsProj {
             var gwP = LatentPrepParams(
                 T: UInt32(rows),
                 pos0: UInt32(pos0),
@@ -403,6 +404,7 @@ extension QWMLAAttnOperator {
                     QWCoarsePoolIndex.barrierIfConcurrent(enc)
                     enc.setComputePipelineState(split.select)
                 } else {
+                    guard let psoIndexerScoreSelect else { return }
                     enc.setComputePipelineState(psoIndexerScoreSelect)
                 }
                 enc.dispatchThreadgroups(MTLSize(width: batchRows, height: 1, depth: 1), threadsPerThreadgroup: tg256)
@@ -425,7 +427,8 @@ extension QWMLAAttnOperator {
                 listSub.bind(enc, index: 4)
                 countSub.bind(enc, index: 5)
                 enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
-                enc.setComputePipelineState(effSplit?.select ?? psoIndexerScoreSelect)
+                guard let selPSO = effSplit?.select ?? psoIndexerScoreSelect else { return }
+                enc.setComputePipelineState(selPSO)
                 enc.dispatchThreadgroups(MTLSize(width: batchRows, height: 1, depth: 1), threadsPerThreadgroup: tg256)
                 QWCoarsePoolIndex.barrierIfConcurrent(enc)
             }
@@ -476,6 +479,7 @@ extension QWMLAAttnOperator {
             useHadamard: useFastHadamard ? 1 : 0,
             ropeFlags: ropeFlags
         )
+        guard let psoQRopeIdxPrep else { return }
         enc.setComputePipelineState(psoQRopeIdxPrep)
         mlaQFullScratch.bind(enc, index: 0)
         invFreqBuf.bind(enc, index: 1)
@@ -524,7 +528,8 @@ extension QWMLAAttnOperator {
             if useFlashIndexer,
                let gateW = mlaW.flashGateW,
                let bias = mlaW.flashBias,
-               let ln1 {
+               let ln1,
+               let psoFlashIndexerSelectHeads {
                 enc.useResource(gateW.region.buffer, usage: .read)
                 enc.useResource(bias.region.buffer, usage: .read)
                 var fiP = FlashIndexerParams(
@@ -545,8 +550,11 @@ extension QWMLAAttnOperator {
                 flashQSelScratch.bind(enc, index: 5)
                 flashWSelScratch.bind(enc, index: 6)
                 enc.setBytes(&fiP, length: MemoryLayout<FlashIndexerParams>.stride, index: 7)
-                enc.dispatchThreadgroups(MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: (rows + 31) / 32, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: psoFlashIndexerSelectHeads
+                )
                 QWCoarsePoolIndex.barrierIfConcurrent(enc)
                 encodeIndexerSelection(enc, ls: ls, pos0: pos0, rows: rows,
                                        probeClusters: Self.dsaEmeansProbeClusters,
@@ -618,11 +626,13 @@ extension QWMLAAttnOperator {
             && qHeads % 16 == 0 && kvLoraRank == 512 && supportsNAXRopeDim) ? psoDSASparseAttnSplit : nil
         let allowShared = dsaSharedMode != "0" && dsaSharedMode != "h16"
         let useH64 = (split == nil) && useMMA && naxAvail && allowShared && dsaSharedMode != "h32"
-            && qHeads % 64 == 0 && psoDSASparseAttnNAXH64 != nil
+            && qHeads % 64 == 0 && (psoDSASparseAttnNAXH64?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 512
         let useH32 = (split == nil) && useMMA && naxAvail && allowShared && !useH64
-            && qHeads % 32 == 0 && psoDSASparseAttnNAXH32 != nil
+            && qHeads % 32 == 0 && (psoDSASparseAttnNAXH32?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 256
         let dsaNaxPSO = useH64 ? psoDSASparseAttnNAXH64 : (useH32 ? psoDSASparseAttnNAXH32 : psoDSASparseAttnNAX)
-        enc.setComputePipelineState(split?.attend ?? (useMMA ? (naxAvail ? dsaNaxPSO! : psoDSASparseAttnMMA) : psoDSASparseAttn))
+        let dsaFallbackPSO = useMMA ? (naxAvail ? dsaNaxPSO : psoDSASparseAttnMMA) : psoDSASparseAttn
+        guard let activeAttnPSO = split?.attend ?? dsaFallbackPSO else { return }
+        enc.setComputePipelineState(activeAttnPSO)
         qAbsScratch.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
         kv.v.pool.bindTo(enc, index: 2)
@@ -636,8 +646,11 @@ extension QWMLAAttnOperator {
             mlaQFullScratch.bind(enc, index: 9)
             kPe.bind(enc, index: 10)
             sinkTensor.bind(enc, index: 11)
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: split.attend
+            )
             var nSplitU = UInt32(attnSplits)
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
             enc.setComputePipelineState(split.combine)
@@ -647,28 +660,43 @@ extension QWMLAAttnOperator {
             enc.setBytes(&attnP, length: MemoryLayout<DSASparseAttnParams>.stride, index: 3)
             enc.setBytes(&nSplitU, length: 4, index: 4)
             sinkTensor.bind(enc, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: rows * qHeads, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows * qHeads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: split.combine
+            )
         } else if useMMA {
             mlaQFullScratch.bind(enc, index: 8)
             kPe.bind(enc, index: 9)
             sinkTensor.bind(enc, index: 10)
             if useH64 {
-                enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 64, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: rows, height: qHeads / 64, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1),
+                    pipeline: activeAttnPSO
+                )
             } else if useH32 {
-                enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 32, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: rows, height: qHeads / 32, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: activeAttnPSO
+                )
             } else {
-                enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: rows, height: qHeads / 16, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                    pipeline: activeAttnPSO
+                )
             }
         } else {
             mlaQFullScratch.bind(enc, index: 8)
             kPe.bind(enc, index: 9)
             sinkTensor.bind(enc, index: 10)
-            enc.dispatchThreadgroups(MTLSize(width: qHeads * rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads * rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: activeAttnPSO
+            )
         }
 
         // 4. Value up-projection -> yVhaScratch (if VHA/o_gate active) or directly attOut
@@ -711,14 +739,18 @@ extension QWMLAAttnOperator {
                 hasVHA: mlaW.vhaMix != nil ? 1 : 0,
                 hasOGate: gateCode
             )
+            guard let psoVHAGateRot else { return }
             enc.setComputePipelineState(psoVHAGateRot)
             yVhaScratch.bind(enc, index: 0)
             gateSrc.bind(enc, index: 1)
             (mlaW.vhaMix ?? yVhaScratch).bind(enc, index: 2)
             attOut.bind(enc, index: 3)
             enc.setBytes(&vgP, length: MemoryLayout<VHAGateParams>.stride, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: vHeadDim / 32, height: rows, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: vHeadDim / 32, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: psoVHAGateRot
+            )
         }
     }
 }

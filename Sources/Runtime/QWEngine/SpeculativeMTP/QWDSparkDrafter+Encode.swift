@@ -302,7 +302,7 @@ extension QWDSparkDrafter {
             outTok.bind(enc, index: 2)
             enc.setBytes(&nTG32, length: 4, index: 3)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
             if j + 1 < count {
                 enc.memoryBarrier(scope: .buffers)
             }

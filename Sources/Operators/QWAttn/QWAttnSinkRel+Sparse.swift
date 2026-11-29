@@ -21,20 +21,23 @@ extension QWAttnSinkRel {
         case .q8:  psoPrefillSparseQ8
         case .q4:  psoPrefillSparseQ4
         }
-        guard let pso else {
+        if let pso { return pso }
+        let useNAX = hal.caps.isMetal4TensorCapable
+        guard useNAX || hal.caps.supportsSimdgroupMMA else {
             throw QWAttnSinkRelError.unsupportedHardware(
-                "NAX sparse sink/rel prefill requires Apple10 Metal 4 hardware"
+                "Sparse sink/rel prefill requires Apple7+ simdgroup or Apple10+ NAX hardware"
             )
         }
-        return pso
+        return try hal.pipeline(Self.prefillSparseKernelName(mode, useNAX: useNAX))
     }
 
-    private func decodeSparsePipeline(_ mode: QWKVMode) -> any MTLComputePipelineState {
-        switch mode {
-        case .f16: return psoDecodeSparseF16
-        case .q8:  return psoDecodeSparseQ8
-        case .q4:  return psoDecodeSparseQ4
+    private func decodeSparsePipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {
+        let cached: (any MTLComputePipelineState)? = switch mode {
+        case .f16: psoDecodeSparseF16
+        case .q8:  psoDecodeSparseQ8
+        case .q4:  psoDecodeSparseQ4
         }
+        return try cached ?? hal.pipeline(Self.decodeSparseKernelName(mode))
     }
 
     private func validateIntTensor(_ t: QWTensorValue, minElements: Int, name: String) throws {
@@ -81,10 +84,12 @@ extension QWAttnSinkRel {
         guard listStride >= 0 else {
             throw QWAttnSinkRelError.badShape("listStride \(listStride) must be >= 0")
         }
-        let numTiles = (T + 31) / 32
+        let useNAX = hal.caps.isMetal4TensorCapable
+        let listTiles = (T + 31) / 32
+        let numTiles = (T + (useNAX ? 31 : 15)) / (useNAX ? 32 : 16)
         let isCompactTile = perTileBlockList
             ?? (blockCount.shape.elementCount < T || blockList.shape.elementCount < T * listStride)
-        let reqRows = isCompactTile ? numTiles : T
+        let reqRows = isCompactTile ? listTiles : T
         try validateIntTensor(blockCount, minElements: reqRows, name: "blockCount")
         try validateIntTensor(blockList, minElements: reqRows * listStride, name: "blockList")
 
@@ -112,9 +117,17 @@ extension QWAttnSinkRel {
         enc.setBytes(&sp, length: MemoryLayout<SparseMeta>.stride, index: 13)
 
         let gqa = config.nH / config.nKV
-        enc.dispatchThreadgroups(
+        let tgWidth = 64 * gqa
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        guard tgWidth <= limit else {
+            throw QWAttnSinkRelError.unsupportedHardware(
+                "sparse prefill threadgroup \(tgWidth) (64 * gqa \(gqa)) exceeds PSO limit \(limit)"
+            )
+        }
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: numTiles, height: config.nKV, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 64 * gqa, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
+            pipeline: pso
         )
     }
 
@@ -183,7 +196,8 @@ extension QWAttnSinkRel {
             ringCap: kv.ringCap, splits: resolvedSplits
         )
         var tm = Self.packTreeMeta(treeMeta)
-        enc.setComputePipelineState(decodeSparsePipeline(config.kvMode))
+        let decodeSparsePSO = try decodeSparsePipeline(config.kvMode)
+        enc.setComputePipelineState(decodeSparsePSO)
         q.bind(enc, index: 0)
         bindOptionalTensor(r, active: config.hasRelBias, enc: enc, index: 1)
         bindOptionalTensor(relProj, active: config.hasRelBias, enc: enc, index: 2)
@@ -202,9 +216,10 @@ extension QWAttnSinkRel {
         blockCount.bind(enc, index: 15)
 
         let gChunks = (gqa + 3) / 4
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: resolvedSplits, height: config.nKV * gChunks, depth: (T + 15) / 16),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+            pipeline: decodeSparsePSO
         )
 
         if resolvedSplits > 1 {
@@ -215,9 +230,10 @@ extension QWAttnSinkRel {
             bindOptionalTensor(gate, active: config.hasOutGate, enc: enc, index: 2)
             out.bind(enc, index: 3)
             enc.setBytes(&params, length: MemoryLayout<MetalParams>.stride, index: 4)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: config.nH, height: T, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: psoCombine
             )
         }
     }

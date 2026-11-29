@@ -24,14 +24,19 @@ public enum QWAttnPagedPrefillGeneralError: Error, CustomStringConvertible {
 public final class QWAttnPagedPrefillGeneral: Sendable {
     public let geometry: QWModelGeometry
     private let hal: QWHal
-    private let pso: any MTLComputePipelineState
-    private let psoSparse: any MTLComputePipelineState
+    private let pso: (any MTLComputePipelineState)?
+    private let psoSparse: (any MTLComputePipelineState)?
 
-    public init(hal: QWHal, geometry: QWModelGeometry) throws {
+    public init(hal: QWHal, geometry: QWModelGeometry, enabled: Bool = true) throws {
         self.geometry = geometry
         self.hal = hal
-        self.pso = try hal.pipeline("qwg_attn_prefill_paged_general")
-        self.psoSparse = try hal.pipeline("qwg_attn_prefill_paged_general_sparse")
+        if enabled {
+            self.pso = try hal.pipeline("qwg_attn_prefill_paged_general")
+            self.psoSparse = try hal.pipeline("qwg_attn_prefill_paged_general_sparse")
+        } else {
+            self.pso = nil
+            self.psoSparse = nil
+        }
     }
 
     /// Encode the chunk's attention over the pool. The chunk's own K/V must
@@ -67,6 +72,9 @@ public final class QWAttnPagedPrefillGeneral: Sendable {
                 + "v=\(kv.v.table.shape.elementCount)")
         }
 
+        guard let pso else {
+            throw QWAttnPagedPrefillGeneralError.badShape("QWAttnPagedPrefillGeneral disabled")
+        }
         enc.setComputePipelineState(pso)
         qgate.bind(enc, index: 0)
         enc.setBuffer(kv.k.pool.buffer, offset: kv.k.pool.base, index: 1)
@@ -87,8 +95,11 @@ public final class QWAttnPagedPrefillGeneral: Sendable {
         enc.setBytes(&swU, length: 4, index: 8)
 
         // One threadgroup per (head, query); 32 lanes onto the head.
-        enc.dispatchThreadgroups(MTLSize(width: geometry.qHeads, height: T, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: geometry.qHeads, height: T, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 
     /// Encode LSA sparse paged general prefill over `blockList` + unaligned tail.
@@ -119,6 +130,9 @@ public final class QWAttnPagedPrefillGeneral: Sendable {
             throw QWAttnPagedPrefillGeneralError.badShape("page table too short: needed=\(neededPages)")
         }
 
+        guard let psoSparse else {
+            throw QWAttnPagedPrefillGeneralError.badShape("QWAttnPagedPrefillGeneral disabled")
+        }
         enc.setComputePipelineState(psoSparse)
         qgate.bind(enc, index: 0)
         enc.setBuffer(kv.k.pool.buffer, offset: kv.k.pool.base, index: 1)
@@ -140,7 +154,10 @@ public final class QWAttnPagedPrefillGeneral: Sendable {
         blockCount.bind(enc, index: 9)
         enc.setBytes(&strideU, length: 4, index: 10)
 
-        enc.dispatchThreadgroups(MTLSize(width: geometry.qHeads, height: T, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: geometry.qHeads, height: T, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: psoSparse
+        )
     }
 }

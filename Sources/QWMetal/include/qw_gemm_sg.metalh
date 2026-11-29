@@ -28,10 +28,10 @@ constexpr constant int QW_SG_LD = 40;
 
 union QWSGTileMem {
     struct {
-        half a[64 * QW_SG_LD];
+        half a[32 * QW_SG_LD];
         half b[64 * QW_SG_LD];
     } ab;
-    float c[64 * 64];
+    float c[32 * 64];
 };
 
 struct QWSGMoETileMem {
@@ -410,11 +410,8 @@ METAL_FUNC void qwg_gemm_sg_h16_dispatch(
     if (mode == 1u) {
         qmm_t_sg_dual_impl<16, 64, 1, 4, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
             w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
-    } else if (mode == 2u) {
-        qmm_t_sg_dual_impl<32, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
-            w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
     } else {
-        qmm_t_sg_dual_impl<64, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
+        qmm_t_sg_dual_impl<32, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
             w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
     }
 }
@@ -429,12 +426,14 @@ METAL_FUNC void qwg_gemm_sg_split_mode_dispatch(
     if (mode == 1u) {
         qmm_t_sg_dual_impl<16, 64, 1, 4, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
             w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
-    } else if (mode == 2u) {
+    } else if (!DIRECT_STORE || mode == 2u) {
         qmm_t_sg_dual_impl<32, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
             w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
     } else {
-        qmm_t_sg_dual_impl<64, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
-            w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+        if constexpr (DIRECT_STORE) {
+            qmm_t_sg_dual_impl<64, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
+                w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+        }
     }
 }
 

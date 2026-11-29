@@ -144,9 +144,10 @@ extension QWNorm {
                 enc.setBuffer(scratch, offset: 0, index: 3)
                 enc.setBuffer(scratch, offset: g1ByteOffset, index: 4)
                 enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 5)
-                enc.dispatchThreadgroups(
+                enc.dispatchCheckedThreadgroups(
                     MTLSize(width: weights.rank, height: chunkRows, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: psoHG1
                 )
                 enc.memoryBarrier(scope: .buffers)
             } else if let psoH, let psoG1 {
@@ -155,9 +156,10 @@ extension QWNorm {
                 weights.weight.bind(enc, index: 1)
                 enc.setBuffer(scratch, offset: 0, index: 2)
                 enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
-                enc.dispatchThreadgroups(
+                enc.dispatchCheckedThreadgroups(
                     MTLSize(width: chunkRows, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: psoH
                 )
                 enc.memoryBarrier(scope: .buffers)
 
@@ -166,9 +168,10 @@ extension QWNorm {
                 weights.gateUp.bind(enc, index: 1)
                 enc.setBuffer(scratch, offset: g1ByteOffset, index: 2)
                 enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
-                enc.dispatchThreadgroups(
+                enc.dispatchCheckedThreadgroups(
                     MTLSize(width: weights.rank, height: rowGroups4, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: useWideG1 ? 256 : 32, height: 1, depth: 1)
+                    threadsPerThreadgroup: MTLSize(width: useWideG1 ? 256 : 32, height: 1, depth: 1),
+                    pipeline: psoG1
                 )
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -181,9 +184,10 @@ extension QWNorm {
             enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 4)
             (rotSlice ?? plainSlice ?? outSlice).bind(enc, index: 5)
             (plainSlice ?? rotSlice ?? outSlice).bind(enc, index: 6)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: (D + 255) / 256, height: rowGroups4, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: psoDown
             )
             r0 += chunkRows
             if r0 < rows {
@@ -257,7 +261,11 @@ extension QWNorm {
             rowTile: UInt32(rowTile)
         )
         let pso = try hal.pipeline("qwg_gated_rmsnorm_f16")
-        let tptg = (weights.rank >= 16 && pso.maxTotalThreadsPerThreadgroup >= 512) ? 512 : 256
+        let effMax = pso.effectiveMaxThreadsPerThreadgroup
+        guard effMax >= 256 else {
+            throw QWNormError.badShape("qwg_gated_rmsnorm_f16 requires >= 256 threads/TG, limit=\(effMax)")
+        }
+        let tptg = (weights.rank >= 16 && effMax >= 512) ? 512 : 256
         enc.setComputePipelineState(pso)
         x.bind(enc, index: 0)
         weights.weight.bind(enc, index: 1)
@@ -268,9 +276,10 @@ extension QWNorm {
         (xRot32 ?? xPlain32 ?? out).bind(enc, index: 6)
         (xPlain32 ?? xRot32 ?? out).bind(enc, index: 7)
         enc.setThreadgroupMemoryLength(tgHBytes, index: 0)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: (rows + rowTile - 1) / rowTile, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+            pipeline: pso
         )
     }
 
@@ -369,8 +378,12 @@ extension QWNorm {
         )
         let outBind = out ?? residual
         let pso = try hal.pipeline("qwg_gated_rmsnorm_sandwich_residual_f16")
+        let effMax = pso.effectiveMaxThreadsPerThreadgroup
+        guard effMax >= 256 else {
+            throw QWNormError.badShape("qwg_gated_rmsnorm_sandwich_residual_f16 requires >= 256 threads/TG, limit=\(effMax)")
+        }
         let maxRank = max(postWeights.rank, preW.rank)
-        let tptg = (maxRank >= 16 && pso.maxTotalThreadsPerThreadgroup >= 512) ? 512 : 256
+        let tptg = (maxRank >= 16 && effMax >= 512) ? 512 : 256
         enc.setComputePipelineState(pso)
         branchOut.bind(enc, index: 0)
         residual.bind(enc, index: 1)
@@ -385,9 +398,10 @@ extension QWNorm {
         (xRot32 ?? xPlain32 ?? outBind).bind(enc, index: 10)
         (xPlain32 ?? xRot32 ?? outBind).bind(enc, index: 11)
         enc.setThreadgroupMemoryLength(tgHBytes, index: 0)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: (rows + rowTile - 1) / rowTile, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+            pipeline: pso
         )
     }
 }

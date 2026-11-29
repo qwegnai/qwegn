@@ -79,6 +79,7 @@ final class QWDriverStandardState: @unchecked Sendable {
     let pscBuffer: any MTLBuffer
     let pscByteOffset: Int
     let pscByteLength: Int
+    var loadTiming: QWLoadTimingBreakdown?
 
     init(
         pack: QWQuant.Pack?,

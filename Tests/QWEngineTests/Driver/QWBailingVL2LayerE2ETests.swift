@@ -374,6 +374,7 @@ final class QWBailingVL2LayerE2ETests: XCTestCase {
                 visualSpans: [span])
             mmBaseline = try driver.generate(request: req, onToken: nil).tokens
             XCTAssertEqual(mmBaseline.count, 8)
+            XCTAssertEqual(driver.hal.postFreezeMissCount, 0, "missed: \(driver.hal.postFreezeMissedKeys)")
         }
         do {
             let driver = try QWEngineDriver(
@@ -388,6 +389,7 @@ final class QWBailingVL2LayerE2ETests: XCTestCase {
                 visualSpans: [span])
             let mmMTP = try driver.generate(request: req, onToken: nil).tokens
             XCTAssertEqual(mmMTP, mmBaseline, "Multimodal MRoPE NextN greedy parity mismatch")
+            XCTAssertEqual(driver.hal.postFreezeMissCount, 0, "missed: \(driver.hal.postFreezeMissedKeys)")
         }
     }
 

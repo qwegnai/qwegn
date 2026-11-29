@@ -46,6 +46,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
     var _onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?
     var _gpuTurnArbitrator: QWGPUTurnArbitrator?
     var _lastResult: QWGenerationResult?
+    let loadTiming: QWLoadTimingBreakdown
 
     init(
         packPath: String,
@@ -66,6 +67,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         mtpRelaxedMinProb: Double = 0.0,
         moeSpecBudget: Int = 0
     ) throws {
+        let tLoad0 = ContinuousClock.now
         self.configuredRelaxedMargin = mtpRelaxedMargin
         self.configuredRelaxedMinProb = mtpRelaxedMinProb
         self.configuredMoESpecBudget = moeSpecBudget
@@ -189,6 +191,37 @@ final class QWInkling2Runtime: @unchecked Sendable {
         self.prefillProfiler = QWInkling2Profiler.makeIfEnabled(mode: .prefill, device: hal.device)
         self.decodeProfiler = QWInkling2Profiler.makeIfEnabled(mode: .decode, device: hal.device)
 
+        let headRotatedEarly: Bool = {
+            guard let pack = qwpPack else { return false }
+            let pfx = (try? pack.entry("language_model.model.embed_tokens.weight")) != nil ? "language_model." : ""
+            if let entry = try? pack.entry("\(pfx)lm_head.weight") {
+                return entry.rawOff == nil && entry.hq?.vq != "aq"
+                    && (entry.isIncumbentHQ4 || entry.hq4Off != nil)
+            }
+            return false
+        }()
+        let preparedDFlash = QWRuntimeDoorPlanner.prepareDFlash(
+            geometry: self.geometry,
+            halCaps: hal.caps,
+            packPath: dflashSel?.path ?? "",
+            selectorTopK: dflashSelectorTopK,
+            headRotated: headRotatedEarly,
+            isEnabled: dflashSel != nil && resolvedActiveDrafts > 0
+        )
+        let globalVisitIndices = desc.executionPlan.indices.filter { !ink2.isSlidingLayer(desc.executionPlan[$0]) }
+        let effectiveLSAConfig = lsaConfig.resolvingAdaptiveBudget(forMaxContext: finalCap)
+        _ = try hal.prewarm(specs: QWRuntimeDoorPlanner.planInkling2(
+            geometry: self.geometry,
+            halCaps: hal.caps,
+            kvMode: kvMode,
+            isQuantizedQWP: isQWP,
+            pack: qwpPack,
+            hasLSA: effectiveLSAConfig.isEnabled && !globalVisitIndices.isEmpty,
+            hasDSpark: dflashSel == nil && resolvedActiveDrafts > 0 && dsparkCfg != nil && resolvedMtpURL != nil,
+            hasDFlash: dflashSel != nil && resolvedActiveDrafts > 0,
+            dflashSpecs: preparedDFlash.specs
+        ))
+
         let st: QWSafeTensorsContainer?
         let weights: QWInkling2Weights
         if let pack = qwpPack {
@@ -209,8 +242,6 @@ final class QWInkling2Runtime: @unchecked Sendable {
             enableQWPScratch: weights.isQuantizedQWP, prefillChunkSize: prefillChunkSize
         )
         self.configuredPrefillChunkSize = session.maxChunk
-        let globalVisitIndices = desc.executionPlan.indices.filter { !ink2.isSlidingLayer(desc.executionPlan[$0]) }
-        let effectiveLSAConfig = lsaConfig.resolvingAdaptiveBudget(forMaxContext: finalCap)
         let lsaOperator = try QWLSAOperator.makeIfEnabled(
             hal: hal, geometry: self.geometry, lsaConfig: effectiveLSAConfig, packPath: expanded,
             pack: qwpPack, safetensors: st, attnLayers: globalVisitIndices,
@@ -224,14 +255,11 @@ final class QWInkling2Runtime: @unchecked Sendable {
         let builtDFlashTapBuf: (any MTLBuffer)?
         if let dfSel = dflashSel, resolvedActiveDrafts > 0 {
             builtDSpark = nil
-            let headRotated: Bool = {
-                if case .q4g(let hw) = weights.lmHeadStorage { return hw.view.isRotated }
-                return false
-            }()
             builtDFlash = try QWDFlashDrafter(
                 geometry: self.geometry, hal: hal, packPath: dfSel.path,
                 drafts: resolvedActiveDrafts, selectorTopK: dflashSelectorTopK,
-                sessionSlotCount: 1, headRotated: headRotated
+                sessionSlotCount: 1, headRotated: headRotatedEarly,
+                preopenedPack: preparedDFlash.pack, preloadedConfig: preparedDFlash.config ?? dfSel.config
             )
             let tapBytes = max(256, dfSel.config.targetLayerIds.count * session.maxChunk * desc.hidden * 2)
             guard let tBuf = hal.device.makeBuffer(length: tapBytes, options: .storageModeShared) else {
@@ -285,7 +313,11 @@ final class QWInkling2Runtime: @unchecked Sendable {
         if let dt = builtDFlashTapBuf { hal.makeResident([dt]) }
         hal.adoptPendingResidency()
         hal.primeResidency()
-        try QWEngineDriver.prewarmPipelines(hal: hal, doors: prewarmDoors)
+        if !prewarmDoors.isEmpty && prewarmDoors != QWKernelInventory.inkling2 && prewarmDoors != QWKernelInventory.all {
+            try QWEngineDriver.prewarmPipelines(hal: hal, doors: prewarmDoors)
+        } else {
+            hal.freezePipelines()
+        }
 
         let companionWired = builtWaveSlots.dropFirst().reduce(0) { $0 + $1.residentStateBytes }
         let actualWired = weights.totalBytes + (builtDSpark?.totalBytes ?? 0)
@@ -303,6 +335,20 @@ final class QWInkling2Runtime: @unchecked Sendable {
         self.prefixCache = QWInkling2PrefixCache(
             warmByteLimit: warmAdm.admittedWarmBytes,
             maxEntries: max(32, warmAdm.maxConcurrentSessions)
+        )
+        let psoM = hal.psoMetrics
+        self.loadTiming = QWLoadTimingBreakdown(
+            totalSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: ContinuousClock.now),
+            assetsAndPackSeconds: 0,
+            weightLoadSeconds: 0,
+            kvAndScratchInitSeconds: 0,
+            drafterInitSeconds: 0,
+            psoPrewarmSeconds: psoM.wallSeconds,
+            psoCompiledCount: psoM.compiled,
+            psoCachedCount: psoM.cached,
+            postFreezeMissCount: hal.postFreezeMissCount,
+            postFreezeMissedKeys: hal.postFreezeMissedKeys,
+            residencySeconds: 0
         )
         wireCacheCallbacks()
     }

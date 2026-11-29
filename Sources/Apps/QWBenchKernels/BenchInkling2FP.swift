@@ -298,8 +298,11 @@ enum Ink2FPSuites {
             enc.setBuffer(yBuf, offset: yOff, index: 3)
             enc.setBuffer(dummyF, offset: 0, index: 4)
             enc.setBytes(&gp, length: MemoryLayout<Ink2DenseGemmP>.stride, index: 5)
-            enc.dispatchThreadgroups(MTLSize(width: gridW, height: gridH, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: gridW, height: gridH, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(tgW, pso.effectiveMaxThreadsPerThreadgroup), height: 1, depth: 1),
+                pipeline: pso
+            )
         }
 
         var rows: [Row] = []
@@ -638,12 +641,18 @@ enum Ink2FPSuites {
             let pCand = resolvePipeline(hal, candName)
             let encodeCand: ((any MTLCommandBuffer, inout any MTLComputeCommandEncoder) -> Void)? = pCand.flatMap { p in
                 if isPrefill {
+                    let gqaWidth = 64 * (nH / nKV)
+                    let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
+                    guard gqaWidth <= p.effectiveMaxThreadsPerThreadgroup else { return nil }
                     return { _, enc in
                         var sp = spInit; enc.setComputePipelineState(p)
                         bindBuffers(enc, [qBuf, rBuf, relProjBuf, sinkBuf, gateBuf, kBuf, vBuf, kMeta, vMeta, outBuf])
                         enc.setBytes(&sp, length: MemoryLayout<Ink2SinkRelAttnP>.stride, index: 10)
-                        enc.dispatchThreadgroups(MTLSize(width: (t + 31) / 32, height: nKV, depth: 1),
-                                                 threadsPerThreadgroup: MTLSize(width: 64 * (nH / nKV), height: 1, depth: 1))
+                        enc.dispatchCheckedThreadgroups(
+                            MTLSize(width: (t + tileRows - 1) / tileRows, height: nKV, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: gqaWidth, height: 1, depth: 1),
+                            pipeline: p
+                        )
                     }
                 }
                 guard splits <= 1 || pCombCand != nil else { return nil }
@@ -734,7 +743,9 @@ enum Ink2FPSuites {
         }
 
         let pArg = try requirePipeline(hal, "qwg_head_argmax"), pFin = try requirePipeline(hal, "qwg_head_argmax_fin")
-        let tg128 = MTLSize(width: 128, height: 1, depth: 1), tg256 = MTLSize(width: 256, height: 1, depth: 1), tg1024 = MTLSize(width: 1024, height: 1, depth: 1)
+        let tg128 = MTLSize(width: 128, height: 1, depth: 1)
+        let tg256 = MTLSize(width: 256, height: 1, depth: 1)
+        let tgFin = MTLSize(width: pFin.clampedSimdThreads(1024), height: 1, depth: 1)
         var results: [Row] = []
         let candSlots = (v + 7) / 8
         let candHi = try BenchRunner.buffer(dev, bytes: maxM * candSlots * 4)
@@ -747,7 +758,7 @@ enum Ink2FPSuites {
             let encodeBase: (any MTLCommandBuffer, inout any MTLComputeCommandEncoder) -> Void = { _, enc in
                 enc.setComputePipelineState(pGemv); bindBuffers(enc, [wBuf, xBuf, dummyF, dummyB, logitsBuf])
                 enc.setBytes(&gp, length: MemoryLayout<Ink2DenseGemmP>.stride, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: (v + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: tg128)
+                enc.dispatchCheckedThreadgroups(MTLSize(width: (v + 7) / 8, height: 1, depth: 1), threadsPerThreadgroup: tg128, pipeline: pGemv)
                 enc.memoryBarrier(scope: .buffers)
                 for r in 0..<m {
                     var nU = UInt32(v), nTG = UInt32(argmaxSlots)
@@ -755,12 +766,12 @@ enum Ink2FPSuites {
                     enc.setBuffer(logitsBuf, offset: r * v * 4, index: 0)
                     enc.setBuffer(keysHi, offset: 0, index: 1); enc.setBuffer(keysLo, offset: 0, index: 2)
                     enc.setBytes(&nU, length: 4, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: argmaxSlots, height: 1, depth: 1), threadsPerThreadgroup: tg256)
+                    enc.dispatchCheckedThreadgroups(MTLSize(width: argmaxSlots, height: 1, depth: 1), threadsPerThreadgroup: tg256, pipeline: pArg)
                     enc.memoryBarrier(scope: .buffers)
                     enc.setComputePipelineState(pFin)
                     enc.setBuffer(keysHi, offset: 0, index: 0); enc.setBuffer(keysLo, offset: 0, index: 1)
                     enc.setBuffer(tokBuf, offset: r * 4, index: 2); enc.setBytes(&nTG, length: 4, index: 3)
-                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tg1024)
+                    enc.dispatchCheckedThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tgFin, pipeline: pFin)
                     if r + 1 < m { enc.memoryBarrier(scope: .buffers) }
                 }
             }

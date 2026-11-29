@@ -309,6 +309,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             self.standardState = nil
             return
         }
+        let tLoad0 = ContinuousClock.now
         let resolvedSessions = maxConcurrentSessions ?? prefixCacheConfig?.maxConcurrentSessions
         let resolvedSlotCount = Self.gdnSlotCount(requestedSessions: resolvedSessions)
         let startup = try Self.prepareContainersAndGeometry(
@@ -348,6 +349,13 @@ public final class QWEngineDriver: @unchecked Sendable {
         let attnL = (0..<numV).filter { geometry.isVirtualLayerFullAttention($0) }
         let hcaL = (0..<numV).filter { geometry.isVirtualLayerCompressedAttention($0) }
         let gdnL = (0..<numV).filter { geometry.isVirtualLayerGDN($0) }
+        let tPack1 = ContinuousClock.now
+        let earlyPlan = try Self.prewarmEarlyStandardPipelines(
+            startup: startup, lsaConfig: lsaConfig, resolvedCfg: resolvedCfg,
+            kvMode: kvMode, prewarmDoors: prewarmDoors)
+        let tWeights0 = ContinuousClock.now
+        let stdAttnEnabled = !attnL.isEmpty && !geometry.usesAnyMLA && geometry.hcaConfig == nil
+            && geometry.blockSparseGQAConfig == nil && geometry.attentionSinkRelConfig == nil
 
         let pipes = try Self.resolveCorePipelines(
             hal: prelimHal, weightFormat: startup.weightFormat, mhcConfig: geometry.mhcConfig)
@@ -355,9 +363,11 @@ public final class QWEngineDriver: @unchecked Sendable {
         let attnPrefillVal = try QWAttnPrefill(
             hal: prelimHal,
             backend: prelimHal.caps.isMetal4TensorCapable ? .naxX64 : .scalar,
-            geometry: geometry)
-        let pagedAttnPrefillVal = try QWAttnPagedPrefill(hal: prelimHal, geometry: geometry)
-        let pagedAttnPrefillGenVal = try QWAttnPagedPrefillGeneral(hal: prelimHal, geometry: geometry)
+            geometry: geometry, enabled: stdAttnEnabled)
+        let pagedAttnPrefillVal = try QWAttnPagedPrefill(
+            hal: prelimHal, geometry: geometry, kvMode: kvMode, enabled: stdAttnEnabled)
+        let pagedAttnPrefillGenVal = try QWAttnPagedPrefillGeneral(
+            hal: prelimHal, geometry: geometry, enabled: stdAttnEnabled)
 
         var gMap = [Int](repeating: -1, count: numV); for (i, gl) in gdnL.enumerated() { gMap[gl] = i }
         var aMap = [Int](repeating: -1, count: numV); for (i, al) in attnL.enumerated() { aMap[al] = i }
@@ -367,7 +377,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         let gdnGateSc = geometry.gdnGatingConfig?.outputGateScale ?? 1.0
         let gdnPrefillVal = try QWGDNPrefill(
             hal: prelimHal, scanBackend: .hybrid, solveBackend: .scalar,
-            normSigmoid: gdnNormSig, gateScale: gdnGateSc)
+            normSigmoid: gdnNormSig, gateScale: gdnGateSc, enabled: !gdnL.isEmpty)
 
         let budget = try Self.planArenaAndBudget(
             geometry: geometry, hal: prelimHal, weightFormat: startup.weightFormat,
@@ -453,12 +463,14 @@ public final class QWEngineDriver: @unchecked Sendable {
         wsub.markSteadyState()
         startup.pack?.adviseDontNeed()
         stContainer?.adviseDontNeed()
+        let tScratch0 = ContinuousClock.now
 
         let aDec = geometry.usesLatentOrCompressedAttention ? nil
             : try QWAttnDecode(hal: prelimHal, sharedPrefixRows: startup.mtpDrafts > 0 ? min(8, startup.mtpDrafts + 1) : nil,
                                kvMode: kvMode, geometry: geometry)
-        let gdnConvVal = try QWGDNConv(hal: prelimHal, geometry: geometry)
-        let gdnDecodeVal = try QWGDNDecode(hal: prelimHal, normSigmoid: gdnNormSig, gateScale: gdnGateSc)
+        let gdnConvVal = try QWGDNConv(hal: prelimHal, geometry: geometry, enabled: !gdnL.isEmpty)
+        let gdnDecodeVal = try QWGDNDecode(
+            hal: prelimHal, normSigmoid: gdnNormSig, gateScale: gdnGateSc, enabled: !gdnL.isEmpty)
         let needsMTPCache = startup.mtpWeightDrafts > 0 && startup.mtpDrafts > 0
         let caches = try Self.makeKVCaches(
             hal: prelimHal, arena: budget.arena, attnLayers: attnL, kvMode: kvMode,
@@ -471,10 +483,13 @@ public final class QWEngineDriver: @unchecked Sendable {
         let builtScratch = try Self.makeDecodeAndPrefillScratch(
             asub: asub, gsub: gsub, geometry: geometry, maxPrefillChunk: chunkRows,
             pOff: pOff, pCarveBytes: budget.pCarveBytes, useGroupedNAX: budget.useGroupedNAX)
+        let tDrafter0 = ContinuousClock.now
         let dflash: QWDFlashDrafter? = (resolvedCfg.mtpBackend == .dflash2 && startup.mtpDrafts > 0)
             ? try QWDFlashDrafter(geometry: geometry, hal: prelimHal, packPath: resolvedCfg.dflashDraftPackPath,
                                   drafts: startup.mtpDrafts, selectorTopK: resolvedCfg.dflashSelectorTopK,
-                                  sessionSlotCount: min(4, resolvedSlotCount)) : nil
+                                  sessionSlotCount: min(4, resolvedSlotCount),
+                                  preopenedPack: earlyPlan.preparedDFlash.pack,
+                                  preloadedConfig: earlyPlan.preparedDFlash.config) : nil
         let dspark: QWDSparkDrafter?
         if resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0, let dsCfg = geometry.dsparkConfig {
             let dsURL = resolvedCfg.dflashDraftPackPath.isEmpty
@@ -494,6 +509,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         } else {
             dspark = nil
         }
+        let tDrafter1 = ContinuousClock.now
         admission.totalSlots = resolvedSlotCount
         admission.freeSlots = try Self.buildGDNSlots(
             gsub: gsub, geometry: geometry, gdnLayerCount: gdnL.count,
@@ -518,7 +534,8 @@ public final class QWEngineDriver: @unchecked Sendable {
             softmaxScaleOverride: mlaCfg?.softmaxScale,
             oGateInQKV: decoder.layers.contains { $0.attn?.mla?.oGateInQKV == true }
                 || (geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
-            mtpDenseOnly: needsMTPCache && (geometry.mtpConfig?.attentionIsSparse == false))
+            mtpDenseOnly: needsMTPCache && (geometry.mtpConfig?.attentionIsSparse == false),
+            hasSub2KVBL: earlyPlan.profile.hasSub2SHVQ)
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, attnLayers: attnL,
             kvMode: kvMode, maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)
@@ -530,7 +547,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         let mtpRes = try Self.buildMTPVerificationResources(
             geometry: geometry, hal: prelimHal, asub: asub, gsub: gsub,
             attnDecode: aDec, attnLayers: attnL, gdnLayerCount: gdnL.count,
-            mlaOperator: mlaOp, layersW: decoder.layers,
+            mlaOperator: mlaOp, layersW: decoder.layers, headStorage: embHead.headStorage,
             mtpWeights: mWeights, echoWeights: eWeights, dflashDrafter: dflash,
             mtpDrafts: startup.mtpDrafts, effectiveMaxTokens: budget.effectiveMaxTokens,
             maxT: chunkRows, mtpPartialsOff: mtpPartialsOff, pCarveBytes: budget.pCarveBytes,
@@ -616,12 +633,10 @@ public final class QWEngineDriver: @unchecked Sendable {
            hasDynamicMoECache, coldEvents == nil {
             coldEvents = ColdEventPipeline(device: prelimHal.device)
         }
+        let tRes0 = ContinuousClock.now
         prelimHal.adoptPendingResidency()
         prelimHal.makeResident(allResidentBuffers())
-        prelimHal.primeResidency()
-        // These selectors are only dispatched by QWLSAOperator.
-        let activePrewarmDoors = Self.prewarmDoors(prewarmDoors, hasLSAOperator: lsaOp != nil)
-        try Self.prewarmPipelines(hal: prelimHal, doors: activePrewarmDoors)
+        try Self.finishPrewarmPipelines(hal: prelimHal, prewarmDoors: prewarmDoors, hasLSAOperator: lsaOp != nil)
         if let (cb, enc) = prelimHal.begin() {
             enc.useResource(wsub.region.buffer, usage: .read)
             enc.useResource(asub.region.buffer, usage: [.read, .write])
@@ -634,7 +649,13 @@ public final class QWEngineDriver: @unchecked Sendable {
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             }
             prelimHal.end(cb, enc); cb.waitUntilCompleted()
+        } else {
+            prelimHal.primeResidency()
         }
+        self.standardState?.loadTiming = Self.buildLoadTiming(
+            tLoad0: tLoad0, tPack1: tPack1, tWeights0: tWeights0,
+            tScratch0: tScratch0, tDrafter0: tDrafter0, tDrafter1: tDrafter1,
+            tRes0: tRes0, hal: prelimHal)
     }
 
     public var onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)? {

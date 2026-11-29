@@ -649,14 +649,15 @@ final class QWMTPDraftEncoder {
                                           y: scratch.draftLogits, keysHi: keysHi, keysLo: keysLo,
                                           writeLogits: writeLogits)
             var nTG32 = UInt32(nTG)
+            let psoArgmaxFin = try hal.pipeline("qwg_head_argmax_fin")
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(try hal.pipeline("qwg_head_argmax_fin"))
+            enc.setComputePipelineState(psoArgmaxFin)
             keysHi.bind(enc, index: 0)
             keysLo.bind(enc, index: 1)
             outToken.bind(enc, index: 2)
             enc.setBytes(&nTG32, length: 4, index: 3)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
             return
         }
         let nTG = QWHead.gemvArgmaxSlots(vocabulary)
@@ -684,14 +685,15 @@ final class QWMTPDraftEncoder {
         enc.setBytes(&writeFlag, length: 4, index: 8)
         enc.dispatchThreadgroups(MTLSize(width: nTG, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        let psoArgmaxFin = try hal.pipeline("qwg_head_argmax_fin")
         enc.memoryBarrier(scope: .buffers)
-        enc.setComputePipelineState(try hal.pipeline("qwg_head_argmax_fin"))
+        enc.setComputePipelineState(psoArgmaxFin)
         keysHi.bind(enc, index: 0)
         keysLo.bind(enc, index: 1)
         outToken.bind(enc, index: 2)
         enc.setBytes(&nTG32, length: 4, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     private func project(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue,

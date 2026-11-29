@@ -174,9 +174,9 @@ extension QWDFlashDrafter {
         var r0 = 0
         while r0 < rows {
             let r = min(chunk, rows - r0)
-            let bm = supportsSimdgroupGemm ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64)) : 64
+            let bm = supportsSimdgroupGemm ? (r <= 16 ? 16 : ((r <= 32 || !isMetal4TensorCapable) ? 32 : 64)) : 64
             let bn = (isMetal4TensorCapable && r <= 16) ? 128 : 64
-            let modeBits = supportsSimdgroupGemm ? (r <= 16 ? 0x2000_0000 : (r <= 32 ? 0x4000_0000 : 0)) : 0
+            let modeBits = supportsSimdgroupGemm ? (r <= 16 ? 0x2000_0000 : ((r <= 32 || !isMetal4TensorCapable) ? 0x4000_0000 : 0)) : 0
             let xSlice = r0 == 0 ? input : input.slice(byteOffset: r0 * k * 2, count: r * k)
             let ySlice = r0 == 0 ? output : output.slice(byteOffset: r0 * n * 2, count: r * n)
             xSlice.bind(enc, index: 1)
@@ -295,7 +295,7 @@ extension QWDFlashDrafter {
             : nil
         let minSimdRows = isMetal4TensorCapable ? 4 : 8
         if supportsSimdgroupGemm && rows >= minSimdRows && H % 64 == 0 && I % 32 == 0
-            && QWGemm.supportsDenseSwiGLUNax(weight) {
+            && QWGemm.supportsDenseSwiGLUNax(weight, useNAX: isMetal4TensorCapable) {
             try QWGemm.encodeDenseSwiGLUNax(
                 enc, hal: hal, weight: weight, x16: input, out16: output,
                 rows: rows, intermediate: I, swigluClamp: clampSpec

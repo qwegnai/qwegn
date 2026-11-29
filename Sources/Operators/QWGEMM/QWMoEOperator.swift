@@ -380,7 +380,7 @@ public enum QWMoEOperator {
         return widthOK
             && ISh > 0 && ISh % 64 == 0
             && shPrecast16 != nil && shAct16 != nil
-            && QWGemm.supportsDenseSwiGLUNax(shGU)
+            && QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: hal.caps.isMetal4TensorCapable)
     }
 
     static func encodeRoutedNaxGateUpAndAct(
@@ -620,13 +620,14 @@ public enum QWMoEOperator {
                                           shGateOut: ISh > 0 ? s.gate : nil)
         }
         let smallShNaxAct16: QWTensorValue? = {
-            guard T >= 4, hal.caps.isMetal4TensorCapable, H >= 512, H % 64 == 0, ISh >= 512, ISh % 64 == 0,
+            let useNAX = hal.caps.isMetal4TensorCapable
+            guard T >= 4, hal.caps.supportsSimdgroupMMA, H >= 512, H % 64 == 0, ISh >= 512, ISh % 64 == 0,
                   let xe16 = xe16ForNax, xe16.shape.dtype == .f16, xe16.shape.elementCount >= T * H,
                   let shGU = w.sharedGateUp, let shDown = w.sharedDown,
                   let guSh = s.guSh32, guSh.bytes >= T * ISh * 2,
-                  QWGemm.supportsDenseSwiGLUNax(shGU),
+                  QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: useNAX),
                   shDown.isIncumbentContainer
-                      || QWGemmAQ.naxF32KernelName(bits: shDown.bits, group: shDown.groupSize, isSHVQ: shDown.isSHVQ) != nil else {
+                      || QWGemmAQ.naxF32KernelName(bits: shDown.bits, group: shDown.groupSize, isSHVQ: shDown.isSHVQ, useNAX: useNAX) != nil else {
                 return nil
             }
             return QWTensorValue(region: guSh.region, offset: guSh.offset, shape: QWTensorShape([T * ISh], .f16))
@@ -636,6 +637,10 @@ public enum QWMoEOperator {
         if let shGU = w.sharedGateUp, ISh > 0 {
             if let shAct16 = smallShNaxAct16, let xe16 = xe16ForNax {
                 let x16Sh = xe16.shape.elementCount == T * H ? xe16 : xe16.slice(byteOffset: 0, count: T * H, dtype: .f16)
+                if needsCastXe16 {
+                    try QWGemm.encodeCast(enc, hal: hal, x32: xRot, y16: x16Sh, count: T * H)
+                    barrier()
+                }
                 try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: shAct16,
                                                 rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
             } else if let guSh = s.guSh32 {

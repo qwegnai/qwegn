@@ -96,12 +96,24 @@ extension QWEngineDriver {
             }
         }
 
+        let traceStep: Int? = (runsHead && QWActivationTracer.shared.config.isStepActive(session.generated))
+            ? session.generated : nil
+        if let traceStep {
+            emitActivationTraceEnvIfNeeded(step: traceStep, gdnMode: String(describing: mode))
+        }
         if ProcessInfo.processInfo.environment["QW_DEBUG_LAYERS"] == "1" {
             fputs("GPU prefill tokens[\(start)..<\(start+T)]: \(Array(tokens[start..<(start+T)]))\n", stderr)
         }
         try copyEmbedRows(tokens, start: start, count: T, to: psc.x)
         if !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: T, to: psc.x)
+        }
+        if traceStep != nil {
+            try traceActivationStage(
+                psc.x, step: traceStep, phase: "prefill", pos: pos + T - 1,
+                layer: nil, physicalLayer: nil, stage: "embed",
+                row: T - 1, cols: H, flushGPU: false
+            )
         }
         if let mtpPromptEmbeddings, dflashDrafter == nil, dsparkDrafter == nil {
             let src = psc.x.region.buffer.contents().advanced(by: psc.x.region.base + psc.x.offset)
@@ -140,7 +152,7 @@ extension QWEngineDriver {
             // looks the kernel up instead of switching on the kind.
             try layerKernels[p].encodePrefillChunk(QWLayerPrefillContext(
                 driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v,
-                weights: lw, rows: T, mode: mode, dflashCapture: dflashCapture))
+                weights: lw, rows: T, mode: mode, dflashCapture: dflashCapture, traceStep: traceStep))
             if let dCap = dsparkCapture {
                 let nextP = (v + 1 < geometry.executionPlan.count) ? geometry.executionPlan[v + 1] : nil
                 let tapEnc = activeEnc ?? enc
@@ -241,6 +253,9 @@ extension QWEngineDriver {
             let rawId = Int(sc.token.region.buffer.contents()
                 .advanced(by: sc.token.region.base + sc.token.offset)
                 .assumingMemoryBound(to: Int32.self).pointee)
+            if let traceStep {
+                traceTop5LogitsIfNeeded(step: traceStep, phase: "prefill", pos: pos + T - 1, selected: rawId)
+            }
             session.generated += 1    // M2: committed only after the cb landed (the head ran once)
             if session.stochastic == nil {
                 nextId = try selectConstrainedToken(session: session, rawArgmax: rawId)

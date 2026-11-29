@@ -12,7 +12,7 @@ kernel void qwg_gemm_bf16_sg_bm32(device const bfloat* W [[buffer(0)]],
                                   uint2 tg [[threadgroup_position_in_grid]],
                                   uint lid [[thread_index_in_threadgroup]],
                                   uint simd_gid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup QWGFPSgTileMem tgMem;
+    threadgroup QWGFPSgTile32Mem tgMem;
     qwg_gemm_bf16_sg_body<32>(W, xBF16, xF32, yBF16, yF32, p, tg, lid, simd_gid, tgMem);
 }
 

@@ -139,13 +139,66 @@ final class QWHALTests: XCTestCase {
         enc.setComputePipelineState(p)
         let buf = Self.hal.device.makeBuffer(length: 4, options: .storageModeShared)!
         enc.setBuffer(buf, offset: 0, index: 0)
-        enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+        enc.dispatchCheckedThreads(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1),
+            pipeline: p
+        )
         Self.hal.end(cb, enc)
         cb.waitUntilCompleted()
         XCTAssertNil(cb.error)
         out = buf.contents().load(as: Float.self)
         XCTAssertEqual(out, 1.0)
+    }
+
+    func testDispatchGuardEffectiveCeilingAndClamping() throws {
+        let p = try Self.hal.pipeline("qw_probe")
+        let nativeMax = p.maxTotalThreadsPerThreadgroup
+        let envSim = QWHalSimulation.maxThreadsPerThreadgroup ?? QWHalSimulation.parsePositiveInt(
+            ProcessInfo.processInfo.environment["QW_SIMULATE_MAX_TPTG"]
+        )
+        let expectedBaseline = envSim.map { min(nativeMax, $0) } ?? nativeMax
+        XCTAssertEqual(p.effectiveMaxThreadsPerThreadgroup(simulatedMax: nil), expectedBaseline)
+        XCTAssertEqual(p.effectiveMaxThreadsPerThreadgroup(simulatedMax: 384), min(nativeMax, 384))
+        XCTAssertEqual(p.effectiveMaxThreadsPerThreadgroup(simulatedMax: 24), min(nativeMax, 24))
+        QWHalSimulation.$maxThreadsPerThreadgroup.withValue(512) {
+            XCTAssertEqual(p.effectiveMaxThreadsPerThreadgroup, min(nativeMax, 512))
+        }
+
+        // Under-SIMD ceiling (24 < 32) must never clamp up to 32.
+        XCTAssertEqual(p.clampedSimdThreads(1024, simulatedMax: 24), 24)
+        XCTAssertEqual(p.clampedSimdThreads(16, simulatedMax: 24), 16)
+        XCTAssertEqual(p.clampedSimdThreads(1024, simulatedMax: 384), min(nativeMax, 384))
+        XCTAssertEqual(p.clampedSimdThreads(1024, simulatedMax: 390), min(nativeMax, 384))
+        XCTAssertEqual(p.clampedSimdThreads(1024, simulatedMax: 640), min(nativeMax, 640))
+        XCTAssertEqual(p.clampedSimdThreads(1024, simulatedMax: 896), min(nativeMax, 896))
+
+        // Power-of-two clamping must never overshoot unit on non-pow2 desired.
+        XCTAssertEqual(p.clampedPowerOfTwoThreads(640, unit: 128, simulatedMax: 256), 256)
+        XCTAssertEqual(p.clampedPowerOfTwoThreads(640, unit: 128, simulatedMax: 512), 512)
+        XCTAssertEqual(p.clampedPowerOfTwoThreads(1024, unit: 128, simulatedMax: 384), 256)
+        XCTAssertEqual(p.clampedPowerOfTwoThreads(1024, unit: 128, simulatedMax: 896), 512)
+        XCTAssertEqual(p.clampedPowerOfTwoThreads(64, unit: 128, simulatedMax: 512), 128)
+
+        XCTAssertEqual(QWHalSimulation.parsePositiveInt("512"), 512)
+        XCTAssertNil(QWHalSimulation.parsePositiveInt("0"))
+        XCTAssertNil(QWHalSimulation.parsePositiveInt("-8"))
+        XCTAssertNil(QWHalSimulation.parsePositiveInt("invalid"))
+        XCTAssertNil(QWHalSimulation.parsePositiveInt(nil))
+
+        guard let (cb, enc) = Self.hal.begin() else { return XCTFail("begin nil") }
+        let buf = Self.hal.device.makeBuffer(length: 4, options: .storageModeShared)!
+        enc.setComputePipelineState(p)
+        enc.setBuffer(buf, offset: 0, index: 0)
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: p.clampedSimdThreads(32), height: 1, depth: 1),
+            pipeline: p
+        )
+        Self.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        XCTAssertEqual(buf.contents().load(as: Float.self), 1.0)
     }
 
     func testDefaultMetallibPathResolvesInsideAppBundle() throws {
@@ -175,5 +228,38 @@ final class QWHALTests: XCTestCase {
         XCTAssertEqual(resolvedStd, stdLib.path)
         XCTAssertEqual(resolvedM3Rot, m3RotLib.path)
         XCTAssertEqual(resolvedM3Std, m3StdLib.path)
+    }
+
+    func testPSODiagnosticFormattingAndSnapshot() throws {
+        let p = try Self.hal.pipeline("qw_probe")
+        XCTAssertFalse(Self.hal.metallibPath.isEmpty)
+        XCTAssertFalse(Self.hal.metallibName.isEmpty)
+
+        let header = Self.hal.formatPSODiagnosticHeader()
+        XCTAssertTrue(header.hasPrefix("[qwg-pso] device=\""))
+        XCTAssertTrue(header.contains("family=\(Self.hal.caps.gpuFamilyLabel)"))
+        XCTAssertTrue(header.contains("metallib=\"\(Self.hal.metallibName)\""))
+
+        let rows = Self.hal.compiledPSODiagnostics()
+        guard let probeRow = rows.first(where: { $0.name == "qw_probe" }) else {
+            return XCTFail("expected qw_probe in compiledPSODiagnostics()")
+        }
+        XCTAssertEqual(probeRow.metallib, Self.hal.metallibName)
+        XCTAssertEqual(probeRow.maxTotalThreadsPerThreadgroup, p.maxTotalThreadsPerThreadgroup)
+        XCTAssertEqual(probeRow.threadExecutionWidth, p.threadExecutionWidth)
+        XCTAssertEqual(probeRow.staticThreadgroupMemoryLength, p.staticThreadgroupMemoryLength)
+
+        let line = QWHal.formatPSODiagnosticLine(probeRow)
+        XCTAssertTrue(line.contains("name=qw_probe"))
+        XCTAssertTrue(line.contains("maxTPTG=\(p.maxTotalThreadsPerThreadgroup)"))
+        XCTAssertTrue(line.contains("simdWidth=\(p.threadExecutionWidth)"))
+        XCTAssertTrue(line.contains("staticTGMem=\(p.staticThreadgroupMemoryLength)"))
+
+        QWHalSimulation.$maxThreadsPerThreadgroup.withValue(384) {
+            let simRow = QWHal.makePSODiagnosticRow(name: "qw_probe", metallib: Self.hal.metallibName, pso: p)
+            XCTAssertEqual(simRow.effectiveMaxThreadsPerThreadgroup, min(p.maxTotalThreadsPerThreadgroup, 384))
+            XCTAssertTrue(QWHal.formatPSODiagnosticLine(simRow).contains("effMaxTPTG=\(simRow.effectiveMaxThreadsPerThreadgroup)"))
+            XCTAssertTrue(Self.hal.formatPSODiagnosticHeader().contains("maxTPTGCap=384"))
+        }
     }
 }

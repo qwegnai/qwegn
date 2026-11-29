@@ -33,13 +33,13 @@ public final class QWAttnPrefill {
     public static let padRows = 32
     public let geometry: QWModelGeometry
     private let hal: QWHal
-    private let pso: any MTLComputePipelineState
+    private let pso: (any MTLComputePipelineState)?
     public let kernelName: String
     public let threadsPerThreadgroup: Int
     public let tileRows: Int
     public var padRows: Int { tileRows }
 
-    public init(hal: QWHal, backend: Backend = .nax, geometry: QWModelGeometry) throws {
+    public init(hal: QWHal, backend: Backend = .nax, geometry: QWModelGeometry, enabled: Bool = true) throws {
         self.geometry = geometry
         self.hal = hal
         // NAX prefill swap validated against CPU goldens; Apple9 routes cleanly to scalar.
@@ -62,7 +62,7 @@ public final class QWAttnPrefill {
             self.threadsPerThreadgroup = 128
             self.tileRows = 64
         }
-        self.pso = try hal.pipeline(self.kernelName)
+        self.pso = enabled ? try hal.pipeline(self.kernelName) : nil
     }
 
     /// Encode one causal GQA prefill. q [S+32][12288] (Q‖gate interleaved),
@@ -81,6 +81,9 @@ public final class QWAttnPrefill {
               k.shape.elementCount == wantKV, v.shape.elementCount == wantKV,
               out.shape.elementCount == wantOut
         else { throw QWAttnError.badShape("S=\(S): inputs need \(wantQGate)/\(wantKV) f16 (+\(tileRows) pad rows), out \(wantOut)") }
+        guard let pso else {
+            throw QWAttnError.badShape("QWAttnPrefill disabled")
+        }
         enc.setComputePipelineState(pso)
         qgate.bind(enc, index: 0)
         k.bind(enc, index: 1)

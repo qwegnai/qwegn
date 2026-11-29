@@ -52,7 +52,7 @@ final class QWKVGeneralWriterTests: XCTestCase {
     private func runWriter(_ pso: any MTLComputePipelineState, hal: QWHal,
                             geometry: QWModelGeometry, T: Int,
                             startPos: Int = 0, pages: Int = 1,
-                            bindsQ8Mode: Bool = false) throws -> Pool {
+                            bindsQ8Mode: Bool = true) throws -> Pool {
         let rowElems = geometry.kvHeads * geometry.headDim
         let pageElems = QWKVCache.pageTokens * rowElems
         let sentinel: UInt16 = 0xBEEF
@@ -94,14 +94,13 @@ final class QWKVGeneralWriterTests: XCTestCase {
         enc.setBuffer(vBuf, offset: 0, index: 5)
         enc.setUInt32s(startPos, T, startIndex: 6)
         if bindsQ8Mode {
-            // The frozen writer declares buffer(8) = the q8 mode (0 = f16);
-            // an unbound read of it is not something to rely on.
-            let mode = try XCTUnwrap(hal.device.makeBuffer(length: 4, options: .storageModeShared))
-            mode.contents().bindMemory(to: UInt32.self, capacity: 1)[0] = 0
-            enc.setBuffer(mode, offset: 0, index: 8)
+            // Both qwg_kv_paged_write and qwg_kv_paged_write_general bind buffer(8) = q8mode (0 = f16).
+            var mode: UInt32 = 0
+            enc.setBytes(&mode, length: 4, index: 8)
         }
-        enc.dispatchThreadgroups(MTLSize(width: geometry.kvHeads, height: T, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: geometry.kvHeads, height: T, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                                        pipeline: pso)
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()

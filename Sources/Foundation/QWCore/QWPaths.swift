@@ -11,10 +11,24 @@ public enum QWPaths {
     }
 
     public static var modelsDirectoryURL: URL {
-        rootDirectoryURL.appendingPathComponent("models", isDirectory: true)
+        let env = ProcessInfo.processInfo.environment
+        if let override = env["QWG_MODELS_DIR"], !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: override.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath,
+                       isDirectory: true)
+        }
+        return rootDirectoryURL.appendingPathComponent("models", isDirectory: true)
     }
 
     public static var modelsDirectoryPath: String { modelsDirectoryURL.path }
+
+    /// Persisted Hugging Face `qwegnai` catalog cache (`~/.qwg/hub-catalog-cache.json`).
+    public static var hubCatalogCacheFileURL: URL {
+        let env = ProcessInfo.processInfo.environment
+        if let override = env["QWEGN_HUB_CATALOG_CACHE_PATH"], !override.isEmpty {
+            return URL(fileURLWithPath: override.expandingTildePath, isDirectory: false)
+        }
+        return rootDirectoryURL.appendingPathComponent("hub-catalog-cache.json", isDirectory: false)
+    }
 
     /// The Hugging Face hub cache the `hf` CLI writes to:
     /// `HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`.

@@ -227,7 +227,8 @@ final class QWAttnApple9MMATests: XCTestCase {
                                              offset: 0, shape: QWTensorShape([T * qH * hd], .f16))
 
                 let mmaSuffix = mode == .f16 ? "" : (mode == .q8 ? "_q8" : "_q4")
-                let mmaPSO = try hal.pipeline("qwg_attn_prefill_paged_mma_pair\(mmaSuffix)")
+                let hdTagPair = hd <= 128 ? "_hd128" : ""
+                let mmaPSO = try hal.pipeline("qwg_attn_prefill_paged_mma_pair\(hdTagPair)\(mmaSuffix)")
                 let outMMABuf = makeF16Buf(hal.device, [Float](repeating: 0, count: T * qH * hd))
                 let outMMATV = QWTensorValue(region: QWMRegion(buffer: outMMABuf, base: 0, length: outMMABuf.length),
                                              offset: 0, shape: QWTensorShape([T * qH * hd], .f16))
@@ -247,7 +248,7 @@ final class QWAttnApple9MMATests: XCTestCase {
                     enc.setBytes(&posU, length: 4, index: 6)
                     enc.setBytes(&tU, length: 4, index: 7)
                     enc.setBytes(&swU, length: 4, index: 8)
-                    enc.dispatchThreadgroups(MTLSize(width: kvH * ((T + 31) / 32), height: 1, depth: 1),
+                    enc.dispatchThreadgroups(MTLSize(width: kvH * ((T + 15) / 16), height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 64 * gqa, height: 1, depth: 1))
                 }
                 try runCmd(hal) { enc in
@@ -335,7 +336,7 @@ final class QWAttnApple9MMATests: XCTestCase {
                     listTV.bind(enc, index: 8)
                     cntTV.bind(enc, index: 9)
                     enc.setBytes(&strU, length: 4, index: 10)
-                    enc.dispatchThreadgroups(MTLSize(width: kvH * ((T + 31) / 32), height: 1, depth: 1),
+                    enc.dispatchThreadgroups(MTLSize(width: kvH * ((T + 15) / 16), height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 64 * gqa, height: 1, depth: 1))
                 }
                 let gotSp = readF16(outSpBuf, count: T * qH * hd)
@@ -344,8 +345,8 @@ final class QWAttnApple9MMATests: XCTestCase {
                 var maxSpErr: Float = 0
                 let attnScaleSp = 1.0 / Double(hd).squareRoot()
                 for t in 0..<T {
-                    let tile0 = (t / 32) * 32
-                    let kEndTile = pos + min(tile0 + 32, T)
+                    let tile0 = (t / 16) * 16
+                    let kEndTile = pos + min(tile0 + 16, T)
                     let complete = kEndTile >> 2
                     var keys = [Int]()
                     for b in selBlocks where Int(b) < complete {
@@ -474,7 +475,7 @@ final class QWAttnApple9MMATests: XCTestCase {
                     enc.setBuffer(kmBuf, offset: 0, index: 7); enc.setBuffer(vmBuf, offset: 0, index: 8)
                     outTV.bind(enc, index: 9)
                     enc.setBytes(&params, length: MemoryLayout<QWAttnSinkRel.MetalParams>.stride, index: 10)
-                    enc.dispatchThreadgroups(MTLSize(width: (T + 31) / 32, height: nKV, depth: 1),
+                    enc.dispatchThreadgroups(MTLSize(width: (T + 15) / 16, height: nKV, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 64 * (nH / nKV), height: 1, depth: 1))
                 }
                 let got = readBF16(outTV, count: T * nH * hd)
@@ -542,12 +543,24 @@ final class QWAttnApple9MMATests: XCTestCase {
                     enc.setBytes(&params, length: MemoryLayout<QWAttnSinkRel.MetalParams>.stride, index: 10)
                     blTV.bind(enc, index: 11); bcTV.bind(enc, index: 12)
                     enc.setBytes(&spMeta, length: 16, index: 13)
-                    enc.dispatchThreadgroups(MTLSize(width: spTiles, height: nKV, depth: 1),
+                    enc.dispatchThreadgroups(MTLSize(width: (T + 15) / 16, height: nKV, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 64 * (nH / nKV), height: 1, depth: 1))
                 }
                 let gotSp = readBF16(outSpTV, count: T * nH * hd)
                 let diffSp = zip(got, gotSp).map { abs($0 - $1) }.max() ?? 999
                 XCTAssertLessThan(diffSp, 1e-2, "sink_rel sparse dRel=\(dRel) \(mode) diff=\(diffSp)")
+
+                // Verify compact per-tile 32-row block lists also work with BM=16 dispatch
+                let outCompactTV = makeBF16TV(hal.device, [Float](repeating: 0, count: T * nH * hd), dims: [T, nH, hd])
+                try runCmd(hal) { enc in
+                    try op.encodePrefillSparse(enc, config: cfg, q: qTV, r: rTV, relProj: relTV,
+                                               sink: sinkTV, gate: gateTV, kv: kv, out: outCompactTV,
+                                               blockList: blTV, blockCount: bcTV, listStride: stride,
+                                               T: T, posOffset: posOff, perTileBlockList: true)
+                }
+                let gotCompact = readBF16(outCompactTV, count: T * nH * hd)
+                let diffCompact = zip(got, gotCompact).map { abs($0 - $1) }.max() ?? 999
+                XCTAssertLessThan(diffCompact, 1e-2, "sink_rel compact sparse dRel=\(dRel) \(mode) diff=\(diffCompact)")
 
                 // Also ensure encodePrefill/encodePrefillSparse succeed without error on current HAL
                 try runCmd(hal) { enc in

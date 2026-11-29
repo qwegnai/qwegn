@@ -4,7 +4,7 @@ import Foundation
 import Metal
 import QWCore
 import QWDecision
-import QWEngine
+@testable import QWEngine
 import XCTest
 
 final class QWDecisionPackEngineGeneralizationTests: XCTestCase {
@@ -245,5 +245,6 @@ final class QWDecisionPackEngineGeneralizationTests: XCTestCase {
         let pooledLogits = try XCTUnwrap(pooledOut.slotOutputs.first?.pooledLogits)
         XCTAssertEqual(pooledLogits.count, 2)
         XCTAssertTrue(pooledLogits.allSatisfy(\.isFinite))
+        XCTAssertEqual(pooledEngine.hal.postFreezeMissCount, 0, "missed: \(pooledEngine.hal.postFreezeMissedKeys)")
     }
 }

@@ -326,7 +326,7 @@ extension QWInkling2Forward {
             enc.dispatchThreadgroups(MTLSize(width: t, height: nbU, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         } else if let pDownNax = pCtrlDownNaxBatch, let pFgBlendNax = pCtrlFgBlendNaxBatch,
-                  hal.caps.isMetal4TensorCapable {
+                  hal.caps.supportsSimdgroupMMA {
             enc.setComputePipelineState(pDownNax)
             enc.setBuffer(session.ctrlPairBuf, offset: 0, index: 0)
             enc.setBuffer(down0.buffer, offset: 0, index: 1)

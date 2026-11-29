@@ -342,6 +342,7 @@ extension QWMLAAttnOperator {
             var dsaP = buildDSALatentPrepParams(
                 mlaW: mlaW, state: ls, kvMode: slot.kv.k.mode, pos0: slot.position, rows: 1, hasMRoPE: hasMRoPE
             )
+            guard let psoDSALatentPrep else { return }
             enc.setComputePipelineState(psoDSALatentPrep)
             latRow.bind(enc, index: 0)
             qAW.bind(enc, index: 1)
@@ -367,7 +368,7 @@ extension QWMLAAttnOperator {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-            if !effDense, effIdxHeads > 0, effIdxDim > 0 {
+            if !effDense, effIdxHeads > 0, effIdxDim > 0, let psoGateWeightsProj {
                 let ln1Row = ln1.slice(byteOffset: b * H * 2, count: H, dtype: .f16)
                 let idxWRow = idxWeightsScratch.slice(byteOffset: b * effIdxHeads * 4, count: effIdxHeads, dtype: .f32)
                 var gwP = LatentPrepParams(
@@ -469,6 +470,7 @@ extension QWMLAAttnOperator {
                 qChannels: UInt32(callQChannels), qFullStride: UInt32(callQFullStride),
                 mscale: ropeMscale, useHadamard: useFastHadamard ? 1 : 0, ropeFlags: ropeFlags
             )
+            guard let psoQRopeIdxPrep else { return }
             enc.setComputePipelineState(psoQRopeIdxPrep)
             qFullRow.bind(enc, index: 0)
             invFreqBuf.bind(enc, index: 1)
@@ -513,6 +515,7 @@ extension QWMLAAttnOperator {
                     enc.memoryBarrier(scope: .buffers)
                     enc.setComputePipelineState(effSplit.select)
                 } else {
+                    guard let psoIndexerScoreSelect else { return }
                     enc.setComputePipelineState(psoIndexerScoreSelect)
                 }
                 enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
@@ -531,7 +534,8 @@ extension QWMLAAttnOperator {
                 hasSink: mlaW.attnSink != nil ? 1 : 0, softmaxScale: softScale
             )
             let useSplit = (split != nil && kvCode <= 2)
-            enc.setComputePipelineState(useSplit ? split!.attend : psoDSASparseAttn)
+            guard let attendPSO = (useSplit ? split?.attend : psoDSASparseAttn) else { return }
+            enc.setComputePipelineState(attendPSO)
             qAbsRow.bind(enc, index: 0)
             slot.kv.k.pool.bindTo(enc, index: 1)
             slot.kv.v.pool.bindTo(enc, index: 2)
@@ -601,6 +605,7 @@ extension QWMLAAttnOperator {
                 gateStride: UInt32(resolvedGateStride), oGateOffset: UInt32(resolvedGateOffset),
                 hasVHA: mlaW.vhaMix != nil ? 1 : 0, hasOGate: gateCode
             )
+            guard let psoVHAGateRot else { return }
             enc.setComputePipelineState(psoVHAGateRot)
             yVhaScratch.bind(enc, index: 0)
             gateSrc.bind(enc, index: 1)
@@ -641,6 +646,7 @@ extension QWMLAAttnOperator {
                 ringMask: UInt32(ringCap - 1), rmsEps: geometry.rmsEps,
                 kNormEps: 1e-6, kvMode: Self.kvModeCode(slot.kv.k.mode)
             )
+            guard let psoLatentPrep else { return }
             enc.setComputePipelineState(psoLatentPrep)
             latRow.bind(enc, index: 0)
             ln1Row.bind(enc, index: 1)
@@ -660,17 +666,19 @@ extension QWMLAAttnOperator {
             enc.setBytes(&prepP, length: MemoryLayout<LatentPrepParams>.stride, index: 15)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(psoGateWeightsProj)
-            ln1Row.bind(enc, index: 0)
-            mlaW.wGateWeights.bind(enc, index: 1)
-            ls.gatePending.bind(enc, index: 2)
-            idxWRow.bind(enc, index: 3)
-            enc.setBytes(&prepP, length: MemoryLayout<LatentPrepParams>.stride, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (idxDim + idxHeads + 7) / 8, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            if let psoGateWeightsProj {
+                enc.memoryBarrier(scope: .buffers)
+                enc.setComputePipelineState(psoGateWeightsProj)
+                ln1Row.bind(enc, index: 0)
+                mlaW.wGateWeights.bind(enc, index: 1)
+                ls.gatePending.bind(enc, index: 2)
+                idxWRow.bind(enc, index: 3)
+                enc.setBytes(&prepP, length: MemoryLayout<LatentPrepParams>.stride, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: (idxDim + idxHeads + 7) / 8, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
             let numBlocks = ((slot.position + 1) / 4) - (slot.position / 4)
-            if numBlocks > 0, let ape = mlaW.ape {
+            if numBlocks > 0, let ape = mlaW.ape, let psoPoolKeys {
                 enc.memoryBarrier(scope: .buffers)
                 var sB = UInt32(slot.position / 4), nB = UInt32(numBlocks), dU = UInt32(idxDim), rM = UInt32(ringCap - 1)
                 enc.setComputePipelineState(psoPoolKeys)
@@ -732,10 +740,12 @@ extension QWMLAAttnOperator {
                 listRow.bind(enc, index: 4)
                 countRow.bind(enc, index: 5)
                 enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
-                enc.setComputePipelineState(psoIndexerScoreSelect)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                enc.memoryBarrier(scope: .buffers)
+                if let psoIndexerScoreSelect {
+                    enc.setComputePipelineState(psoIndexerScoreSelect)
+                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.memoryBarrier(scope: .buffers)
+                }
             }
             let qAbsRow = qAbsScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
             let uLatRow = uLatScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
@@ -744,6 +754,7 @@ extension QWMLAAttnOperator {
                 kvLoraRank: UInt32(kvLoraRank), topKPools: UInt32(topKPools), listStride: UInt32(listStride),
                 kvMode: Self.kvModeCode(slot.kv.k.mode)
             )
+            guard let psoSparseAttn else { return }
             enc.setComputePipelineState(psoSparseAttn)
             qAbsRow.bind(enc, index: 0)
             slot.kv.k.pool.bindTo(enc, index: 1)

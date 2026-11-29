@@ -1,0 +1,203 @@
+// QWGDNThreadgroupFallbackTests.swift — 0-ULP parity across clamped threadgroup sizes (128/256/512/1024).
+import XCTest
+import Metal
+import Foundation
+@testable import QWGDN
+import QWCore
+import QWHAL
+import QWAlloc
+
+final class QWGDNThreadgroupFallbackTests: XCTestCase {
+    private func makeHal() throws -> QWHal {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        return try QWHal(geometry: .qwen38_27b)
+    }
+
+    private func alloc<T>(_ region: QWSubAllocator, _ shape: QWTensorShape, _ values: [T]) throws -> QWTensorValue {
+        let tv = try region.allocate(shape)
+        values.withUnsafeBytes { raw in
+            _ = memcpy(tv.region.buffer.contents().advanced(by: tv.region.base + tv.offset),
+                       raw.baseAddress!, values.count * MemoryLayout<T>.stride)
+        }
+        return tv
+    }
+
+    private func bytes(of tv: QWTensorValue) -> Data {
+        let ptr = tv.region.buffer.contents().advanced(by: tv.region.base + tv.offset)
+        return Data(bytes: ptr, count: tv.bytes)
+    }
+
+    func testGDNDecodeAndReplayParityAcrossThreadgroupWidths() throws {
+        let hal = try makeHal()
+        let vh = 48, hd = 128, qkv = 10240, zCh = 6144
+        let yF16 = (0..<qkv).map { Float16(sin(Float($0) * 0.013) * 0.25) }
+        let zF16 = (0..<zCh).map { Float16(cos(Float($0) * 0.017) * 0.4) }
+        let wF16 = (0..<hd).map { Float16(0.8 + 0.2 * sin(Float($0) * 0.09)) }
+        let beta = (0..<vh).map { 0.15 + 0.6 * Float($0) / Float(vh) }
+        let glog = (0..<vh).map { -0.05 - 0.3 * Float($0 % 7) / 7.0 }
+        let s0 = (0..<(vh * hd * hd)).map { sin(Float($0) * 0.0031) * 0.1 }
+
+        let psoRec = try hal.pipeline("qwg_gdn_recurrent")
+        let psoRep = try hal.pipeline("qwg_gdn_replay_state")
+        let widths = [128, 256, 384, 512, 640, 896, 1024].filter { $0 <= min(psoRec.maxTotalThreadsPerThreadgroup, psoRep.maxTotalThreadsPerThreadgroup) }
+        XCTAssertTrue(widths.contains(128))
+
+        var recOutputs: [(Data, Data)] = []
+        var repStates: [Data] = []
+        for wCap in widths {
+            let dec = try QWGDNDecode(hal: hal)
+            let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 4 << 20, kv: 0, gdnStates: 16 << 20)
+            let act = arena.activationsRegion()
+            let stReg = arena.gdnRegion()
+
+            let yT = try alloc(act, QWTensorShape([qkv], .f16), yF16)
+            let zT = try alloc(act, QWTensorShape([zCh], .f16), zF16)
+            let wT = try alloc(act, QWTensorShape([hd], .f16), wF16)
+            let bT = try alloc(act, QWTensorShape([vh], .f32), beta)
+            let gT = try alloc(act, QWTensorShape([vh], .f32), glog)
+            let oT = try act.allocate(QWTensorShape([zCh], .f16))
+            let oScrT = try act.allocate(QWTensorShape([zCh], .f32))
+            let stRec = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stRep = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(wCap) {
+                try dec.encode(enc, y: yT, betas: bT, glog: gT, state: stRec, z: zT, w: wT, o: oT, oScratch: oScrT)
+                try dec.encodeStateReplay(enc, y: yT, betas: bT, glog: gT, state: stRep)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            recOutputs.append((bytes(of: oT), bytes(of: stRec)))
+            repStates.append(bytes(of: stRep))
+        }
+        for i in 1..<widths.count {
+            XCTAssertEqual(recOutputs[i].0, recOutputs[0].0, "recurrent output mismatch at width \(widths[i])")
+            XCTAssertEqual(recOutputs[i].1, recOutputs[0].1, "recurrent state mismatch at width \(widths[i])")
+            XCTAssertEqual(repStates[i], repStates[0], "replay state mismatch at width \(widths[i])")
+        }
+    }
+
+    func testGDNBatchRowsAndRollbackParityAcrossThreadgroupWidths() throws {
+        let hal = try makeHal()
+        let vh = 48, hd = 128, qkv = 10240, zCh = 6144, rows = 3
+        let yF16 = (0..<(rows * qkv)).map { Float16(sin(Float($0) * 0.011) * 0.25) }
+        let zF16 = (0..<(rows * zCh)).map { Float16(cos(Float($0) * 0.019) * 0.35) }
+        let wF16 = (0..<hd).map { Float16(0.9 + 0.1 * cos(Float($0) * 0.07)) }
+        let beta = (0..<(rows * vh)).map { 0.2 + 0.5 * Float($0 % vh) / Float(vh) }
+        let glog = (0..<(rows * vh)).map { -0.04 - 0.2 * Float($0 % 5) / 5.0 }
+        let s0 = (0..<(vh * hd * hd)).map { cos(Float($0) * 0.0029) * 0.1 }
+
+        let psoRows = try hal.pipeline("qwg_gdn_recurrent_rows")
+        let widths = [128, 256, 384, 512, 640, 896, 1024].filter { $0 <= psoRows.maxTotalThreadsPerThreadgroup }
+        var rowOuts: [(Data, Data, Data)] = []
+        var batchOuts: [(Data, Data)] = []
+        for wCap in widths {
+            let dec = try QWGDNDecode(hal: hal)
+            let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 8 << 20, kv: 0, gdnStates: 32 << 20)
+            let act = arena.activationsRegion()
+            let stReg = arena.gdnRegion()
+
+            let yT = try alloc(act, QWTensorShape([rows * qkv], .f16), yF16)
+            let zT = try alloc(act, QWTensorShape([rows * zCh], .f16), zF16)
+            let wT = try alloc(act, QWTensorShape([hd], .f16), wF16)
+            let bT = try alloc(act, QWTensorShape([rows * vh], .f32), beta)
+            let gT = try alloc(act, QWTensorShape([rows * vh], .f32), glog)
+            let oRows = try act.allocate(QWTensorShape([rows * zCh], .f16))
+            let innov = try act.allocate(QWTensorShape([rows * zCh], .f32))
+            let stIn = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stFwd = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stRolled = try act.allocate(QWTensorShape([vh * hd * hd], .f32))
+
+            let oBatch = try act.allocate(QWTensorShape([2 * zCh], .f16))
+            let stB0 = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stB1 = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(wCap) {
+                try dec.encodeRows(enc, y: yT, betas: bT, glog: gT, state: stIn, zBase: zT, w: wT,
+                                   o: oRows, innovation: innov, rows: rows, stateOut: stFwd)
+                enc.memoryBarrier(scope: .buffers)
+                try dec.encodeStateRollbackRows(enc, y: yT, innovation: innov, glog: gT,
+                                                state: stFwd, rows: rows, stateOut: stRolled)
+                try dec.encodeBatch(enc, y: yT, yStride: qkv, betas: bT, betasStride: vh,
+                                    glog: gT, glogStride: vh, states: [stB0, stB1],
+                                    z: zT, zStride: zCh, w: wT, o: oBatch, oStride: zCh)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            rowOuts.append((bytes(of: oRows), bytes(of: stFwd), bytes(of: stRolled)))
+            batchOuts.append((bytes(of: oBatch), bytes(of: stB1)))
+        }
+        for i in 1..<widths.count {
+            XCTAssertEqual(rowOuts[i].0, rowOuts[0].0, "rows out mismatch at \(widths[i])")
+            XCTAssertEqual(rowOuts[i].1, rowOuts[0].1, "rows state mismatch at \(widths[i])")
+            XCTAssertEqual(rowOuts[i].2, rowOuts[0].2, "rollback mismatch at \(widths[i])")
+            XCTAssertEqual(batchOuts[i].0, batchOuts[0].0, "batch out mismatch at \(widths[i])")
+            XCTAssertEqual(batchOuts[i].1, batchOuts[0].1, "batch state mismatch at \(widths[i])")
+        }
+    }
+
+    func testGDNF32ParityAcrossThreadgroupWidths() throws {
+        let hal = try makeHal()
+        let vh = 48, hd = 128, qkv = 10240, zCh = 6144, rows = 3
+        let yF32 = (0..<(rows * qkv)).map { sin(Float($0) * 0.011) * 0.25 }
+        let zF32 = (0..<(rows * zCh)).map { cos(Float($0) * 0.017) * 0.4 }
+        let wF32 = (0..<hd).map { Float(0.85 + 0.15 * sin(Float($0) * 0.07)) }
+        let beta = (0..<(rows * vh)).map { 0.15 + 0.6 * Float($0 % vh) / Float(vh) }
+        let glog = (0..<(rows * vh)).map { -0.05 - 0.25 * Float($0 % 7) / 7.0 }
+        let s0 = (0..<(vh * hd * hd)).map { sin(Float($0) * 0.0023) * 0.1 }
+
+        let psoRows = try hal.pipeline("qwg_gdn_recurrent_rows_f32")
+        let widths = [128, 256, 384, 512, 640, 896, 1024].filter { $0 <= psoRows.maxTotalThreadsPerThreadgroup }
+        var stepOuts: [(Data, Data)] = []
+        var rowsOuts: [(Data, Data)] = []
+        for wCap in widths {
+            let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 8 << 20, kv: 0, gdnStates: 48 << 20)
+            let act = arena.activationsRegion()
+            let stReg = arena.gdnRegion()
+
+            let yT = try alloc(act, QWTensorShape([rows * qkv], .f32), yF32)
+            let zT = try alloc(act, QWTensorShape([rows * zCh], .f32), zF32)
+            let wT = try alloc(act, QWTensorShape([hd], .f32), wF32)
+            let bT = try alloc(act, QWTensorShape([rows * vh], .f32), beta)
+            let gT = try alloc(act, QWTensorShape([rows * vh], .f32), glog)
+            let outSingle = try act.allocate(QWTensorShape([zCh], .f32))
+            let outMulti = try act.allocate(QWTensorShape([rows * zCh], .f32))
+            let stSingle = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stMulti = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stR0 = try stReg.allocate(QWTensorShape([vh, hd, hd], .f32))
+            let stR1 = try stReg.allocate(QWTensorShape([vh, hd, hd], .f32))
+            let stR2 = try stReg.allocate(QWTensorShape([vh, hd, hd], .f32))
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(wCap) {
+                try QWGDNF32.encodeRecurrentF32(
+                    enc, hal: hal,
+                    y: yT.slice(byteOffset: 0, count: qkv, dtype: .f32),
+                    betas: bT.slice(byteOffset: 0, count: vh, dtype: .f32),
+                    glog: gT.slice(byteOffset: 0, count: vh, dtype: .f32),
+                    state: stSingle,
+                    z: zT.slice(byteOffset: 0, count: zCh, dtype: .f32),
+                    normWeight: wT, out: outSingle)
+                try QWGDNF32.encodeRecurrentRowsF32(
+                    enc, hal: hal, y: yT, betas: bT, glog: gT,
+                    state: stMulti, stateRow0: stR0, stateRow1: stR1, stateRow2: stR2,
+                    z: zT, zStride: zCh, normWeight: wT, out: outMulti,
+                    rows: rows)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            stepOuts.append((bytes(of: outSingle), bytes(of: stSingle)))
+            rowsOuts.append((bytes(of: outMulti), bytes(of: stR2)))
+        }
+        for i in 1..<widths.count {
+            XCTAssertEqual(stepOuts[i].0, stepOuts[0].0, "f32 single out mismatch at \(widths[i])")
+            XCTAssertEqual(stepOuts[i].1, stepOuts[0].1, "f32 single state mismatch at \(widths[i])")
+            XCTAssertEqual(rowsOuts[i].0, rowsOuts[0].0, "f32 rows out mismatch at \(widths[i])")
+            XCTAssertEqual(rowsOuts[i].1, rowsOuts[0].1, "f32 rows state mismatch at \(widths[i])")
+        }
+    }
+}

@@ -456,6 +456,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
             onToken: nil, onStopToken: nil
         )
         XCTAssertEqual(afterGen.tokens, baselineGen.tokens)
+        XCTAssertEqual(runtime.hal.postFreezeMissCount, 0, "missed: \(runtime.hal.postFreezeMissedKeys)")
     }
 
     func testHyperStreamDecisionEvalValidationAndEmptyCandidateShortCircuit() throws {

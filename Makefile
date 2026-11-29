@@ -88,6 +88,7 @@ lint: ## Style, geometry, DAG, capability-seam, skill, and kernel-reachability g
 	@python3 Scripts/test_kernel_inventory.py
 	@./Scripts/build_metallib.sh >/dev/null
 	@python3 Scripts/check_metallib_target.py
+	@python3 Scripts/lint_metal_dispatches.py
 	@python3 Scripts/lint_kernels.py
 
 ci: ## The full pipeline: build, lint, test, CLI smoke

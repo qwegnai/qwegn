@@ -36,25 +36,39 @@ extension QWMLAAttnOperator {
             && (isF16 || quantOK)
         let absorbMMA = !absorbNAX && sparseAttnMMAEnabled && rows >= 16 && quantOK
             && nopeDim >= 32 && (nopeDim % 32 == 0) && kvLoraRank == 512
-        if let naxPSO, absorbNAX {
-            enc.setComputePipelineState(naxPSO)
-        } else {
-            enc.setComputePipelineState(absorbMMA ? (isSub2SHVQ ? psoAbsorbQMMASub2 : psoAbsorbQMMA)
-                                                  : (isSub2SHVQ ? psoAbsorbQSub2 : psoAbsorbQ))
-        }
+        let fallbackPSO: (any MTLComputePipelineState)? = isSub2SHVQ
+            ? (psoAbsorbQSub2 ?? (try? hal.pipeline("qwg_mla_absorb_q_sub2")))
+            : psoAbsorbQ
+        let mmaPSO: (any MTLComputePipelineState)? = isSub2SHVQ
+            ? (psoAbsorbQMMASub2 ?? (try? hal.pipeline("qwg_mla_absorb_q_mma_sub2")))
+            : psoAbsorbQMMA
+        let chosenPSO: (any MTLComputePipelineState)? = (absorbNAX && naxPSO != nil)
+            ? naxPSO
+            : (absorbMMA ? mmaPSO : fallbackPSO)
+        guard let pso = chosenPSO else { return false }
+        enc.setComputePipelineState(pso)
         mlaQFullScratch.bind(enc, index: 0)
         kvBProj.blocks.bind(enc, index: 1)
         qAbsScratch.bind(enc, index: 2)
         enc.setBytes(&absP, length: MemoryLayout<AbsorbParams>.stride, index: 3)
         if absorbNAX {
-            enc.dispatchThreadgroups(MTLSize(width: (kvLoraRank + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (kvLoraRank + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pso
+            )
         } else if absorbMMA {
-            enc.dispatchThreadgroups(MTLSize(width: qHeads, height: (rows + 31) / 32, depth: kvLoraRank / 128),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads, height: (rows + 31) / 32, depth: kvLoraRank / 128),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pso
+            )
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: qHeads, height: mTiles, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads, height: mTiles, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: pso.clampedPowerOfTwoThreads(512, unit: 128), height: 1, depth: 1),
+                pipeline: pso
+            )
         }
         return absorbNAX || absorbMMA
     }
@@ -75,25 +89,39 @@ extension QWMLAAttnOperator {
             && vHeadDim >= 32 && (skipFwht ? (vHeadDim % 4 == 0) : (vHeadDim % 32 == 0))
             && (isF16 || quantOK)
         let projUVMMA = !projUVNAX && absorbMMA && !isF16 && vHeadDim >= 128 && (vHeadDim % 128) == 0 && vHeadDim <= 256
-        if let naxPSO, projUVNAX {
-            enc.setComputePipelineState(naxPSO)
-        } else {
-            enc.setComputePipelineState(projUVMMA ? (isSub2SHVQ ? psoProjUVMMASub2 : psoProjUVMMA)
-                                                  : (isSub2SHVQ ? psoProjUVSub2 : psoProjUV))
-        }
+        let projFallbackPSO: (any MTLComputePipelineState)? = isSub2SHVQ
+            ? (psoProjUVSub2 ?? (try? hal.pipeline("qwg_mla_proj_uv_sub2")))
+            : psoProjUV
+        let projMMAPSO: (any MTLComputePipelineState)? = isSub2SHVQ
+            ? (psoProjUVMMASub2 ?? (try? hal.pipeline("qwg_mla_proj_uv_mma_sub2")))
+            : psoProjUVMMA
+        let chosenProjPSO: (any MTLComputePipelineState)? = (projUVNAX && naxPSO != nil)
+            ? naxPSO
+            : (projUVMMA ? projMMAPSO : projFallbackPSO)
+        guard let projPSO = chosenProjPSO else { return }
+        enc.setComputePipelineState(projPSO)
         uLatScratch.bind(enc, index: 0)
         kvBProj.blocks.bind(enc, index: 1)
         dst.bind(enc, index: 2)
         enc.setBytes(&absP, length: MemoryLayout<AbsorbParams>.stride, index: 3)
         if projUVNAX {
-            enc.dispatchThreadgroups(MTLSize(width: (vHeadDim + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (vHeadDim + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: projPSO
+            )
         } else if projUVMMA {
-            enc.dispatchThreadgroups(MTLSize(width: qHeads, height: (rows + 31) / 32, depth: vHeadDim / 128),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads, height: (rows + 31) / 32, depth: vHeadDim / 128),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: projPSO
+            )
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: qHeads, height: mTiles, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads, height: mTiles, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: projPSO
+            )
         }
     }
 
@@ -266,6 +294,7 @@ extension QWMLAAttnOperator {
             kvMode: Self.kvModeCode(kv.k.mode)
         )
 
+        guard let psoLatentPrep else { return }
         enc.setComputePipelineState(psoLatentPrep)
         mlaLatentScratch.bind(enc, index: 0)
         ln1.bind(enc, index: 1)
@@ -286,20 +315,22 @@ extension QWMLAAttnOperator {
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        QWCoarsePoolIndex.barrierIfConcurrent(enc)
-        enc.setComputePipelineState(psoGateWeightsProj)
-        ln1.bind(enc, index: 0)
-        mlaW.wGateWeights.bind(enc, index: 1)
-        ls.gatePending.bind(enc, index: 2)
-        idxWeightsScratch.bind(enc, index: 3)
-        enc.setBytes(&prepP, length: MemoryLayout<LatentPrepParams>.stride, index: 4)
-        enc.dispatchThreadgroups(MTLSize(width: (idxDim + idxHeads + 7) / 8, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if let psoGateWeightsProj {
+            QWCoarsePoolIndex.barrierIfConcurrent(enc)
+            enc.setComputePipelineState(psoGateWeightsProj)
+            ln1.bind(enc, index: 0)
+            mlaW.wGateWeights.bind(enc, index: 1)
+            ls.gatePending.bind(enc, index: 2)
+            idxWeightsScratch.bind(enc, index: 3)
+            enc.setBytes(&prepP, length: MemoryLayout<LatentPrepParams>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (idxDim + idxHeads + 7) / 8, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
 
         let startBlock = pos0 / 4
         let endBlock = (pos0 + rows) / 4
         let numBlocks = endBlock - startBlock
-        if numBlocks > 0, let ape = mlaW.ape {
+        if numBlocks > 0, let ape = mlaW.ape, let psoPoolKeys {
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
             var sB = UInt32(startBlock)
             var nB = UInt32(numBlocks)
@@ -400,10 +431,13 @@ extension QWMLAAttnOperator {
             && kvLoraRank == 512 && qHeads % 16 == 0
         let split = (sparseAttnMMAEnabled && !useMMA && attnP.kvMode <= 2 && rows <= Self.splitMaxRows
             && qHeads % 16 == 0) ? psoSparseAttnSplit : nil
-        let useH32 = split == nil && useMMA && qHeads % 32 == 0 && psoSparseAttnNAXH32 != nil
+        let useH32 = split == nil && useMMA && qHeads % 32 == 0
+            && (psoSparseAttnNAXH32?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 256
         let naxPSO = useH32 ? psoSparseAttnNAXH32 : psoSparseAttnNAX
+        let fallbackSparsePSO = useMMA ? (naxPSO ?? psoSparseAttnMMA) : psoSparseAttn
+        guard let activeAttnPSO = split?.attend ?? fallbackSparsePSO else { return }
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
-        enc.setComputePipelineState(split?.attend ?? (useMMA ? (naxPSO ?? psoSparseAttnMMA) : psoSparseAttn))
+        enc.setComputePipelineState(activeAttnPSO)
         qAbsScratch.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
         kv.v.pool.bindTo(enc, index: 2)
@@ -414,8 +448,11 @@ extension QWMLAAttnOperator {
         enc.setBytes(&attnP, length: MemoryLayout<SparseAttnParams>.stride, index: 7)
         if let split {
             partMLScratch.bind(enc, index: 8)
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: split.attend
+            )
             var nSplitU = UInt32(attnSplits)
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
             enc.setComputePipelineState(split.combine)
@@ -424,18 +461,27 @@ extension QWMLAAttnOperator {
             uLatScratch.bind(enc, index: 2)
             enc.setBytes(&attnP, length: MemoryLayout<SparseAttnParams>.stride, index: 3)
             enc.setBytes(&nSplitU, length: 4, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: rows * qHeads, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows * qHeads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: split.combine
+            )
         } else if useMMA {
             let gridSize = useH32
                 ? MTLSize(width: qHeads / 32, height: rows, depth: 1)
                 : MTLSize(width: rows, height: qHeads / 16, depth: 1)
             let tgThreads = useH32 ? 256 : 128
-            enc.dispatchThreadgroups(gridSize,
-                                     threadsPerThreadgroup: MTLSize(width: tgThreads, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                gridSize,
+                threadsPerThreadgroup: MTLSize(width: tgThreads, height: 1, depth: 1),
+                pipeline: activeAttnPSO
+            )
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: qHeads * rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: qHeads * rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: activeAttnPSO
+            )
         }
 
         QWCoarsePoolIndex.barrierIfConcurrent(enc)

@@ -194,6 +194,14 @@ public final class QWAttnDecode {
             psoSharedPrefixByRows = [:]
             psoSharedCombine = nil
         }
+        let requiredPSOs = [self.psoDecode, self.psoDecodeSparse] + Array(self.psoSharedPrefixByRows.values)
+        for pso in requiredPSOs {
+            let limit = pso.effectiveMaxThreadsPerThreadgroup
+            guard self.threadsPerGroup <= limit else {
+                throw QWAttnDecodeError.badShape(
+                    "decode threadsPerGroup \(self.threadsPerGroup) (gqaRatio \(gqa)) exceeds pipeline limit \(limit)")
+            }
+        }
     }
 
     /// Partials region bytes for `splits` (all 24 heads × maxSplits slots —
@@ -310,6 +318,10 @@ public final class QWAttnDecode {
             throw QWAttnDecodeError.badShape("view mode \(kv.k.mode) != pipeline mode \(kvMode)")
         }
 
+        guard threadsPerGroup <= psoDecode.effectiveMaxThreadsPerThreadgroup else {
+            throw QWAttnDecodeError.badShape(
+                "decode threadsPerGroup \(threadsPerGroup) exceeds pipeline limit \(psoDecode.effectiveMaxThreadsPerThreadgroup)")
+        }
         enc.setComputePipelineState(psoDecode)
         qgate.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)          // pool extent (buffer, base)
@@ -327,9 +339,11 @@ public final class QWAttnDecode {
         }
         // v3 shape: one workgroup = ONE kv-head's six q-heads (192 lanes =
         // 6 simdgroups) — the spec's head fusion. Grid = 4 × splits.
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
+            pipeline: psoDecode
+        )
 
         if !isGeneral || splits > 1 {
             enc.setComputePipelineState(psoCombine)
@@ -337,9 +351,11 @@ public final class QWAttnDecode {
             out.bind(enc, index: 1)
             enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
             enc.setBytes(&sU, length: 4, index: 3)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: geometry.qHeads, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: psoCombine
+            )
         }
     }
 
@@ -369,6 +385,10 @@ public final class QWAttnDecode {
         else { throw QWAttnDecodeError.badShape("page table too short for C=\(C)") }
 
         var cU = UInt32(C), sU = UInt32(splits), strideU = UInt32(listStride)
+        guard threadsPerGroup <= psoDecodeSparse.effectiveMaxThreadsPerThreadgroup else {
+            throw QWAttnDecodeError.badShape(
+                "sparse decode threadsPerGroup \(threadsPerGroup) exceeds pipeline limit \(psoDecodeSparse.effectiveMaxThreadsPerThreadgroup)")
+        }
         enc.setComputePipelineState(psoDecodeSparse)
         qgate.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
@@ -384,9 +404,11 @@ public final class QWAttnDecode {
         blockList.bind(enc, index: 11)
         blockCount.bind(enc, index: 12)
         enc.setBytes(&strideU, length: 4, index: 13)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
+            pipeline: psoDecodeSparse
+        )
 
         if splits > 1 {
             enc.setComputePipelineState(psoCombine)
@@ -394,9 +416,11 @@ public final class QWAttnDecode {
             out.bind(enc, index: 1)
             enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
             enc.setBytes(&sU, length: 4, index: 3)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: geometry.qHeads, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: psoCombine
+            )
         }
     }
 
@@ -429,7 +453,12 @@ public final class QWAttnDecode {
         else { throw QWAttnDecodeError.badShape("page table too short for sparseBatched cBase=\(cBase) T=\(T)") }
 
         var cU = UInt32(cBase), sU = UInt32(splits), strideU = UInt32(listStride), writeU = UInt32(writeKV ? 1 : 0)
-        enc.setComputePipelineState(try decodeSparseBatchedPipeline())
+        let sparseBatchedPSO = try decodeSparseBatchedPipeline()
+        guard threadsPerGroup <= sparseBatchedPSO.effectiveMaxThreadsPerThreadgroup else {
+            throw QWAttnDecodeError.badShape(
+                "decode threadsPerGroup \(threadsPerGroup) exceeds sparseBatched pipeline limit \(sparseBatchedPSO.effectiveMaxThreadsPerThreadgroup)")
+        }
+        enc.setComputePipelineState(sparseBatchedPSO)
         qgate.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
         kv.v.pool.bindTo(enc, index: 2)
@@ -445,20 +474,25 @@ public final class QWAttnDecode {
         blockCount.bind(enc, index: 12)
         enc.setBytes(&strideU, length: 4, index: 13)
         enc.setBytes(&writeU, length: 4, index: 14)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: T),
-            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
+            pipeline: sparseBatchedPSO
+        )
 
         if splits > 1 {
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(try combineBatchedPipeline())
+            let combPSO = try combineBatchedPipeline()
+            enc.setComputePipelineState(combPSO)
             qgate.bind(enc, index: 0)
             out.bind(enc, index: 1)
             enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
             enc.setBytes(&sU, length: 4, index: 3)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: geometry.qHeads, height: T, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: combPSO
+            )
         }
     }
 
@@ -559,14 +593,20 @@ public final class QWAttnDecode {
             throw QWAttnDecodeError.badShape("view mode \(kv.k.mode) != pipeline mode \(kvMode)")
         }
 
+        let activeDecodePSO: any MTLComputePipelineState
         if sharedPrefix {
             guard let psoSharedPrefix = psoSharedPrefixByRows[T] else {
                 throw QWAttnDecodeError.badShape("shared prefix pipeline absent")
             }
-            enc.setComputePipelineState(psoSharedPrefix)
+            activeDecodePSO = psoSharedPrefix
         } else {
-            enc.setComputePipelineState(try decodeBatchedPipeline())
+            activeDecodePSO = try decodeBatchedPipeline()
         }
+        guard threadsPerGroup <= activeDecodePSO.effectiveMaxThreadsPerThreadgroup else {
+            throw QWAttnDecodeError.badShape(
+                "decode threadsPerGroup \(threadsPerGroup) exceeds batched pipeline limit \(activeDecodePSO.effectiveMaxThreadsPerThreadgroup)")
+        }
+        enc.setComputePipelineState(activeDecodePSO)
         qgate.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
         kv.v.pool.bindTo(enc, index: 2)
@@ -580,25 +620,31 @@ public final class QWAttnDecode {
         if sharedPrefix && isGeneral {
             enc.setBytes(&swU, length: 4, index: 10)
         }
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: sharedPrefix ? 1 : T),
-            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
+            pipeline: activeDecodePSO
+        )
 
+        let activeCombinePSO: any MTLComputePipelineState
         if sharedPrefix {
             guard let psoSharedCombine else { throw QWAttnDecodeError.badShape("shared combine pipeline absent") }
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(psoSharedCombine)
+            activeCombinePSO = psoSharedCombine
         } else {
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(try combineBatchedPipeline())
+            activeCombinePSO = try combineBatchedPipeline()
         }
+        enc.setComputePipelineState(activeCombinePSO)
         qgate.bind(enc, index: 0)
         out.bind(enc, index: 1)
         enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
         enc.setBytes(&sU, length: 4, index: 3)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.qHeads, height: T, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: activeCombinePSO
+        )
     }
 }
 

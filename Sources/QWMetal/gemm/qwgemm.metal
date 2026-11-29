@@ -78,8 +78,6 @@ kernel void qwg_gemv_q4g_v4(device const Block_HQ4_G32* blocks [[buffer(0)]],
 }
 
 // ── qwg_gemv_q4g_v4_h16 / _dual — f16 store (+ optional f32 store) GEMV ───
-constant bool store32 [[function_constant(0)]];
-
 template <bool store32Val>
 static inline void qwg_gemv_q4g_v4_h16_body(device const Block_HQ4_G32* blocks,
                                             device const half* x,

@@ -129,7 +129,10 @@ public enum QWServerConfigurationResolver {
                 modelDescriptor = nil
                 modelDefaults = nil
             } else {
-                let assets = try QWModelRuntimeAssets.load(packPath: resolvedPack)
+                let assets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(
+                    packPath: resolvedPack,
+                    validateChatTemplate: true
+                )
                 modelDescriptor = assets.descriptor
                 modelDefaults = assets.generationDefaults
             }

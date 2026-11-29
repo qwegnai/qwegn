@@ -96,6 +96,15 @@ public enum QWGemmAQ {
         return isSHVQ ? "qwg_gemm_shvq\(bits)_g\(group)_f32_bm" : "qwg_gemm_aq\(bits)_g\(group)_f32_bm"
     }
 
+    public static func f32BM32KernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {
+        if isSHVQ {
+            guard bits == 4, group == 32 || group == 64 else { return nil }
+            return "qwg_gemm_shvq4_g\(group)_f32_bm32"
+        }
+        guard (bits == 4 && (group == 32 || group == 64)) || (bits == 8 && group == 32) else { return nil }
+        return "qwg_gemm_aq\(bits)_g\(group)_f32_bm32"
+    }
+
     public static func f32V4KernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {
         guard isSupported(bits: bits, group: group, isSHVQ: isSHVQ) else { return nil }
         return isSHVQ ? "qwg_gemv_shvq\(bits)_g\(group)_f32_v4" : "qwg_gemv_aq\(bits)_g\(group)_f32_v4"
@@ -557,8 +566,8 @@ extension QWGemm {
             : QWGemmAQ.swigluGemmKernelName(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ, useNAX: useNAX)
     }
 
-    public static func supportsDenseSwiGLUNax(_ weight: QWWeightView) -> Bool {
-        denseSwiGLUNaxKernelName(for: weight) != nil
+    public static func supportsDenseSwiGLUNax(_ weight: QWWeightView, useNAX: Bool = true) -> Bool {
+        denseSwiGLUNaxKernelName(for: weight, useNAX: useNAX) != nil
     }
 
     /// Fused dense gate_up + SwiGLU + FWHT-32 emitting rotated FP16 directly into `out16`.
@@ -589,9 +598,9 @@ extension QWGemm {
         while r0 < rows {
             let r = min(chunk, rows - r0)
             let use64 = useNAX && r <= 16 && (intermediate & 63) == 0
-            let bm = r <= 16 ? 16 : (r <= 32 ? 32 : 64)
+            let bm = r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64)
             let bn = use64 ? 64 : 32
-            let modeBits = r <= 16 ? 0x2000_0000 : (r <= 32 ? 0x4000_0000 : 0)
+            let modeBits = r <= 16 ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
                 out16.slice(byteOffset: r0 * ys * 2, count: r * ys).bind(enc, index: 2)

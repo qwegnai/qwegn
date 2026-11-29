@@ -80,23 +80,23 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     public let blockCountScratch: QWTensorValue
 
     internal let hal: QWHal
-    internal let psoLatentPrep: any MTLComputePipelineState
-    internal let psoDSALatentPrep: any MTLComputePipelineState
-    internal let psoPoolKeys: any MTLComputePipelineState
-    internal let psoGateWeightsProj: any MTLComputePipelineState
-    internal let psoQRopeIdxPrep: any MTLComputePipelineState
-    internal let psoIndexerScoreSelect: any MTLComputePipelineState
-    internal let psoFlashIndexerSelectHeads: any MTLComputePipelineState
+    internal let psoLatentPrep: (any MTLComputePipelineState)?
+    internal let psoDSALatentPrep: (any MTLComputePipelineState)?
+    internal let psoPoolKeys: (any MTLComputePipelineState)?
+    internal let psoGateWeightsProj: (any MTLComputePipelineState)?
+    internal let psoQRopeIdxPrep: (any MTLComputePipelineState)?
+    internal let psoIndexerScoreSelect: (any MTLComputePipelineState)?
+    internal let psoFlashIndexerSelectHeads: (any MTLComputePipelineState)?
     internal let psoAbsorbQ: any MTLComputePipelineState
-    internal let psoAbsorbQSub2: any MTLComputePipelineState
+    internal let psoAbsorbQSub2: (any MTLComputePipelineState)?
     internal let psoAbsorbQMMA: any MTLComputePipelineState
-    internal let psoAbsorbQMMASub2: any MTLComputePipelineState
+    internal let psoAbsorbQMMASub2: (any MTLComputePipelineState)?
     internal let psoAbsorbQNAX: (any MTLComputePipelineState)?
     internal let psoAbsorbQNAXSub2: (any MTLComputePipelineState)?
-    internal let psoSparseAttn: any MTLComputePipelineState
-    internal let psoSparseAttnMMA: any MTLComputePipelineState
-    internal let psoDSASparseAttn: any MTLComputePipelineState
-    internal let psoDSASparseAttnMMA: any MTLComputePipelineState
+    internal let psoSparseAttn: (any MTLComputePipelineState)?
+    internal let psoSparseAttnMMA: (any MTLComputePipelineState)?
+    internal let psoDSASparseAttn: (any MTLComputePipelineState)?
+    internal let psoDSASparseAttnMMA: (any MTLComputePipelineState)?
     internal let psoIndexerSplit: (score: any MTLComputePipelineState, select: any MTLComputePipelineState)?
     internal let psoSparseAttnNAX: (any MTLComputePipelineState)?
     internal let psoDSASparseAttnNAX: (any MTLComputePipelineState)?
@@ -115,12 +115,12 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     public var flashIndexerEnabled = ProcessInfo.processInfo.environment["QW_MLA_FLASHINDEXER"] != "0"
     public var emeansCoarseEnabled: Bool
     internal let psoProjUV: any MTLComputePipelineState
-    internal let psoProjUVSub2: any MTLComputePipelineState
+    internal let psoProjUVSub2: (any MTLComputePipelineState)?
     internal let psoProjUVMMA: any MTLComputePipelineState
-    internal let psoProjUVMMASub2: any MTLComputePipelineState
+    internal let psoProjUVMMASub2: (any MTLComputePipelineState)?
     internal let psoProjUVNAX: (any MTLComputePipelineState)?
     internal let psoProjUVNAXSub2: (any MTLComputePipelineState)?
-    internal let psoVHAGateRot: any MTLComputePipelineState
+    internal let psoVHAGateRot: (any MTLComputePipelineState)?
     internal let psoHeadGateProj: any MTLComputePipelineState
     internal let coarsePipeline: QWCoarseSelectionPipeline?
     private var emptyClusteredMacros: [Int]
@@ -230,7 +230,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                                      softmaxScaleOverride: Float? = nil,
                                      denseOnly: Bool = false,
                                      oGateInQKV: Bool = false,
-                                     mtpDenseOnly: Bool = false) throws -> QWMLAAttnOperator? {
+                                     mtpDenseOnly: Bool = false,
+                                     hasSub2KVBL: Bool = true) throws -> QWMLAAttnOperator? {
         let hasMLA = geometry.usesAnyMLA && !attnLayers.isEmpty
         guard hasMLA else { return nil }
         return try QWMLAAttnOperator(
@@ -246,7 +247,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             softmaxScaleOverride: softmaxScaleOverride,
             denseOnly: denseOnly,
             oGateInQKV: oGateInQKV,
-            mtpDenseOnly: mtpDenseOnly
+            mtpDenseOnly: mtpDenseOnly,
+            hasSub2KVBL: hasSub2KVBL
         )
     }
 
@@ -262,7 +264,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 softmaxScaleOverride: Float? = nil,
                 denseOnly: Bool = false,
                 oGateInQKV: Bool = false,
-                mtpDenseOnly: Bool = false) throws {
+                mtpDenseOnly: Bool = false,
+                hasSub2KVBL: Bool = true) throws {
         self.hal = hal
         self.geometry = geometry
         self.alphaQ = alphaQ
@@ -425,49 +428,50 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         while rc < self.maxPrefillChunk * 2 { rc <<= 1 }
         self.ringCap = rc
 
-        self.psoLatentPrep = try hal.pipeline("qwg_mla_latent_prep")
-        self.psoDSALatentPrep = try hal.pipeline("qwg_mla_dsa_latent_prep")
-        self.psoPoolKeys = try hal.pipeline("qwg_mla_pool_keys")
-        self.psoGateWeightsProj = try hal.pipeline("qwg_mla_gate_weights_proj")
-        self.psoQRopeIdxPrep = try hal.pipeline("qwg_mla_q_rope_idx_prep")
-        self.psoIndexerScoreSelect = try hal.pipeline("qwg_mla_indexer_score_select")
-        self.psoFlashIndexerSelectHeads = try hal.pipeline("qwg_mla_flashindexer_select_heads")
+        self.psoLatentPrep = !dsa ? try hal.pipeline("qwg_mla_latent_prep") : nil
+        self.psoDSALatentPrep = dsa ? try hal.pipeline("qwg_mla_dsa_latent_prep") : nil
+        self.psoPoolKeys = self.hasIndexer ? try hal.pipeline("qwg_mla_pool_keys") : nil
+        self.psoGateWeightsProj = self.hasIndexer ? try hal.pipeline("qwg_mla_gate_weights_proj") : nil
+        self.psoQRopeIdxPrep = dsa ? try hal.pipeline("qwg_mla_q_rope_idx_prep") : nil
+        self.psoIndexerScoreSelect = self.hasIndexer ? try hal.pipeline("qwg_mla_indexer_score_select") : nil
+        self.psoFlashIndexerSelectHeads = self.hasIndexer ? try hal.pipeline("qwg_mla_flashindexer_select_heads") : nil
         self.psoAbsorbQ = try hal.pipeline("qwg_mla_absorb_q")
-        self.psoAbsorbQSub2 = try hal.pipeline("qwg_mla_absorb_q_sub2")
+        self.psoAbsorbQSub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_absorb_q_sub2") : nil
         self.psoAbsorbQMMA = try hal.pipeline("qwg_mla_absorb_q_mma")
-        self.psoAbsorbQMMASub2 = try hal.pipeline("qwg_mla_absorb_q_mma_sub2")
+        self.psoAbsorbQMMASub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_absorb_q_mma_sub2") : nil
         let naxOK = hal.caps.isMetal4TensorCapable
             && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
         self.psoAbsorbQNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_mla_absorb_q_nax") : nil
-        self.psoAbsorbQNAXSub2 = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_mla_absorb_q_nax_sub2") : nil
-        self.psoSparseAttn = try hal.pipeline("qwg_mla_sparse_attn")
-        self.psoSparseAttnMMA = try hal.pipeline("qwg_mla_sparse_attn_mma")
-        self.psoDSASparseAttn = try hal.pipeline("qwg_mla_dsa_sparse_attn")
-        self.psoDSASparseAttnMMA = try hal.pipeline("qwg_mla_dsa_sparse_attn_mma")
+        self.psoAbsorbQNAXSub2 = (hasSub2KVBL && hal.caps.isMetal4TensorCapable) ? try hal.pipeline("qwg_mla_absorb_q_nax_sub2") : nil
+        self.psoSparseAttn = !dsa ? try hal.pipeline("qwg_mla_sparse_attn") : nil
+        self.psoSparseAttnMMA = !dsa ? try hal.pipeline("qwg_mla_sparse_attn_mma") : nil
+        self.psoDSASparseAttn = dsa ? try hal.pipeline("qwg_mla_dsa_sparse_attn") : nil
+        self.psoDSASparseAttnMMA = dsa ? try hal.pipeline("qwg_mla_dsa_sparse_attn_mma") : nil
         self.psoIndexerSplit = self.hasIndexer && (self.idxHeads == 32 || self.idxHeads == 64) && self.idxDim == 128
             && ProcessInfo.processInfo.environment["QW_MLA_IDX_SPLIT"] != "0"
             ? (try hal.pipeline("qwg_mla_indexer_score_mma"), try hal.pipeline("qwg_mla_indexer_select")) : nil
-        self.psoSparseAttnNAX = naxOK ? try hal.pipeline("qwg_mla_sparse_attn_nax") : nil
-        self.psoDSASparseAttnNAX = naxOK ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax") : nil
-        self.psoDSASparseAttnNAXH32 = naxOK ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h32") : nil
-        self.psoDSASparseAttnNAXH64 = naxOK ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h64") : nil
-        self.psoSparseAttnNAXH32 = naxOK ? try hal.pipeline("qwg_mla_sparse_attn_nax_h32") : nil
+        self.psoSparseAttnNAX = (!dsa && naxOK) ? try hal.pipeline("qwg_mla_sparse_attn_nax") : nil
+        self.psoDSASparseAttnNAX = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax") : nil
+        self.psoDSASparseAttnNAXH32 = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h32") : nil
+        self.psoDSASparseAttnNAXH64 = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h64") : nil
+        self.psoSparseAttnNAXH32 = (!dsa && naxOK) ? try hal.pipeline("qwg_mla_sparse_attn_nax_h32") : nil
         let splits = Int(ProcessInfo.processInfo.environment["QW_MLA_ATTN_SPLIT"] ?? "") ?? 16
         let splitOK = hal.caps.supportsSimdgroupMMA
             && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
         self.attnSplits = (splitOK && self.kvLoraRank == 512) ? max(0, min(64, splits)) : 0
         let splitKind = naxOK ? "nax" : "mma"
-        self.psoSparseAttnSplit = self.attnSplits > 1
+        self.psoSparseAttnSplit = (!dsa && self.attnSplits > 1)
             ? (try hal.pipeline("qwg_mla_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_sparse_attn_combine")) : nil
-        self.psoDSASparseAttnSplit = self.attnSplits > 1
+        self.psoDSASparseAttnSplit = (dsa && self.attnSplits > 1)
             ? (try hal.pipeline("qwg_mla_dsa_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_dsa_sparse_attn_combine")) : nil
         self.psoProjUV = try hal.pipeline("qwg_mla_proj_uv")
-        self.psoProjUVSub2 = try hal.pipeline("qwg_mla_proj_uv_sub2")
+        self.psoProjUVSub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_proj_uv_sub2") : nil
         self.psoProjUVMMA = try hal.pipeline("qwg_mla_proj_uv_mma")
-        self.psoProjUVMMASub2 = try hal.pipeline("qwg_mla_proj_uv_mma_sub2")
+        self.psoProjUVMMASub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_proj_uv_mma_sub2") : nil
         self.psoProjUVNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_mla_proj_uv_nax") : nil
-        self.psoProjUVNAXSub2 = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_mla_proj_uv_nax_sub2") : nil
-        self.psoVHAGateRot = try hal.pipeline("qwg_mla_vha_gate_rot")
+        self.psoProjUVNAXSub2 = (hasSub2KVBL && hal.caps.isMetal4TensorCapable) ? try hal.pipeline("qwg_mla_proj_uv_nax_sub2") : nil
+        let yVhaNeeded = dsa || self.outputGateMode != .none || geometry.attnOutputGate || (mla?.useVHA == true) || oGateInQKV
+        self.psoVHAGateRot = yVhaNeeded ? try hal.pipeline("qwg_mla_vha_gate_rot") : nil
         self.psoHeadGateProj = try hal.pipeline("qwg_mla_head_gate_proj")
 
         let coarseMinCtx = dsa ? 16_384 : 32_768
@@ -525,7 +529,6 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         let flashWSelOff = reserve(hasFlashScratch ? maxT * Self.flashIndexerSelHeads * 4 : 0)
         let qAbsOff = reserve(maxT * self.qHeads * self.kvLoraRank * 2)
         let uLatOff = reserve(maxT * self.qHeads * self.kvLoraRank * 2)
-        let yVhaNeeded = dsa || self.outputGateMode != .none || geometry.attnOutputGate || (mla?.useVHA == true) || oGateInQKV
         let yVhaOff = reserve(yVhaNeeded ? maxT * self.qHeads * self.vHeadDim * 2 : 0)
         let oGateCols = self.outputGateMode == .headWiseFromHidden
             ? self.qHeads
@@ -556,22 +559,32 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             throw QWAllocError.outOfSpace(region: "mla-cache", asked: totalBytes, free: 0)
         }
         buf.label = "mla-cache"
-        let bufPtr = buf.contents()
-        memset(bufPtr, 0, totalBytes)
-        invFreqArr.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            if let src = raw.baseAddress, !raw.isEmpty {
-                bufPtr.advanced(by: invFreqOff).copyMemory(from: src, byteCount: raw.count)
-            }
+        var gpuZeroed = false
+        if let cb = hal.queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() {
+            blit.fill(buffer: buf, range: 0..<totalBytes, value: 0)
+            blit.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            gpuZeroed = (cb.status == .completed)
         }
-        let negInf = Array(repeating: -Float.infinity, count: zeroSinkCount)
-        negInf.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            if let src = raw.baseAddress {
-                bufPtr.advanced(by: zeroSinkOff).copyMemory(from: src, byteCount: raw.count)
+        withExtendedLifetime(buf) {
+            let bufPtr = buf.contents()
+            if !gpuZeroed { memset(bufPtr, 0, totalBytes) }
+            invFreqArr.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let src = raw.baseAddress, !raw.isEmpty {
+                    bufPtr.advanced(by: invFreqOff).copyMemory(from: src, byteCount: raw.count)
+                }
             }
-        }
-        ropeAxisMap.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            if let src = raw.baseAddress, !raw.isEmpty {
-                bufPtr.advanced(by: ropeAxisOff).copyMemory(from: src, byteCount: raw.count)
+            let negInf = Array(repeating: -Float.infinity, count: zeroSinkCount)
+            negInf.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let src = raw.baseAddress {
+                    bufPtr.advanced(by: zeroSinkOff).copyMemory(from: src, byteCount: raw.count)
+                }
+            }
+            ropeAxisMap.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let src = raw.baseAddress, !raw.isEmpty {
+                    bufPtr.advanced(by: ropeAxisOff).copyMemory(from: src, byteCount: raw.count)
+                }
             }
         }
         let reg = QWMRegion(buffer: buf, base: 0, length: totalBytes)

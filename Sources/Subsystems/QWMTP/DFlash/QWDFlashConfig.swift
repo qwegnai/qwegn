@@ -370,7 +370,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         return hasSub4Bit ? 0 : 1
     }
 
-    static func decodeDrafterDescriptorOrFallback(
+    public static func decodeDrafterDescriptorOrFallback(
         configData: Data,
         packURL: URL,
         fallback: QWModelDescriptor
@@ -398,8 +398,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         selectorTopK: Int? = nil
     ) throws {
         let rawPath = (packPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let defaultForTarget = Self.defaultPackPath(for: targetDescriptor)
-        let effectivePath = (rawPath.isEmpty ? defaultForTarget : rawPath).expandingTildePath
+        let effectivePath = (rawPath.isEmpty ? Self.defaultPackPath(for: targetDescriptor) : rawPath).expandingTildePath
         guard !effectivePath.isEmpty else {
             throw QWDFlashError.packMissing("no compatible drafter pack found for target")
         }

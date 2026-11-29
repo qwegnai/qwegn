@@ -90,6 +90,7 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
     constant MLAAbsorbParams& p,
     uint3                    tgPos,
     uint                     c,
+    uint                     tgSize,
     threadgroup float (&shQ)[8][256],
     threadgroup ShvqMlaTgLut& tgLut
 ) {
@@ -100,9 +101,9 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
     const uint inc = p.isIncumbent & 0xFFu;
 
     if (inc == 2u) {
-        qw_mla_load_shvq_lut<SUB2>(tgLut, p.bits, c, 512u);
+        qw_mla_load_shvq_lut<SUB2>(tgLut, p.bits, c, tgSize);
     }
-    for (uint idx = c; idx < validM * p.nopeDim; idx += 512u) {
+    for (uint idx = c; idx < validM * p.nopeDim; idx += tgSize) {
         const uint m = idx / p.nopeDim;
         const uint r = idx - m * p.nopeDim;
         shQ[m][r] = float(mlaQFull[(size_t)(tBase + m) * p.qFullStride + h * p.nopeDim + r]);
@@ -110,8 +111,8 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint headRowBase = h * (p.nopeDim + p.vHeadDim);
-    if (p.kvLoraRank == 512u && p.nopeDim >= 32u && p.nopeDim <= 256u && (p.nopeDim & 3u) == 0u
-        && p.group >= 32u && (p.group & 31u) == 0u && inc <= 2u) {
+    if (tgSize == 512u && p.kvLoraRank == 512u && p.nopeDim >= 32u && p.nopeDim <= 256u
+        && (p.nopeDim & 3u) == 0u && p.group >= 32u && (p.group & 31u) == 0u && inc <= 2u) {
         const uint rSlice = c >> 7u;
         const uint quadIdx = c & 127u;
         const uint sliceRows = p.nopeDim >> 2u;
@@ -136,22 +137,21 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
         return;
     }
 
-    if (c >= p.kvLoraRank) return;
-
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint r = 0u; r < p.nopeDim; ++r) {
-        const float w = qwg_mla_read_weight<SUB2>(kvBBlocks, headRowBase + r, c,
-                                                  p.kvLoraRank, p.bits, p.group, inc);
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < validM) {
-                acc[m] = fma(shQ[m][r], w, acc[m]);
+    for (uint col = c; col < p.kvLoraRank; col += tgSize) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint r = 0u; r < p.nopeDim; ++r) {
+            const float w = qwg_mla_read_weight<SUB2>(kvBBlocks, headRowBase + r, col,
+                                                      p.kvLoraRank, p.bits, p.group, inc);
+            #pragma unroll
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m < validM) {
+                    acc[m] = fma(shQ[m][r], w, acc[m]);
+                }
             }
         }
-    }
-
-    for (uint m = 0u; m < validM; ++m) {
-        qAbsOut[((size_t)(tBase + m) * p.qHeads + h) * p.kvLoraRank + c] = half(acc[m]);
+        for (uint m = 0u; m < validM; ++m) {
+            qAbsOut[((size_t)(tBase + m) * p.qHeads + h) * p.kvLoraRank + col] = half(acc[m]);
+        }
     }
 }
 
@@ -161,11 +161,12 @@ kernel void qwg_mla_absorb_q(
     device half*             qAbsOut    [[buffer(2)]],
     constant MLAAbsorbParams& p         [[buffer(3)]],
     uint3                    tgPos      [[threadgroup_position_in_grid]],
-    uint                     c          [[thread_index_in_threadgroup]]
+    uint                     c          [[thread_index_in_threadgroup]],
+    uint3                    tgSize3    [[threads_per_threadgroup]]
 ) {
     alignas(16) threadgroup float shQ[8][256];
     threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_absorb_q_impl<false>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, shQ, tgLut);
+    qwg_mla_absorb_q_impl<false>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, shQ, tgLut);
 }
 
 kernel void qwg_mla_absorb_q_sub2(
@@ -174,11 +175,12 @@ kernel void qwg_mla_absorb_q_sub2(
     device half*             qAbsOut    [[buffer(2)]],
     constant MLAAbsorbParams& p         [[buffer(3)]],
     uint3                    tgPos      [[threadgroup_position_in_grid]],
-    uint                     c          [[thread_index_in_threadgroup]]
+    uint                     c          [[thread_index_in_threadgroup]],
+    uint3                    tgSize3    [[threads_per_threadgroup]]
 ) {
     alignas(16) threadgroup float shQ[8][256];
     threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_absorb_q_impl<true>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, shQ, tgLut);
+    qwg_mla_absorb_q_impl<true>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, shQ, tgLut);
 }
 
 // 5. Sparse Matrix-Absorbed Latent Attention over 4-token pools + causal tail.

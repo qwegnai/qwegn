@@ -92,8 +92,10 @@ extension QWHal {
 
     private func ensureNopPSOLocked(_ state: inout MutableResidencyState) -> (any MTLComputePipelineState)? {
         if let existing = state.nopPSO { return existing }
-        guard let lib = try? device.makeLibrary(source: "kernel void qw_keepalive_nop() {}", options: nil),
-              let fn = lib.makeFunction(name: "qw_keepalive_nop"),
+        let fn: (any MTLFunction)? = metallib.makeFunction(name: "qw_keepalive_nop")
+            ?? (try? device.makeLibrary(source: "kernel void qw_keepalive_nop() {}", options: nil))?
+                .makeFunction(name: "qw_keepalive_nop")
+        guard let fn,
               let pso = try? device.makeComputePipelineState(function: fn) else { return nil }
         state.nopPSO = pso
         return pso

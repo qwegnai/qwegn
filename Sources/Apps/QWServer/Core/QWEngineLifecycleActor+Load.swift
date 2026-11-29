@@ -308,6 +308,9 @@ extension QWEngineLifecycleActor {
             paramsSource: Self.samplingParamsSourceLabel(config.sourceSummary)))
         logger.log(.info, String(format: "Model (%@) loaded in %.2f seconds.",
                                  modelBackend.descriptor.architectureDisplayName, loadSec))
+        if let lt = modelBackend.loadTiming {
+            logger.log(.info, lt.summaryLine)
+        }
 
         return LoadedState(
             modelBackend: modelBackend,

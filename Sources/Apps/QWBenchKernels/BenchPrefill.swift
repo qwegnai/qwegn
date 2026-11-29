@@ -139,7 +139,7 @@ enum PrefillSuites {
 
     /// One dispatch of the candidate's kernel.
     static func encode(_ enc: any MTLComputeCommandEncoder,
-                       pso: any MTLComputePipelineState, work: PrefillWork) {
+                       pso: any MTLComputePipelineState, work: PrefillWork, bm: Int = 64) {
         enc.setComputePipelineState(pso)
         enc.setBuffer(work.weights, offset: 0, index: 0)
         enc.setBuffer(work.x, offset: 0, index: 1)
@@ -153,18 +153,19 @@ enum PrefillSuites {
         enc.setBytes(&xs32, length: 4, index: 9)
         enc.setBytes(&ys32, length: 4, index: 10)
         enc.dispatchThreadgroups(MTLSize(width: (work.n + 63) / 64,
-                                         height: (work.m + PrefillCandidate.bm - 1)
-                                            / PrefillCandidate.bm, depth: 1),
+                                         height: (work.m + bm - 1) / bm, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
     /// Checks the candidate's output against the host, at the timed shape.
     static func verify(hal: QWHal, work: PrefillWork,
                        candidate: PrefillCandidate) throws -> Double {
-        let kName = candidate.kernelName(useNAX: hal.caps.isMetal4TensorCapable)
+        let useNAX = hal.caps.isMetal4TensorCapable
+        let bm = useNAX ? 64 : 32
+        let kName = candidate.kernelName(useNAX: useNAX)
         guard let (cb, enc) = hal.begin() else { throw BenchError.noTiming(kName) }
         let pso = try hal.pipeline(kName)
-        encode(enc, pso: pso, work: work)
+        encode(enc, pso: pso, work: work, bm: bm)
         hal.end(cb, enc)
         cb.waitUntilCompleted()
         if let error = cb.error {
@@ -189,11 +190,13 @@ enum PrefillSuites {
     /// Times one candidate's dispatches, on the bench's own protocol.
     static func time(hal: QWHal, work: PrefillWork, candidate: PrefillCandidate,
                      repeats: Int) throws -> Double {
-        let kName = candidate.kernelName(useNAX: hal.caps.isMetal4TensorCapable)
+        let useNAX = hal.caps.isMetal4TensorCapable
+        let bm = useNAX ? 64 : 32
+        let kName = candidate.kernelName(useNAX: useNAX)
         let pso = try hal.pipeline(kName)
         return try BenchRunner.time(hal: hal, name: kName,
-                                     warm: { enc in encode(enc, pso: pso, work: work) },
-                                     timed: { enc in encode(enc, pso: pso, work: work) },
+                                     warm: { enc in encode(enc, pso: pso, work: work, bm: bm) },
+                                     timed: { enc in encode(enc, pso: pso, work: work, bm: bm) },
                                      repeats: repeats)
     }
 

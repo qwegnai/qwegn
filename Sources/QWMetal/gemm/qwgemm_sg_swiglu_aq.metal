@@ -17,17 +17,14 @@
         uint lid [[thread_index_in_threadgroup]],                                              \
         uint simd_gid [[simdgroup_index_in_threadgroup]],                                      \
         uint simd_lid [[thread_index_in_simdgroup]]) {                                         \
-        threadgroup QWSGSwigluMem tgMem;                                                       \
+        threadgroup QWSGDenseSwigluMem tgMem;                                                  \
         const uint mode = (M >> 29u) & 3u;                                                     \
         const int realM = int(M & 0x1FFFFFFFu);                                                \
         if (mode == 1u) {                                                                      \
             qmm_t_sg_swiglu_impl<16, 1, 4, BITS, GROUP>(blocks, x, out16, int(K), int(I),      \
                 realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);        \
-        } else if (mode == 2u) {                                                               \
-            qmm_t_sg_swiglu_impl<32, 2, 2, BITS, GROUP>(blocks, x, out16, int(K), int(I),      \
-                realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);        \
         } else {                                                                               \
-            qmm_t_sg_swiglu_impl<64, 2, 2, BITS, GROUP>(blocks, x, out16, int(K), int(I),      \
+            qmm_t_sg_swiglu_impl<32, 2, 2, BITS, GROUP>(blocks, x, out16, int(K), int(I),      \
                 realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);        \
         }                                                                                      \
     }

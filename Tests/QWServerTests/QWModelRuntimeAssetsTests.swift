@@ -327,6 +327,23 @@ final class QWModelRuntimeAssetsTests: XCTestCase {
             }
         }
     }
+
+    func testLoadDescriptorAndDefaultsSkipsTokenizerJSON() throws {
+        let root = try makeModelDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tokURL = root.appendingPathComponent("assets/tokenizer.json")
+        try FileManager.default.removeItem(at: tokURL)
+
+        let light = try QWModelRuntimeAssets.loadDescriptorAndDefaults(
+            packPath: root.appendingPathComponent("model.qwp").path)
+        XCTAssertGreaterThan(light.descriptor.vocab, 0)
+        XCTAssertThrowsError(try QWModelRuntimeAssets.load(
+            packPath: root.appendingPathComponent("model.qwp").path)) { err in
+            guard case QWModelRuntimeAssets.Error.tokenizerMissing = err else {
+                return XCTFail("expected tokenizerMissing, got \(err)")
+            }
+        }
+    }
 }
 
 private final class RecordingInferenceEngine: QWInferenceEngine, @unchecked Sendable {

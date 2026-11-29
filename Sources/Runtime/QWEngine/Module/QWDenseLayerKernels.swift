@@ -125,8 +125,17 @@ class DenseLayerKernel: @unchecked Sendable {
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                            gamma: lw.ln1, controls: mhcControls, out: sc.ln1,
                                            rows: 1, mergeBranchOut: hasDeferredPrevFFN ? sc.dn16 : nil)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.ln1, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "ln1", cols: geometry.hidden)
+                enc = driver.activeEnc ?? context.enc
+            }
             driver.profileStage("attn." + Self.profileKind)
             try encodeAttention(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.o16, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "attn", cols: geometry.hidden)
+            }
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
             let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: 1) ? sc.moe.map {
@@ -135,8 +144,17 @@ class DenseLayerKernel: @unchecked Sendable {
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
                                            gamma: lw.ln2, controls: mhcControls, out: sc.ln2,
                                            rows: 1, mergeBranchOut: sc.o16, moeBridge: moeBridge)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.ln2, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "ln2", cols: geometry.hidden)
+                enc = driver.activeEnc ?? context.enc
+            }
             driver.profileStage("mlp." + Self.profileKind)
             try encodeMLP(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.dn16, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "mlp", cols: geometry.hidden)
+            }
             driver.profileStage("mhc.merge")
             enc = driver.activeEnc ?? context.enc
             let isLeave = (p == mhcCfg.end - 1)
@@ -172,20 +190,43 @@ class DenseLayerKernel: @unchecked Sendable {
             // `input_layernorm(x)`; a second norm would double-norm).
             if l == 0 {
                 try driver.encodeRMSNormFast(enc, x: sc.x, gamma: lw.ln1, out: sc.ln1)
+                if let ts = context.traceStep {
+                    try driver.traceActivationStage(sc.ln1, step: ts, phase: "decode", pos: context.position,
+                                                    layer: l, physicalLayer: p, stage: "ln1", cols: geometry.hidden)
+                    enc = driver.activeEnc ?? context.enc
+                }
             }
             try encodeAttention(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.o16, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "attn", cols: geometry.hidden)
+            }
             enc = driver.activeEnc ?? context.enc
             // ── shared tail (leg-2c rung order, parity-proven) ─────────────
             let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: 1) ? sc.moe.map {
                 (xRot32: $0.xRot32, xPlain32: $0.xPlain32, skipRot32: false)
             } : nil
             try driver.encodeRMSNormResidualFast(enc, x: sc.o16, gamma: lw.ln2, out: sc.ln2, residual: sc.x, moeBridge: moeBridge)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.ln2, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "ln2", cols: geometry.hidden)
+                enc = driver.activeEnc ?? context.enc
+            }
             try encodeMLP(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.dn16, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "mlp", cols: geometry.hidden)
+            }
             enc = driver.activeEnc ?? context.enc
             // Rung 2: x := half(x + mlp) IN PLACE; the emitted norm uses the
             // NEXT layer's ln1 gamma (final norm at l = 63) — the oracle's
             // `x = x + mlp(...)` followed by the next layer's
             try driver.encodeRMSNormResidualFast(enc, x: sc.dn16, gamma: nextGamma, out: sc.ln1, residual: sc.x)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(sc.x, step: ts, phase: "decode", pos: context.position,
+                                                layer: l, physicalLayer: p, stage: "post_layer", cols: geometry.hidden)
+                enc = driver.activeEnc ?? context.enc
+            }
         }
         if let dflashDrafter = driver.dflashDrafter {
             let captureIdx = dflashDrafter.usesVirtualLayerCapture ? l : p
@@ -288,8 +329,17 @@ class DenseLayerKernel: @unchecked Sendable {
                                   gamma: lw.ln1,
                                   out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
                                   rows: T)
+                if let ts = context.traceStep {
+                    try driver.traceActivationStage(psc.ln1, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                    layer: l, physicalLayer: p, stage: "ln1", row: T - 1, cols: H)
+                    enc = driver.activeEnc ?? context.enc
+                }
             }
             try encodeAttentionPrefill(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.o16, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "attn", row: T - 1, cols: H)
+            }
             enc = driver.activeEnc ?? context.enc
             let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T) ? psc.moe.map {
                 (xRot32: driver.prefixRows($0.xRot32, rows: T, cols: H, dt: .f32),
@@ -302,7 +352,16 @@ class DenseLayerKernel: @unchecked Sendable {
                                       out: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
                                       residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
                                       rows: T, rowParallel: false, moeBridge: moeBridge)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.ln2, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "ln2", row: T - 1, cols: H)
+                enc = driver.activeEnc ?? context.enc
+            }
             try encodeMLPPrefill(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.dn16, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "mlp", row: T - 1, cols: H)
+            }
             enc = driver.activeEnc ?? context.enc
             try driver.encodeRMSNormResidualFast(enc,
                                       x: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
@@ -310,6 +369,11 @@ class DenseLayerKernel: @unchecked Sendable {
                                       out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
                                       residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
                                       rows: T, rowParallel: false)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.x, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "post_layer", row: T - 1, cols: H)
+                enc = driver.activeEnc ?? context.enc
+            }
         }
         if let dflashDrafter = driver.dflashDrafter, let cap = context.dflashCapture {
             let captureIdx = dflashDrafter.usesVirtualLayerCapture ? l : p

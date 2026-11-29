@@ -259,15 +259,19 @@ extension QWEngineDriver {
            let map = streamer.attachGPUSlotMap(device: hal.device) {
             let ids = QWTensorValue(region: QWMRegion(buffer: pipe.residentIds, base: 0, length: 4 * pipe.promoCapacity),
                                     offset: 0, shape: QWTensorShape([count], .i32))
-            curEnc.setComputePipelineState(try hal.pipeline("qwg_moe_resident_ids"))
+            let resPSO = try hal.pipeline("qwg_moe_resident_ids")
+            curEnc.setComputePipelineState(resPSO)
             s.idx.bind(curEnc, index: 0)
             curEnc.setBuffer(map, offset: 0, index: 1)
             ids.bind(curEnc, index: 2)
             var cnt = UInt32(count), experts = UInt32(streamer.totalExperts)
             curEnc.setBytes(&cnt, length: 4, index: 3)
             curEnc.setBytes(&experts, length: 4, index: 4)
-            curEnc.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: count, height: 1, depth: 1))
+            curEnc.dispatchCheckedThreads(
+                MTLSize(width: count, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(resPSO.effectiveMaxThreadsPerThreadgroup, count), height: 1, depth: 1),
+                pipeline: resPSO
+            )
             residentIds = ids
         }
         let v = pipe.reserve()

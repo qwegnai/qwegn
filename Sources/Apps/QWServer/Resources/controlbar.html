@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/ui/css/panels.css" />
   <link rel="stylesheet" href="/ui/css/chat.css" />
   <link rel="stylesheet" href="/ui/css/decisions.css" />
+  <link rel="stylesheet" href="/ui/css/models.css" />
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to dashboard</a>
@@ -571,9 +572,27 @@
     <section id="view-models" class="tab-pane hidden" role="tabpanel" aria-labelledby="nav-tab-models">
       <article class="card-panel">
         <div class="panel-head">
-          <h2 class="panel-title">Installed Models (~/.qwg/models)</h2>
-          <button type="button" class="btn btn-sm" onclick="loadDiscoveredModels()">Refresh</button>
+          <h2 class="panel-title">Models &amp; Hugging Face Hub (qwegnai)</h2>
+          <div class="models-header-actions">
+            <button type="button" class="btn btn-sm" onclick="revealModelsDirectoryInFinder()">Open Folder</button>
+            <button type="button" class="btn btn-sm" onclick="switchTab('settings')">Change Folder…</button>
+            <button type="button" class="btn btn-sm" onclick="typeof loadModelsHub === 'function' ? loadModelsHub(true) : loadDiscoveredModels()">Refresh</button>
+          </div>
         </div>
+        <div class="models-dest-bar">
+          <div class="models-dest-meta"><span>Models Directory:</span><code id="models-dest-path" class="mono">~/.qwg/models</code></div>
+          <span id="models-free-disk" class="mono num">—</span>
+        </div>
+        <div class="models-toolbar">
+          <div class="chip-row" role="group" aria-label="Filter models">
+            <button type="button" class="chip-btn is-active" data-models-filter="all" aria-pressed="true" onclick="setModelsFilter('all')">All</button>
+            <button type="button" class="chip-btn" data-models-filter="installed" aria-pressed="false" onclick="setModelsFilter('installed')">Installed</button>
+            <button type="button" class="chip-btn" data-models-filter="available" aria-pressed="false" onclick="setModelsFilter('available')">Available</button>
+            <button type="button" class="chip-btn" data-models-filter="drafters" aria-pressed="false" onclick="setModelsFilter('drafters')">Drafters</button>
+          </div>
+          <div class="models-toolbar-right"><label for="models-search" class="sr-only">Filter models</label><input id="models-search" type="search" autocomplete="off" class="input select-sm models-search-input" placeholder="Filter by name, quant, or capability…" oninput="renderModelsHubView()" /></div>
+        </div>
+        <div id="models-hub-banner" class="models-hub-banner" hidden></div>
         <div id="models-cards-grid" class="models-grid"></div>
       </article>
     </section>
@@ -771,6 +790,7 @@
   <script src="/ui/js/chat.js" defer></script>
   <script src="/ui/js/decisions-views.js" defer></script>
   <script src="/ui/js/decisions.js" defer></script>
+  <script src="/ui/js/models-hub.js" defer></script>
   <script src="/ui/js/actions.js" defer></script>
   <script src="/ui/js/settings.js" defer></script>
   <script src="/ui/js/updates.js" defer></script>

@@ -38,9 +38,12 @@ extension QWGemm {
             | ((gCount & 0xFF) << 8)
             | ((gTopK & 0xFF) << 16)
             | (groupTopM >= 2 ? (1 << 24) : 0)
-        if rows == 1 || hasShared {
-            let clamp = hasShared ? sharedSwigluClamp : nil
-            enc.setComputePipelineState(try hal.pipeline("qwg_moe_route_decode", swigluClamp: clamp))
+        let clamp = hasShared ? sharedSwigluClamp : nil
+        let decodePSO = try hal.pipeline("qwg_moe_route_decode", swigluClamp: clamp)
+        let canUseDecode = (rows == 1 || hasShared)
+            && decodePSO.effectiveMaxThreadsPerThreadgroup >= 512
+        if canUseDecode {
+            enc.setComputePipelineState(decodePSO)
             enc.bindTensors(logits, idx, wts, startIndex: 0)
             enc.setUInt32s(experts, topK, normFlags, startIndex: 3)
             (bias ?? logits).bind(enc, index: 9)
@@ -51,16 +54,19 @@ extension QWGemm {
             if let gu = guSh, let act = actSh, sharedIntermediate > 0 {
                 enc.bindTensors(gu, act, startIndex: 6)
                 enc.setUInt32s(sharedIntermediate, startIndex: 8)
-                enc.dispatchThreadgroups(MTLSize(width: 2, height: rows, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(MTLSize(width: 2, height: rows, depth: 1),
+                                                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1),
+                                                pipeline: decodePSO)
             } else {
                 enc.bindTensors(logits, logits, startIndex: 6)
                 enc.setUInt32s(0, startIndex: 8)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: rows, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(MTLSize(width: 1, height: rows, depth: 1),
+                                                threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1),
+                                                pipeline: decodePSO)
             }
         } else {
-            enc.setComputePipelineState(try hal.pipeline("qwg_moe_route"))
+            let routePSO = try hal.pipeline("qwg_moe_route")
+            enc.setComputePipelineState(routePSO)
             enc.bindTensors(logits, idx, wts, startIndex: 0)
             enc.setUInt32s(experts, topK, normFlags, startIndex: 3)
             (bias ?? logits).bind(enc, index: 6)
@@ -68,12 +74,20 @@ extension QWGemm {
             (latentLabels ?? idx).bind(enc, index: 8)
             (groupIds ?? idx).bind(enc, index: 9)
             enc.setUInt32s(numGroups, startIndex: 10)
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                                            pipeline: routePSO)
+            if let gu = guSh, let act = actSh, sharedIntermediate > 0 {
+                try encodeSiluMulF32(enc, hal: hal, gu: gu, act: act, rows: rows,
+                                     intermediate: sharedIntermediate, swigluClamp: sharedSwigluClamp)
+            }
         }
         if expertBudget > 0 && rows > 1 && rows <= 16 && topK <= 16 && expertBudget < rows * topK && rows * topK <= 256 {
+            guard decodePSO.effectiveMaxThreadsPerThreadgroup >= 256 else {
+                throw QWGemmError.badShape("qwg_moe_route_decode union-prune requires >= 256 threads/TG")
+            }
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(try hal.pipeline("qwg_moe_route_decode"))
+            enc.setComputePipelineState(decodePSO)
             enc.bindTensors(logits, idx, wts, startIndex: 0)
             enc.setUInt32s(rows, topK, normFlags | 4, startIndex: 3)
             enc.bindTensors(logits, logits, startIndex: 6)
@@ -83,8 +97,9 @@ extension QWGemm {
             (latentLabels ?? idx).bind(enc, index: 11)
             (groupIds ?? idx).bind(enc, index: 12)
             enc.setUInt32s(0, startIndex: 13)
-            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: decodePSO)
         }
     }
 
@@ -102,18 +117,23 @@ extension QWGemm {
            n % 64 == 0 && rows >= 64 {
             let kernelName = weight.shape.dtype == .f32 ? "qwg_router_nax_f32" : "qwg_router_nax"
             let flags = hasShGate | (x.shape.dtype == .f16 ? 2 : 0)
-            enc.setComputePipelineState(try hal.pipeline(kernelName))
+            let naxPSO = try hal.pipeline(kernelName)
+            enc.setComputePipelineState(naxPSO)
             enc.bindTensors(weight, x, y, startIndex: 0)
             enc.setUInt32s(rows, n, k, startIndex: 3)
             (shGateWeight ?? weight).bind(enc, index: 7)
             (shGateOut ?? y).bind(enc, index: 8)
             enc.setUInt32s(flags, startIndex: 9)
-            enc.dispatchThreadgroups(MTLSize(width: n / 64 + hasShGate, height: (rows + 63) / 64, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: n / 64 + hasShGate, height: (rows + 63) / 64, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: naxPSO
+            )
             return
         }
         precondition(x.shape.dtype == .f32, "qwg_router_gemm requires f32 activations")
-        enc.setComputePipelineState(try hal.pipeline("qwg_router_gemm"))
+        let gemmPSO = try hal.pipeline("qwg_router_gemm")
+        enc.setComputePipelineState(gemmPSO)
         enc.bindTensors(weight, x, y, startIndex: 0)
         let weightMode = (weight.shape.dtype == .bf16) ? 1 : (weight.shape.dtype == .f16 ? 2 : 0)
         enc.setUInt32s(rows, n, k, weightMode, startIndex: 3)
@@ -124,11 +144,17 @@ extension QWGemm {
             let tpg = 64
             let sgs = n + hasShGate
             let sgPerTG = tpg / 32
-            enc.dispatchThreadgroups(MTLSize(width: (sgs + sgPerTG - 1) / sgPerTG, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (sgs + sgPerTG - 1) / sgPerTG, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1),
+                pipeline: gemmPSO
+            )
             return
         }
-        enc.dispatchThreadgroups(MTLSize(width: (n + 31) / 32, height: (rows + 31) / 32, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: (n + 31) / 32, height: (rows + 31) / 32, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+            pipeline: gemmPSO
+        )
     }
 }

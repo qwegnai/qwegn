@@ -72,10 +72,22 @@ extension QWEngineDriver {
         }
         try kvCache.prepareWrites(session.kv, positions: pos..<(pos + 1))
 
+        let traceStep: Int? = QWActivationTracer.shared.config.isStepActive(session.generated)
+            ? session.generated : nil
+        if let traceStep {
+            emitActivationTraceEnvIfNeeded(step: traceStep, gdnMode: String(describing: gdnPrefillMode))
+        }
         let tEncode0 = Date()
         try copyEmbedRow(token, to: sc.x)
         if session.generated == 0 && !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: 1, to: sc.x)
+        }
+        if traceStep != nil {
+            try traceActivationStage(
+                sc.x, step: traceStep, phase: "decode", pos: pos,
+                layer: nil, physicalLayer: nil, stage: "embed",
+                row: 0, cols: geometry.hidden, flushGPU: false
+            )
         }
         if let mtpScratch {
             let src = sc.x.region.buffer.contents().advanced(by: sc.x.region.base + sc.x.offset)
@@ -109,7 +121,8 @@ extension QWEngineDriver {
             // The layer's kind was resolved when the plan was read: the loop
             // looks the kernel up instead of switching on the kind.
             try layerKernels[p].encodeDecode(QWLayerDecodeContext(
-                driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v, weights: lw))
+                driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v,
+                weights: lw, traceStep: traceStep))
             if seedMTP && dsparkDrafter != nil {
                 let nextP = (v + 1 < geometry.executionPlan.count) ? geometry.executionPlan[v + 1] : nil
                 encodeDSparkTargetTapIfNeeded(
@@ -124,7 +137,8 @@ extension QWEngineDriver {
         enc = activeEnc ?? enc
 
         try encodeTargetHeadGreedy(enc, x: sc.ln1,
-                                   writeLogits: session.stochastic != nil || activeCollectLogprobs || activeConstraint != nil)
+                                   writeLogits: session.stochastic != nil || activeCollectLogprobs
+                                       || activeConstraint != nil || traceStep != nil)
         if seedMTP, (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil) {
             activeEnc = nil
             enc.endEncoding()
@@ -226,6 +240,9 @@ extension QWEngineDriver {
         let rawId = Int(sc.token.region.buffer.contents()
             .advanced(by: sc.token.region.base + sc.token.offset)
             .assumingMemoryBound(to: Int32.self).pointee)
+        if let traceStep {
+            traceTop5LogitsIfNeeded(step: traceStep, phase: "decode", pos: pos, selected: rawId)
+        }
         let next = try selectConstrainedToken(session: session, rawArgmax: rawId)
         session.roundRecord.pendingToken = next
         session.roundRecord.outputCount = session.generated

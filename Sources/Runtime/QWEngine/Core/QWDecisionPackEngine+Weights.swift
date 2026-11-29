@@ -94,20 +94,30 @@ enum QWDecisionWeightSource {
 }
 
 enum QWDecisionWeightLoader {
-    static func probeRotatedBasis(root: QWModelRoot, descriptor: QWModelDescriptor) throws -> Bool {
-        guard root.kind == .qwp1 else { return false }
+    static func probeQuantProfile(
+        root: QWModelRoot,
+        descriptor: QWModelDescriptor
+    ) throws -> (usesRotated: Bool, containers: Set<QWWeightView.ContainerKind>, pack: QWQuant.Pack?) {
+        guard root.kind == .qwp1 else { return (false, [], nil) }
         let pack = try QWQuant.Pack(url: root.weights, descriptor: descriptor)
-        for (_, entry) in pack.tensors where PlaneLayout.resolve(entry) == .hq4 {
-            if entry.hq?.vq != "aq" { return true }
-        }
-        return false
+        let probed = QWRuntimeDoorPlanner.ActiveQuantProfile.probeContainers(in: pack)
+        return (probed.usesRotated, probed.containers, pack)
     }
 
-    static func load(root: QWModelRoot, descriptor: QWModelDescriptor, hal: QWHal) throws -> QWDecisionPackWeights {
+    static func probeRotatedBasis(root: QWModelRoot, descriptor: QWModelDescriptor) throws -> Bool {
+        try probeQuantProfile(root: root, descriptor: descriptor).usesRotated
+    }
+
+    static func load(
+        root: QWModelRoot,
+        descriptor: QWModelDescriptor,
+        hal: QWHal,
+        preopenedPack: QWQuant.Pack? = nil
+    ) throws -> QWDecisionPackWeights {
         let source: QWDecisionWeightSource
         switch root.kind {
         case .qwp1:
-            source = .qwp(try QWQuant.Pack(url: root.weights, descriptor: descriptor))
+            source = .qwp(try preopenedPack ?? QWQuant.Pack(url: root.weights, descriptor: descriptor))
         case .safetensorsSingle, .safetensorsSharded:
             source = .safetensors(try QWSafeTensorsContainer(url: root.weights, onlyTensors: nil))
         default:

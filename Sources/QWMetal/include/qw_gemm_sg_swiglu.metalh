@@ -10,13 +10,22 @@ union QWSGSwigluMem {
         half bGate[32 * QW_SG_LD];
         half bUp[32 * QW_SG_LD];
     } ab;
-    float c[2 * 64 * 32];
+    float c[2 * 32 * 32];
+};
+
+union QWSGDenseSwigluMem {
+    struct {
+        half a[32 * QW_SG_LD];
+        half bGate[32 * QW_SG_LD];
+        half bUp[32 * QW_SG_LD];
+    } ab;
+    float c[2 * 32 * 32];
 };
 
 template <int BM, int WM, int WN,
           int AQ_BITS = 0, int AQ_GROUP = 0,
           bool IS_SHVQ = false, bool HAS_SHVQ_TG_LUT = false,
-          bool GATHER_A = false>
+          bool GATHER_A = false, typename TileMemT = QWSGSwigluMem>
 METAL_FUNC void qmm_t_sg_swiglu_impl(
     const device char* w,
     const device half* x,
@@ -30,7 +39,7 @@ METAL_FUNC void qmm_t_sg_swiglu_impl(
     uint lid,
     uint simd_gid,
     uint simd_lid,
-    threadgroup QWSGSwigluMem& tg,
+    threadgroup TileMemT& tg,
     threadgroup const ushort4* shvqLut16 = nullptr,
     const device int32_t* sortedTok = nullptr) {
     constexpr int BN_OUT = 32;
@@ -108,27 +117,61 @@ METAL_FUNC void qmm_t_sg_swiglu_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (sgActive) {
-        threadgroup float* cDst = tg.c + (isUp * BM + tm) * BN_OUT + sub;
-        #pragma unroll
-        for (int m = 0; m < TM; ++m) {
+    if constexpr (BM <= 32) {
+        if (sgActive) {
+            threadgroup float* cDst = tg.c + (isUp * BM + tm) * BN_OUT + sub;
             #pragma unroll
-            for (int n = 0; n < TN; ++n) {
-                simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+            for (int m = 0; m < TM; ++m) {
+                #pragma unroll
+                for (int n = 0; n < TN; ++n) {
+                    simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+                }
             }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint sg = simd_gid;
-    const uint lane = simd_lid;
-    for (int rr = int(sg); rr < actualM; rr += 4) {
-        const float gVal = tg.c[rr * BN_OUT + lane];
-        const float uVal = tg.c[(BM + rr) * BN_OUT + lane];
-        float fv = qwg_swiglu_mul(gVal, uVal);
-        if ((uint(I) & 31u) == 0u) fv = qwg_fwht32_lane_f32(fv, lane);
-        if (int(lane) < tgp_bn) {
-            out[size_t(y_row + rr) * size_t(yStride) + y_col + int(lane)] = half(fv);
+        const uint sg = simd_gid;
+        const uint lane = simd_lid;
+        for (int rr = int(sg); rr < actualM; rr += 4) {
+            const float gVal = tg.c[rr * BN_OUT + lane];
+            const float uVal = tg.c[(BM + rr) * BN_OUT + lane];
+            float fv = qwg_swiglu_mul(gVal, uVal);
+            if ((uint(I) & 31u) == 0u) fv = qwg_fwht32_lane_f32(fv, lane);
+            if (int(lane) < tgp_bn) {
+                out[size_t(y_row + rr) * size_t(yStride) + y_col + int(lane)] = half(fv);
+            }
+        }
+    } else {
+        const uint sg = simd_gid;
+        const uint lane = simd_lid;
+        for (int phase = 0; phase < 2; ++phase) {
+            const int phaseRow0 = phase * 32;
+            const int phaseRows = min(32, max(0, actualM - phaseRow0));
+            if (phaseRows <= 0) break;
+            if (sgActive && wm == phase) {
+                threadgroup float* cDst = tg.c + isUp * 32 * BN_OUT + sub;
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) {
+                    #pragma unroll
+                    for (int n = 0; n < TN; ++n) {
+                        simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int rr = int(sg); rr < phaseRows; rr += 4) {
+                const float gVal = tg.c[rr * BN_OUT + lane];
+                const float uVal = tg.c[(32 + rr) * BN_OUT + lane];
+                float fv = qwg_swiglu_mul(gVal, uVal);
+                if ((uint(I) & 31u) == 0u) fv = qwg_fwht32_lane_f32(fv, lane);
+                if (int(lane) < tgp_bn) {
+                    out[size_t(y_row + phaseRow0 + rr) * size_t(yStride) + y_col + int(lane)] = half(fv);
+                }
+            }
+            if (phase == 0 && actualM > 32) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 }

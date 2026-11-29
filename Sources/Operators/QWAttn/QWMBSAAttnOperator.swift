@@ -236,8 +236,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         var eps = geometry.rmsEps
         enc.setBytes(&dims, length: 16, index: 6)
         enc.setBytes(&eps, length: 4, index: 7)
-        enc.dispatchThreadgroups(MTLSize(width: idxHeads + 1, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: idxHeads + 1, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: psoIndexPrep
+        )
     }
 
     public func encodeSelectAndAttend(
@@ -253,8 +256,10 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         let qSlice = idxQScratch.slice(byteOffset: 0, count: rows * idxHeads * idxDim, dtype: .f16)
         let kCache = idxKCaches[layerIndex]
         let packedHeads = UInt32(kvHeads & 0xFFFF) | (UInt32(idxHeads & 0xFFFF) << 16)
+        let gqaRatio = max(1, qHeads / max(1, kvHeads))
         if rows > 8 && supportsNAXPrefill,
-           let psoSelectBlocksTiled32, let psoPrefillNAX {
+           let psoSelectBlocksTiled32, let psoPrefillNAX,
+           64 * gqaRatio <= psoPrefillNAX.effectiveMaxThreadsPerThreadgroup {
             let numTiles = (rows + 31) / 32
             enc.setComputePipelineState(psoSelectBlocksTiled32)
             qSlice.bind(enc, index: 0)
@@ -271,8 +276,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             enc.setBytes(&p0, length: 16, index: 5)
             enc.setBytes(&p1, length: 16, index: 6)
             enc.setBytes(&p2, length: 16, index: 7)
-            enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: numTiles, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: kvHeads, height: numTiles, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: psoSelectBlocksTiled32
+            )
             enc.memoryBarrier(scope: .buffers)
 
             enc.setComputePipelineState(psoPrefillNAX)
@@ -293,9 +301,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             tileBlockCountScratch.bind(enc, index: 10)
             enc.setBytes(&strideU, length: 4, index: 11)
             enc.setBytes(&blockU, length: 4, index: 12)
-            let gqaRatio = max(1, qHeads / max(1, kvHeads))
-            enc.dispatchThreadgroups(MTLSize(width: numTiles * kvHeads, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: numTiles * kvHeads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1),
+                pipeline: psoPrefillNAX
+            )
             return
         }
 
@@ -311,11 +321,14 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             UInt32(config.remoteBlocks), UInt32(listStride))
         enc.setBytes(&p0, length: 16, index: 4)
         enc.setBytes(&p1, length: 16, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: kvHeads, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+            pipeline: psoSelectBlocks
+        )
         enc.memoryBarrier(scope: .buffers)
 
-        if rows <= 8 && supportsSplitKDecode {
+        if rows <= 8 && supportsSplitKDecode && gqaRatio * 32 <= psoDecodeSparse.effectiveMaxThreadsPerThreadgroup {
             let maxPartialRowBytes = qHeads * 64 * (headDim + 2) * 4
             let canSplit = partials.map { $0.length >= rows * maxPartialRowBytes } ?? false
             let maxKeys = config.maxSelectedBlocks * config.blockSize
@@ -340,9 +353,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             enc.setBytes(&params, length: 16, index: 9)
             let stageDim = headDim <= 128 ? 128 : 256
             enc.setThreadgroupMemoryLength(2 * 16 * stageDim * 2, index: 0)
-            let gqaRatio = max(1, qHeads / max(1, kvHeads))
-            enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: splits, depth: rows),
-                                     threadsPerThreadgroup: MTLSize(width: gqaRatio * 32, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: kvHeads, height: splits, depth: rows),
+                threadsPerThreadgroup: MTLSize(width: gqaRatio * 32, height: 1, depth: 1),
+                pipeline: psoDecodeSparse
+            )
             if let partials, splits > 1 {
                 enc.memoryBarrier(scope: .buffers)
                 enc.setComputePipelineState(psoCombineBatched)
@@ -351,8 +366,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
                 enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
                 var splitsU = UInt32(splits)
                 enc.setBytes(&splitsU, length: 4, index: 3)
-                enc.dispatchThreadgroups(MTLSize(width: qHeads, height: rows, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: qHeads, height: rows, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                    pipeline: psoCombineBatched
+                )
             }
             return
         }
@@ -368,8 +386,11 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         out.bind(enc, index: 7)
         var params: (UInt32, UInt32, UInt32, UInt32) = (UInt32(pos0), UInt32(config.blockSize), UInt32(listStride), 0)
         enc.setBytes(&params, length: 16, index: 8)
-        enc.dispatchThreadgroups(MTLSize(width: qHeads, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: qHeads, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: psoSparseAttn
+        )
     }
 
     public func indexerStateBytes(position: Int) -> Int {

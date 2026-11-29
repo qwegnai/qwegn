@@ -133,6 +133,7 @@ public protocol QWModelBackend: Sendable {
     var capabilities: Set<QWKnobCapability> { get }
     /// Whether `generate` enforces `QWModelGenerationRequest.constraint`.
     var supportsTokenConstraints: Bool { get }
+    var loadTiming: QWLoadTimingBreakdown? { get }
 
     func generate(
         request: QWModelGenerationRequest,
@@ -160,6 +161,7 @@ public protocol QWModelBackend: Sendable {
 /// The builder that makes a `QWModelBackend` for a module.
 extension QWModelBackend {
     public var supportsTokenConstraints: Bool { false }
+    public var loadTiming: QWLoadTimingBreakdown? { nil }
     public func buildStandalonePrefixCache(
         tokens: [Int],
         outputURL: URL,
@@ -320,10 +322,6 @@ enum QWBackendFacts {
         if QWVisionOnDemandBackend.hasVisionWeights(modelPath: packPath) {
             return "weights present in the pack"
         }
-        let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
-        if root.kind == .qwp1, (try? QWQuant.Pack(url: URL(fileURLWithPath: packPath))) == nil {
-            return "pack metadata unreadable"
-        }
         return "not present in this pack"
     }
 }
@@ -346,6 +344,7 @@ public struct QWUnifiedModelBackend: QWModelBackend {
     /// come from the module behind it, not from the family it serves.
     public var capabilities: Set<QWKnobCapability> { engine.capabilities }
     public var supportsTokenConstraints: Bool { engine.supportsTokenConstraints }
+    public var loadTiming: QWLoadTimingBreakdown? { engine.report.loadTiming }
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         engine.hasCachedPrefix(tokens: tokens, cacheSalt: cacheSalt)
     }
@@ -399,7 +398,9 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             headStorage: headLabel,
             visionStatus: (visionBackend?.isLoaded == true)
                 ? "Active (vision tower loaded)"
-                : QWBackendFacts.visionStatus(packPath: config.packPath),
+                : ((engine.capabilities.contains(.vision) && descriptor.visDepth > 0)
+                    ? QWBackendFacts.visionStatus(packPath: config.packPath)
+                    : "not present in this pack"),
             contextBudget: engine.report.contextCapacity ?? config.maxContext,
             kvMode: config.kvMode,
             mtpDrafts: reportedDrafts,

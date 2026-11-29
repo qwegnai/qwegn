@@ -323,7 +323,7 @@ extension QWHyperStreamRuntime {
         if session.collectLogprobs {
             recordTokenLogprob(&session, token: tok, row: 0)
         }
-        reportFirstTokenLogits()
+        reportFirstTokenLogits(selected: tok, pos: max(0, session.history.count - 1))
         return tok
     }
 
@@ -342,14 +342,27 @@ extension QWHyperStreamRuntime {
         session.tokenLogprobs.append(lp)
     }
 
-    /// Prints the top-10 logits of the first generated token when the
-    /// diagnostic is on. It is a debugging aid for greedy divergence.
-    func reportFirstTokenLogits() {
-        guard ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] != nil else { return }
+    /// Prints top logits of the first generated token when `QWG_DEBUG_TOPK` or `QW_TRACE_ACTIVATIONS=1` is set.
+    func reportFirstTokenLogits(selected: Int, pos: Int) {
+        let traceActive = QWActivationTracer.shared.config.isStepActive(0)
+        let topkActive = ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] != nil
+        guard traceActive || topkActive else { return }
         let logits = head.readLogits()
-        let top = logits.indices.sorted { logits[$0] > logits[$1] }.prefix(10)
-        let line = top.map { "\($0):\(String(format: "%.4f", logits[$0]))" }.joined(separator: " ")
-        FileHandle.standardError.write(("TOPK " + line + "\n").data(using: .utf8)!)
+        if topkActive {
+            let top = logits.indices.sorted { logits[$0] > logits[$1] }.prefix(10)
+            let line = top.map { "\($0):\(String(format: "%.4f", logits[$0]))" }.joined(separator: " ")
+            FileHandle.standardError.write(("TOPK " + line + "\n").data(using: .utf8)!)
+        }
+        if traceActive {
+            let top5 = logits.withUnsafeBufferPointer { buf -> [QWLogitTopEntry] in
+                guard let base = buf.baseAddress else { return [] }
+                return QWActivationTracer.topKLogits(from: base, count: buf.count, k: 5)
+            }
+            QWActivationTracer.shared.emit(QWActivationTracer.formatTopLogitsLine(
+                step: 0, phase: "prefill", pos: pos, vocab: logits.count,
+                selected: selected, top: top5
+            ))
+        }
     }
 
     /// Samples one token from the head's logit row with the SHARED sampler.

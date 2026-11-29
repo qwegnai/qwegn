@@ -401,6 +401,7 @@ enum SHVQSuites {
         let sPso = try hal.pipeline(sName)
         let aPso = try hal.pipeline(aName)
 
+        let bm = useNAX ? 64 : 32
         func encodeOne(_ enc: any MTLComputeCommandEncoder, pso: any MTLComputePipelineState, w: any MTLBuffer) {
             enc.setComputePipelineState(pso)
             enc.setBuffer(w, offset: 0, index: 0)
@@ -411,7 +412,7 @@ enum SHVQSuites {
             enc.setBytes(&m32, length: 4, index: 4)
             enc.setBytes(&n32, length: 4, index: 5)
             enc.setBytes(&k32, length: 4, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: (rows + 63) / 64, height: (m + 63) / 64, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: (rows + 63) / 64, height: (m + bm - 1) / bm, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
 

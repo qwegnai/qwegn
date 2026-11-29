@@ -35,6 +35,14 @@ union QWGFPSgTileMem {
     float c[64 * 64];
 };
 
+union QWGFPSgTile32Mem {
+    struct {
+        half a[32 * QW_FPSG_LD];
+        half b[64 * QW_FPSG_LD];
+    } ab;
+    float c[32 * 64];
+};
+
 union QWGFPSgSwigluMem {
     struct {
         half a[64 * QW_FPSG_LD];
@@ -126,11 +134,11 @@ METAL_FUNC void qwg_fpsg_stage_b(
     }
 }
 
-template <int BM>
+template <int BM, typename TileMemT = QWGFPSgTileMem>
 METAL_FUNC void qwg_gemm_bf16_sg_body(
     device const bfloat* W, device const bfloat* xBF16, device const float* xF32,
     device bfloat* yBF16, device float* yF32, constant QWGemmFPBF16Params& p,
-    uint2 tgPos, uint lid, uint simd_gid, threadgroup QWGFPSgTileMem& tg) {
+    uint2 tgPos, uint lid, uint simd_gid, threadgroup TileMemT& tg) {
     constexpr int BN = 64, WM = 2, WN = 2;
     constexpr int SM = BM / WM, SN = BN / WN, TM = SM / 8, TN = SN / 8;
     const int y_row = int(tgPos.y) * BM, y_col = int(tgPos.x) * BN;

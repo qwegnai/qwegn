@@ -174,4 +174,97 @@ final class QWRouterNaxTests: XCTestCase {
         XCTAssertEqual(tail.first, sentinel)
         XCTAssertEqual(tail.last, sentinel)
     }
+
+    func testEncodeFnMoeRouteDecodeThreadgroupFallbackParity() throws {
+        let hal = try makeHal()
+        let rows = 2, experts = 128, topK = 8, sharedInter = 64
+        let logits = (0..<(rows * experts)).map { sin(Float($0) * 0.041) * 1.5 }
+        let guSh = (0..<(rows * 2 * sharedInter)).map { cos(Float($0) * 0.023) * 0.5 }
+
+        func runCase(maxDecodeTptg: Int?) throws -> ([Int32], [Float], [Float]) {
+            let arena = try QWArena(hal: hal, weights: 4096, activations: 256 << 10, kv: 0, gdnStates: 0)
+            let act = arena.activationsRegion()
+            let lT = try act.allocate(QWTensorShape([rows, experts], .f32))
+            let iT = try act.allocate(QWTensorShape([rows, topK], .i32))
+            let wT = try act.allocate(QWTensorShape([rows, topK], .f32))
+            let guT = try act.allocate(QWTensorShape([rows, 2 * sharedInter], .f32))
+            let actT = try act.allocate(QWTensorShape([rows, sharedInter], .f32))
+            arena.write(lT, from: logits)
+            arena.write(guT, from: guSh)
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(maxDecodeTptg) {
+                try QWGemm.encodeFnMoeRoute(
+                    enc, hal: hal, logits: lT, idx: iT, wts: wT,
+                    rows: rows, experts: experts, topK: topK, normTopK: true,
+                    guSh: guT, actSh: actT, sharedIntermediate: sharedInter,
+                    useSigmoid: true)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            return (
+                arena.read(iT, as: Int32.self, count: rows * topK),
+                arena.read(wT, as: Float.self, count: rows * topK),
+                arena.read(actT, as: Float.self, count: rows * sharedInter)
+            )
+        }
+
+        let (idxRef, wtsRef, actRef) = try runCase(maxDecodeTptg: nil)
+        let (idxFb, wtsFb, actFb) = try runCase(maxDecodeTptg: 256)
+        XCTAssertEqual(idxFb, idxRef)
+        for i in 0..<wtsRef.count {
+            XCTAssertEqual(wtsFb[i], wtsRef[i], accuracy: 1e-6, "weight mismatch at \(i)")
+        }
+        for i in 0..<actRef.count {
+            XCTAssertEqual(actFb[i], actRef[i], accuracy: 1e-5, "shared act mismatch at \(i)")
+        }
+    }
+
+    func testEncodeFnMoeRouteDecodeSharedExpertNon256AlignedIS() throws {
+        let hal = try makeHal()
+        let psoDecode = try hal.pipeline("qwg_moe_route_decode")
+        try XCTSkipUnless(psoDecode.effectiveMaxThreadsPerThreadgroup >= 512, "decode route requires >= 512 threads/TG")
+        for sharedInter in [128, 256, 384] {
+            let rows = 1, experts = 128, topK = 8
+            let logits = (0..<(rows * experts)).map { sin(Float($0) * 0.037) * 1.4 }
+            let guSh = (0..<(rows * 2 * sharedInter)).map { cos(Float($0) * 0.019) * 0.45 }
+            func run(cap: Int?) throws -> ([Int32], [Float], [Float]) {
+                let arena = try QWArena(hal: hal, weights: 4096, activations: 256 << 10, kv: 0, gdnStates: 0)
+                let act = arena.activationsRegion()
+                let lT = try act.allocate(QWTensorShape([rows, experts], .f32))
+                let iT = try act.allocate(QWTensorShape([rows, topK], .i32))
+                let wT = try act.allocate(QWTensorShape([rows, topK], .f32))
+                let guT = try act.allocate(QWTensorShape([rows, 2 * sharedInter], .f32))
+                let actT = try act.allocate(QWTensorShape([rows, sharedInter], .f32))
+                arena.write(lT, from: logits)
+                arena.write(guT, from: guSh)
+                guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+                try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(cap) {
+                    try QWGemm.encodeFnMoeRoute(
+                        enc, hal: hal, logits: lT, idx: iT, wts: wT,
+                        rows: rows, experts: experts, topK: topK, normTopK: true,
+                        guSh: guT, actSh: actT, sharedIntermediate: sharedInter,
+                        useSigmoid: true)
+                }
+                hal.end(cb, enc)
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                return (
+                    arena.read(iT, as: Int32.self, count: rows * topK),
+                    arena.read(wT, as: Float.self, count: rows * topK),
+                    arena.read(actT, as: Float.self, count: rows * sharedInter)
+                )
+            }
+            let (idxDec, wtsDec, actDec) = try run(cap: nil)
+            let (idxRef, wtsRef, actRef) = try run(cap: 256)
+            XCTAssertEqual(idxDec, idxRef, "IS=\(sharedInter) idx mismatch")
+            for i in 0..<wtsRef.count {
+                XCTAssertEqual(wtsDec[i], wtsRef[i], accuracy: 1e-6, "IS=\(sharedInter) weight mismatch at \(i)")
+            }
+            for i in 0..<actRef.count {
+                XCTAssertEqual(actDec[i], actRef[i], accuracy: 1e-5, "IS=\(sharedInter) shared act mismatch at \(i)")
+            }
+        }
+    }
 }

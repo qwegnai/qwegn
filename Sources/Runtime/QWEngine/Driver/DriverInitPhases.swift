@@ -127,22 +127,139 @@ extension QWEngineDriver {
     /// Creates every door the engine may dispatch, ONCE. The doors come
     /// from the module that owns the engine: there is no global list.
     static func prewarmPipelines(hal: QWHal, doors: [String]) throws {
-        let specs = hal.geometry.swigluClampConfig?.distinctSpecs() ?? []
+        let clampSpecs = hal.geometry.swigluClampConfig?.distinctSpecs() ?? []
         let clampSubstrings = [
             "silu", "swiglu", "moe_route_decode", "moe_gateup", "moe_compact", "mlp_gate_up"
         ]
-        let activeDoors = hal.caps.isMetal4TensorCapable
-            ? doors
-            : doors.filter { !QWNaxKernelRegistry.names.contains($0) }
-        for k in activeDoors {
-            _ = try hal.pipeline(k)
-            if !specs.isEmpty && clampSubstrings.contains(where: { k.contains($0) }) {
-                for spec in specs {
-                    _ = try hal.pipeline(k, swigluClamp: spec)
+        var specs: [QWHalPipelineSpec] = []
+        specs.reserveCapacity(doors.count * max(1, clampSpecs.count + 1))
+        for k in doors where hal.caps.isMetal4TensorCapable || !QWNaxKernelRegistry.names.contains(k) {
+            specs.append(QWHalPipelineSpec(name: k))
+            if !clampSpecs.isEmpty && clampSubstrings.contains(where: { k.contains($0) }) {
+                for s in clampSpecs {
+                    specs.append(QWHalPipelineSpec(name: k, swigluClamp: s))
                 }
             }
         }
-        hal.freezePipelines()
+        try prewarmPipelines(hal: hal, specs: specs, freeze: true)
+    }
+
+    static func prewarmPipelines(
+        hal: QWHal,
+        specs: [QWHalPipelineSpec],
+        freeze: Bool = true
+    ) throws {
+        try hal.prewarm(specs: specs)
+        if freeze { hal.freezePipelines() }
+    }
+
+    struct EarlyStandardPlan {
+        let profile: QWRuntimeDoorPlanner.ActiveQuantProfile
+        let preparedDFlash: QWRuntimeDoorPlanner.PreparedDFlash
+    }
+
+    static func prewarmEarlyStandardPipelines(
+        startup: QWEngineDriver.StartupContainers,
+        lsaConfig: QWLSAConfig,
+        resolvedCfg: QWEngineDriver.StartupConfig,
+        kvMode: QWKVMode,
+        prewarmDoors: [String]
+    ) throws -> EarlyStandardPlan {
+        let hasColdExperts = startup.geometry.numExperts > 0
+            && startup.geometry.effectiveResidentExperts < startup.geometry.numExperts
+        let profile = QWRuntimeDoorPlanner.ActiveQuantProfile.from(
+            pack: startup.pack,
+            geometry: startup.geometry,
+            weightFormat: startup.weightFormat,
+            hasColdExperts: hasColdExperts
+        )
+        let isDFlash = resolvedCfg.mtpBackend == .dflash2 && startup.mtpDrafts > 0
+        let headRotated: Bool = switch profile.headKind {
+        case .q4g(let isIncumbent, let isAQ4, _, _, _):
+            isIncumbent || !isAQ4
+        case .f16, .bf16:
+            false
+        }
+        let preparedDFlash = QWRuntimeDoorPlanner.prepareDFlash(
+            geometry: startup.geometry,
+            halCaps: startup.hal.caps,
+            packPath: resolvedCfg.dflashDraftPackPath,
+            selectorTopK: resolvedCfg.dflashSelectorTopK,
+            headRotated: headRotated,
+            isEnabled: isDFlash
+        )
+        let numV = startup.geometry.numVirtualLayers
+        let attnCount = (0..<numV).filter { startup.geometry.isVirtualLayerFullAttention($0) }.count
+        let hasLSA = lsaConfig.isEnabled
+            && !startup.geometry.usesAnyMLA
+            && startup.geometry.blockSparseGQAConfig == nil
+            && attnCount > 0
+            && startup.geometry.lsaInputDim > 0
+        let hasDSpark = resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0
+        let hasEcho = startup.mtpDrafts > 0 && startup.geometry.usesAnyMLA
+        let swigluClamps = startup.geometry.swigluClampConfig?.distinctSpecs() ?? []
+        let gdnNormSig = startup.geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
+        let gdnGateSc = startup.geometry.gdnGatingConfig?.outputGateScale
+
+        if prewarmDoors == QWKernelInventory.all || prewarmDoors == QWKernelInventory.dense {
+            let specs = QWRuntimeDoorPlanner.planStandard(
+                geometry: startup.geometry,
+                halCaps: startup.hal.caps,
+                kvMode: kvMode,
+                weightFormat: startup.weightFormat,
+                profile: profile,
+                hasLSA: hasLSA,
+                mtpDrafts: startup.mtpDrafts,
+                hasDSpark: hasDSpark,
+                hasEcho: hasEcho,
+                dflashSpecs: preparedDFlash.specs,
+                swigluClamps: swigluClamps,
+                gdnNormSigmoid: gdnNormSig,
+                gdnGateScale: gdnGateSc
+            )
+            try prewarmPipelines(hal: startup.hal, specs: specs, freeze: false)
+        }
+        return EarlyStandardPlan(profile: profile, preparedDFlash: preparedDFlash)
+    }
+
+    static func finishPrewarmPipelines(
+        hal: QWHal,
+        prewarmDoors: [String],
+        hasLSAOperator: Bool
+    ) throws {
+        if prewarmDoors != QWKernelInventory.all && prewarmDoors != QWKernelInventory.dense && !prewarmDoors.isEmpty {
+            let active = QWEngineDriver.prewarmDoors(prewarmDoors, hasLSAOperator: hasLSAOperator)
+            try QWEngineDriver.prewarmPipelines(hal: hal, doors: active)
+        } else {
+            hal.freezePipelines()
+        }
+    }
+
+    static func buildLoadTiming(
+        tLoad0: ContinuousClock.Instant,
+        tPack1: ContinuousClock.Instant,
+        tWeights0: ContinuousClock.Instant,
+        tScratch0: ContinuousClock.Instant,
+        tDrafter0: ContinuousClock.Instant,
+        tDrafter1: ContinuousClock.Instant,
+        tRes0: ContinuousClock.Instant,
+        hal: QWHal
+    ) -> QWLoadTimingBreakdown {
+        let now = ContinuousClock.now
+        let psoM = hal.psoMetrics
+        return QWLoadTimingBreakdown(
+            totalSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: now),
+            assetsAndPackSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: tPack1),
+            weightLoadSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tWeights0, to: tScratch0),
+            kvAndScratchInitSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tScratch0, to: tDrafter0),
+            drafterInitSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tDrafter0, to: tDrafter1),
+            psoPrewarmSeconds: psoM.wallSeconds,
+            psoCompiledCount: psoM.compiled,
+            psoCachedCount: psoM.cached,
+            postFreezeMissCount: hal.postFreezeMissCount,
+            postFreezeMissedKeys: hal.postFreezeMissedKeys,
+            residencySeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tRes0, to: now)
+        )
     }
 
     static func slotViews(_ slab: QWTensorValue, elem: Int, dt: QWDType, layers: Int, geometry: QWModelGeometry) -> [QWTensorValue] {

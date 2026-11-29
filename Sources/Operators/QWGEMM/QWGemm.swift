@@ -205,14 +205,23 @@ public enum QWGemm {
         y16.bind(enc, index: 8)
         let rows = plan.epilogue == .siluMulPair ? wQ4.n / 2 : wQ4.n
         if plan.backend == .handQ4gV4H16 {
-            enc.dispatchThreadgroups(MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pso
+            )
         } else if plan.backend == .handQ4gSiluPairH16 {
-            enc.dispatchThreadgroups(MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: pso
+            )
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: plan.threadsPerTG, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(plan.threadsPerTG, pso.effectiveMaxThreadsPerThreadgroup), height: 1, depth: 1),
+                pipeline: pso
+            )
         }
     }
 
@@ -278,11 +287,17 @@ public enum QWGemm {
         enc.setBytes(&kk, length: 4, index: 5)
         let rows = plan.epilogue == .siluMulPair ? wQ4.n / 2 : wQ4.n
         if plan.backend == .handQ4gV4 {
-            enc.dispatchThreadgroups(MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: (rows + 3) / 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pso
+            )
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: plan.threadsPerTG, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(plan.threadsPerTG, pso.effectiveMaxThreadsPerThreadgroup), height: 1, depth: 1),
+                pipeline: pso
+            )
         }
     }
 

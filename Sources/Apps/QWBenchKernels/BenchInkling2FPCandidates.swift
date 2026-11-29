@@ -267,12 +267,20 @@ enum Ink2FPCandidates {
             enc.setBuffer(wBuf, offset: 0, index: 0); enc.setBuffer(xBuf, offset: 0, index: 1)
             enc.setBuffer(keysHi, offset: 0, index: 2); enc.setBuffer(keysLo, offset: 0, index: 3)
             enc.setBytes(&nU, length: 4, index: 4); enc.setBytes(&kU, length: 4, index: 5); enc.setBytes(&cap, length: 4, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: slots, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pArg
+            )
             enc.memoryBarrier(scope: .buffers)
             enc.setComputePipelineState(pFin)
             enc.setBuffer(keysHi, offset: 0, index: 0); enc.setBuffer(keysLo, offset: 0, index: 1)
             enc.setBuffer(tokBuf, offset: 0, index: 2); enc.setBytes(&slotsU, length: 4, index: 3); enc.setBytes(&mU, length: 4, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: m, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: m, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: pFin.clampedSimdThreads(1024), height: 1, depth: 1),
+                pipeline: pFin
+            )
         }
     }
 

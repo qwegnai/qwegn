@@ -275,18 +275,24 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
     device float*       actSh  = actSh0 + (size_t)row * IS;
     if (tg == 1u) {
         const uint mi = tid * 8u;
-        if (mi >= IS) return;
-        device const float* g = guSh + mi;
-        device const float* u = g + IS;
-        float ov[8];
-        #pragma unroll
-        for (uint k = 0; k < 8u; ++k) {
-            ov[k] = qwg_swiglu_mul(g[k], u[k]);
+        const bool active = (mi < IS);
+        float ov[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        if (active) {
+            device const float* g = guSh + mi;
+            device const float* u = g + IS;
+            #pragma unroll
+            for (uint k = 0; k < 8u; ++k) {
+                ov[k] = (mi + k < IS) ? qwg_swiglu_mul(g[k], u[k]) : 0.0f;
+            }
         }
         if ((IS & 31u) == 0u) qwg_route_fwht32_f32(ov, tid & 31u);
-        device float* o = actSh + mi;
-        #pragma unroll
-        for (uint k = 0; k < 8u; ++k) o[k] = ov[k];
+        if (active) {
+            device float* o = actSh + mi;
+            #pragma unroll
+            for (uint k = 0; k < 8u; ++k) {
+                if (mi + k < IS) o[k] = ov[k];
+            }
+        }
         return;
     }
 

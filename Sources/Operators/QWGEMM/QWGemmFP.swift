@@ -274,9 +274,7 @@ public enum QWGemmFP {
                 "qwg_moe_sg_gemm_mxfp8_g32_swiglu"
             ])
         }
-        for name in names {
-            _ = try hal.pipeline(name)
-        }
+        try hal.prewarm(specs: names.map { QWHalPipelineSpec(name: $0) })
     }
 
     /// Auto-selects direct-register NAX / simdgroup MMA (`M > 8`) or row-paired GEMV.
@@ -315,7 +313,7 @@ public enum QWGemmFP {
             throw QWGemmError.badShape("qwg_gemm_bf16_nax_bm32 requires Apple7+ simdgroup or Metal 4 NAX tensor support")
         }
         guard m > 0, weight.n > 0, weight.k > 0 else { return }
-        let useBM64 = (m >= 48)
+        let useBM64 = useNAX && (m >= 48)
         let kName = useBM64
             ? (useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64")
             : (useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32")

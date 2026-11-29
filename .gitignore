@@ -70,4 +70,5 @@ models/
 !/docs/tuning.md
 !/docs/menu-bar-app.md
 !/docs/models.md
+!/docs/reporting-bugs.md
 Scripts/publish_release.sh

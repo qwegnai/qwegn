@@ -21,6 +21,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
     public var telemetryPollIntervalMs: Int
 
     // MARK: - Model & Architecture
+    public var modelsDir: String = "~/.qwg/models"
     public var modelPackPath: String
     public var modelName: String
     public var modelAlias: String // User assigned alias for the active model (e.g. "qwen-27b", "chat")
@@ -111,13 +112,15 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         public let isCoreAIBundle: Bool
         public let decisionArchetype: String?
         public let hasVision: Bool
+        public let sizeBytes: Int64?
 
         public init(name: String, packPath: String, family: String? = nil, nativeWindow: Int? = nil,
                     supported: Bool = true, reason: String? = nil,
                     capabilities: [String] = [], maxSpeculativeDrafts: Int = 15,
                     hasLSASidecar: Bool = false, lsaSidecarPath: String? = nil,
                     isDecisionCapable: Bool = false, isCoreAIBundle: Bool = false,
-                    decisionArchetype: String? = nil, hasVision: Bool = false) {
+                    decisionArchetype: String? = nil, hasVision: Bool = false,
+                    sizeBytes: Int64? = nil) {
             self.name = name
             self.packPath = packPath
             self.family = family
@@ -132,6 +135,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
             self.isCoreAIBundle = isCoreAIBundle
             self.decisionArchetype = decisionArchetype
             self.hasVision = hasVision
+            self.sizeBytes = sizeBytes
         }
 
         public init(from decoder: Decoder) throws {
@@ -150,6 +154,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
             self.isCoreAIBundle = try c.decodeIfPresent(Bool.self, forKey: .isCoreAIBundle) ?? false
             self.decisionArchetype = try c.decodeIfPresent(String.self, forKey: .decisionArchetype)
             self.hasVision = try c.decodeIfPresent(Bool.self, forKey: .hasVision) ?? false
+            self.sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
         }
     }
 
@@ -218,7 +223,8 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         decisionLoadVision: Bool = true,
         decisionDefaultScoreReadout: String = "mean",
         decisionDefaultTruncation: String = "error",
-        decisionAlwaysEmitBox: Bool = false
+        decisionAlwaysEmitBox: Bool = false,
+        modelsDir: String = "~/.qwg/models"
     ) {
         self.runAtStartup = runAtStartup
         self.autoStartServer = autoStartServer
@@ -290,6 +296,8 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         self.decisionDefaultScoreReadout = decisionDefaultScoreReadout
         self.decisionDefaultTruncation = decisionDefaultTruncation
         self.decisionAlwaysEmitBox = decisionAlwaysEmitBox
+        let trimmedModelsDir = modelsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.modelsDir = trimmedModelsDir.isEmpty ? "~/.qwg/models" : trimmedModelsDir
     }
 
     public init(from decoder: Decoder) throws {
@@ -304,6 +312,9 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         self.allowLocalImagePaths = try c.decodeIfPresent(Bool.self, forKey: .allowLocalImagePaths) ?? false
         self.allowRemoteImageURLs = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteImageURLs) ?? false
         self.telemetryPollIntervalMs = try c.decodeIfPresent(Int.self, forKey: .telemetryPollIntervalMs) ?? 500
+        let decodedModelsDir = try c.decodeIfPresent(String.self, forKey: .modelsDir)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.modelsDir = decodedModelsDir.isEmpty ? "~/.qwg/models" : decodedModelsDir
         self.modelPackPath = try c.decodeIfPresent(String.self, forKey: .modelPackPath) ?? ""
         self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "Qwen3.8-27B"
         let decodedAlias = try c.decodeIfPresent(String.self, forKey: .modelAlias) ?? ""
@@ -380,6 +391,20 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
     public var expandedLogFilePath: String {
         let expandedDir = logDir.expandingTildePath
         return (expandedDir as NSString).appendingPathComponent(logFileName)
+    }
+
+    /// Standard models directory resolved from `modelsDir` (falling back to `QWPaths.modelsDirectoryURL` / `QWG_MODELS_DIR`).
+    public var resolvedModelsDirectoryURL: URL {
+        let trimmed = modelsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envOverride = ProcessInfo.processInfo.environment["QWG_MODELS_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let envOverride, !envOverride.isEmpty, trimmed.isEmpty || trimmed == "~/.qwg/models" {
+            return URL(fileURLWithPath: envOverride.expandingTildePath, isDirectory: true)
+        }
+        if trimmed.isEmpty || trimmed == "~/.qwg/models" {
+            return QWPaths.modelsDirectoryURL
+        }
+        return URL(fileURLWithPath: trimmed.expandingTildePath, isDirectory: true)
     }
 
     /// Cohesive sampling parameters view of these settings.

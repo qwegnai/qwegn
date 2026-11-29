@@ -22,6 +22,7 @@ public final class QWHttpServer: @unchecked Sendable {
     let modelCatalogScanner: @Sendable () -> [QWServerSettings.DiscoveredModel]
     let settingsFileURL: URL
     let updateService: QWServerUpdateService
+    let modelPullService: QWModelPullService
     let enableAutoUpdateChecks: Bool
     let logger: QWServerLogger
     var listener: NWListener?
@@ -49,7 +50,8 @@ public final class QWHttpServer: @unchecked Sendable {
         maxConcurrentConnections: Int = 64,
         requestReadTimeoutSeconds: TimeInterval = 30.0,
         enableAutoUpdateChecks: Bool = false,
-        updateService: QWServerUpdateService? = nil
+        updateService: QWServerUpdateService? = nil,
+        modelPullService: QWModelPullService? = nil
     ) {
         self.init(
             actor: actor,
@@ -64,7 +66,8 @@ public final class QWHttpServer: @unchecked Sendable {
             requestReadTimeoutSeconds: requestReadTimeoutSeconds,
             finderRevealRunner: nil,
             enableAutoUpdateChecks: enableAutoUpdateChecks,
-            updateService: updateService
+            updateService: updateService,
+            modelPullService: modelPullService
         )
     }
 
@@ -84,6 +87,7 @@ public final class QWHttpServer: @unchecked Sendable {
         settingsFileURL: URL? = nil,
         enableAutoUpdateChecks: Bool = false,
         updateService: QWServerUpdateService? = nil,
+        modelPullService: QWModelPullService? = nil,
         episodicStore: QWEpisodicTranscriptStore = QWEpisodicTranscriptStore(),
         sessionTree: QWSessionTree = QWSessionTree()
     ) {
@@ -99,12 +103,17 @@ public final class QWHttpServer: @unchecked Sendable {
         self.maxConcurrentConnections = max(1, maxConcurrentConnections)
         self.requestReadTimeoutSeconds = max(0.05, requestReadTimeoutSeconds)
         self.finderRevealRunner = finderRevealRunner
-        self.modelCatalogScanner = modelCatalogScanner ?? { QWServerSettings.scanModelsDirectory() }
-        self.settingsFileURL = settingsFileURL
+        let resolvedSettingsURL = settingsFileURL
             ?? actor.configPath.map { $0.canonicalFileURL }
             ?? QWSettingsManager.defaultSettingsFileURL
+        self.settingsFileURL = resolvedSettingsURL
+        self.modelCatalogScanner = modelCatalogScanner ?? {
+            let dir = QWSettingsManager.shared.loadSettings(from: resolvedSettingsURL).resolvedModelsDirectoryURL.path
+            return QWServerSettings.scanModelsDirectory(in: dir)
+        }
         self.enableAutoUpdateChecks = enableAutoUpdateChecks
         self.updateService = updateService ?? QWServerUpdateService()
+        self.modelPullService = modelPullService ?? QWModelPullService()
         self.episodicStore = episodicStore
         self.sessionTree = sessionTree
         if !allowedWorkspaceRoots.isEmpty {
@@ -197,7 +206,11 @@ public final class QWHttpServer: @unchecked Sendable {
         listener?.cancel()
         listener = nil
         let svc = updateService
-        Task { await svc.stopScheduler() }
+        let pullSvc = modelPullService
+        Task {
+            await svc.stopScheduler()
+            await pullSvc.cancelAll()
+        }
     }
 
     private func handleConnection(_ connection: NWConnection) {
@@ -532,6 +545,18 @@ public final class QWHttpServer: @unchecked Sendable {
                 case ("GET", "/v1/models/discovered"):
                     self.handleDiscoveredModelsRoute(connection: connection)
 
+                case ("GET", "/v1/models/hub"):
+                    await self.handleModelHubRoute(connection: connection, path: path)
+
+                case ("POST", "/v1/models/pull"):
+                    await self.handleModelPullRoute(connection: connection, body: body)
+
+                case ("POST", "/v1/models/pull/cancel"):
+                    await self.handleModelPullCancelRoute(connection: connection, body: body)
+
+                case ("POST", "/v1/models/reveal"):
+                    await self.handleModelsRevealRoute(connection: connection)
+
                 case ("GET", let path) where path.hasPrefix("/v1/models/") || path.hasPrefix("/models/"):
                     let prefix = path.hasPrefix("/v1/models/") ? "/v1/models/" : "/models/"
                     self.handleGetModelRoute(connection: connection, requestedId: String(path.dropFirst(prefix.count)))
@@ -554,7 +579,7 @@ public final class QWHttpServer: @unchecked Sendable {
                     self.sendJsonResponse(connection, status: 200, object: snapshot)
 
                 case ("GET", "/v1/settings"), ("GET", "/api/settings"):
-                    var settings = QWSettingsManager.shared.loadSettings()
+                    var settings = QWSettingsManager.shared.loadSettings(from: self.settingsFileURL)
                     if !settings.apiKey.isEmpty {
                         settings.apiKey = "********"
                     }

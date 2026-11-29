@@ -582,8 +582,11 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
             }
         }
         let layerSW = geometry.virtualLayerSlidingWindow(l)
+        let isLSASparse = (layerSW == 0 && driver.lsaOperator != nil
+            && (pos + T) > driver.lsaConfig.denseBypassThreshold)
         let useNAX = driver.hal.caps.supportsSimdgroupMMA
             && driver.geometry.supportsNAXPagedAttnPrefill
+            && driver.pagedAttnPrefill.supportsPrefill(mode: views.k.mode, sparse: isLSASparse)
         if layerSW == 0, let lsa = driver.lsaOperator {
             let sparseActive = (pos + T) > driver.lsaConfig.denseBypassThreshold
             let qMode: QWLSAOperator.IndexPrepQMode = !sparseActive

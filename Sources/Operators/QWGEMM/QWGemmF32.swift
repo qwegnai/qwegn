@@ -291,8 +291,10 @@ extension QWGemm {
         precondition(keysHi.shape.elementCount >= rows * slots && keysLo.shape.elementCount >= rows * slots &&
                      token.shape.elementCount >= rows,
                      "argmax-fin buffers mismatch (slots=\(slots), rows=\(rows))")
+        let pso: any MTLComputePipelineState
         if let v = variational, v.margin > 0, rows > 1 {
-            enc.setComputePipelineState(try hal.pipeline("qwg_head_argmax_fin_variational"))
+            pso = try hal.pipeline("qwg_head_argmax_fin_variational")
+            enc.setComputePipelineState(pso)
             enc.bindTensors(keysHi, keysLo, token, startIndex: 0)
             enc.setUInt32s(slots, startIndex: 3)
             enc.bindTensors(v.logits, v.draftTokens, startIndex: 4)
@@ -300,12 +302,16 @@ extension QWGemm {
             enc.setPod(v.margin, index: 8)
             enc.setPod(v.minLogProb, index: 9)
         } else {
-            enc.setComputePipelineState(try hal.pipeline("qwg_head_argmax_fin"))
+            pso = try hal.pipeline("qwg_head_argmax_fin")
+            enc.setComputePipelineState(pso)
             enc.bindTensors(keysHi, keysLo, token, startIndex: 0)
             enc.setUInt32s(slots, startIndex: 3)
         }
-        enc.dispatchThreadgroups(MTLSize(width: 1, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: 1, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: pso.clampedSimdThreads(1024), height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 
     /// HQ4/AQ4/AQ8/SHVQ4 f32 GEMM: Apple10 uses 32-token tiles at 32 rows, or 33--63 rows when K >= 2N, for epi 0--3.
@@ -400,8 +406,8 @@ extension QWGemm {
         var r0 = 0
         while r0 < rows {
             let r = min(chunk, rows - r0)
-            let bm = useSmallTile ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64)) : 64
-            let modeBits = useSmallTile ? (r <= 16 ? 0x2000_0000 : (r <= 32 ? 0x4000_0000 : 0)) : 0
+            let bm = useSmallTile ? (r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64)) : 64
+            let modeBits = useSmallTile ? (r <= 16 ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)) : 0
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * weight.k * 2, count: r * weight.k).bind(enc, index: 1)
                 y32.slice(byteOffset: r0 * weight.n * outBytes, count: r * weight.n).bind(enc, index: 3)

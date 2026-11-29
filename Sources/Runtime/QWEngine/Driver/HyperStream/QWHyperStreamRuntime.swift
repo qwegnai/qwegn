@@ -76,6 +76,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         return warm.state
     }
     public var prefixCacheWarmLimitBytes: Int? { prefixCacheWarmStore?.byteLimit }
+    var loadTiming: QWLoadTimingBreakdown?
 
     /// Whether a cache tier is configured at all. A directory with no
     /// room behind it is no cache.
@@ -192,6 +193,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 dflashDraftPackPath: String? = nil,
                 dflashSelectorTopK: Int? = nil,
                 mtpDraftStrategy: String = "hybrid") throws {
+        let tLoad0 = ContinuousClock.now
         _ = mtpDraftStrategy
         self.evictPrefillScratch = evictPrefillScratch
         self.lsaConfig = lsaConfig
@@ -298,6 +300,35 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             maxTokens: alignedCap, totalPlannedBytes: fnFixedBytes + kvCap * perTokBytes,
             availableBytes: admission.availableBytes, osReserveGiB: osReserveGiB)
 
+        let resolvedDFlashPackPath = useDFlash
+            ? FNGPUDFlash.resolveDrafterPackPath(targetDescriptor: desc, explicitPath: dflashDraftPackPath)
+            : ""
+        let preparedDFlash = QWRuntimeDoorPlanner.prepareDFlash(
+            geometry: modelGeometry,
+            halCaps: hal.caps,
+            packPath: resolvedDFlashPackPath,
+            selectorTopK: dflashSelectorTopK,
+            headRotated: !useStandardBasis,
+            isEnabled: useDFlash
+        )
+        let useQSAClusterEarly = lsaConfig.mode == .qsaCluster
+            || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens)
+        let plannedSpecs = QWRuntimeDoorPlanner.planHyperStream(
+            geometry: modelGeometry,
+            halCaps: hal.caps,
+            kvModeSuffix: "_\(resolvedKVMode.rawValue)",
+            pack: self.pack,
+            hasDFlash: useDFlash,
+            hasMTP: !useDFlash && FNGPUMTP.isAvailable(in: loader),
+            hasQSACluster: useQSAClusterEarly,
+            dflashSpecs: preparedDFlash.specs
+        )
+        _ = try hal.prewarm(specs: plannedSpecs)
+        if !prewarmDoors.isEmpty && prewarmDoors != QWKernelInventory.hyper_only
+            && prewarmDoors != QWKernelInventory.flash && prewarmDoors != QWKernelInventory.all {
+            _ = try hal.prewarm(specs: prewarmDoors.map { QWHalPipelineSpec(name: $0) })
+        }
+
         let H = desc.hidden
         let C = desc.hcCount ?? 4
         let W = C * H
@@ -328,7 +359,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.prefillArena = nil
         self.embedTable = try FNGPUEmbedTable.load(arena: arena, loader: loader, name: prefix + "embed_tokens.weight",
                                                    vocab: desc.vocab, hidden: H, hc: C)
-        let ctx = try FNGPUContext(hal: hal, doors: prewarmDoors,
+        let ctx = try FNGPUContext(hal: hal, doors: [],
                                   geometry: QWModelGeometry(descriptor: desc))
         self.ctx = ctx
 
@@ -430,13 +461,13 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             self.verifyStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: vSlots, hidden: H, hc: C, rows: 8,
                                                     gpuPLETable: gpuPLE)
             if useDFlash {
-                let resolvedDFlashPack = FNGPUDFlash.resolveDrafterPackPath(
-                    targetDescriptor: desc, explicitPath: dflashDraftPackPath)
                 let drafter = try QWDFlashDrafter(
                     geometry: QWModelGeometry(descriptor: desc), hal: hal,
-                    packPath: resolvedDFlashPack,
+                    packPath: resolvedDFlashPackPath,
                     drafts: max(1, min(FNGPUDFlash.maxDrafts, mtpDrafts)),
-                    selectorTopK: dflashSelectorTopK)
+                    selectorTopK: dflashSelectorTopK,
+                    preopenedPack: preparedDFlash.pack,
+                    preloadedConfig: preparedDFlash.config)
                 self.dflash = drafter
                 self.dflashPrefixMarker = FNGPUDFlash.dflashGeometryMarker(config: drafter.config)
                 self.dflashMaxDrafts = min(FNGPUDFlash.maxDrafts, max(1, drafter.config.blockSize - 1))
@@ -498,6 +529,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         loader.st?.adviseDontNeed()
         hal.adoptPendingResidency()
         hal.primeResidency()
+        hal.freezePipelines()
         if let vStack = self.verifyStack {
             _ = try? vStack.forwardRows(history: [0, 0], embedTable: embedTable, head: head,
                                         readStream: false, verifyAllRows: true, mtp: self.mtp,
@@ -514,6 +546,21 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         arena.weightsRegion().markSteadyState(); arena.activationsRegion().markSteadyState()
         arena.kvRegion().markSteadyState(); arena.kvVSub?.markSteadyState()
         arena.kvAuxSub?.markSteadyState(); arena.gdnRegion().markSteadyState()
+        let psoM = hal.psoMetrics
+        let totalLoadSec = QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: ContinuousClock.now)
+        self.loadTiming = QWLoadTimingBreakdown(
+            totalSeconds: totalLoadSec,
+            assetsAndPackSeconds: 0,
+            weightLoadSeconds: 0,
+            kvAndScratchInitSeconds: 0,
+            drafterInitSeconds: 0,
+            psoPrewarmSeconds: psoM.wallSeconds,
+            psoCompiledCount: psoM.compiled,
+            psoCachedCount: psoM.cached,
+            postFreezeMissCount: hal.postFreezeMissCount,
+            postFreezeMissedKeys: hal.postFreezeMissedKeys,
+            residencySeconds: 0
+        )
         wireRuntimeCallbacks()
     }
 

@@ -285,6 +285,8 @@ final class QWGigaChat4OracleTests: XCTestCase {
             )
             XCTAssertEqual(specRes.tokens, baseTokens, "Speculative NextN diverged from base in kvMode=\(mode)")
             XCTAssertFalse(specRes.stepTokenCounts.isEmpty, "Speculative NextN must record stepTokenCounts in kvMode=\(mode)")
+            XCTAssertEqual(baseModeDriver.hal.postFreezeMissCount, 0, "baseModeDriver had post-freeze PSO miss in kvMode=\(mode)")
+            XCTAssertEqual(specModeDriver.hal.postFreezeMissCount, 0, "specModeDriver had post-freeze PSO miss in kvMode=\(mode)")
         }
         print(String(
             format: "[GigaChat4Oracle] prefill_max_diff=%.6f decode_max_diff=%.6f nextn_max_diff=%.6f",

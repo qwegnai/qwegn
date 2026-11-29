@@ -81,7 +81,10 @@ function switchTab(tabId, updateUrl = true) {
     window.history.replaceState(null, "", nextUrl.toString());
   }
 
-  if (resolved === "models") loadDiscoveredModels();
+  if (resolved === "models") {
+    if (typeof loadModelsHub === "function") loadModelsHub();
+    else loadDiscoveredModels();
+  }
   if (resolved === "logs") initLogStream();
   else closeLogStream();
   if (resolved === "settings") loadLiveSettings();

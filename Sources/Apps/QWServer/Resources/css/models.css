@@ -1,0 +1,277 @@
+/* models.css — Unified Local + qwegnai Hugging Face Hub tiles and <progress> bars */
+
+.models-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.models-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.models-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1 1 260px;
+  justify-content: flex-end;
+}
+
+.models-search-input {
+  min-width: 210px;
+  flex: 0 1 280px;
+}
+
+.models-dest-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: #0f141c;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.models-dest-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.models-hub-banner {
+  padding: 8px 11px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--prefill-soft);
+  border: 1px solid rgba(240, 180, 41, 0.35);
+  color: var(--prefill);
+  font-size: 11.5px;
+}
+
+article.model-card {
+  container-type: inline-size;
+}
+
+.model-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.model-card-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.model-size-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #0f141c;
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.model-fit-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+
+.model-fit-pill.is-fits {
+  background: var(--active-soft);
+  border-color: rgba(63, 185, 80, 0.35);
+  color: var(--active);
+}
+
+.model-fit-pill.is-streamed {
+  background: var(--prefill-soft);
+  border-color: rgba(240, 180, 41, 0.38);
+  color: var(--prefill);
+}
+
+.model-fit-pill.is-exceeds {
+  background: var(--error-soft);
+  border-color: rgba(255, 107, 107, 0.38);
+  color: var(--error);
+}
+
+.model-status-pill {
+  width: auto;
+  flex-shrink: 0;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.model-status-pill.is-downloading {
+  background: var(--prefill-soft);
+  border-color: rgba(240, 180, 41, 0.42);
+  color: var(--prefill);
+}
+
+.model-status-pill.is-drafter {
+  background: rgba(86, 212, 255, 0.12);
+  border-color: rgba(86, 212, 255, 0.35);
+  color: var(--cool);
+}
+
+.model-status-pill.is-error {
+  background: var(--error-soft);
+  border-color: rgba(255, 107, 107, 0.42);
+  color: var(--error);
+}
+
+.model-pull-box {
+  background: #0f141c;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-pull-box.is-error {
+  border-color: rgba(255, 107, 107, 0.42);
+  background: rgba(255, 107, 107, 0.06);
+}
+
+.model-pull-head,
+.model-pull-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+.model-pull-file {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* Native <progress> styling per modern-web-guidance: separate vendor rules, never grouped */
+progress.model-pull-progress {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0 solid;
+  display: block;
+  width: 100%;
+  inline-size: 100%;
+  height: 7px;
+  block-size: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: clip;
+  container-type: inline-size;
+  --qwg-pull-indeterminate-size: 32%;
+  --qwg-pull-indeterminate-duration: 1.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.model-pull-progress {
+    --qwg-pull-indeterminate-duration: 10s;
+  }
+}
+
+progress.model-pull-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.model-pull-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+  transition: inline-size 0.2s ease;
+}
+
+progress.model-pull-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+progress.model-pull-progress:indeterminate::-webkit-progress-value {
+  animation: qwg-pull-indeterminate var(--qwg-pull-indeterminate-duration) infinite linear;
+}
+
+progress.model-pull-progress:indeterminate::-moz-progress-bar {
+  animation: qwg-pull-indeterminate var(--qwg-pull-indeterminate-duration) infinite linear;
+}
+
+@keyframes qwg-pull-indeterminate {
+  from, to {
+    inline-size: var(--qwg-pull-indeterminate-size);
+    margin-right: auto;
+  }
+  from { translate: -100%; }
+  to { translate: 100cqi; }
+}
+
+.model-card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.model-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.model-hf-link {
+  text-decoration: none;
+  color: var(--ink-secondary);
+}
+
+.model-hf-link:hover {
+  color: var(--cool);
+}
+
+@container (max-width: 280px) {
+  .model-card-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .model-card-actions {
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+}

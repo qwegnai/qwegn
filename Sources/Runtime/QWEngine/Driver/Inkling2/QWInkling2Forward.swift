@@ -97,7 +97,7 @@ final class QWInkling2Forward: @unchecked Sendable {
         self.hal = hal
         self.weights = weights
         self.session = session
-        self.attnSinkRel = try QWAttnSinkRel(hal: hal)
+        self.attnSinkRel = try QWAttnSinkRel(hal: hal, kvMode: session.kvMode)
         self.lsaOperator = lsaOperator
         var visitMap: [Int: Int] = [:]
         var nextGlobalIdx = 0
@@ -125,6 +125,9 @@ final class QWInkling2Forward: @unchecked Sendable {
         if hal.caps.isMetal4TensorCapable {
             self.pCtrlDownNaxBatch = try hal.pipeline("qwg_ink2_ctrl_down_nax_batch")
             self.pCtrlFgBlendNaxBatch = try hal.pipeline("qwg_ink2_ctrl_fg_blend_nax_batch")
+        } else if hal.caps.supportsSimdgroupMMA {
+            self.pCtrlDownNaxBatch = try hal.pipeline("qwg_ink2_ctrl_down_sg_batch")
+            self.pCtrlFgBlendNaxBatch = try hal.pipeline("qwg_ink2_ctrl_fg_blend_sg_batch")
         } else {
             self.pCtrlDownNaxBatch = nil
             self.pCtrlFgBlendNaxBatch = nil
@@ -355,6 +358,23 @@ final class QWInkling2Forward: @unchecked Sendable {
         var preludeBlocksCount = 0
         var lastBankStateCount = 0
         var bankValid = false
+        let tracer = QWActivationTracer.shared
+        let inkTraceStep: Int? = (runHeadRows > 0 && tracer.config.enabled)
+            ? ((t > 1 || posOffset == 0) ? 0 : 1) : nil
+        let inkTracePhase = t > 1 ? "prefill" : "decode"
+        let inkTraceActive = inkTraceStep.map { tracer.config.isStepActive($0) } ?? false
+        if inkTraceActive, inkTraceStep == 0 {
+            tracer.emit(QWActivationTracer.formatEnvHeader(
+                modelType: d.modelType,
+                layers: session.executionPlan.count,
+                hidden: H,
+                vocab: ink.unpaddedVocabSize,
+                kvMode: String(describing: session.kvMode),
+                gdnPrefill: "n/a",
+                weightFormat: "inkling2",
+                caps: hal.caps
+            ))
+        }
 
         for visit in 0..<session.executionPlan.count {
             if t >= 2048 && visit > 0 && visit % 24 == 0 {
@@ -468,6 +488,24 @@ final class QWInkling2Forward: @unchecked Sendable {
             )
             curXBuf = nextBuf
             curXOff = nextOff
+            if let step = inkTraceStep, tracer.config.isActive(step: step, layer: visit) {
+                try flushCommandBufferSlice()
+                if let doneCB = pendingCBs.last {
+                    doneCB.waitUntilCompleted()
+                    if let err = doneCB.error {
+                        throw QWInkling2Error.badState("Metal trace failed at visit \(visit): \(err.localizedDescription)")
+                    }
+                }
+                let rowOff = curXOff + (t - 1) * H * 2
+                let stats: QWActivationStats = withExtendedLifetime(curXBuf) {
+                    let ptr = curXBuf.contents().advanced(by: rowOff)
+                    return QWActivationTracer.computeStats(basePointer: ptr, count: H, dtype: .bf16)
+                }
+                tracer.emit(QWActivationTracer.formatStageLine(
+                    step: step, phase: inkTracePhase, pos: posOffset + t - 1,
+                    layer: visit, physicalLayer: lIdx, stage: "post_layer", stats: stats
+                ))
+            }
         }
 
         if needFinalNorm {
@@ -499,5 +537,29 @@ final class QWInkling2Forward: @unchecked Sendable {
         let wallSeconds = Double(DispatchTime.now().uptimeNanoseconds &- wallStartNs) * 1e-9
         QWTrunkRuntimeSupport.recordGPUBusy(gpuSeconds: gpuSeconds, wallSeconds: wallSeconds)
         profiler?.finishCommandBuffer(cb, tokens: t)
+        if let step = inkTraceStep, inkTraceActive, runHeadRows > 0 {
+            let vCount = ink.unpaddedVocabSize
+            let rowIdx = runHeadRows - 1
+            if greedyHead {
+                let tok = Int(withExtendedLifetime(session.headTokensBuf) {
+                    session.headTokensBuf.contents().assumingMemoryBound(to: UInt32.self)[rowIdx]
+                })
+                tracer.emit(QWActivationTracer.formatTopLogitsLine(
+                    step: step, phase: inkTracePhase, pos: posOffset + t - 1,
+                    vocab: vCount, selected: tok, top: []
+                ))
+            } else {
+                let top5: [QWLogitTopEntry] = withExtendedLifetime(session.logitsF32Buf) {
+                    let ptr = session.logitsF32Buf.contents()
+                        .assumingMemoryBound(to: Float.self)
+                        .advanced(by: rowIdx * vCount)
+                    return QWActivationTracer.topKLogits(from: ptr, count: vCount, k: 5)
+                }
+                tracer.emit(QWActivationTracer.formatTopLogitsLine(
+                    step: step, phase: inkTracePhase, pos: posOffset + t - 1,
+                    vocab: vCount, selected: top5.first?.id ?? -1, top: top5
+                ))
+            }
+        }
     }
 }

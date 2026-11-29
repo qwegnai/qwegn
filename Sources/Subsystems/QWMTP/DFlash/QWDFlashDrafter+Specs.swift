@@ -1,0 +1,109 @@
+// QWDFlashDrafter+Specs.swift — Pipeline specification planning for DFlash2 / DSpine drafters.
+import Foundation
+import QWAlloc
+import QWCore
+import QWGEMM
+import QWHAL
+
+extension QWDFlashDrafter {
+    public static func requiredPipelineSpecs(
+        config: QWDFlashConfig,
+        geometry: QWModelGeometry,
+        halCaps: QWDeviceCaps,
+        drafterContainers: Set<QWWeightView.ContainerKind>,
+        drafterRotated: Bool,
+        headRotated: Bool
+    ) -> [QWHalPipelineSpec] {
+        var specs: [QWHalPipelineSpec] = []
+        func dflashSpec(_ name: String, dualBasis: Bool = false) -> QWHalPipelineSpec {
+            dualBasis
+                ? QWHalPipelineSpec(name: name, fcDrafterRotated: drafterRotated, fcHeadRotated: headRotated)
+                : QWHalPipelineSpec(name: name)
+        }
+
+        specs.append(dflashSpec("qwg_dflash_capture_target_hidden", dualBasis: true))
+        specs.append(dflashSpec("qwg_dflash_capture_hc_hidden", dualBasis: true))
+        specs.append(dflashSpec("qwg_dflash_stage_prop_bf16"))
+        specs.append(dflashSpec("qwg_dflash_pack_bf16_taps", dualBasis: true))
+        specs.append(dflashSpec("qwg_dflash_rmsnorm", dualBasis: true))
+        specs.append(dflashSpec("qwg_dflash_f16_gemv_batched"))
+        specs.append(dflashSpec("qwg_dflash_conv_apply", dualBasis: true))
+        specs.append(dflashSpec("qwg_dflash_rope_kv_ctx"))
+        specs.append(dflashSpec("qwg_dflash_rope_qk_prop"))
+        if config.isMLA {
+            specs.append(dflashSpec("qwg_dflash_gated_rmsnorm", dualBasis: true))
+            specs.append(dflashSpec("qwg_dflash_gated_rmsnorm_sandwich", dualBasis: true))
+            specs.append(dflashSpec("qwg_dflash_mla_kv_ctx_prep", dualBasis: true))
+            specs.append(dflashSpec("qwg_dflash_mla_latent_prep", dualBasis: true))
+            specs.append(dflashSpec("qwg_dflash_mla_q_absorb"))
+            specs.append(dflashSpec("qwg_dflash_mla_q_absorb_sub2"))
+            specs.append(dflashSpec("qwg_dflash_mla_attn"))
+            specs.append(dflashSpec("qwg_dflash_mla_proj_uv_gate", dualBasis: true))
+            specs.append(dflashSpec("qwg_dflash_mla_proj_uv_gate_sub2", dualBasis: true))
+        } else {
+            specs.append(dflashSpec("qwg_dflash_attn", dualBasis: true))
+        }
+        specs.append(dflashSpec("qwg_dflash_top16_stage1"))
+        specs.append(dflashSpec("qwg_dflash_top16_stage2"))
+        specs.append(dflashSpec("qwg_dflash_selector_greedy"))
+        specs.append(dflashSpec("qwg_gemv_q4g_dx_h16_t4"))
+        if halCaps.supportsSimdgroupMMA {
+            specs.append(dflashSpec(halCaps.isMetal4TensorCapable ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
+        }
+        specs.append(dflashSpec("qwg_dflash_silu_mul_f16", dualBasis: true))
+
+        if config.isDSpine {
+            for name in [
+                "qwg_dspine_bridge_state", "qwg_dspine_bridge_write_add",
+                "qwg_dspine_refine_code_to_msg", "qwg_dspine_refine_write",
+                "qwg_dspine_refine_scores", "qwg_dspine_refine_scores_sub2",
+                "qwg_dspine_refine_chain",
+            ] {
+                specs.append(dflashSpec(name))
+            }
+        }
+
+        let hasIncumbent = drafterContainers.contains { $0.isIncumbentContainer }
+        let needsAQ4 = drafterContainers.contains {
+            !$0.isIncumbentContainer && !$0.isSHVQ && $0.bits == 4 && $0.groupSize == 32
+        }
+        if !drafterContainers.isEmpty {
+            for m in 2...8 {
+                if hasIncumbent {
+                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)"))
+                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)"))
+                    if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)")) }
+                }
+                if needsAQ4 {
+                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)", isAQ4: true))
+                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true))
+                    if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)", isAQ4: true)) }
+                }
+            }
+        }
+        for kind in drafterContainers {
+            let b = kind.bits; let g = kind.groupSize; let shvq = kind.isSHVQ
+            if !kind.isIncumbentContainer {
+                if let n = QWGemmAQ.decodeKernelName(bits: b, group: g, isSHVQ: shvq) { specs.append(dflashSpec(n)) }
+                if let n = QWGemmAQ.decodeM4KernelName(bits: b, group: g, isSHVQ: shvq) { specs.append(dflashSpec(n)) }
+                if let n = QWGemmAQ.siluPairKernelName(bits: b, group: g, isSHVQ: shvq) { specs.append(dflashSpec(n)) }
+                if halCaps.supportsSimdgroupMMA {
+                    let useNAX = halCaps.isMetal4TensorCapable
+                    if let n = QWGemmAQ.gemmKernelName(bits: b, group: g, isSHVQ: shvq, useNAX: useNAX) {
+                        specs.append(dflashSpec(n))
+                    }
+                    if let n = QWGemmAQ.swigluGemmKernelName(bits: b, group: g, isSHVQ: shvq, useNAX: useNAX) {
+                        specs.append(dflashSpec(n))
+                    }
+                }
+            } else {
+                specs.append(dflashSpec("qwg_gemv_q4g_silu_pair_dx_h16"))
+                specs.append(dflashSpec("qwg_gemv_q4g_dx_h16_dual_t4"))
+                if halCaps.supportsSimdgroupMMA {
+                    specs.append(dflashSpec(halCaps.isMetal4TensorCapable ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu"))
+                }
+            }
+        }
+        return specs
+    }
+}

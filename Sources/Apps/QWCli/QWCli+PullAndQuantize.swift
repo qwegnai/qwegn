@@ -5,6 +5,81 @@ import QWCore
 import QWKV
 import QWQuant
 
+/// Structured snapshot emitted while downloading a model repository from Hugging Face.
+public struct QWPullProgressSnapshot: Codable, Sendable, Equatable {
+    public let repoId: String
+    public let phase: String
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double
+    public let completedFiles: Int
+    public let totalFiles: Int
+    public let currentFile: String?
+    public let destinationPath: String?
+    public let errorMessage: String?
+
+    public init(
+        repoId: String,
+        phase: String,
+        downloadedBytes: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Double,
+        completedFiles: Int,
+        totalFiles: Int,
+        currentFile: String? = nil,
+        destinationPath: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.repoId = repoId
+        self.phase = phase
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+        self.completedFiles = completedFiles
+        self.totalFiles = totalFiles
+        self.currentFile = currentFile
+        self.destinationPath = destinationPath
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Thread-safe cancellation token aborting in-flight HTTP tasks during `pullCheckpoint`.
+public final class QWPullCancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var cancelHandlers: [@Sendable () -> Void] = []
+
+    public init() {}
+
+    public var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
+    public func cancel() {
+        let handlers: [@Sendable () -> Void] = lock.withLock {
+            if cancelled { return [] }
+            cancelled = true
+            let copy = cancelHandlers
+            cancelHandlers.removeAll()
+            return copy
+        }
+        for handler in handlers {
+            handler()
+        }
+    }
+
+    func register(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyCancelled = lock.withLock { () -> Bool in
+            if cancelled { return true }
+            cancelHandlers.append(handler)
+            return false
+        }
+        if alreadyCancelled {
+            handler()
+        }
+    }
+}
+
 extension QWCli {
     /// Creates or rebuilds the lazy Python venv in `~/Library/Application Support/Qwegn/venv/`.
     @discardableResult
@@ -152,11 +227,36 @@ extension QWCli {
     /// Every file gets its own progress row (bar, bytes, rate) that updates while it downloads.
     @discardableResult
     public static func pullCheckpoint(repo: String, folder: URL, parts: Int = 4) throws -> URL {
+        try pullCheckpoint(
+            repo: repo,
+            folder: folder,
+            parts: parts,
+            hfBaseOverride: nil,
+            emitTerminalProgress: true,
+            cancelToken: nil,
+            onProgress: nil
+        )
+    }
+
+    /// Downloads a checkpoint with optional Hub endpoint override, silent server mode,
+    /// in-flight task cancellation, and throttled structured progress callbacks.
+    @discardableResult
+    public static func pullCheckpoint(
+        repo: String,
+        folder: URL,
+        parts: Int = 4,
+        hfBaseOverride: String? = nil,
+        emitTerminalProgress: Bool = true,
+        cancelToken: QWPullCancelToken? = nil,
+        onProgress: (@Sendable (QWPullProgressSnapshot) -> Void)? = nil
+    ) throws -> URL {
         let trimmed = repo.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("/"), !trimmed.contains("..") else {
             throw NSError(domain: "QWCli.pull", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Invalid HF repo id '\(repo)' (expected org/model)"])
         }
+        if cancelToken?.isCancelled == true { throw CancellationError() }
+
         let repoLeaf = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
         let targetDir = folder.lastPathComponent == repoLeaf
             ? folder
@@ -164,15 +264,23 @@ extension QWCli {
         let fm = FileManager.default
         try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
 
-        let hfBase = (ProcessInfo.processInfo.environment["HF_ENDPOINT"] ?? "https://huggingface.co")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let rawBase = hfBaseOverride
+            ?? ProcessInfo.processInfo.environment["HF_ENDPOINT"]
+            ?? "https://huggingface.co"
+        let hfBase = rawBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let token = ProcessInfo.processInfo.environment["HF_TOKEN"]
         guard let treeURL = URL(string: "\(hfBase)/api/models/\(trimmed)/tree/main?recursive=true") else {
             throw NSError(domain: "QWCli.pull", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Invalid tree URL for '\(trimmed)'"])
         }
 
-        let treeData = try fetchSyncData(url: treeURL, token: token, range: nil)
+        onProgress?(QWPullProgressSnapshot(
+            repoId: trimmed, phase: "fetching_tree", downloadedBytes: 0, totalBytes: 0,
+            bytesPerSecond: 0, completedFiles: 0, totalFiles: 0, currentFile: nil,
+            destinationPath: targetDir.path
+        ))
+        let treeData = try fetchSyncData(url: treeURL, token: token, range: nil, cancelToken: cancelToken)
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         guard let entries = try JSONSerialization.jsonObject(with: treeData) as? [[String: Any]] else {
             throw NSError(domain: "QWCli.pull", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "Unexpected HF tree response for '\(trimmed)'"])
@@ -192,24 +300,61 @@ extension QWCli {
                           userInfo: [NSLocalizedDescriptionKey: "No model files found in '\(trimmed)'"])
         }
 
-        let totalBytes = files.reduce(0) { $0 + $1.size }
-        print(String(format: "pulling %@ -> %@ (%d files, %.2f GiB)",
-                     trimmed, targetDir.path, files.count, Double(totalBytes) / 1_073_741_824.0))
+        let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
+        let totalFileCount = files.count
+        if emitTerminalProgress {
+            print(String(format: "pulling %@ -> %@ (%d files, %.2f GiB)",
+                         trimmed, targetDir.path, totalFileCount, Double(totalBytes) / 1_073_741_824.0))
+        }
 
-        // One progress row per file, in repo order. Files already complete are shown as cached.
-        let progress = PullProgress(files: files.map { PullProgress.Row(path: $0.path, total: $0.size) },
-                                    color: .auto())
-        progress.start()
-        defer { progress.finish() }
+        let progress = emitTerminalProgress
+            ? PullProgress(files: files.map { PullProgress.Row(path: $0.path, total: $0.size) }, color: .auto())
+            : nil
+        progress?.start()
+        defer { progress?.finish() }
+
+        var completedBytes: Int64 = 0
+        let startedAt = Date()
+        let throttleLock = NSLock()
+        nonisolated(unsafe) var lastEmitAt = Date.distantPast
+        let emitSnapshot: @Sendable (String, Int64, Int, String?, Bool) -> Void = { phase, downloaded, completedCount, file, force in
+            guard let onProgress else { return }
+            let now = Date()
+            let shouldEmit = throttleLock.withLock { () -> Bool in
+                if force || now.timeIntervalSince(lastEmitAt) >= 0.1 {
+                    lastEmitAt = now
+                    return true
+                }
+                return false
+            }
+            guard shouldEmit else { return }
+            let elapsed = max(0.05, now.timeIntervalSince(startedAt))
+            onProgress(QWPullProgressSnapshot(
+                repoId: trimmed,
+                phase: phase,
+                downloadedBytes: min(totalBytes > 0 ? totalBytes : downloaded, downloaded),
+                totalBytes: totalBytes,
+                bytesPerSecond: Double(downloaded) / elapsed,
+                completedFiles: completedCount,
+                totalFiles: totalFileCount,
+                currentFile: file,
+                destinationPath: targetDir.path
+            ))
+        }
+
+        emitSnapshot("downloading", 0, 0, files.first?.path, true)
 
         for (index, file) in files.enumerated() {
+            if cancelToken?.isCancelled == true { throw CancellationError() }
             let dstURL = try validatedRelativeDestination(baseDir: targetDir, relativePath: file.path)
             try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if file.size > 0,
                let attrs = try? fm.attributesOfItem(atPath: dstURL.path),
                let existingSize = attrs[.size] as? Int,
                existingSize == file.size {
-                progress.markCached(index)
+                progress?.markCached(index)
+                completedBytes += Int64(file.size)
+                emitSnapshot("downloading", completedBytes, index + 1, file.path, true)
                 continue
             }
             let encodedPath = file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
@@ -217,9 +362,31 @@ extension QWCli {
                 throw NSError(domain: "QWCli.pull", code: 5,
                               userInfo: [NSLocalizedDescriptionKey: "Invalid file URL for '\(file.path)'"])
             }
-            try downloadFileRanged(url: fileURL, dstURL: dstURL, size: file.size, parts: max(1, parts),
-                                   token: token) { received in progress.update(index, received: received) }
-            progress.markDone(index)
+            let baseBytes = completedBytes
+            try downloadFileRanged(
+                url: fileURL,
+                dstURL: dstURL,
+                size: file.size,
+                parts: max(1, parts),
+                token: token,
+                cancelToken: cancelToken
+            ) { received in
+                progress?.update(index, received: received)
+                emitSnapshot("downloading", baseBytes + Int64(received), index, file.path, false)
+            }
+            if cancelToken?.isCancelled == true { throw CancellationError() }
+            progress?.markDone(index)
+            let actualSize: Int64
+            if file.size > 0 {
+                actualSize = Int64(file.size)
+            } else if let attrs = try? fm.attributesOfItem(atPath: dstURL.path),
+                      let n = attrs[.size] as? NSNumber {
+                actualSize = n.int64Value
+            } else {
+                actualSize = 0
+            }
+            completedBytes += actualSize
+            emitSnapshot("downloading", completedBytes, index + 1, file.path, true)
         }
 
         let stFiles = files.map(\.path).filter { $0.hasSuffix(".safetensors") }
@@ -229,6 +396,7 @@ extension QWCli {
            !fm.fileExists(atPath: modelST.path), !fm.fileExists(atPath: indexST.path) {
             try? fm.createSymbolicLink(atPath: modelST.path, withDestinationPath: stFiles[0])
         }
+        emitSnapshot("completed", totalBytes > 0 ? totalBytes : completedBytes, files.count, nil, true)
         return targetDir
     }
 
@@ -238,7 +406,13 @@ extension QWCli {
         init(_ value: T) { self.value = value }
     }
 
-    private static func fetchSyncData(url: URL, token: String?, range: (start: Int, end: Int)?) throws -> Data {
+    private static func fetchSyncData(
+        url: URL,
+        token: String?,
+        range: (start: Int, end: Int)?,
+        cancelToken: QWPullCancelToken? = nil
+    ) throws -> Data {
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         var req = URLRequest(url: url)
         if let token, !token.isEmpty {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -248,10 +422,11 @@ extension QWCli {
         }
         let sem = DispatchSemaphore(value: 0)
         let box = PullBox<Result<Data, Error>>(.failure(NSError(domain: "QWCli.pull", code: -1)))
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
             if let err {
-                box.lock.lock(); box.value = .failure(err); box.lock.unlock()
+                let finalErr: Error = (err as NSError).code == NSURLErrorCancelled ? CancellationError() : err
+                box.lock.lock(); box.value = .failure(finalErr); box.lock.unlock()
                 return
             }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -263,20 +438,24 @@ extension QWCli {
                 return
             }
             box.lock.lock(); box.value = .success(data ?? Data()); box.lock.unlock()
-        }.resume()
+        }
+        cancelToken?.register { task.cancel() }
+        task.resume()
         sem.wait()
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         return try box.value.get()
     }
 
     /// Streams one ranged chunk per request into a shared `.part` file, reporting every received
     /// block, so a file's progress moves while its bytes arrive rather than when a chunk completes.
     private final class RangedFileDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        private struct Task { let start: Int; let expected: Int; var received: Int }
+        private struct Task { let start: Int; let expected: Int; var received: Int; let sessionTask: URLSessionDataTask }
         private let lock = NSLock()
         private let handle: FileHandle
         private var tasks: [Int: Task] = [:]
         private var totalReceived = 0
         private var firstError: Error?
+        private var cancelled = false
         private let group = DispatchGroup()
         private let progress: (Int) -> Void
 
@@ -286,8 +465,19 @@ extension QWCli {
         }
 
         func add(_ task: URLSessionDataTask, start: Int, expected: Int) {
-            lock.withLock { tasks[task.taskIdentifier] = Task(start: start, expected: expected, received: 0) }
+            lock.withLock {
+                tasks[task.taskIdentifier] = Task(start: start, expected: expected, received: 0, sessionTask: task)
+            }
             group.enter()
+        }
+
+        func cancelAll() {
+            let activeTasks: [URLSessionDataTask] = lock.withLock {
+                cancelled = true
+                if firstError == nil { firstError = CancellationError() }
+                return tasks.values.map(\.sessionTask)
+            }
+            for t in activeTasks { t.cancel() }
         }
 
         /// Blocks until every chunk finished, then reports the first failure, if any.
@@ -302,6 +492,10 @@ extension QWCli {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                         didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            if lock.withLock({ cancelled }) {
+                completionHandler(.cancel)
+                return
+            }
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 lock.withLock {
                     fail(NSError(domain: "QWCli.pull", code: http.statusCode,
@@ -315,7 +509,7 @@ extension QWCli {
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             lock.withLock {
-                guard var t = tasks[dataTask.taskIdentifier] else { return }
+                guard !cancelled, var t = tasks[dataTask.taskIdentifier] else { return }
                 let room = t.expected - t.received
                 let n = min(room, data.count)
                 guard n > 0 else { return }
@@ -336,8 +530,11 @@ extension QWCli {
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
             lock.withLock {
-                if let error { fail(error) }
-                else if let t = tasks[task.taskIdentifier], t.received != t.expected {
+                if cancelled {
+                    fail(CancellationError())
+                } else if let error {
+                    fail((error as NSError).code == NSURLErrorCancelled ? CancellationError() : error)
+                } else if let t = tasks[task.taskIdentifier], t.received != t.expected {
                     fail(NSError(domain: "QWCli.pull", code: 6,
                                  userInfo: [NSLocalizedDescriptionKey:
                                     "short read at offset \(t.start): \(t.received) of \(t.expected) bytes"]))
@@ -349,12 +546,20 @@ extension QWCli {
 
     /// Downloads one file as parallel ranges into `dstURL`. `progress` receives the running
     /// byte total of this file as data arrives.
-    private static func downloadFileRanged(url: URL, dstURL: URL, size: Int, parts: Int, token: String?,
-                                           progress: @escaping (Int) -> Void) throws {
+    private static func downloadFileRanged(
+        url: URL,
+        dstURL: URL,
+        size: Int,
+        parts: Int,
+        token: String?,
+        cancelToken: QWPullCancelToken? = nil,
+        progress: @escaping (Int) -> Void
+    ) throws {
+        if cancelToken?.isCancelled == true { throw CancellationError() }
         let plan = downloadPlan(size: size, parts: parts)
         let fm = FileManager.default
         if plan.count <= 1 {
-            let data = try fetchSyncData(url: url, token: token, range: nil)
+            let data = try fetchSyncData(url: url, token: token, range: nil, cancelToken: cancelToken)
             try data.write(to: dstURL, options: .atomic)
             progress(data.count)
             return
@@ -370,6 +575,7 @@ extension QWCli {
         let job = RangedFileDownload(handle: writer, progress: progress)
         let session = URLSession(configuration: .default, delegate: job, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
+        cancelToken?.register { job.cancelAll() }
         for chunk in plan {
             var req = URLRequest(url: url)
             if let token, !token.isEmpty {
@@ -385,6 +591,10 @@ extension QWCli {
         } catch {
             try? fm.removeItem(at: tmpURL)
             throw error
+        }
+        if cancelToken?.isCancelled == true {
+            try? fm.removeItem(at: tmpURL)
+            throw CancellationError()
         }
         if fm.fileExists(atPath: dstURL.path) {
             try fm.removeItem(at: dstURL)

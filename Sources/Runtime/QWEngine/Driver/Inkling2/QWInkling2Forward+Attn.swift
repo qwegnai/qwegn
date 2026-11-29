@@ -44,8 +44,10 @@ extension QWInkling2Forward {
             let sparseActive = !forceDenseAttention && (isPrefill
                 ? (kvLen > lsa.config.denseBypassThreshold)
                 : (posOffset >= lsa.config.denseBypassThreshold))
+            let gqa = max(1, cfg.nH / max(1, cfg.nKV))
             let useNaxSparse = isPrefill && hal.caps.supportsSimdgroupMMA
-                && cfg.headDim == 128 && (cfg.nH / cfg.nKV) <= 16
+                && cfg.headDim == 128 && gqa <= 16
+                && attnSinkRel.supportsPrefillSparse(mode: cfg.kvMode, gqa: gqa)
             let reuseBlocks = lsa.isSelectionFollower(fullAttnLayer: fullAttnIdx)
             if !reuseBlocks {
                 let qMode: QWLSAOperator.IndexPrepQMode = !sparseActive
@@ -99,7 +101,9 @@ extension QWInkling2Forward {
         }
 
         if t > QWAttnSinkRel.maxDecodeBatchTokens {
-            if hal.caps.supportsSimdgroupMMA && cfg.headDim == 128 && (cfg.nH / cfg.nKV) <= 16 {
+            let gqa = max(1, cfg.nH / max(1, cfg.nKV))
+            if hal.caps.supportsSimdgroupMMA && cfg.headDim == 128 && gqa <= 16
+                && attnSinkRel.supportsPrefill(mode: cfg.kvMode, gqa: gqa) {
                 try attnSinkRel.encodePrefill(
                     enc, config: cfg,
                     q: qTV, r: rTV, relProj: lw.relProjTV,
@@ -130,8 +134,11 @@ extension QWInkling2Forward {
             enc.setBuffer(session.partOBuf, offset: 0, index: 10)
             enc.setBuffer(session.partMLBuf, offset: 0, index: 11)
             enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 12)
-            enc.dispatchThreadgroups(MTLSize(width: 1, height: cfg.nH, depth: t),
-                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: 1, height: cfg.nH, depth: t),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: pGQA
+            )
             return
         }
 

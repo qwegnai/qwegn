@@ -341,4 +341,198 @@ final class QWVideoAndScreenVisionTests: XCTestCase {
         XCTAssertEqual(check?["vidType"] as? String, "video_url")
         XCTAssertEqual(check?["vidUrl"] as? String, "data:video/mp4;base64,CCCC")
     }
+
+    func testWebUIScreenCaptureIncludesCurrentBrowserTab() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let ctx = try XCTUnwrap(JSContext())
+        var jsErr: String?
+        ctx.exceptionHandler = { _, ex in jsErr = ex?.toString() }
+        ctx.evaluateScript("""
+        var elements = {};
+        function stubEl() {
+          return {
+            hidden: false, innerHTML: "", textContent: "", value: "", disabled: false,
+            style: {}, classList: { add: function(){}, remove: function(){} },
+            setAttribute: function(){}, querySelector: function(){ return null; }, querySelectorAll: function(){ return []; }
+          };
+        }
+        var document = {
+          getElementById: function(id) { if (!elements[id]) elements[id] = stubEl(); return elements[id]; },
+          addEventListener: function() {},
+          createElement: function() { return stubEl(); }
+        };
+        """)
+        for rel in [
+            "Sources/Apps/QWServer/Resources/js/state.js",
+            "Sources/Apps/QWServer/Resources/js/chat-presets.js",
+            "Sources/Apps/QWServer/Resources/js/chat-media.js",
+            "Sources/Apps/QWServer/Resources/js/chat.js",
+        ] {
+            let src = try String(contentsOf: root.appendingPathComponent(rel), encoding: .utf8)
+            ctx.evaluateScript(src)
+            XCTAssertNil(jsErr, "JS error in \(rel): \(jsErr ?? "")")
+        }
+        let result = ctx.evaluateScript("""
+        (() => {
+          let capturedOpts = null;
+          let trackStopped = false;
+          let videoEl = null;
+          let drewImage = false;
+          let notifyMsg = null;
+          let renderCount = 0;
+
+          function runCase(readyState, videoWidth) {
+            capturedOpts = null;
+            trackStopped = false;
+            videoEl = null;
+            drewImage = false;
+            notifyMsg = null;
+            renderCount = 0;
+            chatState.pendingImages = [];
+
+            const mockTrack = { stop: () => { trackStopped = true; } };
+            globalThis.navigator = {
+              mediaDevices: {
+                getDisplayMedia: (opts) => {
+                  capturedOpts = opts;
+                  return Promise.resolve({ getTracks: () => [mockTrack] });
+                }
+              }
+            };
+            document.createElement = (tag) => {
+              if (tag === "video") {
+                videoEl = {
+                  muted: false,
+                  playsInline: false,
+                  srcObject: null,
+                  readyState,
+                  videoWidth,
+                  videoHeight: 900,
+                  addEventListener: () => {},
+                  play: () => Promise.resolve()
+                };
+                return videoEl;
+              }
+              if (tag === "canvas") {
+                return {
+                  width: 0,
+                  height: 0,
+                  getContext: () => ({ drawImage: () => { drewImage = true; } }),
+                  toDataURL: () => "data:image/png;base64,AAAA"
+                };
+              }
+              return stubEl();
+            };
+            globalThis.renderChatAttachments = () => { renderCount += 1; };
+            globalThis.notifyChat = (msg) => { notifyMsg = msg; };
+            globalThis.generateChatId = (prefix) => `${prefix}-1`;
+
+            return captureChatScreenSnapshot();
+          }
+
+          return runCase(2, 1600).then(() => ({
+            ready: {
+              video: capturedOpts ? capturedOpts.video : null,
+              audio: capturedOpts ? capturedOpts.audio : null,
+              selfBrowserSurface: capturedOpts ? capturedOpts.selfBrowserSurface : null,
+              hasPreferCurrentTab: capturedOpts ? ("preferCurrentTab" in capturedOpts) : null,
+              trackStopped,
+              videoSrcObjectAfter: videoEl ? videoEl.srcObject : "missing",
+              drewImage,
+              renderCount,
+              notifyMsg,
+              pendingCount: chatState.pendingImages.length,
+              firstName: chatState.pendingImages[0] ? chatState.pendingImages[0].name : null,
+              firstUrl: chatState.pendingImages[0] ? chatState.pendingImages[0].dataUrl : null
+            }
+          }));
+        })()
+        """)
+        XCTAssertNil(jsErr)
+
+        var readyDict: [AnyHashable: Any]?
+        let captureReady: @convention(block) (JSValue) -> Void = { val in
+            readyDict = val.toDictionary()
+        }
+        ctx.setObject(captureReady, forKeyedSubscript: "__captureReady" as NSString)
+        ctx.setObject(result, forKeyedSubscript: "__readyPromise" as NSString)
+        ctx.evaluateScript("__readyPromise.then(__captureReady);")
+        XCTAssertNil(jsErr)
+
+        let ready = try XCTUnwrap(readyDict?["ready"] as? [AnyHashable: Any])
+        XCTAssertEqual(ready["video"] as? Bool, true)
+        XCTAssertEqual(ready["audio"] as? Bool, false)
+        XCTAssertEqual(ready["selfBrowserSurface"] as? String, "include")
+        XCTAssertEqual(ready["hasPreferCurrentTab"] as? Bool, false)
+        XCTAssertEqual(ready["trackStopped"] as? Bool, true)
+        XCTAssertTrue(ready["videoSrcObjectAfter"] is NSNull)
+        XCTAssertEqual(ready["drewImage"] as? Bool, true)
+        XCTAssertEqual(ready["renderCount"] as? Int, 1)
+        XCTAssertEqual(ready["pendingCount"] as? Int, 1)
+        XCTAssertEqual(ready["firstName"] as? String, "screen-1600x900.png")
+        XCTAssertEqual(ready["firstUrl"] as? String, "data:image/png;base64,AAAA")
+
+        let unreadyResult = ctx.evaluateScript("""
+        (() => {
+          let trackStopped = false;
+          let videoEl = null;
+          chatState.pendingImages = [];
+          const mockTrack = { stop: () => { trackStopped = true; } };
+          globalThis.navigator = {
+            mediaDevices: {
+              getDisplayMedia: () => Promise.resolve({ getTracks: () => [mockTrack] })
+            }
+          };
+          document.createElement = (tag) => {
+            if (tag === "video") {
+              videoEl = {
+                muted: false,
+                playsInline: false,
+                srcObject: null,
+                readyState: 0,
+                videoWidth: 0,
+                videoHeight: 0,
+                addEventListener: () => {},
+                play: () => Promise.resolve()
+              };
+              return videoEl;
+            }
+            if (tag === "canvas") {
+              return {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage: () => {} }),
+                toDataURL: () => "data:image/png;base64,BBBB"
+              };
+            }
+            return stubEl();
+          };
+          return captureChatScreenSnapshot().then(() => ({
+            trackStopped,
+            videoSrcObjectAfter: videoEl ? videoEl.srcObject : "missing",
+            pendingCount: chatState.pendingImages.length,
+            firstName: chatState.pendingImages[0] ? chatState.pendingImages[0].name : null,
+            firstUrl: chatState.pendingImages[0] ? chatState.pendingImages[0].dataUrl : null
+          }));
+        })()
+        """)
+        XCTAssertNil(jsErr)
+
+        var unreadyDict: [AnyHashable: Any]?
+        let captureUnready: @convention(block) (JSValue) -> Void = { val in
+            unreadyDict = val.toDictionary()
+        }
+        ctx.setObject(captureUnready, forKeyedSubscript: "__captureUnready" as NSString)
+        ctx.setObject(unreadyResult, forKeyedSubscript: "__unreadyPromise" as NSString)
+        ctx.evaluateScript("__unreadyPromise.then(__captureUnready);")
+        XCTAssertNil(jsErr)
+        XCTAssertEqual(unreadyDict?["trackStopped"] as? Bool, true)
+        XCTAssertTrue(unreadyDict?["videoSrcObjectAfter"] is NSNull)
+        XCTAssertEqual(unreadyDict?["pendingCount"] as? Int, 1)
+        XCTAssertEqual(unreadyDict?["firstName"] as? String, "screen-1280x720.png")
+        XCTAssertEqual(unreadyDict?["firstUrl"] as? String, "data:image/png;base64,BBBB")
+    }
 }

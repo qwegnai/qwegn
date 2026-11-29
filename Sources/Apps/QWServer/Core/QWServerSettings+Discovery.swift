@@ -51,7 +51,8 @@ extension QWServerSettings {
     /// Removes aliases of models that are no longer present in `~/.qwg/models`.
     /// Returns true when at least one orphaned alias was removed.
     @discardableResult
-    public mutating func pruneRemovedModels(discovered: [DiscoveredModel] = Self.scanModelsDirectory()) -> Bool {
+    public mutating func pruneRemovedModels(discovered: [DiscoveredModel]? = nil) -> Bool {
+        let discovered = discovered ?? Self.scanModelsDirectory(in: resolvedModelsDirectoryURL.path)
         let installed = Set(discovered.filter { !$0.packPath.isEmpty }.map(\.name))
         guard !installed.isEmpty else { return false }
         // The active model may be served under a name of the user's
@@ -68,7 +69,7 @@ extension QWServerSettings {
             changed = true
         }
         if !installed.contains(modelName) {
-            let modelsRoot = QWPaths.modelsDirectoryPath
+            let modelsRoot = resolvedModelsDirectoryURL.path
             if !activeInstalled && (activePack.isEmpty || activePack.hasPrefix(modelsRoot)) {
                 if !modelAlias.isEmpty {
                     modelAlias = ""
@@ -99,10 +100,12 @@ extension QWServerSettings {
     /// to `(packPath, modelName, alias)`.
     public func resolveModelReference(
         _ ref: String,
-        discovered: [DiscoveredModel] = Self.scanModelsDirectory(),
+        discovered: [DiscoveredModel]? = nil,
         allowArbitraryFilesystemPaths: Bool = true,
-        registeredModelsRoot: URL = QWPaths.modelsDirectoryURL
+        registeredModelsRoot: URL? = nil
     ) -> (packPath: String, modelName: String, alias: String) {
+        let effectiveModelsRoot = registeredModelsRoot ?? resolvedModelsDirectoryURL
+        let discovered = discovered ?? Self.scanModelsDirectory(in: effectiveModelsRoot.path)
         let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeAlias = alias(for: modelName)
         guard !trimmed.isEmpty else { return (modelPackPath.expandingTildePath, modelName, activeAlias) }
@@ -114,7 +117,7 @@ extension QWServerSettings {
             if allowArbitraryFilesystemPaths { return true }
             return QWHttpSecurity.canonicalDirectoryContainment(
                 URL(fileURLWithPath: path.expandingTildePath),
-                inside: registeredModelsRoot
+                inside: effectiveModelsRoot
             )
         }
         // 0. Prefer the active model when `ref` matches its name or alias case-insensitively.
@@ -131,7 +134,7 @@ extension QWServerSettings {
                 return (disc.packPath, disc.name, targetAlias)
             }
             if !Self.isArbitraryFilesystemModelPath(targetModel) {
-                let candidate = (registeredModelsRoot.path as NSString).appendingPathComponent(targetModel)
+                let candidate = (effectiveModelsRoot.path as NSString).appendingPathComponent(targetModel)
                 if isAllowedRegisteredPack(candidate), FileManager.default.fileExists(atPath: candidate) {
                     return (candidate, targetModel, targetAlias)
                 }
@@ -157,7 +160,7 @@ extension QWServerSettings {
             let name = QWModelRoot.canonicalModelName(for: resolvedURL)
             return (resolvedURL.path, name, alias(for: name))
         }
-        let inModelsDir = (registeredModelsRoot.path as NSString).appendingPathComponent(trimmed)
+        let inModelsDir = (effectiveModelsRoot.path as NSString).appendingPathComponent(trimmed)
         if !trimmed.contains("/") && !trimmed.hasPrefix("~")
             && isAllowedRegisteredPack(inModelsDir) && fm.fileExists(atPath: inModelsDir) {
             return resolvedTuple(inModelsDir)
@@ -168,7 +171,7 @@ extension QWServerSettings {
         let expanded = trimmed.expandingTildePath
         if !fm.fileExists(atPath: expanded) {
             let repoLeaf = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
-            for rootDir in ["./models", QWPaths.modelsDirectoryPath] {
+            for rootDir in ["./models", effectiveModelsRoot.path] {
                 for sub in [trimmed, repoLeaf] {
                     let cand = (rootDir as NSString).appendingPathComponent(sub)
                     if fm.fileExists(atPath: cand) { return resolvedTuple(cand) }
@@ -195,10 +198,11 @@ extension QWServerSettings {
         return (resolvedPath, derivedName, alias(for: derivedName))
     }
 
-    /// Scans ~/.qwg/models and the Hugging Face hub cache for installed primary model packs.
-    public static func scanModelsDirectory() -> [DiscoveredModel] {
-        let drafters = scanDrafterModelsDirectory()
-        return QWModelCatalog.scanInstalledPrimaryModels().map { e in
+    /// Scans configured models directory and the Hugging Face hub cache for installed primary model packs.
+    public static func scanModelsDirectory(in directory: String? = nil) -> [DiscoveredModel] {
+        let resolvedDir = directory ?? QWSettingsManager.shared.loadSettings().resolvedModelsDirectoryURL.path
+        let drafters = scanDrafterModelsDirectory(in: resolvedDir)
+        return QWModelCatalog.scanInstalledPrimaryModels(localDirectory: resolvedDir).map { e in
             var caps = Set(e.capabilities.map(\.rawValue))
             if e.supported {
                 let hasMatchedDrafter = loadPrimaryDescriptor(packPath: e.path)
@@ -215,7 +219,8 @@ extension QWServerSettings {
                                    isDecisionCapable: e.isDecisionCapable,
                                    isCoreAIBundle: e.isCoreAIBundle,
                                    decisionArchetype: e.decisionArchetype,
-                                   hasVision: caps.contains(QWKnobCapability.vision.rawValue))
+                                   hasVision: caps.contains(QWKnobCapability.vision.rawValue),
+                                   sizeBytes: QWModelDiskStats.sizeBytes(of: e.path))
         }
     }
 
@@ -231,12 +236,13 @@ extension QWServerSettings {
         public let compatibleModels: [String]
     }
 
-    /// Scans `directory` (defaults to `~/.qwg/models`) for installed DFlash 2 and DSpine drafter packs.
+    /// Scans `directory` (defaults to configured `modelsDir` / `~/.qwg/models`) for installed DFlash 2 and DSpine drafter packs.
     public static func scanDrafterModelsDirectory(
-        in directory: String = QWPaths.modelsDirectoryPath
+        in directory: String? = nil
     ) -> [DiscoveredModel] {
-        QWModelCatalog.scanDrafters(in: directory).map {
-            DiscoveredModel(name: $0.name, packPath: $0.path)
+        let resolvedDir = directory ?? QWSettingsManager.shared.loadSettings().resolvedModelsDirectoryURL.path
+        return QWModelCatalog.scanDrafters(in: resolvedDir).map {
+            DiscoveredModel(name: $0.name, packPath: $0.path, sizeBytes: QWModelDiskStats.sizeBytes(of: $0.path))
         }
     }
 

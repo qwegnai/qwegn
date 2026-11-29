@@ -14,14 +14,16 @@ public enum QWGDNF32 {
                                          beta: QWTensorValue, rows: Int = 1, xStride: Int = 10240,
                                          baStride: Int = 48,
                                          ringBase: QWTensorValue? = nil, ringParity: Int = 0) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_conv_prep_f32"))
+        let psoConv = try hal.pipeline("qwg_gdn_conv_prep_f32")
+        enc.setComputePipelineState(psoConv)
         enc.bindTensors(x, w, stIn, stOut, b, a, aLog, dtBias, y, glog, beta, startIndex: 0)
         let tPacked = ringBase != nil ? (0x8000 | ((ringParity & 7) << 8) | rows) : rows
         enc.setUInt32s(tPacked, xStride, baStride, startIndex: 11)
         (ringBase ?? stC ?? stOut).bind(enc, index: 14)
         (stD ?? stIn).bind(enc, index: 15)
-        enc.dispatchThreadgroups(MTLSize(width: 64, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: 64, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoConv)
     }
 
     /// Fused multi-token depthwise conv + SiLU + per-head q/k L2 norm + glog/beta in f32.
@@ -45,11 +47,13 @@ public enum QWGDNF32 {
             throw QWGDNConvError.badShape("encodeConvPrepSeqF32 requires distinct non-overlapping stIn and stOut")
         }
         let stride = baStride ?? (aLog.bytes / 4)
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_conv_prep_seq_f32"))
+        let psoConvSeq = try hal.pipeline("qwg_gdn_conv_prep_seq_f32")
+        enc.setComputePipelineState(psoConvSeq)
         enc.bindTensors(x, w, stIn, stOut, b, a, aLog, dtBias, y, glog, beta, startIndex: 0)
         enc.setUInt32s(rows, xStride, stride, startIndex: 11)
-        enc.dispatchThreadgroups(MTLSize(width: 64, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: 64, height: rows, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoConvSeq)
     }
 
     /// Recurrent step on f32 y with fused sigmoid-gated RMSNorm and H_32 rotation.
@@ -57,10 +61,13 @@ public enum QWGDNF32 {
                                           y: QWTensorValue, betas: QWTensorValue, glog: QWTensorValue,
                                           state: QWTensorValue, z: QWTensorValue,
                                           normWeight: QWTensorValue, out: QWTensorValue) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_recurrent_f32"))
+        let pso = try hal.pipeline("qwg_gdn_recurrent_f32")
+        let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
+        enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
-        enc.dispatchThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 
     /// Verify rows: R tokens through the T = 1 recurrence in one dispatch (state carried in registers).
@@ -77,7 +84,9 @@ public enum QWGDNF32 {
                                    normWeight: normWeight, out: out)
             return
         }
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_recurrent_rows_f32"))
+        let pso = try hal.pipeline("qwg_gdn_recurrent_rows_f32")
+        let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
+        enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
         let rPacked = ringBase != nil ? (0x8000 | ((ringParity & 7) << 8) | rows) : rows
         enc.setUInt32s(rPacked, startIndex: 7)
@@ -96,8 +105,9 @@ public enum QWGDNF32 {
             finalOut.bind(enc, index: 10)
             finalOut.bind(enc, index: 11)
         }
-        enc.dispatchThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 
     /// Register-resident multi-token GDN recurrence (192 TGs x 128 threads, zero barriers) + in-place norm/sigmoid/H_32.
@@ -106,18 +116,22 @@ public enum QWGDNF32 {
                                              state: QWTensorValue, z: QWTensorValue, normWeight: QWTensorValue,
                                              out: QWTensorValue, tokens: Int, convDim: Int, vHeads: Int,
                                              zStride: Int? = nil, out16: QWTensorValue? = nil) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_recurrent_seq_f32"))
+        let psoSeq = try hal.pipeline("qwg_gdn_recurrent_seq_f32")
+        enc.setComputePipelineState(psoSeq)
         enc.bindTensors(y, betas, glog, state, out, startIndex: 0)
         enc.setUInt32s(tokens, convDim, vHeads, startIndex: 5)
-        enc.dispatchThreadgroups(MTLSize(width: 4, height: vHeads, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: 4, height: vHeads, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoSeq)
         enc.memoryBarrier(scope: .buffers)
-        enc.setComputePipelineState(try hal.pipeline("qwg_gdn_norm_sigmoid_f32"))
+        let psoNorm = try hal.pipeline("qwg_gdn_norm_sigmoid_f32")
+        enc.setComputePipelineState(psoNorm)
         enc.bindTensors(out, z, normWeight, startIndex: 0)
         enc.setUInt32s(vHeads, zStride ?? (vHeads * 128), startIndex: 3)
         (out16 ?? out).bind(enc, index: 5)
         enc.setUInt32s(out16 != nil ? 1 : 0, startIndex: 6)
-        enc.dispatchThreadgroups(MTLSize(width: vHeads, height: tokens, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: tokens, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: psoNorm)
     }
 }

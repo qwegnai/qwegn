@@ -5,7 +5,11 @@ async function loadDiscoveredModels() {
     const data = await res.json();
     discoveredModelsList = Array.isArray(data.models) ? data.models : [];
     discoveredDraftersList = Array.isArray(data.drafters) ? data.drafters : [];
-    renderModelsCards();
+    if (typeof modelsHubPayload !== "undefined" && modelsHubPayload && typeof renderModelsHubView === "function") {
+      renderModelsHubView();
+    } else {
+      renderModelsCards();
+    }
   } catch (err) {
     showToast("Failed to list models: " + err.message, true);
   }
@@ -83,6 +87,7 @@ async function selectAndApplyModel(name, packPath) {
     showToast(`Switched active model to ${name}.`);
     fetchDashboard();
     fetchEngineInfo();
+    if (typeof loadModelsHub === "function" && typeof modelsHubPayload !== "undefined" && modelsHubPayload) loadModelsHub(false, true);
     if (document.getElementById("settings-form-host")) loadLiveSettings();
   } catch (e) {
     showToast("Failed to switch model: " + e.message, true);

@@ -322,6 +322,7 @@ function renderSettingsForm(s) {
   host.innerHTML = `
     <div class="metric-cell" style="padding:14px;">
       <h3 style="margin:0 0 10px;font-size:13px;">Model, Loading &amp; Context</h3>
+      <div class="form-field"><label>Models Directory</label><input class="input mono" data-setting="modelsDir" value="${escapeHtml(s.modelsDir || "~/.qwg/models")}" placeholder="~/.qwg/models" /></div>
       <div class="form-field"><label>Active Model</label><input class="input mono" data-setting="modelName" value="${escapeHtml(s.modelName)}" readonly /></div>
       <div class="form-field"><label>Lazy Load on First Request <span class="restart-tag">[restart]</span></label>
         <select class="select" data-setting-bool="lazyLoad">
@@ -669,6 +670,7 @@ async function saveLiveSettings() {
     showToast("Settings saved to ~/.qwg/settings.json.");
     if (typeof syncChatWithServerSettings === "function") syncChatWithServerSettings(loadedSettingsObj);
     if (typeof fetchUpdateStatus === "function") fetchUpdateStatus();
+    if (typeof loadModelsHub === "function" && typeof modelsHubPayload !== "undefined" && modelsHubPayload) loadModelsHub(false, true);
     fetchDashboard();
   } catch (err) {
     if (status) status.textContent = "Save failed";

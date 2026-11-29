@@ -120,7 +120,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let psoDownRowPairedAQ4: [Int: any MTLComputePipelineState]
     let psoGateUpFwht32Batched: [Int: any MTLComputePipelineState]
     let psoGateUpFwht32BatchedAQ4: [Int: any MTLComputePipelineState]
-    let dspinePSO: DSpinePipelines
+    let dspinePSO: DSpinePipelines?
     let quantPSOs: [DrafterQuantKey: DrafterQuantPipelines]
 
     public init(
@@ -130,15 +130,19 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         drafts: Int = 7,
         selectorTopK: Int? = nil,
         sessionSlotCount: Int = 2,
-        headRotated: Bool? = nil
+        headRotated: Bool? = nil,
+        preopenedPack: QWQuant.Pack? = nil,
+        preloadedConfig: QWDFlashConfig? = nil
     ) throws {
         let resolvedSlots = max(1, sessionSlotCount)
-        try QWDFlashConfig.validateDrafter(
-            targetDescriptor: geometry.descriptor,
-            packPath: packPath,
-            drafts: drafts,
-            selectorTopK: selectorTopK
-        )
+        if preloadedConfig == nil {
+            try QWDFlashConfig.validateDrafter(
+                targetDescriptor: geometry.descriptor,
+                packPath: packPath,
+                drafts: drafts,
+                selectorTopK: selectorTopK
+            )
+        }
         self.geometry = geometry
         self.hal = hal
         let resolvedURL = packPath.canonicalFileURL
@@ -146,7 +150,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             throw QWDFlashError.packMissing(resolvedURL.path)
         }
         self.packPath = resolvedURL.path
-        self.config = QWDFlashConfig.load(from: resolvedURL, topKOverride: selectorTopK)
+        self.config = preloadedConfig ?? QWDFlashConfig.load(from: resolvedURL, topKOverride: selectorTopK)
         let virtualCap = self.config.usesVirtualCapture(for: geometry.descriptor)
         self.usesVirtualLayerCapture = virtualCap
         let layerBound = virtualCap ? max(geometry.numLayers, geometry.numVirtualLayers) : geometry.numLayers
@@ -157,14 +161,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.targetLayerSlotMap = slotMap
 
         let root = QWModelRoot(url: resolvedURL)
-        guard let drafterCfgURL = root.configURL else {
-            throw QWDFlashError.state("DFlash2 drafter missing config.json at \(resolvedURL.path)")
-        }
         let rootKind = root.kind
-        let drafterCfgData = try Data(contentsOf: drafterCfgURL)
-        let drafterDescriptor = try QWDFlashConfig.decodeDrafterDescriptorOrFallback(
-            configData: drafterCfgData, packURL: resolvedURL, fallback: geometry.descriptor
-        )
         let isSafeTensors = (rootKind == .safetensorsSingle || rootKind == .safetensorsSharded)
         let stContainer: QWSafeTensorsContainer?
         let qwpPack: QWQuant.Pack?
@@ -179,7 +176,19 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             wCapacity = Self.computeSafeTensorsWeightCapacity(st: openedSt)
             drafterRotated = false
         } else {
-            let openedPack = try QWQuant.Pack(url: resolvedURL, descriptor: drafterDescriptor, skipIdentityCheck: true)
+            let openedPack: QWQuant.Pack
+            if let preopenedPack {
+                openedPack = preopenedPack
+            } else {
+                guard let drafterCfgURL = root.configURL else {
+                    throw QWDFlashError.state("DFlash2 drafter missing config.json at \(resolvedURL.path)")
+                }
+                let drafterCfgData = try Data(contentsOf: drafterCfgURL)
+                let drafterDescriptor = try QWDFlashConfig.decodeDrafterDescriptorOrFallback(
+                    configData: drafterCfgData, packURL: resolvedURL, fallback: geometry.descriptor
+                )
+                openedPack = try QWQuant.Pack(url: resolvedURL, descriptor: drafterDescriptor, skipIdentityCheck: true)
+            }
             stContainer = nil
             qwpPack = openedPack
             qwpIO = PlaneIO(pack: openedPack, policy: LoadPolicy(descriptor: openedPack.descriptor))
@@ -497,6 +506,27 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             self.mlaState = nil
         }
 
+        var allQuantViews: [QWWeightView] = [self.fc.quantView].compactMap { $0 }
+        for lw in loadedLayers {
+            allQuantViews.append(contentsOf: [
+                lw.qkvProj.quantView, lw.kvProj.quantView, lw.oProj.quantView,
+                lw.gateUpProj.quantView, lw.downProj.quantView,
+            ].compactMap { $0 })
+        }
+        if let mlaL = mlaState?.layers {
+            for lw in mlaL { allQuantViews.append(contentsOf: lw.quantViews) }
+        }
+        let hasQuantWeights = !allQuantViews.isEmpty
+        let specs = Self.requiredPipelineSpecs(
+            config: config,
+            geometry: geometry,
+            halCaps: hal.caps,
+            drafterContainers: Set(allQuantViews.map(\.containerKind)),
+            drafterRotated: drafterRotated,
+            headRotated: resolvedHeadRotated
+        )
+        _ = try? hal.prewarm(specs: specs)
+
         self.psoCaptureTarget = try hal.pipeline(
             "qwg_dflash_capture_target_hidden",
             fcDrafterRotated: drafterRotated,
@@ -546,7 +576,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.isMetal4TensorCapable = hal.caps.isMetal4TensorCapable
         self.supportsSimdgroupGemm = canSG
         self.gpuCores = hal.caps.gpuCores
-        self.dspinePSO = try DSpinePipelines(hal: hal)
+        self.dspinePSO = config.isDSpine ? try DSpinePipelines(hal: hal) : nil
 
         var downMap: [Int: any MTLComputePipelineState] = [:]
         var guMap: [Int: any MTLComputePipelineState] = [:]
@@ -554,31 +584,23 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         var downRowPairedMap: [Int: any MTLComputePipelineState] = [:]
         var downAQ4Map: [Int: any MTLComputePipelineState] = [:]
         var downRowPairedAQ4Map: [Int: any MTLComputePipelineState] = [:]
-        var allQuantViews: [QWWeightView] = [self.fc.quantView].compactMap { $0 }
-        for lw in loadedLayers {
-            allQuantViews.append(contentsOf: [
-                lw.qkvProj.quantView, lw.kvProj.quantView, lw.oProj.quantView,
-                lw.gateUpProj.quantView, lw.downProj.quantView,
-            ].compactMap { $0 })
-        }
-        if let mlaL = mlaState?.layers {
-            for lw in mlaL { allQuantViews.append(contentsOf: lw.quantViews) }
-        }
+        let needsIncumbent = allQuantViews.contains { $0.isIncumbentContainer }
         let needsAQ4 = allQuantViews.contains { v in
             !v.isIncumbentContainer && !v.isSHVQ && v.bits == 4 && v.groupSize == 32
         }
-        let hasQuantWeights = !allQuantViews.isEmpty
         if hasQuantWeights {
             for m in 2...8 {
-                downMap[m] = try hal.pipeline("qwm_mlp_down_m\(m)")
-                guMap[m] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)")
+                if needsIncumbent {
+                    downMap[m] = try hal.pipeline("qwm_mlp_down_m\(m)")
+                    guMap[m] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)")
+                    if m >= Self.rowPairedMinimumRows {
+                        downRowPairedMap[m] = try hal.pipeline("qwm_mlp_down_rp_m\(m)")
+                    }
+                }
                 if needsAQ4 {
                     downAQ4Map[m] = try hal.pipeline("qwm_mlp_down_m\(m)", isAQ4: true)
                     guAQ4Map[m] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true)
-                }
-                if m >= Self.rowPairedMinimumRows {
-                    downRowPairedMap[m] = try hal.pipeline("qwm_mlp_down_rp_m\(m)")
-                    if needsAQ4 {
+                    if m >= Self.rowPairedMinimumRows {
                         downRowPairedAQ4Map[m] = try hal.pipeline("qwm_mlp_down_rp_m\(m)", isAQ4: true)
                     }
                 }

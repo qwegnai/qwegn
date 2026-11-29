@@ -24,6 +24,7 @@ final class DashboardRendererParityTests: XCTestCase {
         "Sources/Apps/QWServer/Resources/css/panels.css",
         "Sources/Apps/QWServer/Resources/css/chat.css",
         "Sources/Apps/QWServer/Resources/css/decisions.css",
+        "Sources/Apps/QWServer/Resources/css/models.css",
     ]
     private static let scriptPaths = [
         "Sources/Apps/QWServer/Resources/js/state.js",
@@ -33,6 +34,7 @@ final class DashboardRendererParityTests: XCTestCase {
         "Sources/Apps/QWServer/Resources/js/chat.js",
         "Sources/Apps/QWServer/Resources/js/decisions-views.js",
         "Sources/Apps/QWServer/Resources/js/decisions.js",
+        "Sources/Apps/QWServer/Resources/js/models-hub.js",
         "Sources/Apps/QWServer/Resources/js/actions.js",
         "Sources/Apps/QWServer/Resources/js/settings.js",
         "Sources/Apps/QWServer/Resources/js/updates.js",

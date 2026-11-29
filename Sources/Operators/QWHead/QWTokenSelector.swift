@@ -231,7 +231,7 @@ public struct QWTokenSelector: Sendable {
         enc.bindTensors(keysHi, keysLo, destination, startIndex: 0)
         enc.setUInt32s(slots, startIndex: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: final.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     public func encodeStochasticDraft(

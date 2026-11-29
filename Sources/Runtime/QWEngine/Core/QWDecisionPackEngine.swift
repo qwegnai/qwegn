@@ -72,7 +72,8 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         }
         let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
         let geometry = QWModelGeometry(descriptor: descriptor)
-        let usesRotated = try QWDecisionWeightLoader.probeRotatedBasis(root: root, descriptor: descriptor)
+        let quantProfile = try QWDecisionWeightLoader.probeQuantProfile(root: root, descriptor: descriptor)
+        let usesRotated = quantProfile.usesRotated
         let hal = try QWHal(geometry: geometry, weightBasis: usesRotated ? .rotated : .standard)
         self.hal = hal
         self.descriptor = descriptor
@@ -82,11 +83,28 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         self.isSidecar = isSidecar
         self.visionBackend = visionBackend
         self.loadVision = loadVision
-        self.weights = try QWDecisionWeightLoader.load(root: root, descriptor: descriptor, hal: hal)
+        let layerTypeSet = Set(descriptor.layerTypes)
+        let hasShortConv = !layerTypeSet.isDisjoint(with: ["conv", "shortconv", "centered_conv"])
+        let hasAttn = !layerTypeSet.isDisjoint(with: [
+            "full_attention", "sliding_attention", "attention",
+            "encoder_attention", "bidirectional_attention",
+        ])
+        _ = try hal.prewarm(specs: QWRuntimeDoorPlanner.planDecision(
+            halCaps: hal.caps,
+            hasShortConv: hasShortConv,
+            hasAttn: hasAttn,
+            activationKind: descriptor.activationKind,
+            isRotated: usesRotated,
+            containerKinds: quantProfile.containers
+        ))
+        self.weights = try QWDecisionWeightLoader.load(
+            root: root, descriptor: descriptor, hal: hal, preopenedPack: quantProfile.pack
+        )
         self.shortConv = try QWShortConv(hal: hal)
         self.topoAttn = try QWDecisionTopologyAttn(hal: hal)
         self.headOp = try QWDecisionHeadOperator(hal: hal)
         self.scratchArena = QWDecisionScratchArena(hal: hal)
+        hal.freezePipelines()
     }
 
     public func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {

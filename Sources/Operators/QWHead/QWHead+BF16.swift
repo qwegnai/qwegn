@@ -108,7 +108,7 @@ extension QWHead {
             enc.setBytes(&cap, length: 4, index: 5)
         }
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: pso.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     /// Fused 2-stage deterministic GPU batched greedy argmax writing `Int32[M]` directly

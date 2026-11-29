@@ -144,9 +144,9 @@ extension QWEngineDriver {
         var r0 = 0
         while r0 < m {
             let r = min(chunk, m - r0)
-            let bm = useSmallTile ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64)) : 64
+            let bm = useSmallTile ? (r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64)) : 64
             let bn = (useNAX && r <= 16) ? 128 : 64
-            let modeBits = useSmallTile ? (r <= 16 ? 0x2000_0000 : (r <= 32 ? 0x4000_0000 : 0)) : 0
+            let modeBits = useSmallTile ? (r <= 16 ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)) : 0
             if r0 > 0 {
                 x.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
                 let y = y16.slice(byteOffset: r0 * ys * 2, count: r * ys)
@@ -185,9 +185,10 @@ extension QWEngineDriver {
         while r0 < m {
             let r = min(chunk, m - r0)
             let use64 = useNAX && r <= 16 && (i & 63) == 0
-            let bm = useSmallTile ? (use64 ? 16 : (r <= 32 ? 32 : 64)) : 64
+            let use16SG = !useNAX && r <= 16
+            let bm = useSmallTile ? (use64 ? 16 : (r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64))) : 64
             let bn = use64 ? 64 : 32
-            let modeBits = useSmallTile ? (use64 ? 0x2000_0000 : (r <= 32 ? 0x4000_0000 : 0)) : 0
+            let modeBits = useSmallTile ? ((use64 || use16SG) ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)) : 0
             if r0 > 0 {
                 x.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
                 out16.slice(byteOffset: r0 * ys * 2, count: r * ys).bind(enc, index: 2)
@@ -212,6 +213,7 @@ extension QWEngineDriver {
         z16.bind(enc, index: 7)
         let qkvC = geometry.gdnQKVChannels, zC = geometry.gdnZChannels
         let abCols = max(1, n - qkvC - zC)
+        let gdnBm = hal.caps.isMetal4TensorCapable ? 64 : 32
         let chunk = QWGemm.naxRowChunk(rows: m, k: k, gpuCores: hal.caps.gpuCores)
         var r0 = 0
         while r0 < m {
@@ -223,7 +225,7 @@ extension QWEngineDriver {
                 z16.slice(byteOffset: r0 * zC * 2, count: r * zC).bind(enc, index: 7)
             }
             enc.setUInt32s(r, startIndex: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (n + 63) / 64, height: (r + 63) / 64, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: (n + 63) / 64, height: (r + gdnBm - 1) / gdnBm, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             r0 += r
         }
@@ -411,7 +413,8 @@ extension QWEngineDriver {
         // Decode/verify use a threadgroup per row (not latency-bound, and verify matches serial
         // decode numerics); prefill fills the GPU anyway and keeps the simdgroup kernel
         // (`rowParallel: false`) so its output is unchanged.
-        let wide = rowParallel && hiddenU4 % 32 == 0 && hiddenU4 <= 640
+        let widePSO = (moeBridge != nil) ? psoRMSNormResidualMoEWide : psoRMSNormResidualWide
+        let wide = rowParallel && hiddenU4 % 32 == 0 && hiddenU4 <= min(640, widePSO.effectiveMaxThreadsPerThreadgroup)
         let pso: any MTLComputePipelineState
         if moeBridge != nil {
             pso = wide ? psoRMSNormResidualMoEWide : psoRMSNormResidualMoE
@@ -430,12 +433,18 @@ extension QWEngineDriver {
             moeBridge.xPlain32.bind(enc, index: 7)
         }
         if wide {
-            enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: hiddenU4, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: rows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: hiddenU4, height: 1, depth: 1),
+                pipeline: pso
+            )
             return
         }
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 
 }

@@ -388,7 +388,7 @@ public final class QWHead {
         token.bind(enc, index: 2)
         enc.setBytes(&nTG32, length: 4, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     public static func encodeArgmax(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
@@ -481,7 +481,7 @@ public final class QWHead {
         token.bind(enc, index: 2)
         enc.setBytes(&nTG32, length: 4, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
     /// Applies in-place `cap * precise::tanh(clamp(v / cap, -15, 15))` over `count` `f32` logits.

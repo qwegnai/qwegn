@@ -548,7 +548,7 @@ struct Serve: AsyncParsableCommand {
 
         if !resolved.modelPackPath.isEmpty {
             do {
-                let runtimeAssets = try QWModelRuntimeAssets.load(packPath: resolved.modelPackPath)
+                let runtimeAssets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(packPath: resolved.modelPackPath)
                 if resolved.speculativeDecodingEnabled && isDFlash2 && resolved.mtpDrafts > 0 {
                     try QWDFlashConfig.validateDrafter(
                         targetDescriptor: runtimeAssets.descriptor,

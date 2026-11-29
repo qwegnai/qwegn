@@ -167,6 +167,7 @@ extension QWHyperStreamRuntime {
             weightReservedBytes: weightReservedBytes,
             steadyAllocations: steadyStateAllocations,
             pipelineSeconds: QWHalPSOStats.seconds,
+            loadTiming: loadTiming,
             detailLines: naxLogMessage + prefillStackNote + dflashReportLine,
             contextCapacity: capacity,
             weightFormat: headWeightFormatLabel

@@ -1,0 +1,610 @@
+// QWModelPullService.swift — Hugging Face `qwegnai` catalog discovery, 0o600 cache,
+// pre-flight disk checks, and single-flight cancellable model download coordinator.
+
+import Foundation
+import QWCli
+import QWCore
+
+/// Transport abstraction allowing deterministic offline mocking of Hugging Face API fetches.
+public protocol QWHubHTTPTransport: Sendable {
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+}
+
+/// Default ephemeral `URLSession` transport for Hugging Face Hub JSON API calls.
+public final class QWURLSessionHubTransport: QWHubHTTPTransport, @unchecked Sendable {
+    public static let shared = QWURLSessionHubTransport()
+    private let session: URLSession
+
+    public init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: cfg)
+    }
+
+    public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, resp) = try await session.data(for: request)
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "QWModelPullService", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "Non-HTTP response from Hugging Face"])
+        }
+        return (data, http)
+    }
+}
+
+/// Remote `qwegnai` repository metadata enriched with exact downloadable pack size.
+public struct QWHubRepoEntry: Codable, Sendable, Equatable {
+    public let repoId: String
+    public let name: String
+    public let role: String
+    public let sizeBytes: Int64?
+    public let cardURL: String
+    public let tags: [String]
+    public let capabilities: [String]
+    public let lastModified: String?
+    public let hasVision: Bool
+    public let isDecisionCapable: Bool
+
+    public init(
+        repoId: String,
+        name: String,
+        role: String,
+        sizeBytes: Int64?,
+        cardURL: String,
+        tags: [String] = [],
+        capabilities: [String] = [],
+        lastModified: String? = nil,
+        hasVision: Bool = false,
+        isDecisionCapable: Bool = false
+    ) {
+        self.repoId = repoId
+        self.name = name
+        self.role = role
+        self.sizeBytes = sizeBytes
+        self.cardURL = cardURL
+        self.tags = tags
+        self.capabilities = capabilities
+        self.lastModified = lastModified
+        self.hasVision = hasVision
+        self.isDecisionCapable = isDecisionCapable
+    }
+}
+
+/// Cached or live `qwegnai` organization catalog snapshot.
+public struct QWHubCatalogSnapshot: Codable, Sendable, Equatable {
+    public let entries: [QWHubRepoEntry]
+    public let syncState: String
+    public let lastSyncedAt: Date?
+    public let errorMessage: String?
+
+    public init(entries: [QWHubRepoEntry], syncState: String, lastSyncedAt: Date?, errorMessage: String? = nil) {
+        self.entries = entries
+        self.syncState = syncState
+        self.lastSyncedAt = lastSyncedAt
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Errors surfaced by `QWModelPullService` pre-flight validation and Hub requests.
+public enum QWModelPullError: Error, LocalizedError, Equatable, Sendable {
+    case invalidRepo(String)
+    case forbiddenHost(String)
+    case insufficientDiskSpace(requiredBytes: Int64, availableBytes: Int64)
+    case httpStatus(Int, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRepo(let repo):
+            return "Invalid Hugging Face repository '\(repo)'; only 'qwegnai/<model>' packs are supported."
+        case .forbiddenHost(let host):
+            return "Refusing Hugging Face request to untrusted host '\(host)'."
+        case .insufficientDiskSpace(let req, let avail):
+            let reqGiB = Double(req) / 1_073_741_824.0
+            let availGiB = Double(avail) / 1_073_741_824.0
+            return String(format: "Insufficient free disk space: need %.2f GiB (including 2 GiB reserve), %.2f GiB available.", reqGiB, availGiB)
+        case .httpStatus(let code, let detail):
+            return "Hugging Face Hub returned HTTP \(code): \(detail)"
+        }
+    }
+}
+
+private struct QWHubCacheDiskEnvelope: Codable {
+    let lastSyncedAt: Date
+    let entries: [QWHubRepoEntry]
+}
+
+/// Coordinates `qwegnai` Hub catalog caching and single-flight cancellable checkpoint downloads.
+public actor QWModelPullService {
+    public typealias PullRunner = @Sendable (
+        _ repo: String,
+        _ folder: URL,
+        _ hfBaseOverride: String?,
+        _ cancelToken: QWPullCancelToken,
+        _ onProgress: @escaping @Sendable (QWPullProgressSnapshot) -> Void
+    ) throws -> URL
+
+    private static let orgName = "qwegnai"
+    private static let cacheTTLSeconds: TimeInterval = 900
+    private static let defaultDiskReserveBytes: Int64 = 2 * 1_073_741_824
+    private static let allowedSuffixes = [".huggingface.co", ".hf.co"]
+    private static let allowedExactHosts: Set<String> = ["huggingface.co", "hf.co"]
+    private static let pullQueue = DispatchQueue(label: "qwg.model.pull.worker", qos: .utility, attributes: .concurrent)
+
+    private let transport: QWHubHTTPTransport
+    private let cacheFileURL: URL
+    private let hfBaseOverride: String?
+    private let pullRunner: PullRunner
+    private let diskReserveBytes: Int64
+
+    private var cachedSnapshot: QWHubCatalogSnapshot?
+    private var inFlightCatalogTask: Task<QWHubCatalogSnapshot, Never>?
+    private var pullStates: [String: QWPullProgressSnapshot] = [:]
+    private var pendingJobs: [(repoId: String, destinationRoot: URL)] = []
+    private var activeRepoId: String?
+    private var activeCancelToken: QWPullCancelToken?
+    private var workerTask: Task<Void, Never>?
+
+    public init(
+        transport: QWHubHTTPTransport = QWURLSessionHubTransport.shared,
+        cacheFileURL: URL = QWPaths.hubCatalogCacheFileURL,
+        hfBaseOverride: String? = nil,
+        diskReserveBytes: Int64 = 2 * 1_073_741_824,
+        pullRunner: PullRunner? = nil
+    ) {
+        self.transport = transport
+        self.cacheFileURL = cacheFileURL
+        self.hfBaseOverride = hfBaseOverride
+        self.diskReserveBytes = max(0, diskReserveBytes)
+        self.pullRunner = pullRunner ?? { repo, folder, baseOverride, cancelToken, onProgress in
+            try QWCli.pullCheckpoint(
+                repo: repo,
+                folder: folder,
+                parts: 4,
+                hfBaseOverride: baseOverride,
+                emitTerminalProgress: false,
+                cancelToken: cancelToken,
+                onProgress: onProgress
+            )
+        }
+        self.cachedSnapshot = Self.loadDiskCache(from: cacheFileURL)
+    }
+
+    public static func validateRepoId(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0].lowercased() == orgName,
+              !parts[1].isEmpty,
+              !trimmed.contains("..") else {
+            throw QWModelPullError.invalidRepo(raw)
+        }
+        let leaf = String(parts[1])
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        guard leaf.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            throw QWModelPullError.invalidRepo(raw)
+        }
+        return "\(orgName)/\(leaf)"
+    }
+
+    public static func resolvedHFBaseURL(override: String? = nil) throws -> String {
+        let env = ProcessInfo.processInfo.environment
+        let raw = (override ?? env["QWEGN_HF_API_URL"] ?? env["HF_ENDPOINT"] ?? "https://huggingface.co")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " /\t\n\r"))
+        guard let comps = URLComponents(string: raw),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased() else {
+            throw QWModelPullError.forbiddenHost(raw)
+        }
+        let isLoopback = QWHttpSecurity.isLoopbackHost(host)
+        if isLoopback && (scheme == "http" || scheme == "https") {
+            return raw
+        }
+        guard scheme == "https",
+              allowedExactHosts.contains(host) || allowedSuffixes.contains(where: { host.hasSuffix($0) }) else {
+            throw QWModelPullError.forbiddenHost(host)
+        }
+        return raw
+    }
+
+    public static func availableDiskBytes(at url: URL) -> Int64? {
+        let fm = FileManager.default
+        var probe = url.standardizedFileURL
+        while !fm.fileExists(atPath: probe.path) {
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { break }
+            probe = parent
+        }
+        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        guard let values = try? probe.resourceValues(forKeys: keys) else { return nil }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let basic = values.volumeAvailableCapacity {
+            return Int64(basic)
+        }
+        return nil
+    }
+
+    public func catalog(forceRefresh: Bool = false) async -> QWHubCatalogSnapshot {
+        if !forceRefresh,
+           let cached = cachedSnapshot ?? Self.loadDiskCache(from: cacheFileURL),
+           let syncedAt = cached.lastSyncedAt,
+           Date().timeIntervalSince(syncedAt) < Self.cacheTTLSeconds {
+            cachedSnapshot = cached
+            return QWHubCatalogSnapshot(entries: cached.entries, syncState: "cached", lastSyncedAt: syncedAt)
+        }
+        if let existing = inFlightCatalogTask {
+            return await existing.value
+        }
+        let task = Task { [weak self] () -> QWHubCatalogSnapshot in
+            guard let self else {
+                return QWHubCatalogSnapshot(entries: [], syncState: "offline", lastSyncedAt: nil)
+            }
+            return await self.fetchRemoteCatalog()
+        }
+        inFlightCatalogTask = task
+        let result = await task.value
+        inFlightCatalogTask = nil
+        return result
+    }
+
+    public func allPullSnapshots() -> [String: QWPullProgressSnapshot] {
+        pullStates
+    }
+
+    public func enqueuePull(repo rawRepo: String, destinationRoot: URL) async throws -> QWPullProgressSnapshot {
+        let repoId = try Self.validateRepoId(rawRepo)
+        if let current = pullStates[repoId],
+           current.phase == "queueing" || current.phase == "fetching_tree" || current.phase == "downloading" {
+            return current
+        }
+        let knownBytes = cachedSnapshot?.entries.first(where: { $0.repoId == repoId })?.sizeBytes ?? 0
+        if knownBytes > 0, let freeBytes = Self.availableDiskBytes(at: destinationRoot) {
+            let needed = knownBytes + diskReserveBytes
+            if freeBytes < needed {
+                throw QWModelPullError.insufficientDiskSpace(requiredBytes: needed, availableBytes: freeBytes)
+            }
+        }
+        try FileManager.default.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+        let leaf = String(repoId.split(separator: "/").last ?? "")
+        let destDir = destinationRoot.appendingPathComponent(leaf, isDirectory: true)
+        let queued = QWPullProgressSnapshot(
+            repoId: repoId,
+            phase: "queueing",
+            downloadedBytes: 0,
+            totalBytes: knownBytes,
+            bytesPerSecond: 0,
+            completedFiles: 0,
+            totalFiles: 0,
+            currentFile: nil,
+            destinationPath: destDir.path
+        )
+        pullStates[repoId] = queued
+        if !pendingJobs.contains(where: { $0.repoId == repoId }) {
+            pendingJobs.append((repoId, destinationRoot))
+        }
+        startWorkerIfNeeded()
+        return queued
+    }
+
+    public func cancelPull(repo rawRepo: String) -> QWPullProgressSnapshot? {
+        guard let repoId = try? Self.validateRepoId(rawRepo) else { return nil }
+        pendingJobs.removeAll { $0.repoId == repoId }
+        if activeRepoId == repoId {
+            activeCancelToken?.cancel()
+        }
+        if let prev = pullStates[repoId],
+           prev.phase == "queueing" || prev.phase == "fetching_tree" || prev.phase == "downloading" {
+            let cancelled = QWPullProgressSnapshot(
+                repoId: repoId,
+                phase: "cancelled",
+                downloadedBytes: prev.downloadedBytes,
+                totalBytes: prev.totalBytes,
+                bytesPerSecond: 0,
+                completedFiles: prev.completedFiles,
+                totalFiles: prev.totalFiles,
+                currentFile: prev.currentFile,
+                destinationPath: prev.destinationPath
+            )
+            pullStates[repoId] = cancelled
+            return cancelled
+        }
+        return pullStates[repoId]
+    }
+
+    public func cancelAll() {
+        pendingJobs.removeAll()
+        activeCancelToken?.cancel()
+        workerTask?.cancel()
+        workerTask = nil
+    }
+
+    private func startWorkerIfNeeded() {
+        guard workerTask == nil else { return }
+        workerTask = Task { [weak self] in
+            await self?.drainQueue()
+        }
+    }
+
+    private func drainQueue() async {
+        defer {
+            activeRepoId = nil
+            activeCancelToken = nil
+            workerTask = nil
+        }
+        while !pendingJobs.isEmpty {
+            let job = pendingJobs.removeFirst()
+            let repoId = job.repoId
+            let token = QWPullCancelToken()
+            activeRepoId = repoId
+            activeCancelToken = token
+
+            let baseURL = try? Self.resolvedHFBaseURL(override: hfBaseOverride)
+            let runner = self.pullRunner
+            let progressHandler: @Sendable (QWPullProgressSnapshot) -> Void = { [weak self] snap in
+                Task { [weak self] in
+                    await self?.applyProgress(snap)
+                }
+            }
+            do {
+                let destURL = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                    Self.pullQueue.async {
+                        do {
+                            let url = try runner(repoId, job.destinationRoot, baseURL, token, progressHandler)
+                            cont.resume(returning: url)
+                        } catch {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
+                let prev = pullStates[repoId]
+                let finalTotal = prev?.totalBytes ?? 0
+                pullStates[repoId] = QWPullProgressSnapshot(
+                    repoId: repoId,
+                    phase: "completed",
+                    downloadedBytes: finalTotal > 0 ? finalTotal : (prev?.downloadedBytes ?? 0),
+                    totalBytes: finalTotal,
+                    bytesPerSecond: 0,
+                    completedFiles: prev?.totalFiles ?? 0,
+                    totalFiles: prev?.totalFiles ?? 0,
+                    currentFile: nil,
+                    destinationPath: destURL.path
+                )
+            } catch is CancellationError {
+                let prev = pullStates[repoId]
+                pullStates[repoId] = QWPullProgressSnapshot(
+                    repoId: repoId,
+                    phase: "cancelled",
+                    downloadedBytes: prev?.downloadedBytes ?? 0,
+                    totalBytes: prev?.totalBytes ?? 0,
+                    bytesPerSecond: 0,
+                    completedFiles: prev?.completedFiles ?? 0,
+                    totalFiles: prev?.totalFiles ?? 0,
+                    currentFile: prev?.currentFile,
+                    destinationPath: prev?.destinationPath
+                )
+            } catch {
+                if token.isCancelled {
+                    let prev = pullStates[repoId]
+                    pullStates[repoId] = QWPullProgressSnapshot(
+                        repoId: repoId,
+                        phase: "cancelled",
+                        downloadedBytes: prev?.downloadedBytes ?? 0,
+                        totalBytes: prev?.totalBytes ?? 0,
+                        bytesPerSecond: 0,
+                        completedFiles: prev?.completedFiles ?? 0,
+                        totalFiles: prev?.totalFiles ?? 0,
+                        currentFile: prev?.currentFile,
+                        destinationPath: prev?.destinationPath
+                    )
+                } else {
+                    let prev = pullStates[repoId]
+                    pullStates[repoId] = QWPullProgressSnapshot(
+                        repoId: repoId,
+                        phase: "error",
+                        downloadedBytes: prev?.downloadedBytes ?? 0,
+                        totalBytes: prev?.totalBytes ?? 0,
+                        bytesPerSecond: 0,
+                        completedFiles: prev?.completedFiles ?? 0,
+                        totalFiles: prev?.totalFiles ?? 0,
+                        currentFile: prev?.currentFile,
+                        destinationPath: prev?.destinationPath,
+                        errorMessage: error.localizedDescription
+                    )
+                }
+            }
+            activeRepoId = nil
+            activeCancelToken = nil
+        }
+    }
+
+    private func applyProgress(_ snap: QWPullProgressSnapshot) {
+        guard let existing = pullStates[snap.repoId],
+              existing.phase == "cancelled" || existing.phase == "completed" else {
+            pullStates[snap.repoId] = snap
+            return
+        }
+    }
+
+    private func fetchRemoteCatalog() async -> QWHubCatalogSnapshot {
+        do {
+            let base = try Self.resolvedHFBaseURL(override: hfBaseOverride)
+            guard let listURL = URL(string: "\(base)/api/models?author=\(Self.orgName)&limit=100&full=true") else {
+                throw QWModelPullError.invalidRepo(Self.orgName)
+            }
+            let (listData, listResp) = try await transport.data(for: makeHFRequest(url: listURL))
+            guard (200...299).contains(listResp.statusCode) else {
+                throw QWModelPullError.httpStatus(listResp.statusCode, "models list")
+            }
+            guard let rawArray = try JSONSerialization.jsonObject(with: listData) as? [[String: Any]] else {
+                throw QWModelPullError.httpStatus(listResp.statusCode, "unexpected JSON format")
+            }
+
+            let candidates = rawArray.compactMap { obj -> (repoId: String, tags: [String], lastMod: String?)? in
+                guard let rawId = obj["id"] as? String ?? obj["modelId"] as? String,
+                      (obj["private"] as? Bool) != true,
+                      (obj["gated"] as? Bool) != true,
+                      let validated = try? Self.validateRepoId(rawId) else {
+                    return nil
+                }
+                let tags = (obj["tags"] as? [String]) ?? []
+                let lastMod = obj["lastModified"] as? String
+                return (validated, tags, lastMod)
+            }
+
+            let resolved = await resolveEntriesWithBoundedTreeFetch(candidates: candidates, baseURL: base)
+            let sorted = resolved.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            let now = Date()
+            let snap = QWHubCatalogSnapshot(entries: sorted, syncState: "live", lastSyncedAt: now)
+            cachedSnapshot = snap
+            Self.saveDiskCache(entries: sorted, syncedAt: now, to: cacheFileURL)
+            return snap
+        } catch {
+            if let fallback = cachedSnapshot ?? Self.loadDiskCache(from: cacheFileURL) {
+                cachedSnapshot = fallback
+                return QWHubCatalogSnapshot(
+                    entries: fallback.entries,
+                    syncState: "offline",
+                    lastSyncedAt: fallback.lastSyncedAt,
+                    errorMessage: error.localizedDescription
+                )
+            }
+            return QWHubCatalogSnapshot(
+                entries: [],
+                syncState: "offline",
+                lastSyncedAt: nil,
+                errorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    private func resolveEntriesWithBoundedTreeFetch(
+        candidates: [(repoId: String, tags: [String], lastMod: String?)],
+        baseURL: String
+    ) async -> [QWHubRepoEntry] {
+        var results: [QWHubRepoEntry] = []
+        let chunkSize = 6
+        for start in stride(from: 0, to: candidates.count, by: chunkSize) {
+            let slice = candidates[start..<min(candidates.count, start + chunkSize)]
+            let batch = await withTaskGroup(of: QWHubRepoEntry.self) { group in
+                for item in slice {
+                    group.addTask {
+                        await self.buildRepoEntry(item: item, baseURL: baseURL)
+                    }
+                }
+                var out: [QWHubRepoEntry] = []
+                for await entry in group { out.append(entry) }
+                return out
+            }
+            results.append(contentsOf: batch)
+        }
+        return results
+    }
+
+    private func buildRepoEntry(
+        item: (repoId: String, tags: [String], lastMod: String?),
+        baseURL: String
+    ) async -> QWHubRepoEntry {
+        let name = String(item.repoId.split(separator: "/").last ?? "")
+        let lowerName = name.lowercased()
+        let lowerTags = Set(item.tags.map { $0.lowercased() })
+        var totalSize: Int64? = nil
+        var paths: [String] = []
+        if let treeURL = URL(string: "\(baseURL)/api/models/\(item.repoId)/tree/main?recursive=true"),
+           let (treeData, resp) = try? await transport.data(for: makeHFRequest(url: treeURL)),
+           (200...299).contains(resp.statusCode),
+           let entries = try? JSONSerialization.jsonObject(with: treeData) as? [[String: Any]] {
+            var sum: Int64 = 0
+            var foundAny = false
+            for entry in entries {
+                guard (entry["type"] as? String) == "file",
+                      let path = entry["path"] as? String,
+                      QWCli.shouldDownloadRepoFile(path) else { continue }
+                paths.append(path.lowercased())
+                let lfs = (entry["lfs"] as? [String: Any])?["size"] as? NSNumber
+                let direct = entry["size"] as? NSNumber
+                sum += lfs?.int64Value ?? direct?.int64Value ?? 0
+                foundAny = true
+            }
+            if foundAny { totalSize = sum }
+        }
+
+        let isDrafter = lowerName.contains("dflash") || lowerName.contains("dspine")
+            || lowerTags.contains("drafter")
+        let isDecision = lowerTags.contains("decision") || lowerName.hasPrefix("d1-")
+        let role = isDrafter ? "drafter" : (isDecision ? "decision" : "primary")
+        let hasVision = lowerTags.contains("vision")
+            || lowerTags.contains("image-text-to-text")
+            || lowerTags.contains("multimodal")
+            || lowerName.contains("-vl")
+            || lowerName.contains("inkling-2")
+            || paths.contains(where: { $0.contains("vision") })
+
+        var caps: [String] = []
+        if isDrafter {
+            caps.append(lowerName.contains("dspine") ? "DSpine" : "DFlash 2")
+        } else {
+            if let qLabel = Self.extractQuantLabel(from: name) { caps.append(qLabel) }
+            if hasVision { caps.append("Vision") }
+            if isDecision { caps.append("Decision") }
+            if paths.contains(where: { $0.hasSuffix("ngram.bin") }) { caps.append("PLE") }
+            if paths.contains(where: { $0.hasSuffix(".qlsa") }) { caps.append("LSA") }
+            if paths.contains(where: { $0.contains("dflash") || $0.contains("dspark") }) { caps.append("Speculative") }
+        }
+
+        return QWHubRepoEntry(
+            repoId: item.repoId,
+            name: name,
+            role: role,
+            sizeBytes: totalSize,
+            cardURL: "\(baseURL)/\(item.repoId)",
+            tags: item.tags,
+            capabilities: caps,
+            lastModified: item.lastMod,
+            hasVision: hasVision,
+            isDecisionCapable: isDecision
+        )
+    }
+
+    private static func extractQuantLabel(from name: String) -> String? {
+        if let range = name.range(of: #"QWP[-_][A-Za-z0-9_-]+"#, options: .regularExpression) {
+            return String(name[range])
+        }
+        return nil
+    }
+
+    private func makeHFRequest(url: URL) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        if let token = ProcessInfo.processInfo.environment["HF_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        req.setValue("qwegine/\(QWVersion.current)", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
+    private static func loadDiskCache(from url: URL) -> QWHubCatalogSnapshot? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else { return nil }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let env = try? dec.decode(QWHubCacheDiskEnvelope.self, from: data) else { return nil }
+        return QWHubCatalogSnapshot(entries: env.entries, syncState: "cached", lastSyncedAt: env.lastSyncedAt)
+    }
+
+    private static func saveDiskCache(entries: [QWHubRepoEntry], syncedAt: Date, to url: URL) {
+        do {
+            try QWPaths.ensurePrivateDirectory(url.deletingLastPathComponent())
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            enc.dateEncodingStrategy = .iso8601
+            let data = try enc.encode(QWHubCacheDiskEnvelope(lastSyncedAt: syncedAt, entries: entries))
+            try data.write(to: url, options: .atomic)
+            QWPaths.setPrivateFilePermissions(atPath: url.path)
+        } catch {
+            // Cache persistence is best-effort; never fail live catalog listing.
+        }
+    }
+}

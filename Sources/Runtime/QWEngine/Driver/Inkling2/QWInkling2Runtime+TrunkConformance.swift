@@ -129,6 +129,7 @@ extension QWInkling2Runtime {
             weightReservedBytes: weightReservedBytes,
             steadyAllocations: steadyStateAllocations,
             pipelineSeconds: QWHalPSOStats.seconds,
+            loadTiming: loadTiming,
             detailLines: lines,
             contextCapacity: capacity,
             weightFormat: weightFormat.name

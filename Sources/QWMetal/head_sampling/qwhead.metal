@@ -278,25 +278,26 @@ kernel void qwg_head_argmax_fin(
         device uint* token        [[buffer(2)]],
         constant uint& nTG        [[buffer(3)]],
         uint3 tg [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]) {
+        uint tid [[thread_index_in_threadgroup]],
+        uint3 tgSize3 [[threads_per_threadgroup]]) {
+    const uint tgSize = tgSize3.x;
     const uint row = tg.y;
     device const uint* rHi = keysHi + (size_t)row * nTG;
     device const uint* rLo = keysLo + (size_t)row * nTG;
     uint bh = 0u, bl = 0u;
-    for (uint q = tid; q < nTG; q += 1024u) {
+    for (uint q = tid; q < nTG; q += tgSize) {
         const uint h = rHi[q], l = rLo[q];
         if (h > bh || (h == bh && l > bl)) { bh = h; bl = l; }
     }
     const uint maxHi = simd_max(bh);
     const uint maxLo = simd_max((bh == maxHi) ? bl : 0u);
     threadgroup uint sh[32], sl[32];
-    if ((tid & 31u) == 0u) { sh[tid >> 5u] = maxHi; sl[tid >> 5u] = maxLo; }
+    const uint nSG = min(32u, max(1u, tgSize >> 5u));
+    if ((tid & 31u) == 0u && (tid >> 5u) < 32u) { sh[tid >> 5u] = maxHi; sl[tid >> 5u] = maxLo; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint bh2 = sh[0], bl2 = sl[0];
-        // ALL 32 simdgroups own stride slots (the stride is per-lane over
-        // the whole 1024, not per round) — fold every leader pair.
-        for (uint q = 1u; q < 32u; q++) {
+        for (uint q = 1u; q < nSG; q++) {
             if (sh[q] > bh2 || (sh[q] == bh2 && sl[q] > bl2)) { bh2 = sh[q]; bl2 = sl[q]; }
         }
         token[row] = ~bl2;
@@ -318,12 +319,14 @@ kernel void qwg_head_argmax_fin_variational(
         constant float&     margin      [[buffer(8)]],
         constant float&     minLogProb  [[buffer(9)]],
         uint3 tg [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]) {
+        uint tid [[thread_index_in_threadgroup]],
+        uint3 tgSize3 [[threads_per_threadgroup]]) {
+    const uint tgSize = tgSize3.x;
     const uint row = tg.y;
     device const uint* rHi = keysHi + (size_t)row * nTG;
     device const uint* rLo = keysLo + (size_t)row * nTG;
     uint bh = 0u, bl = 0u;
-    for (uint q = tid; q < nTG; q += 1024u) {
+    for (uint q = tid; q < nTG; q += tgSize) {
         const uint h = rHi[q], l = rLo[q];
         if (h > bh || (h == bh && l > bl)) { bh = h; bl = l; }
     }
@@ -335,11 +338,12 @@ kernel void qwg_head_argmax_fin_variational(
     threadgroup uint sGate[1];
     threadgroup float sMax, sDraftLogit;
     threadgroup float sSum[32];
-    if ((tid & 31u) == 0u) { sh[tid >> 5u] = maxHi; sl[tid >> 5u] = maxLo; }
+    const uint nSG = min(32u, max(1u, tgSize >> 5u));
+    if ((tid & 31u) == 0u && (tid >> 5u) < 32u) { sh[tid >> 5u] = maxHi; sl[tid >> 5u] = maxLo; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint bh2 = sh[0], bl2 = sl[0];
-        for (uint q = 1u; q < 32u; q++) {
+        for (uint q = 1u; q < nSG; q++) {
             if (sh[q] > bh2 || (sh[q] == bh2 && sl[q] > bl2)) { bh2 = sh[q]; bl2 = sl[q]; }
         }
         uint outTok = ~bl2;
@@ -371,13 +375,13 @@ kernel void qwg_head_argmax_fin_variational(
     device const float* rowLogits = logits + (size_t)row * vocab;
     const float mx = sMax;
     float part = 0.0f;
-    for (uint v = tid; v < vocab; v += 1024u) part += exp(rowLogits[v] - mx);
+    for (uint v = tid; v < vocab; v += tgSize) part += exp(rowLogits[v] - mx);
     part = simd_sum(part);
-    if ((tid & 31u) == 0u) sSum[tid >> 5u] = part;
+    if ((tid & 31u) == 0u && (tid >> 5u) < 32u) sSum[tid >> 5u] = part;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float total = 0.0f;
-        for (uint q = 0u; q < 32u; q++) total += sSum[q];
+        for (uint q = 0u; q < nSG; q++) total += sSum[q];
         const float logProb = (sDraftLogit - mx) - log(total);
         token[row] = (logProb >= minLogProb) ? sDraft : sTok;
     }

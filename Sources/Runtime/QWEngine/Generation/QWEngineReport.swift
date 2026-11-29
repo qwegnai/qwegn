@@ -26,6 +26,65 @@ public struct QWCacheAnswer: Sendable, Equatable {
     }
 }
 
+/// Monotonic wall-clock breakdown of one engine load cycle.
+public struct QWLoadTimingBreakdown: Sendable, Equatable {
+    public var totalSeconds: Double
+    public var assetsAndPackSeconds: Double
+    public var weightLoadSeconds: Double
+    public var kvAndScratchInitSeconds: Double
+    public var drafterInitSeconds: Double
+    public var psoPrewarmSeconds: Double
+    public var psoCompiledCount: Int
+    public var psoCachedCount: Int
+    public var postFreezeMissCount: Int
+    public var postFreezeMissedKeys: [String]
+    public var residencySeconds: Double
+
+    public init(
+        totalSeconds: Double,
+        assetsAndPackSeconds: Double,
+        weightLoadSeconds: Double,
+        kvAndScratchInitSeconds: Double,
+        drafterInitSeconds: Double,
+        psoPrewarmSeconds: Double,
+        psoCompiledCount: Int,
+        psoCachedCount: Int,
+        postFreezeMissCount: Int,
+        postFreezeMissedKeys: [String] = [],
+        residencySeconds: Double
+    ) {
+        self.totalSeconds = totalSeconds
+        self.assetsAndPackSeconds = assetsAndPackSeconds
+        self.weightLoadSeconds = weightLoadSeconds
+        self.kvAndScratchInitSeconds = kvAndScratchInitSeconds
+        self.drafterInitSeconds = drafterInitSeconds
+        self.psoPrewarmSeconds = psoPrewarmSeconds
+        self.psoCompiledCount = psoCompiledCount
+        self.psoCachedCount = psoCachedCount
+        self.postFreezeMissCount = postFreezeMissCount
+        self.postFreezeMissedKeys = postFreezeMissedKeys
+        self.residencySeconds = residencySeconds
+    }
+
+    /// Computes elapsed wall-clock seconds between two `ContinuousClock` instants.
+    public static func elapsedSeconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
+        let d = start.duration(to: end)
+        return Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18
+    }
+
+    public var summaryLine: String {
+        let missDetail = postFreezeMissedKeys.isEmpty
+            ? ""
+            : " missed=[\(postFreezeMissedKeys.joined(separator: ","))]"
+        return String(
+            format: "load breakdown: total=%.2fs (pack=%.2fs, weights=%.2fs, scratch=%.2fs, drafter=%.2fs, pso=%.2fs [%d compiled, %d cached, %d post-freeze%@], residency=%.2fs)",
+            totalSeconds, assetsAndPackSeconds, weightLoadSeconds,
+            kvAndScratchInitSeconds, drafterInitSeconds, psoPrewarmSeconds,
+            psoCompiledCount, psoCachedCount, postFreezeMissCount, missDetail, residencySeconds
+        )
+    }
+}
+
 /// What an engine reports about itself. The numbers here are measured;
 /// the lines are the engine's own story, composed by the engine.
 public struct QWEngineReport: Sendable {
@@ -45,6 +104,8 @@ public struct QWEngineReport: Sendable {
     /// process's total, not the engine's own: a report cannot claim
     /// more precision than the measurement has.
     public var pipelineSeconds: Double?
+    /// Per-phase wall-clock breakdown for the load that built this engine.
+    public var loadTiming: QWLoadTimingBreakdown?
     /// The engine's own lines: what only this family has to say.
     public var detailLines: String
     /// The context the engine holds. Absent when the engine does not
@@ -67,7 +128,8 @@ public struct QWEngineReport: Sendable {
 
     public init(capacityLog: String, arenaBytes: Int, weightUsedBytes: Int,
                 weightReservedBytes: Int, steadyAllocations: Int? = nil,
-                pipelineSeconds: Double? = nil, detailLines: String = "",
+                pipelineSeconds: Double? = nil, loadTiming: QWLoadTimingBreakdown? = nil,
+                detailLines: String = "",
                 contextCapacity: Int? = nil, weightFormat: String? = nil,
                 weightFormatDeclineReason: String? = nil) {
         self.capacityLog = capacityLog
@@ -76,6 +138,7 @@ public struct QWEngineReport: Sendable {
         self.weightReservedBytes = weightReservedBytes
         self.steadyAllocations = steadyAllocations
         self.pipelineSeconds = pipelineSeconds
+        self.loadTiming = loadTiming
         self.detailLines = detailLines
         self.contextCapacity = contextCapacity
         self.weightFormat = weightFormat

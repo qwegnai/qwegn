@@ -120,14 +120,17 @@ extension QWGemmFP {
         if activeExperts.bytes > 0 && activeExperts.bytes < plan.experts * 4 {
             throw QWGemmError.badShape("activeExperts buffer too small for \(plan.experts) experts")
         }
-        enc.setComputePipelineState(try hal.pipeline("qwg_moe_build_active_buckets"))
+        let buildPSO = try hal.pipeline("qwg_moe_build_active_buckets")
+        enc.setComputePipelineState(buildPSO)
         expertOff.bind(enc, index: 0)
         activeExperts.bind(enc, index: 1)
         indirectArgs.bind(enc, index: 2)
         enc.setUInt32s(plan.experts, plan.gateUpGridX, plan.downGridX, startIndex: 3)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+            pipeline: buildPSO
+        )
     }
 
     /// Encodes compact active-expert `NVFP4_G16` fused gate+up+SwiGLU (split or concatenated bank).
@@ -171,7 +174,8 @@ extension QWGemmFP {
         let kName = directT1
             ? "qwg_moe_compact_nvfp4_gate_up_swiglu_t1"
             : "qwg_moe_compact_nvfp4_gate_up_swiglu"
-        enc.setComputePipelineState(try hal.pipeline(kName))
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
         x.bind(enc, index: 0)
         gate.weights.bind(enc, index: 1)
         gate.scales.bind(enc, index: 2)
@@ -186,8 +190,8 @@ extension QWGemmFP {
         sortedPairIdx.bind(enc, index: 11)
         actOut.bind(enc, index: 12)
         enc.setPod(params, index: 13)
-        dispatchCompactGrid(
-            enc, activeArgs: activeArgs,
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
             indirectOffset: MoEActiveBucketPlan.gateUpIndirectByteOffset,
             gridX: (intermediate + 31) / 32,
             maxActive: directT1 ? topK : (maxActiveExperts ?? gate.experts),
@@ -215,7 +219,8 @@ extension QWGemmFP {
             upRowBias: 0, inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
             flags: flags, gateCap: 0, upCap: 0)
         let kName = directT1 ? "qwg_moe_compact_nvfp4_down_t1" : "qwg_moe_compact_nvfp4_down"
-        enc.setComputePipelineState(try hal.pipeline(kName))
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
         actIn.bind(enc, index: 0)
         down.weights.bind(enc, index: 1)
         down.scales.bind(enc, index: 2)
@@ -226,8 +231,8 @@ extension QWGemmFP {
         sortedPairIdx.bind(enc, index: 7)
         slotOut.bind(enc, index: 8)
         enc.setPod(params, index: 9)
-        dispatchCompactGrid(
-            enc, activeArgs: activeArgs,
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
             indirectOffset: MoEActiveBucketPlan.downIndirectByteOffset,
             gridX: (down.rowsPerExpert + 31) / 32,
             maxActive: directT1 ? topK : (maxActiveExperts ?? down.experts),
@@ -265,7 +270,8 @@ extension QWGemmFP {
         let kName = directT1
             ? "qwg_moe_compact_mxfp8_gate_up_swiglu_t1"
             : "qwg_moe_compact_mxfp8_gate_up_swiglu"
-        enc.setComputePipelineState(try hal.pipeline(kName))
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
         x.bind(enc, index: 0)
         gate.weights.bind(enc, index: 1)
         gate.scales.bind(enc, index: 2)
@@ -278,8 +284,8 @@ extension QWGemmFP {
         sortedPairIdx.bind(enc, index: 9)
         actOut.bind(enc, index: 10)
         enc.setPod(params, index: 11)
-        dispatchCompactGrid(
-            enc, activeArgs: activeArgs,
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
             indirectOffset: MoEActiveBucketPlan.gateUpIndirectByteOffset,
             gridX: (intermediate + 31) / 32,
             maxActive: directT1 ? topK : (maxActiveExperts ?? gate.experts),
@@ -307,7 +313,8 @@ extension QWGemmFP {
             upRowBias: 0, inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
             flags: flags, gateCap: 0, upCap: 0)
         let kName = directT1 ? "qwg_moe_compact_mxfp8_down_t1" : "qwg_moe_compact_mxfp8_down"
-        enc.setComputePipelineState(try hal.pipeline(kName))
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
         actIn.bind(enc, index: 0)
         down.weights.bind(enc, index: 1)
         down.scales.bind(enc, index: 2)
@@ -317,8 +324,8 @@ extension QWGemmFP {
         sortedPairIdx.bind(enc, index: 6)
         slotOut.bind(enc, index: 7)
         enc.setPod(params, index: 8)
-        dispatchCompactGrid(
-            enc, activeArgs: activeArgs,
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
             indirectOffset: MoEActiveBucketPlan.downIndirectByteOffset,
             gridX: (down.rowsPerExpert + 31) / 32,
             maxActive: directT1 ? topK : (maxActiveExperts ?? down.experts),
@@ -346,14 +353,17 @@ extension QWGemmFP {
         let params = QWGemmFPSwiGLUParams(
             m: UInt32(rows), i: UInt32(intermediate),
             gateCap: gateCap, upCap: upCap, flags: flags)
-        enc.setComputePipelineState(try hal.pipeline("qwg_swiglu_softcap_f16"))
+        let swigluPSO = try hal.pipeline("qwg_swiglu_softcap_f16")
+        enc.setComputePipelineState(swigluPSO)
         gu.bind(enc, index: 0)
         act.bind(enc, index: 1)
         enc.setPod(params, index: 2)
         let nx = max(1, (intermediate + 7) / 8)
-        enc.dispatchThreads(
+        enc.dispatchCheckedThreads(
             MTLSize(width: nx, height: rows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, nx), height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: min(256, nx), height: 1, depth: 1),
+            pipeline: swigluPSO
+        )
     }
 
     /// Typed down-projection weighted reduction and optional gated shared-expert combine.
@@ -377,7 +387,8 @@ extension QWGemmFP {
             hidden: UInt32(hidden), topK: UInt32(topK), tokens: UInt32(tokens),
             inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
             sharedDtype: sharedDtype.rawValue, flags: flags)
-        enc.setComputePipelineState(try hal.pipeline("qwg_moe_down_reduce_combine_bf16"))
+        let combinePSO = try hal.pipeline("qwg_moe_down_reduce_combine_bf16")
+        enc.setComputePipelineState(combinePSO)
         dnAcc.bind(enc, index: 0)
         (invPerm ?? dnAcc).bind(enc, index: 1)
         weights.bind(enc, index: 2)
@@ -388,26 +399,38 @@ extension QWGemmFP {
         (ids ?? weights).bind(enc, index: 7)
         let vecGroups = (hidden + 3) / 4
         let gridX = (vecGroups + 255) / 256
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: gridX, height: tokens, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+            pipeline: combinePSO
+        )
     }
 
     private static func dispatchCompactGrid(
         _ enc: any MTLComputeCommandEncoder,
+        pipeline pso: any MTLComputePipelineState,
+        name: String,
         activeArgs: QWFPBufferSlice, indirectOffset: Int,
         gridX: Int, maxActive: Int, useIndirect: Bool
-    ) {
+    ) throws {
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        guard limit >= 256 else {
+            throw QWGemmError.badShape("\(name) requires >= 256 threads/TG, limit=\(limit)")
+        }
         let tpg = MTLSize(width: 256, height: 1, depth: 1)
         if useIndirect {
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 indirectBuffer: activeArgs.buffer,
                 indirectBufferOffset: activeArgs.offset + indirectOffset,
-                threadsPerThreadgroup: tpg)
+                threadsPerThreadgroup: tpg,
+                pipeline: pso
+            )
         } else {
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: max(1, gridX), height: max(1, maxActive), depth: 1),
-                threadsPerThreadgroup: tpg)
+                threadsPerThreadgroup: tpg,
+                pipeline: pso
+            )
         }
     }
 }

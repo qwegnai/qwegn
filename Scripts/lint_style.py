@@ -14,6 +14,10 @@ DECL_SWIFT = re.compile(r'^(?:@\w+.*|public |internal |private |fileprivate |fin
                         r'extension|kernel|typedef|constant)\b')
 DECL_PY = re.compile(r'^(?:@[\w.]+|async def |def |class |if __name__)\b')
 MARKS = ('// MARK', '// region', '// region:', '# MARK')
+LEAKED_PATH_RE = re.compile(
+    r'(?:/Users/[A-Za-z0-9_][A-Za-z0-9_.-]*|/home/[A-Za-z0-9_][A-Za-z0-9_.-]*|~/Developer/[A-Za-z0-9_])'
+)
+PUBLIC_SURFACES = ('assets', 'docs', 'README.md', 'CHANGELOG.md')
 
 
 def comment_block(lines, i, prefix):
@@ -82,17 +86,43 @@ def check_py(path):
 
 CHECKS = {'.swift': check_c_like, '.metal': check_c_like, '.metalh': check_c_like,
           '.py': check_py}
-errs = []
-for root_dir in (sys.argv[1:] or ['Sources', 'Tests', 'Scripts']):
-    for root, dirs, fs in os.walk(root_dir):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for f in sorted(fs):
-            path = os.path.join(root, f)
-            for ext, check in CHECKS.items():
-                if f.endswith(ext):
-                    errs += (check(path, ext) if check is check_c_like else check(path))
-                    break
-for e in errs:
-    print(e)
-print(f"style: {len(errs)} violation(s)")
-sys.exit(1 if errs else 0)
+
+
+def check_public_surfaces(surfaces=PUBLIC_SURFACES):
+    errs = []
+    for surf in surfaces:
+        targets = [surf] if os.path.isfile(surf) else [
+            os.path.join(r, f) for r, _, fs in os.walk(surf) for f in sorted(fs)
+            if f.endswith(('.svg', '.md', '.html'))
+        ] if os.path.isdir(surf) else []
+        for path in targets:
+            if os.path.basename(path) == 'open-source-standards.md':
+                continue
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                for idx, line in enumerate(fh, 1):
+                    if LEAKED_PATH_RE.search(line):
+                        errs.append(f"{path}:{idx}: S11 internal host/operator path forbidden in public asset/doc")
+    return errs
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    errs = []
+    for root_dir in (args or ['Sources', 'Tests', 'Scripts']):
+        for root, dirs, fs in os.walk(root_dir):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for f in sorted(fs):
+                path = os.path.join(root, f)
+                for ext, check in CHECKS.items():
+                    if f.endswith(ext):
+                        errs += (check(path, ext) if check is check_c_like else check(path))
+                        break
+    errs += check_public_surfaces()
+    for e in errs:
+        print(e)
+    print(f"style: {len(errs)} violation(s)")
+    return 1 if errs else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

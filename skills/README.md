@@ -1,11 +1,11 @@
 # Qwegn MCP Developer Skills
 
-Git-tracked agent skills enabling local coding and research harnesses (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, **Zed**, **Hermes**, **OMP**) to invoke Qwegn's `POST /mcp` / `qwg mcp` and System-1 endpoints (`4` model-invoked skills + `1` user-invoked setup checklist, `14` cohesive MCP tools `<= 16` ceiling).
+Git-tracked agent skills enabling local coding and research harnesses (**Claude Code**, **Codex**, **OpenCode**, **Cursor**, **Zed**, **Hermes**, **OMP**) to invoke Qwegn's `POST /mcp` / `qwg mcp`, System-1 endpoints (`14` cohesive MCP tools `<= 16` ceiling), and one-round-trip bug reporting (`5` model-invoked skills + `1` user-invoked setup checklist).
 
 ## 1. Install via `npx skills` (Recommended)
 
 ```bash
-# Install all 5 Qwegn MCP skills globally across your coding agents
+# Install all 6 Qwegn skills globally across your coding agents
 npx skills add qwegnai/qwegn -g
 
 # Browse available skills or install specific skills to selected agents
@@ -45,6 +45,7 @@ cp -R skills/qwegn-* ./.agents/skills/
 | [`qwegn-guard`](./qwegn-guard/SKILL.md) | Model | **Safety & Injection Rails:** Classify mutating, destructive, or network shell commands (`allow`/`confirm`/`deny`) before execution and filter untrusted web/RAG chunks before context injection. | `qwg_guard`, `qwg_rerank_screen` |
 | [`qwegn-compaction-and-episodic`](./qwegn-compaction-and-episodic/SKILL.md) | Model | **Zero-Amnesia Compaction:** Shrink long transcripts via calibrated `keep`/`summarize`/`drop` turn selection while recovering exact commit SHAs, paths, and errors from a `0o600` local BM25 store. | `qwg_compact_select`, `qwg_episodic_recover` |
 | [`qwegn-orchestrate`](./qwegn-orchestrate/SKILL.md) | Model | **System-1 Orchestration (`< 15 ms`):** Supervise async workers without blind polling, shortlist 30+ skill catalogs, route model tiers with a sticky `>= 32K` KV guard, and evaluate closed-set rubrics. | `qwg_supervise`, `qwg_skill_select`, `qwg_route_turn`, `qwg_decide`, `qwg_ask` |
+| [`qwegn-bug-report`](./qwegn-bug-report/SKILL.md) | Model | **Diagnostics & GitHub Bug Reporting:** Capture `QW_DUMP_PSOS=1` + `QW_TRACE_ACTIVATIONS=1` + `MTL_DEBUG_LAYER=1` bundles, run the isolation matrix, sanitize logs, and draft confirmed `qwegnai/qwegn` bug reports. | *(CLI `qwg` + `gh`)* |
 
 ## 3. Minimal `AGENTS.md` / `CLAUDE.md` Pointer Snippet
 

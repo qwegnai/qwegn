@@ -332,8 +332,7 @@ extension QWDFlashDrafter {
                 mode: mode,
                 hasNextPreNorm: 0
             )
-            let tptg = (config.gatedNormRank >= 16 && mlaPSO.psoGatedRMSNorm.maxTotalThreadsPerThreadgroup >= 512)
-                ? 512 : 256
+            let tptg = mlaPSO.psoGatedRMSNorm.clampedSimdThreads(config.gatedNormRank >= 16 ? 512 : 256)
             enc.setComputePipelineState(mlaPSO.psoGatedRMSNorm)
             x.bind(enc, index: 0)
             gw.weight.bind(enc, index: 1)
@@ -343,9 +342,10 @@ extension QWDFlashDrafter {
             yRot.bind(enc, index: 5)
             (yRot32 ?? propRot32).bind(enc, index: 6)
             enc.setBytes(&p, length: MemoryLayout<DFlashGatedNormMetalParams>.stride, index: 7)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: rows, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+                pipeline: mlaPSO.psoGatedRMSNorm
             )
         }
     }
@@ -371,8 +371,7 @@ extension QWDFlashDrafter {
             mode: rotateOut ? 1 : 0,
             hasNextPreNorm: preNorm != nil ? 1 : 0
         )
-        let tptg = (config.gatedNormRank >= 16 && mlaPSO.psoGatedSandwich.maxTotalThreadsPerThreadgroup >= 512)
-            ? 512 : 256
+        let tptg = mlaPSO.psoGatedSandwich.clampedSimdThreads(config.gatedNormRank >= 16 ? 512 : 256)
         enc.setComputePipelineState(mlaPSO.psoGatedSandwich)
         propX.bind(enc, index: 0)
         branch16.bind(enc, index: 1)
@@ -384,9 +383,10 @@ extension QWDFlashDrafter {
         pre.gateDown.bind(enc, index: 7)
         outPre16.bind(enc, index: 8)
         enc.setBytes(&p, length: MemoryLayout<DFlashGatedNormMetalParams>.stride, index: 9)
-        enc.dispatchThreadgroups(
+        enc.dispatchCheckedThreadgroups(
             MTLSize(width: rows, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1)
+            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+            pipeline: mlaPSO.psoGatedSandwich
         )
     }
 
@@ -578,7 +578,7 @@ extension QWDFlashDrafter {
                 gatedAttention: config.gatedAttention ? 1 : 0, pad: 0
             )
             let qAbsPSO = kvBSpec.sub2 ? mla.pso.psoQAbsorbSub2 : mla.pso.psoQAbsorb
-            let qAbsTptg = (qAbsPSO.maxTotalThreadsPerThreadgroup >= 128) ? 128 : 32
+            let qAbsTptg = (qAbsPSO.effectiveMaxThreadsPerThreadgroup >= 128) ? 128 : 32
             let qAbsColsPerTG = (qAbsTptg / 32) * 128
             enc.setComputePipelineState(qAbsPSO)
             sc.qFull.bind(enc, index: 0)
@@ -586,12 +586,13 @@ extension QWDFlashDrafter {
             invFreq.bind(enc, index: 2)
             sc.qAbs.bind(enc, index: 3)
             enc.setBytes(&qbp, length: MemoryLayout<DFlashMLAQBMetalParams>.stride, index: 4)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: (kvLora + qAbsColsPerTG - 1) / qAbsColsPerTG, height: qHeads, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: qAbsTptg, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: qAbsTptg, height: 1, depth: 1),
+                pipeline: qAbsPSO
             )
 
-            let attnTptg = (mla.pso.psoAttn.maxTotalThreadsPerThreadgroup >= 256) ? 256 : 32
+            let attnTptg = (mla.pso.psoAttn.effectiveMaxThreadsPerThreadgroup >= 256) ? 256 : 32
             enc.setComputePipelineState(mla.pso.psoAttn)
             sc.qAbs.bind(enc, index: 0)
             sc.qFull.bind(enc, index: 1)
@@ -601,20 +602,23 @@ extension QWDFlashDrafter {
             sc.propKPe.bind(enc, index: 5)
             sc.uLat.bind(enc, index: 6)
             enc.setBytes(&ap, length: MemoryLayout<DFlashMLAAttnMetalParams>.stride, index: 7)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: qHeads, height: M, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: attnTptg, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: attnTptg, height: 1, depth: 1),
+                pipeline: mla.pso.psoAttn
             )
 
-            enc.setComputePipelineState(kvBSpec.sub2 ? mla.pso.psoProjUVGateSub2 : mla.pso.psoProjUVGate)
+            let projPSO = kvBSpec.sub2 ? mla.pso.psoProjUVGateSub2 : mla.pso.psoProjUVGate
+            enc.setComputePipelineState(projPSO)
             sc.uLat.bind(enc, index: 0)
             enc.setBuffer(kvBSpec.slice.buffer, offset: kvBSpec.slice.offset, index: 1)
             qkvProp.bind(enc, index: 2)
             attnOut.bind(enc, index: 3)
             enc.setBytes(&qbp, length: MemoryLayout<DFlashMLAQBMetalParams>.stride, index: 4)
-            enc.dispatchThreadgroups(
+            enc.dispatchCheckedThreadgroups(
                 MTLSize(width: vDim / 32, height: qHeads, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: projPSO
             )
 
             try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M)

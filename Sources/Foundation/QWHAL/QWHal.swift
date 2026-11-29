@@ -115,6 +115,11 @@ extension QWDeviceCaps {
             maxWorkingSet = min(nativeWorkingSet, max(1, simBytes))
             simulated = true
         }
+        var threadsPerTG = 1024
+        if let simMax = QWHalSimulation.parsePositiveInt(env["QW_SIMULATE_MAX_TPTG"]) {
+            threadsPerTG = min(1024, max(1, simMax))
+            simulated = true
+        }
         let isRefM5Max = apple10 && !apple11 && !simulated && dev.name == "Apple M5 Max"
         return QWDeviceCaps(
             name: dev.name,
@@ -127,7 +132,7 @@ extension QWDeviceCaps {
             maxWorkingSetBytes: maxWorkingSet,
             maxBufferLength: min(dev.maxBufferLength, Int.max),
             gpuCores: cores,
-            threadsPerTG: 1024,
+            threadsPerTG: threadsPerTG,
             measuredReadBWBps: isRefM5Max ? 585e9 : nil,
             measuredL2BWBps: isRefM5Max ? 950e9 : nil,
             isSimulated: simulated
@@ -244,11 +249,10 @@ public final class QWHal: @unchecked Sendable {
     let keepAliveLastTouchNs = Atomic<UInt64>(0)
     let prefersRetainedCommandBuffers: Bool
     public let metallib: any MTLLibrary
+    public let metallibPath: String
     public let geometry: QWModelGeometry
     public let gdnNormSigmoidOverride: Bool?
     public let gdnGateScaleOverride: Float?
-    private let functionConstants: MTLFunctionConstantValues
-    private let aq4FunctionConstants: MTLFunctionConstantValues
 
     /// Immutable snapshot published atomically so post-freeze hits take no lock.
     final class FrozenPSOSnapshot: @unchecked Sendable {
@@ -260,13 +264,25 @@ public final class QWHal: @unchecked Sendable {
         var map: [String: any MTLComputePipelineState] = [:]
         var frozen = false
         var lockCount = 0
+        var postFreezeMissCount = 0
+        var postFreezeMissedKeys: [String] = []
+        var psoCompiledCount = 0
+        var psoCachedCount = 0
+        var psoWallSeconds = 0.0
         var retiredSnapshots: [FrozenPSOSnapshot] = []
     }
 
     let psoState = OSAllocatedUnfairLock(initialState: MutablePSOState())
     private let frozenSnapshotPtr = Atomic<UnsafeMutableRawPointer?>(nil)
 
-    private func publishFrozenSnapshotLocked(_ state: inout MutablePSOState) {
+    public var postFreezeMissCount: Int { psoState.withLock { $0.postFreezeMissCount } }
+    public var postFreezeMissedKeys: [String] { psoState.withLock { $0.postFreezeMissedKeys } }
+    public var psoLockAcquisitions: Int { psoState.withLock { $0.lockCount } }
+    public var psoMetrics: (compiled: Int, cached: Int, wallSeconds: Double) {
+        psoState.withLock { ($0.psoCompiledCount, $0.psoCachedCount, $0.psoWallSeconds) }
+    }
+
+    func publishFrozenSnapshotLocked(_ state: inout MutablePSOState) {
         let ptr = Unmanaged.passRetained(FrozenPSOSnapshot(state.map)).toOpaque()
         if let prev = frozenSnapshotPtr.exchange(ptr, ordering: .releasing) {
             state.retiredSnapshots.append(
@@ -342,14 +358,6 @@ public final class QWHal: @unchecked Sendable {
         self.gdnGateScaleOverride = gdnGateScale
         self.prefersRetainedCommandBuffers =
             ProcessInfo.processInfo.environment["QWG_RETAINED_CB"] == "1"
-        self.functionConstants = Self.makeFunctionConstants(
-            geometry: geometry, isAQ4: false, weightBasis: weightBasis,
-            gdnNormSigmoid: gdnNormSigmoid, gdnGateScale: gdnGateScale
-        )
-        self.aq4FunctionConstants = Self.makeFunctionConstants(
-            geometry: geometry, isAQ4: true, weightBasis: weightBasis,
-            gdnNormSigmoid: gdnNormSigmoid, gdnGateScale: gdnGateScale
-        )
         guard let dev = MTLCreateSystemDefaultDevice() else { throw QWHalError.noDevice }
         device = dev
         let probedCaps = QWDeviceCaps.probe(dev)
@@ -386,7 +394,9 @@ public final class QWHal: @unchecked Sendable {
                                                     found: libBasis)
         }
 
+        self.metallibPath = mtlPath
         caps = probedCaps
+        emitPSODiagnosticHeaderIfEnabled()
     }
 
     /// Bundled metallib lookup: env override -> bundle -> build dir walk-up -> installed Qwegn.app.
@@ -449,6 +459,60 @@ public final class QWHal: @unchecked Sendable {
         return name
     }
 
+    private func lookupOrCompilePipeline(_ spec: QWHalPipelineSpec) throws -> any MTLComputePipelineState {
+        if !caps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(spec.name) {
+            throw QWHalError.naxKernelDisallowed(spec.name)
+        }
+        let resolved = resolvePipelineSpec(spec)
+        if let raw = frozenSnapshotPtr.load(ordering: .acquiring),
+           let hit = Unmanaged<FrozenPSOSnapshot>.fromOpaque(raw).takeUnretainedValue().map[resolved.key] {
+            return hit
+        }
+        enum CacheProbe {
+            case hit(any MTLComputePipelineState)
+            case miss(wasFrozen: Bool)
+        }
+        let probe: CacheProbe = psoState.withLock { state in
+            state.lockCount += 1
+            if let p = state.map[resolved.key] {
+                state.psoCachedCount += 1
+                return .hit(p)
+            }
+            return .miss(wasFrozen: state.frozen)
+        }
+        switch probe {
+        case .hit(let p):
+            return p
+        case .miss(let wasFrozen):
+            let t0 = ContinuousClock.now
+            let compiled = try autoreleasepool { try compilePipelineUnlocked(resolved) }
+            let dt = Self.durationSeconds(from: t0, to: ContinuousClock.now)
+            let (result, didInsert): (any MTLComputePipelineState, Bool) = psoState.withLock { state in
+                state.lockCount += 1
+                if let existing = state.map[resolved.key] {
+                    state.psoCachedCount += 1
+                    return (existing, false)
+                }
+                state.map[resolved.key] = compiled
+                state.psoCompiledCount += 1
+                state.psoWallSeconds += dt
+                if state.frozen || wasFrozen {
+                    state.postFreezeMissCount += 1
+                    if state.postFreezeMissedKeys.count < 64 {
+                        state.postFreezeMissedKeys.append(resolved.key)
+                    }
+                }
+                if state.frozen { publishFrozenSnapshotLocked(&state) }
+                return (compiled, true)
+            }
+            if didInsert {
+                QWHalPSOStats.add(dt)
+                emitPSODiagnosticIfEnabled(key: resolved.key, pso: result)
+            }
+            return result
+        }
+    }
+
     /// Cached pipeline state specialized for HQ4/AQ4 and optional per-layer SwiGLU clamp.
     /// Post-freeze hits take no lock.
     public func pipeline(
@@ -456,60 +520,9 @@ public final class QWHal: @unchecked Sendable {
         isAQ4: Bool = false,
         swigluClamp: QWSwiGLUClampSpec? = nil
     ) throws -> any MTLComputePipelineState {
-        if !caps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) {
-            throw QWHalError.naxKernelDisallowed(name)
-        }
-        let baseKey = isAQ4 ? "\(name)#aq4" : name
-        let defaultLim = Float(geometry.swigluLimit ?? 0.0)
-        let key: String
-        let customClamp: QWSwiGLUClampSpec?
-        if let clamp = swigluClamp, clamp.limit > 0 {
-            if clamp.limit == defaultLim && !clamp.postSilu {
-                key = baseKey
-                customClamp = nil
-            } else {
-                key = "\(baseKey)#sw=\(clamp.limit.bitPattern)\(clamp.postSilu ? "p" : "r")"
-                customClamp = clamp
-            }
-        } else if swigluClamp != nil, defaultLim > 0 {
-            key = "\(baseKey)#sw=0"
-            customClamp = QWSwiGLUClampSpec(limit: 0, postSilu: false)
-        } else {
-            key = baseKey
-            customClamp = nil
-        }
-        if let raw = frozenSnapshotPtr.load(ordering: .acquiring),
-           let hit = Unmanaged<FrozenPSOSnapshot>.fromOpaque(raw).takeUnretainedValue().map[key] {
-            return hit
-        }
-        return try psoState.withLock { state in
-            state.lockCount += 1
-            if let p = state.map[key] {
-                if state.frozen { publishFrozenSnapshotLocked(&state) }
-                return p
-            }
-            let fn: any MTLFunction
-            do {
-                let constants: MTLFunctionConstantValues
-                if let customClamp {
-                    constants = Self.makeFunctionConstants(
-                        geometry: geometry, isAQ4: isAQ4, swigluClamp: customClamp, weightBasis: weightBasis,
-                        gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
-                    )
-                } else {
-                    constants = isAQ4 ? aq4FunctionConstants : functionConstants
-                }
-                fn = try metallib.makeFunction(name: name, constantValues: constants)
-            } catch {
-                throw QWHalError.kernelMissing(name)
-            }
-            let psoT0 = CFAbsoluteTimeGetCurrent()
-            let p = try device.makeComputePipelineState(function: fn)
-            QWHalPSOStats.add(CFAbsoluteTimeGetCurrent() - psoT0)
-            state.map[key] = p
-            if state.frozen { publishFrozenSnapshotLocked(&state) }
-            return p
-        }
+        try lookupOrCompilePipeline(QWHalPipelineSpec(
+            name: name, isAQ4: isAQ4, swigluClamp: swigluClamp
+        ))
     }
 
     /// Cached pipeline state specialized for independent DFlash drafter and target-head rotation bases.
@@ -518,42 +531,9 @@ public final class QWHal: @unchecked Sendable {
         fcDrafterRotated: Bool,
         fcHeadRotated: Bool
     ) throws -> any MTLComputePipelineState {
-        if !caps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) {
-            throw QWHalError.naxKernelDisallowed(name)
-        }
-        let defRot = weightBasis.rotatesActivations
-        if fcDrafterRotated == defRot && fcHeadRotated == defRot {
-            return try pipeline(name)
-        }
-        let key = "\(name)#dr=\(fcDrafterRotated ? 1 : 0)#hr=\(fcHeadRotated ? 1 : 0)"
-        if let raw = frozenSnapshotPtr.load(ordering: .acquiring),
-           let hit = Unmanaged<FrozenPSOSnapshot>.fromOpaque(raw).takeUnretainedValue().map[key] {
-            return hit
-        }
-        return try psoState.withLock { state in
-            state.lockCount += 1
-            if let p = state.map[key] {
-                if state.frozen { publishFrozenSnapshotLocked(&state) }
-                return p
-            }
-            let constants = Self.makeFunctionConstants(
-                geometry: geometry, isAQ4: false, weightBasis: weightBasis,
-                fcDrafterRotated: fcDrafterRotated, fcHeadRotated: fcHeadRotated,
-                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
-            )
-            let fn: any MTLFunction
-            do {
-                fn = try metallib.makeFunction(name: name, constantValues: constants)
-            } catch {
-                throw QWHalError.kernelMissing(name)
-            }
-            let psoT0 = CFAbsoluteTimeGetCurrent()
-            let p = try device.makeComputePipelineState(function: fn)
-            QWHalPSOStats.add(CFAbsoluteTimeGetCurrent() - psoT0)
-            state.map[key] = p
-            if state.frozen { publishFrozenSnapshotLocked(&state) }
-            return p
-        }
+        try lookupOrCompilePipeline(QWHalPipelineSpec(
+            name: name, fcDrafterRotated: fcDrafterRotated, fcHeadRotated: fcHeadRotated
+        ))
     }
 
     /// Cached pipeline state specialized for GDN output-norm gating (`QW_FC_GDN_NORM_SIGMOID` + `QW_FC_GDN_GATE_SCALE`).
@@ -562,41 +542,9 @@ public final class QWHal: @unchecked Sendable {
         gdnNormSigmoid: Bool?,
         gdnGateScale: Float?
     ) throws -> any MTLComputePipelineState {
-        let effSig = gdnNormSigmoid ?? gdnNormSigmoidOverride
-        let effScale = gdnGateScale ?? gdnGateScaleOverride
-        if effSig == gdnNormSigmoidOverride && effScale == gdnGateScaleOverride {
-            return try pipeline(name)
-        }
-        let sigTag = effSig.map { $0 ? "1" : "0" } ?? "d"
-        let scaleTag = effScale.map { String($0.bitPattern, radix: 16) } ?? "d"
-        let key = "\(name)#gsig=\(sigTag)#gsc=\(scaleTag)"
-        if let raw = frozenSnapshotPtr.load(ordering: .acquiring),
-           let hit = Unmanaged<FrozenPSOSnapshot>.fromOpaque(raw).takeUnretainedValue().map[key] {
-            return hit
-        }
-        return try psoState.withLock { state in
-            state.lockCount += 1
-            if let p = state.map[key] {
-                if state.frozen { publishFrozenSnapshotLocked(&state) }
-                return p
-            }
-            let constants = Self.makeFunctionConstants(
-                geometry: geometry, isAQ4: false, weightBasis: weightBasis,
-                gdnNormSigmoid: effSig, gdnGateScale: effScale
-            )
-            let fn: any MTLFunction
-            do {
-                fn = try metallib.makeFunction(name: name, constantValues: constants)
-            } catch {
-                throw QWHalError.kernelMissing(name)
-            }
-            let psoT0 = CFAbsoluteTimeGetCurrent()
-            let p = try device.makeComputePipelineState(function: fn)
-            QWHalPSOStats.add(CFAbsoluteTimeGetCurrent() - psoT0)
-            state.map[key] = p
-            if state.frozen { publishFrozenSnapshotLocked(&state) }
-            return p
-        }
+        try lookupOrCompilePipeline(QWHalPipelineSpec(
+            name: name, gdnNormSigmoid: gdnNormSigmoid, gdnGateScale: gdnGateScale
+        ))
     }
 
     /// Begin a command buffer + encoder as a pair.

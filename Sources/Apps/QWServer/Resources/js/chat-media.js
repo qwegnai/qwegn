@@ -131,13 +131,33 @@ function renderChatAttachments() {
 async function captureChatScreenSnapshot() {
   if (typeof navigator !== "undefined" && navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function") {
     let stream = null;
+    let videoEl = null;
     try {
-      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      const videoEl = document.createElement("video");
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+        selfBrowserSurface: "include"
+      });
+      videoEl = document.createElement("video");
       videoEl.muted = true;
       videoEl.playsInline = true;
       videoEl.srcObject = stream;
       await videoEl.play();
+      if (videoEl.readyState < 2 || !videoEl.videoWidth) {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            resolve();
+          };
+          if (typeof videoEl.addEventListener === "function") {
+            videoEl.addEventListener("loadeddata", finish, { once: true });
+          }
+          if (typeof setTimeout === "function") setTimeout(finish, 250);
+          else finish();
+        });
+      }
       const rawW = Math.max(1, videoEl.videoWidth || 1280);
       const rawH = Math.max(1, videoEl.videoHeight || 720);
       const scale = Math.min(1, 1920 / Math.max(rawW, rawH));
@@ -149,6 +169,7 @@ async function captureChatScreenSnapshot() {
       const dataUrl = canvas.toDataURL("image/png");
       stream.getTracks().forEach((t) => t.stop());
       stream = null;
+      videoEl.srcObject = null;
       chatState.pendingImages.push({
         id: generateChatId("screen"),
         name: `screen-${canvas.width}x${canvas.height}.png`,
@@ -160,6 +181,7 @@ async function captureChatScreenSnapshot() {
       return;
     } catch (err) {
       if (stream) stream.getTracks().forEach((t) => t.stop());
+      if (videoEl) videoEl.srcObject = null;
       if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
     }
   }

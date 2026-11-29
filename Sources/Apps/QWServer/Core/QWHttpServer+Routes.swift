@@ -294,6 +294,7 @@ extension QWHttpServer {
         "/v1/memory/mount", "/api/memory/mount",
         "/v1/memory/query", "/api/memory/query",
         "/v1/update/skip", "/api/update/skip",
+        "/v1/models/pull", "/v1/models/pull/cancel",
         "/v1/decisions", "/v1/decisions/batch",
         "/v1/systemone", "/v1/systemone/batch",
         "/v1/qwegn", "/v1/decisions/model/load", "/mcp",
@@ -529,11 +530,18 @@ extension QWHttpServer {
 
     func handleSaveSettingsRoute(connection: NWConnection, body: Data) async {
         do {
-            let oldSettings = QWSettingsManager.shared.loadSettings()
+            let oldSettings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
             var newSettings = try JSONDecoder().decode(QWServerSettings.self, from: body)
             let rawObj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             if newSettings.apiKey == "********" || rawObj?["apiKey"] == nil {
                 newSettings.apiKey = oldSettings.apiKey
+            }
+            let trimmedModelsDir = newSettings.modelsDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedModelsDir.isEmpty {
+                newSettings.modelsDir = "~/.qwg/models"
+            } else {
+                _ = try QWHttpSecurity.validateSafeModelsDirectory(trimmedModelsDir)
+                newSettings.modelsDir = trimmedModelsDir
             }
             let resolvedLogDir = try QWHttpSecurity.validateSafeLogDirectory(newSettings.logDir, createIfInQwgRoot: false)
             try QWHttpSecurity.validateSafeLogFileName(newSettings.logFileName)
@@ -552,17 +560,18 @@ extension QWHttpServer {
                 if !allowUnregistered && !targetRefInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let packCand = ref.packPath.isEmpty ? targetRefInput.expandingTildePath : ref.packPath
                     let candURL = URL(fileURLWithPath: packCand)
-                    let inRegistered = QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: QWPaths.modelsDirectoryURL)
+                    let inRegistered = QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: newSettings.resolvedModelsDirectoryURL)
+                        || QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: QWPaths.modelsDirectoryURL)
                     let matchesExisting = !oldSettings.modelPackPath.isEmpty
                         && candURL.resolvingSymlinksInPath().standardizedFileURL.path
                         == URL(fileURLWithPath: oldSettings.modelPackPath.expandingTildePath).resolvingSymlinksInPath().standardizedFileURL.path
                     guard inRegistered || matchesExisting else {
-                        throw QWMetadataValidationError("Selected model pack must reside under ~/.qwg/models")
+                        throw QWMetadataValidationError("Selected model pack must reside under the configured models directory")
                     }
                 }
                 resolvedPackPath = ref.packPath.isEmpty ? targetRefInput.expandingTildePath : ref.packPath
                 let targetModelName = ref.modelName.isEmpty ? newSettings.modelName : ref.modelName
-                if let profile = QWSettingsManager.shared.loadProfile(forModel: targetModelName) {
+                if let profile = QWSettingsManager.shared.loadProfile(forModel: targetModelName, from: settingsFileURL) {
                     newSettings.applyModelConfigDefaults(packPath: resolvedPackPath)
                     newSettings.apply(knobProfile: profile)
                 } else if newSettings.maxContext == oldSettings.maxContext {
@@ -584,7 +593,7 @@ extension QWHttpServer {
                 newSettings.kvMode = mounted.enforcedKVMode
             }
             try newSettings.validateBeforeLaunch()
-            try QWSettingsManager.shared.saveSettings(newSettings)
+            try QWSettingsManager.shared.saveSettings(newSettings, to: settingsFileURL)
             QWFanController.shared.setPolicy(QWCoolingPolicy(rawValue: newSettings.coolingPolicy) ?? .auto)
             let updatedSchedule = QWUpdateCheckSchedule.resolve(newSettings.updateCheckSchedule)
             let svc = self.updateService

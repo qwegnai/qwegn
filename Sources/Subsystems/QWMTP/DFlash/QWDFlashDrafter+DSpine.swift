@@ -148,6 +148,7 @@ extension QWDFlashDrafter {
         bw: DSpineBridgeWeights,
         bs: DSpineBridgeScratch
     ) {
+        guard let dspinePSO = self.dspinePSO else { return }
         let D = M - 1
         let H = config.hiddenSize
         let C = config.bridgeCodeSize
@@ -273,6 +274,7 @@ extension QWDFlashDrafter {
         bs: DSpineBridgeScratch,
         stochastic: Bool
     ) throws {
+        guard let dspinePSO else { throw QWDFlashError.state("DSpine pipelines unavailable") }
         let H = config.hiddenSize
         let C = config.bridgeCodeSize
         let R = config.bridgeRank

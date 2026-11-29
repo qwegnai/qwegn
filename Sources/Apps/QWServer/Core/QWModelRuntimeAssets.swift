@@ -63,16 +63,16 @@ public struct QWModelRuntimeAssets: Sendable {
         }
     }
 
-    public static func load(packPath: String,
-                            assetsOverride: URL? = nil) throws -> QWModelRuntimeAssets {
+    /// Lightweight asset load reading only `config.json`, `preprocessor_config.json`,
+    /// and `generation_config.json`, avoiding redundant `tokenizer.json` and Jinja parsing.
+    public static func loadDescriptorAndDefaults(
+        packPath: String,
+        assetsOverride: URL? = nil,
+        validateChatTemplate: Bool = false
+    ) throws -> (assetsURL: URL, descriptor: QWModelDescriptor, generationDefaults: QWModelGenerationDefaults) {
         let location = try QWModelLocation(url: URL(fileURLWithPath: packPath),
                                            assetsOverride: assetsOverride)
         let assets = location.assets
-        let tokenizerURL = assets.appendingPathComponent("tokenizer.json")
-        guard let tokenizerJSON = FileManager.default.contents(atPath: tokenizerURL.path) else {
-            throw Error.tokenizerMissing(tokenizerURL.path)
-        }
-
         var descriptor = try validateModelConfig(at: assets.appendingPathComponent("config.json"))
         let preprocURL = assets.appendingPathComponent("preprocessor_config.json")
         if let preprocData = FileManager.default.contents(atPath: preprocURL.path),
@@ -80,6 +80,32 @@ public struct QWModelRuntimeAssets: Sendable {
             let mean = (preprocObj["image_mean"] as? [NSNumber])?.map(\.floatValue)
             let std = (preprocObj["image_std"] as? [NSNumber])?.map(\.floatValue)
             descriptor = descriptor.withVisionNormalization(mean: mean, std: std)
+        }
+        let generationURL = assets.appendingPathComponent("generation_config.json")
+        let generationDefaults: QWModelGenerationDefaults
+        if FileManager.default.fileExists(atPath: generationURL.path) {
+            let object = try jsonObject(at: generationURL)
+            generationDefaults = try parseGenerationDefaults(object, path: generationURL.path)
+        } else {
+            generationDefaults = QWModelGenerationDefaults(
+                temperature: nil, doSample: nil, topP: nil, topK: nil,
+                repetitionPenalty: nil, maxNewTokens: nil, maxLength: nil)
+        }
+        if validateChatTemplate {
+            let (templateSource, tokenizerContext) = try loadChatTemplate(assets: assets)
+            _ = try QWChatTemplate(source: templateSource, tokenizerContext: tokenizerContext)
+        }
+        return (assets, descriptor, generationDefaults)
+    }
+
+    public static func load(packPath: String,
+                            assetsOverride: URL? = nil) throws -> QWModelRuntimeAssets {
+        let light = try loadDescriptorAndDefaults(packPath: packPath, assetsOverride: assetsOverride)
+        let assets = light.assetsURL
+        let tokenizerURL = assets.appendingPathComponent("tokenizer.json")
+        guard FileManager.default.fileExists(atPath: tokenizerURL.path),
+              let tokenizerJSON = FileManager.default.contents(atPath: tokenizerURL.path) else {
+            throw Error.tokenizerMissing(tokenizerURL.path)
         }
         let tokenizerConfigJSON = FileManager.default.contents(
             atPath: assets.appendingPathComponent("tokenizer_config.json").path
@@ -93,24 +119,13 @@ public struct QWModelRuntimeAssets: Sendable {
         let (templateSource, tokenizerContext) = try loadChatTemplate(assets: assets)
         let chatTemplate = try QWChatTemplate(source: templateSource, tokenizerContext: tokenizerContext)
 
-        let generationURL = assets.appendingPathComponent("generation_config.json")
-        let generationDefaults: QWModelGenerationDefaults
-        if FileManager.default.fileExists(atPath: generationURL.path) {
-            let object = try jsonObject(at: generationURL)
-            generationDefaults = try parseGenerationDefaults(object, path: generationURL.path)
-        } else {
-            generationDefaults = QWModelGenerationDefaults(
-                temperature: nil, doSample: nil, topP: nil, topK: nil,
-                repetitionPenalty: nil, maxNewTokens: nil, maxLength: nil)
-        }
-
-        return QWModelRuntimeAssets(assetsURL: assets, descriptor: descriptor,
+        return QWModelRuntimeAssets(assetsURL: assets, descriptor: light.descriptor,
                                    tokenizerJSON: tokenizerJSON,
                                    tokenizerConfigJSON: tokenizerConfigJSON,
                                    specialTokensMapJSON: specialTokensMapJSON,
                                    generationConfigJSON: generationConfigJSON,
                                    chatTemplate: chatTemplate,
-                                   generationDefaults: generationDefaults)
+                                   generationDefaults: light.generationDefaults)
     }
 
     private static func validateModelConfig(at url: URL) throws -> QWModelDescriptor {

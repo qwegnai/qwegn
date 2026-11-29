@@ -422,13 +422,14 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
                                           y: logitsOut, keysHi: keysHi, keysLo: keysLo, writeLogits: false)
             var nTG32 = UInt32(nTG)
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(try driver.hal.pipeline("qwg_head_argmax_fin"))
+            let psoArgmaxFin = try driver.hal.pipeline("qwg_head_argmax_fin")
+            enc.setComputePipelineState(psoArgmaxFin)
             keysHi.bind(enc, index: 0)
             keysLo.bind(enc, index: 1)
             selector.token.bind(enc, index: 2)
             enc.setBytes(&nTG32, length: 4, index: 3)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
             return
         }
 

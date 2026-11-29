@@ -134,4 +134,67 @@ final class QWHeadArgmaxEdgeTests: XCTestCase {
         XCTAssertNil(cb.error)
         XCTAssertEqual(arena.cpuPointer(of: tok).load(as: UInt32.self), 0)
     }
+
+    func testArgmaxFinAndVariationalClampedThreadgroupParity() throws {
+        let hal = try makeHal()
+        let vocab = 128, rows = 2
+        let nTG = QWHead.argmaxSlots(vocab)
+        let arena = try QWArena(hal: hal, weights: 0, activations: 256 << 10, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+        var logits = [Float](repeating: -80.0, count: rows * vocab)
+        logits[10] = 0.0
+        logits[5] = -0.4
+        logits[vocab + 7] = 2.5
+
+        let logitsT = try allocF32(arena, logits)
+        let kh = try act.allocate(QWTensorShape([rows * nTG], .i32))
+        let kl = try act.allocate(QWTensorShape([rows * nTG], .i32))
+        let draft = try act.allocate(QWTensorShape([rows], .i32))
+        arena.write(draft, from: [Int32(0), Int32(5)])
+
+        let psoAmax = try hal.pipeline("qwg_head_argmax")
+        let varCfg = QWVariationalAcceptance(logits: logitsT, draftTokens: draft,
+                                             vocab: vocab, totalRows: rows,
+                                             margin: 1.0, minLogProb: -.infinity)
+        let varAcceptCfg = QWVariationalAcceptance(logits: logitsT, draftTokens: draft,
+                                                   vocab: vocab, totalRows: rows,
+                                                   margin: 1.0, minLogProb: -1.5)
+        let varRejectCfg = QWVariationalAcceptance(logits: logitsT, draftTokens: draft,
+                                                   vocab: vocab, totalRows: rows,
+                                                   margin: 1.0, minLogProb: -0.2)
+        for tptgCap in [256, 384, 512, 640, 896, 1024] {
+            let tokPlain = try act.allocate(QWTensorShape([rows], .i32))
+            let tokVar = try act.allocate(QWTensorShape([rows], .i32))
+            let tokAccept = try act.allocate(QWTensorShape([rows], .i32))
+            let tokReject = try act.allocate(QWTensorShape([rows], .i32))
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+            enc.setComputePipelineState(psoAmax)
+            for r in 0..<rows {
+                enc.bindTensors(logitsT.slice(byteOffset: r * vocab * 4, count: vocab, dtype: .f32),
+                                kh.slice(byteOffset: r * nTG * 4, count: nTG, dtype: .i32),
+                                kl.slice(byteOffset: r * nTG * 4, count: nTG, dtype: .i32), startIndex: 0)
+                enc.setUInt32s(vocab, startIndex: 3)
+                enc.dispatchThreadgroups(MTLSize(width: nTG, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
+            enc.memoryBarrier(scope: .buffers)
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(tptgCap) {
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: kh, keysLo: kl,
+                                           token: tokPlain, slots: nTG, rows: rows)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: kh, keysLo: kl,
+                                           token: tokVar, slots: nTG, rows: rows, variational: varCfg)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: kh, keysLo: kl,
+                                           token: tokAccept, slots: nTG, rows: rows, variational: varAcceptCfg)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: kh, keysLo: kl,
+                                           token: tokReject, slots: nTG, rows: rows, variational: varRejectCfg)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            XCTAssertEqual(arena.read(tokPlain, as: Int32.self, count: rows), [10, 7])
+            XCTAssertEqual(arena.read(tokVar, as: Int32.self, count: rows), [5, 7])
+            XCTAssertEqual(arena.read(tokAccept, as: Int32.self, count: rows), [5, 7])
+            XCTAssertEqual(arena.read(tokReject, as: Int32.self, count: rows), [10, 7])
+        }
+    }
 }

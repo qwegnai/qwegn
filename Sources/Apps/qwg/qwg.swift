@@ -543,11 +543,12 @@ struct Run: ParsableCommand {
         }
         let allocs = report.steadyAllocations.map { "\($0) (law: 0)" } ?? "unavailable"
         let cfgLine = configLog.map { "\($0)\n" } ?? ""
+        let loadBreakdownLine = report.loadTiming.map { "\($0.summaryLine)\n" } ?? ""
         let block = """
         === qwg run statistics ===
         \(report.capacityLog)
         \(cfgLine)pack load (weights→GPU): \(String(format: "%.1f", loadSec)) s
-        resident memory (RAM):   \(String(format: "%.2f", Double(footprint) / 1_073_741_824)) GiB
+        \(loadBreakdownLine)resident memory (RAM):   \(String(format: "%.2f", Double(footprint) / 1_073_741_824)) GiB
         arena reserved:          \(String(format: "%.2f", Double(report.arenaBytes) / 1_073_741_824)) GiB
         weights used/reserved:   \(String(format: "%.2f", Double(report.weightUsedBytes) / 1_073_741_824)) / \(String(format: "%.2f", Double(report.weightReservedBytes) / 1_073_741_824)) GiB
         prompt tokens:           \(promptTokens)
