@@ -17,52 +17,37 @@ struct QWAQSiluPair {
     float4 up;
 };
 
-/// Four rows a side: the gate rows r0..r0+3 and the up rows I+r0..I+r0+3,
-/// the lane's 32-column block's activations shared by all of them.
+/// Two gate+up row pairs (4 weight rows total) sharing prescaled activations.
 template <int BITS, int GROUP>
-static inline QWAQSiluPair qwg_aq_silu_pair_rows4(device const char* blocks,
-                                                  device const half* x,
-                                                  uint r0, uint I, uint K, uint lane) {
+static inline float4 qwg_aq_silu_pair_rows2(device const char* blocks,
+                                            device const half* x,
+                                            uint r0, uint I, uint K, uint lane) {
 #pragma clang fp contract(off) reassociate(off)
     const uint nBlocks = K >> 5u;
     const uint groupBytes = GROUP * BITS / 8 + 4u;
     const uint rowBytes = (K / GROUP) * groupBytes;
     device const char* g0 = blocks + (size_t)r0 * rowBytes;
-    device const char* g1 = (r0 + 1u < I) ? (g0 + rowBytes) : g0;
-    device const char* g2 = (r0 + 2u < I) ? (g0 + 2u * rowBytes) : g0;
-    device const char* g3 = (r0 + 3u < I) ? (g0 + 3u * rowBytes) : g0;
     device const char* u0 = blocks + (size_t)(I + r0) * rowBytes;
-    device const char* u1 = (r0 + 1u < I) ? (u0 + rowBytes) : u0;
-    device const char* u2 = (r0 + 2u < I) ? (u0 + 2u * rowBytes) : u0;
-    device const char* u3 = (r0 + 3u < I) ? (u0 + 3u * rowBytes) : u0;
-    QWAQSiluPair acc;
-    acc.gate = float4(0.0f);
-    acc.up = float4(0.0f);
+    const uint s1 = (r0 + 1u < I) ? rowBytes : 0u;
+    float4 acc = float4(0.0f);
     for (uint g = lane; g < nBlocks; g += 32u) {
         const uint col = g << 5u;
         half4 xlo[4], xhi[4];
         const float sumX = qwg_aq_load_prescaled32<BITS>(x + col, xlo, xhi);
         const size_t groupOff = size_t(col / GROUP) * groupBytes;
         const uint byteInGroup = (col % GROUP) * BITS / 8u;
-        acc.gate.x += qwg_aq_slice_dot<BITS>(g0 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.gate.y += qwg_aq_slice_dot<BITS>(g1 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.gate.z += qwg_aq_slice_dot<BITS>(g2 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.gate.w += qwg_aq_slice_dot<BITS>(g3 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.up.x += qwg_aq_slice_dot<BITS>(u0 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.up.y += qwg_aq_slice_dot<BITS>(u1 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.up.z += qwg_aq_slice_dot<BITS>(u2 + groupOff, byteInGroup, xlo, xhi, sumX);
-        acc.up.w += qwg_aq_slice_dot<BITS>(u3 + groupOff, byteInGroup, xlo, xhi, sumX);
+        device const char* gp0 = g0 + groupOff;
+        device const char* up0 = u0 + groupOff;
+        acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
+        acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
+        acc.z += qwg_aq_slice_dot<BITS>(up0, byteInGroup, xlo, xhi, sumX);
+        acc.w += qwg_aq_slice_dot<BITS>(up0 + s1, byteInGroup, xlo, xhi, sumX);
     }
-    acc.gate += simd_shuffle_down(acc.gate, 16);
-    acc.gate += simd_shuffle_down(acc.gate, 8);
-    acc.gate += simd_shuffle_down(acc.gate, 4);
-    acc.gate += simd_shuffle_down(acc.gate, 2);
-    acc.gate += simd_shuffle_down(acc.gate, 1);
-    acc.up += simd_shuffle_down(acc.up, 16);
-    acc.up += simd_shuffle_down(acc.up, 8);
-    acc.up += simd_shuffle_down(acc.up, 4);
-    acc.up += simd_shuffle_down(acc.up, 2);
-    acc.up += simd_shuffle_down(acc.up, 1);
+    acc += simd_shuffle_down(acc, 16);
+    acc += simd_shuffle_down(acc, 8);
+    acc += simd_shuffle_down(acc, 4);
+    acc += simd_shuffle_down(acc, 2);
+    acc += simd_shuffle_down(acc, 1);
     return acc;
 }
 
@@ -249,7 +234,7 @@ static inline float2 qwg_aq_silu_pair_row1(device const char* blocks,
         if ((N & 0x40000000u) != 0u) {                                       \
             const bool fuseFwht = (N & 0x80000000u) != 0u;                   \
             const uint mRows = (N >> 24u) & 0x3Fu;                           \
-            if (mRows >= 2u) {                                               \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                          \
                 threadgroup half tgActM[8 * 32];                             \
                 const uint realN = N & 0x00FFFFFFu;                          \
                 const uint I = realN >> 1u;                                  \
@@ -264,16 +249,16 @@ static inline float2 qwg_aq_silu_pair_row1(device const char* blocks,
             const uint rBase = tg * 32u;                                      \
             const uint sgi = ti >> 5u;                                        \
             const uint lane = ti & 31u;                                      \
-            const uint r0 = rBase + sgi * 4u;                                 \
-            if (r0 < I) {                                                     \
-                const QWAQSiluPair acc = qwg_aq_silu_pair_rows4<BITS, GROUP>(  \
-                    blocks, x, r0, I, K, lane);                               \
-                if (lane == 0u) {                                            \
-                    const uint c = sgi * 4u;                                 \
-                    tgAct[c + 0u] = half(qwg_swiglu_mul(acc.gate.x, acc.up.x)); \
-                    tgAct[c + 1u] = half(qwg_swiglu_mul(acc.gate.y, acc.up.y)); \
-                    tgAct[c + 2u] = half(qwg_swiglu_mul(acc.gate.z, acc.up.z)); \
-                    tgAct[c + 3u] = half(qwg_swiglu_mul(acc.gate.w, acc.up.w)); \
+            for (uint p = 0u; p < 2u; p++) {                                 \
+                const uint r0 = rBase + sgi * 4u + p * 2u;                   \
+                if (r0 < I) {                                                \
+                    const float4 acc = qwg_aq_silu_pair_rows2<BITS, GROUP>(  \
+                        blocks, x, r0, I, K, lane);                          \
+                    if (lane == 0u) {                                        \
+                        const uint c = sgi * 4u + p * 2u;                    \
+                        tgAct[c + 0u] = half(qwg_swiglu_mul(acc.x, acc.z));  \
+                        tgAct[c + 1u] = half(qwg_swiglu_mul(acc.y, acc.w));  \
+                    }                                                        \
                 }                                                            \
             }                                                                \
             threadgroup_barrier(mem_flags::mem_threadgroup);                 \

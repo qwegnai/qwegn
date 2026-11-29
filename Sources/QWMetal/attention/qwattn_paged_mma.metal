@@ -49,16 +49,52 @@ static inline void qw_sparse_resolve_slot_page(
     outPv = pv;
 }
 
-template <uint STAGE_HDIM>
-METAL_FUNC void qw_paged_mma_epilogue(
-    thread simdgroup_float8x8* oacc,
+template <uint STAGE_HDIM, uint NQ8_HALF>
+static inline __attribute__((always_inline)) void qw_paged_mma_epilogue_half(
+    thread simdgroup_float8x8 (&oacc)[NQ8_HALF],
+    uint dBase, float rcp, const device half* grow, threadgroup half* obuf,
+    uint rowInTile, uint cl, uint nq8
+) {
+    #pragma unroll
+    for (uint d = 0u; d < NQ8_HALF; d++) {
+        const uint dg = dBase + d;
+        if (dg < nq8) {
+            auto e = oacc[d].thread_elements();
+            const uint col0 = dg * 8u + cl;
+            float sig0 = 1.0f, sig1 = 1.0f;
+            if (QW_HAS_Q_GATE) {
+                sig0 = 1.0f / (1.0f + metal::exp(-float(grow[col0])));
+                sig1 = 1.0f / (1.0f + metal::exp(-float(grow[col0 + 1u])));
+            }
+            obuf[rowInTile * QW_HEAD_DIM + col0]      = half(float(e[0]) * rcp * sig0);
+            obuf[rowInTile * QW_HEAD_DIM + col0 + 1u] = half(float(e[1]) * rcp * sig1);
+        }
+    }
+}
+
+template <uint STAGE_HDIM, uint NQ8_HALF, bool SPLIT_OACC, uint NQ8_HI>
+static inline __attribute__((always_inline)) void qw_paged_mma_epilogue(
+    thread simdgroup_float8x8 (&oaccLo)[NQ8_HALF],
+    thread simdgroup_float8x8 (&oaccHi)[NQ8_HI],
     float lrow,
     const device half* qgate, device half* outp,
-    uint tile0, uint rowBase, uint headBase, uint head, uint sgi_h, uint sgi_local,
-    uint T, uint rl, uint cl, uint tid, uint kThreads, uint nq8,
-    threadgroup half* buf0, threadgroup half* buf1
+    uint tid, uint sgi, uint lane, uint tgx, uint tptg, uint T,
+    threadgroup half* kvbuf
 ) {
+    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
+    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const uint tileRows = twoSG ? 16u : 8u;
+    const uint kvh = tgx % QW_KV_HEADS;
+    const uint tile0 = (tgx / QW_KV_HEADS) * tileRows;
+    const uint headBase = kvh * QW_GQA_RATIO;
+    const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
+    const uint sgi_local = twoSG ? (sgi & 1u) : 0u;
+    const uint head = headBase + sgi_h;
+    const uint nq8 = QW_HEAD_DIM >> 3u;
+    const uint rl = qw_paged_mma_row(lane), cl = qw_paged_mma_col(lane);
     const float rcp = (lrow > 0.0f) ? (1.0f / lrow) : 0.0f;
+    threadgroup half* buf0 = kvbuf;
+    threadgroup half* buf1 = kvbuf + tileRows * QW_HEAD_DIM;
     const uint numPasses = (QW_GQA_RATIO + 1u) / 2u;
     for (uint pass = 0u; pass < numPasses; pass++) {
         const uint h0 = headBase + pass * 2u;
@@ -72,16 +108,9 @@ METAL_FUNC void qw_paged_mma_epilogue(
                 const device half* grow = qgate
                     + (uint64_t)rchunk * QW_QPROJ_OUT
                     + (uint64_t)head * QW_Q_STRIDE * QW_HEAD_DIM + QW_HEAD_DIM;
-                for (uint d = 0u; d < nq8; d++) {
-                    auto e = oacc[d].thread_elements();
-                    const uint col0 = d * 8u + cl;
-                    float sig0 = 1.0f, sig1 = 1.0f;
-                    if (QW_HAS_Q_GATE) {
-                        sig0 = 1.0f / (1.0f + metal::exp(-float(grow[col0])));
-                        sig1 = 1.0f / (1.0f + metal::exp(-float(grow[col0 + 1u])));
-                    }
-                    obuf[rowInTile * QW_HEAD_DIM + col0]      = half(float(e[0]) * rcp * sig0);
-                    obuf[rowInTile * QW_HEAD_DIM + col0 + 1u] = half(float(e[1]) * rcp * sig1);
+                qw_paged_mma_epilogue_half<STAGE_HDIM, NQ8_HALF>(oaccLo, 0u, rcp, grow, obuf, rowInTile, cl, nq8);
+                if constexpr (SPLIT_OACC) {
+                    qw_paged_mma_epilogue_half<STAGE_HDIM, NQ8_HI>(oaccHi, NQ8_HALF, rcp, grow, obuf, rowInTile, cl, nq8);
                 }
             }
         }
@@ -89,7 +118,7 @@ METAL_FUNC void qw_paged_mma_epilogue(
 
         const uint fwhtThreads = min(kThreads, 256u);
         if (tid < fwhtThreads) {
-            for (uint e = tid; e < 16u * QW_HEAD_DIM; e += fwhtThreads) {
+            for (uint e = tid; e < tileRows * QW_HEAD_DIM; e += fwhtThreads) {
                 const uint rowInTile = (QW_HEAD_DIM == 256u) ? (e >> 8u) : (e / QW_HEAD_DIM);
                 const uint r_out = tile0 + rowInTile;
                 const uint c = (QW_HEAD_DIM == 256u) ? (e & 255u) : (e % QW_HEAD_DIM);
@@ -109,50 +138,101 @@ METAL_FUNC void qw_paged_mma_epilogue(
     }
 }
 
+static inline __attribute__((always_inline)) simdgroup_half8x8 qw_paged_mma_load_q_tile(
+    const device half* qdev, uint rl, uint cl,
+    uint d, bool fullRowTile, bool rowLive
+) {
+    simdgroup_half8x8 qf;
+    if (fullRowTile) {
+        simdgroup_load(qf, qdev + d * 8u, QW_QPROJ_OUT);
+    } else {
+        auto qe = qf.thread_elements();
+        const half2 q2 = rowLive
+            ? *(const device half2*)(qdev + (uint64_t)rl * QW_QPROJ_OUT + cl + d * 8u)
+            : half2(0.0h);
+        qe[0] = q2[0]; qe[1] = q2[1];
+        qf.thread_elements() = qe;
+    }
+    return qf;
+}
+
+static inline __attribute__((always_inline)) void qw_paged_mma_softmax_tile(
+    float2 se, float mnew, thread float& psum, thread simdgroup_half8x8& pt
+) {
+    const float x0 = (se.x > -1e29f) ? fast::exp2(se.x - mnew) : 0.0f;
+    const float x1 = (se.y > -1e29f) ? fast::exp2(se.y - mnew) : 0.0f;
+    psum += x0 + x1;
+    auto pe = pt.thread_elements();
+    pe[0] = half(x0); pe[1] = half(x1);
+    pt.thread_elements() = pe;
+}
+
+template <uint STAGE_STRIDE, uint NQ8_HALF>
+static inline __attribute__((always_inline)) void qw_paged_mma_pv_half(
+    thread simdgroup_float8x8 (&oacc)[NQ8_HALF],
+    simdgroup_half8x8 pt0, simdgroup_half8x8 pt1, simdgroup_half8x8 pt2, simdgroup_half8x8 pt3,
+    threadgroup half* kvbuf, uint dBase, uint nq8, float corr
+) {
+    #pragma unroll
+    for (uint d = 0u; d < NQ8_HALF; d++) {
+        const uint dg = dBase + d;
+        if (dg < nq8) {
+            auto oe = oacc[d].thread_elements();
+            oe[0] *= corr; oe[1] *= corr;
+            oacc[d].thread_elements() = oe;
+            simdgroup_half8x8 vf;
+            simdgroup_load(vf, kvbuf + 0u * 8u * STAGE_STRIDE + dg * 8u, STAGE_STRIDE);
+            simdgroup_multiply_accumulate(oacc[d], pt0, vf, oacc[d]);
+            simdgroup_load(vf, kvbuf + 1u * 8u * STAGE_STRIDE + dg * 8u, STAGE_STRIDE);
+            simdgroup_multiply_accumulate(oacc[d], pt1, vf, oacc[d]);
+            simdgroup_load(vf, kvbuf + 2u * 8u * STAGE_STRIDE + dg * 8u, STAGE_STRIDE);
+            simdgroup_multiply_accumulate(oacc[d], pt2, vf, oacc[d]);
+            simdgroup_load(vf, kvbuf + 3u * 8u * STAGE_STRIDE + dg * 8u, STAGE_STRIDE);
+            simdgroup_multiply_accumulate(oacc[d], pt3, vf, oacc[d]);
+        }
+    }
+}
+
 template <uint MODE, uint STAGE_HDIM, uint STAGE_STRIDE>
 METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
     const device half* qgate, const device half* kpool, const device half* vpool,
     const device int* ktab, const device int* vtab, device half* outp,
     uint pos, uint T, uint slidingWindow,
-    uint tid, uint sgi, uint lane, uint3 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint3 tg,
     threadgroup half* kvbuf
 ) {
-    constexpr uint NQ8_MAX = STAGE_HDIM >> 3u;
-    const uint kThreads = 64u * QW_GQA_RATIO;
+    constexpr bool SPLIT_OACC = (STAGE_HDIM > 128u);
+    constexpr uint NQ8_HALF = SPLIT_OACC ? (STAGE_HDIM >> 4u) : (STAGE_HDIM >> 3u);
+    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
+    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const uint tileRows = twoSG ? 16u : 8u;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh = tg.x % num_groups;
-    const uint tile0 = (tg.x / num_groups) * 16u;
+    const uint tile0 = (tg.x / num_groups) * tileRows;
     const uint headBase = kvh * QW_GQA_RATIO;
-    const uint kEnd = pos + min(tile0 + 16u, T);
+    const uint kEnd = pos + min(tile0 + tileRows, T);
 
-    const uint sgi_h = sgi >> 1u;
-    const uint sgi_local = sgi & 1u;
+    const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
+    const uint sgi_local = twoSG ? (sgi & 1u) : 0u;
     const uint head = headBase + sgi_h;
     const uint rowBase = tile0 + sgi_local * 8u;
     const float scale2 = QW_ATTN_SCALE * 1.4426950408889634f;
     const uint nq8 = QW_HEAD_DIM >> 3u;
     const uint rl = qw_paged_mma_row(lane), cl = qw_paged_mma_col(lane);
+    const bool fullRowTile = (rowBase + 8u <= T);
+    const bool rowLive = (rowBase + rl) < T;
 
     const device half* qdev = qgate + (uint64_t)rowBase * QW_QPROJ_OUT
                               + (uint64_t)head * QW_Q_STRIDE * QW_HEAD_DIM;
-    simdgroup_half8x8 qf[NQ8_MAX];
-    if (rowBase + 8u <= T) {
-        for (uint d = 0u; d < nq8; d++) {
-            simdgroup_load(qf[d], qdev + d * 8u, QW_QPROJ_OUT);
-        }
-    } else {
-        const uint r = rowBase + rl;
-        const device half* qr = qdev + (uint64_t)rl * QW_QPROJ_OUT + cl;
-        for (uint d = 0u; d < nq8; d++) {
-            auto qe = qf[d].thread_elements();
-            const half2 q2 = (r < T) ? *(const device half2*)(qr + d * 8u) : half2(0.0h);
-            qe[0] = q2[0]; qe[1] = q2[1];
-            qf[d].thread_elements() = qe;
-        }
-    }
 
-    simdgroup_float8x8 oacc[NQ8_MAX];
-    for (uint d = 0u; d < nq8; d++) oacc[d] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oaccLo[NQ8_HALF];
+    simdgroup_float8x8 oaccHi[SPLIT_OACC ? NQ8_HALF : 1u];
+    #pragma unroll
+    for (uint d = 0u; d < NQ8_HALF; d++) oaccLo[d] = simdgroup_float8x8(0.0f);
+    if constexpr (SPLIT_OACC) {
+        #pragma unroll
+        for (uint d = 0u; d < NQ8_HALF; d++) oaccHi[d] = simdgroup_float8x8(0.0f);
+    }
 
     float mrow = -1e30f;
     float lrow = 0.0f;
@@ -188,65 +268,62 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 stile[4];
-        for (uint ik = 0u; ik < 4u; ik++) stile[ik] = simdgroup_float8x8(0.0f);
+        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
         for (uint d = 0u; d < nq8; d++) {
-            for (uint ik = 0u; ik < 4u; ik++) {
-                simdgroup_half8x8 kf;
-                simdgroup_load(kf, kvbuf + ik * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(stile[ik], qf[d], kf, stile[ik]);
-            }
+            const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+            simdgroup_half8x8 kf;
+            simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s0, qf, kf, s0);
+            simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s1, qf, kf, s1);
+            simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s2, qf, kf, s2);
+            simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s3, qf, kf, s3);
         }
 
         const uint maxRowPlus1 = pos + rowBase + 8u;
-        const bool isUnmasked = (rowBase + 8u <= T)
+        const bool isUnmasked = fullRowTile
             && (n0 + QW_MMA_BK <= pos + rowBase)
             && (slidingWindow == 0u || maxRowPlus1 <= n0 + slidingWindow);
-        simdgroup_half8x8 pt[4];
-        float mnew = mrow;
         const uint abs_rr = pos + rowBase + rl;
-        const bool rowLive = (rowBase + rl) < T;
+        float2 se[4];
+        {
+            auto e0 = s0.thread_elements(); se[0] = float2(e0[0], e0[1]);
+            auto e1 = s1.thread_elements(); se[1] = float2(e1[0], e1[1]);
+            auto e2 = s2.thread_elements(); se[2] = float2(e2[0], e2[1]);
+            auto e3 = s3.thread_elements(); se[3] = float2(e3[0], e3[1]);
+        }
+        float mnew = mrow;
+        #pragma unroll
         for (uint ik = 0u; ik < 4u; ik++) {
-            auto se = stile[ik].thread_elements();
             if (isUnmasked) {
-                se[0] *= scale2; se[1] *= scale2;
+                se[ik] *= scale2;
             } else {
                 const uint col0 = n0 + ik * 8u + cl;
                 const bool inW0 = (slidingWindow == 0u || (abs_rr - col0) < slidingWindow);
                 const bool inW1 = (slidingWindow == 0u || (abs_rr - (col0 + 1u)) < slidingWindow);
-                se[0] = (rowLive && col0 <= abs_rr && col0 < pos + T && inW0) ? (se[0] * scale2) : -1e30f;
-                se[1] = (rowLive && (col0 + 1u) <= abs_rr && (col0 + 1u) < pos + T && inW1)
-                      ? (se[1] * scale2) : -1e30f;
+                se[ik].x = (rowLive && col0 <= abs_rr && col0 < pos + T && inW0) ? (se[ik].x * scale2) : -1e30f;
+                se[ik].y = (rowLive && (col0 + 1u) <= abs_rr && (col0 + 1u) < pos + T && inW1)
+                         ? (se[ik].y * scale2) : -1e30f;
             }
-            stile[ik].thread_elements() = se;
-            mnew = max(mnew, max(se[0], se[1]));
+            mnew = max(mnew, max(se[ik].x, se[ik].y));
         }
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(1)));
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(8)));
 
         float psum = 0.0f;
-        for (uint ik = 0u; ik < 4u; ik++) {
-            const auto se = stile[ik].thread_elements();
-            const float x0 = (se[0] > -1e29f) ? fast::exp2(se[0] - mnew) : 0.0f;
-            const float x1 = (se[1] > -1e29f) ? fast::exp2(se[1] - mnew) : 0.0f;
-            psum += x0 + x1;
-            auto pe = pt[ik].thread_elements();
-            pe[0] = half(x0); pe[1] = half(x1);
-            pt[ik].thread_elements() = pe;
-        }
+        simdgroup_half8x8 pt0, pt1, pt2, pt3;
+        qw_paged_mma_softmax_tile(se[0], mnew, psum, pt0);
+        qw_paged_mma_softmax_tile(se[1], mnew, psum, pt1);
+        qw_paged_mma_softmax_tile(se[2], mnew, psum, pt2);
+        qw_paged_mma_softmax_tile(se[3], mnew, psum, pt3);
         psum += simd_shuffle_xor(psum, ushort(1));
         psum += simd_shuffle_xor(psum, ushort(8));
 
         const bool grew = (mnew > mrow) && (mrow > -1e29f);
         const float corr = (mrow <= -1e29f) ? 0.0f : (grew ? fast::exp2(mrow - mnew) : 1.0f);
         lrow = lrow * corr + psum;
-        if (grew) {
-            for (uint d = 0u; d < nq8; d++) {
-                auto oe = oacc[d].thread_elements();
-                oe[0] *= corr; oe[1] *= corr;
-                oacc[d].thread_elements() = oe;
-            }
-        }
         mrow = mnew;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -258,16 +335,16 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
             const uint ob = kr * STAGE_STRIDE + dim0;
             if (absKey < kEnd) {
                 const uint page = n0 >> 8u, slot = absKey & 255u;
-                const uint pv = (uint)vtab[page];
+                const uint pvIdx = (uint)vtab[page];
                 if constexpr (MODE == 0u) {
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
-                    device const half* sv = vpool + (uint64_t)pv * QW_PGEL + rowOff;
+                    device const half* sv = vpool + (uint64_t)pvIdx * QW_PGEL + rowOff;
                     *(threadgroup half4*)(kvbuf + ob)      = *(device const half4*)sv;
                     *(threadgroup half4*)(kvbuf + ob + 4u) = *(device const half4*)(sv + 4u);
                 } else if constexpr (MODE == 1u) {
-                    qwg_q8_load8((const device char*)vpool, (uint64_t)pv * QW_Q8_PGE, slot, kvh, dim0, kvbuf, ob);
+                    qwg_q8_load8((const device char*)vpool, (uint64_t)pvIdx * QW_Q8_PGE, slot, kvh, dim0, kvbuf, ob);
                 } else {
-                    qwg_q4_load8((const device uchar*)vpool, (uint64_t)pv * QW_Q4_PGE, slot, kvh, dim0, kvbuf, ob);
+                    qwg_q4_load8((const device uchar*)vpool, (uint64_t)pvIdx * QW_Q4_PGE, slot, kvh, dim0, kvbuf, ob);
                 }
             } else {
                 *(threadgroup half4*)(kvbuf + ob)      = half4(0.0h);
@@ -276,19 +353,15 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint ik = 0u; ik < 4u; ik++) {
-            for (uint d = 0u; d < nq8; d++) {
-                simdgroup_half8x8 vf;
-                simdgroup_load(vf, kvbuf + ik * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE);
-                simdgroup_multiply_accumulate(oacc[d], pt[ik], vf, oacc[d]);
-            }
+        qw_paged_mma_pv_half<STAGE_STRIDE, NQ8_HALF>(oaccLo, pt0, pt1, pt2, pt3, kvbuf, 0u, nq8, corr);
+        if constexpr (SPLIT_OACC) {
+            qw_paged_mma_pv_half<STAGE_STRIDE, NQ8_HALF>(oaccHi, pt0, pt1, pt2, pt3, kvbuf, NQ8_HALF, nq8, corr);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    qw_paged_mma_epilogue<STAGE_HDIM>(
-        oacc, lrow, qgate, outp, tile0, rowBase, headBase, head, sgi_h, sgi_local,
-        T, rl, cl, tid, kThreads, nq8, kvbuf, kvbuf + 16u * QW_HEAD_DIM);
+    qw_paged_mma_epilogue<STAGE_HDIM, NQ8_HALF, SPLIT_OACC>(
+        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg.x, tptg, T, kvbuf);
 }
 
 #define QW_PAGED_MMA_PREFILL_ENTRY(SFX, MODE, STAGE_HDIM, STAGE_STRIDE) \
@@ -299,11 +372,12 @@ kernel void qwg_attn_prefill_paged_mma_pair##SFX( \
     constant uint& pos [[buffer(6)]], constant uint& T [[buffer(7)]], \
     constant uint& slidingWindow [[buffer(8)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]] \
+    uint lane [[thread_index_in_simdgroup]], uint3 tptg [[threads_per_threadgroup]], \
+    uint3 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_MMA_BK * STAGE_STRIDE]; \
     qwg_attn_prefill_paged_mma_pair_body<MODE, STAGE_HDIM, STAGE_STRIDE>( \
-        qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, lane, tg, kvbuf); \
+        qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, lane, tptg.x, tg, kvbuf); \
 }
 QW_PAGED_MMA_PREFILL_ENTRY(, 0u, 256u, 256u)
 QW_PAGED_MMA_PREFILL_ENTRY(_q8, 1u, 256u, 256u)
@@ -318,17 +392,20 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
     const device half* qgate, const device half* kpool, const device half* vpool,
     const device int* ktab, const device int* vtab, device half* outp,
     uint pos, uint T, const device int* blockList, const device uint* blockCountBuf, uint listStride,
-    uint tid, uint sgi, uint lane, uint3 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint3 tg,
     threadgroup half* kvbuf
 ) {
-    constexpr uint NQ8_MAX = STAGE_HDIM >> 3u;
-    const uint kThreads = 64u * QW_GQA_RATIO;
+    constexpr bool SPLIT_OACC = (STAGE_HDIM > 128u);
+    constexpr uint NQ8_HALF = SPLIT_OACC ? (STAGE_HDIM >> 4u) : (STAGE_HDIM >> 3u);
+    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
+    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const uint tileRows = twoSG ? 16u : 8u;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh = tg.x % num_groups;
-    const uint tile0 = (tg.x / num_groups) * 16u;
+    const uint tile0 = (tg.x / num_groups) * tileRows;
     const uint headBase = kvh * QW_GQA_RATIO;
-    const uint qRef = min(tile0 + 15u, T - 1u);
-    const uint kEnd = pos + min(tile0 + 16u, T);
+    const uint qRef = min(tile0 + tileRows - 1u, T - 1u);
+    const uint kEnd = pos + min(tile0 + tileRows, T);
 
     const uint totalCompleteBlocks = kEnd >> 2u;
     const uint uCount = min(blockCountBuf[qRef], totalCompleteBlocks);
@@ -337,34 +414,27 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
     const uint totalSlots = uCount * 4u + nTail;
     const device int* myList = blockList + (uint64_t)qRef * listStride;
 
-    const uint sgi_h = sgi >> 1u;
-    const uint sgi_local = sgi & 1u;
+    const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
+    const uint sgi_local = twoSG ? (sgi & 1u) : 0u;
     const uint head = headBase + sgi_h;
     const uint rowBase = tile0 + sgi_local * 8u;
     const float scale2 = QW_ATTN_SCALE * 1.4426950408889634f;
     const uint nq8 = QW_HEAD_DIM >> 3u;
     const uint rl = qw_paged_mma_row(lane), cl = qw_paged_mma_col(lane);
+    const bool fullRowTile = (rowBase + 8u <= T);
+    const bool rowLive = (rowBase + rl) < T;
 
     const device half* qdev = qgate + (uint64_t)rowBase * QW_QPROJ_OUT
                               + (uint64_t)head * QW_Q_STRIDE * QW_HEAD_DIM;
-    simdgroup_half8x8 qf[NQ8_MAX];
-    if (rowBase + 8u <= T) {
-        for (uint d = 0u; d < nq8; d++) {
-            simdgroup_load(qf[d], qdev + d * 8u, QW_QPROJ_OUT);
-        }
-    } else {
-        const uint r = rowBase + rl;
-        const device half* qr = qdev + (uint64_t)rl * QW_QPROJ_OUT + cl;
-        for (uint d = 0u; d < nq8; d++) {
-            auto qe = qf[d].thread_elements();
-            const half2 q2 = (r < T) ? *(const device half2*)(qr + d * 8u) : half2(0.0h);
-            qe[0] = q2[0]; qe[1] = q2[1];
-            qf[d].thread_elements() = qe;
-        }
-    }
 
-    simdgroup_float8x8 oacc[NQ8_MAX];
-    for (uint d = 0u; d < nq8; d++) oacc[d] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oaccLo[NQ8_HALF];
+    simdgroup_float8x8 oaccHi[SPLIT_OACC ? NQ8_HALF : 1u];
+    #pragma unroll
+    for (uint d = 0u; d < NQ8_HALF; d++) oaccLo[d] = simdgroup_float8x8(0.0f);
+    if constexpr (SPLIT_OACC) {
+        #pragma unroll
+        for (uint d = 0u; d < NQ8_HALF; d++) oaccHi[d] = simdgroup_float8x8(0.0f);
+    }
 
     float mrow = -1e30f;
     float lrow = 0.0f;
@@ -399,31 +469,40 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 stile[4];
-        for (uint ik = 0u; ik < 4u; ik++) stile[ik] = simdgroup_float8x8(0.0f);
+        simdgroup_float8x8 st0(0.0f), st1(0.0f), st2(0.0f), st3(0.0f);
         for (uint d = 0u; d < nq8; d++) {
-            for (uint ik = 0u; ik < 4u; ik++) {
-                simdgroup_half8x8 kf;
-                simdgroup_load(kf, kvbuf + ik * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(stile[ik], qf[d], kf, stile[ik]);
-            }
+            const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+            simdgroup_half8x8 kf;
+            simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st0, qf, kf, st0);
+            simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st1, qf, kf, st1);
+            simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st2, qf, kf, st2);
+            simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st3, qf, kf, st3);
         }
 
         const uint lastSlotInStep = s0 + QW_MMA_BK - 1u;
         const uint maxAbsKey = (lastSlotInStep < uCount * 4u)
             ? (uint(myList[lastSlotInStep >> 2u]) * 4u + (lastSlotInStep & 3u))
             : (tailStart + (lastSlotInStep - uCount * 4u));
-        const bool isUnmasked = (rowBase + 8u <= T)
+        const bool isUnmasked = fullRowTile
             && (s0 + QW_MMA_BK <= totalSlots) && (maxAbsKey <= pos + rowBase);
 
-        simdgroup_half8x8 pt[4];
-        float mnew = mrow;
         const uint abs_rr = pos + rowBase + rl;
-        const bool rowLive = (rowBase + rl) < T;
+        float2 se[4];
+        {
+            auto e0 = st0.thread_elements(); se[0] = float2(e0[0], e0[1]);
+            auto e1 = st1.thread_elements(); se[1] = float2(e1[0], e1[1]);
+            auto e2 = st2.thread_elements(); se[2] = float2(e2[0], e2[1]);
+            auto e3 = st3.thread_elements(); se[3] = float2(e3[0], e3[1]);
+        }
+        float mnew = mrow;
+        #pragma unroll
         for (uint ik = 0u; ik < 4u; ik++) {
-            auto se = stile[ik].thread_elements();
             if (isUnmasked) {
-                se[0] *= scale2; se[1] *= scale2;
+                se[ik] *= scale2;
             } else {
                 const uint slotC0 = s0 + ik * 8u + cl;
                 const uint slotC1 = slotC0 + 1u;
@@ -431,40 +510,28 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
                     ? (uint(myList[slotC0 >> 2u]) * 4u + (slotC0 & 3u)) : (tailStart + (slotC0 - uCount * 4u));
                 const uint abs1 = (slotC1 < uCount * 4u)
                     ? (uint(myList[slotC1 >> 2u]) * 4u + (slotC1 & 3u)) : (tailStart + (slotC1 - uCount * 4u));
-                se[0] = (rowLive && slotC0 < totalSlots && abs0 <= abs_rr && abs0 < pos + T)
-                      ? (se[0] * scale2) : -1e30f;
-                se[1] = (rowLive && slotC1 < totalSlots && abs1 <= abs_rr && abs1 < pos + T)
-                      ? (se[1] * scale2) : -1e30f;
+                se[ik].x = (rowLive && slotC0 < totalSlots && abs0 <= abs_rr && abs0 < pos + T)
+                         ? (se[ik].x * scale2) : -1e30f;
+                se[ik].y = (rowLive && slotC1 < totalSlots && abs1 <= abs_rr && abs1 < pos + T)
+                         ? (se[ik].y * scale2) : -1e30f;
             }
-            stile[ik].thread_elements() = se;
-            mnew = max(mnew, max(se[0], se[1]));
+            mnew = max(mnew, max(se[ik].x, se[ik].y));
         }
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(1)));
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(8)));
 
         float psum = 0.0f;
-        for (uint ik = 0u; ik < 4u; ik++) {
-            const auto se = stile[ik].thread_elements();
-            const float x0 = (se[0] > -1e29f) ? fast::exp2(se[0] - mnew) : 0.0f;
-            const float x1 = (se[1] > -1e29f) ? fast::exp2(se[1] - mnew) : 0.0f;
-            psum += x0 + x1;
-            auto pe = pt[ik].thread_elements();
-            pe[0] = half(x0); pe[1] = half(x1);
-            pt[ik].thread_elements() = pe;
-        }
+        simdgroup_half8x8 pt0, pt1, pt2, pt3;
+        qw_paged_mma_softmax_tile(se[0], mnew, psum, pt0);
+        qw_paged_mma_softmax_tile(se[1], mnew, psum, pt1);
+        qw_paged_mma_softmax_tile(se[2], mnew, psum, pt2);
+        qw_paged_mma_softmax_tile(se[3], mnew, psum, pt3);
         psum += simd_shuffle_xor(psum, ushort(1));
         psum += simd_shuffle_xor(psum, ushort(8));
 
         const bool grew = (mnew > mrow) && (mrow > -1e29f);
         const float corr = (mrow <= -1e29f) ? 0.0f : (grew ? fast::exp2(mrow - mnew) : 1.0f);
         lrow = lrow * corr + psum;
-        if (grew) {
-            for (uint d = 0u; d < nq8; d++) {
-                auto oe = oacc[d].thread_elements();
-                oe[0] *= corr; oe[1] *= corr;
-                oacc[d].thread_elements() = oe;
-            }
-        }
         mrow = mnew;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -496,19 +563,15 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint ik = 0u; ik < 4u; ik++) {
-            for (uint d = 0u; d < nq8; d++) {
-                simdgroup_half8x8 vf;
-                simdgroup_load(vf, kvbuf + ik * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE);
-                simdgroup_multiply_accumulate(oacc[d], pt[ik], vf, oacc[d]);
-            }
+        qw_paged_mma_pv_half<STAGE_STRIDE, NQ8_HALF>(oaccLo, pt0, pt1, pt2, pt3, kvbuf, 0u, nq8, corr);
+        if constexpr (SPLIT_OACC) {
+            qw_paged_mma_pv_half<STAGE_STRIDE, NQ8_HALF>(oaccHi, pt0, pt1, pt2, pt3, kvbuf, NQ8_HALF, nq8, corr);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    qw_paged_mma_epilogue<STAGE_HDIM>(
-        oacc, lrow, qgate, outp, tile0, rowBase, headBase, head, sgi_h, sgi_local,
-        T, rl, cl, tid, kThreads, nq8, kvbuf, kvbuf + 16u * QW_HEAD_DIM);
+    qw_paged_mma_epilogue<STAGE_HDIM, NQ8_HALF, SPLIT_OACC>(
+        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg.x, tptg, T, kvbuf);
 }
 
 #define QW_PAGED_MMA_SPARSE_ENTRY(SFX, MODE, STAGE_HDIM, STAGE_STRIDE) \
@@ -520,12 +583,13 @@ kernel void qwg_attn_prefill_paged_mma_sparse_pair##SFX( \
     const device int* blockList [[buffer(8)]], const device uint* blockCountBuf [[buffer(9)]], \
     constant uint& listStride [[buffer(10)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], uint3 tg [[threadgroup_position_in_grid]] \
+    uint lane [[thread_index_in_simdgroup]], uint3 tptg [[threads_per_threadgroup]], \
+    uint3 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_MMA_BK * STAGE_STRIDE]; \
     qwg_attn_prefill_paged_mma_sparse_body<MODE, STAGE_HDIM, STAGE_STRIDE>( \
         qgate, kpool, vpool, ktab, vtab, outp, pos, T, blockList, blockCountBuf, listStride, \
-        tid, sgi, lane, tg, kvbuf); \
+        tid, sgi, lane, tptg.x, tg, kvbuf); \
 }
 QW_PAGED_MMA_SPARSE_ENTRY(, 0u, 256u, 256u)
 QW_PAGED_MMA_SPARSE_ENTRY(_q8, 1u, 256u, 256u)

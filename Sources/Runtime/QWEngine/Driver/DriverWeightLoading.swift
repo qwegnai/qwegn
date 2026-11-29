@@ -33,6 +33,7 @@ extension QWEngineDriver {
         let format: QWWeightFormat
         var weightRequest = 0
         var sharedColdBanks: (gu: QWWeightView, down: QWWeightView)?
+        var sharedColdBanksB: (gu: QWWeightView, down: QWWeightView)?
         var hcaLsaByLayer: [Int: (wq: QWTensorValue, wk: QWTensorValue)] = [:]
         // Shared mover (QWLoad): F_NOCACHE pread straight into the destination,
         // single-memcpy mmap fallback; loading does not duplicate the pack in RAM.

@@ -213,10 +213,11 @@ extension QWEngineDriver {
         hal: QWHal, weightFormat: QWWeightFormat, mhcConfig: QWModelDescriptor.MHCConfig?
     ) throws -> CorePipelines {
         let psoBf16F16 = try hal.pipeline("qwg_bf16_to_f16")
-        let psoGEMVDxH16T4 = try hal.pipeline(Self.decodeKernelName(format: weightFormat))
+        let aqM1 = weightFormat.usesDenseAQKernels
+        let psoGEMVDxH16T4 = try hal.pipeline(Self.decodeKernelName(format: weightFormat), aqSingleRow: aqM1)
         let psoGEMVDxH16DualT4 = try hal.pipeline("qwg_gemv_q4g_dx_h16_dual_t4")
-        let psoGEMVDxH16GdnInProjT4 = try hal.pipeline(Self.gdnInProjDecodeKernelName(format: weightFormat))
-        let psoGEMVSiluPairH16 = try hal.pipeline(Self.siluPairKernelName(format: weightFormat))
+        let psoGEMVDxH16GdnInProjT4 = try hal.pipeline(Self.gdnInProjDecodeKernelName(format: weightFormat), aqSingleRow: aqM1)
+        let psoGEMVSiluPairH16 = try hal.pipeline(Self.siluPairKernelName(format: weightFormat), aqSingleRow: aqM1)
         let psoFwht32 = try hal.pipeline("qwg_fwht32_f16")
         let psoRMSNorm = try hal.pipeline("qwg_rmsnorm")
         let psoRMSNormResidual = try hal.pipeline("qwg_rmsnorm_residual")
@@ -370,6 +371,11 @@ extension QWEngineDriver {
                              QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ),
                              QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: isSHVQ)].compactMap({ $0 }) {
                     _ = try hal.pipeline(name)
+                }
+                for name in [QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: isSHVQ),
+                             QWGemmAQ.decodeKernelName(bits: bits, group: group, isSHVQ: isSHVQ),
+                             isSHVQ ? QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: true) : nil].compactMap({ $0 }) {
+                    _ = try hal.pipeline(name, aqSingleRow: true)
                 }
             }
         }

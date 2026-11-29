@@ -168,11 +168,19 @@ public enum QWRuntimeDoorPlanner {
                    case .q4g(_, let isAQ4, _, _, _) = profile.headKind, isAQ4 {
                     specs.append(QWHalPipelineSpec(name: name, isAQ4: true))
                 }
+                if name == "qwg_moe_gateup_q4g_f32_r1"
+                    || name == "qwg_moe_gateup_q4g_f32_r1_sc"
+                    || name == "qwg_moe_down_shared_combine_q4g_f32" {
+                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                }
             }
 
             if !swigluClamps.isEmpty && supportsSwiGLUClamp(name) {
                 for clamp in swigluClamps {
                     specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp))
+                    if name == "qwg_moe_gateup_q4g_f32_r1" {
+                        specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp, aqSingleRow: true))
+                    }
                 }
             }
         }

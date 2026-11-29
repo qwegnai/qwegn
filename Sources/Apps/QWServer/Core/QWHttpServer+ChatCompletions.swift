@@ -66,7 +66,7 @@ extension QWHttpServer {
         }
 
         let rawReq = req
-        let (effectiveReq, decisionRoute) = await resolveAutoReasoningEffortIfNeeded(rawReq)
+        let (effectiveReq, decisionRoute) = await resolveAutoReasoningEffortIfNeeded(rawReq, trace: baseTrace)
 
         let returnModelName = resolveReplyModelName(requested: effectiveReq.model, strictNotFound: false) ?? actor.getModelName()
         let reqId = effectiveReq.effectiveRequestId ?? "chatcmpl-\(UUID().uuidString.prefix(12))"
@@ -262,34 +262,38 @@ extension QWHttpServer {
     }
 
     private func resolveAutoReasoningEffortIfNeeded(
-        _ req: ChatCompletionRequest
+        _ req: ChatCompletionRequest,
+        trace: QWRequestTraceContext
     ) async -> (request: ChatCompletionRequest, decisionRoute: String?) {
         guard QWChatPolicyResolver.isAutoReasoningEffort(req.rawReasoningEffort),
-              actor.isDecisionSidecarLoaded(),
               req.enableThinking != false,
               req.reasoning?.enabled != false,
               req.chatTemplateKwargs?.enableThinking != false,
-              req.chatTemplateKwargs?.reasoning != false,
-              let promptText = req.messages.last(where: { $0.role.lowercased() == "user" })?.extractTextContent(),
-              !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              req.chatTemplateKwargs?.reasoning != false else {
+            return (req, nil)
+        }
+        guard actor.isDecisionSidecarLoaded() else {
+            logger.log(.info, "Decision auto-effort skipped (sidecar not loaded) | \(trace.logTag)")
+            return (req, nil)
+        }
+        guard let routerPrompt = QWChatPolicyResolver.buildAutoEffortRouterPrompt(messages: req.messages) else {
             return (req, nil)
         }
         let estTokens = max(1, req.messages.reduce(0) { $0 + $1.extractTextContent().utf8.count } / 4)
         let routeRes = await makeCognitiveRails().routeTurn(QWRouteTurnInput(
-            prompt: promptText,
+            prompt: routerPrompt,
             contextTokens: estTokens,
             currentTier: "balanced",
             hasTools: !(req.tools?.isEmpty ?? true),
             policy: QWRoutePolicy(mode: .on)
         ))
-        guard !routeRes.stickyGuardApplied,
-              let resolved = QWChatPolicyResolver.resolveAutoReasoningEffort(
-                  tier: routeRes.difficulty, confidence: routeRes.confidence
-              ) else {
-            return (req, nil)
-        }
-        let route = "\(routeRes.difficulty)->\(resolved) (\(String(format: "%.2f", routeRes.confidence)))"
-        return (req.withResolvedReasoningEffort(resolved), route)
+        let decision = QWChatPolicyResolver.resolveAutoDecisionRoute(from: routeRes)
+        logger.log(
+            .info,
+            "Decision auto-effort | \(trace.logTag) | diff=\(routeRes.difficulty) domain=\(routeRes.domain) conf=\(String(format: "%.2f", routeRes.confidence)) risk=\(String(format: "%.2f", routeRes.costlyRisk)) -> effort=\(decision.effort) (\(decision.reason)) | \(String(format: "%.1f", routeRes.latencyMs))ms"
+        )
+        let routedReq = decision.applyEffort ? req.withResolvedReasoningEffort(decision.effort) : req
+        return (routedReq, decision.headerValue)
     }
 
     func sendChatError(

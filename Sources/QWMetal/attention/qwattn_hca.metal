@@ -67,6 +67,41 @@ struct HCAAttnParams {
 static inline uint qw_hca_row(uint l) { return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u); }
 static inline uint qw_hca_col(uint l) { return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u; }
 
+static inline __attribute__((always_inline)) void qw_hca_mma_pv_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
+    threadgroup half* ks, uint ksStride, uint sg, uint sgCols, uint bTiles, float corr
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        if (b < bTiles) {
+            const uint col = sg * sgCols + b * 8u;
+            simdgroup_half8x8 kf0, kf1;
+            simdgroup_load(kf0, ks + col, ksStride);
+            simdgroup_load(kf1, ks + 8u * ksStride + col, ksStride);
+            auto e = oacc[b].thread_elements();
+            e[0] *= corr; e[1] *= corr;
+            oacc[b].thread_elements() = e;
+            simdgroup_multiply_accumulate(oacc[b], pf0, kf0, oacc[b]);
+            simdgroup_multiply_accumulate(oacc[b], pf1, kf1, oacc[b]);
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void qw_hca_mma_store_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    device half* dst, uint sg, uint sgCols, uint cl, uint bTiles, float inv
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        if (b < bTiles) {
+            auto e = oacc[b].thread_elements();
+            const uint col = sg * sgCols + b * 8u + cl;
+            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
+        }
+    }
+}
+
 // 1. Fused q_layernorm (+ H_32) + kv_layernorm (+ GPT-J YaRN RoPE -> swaKV) + compressor staging.
 // Grid: (T, 1, 1), Threadgroup: (256, 1, 1).
 kernel void qwg_hca_in_prep(
@@ -439,11 +474,11 @@ kernel void qwg_hca_attn_mma(
     device const half* qBase = qUpGate + (size_t)t * p.qUpStride + (size_t)(h0 + sHb * 8u) * hd;
     device const int* rowList = blockList + (size_t)t * p.listStride;
 
-    simdgroup_float8x8 oacc[2][16];
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) oacc[a][b] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oacc0[16], oacc1[16];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        oacc0[b] = simdgroup_float8x8(0.0f);
+        oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = sBegin; s0 < sEnd; s0 += HCA_TK) {
@@ -513,48 +548,34 @@ kernel void qwg_hca_attn_mma(
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
-            simdgroup_half8x8 pf[2][2];
-            #pragma unroll
-            for (uint a = 0u; a < 2u; ++a) {
-                #pragma unroll
-                for (uint k = 0u; k < 2u; ++k)
-                    simdgroup_load(pf[a][k], pbuf + a * 8u * HCA_TK + k * 8u, HCA_TK);
-            }
-            for (uint b = 0u; b < bTiles; ++b) {
-                const uint col = sg * sgCols + b * 8u;
-                simdgroup_half8x8 kf0, kf1;
-                simdgroup_load(kf0, ks + col, HCA_KS);
-                simdgroup_load(kf1, ks + 8u * HCA_KS + col, HCA_KS);
-                auto e0 = oacc[0][b].thread_elements();
-                e0[0] *= c0; e0[1] *= c0;
-                oacc[0][b].thread_elements() = e0;
-                auto e1 = oacc[1][b].thread_elements();
-                e1[0] *= c1; e1[1] *= c1;
-                oacc[1][b].thread_elements() = e1;
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][0], kf0, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][1], kf1, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][0], kf0, oacc[1][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][1], kf1, oacc[1][b]);
-            }
+            simdgroup_half8x8 pf00, pf01, pf10, pf11;
+            simdgroup_load(pf00, pbuf, HCA_TK);
+            simdgroup_load(pf01, pbuf + 8u, HCA_TK);
+            simdgroup_load(pf10, pbuf + 8u * HCA_TK, HCA_TK);
+            simdgroup_load(pf11, pbuf + 8u * HCA_TK + 8u, HCA_TK);
+            qw_hca_mma_pv_row8(oacc0, pf00, pf01, ks, HCA_KS, sg, sgCols, bTiles, c0);
+            qw_hca_mma_pv_row8(oacc1, pf10, pf11, ks, HCA_KS, sg, sgCols, bTiles, c1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        const uint hr = a * 8u + rl;
-        const uint h = h0 + hr;
-        const float l = lH[hr];
-        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        const size_t rowIdx = (nSplit > 1u) ? (((size_t)t * nSplit + z) * p.qHeads + h)
-                                            : ((size_t)t * p.qHeads + h);
-        if (nSplit > 1u && sg == 0u && cl == 0u) partML[rowIdx] = float2(mH[hr], l);
-        device half* dst = outBuf + rowIdx * hd;
-        for (uint b = 0u; b < bTiles; ++b) {
-            auto e = oacc[a][b].thread_elements();
-            const uint col = sg * sgCols + b * 8u + cl;
-            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
-        }
+    {
+        const uint h0r = h0 + rl;
+        const float l0 = lH[rl];
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        const size_t rowIdx0 = (nSplit > 1u) ? (((size_t)t * nSplit + z) * p.qHeads + h0r)
+                                             : ((size_t)t * p.qHeads + h0r);
+        if (nSplit > 1u && sg == 0u && cl == 0u) partML[rowIdx0] = float2(mH[rl], l0);
+        device half* dst0 = outBuf + rowIdx0 * hd;
+        qw_hca_mma_store_row8(oacc0, dst0, sg, sgCols, cl, bTiles, inv0);
+        const uint h1r = h0 + 8u + rl;
+        const float l1 = lH[8u + rl];
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        const size_t rowIdx1 = (nSplit > 1u) ? (((size_t)t * nSplit + z) * p.qHeads + h1r)
+                                             : ((size_t)t * p.qHeads + h1r);
+        if (nSplit > 1u && sg == 0u && cl == 0u) partML[rowIdx1] = float2(mH[8u + rl], l1);
+        device half* dst1 = outBuf + rowIdx1 * hd;
+        qw_hca_mma_store_row8(oacc1, dst1, sg, sgCols, cl, bTiles, inv1);
     }
 }
 

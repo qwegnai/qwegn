@@ -22,6 +22,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
 
     // MARK: - Model & Architecture
     public var modelsDir: String = "~/.qwg/models"
+    public var allowedWorkspaceRoots: [String] = []
     public var modelPackPath: String
     public var modelName: String
     public var modelAlias: String // User assigned alias for the active model (e.g. "qwen-27b", "chat")
@@ -224,7 +225,8 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         decisionDefaultScoreReadout: String = "mean",
         decisionDefaultTruncation: String = "error",
         decisionAlwaysEmitBox: Bool = false,
-        modelsDir: String = "~/.qwg/models"
+        modelsDir: String = "~/.qwg/models",
+        allowedWorkspaceRoots: [String] = []
     ) {
         self.runAtStartup = runAtStartup
         self.autoStartServer = autoStartServer
@@ -298,6 +300,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         self.decisionAlwaysEmitBox = decisionAlwaysEmitBox
         let trimmedModelsDir = modelsDir.trimmingCharacters(in: .whitespacesAndNewlines)
         self.modelsDir = trimmedModelsDir.isEmpty ? "~/.qwg/models" : trimmedModelsDir
+        self.allowedWorkspaceRoots = allowedWorkspaceRoots.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 
     public init(from decoder: Decoder) throws {
@@ -315,6 +318,9 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         let decodedModelsDir = try c.decodeIfPresent(String.self, forKey: .modelsDir)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.modelsDir = decodedModelsDir.isEmpty ? "~/.qwg/models" : decodedModelsDir
+        self.allowedWorkspaceRoots = (try c.decodeIfPresent([String].self, forKey: .allowedWorkspaceRoots) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         self.modelPackPath = try c.decodeIfPresent(String.self, forKey: .modelPackPath) ?? ""
         self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "Qwen3.8-27B"
         let decodedAlias = try c.decodeIfPresent(String.self, forKey: .modelAlias) ?? ""

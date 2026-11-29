@@ -24,6 +24,7 @@
 
 ## 5. Filesystem Permissions & PID Verification
 - Sensitive config, profile, and PID/lock state directories under `~/.qwg` (`QWPaths`, `QWSettingsManager`, `QWProfileStore`, `QWCli`) enforce restrictive POSIX modes (`0o700` dirs / `0o600` files) and path-traversal canonicalization.
+- Workspace access for `/v1/memory/*` and Chat `.qwcache` mounting defaults to `~/.qwg/workspaces` plus CLI `--repo`/`--docs` roots and `QWG_ALLOWED_WORKSPACE_ROOTS`, and supports a live user-configured override list via `QWServerSettings.allowedWorkspaceRoots` (`Settings -> Allowed Workspace Roots`, loopback-only on `POST /v1/settings`, capped at `32` roots, validated by `QWHttpSecurity.validateSafeWorkspaceRoot` rejecting `/`, `/Users`, `/Volumes`, `$HOME`, `.app` bundles, system directories, and `~/.ssh`/credential paths).
 - Process checks in `TelemetryObservable` verify live PIDs against executable identity via `proc_pidpath` rather than trusting stale PID numbers alone.
 
 ## 6. Supported API Surfaces, Pre-Stream Validation & `TCP_NODELAY`

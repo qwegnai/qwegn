@@ -124,7 +124,15 @@ extension QWHttpServer {
         })
     }
 
-    func handleCognitiveRoute(connection: NWConnection, path: String, body: Data) async {
+    func handleCognitiveRoute(connection: NWConnection, path: String, body: Data, trace: QWRequestTraceContext? = nil) async {
+        let startedAt = Date()
+        func logCognitive(_ status: Int, detail: String) {
+            logger.logSimpleRequest(
+                method: "POST", path: path, statusCode: status,
+                client: trace?.client, requestId: trace?.requestId, sessionId: trace?.sessionId,
+                peerHost: trace?.peerHost, detail: detail, totalSec: Date().timeIntervalSince(startedAt)
+            )
+        }
         do {
             switch path {
             case "/v1/cognitive/guard":
@@ -134,6 +142,7 @@ extension QWHttpServer {
                     actingRail: req.actingRail ?? 0.70,
                     extraRedLines: req.extraRedLines ?? []
                 )
+                logCognitive(200, detail: "decision=\(res.decision.rawValue) conf=\(String(format: "%.2f", res.confidence))")
                 sendJsonResponse(connection, status: 200, object: res)
 
             case "/v1/cognitive/rerank-screen":
@@ -145,6 +154,7 @@ extension QWHttpServer {
                     injectionThreshold: req.injectionThreshold ?? 0.50,
                     topK: req.topK ?? 8
                 )
+                logCognitive(200, detail: "items=\(res.items.count) dropped=\(res.droppedCount)")
                 sendJsonResponse(connection, status: 200, object: res)
 
             case "/v1/cognitive/compact":
@@ -164,6 +174,7 @@ extension QWHttpServer {
                         .map { QWEpisodicTurn(index: $0.index, role: $0.role, text: $0.text) }
                     archivedCount = try episodicStore.archive(sessionId: sid, turns: toArchive)
                 }
+                logCognitive(200, detail: "turns=\(res.decisions.count) archived=\(archivedCount)")
                 sendJsonResponse(connection, status: 200, object: QWCognitiveCompactHTTPResponse(
                     decisions: res.decisions,
                     fallbackUsed: res.fallbackUsed,
@@ -174,6 +185,7 @@ extension QWHttpServer {
             case "/v1/cognitive/episodic/recover":
                 let req = try QWServerRequestDecoder.decode(QWEpisodicRecoverHTTPRequest.self, from: body)
                 let hits = try episodicStore.recover(sessionId: req.sessionId, query: req.query, limit: req.limit ?? 5)
+                logCognitive(200, detail: "hits=\(hits.count)")
                 sendJsonResponse(connection, status: 200, object: QWEpisodicRecoverHTTPResponse(
                     sessionId: req.sessionId,
                     turns: hits
@@ -188,6 +200,7 @@ extension QWHttpServer {
                     verifyThreshold: req.verifyThreshold ?? 0.50,
                     maxSelected: req.maxSelected ?? 3
                 )
+                logCognitive(200, detail: "selected=\(res.selected.count)")
                 sendJsonResponse(connection, status: 200, object: res)
 
             case "/v1/cognitive/search":
@@ -199,11 +212,13 @@ extension QWHttpServer {
                     priorQueries: req.priorQueries ?? [],
                     confidenceRail: req.confidenceRail ?? 0.70
                 )
+                logCognitive(200, detail: "action=\(res.action.rawValue) conf=\(String(format: "%.2f", res.confidence))")
                 sendJsonResponse(connection, status: 200, object: res)
 
             case "/v1/cognitive/supervise":
                 let req = try QWServerRequestDecoder.decode(QWSuperviseInput.self, from: body)
                 let res = await makeCognitiveRails().superviseDelegatedRun(req)
+                logCognitive(200, detail: "verdict=\(res.verdict.rawValue) conf=\(String(format: "%.2f", res.confidence))")
                 sendJsonResponse(connection, status: 200, object: res)
 
             case "/v1/cognitive/route":
@@ -212,16 +227,20 @@ extension QWHttpServer {
                 if res.mode == .shadow {
                     Self.appendShadowRouteLog(input: req, result: res)
                 }
+                logCognitive(200, detail: "diff=\(res.difficulty) effort=\(res.recommendedEffort) conf=\(String(format: "%.2f", res.confidence)) sticky=\(res.stickyGuardApplied) mode=\(res.mode.rawValue)")
                 sendJsonResponse(connection, status: 200, object: res)
 
             default:
                 let err = ServerErrorPayload(message: "Not found: POST \(path)", type: "invalid_request_error", code: 404)
+                logCognitive(404, detail: "not_found")
                 sendJsonResponse(connection, status: 404, object: err)
             }
         } catch let epiErr as QWEpisodicStoreError {
+            logCognitive(400, detail: epiErr.description)
             let err = ServerErrorPayload(message: epiErr.description, type: "invalid_request_error", code: 400)
             sendJsonResponse(connection, status: 400, object: err)
         } catch {
+            logCognitive(400, detail: "malformed_payload")
             let err = ServerErrorPayload(message: "Malformed cognitive payload: \(error.localizedDescription)", type: "invalid_request_error", code: 400)
             sendJsonResponse(connection, status: 400, object: err)
         }

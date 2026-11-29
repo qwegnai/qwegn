@@ -12,6 +12,7 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
     public let fcHeadRotated: Bool?
     public let gdnNormSigmoid: Bool?
     public let gdnGateScale: Float?
+    public let aqSingleRow: Bool
 
     public init(
         name: String,
@@ -20,7 +21,8 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
         fcDrafterRotated: Bool? = nil,
         fcHeadRotated: Bool? = nil,
         gdnNormSigmoid: Bool? = nil,
-        gdnGateScale: Float? = nil
+        gdnGateScale: Float? = nil,
+        aqSingleRow: Bool = false
     ) {
         self.name = name
         self.isAQ4 = isAQ4
@@ -29,6 +31,7 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
         self.fcHeadRotated = fcHeadRotated
         self.gdnNormSigmoid = gdnNormSigmoid
         self.gdnGateScale = gdnGateScale
+        self.aqSingleRow = aqSingleRow
     }
 }
 
@@ -79,6 +82,7 @@ extension QWHal {
         let fcHeadRotated: Bool?
         let gdnNormSigmoid: Bool?
         let gdnGateScale: Float?
+        let aqSingleRow: Bool
     }
 
     func resolvePipelineSpec(_ spec: QWHalPipelineSpec) -> ResolvedPipelineSpec {
@@ -89,7 +93,8 @@ extension QWHal {
             return ResolvedPipelineSpec(
                 key: key, name: spec.name, isAQ4: false, customClamp: nil,
                 fcDrafterRotated: dr, fcHeadRotated: hr,
-                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
+                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
+                aqSingleRow: false
             )
         }
         if spec.gdnNormSigmoid != nil || spec.gdnGateScale != nil {
@@ -102,38 +107,45 @@ extension QWHal {
                 return ResolvedPipelineSpec(
                     key: key, name: spec.name, isAQ4: false, customClamp: nil,
                     fcDrafterRotated: nil, fcHeadRotated: nil,
-                    gdnNormSigmoid: effSig, gdnGateScale: effScale
+                    gdnNormSigmoid: effSig, gdnGateScale: effScale,
+                    aqSingleRow: false
                 )
             }
         }
-        let baseKey = spec.isAQ4 ? "\(spec.name)#aq4" : spec.name
+        let aqTag = spec.isAQ4 ? "#aq4" : ""
+        let m1Tag = spec.aqSingleRow ? "#m1" : ""
+        let baseKey = "\(spec.name)\(aqTag)\(m1Tag)"
         let defaultLim = Float(geometry.swigluLimit ?? 0.0)
         if let clamp = spec.swigluClamp, clamp.limit > 0 {
             if clamp.limit == defaultLim && !clamp.postSilu {
                 return ResolvedPipelineSpec(
                     key: baseKey, name: spec.name, isAQ4: spec.isAQ4, customClamp: nil,
                     fcDrafterRotated: nil, fcHeadRotated: nil,
-                    gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
+                    gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
+                    aqSingleRow: spec.aqSingleRow
                 )
             }
             let key = "\(baseKey)#sw=\(clamp.limit.bitPattern)\(clamp.postSilu ? "p" : "r")"
             return ResolvedPipelineSpec(
                 key: key, name: spec.name, isAQ4: spec.isAQ4, customClamp: clamp,
                 fcDrafterRotated: nil, fcHeadRotated: nil,
-                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
+                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
+                aqSingleRow: spec.aqSingleRow
             )
         } else if spec.swigluClamp != nil, defaultLim > 0 {
             return ResolvedPipelineSpec(
                 key: "\(baseKey)#sw=0", name: spec.name, isAQ4: spec.isAQ4,
                 customClamp: QWSwiGLUClampSpec(limit: 0, postSilu: false),
                 fcDrafterRotated: nil, fcHeadRotated: nil,
-                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
+                gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
+                aqSingleRow: spec.aqSingleRow
             )
         }
         return ResolvedPipelineSpec(
             key: baseKey, name: spec.name, isAQ4: spec.isAQ4, customClamp: nil,
             fcDrafterRotated: nil, fcHeadRotated: nil,
-            gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride
+            gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
+            aqSingleRow: spec.aqSingleRow
         )
     }
 
@@ -146,7 +158,8 @@ extension QWHal {
             fcDrafterRotated: resolved.fcDrafterRotated,
             fcHeadRotated: resolved.fcHeadRotated,
             gdnNormSigmoid: resolved.gdnNormSigmoid,
-            gdnGateScale: resolved.gdnGateScale
+            gdnGateScale: resolved.gdnGateScale,
+            aqSingleRow: resolved.aqSingleRow
         )
         let fn: any MTLFunction
         do {

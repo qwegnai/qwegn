@@ -272,7 +272,7 @@ async function inspectMemoryPackAndMount(repoPath, opts = {}) {
       body: JSON.stringify({ path: repoPath })
     });
     const info = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(info.message || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error((info.error && info.error.message) || info.message || `HTTP ${res.status}`);
     if (info.status === "ready" && !opts.forceModal) {
       await performDirectMemoryPackMount(info.rootPath || repoPath, Boolean(opts.fromSettings));
       return;
@@ -292,7 +292,7 @@ async function performDirectMemoryPackMount(repoPath, fromSettings = false) {
       body: JSON.stringify({ path: repoPath })
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error((data.error && data.error.message) || data.message || `HTTP ${res.status}`);
     syncWorkspaceAfterMemoryPackAction(data.rootPath || repoPath);
     if (typeof fetchDashboard === "function") await fetchDashboard();
     if (fromSettings || (typeof loadedSettingsObj !== "undefined" && loadedSettingsObj)) {

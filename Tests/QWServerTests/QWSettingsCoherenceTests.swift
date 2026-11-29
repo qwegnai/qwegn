@@ -9,7 +9,7 @@ import Foundation
 
 private extension QWSettingsCoherence {
     static let liveKeys: Set<String> = [
-        "modelsDir", "modelAlias", "modelAliases", "loadVision",
+        "modelsDir", "allowedWorkspaceRoots", "modelAlias", "modelAliases", "loadVision",
         "logDir", "logFileName",
         "telemetryPollIntervalMs", "runAtStartup", "autoStartServer",
         "coolingPolicy", "updateCheckSchedule",
@@ -113,7 +113,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
     }
 
     func testTheSettingsReadOnDemandDoNotNeedARestart() {
-        for key in ["modelsDir", "modelAlias", "modelAliases", "loadVision", "logDir", "logFileName",
+        for key in ["modelsDir", "allowedWorkspaceRoots", "modelAlias", "modelAliases", "loadVision", "logDir", "logFileName",
                     "telemetryPollIntervalMs", "runAtStartup", "autoStartServer", "coolingPolicy",
                     "updateCheckSchedule", "decisionModelPackPath", "decisionComputeUnit",
                     "decisionLoadVision", "decisionDefaultScoreReadout", "decisionDefaultTruncation",
@@ -122,6 +122,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
                            "\(key) is read when it is needed")
         }
         XCTAssertNotNil(QWSettingsCoherence.effectNote(for: "modelsDir"))
+        XCTAssertNotNil(QWSettingsCoherence.effectNote(for: "allowedWorkspaceRoots"))
         XCTAssertNotNil(QWSettingsCoherence.effectNote(for: "coolingPolicy"))
         XCTAssertNotNil(QWSettingsCoherence.effectNote(for: "updateCheckSchedule"))
         XCTAssertNotNil(QWSettingsCoherence.effectNote(for: "decisionModelPackPath"))

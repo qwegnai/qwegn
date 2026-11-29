@@ -27,6 +27,7 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
    - Gate any speculative compute/transport subsystem (ANE offload, multi-Mac cluster, new quant/attention paradigm) behind a bounded `Scripts/spike/` paired A/B (`>= +10%` or noise-floor separation + `100%` SHA-256 parity, `<= 2` attempts) before touching `Sources/`.
 3. **Read-Only Grounding & Separate Critic (`Law 3`, `Law 19`):**
    - Delegate bounded read-only codebase audits and pre-implementation / post-fix critics to isolated subagents returning `VERDICT: PASS|FAIL|PARTIAL` with evidence. Keep judge and builder separate; never poll background runs in a sleep loop.
+   - **Stage shell outputs before spawning `egm-*` auditors:** Built-in `egm-*` subagents expose `read_file` only (no shell or grep tools). Run bounded read-only commands (`git log`, `git diff --stat`, targeted `git diff`, `rg` scans, and `Scripts/lint_*.py` / `check_metallib_target.py`) into the conversation's `scratch/` directory first and pass those exact absolute file paths in the initial prompt to avoid a `VERDICT: PARTIAL` round-trip.
 4. **Log Friction Immediately (`Law 21`, `Law 33`):**
    - After 2 identical failures, stop and change strategy. Whenever hitting a broken flag, stale skill step, wrong doc, or silent error, record it once via `Scripts/log_papercut.py`:
      ```bash
@@ -45,3 +46,4 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
 | Same experiment/build fix failed twice (`Law 21`) | Stop, run `python3 Scripts/log_papercut.py log ...`, and escalate or switch strategy — never attempt a 3rd identical retry. |
 | Leftover `.venv-oracle` or `Scripts/spike/out` symlink blocks commit | Run `rm -f .venv-oracle Scripts/spike/out out/vision_decision_oracle` before `git commit` or `git worktree remove`. |
 | `QWChatTemplateGoldenTests` / `QWAttn*` golden tests fail in worktree (`Scripts/spike/out` missing) | Untracked golden fixtures live only in the primary checkout; run golden-fixture suites on `master` post-merge (or symlink `Scripts/spike/out` temporarily and clean up before commit). |
+| Read-only `egm-*` auditor returns `VERDICT: PARTIAL` citing missing shell/grep tools | Capture `git log`, `git diff`, `rg`, and linter outputs into `scratch/` in the orchestrator and send those exact file paths via `send_message` to complete the audit in one turn. |

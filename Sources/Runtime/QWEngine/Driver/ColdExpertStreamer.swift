@@ -69,6 +69,8 @@ extension QWEngineDriver {
         let downRowBytes: Int
         let guBasePtr: UnsafeMutableRawPointer
         let downBasePtr: UnsafeMutableRawPointer
+        let guBasePtrB: UnsafeMutableRawPointer?
+        let downBasePtrB: UnsafeMutableRawPointer?
         let expertPermutation: [Int]?
         let expertLayout: ExpertWeightLayout
         let directStreamer: QWWeightStreamer?
@@ -77,6 +79,7 @@ extension QWEngineDriver {
              stagingSlots: Int, intermediate: Int, hidden: Int,
              guRowBytes: Int, downRowBytes: Int,
              guBasePtr: UnsafeMutableRawPointer, downBasePtr: UnsafeMutableRawPointer,
+             guBasePtrB: UnsafeMutableRawPointer? = nil, downBasePtrB: UnsafeMutableRawPointer? = nil,
              expertPermutation: [Int]? = nil) {
             self.io = io
             self.layerPrefix = layerPrefix
@@ -89,6 +92,8 @@ extension QWEngineDriver {
             self.downRowBytes = downRowBytes
             self.guBasePtr = guBasePtr
             self.downBasePtr = downBasePtr
+            self.guBasePtrB = guBasePtrB
+            self.downBasePtrB = downBasePtrB
             self.expertPermutation = expertPermutation
             self.expertLayout = Self.resolveExpertLayout(
                 pack: io.pack,

@@ -336,6 +336,26 @@ enum QWScratchArenaBuilder {
         }
     }
 
+    /// Promotes the default 512-row chunk to 1024 rows for cold-streaming MoE when scratch overhead is modest,
+    /// cutting NVMe expert passes per long prompt by up to 50% without touching resident models.
+    static func promotedColdPrefillChunk(
+        baseChunk: Int,
+        maxTokens: Int,
+        safeCapAtBase: Int,
+        safeCapAtPromoted: Int,
+        allowPromotion: Bool = QWEngineDriver.coldPrefillChunkPromote
+    ) -> Int? {
+        guard allowPromotion,
+              baseChunk == QWPrefillLimits.chunkRows,
+              maxTokens >= 1024,
+              safeCapAtPromoted > 0,
+              safeCapAtBase >= safeCapAtPromoted,
+              (safeCapAtBase - safeCapAtPromoted) <= (192 << 20) else {
+            return nil
+        }
+        return 1024
+    }
+
     static func stepDownResidentExperts(
         raw: QWModelGeometry,
         ropeRows: Int,
@@ -374,9 +394,12 @@ enum QWScratchArenaBuilder {
         let maxMTP0 = 15
         let arenaCap0 = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
         let isMoE0 = raw.numExperts > 0
+        let defaultNonMoEReserveGiB = Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: QWAdmission.physicalMemoryBytes()
+        )) / Double(1 << 30)
         let avail0 = QWEngineDriver.residencyBudgetBytes(
             policy: tuning.memoryPolicy,
-            osReserveGiB: isMoE0 ? osReserveGiB : (osReserveGiB ?? Double(QWCapacityBudget.osReserveBytes >> 30)),
+            osReserveGiB: isMoE0 ? osReserveGiB : (osReserveGiB ?? defaultNonMoEReserveGiB),
             arenaCap: arenaCap0
         )
         let chunk0 = max(32, min(QWPrefillLimits.maxRows, (prefillChunkSize / 32) * 32))
@@ -429,7 +452,18 @@ enum QWScratchArenaBuilder {
             return max(0, avail0 - (baseReserve + mtpEmbed))
         }
 
-        if fullBytes0 <= safeWeightCap(forChunk: chunk0) {
+        let isExplicitCold = isMoE0 && raw.effectiveResidentExperts < raw.numExperts
+        let baseCap0 = safeWeightCap(forChunk: chunk0)
+        if fullBytes0 <= baseCap0 {
+            if isExplicitCold {
+                let cap1024 = safeWeightCap(forChunk: 1024)
+                if let promotedChunk = Self.promotedColdPrefillChunk(
+                    baseChunk: chunk0, maxTokens: maxTokens,
+                    safeCapAtBase: baseCap0, safeCapAtPromoted: cap1024
+                ), fullBytes0 <= cap1024 {
+                    return (raw, promotedChunk)
+                }
+            }
             return (raw, chunk0)
         }
         for candChunk in [3584, 3072, 2560, 2048, 1536, 1024, 512] where candChunk < chunk0 {
@@ -441,11 +475,29 @@ enum QWScratchArenaBuilder {
         guard allowExpertReduction, isMoE0 else {
             return (raw, fallbackChunk)
         }
+        let fallbackCap = safeWeightCap(forChunk: fallbackChunk)
         let chosenE = stepDownResidentExperts(
             raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
             headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
             moeRouterIsBF16: cfg.moeRouterIsBF16,
-            dflashWeights: dflash0.weights, safeWeightCap: safeWeightCap(forChunk: fallbackChunk))
+            dflashWeights: dflash0.weights, safeWeightCap: fallbackCap)
+        if chosenE < raw.numExperts {
+            let cap1024 = safeWeightCap(forChunk: 1024)
+            if let promotedChunk = Self.promotedColdPrefillChunk(
+                baseChunk: fallbackChunk, maxTokens: maxTokens,
+                safeCapAtBase: fallbackCap, safeCapAtPromoted: cap1024
+            ) {
+                let chosenE1024 = stepDownResidentExperts(
+                    raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
+                    headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
+                    moeRouterIsBF16: cfg.moeRouterIsBF16,
+                    dflashWeights: dflash0.weights, safeWeightCap: cap1024)
+                let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
+                if chosenE1024 >= minE && (chosenE - chosenE1024) <= 4 {
+                    return (raw.withResidentExperts(chosenE1024), promotedChunk)
+                }
+            }
+        }
         return (raw.withResidentExperts(chosenE), fallbackChunk)
     }
 
@@ -495,12 +547,15 @@ enum QWScratchArenaBuilder {
         let arenaCap = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
         let isMoE = geometry.numExperts > 0
         let isColdStreamingMoE = isMoE && geometry.effectiveResidentExperts < geometry.numExperts
+        let defaultNonMoEReserveGiB = Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: QWAdmission.physicalMemoryBytes()
+        )) / Double(1 << 30)
         let effectiveReserveGiB = isMoE
             ? QWEngineDriver.effectiveOSReserveGiB(policy: tuning.memoryPolicy, explicitReserveGiB: osReserveGiB)
             : osReserveGiB
         let availBytes = QWEngineDriver.residencyBudgetBytes(
             policy: tuning.memoryPolicy,
-            osReserveGiB: isMoE ? effectiveReserveGiB : (osReserveGiB ?? Double(QWCapacityBudget.osReserveBytes >> 30)),
+            osReserveGiB: isMoE ? effectiveReserveGiB : (osReserveGiB ?? defaultNonMoEReserveGiB),
             arenaCap: arenaCap
         )
         let requestedMaxTokens = (isColdStreamingMoE && maxTokens == geometry.maxPositionEmbeddings)
@@ -598,9 +653,16 @@ enum QWScratchArenaBuilder {
             dflashFootprint: dflashBytes, tuning: tuning, physicalMemoryBytes: physicalMemoryBytes)
         let ropeRows = max(rawGeometry.maxPositionEmbeddings, clampedContext)
         let isMoE = rawGeometry.numExperts > 0
+        let defaultNonMoEReserveGiB = Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: physicalMemoryBytes
+        )) / Double(1 << 30)
         let reserveGiB = isMoE
-            ? QWEngineDriver.effectiveOSReserveGiB(policy: tuning.memoryPolicy, explicitReserveGiB: tuning.osReserveGiB)
-            : (tuning.osReserveGiB ?? Double(QWCapacityBudget.osReserveBytes >> 30))
+            ? QWEngineDriver.effectiveOSReserveGiB(
+                policy: tuning.memoryPolicy,
+                explicitReserveGiB: tuning.osReserveGiB,
+                physicalMemoryBytes: physicalMemoryBytes
+            )
+            : (tuning.osReserveGiB ?? defaultNonMoEReserveGiB)
         let availBytes = max(0, (physicalMemoryBytes ?? 0) - max(0, Int((reserveGiB * Double(1 << 30)).rounded())))
         var planningFailed = false
         let geometry: QWModelGeometry = {

@@ -53,9 +53,10 @@ public final class QWAttnPagedPrefill: Sendable {
         }
     }
 
-    /// Returns whether `64 * gqaRatio` threads fit `pso.effectiveMaxThreadsPerThreadgroup`.
-    public static func supportsGQA(_ gqaRatio: Int, pso: any MTLComputePipelineState) -> Bool {
-        gqaRatio > 0 && gqaRatio <= 16 && 64 * gqaRatio <= pso.effectiveMaxThreadsPerThreadgroup
+    /// Returns whether `64 * gqaRatio` (NAX) or `32 * gqaRatio` (MMA 1-SG fallback) fits `pso.effectiveMaxThreadsPerThreadgroup`.
+    public static func supportsGQA(_ gqaRatio: Int, pso: any MTLComputePipelineState, useNAX: Bool = true) -> Bool {
+        let minThreads = (useNAX ? 64 : 32) * gqaRatio
+        return gqaRatio > 0 && gqaRatio <= 16 && minThreads <= pso.effectiveMaxThreadsPerThreadgroup
     }
 
     /// Returns whether the configured geometry and KV mode fit this pipeline's threadgroup ceiling.
@@ -69,7 +70,7 @@ public final class QWAttnPagedPrefill: Sendable {
         case (.q4, true):   psoSparseQ4
         }
         guard let pso = maybePSO else { return false }
-        return Self.supportsGQA(geometry.gqaRatio, pso: pso)
+        return Self.supportsGQA(geometry.gqaRatio, pso: pso, useNAX: hal.caps.isMetal4TensorCapable)
     }
 
     /// Encode paged FlashAttention over the KV cache.
@@ -126,18 +127,20 @@ public final class QWAttnPagedPrefill: Sendable {
         enc.setBytes(&tU, length: 4, index: 7)
         enc.setBytes(&swU, length: 4, index: 8)
 
-        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
-        let numTiles = (T + tileRows - 1) / tileRows
+        let useNAX = hal.caps.isMetal4TensorCapable
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
         guard gqaRatio <= 16 else {
             throw QWAttnPagedPrefillError.badShape("gqaRatio \(gqaRatio) exceeds 16")
         }
-        let tgWidth = 64 * gqaRatio
         let limit = pso.effectiveMaxThreadsPerThreadgroup
+        let twoSG = useNAX || (64 * gqaRatio <= limit)
+        let tileRows = useNAX ? 32 : (twoSG ? 16 : 8)
+        let tgWidth = (twoSG ? 64 : 32) * gqaRatio
         guard tgWidth <= limit else {
             throw QWAttnPagedPrefillError.badShape(
-                "paged prefill threadgroup \(tgWidth) (64 * gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
+                "paged prefill threadgroup \(tgWidth) (gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
         }
+        let numTiles = (T + tileRows - 1) / tileRows
         let totalThreadgroups = numTiles * geometry.kvHeads
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: totalThreadgroups, height: 1, depth: 1),
@@ -200,18 +203,20 @@ public final class QWAttnPagedPrefill: Sendable {
         blockCount.bind(enc, index: 9)
         enc.setBytes(&strideU, length: 4, index: 10)
 
-        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
-        let numTiles = (T + tileRows - 1) / tileRows
+        let useNAX = hal.caps.isMetal4TensorCapable
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
         guard gqaRatio <= 16 else {
             throw QWAttnPagedPrefillError.badShape("gqaRatio \(gqaRatio) exceeds 16")
         }
-        let tgWidth = 64 * gqaRatio
         let limit = pso.effectiveMaxThreadsPerThreadgroup
+        let twoSG = useNAX || (64 * gqaRatio <= limit)
+        let tileRows = useNAX ? 32 : (twoSG ? 16 : 8)
+        let tgWidth = (twoSG ? 64 : 32) * gqaRatio
         guard tgWidth <= limit else {
             throw QWAttnPagedPrefillError.badShape(
-                "paged prefill threadgroup \(tgWidth) (64 * gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
+                "paged prefill threadgroup \(tgWidth) (gqaRatio \(gqaRatio)) exceeds PSO max \(limit)")
         }
+        let numTiles = (T + tileRows - 1) / tileRows
         let totalThreadgroups = numTiles * geometry.kvHeads
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: totalThreadgroups, height: 1, depth: 1),

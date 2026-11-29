@@ -564,9 +564,9 @@ METAL_FUNC float4 qwg_gemv_aq_rowsN(device const char* blocks,
     const uint groupBytes = GROUP * BITS / 8 + 4u;
     const uint rowBytes = (K / GROUP) * groupBytes;
     device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    device const char* r1 = (ROWS > 1u && row0 + 1u < N) ? (r0 + rowBytes) : r0;
-    device const char* r2 = (ROWS > 2u && row0 + 2u < N) ? (r0 + 2u * rowBytes) : r0;
-    device const char* r3 = (ROWS > 3u && row0 + 3u < N) ? (r0 + 3u * rowBytes) : r0;
+    const uint s1 = (ROWS > 1u && row0 + 1u < N) ? rowBytes : 0u;
+    const uint s2 = (ROWS > 2u && row0 + 2u < N) ? (2u * rowBytes) : 0u;
+    const uint s3 = (ROWS > 3u && row0 + 3u < N) ? (3u * rowBytes) : 0u;
     float4 acc = float4(0.0f);
     for (uint g = lane; g < nBlocks; g += 32u) {
         const uint col = g << 5u;
@@ -574,15 +574,16 @@ METAL_FUNC float4 qwg_gemv_aq_rowsN(device const char* blocks,
         const float sumX = qwg_aq_load_prescaled32<BITS>(x + col, xlo, xhi);
         const size_t groupOff = size_t(col / GROUP) * groupBytes;
         const uint byteInGroup = (col % GROUP) * BITS / 8u;
-        acc.x += qwg_aq_slice_dot<BITS>(r0 + groupOff, byteInGroup, xlo, xhi, sumX);
+        device const char* gp0 = r0 + groupOff;
+        acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
         if constexpr (ROWS > 1u) {
-            acc.y += qwg_aq_slice_dot<BITS>(r1 + groupOff, byteInGroup, xlo, xhi, sumX);
+            acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
         }
         if constexpr (ROWS > 2u) {
-            acc.z += qwg_aq_slice_dot<BITS>(r2 + groupOff, byteInGroup, xlo, xhi, sumX);
+            acc.z += qwg_aq_slice_dot<BITS>(gp0 + s2, byteInGroup, xlo, xhi, sumX);
         }
         if constexpr (ROWS > 3u) {
-            acc.w += qwg_aq_slice_dot<BITS>(r3 + groupOff, byteInGroup, xlo, xhi, sumX);
+            acc.w += qwg_aq_slice_dot<BITS>(gp0 + s3, byteInGroup, xlo, xhi, sumX);
         }
     }
     #pragma unroll

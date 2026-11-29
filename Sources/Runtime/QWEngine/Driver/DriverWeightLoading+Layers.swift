@@ -147,10 +147,17 @@ extension QWEngineDriver.WeightLoader {
                 down = downView
             }
             let coldBanks = coldE > 0 ? try ensureSharedColdBanks(coldE: coldE, i: I, h: outDim) : nil
+            let coldBanksB = coldE > 0 ? sharedColdBanksB : nil
             let coldStreamer: ColdExpertStreamer?
             if let cb = coldBanks, let io = self.io {
                 let guPtr = cb.gu.blocks.region.buffer.contents().advanced(by: cb.gu.blocks.region.base + cb.gu.blocks.offset)
                 let downPtr = cb.down.blocks.region.buffer.contents().advanced(by: cb.down.blocks.region.base + cb.down.blocks.offset)
+                let guPtrB = coldBanksB.map {
+                    $0.gu.blocks.region.buffer.contents().advanced(by: $0.gu.blocks.region.base + $0.gu.blocks.offset)
+                }
+                let downPtrB = coldBanksB.map {
+                    $0.down.blocks.region.buffer.contents().advanced(by: $0.down.blocks.region.base + $0.down.blocks.offset)
+                }
                 let probeSuffix = hasTensor(blk + "mlp.gate.weight") ? "mlp.gate.weight" : "block_sparse_moe.gate.weight"
                 let resolvedProbe = resolveName(blk + probeSuffix)
                 let resolvedLayerPrefix = resolvedProbe.hasSuffix(probeSuffix)
@@ -168,6 +175,8 @@ extension QWEngineDriver.WeightLoader {
                     downRowBytes: down.rowBytes,
                     guBasePtr: guPtr,
                     downBasePtr: downPtr,
+                    guBasePtrB: guPtrB,
+                    downBasePtrB: downPtrB,
                     expertPermutation: expertPerm
                 )
             } else {
@@ -219,6 +228,7 @@ extension QWEngineDriver.WeightLoader {
                         splitFeatureRouting: geometry.moeSplitFeatureRouting,
                         latent: latent,
                         coldGateUp: coldBanks?.gu, coldDown: coldBanks?.down,
+                        coldGateUpB: coldBanksB?.gu, coldDownB: coldBanksB?.down,
                         coldStreamer: coldStreamer,
                         useSigmoidScore: geometry.descriptor.moeRoutingConfig?.scoreFunction == "sigmoid",
                         nGroup: geometry.descriptor.moeRoutingConfig?.nGroup ?? 1,

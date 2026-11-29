@@ -161,7 +161,7 @@ public enum QWGemm {
                                                              isSHVQ: wQ4.containerKind.isSHVQ) else {
                     throw QWGemmError.badWeights("no affine-quantised silu_pair kernel for \(bits)-bit group \(group)")
                 }
-                let pso = try hal.pipeline(name, swigluClamp: swigluClamp)
+                let pso = try hal.pipeline(name, swigluClamp: swigluClamp, aqSingleRow: true)
                 enc.setComputePipelineState(pso)
                 wQ4.blocks.bind(enc, index: 0)
                 x.bind(enc, index: 1)

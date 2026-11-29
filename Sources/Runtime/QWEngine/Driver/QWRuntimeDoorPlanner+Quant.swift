@@ -230,13 +230,19 @@ extension QWRuntimeDoorPlanner {
     ) {
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
-        func append(_ name: String?, clamped: Bool = false) {
+        func append(_ name: String?, clamped: Bool = false, singleRowAlso: Bool = false) {
             guard let name else { return }
             if !useNAX && QWNaxKernelRegistry.names.contains(name) { return }
             specs.append(QWHalPipelineSpec(name: name))
+            if singleRowAlso {
+                specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+            }
             if clamped {
                 for clamp in swigluClamps {
                     specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp))
+                    if singleRowAlso {
+                        specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp, aqSingleRow: true))
+                    }
                 }
             }
         }
@@ -244,10 +250,10 @@ extension QWRuntimeDoorPlanner {
             let bits = kind.bits
             let group = kind.groupSize
             let shvq = kind.isSHVQ
-            append(QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: shvq))
-            append(QWGemmAQ.decodeKernelName(bits: bits, group: group, isSHVQ: shvq))
+            append(QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
+            append(QWGemmAQ.decodeKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
             append(QWGemmAQ.decodeM4KernelName(bits: bits, group: group, isSHVQ: shvq))
-            append(QWGemmAQ.siluPairKernelName(bits: bits, group: group, isSHVQ: shvq), clamped: true)
+            append(QWGemmAQ.siluPairKernelName(bits: bits, group: group, isSHVQ: shvq), clamped: true, singleRowAlso: true)
             append(QWGemmAQ.f32V4KernelName(bits: bits, group: group, isSHVQ: shvq))
             append(QWGemmAQ.f32BMKernelName(bits: bits, group: group, isSHVQ: shvq))
             if canSG {
@@ -267,15 +273,15 @@ extension QWRuntimeDoorPlanner {
                 append(QWGemmAQ.hcNormDownInjectF32KernelName(bits: bits, group: group, isSHVQ: shvq))
             }
             if hasGDN {
-                append(QWGemmAQ.gdnInProjDecodeKernelName(bits: bits, group: group, isSHVQ: shvq))
+                append(QWGemmAQ.gdnInProjDecodeKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
                 if canSG {
                     append(QWGemmAQ.gdnInProjPrefillKernelName(bits: bits, group: group, isSHVQ: shvq, useNAX: useNAX))
                 }
             }
             if hasMoE {
-                append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: false), clamped: true)
-                append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: true))
-                append(QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bits, group: group, isSHVQ: shvq))
+                append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: false), clamped: true, singleRowAlso: true)
+                append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: true), singleRowAlso: true)
+                append(QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
                 append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: false), clamped: true)
                 append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: true))
                 append(QWGemm.compactDownKernelName(for: kind))
@@ -287,8 +293,8 @@ extension QWRuntimeDoorPlanner {
             }
         }
         if case .some(.q4g(false, _, let bits, let group, let shvq)) = headKind {
-            append(QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: shvq))
-            append(QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq))
+            append(QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
+            append(QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: shvq)
             append(QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: shvq))
             append(QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: shvq))
             append(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq))

@@ -11,7 +11,8 @@ extension QWHal {
         fcDrafterRotated: Bool? = nil,
         fcHeadRotated: Bool? = nil,
         gdnNormSigmoid: Bool? = nil,
-        gdnGateScale: Float? = nil
+        gdnGateScale: Float? = nil,
+        aqSingleRow: Bool = false
     ) -> MTLFunctionConstantValues {
         let fc = MTLFunctionConstantValues()
         func setU32(_ v: Int, at idx: Int) {
@@ -103,6 +104,8 @@ extension QWHal {
         fc.setConstantValue(&drafterRotated, type: .bool, index: 236)
         var headRotated = fcHeadRotated ?? weightBasis.rotatesActivations
         fc.setConstantValue(&headRotated, type: .bool, index: 237)
+        var singleRow = aqSingleRow
+        fc.setConstantValue(&singleRow, type: .bool, index: 238)
         return fc
     }
 

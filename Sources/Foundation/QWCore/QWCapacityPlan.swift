@@ -100,6 +100,17 @@ import Foundation
 public enum QWCapacityBudget {
     public static let osReserveBytes = 8 << 30
 
+    /// Host-scaled default OS reserve when no explicit `--os-reserve` override is given:
+    /// preserves 8 GiB on >= 64 GiB hosts (and <= 8 GiB CI VMs per Law 26) while scaling
+    /// down on 16-32 GiB Macs so ~10 GiB resident packs and streaming MoE tiers remain admissible.
+    public static func defaultOSReserveBytes(physicalBytes: Int?) -> Int {
+        guard let phys = physicalBytes, phys >= (12 << 30) else { return osReserveBytes }
+        if phys >= (64 << 30) { return osReserveBytes }
+        if phys >= (32 << 30) { return 6 << 30 }
+        if phys >= (24 << 30) { return 5 << 30 }
+        return 4 << 30
+    }
+
     public enum MemoryValidationError: Error, LocalizedError, CustomStringConvertible, Equatable {
         case insufficientPhysicalMemory(requiredBytes: Int, budgetBytes: Int)
         case insufficientLiveMemory(requiredBytes: Int, reclaimableBytes: Int)
@@ -123,14 +134,18 @@ public enum QWCapacityBudget {
         public var errorDescription: String? { description }
     }
 
-    public static func availableBytes(osReserveGiB: Double? = nil) -> Int {
+    public static func availableBytes(
+        osReserveGiB: Double? = nil,
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+    ) -> Int {
+        let phys = physicalMemoryBytes ?? 0
         let reserve: Int
         if let gib = osReserveGiB {
             reserve = max(0, Int((gib * Double(1 << 30)).rounded()))
         } else {
-            reserve = osReserveBytes
+            reserve = defaultOSReserveBytes(physicalBytes: phys)
         }
-        return max(0, (QWAdmission.physicalMemoryBytes() ?? 0) - reserve)
+        return max(0, phys - reserve)
     }
 
     /// Resolves KV capacity, adding 1,024-token decode headroom for `alignedCap >= 4096` when RAM permits.

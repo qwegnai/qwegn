@@ -19,6 +19,12 @@ constant bool QW_FC_IS_AQ4_RAW [[function_constant(232)]];
 constant bool QW_IS_AQ4 = is_function_constant_defined(QW_FC_IS_AQ4_RAW) ? QW_FC_IS_AQ4_RAW : false;
 #endif
 
+#ifndef QW_FC_AQ_SINGLE_ROW_DEFINED
+#define QW_FC_AQ_SINGLE_ROW_DEFINED
+constant bool QW_FC_AQ_SINGLE_ROW [[function_constant(238)]];
+constant bool QW_AQ_SINGLE_ROW = is_function_constant_defined(QW_FC_AQ_SINGLE_ROW) ? QW_FC_AQ_SINGLE_ROW : false;
+#endif
+
 struct Block_HQ4_G32 {
     union { half scale; half d; };
     union { half bias;  half m; };
@@ -190,9 +196,9 @@ METAL_FUNC float4 qwg_gemv_hq4_rows4(device const Block_HQ4_G32* blocks,
                                      uint lane) {
     const uint nBlocks = K >> 5u;
     device const Block_HQ4_G32* r0 = blocks + (size_t)row0 * nBlocks;
-    device const Block_HQ4_G32* r1 = (row0 + 1u < N) ? (r0 + nBlocks) : r0;
-    device const Block_HQ4_G32* r2 = (row0 + 2u < N) ? (r0 + 2u * nBlocks) : r0;
-    device const Block_HQ4_G32* r3 = (row0 + 3u < N) ? (r0 + 3u * nBlocks) : r0;
+    const uint s1 = (row0 + 1u < N) ? nBlocks : 0u;
+    const uint s2 = (row0 + 2u < N) ? (2u * nBlocks) : 0u;
+    const uint s3 = (row0 + 3u < N) ? (3u * nBlocks) : 0u;
     float4 acc = float4(0.0f);
     for (uint g = lane; g < nBlocks; g += 32u) {
         PtrT xg = x + (g << 5u);
@@ -202,9 +208,9 @@ METAL_FUNC float4 qwg_gemv_hq4_rows4(device const Block_HQ4_G32* blocks,
             qwg_load_half8(xg + w * 8u, lo[w], hi[w]);
         }
         acc.x += qwg_dot_hq4_block_reg(r0[g], lo, hi);
-        acc.y += qwg_dot_hq4_block_reg(r1[g], lo, hi);
-        acc.z += qwg_dot_hq4_block_reg(r2[g], lo, hi);
-        acc.w += qwg_dot_hq4_block_reg(r3[g], lo, hi);
+        acc.y += qwg_dot_hq4_block_reg(r0[g + s1], lo, hi);
+        acc.z += qwg_dot_hq4_block_reg(r0[g + s2], lo, hi);
+        acc.w += qwg_dot_hq4_block_reg(r0[g + s3], lo, hi);
     }
     acc += simd_shuffle_down(acc, 16);
     acc += simd_shuffle_down(acc, 8);

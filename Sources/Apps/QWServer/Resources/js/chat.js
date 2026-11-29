@@ -214,8 +214,9 @@ function syncChatHeaderWithDashboard() {
   }
   if (typeof renderChatMemoryPackAndHarnessUI === "function") renderChatMemoryPackAndHarnessUI(session);
   if (typeof renderChatAttachments === "function") renderChatAttachments();
+  if (typeof syncChatEffortWarning === "function") syncChatEffortWarning(session);
 }
-function syncChatWithServerSettings(_) { if (typeof document !== "undefined") renderChatSystemDrawer(); }
+function syncChatWithServerSettings(_) { if (typeof document !== "undefined") { renderChatSystemDrawer(); if (typeof syncChatEffortWarning === "function") syncChatEffortWarning(); } }
 function renderChatSystemDrawer() {
   const session = getActiveChatSession();
   const selectEl = chatEl("chat-preset-select");
@@ -317,6 +318,7 @@ function renderChatParamsDrawer() {
   setVal("chat-param-metadata", p.customMetadata || "");
   if (chatEl("chat-json-schema-wrap")) chatEl("chat-json-schema-wrap").hidden = (p.responseFormat || "text") !== "json_schema";
   validateChatToolsJson(p.toolsJson || "");
+  syncChatEffortWarning();
 }
 function validateChatToolsJson(raw) {
   const errEl = chatEl("chat-tools-error");
@@ -341,6 +343,7 @@ function updateChatParam(key, rawValue, kind) {
   session.params[key] = parsed; session.updatedAt = Date.now(); persistChatSessions();
   if (key === "responseFormat" && chatEl("chat-json-schema-wrap")) chatEl("chat-json-schema-wrap").hidden = parsed !== "json_schema";
   if (key === "toolsJson") validateChatToolsJson(parsed);
+  if (key === "reasoningEffort") syncChatEffortWarning(session);
 }
 function resetChatParamsToDefault() {
   const s = getActiveChatSession(); s.params = createDefaultChatParams(); s.updatedAt = Date.now();
@@ -395,7 +398,7 @@ function buildChatThinkingHtml(msg) {
 }
 function buildAssistantAnswerHtml(msg) {
   if (msg.isRaw) return `<pre class="probe-raw mono">${escapeHtml(msg.content || "")}</pre>`;
-  if (msg.content) return `<div class="probe-markdown">${renderSmokeProbeMarkdown(msg.content)}</div>`;
+  if (msg.content) return `<div class="probe-markdown">${renderSmokeProbeMarkdown(msg.content, { streaming: Boolean(msg.isStreaming) })}</div>`;
   if (!(msg.toolCalls && msg.toolCalls.length)) {
     if (msg.isStreaming && !msg.reasoning) return `<div class="panel-sub mono">Streaming…</div>`;
     if (!msg.isStreaming) return `<div class="panel-sub mono">—</div>`;
@@ -449,9 +452,7 @@ function renderSingleChatTurnHtml(msg, idx, totalCount, answeredToolCallIds) {
     const jv = validateJsonTurnContent(msg.content);
     jsonBadgeHtml = `<span class="knob-pill chat-json-badge ${jv.valid ? "is-valid" : "is-invalid"}" title="${escapeHtml(jv.valid ? "Strict JSON verified" : (jv.reason || "Invalid JSON"))}">${jv.valid ? "JSON Valid" : "JSON Invalid"}</span>`;
   }
-  const routeBadgeHtml = isAssistant && msg.decisionRoute
-    ? `<span class="knob-pill mono chat-route-badge" title="Auto reasoning effort tier routed by Decision Sidecar">${escapeHtml(msg.decisionRoute)}</span>`
-    : "";
+  const routeBadgeHtml = isAssistant && msg.decisionRoute ? buildChatRouteBadgeHtml(msg.decisionRoute) : "";
 
   let bodyHtml = "";
   if (chatState.editingMsgId === msg.id) {
@@ -486,6 +487,10 @@ function updateStreamingChatTurn(msg, answeredToolCallIds) {
   }
   const roleRow = article.querySelector(".chat-turn-role");
   if (roleRow) {
+    if (msg.decisionRoute && !roleRow.querySelector(".chat-route-badge")) {
+      const w = document.createElement("div"); w.innerHTML = buildChatRouteBadgeHtml(msg.decisionRoute);
+      if (w.firstElementChild) roleRow.insertBefore(w.firstElementChild, roleRow.querySelector(".chat-turn-metrics") || null);
+    }
     const metricsEl = roleRow.querySelector(".chat-turn-metrics");
     const nextMetricsHtml = formatChatTurnMetrics(msg);
     if (nextMetricsHtml) {
@@ -710,7 +715,7 @@ async function executeChatCompletion(session, opts) {
     const echoedReqId = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-request-id") : "";
     const routeHdr = res.headers && typeof res.headers.get === "function" ? res.headers.get("x-qwegn-decision-route") : "";
     assistantMsg.requestId = echoedReqId || reqId;
-    if (routeHdr) assistantMsg.decisionRoute = routeHdr;
+    if (routeHdr) { assistantMsg.decisionRoute = routeHdr; syncChatEffortWarning(session); }
     if (!res.ok) { const errBody = await res.json().catch(() => ({})); throw new Error((errBody.error && errBody.error.message) || errBody.message || `HTTP ${res.status}`); }
     if (payload.stream && res.body && typeof res.body.getReader === "function") await readChatSSEStream(res, assistantMsg, startedAt, acc);
     else {

@@ -12,11 +12,16 @@ struct QWWeightAllocationPlan {
     let shapes: [QWTensorShape]
     let bytes: Int
     let moeRouterIsBF16: Bool
+    let doubleBufferColdStaging: Bool
 
     init(geometry: QWModelGeometry, ropeRows: Int, mtpDrafts: Int = 0, headQ4g: Bool = false,
          maxMTPDrafts: Int = 15, format: QWWeightFormat = .hq4G32,
-         headFormat: QWWeightFormat? = nil, moeRouterIsBF16: Bool = false) throws {
+         headFormat: QWWeightFormat? = nil, moeRouterIsBF16: Bool = false,
+         doubleBufferColdStaging: Bool = QWEngineDriver.coldPrefetchDoubleBuffer) throws {
         self.moeRouterIsBF16 = moeRouterIsBF16
+        let moeLayerCount = (0..<geometry.numLayers).reduce(0) { $0 + (geometry.isMoELayer($1) ? 1 : 0) }
+        let useDoubleColdBanks = doubleBufferColdStaging && moeLayerCount >= 2
+        self.doubleBufferColdStaging = useDoubleColdBanks
         guard ropeRows > 0, ropeRows <= Int.max / 256 - 1 else {
             throw QWEngineDriverError.state("invalid RoPE row count: \(ropeRows)")
         }
@@ -72,6 +77,10 @@ struct QWWeightAllocationPlan {
                 allocatedSharedCold = true
                 q4Expert(coldE * 2 * geometry.moeIntermediate, outDim)
                 q4ExpertDown(coldE * outDim, geometry.moeIntermediate)
+                if useDoubleColdBanks {
+                    q4Expert(coldE * 2 * geometry.moeIntermediate, outDim)
+                    q4ExpertDown(coldE * outDim, geometry.moeIntermediate)
+                }
             }
             if let latL = geometry.moeLatentSize, latL > 0 {
                 q4(latL, h)

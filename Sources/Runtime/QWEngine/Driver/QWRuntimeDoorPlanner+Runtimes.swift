@@ -63,6 +63,9 @@ extension QWRuntimeDoorPlanner {
         ] {
             if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
             specs.append(QWHalPipelineSpec(name: name))
+            if name == "qwg_moe_down_shared_combine_q4g_f32" || name == "qwg_moe_gateup_q4g_f32_r1" {
+                specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+            }
         }
         let swigluClamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
         for clamp in swigluClamps {
@@ -191,6 +194,9 @@ extension QWRuntimeDoorPlanner {
                 "qwg_moe_down_shared_combine_q4g_f32",
             ] {
                 specs.append(QWHalPipelineSpec(name: name))
+                if name != "qwg_gemv_q4g_f32_v4" {
+                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                }
             }
             if halCaps.supportsSimdgroupMMA {
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
@@ -211,6 +217,11 @@ extension QWRuntimeDoorPlanner {
                     into: &specs, halCaps: halCaps, containers: probed.containers,
                     headKind: nil, hasGDN: false, hasMoE: true, swigluClamps: []
                 )
+                for kind in probed.containers where kind.isSHVQ {
+                    if let name = QWGemmAQ.headArgmaxKernelName(bits: kind.bits, group: kind.groupSize, isSHVQ: true) {
+                        specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                    }
+                }
             } else {
                 for g in [32, 64] {
                     let k: QWWeightView.ContainerKind = .nativeAffine(bits: 4, group: g)

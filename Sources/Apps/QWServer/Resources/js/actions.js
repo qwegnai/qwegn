@@ -440,9 +440,73 @@ function wireModernWebPlatformControls() {
   }
 }
 
+function initInterestTooltips() {
+  if (typeof document === "undefined") return;
+  const probe = document.createElement("div");
+  probe.popover = "hint";
+  if (probe.popover !== "hint") {
+    document.addEventListener("beforetoggle", (e) => {
+      const target = e.target;
+      const toggletip = target && target.getAttribute && target.getAttribute("popover") === "hint"
+        && target.id && document.querySelector(`[popovertarget="${CSS.escape(target.id)}"]`);
+      if (e.newState === "open" && toggletip) target.popover = "auto";
+    }, true);
+  }
+  const hasAnchorPos = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("position-area", "block-start");
+  const placeFallback = (trig, tip) => {
+    if (hasAnchorPos || !trig || !tip || typeof trig.getBoundingClientRect !== "function") return;
+    const r = trig.getBoundingClientRect();
+    tip.style.position = "fixed";
+    tip.style.inset = "auto";
+    tip.style.margin = "0";
+    const w = tip.offsetWidth || 180;
+    const h = tip.offsetHeight || 28;
+    tip.style.left = `${Math.max(8, Math.min((window.innerWidth || 900) - w - 8, r.left + r.width / 2 - w / 2))}px`;
+    tip.style.top = `${Math.max(8, r.top - h - 8)}px`;
+  };
+  document.addEventListener("toggle", (e) => {
+    const target = e.target;
+    if (!target || !target.id) return;
+    const trigs = document.querySelectorAll(`[interestfor="${CSS.escape(target.id)}"][popovertarget]`);
+    for (let i = 0; i < trigs.length; i += 1) {
+      trigs[i].setAttribute("aria-expanded", e.newState === "open" ? "true" : "false");
+      if (e.newState === "open") placeFallback(trigs[i], target);
+    }
+  }, true);
+  if (typeof HTMLButtonElement === "undefined" || !("interestForElement" in HTMLButtonElement.prototype)) {
+    const triggers = document.querySelectorAll("[interestfor]");
+    for (let i = 0; i < triggers.length; i += 1) {
+      const trig = triggers[i];
+      const tip = document.getElementById(trig.getAttribute("interestfor") || "");
+      if (!tip || typeof tip.showPopover !== "function") continue;
+      let hideTimer = null;
+      const openTip = () => {
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        if (!trig.hidden && !tip.matches(":popover-open")) {
+          try { tip.showPopover(); } catch (_) {}
+        }
+        placeFallback(trig, tip);
+      };
+      const scheduleHide = () => {
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          if (tip.matches(":popover-open")) { try { tip.hidePopover(); } catch (_) {} }
+        }, 120);
+      };
+      trig.addEventListener("pointerenter", openTip);
+      trig.addEventListener("focus", openTip);
+      trig.addEventListener("pointerleave", scheduleHide);
+      trig.addEventListener("blur", scheduleHide);
+      tip.addEventListener("pointerenter", () => { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } });
+      tip.addEventListener("pointerleave", scheduleHide);
+    }
+  }
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     wireModernWebPlatformControls();
+    initInterestTooltips();
     const port = new URL(API_BASE, window.location.href).port;
     const portEl = document.getElementById("header-port");
     if (portEl) portEl.textContent = port ? `Port ${port}` : "Port —";

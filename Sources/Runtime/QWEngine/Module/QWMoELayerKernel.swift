@@ -198,7 +198,36 @@ enum QWMoEChain {
                 )
             }
 
-            if driver.canStageColdExpertsMapped(moe: moe, isVerifyWindow: isVerifyWindow) {
+            if !isVerifyWindow, driver.canStageColdExpertsPrefetched(moe: moe) {
+                let tilePlan = QWGemm.MoETilePlan(experts: E, pairs: rows * K, gateUpRows: 2 * I, downRows: H)
+                try encodeSharedOnce(enc)
+                try driver.stageColdExpertsPrefetched(moe: moe, s: s, rows: rows) { moeEnc, moeCB, ids, coldGU, coldDown in
+                    try QWGemm.encodeMoEGroupPairsF32(moeEnc, hal: hal, ids: ids, expertOff: expOff,
+                                                      sortedPairIdx: sortedPair, sortedTok: sortedTok,
+                                                      experts: E, totalPairs: rows * K, routes: K,
+                                                      invPerm: invPerm, tileE: tileE, tileR: tileR,
+                                                      tileCount: tileCount, tilePlan: tilePlan)
+                    try hal.rotateEncoder(moeCB, &moeEnc)
+                    try QWGemm.encodeMoEGateUpNax(moeEnc, hal: hal, xe: x16, bank: moe.gateUp, expertOff: expOff,
+                                                  tileE: tileE, tileR: tileR, tileCount: tileCount,
+                                                  gu16: gu16, rowsPerExpert: 2 * I, tilePlan: tilePlan,
+                                                  sortedTok: sortedTok, coldBank: coldGU,
+                                                  tileFilter: .all)
+                    try QWGemm.encodeSiluMulSplitF16(moeEnc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
+                                                     rows: rows * K, intermediate: I,
+                                                     swigluClamp: moe.routedSwigluClamp)
+                    try QWGemm.encodeMoENaxSplitF32(moeEnc, hal: hal, xHi: dnHi, xLo: dnHi, bank: moe.down,
+                                                    expertOff: expOff, tileE: tileE, tileR: tileR,
+                                                    tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
+                                                    tilePlan: tilePlan, coldBank: coldDown,
+                                                    tileFilter: .all)
+                    try QWGemm.encodeMoEDownReduceCombineF32(moeEnc, hal: hal, dnAcc: dnAcc16, invPerm: invPerm,
+                                                             weights: s.wts, shared: s.shared, gate: s.gate,
+                                                             out: dn32, hidden: H, routes: K, tokens: rows,
+                                                             out16: dn16, skipOut32: skipOut32)
+                }
+                if let active = driver.activeEnc { enc = active }
+            } else if driver.canStageColdExpertsMapped(moe: moe, isVerifyWindow: isVerifyWindow) {
                 let tilePlan = QWGemm.MoETilePlan(experts: E, pairs: rows * K, gateUpRows: 2 * I, downRows: H)
                 let stagedCount = try driver.stageColdExpertsMapped(
                     moe: moe, s: s, rows: rows,

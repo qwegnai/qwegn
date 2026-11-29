@@ -13,15 +13,16 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 ## Procedure
 
 1. **Pre-Flight Cleanliness & Symlink Removal:**
-   - Remove any temporary worktree symlinks (`rm -f .venv-oracle Scripts/spike/out out/vision_decision_oracle`) and ensure `git status --porcelain` is clean (`clean_src` requirement).
+   - In temporary release worktrees, remove symlinks only (`for p in .venv-oracle Scripts/spike/out out/vision_decision_oracle; do [ -L "$p" ] && rm "$p"; done`) — never delete those real directories in the primary checkout — and ensure `git status --porcelain` is clean (`clean_src` requirement).
    - Refresh primary-checkout oracle fixtures not covered by `Scripts/generate_goldens.sh` (e.g., `.venv-oracle/bin/python Scripts/oracle/vision_decision_oracle.py`) before tagging.
 2. **Synchronize Version & Zero-Mention Release Notes:**
    - Pick patch/minor/major per accumulated changes since the last tag. In one release-preparation commit, update: `Sources/Foundation/QWCore/QWVersion.swift`, `CHANGELOG.md` (rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`; add `### Cumulative Highlights Since Previous Public Release (vA.B.C -> vX.Y.Z)` if multiple versions accumulated), `README.md` (badge, table, BibTeX), `CITATION.cff`, `assets/qwegn_engine_bento.svg` (top pill + footer), and `docs/tuning.md`.
+   - Keep the pre-tag `docs/tuning.md` Evidence column strictly calibrated to already-observed pre-tag gates and benchmarks — never claim a completed GitHub `release`/`ci` artifact audit before tagging (`Law 29`).
    - Confirm zero bare `@[A-Za-z0-9_.-]+` tokens exist in `CHANGELOG.md` (write `at 4K`, `at 1M`, `Observable` — never `@4K` or `@MainActor`).
 3. **Pre-Release Read-Only Swarm Audit (`Law 19`):**
-   - Before tagging, run parallel read-only reviewers across `<lastTag>..HEAD` covering (a) Metal/LSA barriers & `check_metallib_target.py`, (b) runtime parity, `Law 25` pointer hoisting & `Law 18` clean trunk, and (c) `CHANGELOG.md` completeness, zero bare `@` mentions, and zero `$HOME` leaks. Fix any `FAIL` in a worktree and re-audit to `VERDICT: PASS`.
+   - Before tagging, stage `git log --oneline <lastTag>..HEAD`, `git diff --stat`, `Sources/`/`uncommitted` patches, Law 25 `.contents()` hits, and `lint_*` + `check_metallib_target.py` outputs in `scratch/` (so read-only `egm-*` reviewers have full evidence via `read_file`), then run parallel reviewers covering (a) Metal/LSA barriers & M1–M4 gates, (b) runtime parity, `Law 25` pointer hoisting & `Law 18` clean trunk, and (c) `CHANGELOG.md` completeness, zero bare `@` mentions, zero `$HOME` leaks, and pre-tag claim calibration. Fix any `FAIL` in a worktree and re-audit to `VERDICT: PASS`.
 4. **Run Full Gate, Build & `CFBundle` Codesign Verification:**
-   - Park `Qwegn.app` / `qwg serve` (`pgrep -fl "qwg|Qwegn"`), then run `make ci && make test && make build` (`make test` prints exact XCTest counts, whereas `Scripts/ci.sh` tails 5 lines).
+   - Park `Qwegn.app` / `qwg serve` (`osascript -e 'tell application "Qwegn" to quit'`), then run `make ci && make test && ./Scripts/verify_m_family.sh && make build` serially (`make test` prints exact XCTest counts, whereas `Scripts/ci.sh` tails 5 lines; when summarizing `All tests` totals, parse `Executed`, `skipped`, and `failures` independently so bundles with `with N tests skipped, 0 failures` are not dropped).
    - Verify `.build/release/qwg --version`, `.build/release/Qwegn.app/Contents/MacOS/qwg --version`, and nested `Contents/Resources/*.bundle` normalization (`Scripts/build_app.sh` / `Scripts/build_pkg.sh`) via:
      ```bash
      /usr/bin/codesign --verify --deep --strict .build/release/Qwegn.app
@@ -35,7 +36,7 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
      1. `shasum -a 256 -c SHA256SUMS.txt` passes.
      2. `xcrun -sdk macosx metal-readobj --headers` confirms `PlatformMajor: 26`, `PlatformMinor: 2`+ on `kernel.metallib`, `kernel_std.metallib`, and `Qwegn.app/Contents/Resources/kernel.metallib`, matching GitHub's `metalfe-` string.
      3. `pkgutil --expand-full` (`find pkg_expanded -name "kernel*.metallib"`) matches `.tar.gz` SHA-256 byte-for-byte.
-     4. Extracted `qwg --version` == `X.Y.Z` and passes a quiet-GPU NAX probe + `serve` smoke via `QW_METALLIB=<extracted>/kernel.metallib`.
+     4. Re-confirm `Qwegn.app` / `qwg serve` is parked (it may auto-relaunch and hold the single-engine PID lock), then verify extracted `qwg --version` == `X.Y.Z`, `qwg inspect`, and a quiet-GPU NAX probe + `serve` smoke via `QW_METALLIB=<extracted>/kernel.metallib`.
 6. **Reply to Linked Issues & Clean Up (Never Delete `out/llmprobe/*.json`):**
    - After `release.yml` and post-`--clobber` checks pass, reply to resolved GitHub issues with concise root-cause + fix details and `https://github.com/qwegnai/qwegn/releases/tag/vX.Y.Z`, with **no** AI-generated disclaimer/banner; leave the issue open for reporter confirmation unless asked to close.
    - Delete only your own `.worktrees/<task>` + feature branch, clean `/tmp/relcheck` while preserving `out/llmprobe/*.json`, and optionally prune superseded upstream BF16 caches (`hf cache rm model/<org>/<repo> --dry-run` then `--yes`).
@@ -50,3 +51,5 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 | `release.yml` succeeds but `ci.yml` fails on `main` (or `master` moved ahead) | Fix in clean worktree, pass local `make ci`, apply only that diff via `git -C <master> show --format= <FIX_SHA> | git -C ~/Developer/ai/qwegine-publish apply`, verify `0` `$HOME` leaks, push `main` only. |
 | Bare `@` token triggers unintended GitHub contributor mention | Strip/reword bare `@<token>` in `CHANGELOG.md` before tagging (`rg -n '@[A-Za-z0-9_.-]+' CHANGELOG.md`). |
 | `./Scripts/publish_release.sh` missing in worktree or `master` advanced mid-run | `Scripts/publish_release.sh` is local-only in primary checkout; validate regex notes in the worktree, run `publish_release.sh` from primary `master`, and re-check `git log -2 master` right before creating the release worktree. |
+| Post-`--clobber` `qwg run` smoke fails with `Refusing to start a second engine instance` | `Qwegn.app` / `qwg serve` relaunched and holds the PID lock; quit `Qwegn.app` (`osascript -e 'tell application "Qwegn" to quit'`), verify `pgrep -fl "qwg serve\|Qwegn\.app"` is empty, and run the smoke again. |
+| `make test` summary regex undercounts XCTest bundles | Match the line after `Test Suite 'All tests' passed` and extract `Executed`, `tests? skipped`, and `failures` separately instead of requiring `Executed N tests, with M failures` adjacency. |

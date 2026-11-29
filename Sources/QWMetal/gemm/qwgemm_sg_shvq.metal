@@ -20,7 +20,7 @@
         uint3 tg [[threadgroup_position_in_grid]],                                             \
         uint lid [[thread_index_in_threadgroup]],                                              \
         uint simd_gid [[simdgroup_index_in_threadgroup]]) {                                    \
-        threadgroup QWSGTileMem tgMem;                                                         \
+        threadgroup QWSGMoETileMem tgMem;                                                      \
         DECL_TG                                                                                \
         PREP_TG                                                                                \
         qwg_gemm_sg_h16_dispatch<BITS, GROUP, true, HAS_TG>(blocks, x, y16, y32, M, N, K,      \
@@ -38,12 +38,12 @@
         uint3 tg [[threadgroup_position_in_grid]],                                             \
         uint lid [[thread_index_in_threadgroup]],                                              \
         uint simd_gid [[simdgroup_index_in_threadgroup]]) {                                    \
-        threadgroup QWSGTileMem tgMem;                                                         \
+        threadgroup QWSGMoETileMem tgMem;                                                      \
         DECL_TG                                                                                \
         PREP_TG                                                                                \
-        qmm_t_sg_dual_impl<32, 64, 2, 2, half, true, true, false, BITS, GROUP, true, HAS_TG>(  \
-            blocks, x, qkv16, y32, int(K), int(N), int(M), int(K), int(N),                     \
-            tg, lid, simd_gid, tgMem, z16, nullptr, LUT_PTR);                                  \
+        qwg_gemm_sg_gdn_inproj_dispatch<BITS, GROUP, true, HAS_TG>(                            \
+            blocks, x, qkv16, y32, M, N, K, z16,                                               \
+            tg, lid, simd_gid, tgMem, LUT_PTR);                                                \
     }                                                                                          \
     kernel void qwg_gemm_shvq##BITS##_g##GROUP##_sg_f32(                                       \
         device const char* blocks [[buffer(0)]],                                               \
@@ -57,7 +57,7 @@
         uint lid [[thread_index_in_threadgroup]],                                              \
         uint simd_gid [[simdgroup_index_in_threadgroup]]) {                                    \
         (void)xl;                                                                              \
-        threadgroup QWSGTileMem tgMem;                                                         \
+        threadgroup QWSGMoETileMem tgMem;                                                      \
         DECL_TG                                                                                \
         PREP_TG                                                                                \
         qwg_gemm_sg_f32_dispatch<BITS, GROUP, true, HAS_TG>(                                   \

@@ -26,23 +26,55 @@ static inline half qw_sr_clamp_bf16(bfloat v) {
     return half(clamp(float(v), -65504.0f, 65504.0f));
 }
 
-METAL_FUNC void qw_sr_mma_preload_q(
-    device const bfloat* qBF16, uint rowBase, uint head, uint nH, uint T,
-    uint rl, uint cl, thread simdgroup_half8x8* qf
+static inline __attribute__((always_inline)) simdgroup_half8x8 qw_sr_mma_load_q_tile(
+    device const bfloat* qSrc, uint d
 ) {
-    const uint r = rowBase + rl;
-    device const bfloat* src = (r < T) ? (qBF16 + (size_t(r) * nH + head) * QW_SR_MMA_HDIM + cl) : nullptr;
+    simdgroup_half8x8 qf;
+    auto qe = qf.thread_elements();
+    if (qSrc != nullptr) {
+        device const bfloat* sd = qSrc + d * 8u;
+        qe[0] = qw_sr_clamp_bf16(sd[0]);
+        qe[1] = qw_sr_clamp_bf16(sd[1]);
+    } else {
+        qe[0] = half(0.0h);
+        qe[1] = half(0.0h);
+    }
+    qf.thread_elements() = qe;
+    return qf;
+}
+
+static inline __attribute__((always_inline)) void qw_sr_mma_softmax_tile(
+    float2 se, float mnew, bool isUnmasked, thread float& psum, thread simdgroup_half8x8& pt
+) {
+    const float x0 = (isUnmasked || se.x > -1e29f) ? fast::exp2(se.x - mnew) : 0.0f;
+    const float x1 = (isUnmasked || se.y > -1e29f) ? fast::exp2(se.y - mnew) : 0.0f;
+    psum += x0 + x1;
+    auto pe = pt.thread_elements();
+    pe[0] = half(x0); pe[1] = half(x1);
+    pt.thread_elements() = pe;
+}
+
+static inline __attribute__((always_inline)) void qw_sr_mma_pv(
+    thread simdgroup_float8x8 (&otile)[16],
+    simdgroup_half8x8 pt0, simdgroup_half8x8 pt1, simdgroup_half8x8 pt2, simdgroup_half8x8 pt3,
+    threadgroup half* kvbuf, bool scalePrev, float corr
+) {
+    #pragma unroll
     for (uint d = 0u; d < 16u; d++) {
-        auto qe = qf[d].thread_elements();
-        if (src != nullptr) {
-            device const bfloat* sd = src + d * 8u;
-            qe[0] = qw_sr_clamp_bf16(sd[0]);
-            qe[1] = qw_sr_clamp_bf16(sd[1]);
-        } else {
-            qe[0] = half(0.0h);
-            qe[1] = half(0.0h);
+        if (scalePrev) {
+            auto oe = otile[d].thread_elements();
+            oe[0] *= corr; oe[1] *= corr;
+            otile[d].thread_elements() = oe;
         }
-        qf[d].thread_elements() = qe;
+        simdgroup_half8x8 vf;
+        simdgroup_load(vf, kvbuf + 0u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
+        simdgroup_multiply_accumulate(otile[d], pt0, vf, otile[d]);
+        simdgroup_load(vf, kvbuf + 1u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
+        simdgroup_multiply_accumulate(otile[d], pt1, vf, otile[d]);
+        simdgroup_load(vf, kvbuf + 2u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
+        simdgroup_multiply_accumulate(otile[d], pt2, vf, otile[d]);
+        simdgroup_load(vf, kvbuf + 3u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
+        simdgroup_multiply_accumulate(otile[d], pt3, vf, otile[d]);
     }
 }
 
@@ -108,14 +140,15 @@ METAL_FUNC uint qw_sr_mma_slot_key(
         : (tailStart + (slotIdx - uCount * 4u));
 }
 
-METAL_FUNC void qw_sr_mma_epilogue(
-    thread simdgroup_float8x8* otile, float lrow,
+static inline __attribute__((always_inline)) void qw_sr_mma_epilogue(
+    thread simdgroup_float8x8 (&otile)[16], float lrow,
     device const bfloat* gateBF16, device bfloat* outBF16, constant QWSinkRelAttnParams& p,
     uint rowBase, uint head, uint rl, uint cl
 ) {
     const uint rOut = rowBase + rl;
     if (rOut >= p.T) return;
     const float rcp = (lrow > 0.0f) ? (1.0f / lrow) : 0.0f;
+    #pragma unroll
     for (uint d = 0u; d < 16u; d++) {
         const size_t oIdx = (size_t(rOut) * p.nH + head) * QW_SR_MMA_HDIM + d * 8u + cl;
         const auto e = otile[d].thread_elements();
@@ -153,9 +186,9 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
     constexpr float log2e = 1.4426950408889634f;
     const float qkScale2 = rsqrt(float(QW_SR_MMA_HDIM)) * log2e;
     const uint rl = qw_sr_mma_row(lane), cl = qw_sr_mma_col(lane);
-
-    simdgroup_half8x8 qf[16];
-    qw_sr_mma_preload_q(qBF16, rowBase, head, p.nH, p.T, rl, cl, qf);
+    const uint rLoc = rowBase + rl;
+    device const bfloat* qSrc = (rLoc < p.T)
+        ? (qBF16 + (size_t(rLoc) * p.nH + head) * QW_SR_MMA_HDIM + cl) : nullptr;
 
     float rReg[16];
     if (p.hasRelBias != 0u && p.dRel > 0u && p.dRel <= 16u) {
@@ -163,8 +196,8 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
     }
 
     simdgroup_float8x8 otile[16];
+    #pragma unroll
     for (uint d = 0u; d < 16u; d++) otile[d] = simdgroup_float8x8(0.0f);
-    const uint rLoc = rowBase + rl;
     float mrow = (p.hasSink != 0u && rLoc < p.T)
         ? (float(sinkBF16[size_t(rLoc) * p.nH + head]) * log2e) : -1e30f;
     float lrow = (p.hasSink != 0u && rLoc < p.T) ? 1.0f : 0.0f;
@@ -207,24 +240,34 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 stile[4];
-        for (uint ik = 0u; ik < 4u; ik++) stile[ik] = simdgroup_float8x8(0.0f);
+        simdgroup_float8x8 st0(0.0f), st1(0.0f), st2(0.0f), st3(0.0f);
         for (uint d = 0u; d < 16u; d++) {
-            for (uint ik = 0u; ik < 4u; ik++) {
-                simdgroup_half8x8 kf;
-                simdgroup_load(kf, kvbuf + ik * 8u * QW_SR_MMA_KV_STRIDE + d * 8u,
-                               QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(stile[ik], qf[d], kf, stile[ik]);
-            }
+            const simdgroup_half8x8 qf = qw_sr_mma_load_q_tile(qSrc, d);
+            simdgroup_half8x8 kf;
+            simdgroup_load(kf, kvbuf + 0u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st0, qf, kf, st0);
+            simdgroup_load(kf, kvbuf + 1u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st1, qf, kf, st1);
+            simdgroup_load(kf, kvbuf + 2u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st2, qf, kf, st2);
+            simdgroup_load(kf, kvbuf + 3u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st3, qf, kf, st3);
         }
 
-        const uint qLoc = rowBase + rl;
+        const uint qLoc = rLoc;
         const uint absRR = p.posOffset + qLoc;
+        float2 se[4];
+        {
+            auto e0 = st0.thread_elements(); se[0] = float2(e0[0], e0[1]) * qkScale2;
+            auto e1 = st1.thread_elements(); se[1] = float2(e1[0], e1[1]) * qkScale2;
+            auto e2 = st2.thread_elements(); se[2] = float2(e2[0], e2[1]) * qkScale2;
+            auto e3 = st3.thread_elements(); se[3] = float2(e3[0], e3[1]) * qkScale2;
+        }
         if (tileHasRel) {
             const device bfloat* rRow = (qLoc < p.T && p.dRel > 16u) ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
+            #pragma unroll
             for (uint ik = 0u; ik < 4u; ik++) {
-                auto se = stile[ik].thread_elements();
-                se[0] *= qkScale2; se[1] *= qkScale2;
+                float s2[2] = { se[ik].x, se[ik].y };
                 for (uint j = 0u; j < 2u; j++) {
                     const uint absCC = n0 + ik * 8u + cl + j;
                     if (qLoc < p.T && absRR >= absCC && (absRR - absCC) < p.relExtent) {
@@ -239,17 +282,11 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
                             for (uint dr = 16u; dr < p.dRel; dr++) {
                                 bias = fma(float(rRow[dr]), float(relProj[size_t(dr) * p.relExtent + size_t(dist)]), bias);
                             }
-                            se[j] += bias * log2e;
+                            s2[j] += bias * log2e;
                         }
                     }
                 }
-                stile[ik].thread_elements() = se;
-            }
-        } else {
-            for (uint ik = 0u; ik < 4u; ik++) {
-                auto se = stile[ik].thread_elements();
-                se[0] *= qkScale2; se[1] *= qkScale2;
-                stile[ik].thread_elements() = se;
+                se[ik] = float2(s2[0], s2[1]);
             }
         }
 
@@ -258,46 +295,34 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
             && (n0 + QW_SR_MMA_BK <= p.posOffset + rowBase) && (n0 + QW_SR_MMA_BK <= p.kvLen)
             && (p.sliding == 0u || maxRowPlus1 <= n0 + p.sliding);
 
-        simdgroup_half8x8 pt[4];
         float mnew = mrow;
+        #pragma unroll
         for (uint ik = 0u; ik < 4u; ik++) {
-            auto se = stile[ik].thread_elements();
             if (!isUnmasked) {
                 const uint col0 = n0 + ik * 8u + cl;
                 const bool inW0 = (p.sliding == 0u) || (absRR < col0 + p.sliding);
                 const bool inW1 = (p.sliding == 0u) || (absRR < (col0 + 1u) + p.sliding);
-                if (!(qLoc < p.T && col0 <= absRR && col0 < p.kvLen && inW0)) se[0] = -1e30f;
-                if (!(qLoc < p.T && (col0 + 1u) <= absRR && (col0 + 1u) < p.kvLen && inW1)) se[1] = -1e30f;
-                stile[ik].thread_elements() = se;
+                if (!(qLoc < p.T && col0 <= absRR && col0 < p.kvLen && inW0)) se[ik].x = -1e30f;
+                if (!(qLoc < p.T && (col0 + 1u) <= absRR && (col0 + 1u) < p.kvLen && inW1)) se[ik].y = -1e30f;
             }
-            mnew = max(mnew, max(se[0], se[1]));
+            mnew = max(mnew, max(se[ik].x, se[ik].y));
         }
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(1)));
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(8)));
 
         float psum = 0.0f;
-        for (uint ik = 0u; ik < 4u; ik++) {
-            const auto se = stile[ik].thread_elements();
-            const float x0 = (isUnmasked || se[0] > -1e29f) ? fast::exp2(se[0] - mnew) : 0.0f;
-            const float x1 = (isUnmasked || se[1] > -1e29f) ? fast::exp2(se[1] - mnew) : 0.0f;
-            psum += x0 + x1;
-            auto pe = pt[ik].thread_elements();
-            pe[0] = half(x0); pe[1] = half(x1);
-            pt[ik].thread_elements() = pe;
-        }
+        simdgroup_half8x8 pt0, pt1, pt2, pt3;
+        qw_sr_mma_softmax_tile(se[0], mnew, isUnmasked, psum, pt0);
+        qw_sr_mma_softmax_tile(se[1], mnew, isUnmasked, psum, pt1);
+        qw_sr_mma_softmax_tile(se[2], mnew, isUnmasked, psum, pt2);
+        qw_sr_mma_softmax_tile(se[3], mnew, isUnmasked, psum, pt3);
         psum += simd_shuffle_xor(psum, ushort(1));
         psum += simd_shuffle_xor(psum, ushort(8));
 
         const bool grew = (mnew > mrow);
-        const float corr = (grew && mrow > -1e29f) ? fast::exp2(mrow - mnew) : (grew ? 0.0f : 1.0f);
+        const bool scalePrev = grew && (mrow > -1e29f);
+        const float corr = scalePrev ? fast::exp2(mrow - mnew) : (grew ? 0.0f : 1.0f);
         lrow = lrow * corr + psum;
-        if (grew && mrow > -1e29f) {
-            for (uint d = 0u; d < 16u; d++) {
-                auto oe = otile[d].thread_elements();
-                oe[0] *= corr; oe[1] *= corr;
-                otile[d].thread_elements() = oe;
-            }
-        }
         mrow = mnew;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -327,13 +352,7 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint ik = 0u; ik < 4u; ik++) {
-            for (uint d = 0u; d < 16u; d++) {
-                simdgroup_half8x8 vf;
-                simdgroup_load(vf, kvbuf + ik * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
-                simdgroup_multiply_accumulate(otile[d], pt[ik], vf, otile[d]);
-            }
-        }
+        qw_sr_mma_pv(otile, pt0, pt1, pt2, pt3, kvbuf, scalePrev, corr);
     }
 
     qw_sr_mma_epilogue(otile, lrow, gateBF16, outBF16, p, rowBase, head, rl, cl);
@@ -400,9 +419,9 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
     constexpr float log2e = 1.4426950408889634f;
     const float qkScale2 = rsqrt(float(QW_SR_MMA_HDIM)) * log2e;
     const uint rl = qw_sr_mma_row(lane), cl = qw_sr_mma_col(lane);
-
-    simdgroup_half8x8 qf[16];
-    qw_sr_mma_preload_q(qBF16, rowBase, head, p.nH, p.T, rl, cl, qf);
+    const uint rLoc = rowBase + rl;
+    device const bfloat* qSrc = (rLoc < p.T)
+        ? (qBF16 + (size_t(rLoc) * p.nH + head) * QW_SR_MMA_HDIM + cl) : nullptr;
 
     float rReg[16];
     if (p.hasRelBias != 0u && p.dRel > 0u && p.dRel <= 16u) {
@@ -410,8 +429,8 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
     }
 
     simdgroup_float8x8 otile[16];
+    #pragma unroll
     for (uint d = 0u; d < 16u; d++) otile[d] = simdgroup_float8x8(0.0f);
-    const uint rLoc = rowBase + rl;
     float mrow = (p.hasSink != 0u && rLoc < p.T)
         ? (float(sinkBF16[size_t(rLoc) * p.nH + head]) * log2e) : -1e30f;
     float lrow = (p.hasSink != 0u && rLoc < p.T) ? 1.0f : 0.0f;
@@ -438,15 +457,18 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 stile[4];
-        for (uint ik = 0u; ik < 4u; ik++) stile[ik] = simdgroup_float8x8(0.0f);
+        simdgroup_float8x8 st0(0.0f), st1(0.0f), st2(0.0f), st3(0.0f);
         for (uint d = 0u; d < 16u; d++) {
-            for (uint ik = 0u; ik < 4u; ik++) {
-                simdgroup_half8x8 kf;
-                simdgroup_load(kf, kvbuf + ik * 8u * QW_SR_MMA_KV_STRIDE + d * 8u,
-                               QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(stile[ik], qf[d], kf, stile[ik]);
-            }
+            const simdgroup_half8x8 qf = qw_sr_mma_load_q_tile(qSrc, d);
+            simdgroup_half8x8 kf;
+            simdgroup_load(kf, kvbuf + 0u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st0, qf, kf, st0);
+            simdgroup_load(kf, kvbuf + 1u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st1, qf, kf, st1);
+            simdgroup_load(kf, kvbuf + 2u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st2, qf, kf, st2);
+            simdgroup_load(kf, kvbuf + 3u * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(st3, qf, kf, st3);
         }
 
         const uint stepCount = min(QW_SR_MMA_BK, totalSlots - s0);
@@ -458,14 +480,20 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
             && (s0 + QW_SR_MMA_BK <= totalSlots) && (stepMaxKey <= p.posOffset + rowBase)
             && (stepMaxKey < p.kvLen) && (p.sliding == 0u || maxRowPlus1 <= stepMinKey + p.sliding);
 
-        simdgroup_half8x8 pt[4];
+        float2 se[4];
+        {
+            auto e0 = st0.thread_elements(); se[0] = float2(e0[0], e0[1]) * qkScale2;
+            auto e1 = st1.thread_elements(); se[1] = float2(e1[0], e1[1]) * qkScale2;
+            auto e2 = st2.thread_elements(); se[2] = float2(e2[0], e2[1]) * qkScale2;
+            auto e3 = st3.thread_elements(); se[3] = float2(e3[0], e3[1]) * qkScale2;
+        }
         float mnew = mrow;
-        const uint qLoc = rowBase + rl;
+        const uint qLoc = rLoc;
         const uint absRR = p.posOffset + qLoc;
+        #pragma unroll
         for (uint ik = 0u; ik < 4u; ik++) {
-            auto se = stile[ik].thread_elements();
-            se[0] *= qkScale2; se[1] *= qkScale2;
             if (!isUnmasked || stepHasRel) {
+                float s2[2] = { se[ik].x, se[ik].y };
                 const uint colLocal = ik * 8u + cl;
                 for (uint j = 0u; j < 2u; j++) {
                     const uint slotC = s0 + colLocal + j;
@@ -481,42 +509,32 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
                                 const float rv = (p.dRel <= 16u) ? rReg[dr] : float(rPtr[dr]);
                                 bias = fma(rv, float(relProj[size_t(dr) * p.relExtent + dist]), bias);
                             }
-                            se[j] += bias * log2e;
+                            s2[j] += bias * log2e;
                         }
                     } else {
-                        se[j] = -1e30f;
+                        s2[j] = -1e30f;
                     }
                 }
-                stile[ik].thread_elements() = se;
+                se[ik] = float2(s2[0], s2[1]);
             }
-            mnew = max(mnew, max(se[0], se[1]));
+            mnew = max(mnew, max(se[ik].x, se[ik].y));
         }
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(1)));
         mnew = max(mnew, simd_shuffle_xor(mnew, ushort(8)));
 
         float psum = 0.0f;
-        for (uint ik = 0u; ik < 4u; ik++) {
-            const auto se = stile[ik].thread_elements();
-            const float x0 = (isUnmasked || se[0] > -1e29f) ? fast::exp2(se[0] - mnew) : 0.0f;
-            const float x1 = (isUnmasked || se[1] > -1e29f) ? fast::exp2(se[1] - mnew) : 0.0f;
-            psum += x0 + x1;
-            auto pe = pt[ik].thread_elements();
-            pe[0] = half(x0); pe[1] = half(x1);
-            pt[ik].thread_elements() = pe;
-        }
+        simdgroup_half8x8 pt0, pt1, pt2, pt3;
+        qw_sr_mma_softmax_tile(se[0], mnew, isUnmasked, psum, pt0);
+        qw_sr_mma_softmax_tile(se[1], mnew, isUnmasked, psum, pt1);
+        qw_sr_mma_softmax_tile(se[2], mnew, isUnmasked, psum, pt2);
+        qw_sr_mma_softmax_tile(se[3], mnew, isUnmasked, psum, pt3);
         psum += simd_shuffle_xor(psum, ushort(1));
         psum += simd_shuffle_xor(psum, ushort(8));
 
         const bool grew = (mnew > mrow);
-        const float corr = (grew && mrow > -1e29f) ? fast::exp2(mrow - mnew) : (grew ? 0.0f : 1.0f);
+        const bool scalePrev = grew && (mrow > -1e29f);
+        const float corr = scalePrev ? fast::exp2(mrow - mnew) : (grew ? 0.0f : 1.0f);
         lrow = lrow * corr + psum;
-        if (grew && mrow > -1e29f) {
-            for (uint d = 0u; d < 16u; d++) {
-                auto oe = otile[d].thread_elements();
-                oe[0] *= corr; oe[1] *= corr;
-                otile[d].thread_elements() = oe;
-            }
-        }
         mrow = mnew;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -537,13 +555,7 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint ik = 0u; ik < 4u; ik++) {
-            for (uint d = 0u; d < 16u; d++) {
-                simdgroup_half8x8 vf;
-                simdgroup_load(vf, kvbuf + ik * 8u * QW_SR_MMA_KV_STRIDE + d * 8u, QW_SR_MMA_KV_STRIDE);
-                simdgroup_multiply_accumulate(otile[d], pt[ik], vf, otile[d]);
-            }
-        }
+        qw_sr_mma_pv(otile, pt0, pt1, pt2, pt3, kvbuf, scalePrev, corr);
     }
 
     qw_sr_mma_epilogue(otile, lrow, gateBF16, outBF16, p, rowBase, head, rl, cl);

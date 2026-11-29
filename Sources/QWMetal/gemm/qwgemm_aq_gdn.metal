@@ -208,7 +208,7 @@ static inline void qwg_gemv_aq_gdn_inproj_body(device const char* blocks,
                      uint tptg [[threads_per_threadgroup]]) {           \
         if ((N & 0x40000000u) != 0u) {                                 \
             const uint mRows = (N >> 24u) & 0x3Fu;                     \
-            if (mRows >= 2u) {                                         \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                    \
                 qwg_gemv_aq_gdn_inproj_rows4_m_body<BITS, GROUP>(      \
                     blocks, x, N & 0x00FFFFFFu, K, y16, aLog, dtBias,  \
                     betas, mRows, tg, ti, tptg);                       \

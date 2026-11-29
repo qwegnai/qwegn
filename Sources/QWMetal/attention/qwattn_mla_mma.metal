@@ -12,6 +12,37 @@ using namespace metal;
 static inline uint qw_mla_row(uint l) { return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u); }
 static inline uint qw_mla_col(uint l) { return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u; }
 
+static inline __attribute__((always_inline)) void qw_mla_mma_pv_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
+    threadgroup half* ks, uint ksStride, uint sg, float corr
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        const uint col = sg * 128u + b * 8u;
+        simdgroup_half8x8 kf0, kf1;
+        simdgroup_load(kf0, ks + col, ksStride);
+        simdgroup_load(kf1, ks + 8u * ksStride + col, ksStride);
+        auto e = oacc[b].thread_elements();
+        e[0] *= corr; e[1] *= corr;
+        oacc[b].thread_elements() = e;
+        simdgroup_multiply_accumulate(oacc[b], pf0, kf0, oacc[b]);
+        simdgroup_multiply_accumulate(oacc[b], pf1, kf1, oacc[b]);
+    }
+}
+
+static inline __attribute__((always_inline)) void qw_mla_mma_store_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    device half* dst, uint sg, uint cl, float inv
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        auto e = oacc[b].thread_elements();
+        const uint col = sg * 128u + b * 8u + cl;
+        *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
+    }
+}
+
 // 4b. Absorbed query projection on simdgroup MMA for HQ4_G32, SHVQ, and AQ/HQ (nope 256, rank 512).
 // Grid: (qHeads, (T + 31) / 32, kvLoraRank / 128), Threadgroup: (128, 1, 1).
 #define MLA_ABS_TM 32u
@@ -188,11 +219,11 @@ kernel void qwg_mla_sparse_attn_mma(
     const uint sHb = sg & 1u, sTb = sg >> 1u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_MMA_RANK;
     // O columns owned by this simdgroup: dims sg*128 .. +128 for all MLA_MMA_HG heads.
-    simdgroup_float8x8 oacc[2][16];
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) oacc[a][b] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oacc0[16], oacc1[16];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        oacc0[b] = simdgroup_float8x8(0.0f);
+        oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = 0u; s0 < slots; s0 += MLA_MMA_TK) {
@@ -271,46 +302,26 @@ kernel void qwg_mla_sparse_attn_mma(
         // O = diag(corr) O + P (heads x 16 tokens) * c (16 tokens x 128 dims of this simdgroup).
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
-            simdgroup_half8x8 pf[2][2];
-            #pragma unroll
-            for (uint a = 0u; a < 2u; ++a) {
-                #pragma unroll
-                for (uint k = 0u; k < 2u; ++k)
-                    simdgroup_load(pf[a][k], pbuf + a * 8u * MLA_MMA_TK + k * 8u, MLA_MMA_TK);
-            }
-            #pragma unroll
-            for (uint b = 0u; b < 16u; ++b) {
-                const uint col = sg * 128u + b * 8u;
-                simdgroup_half8x8 kf0, kf1;
-                simdgroup_load(kf0, ks + col, MLA_MMA_KS);
-                simdgroup_load(kf1, ks + 8u * MLA_MMA_KS + col, MLA_MMA_KS);
-                auto e0 = oacc[0][b].thread_elements();
-                e0[0] *= c0; e0[1] *= c0;
-                oacc[0][b].thread_elements() = e0;
-                auto e1 = oacc[1][b].thread_elements();
-                e1[0] *= c1; e1[1] *= c1;
-                oacc[1][b].thread_elements() = e1;
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][0], kf0, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][1], kf1, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][0], kf0, oacc[1][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][1], kf1, oacc[1][b]);
-            }
+            simdgroup_half8x8 pf00, pf01, pf10, pf11;
+            simdgroup_load(pf00, pbuf, MLA_MMA_TK);
+            simdgroup_load(pf01, pbuf + 8u, MLA_MMA_TK);
+            simdgroup_load(pf10, pbuf + 8u * MLA_MMA_TK, MLA_MMA_TK);
+            simdgroup_load(pf11, pbuf + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
+            qw_mla_mma_pv_row8(oacc0, pf00, pf01, ks, MLA_MMA_KS, sg, c0);
+            qw_mla_mma_pv_row8(oacc1, pf10, pf11, ks, MLA_MMA_KS, sg, c1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        const uint h = h0 + a * 8u + rl;
-        const float l = lH[a * 8u + rl];
-        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        device half* dst = uLatOut + ((size_t)t * p.qHeads + h) * MLA_MMA_RANK;
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) {
-            auto e = oacc[a][b].thread_elements();
-            const uint col = sg * 128u + b * 8u + cl;
-            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
-        }
+    {
+        const float l0 = lH[rl];
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        device half* dst0 = uLatOut + ((size_t)t * p.qHeads + h0 + rl) * MLA_MMA_RANK;
+        qw_mla_mma_store_row8(oacc0, dst0, sg, cl, inv0);
+        const float l1 = lH[8u + rl];
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        device half* dst1 = uLatOut + ((size_t)t * p.qHeads + h0 + 8u + rl) * MLA_MMA_RANK;
+        qw_mla_mma_store_row8(oacc1, dst1, sg, cl, inv1);
     }
 }
 
@@ -495,11 +506,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
     const uint sHb = sg & 1u, sTb = sg >> 1u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_MMA_RANK;
     device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + (size_t)(h0 + sHb * 8u) * p.ropeDim;
-    simdgroup_float8x8 oacc[2][16];
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) oacc[a][b] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oacc0[16], oacc1[16];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        oacc0[b] = simdgroup_float8x8(0.0f);
+        oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = 0u; s0 < slots; s0 += MLA_MMA_TK) {
@@ -592,45 +603,25 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
-            simdgroup_half8x8 pf[2][2];
-            #pragma unroll
-            for (uint a = 0u; a < 2u; ++a) {
-                #pragma unroll
-                for (uint k = 0u; k < 2u; ++k)
-                    simdgroup_load(pf[a][k], pbuf + a * 8u * MLA_MMA_TK + k * 8u, MLA_MMA_TK);
-            }
-            #pragma unroll
-            for (uint b = 0u; b < 16u; ++b) {
-                const uint col = sg * 128u + b * 8u;
-                simdgroup_half8x8 kf0, kf1;
-                simdgroup_load(kf0, ks + col, MLA_MMA_KS);
-                simdgroup_load(kf1, ks + 8u * MLA_MMA_KS + col, MLA_MMA_KS);
-                auto e0 = oacc[0][b].thread_elements();
-                e0[0] *= c0; e0[1] *= c0;
-                oacc[0][b].thread_elements() = e0;
-                auto e1 = oacc[1][b].thread_elements();
-                e1[0] *= c1; e1[1] *= c1;
-                oacc[1][b].thread_elements() = e1;
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][0], kf0, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][1], kf1, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][0], kf0, oacc[1][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][1], kf1, oacc[1][b]);
-            }
+            simdgroup_half8x8 pf00, pf01, pf10, pf11;
+            simdgroup_load(pf00, pbuf, MLA_MMA_TK);
+            simdgroup_load(pf01, pbuf + 8u, MLA_MMA_TK);
+            simdgroup_load(pf10, pbuf + 8u * MLA_MMA_TK, MLA_MMA_TK);
+            simdgroup_load(pf11, pbuf + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
+            qw_mla_mma_pv_row8(oacc0, pf00, pf01, ks, MLA_MMA_KS, sg, c0);
+            qw_mla_mma_pv_row8(oacc1, pf10, pf11, ks, MLA_MMA_KS, sg, c1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint a = 0u; a < 2u; ++a) {
-        const uint h = h0 + a * 8u + rl;
-        const float l = lH[a * 8u + rl];
-        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        device half* dst = uLatOut + ((size_t)t * p.qHeads + h) * MLA_MMA_RANK;
-        #pragma unroll
-        for (uint b = 0u; b < 16u; ++b) {
-            auto e = oacc[a][b].thread_elements();
-            const uint col = sg * 128u + b * 8u + cl;
-            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
-        }
+    {
+        const float l0 = lH[rl];
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        device half* dst0 = uLatOut + ((size_t)t * p.qHeads + h0 + rl) * MLA_MMA_RANK;
+        qw_mla_mma_store_row8(oacc0, dst0, sg, cl, inv0);
+        const float l1 = lH[8u + rl];
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        device half* dst1 = uLatOut + ((size_t)t * p.qHeads + h0 + 8u + rl) * MLA_MMA_RANK;
+        qw_mla_mma_store_row8(oacc1, dst1, sg, cl, inv1);
     }
 }

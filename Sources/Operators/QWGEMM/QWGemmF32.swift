@@ -406,8 +406,10 @@ extension QWGemm {
         var r0 = 0
         while r0 < rows {
             let r = min(chunk, rows - r0)
-            let bm = useSmallTile ? (r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64)) : 64
-            let modeBits = useSmallTile ? (r <= 16 ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)) : 0
+            let bm = useNAX
+                ? (useSmallTile ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64)) : 64)
+                : selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
+            let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * weight.k * 2, count: r * weight.k).bind(enc, index: 1)
                 y32.slice(byteOffset: r0 * weight.n * outBytes, count: r * weight.n).bind(enc, index: 3)
@@ -419,12 +421,30 @@ extension QWGemm {
         }
     }
 
+    private static let sgBM64Override: String? = ProcessInfo.processInfo.environment["QW_SG_BM64"]
+
+    /// Selects BM tile height (16, 32, or 64) for M1-M4 simdgroup dense prefill GEMMs.
+    /// Uses BM=64 when the resulting grid keeps >= 2 TGs/core busy (scales cleanly from 10c M3 to 80c M3 Ultra).
+    public static func selectDenseSGBm(rows: Int, nTiles: Int, caps: QWDeviceCaps) -> Int {
+        if rows <= 16 { return 16 }
+        if rows <= 32 { return 32 }
+        if sgBM64Override == "0" { return 32 }
+        let allow64 = (sgBM64Override == "1") || true
+        if allow64 && nTiles * ((rows + 63) / 64) >= max(1, caps.gpuCores) * 2 {
+            return 64
+        }
+        return 32
+    }
+
     /// Row chunk that keeps the f16 activation panel re-read by every column tile resident in the SLC.
-    /// Scales cache budget by GPU tier: 24 MiB (>=25c Max/Ultra), 12 MiB (13..24c Pro), 6 MiB (<13c Base).
+    /// Scales cache budget by GPU tier: 48 MiB (>=56c Ultra), 24 MiB (25..55c Max), 12 MiB (13..24c Pro), 6 MiB (<13c Base).
     public static func naxRowChunk(rows: Int, k: Int, gpuCores: Int = 40) -> Int {
         let budget: Int
         let minChunk: Int
-        if gpuCores >= 25 {
+        if gpuCores >= 56 {
+            budget = 48 << 20
+            minChunk = 1024
+        } else if gpuCores >= 25 {
             budget = 24 << 20
             minChunk = 512
         } else if gpuCores >= 13 {

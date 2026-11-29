@@ -463,7 +463,7 @@ public final class QWHead {
                 throw QWHeadError.badShape("no affine-quantised head kernel for "
                                            + "\(w.view.bits)-bit group \(w.view.groupSize)")
             }
-            enc.setComputePipelineState(try hal.pipeline(name))
+            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: w.view.isSHVQ))
         }
         w.view.blocks.bind(enc, index: 0)
         x.bind(enc, index: 1)

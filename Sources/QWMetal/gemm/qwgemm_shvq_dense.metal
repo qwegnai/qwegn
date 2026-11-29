@@ -269,7 +269,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             const bool twoRows = (N & 0x80000000u) != 0u;                               \
             const uint mRows = (N >> 24u) & 0x1Fu;                                      \
             const uint realN = N & 0x00FFFFFFu;                                         \
-            if (mRows >= 2u && twoRows) {                                              \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u && twoRows) {                          \
                 const uint simdPerTG = max(1u, tptg >> 5u);                             \
                 const uint row0 = (tg * simdPerTG + (ti >> 5u)) * 2u;                   \
                 if (row0 < realN) {                                                     \
@@ -282,7 +282,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
                             blocks, x, y16, row0, realN, K, mRows, ti & 31u, tgLut);    \
                     }                                                                   \
                 }                                                                       \
-            } else if (mRows >= 2u) {                                                   \
+            } else if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                              \
                 const uint simdPerTG = max(1u, tptg >> 5u);                             \
                 const uint row0 = (tg * simdPerTG + (ti >> 5u)) * 4u;                   \
                 if (row0 < realN) {                                                     \
@@ -361,7 +361,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             tgLut.load(ti, tptg);                                                       \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
-        if ((N & 0x80000000u) != 0u) {                                                  \
+        if (!QW_AQ_SINGLE_ROW && (N & 0x80000000u) != 0u) {                             \
             const uint mRows = (N >> 24u) & 0x3Fu;                                      \
             const uint realN = N & 0x00FFFFFFu;                                         \
             const uint row0 = (tg * simdPerTG + simdId) * 4u;                           \
@@ -468,7 +468,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             const uint mRows = (N >> 24u) & 0x1Fu;                                      \
             const uint realN = N & 0x00FFFFFFu;                                         \
             const uint row0 = (tg * QW_SHVQ_HEAD_C + sg) * 4u;                          \
-            if (mRows >= 2u) {                                                          \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                                     \
                 qwg_head_gemv_shvq_argmax_m_body<BITS, GROUP, 8u>(                      \
                     blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,              \
                     skipY, tgLut, sh, sl, keysHi, keysLo);                              \

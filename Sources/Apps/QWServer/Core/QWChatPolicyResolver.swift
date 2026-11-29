@@ -3,6 +3,7 @@
 
 import Foundation
 import QWCore
+import QWDecision
 import QWEngine
 import QWHead
 import QWToken
@@ -133,6 +134,42 @@ public enum QWChatPolicyResolver {
         default:
             return nil
         }
+    }
+
+    public static func buildAutoEffortRouterPrompt(messages: [ChatMessage]) -> String? {
+        guard let lastUserIdx = messages.lastIndex(where: { $0.role.lowercased() == "user" }) else {
+            return nil
+        }
+        let latestUser = messages[lastUserIdx].extractTextContent().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !latestUser.isEmpty else { return nil }
+        let priorTurns = messages[..<lastUserIdx].compactMap { msg -> String? in
+            let role = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard role != "system" else { return nil }
+            let snippet = msg.extractTextContent().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !snippet.isEmpty else { return nil }
+            return "\(role): \(String(snippet.prefix(240)))"
+        }
+        if latestUser.count < 160, !priorTurns.isEmpty {
+            let tail = priorTurns.suffix(2).joined(separator: "\n")
+            return String("Prior context:\n\(tail)\n\nCurrent request:\n\(latestUser)".prefix(1200))
+        }
+        return String(latestUser.prefix(1200))
+    }
+
+    public static func resolveAutoDecisionRoute(
+        from routeRes: QWRouteTurnResult,
+        confidenceThreshold: Double = 0.70,
+        costlyRiskThreshold: Double = 0.70
+    ) -> (effort: String, headerValue: String, reason: String, applyEffort: Bool) {
+        let confStr = String(format: "%.2f", routeRes.confidence)
+        let effort = routeRes.recommendedEffort
+        if routeRes.stickyGuardApplied {
+            return (effort, "sticky->\(effort) (\(confStr))", "sticky", false)
+        }
+        if routeRes.confidence < confidenceThreshold && routeRes.costlyRisk < costlyRiskThreshold {
+            return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr), fallback)", "fallback", true)
+        }
+        return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr))", "override", true)
     }
 
     public static func normalizeReasoningEffort(_ raw: String?, fallback: String = "xhigh") -> String {

@@ -287,7 +287,7 @@ extension QWHead {
                       keysLo.shape.elementCount >= M * stage1Slots else {
                     throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
                 }
-                let pso = try hal.pipeline(name)
+                let pso = try hal.pipeline(name, aqSingleRow: view.isSHVQ && M == 1)
                 enc.setComputePipelineState(pso)
                 view.blocks.bind(enc, index: 0)
                 tokens.bind(enc, index: 3)

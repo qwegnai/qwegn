@@ -130,6 +130,11 @@ extension QWEngineLifecycleActor {
         QWWorkspacePolicyRegistry.shared.setAllowedRoots(roots, for: self)
     }
 
+    /// Configures persisted settings-backed allowed workspace roots without overwriting CLI roots.
+    nonisolated public func configureSettingsWorkspaceRoots(_ roots: [String]) {
+        QWWorkspacePolicyRegistry.shared.setSettingsRoots(roots, for: self)
+    }
+
     nonisolated func effectiveAllowedWorkspaceRoots(override: [String] = []) -> [String] {
         QWWorkspacePolicyRegistry.shared.allowedRoots(for: self) + override
     }

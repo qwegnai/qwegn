@@ -742,3 +742,49 @@ function openSmokeProbeInChat() {
   if (typeof switchTab === "function") switchTab("chat");
   notifyChat("Opened Smoke Probe conversation in Chat.");
 }
+
+function parseDecisionRouteEffort(route) {
+  const m = /^([a-z0-9_-]+)->([a-z0-9_-]+)(?:\s*\(([^)]+)\))?/i.exec(String(route || "").trim());
+  return m ? { tier: m[1], effort: m[2], confidence: m[3] || "" } : null;
+}
+
+function buildChatRouteBadgeHtml(route) {
+  if (!route) return "";
+  const parsed = parseDecisionRouteEffort(route);
+  const label = parsed ? `Auto · ${parsed.effort}` : route;
+  const title = parsed ? `Decision model advised ${parsed.effort} effort (${route})` : "Auto reasoning effort tier routed by Decision Sidecar";
+  return `<span class="knob-pill mono chat-route-badge" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+}
+
+function syncChatEffortWarning(session) {
+  if (typeof document === "undefined") return;
+  const warnBtn = chatEl("chat-effort-warn");
+  const advisedEl = chatEl("chat-effort-advised");
+  const s = session || getActiveChatSession();
+  const p = (s && s.params) ? s.params : {};
+  const eff = (p.reasoningEffort && p.reasoningEffort !== "inherit")
+    ? p.reasoningEffort
+    : ((typeof loadedSettingsObj !== "undefined" && loadedSettingsObj && loadedSettingsObj.reasoningEffort) ? loadedSettingsObj.reasoningEffort : "");
+  const connected = typeof isConnected !== "undefined" && isConnected;
+  const facts = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.facts : null;
+  const sidecarLoaded = Boolean(connected && facts && facts.decisionSidecarLoaded === true);
+  const showWarn = eff === "auto" && !sidecarLoaded;
+  if (warnBtn) warnBtn.hidden = !showWarn;
+  if (!showWarn) {
+    const tip = chatEl("chat-effort-warn-tip");
+    if (tip && typeof tip.matches === "function" && tip.matches(":popover-open") && typeof tip.hidePopover === "function") {
+      try { tip.hidePopover(); } catch (_) {}
+    }
+  }
+  if (advisedEl) {
+    let lastRoute = "";
+    const msgs = s && Array.isArray(s.messages) ? s.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      if (msgs[i] && msgs[i].role === "assistant" && msgs[i].decisionRoute) { lastRoute = msgs[i].decisionRoute; break; }
+    }
+    const parsed = (eff === "auto" && sidecarLoaded && lastRoute) ? parseDecisionRouteEffort(lastRoute) : null;
+    advisedEl.hidden = !parsed;
+    advisedEl.textContent = parsed ? `→ ${parsed.effort}` : "";
+    advisedEl.title = parsed ? `Decision model advised ${parsed.effort} effort (${lastRoute})` : "";
+  }
+}

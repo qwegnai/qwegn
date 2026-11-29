@@ -29,6 +29,7 @@ final class QWChatStreamingUXTests: XCTestCase {
             setAttribute: function(k, v) { this[k] = v; },
             getAttribute: function(k) { return this[k] || ""; },
             addEventListener: function(t, fn) { this._listeners[t] = fn; },
+            classList: { add: function() {}, remove: function() {}, toggle: function() {}, contains: function() { return false; } },
             querySelector: function() { return null; }
           };
         }
@@ -240,5 +241,57 @@ final class QWChatStreamingUXTests: XCTestCase {
             let lineCount = try read(rel).components(separatedBy: "\n").count
             XCTAssertLessThanOrEqual(lineCount, 800, "\(rel) exceeded 800 lines")
         }
+    }
+
+    func testComposerEffortWarningReflectsAutoEffortAndDecisionSidecarState() throws {
+        let ctx = try makeJSContextWithDOMStubs()
+        let res = ctx.evaluateScript("""
+        var isConnected = true;
+        var publishedModel = { modelId: "m1", facts: { decisionSidecarLoaded: false } };
+        var loadedSettingsObj = { reasoningEffort: "high" };
+        (() => {
+          const session = createBlankChatSession("Effort UX", "server-default", "");
+          session.messages.push({ id: "a1", role: "assistant", content: "ok", decisionRoute: "hard->xhigh (0.94)" });
+          chatState.sessions = [session];
+          chatState.activeSessionId = session.id;
+
+          updateChatParam("reasoningEffort", "auto", "string");
+          const warnAutoUnloaded = document.getElementById("chat-effort-warn").hidden;
+          const advisedWhenUnloaded = document.getElementById("chat-effort-advised").hidden;
+
+          publishedModel.facts.decisionSidecarLoaded = true;
+          syncChatHeaderWithDashboard();
+          const warnAutoLoaded = document.getElementById("chat-effort-warn").hidden;
+          const advisedEl = document.getElementById("chat-effort-advised");
+          const advisedShown = !advisedEl.hidden;
+          const advisedText = advisedEl.textContent;
+          const badgeHtml = buildChatRouteBadgeHtml("hard->xhigh (0.94)");
+
+          publishedModel.facts.decisionSidecarLoaded = false;
+          updateChatParam("reasoningEffort", "high", "string");
+          const warnHighUnloaded = document.getElementById("chat-effort-warn").hidden;
+          const advisedAfterHigh = document.getElementById("chat-effort-advised").hidden;
+
+          loadedSettingsObj.reasoningEffort = "auto";
+          updateChatParam("reasoningEffort", "inherit", "string");
+          const warnInheritAutoUnloaded = document.getElementById("chat-effort-warn").hidden;
+
+          return {
+            warnAutoUnloaded, advisedWhenUnloaded, warnAutoLoaded,
+            advisedShown, advisedText, badgeHtml,
+            warnHighUnloaded, advisedAfterHigh, warnInheritAutoUnloaded
+          };
+        })()
+        """)?.toDictionary()
+
+        XCTAssertEqual(res?["warnAutoUnloaded"] as? Bool, false)
+        XCTAssertEqual(res?["advisedWhenUnloaded"] as? Bool, true)
+        XCTAssertEqual(res?["warnAutoLoaded"] as? Bool, true)
+        XCTAssertEqual(res?["advisedShown"] as? Bool, true)
+        XCTAssertEqual(res?["advisedText"] as? String, "→ xhigh")
+        XCTAssertTrue((res?["badgeHtml"] as? String ?? "").contains("Auto · xhigh"))
+        XCTAssertEqual(res?["warnHighUnloaded"] as? Bool, true)
+        XCTAssertEqual(res?["advisedAfterHigh"] as? Bool, true)
+        XCTAssertEqual(res?["warnInheritAutoUnloaded"] as? Bool, false)
     }
 }

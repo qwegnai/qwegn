@@ -85,4 +85,31 @@ final class QWModernWebPlatformParityTests: XCTestCase {
             XCTAssertTrue(actionsJS.contains(jsTok), "js/actions.js missing '\(jsTok)'")
         }
     }
+
+    func testComposerEffortControlAndInterestTooltipStandards() throws {
+        let html = try Self.readResource("controlbar.html")
+        let panelsCSS = try Self.readResource("css/panels.css")
+        let actionsJS = try Self.readResource("js/actions.js")
+
+        XCTAssertEqual(html.components(separatedBy: "id=\"chat-param-effort\"").count - 1, 1)
+        let composerRange = try XCTUnwrap(html.range(of: "<div class=\"chat-composer-right\">"))
+        let composerTail = String(html[composerRange.lowerBound...])
+        for tok in [
+            "id=\"chat-param-effort\"",
+            "id=\"chat-effort-warn\"",
+            "interestfor=\"chat-effort-warn-tip\"",
+            "popovertarget=\"chat-effort-warn-tip\"",
+            "popovertargetaction=\"show\"",
+            "id=\"chat-effort-warn-tip\"",
+            "popover=\"hint\"",
+            "Decision model must be loaded",
+        ] {
+            XCTAssertTrue(composerTail.contains(tok), ".chat-composer-right missing '\(tok)'")
+        }
+
+        XCTAssertTrue(panelsCSS.contains("@supports (position-area: block-start)"))
+        XCTAssertTrue(panelsCSS.contains("position-try-fallbacks"))
+        XCTAssertTrue(actionsJS.contains("beforetoggle"))
+        XCTAssertTrue(actionsJS.contains("interestForElement"))
+    }
 }

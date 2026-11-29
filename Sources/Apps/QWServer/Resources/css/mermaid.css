@@ -1,0 +1,115 @@
+/* Isolated styles for offline Mermaid SVG diagram cards in WebUI Chat & Smoke Probe */
+
+.probe-markdown .md-mermaid-card {
+  margin: 10px 0;
+  border-radius: var(--radius-sm);
+  background: #0b0f16;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.probe-markdown .md-mermaid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.probe-markdown .md-mermaid-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.probe-markdown .md-mermaid-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--cool);
+  background: rgba(86, 212, 255, 0.10);
+  border: 1px solid rgba(86, 212, 255, 0.22);
+}
+
+.probe-markdown .md-mermaid-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.md-mermaid-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ink-secondary);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.md-mermaid-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.md-mermaid-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.md-mermaid-btn.is-active {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: var(--accent-soft);
+}
+
+.probe-markdown .md-mermaid-viewport {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  padding: 14px 12px;
+  background: radial-gradient(circle at top right, rgba(56, 139, 253, 0.05), transparent 48%), #0b0f16;
+}
+
+.probe-markdown .md-mermaid-svg-wrap {
+  display: inline-block;
+  min-width: 100%;
+  text-align: center;
+}
+
+.probe-markdown .md-mermaid-svg-wrap svg.qwg-mmd-svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
+.probe-markdown .md-mermaid-source pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #e6edf3;
+  background: #070a0f;
+}
+
+.probe-markdown .md-mermaid-streaming .md-code-lang span {
+  color: var(--cool);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md-mermaid-btn { transition: none; }
+}

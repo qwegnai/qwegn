@@ -52,18 +52,22 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
     const bool groupTop2 = (normTopK & (1u << 24u)) != 0u;
     const uint logitStride = splitFeature ? (2u * E) : E;
     const uint JN = min((E + 31u) >> 5u, 32u);
-    float lv[32], ex[32], p[32];
-    bool validScore[32];
+    threadgroup float tgP[1024];
+    threadgroup float tgEx[1024];
+    threadgroup float tgGScores[64];
+    threadgroup float tgWsel[32];
+    uint validMask = 0u;
     float mx = -3.4e38f;
     bool hasFiniteLogit = false;
-    for (uint j = 0u; j < JN; j++) {
-        const uint id = lane + 32u * j;
-        if (id < E) {
-            const float v = logits[(size_t)t * logitStride + id];
-            lv[j] = v;
-            if (qw_is_finite_bits(v)) {
-                mx = hasFiniteLogit ? max(mx, v) : v;
-                hasFiniteLogit = true;
+    if (!useSigmoid) {
+        for (uint j = 0u; j < JN; j++) {
+            const uint id = lane + 32u * j;
+            if (id < E) {
+                const float v = logits[(size_t)t * logitStride + id];
+                if (qw_is_finite_bits(v)) {
+                    mx = hasFiniteLogit ? max(mx, v) : v;
+                    hasFiniteLogit = true;
+                }
             }
         }
     }
@@ -71,19 +75,20 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
             if (id < E) {
-                float s = 1.0f / (1.0f + exp(-lv[j]));
+                const float lv = logits[(size_t)t * logitStride + id];
+                float s = 1.0f / (1.0f + exp(-lv));
                 bool sfOk = true;
                 if (splitFeature) {
                     const float lv1 = logits[(size_t)t * logitStride + E + id];
                     s += 1.0f / (1.0f + exp(-lv1));
                     sfOk = qw_is_finite_bits(lv1);
                 }
-                ex[j] = s;
+                tgEx[id] = s;
                 const float score = hasBias ? (s + bias[id]) : s;
-                p[j] = score;
-                validScore[j] = qw_is_finite_bits(lv[j]) && sfOk && qw_is_finite_bits(s) && qw_is_finite_bits(score);
-            } else {
-                validScore[j] = false;
+                tgP[id] = score;
+                if (qw_is_finite_bits(lv) && sfOk && qw_is_finite_bits(s) && qw_is_finite_bits(score)) {
+                    validMask |= (1u << j);
+                }
             }
         }
     } else {
@@ -92,29 +97,34 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
         float total = 0.0f;
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
-            const float e = (id < E && qw_is_finite_bits(lv[j])) ? exp(lv[j] - maxLogit) : 0.0f;
-            ex[j] = e;
+            const float lv = (id < E) ? logits[(size_t)t * logitStride + id] : 0.0f;
+            const bool fin = (id < E) && qw_is_finite_bits(lv);
+            const float e = fin ? exp(lv - maxLogit) : 0.0f;
+            if (id < E) tgEx[id] = e;
+            if (fin) validMask |= (1u << j);
             total += simd_sum(e);
         }
+        if (total <= 0.0f) validMask = 0u;
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
-            const bool ok = (id < E) && qw_is_finite_bits(lv[j]) && (total > 0.0f);
-            p[j] = ok ? (ex[j] / total) : -1e30f;
-            validScore[j] = ok;
+            if (id < E) {
+                const bool ok = (validMask & (1u << j)) != 0u;
+                tgP[id] = ok ? (tgEx[id] / total) : -1e30f;
+            }
         }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     if (nGroup > 1u && topkGroup > 0u && topkGroup < nGroup && nGroup <= 64u && (E % nGroup) == 0u) {
         const uint epg = E / nGroup;
-        float gScores[64];
-        bool gHas[64];
+        uint gHasLo = 0u, gHasHi = 0u;
         for (uint g = 0u; g < nGroup; ++g) {
             float m1 = -3.4e38f, m2 = -3.4e38f;
             uint i1 = 0xFFFFFFFFu;
             bool has1 = false, has2 = false;
             for (uint j = 0u; j < JN; ++j) {
                 const uint id = lane + 32u * j;
-                if (id < E && (id / epg) == g && validScore[j]) {
-                    const float v = p[j];
+                if (id < E && (id / epg) == g && ((validMask & (1u << j)) != 0u)) {
+                    const float v = tgP[id];
                     if (!has1 || v > m1) {
                         if (has1) { m2 = m1; has2 = true; }
                         m1 = v; i1 = id; has1 = true;
@@ -137,48 +147,58 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
                 } else {
                     score = gMax1;
                 }
+                if (g < 32u) gHasLo |= (1u << g); else gHasHi |= (1u << (g - 32u));
             }
-            gScores[g] = score;
-            gHas[g] = any1;
+            if (lane == 0u) tgGScores[g] = score;
         }
-        uint winMask[2] = {0u, 0u};
-        bool gTaken[64];
-        for (uint g = 0u; g < nGroup; ++g) gTaken[g] = false;
-        for (uint r = 0u; r < topkGroup; ++r) {
-            int bestG = -1;
-            float bestS = -3.4e38f;
-            for (uint g = 0u; g < nGroup; ++g) {
-                if (!gTaken[g] && gHas[g] && (bestG < 0 || gScores[g] > bestS)) {
-                    bestS = gScores[g];
-                    bestG = int(g);
+        uint winLo = 0u, winHi = 0u;
+        if (lane == 0u) {
+            uint gTakenLo = 0u, gTakenHi = 0u;
+            for (uint r = 0u; r < topkGroup; ++r) {
+                int bestG = -1;
+                float bestS = -3.4e38f;
+                for (uint g = 0u; g < nGroup; ++g) {
+                    const uint bit = 1u << (g & 31u);
+                    const bool hasG = (g < 32u) ? ((gHasLo & bit) != 0u) : ((gHasHi & bit) != 0u);
+                    const bool takenG = (g < 32u) ? ((gTakenLo & bit) != 0u) : ((gTakenHi & bit) != 0u);
+                    if (!takenG && hasG && (bestG < 0 || tgGScores[g] > bestS)) {
+                        bestS = tgGScores[g];
+                        bestG = int(g);
+                    }
+                }
+                if (bestG >= 0) {
+                    const uint bg = uint(bestG);
+                    const uint bit = 1u << (bg & 31u);
+                    if (bg < 32u) { gTakenLo |= bit; winLo |= bit; }
+                    else { gTakenHi |= bit; winHi |= bit; }
                 }
             }
-            if (bestG >= 0) {
-                gTaken[uint(bestG)] = true;
-                winMask[uint(bestG) >> 5u] |= (1u << (uint(bestG) & 31u));
-            }
         }
+        winLo = simd_broadcast(winLo, 0);
+        winHi = simd_broadcast(winHi, 0);
         for (uint j = 0u; j < JN; ++j) {
             const uint id = lane + 32u * j;
             if (id < E) {
                 const uint g = id / epg;
-                if ((winMask[g >> 5u] & (1u << (g & 31u))) == 0u) validScore[j] = false;
+                const uint bit = 1u << (g & 31u);
+                const bool won = (g < 32u) ? ((winLo & bit) != 0u) : ((winHi & bit) != 0u);
+                if (!won) validMask &= ~(1u << j);
             }
         }
     }
-    bool taken[32];
-    for (uint j = 0u; j < 32u; j++) taken[j] = false;
-    float wsel[32];
+    uint takenMask = 0u;
     uint activeMask = 0u;
     for (uint r = 0u; r < K; r++) {
         float bv = -3.4e38f;
         uint bi = 0xFFFFFFFFu;
         bool hasCand = false;
+        const uint availMask = validMask & ~takenMask;
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
-            if (id < E && !taken[j] && validScore[j]) {
-                if (!hasCand || p[j] > bv || (p[j] == bv && id < bi)) {
-                    bv = p[j];
+            if (id < E && ((availMask & (1u << j)) != 0u)) {
+                const float pv = tgP[id];
+                if (!hasCand || pv > bv || (pv == bv && id < bi)) {
+                    bv = pv;
                     bi = id;
                     hasCand = true;
                 }
@@ -189,14 +209,9 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
         const uint w = anyCand ? simd_min((hasCand && bv == vMax) ? bi : 0xFFFFFFFFu) : 0xFFFFFFFFu;
         if (w < E && (w & 31u) == lane) {
             const uint wj = w >> 5u;
-            if (wj < 32u) taken[wj] = true;
+            if (wj < 32u) takenMask |= (1u << wj);
         }
-        const uint wj = (w < E) ? (w >> 5u) : 0u;
-        float own = 0.0f;
-        if (w < E) {
-            for (uint j = 0u; j < JN; j++) if (wj == j) own = useSigmoid ? ex[j] : p[j];
-        }
-        const float pw = (w < E) ? simd_broadcast(own, ushort(w & 31u)) : 0.0f;
+        const float pw = (w < E) ? (useSigmoid ? tgEx[w] : tgP[w]) : 0.0f;
         if (lane == 0u) {
             const size_t slot = (size_t)t * K + r;
             if (w < E) {
@@ -207,10 +222,10 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
                 } else {
                     idx[slot] = int(w);
                 }
-                wsel[r] = pw;
+                tgWsel[r] = pw;
             } else {
                 idx[slot] = -1;
-                wsel[r] = 0.0f;
+                tgWsel[r] = 0.0f;
             }
         }
     }
@@ -218,14 +233,14 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
         const float rScale = (QW_FC_ROUTED_SCALE > 0.0f) ? QW_FC_ROUTED_SCALE : 1.0f;
         float acc = 0.0f;
         if (doNorm) {
-            for (uint r = 0u; r < K; r++) acc += wsel[r];
+            for (uint r = 0u; r < K; r++) acc += tgWsel[r];
             if (useSigmoid) acc += 1e-20f;
         }
         for (uint r = 0u; r < K; r++) {
             const size_t slot = (size_t)t * K + r;
             const int rawId = idx[slot];
             const float scale = (hasScaleParam && rawId >= 0) ? scaleParam[uint(rawId) & 0xFFFFu] : rScale;
-            const float normW = doNorm ? ((acc > 0.0f) ? (wsel[r] / acc) : 0.0f) : wsel[r];
+            const float normW = doNorm ? ((acc > 0.0f) ? (tgWsel[r] / acc) : 0.0f) : tgWsel[r];
             wts[slot] = normW * scale;
         }
         if (numGroups > 0u) {

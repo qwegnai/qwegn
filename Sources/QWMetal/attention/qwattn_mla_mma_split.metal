@@ -21,6 +21,37 @@ static inline uint qw_mla_split_col(uint l) {
     return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u;
 }
 
+static inline __attribute__((always_inline)) void qw_mla_split_pv_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
+    threadgroup half* ks, uint ksStride, uint sg, float corr
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        const uint col = sg * 128u + b * 8u;
+        simdgroup_half8x8 kf0, kf1;
+        simdgroup_load(kf0, ks + col, ksStride);
+        simdgroup_load(kf1, ks + 8u * ksStride + col, ksStride);
+        auto e = oacc[b].thread_elements();
+        e[0] *= corr; e[1] *= corr;
+        oacc[b].thread_elements() = e;
+        simdgroup_multiply_accumulate(oacc[b], pf0, kf0, oacc[b]);
+        simdgroup_multiply_accumulate(oacc[b], pf1, kf1, oacc[b]);
+    }
+}
+
+static inline __attribute__((always_inline)) void qw_mla_split_store_row8(
+    thread simdgroup_float8x8 (&oacc)[16],
+    device half* dst, uint sg, uint cl, float inv
+) {
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        const auto e = oacc[b].thread_elements();
+        const uint col = sg * 128u + b * 8u + cl;
+        *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
+    }
+}
+
 // Grid: (T, qHeads / 16, nSplit), Threadgroup: (128, 1, 1).
 kernel void qwg_mla_sparse_attn_mma_split(
     device const half*           qAbs      [[buffer(0)]],
@@ -80,9 +111,11 @@ kernel void qwg_mla_sparse_attn_mma_split(
     const uint sHb = sg & 1u, sTb = sg >> 1u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_SPLIT_RANK;
 
-    simdgroup_float8x8 oacc[2][16];
-    for (uint a = 0u; a < 2u; ++a) {
-        for (uint b = 0u; b < 16u; ++b) oacc[a][b] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oacc0[16], oacc1[16];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        oacc0[b] = simdgroup_float8x8(0.0f);
+        oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = sBegin; s0 < sEnd; s0 += MLA_SPLIT_TK) {
@@ -154,44 +187,28 @@ kernel void qwg_mla_sparse_attn_mma_split(
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
-            simdgroup_half8x8 pf[2][2];
-            for (uint a = 0u; a < 2u; ++a) {
-                for (uint k = 0u; k < 2u; ++k) {
-                    simdgroup_load(pf[a][k], pbuf + a * 8u * MLA_SPLIT_TK + k * 8u, MLA_SPLIT_TK);
-                }
-            }
-            for (uint b = 0u; b < 16u; ++b) {
-                const uint col = sg * 128u + b * 8u;
-                simdgroup_half8x8 kf0, kf1;
-                simdgroup_load(kf0, ks + col, MLA_SPLIT_KS);
-                simdgroup_load(kf1, ks + 8u * MLA_SPLIT_KS + col, MLA_SPLIT_KS);
-                auto e0 = oacc[0][b].thread_elements();
-                e0[0] *= c0; e0[1] *= c0;
-                oacc[0][b].thread_elements() = e0;
-                auto e1 = oacc[1][b].thread_elements();
-                e1[0] *= c1; e1[1] *= c1;
-                oacc[1][b].thread_elements() = e1;
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][0], kf0, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][1], kf1, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][0], kf0, oacc[1][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][1], kf1, oacc[1][b]);
-            }
+            simdgroup_half8x8 pf00, pf01, pf10, pf11;
+            simdgroup_load(pf00, pbuf, MLA_SPLIT_TK);
+            simdgroup_load(pf01, pbuf + 8u, MLA_SPLIT_TK);
+            simdgroup_load(pf10, pbuf + 8u * MLA_SPLIT_TK, MLA_SPLIT_TK);
+            simdgroup_load(pf11, pbuf + 8u * MLA_SPLIT_TK + 8u, MLA_SPLIT_TK);
+            qw_mla_split_pv_row8(oacc0, pf00, pf01, ks, MLA_SPLIT_KS, sg, c0);
+            qw_mla_split_pv_row8(oacc1, pf10, pf11, ks, MLA_SPLIT_KS, sg, c1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const size_t mlBase = ((size_t)t * nSplit + z) * p.qHeads;
     if (tid < MLA_SPLIT_HG) partML[mlBase + h0 + tid] = float2(mH[tid], lH[tid]);
-    for (uint a = 0u; a < 2u; ++a) {
-        const uint h = h0 + a * 8u + rl;
-        const float l = lH[a * 8u + rl];
-        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        device half* dst = partO + (mlBase + h) * MLA_SPLIT_RANK;
-        for (uint b = 0u; b < 16u; ++b) {
-            const auto e = oacc[a][b].thread_elements();
-            const uint col = sg * 128u + b * 8u + cl;
-            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
-        }
+    {
+        const float l0 = lH[rl];
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        device half* dst0 = partO + (mlBase + h0 + rl) * MLA_SPLIT_RANK;
+        qw_mla_split_store_row8(oacc0, dst0, sg, cl, inv0);
+        const float l1 = lH[8u + rl];
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        device half* dst1 = partO + (mlBase + h0 + 8u + rl) * MLA_SPLIT_RANK;
+        qw_mla_split_store_row8(oacc1, dst1, sg, cl, inv1);
     }
 }
 
@@ -267,9 +284,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
     device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset
                                    + (size_t)(h0 + sHb * 8u) * p.ropeDim;
 
-    simdgroup_float8x8 oacc[2][16];
-    for (uint a = 0u; a < 2u; ++a) {
-        for (uint b = 0u; b < 16u; ++b) oacc[a][b] = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 oacc0[16], oacc1[16];
+    #pragma clang loop unroll(full)
+    for (uint b = 0u; b < 16u; ++b) {
+        oacc0[b] = simdgroup_float8x8(0.0f);
+        oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = sBegin; s0 < sEnd; s0 += MLA_SPLIT_TK) {
@@ -364,43 +383,27 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
-            simdgroup_half8x8 pf[2][2];
-            for (uint a = 0u; a < 2u; ++a) {
-                for (uint k = 0u; k < 2u; ++k) {
-                    simdgroup_load(pf[a][k], pbuf + a * 8u * MLA_SPLIT_TK + k * 8u, MLA_SPLIT_TK);
-                }
-            }
-            for (uint b = 0u; b < 16u; ++b) {
-                const uint col = sg * 128u + b * 8u;
-                simdgroup_half8x8 kf0, kf1;
-                simdgroup_load(kf0, ks + col, MLA_SPLIT_KS);
-                simdgroup_load(kf1, ks + 8u * MLA_SPLIT_KS + col, MLA_SPLIT_KS);
-                auto e0 = oacc[0][b].thread_elements();
-                e0[0] *= c0; e0[1] *= c0;
-                oacc[0][b].thread_elements() = e0;
-                auto e1 = oacc[1][b].thread_elements();
-                e1[0] *= c1; e1[1] *= c1;
-                oacc[1][b].thread_elements() = e1;
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][0], kf0, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[0][b], pf[0][1], kf1, oacc[0][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][0], kf0, oacc[1][b]);
-                simdgroup_multiply_accumulate(oacc[1][b], pf[1][1], kf1, oacc[1][b]);
-            }
+            simdgroup_half8x8 pf00, pf01, pf10, pf11;
+            simdgroup_load(pf00, pbuf, MLA_SPLIT_TK);
+            simdgroup_load(pf01, pbuf + 8u, MLA_SPLIT_TK);
+            simdgroup_load(pf10, pbuf + 8u * MLA_SPLIT_TK, MLA_SPLIT_TK);
+            simdgroup_load(pf11, pbuf + 8u * MLA_SPLIT_TK + 8u, MLA_SPLIT_TK);
+            qw_mla_split_pv_row8(oacc0, pf00, pf01, ks, MLA_SPLIT_KS, sg, c0);
+            qw_mla_split_pv_row8(oacc1, pf10, pf11, ks, MLA_SPLIT_KS, sg, c1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const size_t mlBase = ((size_t)t * nSplit + z) * p.qHeads;
     if (tid < MLA_SPLIT_HG) partML[mlBase + h0 + tid] = float2(mH[tid], lH[tid]);
-    for (uint a = 0u; a < 2u; ++a) {
-        const uint h = h0 + a * 8u + rl;
-        const float l = lH[a * 8u + rl];
-        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        device half* dst = partO + (mlBase + h) * MLA_SPLIT_RANK;
-        for (uint b = 0u; b < 16u; ++b) {
-            const auto e = oacc[a][b].thread_elements();
-            const uint col = sg * 128u + b * 8u + cl;
-            *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
-        }
+    {
+        const float l0 = lH[rl];
+        const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        device half* dst0 = partO + (mlBase + h0 + rl) * MLA_SPLIT_RANK;
+        qw_mla_split_store_row8(oacc0, dst0, sg, cl, inv0);
+        const float l1 = lH[8u + rl];
+        const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        device half* dst1 = partO + (mlBase + h0 + 8u + rl) * MLA_SPLIT_RANK;
+        qw_mla_split_store_row8(oacc1, dst1, sg, cl, inv1);
     }
 }

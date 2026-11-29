@@ -273,7 +273,7 @@ public enum QWGemmAQ {
         guard n < (rows > 1 ? (1 << 24) : (1 << 30)) else {
             throw QWGemmError.badWeights("a bank of \(n) rows does not fit row-count flags")
         }
-        let pso = try hal.pipeline(name)
+        let pso = try hal.pipeline(name, aqSingleRow: rows == 1)
         enc.setComputePipelineState(pso)
         blocks.bind(enc, index: 0)
         var k32 = UInt32(k)
@@ -339,7 +339,7 @@ public enum QWGemmAQ {
         guard y16.shape.elementCount >= rows * n else {
             throw QWGemmError.badWeights("output holds \(y16.shape.elementCount), \(rows * n) needed")
         }
-        let pso = try hal.pipeline(name)
+        let pso = try hal.pipeline(name, aqSingleRow: rows == 1)
         let psoM4 = (isSHVQ && rows >= 2) ? decodeM4KernelName(bits: bits, group: group, isSHVQ: true)
             .flatMap { try? hal.pipeline($0) } : nil
         var activeIsM4: Bool? = nil
@@ -415,7 +415,7 @@ public enum QWGemmAQ {
         guard yBF16.shape.dtype == .bf16, yBF16.shape.elementCount >= rows * n else {
             throw QWGemmError.badWeights("output must be bf16 with >= \(rows * n) elements")
         }
-        let pso = try hal.pipeline(name)
+        let pso = try hal.pipeline(name, aqSingleRow: rows == 1)
         let psoM4 = (rows >= 2) ? decodeM4KernelName(bits: bits, group: group, isSHVQ: true)
             .flatMap { try? hal.pipeline($0) } : nil
         var activeIsM4: Bool? = nil
@@ -490,7 +490,7 @@ public enum QWGemmAQ {
         }
         var n32 = UInt32(n) | 0x8000_0000 | (writeLogits ? 0 : 0x4000_0000)
         var k32 = UInt32(k)
-        let pso = try hal.pipeline(name)
+        let pso = try hal.pipeline(name, aqSingleRow: view.isSHVQ)
         enc.setComputePipelineState(pso)
         view.blocks.bind(enc, index: 0)
         x.bind(enc, index: 1)
@@ -598,9 +598,11 @@ extension QWGemm {
         while r0 < rows {
             let r = min(chunk, rows - r0)
             let use64 = useNAX && r <= 16 && (intermediate & 63) == 0
-            let bm = r <= 16 ? 16 : ((r <= 32 || !useNAX) ? 32 : 64)
+            let bm = useNAX
+                ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64))
+                : QWGemm.selectDenseSGBm(rows: r, nTiles: intermediate / 32, caps: hal.caps)
             let bn = use64 ? 64 : 32
-            let modeBits = r <= 16 ? 0x2000_0000 : ((r <= 32 || !useNAX) ? 0x4000_0000 : 0)
+            let modeBits = (use64 || bm == 16) ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
                 out16.slice(byteOffset: r0 * ys * 2, count: r * ys).bind(enc, index: 2)

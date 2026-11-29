@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.46.0-green.svg" alt="Release v0.46.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.47.0-green.svg" alt="Release v0.47.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.46.0:** WebUI `qwegnai` Hugging Face Models Hub with live per-model download progress, parallel capability-scoped model loading (`1.5–2.0 s`), M1–M4 (`Apple7`–`Apple9`) threadgroup dispatch fixes (`#2`) & simdgroup prefill speedups (`+3.1%` to `+9.3%`), `QW_DUMP_PSOS=1` / `QW_TRACE_ACTIVATIONS=1` tracing, standalone `GigaChat4-37B-A4B-DFlash2-QWP_4`, and `npx skills` MCP packaging. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.47.0:** Cross-family Apple Silicon (`M1`–`M6`) performance release featuring double-buffered cross-layer cold MoE prefill prefetch (`2.10×` on M1 Pro 16 GB, `+29–32%` cold on M5 Max) with `1024`-row cold chunks, zero-spill Metal 3.2 MMA prefill attention/MLA/HCA & `qwg_moe_route`, `BM=64` dense SG prefill GEMMs & `rows2` decode tier (`M2/M3 Max` & `UltraFusion`), `16–32 GB` adaptive UMA auto-sizing (`2.4×–2.7×` out-of-the-box cold MoE decode), plus offline WebUI Mermaid diagrams (`12` families), offline syntax highlighting, live `allowedWorkspaceRoots`, and composer Reasoning Effort + Decision Sidecar observability. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -243,7 +243,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.46.0},
+  version = {0.47.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

@@ -215,8 +215,9 @@ final class QWContextCeilingBoundaryTests: XCTestCase {
         XCTAssertTrue(est16k.fits)
 
         // Tight physical memory: fits 4096 but not 4096 + 1024 -> falls back cleanly to 4096.
-        let reserve = Int((Double(QWCapacityBudget.osReserveBytes >> 30) * Double(1 << 30)).rounded())
         let fixedBytes = est4k.weightsBytes + est4k.scratchAndStateBytes
+        let approxPhys = QWCapacityBudget.osReserveBytes + fixedBytes + 4096 * perTokenBytes
+        let reserve = QWCapacityBudget.defaultOSReserveBytes(physicalBytes: approxPhys)
         let tightPhys = reserve + fixedBytes + 4096 * perTokenBytes
         let estTight = DenseModule.estimateContextMemory(
             descriptor: desc, packPath: nil, contextTokens: 4096, kvMode: .f16,

@@ -547,6 +547,30 @@ extension QWHttpServer {
             try QWHttpSecurity.validateSafeLogFileName(newSettings.logFileName)
             newSettings.logDir = resolvedLogDir.path
             newSettings.logFileName = newSettings.logFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var dedupedRoots: [String] = []
+            var seenRoots = Set<String>()
+            for raw in newSettings.allowedWorkspaceRoots {
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty && seenRoots.insert(t).inserted { dedupedRoots.append(t) }
+            }
+            newSettings.allowedWorkspaceRoots = dedupedRoots
+            if newSettings.allowedWorkspaceRoots != oldSettings.allowedWorkspaceRoots {
+                guard Self.isLoopbackClientEndpoint(connection.endpoint) else {
+                    let err = ServerErrorPayload(
+                        message: "Modifying allowedWorkspaceRoots is restricted to local loopback clients (127.0.0.1 / ::1).",
+                        type: "permission_error",
+                        code: 403
+                    )
+                    sendJsonResponse(connection, status: 403, object: err)
+                    return
+                }
+                guard newSettings.allowedWorkspaceRoots.count <= 32 else {
+                    throw QWMetadataValidationError("allowedWorkspaceRoots cannot exceed 32 entries")
+                }
+                for rootEntry in newSettings.allowedWorkspaceRoots {
+                    _ = try QWHttpSecurity.validateSafeWorkspaceRoot(rootEntry)
+                }
+            }
             let modelChanged = (newSettings.modelPackPath != oldSettings.modelPackPath)
                 || (newSettings.modelName != oldSettings.modelName)
             let allowUnregistered = ProcessInfo.processInfo.environment["QWG_ALLOW_UNREGISTERED_MODEL_PATHS"] == "1"
@@ -594,6 +618,7 @@ extension QWHttpServer {
             }
             try newSettings.validateBeforeLaunch()
             try QWSettingsManager.shared.saveSettings(newSettings, to: settingsFileURL)
+            actor.configureSettingsWorkspaceRoots(newSettings.allowedWorkspaceRoots)
             QWFanController.shared.setPolicy(QWCoolingPolicy(rawValue: newSettings.coolingPolicy) ?? .auto)
             let updatedSchedule = QWUpdateCheckSchedule.resolve(newSettings.updateCheckSchedule)
             let svc = self.updateService

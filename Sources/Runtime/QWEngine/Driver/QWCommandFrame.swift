@@ -12,6 +12,8 @@ final class QWCommandFrame: @unchecked Sendable {
     var stepCBs: [any MTLCommandBuffer]?
     var decodeTel = QWDecodeTelemetry()
     var coldEvents: ColdEventPipeline?
+    var prefillColdPrefetcher: QWEngineDriver.PrefillColdPrefetcher?
+    var prefetchSlotMapBufs: [any MTLBuffer] = []
     var pendingColdUnloads: [(streamer: QWEngineDriver.ColdExpertStreamer, stagedCount: Int)] = []
 
     func resetColdTelemetry() {
@@ -128,6 +130,8 @@ final class QWCommandFrame: @unchecked Sendable {
             }
         }
         onDrainUpstream()
+        prefillColdPrefetcher?.cancelAndWait()
+        prefillColdPrefetcher = nil
         _ = drainColdEvents(waitUntilIdle: true)
         flushPendingColdUnloads()
         if resetDecodeProfiler, let p = decodeTel.profiler { p.reset() }

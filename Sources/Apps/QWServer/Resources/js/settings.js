@@ -60,6 +60,10 @@ function collectSettingsDraftPayload() {
       payload[key] = el.value === "true";
     }
   });
+  document.querySelectorAll("[data-setting-list]").forEach((el) => {
+    const key = el.getAttribute("data-setting-list");
+    payload[key] = String(el.value || "").split(",").map((v) => v.trim()).filter(Boolean);
+  });
 
   const existingTuning = loadedSettingsObj.engineTuning && typeof loadedSettingsObj.engineTuning === "object"
     ? loadedSettingsObj.engineTuning
@@ -323,6 +327,7 @@ function renderSettingsForm(s) {
     <div class="metric-cell" style="padding:14px;">
       <h3 style="margin:0 0 10px;font-size:13px;">Model, Loading &amp; Context</h3>
       <div class="form-field"><label>Models Directory</label><input class="input mono" data-setting="modelsDir" value="${escapeHtml(s.modelsDir || "~/.qwg/models")}" placeholder="~/.qwg/models" /></div>
+      <div class="form-field"><label>Allowed Workspace Roots <span class="panel-sub">(comma-separated)</span></label><input class="input mono" data-setting-list="allowedWorkspaceRoots" value="${escapeHtml(Array.isArray(s.allowedWorkspaceRoots) ? s.allowedWorkspaceRoots.join(", ") : "")}" placeholder="~/Developer, ~/Projects" /></div>
       <div class="form-field"><label>Active Model</label><input class="input mono" data-setting="modelName" value="${escapeHtml(s.modelName)}" readonly /></div>
       <div class="form-field"><label>Lazy Load on First Request <span class="restart-tag">[restart]</span></label>
         <select class="select" data-setting-bool="lazyLoad">
@@ -661,7 +666,7 @@ async function saveLiveSettings() {
       body: JSON.stringify(payload)
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error((data.error && data.error.message) || data.message || `HTTP ${res.status}`);
     const verifyRes = await fetch(`${API_BASE}/v1/settings`).catch(() => null);
     loadedSettingsObj = (verifyRes && verifyRes.ok) ? await verifyRes.json() : payload;
     renderSettingsForm(loadedSettingsObj);
@@ -715,7 +720,7 @@ async function unmountMemoryPackFromSettings() {
       headers: { "Content-Type": "application/json" }
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error((data.error && data.error.message) || data.message || `HTTP ${res.status}`);
     showToast("Unmounted active .qwcache Memory Pack.");
     await fetchDashboard();
     await loadLiveSettings();

@@ -518,10 +518,11 @@ public final class QWHal: @unchecked Sendable {
     public func pipeline(
         _ name: String,
         isAQ4: Bool = false,
-        swigluClamp: QWSwiGLUClampSpec? = nil
+        swigluClamp: QWSwiGLUClampSpec? = nil,
+        aqSingleRow: Bool = false
     ) throws -> any MTLComputePipelineState {
         try lookupOrCompilePipeline(QWHalPipelineSpec(
-            name: name, isAQ4: isAQ4, swigluClamp: swigluClamp
+            name: name, isAQ4: isAQ4, swigluClamp: swigluClamp, aqSingleRow: aqSingleRow
         ))
     }
 

@@ -76,6 +76,8 @@ extension QWEngineDriver {
         let down: QWWeightView
         let coldGateUp: QWWeightView?
         let coldDown: QWWeightView?
+        let coldGateUpB: QWWeightView?
+        let coldDownB: QWWeightView?
         let numExperts: Int
         let expertsPerTok: Int
         let sharedGateUp: QWWeightView?
@@ -98,6 +100,7 @@ extension QWEngineDriver {
              splitFeatureRouting: Bool = false,
              latent: QWMoEOperator.LatentBottleneck? = nil,
              coldGateUp: QWWeightView? = nil, coldDown: QWWeightView? = nil,
+             coldGateUpB: QWWeightView? = nil, coldDownB: QWWeightView? = nil,
              coldStreamer: ColdExpertStreamer? = nil,
              useSigmoidScore: Bool = false,
              nGroup: Int = 1, topkGroup: Int = 1, groupTopM: Int = 1,
@@ -112,6 +115,8 @@ extension QWEngineDriver {
             self.down = down
             self.coldGateUp = coldGateUp
             self.coldDown = coldDown
+            self.coldGateUpB = coldGateUpB
+            self.coldDownB = coldDownB
             self.numExperts = numExperts
             self.expertsPerTok = expertsPerTok
             self.sharedGateUp = sharedGateUp

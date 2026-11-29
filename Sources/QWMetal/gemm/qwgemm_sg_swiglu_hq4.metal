@@ -15,14 +15,17 @@ kernel void qwg_gemm_q4g_sg_swiglu(device const Block_HQ4_G32* blocks  [[buffer(
                                    uint  lid      [[thread_index_in_threadgroup]],
                                    uint  simd_gid [[simdgroup_index_in_threadgroup]],
                                    uint  simd_lid [[thread_index_in_simdgroup]]) {
-    threadgroup QWSGDenseSwigluMem tgMem;
+    threadgroup QWSGSwigluMem tgMem;
     const uint mode = (M >> 29u) & 3u;
     const int realM = int(M & 0x1FFFFFFFu);
     if (mode == 1u) {
         qmm_t_sg_swiglu_impl<16, 1, 4>((const device char*)blocks, x, out16,
             int(K), int(I), realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);
-    } else {
+    } else if (mode == 2u) {
         qmm_t_sg_swiglu_impl<32, 2, 2>((const device char*)blocks, x, out16,
+            int(K), int(I), realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);
+    } else {
+        qmm_t_sg_swiglu_impl<64, 2, 2>((const device char*)blocks, x, out16,
             int(K), int(I), realM, int(xStride), int(yStride), tg, lid, simd_gid, simd_lid, tgMem);
     }
 }

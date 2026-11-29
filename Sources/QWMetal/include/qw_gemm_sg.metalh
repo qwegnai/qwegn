@@ -34,11 +34,12 @@ union QWSGTileMem {
     float c[32 * 64];
 };
 
-struct QWSGMoETileMem {
+union QWSGMoETileMem {
     struct {
         half a[64 * QW_SG_LD];
         half b[64 * QW_SG_LD];
     } ab;
+    float c[32 * 64];
 };
 
 template <int BITS>
@@ -358,7 +359,7 @@ METAL_FUNC void qmm_t_sg_dual_impl(
                 }
             }
         }
-    } else {
+    } else if constexpr (BM <= 32) {
         if (sgActive) {
             #pragma unroll
             for (int m = 0; m < TM; ++m) {
@@ -396,6 +397,53 @@ METAL_FUNC void qmm_t_sg_dual_impl(
                 }
             }
         }
+    } else {
+        const int sgRowGrp = int(simd_gid / WN);
+        for (int phase = 0; phase < 2; ++phase) {
+            const int phaseRow0 = phase * 32;
+            const int phaseRows = min(32, max(0, actualM - phaseRow0));
+            if (phaseRows <= 0) break;
+            if (sgActive && sgRowGrp == phase) {
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) {
+                    #pragma unroll
+                    for (int n = 0; n < TN; ++n) {
+                        simdgroup_store(D[m][n], tg.c + (m * 8) * BN + (tn + n * 8), BN, ulong2(0, 0), false);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int idx = int(lid); idx < phaseRows * tgp_bn; idx += 128) {
+                const int rr = idx / tgp_bn;
+                const int cc = idx % tgp_bn;
+                const float v = tg.c[rr * BN + cc];
+                const int absR = y_row + phaseRow0 + rr;
+                const int absC = y_col + cc;
+                if constexpr (splitGdn) {
+                    const int gdnQKV = int(QW_GDN_QKV_CH);
+                    const int gdnZ = int(QW_GDN_Z_CH);
+                    const int gdnQKVZ = gdnQKV + gdnZ;
+                    const int y32Stride = max(1, N - gdnQKVZ);
+                    if (absC < gdnQKV) {
+                        y[size_t(absR) * size_t(gdnQKV) + absC] = OutT(v);
+                    } else if (absC < gdnQKVZ) {
+                        z16[size_t(absR) * size_t(gdnZ) + (absC - gdnQKV)] = OutT(v);
+                    } else if (y32 != nullptr) {
+                        y32[size_t(absR) * size_t(y32Stride) + (absC - gdnQKVZ)] = v;
+                    }
+                } else {
+                    const size_t yIdx = size_t(absR) * size_t(yStride) + absC;
+                    y[yIdx] = OutT(v);
+                    if constexpr (store32) {
+                        if (y32 != nullptr) y32[yIdx] = v;
+                    }
+                }
+            }
+            if (phase == 0 && actualM > 32) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
     }
 }
 
@@ -404,15 +452,35 @@ METAL_FUNC void qwg_gemm_sg_h16_dispatch(
     const device char* w, const device half* x, device half* y16, device float* y32,
     uint M, uint N, uint K, int xStride, int yStride,
     uint3 tgPos, uint lid, uint simd_gid,
-    threadgroup QWSGTileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
+    threadgroup QWSGMoETileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
     const uint mode = (M >> 29u) & 3u;
     const int realM = int(M & 0x1FFFFFFFu);
     if (mode == 1u) {
-        qmm_t_sg_dual_impl<16, 64, 1, 4, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
+        qmm_t_sg_dual_impl<16, 64, 1, 4, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, true>(
+            w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+    } else if (mode == 2u) {
+        qmm_t_sg_dual_impl<32, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, true>(
             w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
     } else {
-        qmm_t_sg_dual_impl<32, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG>(
+        qmm_t_sg_dual_impl<64, 64, 2, 2, half, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, true>(
             w, x, y16, y32, int(K), int(N), realM, xStride, yStride, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+    }
+}
+
+template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG = false>
+METAL_FUNC void qwg_gemm_sg_gdn_inproj_dispatch(
+    const device char* w, const device half* x, device half* qkv16, device float* y32,
+    uint M, uint N, uint K, device half* z16,
+    uint3 tgPos, uint lid, uint simd_gid,
+    threadgroup QWSGMoETileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
+    const uint mode = (M >> 29u) & 3u;
+    const int realM = int(M & 0x1FFFFFFFu);
+    if (mode == 2u) {
+        qmm_t_sg_dual_impl<64, 64, 2, 2, half, true, true, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false>(
+            w, x, qkv16, y32, int(K), int(N), realM, int(K), int(N), tgPos, lid, simd_gid, tg, z16, nullptr, shvqLut16);
+    } else {
+        qmm_t_sg_dual_impl<32, 64, 2, 2, half, true, true, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false>(
+            w, x, qkv16, y32, int(K), int(N), realM, int(K), int(N), tgPos, lid, simd_gid, tg, z16, nullptr, shvqLut16);
     }
 }
 
@@ -441,17 +509,17 @@ template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG =
 METAL_FUNC void qwg_gemm_sg_f32_dispatch(
     const device char* w, const device half* xh, device float* y32,
     uint M, uint N, uint K, uint3 tgPos, uint lid, uint simd_gid,
-    threadgroup QWSGTileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
+    threadgroup QWSGMoETileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
     const uint mode = (M >> 29u) & 3u;
     const int realM = int(M & 0x0FFFFFFFu);
     if ((M & 0x80000000u) != 0u) {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half>(
+        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half, true>(
             w, xh, (device half*)y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
     } else if ((M & 0x10000000u) != 0u) {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, bfloat>(
+        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, bfloat, true>(
             w, xh, (device bfloat*)y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
     } else {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float>(
+        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float, true>(
             w, xh, y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
     }
 }

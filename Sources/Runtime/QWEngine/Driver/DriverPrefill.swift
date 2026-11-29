@@ -85,6 +85,7 @@ extension QWEngineDriver {
         var allCBsDrained = false
         var committedCbs: [any MTLCommandBuffer] = []
         defer {
+            stopPrefillColdPrefetcher()
             if allCBsDrained {
                 commandFrame.closeActiveEncoder()
                 commandFrame.clearActiveBindings()
@@ -104,6 +105,7 @@ extension QWEngineDriver {
         if ProcessInfo.processInfo.environment["QW_DEBUG_LAYERS"] == "1" {
             fputs("GPU prefill tokens[\(start)..<\(start+T)]: \(Array(tokens[start..<(start+T)]))\n", stderr)
         }
+        try startPrefillColdPrefetcherIfEligible(rows: T)
         try copyEmbedRows(tokens, start: start, count: T, to: psc.x)
         if !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: T, to: psc.x)
@@ -139,7 +141,7 @@ extension QWEngineDriver {
             cb = activeCB ?? cb
             enc = activeEnc ?? enc
             let longWideChunk = pos >= 131_072 && T > 256
-            let shouldSlice = (v == 16
+            let shouldSlice = commandFrame.prefillColdPrefetcher == nil && (v == 16
                 || (T >= 1024 && v > 0 && v % 8 == 0)
                 || (pos >= 131_072 && v > 16 && v % 8 == 0)
                 || (longWideChunk && v > 0 && v % 4 == 0)) && T >= 16

@@ -36,6 +36,7 @@ METAL_FUNC half4 qwg_shvq_unpack_quad4(device const uchar* p, uint quadIdx) {
     } else {
         const ushort u16 = *(device const ushort*)(p + 2u * quadIdx);
         signs4 = uint(u16 >> 12u);
+#if __METAL_VERSION__ >= 400
         if constexpr (DIRECT4) {
             pos = ((constant const ushort4*)kShvqLut4DirectBits)[u16 & 0x0FFFu];
         } else {
@@ -46,6 +47,10 @@ METAL_FUNC half4 qwg_shvq_unpack_quad4(device const uchar* p, uint quadIdx) {
             pos = as_type<ushort4>(half4(float4(c) * kShvq4StepScaleF32));
 #endif
         }
+#else
+        const uchar4 c = as_type<uchar4>(kShvqLut4PackedU8[u16 & 0x0FFFu]);
+        pos = as_type<ushort4>(half4(float4(c) * kShvq4StepScaleF32));
+#endif
     }
     const ushort4 sMask = (ushort4(ushort(signs4)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
     return as_type<half4>(pos | sMask);

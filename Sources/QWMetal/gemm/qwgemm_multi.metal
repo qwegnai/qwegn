@@ -26,7 +26,7 @@ using namespace metal;
         const uint simd_id = ti >> 5u;                                         \
         const uint lane = ti & 31u;                                            \
         const uint simdPerTG = max(1u, tptg >> 5u);                            \
-        if ((N & 0x80000000u) != 0u) {                                         \
+        if (!QW_AQ_SINGLE_ROW && (N & 0x80000000u) != 0u) {                    \
             const uint mRows = (N >> 24u) & 0x3Fu;                             \
             const uint realN = N & 0x00FFFFFFu;                                \
             const uint row0 = (tg * simdPerTG + simd_id) * 4u;                 \

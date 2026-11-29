@@ -101,10 +101,11 @@ function renderInlineMarkdown(raw) {
   return out;
 }
 
-function renderSmokeProbeMarkdown(rawMarkdown) {
+function renderSmokeProbeMarkdown(rawMarkdown, opts) {
   const normalized = String(rawMarkdown ?? "").replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   const blocks = [];
+  let mermaidIdx = 0;
   const isHeading = (line) => /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.test(line);
   const isFence = (line) => /^\s{0,3}(`{3,}|~{3,})\s*([^\s`~]*).*$/.test(line);
   const isHr = (line) => /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line);
@@ -130,18 +131,33 @@ function renderSmokeProbeMarkdown(rawMarkdown) {
       const fenceLen = marker.length;
       const lang = fenceMatch[2] || "";
       const codeLines = [];
+      let closed = false;
       i += 1;
       while (i < lines.length) {
         const closeMatch = new RegExp(`^\\s{0,3}${fenceCh}{${fenceLen},}\\s*$`);
         if (closeMatch.test(lines[i])) {
+          closed = true;
           i += 1;
           break;
         }
         codeLines.push(lines[i]);
         i += 1;
       }
+      if (lang.toLowerCase() === "mermaid" && typeof QWGMermaid !== "undefined" && QWGMermaid && typeof QWGMermaid.renderFence === "function") {
+        blocks.push(QWGMermaid.renderFence(codeLines.join("\n"), {
+          closed,
+          streaming: Boolean(opts && opts.streaming),
+          fenceIndex: mermaidIdx++,
+        }));
+        continue;
+      }
+      const rawCode = codeLines.join("\n");
+      const highlighted = (lang && typeof QWGHighlight !== "undefined" && QWGHighlight && typeof QWGHighlight.highlight === "function")
+        ? QWGHighlight.highlight(rawCode, lang)
+        : null;
+      const codeHtml = highlighted !== null ? highlighted : escapeHtml(rawCode);
       const langHeader = `<div class="md-code-lang mono"><span>${lang ? escapeHtml(lang) : "text"}</span><button type="button" class="md-code-copy-btn" aria-label="Copy code snippet">Copy</button></div>`;
-      blocks.push(`<div class="md-code-block">${langHeader}<pre class="mono"><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`);
+      blocks.push(`<div class="md-code-block">${langHeader}<pre class="mono"><code>${codeHtml}</code></pre></div>`);
       continue;
     }
     const headingMatch = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
@@ -456,8 +472,62 @@ function copyMarkdownCodeBlock(btn) {
   }
 }
 
+function handleMermaidAction(btn) {
+  if (!btn || !btn.closest) return;
+  const card = btn.closest(".md-mermaid-card");
+  if (!card) return;
+  const action = btn.getAttribute("data-mermaid-action");
+  if (action === "toggle-source") {
+    const vp = card.querySelector(".md-mermaid-viewport");
+    const src = card.querySelector(".md-mermaid-source");
+    if (!vp || !src) return;
+    const showingSource = !src.hidden;
+    src.hidden = showingSource;
+    vp.hidden = !showingSource;
+    btn.textContent = showingSource ? "Code" : "Diagram";
+    btn.classList.toggle("is-active", !showingSource);
+    return;
+  }
+  if (action === "copy-source") {
+    const code = card.querySelector(".md-mermaid-source pre code");
+    const text = code ? code.textContent || "" : "";
+    if (!text) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = "Copied";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+        if (typeof showToast === "function") showToast("Mermaid source copied.");
+      }).catch(() => {
+        if (typeof showToast === "function") showToast("Clipboard unavailable.", true);
+      });
+    } else if (typeof showToast === "function") {
+      showToast("Clipboard unavailable.", true);
+    }
+    return;
+  }
+  const wrap = card.querySelector(".md-mermaid-svg-wrap");
+  const svg = wrap ? wrap.querySelector("svg") : null;
+  if (!wrap || !svg) return;
+  const baseWidth = parseFloat(wrap.getAttribute("data-base-width") || "0");
+  let zoom = parseFloat(wrap.getAttribute("data-zoom") || "1");
+  if (!Number.isFinite(zoom)) zoom = 1;
+  if (action === "zoom-in") zoom = Math.min(2.5, Math.round((zoom + 0.25) * 100) / 100);
+  else if (action === "zoom-out") zoom = Math.max(0.5, Math.round((zoom - 0.25) * 100) / 100);
+  else if (action === "zoom-fit") zoom = 1;
+  wrap.setAttribute("data-zoom", String(zoom));
+  if (zoom === 1) {
+    svg.style.width = "";
+    svg.style.maxWidth = "";
+  } else if (baseWidth > 0) {
+    svg.style.width = `${Math.round(baseWidth * zoom)}px`;
+    svg.style.maxWidth = "none";
+  }
+}
+
 if (typeof document !== "undefined") {
   document.addEventListener("click", (event) => {
+    const mmdBtn = event.target && event.target.closest ? event.target.closest("[data-mermaid-action]") : null;
+    if (mmdBtn) { handleMermaidAction(mmdBtn); return; }
     const btn = event.target && event.target.closest ? event.target.closest(".md-code-copy-btn") : null;
     if (btn) copyMarkdownCodeBlock(btn);
   });

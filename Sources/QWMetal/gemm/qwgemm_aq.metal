@@ -57,7 +57,7 @@ static inline void qwg_gemv_aq_body(device const char* blocks,
                      uint tptg [[threads_per_threadgroup]]) {                     \
         if ((N & 0x40000000u) != 0u) {                                            \
             const uint mRows = (N >> 24u) & 0x3Fu;                                \
-            if (mRows >= 2u) {                                                    \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                               \
                 const uint realN = N & 0x00FFFFFFu;                               \
                 const uint simdPerTG = max(1u, tptg >> 5u);                       \
                 const uint row0 = (tg * simdPerTG + (ti >> 5u)) * 4u;             \

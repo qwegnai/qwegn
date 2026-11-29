@@ -154,7 +154,7 @@ public enum QWResidencyAdmission {
         if let gib = osReserveGiB {
             reserve = max(0, Int((gib * Double(1 << 30)).rounded()))
         } else {
-            reserve = QWCapacityBudget.osReserveBytes
+            reserve = QWCapacityBudget.defaultOSReserveBytes(physicalBytes: snapshot.physicalBytes)
         }
         let physicalCap = max(0, snapshot.physicalBytes - reserve)
         if let ws = snapshot.maxWorkingSetBytes, ws > 0, physicalCap > 0 {

@@ -1,5 +1,6 @@
 import XCTest
 import Metal
+import QWCore
 @testable import QWEngine
 
 final class QWGreedyGenerationLoopTests: XCTestCase {
@@ -204,5 +205,49 @@ final class QWGreedyGenerationLoopTests: XCTestCase {
             liveReclaimableBytes: 90 * gib
         )
         XCTAssertEqual(safeCappedByLive, 84 * gib)
+    }
+
+    func testAdaptiveOSReserveAndResidencyBudgetScalesFor16To32GiBHosts() {
+        let gib = 1 << 30
+        XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 16 * gib), 4 * gib)
+        XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 24 * gib), 5 * gib)
+        XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 32 * gib), 6 * gib)
+        XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 128 * gib), 8 * gib)
+
+        XCTAssertEqual(QWEngineDriver.effectiveOSReserveGiB(
+            policy: .maxResident, explicitReserveGiB: nil, physicalMemoryBytes: 16 * gib), 6.25)
+        XCTAssertEqual(QWEngineDriver.effectiveOSReserveGiB(
+            policy: .safe, explicitReserveGiB: nil, physicalMemoryBytes: 16 * gib), 7.5)
+        XCTAssertEqual(QWEngineDriver.effectiveOSReserveGiB(
+            policy: .maxResident, explicitReserveGiB: nil, physicalMemoryBytes: 24 * gib), 6.0)
+        XCTAssertEqual(QWEngineDriver.effectiveOSReserveGiB(
+            policy: .maxResident, explicitReserveGiB: nil, physicalMemoryBytes: 32 * gib), 8.0)
+
+        let budget16Max = QWEngineDriver.residencyBudgetBytes(
+            policy: .maxResident,
+            osReserveGiB: nil,
+            arenaCap: 10 * gib,
+            liveReclaimableBytes: 12 * gib,
+            physicalMemoryBytes: 16 * gib
+        )
+        XCTAssertEqual(budget16Max, Int((9.75 * Double(gib)).rounded()))
+
+        let budget16Safe = QWEngineDriver.residencyBudgetBytes(
+            policy: .safe,
+            osReserveGiB: nil,
+            arenaCap: 10 * gib,
+            liveReclaimableBytes: 12 * gib,
+            physicalMemoryBytes: 16 * gib
+        )
+        XCTAssertEqual(budget16Safe, Int((8.5 * Double(gib)).rounded()))
+
+        let budget16TightLive = QWEngineDriver.residencyBudgetBytes(
+            policy: .maxResident,
+            osReserveGiB: nil,
+            arenaCap: 10 * gib,
+            liveReclaimableBytes: 7 * gib,
+            physicalMemoryBytes: 16 * gib
+        )
+        XCTAssertEqual(budget16TightLive, 5 * gib)
     }
 }

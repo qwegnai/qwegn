@@ -18,25 +18,54 @@ extension QWEngineDriver {
     >(initialState: [:])
 
     /// Default OS RAM reserve (GiB) per memory policy when `osReserveGiB` is not explicitly set:
-    /// 16 GiB under `.maxResident` and 24 GiB under `.safe` (matching `docs/benchmarks.md`).
-    static func effectiveOSReserveGiB(policy: QWMemoryPolicy, explicitReserveGiB: Double?) -> Double {
+    /// 16/24 GiB on >= 64 GiB Macs, scaled proportionally on 16-32 GiB Macs so cold-streaming MoE
+    /// auto-sizing utilizes available unified memory instead of collapsing to 0 GiB.
+    static func effectiveOSReserveGiB(
+        policy: QWMemoryPolicy,
+        explicitReserveGiB: Double?,
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+    ) -> Double {
         if let explicitReserveGiB { return explicitReserveGiB }
-        return policy == .maxResident ? 16.0 : 24.0
+        guard let phys = physicalMemoryBytes, phys > 0 else {
+            return policy == .maxResident ? 16.0 : 24.0
+        }
+        if phys >= (64 << 30) { return policy == .maxResident ? 16.0 : 24.0 }
+        if phys >= (32 << 30) { return policy == .maxResident ? 8.0 : 12.0 }
+        if phys >= (24 << 30) { return policy == .maxResident ? 6.0 : 8.0 }
+        return policy == .maxResident ? 6.25 : 7.5
+    }
+
+    static func liveHeadroomBytes(
+        policy: QWMemoryPolicy,
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+    ) -> Int {
+        guard let phys = physicalMemoryBytes, phys > 0, phys < (64 << 30) else {
+            return policy == .safe ? QWEngineTuning.safeHeadroomBytes : (4 << 30)
+        }
+        if phys >= (32 << 30) { return policy == .safe ? (4 << 30) : (3 << 30) }
+        if phys >= (24 << 30) { return policy == .safe ? (3 << 30) : (2560 << 20) }
+        return policy == .safe ? (3 << 30) : (2 << 30)
     }
 
     /// The bytes the resident plan may use: physical RAM less the policy's OS reserve, and
-    /// never more than currently free/reclaimable host RAM less safety headroom (`6 GiB` for
-    /// `.safe`, `4 GiB` for `.maxResident`) so wired Metal arenas cannot starve macOS.
+    /// never more than currently free/reclaimable host RAM less safety headroom so wired
+    /// Metal arenas cannot starve macOS.
     static func residencyBudgetBytes(
         policy: QWMemoryPolicy,
         osReserveGiB: Double?,
         arenaCap: Int,
-        liveReclaimableBytes: Int? = QWAdmission.reclaimableMemoryBytes()
+        liveReclaimableBytes: Int? = QWAdmission.reclaimableMemoryBytes(),
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
     ) -> Int {
-        let reserveGiB = effectiveOSReserveGiB(policy: policy, explicitReserveGiB: osReserveGiB)
-        let physical = min(QWCapacityBudget.availableBytes(osReserveGiB: reserveGiB), arenaCap)
+        let reserveGiB = effectiveOSReserveGiB(
+            policy: policy, explicitReserveGiB: osReserveGiB, physicalMemoryBytes: physicalMemoryBytes
+        )
+        let physical = min(
+            QWCapacityBudget.availableBytes(osReserveGiB: reserveGiB, physicalMemoryBytes: physicalMemoryBytes),
+            arenaCap
+        )
         guard let live = liveReclaimableBytes else { return physical }
-        let headroom = policy == .safe ? QWEngineTuning.safeHeadroomBytes : (4 << 30)
+        let headroom = liveHeadroomBytes(policy: policy, physicalMemoryBytes: physicalMemoryBytes)
         return min(physical, max(0, live - headroom))
     }
 
@@ -78,6 +107,7 @@ extension QWEngineDriver {
         if tuning.coldEvents { total += 4096 }
         if tuning.expertCache {
             total += geometry.numVirtualLayers * 4 * geometry.numExperts
+            total += 2 * 4 * geometry.numExperts
             total += max(4 * prefillChunkSize * geometry.expertsPerTok, 4096)
         }
         return total
@@ -293,7 +323,9 @@ extension QWEngineDriver {
             + (isDFlash ? max(0, dflashDelta.dflashScratchBytes - (112 << 20)) : 0)
 
         let fixedBytes = weightsBytes + scratchBytes
-        let reserveGiB = tuning.osReserveGiB ?? Double(QWCapacityBudget.osReserveBytes >> 30)
+        let reserveGiB = tuning.osReserveGiB ?? (Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: physicalMemoryBytes
+        )) / Double(1 << 30))
         let reserveBytes = max(0, Int((reserveGiB * Double(1 << 30)).rounded()))
         let availBytes = max(0, (physicalMemoryBytes ?? 0) - reserveBytes)
         let kvCap = availBytes > 0

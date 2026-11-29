@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/ui/css/chat.css" />
   <link rel="stylesheet" href="/ui/css/decisions.css" />
   <link rel="stylesheet" href="/ui/css/models.css" />
+  <link rel="stylesheet" href="/ui/css/mermaid.css" />
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to dashboard</a>
@@ -446,37 +447,15 @@
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-thinking">Thinking Mode</label>
-                <select id="chat-param-thinking" name="chat-param-thinking" class="select select-sm" onchange="updateChatParam('enableThinking', this.value, 'string')">
-                  <option value="inherit">Server Default</option>
-                  <option value="true">Enabled</option>
-                  <option value="false">Disabled</option>
-                </select>
-              </div>
-              <div class="chat-param-item">
-                <label for="chat-param-effort">Reasoning Effort</label>
-                <select id="chat-param-effort" name="chat-param-effort" class="select select-sm" onchange="updateChatParam('reasoningEffort', this.value, 'string')">
-                  <option value="inherit">Server Default</option>
-                  <option value="auto">Auto (Decision Sidecar)</option>
-                  <option value="xhigh">Extra High (xhigh)</option>
-                  <option value="high">High</option>
-                  <option value="medium">Medium</option>
-                  <option value="low">Low</option>
-                </select>
+                <select id="chat-param-thinking" name="chat-param-thinking" class="select select-sm" onchange="updateChatParam('enableThinking', this.value, 'string')"><option value="inherit">Server Default</option><option value="true">Enabled</option><option value="false">Disabled</option></select>
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-stream">Response Stream</label>
-                <select id="chat-param-stream" name="chat-param-stream" class="select select-sm" onchange="updateChatParam('stream', this.value === 'true', 'bool')">
-                  <option value="true">SSE Streaming (On)</option>
-                  <option value="false">Non-Streaming (Off)</option>
-                </select>
+                <select id="chat-param-stream" name="chat-param-stream" class="select select-sm" onchange="updateChatParam('stream', this.value === 'true', 'bool')"><option value="true">SSE Streaming (On)</option><option value="false">Non-Streaming (Off)</option></select>
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-format">Response Format</label>
-                <select id="chat-param-format" name="chat-param-format" class="select select-sm" onchange="updateChatParam('responseFormat', this.value, 'string')">
-                  <option value="text">Text (Default)</option>
-                  <option value="json_object">JSON Object</option>
-                  <option value="json_schema">JSON Schema</option>
-                </select>
+                <select id="chat-param-format" name="chat-param-format" class="select select-sm" onchange="updateChatParam('responseFormat', this.value, 'string')"><option value="text">Text (Default)</option><option value="json_object">JSON Object</option><option value="json_schema">JSON Schema</option></select>
               </div>
               <div class="chat-param-item chat-param-span-2">
                 <label for="chat-param-stop">Stop Sequences</label>
@@ -484,10 +463,7 @@
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-cache-prompt">Prefix Cache Mode</label>
-                <select id="chat-param-cache-prompt" name="chat-param-cache-prompt" class="select select-sm" onchange="updateChatParam('cachePrompt', this.value === 'true', 'bool')">
-                  <option value="true">Enabled (Warm RAM / SSD)</option>
-                  <option value="false">Bypass (Stateless Turn)</option>
-                </select>
+                <select id="chat-param-cache-prompt" name="chat-param-cache-prompt" class="select select-sm" onchange="updateChatParam('cachePrompt', this.value === 'true', 'bool')"><option value="true">Enabled (Warm RAM / SSD)</option><option value="false">Bypass (Stateless Turn)</option></select>
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-cache-key">Cache Namespace / Salt</label>
@@ -495,18 +471,11 @@
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-store">Ledger Recording</label>
-                <select id="chat-param-store" name="chat-param-store" class="select select-sm" onchange="updateChatParam('store', this.value === 'true', 'bool')">
-                  <option value="true">Record in Monitor Ledger</option>
-                  <option value="false">Do Not Store (Private Turn)</option>
-                </select>
+                <select id="chat-param-store" name="chat-param-store" class="select select-sm" onchange="updateChatParam('store', this.value === 'true', 'bool')"><option value="true">Record in Monitor Ledger</option><option value="false">Do Not Store (Private Turn)</option></select>
               </div>
               <div class="chat-param-item">
                 <label for="chat-param-exact-spec">Speculative Precision</label>
-                <select id="chat-param-exact-spec" name="chat-param-exact-spec" class="select select-sm" onchange="updateChatParam('exactSpeculation', this.value, 'string')">
-                  <option value="inherit">Auto (Preset / Tool / Seed)</option>
-                  <option value="true">Force Lossless Target Verify</option>
-                  <option value="false">Standard Speculative</option>
-                </select>
+                <select id="chat-param-exact-spec" name="chat-param-exact-spec" class="select select-sm" onchange="updateChatParam('exactSpeculation', this.value, 'string')"><option value="inherit">Auto (Preset / Tool / Seed)</option><option value="true">Force Lossless Target Verify</option><option value="false">Standard Speculative</option></select>
               </div>
               <div class="chat-param-item chat-param-span-2">
                 <label for="chat-param-metadata">Custom Request Metadata (JSON Object or <code>key=val</code>)</label>
@@ -554,6 +523,15 @@
                 <span id="chat-composer-status" class="panel-sub mono">Ready</span>
               </div>
               <div class="chat-composer-right">
+                <div class="chat-effort-control">
+                  <label for="chat-param-effort" class="chat-effort-label">Effort</label>
+                  <select id="chat-param-effort" name="chat-param-effort" class="select select-sm chat-effort-select" aria-label="Reasoning effort" onchange="updateChatParam('reasoningEffort', this.value, 'string')"><option value="inherit">Default</option><option value="auto">Auto</option><option value="xhigh">Extra High</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
+                  <span id="chat-effort-advised" class="chat-effort-advised mono" hidden></span>
+                  <button id="chat-effort-warn" type="button" class="chat-effort-warn-btn" interestfor="chat-effort-warn-tip" popovertarget="chat-effort-warn-tip" popovertargetaction="show" aria-label="Decision model must be loaded" aria-expanded="false" hidden>
+                    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13a.8.8 0 0 1-.7 1.2H2.5A.8.8 0 0 1 1.8 13L8 2.2Z"/><line x1="8" y1="6.2" x2="8" y2="9.4"/><circle cx="8" cy="11.7" r="0.6" fill="currentColor" stroke="none"/></svg>
+                  </button>
+                  <div id="chat-effort-warn-tip" popover="hint" role="tooltip" class="chat-effort-tooltip">Decision model must be loaded</div>
+                </div>
                 <button id="chat-stop-btn" type="button" class="btn btn-danger btn-sm" onclick="stopActiveChatGeneration()" hidden>Stop</button>
                 <button id="chat-send-btn" type="button" class="btn btn-primary btn-sm" onclick="sendChatTurn()">Send</button>
               </div>
@@ -695,28 +673,15 @@
       <div class="mempack-options-grid">
         <label class="mempack-option-field">
           <span>KV Mode</span>
-          <select id="mempack-opt-kv" class="select select-sm mono">
-            <option value="q4">q4 (compact, recommended)</option>
-            <option value="q8">q8 (balanced)</option>
-            <option value="f16">f16 (uncompressed)</option>
-          </select>
+          <select id="mempack-opt-kv" class="select select-sm mono"><option value="q4">q4 (compact, recommended)</option><option value="q8">q8 (balanced)</option><option value="f16">f16 (uncompressed)</option></select>
         </label>
         <label class="mempack-option-field">
           <span>LSA Mode</span>
-          <select id="mempack-opt-lsa" class="select select-sm mono">
-            <option value="auto">auto</option>
-            <option value="sidecar">sidecar</option>
-            <option value="svd">svd</option>
-            <option value="qsa-cluster">qsa-cluster</option>
-            <option value="off">off</option>
-          </select>
+          <select id="mempack-opt-lsa" class="select select-sm mono"><option value="auto">auto</option><option value="sidecar">sidecar</option><option value="svd">svd</option><option value="qsa-cluster">qsa-cluster</option><option value="off">off</option></select>
         </label>
         <label class="mempack-option-field">
           <span>Scope</span>
-          <select id="mempack-opt-scope" class="select select-sm">
-            <option value="cortex_vault">32K Cortex + LSA Vault (Recommended)</option>
-            <option value="full_prefix">Full Linear Prefix</option>
-          </select>
+          <select id="mempack-opt-scope" class="select select-sm"><option value="cortex_vault">32K Cortex + LSA Vault (Recommended)</option><option value="full_prefix">Full Linear Prefix</option></select>
         </label>
         <label class="mempack-option-field mempack-check-field">
           <input id="mempack-opt-tests" type="checkbox" />
@@ -784,6 +749,13 @@
 
   <script src="/ui/js/state.js" defer></script>
   <script src="/ui/js/dashboard.js" defer></script>
+  <script src="/ui/js/mermaid/core.js" defer></script>
+  <script src="/ui/js/mermaid/layout-graph.js" defer></script>
+  <script src="/ui/js/mermaid/parse-graph.js" defer></script>
+  <script src="/ui/js/mermaid/parse-sequence.js" defer></script>
+  <script src="/ui/js/mermaid/parse-timeline-git.js" defer></script>
+  <script src="/ui/js/mermaid/parse-charts-tree.js" defer></script>
+  <script src="/ui/js/highlight.js" defer></script>
   <script src="/ui/js/markdown.js" defer></script>
   <script src="/ui/js/chat-presets.js" defer></script>
   <script src="/ui/js/chat-media.js" defer></script>

@@ -168,7 +168,7 @@ extension QWInkling2Runtime {
     ) -> QWContextMemoryEstimate {
         let clampedCtx = max(1, min(contextTokens, descriptor.maxPositionEmbeddings))
         let reserve = tuning.osReserveGiB.map { max(0, Int(($0 * Double(1 << 30)).rounded())) }
-            ?? QWCapacityBudget.osReserveBytes
+            ?? QWCapacityBudget.defaultOSReserveBytes(physicalBytes: physicalMemoryBytes)
         let availBytes = max(0, (physicalMemoryBytes ?? 0) - reserve)
         guard let ink2 = descriptor.inkling2Config else {
             return QWContextMemoryEstimate(

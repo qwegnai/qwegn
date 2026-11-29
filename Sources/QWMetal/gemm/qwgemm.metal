@@ -278,51 +278,42 @@ kernel void qwg_gemv_q4g_silu_pair_dx_h16(device const Block_HQ4_G32* blocks [[b
         const uint rBase = tg * 32u;
         const uint sgi = ti >> 5u;
         const uint lane = ti & 31u;
-        const uint r0 = rBase + sgi * 4u;
-        if (r0 < I) {
-            const uint nBlocks = K >> 5u;
-            device const Block_HQ4_G32* g0 = blocks + (size_t)r0 * nBlocks;
-            device const Block_HQ4_G32* g1 = (r0 + 1u < I) ? (g0 + nBlocks) : g0;
-            device const Block_HQ4_G32* g2 = (r0 + 2u < I) ? (g0 + 2u * nBlocks) : g0;
-            device const Block_HQ4_G32* g3 = (r0 + 3u < I) ? (g0 + 3u * nBlocks) : g0;
-            device const Block_HQ4_G32* u0 = blocks + (size_t)(I + r0) * nBlocks;
-            device const Block_HQ4_G32* u1 = (r0 + 1u < I) ? (u0 + nBlocks) : u0;
-            device const Block_HQ4_G32* u2 = (r0 + 2u < I) ? (u0 + 2u * nBlocks) : u0;
-            device const Block_HQ4_G32* u3 = (r0 + 3u < I) ? (u0 + 3u * nBlocks) : u0;
-            float4 gAcc = float4(0.0f);
-            float4 uAcc = float4(0.0f);
-            for (uint g = lane; g < nBlocks; g += 32u) {
-                device const half* xg = x + (g << 5u);
-                half4 lo[4], hi[4];
-                #pragma unroll
-                for (uint w = 0; w < 4; ++w) {
-                    qwg_load_half8(xg + w * 8u, lo[w], hi[w]);
+        const uint nBlocks = K >> 5u;
+        for (uint p = 0u; p < 2u; p++) {
+            const uint r0 = rBase + sgi * 4u + p * 2u;
+            if (r0 < I) {
+                device const Block_HQ4_G32* g0 = blocks + (size_t)r0 * nBlocks;
+                device const Block_HQ4_G32* u0 = blocks + (size_t)(I + r0) * nBlocks;
+                const uint s1 = (r0 + 1u < I) ? nBlocks : 0u;
+                float2 gAcc = float2(0.0f);
+                float2 uAcc = float2(0.0f);
+                for (uint g = lane; g < nBlocks; g += 32u) {
+                    device const half* xg = x + (g << 5u);
+                    half4 lo[4], hi[4];
+                    #pragma unroll
+                    for (uint w = 0; w < 4; ++w) {
+                        qwg_load_half8(xg + w * 8u, lo[w], hi[w]);
+                    }
+                    gAcc.x += qwg_dot_hq4_block_reg(g0[g], lo, hi);
+                    gAcc.y += qwg_dot_hq4_block_reg(g0[g + s1], lo, hi);
+                    uAcc.x += qwg_dot_hq4_block_reg(u0[g], lo, hi);
+                    uAcc.y += qwg_dot_hq4_block_reg(u0[g + s1], lo, hi);
                 }
-                gAcc.x += qwg_dot_hq4_block_reg(g0[g], lo, hi);
-                gAcc.y += qwg_dot_hq4_block_reg(g1[g], lo, hi);
-                gAcc.z += qwg_dot_hq4_block_reg(g2[g], lo, hi);
-                gAcc.w += qwg_dot_hq4_block_reg(g3[g], lo, hi);
-                uAcc.x += qwg_dot_hq4_block_reg(u0[g], lo, hi);
-                uAcc.y += qwg_dot_hq4_block_reg(u1[g], lo, hi);
-                uAcc.z += qwg_dot_hq4_block_reg(u2[g], lo, hi);
-                uAcc.w += qwg_dot_hq4_block_reg(u3[g], lo, hi);
-            }
-            gAcc += simd_shuffle_down(gAcc, 16);
-            gAcc += simd_shuffle_down(gAcc, 8);
-            gAcc += simd_shuffle_down(gAcc, 4);
-            gAcc += simd_shuffle_down(gAcc, 2);
-            gAcc += simd_shuffle_down(gAcc, 1);
-            uAcc += simd_shuffle_down(uAcc, 16);
-            uAcc += simd_shuffle_down(uAcc, 8);
-            uAcc += simd_shuffle_down(uAcc, 4);
-            uAcc += simd_shuffle_down(uAcc, 2);
-            uAcc += simd_shuffle_down(uAcc, 1);
-            if (lane == 0u) {
-                const uint c = sgi * 4u;
-                tgAct[c + 0u] = half(qwg_swiglu_mul(gAcc.x, uAcc.x));
-                tgAct[c + 1u] = half(qwg_swiglu_mul(gAcc.y, uAcc.y));
-                tgAct[c + 2u] = half(qwg_swiglu_mul(gAcc.z, uAcc.z));
-                tgAct[c + 3u] = half(qwg_swiglu_mul(gAcc.w, uAcc.w));
+                gAcc += simd_shuffle_down(gAcc, 16);
+                gAcc += simd_shuffle_down(gAcc, 8);
+                gAcc += simd_shuffle_down(gAcc, 4);
+                gAcc += simd_shuffle_down(gAcc, 2);
+                gAcc += simd_shuffle_down(gAcc, 1);
+                uAcc += simd_shuffle_down(uAcc, 16);
+                uAcc += simd_shuffle_down(uAcc, 8);
+                uAcc += simd_shuffle_down(uAcc, 4);
+                uAcc += simd_shuffle_down(uAcc, 2);
+                uAcc += simd_shuffle_down(uAcc, 1);
+                if (lane == 0u) {
+                    const uint c = sgi * 4u + p * 2u;
+                    tgAct[c + 0u] = half(qwg_swiglu_mul(gAcc.x, uAcc.x));
+                    tgAct[c + 1u] = half(qwg_swiglu_mul(gAcc.y, uAcc.y));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -465,6 +456,49 @@ static inline void qwg_gemv_q4g_gdn_inproj_rows4_body(device const Block_HQ4_G32
     }
 }
 
+static inline void qwg_gemv_q4g_gdn_inproj_rows2_body(device const Block_HQ4_G32* blocks,
+                                                      device const half* x,
+                                                      device float* y32,
+                                                      uint realN,
+                                                      constant uint& K,
+                                                      device half* y16,
+                                                      device const float* aLog,
+                                                      device const float* dtBias,
+                                                      device float* betas,
+                                                      device float* glog,
+                                                      uint tg,
+                                                      uint ti,
+                                                      uint tptg = 128u) {
+    uint simd_per_tg = max(1u, tptg >> 5u);
+    uint simd_id = ti >> 5u;
+    uint lane = ti & 31u;
+    uint row0 = (tg * simd_per_tg + simd_id) * 2u;
+    if (row0 >= realN) return;
+    const uint nBlocks = K >> 5u;
+    device const Block_HQ4_G32* r0 = blocks + (size_t)row0 * nBlocks;
+    device const Block_HQ4_G32* r1 = (row0 + 1u < realN) ? (r0 + nBlocks) : r0;
+    float2 acc = float2(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        device const half* xg = x + (g << 5u);
+        half4 lo[4], hi[4];
+        #pragma unroll
+        for (uint w = 0; w < 4; ++w) {
+            qwg_load_half8(xg + w * 8u, lo[w], hi[w]);
+        }
+        acc.x += qwg_dot_hq4_block_reg(r0[g], lo, hi);
+        acc.y += qwg_dot_hq4_block_reg(r1[g], lo, hi);
+    }
+    acc += simd_shuffle_down(acc, 16);
+    acc += simd_shuffle_down(acc, 8);
+    acc += simd_shuffle_down(acc, 4);
+    acc += simd_shuffle_down(acc, 2);
+    acc += simd_shuffle_down(acc, 1);
+    if (lane == 0u) {
+        qwg_gdn_inproj_store_row(row0, acc.x, y16, y32, aLog, dtBias, betas, glog);
+        if (row0 + 1u < realN) qwg_gdn_inproj_store_row(row0 + 1u, acc.y, y16, y32, aLog, dtBias, betas, glog);
+    }
+}
+
 static inline void qwg_gemv_q4g_gdn_inproj_body(device const Block_HQ4_G32* blocks,
                                                 device const half* x,
                                                 device float* y32,
@@ -504,6 +538,8 @@ kernel void qwg_gemv_q4g_dx_h16_gdn_inproj_t4(device const Block_HQ4_G32* blocks
                                               uint tptg [[threads_per_threadgroup]]) {
     if ((N & 0x40000000u) != 0u) {
         qwg_gemv_q4g_gdn_inproj_rows4_body(blocks, x, y32, N & 0x3FFFFFFFu, K, y16, aLog, dtBias, betas, glog, tg, ti, tptg);
+    } else if ((N & 0x80000000u) != 0u) {
+        qwg_gemv_q4g_gdn_inproj_rows2_body(blocks, x, y32, N & 0x7FFFFFFFu, K, y16, aLog, dtBias, betas, glog, tg, ti, tptg);
     } else {
         qwg_gemv_q4g_gdn_inproj_body(blocks, x, y32, N, K, y16, aLog, dtBias, betas, glog, tg, ti, tptg);
     }

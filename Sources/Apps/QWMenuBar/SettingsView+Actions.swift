@@ -580,6 +580,7 @@ extension SettingsView {
     }
 
     func saveAndRestartServer() {
+        guard !telemetry.isRestartingProcess, !telemetry.isDaemonTransitioning else { return }
         Task { @MainActor in
             if await persistDraftSettings() {
                 telemetry.restartServerProcess()

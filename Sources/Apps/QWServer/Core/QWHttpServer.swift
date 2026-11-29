@@ -119,6 +119,10 @@ public final class QWHttpServer: @unchecked Sendable {
         if !allowedWorkspaceRoots.isEmpty {
             actor.configureAllowedWorkspaceRoots(allowedWorkspaceRoots)
         }
+        let persistedWorkspaceRoots = QWSettingsManager.shared.loadSettings(from: resolvedSettingsURL).allowedWorkspaceRoots
+        if !persistedWorkspaceRoots.isEmpty {
+            actor.configureSettingsWorkspaceRoots(persistedWorkspaceRoots)
+        }
     }
 
     public func start() throws {
@@ -656,7 +660,7 @@ public final class QWHttpServer: @unchecked Sendable {
                     await self.handleQwegnAskRoute(connection: connection, headers: headers, body: body, trace: trace)
 
                 case ("POST", let path) where path.hasPrefix("/v1/cognitive/"):
-                    await self.handleCognitiveRoute(connection: connection, path: path, body: body)
+                    await self.handleCognitiveRoute(connection: connection, path: path, body: body, trace: trace)
 
                 case ("GET", let path) where path == "/v1/sessions" || path.hasPrefix("/v1/sessions/"):
                     self.handleSessionsGetRoute(connection: connection, path: path)

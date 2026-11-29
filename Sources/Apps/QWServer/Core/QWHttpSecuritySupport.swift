@@ -36,17 +36,36 @@ final class QWWorkspacePolicyRegistry: @unchecked Sendable {
 
     private struct Entry {
         weak var actor: AnyObject?
-        var roots: [String]
+        var roots: [String] = []
+        var settingsRoots: [String] = []
     }
 
     func setAllowedRoots(_ roots: [String], for actor: AnyObject) {
         let id = ObjectIdentifier(actor)
         lock.withLock {
             entries = entries.filter { $0.value.actor != nil }
-            if roots.isEmpty {
+            var entry = entries[id] ?? Entry(actor: actor)
+            entry.actor = actor
+            entry.roots = roots
+            if entry.roots.isEmpty && entry.settingsRoots.isEmpty {
                 entries.removeValue(forKey: id)
             } else {
-                entries[id] = Entry(actor: actor, roots: roots)
+                entries[id] = entry
+            }
+        }
+    }
+
+    func setSettingsRoots(_ roots: [String], for actor: AnyObject) {
+        let id = ObjectIdentifier(actor)
+        lock.withLock {
+            entries = entries.filter { $0.value.actor != nil }
+            var entry = entries[id] ?? Entry(actor: actor)
+            entry.actor = actor
+            entry.settingsRoots = roots
+            if entry.roots.isEmpty && entry.settingsRoots.isEmpty {
+                entries.removeValue(forKey: id)
+            } else {
+                entries[id] = entry
             }
         }
     }
@@ -55,7 +74,8 @@ final class QWWorkspacePolicyRegistry: @unchecked Sendable {
         let id = ObjectIdentifier(actor)
         return lock.withLock {
             entries = entries.filter { $0.value.actor != nil }
-            return entries[id]?.roots ?? []
+            guard let entry = entries[id] else { return [] }
+            return entry.roots + entry.settingsRoots
         }
     }
 }
@@ -291,6 +311,49 @@ public enum QWHttpSecurity {
         return out
     }
 
+    public static func validateSafeWorkspaceRoot(
+        _ rawRoot: String,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let trimmed = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            throw QWMetadataValidationError("Workspace root must not be empty")
+        }
+        let rawURL = URL(fileURLWithPath: trimmed.expandingTildePath, isDirectory: true)
+        guard !isInsideAppBundle(rawURL) else {
+            throw QWMetadataValidationError("Workspace root must not reside inside an application bundle")
+        }
+        let resolvedURL = rawURL.resolvingSymlinksInPath().standardizedFileURL
+        let homePath = fileManager.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedURL.path != "/",
+              resolvedURL.path != "/Users",
+              resolvedURL.path != "/Volumes",
+              resolvedURL.path != homePath,
+              !isInsideAppBundle(resolvedURL) else {
+            throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is too broad or not permitted")
+        }
+        for blocked in blockedSystemLogPrefixes + ["/dev"] {
+            if resolvedURL.path == blocked || resolvedURL.path.hasPrefix(blocked + "/") {
+                throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is inside a protected system path")
+            }
+        }
+        let sensitiveSuffixes = [
+            ".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud",
+            "Library/Keychains", "Library/Cookies", "Library/Application Support/Keychain",
+        ]
+        for suffix in sensitiveSuffixes {
+            let blockedHome = (homePath as NSString).appendingPathComponent(suffix)
+            if resolvedURL.path == blockedHome || resolvedURL.path.hasPrefix(blockedHome + "/") {
+                throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is inside a protected credential path")
+            }
+        }
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue {
+            throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' exists and is not a directory")
+        }
+        return resolvedURL
+    }
+
     public static func validateAllowedWorkspacePath(
         _ rawPath: String,
         configuredRoots: [String],
@@ -308,7 +371,7 @@ public enum QWHttpSecurity {
         let allowedRoots = resolvedAllowedWorkspaceRootURLs(configuredRoots: configuredRoots, environment: environment)
         guard allowedRoots.contains(where: { canonicalDirectoryContainment(candidate, inside: $0) }) else {
             throw QWMemoryWorkspaceAccessError(
-                "Workspace path '\(candidate.path)' is outside allowed workspace roots; configure QWG_ALLOWED_WORKSPACE_ROOTS or ~/.qwg/workspaces"
+                "Workspace path '\(candidate.path)' is outside allowed workspace roots; add it in Settings -> Allowed Workspace Roots, QWG_ALLOWED_WORKSPACE_ROOTS, or ~/.qwg/workspaces"
             )
         }
         return candidate

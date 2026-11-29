@@ -231,12 +231,15 @@ public struct SettingsView: View {
                 .controlSize(.regular)
                 .disabled(validationErrorMessage != nil || isSaving)
 
-                Button("Save & Restart Server") {
+                Button(telemetry.isRestartingProcess ? "Restarting…" : "Save & Restart Server") {
                     saveAndRestartServer()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
-                .disabled(validationErrorMessage != nil || isSaving)
+                .disabled(
+                    validationErrorMessage != nil || isSaving || telemetry.isRestartingProcess
+                        || telemetry.isDaemonTransitioning
+                )
             } else {
                 Button(isSaving ? "Saving…" : "Save & Apply") {
                     applyAndSave()
@@ -316,6 +319,29 @@ public struct SettingsView: View {
                         }
                     }
                     if let note = QWSettingsCoherence.effectNote(for: "modelsDir") {
+                        Text(note)
+                            .font(TelemetryTheme.ui(11))
+                            .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    SettingsRowLabel(text: "Allowed Workspace Roots:", key: "allowedWorkspaceRoots")
+                    TextField(
+                        "~/Developer, ~/Projects",
+                        text: Binding(
+                            get: { draftSettings.allowedWorkspaceRoots.joined(separator: ", ") },
+                            set: { raw in
+                                draftSettings.allowedWorkspaceRoots = raw
+                                    .split(separator: ",")
+                                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                    .filter { !$0.isEmpty }
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    if let note = QWSettingsCoherence.effectNote(for: "allowedWorkspaceRoots") {
                         Text(note)
                             .font(TelemetryTheme.ui(11))
                             .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
