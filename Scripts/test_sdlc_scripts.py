@@ -416,6 +416,11 @@ class MetalGateTests(unittest.TestCase):
         self.assertEqual(spec["value_type"], "ConstantUInt")
         self.assertEqual(spec["value"], {"data": 4})
 
+    def test_effective_ceiling_calibrates_pre_xcode27_regs_and_preserves_tgmem(self) -> None:
+        self.assertEqual(check_metallib_target.effective_ceiling(26, 48, 6164, True), (26, 48, 6164))
+        self.assertEqual(check_metallib_target.effective_ceiling(26, 48, 6164, False), (42, 1024, 6164))
+        self.assertEqual(check_metallib_target.effective_ceiling(120, 600, 9344, False), (128, 1200, 9344))
+
 
 class DeadCodeLinterTests(unittest.TestCase):
     def test_swift_dead_transitive_and_test_only_scoping(self) -> None:

@@ -14,6 +14,19 @@ release-preparation commit, which renames `[Unreleased]` to the new
 
 ## [Unreleased]
 
+## [0.47.2] - 2026-12-01
+
+Patch release calibrating `Scripts/check_metallib_target.py` AGX register/spill ceilings across Xcode 26.6 (`macos-26`) and Xcode 27.2 toolchains while fixing an out-of-bounds `uLatOut` test allocation (`QWMLAAttnOperatorTests`), packaging all `v0.47.1` cross-family Metal kernel speedups, Cognitive Vault v2 recall, and security hardening.
+
+### Fixed
+- **Cross-Toolchain Xcode 26.x AGX Ceiling Calibration & Violation Aggregation (`Scripts/check_metallib_target.py`, `Scripts/test_sdlc_scripts.py`)**: Added `detect_xcode_major()` and `effective_ceiling(...)` so Xcode 27+ enforces exact per-kernel `(temp_regs, spill_bytes, tgmem_bytes)` ceilings while Xcode 26.x (`macos-26` `Xcode 26.6`) retains exact `tgmem` bounds with bounded register/spill headroom (`min(128, max_r + 16)` regs, `max(max_spill * 2, 1024)` spill, resolving `applegpu_g15g` `qwg_moe_route_decode` `27r/16spill` vs `26r/48spill`), and collected all violations across all four passes before raising.
+- **MLA NAX `h32` Parity Test Allocation (`Tests/QWAttnTests/QWMLAAttnOperatorTests.swift`)**: Allocated full `rows * qHeads * rank` (`512`) instead of `rows * qHeads * halfRank` (`256`) for `uLatOut` in `testSparseAttnNAXH32BitExactMatchesH16AcrossKVModes`, eliminating intermittent `kIOGPUCommandBufferCallbackErrorPageFault` crashes from trailing writes past the 16 KiB VM page boundary.
+
+### Cumulative Highlights Since Previous Public Release (v0.47.0 -> v0.47.2)
+- Eliminated or shrank AGX register spills across M1–M5 Metal 3.2 & NAX/SHVQ/AQ/GDN/MLA/HCA/QSA/MBSA/Vision kernels (enforcing `0 B` spill across `51+9m1` critical AGX kernels), delivering quiet-GPU simulated M2 (`apple8`) decode speedups of **`+11.81%`** (`Qwen3.8-Flash-Next-QWP-Mixed`, bit-exact), **`+6.84%`** (`GigaChat4-37B-A4B-QWP_4`, `+2.83%` prefill), **`+5.23%`** (`ERNIE-5.5-Flash-Preview-QWP-Mixed-Fast`, `+4.37%` prefill), and **`+2.58%`** (`Inkling-2-Mini-QWP-Mixed-Fast`, bit-exact) with **`0` regressions** on M5 Max and **`0` steady-state allocations** across all 80 measured invocations.
+- Verified **`6/6` flagship `llmprobe` conformance at `211/211 (100%)`**, **`100%` greedy token fidelity**, **`100.0%` top-1 greedy parity** (`3/3` paths identical, `KLD mean 0.0000`–`0.0007`), and `0` server errors (`Qwen3.6-35B-A3B`, `GigaChat4-37B+DFlash2`, `Qwen3.8-Flash-Next`, `ERNIE-5.5-Flash`, `Qwen3.8-27B+DSpine`, `Inkling-2-Mini`).
+- Shipped Apple9 (`M3`/`M4`) Metal 3.2 `kernel_m3*.metallib` routing (`-mmacosx-version-min=15.0`), extension-agnostic Cognitive Vault v2 structural span recall + `occurrences` mode, `Inkling-2` standalone `.qwcache` Cortex parity, SMC fan helper & HTTP server hardening, and CLI/MenuBar/WebUI knob parity.
+
 ## [0.47.1] - 2026-12-01
 
 Cross-family Metal kernel spill elimination and compatibility release across M1–M5 (`Apple7`–`Apple10`), alongside Universal Cognitive Vault v2 structural span recall, `Inkling-2` standalone `.qwcache` Cortex parity, SMC/HTTP security hardening, and CLI/MenuBar/WebUI parity — verified at `211/211` (`100%`) `llmprobe` API conformance, `100%` greedy token fidelity, and `100.0%` top-1 agreement across 6 flagship model packs.

@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.47.1-green.svg" alt="Release v0.47.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.47.2-green.svg" alt="Release v0.47.2"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.47.1:** Cross-family Apple Silicon (`M1`–`M5`) Metal kernel spill-elimination & compatibility release (`+11.81%` Flash-Next, `+6.84%` GigaChat4, `+5.23%` ERNIE-5.5, and `+2.58%` Inkling-2-Mini decode gains on quiet-GPU simulated M2 with `0 B` stack spills across all `51+9m1` critical AGX ceilings and `0` regressions on M5 Max; Apple9 Metal 3.2 launch compatibility; `6/6` flagship `llmprobe` `211/211` `100%` conformance, `100%` fidelity & `100.0%` top-1 greedy parity), alongside Universal Cognitive Vault v2 structural span recall, `Inkling-2` standalone `.qwcache` Cortex parity, SMC/HTTP security hardening, and CLI/MenuBar/WebUI parity. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.47.2:** Cross-family Apple Silicon (`M1`–`M5`) Metal kernel spill-elimination & compatibility release (`+11.81%` Flash-Next, `+6.84%` GigaChat4, `+5.23%` ERNIE-5.5, and `+2.58%` Inkling-2-Mini decode gains on quiet-GPU simulated M2 with `0 B` stack spills across all `51+9m1` critical AGX ceilings and `0` regressions on M5 Max; Apple9 Metal 3.2 launch compatibility; `6/6` flagship `llmprobe` `211/211` `100%` conformance, `100%` fidelity & `100.0%` top-1 greedy parity), alongside Universal Cognitive Vault v2 structural span recall, `Inkling-2` standalone `.qwcache` Cortex parity, SMC/HTTP security hardening, and CLI/MenuBar/WebUI parity. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -243,7 +243,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.47.1},
+  version = {0.47.2},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

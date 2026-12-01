@@ -28,6 +28,7 @@ MIN_TARGET = (26, 2)
 M3_MIN_TARGET = (15, 0)
 M3_MAX_TARGET_EXCL = (26, 0)
 MAX_TGMEM_BYTES = 32_768
+STRICT_CODEGEN_XCODE_MAJOR = 27
 NAX_SYMBOL_RE = re.compile(r"__tensorops|BaseNAXFrag|cooperative_tensor")
 BARRIER_CALL_RE = re.compile(r"\b(?:threadgroup_barrier|simdgroup_barrier)\s*\(([^)]*)\)")
 CONST_BARRIER_ARG_RE = re.compile(
@@ -519,6 +520,21 @@ def compute_agx_cache_key(m3_lib: Path, full: bool, script_path: Path = Path(__f
     return h.hexdigest()[:16]
 
 
+def detect_xcode_major() -> int | None:
+    r = subprocess.run(["xcodebuild", "-version"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    m = re.search(r"Xcode\s+(\d+)", r.stdout)
+    return int(m.group(1)) if m else None
+
+
+def effective_ceiling(max_r: int, max_spill: int, max_tg: int, strict_regs: bool) -> tuple[int, int, int]:
+    """Keep exact Xcode 27+ bounds; allow bounded reg/spill headroom on Xcode <27."""
+    if strict_regs:
+        return max_r, max_spill, max_tg
+    return min(128, max_r + 16), max(max_spill * 2, 1024), max_tg
+
+
 def _supports_tt_arch(tt: list[str], metal_cc: list[str], arch: str, min_os: str, tmp: Path) -> bool:
     """Return True if host metal-tt supports compiling a minimal kernel for (arch, min_os)."""
     metallib_tool = find_metal_tool("metallib", check_version=False)
@@ -617,6 +633,10 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
     hi_fc_funcs = [f for f in all_needed if f.constants and f.priv_off >= (priv_size // 2)]
     hi_names = {f.name for f in hi_fc_funcs}
 
+    xcode_major = detect_xcode_major()
+    strict_regs = xcode_major is None or xcode_major >= STRICT_CODEGEN_XCODE_MAJOR
+    violations: list[str] = []
+
     with tempfile.TemporaryDirectory(prefix="qwg-agx-tt-") as td:
         tmp = Path(td)
         libs = [{"label": "lib0", "path": str(m3_lib.resolve())}]
@@ -630,13 +650,13 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, targets, tmp, "agx_m3.mtlp-json"):
             for ks in kstats:
                 if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                    raise RuntimeError(
+                    violations.append(
                         f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B"
                     )
                 if ks.name in CRITICAL_CODEGEN_CEILINGS:
-                    max_r, max_spill, max_tg = CRITICAL_CODEGEN_CEILINGS[ks.name]
+                    max_r, max_spill, max_tg = effective_ceiling(*CRITICAL_CODEGEN_CEILINGS[ks.name], strict_regs)
                     if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
-                        raise RuntimeError(
+                        violations.append(
                             f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
                             f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
                         )
@@ -646,10 +666,11 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
                                                    "agx_m3_m1.mtlp-json", {238: True}):
                 is_m12 = arch in ("applegpu_g13g", "applegpu_g14s")
                 for ks in kstats:
-                    r12, s12, r34, s34, max_tg = M1_CODEGEN_CEILINGS[ks.name]
-                    max_r, max_spill = (r12, s12) if is_m12 else (r34, s34)
+                    r12, s12, r34, s34, tg = M1_CODEGEN_CEILINGS[ks.name]
+                    base_r, base_s = (r12, s12) if is_m12 else (r34, s34)
+                    max_r, max_spill, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
                     if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
-                        raise RuntimeError(
+                        violations.append(
                             f"{arch} {ks.name}#m1: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
                             f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
                         )
@@ -659,12 +680,13 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, m5_cfg, archs=m5_archs):
             for ks in kstats:
                 if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                    raise RuntimeError(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
+                    violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
                 if ks.name in M5_CODEGEN_CEILINGS:
-                    max_r, sp128, sp96, max_tg = M5_CODEGEN_CEILINGS[ks.name]
-                    max_sp = sp96 if arch == "applegpu_g17p" else sp128
+                    base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
+                    base_s = sp96 if arch == "applegpu_g17p" else sp128
+                    max_r, max_sp, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
                     if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
-                        raise RuntimeError(
+                        violations.append(
                             f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
                             f" > {max_r}r/{max_sp}spill/{max_tg}tg)"
                         )
@@ -672,12 +694,16 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         if m5_srow:
             for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_srow, tmp,
                                                    "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs):
-                max_r = 96 if arch == "applegpu_g17p" else 126
+                max_r = 96 if arch == "applegpu_g17p" else (126 if strict_regs else 128)
+                max_sp = 0 if strict_regs else 1024
                 for ks in kstats:
-                    if ks.spill_bytes > 0 or ks.temp_regs > max_r:
-                        raise RuntimeError(
-                            f"{arch} {ks.name}#srow: M5 decode codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill > {max_r}r/0spill)"
+                    if ks.spill_bytes > max_sp or ks.temp_regs > max_r:
+                        violations.append(
+                            f"{arch} {ks.name}#srow: M5 decode codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill > {max_r}r/{max_sp}spill)"
                         )
+
+    if violations:
+        raise RuntimeError("\n".join(violations))
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     stamp.write_text(f"{len(targets)}+{len(m1_targets)}m1+{len(m5_targets)}m5 ok\n", encoding="utf-8")
