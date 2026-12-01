@@ -52,6 +52,9 @@ public enum QWEpisodicStoreError: Error, Sendable, CustomStringConvertible {
 
 /// Thread-safe JSONL episodic transcript archive with strict `0o700`/`0o600` file permissions.
 public final class QWEpisodicTranscriptStore: @unchecked Sendable {
+    public static let maxArchiveBytes = 16 * 1024 * 1024
+    public static let maxRecoverLimit = 100
+
     public let directoryURL: URL
     private let lock = NSLock()
     private let encoder = JSONEncoder()
@@ -101,23 +104,94 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
                 payload.append(try encoder.encode(turn))
                 payload.append(0x0A)
             }
-            if fm.fileExists(atPath: target.path) {
-                let handle = try FileHandle(forWritingTo: target)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: payload)
+            var st = Darwin.stat()
+            if Darwin.lstat(target.path, &st) == 0 {
+                guard (st.st_mode & S_IFMT) == S_IFREG else {
+                    throw QWEpisodicStoreError.ioFailed("episodic archive path is not a regular file")
+                }
+                guard st.st_size >= 0,
+                      Int64(st.st_size) + Int64(payload.count) <= Int64(Self.maxArchiveBytes) else {
+                    throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+                }
+                let fd = Darwin.open(target.path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+                guard fd >= 0 else {
+                    throw QWEpisodicStoreError.ioFailed("open failed with errno \(errno)")
+                }
+                defer { Darwin.close(fd) }
+                var fdStat = Darwin.stat()
+                guard Darwin.fstat(fd, &fdStat) == 0,
+                      (fdStat.st_mode & S_IFMT) == S_IFREG,
+                      fdStat.st_size >= 0,
+                      Int64(fdStat.st_size) + Int64(payload.count) <= Int64(Self.maxArchiveBytes) else {
+                    throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+                }
+                _ = Darwin.fchmod(fd, mode_t(0o600))
+                try Self.writeAll(fd: fd, data: payload)
             } else {
-                try payload.write(to: target, options: .atomic)
+                guard errno == ENOENT else {
+                    throw QWEpisodicStoreError.ioFailed("lstat failed with errno \(errno)")
+                }
+                guard payload.count <= Self.maxArchiveBytes else {
+                    throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+                }
+                let fd = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+                guard fd >= 0 else {
+                    throw QWEpisodicStoreError.ioFailed("open failed with errno \(errno)")
+                }
+                defer { Darwin.close(fd) }
+                _ = Darwin.fchmod(fd, mode_t(0o600))
+                try Self.writeAll(fd: fd, data: payload)
             }
-            chmod(target.path, mode_t(0o600))
             return turns.count
         }
     }
 
     public func recover(sessionId: String, query: String, limit: Int = 5) throws -> [QWEpisodicRecoveredTurn] {
+        let clampedLimit = max(1, min(Self.maxRecoverLimit, limit))
         let target = try fileURL(for: sessionId)
-        let rawData: Data? = lock.withLock {
-            try? Data(contentsOf: target)
+        let rawData: Data? = try lock.withLock {
+            var st = Darwin.stat()
+            if Darwin.lstat(target.path, &st) != 0 {
+                if errno == ENOENT { return nil }
+                throw QWEpisodicStoreError.ioFailed("lstat failed with errno \(errno)")
+            }
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                throw QWEpisodicStoreError.ioFailed("episodic archive path is not a regular file")
+            }
+            guard st.st_size >= 0 && st.st_size <= Int64(Self.maxArchiveBytes) else {
+                throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+            }
+            let fd = Darwin.open(target.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard fd >= 0 else {
+                throw QWEpisodicStoreError.ioFailed("open failed with errno \(errno)")
+            }
+            defer { Darwin.close(fd) }
+            var fdStat = Darwin.stat()
+            guard Darwin.fstat(fd, &fdStat) == 0,
+                  (fdStat.st_mode & S_IFMT) == S_IFREG,
+                  fdStat.st_size >= 0,
+                  fdStat.st_size <= Int64(Self.maxArchiveBytes) else {
+                throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+            }
+            var data = Data()
+            data.reserveCapacity(Int(fdStat.st_size))
+            var buf = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n > 0 {
+                    guard data.count + n <= Self.maxArchiveBytes else {
+                        throw QWEpisodicStoreError.ioFailed("episodic archive exceeds \(Self.maxArchiveBytes) bytes")
+                    }
+                    data.append(buf, count: n)
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw QWEpisodicStoreError.ioFailed("read failed with errno \(errno)")
+                }
+            }
+            return data
         }
         guard let rawData, !rawData.isEmpty else { return [] }
         let text = String(decoding: rawData, as: UTF8.self)
@@ -132,7 +206,7 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
         let qTrim = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let qTokens = Self.tokenize(qTrim)
         if qTokens.isEmpty && qTrim.isEmpty {
-            return Array(turns.suffix(max(1, limit)).reversed().map {
+            return Array(turns.suffix(clampedLimit).reversed().map {
                 QWEpisodicRecoveredTurn(index: $0.index, role: $0.role, text: $0.text, timestampEpochMs: $0.timestampEpochMs, score: 1.0)
             })
         }
@@ -174,7 +248,24 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
         return Array(scored.sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.index > $1.index
-        }.prefix(max(1, limit)))
+        }.prefix(clampedLimit))
+    }
+
+    private static func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw QWEpisodicStoreError.ioFailed("write failed with errno \(errno)")
+                }
+            }
+        }
     }
 
     private static func tokenize(_ text: String) -> [String] {

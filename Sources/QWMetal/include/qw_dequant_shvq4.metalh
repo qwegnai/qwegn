@@ -1,0 +1,429 @@
+// qw_dequant_shvq4.metalh — Signed Hadamard e-means Vector Quantized (SHVQ)
+// core unpackers, LUT staging, and slice dot helpers for SHVQ{1,15,2,3,4}.
+// Group layout: 2-byte f16 scale header (zero bias) + payload bytes.
+
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include "qw_dequant.metalh"
+#include "qw_dequant_f32.metalh"
+#include "qw_shvq_tables.metalh"
+#include "qw_shvq_routed_lut.metalh"
+#include "qw_dequant_shvq_sub2.metalh"
+using namespace metal;
+
+template <int BITS, bool DIRECT4 = false>
+METAL_FUNC half4 qwg_shvq_unpack_quad4(device const uchar* p, uint quadIdx) {
+    if constexpr (BITS == 1) {
+        return qwg_shvq_unpack_quad4_1(p, quadIdx);
+    } else if constexpr (BITS == 15) {
+        return qwg_shvq_unpack_quad4_15<DIRECT4>(p, quadIdx);
+    }
+    ushort4 pos;
+    uint signs4;
+    if constexpr (BITS == 2) {
+        const uint oct = quadIdx >> 1u;
+        const uint halfId = quadIdx & 1u;
+        signs4 = (uint(p[2u * oct]) >> (halfId * 4u)) & 0x0Fu;
+        const uint vecIdx = (uint(p[2u * oct + 1u]) << 1u) + halfId;
+        pos = ((constant const ushort4*)kShvqLut2Bits)[vecIdx];
+    } else if constexpr (BITS == 3) {
+        const uint oct = quadIdx >> 1u;
+        const uint halfId = quadIdx & 1u;
+        signs4 = (uint(p[3u * oct]) >> (halfId * 4u)) & 0x0Fu;
+        const uint vecIdx = uint(p[3u * oct + 1u + halfId]);
+        pos = ((constant const ushort4*)kShvqLut3Bits)[vecIdx];
+    } else {
+        const ushort u16 = *(device const ushort*)(p + 2u * quadIdx);
+        signs4 = uint(u16 >> 12u);
+#if __METAL_VERSION__ >= 400
+        if constexpr (DIRECT4) {
+            pos = ((constant const ushort4*)kShvqLut4DirectBits)[u16 & 0x0FFFu];
+        } else {
+#ifdef QW_SHVQ_ROUTED_DIRECT_LUT
+            pos = ((constant const ushort4*)kShvqLut4DirectBits)[u16 & 0x0FFFu];
+#else
+            const uchar4 c = as_type<uchar4>(kShvqLut4PackedU8[u16 & 0x0FFFu]);
+            pos = as_type<ushort4>(half4(float4(c) * kShvq4StepScaleF32));
+#endif
+        }
+#else
+        const uchar4 c = as_type<uchar4>(kShvqLut4PackedU8[u16 & 0x0FFFu]);
+        pos = as_type<ushort4>(half4(float4(c) * kShvq4StepScaleF32));
+#endif
+    }
+    const ushort4 sMask = (ushort4(ushort(signs4)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+    return as_type<half4>(pos | sMask);
+}
+
+template <int BITS>
+struct ShvqTgLut;
+
+template <int BITS, bool HAS_TG>
+METAL_FUNC void qwg_shvq_unpack_oct8_impl(device const uchar* p, uint oct,
+                                          threadgroup const ShvqTgLut<BITS>* tgLut,
+                                          thread half4 &uLo, thread half4 &uHi);
+
+template <int BITS>
+METAL_FUNC void qwg_shvq_unpack_oct8(device const uchar* p, uint oct,
+                                     thread half4 &uLo, thread half4 &uHi) {
+    qwg_shvq_unpack_oct8_impl<BITS, false>(p, oct, nullptr, uLo, uHi);
+}
+
+#ifndef QW_SHVQ_ROUTED_DIRECT_LUT
+template <bool SUB2 = false>
+METAL_FUNC float qwg_shvq_read_elem_t(device const char* gp, uint bits, uint colInGroup) {
+    const float sc = float(*(device const half*)gp);
+    device const uchar* p = (device const uchar*)(gp + 2);
+    const uint q = colInGroup >> 2u;
+    const uint sub = colInGroup & 3u;
+    half4 v;
+    if constexpr (SUB2) {
+        if (bits == 1u) {
+            v = qwg_shvq_unpack_quad4<1>(p, q);
+        } else {
+            v = qwg_shvq_unpack_quad4<15>(p, q);
+        }
+    } else {
+        if (bits == 2u) {
+            v = qwg_shvq_unpack_quad4<2>(p, q);
+        } else if (bits == 3u) {
+            v = qwg_shvq_unpack_quad4<3>(p, q);
+        } else {
+            v = qwg_shvq_unpack_quad4<4>(p, q);
+        }
+    }
+    return float(v[sub]) * sc;
+}
+
+METAL_FUNC float qwg_shvq_read_elem(device const char* gp, uint bits, uint colInGroup) {
+    return qwg_shvq_read_elem_t<false>(gp, bits, colInGroup);
+}
+#endif
+
+template <int BITS, bool DIRECT4 = false, bool HAS_TG_LUT = false>
+METAL_FUNC half4 qwg_shvq_unpack_quad4_tg(device const uchar* p, uint quadIdx,
+                                          threadgroup const ushort4* lut16) {
+    if constexpr (!HAS_TG_LUT || BITS == 4 || BITS == 15) {
+        (void)lut16;
+        return qwg_shvq_unpack_quad4<BITS, DIRECT4>(p, quadIdx);
+    } else if constexpr (BITS == 1) {
+        const uchar b = p[quadIdx >> 1u];
+        const uint vecIdx = (uint(b & 0x7Fu) << 1u) + (quadIdx & 1u);
+        return as_type<half4>(lut16[vecIdx] ^ ushort4(ushort(uint(b & 0x80u) << 8u)));
+    } else if constexpr (BITS == 2) {
+        const uint oct = quadIdx >> 1u, halfId = quadIdx & 1u;
+        const uint signs4 = (uint(p[2u * oct]) >> (halfId * 4u)) & 0x0Fu;
+        const ushort4 pos = lut16[(uint(p[2u * oct + 1u]) << 1u) + halfId];
+        return as_type<half4>(pos | ((ushort4(ushort(signs4)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u)));
+    } else {
+        const uint oct = quadIdx >> 1u, halfId = quadIdx & 1u;
+        const uint signs4 = (uint(p[3u * oct]) >> (halfId * 4u)) & 0x0Fu;
+        const ushort4 pos = lut16[uint(p[3u * oct + 1u + halfId])];
+        return as_type<half4>(pos | ((ushort4(ushort(signs4)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u)));
+    }
+}
+
+template <int BITS, bool DIRECT4 = false, bool HAS_TG_LUT = false>
+METAL_FUNC void qwg_shvq_frag8_tg(device const char* gp, uint colInGroup,
+                                  threadgroup const ushort4* lut16,
+                                  thread half4 &lo, thread half4 &hi) {
+    const half sc = *(device const half*)gp;
+    device const uchar* p = (device const uchar*)(gp + 2);
+    const uint q0 = colInGroup >> 2u;
+    if constexpr (BITS == 15) {
+        if ((q0 & 4u) == 0u) {
+            (void)lut16;
+            device const ushort* s = (device const ushort*)(p + 6u * (q0 >> 3u));
+            const uint w0 = uint(s[0]), w1 = uint(s[1]), w2 = uint(s[2]);
+            const uint loBit = q0 & 1u, hiBit = (q0 >> 1u) & 1u;
+            const uint u12Lo = ((w0 | (w1 << 16u)) >> (hiBit ? 12u : 0u)) & 0x0FFFu;
+            const uint u12Hi = ((w1 | (w2 << 16u)) >> (hiBit ? 20u : 8u)) & 0x0FFFu;
+            const char4 cLo = as_type<char4>(kShvqLut15PackedI8[((u12Lo & 0x07FFu) << 1u) + loBit]);
+            const char4 cHi = as_type<char4>(kShvqLut15PackedI8[((u12Hi & 0x07FFu) << 1u) + loBit]);
+            const float scStep = float(sc) * kShvq15StepScaleF32;
+            const uint scBits = as_type<uint>(scStep);
+            const float scLo = as_type<float>(scBits ^ ((u12Lo & 0x0800u) << 20u));
+            const float scHi = as_type<float>(scBits ^ ((u12Hi & 0x0800u) << 20u));
+            lo = half4(float4(cLo) * scLo);
+            hi = half4(float4(cHi) * scHi);
+            return;
+        }
+    }
+    lo = qwg_shvq_unpack_quad4_tg<BITS, DIRECT4, HAS_TG_LUT>(p, q0, lut16) * sc;
+    hi = qwg_shvq_unpack_quad4_tg<BITS, DIRECT4, HAS_TG_LUT>(p, q0 + 4u, lut16) * sc;
+}
+
+template <int BITS, bool DIRECT4 = false>
+METAL_FUNC void qwg_shvq_frag8(device const char* gp, uint colInGroup,
+                               thread half4 &lo, thread half4 &hi) {
+    qwg_shvq_frag8_tg<BITS, DIRECT4, false>(gp, colInGroup, nullptr, lo, hi);
+}
+
+METAL_FUNC void qwg_shvq_load_half32(device const half* xg,
+                                     thread half4 (&lo)[4],
+                                     thread half4 (&hi)[4]) {
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        qwg_load_half8(xg + w * 8u, lo[w], hi[w]);
+    }
+}
+
+METAL_FUNC void qwg_shvq_load_float32(device const float* xg,
+                                      thread float4 (&lo)[4],
+                                      thread float4 (&hi)[4]) {
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p4 = (device const float4*)(xg + w * 8u);
+        lo[w] = p4[0];
+        hi[w] = p4[1];
+    }
+}
+
+template <int BITS>
+struct ShvqTgLut;
+
+template <int BITS>
+METAL_FUNC void qwg_shvq_unpack_oct8_tg(device const uchar* p, uint oct,
+                                        threadgroup const ShvqTgLut<BITS> &tgLut,
+                                        thread half4 &uLo, thread half4 &uHi);
+
+template <int BITS>
+METAL_FUNC float qwg_shvq_eff_scale(device const char* gp) {
+    const float sc = float(*(device const half*)gp);
+    if constexpr (BITS == 15) return sc * kShvq15StepScaleF32;
+    else return sc;
+}
+
+template <int BITS, bool HAS_TG, typename Vec4>
+METAL_FUNC float qwg_shvq_unscaled_slice_dot_impl(device const uchar* p,
+                                                  thread const Vec4 (&lo)[4],
+                                                  thread const Vec4 (&hi)[4],
+                                                  threadgroup const ShvqTgLut<BITS>* tgLut) {
+    if constexpr (BITS == 15) {
+        (void)tgLut;
+        return qwg_shvq15_unscaled_slice_dot(p, lo, hi);
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        half4 uLo, uHi;
+        if constexpr (HAS_TG) qwg_shvq_unpack_oct8_tg<BITS>(p, w, *tgLut, uLo, uHi);
+        else                  qwg_shvq_unpack_oct8<BITS>(p, w, uLo, uHi);
+        acc += dot(float4(uLo), float4(lo[w])) + dot(float4(uHi), float4(hi[w]));
+    }
+    return acc;
+}
+
+template <int BITS, bool HAS_TG, typename Vec4>
+METAL_FUNC float2 qwg_shvq_unscaled_slice_dot2_impl(device const uchar* p,
+                                                    thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                                    thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4],
+                                                    threadgroup const ShvqTgLut<BITS>* tgLut) {
+    if constexpr (BITS == 15) {
+        (void)tgLut;
+        return qwg_shvq15_unscaled_slice_dot2(p, lo0, hi0, lo1, hi1);
+    }
+    float2 acc = float2(0.0f);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        half4 uLo, uHi;
+        if constexpr (HAS_TG) qwg_shvq_unpack_oct8_tg<BITS>(p, w, *tgLut, uLo, uHi);
+        else                  qwg_shvq_unpack_oct8<BITS>(p, w, uLo, uHi);
+        const float4 fLo = float4(uLo), fHi = float4(uHi);
+        acc.x += dot(fLo, float4(lo0[w])) + dot(fHi, float4(hi0[w]));
+        acc.y += dot(fLo, float4(lo1[w])) + dot(fHi, float4(hi1[w]));
+    }
+    return acc;
+}
+
+template <int BITS, bool HAS_TG, typename Vec4>
+METAL_FUNC float qwg_shvq_slice_dot_impl(device const char* gp, uint byteInGroup,
+                                         thread const Vec4 (&lo)[4], thread const Vec4 (&hi)[4],
+                                         threadgroup const ShvqTgLut<BITS>* tgLut) {
+    return qwg_shvq_unscaled_slice_dot_impl<BITS, HAS_TG>(
+        (device const uchar*)(gp + 2u + byteInGroup), lo, hi, tgLut) * qwg_shvq_eff_scale<BITS>(gp);
+}
+
+template <int BITS, bool HAS_TG, typename Vec4>
+METAL_FUNC float2 qwg_shvq_slice_dot2_impl(device const char* gp, uint byteInGroup,
+                                           thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                           thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4],
+                                           threadgroup const ShvqTgLut<BITS>* tgLut) {
+    return qwg_shvq_unscaled_slice_dot2_impl<BITS, HAS_TG>(
+        (device const uchar*)(gp + 2u + byteInGroup), lo0, hi0, lo1, hi1, tgLut) * qwg_shvq_eff_scale<BITS>(gp);
+}
+
+template <int BITS, bool HAS_TG, typename Vec4>
+METAL_FUNC float2 qwg_shvq_slice_dot2_acc_impl(device const char* gp, uint byteInGroup,
+                                               thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                               thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4],
+                                               threadgroup const ShvqTgLut<BITS>* tgLut,
+                                               float2 acc) {
+    const float sc = qwg_shvq_eff_scale<BITS>(gp);
+    const float2 dm = qwg_shvq_unscaled_slice_dot2_impl<BITS, HAS_TG>(
+        (device const uchar*)(gp + 2u + byteInGroup), lo0, hi0, lo1, hi1, tgLut);
+    return fma(dm, float2(sc), acc);
+}
+
+template <int BITS, typename Vec4>
+METAL_FUNC float qwg_shvq_slice_dot(device const char* gp, uint byteInGroup,
+                                    thread const Vec4 (&lo)[4], thread const Vec4 (&hi)[4]) {
+    return qwg_shvq_slice_dot_impl<BITS, false>(gp, byteInGroup, lo, hi, nullptr);
+}
+
+template <int BITS, typename Vec4>
+METAL_FUNC float2 qwg_shvq_slice_dot2(device const char* gp, uint byteInGroup,
+                                      thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                      thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4]) {
+    return qwg_shvq_slice_dot2_impl<BITS, false>(gp, byteInGroup, lo0, hi0, lo1, hi1, nullptr);
+}
+
+template <int BITS, int GROUP>
+METAL_FUNC void qwg_unpack_shvq_lane4_f32(device const char* wrow,
+                                          uint g32,
+                                          uint dl,
+                                          thread float2 &w01,
+                                          thread float2 &w23) {
+    const uint col = g32 << 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    device const char* gp = wrow + size_t(col / uint(GROUP)) * groupBytes;
+    const float sc = float(*(device const half*)gp);
+    device const uchar* p = (device const uchar*)(gp + 2);
+    const uint quadIdx = ((col % uint(GROUP)) >> 2u) + dl;
+    const float4 v = float4(qwg_shvq_unpack_quad4<BITS>(p, quadIdx)) * sc;
+    w01 = v.xy;
+    w23 = v.zw;
+}
+
+template <int BITS>
+struct ShvqTgLut;
+
+template <>
+struct ShvqTgLut<1> {
+    uint4 lut[128];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        constant const uint4* src = (constant const uint4*)kShvqLut1Bits;
+        for (uint i = ti; i < 128u; i += tptg) lut[i] = src[i];
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return (threadgroup const ushort4*)lut;
+    }
+};
+
+template <>
+struct ShvqTgLut<15> {
+    uint dummy[1];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        if (ti == 0u && tptg > 0u) dummy[0] = 0u;
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return (threadgroup const ushort4*)dummy;
+    }
+};
+
+template <>
+struct ShvqTgLut<2> {
+    uint4 lut[256];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        constant const uint4* src = (constant const uint4*)kShvqLut2Bits;
+        for (uint i = ti; i < 256u; i += tptg) lut[i] = src[i];
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return (threadgroup const ushort4*)lut;
+    }
+};
+
+template <>
+struct ShvqTgLut<3> {
+    ushort4 lut[256];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        constant const ushort4* src = (constant const ushort4*)kShvqLut3Bits;
+        for (uint i = ti; i < 256u; i += tptg) lut[i] = src[i];
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return lut;
+    }
+};
+
+template <>
+struct ShvqTgLut<4> {
+    uint dummy[1];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        if (ti == 0u && tptg > 0u) dummy[0] = 0u;
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return (threadgroup const ushort4*)dummy;
+    }
+};
+
+template <int BITS, bool HAS_TG>
+METAL_FUNC void qwg_shvq_unpack_oct8_impl(device const uchar* p, uint oct,
+                                          threadgroup const ShvqTgLut<BITS>* tgLut,
+                                          thread half4 &uLo, thread half4 &uHi) {
+    if constexpr (BITS == 1) {
+        if constexpr (HAS_TG) {
+            const uchar b = p[oct];
+            const uint4 raw128 = tgLut->lut[uint(b & 0x7Fu)];
+            const ushort4 s4 = ushort4(ushort(uint(b & 0x80u) << 8u));
+            uLo = as_type<half4>(as_type<ushort4>(raw128.xy) ^ s4);
+            uHi = as_type<half4>(as_type<ushort4>(raw128.zw) ^ s4);
+        } else {
+            qwg_shvq_unpack_oct8_1(p, oct, uLo, uHi);
+        }
+    } else if constexpr (BITS == 15) {
+        qwg_shvq_unpack_oct8_15(p, oct, uLo, uHi);
+    } else if constexpr (BITS == 2) {
+        const ushort signs = ushort(p[2u * oct]);
+        const uint code = uint(p[2u * oct + 1u]);
+        const uint4 raw128 = HAS_TG ? tgLut->lut[code] : ((constant const uint4*)kShvqLut2Bits)[code];
+        const ushort4 sLo = (ushort4(signs) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+        const ushort4 sHi = (ushort4(signs) << ushort4(11u, 10u, 9u, 8u)) & ushort4(0x8000u);
+        uLo = as_type<half4>(as_type<ushort4>(raw128.xy) | sLo);
+        uHi = as_type<half4>(as_type<ushort4>(raw128.zw) | sHi);
+    } else if constexpr (BITS == 3) {
+        const ushort signs = ushort(p[3u * oct]);
+        const uint c0 = uint(p[3u * oct + 1u]), c1 = uint(p[3u * oct + 2u]);
+        const ushort4 pLo = HAS_TG ? tgLut->lut[c0] : ((constant const ushort4*)kShvqLut3Bits)[c0];
+        const ushort4 pHi = HAS_TG ? tgLut->lut[c1] : ((constant const ushort4*)kShvqLut3Bits)[c1];
+        const ushort4 sLo = (ushort4(signs) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+        const ushort4 sHi = (ushort4(signs) << ushort4(11u, 10u, 9u, 8u)) & ushort4(0x8000u);
+        uLo = as_type<half4>(pLo | sLo);
+        uHi = as_type<half4>(pHi | sHi);
+    } else {
+        uLo = qwg_shvq_unpack_quad4<4>(p, 2u * oct);
+        uHi = qwg_shvq_unpack_quad4<4>(p, 2u * oct + 1u);
+    }
+}
+
+template <int BITS>
+METAL_FUNC void qwg_shvq_unpack_oct8_tg(device const uchar* p, uint oct,
+                                        threadgroup const ShvqTgLut<BITS> &tgLut,
+                                        thread half4 &uLo, thread half4 &uHi) {
+    qwg_shvq_unpack_oct8_impl<BITS, true>(p, oct, &tgLut, uLo, uHi);
+}
+
+template <int BITS, typename Vec4>
+METAL_FUNC float qwg_shvq_slice_dot_tg(device const char* gp, uint byteInGroup,
+                                       thread const Vec4 (&lo)[4], thread const Vec4 (&hi)[4],
+                                       threadgroup const ShvqTgLut<BITS> &tgLut) {
+    return qwg_shvq_slice_dot_impl<BITS, true>(gp, byteInGroup, lo, hi, &tgLut);
+}
+
+template <int BITS, typename Vec4>
+METAL_FUNC float2 qwg_shvq_slice_dot2_tg(device const char* gp, uint byteInGroup,
+                                         thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                         thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4],
+                                         threadgroup const ShvqTgLut<BITS> &tgLut) {
+    return qwg_shvq_slice_dot2_impl<BITS, true>(gp, byteInGroup, lo0, hi0, lo1, hi1, &tgLut);
+}
+
+template <int BITS, typename Vec4>
+METAL_FUNC float2 qwg_shvq_slice_dot2_acc_tg(device const char* gp, uint byteInGroup,
+                                             thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
+                                             thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4],
+                                             threadgroup const ShvqTgLut<BITS> &tgLut,
+                                             float2 acc) {
+    return qwg_shvq_slice_dot2_acc_impl<BITS, true>(gp, byteInGroup, lo0, hi0, lo1, hi1, &tgLut, acc);
+}
+

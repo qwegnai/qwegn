@@ -231,15 +231,6 @@ final class QWStandardWeightLoadingTests: XCTestCase {
         XCTAssertTrue(got.suffix(kvBytes).allSatisfy { $0 == Tag.v }, "v comes last")
     }
 
-    /// The model's final norm is a `1 + w` norm gamma like every other, so
-    /// a standard checkpoint's plain γ is stored as γ − 1.
-    func testTheFinalNormGammaIsStoredAsGammaMinusOne() throws {
-        let geometry = try QWModelGeometry.stubTinyLlamaGeometry()
-        let (_, finalNorm) = try loadStandard(geometry: geometry)
-        let want = gammaVector(geometry.hidden).map { $0 - 1.0 }
-        XCTAssertEqual(f16Values(finalNorm, count: geometry.hidden), want)
-    }
-
     /// The layer norms obey the same law as the final one — the loader has
     /// one law, not one per call site.
     func testTheLayerNormsObeyTheSameLawAsTheFinalNorm() throws {

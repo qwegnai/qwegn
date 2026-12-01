@@ -39,6 +39,7 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     public let maxTiles: Int
     public let gpuCores: Int
     public let supportsNAXPrefill: Bool
+    public let supportsMMAPrefill: Bool
     public let supportsSplitKDecode: Bool
     public let layerKCacheElems: Int
     public let layerKCacheStrideBytes: Int
@@ -59,6 +60,7 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     internal let psoSelectBlocksTiled32: (any MTLComputePipelineState)?
     internal let psoSparseAttn: any MTLComputePipelineState
     internal let psoPrefillNAX: (any MTLComputePipelineState)?
+    internal let psoPrefillMMA: (any MTLComputePipelineState)?
     internal let psoDecodeSparse: any MTLComputePipelineState
     internal let psoCombineBatched: any MTLComputePipelineState
 
@@ -135,13 +137,16 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         self.tileListStride = Self.tileListStride(config: config)
         self.maxTiles = (self.maxRows + 31) / 32
         self.gpuCores = hal.caps.gpuCores
-        self.supportsNAXPrefill = hal.caps.isMetal4TensorCapable
-            && geometry.supportsNAXPagedAttnPrefill
+        let tiledPrefillGeometryOK = geometry.supportsNAXPagedAttnPrefill
             && config.blockSize >= 32
             && self.headDim <= 128
             && self.idxDim <= 128
             && self.idxHeads <= self.kvHeads
             && config.remoteBlocks <= 32
+        self.supportsNAXPrefill = hal.caps.isMetal4TensorCapable && tiledPrefillGeometryOK
+        self.supportsMMAPrefill = !hal.caps.isMetal4TensorCapable
+            && hal.caps.supportsSimdgroupMMA
+            && tiledPrefillGeometryOK
         self.supportsSplitKDecode = geometry.gqaRatio <= 8 && self.headDim <= 256
         self.layerKCacheElems = self.maxContext * self.idxDim
         let rawKBytes = self.layerKCacheElems * 2
@@ -149,27 +154,37 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
 
         self.psoIndexPrep = try hal.pipeline("qwg_mbsa_index_prep_f16")
         self.psoSelectBlocks = try hal.pipeline("qwg_mbsa_select_blocks")
-        self.psoSelectBlocksTiled32 = hal.caps.isMetal4TensorCapable
-            ? try hal.pipeline("qwg_mbsa_select_blocks_tiled32") : nil
+        if self.supportsNAXPrefill {
+            self.psoSelectBlocksTiled32 = try hal.pipeline("qwg_mbsa_select_blocks_tiled32")
+        } else if self.supportsMMAPrefill {
+            self.psoSelectBlocksTiled32 = try hal.pipeline("qwg_mbsa_select_blocks_tiled32_mma")
+        } else {
+            self.psoSelectBlocksTiled32 = nil
+        }
         let attnKernel: String
         let naxKernel: String
+        let mmaKernel: String
         let decodeKernel: String
         switch kvMode {
         case .f16:
             attnKernel = "qwg_mbsa_attn_f16"
             naxKernel = "qwg_mbsa_prefill_paged_nax_f16"
+            mmaKernel = "qwg_mbsa_prefill_paged_mma_f16"
             decodeKernel = "qwg_mbsa_decode_sparse_f16"
         case .q8:
             attnKernel = "qwg_mbsa_attn_q8"
             naxKernel = "qwg_mbsa_prefill_paged_nax_q8"
+            mmaKernel = "qwg_mbsa_prefill_paged_mma_q8"
             decodeKernel = "qwg_mbsa_decode_sparse_q8"
         case .q4:
             attnKernel = "qwg_mbsa_attn_q4"
             naxKernel = "qwg_mbsa_prefill_paged_nax_q4"
+            mmaKernel = "qwg_mbsa_prefill_paged_mma_q4"
             decodeKernel = "qwg_mbsa_decode_sparse_q4"
         }
         self.psoSparseAttn = try hal.pipeline(attnKernel)
-        self.psoPrefillNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline(naxKernel) : nil
+        self.psoPrefillNAX = self.supportsNAXPrefill ? try hal.pipeline(naxKernel) : nil
+        self.psoPrefillMMA = self.supportsMMAPrefill ? try hal.pipeline(mmaKernel) : nil
         self.psoDecodeSparse = try hal.pipeline(decodeKernel)
         self.psoCombineBatched = try hal.pipeline("qwg_attn_decode_combine_batched")
 
@@ -243,6 +258,70 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         )
     }
 
+    private func encodeTiled32Prefill(
+        _ enc: any MTLComputeCommandEncoder,
+        qSlice: QWTensorValue,
+        kCache: QWTensorValue,
+        packedHeads: UInt32,
+        psoSelector: any MTLComputePipelineState,
+        psoPrefill: any MTLComputePipelineState,
+        qgate: QWTensorValue,
+        kv: (k: QWKVLayerView, v: QWKVLayerView),
+        out: QWTensorValue,
+        pos0: Int,
+        rows: Int,
+        subTileRows: Int,
+        threadsPerTG: Int
+    ) {
+        let numTiles = (rows + 31) / 32
+        enc.setComputePipelineState(psoSelector)
+        qSlice.bind(enc, index: 0)
+        kCache.bind(enc, index: 1)
+        tileBlockListScratch.bind(enc, index: 2)
+        tileBlockMaskScratch.bind(enc, index: 3)
+        tileBlockCountScratch.bind(enc, index: 4)
+        var p0: (UInt32, UInt32, UInt32, UInt32) = (
+            UInt32(pos0), packedHeads, UInt32(idxDim), UInt32(config.blockSize))
+        var p1: (UInt32, UInt32, UInt32, UInt32) = (
+            UInt32(config.prefixBlocks), UInt32(config.localBlocks),
+            UInt32(config.remoteBlocks), UInt32(tileListStride))
+        var p2: (UInt32, UInt32, UInt32, UInt32) = (UInt32(rows), UInt32(listStride), 0, 0)
+        enc.setBytes(&p0, length: 16, index: 5)
+        enc.setBytes(&p1, length: 16, index: 6)
+        enc.setBytes(&p2, length: 16, index: 7)
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: kvHeads, height: numTiles, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+            pipeline: psoSelector
+        )
+        enc.memoryBarrier(scope: .buffers)
+
+        let numSubTiles = (rows + subTileRows - 1) / subTileRows
+        enc.setComputePipelineState(psoPrefill)
+        qgate.bind(enc, index: 0)
+        kv.k.pool.bindTo(enc, index: 1)
+        kv.v.pool.bindTo(enc, index: 2)
+        kv.k.table.bind(enc, index: 3)
+        kv.v.table.bind(enc, index: 4)
+        out.bind(enc, index: 5)
+        var posU = UInt32(pos0)
+        var tU = UInt32(rows)
+        var strideU = UInt32(tileListStride)
+        var blockU = UInt32(config.blockSize)
+        enc.setBytes(&posU, length: 4, index: 6)
+        enc.setBytes(&tU, length: 4, index: 7)
+        tileBlockListScratch.bind(enc, index: 8)
+        tileBlockMaskScratch.bind(enc, index: 9)
+        tileBlockCountScratch.bind(enc, index: 10)
+        enc.setBytes(&strideU, length: 4, index: 11)
+        enc.setBytes(&blockU, length: 4, index: 12)
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: numSubTiles * kvHeads, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: psoPrefill.clampedSimdThreads(threadsPerTG), height: 1, depth: 1),
+            pipeline: psoPrefill
+        )
+    }
+
     public func encodeSelectAndAttend(
         _ enc: any MTLComputeCommandEncoder,
         qgate: QWTensorValue,
@@ -260,52 +339,22 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         if rows > 8 && supportsNAXPrefill,
            let psoSelectBlocksTiled32, let psoPrefillNAX,
            64 * gqaRatio <= psoPrefillNAX.effectiveMaxThreadsPerThreadgroup {
-            let numTiles = (rows + 31) / 32
-            enc.setComputePipelineState(psoSelectBlocksTiled32)
-            qSlice.bind(enc, index: 0)
-            kCache.bind(enc, index: 1)
-            tileBlockListScratch.bind(enc, index: 2)
-            tileBlockMaskScratch.bind(enc, index: 3)
-            tileBlockCountScratch.bind(enc, index: 4)
-            var p0: (UInt32, UInt32, UInt32, UInt32) = (
-                UInt32(pos0), packedHeads, UInt32(idxDim), UInt32(config.blockSize))
-            var p1: (UInt32, UInt32, UInt32, UInt32) = (
-                UInt32(config.prefixBlocks), UInt32(config.localBlocks),
-                UInt32(config.remoteBlocks), UInt32(tileListStride))
-            var p2: (UInt32, UInt32, UInt32, UInt32) = (UInt32(rows), UInt32(listStride), 0, 0)
-            enc.setBytes(&p0, length: 16, index: 5)
-            enc.setBytes(&p1, length: 16, index: 6)
-            enc.setBytes(&p2, length: 16, index: 7)
-            enc.dispatchCheckedThreadgroups(
-                MTLSize(width: kvHeads, height: numTiles, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
-                pipeline: psoSelectBlocksTiled32
-            )
-            enc.memoryBarrier(scope: .buffers)
-
-            enc.setComputePipelineState(psoPrefillNAX)
-            qgate.bind(enc, index: 0)
-            kv.k.pool.bindTo(enc, index: 1)
-            kv.v.pool.bindTo(enc, index: 2)
-            kv.k.table.bind(enc, index: 3)
-            kv.v.table.bind(enc, index: 4)
-            out.bind(enc, index: 5)
-            var posU = UInt32(pos0)
-            var tU = UInt32(rows)
-            var strideU = UInt32(tileListStride)
-            var blockU = UInt32(config.blockSize)
-            enc.setBytes(&posU, length: 4, index: 6)
-            enc.setBytes(&tU, length: 4, index: 7)
-            tileBlockListScratch.bind(enc, index: 8)
-            tileBlockMaskScratch.bind(enc, index: 9)
-            tileBlockCountScratch.bind(enc, index: 10)
-            enc.setBytes(&strideU, length: 4, index: 11)
-            enc.setBytes(&blockU, length: 4, index: 12)
-            enc.dispatchCheckedThreadgroups(
-                MTLSize(width: numTiles * kvHeads, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64 * gqaRatio, height: 1, depth: 1),
-                pipeline: psoPrefillNAX
-            )
+            encodeTiled32Prefill(
+                enc, qSlice: qSlice, kCache: kCache, packedHeads: packedHeads,
+                psoSelector: psoSelectBlocksTiled32, psoPrefill: psoPrefillNAX,
+                qgate: qgate, kv: kv, out: out, pos0: pos0, rows: rows,
+                subTileRows: 32, threadsPerTG: 64 * gqaRatio)
+            return
+        } else if rows > 8 && supportsMMAPrefill,
+                  let psoSelectBlocksTiled32, let psoPrefillMMA,
+                  32 * gqaRatio <= psoPrefillMMA.effectiveMaxThreadsPerThreadgroup {
+            let twoSG = 64 * gqaRatio <= psoPrefillMMA.effectiveMaxThreadsPerThreadgroup
+            encodeTiled32Prefill(
+                enc, qSlice: qSlice, kCache: kCache, packedHeads: packedHeads,
+                psoSelector: psoSelectBlocksTiled32, psoPrefill: psoPrefillMMA,
+                qgate: qgate, kv: kv, out: out, pos0: pos0, rows: rows,
+                subTileRows: twoSG ? 16 : 8,
+                threadsPerTG: twoSG ? (64 * gqaRatio) : (32 * gqaRatio))
             return
         }
 

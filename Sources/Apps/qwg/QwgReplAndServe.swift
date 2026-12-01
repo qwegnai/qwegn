@@ -86,12 +86,8 @@ struct Repl: ParsableCommand {
         let tok = cliCfg.tokenizer
         let specialTokens = cliCfg.specialTokens
 
-        var isThinking = knobs.enableThinking ?? true
-        var displayThinking = isThinking && showThinking && !hideThinking
-        var currentReasoningEffort = ChatCompletionRequest.normalizeReasoningEffort(knobs.reasoningEffort, fallback: "xhigh")
-        var currentMaxTokens = knobs.maxTokens
-        var currentSystem = knobs.systemPrompt
-        var showStats = verbose
+        let initialEffort = ReplSlashSession.normalizeEffort(knobs.reasoningEffort) ?? "xhigh"
+        let initialThinking = knobs.enableThinking ?? (initialEffort != "off")
         let cliColor = QWCli.Color.auto(force: color)
 
         FileHandle.standardError.write("Loading engine weights into GPU arena...\n".data(using: .utf8)!)
@@ -137,9 +133,8 @@ struct Repl: ParsableCommand {
         Interactive multi-turn session. Type '/help' for commands, '/exit' to quit.
         """)
         fflush(stdout)
-        var activeMemoryPack = cliCfg.memoryPack
+        let activeMemoryPack = cliCfg.memoryPack
         var mountedMemoryTokens: [Int] = []
-        var recalledVaultPaths: Set<String> = []
         if let mem = activeMemoryPack {
             let mounted = try engine.mountStandalonePrefixCache(from: mem.cacheFileURL)
             mountedMemoryTokens = mounted.tokens
@@ -171,20 +166,56 @@ struct Repl: ParsableCommand {
             FileHandle.standardError.write("qwg repl: error: \(kind) input provided but this model pack has no active vision tower\n".data(using: .utf8)!)
             throw ExitCode(2)
         }
-        var pendingTurnImage: String? = (visionController != nil) ? image : nil
-        var pendingTurnVideo: String? = (visionController != nil) ? video : nil
-        var activeImageHistory: [String] = []
-        var activeVideoHistory: [QWVideoInputSpec] = []
-        var replTempFiles: [URL] = []
+        var slashSession = ReplSlashSession(
+            pendingTurnImage: (visionController != nil) ? image : nil,
+            pendingTurnVideo: (visionController != nil) ? video : nil,
+            activeMemoryPack: activeMemoryPack,
+            mountedMemoryTokens: mountedMemoryTokens,
+            currentSystem: knobs.systemPrompt,
+            isThinking: initialThinking,
+            displayThinking: initialThinking && showThinking && !hideThinking,
+            currentReasoningEffort: initialEffort,
+            currentMaxTokens: knobs.maxTokens,
+            showStats: verbose
+        )
+        if let mem = activeMemoryPack {
+            slashSession.vaultSet.upsert(QWMountedVaultSet.PackMount(
+                rootURL: mem.rootURL, manifest: mem.manifest, isPrimaryCortex: true
+            ))
+        }
+        let cleanRepos = repos.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let cleanDocs = docs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        for repoPath in cleanRepos {
+            let stdPath = URL(fileURLWithPath: repoPath.expandingTildePath, isDirectory: true).standardizedFileURL.path
+            if slashSession.activeMemoryPack?.rootURL.standardizedFileURL.path == stdPath { continue }
+            if let mount = QWResolvedCliMemoryPack.resolveVaultPackMount(at: repoPath) {
+                slashSession.vaultSet.upsert(mount)
+                FileHandle.standardError.write(Data("qwg repl: mounted auxiliary --repo '\(mount.packName)' (\(mount.manifest.files.count) files).\n".utf8))
+            } else {
+                FileHandle.standardError.write(Data("qwg repl: warning: failed to mount --repo '\(repoPath)'.\n".utf8))
+            }
+        }
+        for docDir in cleanDocs {
+            if let mount = QWResolvedCliMemoryPack.resolveVaultPackMount(at: docDir) {
+                slashSession.vaultSet.upsert(mount)
+                FileHandle.standardError.write(Data("qwg repl: mounted --docs '\(mount.packName)' (\(mount.manifest.files.count) files).\n".utf8))
+            } else {
+                FileHandle.standardError.write(Data("qwg repl: warning: failed to mount --docs '\(docDir)'.\n".utf8))
+            }
+        }
+        let slashContext = ReplSlashContext(
+            cliColor: cliColor, engine: engine, runtimeAssets: runtimeAssets, cliCfg: cliCfg,
+            showThinking: showThinking, hideThinking: hideThinking,
+            conversation: conversation, visionController: visionController
+        )
         defer {
-            for url in replTempFiles {
+            for url in slashSession.replTempFiles {
                 try? FileManager.default.removeItem(at: url)
             }
         }
 
-        var history: [QWJson] = []
-        if let s = currentSystem, !s.isEmpty {
-            history.append(.object([("role", .string("system")), ("content", .string(s))]))
+        if let s = slashSession.currentSystem, !s.isEmpty {
+            slashSession.history.append(.object([("role", .string("system")), ("content", .string(s))]))
         }
 
         replLoop: while true {
@@ -205,37 +236,22 @@ struct Repl: ParsableCommand {
             if trimmed.isEmpty { continue }
 
             if trimmed.hasPrefix("/") {
-                let cmdParts = trimmed.split(separator: " ", maxSplits: 1).map(String.init)
-                let cmd = cmdParts[0].lowercased()
-                let arg = cmdParts.count > 1 ? cmdParts[1].trimmingCharacters(in: .whitespaces) : ""
-                let action = Repl.handleSlashCommand(
-                    cmd: cmd, arg: arg, cliColor: cliColor, engine: engine,
-                    runtimeAssets: runtimeAssets, cliCfg: cliCfg, showThinking: showThinking,
-                    hideThinking: hideThinking, conversation: conversation,
-                    visionController: visionController, history: &history,
-                    activeImageHistory: &activeImageHistory, activeVideoHistory: &activeVideoHistory,
-                    recalledVaultPaths: &recalledVaultPaths,
-                    pendingTurnImage: &pendingTurnImage, pendingTurnVideo: &pendingTurnVideo,
-                    replTempFiles: &replTempFiles, activeMemoryPack: &activeMemoryPack,
-                    mountedMemoryTokens: &mountedMemoryTokens, currentSystem: &currentSystem,
-                    isThinking: &isThinking, displayThinking: &displayThinking,
-                    currentReasoningEffort: &currentReasoningEffort,
-                    currentMaxTokens: &currentMaxTokens, showStats: &showStats)
+                let action = slashSession.handleSlashCommand(rawLine: trimmed, context: slashContext)
                 if action == .exit { break replLoop }
                 continue
             }
 
-            let turnImage = pendingTurnImage
-            let turnVideo = pendingTurnVideo
-            pendingTurnImage = nil
-            pendingTurnVideo = nil
+            let turnImage = slashSession.pendingTurnImage
+            let turnVideo = slashSession.pendingTurnVideo
+            slashSession.pendingTurnImage = nil
+            slashSession.pendingTurnVideo = nil
             var turnVideos: [QWVideoInputSpec] = []
             if let img = turnImage {
-                activeImageHistory.append(img)
+                slashSession.activeImageHistory.append(img)
             }
             if let vid = turnVideo {
                 let spec = QWVideoInputSpec(url: vid)
-                activeVideoHistory.append(spec)
+                slashSession.activeVideoHistory.append(spec)
                 turnVideos.append(spec)
             }
             var userContent: String
@@ -250,67 +266,74 @@ struct Repl: ParsableCommand {
             } else {
                 userContent = trimmed
             }
-            if let mem = activeMemoryPack {
-                let vaultRecall = QWMemoryVault.recallVaultContext(
-                    query: trimmed, manifest: mem.manifest, excludedPaths: recalledVaultPaths
-                )
-                if !vaultRecall.isEmpty {
-                    userContent += vaultRecall.recallBlock
-                    recalledVaultPaths.formUnion(vaultRecall.recalledFiles)
-                }
-                let delta = QWMemoryPack.computeDelta(for: mem.manifest, excludingPaths: recalledVaultPaths)
+            if let outcome = ReplSlashSession.recallVaultSync(
+                vaultSet: slashSession.vaultSet, query: trimmed, excludedPaths: slashSession.recalledVaultPaths
+            ), !outcome.recallBlock.isEmpty {
+                userContent += outcome.recallBlock
+                slashSession.recalledVaultPaths.formUnion(outcome.recalledFiles)
+                slashSession.recalledVaultPaths.formUnion(outcome.recalledItems.map(\.relativePath))
+            }
+            if let mem = slashSession.activeMemoryPack {
+                let delta = QWMemoryPack.computeDelta(for: mem.manifest, excludingPaths: slashSession.recalledVaultPaths)
                 if delta.hasChanges, !delta.deltaBlock.isEmpty {
                     userContent += delta.deltaBlock
-                    recalledVaultPaths.formUnion(delta.modifiedFiles)
-                    recalledVaultPaths.formUnion(delta.deletedFiles)
+                    slashSession.recalledVaultPaths.formUnion(delta.modifiedFiles)
+                    slashSession.recalledVaultPaths.formUnion(delta.deletedFiles)
                 }
             }
-            history.append(.object([("role", .string("user")), ("content", .string(userContent))]))
-            let effectiveMaxNew = currentMaxTokens ?? (isThinking ? 512 : 128)
+            slashSession.history.append(.object([("role", .string("user")), ("content", .string(userContent))]))
+            let turnShouldThink = slashSession.isThinking && slashSession.currentReasoningEffort != "off"
+            let effectiveMaxNew = slashSession.currentMaxTokens ?? (turnShouldThink ? 512 : 128)
             var tplOpts = QWChatTemplateOptions()
             tplOpts.addGenerationPrompt = true
-            tplOpts.enableThinking = .bool(isThinking)
-            if isThinking { tplOpts.reasoningEffort = .string(currentReasoningEffort) }
+            tplOpts.enableThinking = .bool(turnShouldThink)
+            tplOpts.reasoning = .bool(turnShouldThink)
+            if turnShouldThink {
+                let templateEffort = ChatCompletionRequest.normalizeReasoningEffort(
+                    slashSession.currentReasoningEffort, fallback: "xhigh"
+                )
+                tplOpts.reasoningEffort = .string(templateEffort)
+            }
 
             do {
                 let maxCtx = knobs.contextTokens ?? defaultContext
-                var wire = try runtimeAssets.chatTemplate.render(messages: history, options: tplOpts)
+                var wire = try runtimeAssets.chatTemplate.render(messages: slashSession.history, options: tplOpts)
                 var promptIds = try tok.encode(wire)
                 let budgetGuard = QWMemoryVault.applyElasticBudgetGuard(
-                    mountedMemoryTokens: mountedMemoryTokens,
+                    mountedMemoryTokens: slashSession.mountedMemoryTokens,
                     deltaTokens: [],
                     agentPromptTokens: promptIds.count,
                     maxNewTokens: effectiveMaxNew,
                     maxContext: maxCtx
                 )
                 let memoryPrefixIds = budgetGuard.prefixTokens
-                while memoryPrefixIds.count + promptIds.count + effectiveMaxNew + 64 > maxCtx && history.count > 2 {
-                    let removeIdx = history.first?.get("role").isString("system") == true ? 1 : 0
-                    if removeIdx < history.count {
-                        if case .string(let s) = history[removeIdx].get("content") {
-                            if (s.contains("<|image_pad|>") || s.contains("<|image|>")) && !activeImageHistory.isEmpty {
-                                activeImageHistory.removeFirst()
+                while memoryPrefixIds.count + promptIds.count + effectiveMaxNew + 64 > maxCtx && slashSession.history.count > 2 {
+                    let removeIdx = slashSession.history.first?.get("role").isString("system") == true ? 1 : 0
+                    if removeIdx < slashSession.history.count {
+                        if case .string(let s) = slashSession.history[removeIdx].get("content") {
+                            if (s.contains("<|image_pad|>") || s.contains("<|image|>")) && !slashSession.activeImageHistory.isEmpty {
+                                slashSession.activeImageHistory.removeFirst()
                             }
-                            if (s.contains("<|video_pad|>") || s.contains("<|video|>")) && !activeVideoHistory.isEmpty {
-                                activeVideoHistory.removeFirst()
+                            if (s.contains("<|video_pad|>") || s.contains("<|video|>")) && !slashSession.activeVideoHistory.isEmpty {
+                                slashSession.activeVideoHistory.removeFirst()
                             }
                         }
-                        history.remove(at: removeIdx)
+                        slashSession.history.remove(at: removeIdx)
                     }
-                    if removeIdx < history.count && history[removeIdx].get("role").isString("assistant") {
-                        history.remove(at: removeIdx)
+                    if removeIdx < slashSession.history.count && slashSession.history[removeIdx].get("role").isString("assistant") {
+                        slashSession.history.remove(at: removeIdx)
                     }
-                    wire = try runtimeAssets.chatTemplate.render(messages: history, options: tplOpts)
+                    wire = try runtimeAssets.chatTemplate.render(messages: slashSession.history, options: tplOpts)
                     promptIds = try tok.encode(wire)
                     FileHandle.standardError.write("\(cliColor.systemNotice)[qwg repl: trimmed older context to fit window]\(cliColor.reset)\n".data(using: .utf8)!)
                 }
-                if (!activeImageHistory.isEmpty || !activeVideoHistory.isEmpty) && visionController == nil {
+                if (!slashSession.activeImageHistory.isEmpty || !slashSession.activeVideoHistory.isEmpty) && visionController == nil {
                     throw QWMultimodalError.badArgument("Vision tower is disabled or unavailable for this model.")
                 }
                 let mmTurn = try visionController?.prepareTurn(
                     promptTokens: promptIds,
-                    imagePaths: activeImageHistory,
-                    videoInputs: activeVideoHistory,
+                    imagePaths: slashSession.activeImageHistory,
+                    videoInputs: slashSession.activeVideoHistory,
                     currentTurnHasImage: turnImage != nil || turnVideo != nil,
                     hiddenDim: runtimeAssets.descriptor.hidden
                 ) ?? (tokens: promptIds, visualSpans: [])
@@ -319,11 +342,12 @@ struct Repl: ParsableCommand {
 
                 let stops: Set<Int> = specialTokens.defaultStopTokenIds
                 var streamDecoder = QWStreamDecoder(tok)
-                var inThinking = isThinking
-                var answerStarted = !isThinking
+                var inThinking = turnShouldThink
+                var answerStarted = !turnShouldThink
+                let turnDisplayThinking = turnShouldThink && slashSession.displayThinking
                 var generatedIds: [Int] = []
 
-                if stream && inThinking && displayThinking {
+                if stream && inThinking && turnDisplayThinking {
                     FileHandle.standardOutput.write(cliColor.thinking.data(using: .utf8)!)
                 }
 
@@ -332,13 +356,13 @@ struct Repl: ParsableCommand {
                     if id == specialTokens.endThinkTokenId {
                         inThinking = false
                         if stream { _ = streamDecoder.flush() }
-                        if stream && displayThinking {
+                        if stream && turnDisplayThinking {
                             FileHandle.standardOutput.write((cliColor.reset + "\n\n").data(using: .utf8)!)
                         }
                         return true
                     }
                     if stream && inThinking {
-                        if displayThinking,
+                        if turnDisplayThinking,
                            let piece = try? streamDecoder.decode(id, skipSpecialTokens: true),
                            !piece.isEmpty {
                             FileHandle.standardOutput.write(piece.data(using: .utf8)!)
@@ -361,7 +385,23 @@ struct Repl: ParsableCommand {
 
                 let samplingParams = cliCfg.makeSamplingParameters(knobs: knobs, maxTokens: effectiveMaxNew)
                 let specParams = cliCfg.makeSpeculativeParameters(knobs: knobs)
-                if let conversation, visualSpans.isEmpty {
+                let thinkingConstraint: (any QWTokenConstraint)? = {
+                    guard turnShouldThink,
+                          let effortCap = QWChatPolicyResolver.thinkingCap(forEffort: slashSession.currentReasoningEffort) else {
+                        return nil
+                    }
+                    let reserved = QWChatPolicyResolver.reservedThinkingBudget(maxNewTokens: effectiveMaxNew)
+                    let budget = reserved.map { min(effortCap, $0) } ?? max(1, min(effortCap, effectiveMaxNew / 2))
+                    return QWChatPolicyResolver.makeThinkingBudgetConstraint(
+                        maxThinkingTokens: budget,
+                        endThinkTokenId: specialTokens.endThinkTokenId,
+                        vocabularySize: runtimeAssets.descriptor.vocab,
+                        tokenizer: tok,
+                        supportsTokenConstraints: engine.supportsTokenConstraints,
+                        inner: nil
+                    )
+                }()
+                if let conversation, visualSpans.isEmpty, thinkingConstraint == nil {
                     // The multi-turn path: the conversation keeps what
                     // the previous turn left behind.
                     generatedIds = try conversation.generate(
@@ -373,6 +413,7 @@ struct Repl: ParsableCommand {
                         sampling: QWSamplerConfig(samplingParams, vocabulary: runtimeAssets.descriptor.vocab),
                         usePrefixCache: engine.hasPrefixCache,
                         speculative: specParams,
+                        constraint: thinkingConstraint,
                         visualSpans: visualSpans)
                     let result = try engine.generate(request: request, onToken: onToken)
                     generatedIds = result.tokens
@@ -380,7 +421,7 @@ struct Repl: ParsableCommand {
 
                 if stream {
                     let tail = streamDecoder.flush()
-                    if !tail.isEmpty && (!inThinking || displayThinking) {
+                    if !tail.isEmpty && (!inThinking || turnDisplayThinking) {
                         if !answerStarted {
                             let tr = tail.drop(while: { $0.isNewline })
                             if !tr.isEmpty { FileHandle.standardOutput.write(String(tr).data(using: .utf8)!) }
@@ -396,15 +437,15 @@ struct Repl: ParsableCommand {
                 let ansText = QWTokenRouter.text(split.answer, tok: tok)
 
                 if !stream {
-                    if isThinking {
+                    if turnShouldThink {
                         if generatedIds.contains(specialTokens.endThinkTokenId) {
-                            if displayThinking && !thinkText.isEmpty {
+                            if turnDisplayThinking && !thinkText.isEmpty {
                                 FileHandle.standardOutput.write((cliColor.thinking + thinkText + cliColor.reset + "\n\n").data(using: .utf8)!)
                             }
                             if !ansText.isEmpty { FileHandle.standardOutput.write((ansText + "\n").data(using: .utf8)!) }
-                        } else if displayThinking && !ansText.isEmpty {
+                        } else if turnDisplayThinking && !ansText.isEmpty {
                             FileHandle.standardOutput.write((cliColor.thinking + ansText + cliColor.reset + "\n").data(using: .utf8)!)
-                        } else if !displayThinking {
+                        } else if !turnDisplayThinking {
                             FileHandle.standardError.write(Data("qwg repl: note: \(QWTokenRouter.thinkingBudgetNote)\n".utf8))
                         }
                     } else if !ansText.isEmpty {
@@ -414,9 +455,9 @@ struct Repl: ParsableCommand {
 
                 var asstMsg: [(String, QWJson)] = [("role", .string("assistant")), ("content", .string(ansText))]
                 if !thinkText.isEmpty { asstMsg.append(("reasoning_content", .string(thinkText))) }
-                history.append(.object(asstMsg))
+                slashSession.history.append(.object(asstMsg))
 
-                if showStats {
+                if slashSession.showStats {
                     let turn = engine.lastTurn
                     let prefillTokS = QWStatFormat.tokensPerSecond(tokens: promptIds.count,
                                                                      seconds: turn?.prefillSeconds)

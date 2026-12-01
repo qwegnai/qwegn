@@ -32,25 +32,23 @@ extension QWHttpServer {
         return phase == .loading || phase == .unloading
     }
 
-    func handleUpdateStatusRoute(connection: NWConnection) async {
-        let snapshot = await updateService.currentSnapshot()
-        let resp = QWUpdateServerResponse(
+    private func makeUpdateResponse(snapshot: QWUpdateStatusSnapshot) -> QWUpdateServerResponse {
+        QWUpdateServerResponse(
             snapshot: snapshot,
             inferenceActive: isInferenceCurrentlyActive(),
             loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
         )
-        sendIsoJsonResponse(connection, status: 200, object: resp)
+    }
+
+    func handleUpdateStatusRoute(connection: NWConnection) async {
+        let snapshot = await updateService.currentSnapshot()
+        sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
     }
 
     func handleUpdateCheckRoute(connection: NWConnection, body: Data) async {
         let req = body.isEmpty ? nil : try? JSONDecoder().decode(QWUpdateCheckRequest.self, from: body)
         let snapshot = await updateService.checkNow(force: req?.force ?? true)
-        let resp = QWUpdateServerResponse(
-            snapshot: snapshot,
-            inferenceActive: isInferenceCurrentlyActive(),
-            loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
-        )
-        sendIsoJsonResponse(connection, status: 200, object: resp)
+        sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
     }
 
     func handleUpdateSkipRoute(connection: NWConnection, body: Data) async {
@@ -62,12 +60,7 @@ extension QWHttpServer {
         }
         do {
             let snapshot = try await updateService.setSkippedVersion(req.version)
-            let resp = QWUpdateServerResponse(
-                snapshot: snapshot,
-                inferenceActive: isInferenceCurrentlyActive(),
-                loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
-            )
-            sendIsoJsonResponse(connection, status: 200, object: resp)
+            sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
         } catch {
             let err = ServerErrorPayload(message: error.localizedDescription, code: 500)
             sendJsonResponse(connection, status: 500, object: err)
@@ -85,12 +78,7 @@ extension QWHttpServer {
         }
         do {
             let snapshot = try await updateService.startDownload()
-            let resp = QWUpdateServerResponse(
-                snapshot: snapshot,
-                inferenceActive: isInferenceCurrentlyActive(),
-                loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
-            )
-            sendIsoJsonResponse(connection, status: 200, object: resp)
+            sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
         } catch let updateErr as QWUpdateError {
             let err = ServerErrorPayload(message: updateErr.localizedDescription, code: 400)
             sendJsonResponse(connection, status: 400, object: err)
@@ -111,12 +99,7 @@ extension QWHttpServer {
         }
         await updateService.cancelDownload()
         let snapshot = await updateService.currentSnapshot()
-        let resp = QWUpdateServerResponse(
-            snapshot: snapshot,
-            inferenceActive: isInferenceCurrentlyActive(),
-            loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
-        )
-        sendIsoJsonResponse(connection, status: 200, object: resp)
+        sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
     }
 
     func handleUpdateInstallRoute(connection: NWConnection, body: Data) async {
@@ -134,12 +117,7 @@ extension QWHttpServer {
                 inferenceActive: isInferenceCurrentlyActive(),
                 force: req?.force ?? false
             )
-            let resp = QWUpdateServerResponse(
-                snapshot: snapshot,
-                inferenceActive: isInferenceCurrentlyActive(),
-                loopbackDesktopActionsAllowed: loopbackDesktopActionsAllowed
-            )
-            sendIsoJsonResponse(connection, status: 200, object: resp)
+            sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
         } catch let activeErr as QWServerUpdateInstallError {
             let err = ServerErrorPayload(message: activeErr.localizedDescription, code: 409)
             sendJsonResponse(connection, status: 409, object: err)

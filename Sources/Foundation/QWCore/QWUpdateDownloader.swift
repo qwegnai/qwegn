@@ -118,7 +118,11 @@ public struct QWUpdateDownloader: Sendable {
         let userAgent = "Qwegn/\(currentVersion)"
         var sumReq = URLRequest(url: checksumsAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         sumReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (sumData, sumResp) = try await transport.data(for: sumReq)
+        let (sumData, sumResp) = try await transport.data(
+            for: sumReq,
+            allowedHosts: extraAllowedHosts,
+            allowLoopbackHTTP: allowLoopbackHTTP
+        )
         if let finalURL = sumResp.url,
            !QWUpdateChecker.isAllowedUpdateURL(
                finalURL,

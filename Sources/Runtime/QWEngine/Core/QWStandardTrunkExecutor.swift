@@ -58,9 +58,14 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
     func runGeneration(
         request: QWGenerationRequest,
         onToken: ((Int) -> Bool)?,
-        onStopToken _: ((Int) -> Void)?
+        onStopToken: ((Int) -> Void)?
     ) throws -> QWGenerationResult {
-        try driver.runStandardGeneration(request: request, onToken: onToken)
+        try driver.runStandardGeneration(request: request, onToken: onToken, onStopToken: onStopToken)
+    }
+
+    func setRelaxedMinProb(_ value: Double) {
+        guard !value.isNaN, driver.mtpRelaxedMinProb != value else { return }
+        driver.mtpRelaxedMinProb = value
     }
 
     func configurePrefixCache(_ config: QWCacheConfig) throws {

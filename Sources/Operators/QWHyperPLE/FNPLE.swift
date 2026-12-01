@@ -54,28 +54,6 @@ public struct FNNgramEmbedding: Sendable {
                                        pleLayerIndex: pleLayerIndex)
     }
 
-    /// Embedding for one sequence: rows x (headCount*headDim).
-    /// The rows of the last token only (decode): the same ids and rows as `embed`, without the earlier positions.
-    public func embedLast(into base: UnsafeMutablePointer<Float>, _ tokens: [Int64]) {
-        let lastIds = FNNgram.lastIds(tokens: tokens, ngram: ngram, headsPerNgram: headsPerNgram,
-                                      eos: eos, multipliers: multipliers, heads: heads)
-        let hd = rows.headDim, hc = lastIds.count
-        let r = rows
-        let addr = Int(bitPattern: base)
-        DispatchQueue.concurrentPerform(iterations: hc) { h in
-            let dst = UnsafeMutablePointer<Float>(bitPattern: addr + h * hd * 4)!
-            qwCopyNgramRowBestEffort(r, id: Int(lastIds[h]), to: dst, headDim: hd)
-        }
-    }
-
-    public func embedLast(_ tokens: [Int64]) -> [Float] {
-        let hd = rows.headDim, hc = (ngram - 1) * headsPerNgram
-        return [Float](unsafeUninitializedCapacity: hc * hd) { buf, count in
-            embedLast(into: buf.baseAddress!, tokens)
-            count = hc * hd
-        }
-    }
-
     @inlinable
     public func embedTokenHead(into base: UnsafeMutablePointer<Float>, tokens: [Int64], startPos: Int, t: Int, head: Int) {
         let hd = rows.headDim, hc = (ngram - 1) * headsPerNgram

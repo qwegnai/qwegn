@@ -16,78 +16,25 @@ private extension QWHttpServer {
     var testBoundPort: UInt16? { listener?.port?.rawValue }
 }
 
-private final class ResponsesMockBackend: QWModelBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var supportsTokenConstraints: Bool { true }
-
-    private var _capturedRequests: [QWModelGenerationRequest] = []
-    var capturedRequests: [QWModelGenerationRequest] { lock.withLock { _capturedRequests } }
-
-    private let generator: @Sendable (QWModelGenerationRequest) throws -> [Int]
-
-    init(
+final class QWResponsesEndpointTests: XCTestCase {
+    private func makeMockBackend(
         config: QWEngineLifecycleActor.Config,
         generator: @escaping @Sendable (QWModelGenerationRequest) throws -> [Int]
-    ) {
-        self.generator = generator
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: .qwen38_27b,
-            headStorage: "HQ4_G32_M5",
-            visionStatus: "none",
-            contextBudget: config.maxContext,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "none",
-            gdnPrefillMode: "sequential",
-            prefillScratchEviction: config.evictPrefillScratch,
-            prefillChunkRows: config.prefillChunkSize,
-            weightContainerNote: nil
-        )
+    ) -> StubModelBackend {
+        StubModelBackend(config: config, onGenerate: { request, _, onToken, info in
+            let tokens = try generator(request)
+            var emitted: [Int] = []
+            emitted.reserveCapacity(tokens.count)
+            for tok in tokens {
+                emitted.append(tok)
+                if let cont = onToken, !cont(tok) { break }
+            }
+            return QWModelCompletionMetrics(
+                tokens: emitted, prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
+                activeContextCapacity: info.contextBudget
+            )
+        })
     }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        lock.withLock { _capturedRequests.append(request) }
-        let tokens = try generator(request)
-        var emitted: [Int] = []
-        emitted.reserveCapacity(tokens.count)
-        for tok in tokens {
-            emitted.append(tok)
-            if let cont = onToken, !cont(tok) { break }
-        }
-        return QWModelCompletionMetrics(
-            tokens: emitted,
-            prefillSec: 0.001,
-            decodeSec: 0.001,
-            firstTokenSec: 0.001,
-            activeContextCapacity: parametersInfo.contextBudget
-        )
-    }
-
-    func buildStandalonePrefixCache(
-        tokens: [Int], outputURL: URL, pinAsSharedBase: Bool,
-        onPrefillProgress: (@Sendable (Int, Int) -> Void)?
-    ) throws -> Int { 0 }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
-    func unmountSharedBasePrefixes() {}
-}
-
-final class QWResponsesEndpointTests: XCTestCase {
 
     override func tearDown() {
         QWTelemetryRegistry.shared.reset()
@@ -185,7 +132,7 @@ final class QWResponsesEndpointTests: XCTestCase {
             port: 0,
             enableThinking: true
         )
-        let backend = ResponsesMockBackend(config: config) { req in
+        let backend = makeMockBackend(config: config) { req in
             let promptStr = (try? tok.decode(req.promptTokens, skipSpecialTokens: false)) ?? ""
             if promptStr.contains("<think>") {
                 return (try tok.encode("plan</think>{\"ok\":true}", addSpecialTokens: false))
@@ -275,7 +222,7 @@ final class QWResponsesEndpointTests: XCTestCase {
             port: 0,
             enableThinking: false
         )
-        let backend = ResponsesMockBackend(config: config) { req in
+        let backend = makeMockBackend(config: config) { req in
             let promptStr = (try? tok.decode(req.promptTokens, skipSpecialTokens: false)) ?? ""
             if promptStr.contains("TRUNCATE_ME") {
                 return try tok.encode("alpha beta gamma delta epsilon zeta", addSpecialTokens: false)
@@ -404,7 +351,7 @@ final class QWResponsesEndpointTests: XCTestCase {
             enableThinking: false
         )
         let bgGate = DispatchSemaphore(value: 0)
-        let backend = ResponsesMockBackend(config: config) { req in
+        let backend = makeMockBackend(config: config) { req in
             let promptStr = (try? tok.decode(req.promptTokens, skipSpecialTokens: false)) ?? ""
             if promptStr.contains("BG_JOB") {
                 bgGate.wait()
@@ -590,7 +537,7 @@ final class QWResponsesEndpointTests: XCTestCase {
         )
         let markerPayload = #"{"note":"to=self<|message|>"}"#
         let draftThinkPayload = #"I noticed {"draft":1} first.\n</think>{"note":"ok"}"#
-        let backend = ResponsesMockBackend(config: config) { genReq in
+        let backend = makeMockBackend(config: config) { genReq in
             if genReq.constraint is QWThinkingBudgetConstraint {
                 return try tok.encode(draftThinkPayload, addSpecialTokens: false)
             }

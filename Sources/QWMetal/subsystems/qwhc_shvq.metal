@@ -6,7 +6,7 @@
 #include "qw_dequant.metalh"
 #include "qw_dequant_f32.metalh"
 #define QW_SHVQ_ROUTED_DIRECT_LUT 1
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq_23.metalh"
 #include "qwhc_common.metalh"
 using namespace metal;
 

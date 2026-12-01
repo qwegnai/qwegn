@@ -468,3 +468,143 @@ DEFINE_ATTN_SPARSE_GATED_GQA3_KERNEL(qwg_attn_sparse_gated_gqa3_f32, 0u)
 DEFINE_ATTN_SPARSE_GATED_GQA3_KERNEL(qwg_attn_sparse_gated_gqa3_f16, 1u)
 DEFINE_ATTN_SPARSE_GATED_GQA3_KERNEL(qwg_attn_sparse_gated_gqa3_q8,  2u)
 DEFINE_ATTN_SPARSE_GATED_GQA3_KERNEL(qwg_attn_sparse_gated_gqa3_q4,  3u)
+
+template <uint KV_MODE>
+inline void qwg_attn_sparse_gated_split_impl(device const float* q,
+                                             device const uchar* k,
+                                             device const uchar* v,
+                                             device const int*   list,
+                                             device float*       partO,
+                                             device float2*      partML,
+                                             uint T, uint nh, uint nkv, uint pos0, uint splits,
+                                             device const half*  kMeta,
+                                             device const half*  vMeta,
+                                             threadgroup float   shK[4][256],
+                                             threadgroup float   shV[4][256],
+                                             uint3 tg, uint tid, uint sg, uint lane, uint tptg) {
+    constexpr uint D = 256u;
+    constexpr uint BLOCK = 4u;
+    constexpr uint TOPK = 512u;
+    const uint tq = tg.x, g = tg.y, z = tg.z;
+    if (tq >= T || g >= nkv || z >= splits) return;
+    const uint gqa = nh / nkv;
+    const uint sgsPerTG = tptg >> 5u;
+    const uint hPasses = (gqa + sgsPerTG - 1u) / sgsPerTG;
+    const uint pq = pos0 + tq;
+    const uint n = (pq + 1u) / BLOCK;
+    const uint cnt = min(TOPK, n);
+    const uint tailStart = n * BLOCK;
+    const uint slots = cnt * BLOCK + (pq + 1u - tailStart);
+    const uint perSplit = (slots + splits - 1u) / splits;
+    const uint slotStart = min(slots, z * perSplit);
+    const uint slotEnd = min(slots, slotStart + perSplit);
+    const float scale2 = rsqrt((float)D) * 1.4426950408889634f;
+    device const int* rowList = list + size_t(tq) * TOPK;
+
+    for (uint hp = 0u; hp < hPasses; ++hp) {
+        const uint hLocal = hp * sgsPerTG + sg;
+        const bool headLive = (hLocal < gqa);
+        const uint h = g * gqa + hLocal;
+        float qReg[8];
+        float oAcc[8];
+        #pragma unroll
+        for (uint c = 0u; c < 8u; ++c) {
+            qReg[c] = headLive ? q[(size_t(tq) * nh + h) * D + c * 32u + lane] : 0.0f;
+            oAcc[c] = 0.0f;
+        }
+        float m = -1e30f;
+        float l = 0.0f;
+
+        for (uint sBase = slotStart; sBase < slotEnd; sBase += 4u) {
+            const uint nValid = min(4u, slotEnd - sBase);
+            const uint totalVec4 = nValid * 64u;
+            for (uint e = tid; e < totalVec4; e += tptg) {
+                const uint r = e >> 6u;
+                const uint vecIdx = e & 63u;
+                const uint slot = sBase + r;
+                const uint j = (slot < cnt * BLOCK)
+                    ? (((n <= TOPK) ? (slot >> 2u) : uint(rowList[slot >> 2u])) * BLOCK + (slot & 3u))
+                    : (tailStart + (slot - cnt * BLOCK));
+                const size_t seg = size_t(j) * nkv + g;
+                const uint vHalf = vecIdx >> 5u;
+                const uint vLane = vecIdx & 31u;
+                *(threadgroup float4*)(shK[r] + vecIdx * 4u) = qwg_fn_kv_read_vec4<KV_MODE>(k, kMeta, seg, vHalf, vLane);
+                *(threadgroup float4*)(shV[r] + vecIdx * 4u) = qwg_fn_kv_read_vec4<KV_MODE>(v, vMeta, seg, vHalf, vLane);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (headLive) {
+                float sc[4];
+                float mTile = m;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    if (r < nValid) {
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (uint c = 0u; c < 8u; ++c) {
+                            dot = fma(qReg[c], shK[r][c * 32u + lane], dot);
+                        }
+                        sc[r] = simd_sum(dot) * scale2;
+                        mTile = max(mTile, sc[r]);
+                    } else {
+                        sc[r] = -1e30f;
+                    }
+                }
+                const float alpha = (l > 0.0f) ? fast::exp2(m - mTile) : 0.0f;
+                l *= alpha;
+                #pragma unroll
+                for (uint c = 0u; c < 8u; ++c) oAcc[c] *= alpha;
+                m = mTile;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    if (r < nValid) {
+                        const float p = fast::exp2(sc[r] - m);
+                        l += p;
+                        #pragma unroll
+                        for (uint c = 0u; c < 8u; ++c) {
+                            oAcc[c] = fma(p, shV[r][c * 32u + lane], oAcc[c]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (headLive) {
+            const size_t mlIdx = size_t(tq * nh + h) * splits + z;
+            if (lane == 0u) partML[mlIdx] = float2(m, l);
+            device float* dst = partO + mlIdx * D;
+            #pragma unroll
+            for (uint c = 0u; c < 8u; ++c) dst[c * 32u + lane] = oAcc[c];
+        }
+    }
+}
+
+#define DEFINE_ATTN_SPARSE_GATED_SPLIT_KERNEL(NAME, MODE) \
+kernel void NAME(device const float* q      [[buffer(0)]], \
+                 device const uchar* k      [[buffer(1)]], \
+                 device const uchar* v      [[buffer(2)]], \
+                 device const int*   list   [[buffer(3)]], \
+                 device float*       partO  [[buffer(4)]], \
+                 device float2*      partML [[buffer(5)]], \
+                 constant uint&      T      [[buffer(6)]], \
+                 constant uint&      nh     [[buffer(7)]], \
+                 constant uint&      nkv    [[buffer(8)]], \
+                 constant uint&      pos0   [[buffer(9)]], \
+                 constant uint&      splits [[buffer(10)]], \
+                 device const half*  kMeta  [[buffer(11)]], \
+                 device const half*  vMeta  [[buffer(12)]], \
+                 uint3 tg   [[threadgroup_position_in_grid]], \
+                 uint  tid  [[thread_index_in_threadgroup]], \
+                 uint  sg   [[simdgroup_index_in_threadgroup]], \
+                 uint  lane [[thread_index_in_simdgroup]], \
+                 uint3 tptg [[threads_per_threadgroup]]) { \
+    threadgroup float shK[4][256]; \
+    threadgroup float shV[4][256]; \
+    qwg_attn_sparse_gated_split_impl<MODE>(q, k, v, list, partO, partML, T, nh, nkv, pos0, splits, kMeta, vMeta, shK, shV, tg, tid, sg, lane, tptg.x); \
+}
+
+DEFINE_ATTN_SPARSE_GATED_SPLIT_KERNEL(qwg_attn_sparse_gated_split_f32, 0u)
+DEFINE_ATTN_SPARSE_GATED_SPLIT_KERNEL(qwg_attn_sparse_gated_split_f16, 1u)
+DEFINE_ATTN_SPARSE_GATED_SPLIT_KERNEL(qwg_attn_sparse_gated_split_q8,  2u)
+DEFINE_ATTN_SPARSE_GATED_SPLIT_KERNEL(qwg_attn_sparse_gated_split_q4,  3u)

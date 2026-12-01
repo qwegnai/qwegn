@@ -204,22 +204,6 @@ extension QWEngineDriver {
         }
     }
 
-    func capturePrivatePrefix(_ session: QWEngineSession, maxBytes: Int) throws -> QWEnginePrivatePrefix {
-        guard flight.try() else { throw QWEngineDriverError.busy }
-        defer { flight.unlock() }
-        try requestGate.validate()
-        guard verifiedSession == nil else { throw QWEngineDriverError.busy }
-        let cb = session.lastCommitCB
-        cb?.waitUntilCompleted()
-        session.lastCommitCB = nil
-        guard !syncCommitFailure(for: session, cb: cb) else {
-            throw QWEngineDriverError.state("commit GPU failure before capturePrivatePrefix")
-        }
-        return try QWEngineSessionState.capturePrivatePrefix(session, cache: kvCache,
-                                                            mtpCache: mtpCache, maxBytes: maxBytes,
-                                                            mlaIndexerData: captureMLAIndexerState(session))
-    }
-
     func captureSharedPrefix(_ session: QWEngineSession, maxBytes: Int,
                              permit: QWGenerationPermit? = nil) throws -> QWEngineSharedPrefix {
         guard flight.try() else { throw QWEngineDriverError.busy }
@@ -235,19 +219,6 @@ extension QWEngineDriver {
         return try QWEngineSessionState.captureSharedPrefix(session, cache: kvCache,
                                                            mtpCache: mtpCache, maxBytes: maxBytes,
                                                            mlaIndexerData: captureMLAIndexerState(session))
-    }
-
-    func adoptPrivatePrefix(_ prefix: QWEnginePrivatePrefix, into session: QWEngineSession) throws {
-        guard flight.try() else { throw QWEngineDriverError.busy }
-        defer { flight.unlock() }
-        try requestGate.validate()
-        guard verifiedSession == nil else { throw QWEngineDriverError.busy }
-        session.lastCommitCB?.waitUntilCompleted()
-        session.lastCommitCB = nil
-        try validateMLAIndexerState(prefix.mlaIndexerData, position: prefix.position)
-        try QWEngineSessionState.adoptPrivatePrefix(geometry: geometry, prefix, into: session, cache: kvCache,
-                                                    mtpCache: mtpCache, attnLayers: attnLayers)
-        restoreMLAIndexerState(prefix.mlaIndexerData, position: prefix.position, into: session)
     }
 
     private static let qhmsMagic: UInt32 = 0x534D_4851 // "QHMS"

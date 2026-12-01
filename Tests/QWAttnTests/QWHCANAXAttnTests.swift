@@ -104,7 +104,7 @@ final class QWHCANAXAttnTests: XCTestCase {
             XCTAssertNil(cb.error)
         }
 
-        try runKernel(psoMMA, hg: 16, threads: 128, dst: outMMA)
+        try runKernel(psoMMA, hg: 16, threads: 256, dst: outMMA)
         try runKernel(psoNAX, hg: 32, threads: 256, dst: outNAX)
 
         let ref = arena.read(outMMA, as: Float16.self, count: T * qHeads * headDim)

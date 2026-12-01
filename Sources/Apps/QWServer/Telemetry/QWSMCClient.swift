@@ -137,8 +137,12 @@ public final class QWFanController: @unchecked Sendable {
     }
 
     public func sampleAndReconcile(now: Date = Date()) -> QWSMCSnapshot {
-        ioLock.lock()
-        defer { ioLock.unlock() }
+        ioLock.withLock {
+            sampleAndReconcileLocked(now: now)
+        }
+    }
+
+    private func sampleAndReconcileLocked(now: Date) -> QWSMCSnapshot {
         let gpuTemp = Self.maxSensor(keys: Self.gpuTempKeys, client: client)
         let cpuTemp = Self.maxSensor(keys: Self.cpuTempKeys, client: client)
         let memTemp = Self.maxSensor(keys: Self.memTempKeys, client: client)

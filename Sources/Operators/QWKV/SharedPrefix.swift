@@ -35,56 +35,6 @@ extension QWKVCache {
         mode == .f16 ? min(Self.pageTokens, tokenCount - page * Self.pageTokens) * f16RowBytes : bytesPerPage
     }
 
-    /// The caller must complete all GPU writes before capture or adoption.
-    public func capturePrivatePrefix(_ h: QWKVHandle, maxBytes: Int) throws -> QWKVPrivatePrefix {
-        try lock.withLock {
-            guard h.cache === self, !h.finished, let st = seqs[h.seq] else {
-                throw QWKVError.badArgument("private prefix needs a live sequence in this cache")
-            }
-            let count = st.writtenTokens
-            guard count >= 0, count <= h.tokenCapacity, count <= Self.maxTokensPerSeq, maxBytes >= 0 else {
-                throw QWKVError.badArgument("private prefix capacity or byte budget invalid")
-            }
-            let total = layers.indices.reduce(0) { acc, li in
-                acc + 2 * serializedPlaneBytes(layerIndex: li, tokenCount: count)
-            }
-            guard total <= maxBytes else {
-                throw QWKVError.badArgument("private prefix exceeds capacity or byte budget")
-            }
-            let required = (count + Self.pageTokens - 1) / Self.pageTokens
-            var planes: [Data] = []
-            planes.reserveCapacity(layers.count * 2)
-            for li in layers.indices {
-                let startPage = min(required, liveStartPage(layerIndex: li, tokenCount: count))
-                let planeBytes = serializedPlaneBytes(layerIndex: li, tokenCount: count)
-                for kind in QWKVKind.allCases {
-                    let table = st.layerPairs[li][kind].ids
-                    guard table.count >= required else { throw QWKVError.badArgument("short private prefix page table") }
-                    let region = pool(at: li, kind).pages.region
-                    let limit = region.length / bytesPerPage
-                    guard startPage >= required || table[startPage..<required].allSatisfy({ $0 >= 0 && Int($0) < limit }) else {
-                        throw QWKVError.badArgument("invalid private prefix page ID")
-                    }
-                    var data = Data(count: planeBytes)
-                    let srcRegionPtr = UnsafeRawPointer(region.pointer)
-                    withExtendedLifetime(region.buffer) {
-                        data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-                            guard let dstBase = raw.baseAddress else { return }
-                            for page in startPage..<required {
-                                let bytes = validPageBytes(page: page, tokenCount: count)
-                                dstBase.advanced(by: (page - startPage) * bytesPerPage)
-                                    .copyMemory(from: srcRegionPtr.advanced(by: Int(table[page]) * bytesPerPage),
-                                                byteCount: bytes)
-                            }
-                        }
-                    }
-                    planes.append(data)
-                }
-            }
-            return QWKVPrivatePrefix(tokenCount: count, memoryBytes: total, mode: mode, cache: self, planes: planes)
-        }
-    }
-
     /// Capture an immutable shared-page prefix after all device writes complete.
     public func captureSharedPrefix(_ h: QWKVHandle) throws -> QWKVSharedPrefix {
         try lock.withLock {
@@ -271,66 +221,6 @@ extension QWKVCache {
                 }
             }
             st.writtenTokens = tokenCount
-        }
-    }
-
-    public func validatePrivateAdoption(_ prefix: QWKVPrivatePrefix, into h: QWKVHandle) throws {
-        try lock.withLock { try validatePrivateAdoptionLocked(prefix, into: h) }
-    }
-
-    public func adoptPrivatePrefix(_ prefix: QWKVPrivatePrefix, into h: QWKVHandle) throws {
-        try lock.withLock {
-            try validatePrivateAdoptionLocked(prefix, into: h)
-            guard let st = seqs[h.seq] else { return }
-            try ensureLivePagesAllocatedLocked(st, handle: h, tokenCount: prefix.tokenCount)
-            let required = (prefix.tokenCount + Self.pageTokens - 1) / Self.pageTokens
-            for li in layers.indices {
-                let startPage = min(required, liveStartPage(layerIndex: li, tokenCount: prefix.tokenCount))
-                for (ki, kind) in QWKVKind.allCases.enumerated() {
-                    let table = st.layerPairs[li][kind].ids
-                    let region = pool(at: li, kind).pages.region
-                    let dstRegionPtr = region.pointer
-                    withExtendedLifetime(region.buffer) {
-                        prefix.planes[li * 2 + ki].withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                            guard let srcBase = raw.baseAddress else { return }
-                            for page in startPage..<required {
-                                let bytes = validPageBytes(page: page, tokenCount: prefix.tokenCount)
-                                dstRegionPtr.advanced(by: Int(table[page]) * bytesPerPage)
-                                    .copyMemory(from: srcBase.advanced(by: (page - startPage) * bytesPerPage), byteCount: bytes)
-                            }
-                        }
-                    }
-                }
-            }
-            st.writtenTokens = prefix.tokenCount
-        }
-    }
-
-    func validatePrivateAdoptionLocked(_ prefix: QWKVPrivatePrefix, into h: QWKVHandle) throws {
-        guard prefix.cache === self, h.cache === self, !h.finished,
-              let st = seqs[h.seq], st.writtenTokens == 0,
-              prefix.tokenCount >= 0, prefix.tokenCount <= h.tokenCapacity,
-              prefix.planes.count == layers.count * 2 else {
-            throw QWKVError.badArgument("private prefix identity, extent or empty destination invalid")
-        }
-        let required = (prefix.tokenCount + Self.pageTokens - 1) / Self.pageTokens
-        for li in layers.indices {
-            let expectedPlaneBytes = serializedPlaneBytes(layerIndex: li, tokenCount: prefix.tokenCount)
-            guard prefix.planes[li * 2].count == expectedPlaneBytes,
-                  prefix.planes[li * 2 + 1].count == expectedPlaneBytes else {
-                throw QWKVError.badArgument("private prefix plane size invalid")
-            }
-            let startPage = min(required, liveStartPage(layerIndex: li, tokenCount: prefix.tokenCount))
-            for kind in QWKVKind.allCases {
-                let ids = st.layerPairs[li][kind].ids
-                guard ids.count >= required else {
-                    throw QWKVError.badArgument("private prefix destination capacity invalid")
-                }
-                let limit = pool(at: li, kind).pages.region.length / bytesPerPage
-                guard startPage >= required || ids[startPage..<required].allSatisfy({ $0 < 0 || Int($0) < limit }) else {
-                    throw QWKVError.badArgument("invalid private destination page ID")
-                }
-            }
         }
     }
 

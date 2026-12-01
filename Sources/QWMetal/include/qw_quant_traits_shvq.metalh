@@ -1,7 +1,7 @@
 // qw_quant_traits_shvq.metalh — QuantTraits specialization for SHVQ<BITS, GROUP>.
 // Kept isolated from qw_quant_traits.metalh to honor Law 27 constant-LUT per-PSO budgets.
 #pragma once
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq_23.metalh"
 #include "qw_quant_traits.metalh"
 
 /// QuantTraits for SHVQ<BITS, GROUP> codebook blocks using threadgroup-staged LUTs.
@@ -12,6 +12,7 @@ struct QWQuantSHVQ {
     using ActSlice = QWActSlice32F32;
 
     METAL_FUNC static constexpr bool has_tg_lut() { return BITS <= 3; }
+    METAL_FUNC static constexpr bool has_streamed_rows4() { return true; }
     METAL_FUNC static constexpr uint group_bytes() { return qwg_shvq_group_bytes(BITS, GROUP); }
     METAL_FUNC static constexpr uint slices_per_group() { return uint(GROUP) >> 5u; }
     METAL_FUNC static constexpr uint slice_payload_bytes() { return qwg_shvq_slice_bytes(BITS); }
@@ -137,6 +138,39 @@ struct QWQuantSHVQ {
             if (mCount > 1u) accM[1].w = fma(dm[3].y, sc[3], accM[1].w);
             if (mCount > 2u) accM[2].w = fma(dm[3].z, sc[3], accM[2].w);
             if (mCount > 3u) accM[3].w = fma(dm[3].w, sc[3], accM[3].w);
+        }
+    }
+
+    METAL_FUNC static void slice_dot_rows4_m1_acc(
+        WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
+        device const float* xs0, threadgroup const TgLut& tgLut, thread float4& acc0) {
+        const size_t steps[4] = { 0u, st1, st2, st3 };
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r < rows) {
+                WeightPtr gp = gp0 + steps[r];
+                const float sc = qwg_shvq_eff_scale<BITS>(gp);
+                device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
+                float dm = 0.0f;
+                uint u15[4];
+                if constexpr (BITS == 15) qwg_shvq15_slice_u12x4(p, u15);
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    device const float4* px = (device const float4*)(xs0 + w * 8u);
+                    float4 fLo, fHi;
+                    bool neg = false;
+                    if constexpr (BITS == 15) {
+                        neg = qwg_shvq15_oct_f4(u15[w], fLo, fHi);
+                    } else {
+                        half4 hLo, hHi;
+                        qwg_shvq_unpack_oct8_tg<BITS>(p, w, tgLut, hLo, hHi);
+                        fLo = float4(hLo); fHi = float4(hHi);
+                    }
+                    const float d = dot(fLo, px[0]) + dot(fHi, px[1]);
+                    dm += neg ? -d : d;
+                }
+                acc0[r] = fma(dm, sc, acc0[r]);
+            }
         }
     }
 

@@ -102,10 +102,12 @@ extension QWEngineDriver {
     }
 
     func withFlightPermit<T>(_ permit: QWGenerationPermit? = nil, _ body: () throws -> T) throws -> T {
-        guard flight.try() else { throw QWEngineDriverError.busy }
-        defer { flight.unlock() }
-        try requestGate.validate(permit)
-        return try body()
+        try flight.tryWithLock({
+            try requestGate.validate(permit)
+            return try body()
+        }, onBusy: {
+            throw QWEngineDriverError.busy
+        })
     }
 
     func maybePrefixPagePressure<T>(session: QWEngineSession? = nil, _ body: () throws -> T) throws -> T {
@@ -342,13 +344,13 @@ extension QWEngineDriver {
         let count = endPos - startPos
         guard count > 0 else { return }
         try prefixPagePressure(store, session: session) {
-            flight.lock()
-            defer { flight.unlock() }
-            try requestGate.validate(permit)
-            try kvCache.prepareWrites(session.kv, positions: session.position..<endPos)
-            if let mtpCache, let handle = session.mtpKV {
-                let rows = mtpCache.written(handle)
-                try mtpCache.prepareWrites(handle, positions: rows..<(rows + count))
+            try flight.withLock {
+                try requestGate.validate(permit)
+                try kvCache.prepareWrites(session.kv, positions: session.position..<endPos)
+                if let mtpCache, let handle = session.mtpKV {
+                    let rows = mtpCache.written(handle)
+                    try mtpCache.prepareWrites(handle, positions: rows..<(rows + count))
+                }
             }
         }
     }
@@ -684,9 +686,17 @@ extension QWEngineDriver {
     }
 
     func unmountStandardSharedBasePrefixes() {
-        guard flight.try() else { return }
-        defer { flight.unlock() }
-        lsaOperator?.setPinnedBaseState(nil, position: 0)
-        prefixStore?.removeSharedBaseEntries()
+        flight.tryWithLock({
+            lsaOperator?.setPinnedBaseState(nil, position: 0)
+            prefixStore?.removeSharedBaseEntries()
+        }, onBusy: {})
+    }
+}
+
+private extension NSLock {
+    func tryWithLock<T>(_ body: () throws -> T, onBusy: () throws -> T) rethrows -> T {
+        guard `try`() else { return try onBusy() }
+        defer { unlock() }
+        return try body()
     }
 }

@@ -433,4 +433,71 @@ final class QWMemoryPackTests: XCTestCase {
         XCTAssertTrue(diverged.isGitRepo)
         XCTAssertTrue(diverged.diverged)
     }
+
+    func testConventionalTestFilterAllowedHiddenDirsAndDeferredTokenization() throws {
+        let fm = FileManager.default
+        let srcDir = tempDir.appendingPathComponent("Sources/Core", isDirectory: true)
+        let ghDir = tempDir.appendingPathComponent(".github/workflows", isDirectory: true)
+        let skillDir = tempDir.appendingPathComponent(".agents/skills/demo", isDirectory: true)
+        let vscodeDir = tempDir.appendingPathComponent(".vscode", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: ghDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vscodeDir, withIntermediateDirectories: true)
+
+        try "public struct LatestRunner {}\n".write(to: srcDir.appendingPathComponent("latest.swift"), atomically: true, encoding: .utf8)
+        try "kernel void fastest_kernel() {}\n".write(to: srcDir.appendingPathComponent("fastest.metal"), atomically: true, encoding: .utf8)
+        try "final class FooTests {}\n".write(to: srcDir.appendingPathComponent("FooTests.swift"), atomically: true, encoding: .utf8)
+        try "final class FooTest {}\n".write(to: srcDir.appendingPathComponent("FooTest.swift"), atomically: true, encoding: .utf8)
+        try "def test_foo(): pass\n".write(to: srcDir.appendingPathComponent("test_foo.py"), atomically: true, encoding: .utf8)
+        try "func TestFoo() {}\n".write(to: srcDir.appendingPathComponent("foo_test.go"), atomically: true, encoding: .utf8)
+        try "it('x', () => {})\n".write(to: srcDir.appendingPathComponent("bar.spec.ts"), atomically: true, encoding: .utf8)
+        try "name: CI\n".write(to: ghDir.appendingPathComponent("ci.yml"), atomically: true, encoding: .utf8)
+        try "# Demo Skill\n".write(to: skillDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try "{}\n".write(to: vscodeDir.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+        try "ds\n".write(to: tempDir.appendingPathComponent(".DS_Store"), atomically: true, encoding: .utf8)
+
+        let discovered = try QWMemoryPack.discoverFiles(in: tempDir, includeTests: false)
+        let paths = Set(discovered.map(\.relativePath))
+        XCTAssertTrue(paths.contains("Sources/Core/latest.swift"))
+        XCTAssertTrue(paths.contains("Sources/Core/fastest.metal"))
+        XCTAssertTrue(paths.contains(".github/workflows/ci.yml"))
+        XCTAssertTrue(paths.contains(".agents/skills/demo/SKILL.md"))
+        XCTAssertFalse(paths.contains("Sources/Core/FooTests.swift"))
+        XCTAssertFalse(paths.contains("Sources/Core/FooTest.swift"))
+        XCTAssertFalse(paths.contains("Sources/Core/test_foo.py"))
+        XCTAssertFalse(paths.contains("Sources/Core/foo_test.go"))
+        XCTAssertFalse(paths.contains("Sources/Core/bar.spec.ts"))
+        XCTAssertFalse(paths.contains(".vscode/settings.json"))
+        XCTAssertFalse(paths.contains(".DS_Store"))
+
+        var manyFiles: [QWMemoryPack.DiscoveredFile] = []
+        for i in 0..<40 {
+            let body = "public struct DemoPackItem\(i) {\n    public let value = \(i)\n    public func computeItem\(i)() -> Int { \(i) }\n}\n"
+            manyFiles.append(QWMemoryPack.DiscoveredFile(
+                relativePath: String(format: "Sources/Mod/Item%02d.swift", i),
+                tier: 2,
+                sha256: "sha\(i)",
+                mtimeEpochSec: 100,
+                byteCount: body.utf8.count,
+                content: body
+            ))
+        }
+        var countCalls = 0
+        let capped = QWMemoryPack.buildEnvelope(
+            packName: "cap-demo",
+            rootPath: tempDir.path,
+            files: manyFiles,
+            clusterBlockTokens: 64,
+            kvMode: "q4",
+            maxTokens: 300,
+            tokenCounter: { text in
+                countCalls += 1
+                return max(1, (text.utf8.count + 3) / 4)
+            }
+        )
+        XCTAssertLessThan(countCalls, 20, "Deferred tokenization should skip exact counting for guaranteed Vault files")
+        XCTAssertGreaterThan(capped.cortexFileCount, 0)
+        XCTAssertGreaterThan(capped.vaultFileCount, 20)
+    }
 }

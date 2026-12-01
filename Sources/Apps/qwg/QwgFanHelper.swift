@@ -45,7 +45,13 @@ struct FanHelper: ParsableCommand {
                 FileHandle.standardError.write(Data("qwg fan-helper install: run as root: sudo qwg fan-helper install\n".utf8))
                 throw ExitCode(1)
             }
-            guard let bin = helperBin ?? QWSMCHelperManager.locateHelperBinary() else {
+            let cliSibling: String? = CommandLine.arguments.first.flatMap { arg in
+                guard !arg.isEmpty else { return nil }
+                let dir = URL(fileURLWithPath: arg).resolvingSymlinksInPath().deletingLastPathComponent()
+                let cand = dir.appendingPathComponent("qwg-smc-helper").path
+                return FileManager.default.isExecutableFile(atPath: cand) ? cand : nil
+            }
+            guard let bin = helperBin ?? QWSMCHelperManager.locateHelperBinary() ?? cliSibling else {
                 FileHandle.standardError.write(Data("qwg fan-helper install: qwg-smc-helper binary not found\n".utf8))
                 throw ExitCode(1)
             }

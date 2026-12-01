@@ -43,6 +43,7 @@ extension SettingsView {
                              : "DSpine (Unsupported)")
                             .tag("dspine")
                             .selectionDisabled(!selectedModelSupportsDSpineBackend)
+                        Text("DSpark").tag("dspark")
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
@@ -67,7 +68,7 @@ extension SettingsView {
                     formRow(label: "Draft Strategy:", key: "mtpDraftStrategy") {
                         Picker("", selection: $draftSettings.mtpDraftStrategy) {
                             Text("Hybrid (MTP + N-Gram)").tag("hybrid")
-                            Text("MTP Only").tag("mtp")
+                            Text("MTP Only").tag("neural")
                             Text("N-Gram Only").tag("ngram")
                         }
                         .labelsHidden()

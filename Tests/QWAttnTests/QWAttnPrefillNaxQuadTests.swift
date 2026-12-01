@@ -18,31 +18,10 @@ final class QWAttnPrefillNaxQuadTests: XCTestCase {
         try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "NAX quad prefill requires Metal 4 tensor hardware")
     }
 
-    // MARK: - SplitMix64 deterministic PRNG (same family as the GDN regres harness)
-    struct SplitMix64 {
-        var state: UInt64
-        init(seed: UInt64) { state = seed }
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextUnit() -> Float {
-            // (0,1) uniform, avoids exact 0/1 to keep logs/divisions finite.
-            Float(next() >> 11) * (1.0 / 9007199254740992.0) * 0.999998 + 0.000001
-        }
-        mutating func nextNormalish() -> Float {
-            // crude Irwin-Hall(4)-ish: cheap, deterministic, bounded, no NaN risk.
-            var s: Float = 0
-            for _ in 0..<4 { s += nextUnit() }
-            return (s - 2.0) * 0.9
-        }
-    }
+    typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
-    static func f16Bits(_ v: Float) -> UInt16 { QWQuant.f32tof16Bits(v) }
-    static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    static func f16Bits(_ v: Float) -> UInt16 { AttnTestFixtures.f16Bits(v) }
+    static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
 
     /// Synthesize one case's raw (unpadded) buffers: qgate [S][12288],
     /// k/v [S][1024], all f16. Q/K rows are l2-normed over headDim (matches

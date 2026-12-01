@@ -35,22 +35,15 @@ struct QWMemoryIgnoreMatcher: Sendable {
             collected.append(contentsOf: Self.parseRules(content: content, basePrefix: ""))
         }
 
-        collected.append(contentsOf: Self.discoverNestedIgnoreRules(
-            in: root,
-            fileName: ".gitignore",
-            fileManager: fileManager
-        ))
+        let nested = Self.discoverNestedIgnoreRules(in: root, fileManager: fileManager)
+        collected.append(contentsOf: nested.gitignoreRules)
 
         let rootQwgignore = root.appendingPathComponent(".qwgignore", isDirectory: false)
         if let content = try? String(contentsOf: rootQwgignore, encoding: .utf8) {
             collected.append(contentsOf: Self.parseRules(content: content, basePrefix: ""))
         }
 
-        collected.append(contentsOf: Self.discoverNestedIgnoreRules(
-            in: root,
-            fileName: ".qwgignore",
-            fileManager: fileManager
-        ))
+        collected.append(contentsOf: nested.qwgignoreRules)
 
         self.rules = collected
     }
@@ -255,37 +248,43 @@ struct QWMemoryIgnoreMatcher: Sendable {
 
     private static func discoverNestedIgnoreRules(
         in rootURL: URL,
-        fileName: String,
         fileManager: FileManager
-    ) -> [Rule] {
+    ) -> (gitignoreRules: [Rule], qwgignoreRules: [Rule]) {
         guard let enumerator = fileManager.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
             options: [.skipsPackageDescendants]
         ) else {
-            return []
+            return ([], [])
         }
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : (rootURL.path + "/")
         let skipDirs: Set<String> = [".git", ".qwg", ".build", ".swiftpm", "node_modules", ".venv", ".venv-oracle", ".worktrees"]
-        var nested: [(relDir: String, rules: [Rule])] = []
+        var gitNested: [(relDir: String, rules: [Rule])] = []
+        var qwgNested: [(relDir: String, rules: [Rule])] = []
         for case let url as URL in enumerator {
             let last = url.lastPathComponent
             if skipDirs.contains(last) {
                 enumerator.skipDescendants()
                 continue
             }
-            guard last == fileName else { continue }
+            guard last == ".gitignore" || last == ".qwgignore" else { continue }
             let std = url.standardizedFileURL.path
             guard std.hasPrefix(rootPrefix) else { continue }
             let rel = String(std.dropFirst(rootPrefix.count))
-            guard rel != fileName else { continue }
+            guard rel != ".gitignore" && rel != ".qwgignore" else { continue }
             let relDir = (rel as NSString).deletingLastPathComponent
             if let content = try? String(contentsOf: url, encoding: .utf8) {
-                nested.append((relDir, parseRules(content: content, basePrefix: relDir)))
+                let parsed = parseRules(content: content, basePrefix: relDir)
+                if last == ".gitignore" {
+                    gitNested.append((relDir, parsed))
+                } else {
+                    qwgNested.append((relDir, parsed))
+                }
             }
         }
-        nested.sort { $0.relDir < $1.relDir }
-        return nested.flatMap(\.rules)
+        gitNested.sort { $0.relDir < $1.relDir }
+        qwgNested.sort { $0.relDir < $1.relDir }
+        return (gitNested.flatMap(\.rules), qwgNested.flatMap(\.rules))
     }
 
     private static func runGitCommand(in rootURL: URL, args: [String]) -> String? {

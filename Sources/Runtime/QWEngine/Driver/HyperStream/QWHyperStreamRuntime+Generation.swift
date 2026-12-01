@@ -57,6 +57,11 @@ extension QWHyperStreamRuntime {
         set { stateLock.withLock { _lastResult = newValue } }
     }
 
+    var configuredRelaxedMinProb: Double {
+        get { stateLock.withLock { _configuredRelaxedMinProb } }
+        set { stateLock.withLock { _configuredRelaxedMinProb = newValue } }
+    }
+
     func wireRuntimeCallbacks() {
         batchScheduler.onCacheEvaluated = { [weak self] sessionData in
             self?.recordCacheEvaluation(sessionData)
@@ -245,6 +250,11 @@ extension QWHyperStreamRuntime {
         let specCap = dflash != nil
             ? min(FNGPUDFlash.maxDrafts, dflashMaxDrafts)
             : FNGPUSessionData.defaultMTPDrafts
+        let relaxedMargin = request.sampling.hasExplicitSeed ? 0 : request.speculative.effectiveRelaxedMargin
+        let minProbRaw: Double = (request.speculative.mtpBackend != nil)
+            ? request.speculative.mtpRelaxedMinProb
+            : (configuredRelaxedMinProb > 0 ? configuredRelaxedMinProb : request.speculative.mtpRelaxedMinProb)
+        let relaxedMinProb: Float = relaxedMargin > 0 ? Float(min(1.0, max(0.0, minProbRaw))) : 0
         return FNBatchJob(
             prompt: request.prompt,
             maxNew: effectiveMaxNew,
@@ -253,8 +263,8 @@ extension QWHyperStreamRuntime {
             useSpec: useSpec && !request.collectLogprobs,
             draftMode: draftMode,
             maxDrafts: max(1, min(specCap, request.speculative.effectiveDrafts)),
-            relaxedMargin: request.sampling.hasExplicitSeed ? 0 : request.speculative.effectiveRelaxedMargin,
-            relaxedMinProb: request.speculative.effectiveRelaxedMinProb,
+            relaxedMargin: relaxedMargin,
+            relaxedMinProb: relaxedMinProb,
             quadraticSeeding: request.speculative.mtpQuadraticSeeding,
             collectLogprobs: request.collectLogprobs,
             topLogprobsCount: request.topLogprobsCount,

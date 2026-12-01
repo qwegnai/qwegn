@@ -21,7 +21,7 @@ extension QWDFlashDrafter {
         guard let meta = st.tensor(name) else {
             throw QWDFlashError.weightMissing(name, "missing in SafeTensors")
         }
-        guard meta.dtype == .bf16, meta.elementCount == elems else {
+        guard meta.dtype == .bf16, meta.elementCount == elems, meta.byteLength == elems * 2 else {
             throw QWDFlashError.weightMissing(name, "SafeTensors dtype=\(meta.dtype) elems=\(meta.elementCount ?? -1) != \(elems)")
         }
         let t = try wSub.allocate(QWTensorShape([elems], .f16))
@@ -29,29 +29,29 @@ extension QWDFlashDrafter {
             let chunk = 8 * 1024 * 1024
             let cvtBase = cvtTmp.contents()
             try withExtendedLifetime(cvtTmp) {
-                try st.withBytes(of: name) { raw in
-                    guard raw.count == elems * 2, let srcBase = raw.baseAddress else {
-                        throw QWDFlashError.weightMissing(name, "SafeTensors byte count mismatch")
-                    }
-                    var done = 0
-                    while done < elems {
-                        let n = min(chunk, elems - done)
-                        cvtBase.copyMemory(from: srcBase.advanced(by: done * 2), byteCount: n * 2)
-                        guard let (cb, enc) = hal.begin() else {
-                            throw QWDFlashError.state("DFlash SafeTensors bf16->f16 cmdbuffer")
+                var done = 0
+                while done < elems {
+                    let n = min(chunk, elems - done)
+                    try st.withBytes(of: name) { raw in
+                        guard raw.count == elems * 2, let srcBase = raw.baseAddress else {
+                            throw QWDFlashError.weightMissing(name, "SafeTensors byte count mismatch")
                         }
-                        var start = UInt32(0), nn = UInt32(n)
-                        enc.setComputePipelineState(psoBf16F16)
-                        enc.setBuffer(cvtTmp, offset: 0, index: 0)
-                        enc.setBuffer(t.region.buffer, offset: t.region.base + t.offset + done * 2, index: 1)
-                        enc.setBytes(&start, length: 4, index: 2)
-                        enc.setBytes(&nn, length: 4, index: 3)
-                        enc.dispatchThreadgroups(MTLSize(width: (n + 255) / 256, height: 1, depth: 1),
-                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                        hal.end(cb, enc)
-                        cb.waitUntilCompleted()
-                        done += n
+                        cvtBase.copyMemory(from: srcBase.advanced(by: done * 2), byteCount: n * 2)
                     }
+                    guard let (cb, enc) = hal.begin() else {
+                        throw QWDFlashError.state("DFlash SafeTensors bf16->f16 cmdbuffer")
+                    }
+                    var start = UInt32(0), nn = UInt32(n)
+                    enc.setComputePipelineState(psoBf16F16)
+                    enc.setBuffer(cvtTmp, offset: 0, index: 0)
+                    enc.setBuffer(t.region.buffer, offset: t.region.base + t.offset + done * 2, index: 1)
+                    enc.setBytes(&start, length: 4, index: 2)
+                    enc.setBytes(&nn, length: 4, index: 3)
+                    enc.dispatchThreadgroups(MTLSize(width: (n + 255) / 256, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    hal.end(cb, enc)
+                    cb.waitUntilCompleted()
+                    done += n
                 }
             }
             return t

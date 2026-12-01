@@ -143,22 +143,6 @@ public struct QWRopeCPU: Sendable, Hashable {
         Self.applyValidated(&v, base: base, rotaryDim: rotaryDim, cos: c, sin: s, row: p)
     }
 
-    /// Static checked CPU rotation usable without constructing a `QWRopeCPU` instance.
-    public static func applyCPU(_ v: inout [Float], rotaryDim: Int, base: Int, dim: Int,
-                                cos c: [Float], sin s: [Float], row p: Int) throws {
-        let vecSum = base.addingReportingOverflow(dim)
-        guard rotaryDim > 0, rotaryDim % 2 == 0,
-              base >= 0, dim >= rotaryDim,
-              !vecSum.overflow, vecSum.partialValue <= v.count else {
-            throw QWRopeError.badShape("invalid vector bounds base=\(base) dim=\(dim) rotaryDim=\(rotaryDim)")
-        }
-        let availableRows = min(c.count, s.count) / rotaryDim
-        guard p >= 0, p < availableRows else {
-            throw QWRopeError.posBeyondTable(p, availableRows)
-        }
-        applyValidated(&v, base: base, rotaryDim: rotaryDim, cos: c, sin: s, row: p)
-    }
-
     private static func validateApplyBounds(
         vectorCount: Int, base: Int, dim: Int, rotaryDim: Int,
         cosCount: Int, sinCount: Int, row p: Int
@@ -189,24 +173,5 @@ public extension QWRopeTables {
     /// Host-side half-split RoPE helper matching this table's rotary geometry and YaRN config.
     var cpu: QWRopeCPU {
         QWRopeCPU(rotaryDim: geometry.rotaryDims, theta: geometry.ropeTheta, yarn: yarn)
-    }
-
-    /// Applies half-split CPU rotation using this table's `cosSin` buffer at `row`.
-    func applyCPU(_ v: inout [Float], base: Int, dim: Int, row p: Int) throws {
-        guard p >= 0, p < rows else {
-            throw QWRopeError.posBeyondTable(p, rows)
-        }
-        guard base >= 0, dim >= width, !base.addingReportingOverflow(dim).overflow,
-              base + dim <= v.count else {
-            throw QWRopeError.badShape("invalid vector bounds base=\(base) dim=\(dim) width=\(width)")
-        }
-        let half = pairs
-        let x = Array(v[base..<(base + width)])
-        let rowBase = p * width
-        for i in 0..<width {
-            let pairIdx = i < half ? i : i - half
-            let rot = i < half ? -x[i + half] : x[i - half]
-            v[base + i] = x[i] * cosSin[rowBase + pairIdx] + rot * cosSin[rowBase + half + pairIdx]
-        }
     }
 }

@@ -92,25 +92,9 @@ public struct QWResidencyPoolSnapshot: Codable, Sendable, Equatable {
 
 /// Budgeted multi-slot UMA orchestrator across primary LLM, decision/embedding sidecars, and media leases.
 public actor QWResidencyPool {
-    private final class MirrorBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var leases: [QWResidencySlotKind: QWResidencyLease] = [:]
-
-        func set(_ next: [QWResidencySlotKind: QWResidencyLease]) {
-            lock.withLock { leases = next }
-        }
-
-        func allLeases() -> [QWResidencyLease] {
-            lock.withLock {
-                leases.values.sorted { $0.slot.rawValue < $1.slot.rawValue }
-            }
-        }
-    }
-
     private let memorySnapshotSource: any QWDeviceMemorySnapshotSource
     private let osReserveGiB: Double?
     private var leases: [QWResidencySlotKind: QWResidencyLease] = [:]
-    private let mirror = MirrorBox()
 
     public init(
         memorySnapshotSource: any QWDeviceMemorySnapshotSource = QWLiveDeviceMemorySnapshotSource(),
@@ -201,15 +185,12 @@ public actor QWResidencyPool {
     /// Commits or replaces the active lease for `lease.slot`.
     public func commitLease(_ lease: QWResidencyLease) {
         leases[lease.slot] = lease
-        mirror.set(leases)
     }
 
     /// Releases any active lease for `slot` and returns the removed lease.
     @discardableResult
     public func releaseLease(for slot: QWResidencySlotKind) -> QWResidencyLease? {
-        let removed = leases.removeValue(forKey: slot)
-        mirror.set(leases)
-        return removed
+        leases.removeValue(forKey: slot)
     }
 
     /// Returns the active lease for `slot`, if resident.
@@ -252,10 +233,5 @@ public actor QWResidencyPool {
             headroomBytes: headroom,
             warmCacheAdmittedBytes: warm.admittedWarmBytes
         )
-    }
-
-    /// Non-blocking snapshot of committed leases for telemetry and HTTP status routes.
-    nonisolated public func currentLeases() -> [QWResidencyLease] {
-        mirror.allLeases()
     }
 }

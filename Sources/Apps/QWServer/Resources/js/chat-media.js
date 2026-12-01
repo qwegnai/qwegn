@@ -51,10 +51,6 @@ function handleChatPaste(event) {
   if (files.length > 0) queueChatMediaFiles(files);
 }
 
-function queueChatImageFiles(fileList) {
-  queueChatMediaFiles(fileList);
-}
-
 function queueChatMediaFiles(fileList) {
   Array.from(fileList || []).forEach((file) => {
     if (!file || !file.type) return;

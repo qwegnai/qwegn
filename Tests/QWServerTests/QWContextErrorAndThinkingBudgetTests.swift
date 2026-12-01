@@ -16,81 +16,26 @@ private extension QWHttpServer {
     var testBoundPort: UInt16? { listener?.port?.rawValue }
 }
 
-private final class ContextAndBudgetMockBackend: QWModelBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var supportsTokenConstraints: Bool { true }
-
-    private var _capturedRequests: [QWModelGenerationRequest] = []
-    var capturedRequests: [QWModelGenerationRequest] { lock.withLock { _capturedRequests } }
-
-    private let generator: @Sendable (QWModelGenerationRequest) throws -> [Int]
-
-    init(
+final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
+    private func makeMockBackend(
         config: QWEngineLifecycleActor.Config,
         contextBudget: Int,
         generator: @escaping @Sendable (QWModelGenerationRequest) throws -> [Int]
-    ) {
-        self.generator = generator
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: .qwen38_27b,
-            headStorage: "HQ4_G32_M5",
-            visionStatus: "none",
-            contextBudget: contextBudget,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "none",
-            gdnPrefillMode: "sequential",
-            prefillScratchEviction: config.evictPrefillScratch,
-            prefillChunkRows: config.prefillChunkSize,
-            weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        lock.withLock { _capturedRequests.append(request) }
-        let tokens = try generator(request)
-        var emitted: [Int] = []
-        emitted.reserveCapacity(tokens.count)
-        for tok in tokens {
-            emitted.append(tok)
-            if let cont = onToken, !cont(tok) {
-                break
+    ) -> StubModelBackend {
+        StubModelBackend(config: config, contextBudget: contextBudget, onGenerate: { request, _, onToken, info in
+            let tokens = try generator(request)
+            var emitted: [Int] = []
+            emitted.reserveCapacity(tokens.count)
+            for tok in tokens {
+                emitted.append(tok)
+                if let cont = onToken, !cont(tok) { break }
             }
-        }
-        return QWModelCompletionMetrics(
-            tokens: emitted,
-            prefillSec: 0.001,
-            decodeSec: 0.001,
-            firstTokenSec: 0.001,
-            activeContextCapacity: parametersInfo.contextBudget
-        )
+            return QWModelCompletionMetrics(
+                tokens: emitted, prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
+                activeContextCapacity: info.contextBudget
+            )
+        })
     }
-
-    func buildStandalonePrefixCache(
-        tokens: [Int], outputURL: URL, pinAsSharedBase: Bool,
-        onPrefillProgress: (@Sendable (Int, Int) -> Void)?
-    ) throws -> Int { 0 }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
-    func unmountSharedBasePrefixes() {}
-}
-
-final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
 
     override func tearDown() {
         QWTelemetryRegistry.shared.reset()
@@ -345,7 +290,7 @@ final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
         let endThinkId = try XCTUnwrap(tok.tokenId(for: "</think>"))
         let answerTokens = try tok.encode("Answer", addSpecialTokens: false)
 
-        let backend = ContextAndBudgetMockBackend(config: config, contextBudget: 4096) { req in
+        let backend = makeMockBackend(config: config, contextBudget: 4096) { req in
             var out: [Int] = []
             if let constraint = req.constraint {
                 for _ in 0..<250 {
@@ -432,7 +377,7 @@ final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
         )
         let outTokens = try tok.encode("OK", addSpecialTokens: false)
         // contextBudget=48 < config.maxContext=4096 tests min(config.maxContext, contextBudget)
-        let backend = ContextAndBudgetMockBackend(config: config, contextBudget: 48) { req in
+        let backend = makeMockBackend(config: config, contextBudget: 48) { req in
             Array(repeating: outTokens.first ?? 65, count: req.maxNewTokens)
         }
         let actor = QWEngineLifecycleActor(
@@ -560,7 +505,7 @@ final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
         XCTAssertNil(prepared.activeConstraint)
 
         let ansTokens = try tok.encode("PlainAnswer", addSpecialTokens: false)
-        let backend = ContextAndBudgetMockBackend(config: cfg, contextBudget: 4096) { genReq in
+        let backend = makeMockBackend(config: cfg, contextBudget: 4096) { genReq in
             XCTAssertNil(genReq.constraint)
             return ansTokens
         }

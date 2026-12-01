@@ -171,12 +171,15 @@ extension QWDFlashDrafter {
         enc.setBytes(&xs, length: 4, index: 9)
         enc.setBytes(&ys, length: 4, index: 10)
         let chunk = QWGemm.naxRowChunk(rows: rows, k: k, gpuCores: gpuCores)
+        let nTiles = (n + 63) / 64
         var r0 = 0
         while r0 < rows {
             let r = min(chunk, rows - r0)
-            let bm = supportsSimdgroupGemm ? (r <= 16 ? 16 : ((r <= 32 || !isMetal4TensorCapable) ? 32 : 64)) : 64
-            let bn = (isMetal4TensorCapable && r <= 16) ? 128 : 64
-            let modeBits = supportsSimdgroupGemm ? (r <= 16 ? 0x2000_0000 : ((r <= 32 || !isMetal4TensorCapable) ? 0x4000_0000 : 0)) : 0
+            let bm = isMetal4TensorCapable
+                ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles, gpuCores: gpuCores, supportsSmallTile: supportsSimdgroupGemm)
+                : (supportsSimdgroupGemm ? (r <= 16 ? 16 : 32) : 64)
+            let bn = (isMetal4TensorCapable && bm == 16) ? 128 : 64
+            let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
             let xSlice = r0 == 0 ? input : input.slice(byteOffset: r0 * k * 2, count: r * k)
             let ySlice = r0 == 0 ? output : output.slice(byteOffset: r0 * n * 2, count: r * n)
             xSlice.bind(enc, index: 1)

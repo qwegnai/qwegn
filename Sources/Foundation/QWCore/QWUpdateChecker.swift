@@ -16,19 +16,46 @@ public protocol QWUpdateHTTPTransport: Sendable {
     ) async throws -> Int64
 }
 
+public extension QWUpdateHTTPTransport {
+    func data(
+        for request: URLRequest,
+        allowedHosts _: Set<String>,
+        allowLoopbackHTTP _: Bool
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await data(for: request)
+    }
+}
+
 /// Default `URLSession`-backed transport with redirect allowlisting and native streaming progress.
-public final class QWURLSessionUpdateTransport: NSObject, QWUpdateHTTPTransport, @unchecked Sendable {
+public final class QWURLSessionUpdateTransport: NSObject, QWUpdateHTTPTransport, URLSessionTaskDelegate, @unchecked Sendable {
     public static let shared = QWURLSessionUpdateTransport()
 
-    private let session: URLSession
-
-    public override init() {
+    private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 600
-        self.session = URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    public override init() {
         super.init()
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              QWUpdateChecker.isAllowedUpdateURL(url) else {
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -37,6 +64,38 @@ public final class QWURLSessionUpdateTransport: NSObject, QWUpdateHTTPTransport,
             throw QWUpdateError.invalidResponse("Non-HTTP response")
         }
         return (data, http)
+    }
+
+    public func data(
+        for request: URLRequest,
+        allowedHosts: Set<String>,
+        allowLoopbackHTTP: Bool
+    ) async throws -> (Data, HTTPURLResponse) {
+        let delegate = RedirectAllowlistDelegate(
+            allowedHosts: allowedHosts,
+            allowLoopbackHTTP: allowLoopbackHTTP
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 600
+        let hopSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { hopSession.finishTasksAndInvalidate() }
+        do {
+            let (data, response) = try await hopSession.data(for: request)
+            if let badHost = delegate.takeDisallowedHost() {
+                throw QWUpdateError.disallowedHost(badHost)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw QWUpdateError.invalidResponse("Non-HTTP response")
+            }
+            return (data, http)
+        } catch {
+            if let badHost = delegate.takeDisallowedHost() {
+                throw QWUpdateError.disallowedHost(badHost)
+            }
+            throw error
+        }
     }
 
     public func resolveRedirectLocation(for url: URL, userAgent: String) async throws -> URL? {
@@ -76,6 +135,44 @@ public final class QWURLSessionUpdateTransport: NSObject, QWUpdateHTTPTransport,
         let dlSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { dlSession.finishTasksAndInvalidate() }
         return try await delegate.run(request: request, on: dlSession)
+    }
+}
+
+private final class RedirectAllowlistDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowedHosts: Set<String>
+    private let allowLoopbackHTTP: Bool
+    private let lock = NSLock()
+    private var disallowedRedirectHost: String?
+
+    init(allowedHosts: Set<String>, allowLoopbackHTTP: Bool) {
+        self.allowedHosts = allowedHosts
+        self.allowLoopbackHTTP = allowLoopbackHTTP
+    }
+
+    func takeDisallowedHost() -> String? {
+        lock.withLock { disallowedRedirectHost }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              QWUpdateChecker.isAllowedUpdateURL(
+                  url,
+                  extraAllowedHosts: allowedHosts,
+                  allowLoopbackHTTP: allowLoopbackHTTP
+              ) else {
+            let host = request.url?.host ?? "(unknown)"
+            lock.withLock { disallowedRedirectHost = host }
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
     }
 }
 
@@ -371,7 +468,11 @@ public struct QWUpdateChecker: Sendable {
         }
 
         do {
-            let (data, http) = try await transport.data(for: request)
+            let (data, http) = try await transport.data(
+                for: request,
+                allowedHosts: extraAllowedHosts,
+                allowLoopbackHTTP: allowLoopbackHTTP
+            )
             if http.statusCode == 304 {
                 state.lastCheckedAt = now
                 state.lastCheckSucceededAt = now

@@ -11,11 +11,7 @@ import QWHead
 @testable import QWEngine
 
 final class QWInterleavedBatchSchedulerTests: XCTestCase {
-    private enum PlaneSpec {
-        case f32(shape: [Int], values: [Float])
-        case bf16(shape: [Int], values: [Float])
-        case hq4(n: Int, k: Int, seed: UInt32, scale: Float)
-    }
+    private typealias PlaneSpec = SyntheticPackFixtures.PlaneSpec
 
     func testEightWayBatchedDecodeRadixSiblingDeduplicationAndInterleavedPrefillParity() throws {
         try XCTSkipUnless(
@@ -91,7 +87,7 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
 
         let waveResults = LockedBox<[Int: QWGenerationResult]>([:])
         let waveGroup = DispatchGroup()
-        QWBatchAdmissionTracker.beginPreparing()
+        QWBatchAdmissionCounter.beginPreparing()
         for sib in 0..<8 {
             waveGroup.enter()
             DispatchQueue.global().async {
@@ -105,7 +101,7 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
             }
         }
         usleep(3000)
-        QWBatchAdmissionTracker.endPreparing()
+        QWBatchAdmissionCounter.endPreparing()
         waveGroup.wait()
 
         var hitsAt512 = 0
@@ -241,44 +237,8 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(resB.tokens, expectedB)
     }
 
-    private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
     private static func detVec(_ count: Int, seedInit: UInt32, amp: Float, offset: Float = 0) -> [Float] {
-        var s = seedInit
-        return (0..<count).map { _ in
-            s = s &* 1664525 &+ 1013904223
-            let u = Float(Int32(bitPattern: s)) / Float(Int32.max)
-            return offset + u * amp
-        }
-    }
-
-    private static func makeIncumbentHQ4Data(n: Int, k: Int, seedInit: UInt32, scale: Float) -> Data {
-        let groups = k / 32
-        let gBytes = 20
-        var seed = seedInit
-        var out = Data(count: n * groups * gBytes)
-        out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for r in 0..<n {
-                for g in 0..<groups {
-                    let base = (r * groups + g) * gBytes
-                    let scVal = Float(Float16(scale * (1.0 + 0.125 * Float((r + g) % 5))))
-                    let sc = Float16(scVal).bitPattern
-                    let bi = Float16(-1031.5 * scVal).bitPattern
-                    ptr[base] = UInt8(sc & 0xFF)
-                    ptr[base + 1] = UInt8(sc >> 8)
-                    ptr[base + 2] = UInt8(bi & 0xFF)
-                    ptr[base + 3] = UInt8(bi >> 8)
-                    for b in 0..<16 {
-                        seed = seed &* 1664525 &+ 1013904223
-                        ptr[base + 4 + b] = UInt8((seed >> 16) & 0xFF)
-                    }
-                }
-            }
-        }
-        return out
+        SyntheticPackFixtures.detVec(count, seedInit: seedInit, amp: amp, offset: offset)
     }
 
     private static func buildSyntheticPack(at rootDir: URL, pureAttention: Bool) throws {
@@ -316,22 +276,7 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
 
         let descriptor = try QWModelDescriptor.decode(configJSON: cfgJSON)
         let g = QWModelGeometry(descriptor: descriptor)
-        let assetsDir = rootDir.appendingPathComponent("assets")
-        try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-        let cfgURL = assetsDir.appendingPathComponent("config.json")
-        let tokURL = assetsDir.appendingPathComponent("tokenizer.json")
-        let tplURL = assetsDir.appendingPathComponent("chat_template.jinja")
-        try cfgJSON.write(to: cfgURL)
-        try Data("{\"version\":\"1.0\"}".utf8).write(to: tokURL)
-        try Data("bos".utf8).write(to: tplURL)
-
-        var manifest: [String: [String: Any]] = [:]
-        for u in [cfgURL, tokURL, tplURL] {
-            let d = try Data(contentsOf: u)
-            manifest[u.lastPathComponent] = ["sha256": sha256Hex(d), "bytes": d.count]
-        }
-        let mfData = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
-        try mfData.write(to: assetsDir.appendingPathComponent("manifest.json"))
+        let mfData = try SyntheticPackFixtures.writeAssets(at: rootDir, configJSON: cfgJSON)
 
         var planes: [(String, PlaneSpec)] = [
             ("model.embed_tokens.weight", .bf16(shape: [v, h], values: detVec(v * h, seedInit: 11, amp: 0.25))),
@@ -377,67 +322,16 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
         }
         appendFullAttnLayer(1, seedBase: 200)
 
-        var file = Data()
-        file.append(Data("QWP1".utf8))
-        file.append(Data(repeating: 0, count: 8))
-        var entries: [String: [String: Any]] = [:]
-        func padTo(_ align: Int) {
-            let rem = file.count % align
-            if rem != 0 { file.append(Data(repeating: 0, count: align - rem)) }
-        }
-        padTo(256)
-
-        for (name, spec) in planes {
-            switch spec {
-            case .f32(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 4)
-                for val in vals {
-                    var le = val.bitPattern.littleEndian
-                    withUnsafeBytes(of: &le) { (rawBuf: UnsafeRawBufferPointer) in raw.append(contentsOf: rawBuf) }
-                }
-                file.append(raw)
-                padTo(256)
-                entries[name] = ["shape": shape, "kind": "f32", "raw_off": off]
-            case .bf16(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 2)
-                for val in vals {
-                    let bits = val.bitPattern
-                    let roundBias = UInt32(0x7FFF) &+ ((bits >> 16) & 1)
-                    let bf = UInt16(truncatingIfNeeded: (bits &+ roundBias) >> 16).littleEndian
-                    withUnsafeBytes(of: bf) { (rawBuf: UnsafeRawBufferPointer) in raw.append(contentsOf: rawBuf) }
-                }
-                file.append(raw)
-                padTo(256)
-                entries[name] = ["shape": shape, "kind": "bf16", "raw_off": off]
-            case .hq4(let n, let k, let seed, let scale):
-                padTo(16_384)
-                let off = file.count
-                file.append(makeIncumbentHQ4Data(n: n, k: k, seedInit: seed, scale: scale))
-                padTo(16_384)
-                entries[name] = ["shape": [n, k], "hq4_off": off]
-            }
-        }
-        let headerObj: [String: Any] = [
-            "provenance": [
-                "model_id": "qwen3_5",
-                "geometry_digest": descriptor.geometryDigestV2Hex,
-                "source": "synthetic-h13-parity",
-                "sha256_source": "synthetic",
-                "quant_recorded": "q4g",
-                "assets_dir": "assets",
-                "assets_manifest_sha256": sha256Hex(mfData),
-            ],
-            "tensors": entries,
+        let provenance: [String: Any] = [
+            "model_id": "qwen3_5",
+            "geometry_digest": descriptor.geometryDigestV2Hex,
+            "source": "synthetic-h13-parity",
+            "sha256_source": "synthetic",
+            "quant_recorded": "q4g",
+            "assets_dir": "assets",
+            "assets_manifest_sha256": SyntheticPackFixtures.sha256Hex(mfData),
         ]
-        let hdrData = try JSONSerialization.data(withJSONObject: headerObj, options: [.sortedKeys])
-        let hdrLen = UInt64(hdrData.count).littleEndian
-        withUnsafeBytes(of: hdrLen) { (raw: UnsafeRawBufferPointer) in file.replaceSubrange(4..<12, with: raw) }
-        file.append(hdrData)
-        try file.write(to: rootDir.appendingPathComponent("model.qwp"))
+        try SyntheticPackFixtures.writeQWP1(at: rootDir, provenance: provenance, planes: planes)
     }
 }
 

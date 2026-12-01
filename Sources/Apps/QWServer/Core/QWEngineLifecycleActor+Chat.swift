@@ -375,9 +375,9 @@ extension QWEngineLifecycleActor {
     ) async throws -> ChatCompletionExecutionResult {
         let loaded = admitted.loaded
         let config = admitted.config
-        QWConcurrentBatchTracker.beginPreparing()
+        QWBatchAdmissionCounter.beginPreparing()
         var preparingActive = true
-        defer { if preparingActive { QWConcurrentBatchTracker.endPreparing() } }
+        defer { if preparingActive { QWBatchAdmissionCounter.endPreparing() } }
         let inferStart = Date()
         let tok = loaded.tokenizer
         let imageUrls = request.extractImageUrls()
@@ -539,7 +539,7 @@ extension QWEngineLifecycleActor {
 
         let metrics: QWModelCompletionMetrics
         preparingActive = false
-        QWConcurrentBatchTracker.endPreparing()
+        QWBatchAdmissionCounter.endPreparing()
         do {
             metrics = try await withTaskCancellationHandler(
                 operation: {

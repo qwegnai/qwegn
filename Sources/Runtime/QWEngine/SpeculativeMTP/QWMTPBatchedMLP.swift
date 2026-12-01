@@ -396,12 +396,15 @@ struct QWMTPBatchedMLP {
             throw QWEngineDriverError.state("batched AQ GEMV geometry mismatch")
         }
         if verifyAqNaxEnabled,
-           hal.caps.isMetal4TensorCapable,
+           hal.caps.supportsSimdgroupMMA,
            activeRows >= 5,
            n >= 4096,
            n % 64 == 0,
            k % 64 == 0,
-           QWGemmAQ.naxF32KernelName(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ) != nil {
+           QWGemmAQ.naxF32KernelName(
+               bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ,
+               useNAX: hal.caps.isMetal4TensorCapable
+           ) != nil {
             enc.memoryBarrier(scope: .buffers)
             try QWGemm.encodeNaxF32(
                 enc, hal: hal, weight: weight,
@@ -466,12 +469,12 @@ struct QWMTPBatchedMLP {
             throw QWEngineDriverError.state("batched AQ gate/up geometry mismatch")
         }
         if verifyAqNaxEnabled,
-           hal.caps.isMetal4TensorCapable,
+           hal.caps.supportsSimdgroupMMA,
            activeRows >= 5,
            intermediate % 64 == 0,
            k % 64 == 0,
            (fuseFwht32 || !weight.isRotated),
-           QWGemm.supportsDenseSwiGLUNax(weight) {
+           QWGemm.supportsDenseSwiGLUNax(weight, useNAX: hal.caps.isMetal4TensorCapable) {
             enc.memoryBarrier(scope: .buffers)
             try QWGemm.encodeDenseSwiGLUNax(
                 enc, hal: hal, weight: weight, x16: input, out16: activeOutput,
@@ -523,13 +526,16 @@ struct QWMTPBatchedMLP {
         let activeOutput = QWTensorValue(region: output.region, offset: output.offset,
                                          shape: QWTensorShape([activeRows * n], .f16))
         let useNaxMain = verifyAqNaxEnabled
-            && hal.caps.isMetal4TensorCapable
+            && hal.caps.supportsSimdgroupMMA
             && activeRows >= 5
             && n % 64 == 0
             && k % 64 == 0
             && k <= 0xFFFF
             && aRow0 >= 0 && aRow0 <= n && aRow0 % 16 == 0 && (aRow0 / 16) <= 0xFFFF
-            && QWGemmAQ.naxF32KernelName(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ) != nil
+            && QWGemmAQ.naxF32KernelName(
+                bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ,
+                useNAX: hal.caps.isMetal4TensorCapable
+            ) != nil
         enc.memoryBarrier(scope: .buffers)
         if useNaxMain {
             try QWGemm.encodeNaxF32(

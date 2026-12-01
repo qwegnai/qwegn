@@ -62,7 +62,6 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
 extension QWTrunkExecutor {
     var maxBatchSlots: Int { 1 }
     var supportsInterleavedSolo: Bool { false }
-    func setRelaxedMinProb(_ value: Double) {}
 
     func evaluateDecisionLogits(
         tokens _: [Int],
@@ -94,6 +93,9 @@ extension QWTrunkExecutor {
 extension QWHyperStreamRuntime: QWTrunkExecutor {
     var dflashDrafter: QWDFlashDrafter? { dflash }
     var maxBatchSlots: Int { batchMaxSlots }
+    func setRelaxedMinProb(_ value: Double) {
+        configuredRelaxedMinProb = value
+    }
 }
 
 extension QWInkling2Runtime: QWTrunkExecutor {

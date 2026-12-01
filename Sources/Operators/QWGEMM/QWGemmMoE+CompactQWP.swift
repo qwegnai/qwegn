@@ -190,7 +190,8 @@ extension QWGemm {
             gateCap: gateSoftcap, upCap: upSoftcap)
         let indBuf = activeIndirect.region.buffer
         let indBase = activeIndirect.region.base + activeIndirect.offset
-        enc.setComputePipelineState(try hal.pipeline(guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp))
+        enc.setComputePipelineState(try hal.pipeline(
+            guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp, aqSingleRow: tokens == 1))
         enc.bindTensors(
             gateUp.blocks, x, expertOff, activeExperts, activeIndirect,
             sortedTok, sortedPairIdx, actBuf, (coldGateUp ?? gateUp).blocks, startIndex: 0)
@@ -205,7 +206,7 @@ extension QWGemm {
             n: UInt32(hidden), k: UInt32(intermediate),
             numExperts: UInt32(experts), residentE: UInt32(dnResidentE),
             flags: 0, gateCap: 0, upCap: 0)
-        enc.setComputePipelineState(try hal.pipeline(dnKernel))
+        enc.setComputePipelineState(try hal.pipeline(dnKernel, aqSingleRow: tokens == 1))
         enc.bindTensors(
             down.blocks, actBuf, expertOff, activeExperts, activeIndirect,
             sortedPairIdx, dnAccBuf, (coldDown ?? down).blocks, startIndex: 0)

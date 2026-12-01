@@ -1,15 +1,68 @@
-// QWMountedVaultSet+Spans.swift — Span-keyed retrieval units, per-span lexical
-// & 128d e-means scoring, and smart code/document windowing for Vault v2.
+// QWMountedVaultSet+Spans.swift — Span-keyed retrieval units, dense chunking,
+// and query/declaration-centered code/document windowing for Vault v2.
 
-import Accelerate
 import Foundation
 import QWCore
+import QWDecision
 
 extension QWMountedVaultSet {
-    /// Minimum byte size before a Markdown document is split into per-heading RRF span units.
-    static let markdownMultiSpanMinBytes: Int = 4096
     /// Maximum spans recalled from any single document (e.g. TOC + 2 deep sections) without starving code files.
     static let maxSpansPerDocument: Int = 3
+
+    /// Clips text on line boundaries to fit within a UTF-8 byte budget without bisecting lines or scalars.
+    static func clipLinesToUTF8Budget(_ text: String, maxUTF8: Int) -> (text: String, lineCount: Int, clipped: Bool) {
+        guard text.utf8.count > maxUTF8 else {
+            let trimmed = text.hasSuffix("\n") ? String(text.dropLast()) : text
+            let lineCount = max(1, trimmed.components(separatedBy: .newlines).count)
+            return (trimmed, lineCount, false)
+        }
+        let budget = max(64, maxUTF8)
+        let lines = text.components(separatedBy: .newlines)
+        var kept: [String] = []
+        var usedBytes = 0
+        for line in lines {
+            let lineBytes = line.utf8.count
+            let sepBytes = kept.isEmpty ? 0 : 1
+            if usedBytes + sepBytes + lineBytes <= budget {
+                kept.append(line)
+                usedBytes += sepBytes + lineBytes
+            } else {
+                if kept.isEmpty {
+                    var prefix = ""
+                    var count = 0
+                    for ch in line {
+                        let chBytes = ch.utf8.count
+                        if count + chBytes > budget { break }
+                        prefix.append(ch)
+                        count += chBytes
+                    }
+                    return (prefix, 1, true)
+                }
+                break
+            }
+        }
+        return (kept.joined(separator: "\n"), max(1, kept.count), true)
+    }
+
+    /// Normalizes and screens an anchor label before hoisting into `[VAULT INDEX]` or span headers.
+    static func sanitizeAnchor(_ raw: String?, screen: Bool) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: "[\r\n\t]+", with: " ", options: .regularExpression)
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) }
+        var clean = String(String.UnicodeScalarView(collapsed))
+            .replacingOccurrences(of: " {2,}", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        if clean.count > 96 {
+            clean = String(clean.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if screen && QWCognitiveRails.hasPromptInjectionPattern(clean) {
+            return nil
+        }
+        return clean
+    }
 
     struct SpanCandidateUnit {
         let cid: String
@@ -18,70 +71,33 @@ extension QWMountedVaultSet {
         let anchorLabel: String?
         let startLine: Int
         let endLine: Int
-        let windowText: String
+        let windowText: String?
+        let precomputedEmeansVec: [Float]?
     }
 
-    /// Expands a manifest `FileEntry` into `1` whole-file unit or `N` span-keyed units (`pack::path#anchor`).
-    static func buildSpanUnits(
-        pack: PackMount,
-        entry: QWMemoryManifest.FileEntry
-    ) -> [SpanCandidateUnit] {
-        let shouldSplitSpans = !entry.spanAnchors.isEmpty && (
-            entry.sourceKind == .pdfPageSpan
-                || (entry.sourceKind == .markdown && entry.byteCount > markdownMultiSpanMinBytes)
-        )
-        guard let fullText = QWDocumentIngestor.readFormattedText(for: entry, rootURL: pack.rootURL),
-              !fullText.isEmpty else {
-            return []
-        }
-        let lines = fullText.components(separatedBy: .newlines)
-        let totalLines = max(1, lines.count)
-        guard shouldSplitSpans, entry.spanAnchors.count > 1 else {
-            let anchor = entry.spanAnchors.first?.label
-            return [SpanCandidateUnit(
-                cid: "\(pack.packName)::\(entry.relativePath)",
-                pack: pack,
-                entry: entry,
-                anchorLabel: anchor,
-                startLine: 1,
-                endLine: totalLines,
-                windowText: fullText
-            )]
-        }
-
-        var units: [SpanCandidateUnit] = []
-        units.reserveCapacity(entry.spanAnchors.count)
-        for span in entry.spanAnchors {
-            let lo = max(0, min(lines.count - 1, span.startLine - 1))
-            let hi = max(lo, min(lines.count - 1, span.endLine - 1))
-            let slice = lines[lo...hi].joined(separator: "\n")
-            guard !slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            units.append(SpanCandidateUnit(
-                cid: "\(pack.packName)::\(entry.relativePath)#\(span.label)",
-                pack: pack,
-                entry: entry,
-                anchorLabel: span.label,
-                startLine: lo + 1,
-                endLine: hi + 1,
-                windowText: slice
-            ))
-        }
-        return units
-    }
-
-    /// Builds dense `.qvec` chunk inputs (`1` per span anchor on multi-span PDF/Markdown docs, `1` per code file).
+    /// Builds dense `.qvec` chunk inputs across structural spans (preserving all PDF pages and capping oversized files at 32 spans).
     public static func buildDenseChunkInputs(
         discoveredFiles: [QWMemoryPack.DiscoveredFile]
     ) -> [(path: String, anchor: String?, snippet: String)] {
         var out: [(path: String, anchor: String?, snippet: String)] = []
         for f in discoveredFiles {
-            let splitSpans = f.spanAnchors.count > 1 && (
-                f.sourceKind == .pdfPageSpan
-                    || (f.sourceKind == .markdown && f.byteCount > markdownMultiSpanMinBytes)
-            )
-            if splitSpans {
+            if f.spanAnchors.count > 1 {
+                let maxSpansPerDenseFile = (f.sourceKind == .pdfPageSpan) ? f.spanAnchors.count : 32
                 let lines = f.content.components(separatedBy: .newlines)
-                for span in f.spanAnchors {
+                let chosenSpans: [QWMemoryManifest.SpanAnchor]
+                if f.spanAnchors.count <= maxSpansPerDenseFile {
+                    chosenSpans = f.spanAnchors
+                } else {
+                    let strideVal = Double(f.spanAnchors.count - 1) / Double(maxSpansPerDenseFile - 1)
+                    var sampled: [QWMemoryManifest.SpanAnchor] = []
+                    sampled.reserveCapacity(maxSpansPerDenseFile)
+                    for i in 0..<maxSpansPerDenseFile {
+                        let idx = min(f.spanAnchors.count - 1, Int((Double(i) * strideVal).rounded()))
+                        sampled.append(f.spanAnchors[idx])
+                    }
+                    chosenSpans = sampled
+                }
+                for span in chosenSpans {
                     let lo = max(0, min(lines.count - 1, span.startLine - 1))
                     let hi = max(lo, min(lines.count - 1, span.endLine - 1))
                     let body = lines[lo...hi].joined(separator: "\n")
@@ -98,103 +114,108 @@ extension QWMountedVaultSet {
         return out
     }
 
-    /// Scores a single span unit lexically across path, symbols, anchor label, and window body identifiers/words.
-    static func scoreSpanUnitLexical(query: String, unit: SpanCandidateUnit) -> Int {
-        let lowerQuery = query.lowercased()
-        let lowerRel = unit.entry.relativePath.lowercased()
-        let fileName = (lowerRel as NSString).lastPathComponent
-        let stem = (fileName as NSString).deletingPathExtension
-
-        var score = 0
-        if lowerQuery.contains(lowerRel) { score += 120 }
-        else if lowerQuery.contains(fileName) { score += 95 }
-        else if stem.count >= 3 && lowerQuery.contains(stem) { score += 65 }
-
-        let queryWords = Set(
-            lowerQuery
-                .split { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "." && $0 != "-" }
-                .map(String.init)
-                .filter { $0.count >= 3 }
-        )
-        let queryIdents = Set(
-            query
-                .split { !$0.isLetter && !$0.isNumber && $0 != "_" }
-                .map(String.init)
-                .filter { $0.count >= 4 }
-        )
-        guard !queryWords.isEmpty || !queryIdents.isEmpty else { return score }
-
-        if let anchor = unit.anchorLabel?.lowercased() {
-            if lowerQuery.contains(anchor) { score += 45 }
-            for w in queryWords where anchor.contains(w) { score += 18 }
-        }
-
-        let lowerBody = unit.windowText.lowercased()
-        let bodyWords = Set(
-            lowerBody
-                .split { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "-" }
-                .map(String.init)
-        )
-        for ident in queryIdents where unit.windowText.contains(ident) {
-            score += 36
-        }
-        for w in queryWords {
-            if bodyWords.contains(w) {
-                score += 14
-            } else if w.count >= 5 && lowerBody.contains(w) {
-                score += 8
-            }
-        }
-        return score
-    }
-
-    /// Computes 128d `e-means` cosine similarity directly on a span unit's text.
-    static func scoreSpanUnitEmeans(queryVec: [Float], unit: SpanCandidateUnit) -> Float {
-        let header = unit.entry.relativePath + " " + (unit.anchorLabel ?? "")
-        let docVec = QWMemorySemanticIndex.embedText(header + "\n" + String(unit.windowText.prefix(4096)))
-        guard docVec.count == queryVec.count, !docVec.isEmpty else { return 0 }
-        var dot: Float = 0
-        queryVec.withUnsafeBufferPointer { qBuf in
-            docVec.withUnsafeBufferPointer { dBuf in
-                guard let qPtr = qBuf.baseAddress, let dPtr = dBuf.baseAddress else { return }
-                vDSP_dotpr(qPtr, 1, dPtr, 1, &dot, vDSP_Length(queryVec.count))
-            }
-        }
-        return dot
-    }
-
-    /// Keeps full code files verbatim when fitting budget; slices `±80` lines around best matched declaration when oversized.
+    /// Keeps spans verbatim when fitting budget; centers around matched declaration or peak query-hit region when oversized.
     static func fitWindowToBudget(
         query: String,
         unit: SpanCandidateUnit,
         maxWindowTokens: Int
-    ) -> (text: String, startLine: Int, endLine: Int, truncated: Bool) {
-        let rawEst = max(1, (unit.windowText.utf8.count + 3) / 4)
-        guard rawEst > maxWindowTokens else {
-            return (unit.windowText, unit.startLine, unit.endLine, false)
-        }
-        let lines = unit.windowText.components(separatedBy: .newlines)
-        if unit.entry.sourceKind == .code,
-           let graph = unit.pack.symbolGraph {
-            let fileDecls = graph.declarations.filter { $0.relativePath == unit.entry.relativePath }
-            let qLower = query.lowercased()
-            if let bestDecl = fileDecls.max(by: { a, b in
-                let sa = qLower.contains(a.symbol.lowercased()) ? 10 : 0
-                let sb = qLower.contains(b.symbol.lowercased()) ? 10 : 0
-                return sa < sb
-            }), qLower.contains(bestDecl.symbol.lowercased()) {
-                let lo = max(0, bestDecl.startLine - 20)
-                let hi = min(lines.count - 1, bestDecl.endLine + 80)
-                let sliced = lines[lo...hi].joined(separator: "\n")
-                let maxUTF8 = max(512, maxWindowTokens * 3)
-                let clipped = sliced.utf8.count > maxUTF8 ? String(sliced.prefix(maxUTF8)) : sliced
-                let clippedLines = max(1, clipped.components(separatedBy: .newlines).count)
-                return (clipped, lo + 1, lo + clippedLines, sliced.utf8.count > maxUTF8)
+    ) -> (text: String, startLine: Int, endLine: Int, truncated: Bool)? {
+        let resolvedText: String
+        let baseStartLine: Int
+        if let text = unit.windowText {
+            resolvedText = text
+            baseStartLine = max(1, unit.startLine)
+        } else {
+            guard let loaded = QWDocumentIngestor.readFormattedText(for: unit.entry, rootURL: unit.pack.rootURL),
+                  !loaded.isEmpty else {
+                return nil
+            }
+            if unit.startLine > 1 || unit.endLine > 0 {
+                let allLines = loaded.components(separatedBy: .newlines)
+                let lo = max(0, min(allLines.count - 1, unit.startLine - 1))
+                let hi = unit.endLine > 0 ? max(lo, min(allLines.count - 1, unit.endLine - 1)) : (allLines.count - 1)
+                resolvedText = allLines[lo...hi].joined(separator: "\n")
+                baseStartLine = lo + 1
+            } else {
+                resolvedText = loaded
+                baseStartLine = 1
             }
         }
+        let rawEst = max(1, (resolvedText.utf8.count + 3) / 4)
+        let lines = resolvedText.components(separatedBy: .newlines)
+        let totalEndLine = baseStartLine + max(1, lines.count) - 1
+        guard rawEst > maxWindowTokens else {
+            return (resolvedText, baseStartLine, totalEndLine, false)
+        }
+
         let maxUTF8 = max(512, maxWindowTokens * 3)
-        let clipped = String(unit.windowText.prefix(maxUTF8))
-        let clippedCount = max(1, clipped.components(separatedBy: .newlines).count)
-        return (clipped, unit.startLine, unit.startLine + clippedCount - 1, true)
+        let qLower = query.lowercased()
+        let queryWords = Set(
+            qLower.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map(String.init).filter { $0.count >= 3 }
+        )
+        let queryIdents = Set(
+            query.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map(String.init).filter { $0.count >= 4 }
+        )
+
+        if let graph = unit.pack.symbolGraph {
+            let fileDecls = graph.declarations.filter { decl in
+                decl.relativePath == unit.entry.relativePath
+                    && decl.startLine >= baseStartLine
+                    && decl.startLine <= totalEndLine
+            }
+            let matchedDecl = fileDecls.filter { decl in
+                queryIdents.contains(decl.symbol) || queryWords.contains(decl.symbol.lowercased()) || qLower.contains(decl.symbol.lowercased())
+            }.max { a, b in
+                let exactA = queryIdents.contains(a.symbol) ? 1 : 0
+                let exactB = queryIdents.contains(b.symbol) ? 1 : 0
+                if exactA != exactB { return exactA < exactB }
+                return a.symbol.count < b.symbol.count
+            }
+            if let bestDecl = matchedDecl {
+                let relStart = max(0, bestDecl.startLine - baseStartLine)
+                let relEnd = max(relStart, min(lines.count - 1, bestDecl.endLine - baseStartLine))
+                let lo = max(0, relStart - 20)
+                let hi = min(lines.count - 1, relEnd + 80)
+                let sliced = lines[lo...hi].joined(separator: "\n")
+                let clipped = clipLinesToUTF8Budget(sliced, maxUTF8: maxUTF8)
+                return (clipped.text, baseStartLine + lo, baseStartLine + lo + clipped.lineCount - 1, clipped.clipped || lo > 0 || hi < lines.count - 1)
+            }
+        }
+
+        if !queryIdents.isEmpty || !queryWords.isEmpty {
+            var lineScores = [Int](repeating: 0, count: lines.count)
+            var maxLineScore = 0
+            for (idx, line) in lines.enumerated() {
+                var sc = 0
+                for ident in queryIdents where line.contains(ident) { sc += 6 }
+                let lowLine = line.lowercased()
+                for w in queryWords where lowLine.contains(w) { sc += 2 }
+                lineScores[idx] = sc
+                if sc > maxLineScore { maxLineScore = sc }
+            }
+            if maxLineScore > 0 {
+                let win = min(40, lines.count)
+                var curSum = lineScores.prefix(win).reduce(0, +)
+                var bestStart = 0
+                var bestSum = curSum
+                if win < lines.count {
+                    for i in win..<lines.count {
+                        curSum += lineScores[i] - lineScores[i - win]
+                        if curSum > bestSum {
+                            bestSum = curSum
+                            bestStart = i - win + 1
+                        }
+                    }
+                }
+                let lo = max(0, bestStart - 15)
+                let hi = min(lines.count - 1, bestStart + win + 45)
+                let sliced = lines[lo...hi].joined(separator: "\n")
+                let clipped = clipLinesToUTF8Budget(sliced, maxUTF8: maxUTF8)
+                return (clipped.text, baseStartLine + lo, baseStartLine + lo + clipped.lineCount - 1, clipped.clipped || lo > 0 || hi < lines.count - 1)
+            }
+        }
+
+        let clipped = clipLinesToUTF8Budget(resolvedText, maxUTF8: maxUTF8)
+        return (clipped.text, baseStartLine, baseStartLine + clipped.lineCount - 1, true)
     }
 }

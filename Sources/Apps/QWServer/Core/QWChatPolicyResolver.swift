@@ -114,26 +114,16 @@ public enum QWChatPolicyResolver {
         "high": 4096, "xhigh": 8192, "max": 8192, "maximum": 8192, "deep": 8192,
     ]
 
-    public static func isAutoReasoningEffort(_ raw: String?) -> Bool {
-        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto"
-    }
-
-    public static func resolveAutoReasoningEffort(
-        tier: String,
-        confidence: Double,
-        confidenceThreshold: Double = 0.7
-    ) -> String? {
-        guard confidence >= confidenceThreshold else { return nil }
-        switch tier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "trivial":
-            return "off"
-        case "moderate":
-            return "low"
-        case "deep":
-            return "xhigh"
-        default:
+    public static func thinkingCap(forEffort raw: String?) -> Int? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
             return nil
         }
+        return effortThinkingCaps[trimmed]
+    }
+
+    public static func isAutoReasoningEffort(_ raw: String?) -> Bool {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "auto"
     }
 
     public static func buildAutoEffortRouterPrompt(messages: [ChatMessage]) -> String? {

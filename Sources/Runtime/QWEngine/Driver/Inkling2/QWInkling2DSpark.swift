@@ -315,7 +315,7 @@ final class QWInkling2DSpark: @unchecked Sendable {
                 if name == rnnProjKey && !isRaw(rnnProjKey) {
                     let f32 = try Self.dequantizeMatrixToF32(src: src, name: rnnProjKey, nRows: 3 * R, kCols: 2 * R + 2 * H)
                     let dst = dstPtr.assumingMemoryBound(to: UInt16.self)
-                    for i in 0..<f32.count { dst[i] = Self.f32ToBF16(f32[i]) }
+                    for i in 0..<f32.count { dst[i] = QWQuant.f32ToBF16Bits(f32[i]) }
                 } else {
                     try src.withBytes(of: name) { bytes in
                         guard let base = bytes.baseAddress else { return }

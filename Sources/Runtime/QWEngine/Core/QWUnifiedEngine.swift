@@ -34,7 +34,7 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
             let geom = QWModelGeometry(descriptor: descriptor)
             resolvedPlan = try QWEngineBootstrap.makePlan(
                 geometry: geom,
-                packPath: descriptor.family.rawValue,
+                modelId: descriptor.architectureDisplayName,
                 prefillChunkRows: QWPrefillLimits.chunkRows,
                 kvStorageMode: "f16"
             )

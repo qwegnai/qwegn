@@ -98,6 +98,15 @@ public enum QWQSAKVStorageMode: String, Sendable {
         }
     }
 
+    public var sparseGatedSplitKernelName: String {
+        switch self {
+        case .f32: return "qwg_attn_sparse_gated_split_f32"
+        case .f16: return "qwg_attn_sparse_gated_split_f16"
+        case .q8:  return "qwg_attn_sparse_gated_split_q8"
+        case .q4:  return "qwg_attn_sparse_gated_split_q4"
+        }
+    }
+
     public static let sparseGatedNAXCombineKernelName = "qwg_attn_sparse_gated_nax_combine"
 
     /// Bytes per token across 12 trunk + 1 MTP QSA layers (K + V + meta + indexK + pooled/4) plus shared RoPE.

@@ -14,13 +14,53 @@ public protocol QWHubHTTPTransport: Sendable {
 public final class QWURLSessionHubTransport: QWHubHTTPTransport, @unchecked Sendable {
     public static let shared = QWURLSessionHubTransport()
     private let session: URLSession
+    private let redirectDelegate: HubRedirectDelegate
+
+    private final class HubRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let targetURL = request.url,
+                  Self.isAllowedRedirectURL(targetURL, originalURL: task.originalRequest?.url) else {
+                completionHandler(nil)
+                return
+            }
+            var sanitized = request
+            if let origHost = task.originalRequest?.url?.host?.lowercased(),
+               let nextHost = targetURL.host?.lowercased(),
+               origHost != nextHost {
+                sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+            completionHandler(sanitized)
+        }
+
+        static func isAllowedRedirectURL(_ targetURL: URL, originalURL: URL?) -> Bool {
+            guard let scheme = targetURL.scheme?.lowercased(),
+                  let host = targetURL.host?.lowercased() else {
+                return false
+            }
+            if QWHttpSecurity.isLoopbackHost(host) {
+                let origIsLoopback = originalURL?.host.map { QWHttpSecurity.isLoopbackHost($0) } ?? false
+                return origIsLoopback && (scheme == "http" || scheme == "https")
+            }
+            guard scheme == "https" else { return false }
+            return host == "huggingface.co" || host == "hf.co"
+                || host.hasSuffix(".huggingface.co") || host.hasSuffix(".hf.co")
+        }
+    }
 
     public init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: cfg)
+        let delegate = HubRedirectDelegate()
+        self.redirectDelegate = delegate
+        self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {

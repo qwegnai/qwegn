@@ -36,7 +36,7 @@ public enum QWKnobRegistry {
         QWKnobDescriptor(id: "enableThinking", tier: .normal, scope: .request,
                          kind: .bool, defaultValue: .bool(true), surfaces: normalSurfaces),
         QWKnobDescriptor(id: "reasoningEffort", tier: .normal, scope: .request,
-                         kind: .string(allowed: ["auto", "low", "medium", "high", "xhigh"]), defaultValue: .string("xhigh"),
+                         kind: .string(allowed: ["auto", "off", "low", "medium", "high", "xhigh"]), defaultValue: .string("xhigh"),
                          surfaces: normalSurfaces),
         QWKnobDescriptor(id: "systemPrompt", tier: .normal, scope: .request,
                          kind: .string(allowed: []), defaultValue: .string(""), surfaces: normalSurfaces),
@@ -78,7 +78,7 @@ public enum QWKnobRegistry {
                          requiredCapability: .prefixCache, surfaces: normalSurfaces),
         QWKnobDescriptor(id: "cacheEntryLimit", tier: .normal, scope: .load,
                          kind: .int(1...4096), defaultValue: .int(32), requiredCapability: .prefixCache,
-                         surfaces: [.api, .menuBar, .dashboard, .profile]),
+                         surfaces: [.api, .profile]),
         QWKnobDescriptor(id: "evictPrefillScratch", tier: .normal, scope: .load,
                          kind: .string(allowed: ["auto", "always", "never"]), defaultValue: .string("auto"),
                          surfaces: normalSurfaces),
@@ -191,6 +191,6 @@ public enum QWKnobRegistry {
                          surfaces: [.api, .dashboard, .profile]),
         QWKnobDescriptor(id: "splitKTokensPerSplit", tier: .expert, scope: .load,
                          kind: .int(1...8192), defaultValue: .int(256),
-                         surfaces: [.api, .dashboard, .profile]),
+                         surfaces: [.api, .profile]),
     ]
 }

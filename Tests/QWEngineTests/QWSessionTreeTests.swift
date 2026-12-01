@@ -22,13 +22,13 @@ final class QWSessionTreeTests: XCTestCase {
             recurrentCheckpointId: "rcpt_0",
             metadata: ["topic": "plan"]
         )
-        XCTAssertEqual(tree.pinRefCount(tokenIds: [1, 2, 3, 4], kvMode: "q4", cacheSalt: "tenantA"), 1)
+        XCTAssertEqual(tree.stats().totalPinRefs, 1)
 
         // O(1) COW fork increments pin refcount without duplicating KV entries.
         let children = try tree.fork(from: root.id, count: 3, labels: ["a", "b", "c"])
         XCTAssertEqual(children.count, 3)
         XCTAssertEqual(children.map(\.prefixHash), [root.prefixHash, root.prefixHash, root.prefixHash])
-        XCTAssertEqual(tree.pinRefCount(tokenIds: [1, 2, 3, 4], kvMode: "q4", cacheSalt: "tenantA"), 4)
+        XCTAssertEqual(tree.stats().totalPinRefs, 4)
 
         let lineage = try tree.lineage(of: children[1].id)
         XCTAssertEqual(lineage.map(\.id), [root.id, children[1].id])
@@ -51,7 +51,7 @@ final class QWSessionTreeTests: XCTestCase {
 
         let removedLeaf = try tree.prune(nodeId: children[2].id, cascade: false)
         XCTAssertEqual(removedLeaf, [children[2].id])
-        XCTAssertEqual(tree.pinRefCount(tokenIds: [1, 2, 3, 4], kvMode: "q4", cacheSalt: "tenantA"), 3)
+        XCTAssertEqual(tree.stats().totalPinRefs, 3)
 
         // Check 0o600 journal permissions and append truncated trailing corruption to verify crash recovery.
         let attrs = try FileManager.default.attributesOfItem(atPath: journal.path)
@@ -66,12 +66,12 @@ final class QWSessionTreeTests: XCTestCase {
         XCTAssertEqual(reloaded.stats().nodeCount, 3) // root + children[0], children[1]
         XCTAssertNotNil(reloaded.node(id: root.id))
         XCTAssertNil(reloaded.node(id: children[2].id))
-        XCTAssertEqual(reloaded.pinRefCount(tokenIds: [1, 2, 3, 4], kvMode: "q4", cacheSalt: "tenantA"), 3)
+        XCTAssertEqual(reloaded.stats().totalPinRefs, 3)
 
         // Cascade prune tears down the entire subtree and drops pin refcount to 0.
         _ = try reloaded.prune(nodeId: root.id, cascade: true)
         XCTAssertEqual(reloaded.stats().nodeCount, 0)
-        XCTAssertEqual(reloaded.pinRefCount(tokenIds: [1, 2, 3, 4], kvMode: "q4", cacheSalt: "tenantA"), 0)
+        XCTAssertEqual(reloaded.stats().totalPinRefs, 0)
     }
 
     func testPrefixStoreNonMutatingHasCachedPrefixProbe() throws {

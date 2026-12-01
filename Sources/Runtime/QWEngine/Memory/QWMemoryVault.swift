@@ -52,7 +52,18 @@ public enum QWMemoryVault {
         "where", "Self", "public", "private", "internal", "protected", "open", "final",
         "abstract", "static", "async", "unsafe", "extern", "inline", "virtual", "override",
         "mut", "const", "let", "var", "val", "export", "default", "create", "alter", "or",
-        "replace", "if", "not", "exists", "temp", "temporary"
+        "replace", "if", "not", "exists", "temp", "temporary", "void", "device",
+        "threadgroup", "constant", "thread", "metal_func", "constexpr", "template",
+        "typename", "unsigned", "signed", "float", "uint", "int", "half", "bfloat", "bool"
+    ]
+
+    private static let lexicalStopwords: Set<String> = [
+        "the", "and", "for", "with", "from", "that", "this", "what", "where", "when",
+        "which", "how", "does", "are", "was", "were", "have", "has", "had", "into",
+        "about", "can", "will", "should", "would", "could", "our", "your", "their",
+        "let", "var", "func", "def", "pub", "public", "private", "internal", "static",
+        "struct", "class", "enum", "impl", "type", "void", "init", "return", "import",
+        "swift", "metal", "metalh", "sources", "qwg", "test", "tests"
     ]
 
     /// Extracts up to `maxSymbols` structural anchors (declarations, headings, schema entities, or top-level keys)
@@ -60,7 +71,7 @@ public enum QWMemoryVault {
     public static func extractSymbols(
         from content: String,
         relativePath: String,
-        maxSymbols: Int = 20
+        maxSymbols: Int = 96
     ) -> [String] {
         let lowerPath = relativePath.lowercased()
         let ext = (lowerPath as NSString).pathExtension
@@ -150,6 +161,12 @@ public enum QWMemoryVault {
             // 2. TOML / INI section headers: [section.name]
             if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && !trimmed.contains(" ") {
                 appendSymbol(String(trimmed.dropFirst().dropLast()))
+                continue
+            }
+
+            // 2b. Attribute/template/callable declarations across C-family, GPU shader, and typed languages
+            if let attrSym = extractMetalOrCSymbol(from: trimmed) {
+                appendSymbol(attrSym)
                 continue
             }
 
@@ -297,56 +314,13 @@ public enum QWMemoryVault {
         for entry in manifest.files {
             if !includeCortexFiles && entry.inCortex { continue }
             if excludedPaths.contains(entry.relativePath) { continue }
-            let lowerRel = entry.relativePath.lowercased()
-            let fileNameSub: Substring
-            if let slash = lowerRel.lastIndex(of: "/") {
-                fileNameSub = lowerRel[lowerRel.index(after: slash)...]
-            } else {
-                fileNameSub = lowerRel[...]
-            }
-            let stemSub: Substring
-            let extSub: Substring
-            if let dot = fileNameSub.lastIndex(of: "."), dot > fileNameSub.startIndex {
-                stemSub = fileNameSub[..<dot]
-                extSub = fileNameSub[fileNameSub.index(after: dot)...]
-            } else {
-                stemSub = fileNameSub
-                extSub = ""
-            }
-            let fileName = String(fileNameSub)
-            let stem = String(stemSub)
-
-            var score = 0
-            if lowerQuery.contains(lowerRel) {
-                score += 100
-            } else if fileName.count >= 4 && lowerQuery.contains(fileName) {
-                score += 85
-            } else if stem.count >= 5 && queryWords.contains(stem) {
-                score += 65
-            }
-
-            for sym in entry.symbols {
-                let isCompoundIdentifier = (sym != sym.lowercased() && sym != sym.uppercased()) || sym.contains("_")
-                if sym.count >= 5 && isCompoundIdentifier && queryIdentifiers.contains(sym) {
-                    score += 45
-                } else if sym.count >= 6 && isCompoundIdentifier && queryWords.contains(sym.lowercased()) {
-                    score += 30
-                } else if sym.count >= 6 && queryIdentifiers.contains(sym) {
-                    score += 12
-                }
-            }
-
-            var matchedPathTokens = 0
-            for ptSub in lowerRel.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
-                if ptSub.count >= 4 && ptSub != extSub && queryWords.contains(String(ptSub)) {
-                    matchedPathTokens += 1
-                }
-            }
-            if matchedPathTokens >= 2 {
-                score += matchedPathTokens * 10
-            } else if matchedPathTokens == 1 && score > 0 {
-                score += 8
-            }
+            let score = scorePathAndSymbols(
+                lowerQuery: lowerQuery,
+                queryWords: queryWords,
+                queryIdentifiers: queryIdentifiers,
+                entry: entry,
+                includeSpanAnchors: false
+            )
 
             let minScoreThreshold = includeCortexFiles ? 15 : 30
             if score >= minScoreThreshold {
@@ -510,25 +484,13 @@ public enum QWMemoryVault {
         )
     }
 
-    internal static func scoreLexicalEntry(
-        query: String,
+    private static func scorePathAndSymbols(
+        lowerQuery: String,
+        queryWords: Set<String>,
+        queryIdentifiers: Set<String>,
         entry: QWMemoryManifest.FileEntry,
-        rootURL: URL? = nil
+        includeSpanAnchors: Bool
     ) -> Int {
-        _ = rootURL
-        let lowerQuery = query.lowercased()
-        let queryWords = Set(
-            lowerQuery
-                .split { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "." && $0 != "-" && $0 != "/" && $0 != "#" }
-                .map(String.init)
-                .filter { $0.count >= 3 }
-        )
-        let queryIdentifiers = Set(
-            query
-                .split { !$0.isLetter && !$0.isNumber && $0 != "_" }
-                .map(String.init)
-                .filter { $0.count >= 4 }
-        )
         let lowerRel = entry.relativePath.lowercased()
         let fileNameSub = lowerRel.lastIndex(of: "/").map { lowerRel[lowerRel.index(after: $0)...] } ?? lowerRel[...]
         let stemSub: Substring
@@ -551,35 +513,63 @@ public enum QWMemoryVault {
         } else if stem.count >= 5 && queryWords.contains(stem) {
             score += 65
         }
+
+        var querySubTokens = includeSpanAnchors ? queryWords : []
+        var entrySubTokens: Set<String> = []
+        if includeSpanAnchors {
+            for ident in queryIdentifiers {
+                for tok in decompoundedTokens(for: ident) {
+                    querySubTokens.insert(tok)
+                }
+            }
+            for tok in decompoundedTokens(for: String(entry.relativePath.split(separator: "/").last ?? "")) {
+                entrySubTokens.insert(tok)
+            }
+        }
         for sym in entry.symbols {
             let isCompound = (sym != sym.lowercased() && sym != sym.uppercased()) || sym.contains("_") || sym.hasPrefix("#p")
-            if sym.count >= 3 && sym.hasPrefix("#p") && lowerQuery.contains(sym.lowercased()) {
+            if includeSpanAnchors && sym.count >= 3 && sym.hasPrefix("#p") && lowerQuery.contains(sym.lowercased()) {
                 score += 55
             } else if sym.count >= 5 && isCompound && queryIdentifiers.contains(sym) {
                 score += 45
-            } else if sym.count >= 5 && queryWords.contains(sym.lowercased()) {
+            } else if sym.count >= 5 && isCompound && queryWords.contains(sym.lowercased()) {
                 score += 28
             } else if sym.count >= 6 && queryIdentifiers.contains(sym) {
                 score += 12
             }
-        }
-        for anchor in entry.spanAnchors {
-            let lowLabel = anchor.label.lowercased()
-            if queryWords.contains(lowLabel) || (lowLabel.count >= 4 && lowerQuery.contains(lowLabel)) {
-                score += 35
-            } else {
-                var headingHits = 0
-                for tok in lowLabel.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }) where tok.count >= 4 {
-                    if queryWords.contains(String(tok)) { headingHits += 1 }
-                }
-                if headingHits > 0 {
-                    score += min(35, headingHits * 15)
+            if includeSpanAnchors {
+                for tok in decompoundedTokens(for: sym) {
+                    entrySubTokens.insert(tok)
                 }
             }
         }
+        if includeSpanAnchors {
+            let subHits = entrySubTokens.intersection(querySubTokens).count
+            if subHits > 0 {
+                score += min(45, subHits * 10)
+            }
+        }
+
+        if includeSpanAnchors {
+            for anchor in entry.spanAnchors {
+                let lowLabel = anchor.label.lowercased()
+                if queryWords.contains(lowLabel) || (lowLabel.count >= 4 && lowerQuery.contains(lowLabel)) {
+                    score += 35
+                } else {
+                    var headingHits = 0
+                    for tok in lowLabel.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }) where tok.count >= 4 {
+                        if queryWords.contains(String(tok)) { headingHits += 1 }
+                    }
+                    if headingHits > 0 {
+                        score += min(35, headingHits * 15)
+                    }
+                }
+            }
+        }
+
         var matchedPathTokens = 0
         for ptSub in lowerRel.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
-            if ptSub.count >= 4 && ptSub != extSub && queryWords.contains(String(ptSub)) {
+            if ptSub.count >= 3 && ptSub != extSub && queryWords.contains(String(ptSub)) {
                 matchedPathTokens += 1
             }
         }
@@ -589,6 +579,108 @@ public enum QWMemoryVault {
             score += 8
         }
         return score
+    }
+
+    private static func extractMetalOrCSymbol(from trimmed: String) -> String? {
+        guard !trimmed.hasPrefix("#") else { return nil }
+        let rest = stripMetalAttributesAndTemplate(trimmed)
+        let words = rest.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map(String.init)
+        guard !words.isEmpty else { return nil }
+        let firstLow = words[0].lowercased()
+        if firstLow == "using", words.count >= 2, rest.contains("=") {
+            let sym = words[1]
+            return isValidMetalSymbol(sym) ? sym : nil
+        }
+        var typeIdx = 0
+        if ["typedef", "static", "const"].contains(firstLow) { typeIdx += 1 }
+        if typeIdx + 1 < words.count, ["struct", "class", "enum", "union"].contains(words[typeIdx].lowercased()) {
+            var nameIdx = typeIdx + 1
+            if words[typeIdx].lowercased() == "enum", nameIdx + 1 < words.count, words[nameIdx].lowercased() == "class" {
+                nameIdx += 1
+            }
+            if nameIdx < words.count {
+                let sym = words[nameIdx]
+                return isValidMetalSymbol(sym) ? sym : nil
+            }
+        }
+        let isCallable = rest.hasPrefix("kernel ")
+            || rest.hasPrefix("vertex ")
+            || rest.hasPrefix("fragment ")
+            || rest.hasPrefix("METAL_FUNC ")
+            || rest.hasPrefix("static inline ")
+            || rest.hasPrefix("inline ")
+        guard isCallable, let parenIdx = rest.firstIndex(of: "(") else { return nil }
+        let beforeParen = String(rest[..<parenIdx])
+        let callWords = beforeParen.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.map(String.init)
+        guard let sym = callWords.last, isValidMetalSymbol(sym) else { return nil }
+        return sym
+    }
+
+    private static func stripMetalAttributesAndTemplate(_ trimmed: String) -> String {
+        var s = trimmed
+        while true {
+            if s.hasPrefix("[[") {
+                if let end = s.range(of: "]]") {
+                    s = String(s[end.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+            } else if s.hasPrefix("template") {
+                let after = s.dropFirst("template".count).trimmingCharacters(in: .whitespaces)
+                if after.hasPrefix("<"), let closeIdx = findMatchingAngleBracket(in: after) {
+                    s = String(after[after.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
+                    continue
+                }
+            }
+            break
+        }
+        return s
+    }
+
+    private static func findMatchingAngleBracket(in text: String) -> String.Index? {
+        var depth = 0
+        for idx in text.indices {
+            let ch = text[idx]
+            if ch == "<" { depth += 1 }
+            else if ch == ">" {
+                depth -= 1
+                if depth == 0 { return idx }
+            }
+        }
+        return nil
+    }
+
+    private static func isValidMetalSymbol(_ sym: String) -> Bool {
+        sym.count >= 3 && sym.count <= 64 && !ignoredModifierTokens.contains(sym.lowercased())
+    }
+
+    private static func decompoundedTokens(for text: String) -> [String] {
+        var out: [String] = []
+        var cur: [Character] = []
+        let chars = Array(text)
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if ch.isLetter || ch.isNumber {
+                if !cur.isEmpty, ch.isUppercase {
+                    let prev = cur[cur.count - 1]
+                    let nextIsLower = (i + 1 < chars.count) && chars[i + 1].isLowercase
+                    if prev.isLowercase || (prev.isUppercase && nextIsLower && cur.count >= 2) {
+                        let tok = String(cur).lowercased()
+                        if tok.count >= 3 && !lexicalStopwords.contains(tok) { out.append(tok) }
+                        cur.removeAll(keepingCapacity: true)
+                    }
+                }
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                let tok = String(cur).lowercased()
+                if tok.count >= 3 && !lexicalStopwords.contains(tok) { out.append(tok) }
+                cur.removeAll(keepingCapacity: true)
+            }
+        }
+        if !cur.isEmpty {
+            let tok = String(cur).lowercased()
+            if tok.count >= 3 && !lexicalStopwords.contains(tok) { out.append(tok) }
+        }
+        return out
     }
 
     internal static func resolveSemanticIndex(

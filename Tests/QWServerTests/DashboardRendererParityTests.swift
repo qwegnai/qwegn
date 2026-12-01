@@ -640,7 +640,7 @@ final class DashboardRendererParityTests: XCTestCase {
           const jsonEx = Object.assign({}, s.params);
           const detected = detectWorkspacePathInSystemPrompt("Working in /Users/dev/Developer/ai/qwegine.");
           s.presetId = "coding-agent";
-          s.systemPrompt = getPresetById("coding-agent").prompt;
+          s.systemPrompt = BUILT_IN_SYSTEM_PRESETS.find((p) => p.id === "coding-agent").prompt;
           s.workspacePath = detected;
           s.messages.push({ id: "u1", role: "user", content: "Explain QWMemoryPack" });
           globalThis.publishedModel = { facts: { mountedMemoryPack: "qwegine (Q4)", mountedMemoryPackRoot: detected, mountedMemoryPackKV: "q4" } };

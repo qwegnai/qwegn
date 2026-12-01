@@ -100,7 +100,7 @@ private extension QWSubAllocator {
                 let bp = dstRaw.assumingMemoryBound(to: UInt16.self)
                 try pack.withRawPointer(at: off, byteCount: bytes) { ptr in
                     let fp = ptr.assumingMemoryBound(to: Float.self)
-                    for i in 0..<count { bp[i] = QWInkling2DSpark.f32ToBF16(fp[i]) }
+                    for i in 0..<count { bp[i] = QWQuant.f32ToBF16Bits(fp[i]) }
                 }
                 return
             }
@@ -144,7 +144,7 @@ private extension QWSubAllocator {
             throw QWInkling2Error.badState("dequantized element count mismatch for \(name)")
         }
         let bp = dstRaw.assumingMemoryBound(to: UInt16.self)
-        for i in 0..<count { bp[i] = QWInkling2DSpark.f32ToBF16(f32[i]) }
+        for i in 0..<count { bp[i] = QWQuant.f32ToBF16Bits(f32[i]) }
     }
 
     func interleaveQWPExpertPair(

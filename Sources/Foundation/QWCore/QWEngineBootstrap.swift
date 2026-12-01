@@ -17,9 +17,26 @@ public enum QWEngineBootstrap {
         kvStorageMode: String,
         kernelDispatch: QWKernelDispatchTable? = nil
     ) throws -> QWEnginePlan {
-        try QWEnginePlan(
+        try makePlan(
             geometry: geometry,
             modelId: QWEnginePlan.packIdentity(packPath: packPath),
+            prefillChunkRows: prefillChunkRows,
+            kvStorageMode: kvStorageMode,
+            kernelDispatch: kernelDispatch
+        )
+    }
+
+    /// Builds the frozen execution plan for a model identity and geometry.
+    public static func makePlan(
+        geometry: QWModelGeometry,
+        modelId: String,
+        prefillChunkRows: Int,
+        kvStorageMode: String,
+        kernelDispatch: QWKernelDispatchTable? = nil
+    ) throws -> QWEnginePlan {
+        try QWEnginePlan(
+            geometry: geometry,
+            modelId: modelId,
             geometryDigest: geometry.descriptor.geometryDigestV3Hex,
             prefillChunkRows: prefillChunkRows,
             kvStorageMode: kvStorageMode,

@@ -117,8 +117,10 @@ final class QWCognitiveRailsTests: XCTestCase {
                 ])
             }
             if req.questions.first?.name == "sufficiency" {
+                XCTAssertEqual(req.questions.first?.kind, .noul)
+                XCTAssertEqual(req.truncation, .autoState)
                 return Self.mockResponse(answers: [
-                    QWDecisionAnswer(name: "sufficiency", kind: .choice, choice: "answer", confidence: 0.60),
+                    QWDecisionAnswer(name: "sufficiency", kind: .noul, noul: true, confidence: 0.60, probs: [QWDecisionProbability(key: "yes", value: 0.60)]),
                     QWDecisionAnswer(name: "conflict", kind: .noul, noul: false, confidence: 0.9, probs: [QWDecisionProbability(key: "yes", value: 0.1)]),
                 ])
             }
@@ -177,5 +179,65 @@ final class QWCognitiveRailsTests: XCTestCase {
         XCTAssertEqual(shadowRoute.mode, .shadow)
         XCTAssertEqual(shadowRoute.recommendedTier, "balanced")
         XCTAssertTrue(shadowRoute.wouldSwitch)
+    }
+
+    func testSearchSufficiencyNoulRailsClampingAndUnknownFallback() async {
+        // 1. Passing >= rail -> .answer, confidence == yesProb; conflict -> override keeping yesProb.
+        let answerRails = QWCognitiveRails(decideFn: { _ in
+            Self.mockResponse(answers: [
+                QWDecisionAnswer(name: "sufficiency", kind: .noul, noul: true, confidence: 0.82, probs: [QWDecisionProbability(key: "yes", value: 0.82)]),
+                QWDecisionAnswer(name: "conflict", kind: .noul, noul: false, confidence: 0.95, probs: [QWDecisionProbability(key: "yes", value: 0.05)]),
+            ])
+        })
+        let okRes = await answerRails.evaluateSearchSufficiency(query: "q", passages: ["p1"])
+        XCTAssertEqual(okRes.action, .answer)
+        XCTAssertEqual(okRes.confidence, 0.82, accuracy: 1e-6)
+
+        // Clamping: rail=1.50 clamps to 0.99 (so 0.82 < 0.99 downgrades to .searchMore when no candidates).
+        let clampedHi = await answerRails.evaluateSearchSufficiency(query: "q", passages: ["p1"], confidenceRail: 1.50)
+        XCTAssertEqual(clampedHi.action, .searchMore)
+        XCTAssertEqual(clampedHi.confidence, 0.82, accuracy: 1e-6)
+
+        // Conflict detected overrides even high yesProb while preserving confidence == yesProb.
+        let conflictRails = QWCognitiveRails(decideFn: { _ in
+            Self.mockResponse(answers: [
+                QWDecisionAnswer(name: "sufficiency", kind: .noul, noul: true, confidence: 0.91, probs: [QWDecisionProbability(key: "yes", value: 0.91)]),
+                QWDecisionAnswer(name: "conflict", kind: .noul, noul: true, confidence: 0.85, probs: [QWDecisionProbability(key: "yes", value: 0.85)]),
+            ])
+        })
+        let conflictRes = await conflictRails.evaluateSearchSufficiency(query: "q", passages: ["a", "b"])
+        XCTAssertEqual(conflictRes.action, .searchMore)
+        XCTAssertTrue(conflictRes.conflictDetected)
+        XCTAssertEqual(conflictRes.confidence, 0.91, accuracy: 1e-6)
+
+        // Clamping low rail: rail=0.10 clamps to 0.50, so negative vote (0.35) cannot produce .answer.
+        let lowVoteRails = QWCognitiveRails(decideFn: { _ in
+            Self.mockResponse(answers: [
+                QWDecisionAnswer(name: "sufficiency", kind: .noul, noul: false, confidence: 0.65, probs: [QWDecisionProbability(key: "yes", value: 0.35)]),
+                QWDecisionAnswer(name: "conflict", kind: .noul, noul: false, confidence: 0.95, probs: [QWDecisionProbability(key: "yes", value: 0.05)]),
+            ])
+        })
+        let lowVoteRes = await lowVoteRails.evaluateSearchSufficiency(query: "q", passages: ["p"], confidenceRail: 0.10)
+        XCTAssertEqual(lowVoteRes.action, .searchMore)
+        XCTAssertEqual(lowVoteRes.confidence, 0.35, accuracy: 1e-6)
+
+        // Missing/malformed answer & NaN prob -> .unknown; nil decideFn -> .unknown.
+        let malformedRails = QWCognitiveRails(decideFn: { _ in
+            Self.mockResponse(answers: [QWDecisionAnswer(name: "conflict", kind: .noul, noul: false, confidence: 0.9)])
+        })
+        let malformedRes = await malformedRails.evaluateSearchSufficiency(query: "q", passages: ["p"], confidenceRail: .nan)
+        XCTAssertEqual(malformedRes.action, .unknown)
+        XCTAssertEqual(malformedRes.confidence, 0.0)
+
+        let nanProbRails = QWCognitiveRails(decideFn: { _ in
+            Self.mockResponse(answers: [
+                QWDecisionAnswer(name: "sufficiency", kind: .noul, noul: true, confidence: .nan, probs: [QWDecisionProbability(key: "yes", value: .nan)]),
+            ])
+        })
+        let nanRes = await nanProbRails.evaluateSearchSufficiency(query: "q", passages: ["p"])
+        XCTAssertEqual(nanRes.action, .unknown)
+
+        let nilRes = await QWCognitiveRails(runner: nil).evaluateSearchSufficiency(query: "q", passages: ["p"])
+        XCTAssertEqual(nilRes.action, .unknown)
     }
 }

@@ -86,6 +86,10 @@ the owner's private `docs/agent-retrospective-*.md`.
     tensor-name resolution. When onboarding or decoding a new HF checkpoint,
     inspect `configuration_*.py` `__init__` defaults alongside `config.json`,
     since checkpoints omit keys matching Python class defaults.
+    Keep Cognitive Vault and Memory Pack indexing, structural span chunking,
+    declaration parsing, ranking, and boilerplate dampening strictly language-,
+    document-format-, and filename-agnostic (use structural and statistical
+    signals — never per-language extension switches or hardcoded filenames).
 
 ## Code law
 
@@ -221,6 +225,8 @@ Verification footer: when you finish and merge to `master`, do **not** bump the
 version and do **not** touch release artifacts (`QWVersion.swift`, `README.md`
 badge/BibTeX, `CITATION.cff`, `assets/qwegn_engine_bento.svg`). Record the
 change under `## [Unreleased]` in `CHANGELOG.md`, sync affected
+`specs/*.md`, `skills/*/SKILL.md`, `skills/README.md` (and note any mirrored
+user skill copy when MCP/API/subsystem contracts change), sync affected
 `~/.qwg/models/*/README.md` + `media/*.{svg,png}`, preserve
 `out/llmprobe/*.json` when cleaning worktrees/artifacts,
 and state which gates you ran — including any you did not.

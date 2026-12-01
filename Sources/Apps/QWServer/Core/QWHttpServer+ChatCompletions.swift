@@ -106,12 +106,18 @@ extension QWHttpServer {
             )
 
             final class StreamLogprobBox: @unchecked Sendable {
-                var pending: [ChatLogprobTokenEntry] = []
+                private let lock = NSLock()
+                private var pending: [ChatLogprobTokenEntry] = []
+                func append(_ entry: ChatLogprobTokenEntry) {
+                    lock.withLock { pending.append(entry) }
+                }
                 func drain() -> ChoiceLogprobs? {
-                    guard !pending.isEmpty else { return nil }
-                    let out = ChoiceLogprobs(content: pending)
-                    pending.removeAll(keepingCapacity: true)
-                    return out
+                    lock.withLock {
+                        guard !pending.isEmpty else { return nil }
+                        let out = ChoiceLogprobs(content: pending)
+                        pending.removeAll(keepingCapacity: true)
+                        return out
+                    }
                 }
             }
             let lpBox = StreamLogprobBox()
@@ -158,7 +164,7 @@ extension QWHttpServer {
                         }
                     },
                     onTokenLogprob: (effectiveReq.logprobs == true) ? { lp in
-                        lpBox.pending.append(lp)
+                        lpBox.append(lp)
                     } : nil,
                     shouldStop: shouldStop
                 )

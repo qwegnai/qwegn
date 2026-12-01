@@ -94,7 +94,11 @@ extension QWHttpServer {
                     : 500_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
             }
-            connection.cancel()
+            if !session.isClosed {
+                session.finish(doneMarker: false)
+            } else {
+                connection.cancel()
+            }
         }
         registerCancellationHandler(for: connection) {
             streamTask.cancel()
@@ -129,7 +133,11 @@ extension QWHttpServer {
                     : 500_000_000
                 try? await Task.sleep(nanoseconds: intervalNs)
             }
-            connection.cancel()
+            if !session.isClosed {
+                session.finish(doneMarker: false)
+            } else {
+                connection.cancel()
+            }
         }
         registerCancellationHandler(for: connection) {
             streamTask.cancel()

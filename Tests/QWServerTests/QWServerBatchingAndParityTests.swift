@@ -17,35 +17,8 @@ private extension QWHttpServer {
     var testBoundPort: UInt16? { listener?.port?.rawValue }
 }
 
-private final class ParityMockBackend: QWModelBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    let descriptor: QWModelDescriptor
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)?
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var supportsTokenConstraints: Bool { true }
-
-    private var _generateCount = 0
-    private var _promptLogprobsCount = 0
-    private var _capturedRequests: [QWModelGenerationRequest] = []
-    private var _mountCount = 0
-    var generateCount: Int { lock.withLock { _generateCount } }
-    var promptLogprobsCount: Int { lock.withLock { _promptLogprobsCount } }
-    var mountCount: Int { lock.withLock { _mountCount } }
-    var capturedRequests: [QWModelGenerationRequest] { lock.withLock { _capturedRequests } }
-
-    private let generator: @Sendable (QWModelGenerationRequest) throws -> [Int]
-    private let stubTokens: [Int]
-    private let sleepMicrosPerToken: UInt32
-    private let onGenerateStart: (@Sendable () -> Void)?
-    private let onGenerateCancelled: (@Sendable () -> Void)?
-
-    init(
+final class QWServerBatchingAndParityTests: XCTestCase {
+    private func makeParityBackend(
         config: QWEngineLifecycleActor.Config,
         descriptor: QWModelDescriptor = .qwen38_27b,
         headStorage: String = "HQ4_G32_M5",
@@ -55,129 +28,56 @@ private final class ParityMockBackend: QWModelBackend, @unchecked Sendable {
         onGenerateStart: (@Sendable () -> Void)? = nil,
         onGenerateCancelled: (@Sendable () -> Void)? = nil,
         generator: @escaping @Sendable (QWModelGenerationRequest) throws -> [Int]
-    ) {
-        self.descriptor = descriptor
-        self.visionBackend = visionBackend
-        self.stubTokens = stubTokens
-        self.sleepMicrosPerToken = sleepMicrosPerToken
-        self.onGenerateStart = onGenerateStart
-        self.onGenerateCancelled = onGenerateCancelled
-        self.generator = generator
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: descriptor,
-            headStorage: headStorage,
-            visionStatus: visionBackend == nil ? "none" : "loaded",
-            contextBudget: config.maxContext,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "none",
-            gdnPrefillMode: "chunked",
-            prefillScratchEviction: config.evictPrefillScratch,
-            prefillChunkRows: config.prefillChunkSize,
-            weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        lock.withLock {
-            _generateCount += 1
-            _capturedRequests.append(request)
-        }
-        onGenerateStart?()
-        let tokens = try generator(request)
-        var emitted: [Int] = []
-        for tok in tokens {
-            emitted.append(tok)
-            if let cont = onToken, !cont(tok) {
-                onGenerateCancelled?()
-                break
-            }
-            if sleepMicrosPerToken > 0 { usleep(sleepMicrosPerToken) }
-        }
-        return QWModelCompletionMetrics(
-            tokens: emitted,
-            prefillSec: 0.002,
-            decodeSec: 0.002,
-            firstTokenSec: 0.001,
-            activeContextCapacity: config.maxContext,
-            cacheHitTokens: request.usePrefixCache ? stubTokens.count : 0,
-            cacheTier: request.usePrefixCache ? "warm_ram" : nil,
-            cacheActive: request.usePrefixCache,
-            warmCacheBytes: 4096,
-            ssdCacheBytes: 0
-        )
-    }
-
-    func computePromptLogprobs(
-        promptTokens: [Int],
-        topLogprobsCount: Int,
-        sampling: QWSamplingParameters,
-        shouldStop: (@Sendable () -> Bool)?
-    ) throws -> [QWTokenLogprob]? {
-        lock.withLock { _promptLogprobsCount += 1 }
-        return promptTokens.enumerated().map { idx, tok in
-            QWTokenLogprob(
-                tokenId: tok,
-                logprob: Float(-0.25 * Double(idx + 1)),
-                topCandidates: (0..<max(1, topLogprobsCount)).map {
-                    QWTokenLogprob.Candidate(tokenId: tok + $0, logprob: Float(-0.25 * Double($0 + 1)))
+    ) -> StubModelBackend {
+        let box = LockedStateBox<StubModelBackend?>(nil)
+        let backend = StubModelBackend(
+            config: config, descriptor: descriptor, headStorage: headStorage,
+            visionBackend: visionBackend,
+            onMountPrefixCache: { _ in
+                box.get()?.prefixCache = QWPrefixCacheState(
+                    isConfigured: true, warmBytes: 4096, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
+                )
+                return (stubTokens, 4096)
+            },
+            onUnmountPrefixCache: {
+                QWPrefixCacheState(isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0)
+            },
+            onComputePromptLogprobs: { promptTokens, topLogprobsCount, _, _ in
+                promptTokens.enumerated().map { idx, tok in
+                    QWTokenLogprob(
+                        tokenId: tok, logprob: Float(-0.25 * Double(idx + 1)),
+                        topCandidates: (0..<max(1, topLogprobsCount)).map {
+                            QWTokenLogprob.Candidate(tokenId: tok + $0, logprob: Float(-0.25 * Double($0 + 1)))
+                        }
+                    )
                 }
-            )
-        }
-    }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
-        lock.withLock { _mountCount += 1 }
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: 4096, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
+            },
+            onGenerate: { request, cfg, onToken, _ in
+                onGenerateStart?()
+                let tokens = try generator(request)
+                var emitted: [Int] = []
+                for tok in tokens {
+                    emitted.append(tok)
+                    if let cont = onToken, !cont(tok) {
+                        onGenerateCancelled?()
+                        break
+                    }
+                    if sleepMicrosPerToken > 0 { usleep(sleepMicrosPerToken) }
+                }
+                return QWModelCompletionMetrics(
+                    tokens: emitted, prefillSec: 0.002, decodeSec: 0.002, firstTokenSec: 0.001,
+                    activeContextCapacity: cfg.maxContext,
+                    cacheHitTokens: request.usePrefixCache ? stubTokens.count : 0,
+                    cacheTier: request.usePrefixCache ? "warm_ram" : nil,
+                    cacheActive: request.usePrefixCache,
+                    warmCacheBytes: 4096, ssdCacheBytes: 0
+                )
+            }
         )
-        return (stubTokens, 4096)
+        box.set(backend)
+        return backend
     }
 
-    func unmountSharedBasePrefixes() {
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-        )
-    }
-}
-
-private final class SerialVisionMock: QWVisionBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    var isLoaded: Bool = true
-    private var _activeCount = 0
-    private var _maxConcurrent = 0
-    var maxConcurrent: Int { lock.withLock { _maxConcurrent } }
-
-    func setVisionLoaded(_ loaded: Bool) throws {
-        lock.withLock { isLoaded = loaded }
-    }
-
-    func prepareForPrompt(hasImages: Bool) throws {
-        lock.withLock {
-            _activeCount += 1
-            if _activeCount > _maxConcurrent { _maxConcurrent = _activeCount }
-        }
-        usleep(10_000)
-        lock.withLock { _activeCount -= 1 }
-    }
-
-    func encode(
-        patches: [Float],
-        grid: QWVisionGridPlan,
-        bins: QWVisionRef.InterpBins,
-        posIds: [Int32]
-    ) async throws -> [Float] {
-        [Float](repeating: 0.1, count: grid.nToken * 8)
-    }
-}
-
-final class QWServerBatchingAndParityTests: XCTestCase {
     private func makeByteTokenizerAndTemplate() throws -> (QWTokenizer, QWChatTemplate) {
         var vocab: [String: Int] = [:]
         for b in 0..<256 {
@@ -241,7 +141,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let config = QWEngineLifecycleActor.Config(
             packPath: "/dummy/Qwen3.8-27B.qwp", modelName: "test-model", maxContext: 4096, kvMode: .f16, host: "127.0.0.1", port: 0
         )
-        let backend = ParityMockBackend(config: config) { _ in try tok.encode("ok", addSpecialTokens: false) }
+        let backend = makeParityBackend(config: config) { _ in try tok.encode("ok", addSpecialTokens: false) }
         let actor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),
@@ -326,8 +226,8 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let config = QWEngineLifecycleActor.Config(
             packPath: "/dummy/model.qwp", modelName: "test-model", maxContext: 4096, host: "127.0.0.1", port: 0
         )
-        let vision = SerialVisionMock()
-        let backend = ParityMockBackend(config: config, visionBackend: vision) { _ in [65, 66] }
+        let vision = StubVisionBackend(outDim: 8, isLoaded: true, prepareSleepMicros: 10_000)
+        let backend = makeParityBackend(config: config, visionBackend: vision) { _ in [65, 66] }
         let actor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),
@@ -400,7 +300,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let config = QWEngineLifecycleActor.Config(
             packPath: "/dummy/m.qwp", modelName: "test-model", host: "127.0.0.1", port: 0
         )
-        let backend = ParityMockBackend(config: config) { _ in try tok.encode("hi", addSpecialTokens: false) }
+        let backend = makeParityBackend(config: config) { _ in try tok.encode("hi", addSpecialTokens: false) }
         let actor = QWEngineLifecycleActor(
             config: config, logger: QWServerLogger(level: .none),
             load: { _, _, _ in QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl) }
@@ -461,7 +361,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let config = QWEngineLifecycleActor.Config(
             packPath: "/dummy/m.qwp", modelName: "test-model", host: "127.0.0.1", port: 0
         )
-        let backend = ParityMockBackend(
+        let backend = makeParityBackend(
             config: config,
             sleepMicrosPerToken: 15_000,
             onGenerateStart: { prefillEntered.signal() },
@@ -525,7 +425,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let customDesc = try QWModelDescriptor.decode(
             configJSON: try JSONSerialization.data(withJSONObject: customCfgJSON)
         )
-        let backend = ParityMockBackend(config: config, descriptor: customDesc, headStorage: "HQ8_G32") { _ in
+        let backend = makeParityBackend(config: config, descriptor: customDesc, headStorage: "HQ8_G32") { _ in
             try tok.encode("hello world", addSpecialTokens: false)
         }
         let actor = QWEngineLifecycleActor(

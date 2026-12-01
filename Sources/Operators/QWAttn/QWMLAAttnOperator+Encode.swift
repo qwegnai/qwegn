@@ -34,8 +34,8 @@ extension QWMLAAttnOperator {
             && kvLoraRank >= 32 && (kvLoraRank % 32 == 0)
             && nopeDim > 0 && (nopeDim % 4 == 0)
             && (isF16 || quantOK)
-        let absorbMMA = !absorbNAX && sparseAttnMMAEnabled && rows >= 16 && quantOK
-            && nopeDim >= 32 && (nopeDim % 32 == 0) && kvLoraRank == 512
+        let absorbMMA = !absorbNAX && sparseAttnMMAEnabled && rows >= 16 && (isF16 || quantOK)
+            && nopeDim >= 32 && (nopeDim % 32 == 0) && kvLoraRank >= 128 && (kvLoraRank % 128 == 0)
         let fallbackPSO: (any MTLComputePipelineState)? = isSub2SHVQ
             ? (psoAbsorbQSub2 ?? (try? hal.pipeline("qwg_mla_absorb_q_sub2")))
             : psoAbsorbQ
@@ -77,7 +77,6 @@ extension QWMLAAttnOperator {
                                kvBProj: QWWeightView,
                                dst: QWTensorValue,
                                absP: inout AbsorbParams,
-                               absorbMMA: Bool,
                                rows: Int,
                                mTiles: Int) {
         let (quantOK, isSub2SHVQ, isF16) = supportsKVBLQuant(absP)
@@ -88,7 +87,9 @@ extension QWMLAAttnOperator {
             && kvLoraRank >= 32 && (kvLoraRank % 32 == 0)
             && vHeadDim >= 32 && (skipFwht ? (vHeadDim % 4 == 0) : (vHeadDim % 32 == 0))
             && (isF16 || quantOK)
-        let projUVMMA = !projUVNAX && absorbMMA && !isF16 && vHeadDim >= 128 && (vHeadDim % 128) == 0 && vHeadDim <= 256
+        let projUVMMA = !projUVNAX && sparseAttnMMAEnabled && rows >= 16 && (isF16 || quantOK)
+            && kvLoraRank >= 32 && (kvLoraRank % 32 == 0)
+            && vHeadDim >= 128 && (vHeadDim % 128) == 0
         let projFallbackPSO: (any MTLComputePipelineState)? = isSub2SHVQ
             ? (psoProjUVSub2 ?? (try? hal.pipeline("qwg_mla_proj_uv_sub2")))
             : psoProjUV
@@ -414,7 +415,7 @@ extension QWMLAAttnOperator {
         )
         let mTiles = (rows + 7) / 8
         mark("mla.absorb_q")
-        let absorbMMA = encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: rows, mTiles: mTiles)
+        encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: rows, mTiles: mTiles)
 
         var attnP = SparseAttnParams(
             T: UInt32(rows),
@@ -450,7 +451,7 @@ extension QWMLAAttnOperator {
             partMLScratch.bind(enc, index: 8)
             enc.dispatchCheckedThreadgroups(
                 MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128), height: 1, depth: 1),
                 pipeline: split.attend
             )
             var nSplitU = UInt32(attnSplits)
@@ -470,10 +471,9 @@ extension QWMLAAttnOperator {
             let gridSize = useH32
                 ? MTLSize(width: qHeads / 32, height: rows, depth: 1)
                 : MTLSize(width: rows, height: qHeads / 16, depth: 1)
-            let tgThreads = useH32 ? 256 : 128
             enc.dispatchCheckedThreadgroups(
                 gridSize,
-                threadsPerThreadgroup: MTLSize(width: tgThreads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: activeAttnPSO.clampedPowerOfTwoThreads((useH32 || naxPSO == nil) ? 256 : 128, unit: 128), height: 1, depth: 1),
                 pipeline: activeAttnPSO
             )
         } else {
@@ -486,7 +486,6 @@ extension QWMLAAttnOperator {
 
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
         mark("mla.proj_uv")
-        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: attOut, absP: &absP,
-                     absorbMMA: absorbMMA, rows: rows, mTiles: mTiles)
+        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: attOut, absP: &absP, rows: rows, mTiles: mTiles)
     }
 }

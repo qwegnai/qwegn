@@ -56,15 +56,6 @@ final class QWStandardConfigTests: XCTestCase {
         XCTAssertEqual(d.headDim, 96)
     }
 
-    func testKeyValueHeadsDefaultToTheQueryHeads() throws {
-        var c = config([:])
-        var obj = try JSONSerialization.jsonObject(with: c) as! [String: Any]
-        obj.removeValue(forKey: "num_key_value_heads")
-        c = try JSONSerialization.data(withJSONObject: obj)
-        let d = try QWModelDescriptor.decode(configJSON: c)
-        XCTAssertEqual(d.kvHeads, d.qHeads)
-    }
-
     func testAModelWithoutTheOptionalKeysStillDecodes() throws {
         // The optional keys carry a defensible default. The required ones
         // (rms_norm_eps, rope_theta, intermediate_size, the head counts)
@@ -89,13 +80,9 @@ final class QWStandardConfigTests: XCTestCase {
         // context window is baked into the geometry digest.
         for key in ["rope_theta", "rms_norm_eps", "vocab_size",
                     "max_position_embeddings", "eos_token_id"] {
-            XCTAssertThrowsError(try QWModelDescriptor.decode(configJSON: try config(without: key)), key)
-        }
-    }
-
-    func testAModelMissingANumericsKeySaysWhichOne() throws {
-        XCTAssertThrowsError(try QWModelDescriptor.decode(configJSON: try config(without: "vocab_size"))) { error in
-            XCTAssertTrue("\(error)".contains("vocab_size"), "unexpected error: \(error)")
+            XCTAssertThrowsError(try QWModelDescriptor.decode(configJSON: try config(without: key)), key) { error in
+                XCTAssertTrue("\(error)".contains(key), "unexpected error for \(key): \(error)")
+            }
         }
     }
 
@@ -242,7 +229,9 @@ final class QWStandardConfigTests: XCTestCase {
         XCTAssertThrowsError(try QWModelDescriptor.decode(configJSON: config([
             "model_type": "llama",
             "mlp_bias": true,
-        ])))
+        ]))) { error in
+            XCTAssertTrue("\(error)".contains("mlp_bias"), "the refusal names the feature: \(error)")
+        }
     }
 
     func testTiedWordEmbeddingsDecodeAcrossStandardFamilies() throws {

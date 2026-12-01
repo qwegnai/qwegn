@@ -128,15 +128,12 @@ final class QWLoadSafetyHardeningTests: XCTestCase {
         )
         let smallPolicy = LoadPolicy(descriptor: smallDesc, env: [:])
         XCTAssertTrue(smallPolicy.preserveBF16DecisionWeights)
-        XCTAssertEqual(smallPolicy.preferredSafetensorsPrecision, "bf16")
 
         let forcedHQ4 = LoadPolicy(descriptor: smallDesc, env: ["QW_DECISION_FORCE_HQ4": "1"])
         XCTAssertFalse(forcedHQ4.preserveBF16DecisionWeights)
-        XCTAssertEqual(forcedHQ4.preferredSafetensorsPrecision, "hq4_g32")
 
         let nonDecision = LoadPolicy(descriptor: .qwen38_27b, env: [:])
         XCTAssertFalse(nonDecision.preserveBF16DecisionWeights)
-        XCTAssertEqual(nonDecision.preferredSafetensorsPrecision, "hq4_g32")
 
         XCTAssertTrue(PlaneLayout.isRawDecisionPlaneName("model.layers.0.short_conv.conv.weight"))
         XCTAssertTrue(PlaneLayout.isRawDecisionPlaneName("marker_head.mlp.0.weight"))

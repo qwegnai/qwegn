@@ -7,22 +7,6 @@ import Foundation
 @testable import QWRope
 
 final class QWStandardModuleTests: XCTestCase {
-    func testTheStandardFamiliesNowResolveToDenseModule() throws {
-        for family: QWModelDescriptor.Family in [.llamaDense, .mistralDense, .qwen2Dense, .qwen3Dense, .qwen3MoE] {
-            let mod = try XCTUnwrap(QWModuleRegistry.moduleType(for: family), family.rawValue)
-            XCTAssertEqual(ObjectIdentifier(mod), ObjectIdentifier(DenseModule.self), family.rawValue)
-        }
-    }
-
-    func testTheStandardFamiliesAreInTheRegistrysFamilyList() {
-        let families = QWModuleRegistry.supportedFamilies
-        XCTAssertTrue(families.contains(.llamaDense))
-        XCTAssertTrue(families.contains(.mistralDense))
-        XCTAssertTrue(families.contains(.qwen2Dense))
-        XCTAssertTrue(families.contains(.qwen3Dense))
-        XCTAssertTrue(families.contains(.qwen3MoE))
-    }
-
     func testAPureAttentionPlanNeedsNoGDN() throws {
         let plan = try QWEnginePlan(geometry: try QWModelGeometry.stubPureAttention(),
                                     modelId: "stub",

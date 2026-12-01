@@ -74,22 +74,6 @@ public struct QWSpeculativeResolution: Sendable, Equatable {
 
 /// Shared speculative verification resolver for both QWEngine (`QWMTPGreedySelector`) and `QWFlashNext`.
 public enum QWSpeculativeTokenResolver {
-    @discardableResult
-    public static func validateToken(_ id: Int, vocabulary: Int) throws -> Int {
-        guard vocabulary > 0 else { throw QWSpeculativeResolverError.invalidVocabulary(vocabulary) }
-        guard (0..<vocabulary).contains(id) else {
-            throw QWSpeculativeResolverError.invalidTokenID(id, vocabulary: vocabulary)
-        }
-        return id
-    }
-
-    public static func validateTokens(_ ids: [Int], vocabulary: Int) throws {
-        guard vocabulary > 0 else { throw QWSpeculativeResolverError.invalidVocabulary(vocabulary) }
-        for id in ids where !(0..<vocabulary).contains(id) {
-            throw QWSpeculativeResolverError.invalidTokenID(id, vocabulary: vocabulary)
-        }
-    }
-
     /// Checked bit-key argmax matching `qwg_mtp_argmax_checked` / `qwg_mtp_argmax_target_checked`.
     public static func greedyToken(
         _ scores: UnsafeBufferPointer<Float>,
@@ -146,82 +130,6 @@ public enum QWSpeculativeTokenResolver {
             throw QWSpeculativeResolverError.invalidDraftCount(draftCount)
         }
         return min(retainedRows, draftCount)
-    }
-
-    /// Resolves greedy / relaxed-variational acceptance, bonus token, stop truncation, and rollback count.
-    public static func resolveGreedy(
-        drafts: [Int],
-        targetArgmaxes: [Int],
-        vocabulary: Int,
-        maxNew: Int = Int.max,
-        stopIDs: Set<Int> = [],
-        relaxedMargin: Float = 0,
-        relaxedMinProb: Float = 0,
-        logitRow: ((Int) -> UnsafeBufferPointer<Float>)? = nil
-    ) throws -> QWSpeculativeResolution {
-        guard vocabulary > 0 else { throw QWSpeculativeResolverError.invalidVocabulary(vocabulary) }
-        guard (1...15).contains(drafts.count) else {
-            throw QWSpeculativeResolverError.invalidDraftCount(drafts.count)
-        }
-        guard targetArgmaxes.count == drafts.count + 1 else {
-            throw QWSpeculativeResolverError.invalidTargetCount(
-                expected: drafts.count + 1, actual: targetArgmaxes.count
-            )
-        }
-        guard maxNew >= 0 else { throw QWSpeculativeResolverError.invalidBudget(maxNew) }
-        try validateTokens(drafts, vocabulary: vocabulary)
-        try validateTokens(targetArgmaxes, vocabulary: vocabulary)
-        for s in stopIDs { _ = try validateToken(s, vocabulary: vocabulary) }
-
-        let rawAccepted = rawArgmaxAcceptedCount(drafts: drafts, targetArgmaxes: targetArgmaxes)
-        var acceptedTargets = targetArgmaxes
-        if relaxedMargin > 0, let logitRow {
-            for row in 0..<drafts.count {
-                let draftId = drafts[row]
-                let targetId = acceptedTargets[row]
-                if draftId != targetId {
-                    let rowBuf = logitRow(row)
-                    guard rowBuf.count >= vocabulary else {
-                        throw QWSpeculativeResolverError.emptyLogits
-                    }
-                    let draftScore = rowBuf[draftId]
-                    let targetScore = rowBuf[targetId]
-                    if draftScore.isFinite && targetScore.isFinite
-                        && draftScore >= targetScore - relaxedMargin
-                        && clearsProbabilityFloor(
-                            rowBuf, draftScore: draftScore, maxScore: targetScore,
-                            minProbability: relaxedMinProb
-                        ) {
-                        acceptedTargets[row] = draftId
-                    } else {
-                        break
-                    }
-                }
-            }
-        }
-
-        var accepted = 0
-        while accepted < drafts.count && drafts[accepted] == acceptedTargets[accepted] {
-            accepted += 1
-        }
-        let candidates = Array(drafts.prefix(accepted)) + [acceptedTargets[accepted]]
-        var emitted: [Int] = []
-        var stoppedToken: Int?
-        for token in candidates.prefix(maxNew) {
-            if stopIDs.contains(token) {
-                stoppedToken = token
-                break
-            }
-            emitted.append(token)
-        }
-        return QWSpeculativeResolution(
-            acceptedDrafts: accepted,
-            rawArgmaxAccepted: rawAccepted,
-            tokens: emitted,
-            rollbackCount: rollbackCount(draftCount: drafts.count, acceptedDrafts: accepted),
-            stopped: stoppedToken != nil,
-            stoppedToken: stoppedToken
-        )
     }
 
     /// Resolves draft acceptance, constrained boundary stops, bonus token, and rollback count.

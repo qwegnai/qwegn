@@ -90,55 +90,16 @@ final class FNNgramQuantisedRowTests: XCTestCase {
         }
     }
 
-    func testTheBF16RowsAreTheWritersRows() throws {
-        let g = try golden()
-        let format = g.formats[0]
-        let rows = try table(format)
-        XCTAssertEqual(rows.dtype, .bf16)
-        XCTAssertEqual(rows.headDim, g.headDim)
-        XCTAssertEqual(rows.rowBytes, format.rowBytes)
-        XCTAssertEqual(rows.rowsPerSector, format.rowsPerSector)
-        XCTAssertEqual(rows.entryCount, g.rows)
-        for id in 0..<g.rows {
-            assertRow(rows.row(id), Array(format.expected[(id * g.headDim)..<((id + 1) * g.headDim)]),
-                      "\(format.name) row \(id)")
-        }
-    }
-
-    func testTheQ8RowsAreTheWritersRows() throws {
-        let g = try golden()
-        let format = g.formats[1]
-        let rows = try table(format)
-        XCTAssertEqual(rows.dtype, .q8g32)
-        XCTAssertEqual(rows.headDim, g.headDim)
-        XCTAssertEqual(rows.rowBytes, format.rowBytes)
-        XCTAssertEqual(rows.rowsPerSector, format.rowsPerSector)
-        XCTAssertEqual(rows.entryCount, g.rows)
-        for id in 0..<g.rows {
-            assertRow(rows.row(id), Array(format.expected[(id * g.headDim)..<((id + 1) * g.headDim)]),
-                      "\(format.name) row \(id)")
-        }
-    }
-
-    func testTheQ4RowsAreTheWritersRows() throws {
-        let g = try golden()
-        let format = g.formats[2]
-        let rows = try table(format)
-        XCTAssertEqual(rows.dtype, .q4g32)
-        XCTAssertEqual(rows.headDim, g.headDim)
-        XCTAssertEqual(rows.rowBytes, format.rowBytes)
-        XCTAssertEqual(rows.rowsPerSector, format.rowsPerSector)
-        XCTAssertEqual(rows.entryCount, g.rows)
-        for id in 0..<g.rows {
-            assertRow(rows.row(id), Array(format.expected[(id * g.headDim)..<((id + 1) * g.headDim)]),
-                      "\(format.name) row \(id)")
-        }
-    }
-
     func testMappedRowsMatchPreadAndWriterAcrossFormats() throws {
         let golden = try golden()
-        for format in golden.formats {
+        let expectedDTypes: [QWNgramDType] = [.bf16, .q8g32, .q4g32]
+        for (idx, format) in golden.formats.enumerated() {
             let pread = try table(format)
+            XCTAssertEqual(pread.dtype, expectedDTypes[idx])
+            XCTAssertEqual(pread.headDim, golden.headDim)
+            XCTAssertEqual(pread.rowBytes, format.rowBytes)
+            XCTAssertEqual(pread.rowsPerSector, format.rowsPerSector)
+            XCTAssertEqual(pread.entryCount, golden.rows)
             let mapped = try FNNgramBinRows(url: Self.fixtures.appendingPathComponent(format.file), mapped: true)
             for id in 0..<golden.rows {
                 let expected = Array(format.expected[(id * golden.headDim)..<((id + 1) * golden.headDim)])

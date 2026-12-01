@@ -55,6 +55,12 @@ final class QWFlatRootLocationTests: XCTestCase {
         try write("config.json")
         let root = QWModelRoot(url: self.root, preference: .safetensors)
         XCTAssertEqual(root.kind, .safetensorsSingle)
+        XCTAssertEqual(root.weights.lastPathComponent, "model.safetensors")
+    }
+
+    func testSafetensorsPreferenceRefusesAPackOnlyDirectory() throws {
+        try write("model.qwp", "QWP1")
+        XCTAssertNil(QWModelRoot(url: self.root, preference: .safetensors).kind)
     }
 
     func testQWPPreferenceReportsNoContainerWhenOnlySafetensorsExist() throws {

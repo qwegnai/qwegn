@@ -8,26 +8,6 @@ import QWDecision
 import QWToken
 @testable import QWServer
 
-private final class MockWebUIDecisionBackend: QWDecisionExecutionBackend, @unchecked Sendable {
-    let decisionConfig: QWDecisionModelConfig
-    let maxContextLength: Int = 2048
-
-    init(vocabSize: Int) {
-        self.decisionConfig = QWDecisionModelConfig.synthesizedVerbalizer(vocabSize: vocabSize)
-    }
-
-    func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {
-        let outs = request.slots.map { slot in
-            var map: [Int: Float] = [:]
-            for grp in slot.candidateTokenGroups {
-                if let tid = grp.first { map[tid] = Float(tid % 5) }
-            }
-            return QWDecisionSlotOutput(tokenLogits: map)
-        }
-        return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 16, latencyMs: 4.2)
-    }
-}
-
 final class QWDecisionsWebUIParityTests: XCTestCase {
     private static func repoRoot() -> URL {
         URL(fileURLWithPath: #filePath)
@@ -250,7 +230,19 @@ final class QWDecisionsWebUIParityTests: XCTestCase {
         ]
         let tok = try QWTokenizer(json: JSONSerialization.data(withJSONObject: root))
         let loader: QWEngineLifecycleActor.DecisionRunnerLoader = { packPath, computeUnit, _, _, _ in
-            let backend = MockWebUIDecisionBackend(vocabSize: backendVocabSize)
+            let backend = StubDecisionBackend(
+                decisionConfig: QWDecisionModelConfig.synthesizedVerbalizer(vocabSize: backendVocabSize),
+                maxContextLength: 2048
+            ) { request in
+                let outs = request.slots.map { slot in
+                    var map: [Int: Float] = [:]
+                    for grp in slot.candidateTokenGroups {
+                        if let tid = grp.first { map[tid] = Float(tid % 5) }
+                    }
+                    return QWDecisionSlotOutput(tokenLogits: map)
+                }
+                return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 16, latencyMs: 4.2)
+            }
             return QWLoadedDecisionSidecar(
                 runner: QWDecisionRunner(tokenizer: tok, backend: backend),
                 modelName: "d1-mock-sidecar",

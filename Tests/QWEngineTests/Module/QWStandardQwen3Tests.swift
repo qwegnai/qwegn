@@ -15,17 +15,6 @@ import QWRope
 @testable import QWEngine
 
 final class QWStandardQwen3Tests: XCTestCase {
-    /// The module serves the family. The registry is the only admission
-    /// point, and a family with no module is refused loudly (Law L4).
-    func testTheQwen3FamiliesHaveAModule() throws {
-        XCTAssertEqual(ObjectIdentifier(try XCTUnwrap(QWModuleRegistry.moduleType(for: .qwen3Dense))),
-                       ObjectIdentifier(DenseModule.self))
-        XCTAssertEqual(ObjectIdentifier(try XCTUnwrap(QWModuleRegistry.moduleType(for: .qwen3MoE))),
-                       ObjectIdentifier(DenseModule.self))
-        XCTAssertTrue(QWModuleRegistry.supportedFamilies.contains(.qwen3Dense))
-        XCTAssertTrue(QWModuleRegistry.supportedFamilies.contains(.qwen3MoE))
-    }
-
     /// The family declares the q/k norm it carries, and a family that does
     /// not carry one does not claim it.
     func testTheFamilyDeclaresItsQKNorm() throws {

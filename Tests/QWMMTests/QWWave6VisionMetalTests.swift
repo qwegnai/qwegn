@@ -240,7 +240,7 @@ final class QWWave6VisionMetalTests: XCTestCase {
         let nPatch = Int(cuSeqlens.last!)
         let heads = 4
 
-        for headDim in [64, 72, 80, 96, 128] {
+        for headDim in [64, 72, 80, 96, 128, 160] {
             let dim = heads * headDim
             let qkvStride = 3 * dim
             var rng = LCG(state: UInt64(headDim * 17 + 9))

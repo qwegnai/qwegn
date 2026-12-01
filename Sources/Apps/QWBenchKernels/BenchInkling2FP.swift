@@ -23,11 +23,6 @@ private struct Ink2DenseGemmP {
     var softcap: Float
 }
 
-private struct Ink2MoEP {
-    var T, N, K, topK, numExperts, hidden: UInt32
-    var gateCap, upCap: Float
-}
-
 private struct Ink2AttnP {
     var T, nH, nKV, headDim, dRel, sliding, relExtent, posOffset, ringCap, kvMode, kvLen, splits: UInt32
 }

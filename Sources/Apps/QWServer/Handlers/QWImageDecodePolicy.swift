@@ -105,7 +105,7 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
         guard let rawHost = url.host, !rawHost.isEmpty else {
             throw QWImageDecoderError.disallowedImageSource("Remote image URL is missing host")
         }
-        guard !rawHost.contains("%"), !rawHost.contains("\r"), !rawHost.contains("\n") else {
+        guard !rawHost.contains("%"), !containsASCIIControlScalar(rawHost) else {
             throw QWImageDecoderError.disallowedImageSource("Invalid characters or zone ID in remote host '\(rawHost)'")
         }
         let stripped = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -130,7 +130,7 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
         let pathPart = rawPath.isEmpty ? "/" : rawPath
         let queryPart = components?.percentEncodedQuery.map { "?\($0)" } ?? ""
         let requestTarget = pathPart + queryPart
-        guard !requestTarget.contains("\r"), !requestTarget.contains("\n") else {
+        guard !containsASCIIControlScalar(requestTarget) else {
             throw QWImageDecoderError.disallowedImageSource("Invalid control character in remote URL path")
         }
 
@@ -163,6 +163,12 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
             hostHeader: hostHeader, sniHost: stripped, port: port, useTLS: useTLS,
             requestTarget: requestTarget, resolvedIPs: resolvedIPs
         )
+    }
+
+    private static func containsASCIIControlScalar(_ value: String) -> Bool {
+        value.unicodeScalars.contains { sc in
+            sc.value < 0x20 || sc.value == 0x7F
+        }
     }
 
     private static func resolveAndValidateHostname(_ host: String) throws -> [String] {
@@ -274,7 +280,7 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
         var lastError: Error?
         for ip in target.resolvedIPs {
             let sem = DispatchSemaphore(value: 0)
-            let box = SyncFetchResultBox()
+            let box = QWSyncResultBox<Data>()
             let fetcher = QWRemoteImageFetcher(maxBytes: maxBytes)
             fetcher.start(
                 hostHeader: target.hostHeader,
@@ -286,7 +292,7 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
                 timeoutSeconds: 15
             ) { result in
                 _ = fetcher
-                box.set(result)
+                box.store(result)
                 sem.signal()
             }
             if sem.wait(timeout: .now() + 16) == .timedOut {
@@ -294,7 +300,7 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
                 lastError = QWImageDecoderError.imageDecodeFailed("Timed out fetching remote image '\(url.absoluteString)'")
                 continue
             }
-            switch box.get() {
+            switch box.load() {
             case .success(let data):
                 return data
             case .failure(let error as QWPinnedFetchTransportError):
@@ -379,19 +385,6 @@ public struct QWImageDecodePolicy: Sendable, Equatable {
 
 private struct QWPinnedFetchTransportError: Error {
     let underlying: Error
-}
-
-private final class SyncFetchResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Result<Data, Error>?
-
-    func set(_ result: Result<Data, Error>) {
-        lock.withLock { value = result }
-    }
-
-    func get() -> Result<Data, Error>? {
-        lock.withLock { value }
-    }
 }
 
 private final class QWRemoteImageFetcher: @unchecked Sendable {
@@ -573,7 +566,7 @@ private final class QWRemoteImageFetcher: @unchecked Sendable {
     }
 }
 
-private struct QWPinnedHTTPResponseParser {
+struct QWPinnedHTTPResponseParser {
     private static let maxHeaderBytes = 64 * 1024
     private static let headerTerminator = Data("\r\n\r\n".utf8)
     private static let lineTerminator = Data("\r\n".utf8)
@@ -581,6 +574,7 @@ private struct QWPinnedHTTPResponseParser {
     let maxBytes: Int
     private(set) var hasReceivedHeaders = false
     private var buffer = Data()
+    private var headerScanOffset = 0
     private var isChunked = false
     private var expectedContentLength: Int?
     private var body = Data()
@@ -594,14 +588,17 @@ private struct QWPinnedHTTPResponseParser {
     mutating func feed(_ chunk: Data) throws -> Data? {
         buffer.append(chunk)
         if !hasReceivedHeaders {
-            guard let range = buffer.range(of: Self.headerTerminator) else {
+            let scanStart = buffer.index(buffer.startIndex, offsetBy: max(0, headerScanOffset - 3))
+            guard let range = buffer.range(of: Self.headerTerminator, in: scanStart..<buffer.endIndex) else {
                 if buffer.count > Self.maxHeaderBytes {
                     throw QWImageDecoderError.imageDecodeFailed("Remote image HTTP response headers too large")
                 }
+                headerScanOffset = buffer.count
                 return nil
             }
             let headerData = Data(buffer[..<range.lowerBound])
             buffer.removeSubrange(..<range.upperBound)
+            headerScanOffset = 0
             try parseHeaders(headerData)
             hasReceivedHeaders = true
         }
@@ -648,8 +645,14 @@ private struct QWPinnedHTTPResponseParser {
         var parsedContentLength: Int?
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
-            guard let colonIdx = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            guard let colonIdx = line.firstIndex(of: ":") else {
+                throw QWImageDecoderError.imageDecodeFailed("Malformed HTTP response header line")
+            }
+            let rawName = line[..<colonIdx]
+            guard !rawName.isEmpty, !rawName.contains(where: \.isWhitespace) else {
+                throw QWImageDecoderError.imageDecodeFailed("Malformed HTTP response header name")
+            }
+            let name = rawName.lowercased()
             let value = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
             switch name {
             case "content-encoding":

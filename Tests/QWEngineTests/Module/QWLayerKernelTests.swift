@@ -121,29 +121,6 @@ final class QWLayerKernelTests: XCTestCase {
         XCTAssertEqual(kernels.count, QWModelGeometry.qwen38_27b.numLayers)
     }
 
-    func testTheDenseModuleRefusesToGenerateOrConfigureCacheWithoutAnEngine() throws {
-        let plan = try QWEnginePlan(geometry: QWModelGeometry.qwen38_27b, modelId: "toy",
-                                    geometryDigest: "d", prefillChunkRows: 512,
-                                    kvStorageMode: "f16")
-        let module = DenseModule(plan: plan)
-        XCTAssertFalse(module.hasPrefixCache)
-        XCTAssertThrowsError(
-            try module.generate(
-                request: QWGenerationRequest(prompt: [1, 2], maxNew: 1, sampling: .greedy),
-                onToken: nil
-            )
-        ) { error in
-            guard case QWModuleError.notImplemented = error else {
-                return XCTFail("expected notImplemented, got \(error)")
-            }
-        }
-        XCTAssertThrowsError(try module.configurePrefixCache(QWCacheConfig())) { error in
-            guard case QWModuleError.notImplemented = error else {
-                return XCTFail("expected notImplemented, got \(error)")
-            }
-        }
-    }
-
     func testLayerStackScheduleAndRollbackRing() throws {
         let densePlan = try QWEnginePlan(geometry: QWModelGeometry.qwen38_27b, modelId: "toy-27b",
                                          geometryDigest: "d", prefillChunkRows: 512,

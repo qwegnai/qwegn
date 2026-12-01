@@ -146,7 +146,7 @@ extension QWGemm {
                                       weight: QWWeightView, x: QWTensorValue, y: QWTensorValue,
                                       rows: Int, rowsPerTG: Int, epi: UInt32, scale: Float,
                                       v4: Bool = false) throws {
-        enc.setComputePipelineState(try hal.pipeline(kernel))
+        enc.setComputePipelineState(try hal.pipeline(kernel, aqSingleRow: v4 && rows == 1))
         if rows > 8 && v4 {
             let xBytes = x.shape.dtype == .f16 ? 2 : 4
             let yBytes = y.shape.dtype == .f16 ? 2 : 4
@@ -244,7 +244,7 @@ extension QWGemm {
             }
             name = aqName
         }
-        enc.setComputePipelineState(try hal.pipeline(name))
+        enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: rows == 1))
         if rows > 8 {
             weight.blocks.bind(enc, index: 0)
             enc.setPod(scale, index: 6)
@@ -399,7 +399,6 @@ extension QWGemm {
         let outBytes = (y32.shape.dtype == .f16 || y32.shape.dtype == .bf16) ? 2 : 4
         let flag = y32.shape.dtype == .f16 ? Int(bitPattern: 0x8000_0000)
             : (y32.shape.dtype == .bf16 ? 0x1000_0000 : 0)
-        let useSmallTile = hal.caps.supportsSimdgroupMMA
         enc.setUInt32s(weight.n, weight.k, startIndex: 5)
         let chunk = naxRowChunk(rows: rows, k: weight.k, gpuCores: hal.caps.gpuCores)
         let nTiles = (weight.n + 63) / 64
@@ -407,7 +406,7 @@ extension QWGemm {
         while r0 < rows {
             let r = min(chunk, rows - r0)
             let bm = useNAX
-                ? (useSmallTile ? (r <= 16 ? 16 : (r <= 32 ? 32 : 64)) : 64)
+                ? selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps)
                 : selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
             let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
             if r0 > 0 {
@@ -434,6 +433,23 @@ extension QWGemm {
             return 64
         }
         return 32
+    }
+
+    /// Selects BM tile height (16, 32, or 64) for Metal 4 NAX dense prefill GEMMs across M5..M5 Ultra.
+    /// Drops BM=64 to BM=32 when the 64-row grid would leave GPU cores idle (`grid < gpuCores`).
+    public static func selectDenseNAXBm(
+        rows: Int, nTiles: Int, gpuCores: Int, supportsSmallTile: Bool = true
+    ) -> Int {
+        guard supportsSmallTile else { return 64 }
+        if rows <= 16 { return 16 }
+        if rows <= 32 { return 32 }
+        if nTiles * ((rows + 63) / 64) < max(1, gpuCores) { return 32 }
+        return 64
+    }
+
+    /// Convenience overload deriving GPU core count and small-tile support from `QWDeviceCaps`.
+    public static func selectDenseNAXBm(rows: Int, nTiles: Int, caps: QWDeviceCaps) -> Int {
+        selectDenseNAXBm(rows: rows, nTiles: nTiles, gpuCores: caps.gpuCores, supportsSmallTile: caps.supportsSimdgroupMMA)
     }
 
     /// Row chunk that keeps the f16 activation panel re-read by every column tile resident in the SLC.

@@ -107,9 +107,4 @@ final class QWSpeculativeSessionCoordinator: @unchecked Sendable {
             verificationGpuMsByStage: verificationGpuMsByStage,
             adaptiveEntropyByDraft: pendingMTPAdaptiveEntropy)
     }
-
-    func addMTPStats(proposals: Int = 0, accepted: Int = 0) {
-        if proposals != 0 { _mtpDraftProposals.add(proposals, ordering: .relaxed) }
-        if accepted != 0 { _mtpDraftAccepted.add(accepted, ordering: .relaxed) }
-    }
 }

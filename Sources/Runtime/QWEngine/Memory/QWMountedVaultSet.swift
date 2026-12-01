@@ -64,6 +64,11 @@ public struct QWVaultV2RecallOutcome: Codable, Sendable, Equatable {
 }
 
 public struct QWMountedVaultSet: Sendable {
+    public enum RecallMode: String, Codable, Sendable, Equatable {
+        case hybrid
+        case occurrences
+    }
+
     public struct PackMount: Sendable {
         public let packName: String
         public let rootURL: URL
@@ -71,6 +76,7 @@ public struct QWMountedVaultSet: Sendable {
         public let isPrimaryCortex: Bool
         public let symbolGraph: QWMemorySymbolGraph?
         public let denseVectors: QWMemoryDenseVectorStore?
+        public let spanIndex: QWMemoryInvertedIndex?
 
         public init(
             packName: String? = nil,
@@ -78,7 +84,8 @@ public struct QWMountedVaultSet: Sendable {
             manifest: QWMemoryManifest,
             isPrimaryCortex: Bool = false,
             symbolGraph: QWMemorySymbolGraph? = nil,
-            denseVectors: QWMemoryDenseVectorStore? = nil
+            denseVectors: QWMemoryDenseVectorStore? = nil,
+            spanIndex: QWMemoryInvertedIndex? = nil
         ) {
             let stdRoot = rootURL.standardizedFileURL
             self.packName = packName ?? manifest.packName
@@ -91,6 +98,9 @@ public struct QWMountedVaultSet: Sendable {
             self.denseVectors = denseVectors ?? manifest.denseVectorFile.flatMap {
                 QWMemoryDenseVectorStore.load(from: QWMemoryManifest.denseVectorsURL(in: stdRoot, fileName: $0))
             } ?? QWMemoryDenseVectorStore.load(from: QWMemoryManifest.denseVectorsURL(in: stdRoot))
+            self.spanIndex = spanIndex ?? manifest.spanIndexFile.flatMap {
+                QWMemoryInvertedIndex.load(from: QWMemoryManifest.spanIndexURL(in: stdRoot, fileName: $0))
+            } ?? QWMemoryInvertedIndex.load(from: QWMemoryManifest.spanIndexURL(in: stdRoot))
         }
     }
 
@@ -102,6 +112,10 @@ public struct QWMountedVaultSet: Sendable {
         public var screenPassages: Bool
         public var packFilter: Set<String>?
         public var excludedPaths: Set<String>
+        public var pathPrefixes: [String]?
+        public var excludePathPrefixes: [String]?
+        public var mode: RecallMode
+        public var rerank: Bool?
 
         public init(
             maxFiles: Int = 4,
@@ -110,7 +124,11 @@ public struct QWMountedVaultSet: Sendable {
             expandASTHops: Int = 1,
             screenPassages: Bool = true,
             packFilter: Set<String>? = nil,
-            excludedPaths: Set<String> = []
+            excludedPaths: Set<String> = [],
+            pathPrefixes: [String]? = nil,
+            excludePathPrefixes: [String]? = nil,
+            mode: RecallMode = .hybrid,
+            rerank: Bool? = nil
         ) {
             self.maxFiles = maxFiles
             self.maxTokens = maxTokens
@@ -119,6 +137,10 @@ public struct QWMountedVaultSet: Sendable {
             self.screenPassages = screenPassages
             self.packFilter = packFilter
             self.excludedPaths = excludedPaths
+            self.pathPrefixes = pathPrefixes
+            self.excludePathPrefixes = excludePathPrefixes
+            self.mode = mode
+            self.rerank = rerank
         }
     }
 
@@ -180,92 +202,140 @@ public struct QWMountedVaultSet: Sendable {
                 screenMode: options.screenPassages ? "local-only" : "disabled", latencyMs: 0, recallBlock: ""
             )
         }
+        if options.mode == .occurrences {
+            return recallOccurrences(query: trimmedQuery, activePacks: activePacks, options: options, t0: t0)
+        }
 
         let hasAnyDense = activePacks.contains { $0.denseVectors != nil }
         let queryVec: [Float]? = hasAnyDense ? await embedFn?(trimmedQuery) : nil
         let emeansQueryVec = QWMemorySemanticIndex.embedText(trimmedQuery)
 
         var unitLookup: [String: SpanCandidateUnit] = [:]
-        var lexCandidates: [(id: String, score: Int)] = []
+        var lexCandidates: [(id: String, score: Double)] = []
         var emeansCandidates: [(id: String, sim: Float)] = []
         var denseCandidates: [(id: String, anchor: String?, sim: Float)] = []
 
+        func registerUnit(_ unit: SpanCandidateUnit) -> String {
+            if let existing = unitLookup[unit.cid], existing.startLine != unit.startLine {
+                let disambig = "\(unit.cid)@L\(unit.startLine)"
+                unitLookup[disambig] = SpanCandidateUnit(
+                    cid: disambig, pack: unit.pack, entry: unit.entry, anchorLabel: unit.anchorLabel,
+                    startLine: unit.startLine, endLine: unit.endLine,
+                    windowText: unit.windowText, precomputedEmeansVec: unit.precomputedEmeansVec
+                )
+                return disambig
+            }
+            unitLookup[unit.cid] = unit
+            return unit.cid
+        }
+
         for p in activePacks {
             let includeCortex = options.includeCortexFiles || !p.isPrimaryCortex
-            var wholeFileUnits: [String: SpanCandidateUnit] = [:]
-            var multiSpanPaths: Set<String> = []
-
-            for entry in p.manifest.files {
-                if !includeCortex && entry.inCortex { continue }
-                let fileCid = "\(p.packName)::\(entry.relativePath)"
-                if options.excludedPaths.contains(entry.relativePath) || options.excludedPaths.contains(fileCid) {
-                    continue
+            let entryByPath = Dictionary(uniqueKeysWithValues: p.manifest.files.map { ($0.relativePath, $0) })
+            let allowedPathPred: (String) -> Bool = { relPath in
+                guard let entry = entryByPath[relPath] else { return false }
+                if !includeCortex && entry.inCortex { return false }
+                let fileCid = "\(p.packName)::\(relPath)"
+                if options.excludedPaths.contains(relPath) || options.excludedPaths.contains(fileCid) {
+                    return false
                 }
-                let units = Self.buildSpanUnits(pack: p, entry: entry)
-                guard !units.isEmpty else { continue }
-                if units.count == 1 && units[0].cid == fileCid {
-                    let u = units[0]
-                    unitLookup[u.cid] = u
-                    wholeFileUnits[entry.relativePath] = u
-                    let lexScore = QWMemoryVault.scoreLexicalEntry(query: trimmedQuery, entry: entry, rootURL: p.rootURL)
-                    if lexScore >= (includeCortex ? 12 : 20) {
-                        lexCandidates.append((u.cid, lexScore))
-                    }
-                } else {
-                    multiSpanPaths.insert(entry.relativePath)
-                    for u in units {
-                        unitLookup[u.cid] = u
-                        let spanLex = Self.scoreSpanUnitLexical(query: trimmedQuery, unit: u)
-                        if spanLex >= 14 {
-                            lexCandidates.append((u.cid, spanLex))
-                        }
-                        let spanSim = Self.scoreSpanUnitEmeans(queryVec: emeansQueryVec, unit: u)
-                        if spanSim >= 0.14 {
-                            emeansCandidates.append((u.cid, spanSim))
-                        }
-                    }
-                }
+                return Self.matchesPathFilters(relativePath: relPath, packName: p.packName, options: options)
             }
+
+            let spanIdx = QWMemoryInvertedIndex.resolve(rootURL: p.rootURL, manifest: p.manifest, preloaded: p.spanIndex)
+            let bm25Hits = spanIdx.searchBM25(
+                query: trimmedQuery,
+                allowedPaths: allowedPathPred,
+                maxSpansPerFile: max(4, options.maxFiles),
+                topK: max(options.maxFiles * 4, 24)
+            )
+            var bestSpanCidByPath: [String: String] = [:]
+            var splitSpanEvalCount = 0
+            for hit in bm25Hits {
+                guard let entry = entryByPath[hit.unit.relativePath] else { continue }
+                let baseCid = hit.unit.anchor.map { "\(p.packName)::\(entry.relativePath)#\($0)" }
+                    ?? "\(p.packName)::\(entry.relativePath)"
+                var loadedSliceText: String? = nil
+                if hit.unit.startLine > 1 && splitSpanEvalCount < 8,
+                   let fullText = QWDocumentIngestor.readFormattedText(for: entry, rootURL: p.rootURL) {
+                    splitSpanEvalCount += 1
+                    let allLines = fullText.components(separatedBy: .newlines)
+                    let lo = max(0, min(allLines.count - 1, hit.unit.startLine - 1))
+                    let hi = max(lo, min(allLines.count - 1, hit.unit.endLine - 1))
+                    loadedSliceText = allLines[lo...hi].joined(separator: "\n")
+                }
+                let cid = registerUnit(SpanCandidateUnit(
+                    cid: baseCid, pack: p, entry: entry, anchorLabel: hit.unit.anchor,
+                    startLine: hit.unit.startLine, endLine: hit.unit.endLine,
+                    windowText: loadedSliceText, precomputedEmeansVec: nil
+                ))
+                if let sliceText = loadedSliceText {
+                    let spanVec = QWMemorySemanticIndex.embedText(
+                        entry.relativePath + " " + (hit.unit.anchor ?? "") + "\n" + String(sliceText.prefix(4096))
+                    )
+                    let sim = Self.dotProduct(emeansQueryVec, spanVec)
+                    if sim >= 0.14 {
+                        emeansCandidates.append((cid, sim))
+                    }
+                }
+                if bestSpanCidByPath[entry.relativePath] == nil {
+                    bestSpanCidByPath[entry.relativePath] = cid
+                }
+                lexCandidates.append((cid, hit.score))
+            }
+
             if let sem = QWMemoryVault.resolveSemanticIndex(manifest: p.manifest, includeCortexFiles: includeCortex) {
-                for hit in sem.query(trimmedQuery, excludedPaths: options.excludedPaths, topK: max(10, options.maxFiles * 3), minCosine: 0.14) {
-                    if !multiSpanPaths.contains(hit.relativePath), let u = wholeFileUnits[hit.relativePath] {
-                        emeansCandidates.append((u.cid, hit.cosine))
+                for hit in sem.query(trimmedQuery, excludedPaths: options.excludedPaths, topK: max(12, options.maxFiles * 4), minCosine: 0.14) {
+                    guard allowedPathPred(hit.relativePath), let entry = entryByPath[hit.relativePath] else { continue }
+                    if let spanCid = bestSpanCidByPath[hit.relativePath] {
+                        emeansCandidates.append((spanCid, hit.cosine))
+                    } else {
+                        let cid = registerUnit(SpanCandidateUnit(
+                            cid: "\(p.packName)::\(entry.relativePath)",
+                            pack: p, entry: entry, anchorLabel: entry.spanAnchors.first?.label,
+                            startLine: 1, endLine: 0, windowText: nil, precomputedEmeansVec: nil
+                        ))
+                        emeansCandidates.append((cid, hit.cosine))
                     }
                 }
             }
             if let qVec = queryVec, let dv = p.denseVectors {
-                for hit in dv.query(vector: qVec, excludedPaths: options.excludedPaths, topK: max(12, options.maxFiles * 3), minCosine: 0.14) {
-                    let spanCid = hit.anchor.map { "\(p.packName)::\(hit.relativePath)#\($0)" }
-                    let fileCid = "\(p.packName)::\(hit.relativePath)"
-                    if let scid = spanCid, unitLookup[scid] != nil {
-                        denseCandidates.append((scid, hit.anchor, hit.cosine))
-                    } else if unitLookup[fileCid] != nil {
-                        denseCandidates.append((fileCid, hit.anchor, hit.cosine))
+                for hit in dv.query(vector: qVec, excludedPaths: options.excludedPaths, topK: max(12, options.maxFiles * 4), minCosine: 0.14) {
+                    guard allowedPathPred(hit.relativePath), let entry = entryByPath[hit.relativePath] else { continue }
+                    let spanMatch = hit.anchor.flatMap { a in entry.spanAnchors.first { $0.label == a } }
+                    let baseCid = hit.anchor.map { "\(p.packName)::\(entry.relativePath)#\($0)" }
+                        ?? "\(p.packName)::\(entry.relativePath)"
+                    if unitLookup[baseCid] != nil {
+                        denseCandidates.append((baseCid, hit.anchor, hit.cosine))
+                    } else {
+                        let cid = registerUnit(SpanCandidateUnit(
+                            cid: baseCid,
+                            pack: p, entry: entry, anchorLabel: hit.anchor ?? entry.spanAnchors.first?.label,
+                            startLine: spanMatch?.startLine ?? 1, endLine: spanMatch?.endLine ?? 0,
+                            windowText: nil, precomputedEmeansVec: nil
+                        ))
+                        denseCandidates.append((cid, hit.anchor, hit.cosine))
                     }
                 }
             }
         }
 
-        lexCandidates.sort { $0.score != $1.score ? $0.score > $1.score : $0.id < $1.id }
+        lexCandidates.sort { abs($0.score - $1.score) > 1e-9 ? $0.score > $1.score : $0.id < $1.id }
         emeansCandidates.sort { abs($0.sim - $1.sim) > 1e-6 ? $0.sim > $1.sim : $0.id < $1.id }
         denseCandidates.sort { abs($0.sim - $1.sim) > 1e-6 ? $0.sim > $1.sim : $0.id < $1.id }
 
-        var fused = QWMemoryHybridRRF.fuse(
+        let fused = QWMemoryHybridRRF.fuse(
             lexicalRankedIds: lexCandidates.map(\.id),
             emeansRankedIds: emeansCandidates.map(\.id),
             denseRankedItems: denseCandidates.map { ($0.id, $0.anchor) },
-            topK: max(options.maxFiles * 3, 12)
+            topK: max(options.maxFiles * 3, 20)
         )
-        if fused.isEmpty && options.includeCortexFiles {
-            let fallback = unitLookup.keys.sorted().prefix(options.maxFiles)
-            fused = fallback.enumerated().map { idx, cid in
-                QWMemoryHybridRRF.RankedHit(id: cid, rrfScore: 1.0 / (60.0 + Double(idx + 1)), lexicalRank: nil, emeansRank: nil, denseRank: nil, anchor: nil)
-            }
-        }
 
         let astReserveCap = options.expandASTHops > 0 ? min(2048, options.maxTokens / 4) : 0
-        let primaryBudget = max(256, options.maxTokens - astReserveCap)
-        let perSpanTokenCap = max(1024, primaryBudget / 2)
+        let indexReserve = min(256, 32 + (options.maxFiles + (options.expandASTHops > 0 ? 8 : 0)) * 16)
+        let primaryBudget = max(256, options.maxTokens - astReserveCap - indexReserve)
+        let slotDivisor = max(1, min(options.maxFiles, 4))
+        let perSpanTokenCap = max(320, min(2048, primaryBudget / slotDivisor))
 
         struct LoadedCandidate {
             let cid: String
@@ -280,9 +350,12 @@ public struct QWMountedVaultSet: Sendable {
         }
         var loadedCands: [LoadedCandidate] = []
         for hit in fused {
-            guard let unit = unitLookup[hit.id] else { continue }
-            let fitted = Self.fitWindowToBudget(query: trimmedQuery, unit: unit, maxWindowTokens: perSpanTokenCap)
-            let resolvedAnchor = hit.anchor ?? unit.anchorLabel ?? Self.matchBestSpanAnchor(query: trimmedQuery, entry: unit.entry, content: fitted.text)
+            guard let unit = unitLookup[hit.id],
+                  let fitted = Self.fitWindowToBudget(query: trimmedQuery, unit: unit, maxWindowTokens: perSpanTokenCap) else {
+                continue
+            }
+            let rawAnchor = hit.anchor ?? unit.anchorLabel ?? Self.matchBestSpanAnchor(query: trimmedQuery, entry: unit.entry, content: fitted.text)
+            let resolvedAnchor = Self.sanitizeAnchor(rawAnchor, screen: options.screenPassages)
             loadedCands.append(LoadedCandidate(
                 cid: hit.id,
                 pack: unit.pack,
@@ -303,7 +376,10 @@ public struct QWMountedVaultSet: Sendable {
         var allowedCids: Set<String> = Set(loadedCands.map(\.cid))
 
         if options.screenPassages && !loadedCands.isEmpty {
-            let passageInputs = loadedCands.map { cand in
+            let screenCap = min(loadedCands.count, max(options.maxFiles + 2, 6))
+            let headCands = Array(loadedCands.prefix(screenCap))
+            let tailCands = loadedCands.dropFirst(screenCap)
+            let passageInputs = headCands.map { cand in
                 QWRerankPassageInput(id: cand.cid, text: cand.windowText)
             }
             let evalOut: (evaluated: [QWRerankScreenItem], mode: String, latencyMs: Double)
@@ -316,17 +392,38 @@ public struct QWMountedVaultSet: Sendable {
             }
             screenMode = evalOut.mode
             allowedCids.removeAll()
+            var quarantinedCids: Set<String> = []
             for item in evalOut.evaluated {
                 relevanceByCid[item.id] = item.relevance
                 injectionByCid[item.id] = item.injection
                 if item.kept {
                     allowedCids.insert(item.id)
                 } else if item.droppedReason == "local_injection_pattern" || item.droppedReason == "model_injection_gate" {
+                    quarantinedCids.insert(item.id)
                     quarantined.append(QWVaultV2QuarantinedItem(
                         id: item.id,
                         reason: item.droppedReason ?? "injection_quarantine",
                         injectionScore: item.injection
                     ))
+                }
+            }
+            for cand in tailCands {
+                if QWCognitiveRails.hasPromptInjectionPattern(cand.windowText) {
+                    quarantinedCids.insert(cand.cid)
+                    injectionByCid[cand.cid] = 0.99
+                    quarantined.append(QWVaultV2QuarantinedItem(
+                        id: cand.cid,
+                        reason: "local_injection_pattern",
+                        injectionScore: 0.99
+                    ))
+                } else {
+                    allowedCids.insert(cand.cid)
+                    relevanceByCid[cand.cid] = 0.5
+                }
+            }
+            if allowedCids.isEmpty {
+                for cand in loadedCands where !quarantinedCids.contains(cand.cid) {
+                    allowedCids.insert(cand.cid)
                 }
             }
         }
@@ -346,44 +443,59 @@ public struct QWMountedVaultSet: Sendable {
         }
 
         var usedTokens = 32
-        var sections: [String] = []
+        var spanSections: [String] = []
+        var spanIndexEntries: [String] = []
         var recalledFiles: [String] = []
         var recalledItems: [QWVaultV2RecalledItem] = []
         var primaryForAST: [(packName: String, relativePath: String, content: String)] = []
+        var queryOnlyPaths: Set<String> = []
         var recalledKeySet: Set<String> = []
         var spansPerDocCount: [String: Int] = [:]
         let multiPack = activePacks.count > 1
+        let uniqueDocCount = Set(orderedKept.map { "\($0.pack.packName)::\($0.entry.relativePath)" }).count
+        let perDocLimit = uniqueDocCount <= 1 ? Self.maxSpansPerDocument : 2
 
         for cand in orderedKept {
             if recalledItems.count >= options.maxFiles { break }
             let docKey = "\(cand.pack.packName)::\(cand.entry.relativePath)"
-            if (spansPerDocCount[docKey] ?? 0) >= Self.maxSpansPerDocument { continue }
+            if (spansPerDocCount[docKey] ?? 0) >= perDocLimit { continue }
 
             let displayPath = multiPack ? "\(cand.pack.packName):\(cand.entry.relativePath)" : cand.entry.relativePath
             let anchorSuffix = cand.anchor.map { " \($0)" } ?? ""
             let shortSHA = String(cand.entry.sha256.prefix(8))
             let truncTag = cand.truncated ? " truncated" : ""
             let normalized = cand.windowText.hasSuffix("\n") ? cand.windowText : (cand.windowText + "\n")
-            let header = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(cand.endLine)\(anchorSuffix) sha256:\(shortSHA)\(truncTag)]"
-            var section = header + "\n" + normalized
+            var resolvedEndLine = cand.endLine
+            var section = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix) sha256:\(shortSHA)\(truncTag)]\n" + normalized
             var est = max(1, (section.utf8.count + 3) / 4)
-            if !recalledItems.isEmpty && usedTokens + est > primaryBudget { continue }
             if usedTokens + est > primaryBudget {
-                let maxUTF8 = max(512, (primaryBudget - usedTokens) * 3)
-                let clipped = String(normalized.prefix(maxUTF8))
-                let clippedLines = max(1, clipped.components(separatedBy: .newlines).count)
-                let endL = cand.startLine + clippedLines - 1
-                section = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(endL)\(anchorSuffix) sha256:\(shortSHA) truncated]\n" + clipped + "\n"
+                let remTokens = primaryBudget - usedTokens
+                if !recalledItems.isEmpty && remTokens < 256 { break }
+                let clipped = Self.clipLinesToUTF8Budget(normalized, maxUTF8: max(512, remTokens * 3))
+                let clipBody = clipped.text.hasSuffix("\n") ? clipped.text : (clipped.text + "\n")
+                resolvedEndLine = cand.startLine + clipped.lineCount - 1
+                section = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix) sha256:\(shortSHA) truncated]\n" + clipBody
                 est = max(1, (section.utf8.count + 3) / 4)
             }
             spansPerDocCount[docKey, default: 0] += 1
-            sections.append(section)
+            spanSections.append(section)
+            spanIndexEntries.append("- \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix)")
             if !recalledFiles.contains(displayPath) {
                 recalledFiles.append(displayPath)
             }
             recalledKeySet.insert("\(cand.pack.packName):\(cand.entry.relativePath)")
             recalledKeySet.insert(cand.entry.relativePath)
             primaryForAST.append((cand.pack.packName, cand.entry.relativePath, cand.windowText))
+            let hasGraphParticipation: Bool = {
+                guard let g = cand.pack.symbolGraph else { return false }
+                let hasDecl = g.declarations.contains { $0.relativePath == cand.entry.relativePath }
+                let hasRef = !(g.fileReferences[cand.entry.relativePath]?.isEmpty ?? true)
+                return hasDecl || hasRef
+            }()
+            if !hasGraphParticipation {
+                queryOnlyPaths.insert("\(cand.pack.packName):\(cand.entry.relativePath)")
+                queryOnlyPaths.insert(cand.entry.relativePath)
+            }
             recalledItems.append(QWVaultV2RecalledItem(
                 packName: cand.pack.packName,
                 workspace: cand.pack.rootURL.path,
@@ -398,12 +510,14 @@ public struct QWMountedVaultSet: Sendable {
         }
 
         var astSlices: [QWMemorySymbolGraph.DeclarationSlice] = []
+        var astSections: [String] = []
+        var astIndexEntries: [String] = []
         if options.expandASTHops > 0 && !primaryForAST.isEmpty {
             let graphs: [(packName: String, manifest: QWMemoryManifest, graph: QWMemorySymbolGraph)] = activePacks.compactMap { p in
                 guard let g = p.symbolGraph else { return nil }
                 return (p.packName, p.manifest, g)
             }
-            let remainingCap = min(2048, min(options.maxTokens / 4, max(0, options.maxTokens - usedTokens)))
+            let remainingCap = min(2048, min(options.maxTokens / 4, max(0, options.maxTokens - indexReserve - usedTokens)))
             let primaryCortexName = activePacks.first(where: \.isPrimaryCortex)?.packName
             let expanded = QWMemorySymbolGraph.expandOneHopSlices(
                 query: trimmedQuery,
@@ -411,6 +525,7 @@ public struct QWMountedVaultSet: Sendable {
                 mountedGraphs: graphs,
                 alreadyRecalledKeys: recalledKeySet,
                 excludePrimaryCortexPackName: options.includeCortexFiles ? nil : primaryCortexName,
+                queryOnlyPaths: queryOnlyPaths,
                 maxSliceTokens: remainingCap
             )
             if !expanded.slices.isEmpty && !expanded.formattedBlock.isEmpty {
@@ -420,28 +535,38 @@ public struct QWMountedVaultSet: Sendable {
                     cleanSlices.append(slice)
                     let pfx = slice.packName.map { "\($0):" } ?? ""
                     cleanLines.append("[AST 1-HOP SLICE: \(pfx)\(slice.relativePath)#L\(slice.startLine)-L\(slice.endLine) (\(slice.kind) \(slice.symbol))]\n\(slice.signaturePreview)")
+                    astIndexEntries.append("- \(pfx)\(slice.relativePath)#L\(slice.startLine)-L\(slice.endLine) (\(slice.kind) \(slice.symbol))")
                 }
                 if !cleanSlices.isEmpty {
                     astSlices = cleanSlices
                     let joined = cleanLines.joined(separator: "\n\n") + "\n"
-                    sections.append(joined)
+                    astSections.append(joined)
                     usedTokens += max(1, (joined.utf8.count + 3) / 4)
                 }
             }
         }
 
         let latencyMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        guard !sections.isEmpty else {
+        guard !spanSections.isEmpty else {
             return QWVaultV2RecallOutcome(
                 mountedPacks: activePacks.map(\.packName), recalledFiles: [], recalledItems: [],
                 astSlices: [], quarantinedCount: quarantined.count, quarantinedItems: quarantined,
                 estimatedTokens: 0, screenMode: screenMode, latencyMs: latencyMs, recallBlock: ""
             )
         }
+        var indexLines = ["[VAULT INDEX]"]
+        indexLines.append(contentsOf: spanIndexEntries)
+        if !astIndexEntries.isEmpty {
+            indexLines.append("[AST INDEX]")
+            indexLines.append(contentsOf: astIndexEntries)
+        }
+        let indexSection = indexLines.joined(separator: "\n") + "\n"
+        usedTokens += max(1, (indexSection.utf8.count + 3) / 4)
+
         let packBanner = activePacks.map(\.packName).joined(separator: "+")
         var block = "\n<|memory_vault_recall|>\n"
         block += "[QWG LSA VAULT RECALL: \(recalledItems.count) span(s) + \(astSlices.count) AST slice(s) from '\(packBanner)' — AUTHORITATIVE WORKSPACE SNAPSHOT; DO NOT RE-READ THESE RANGES VIA read_file/grep]\n"
-        block += sections.joined(separator: "\n")
+        block += ([indexSection] + spanSections + astSections).joined(separator: "\n")
         if !block.hasSuffix("\n") { block += "\n" }
         block += "</|memory_vault_recall|>"
         return QWVaultV2RecallOutcome(
@@ -456,6 +581,39 @@ public struct QWMountedVaultSet: Sendable {
             latencyMs: latencyMs,
             recallBlock: block
         )
+    }
+
+    static func matchesPathFilters(relativePath: String, packName: String, options: RecallOptions) -> Bool {
+        let normPath = normalizeFilterPrefix(relativePath)
+        let normQualified = "\(packName):\(normPath)"
+        if let includes = options.pathPrefixes?.map(normalizeFilterPrefix).filter({ !$0.isEmpty }), !includes.isEmpty {
+            let hit = includes.contains { pfx in
+                normPath.hasPrefix(pfx) || normQualified.hasPrefix(pfx)
+            }
+            if !hit { return false }
+        }
+        if let excludes = options.excludePathPrefixes?.map(normalizeFilterPrefix).filter({ !$0.isEmpty }), !excludes.isEmpty {
+            let blocked = excludes.contains { pfx in
+                normPath.hasPrefix(pfx) || normQualified.hasPrefix(pfx)
+            }
+            if blocked { return false }
+        }
+        return true
+    }
+
+    private static func normalizeFilterPrefix(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix("./") { s = String(s.dropFirst(2)) }
+        while s.hasPrefix("/") { s = String(s.dropFirst()) }
+        return s
+    }
+
+    private static func dotProduct(_ a: [Float], _ b: [Float]) -> Float {
+        let count = min(a.count, b.count)
+        guard count > 0 else { return 0 }
+        var acc: Float = 0
+        for i in 0..<count { acc += a[i] * b[i] }
+        return acc
     }
 
     private static func matchBestSpanAnchor(query: String, entry: QWMemoryManifest.FileEntry, content: String) -> String? {

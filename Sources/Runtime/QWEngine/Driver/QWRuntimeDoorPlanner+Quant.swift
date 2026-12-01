@@ -254,7 +254,7 @@ extension QWRuntimeDoorPlanner {
             append(QWGemmAQ.decodeKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
             append(QWGemmAQ.decodeM4KernelName(bits: bits, group: group, isSHVQ: shvq))
             append(QWGemmAQ.siluPairKernelName(bits: bits, group: group, isSHVQ: shvq), clamped: true, singleRowAlso: true)
-            append(QWGemmAQ.f32V4KernelName(bits: bits, group: group, isSHVQ: shvq))
+            append(QWGemmAQ.f32V4KernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
             append(QWGemmAQ.f32BMKernelName(bits: bits, group: group, isSHVQ: shvq))
             if canSG {
                 append(QWGemmAQ.f32BM32KernelName(bits: bits, group: group, isSHVQ: shvq))
@@ -266,7 +266,7 @@ extension QWRuntimeDoorPlanner {
                 }
             }
             if hasHyperConnections {
-                append(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq))
+                append(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
                 append(QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group, isSHVQ: shvq))
                 append(QWGemmAQ.hcUpMixH32F32KernelName(bits: bits, group: group, isSHVQ: shvq))
                 append(QWGemmAQ.hcDownInjectF32KernelName(bits: bits, group: group, isSHVQ: shvq))
@@ -282,9 +282,9 @@ extension QWRuntimeDoorPlanner {
                 append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: false), clamped: true, singleRowAlso: true)
                 append(QWGemmAQ.moeGateUpF32R1KernelName(bits: bits, group: group, isSHVQ: shvq, hasSoftcap: true), singleRowAlso: true)
                 append(QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
-                append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: false), clamped: true)
-                append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: true))
-                append(QWGemm.compactDownKernelName(for: kind))
+                append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: false), clamped: true, singleRowAlso: true)
+                append(QWGemm.compactGateUpKernelName(for: kind, hasSoftcap: true), singleRowAlso: true)
+                append(QWGemm.compactDownKernelName(for: kind), singleRowAlso: true)
                 if canSG {
                     append(QWGemmAQ.moeNaxGemmKernelName(bits: bits, group: group, isSHVQ: shvq, useNAX: useNAX))
                     append(QWGemmAQ.moeNaxSplitF32KernelName(bits: bits, group: group, isSHVQ: shvq, useNAX: useNAX))
@@ -297,7 +297,7 @@ extension QWRuntimeDoorPlanner {
             append(QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: shvq)
             append(QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: shvq))
             append(QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: shvq))
-            append(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq))
+            append(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: shvq), singleRowAlso: true)
             append(QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group, isSHVQ: shvq))
         }
     }

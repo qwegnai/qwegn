@@ -1,21 +1,24 @@
 # .qwgignore — Exclusions for `qwg index` (.qwcache codebase memory packs).
 # Follows gitignore(5) syntax alongside .gitignore and .git/info/exclude.
 
-# Vendored third-party header templates and raw Metal shader sources
-# (Remove `Sources/QWMetal/` if indexing MSL shader bodies explicitly)
-Sources/QWMetal/
-
-# Auto-generated CLI options and hardcoded numeric lookup tables
-Sources/Apps/qwg/Generated/
+# Auto-generated numeric codebook/LUT tables (keep all .metal/.metalh kernels indexed)
+Sources/QWMetal/include/qw_shvq_routed_lut.metalh
+Sources/QWMetal/include/qw_shvq_sub2_routed_lut.metalh
+Sources/QWMetal/include/qw_shvq_tables.metalh
+Sources/QWMetal/include/qw_shvq_sub2_tables.metalh
 Sources/QWMetal/gdn/qwgdn_prefill_tables.h
 
-# Bundled static Web UI HTML/CSS/JS asset
-Sources/Apps/QWServer/Resources/
+# Auto-generated CLI options
+Sources/Apps/qwg/Generated/
 
-# Test fixtures, golden data blobs, and build/verification helper scripts
+# Test fixtures, golden data blobs, throwaway spikes, and generated inventories
 Tests/**/Fixtures/
 Tests/**/fixtures/
-Scripts/
+Scripts/spike/
+Scripts/oracle/golden/
+Scripts/bench/baselines.json
+Scripts/kernel_inventory.json
+Scripts/nax_kernels.json
 
 # Repository legal/governance boilerplate
 LICENSE

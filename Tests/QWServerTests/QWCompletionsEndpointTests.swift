@@ -16,106 +16,66 @@ private extension QWHttpServer {
     var testBoundPort: UInt16? { listener?.port?.rawValue }
 }
 
-private final class CompletionsMockBackend: QWModelBackend, @unchecked Sendable {
-    private let lock = NSLock()
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var supportsTokenConstraints: Bool { true }
-
-    private var _capturedRequests: [QWModelGenerationRequest] = []
-    var capturedRequests: [QWModelGenerationRequest] { lock.withLock { _capturedRequests } }
-
-    private let generator: @Sendable (QWModelGenerationRequest) throws -> (tokens: [Int], altToken: Int)
-
-    init(
+final class QWCompletionsEndpointTests: XCTestCase {
+    private func makeMockBackend(
         config: QWEngineLifecycleActor.Config,
         generator: @escaping @Sendable (QWModelGenerationRequest) throws -> (tokens: [Int], altToken: Int)
-    ) {
-        self.generator = generator
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: .qwen38_27b,
-            headStorage: "HQ4_G32_M5",
-            visionStatus: "none",
-            contextBudget: config.maxContext,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "none",
-            gdnPrefillMode: "sequential",
-            prefillScratchEviction: config.evictPrefillScratch,
-            prefillChunkRows: config.prefillChunkSize,
-            weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        lock.withLock { _capturedRequests.append(request) }
-        if request.maxNewTokens == 1, let c = request.constraint, let allowed = try c.allowedTokens(), let forced = allowed.first {
-            let candidates: [QWTokenLogprob.Candidate] = request.topLogprobsCount > 0
-                ? [QWTokenLogprob.Candidate(tokenId: forced, logprob: -0.25),
-                   QWTokenLogprob.Candidate(tokenId: forced == 65 ? 66 : 65, logprob: -1.75)]
-                : []
-            let entry = QWTokenLogprob(tokenId: forced, logprob: -0.25, topCandidates: candidates)
-            request.onTokenLogprob?(entry)
-            _ = onToken?(forced)
-            return QWModelCompletionMetrics(
-                tokens: [forced],
-                prefillSec: 0.001,
-                decodeSec: 0.001,
-                firstTokenSec: 0.001,
-                activeContextCapacity: parametersInfo.contextBudget,
-                tokenLogprobs: request.collectLogprobs ? [entry] : []
-            )
-        }
-
-        let plan = try generator(request)
-        var emitted: [Int] = []
-        var lps: [QWTokenLogprob] = []
-        for tok in plan.tokens {
-            if request.collectLogprobs {
-                let cands: [QWTokenLogprob.Candidate] = request.topLogprobsCount > 0
-                    ? [QWTokenLogprob.Candidate(tokenId: tok, logprob: -0.5),
-                       QWTokenLogprob.Candidate(tokenId: plan.altToken, logprob: -2.0)]
+    ) -> StubModelBackend {
+        StubModelBackend(config: config, onGenerate: { request, _, onToken, info in
+            if request.maxNewTokens == 1, let c = request.constraint,
+               let allowed = try c.allowedTokens(), let forced = allowed.first {
+                let candidates: [QWTokenLogprob.Candidate] = request.topLogprobsCount > 0
+                    ? [QWTokenLogprob.Candidate(tokenId: forced, logprob: -0.25),
+                       QWTokenLogprob.Candidate(tokenId: forced == 65 ? 66 : 65, logprob: -1.75)]
                     : []
-                let entry = QWTokenLogprob(tokenId: tok, logprob: -0.5, topCandidates: cands)
-                lps.append(entry)
+                let entry = QWTokenLogprob(tokenId: forced, logprob: -0.25, topCandidates: candidates)
                 request.onTokenLogprob?(entry)
+                _ = onToken?(forced)
+                return QWModelCompletionMetrics(
+                    tokens: [forced], prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
+                    activeContextCapacity: info.contextBudget,
+                    tokenLogprobs: request.collectLogprobs ? [entry] : []
+                )
             }
-            emitted.append(tok)
-            if let cont = onToken, !cont(tok) { break }
-        }
-        return QWModelCompletionMetrics(
-            tokens: emitted,
-            prefillSec: 0.001,
-            decodeSec: 0.001,
-            firstTokenSec: 0.001,
-            activeContextCapacity: parametersInfo.contextBudget,
-            tokenLogprobs: lps
-        )
+            let plan = try generator(request)
+            var emitted: [Int] = []
+            var lps: [QWTokenLogprob] = []
+            for tok in plan.tokens {
+                if request.collectLogprobs {
+                    let cands: [QWTokenLogprob.Candidate] = request.topLogprobsCount > 0
+                        ? [QWTokenLogprob.Candidate(tokenId: tok, logprob: -0.5),
+                           QWTokenLogprob.Candidate(tokenId: plan.altToken, logprob: -2.0)]
+                        : []
+                    let entry = QWTokenLogprob(tokenId: tok, logprob: -0.5, topCandidates: cands)
+                    lps.append(entry)
+                    request.onTokenLogprob?(entry)
+                }
+                emitted.append(tok)
+                if let cont = onToken, !cont(tok) { break }
+            }
+            return QWModelCompletionMetrics(
+                tokens: emitted, prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
+                activeContextCapacity: info.contextBudget, tokenLogprobs: lps
+            )
+        })
     }
 
-    func buildStandalonePrefixCache(
-        tokens: [Int], outputURL: URL, pinAsSharedBase: Bool,
-        onPrefillProgress: (@Sendable (Int, Int) -> Void)?
-    ) throws -> Int { 0 }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
-    func unmountSharedBasePrefixes() {}
-}
-
-final class QWCompletionsEndpointTests: XCTestCase {
+    private func makeNonFiniteBackend(
+        config: QWEngineLifecycleActor.Config, tokenId: Int
+    ) -> StubModelBackend {
+        StubModelBackend(config: config, onGenerate: { request, _, onToken, info in
+            let lp = QWTokenLogprob(
+                tokenId: tokenId, logprob: -.infinity,
+                topCandidates: [QWTokenLogprob.Candidate(tokenId: tokenId, logprob: .nan)]
+            )
+            request.onTokenLogprob?(lp)
+            _ = onToken?(tokenId)
+            return QWModelCompletionMetrics(
+                tokens: [tokenId], prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
+                activeContextCapacity: info.contextBudget, tokenLogprobs: [lp]
+            )
+        })
+    }
 
     override func tearDown() {
         QWTelemetryRegistry.shared.reset()
@@ -186,7 +146,7 @@ final class QWCompletionsEndpointTests: XCTestCase {
             enableThinking: false
         )
         let altTok = try tok.encode("z", addSpecialTokens: false)[0]
-        let backend = CompletionsMockBackend(config: config) { req in
+        let backend = makeMockBackend(config: config) { req in
             let text = (try? tok.decode(req.promptTokens, skipSpecialTokens: false)) ?? ""
             if text.contains("STOPME") {
                 return (try tok.encode("goodHALTbad", addSpecialTokens: false), altTok)
@@ -263,7 +223,7 @@ final class QWCompletionsEndpointTests: XCTestCase {
             enableThinking: false
         )
         let altTok = try tok.encode("Z", addSpecialTokens: false)[0]
-        let backend = CompletionsMockBackend(config: config) { _ in
+        let backend = makeMockBackend(config: config) { _ in
             (try tok.encode("XY", addSpecialTokens: false), altTok)
         }
         let actor = QWEngineLifecycleActor(
@@ -348,7 +308,7 @@ final class QWCompletionsEndpointTests: XCTestCase {
             port: 0,
             enableThinking: false
         )
-        let backend = CompletionsMockBackend(config: config) { _ in ([65], 66) }
+        let backend = makeMockBackend(config: config) { _ in ([65], 66) }
         let actor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),
@@ -438,7 +398,7 @@ final class QWCompletionsEndpointTests: XCTestCase {
             enableThinking: false
         )
         let emitId = try tok.encode("A", addSpecialTokens: false)[0]
-        let backend = CompletionsMockBackend(config: config) { _ in ([emitId], 66) }
+        let backend = makeMockBackend(config: config) { _ in ([emitId], 66) }
         let actor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),
@@ -517,7 +477,7 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let fbInfo = try await fallbackActor.handleTokenizerInfo()
         XCTAssertFalse(fbInfo.eosToken.isEmpty)
 
-        let nonFiniteBackend = CompletionsNonFiniteBackend(config: config, tokenId: emitId)
+        let nonFiniteBackend = makeNonFiniteBackend(config: config, tokenId: emitId)
         let nfActor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),
@@ -541,50 +501,4 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let lps = try XCTUnwrap(lpObj["token_logprobs"] as? [Double])
         XCTAssertEqual(lps.first ?? 0, -9999.0, accuracy: 1e-3)
     }
-}
-
-private final class CompletionsNonFiniteBackend: QWModelBackend, @unchecked Sendable {
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var supportsTokenConstraints: Bool { true }
-    let tokenId: Int
-
-    init(config: QWEngineLifecycleActor.Config, tokenId: Int) {
-        self.tokenId = tokenId
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath, modelName: config.modelName,
-            modelDescriptor: .qwen38_27b, headStorage: "HQ4_G32_M5", visionStatus: "none",
-            contextBudget: config.maxContext, kvMode: config.kvMode, mtpDrafts: 0, mtpBackend: "none",
-            gdnPrefillMode: "sequential", prefillScratchEviction: config.evictPrefillScratch,
-            prefillChunkRows: config.prefillChunkSize, weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest, config: QWEngineLifecycleActor.Config, onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        let lp = QWTokenLogprob(
-            tokenId: tokenId, logprob: -.infinity,
-            topCandidates: [QWTokenLogprob.Candidate(tokenId: tokenId, logprob: .nan)]
-        )
-        request.onTokenLogprob?(lp)
-        _ = onToken?(tokenId)
-        return QWModelCompletionMetrics(
-            tokens: [tokenId], prefillSec: 0.001, decodeSec: 0.001, firstTokenSec: 0.001,
-            activeContextCapacity: parametersInfo.contextBudget, tokenLogprobs: [lp]
-        )
-    }
-
-    func buildStandalonePrefixCache(
-        tokens: [Int], outputURL: URL, pinAsSharedBase: Bool, onPrefillProgress: (@Sendable (Int, Int) -> Void)?
-    ) throws -> Int { 0 }
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
-    func unmountSharedBasePrefixes() {}
 }

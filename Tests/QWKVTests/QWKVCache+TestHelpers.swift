@@ -89,11 +89,4 @@ extension QWKVCache {
             return planes
         }
     }
-
-    func makePrivatePrefix(tokenCount: Int, planes: [Data]) -> QWKVPrivatePrefix {
-        let total = planes.reduce(0) { $0 + $1.count }
-        return QWKVPrivatePrefix(
-            tokenCount: tokenCount, memoryBytes: total, mode: mode, cache: self, planes: planes
-        )
-    }
 }

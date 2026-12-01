@@ -39,6 +39,14 @@ final class QWCognitiveMCPAndEpisodicTests: XCTestCase {
         let hits = try store.recover(sessionId: "sess_alpha-1", query: "Metal 4 NAX prefill", limit: 2)
         XCTAssertFalse(hits.isEmpty)
         XCTAssertEqual(hits.first?.index, 0)
+
+        let manyTurns = (0..<120).map { i in
+            QWEpisodicTurn(index: i, role: "user", text: "Metal 4 prefill batch turn \(i)")
+        }
+        _ = try store.archive(sessionId: "sess_clamp", turns: manyTurns)
+        let clampedHits = try store.recover(sessionId: "sess_clamp", query: "Metal 4 prefill", limit: 999)
+        XCTAssertEqual(clampedHits.count, 100)
+        XCTAssertLessThanOrEqual(clampedHits.count, QWEpisodicTranscriptStore.maxRecoverLimit)
     }
 
     func testCognitiveHTTPEndpointsAndMCPCognitiveAndVaultTools() async throws {

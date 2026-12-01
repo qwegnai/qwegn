@@ -161,25 +161,22 @@ public final class QWHttpServer: @unchecked Sendable {
             case .ready:
                 let activePort = listener.port?.rawValue ?? self.port
                 self.logger.log(.info, "HTTP Server listening on http://\(trimmedHost):\(activePort)")
-                stateLock.lock()
-                let shouldSignal = !signaled
-                signaled = true
-                stateLock.unlock()
+                let shouldSignal = stateLock.withLock {
+                    let s = !signaled; signaled = true; return s
+                }
                 if shouldSignal { readySem.signal() }
             case .failed(let error):
                 self.logger.log(.error, "HTTP Server failed: \(error)")
-                stateLock.lock()
-                startupError = error
-                let shouldSignal = !signaled
-                signaled = true
-                stateLock.unlock()
+                let shouldSignal = stateLock.withLock {
+                    startupError = error
+                    let s = !signaled; signaled = true; return s
+                }
                 if shouldSignal { readySem.signal() }
             case .cancelled:
                 self.logger.log(.info, "HTTP Server cancelled.")
-                stateLock.lock()
-                let shouldSignal = !signaled
-                signaled = true
-                stateLock.unlock()
+                let shouldSignal = stateLock.withLock {
+                    let s = !signaled; signaled = true; return s
+                }
                 if shouldSignal { readySem.signal() }
             default:
                 break
@@ -192,9 +189,7 @@ public final class QWHttpServer: @unchecked Sendable {
 
         listener.start(queue: queue)
         _ = readySem.wait(timeout: .now() + 3.0)
-        stateLock.lock()
-        let err = startupError
-        stateLock.unlock()
+        let err = stateLock.withLock { startupError }
         if let err {
             listener.cancel()
             self.listener = nil
@@ -441,6 +436,12 @@ public final class QWHttpServer: @unchecked Sendable {
             guard let presented, QWHttpSecurity.constantTimeEquals(presented, expectedKey) else {
                 logger.log(.warn, "HTTP \(method) \(cleanPath) unauthorized | \(trace.logTag)")
                 sendSimpleResponse(connection, status: 401, body: "Unauthorized\n")
+                return
+            }
+        } else if QWHttpSecurity.isLoopbackHost(host) {
+            guard let hostHeader = headers["host"], QWHttpSecurity.isLoopbackHostHeader(hostHeader) else {
+                logger.log(.warn, "HTTP \(method) \(cleanPath) rejected invalid Host header | \(trace.logTag)")
+                sendSimpleResponse(connection, status: 403, body: "Forbidden: invalid Host header\n")
                 return
             }
         }

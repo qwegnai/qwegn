@@ -39,20 +39,6 @@ public enum QWScreenCaptureHelper {
     public static let permissionGuidance =
         "Screen Recording permission is not granted. Enable Qwegn (or your terminal) in System Settings -> Privacy & Security -> Screen & System Audio Recording."
 
-    private final class SyncBox<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var result: Result<T, Error>?
-        func store(_ value: Result<T, Error>) { lock.withLock { result = value } }
-        func take() throws -> T {
-            try lock.withLock {
-                guard let result else {
-                    throw QWScreenCaptureError.captureFailed("Screen capture task did not complete")
-                }
-                return try result.get()
-            }
-        }
-    }
-
     /// Captures the primary active display via `ScreenCaptureKit` when authorized by macOS TCC.
     public static func captureActiveDisplay(
         promptForPermissionIfNeeded: Bool = false,
@@ -123,7 +109,7 @@ public enum QWScreenCaptureHelper {
         maxDimension: Int = 1920
     ) throws -> (fileURL: URL, snapshot: QWScreenSnapshot) {
         let sem = DispatchSemaphore(value: 0)
-        let box = SyncBox<QWScreenSnapshot>()
+        let box = QWSyncResultBox<QWScreenSnapshot>()
         Task.detached(priority: .userInitiated) {
             do {
                 let snap = try await captureActiveDisplay(
@@ -137,7 +123,7 @@ public enum QWScreenCaptureHelper {
             sem.signal()
         }
         sem.wait()
-        let snap = try box.take()
+        let snap = try box.take(missingError: QWScreenCaptureError.captureFailed("Screen capture task did not complete"))
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("qwg-screen-\(UUID().uuidString).png")
         try snap.pngData.write(to: url, options: .atomic)

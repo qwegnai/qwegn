@@ -56,6 +56,50 @@ METAL_FUNC void qwg_moe_compact_gateup_f32_body(
     const float2 softcaps = float2(p.gateCap, p.upCap);
     if constexpr (!HAS_SOFTCAP) (void)softcaps;
 
+    if (QW_AQ_SINGLE_ROW) {
+        for (uint base = 0u; base < uint(cnt); ++base) {
+            const uint idx = uint(off) + base;
+            const uint tokId = uint(sortedTok[idx]);
+            const uint pairSlot = sortedOut ? idx : uint(sortedPairIdx[idx]);
+            float4 acc = float4(0.0f);
+            for (uint s = hl; rows != 0u && s < nSlices; s += 16u) {
+                const uint col = s << 5u;
+                typename Traits::WeightPtr gp = Traits::group_ptr(a0, s);
+                const uint byteInGroup = Traits::byte_in_group(s);
+                typename Traits::ActSlice a;
+                Traits::load_act_f32(x + size_t(tokId) * p.K + col, a);
+                acc.x += Traits::slice_dot(gp, byteInGroup, a, tgLut);
+                acc.y += Traits::slice_dot(gp + st1, byteInGroup, a, tgLut);
+                acc.z += Traits::slice_dot(gp + st2, byteInGroup, a, tgLut);
+                acc.w += Traits::slice_dot(gp + st3, byteInGroup, a, tgLut);
+            }
+            acc = qwg_simd_reduce_down<16u>(acc);
+            const float4 uAcc = simd_shuffle_down(acc, 16);
+            if (lane == 0u) {
+                const uint c = sgi * 4u;
+                if constexpr (HAS_SOFTCAP) {
+                    tgAct[c + 0u] = rows > 0u ? qwg_moe_softcap_swiglu_val(acc.x, uAcc.x, softcaps) : 0.0f;
+                    tgAct[c + 1u] = rows > 1u ? qwg_moe_softcap_swiglu_val(acc.y, uAcc.y, softcaps) : 0.0f;
+                    tgAct[c + 2u] = rows > 2u ? qwg_moe_softcap_swiglu_val(acc.z, uAcc.z, softcaps) : 0.0f;
+                    tgAct[c + 3u] = rows > 3u ? qwg_moe_softcap_swiglu_val(acc.w, uAcc.w, softcaps) : 0.0f;
+                } else {
+                    tgAct[c + 0u] = rows > 0u ? qwg_swiglu_mul(acc.x, uAcc.x) : 0.0f;
+                    tgAct[c + 1u] = rows > 1u ? qwg_swiglu_mul(acc.y, uAcc.y) : 0.0f;
+                    tgAct[c + 2u] = rows > 2u ? qwg_swiglu_mul(acc.z, uAcc.z) : 0.0f;
+                    tgAct[c + 3u] = rows > 3u ? qwg_swiglu_mul(acc.w, uAcc.w) : 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                const float act = (rBase + lane < I) ? tgAct[lane] : 0.0f;
+                const float v = applyFwht ? qwg_fwht32_lane_f32(act, lane) : act;
+                if (rBase + lane < I) actOut[size_t(pairSlot) * I + rBase + lane] = v;
+            }
+            if (base + 1u < uint(cnt)) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
     for (uint base = 0u; base < uint(cnt); base += 4u) {
         const uint mCount = min(4u, uint(cnt) - base);
         uint tokIds[4], pairSlots[4];
@@ -162,6 +206,17 @@ METAL_FUNC void qwg_moe_compact_down_f32_body(
     typename Traits::WeightPtr wSrc = isCold ? coldWBytes : wBytes;
     const uint nSlices = p.K >> 5u;
     const bool sortedOut = (p.flags & 2u) != 0u;
+
+    if (QW_AQ_SINGLE_ROW) {
+        for (uint base = 0u; base < uint(cnt); ++base) {
+            const uint idxA = uint(off) + base;
+            const uint slotA = sortedOut ? idxA : uint(sortedPairIdx[idxA]);
+            const float4 vx0 = qwg_moe_down_rows4_1x<Traits>(
+                wSrc, x + size_t(slotA) * p.K, wExp, r0, rowsLeft, p.N, p.K, nSlices, lane, tgLut);
+            if (lane == 0u) qwg_moe_write_route4(dnSlotOut, slotA, p.N, r0, rowsLeft, vx0);
+        }
+        return;
+    }
 
     for (uint pair = 0u; pair < uint(cnt); pair += 2u) {
         const uint idxA = uint(off) + pair;

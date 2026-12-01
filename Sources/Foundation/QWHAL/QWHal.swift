@@ -30,7 +30,7 @@ public struct QWDeviceCaps: Sendable {
     public let isSimulated: Bool
 
     public var isMetal4TensorCapable: Bool { familyApple10 || familyApple11 }
-    public var supportsMetal4Library: Bool { familyApple9 || familyApple10 || familyApple11 }
+    public var supportsMetal4Library: Bool { familyApple10 || familyApple11 }
     public var supportsSimdgroupMMA: Bool {
         familyApple7 || familyApple8 || familyApple9 || familyApple10 || familyApple11
     }
@@ -277,7 +277,6 @@ public final class QWHal: @unchecked Sendable {
 
     public var postFreezeMissCount: Int { psoState.withLock { $0.postFreezeMissCount } }
     public var postFreezeMissedKeys: [String] { psoState.withLock { $0.postFreezeMissedKeys } }
-    public var psoLockAcquisitions: Int { psoState.withLock { $0.lockCount } }
     public var psoMetrics: (compiled: Int, cached: Int, wallSeconds: Double) {
         psoState.withLock { ($0.psoCompiledCount, $0.psoCachedCount, $0.psoWallSeconds) }
     }

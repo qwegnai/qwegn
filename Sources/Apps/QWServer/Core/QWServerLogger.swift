@@ -80,7 +80,10 @@ public final class QWServerLogger: @unchecked Sendable {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [
             .posixPermissions: 0o700
         ])
-        let newFD = open(expanded, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        let newFD = open(expanded, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        if newFD >= 0 {
+            _ = fchmod(newFD, 0o600)
+        }
 
         stateLock.withLock { $0.configuredLogPath = expanded }
         let retired = fileSinkLock.withLock { state -> [Int32] in

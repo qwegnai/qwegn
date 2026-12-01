@@ -251,12 +251,4 @@ extension QWInkling2Runtime {
         let sidecarMH = supportsFullMH && QWLSAConfig.isTrainingFreeSidecarMethod(info.method)
         return (info.indexDim, sidecarMH)
     }
-
-    static func resolveLSAIndexDim(
-        packPath: String?,
-        descriptor: QWModelDescriptor,
-        lsaConfig: QWLSAConfig
-    ) -> Int {
-        resolveLSAAdmissionHint(packPath: packPath, descriptor: descriptor, lsaConfig: lsaConfig).indexDim
-    }
 }

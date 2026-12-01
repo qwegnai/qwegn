@@ -49,21 +49,6 @@ public struct QWKVSnap: Sendable {
     let pins: [(layer: Int, kind: QWKVKind, ids: [Int32])]
 }
 
-/// Cold-path immutable bytes. Adoption copies into private destination pages;
-/// it does not pin donor pages or require partial-page copy-on-write.
-public struct QWKVPrivatePrefix: Sendable {
-    public let tokenCount: Int
-    public let memoryBytes: Int
-    public let mode: QWKVMode
-    let cache: QWKVCache
-    let planes: [Data]
-
-    init(tokenCount: Int, memoryBytes: Int, mode: QWKVMode, cache: QWKVCache, planes: [Data]) {
-        self.tokenCount = tokenCount; self.memoryBytes = memoryBytes; self.mode = mode
-        self.cache = cache; self.planes = planes
-    }
-}
-
 /// Immutable view of written FP16 pages retained by the cache. The cache
 /// keeps the physical pages alive until this value is released or deinit.
 /// All ownership changes, including deinit on an arbitrary thread, enter the

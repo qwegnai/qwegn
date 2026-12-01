@@ -238,18 +238,14 @@ extension QWHttpServer {
             guard !rawRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw QWDecisionError.invalidQuestion("decision model load requires 'pack_path' or 'model'")
             }
-            let allowUnregistered = ProcessInfo.processInfo.environment["QWG_ALLOW_UNREGISTERED_MODEL_PATHS"] == "1"
             let settings = QWSettingsManager.shared.loadSettings()
             let ref = settings.resolveModelReference(rawRef, allowArbitraryFilesystemPaths: true)
             let resolvedPath = ref.packPath.isEmpty ? rawRef.expandingTildePath : ref.packPath
-            if !allowUnregistered {
-                let candURL = URL(fileURLWithPath: resolvedPath)
-                let inRegistered = QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: QWPaths.modelsDirectoryURL)
-                    || QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: QWPaths.hfHubCacheDirectoryURL)
-                guard inRegistered else {
-                    throw QWMetadataValidationError("Decision model pack must reside under ~/.qwg/models or HuggingFace cache")
-                }
-            }
+            try QWHttpSecurity.validateRegisteredPackPath(
+                resolvedPath,
+                allowedRoots: [QWPaths.modelsDirectoryURL, QWPaths.hfHubCacheDirectoryURL],
+                label: "Decision model pack"
+            )
             let unit = QWDecisionComputeUnit(rawValue: (req.computeUnit ?? settings.decisionComputeUnit).lowercased()) ?? .auto
             let loadVision = req.loadVision ?? settings.decisionLoadVision
             let status = try await actor.loadDecisionSidecar(

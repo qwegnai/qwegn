@@ -53,6 +53,79 @@ struct QWResolvedCliMemoryPack {
         )
     }
 
+    static func resolveVaultPackMount(at rawPath: String, isPrimaryCortex: Bool = false) -> QWMountedVaultSet.PackMount? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let rootURL = URL(fileURLWithPath: trimmed.expandingTildePath, isDirectory: true).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        let manifestURL = QWMemoryManifest.manifestURL(in: rootURL)
+        if FileManager.default.fileExists(atPath: manifestURL.path),
+           let manifest = try? QWMemoryManifest.load(from: rootURL) {
+            var graph = QWMemorySymbolGraph.load(from: rootURL)
+            if graph == nil,
+               let files = try? QWMemoryPack.discoverFiles(in: rootURL, includeTests: manifest.includeTests) {
+                let builtGraph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
+                if !builtGraph.declarations.isEmpty { graph = builtGraph }
+            }
+            return QWMountedVaultSet.PackMount(
+                rootURL: rootURL,
+                manifest: manifest,
+                isPrimaryCortex: isPrimaryCortex,
+                symbolGraph: graph
+            )
+        }
+        guard let files = try? QWMemoryPack.discoverFiles(in: rootURL, includeTests: false, includePDFs: true) else {
+            return nil
+        }
+        let packName = rootURL.lastPathComponent
+        let built = QWMemoryPack.buildEnvelope(
+            packName: packName,
+            rootPath: rootURL.path,
+            files: files,
+            maxTokens: QWMemoryVault.defaultCortexTokenBudget
+        )
+        let vaultEntries = built.fileEntries.map { entry in
+            QWMemoryManifest.FileEntry(
+                relativePath: entry.relativePath,
+                tier: entry.tier,
+                sha256: entry.sha256,
+                mtimeEpochSec: entry.mtimeEpochSec,
+                byteCount: entry.byteCount,
+                tokenOffset: -1,
+                tokenCount: entry.tokenCount,
+                inCortex: false,
+                symbols: entry.symbols,
+                sourceKind: entry.sourceKind,
+                spanAnchors: entry.spanAnchors
+            )
+        }
+        let contentsByPath = Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
+        let semIdx = vaultEntries.isEmpty ? nil : QWMemorySemanticIndex.build(
+            entries: vaultEntries,
+            rootPath: rootURL.path,
+            contentsByPath: contentsByPath
+        )
+        let manifest = QWMemoryManifest(
+            packName: packName,
+            rootPath: rootURL.path,
+            gitHeadSHA: QWMemoryPack.currentGitHeadSHA(in: rootURL),
+            files: vaultEntries,
+            caches: [],
+            semanticIndex: semIdx
+        )
+        let builtGraph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
+        let graph = builtGraph.declarations.isEmpty ? nil : builtGraph
+        return QWMountedVaultSet.PackMount(
+            rootURL: rootURL,
+            manifest: manifest,
+            isPrimaryCortex: isPrimaryCortex,
+            symbolGraph: graph
+        )
+    }
+
     func encodeDeltaTokens(
         chatTemplate: QWChatTemplate,
         tokenizer: QWTokenizer
@@ -86,6 +159,7 @@ struct QWResolvedCliMemoryPack {
 
 struct QWResolvedCliEngineConfig {
     let resolvedPack: String
+    public let canonicalModelName: String
     let location: QWModelLocation
     let runtimeAssets: QWModelRuntimeAssets
     let effectiveSettings: QWServerSettings
@@ -180,10 +254,11 @@ struct QWResolvedCliEngineConfig {
         let location = try QWModelLocation(url: URL(fileURLWithPath: resolvedPack), assetsOverride: nil)
         let runtimeAssets = try QWModelRuntimeAssets.load(packPath: resolvedPack, assetsOverride: location.assets)
         let modelName = QWModelRoot.canonicalModelName(for: URL(fileURLWithPath: resolvedPack))
+        let canonicalModelName = modelName.isEmpty ? settings.modelName : modelName
         var baseSettings = ignoreProfile ? QWServerSettings() : settings
         if ignoreProfile { baseSettings.modelAliases = settings.modelAliases }
         let effectivePair = QWSettingsManager.shared.effectiveSettings(
-            forModel: modelName.isEmpty ? baseSettings.modelName : modelName,
+            forModel: canonicalModelName.isEmpty ? baseSettings.modelName : canonicalModelName,
             packPath: resolvedPack,
             base: baseSettings,
             ignoreProfile: ignoreProfile
@@ -191,7 +266,7 @@ struct QWResolvedCliEngineConfig {
         let memoryPack = QWResolvedCliMemoryPack.resolve(
             explicitRepoPath: repoPath,
             disableMemoryPack: disableMemoryPack,
-            modelName: modelName.isEmpty ? settings.modelName : modelName,
+            modelName: canonicalModelName,
             geometryDigest: runtimeAssets.descriptor.geometryDigestV3Hex,
             preferredKVMode: knobs.kvMode
         )
@@ -288,6 +363,7 @@ struct QWResolvedCliEngineConfig {
         let resolvedCacheDirURL = knobs.cacheDir.map(\.canonicalFileURL) ?? QWCacheConfig.defaultCacheDirectory
         return QWResolvedCliEngineConfig(
             resolvedPack: resolvedPack,
+            canonicalModelName: canonicalModelName,
             location: location,
             runtimeAssets: runtimeAssets,
             effectiveSettings: effectivePair.settings,

@@ -468,7 +468,6 @@ kernel void qwg_gated_stage_h_g1_f16(
         uint  tid [[thread_index_in_threadgroup]],
         uint  sg  [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float sgRed[8];
     threadgroup float shProd[4096];
     const uint r = tg.x;
     const uint row = tg.y;
@@ -484,10 +483,11 @@ kernel void qwg_gated_stage_h_g1_f16(
         sq += xv * xv;
     }
     sq = qwg_simd_reduce_down<32u>(sq);
-    if (lane == 0u) sgRed[sg] = sq;
+    if (lane == 0u) shProd[sg] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sumSq = ((sgRed[0] + sgRed[1]) + (sgRed[2] + sgRed[3]))
-                      + ((sgRed[4] + sgRed[5]) + (sgRed[6] + sgRed[7]));
+    const float sumSq = ((shProd[0] + shProd[1]) + (shProd[2] + shProd[3]))
+                      + ((shProd[4] + shProd[5]) + (shProd[6] + shProd[7]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rstd = precise::divide(1.0f, precise::sqrt(precise::divide(sumSq, float(hidden)) + p.eps));
     device ushort* hRow = hScratch + (size_t)row * hidden;
     const size_t upRowOff = (size_t)r * hidden;

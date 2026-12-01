@@ -130,47 +130,4 @@ public enum FNNgram {
         }
         return rows
     }
-
-    /// Returns the `(ngram - 1) * headsPerNgram` row ids for the last token of `tokens` without allocating
-    /// full sequence shift arrays.
-    public static func lastIds(tokens: [Int64], ngram: Int, headsPerNgram: Int, eos: Int64,
-                               multipliers: [Int64], heads: HeadTable) -> [Int64] {
-        let nTok = tokens.count
-        let headCount = (ngram - 1) * headsPerNgram
-        return [Int64](unsafeUninitializedCapacity: headCount) { out, count in
-            withUnsafeTemporaryAllocation(of: Int64.self, capacity: ngram) { shifted in
-                shifted[0] = tokens[nTok - 1]
-                var hitEos = false
-                for s in 1..<ngram {
-                    let srcIdx = nTok - 1 - s
-                    if !hitEos && srcIdx >= 0 {
-                        let v = tokens[srcIdx]
-                        if v == eos {
-                            hitEos = true
-                            shifted[s] = eos
-                        } else {
-                            shifted[s] = v
-                        }
-                    } else {
-                        shifted[s] = eos
-                    }
-                }
-                for n in 2...ngram {
-                    var mixed = shifted[0] &* multipliers[0]
-                    for pos in 1..<n {
-                        mixed ^= shifted[pos] &* multipliers[pos]
-                    }
-                    let start = (n - 2) * headsPerNgram
-                    for head in start..<(start + headsPerNgram) {
-                        let size = Int64(heads.sizes[head])
-                        let offset = Int64(heads.offsets[head])
-                        var residue = mixed % size
-                        if residue < 0 { residue += size }
-                        out[head] = residue + offset
-                    }
-                }
-            }
-            count = headCount
-        }
-    }
 }

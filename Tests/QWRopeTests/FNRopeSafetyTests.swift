@@ -39,3 +39,48 @@ final class FNRopeSafetyTests: XCTestCase {
         XCTAssertTrue(headVec.allSatisfy(\.isFinite))
     }
 }
+
+private extension QWRopeCPU {
+    static func applyCPU(
+        _ v: inout [Float], rotaryDim: Int, base: Int, dim: Int,
+        cos c: [Float], sin s: [Float], row p: Int
+    ) throws {
+        let vecSum = base.addingReportingOverflow(dim)
+        guard rotaryDim > 0, rotaryDim % 2 == 0,
+              base >= 0, dim >= rotaryDim,
+              !vecSum.overflow, vecSum.partialValue <= v.count else {
+            throw QWRopeError.badShape("invalid vector bounds base=\(base) dim=\(dim) rotaryDim=\(rotaryDim)")
+        }
+        let availableRows = min(c.count, s.count) / rotaryDim
+        guard p >= 0, p < availableRows else {
+            throw QWRopeError.posBeyondTable(p, availableRows)
+        }
+        let half = rotaryDim / 2
+        let x = Array(v[base..<(base + rotaryDim)])
+        let rowBase = p * rotaryDim
+        for i in 0..<rotaryDim {
+            let rot = i < half ? -x[i + half] : x[i - half]
+            v[base + i] = x[i] * c[rowBase + i] + rot * s[rowBase + i]
+        }
+    }
+}
+
+private extension QWRopeTables {
+    func applyCPU(_ v: inout [Float], base: Int, dim: Int, row p: Int) throws {
+        guard p >= 0, p < rows else {
+            throw QWRopeError.posBeyondTable(p, rows)
+        }
+        guard base >= 0, dim >= width, !base.addingReportingOverflow(dim).overflow,
+              base + dim <= v.count else {
+            throw QWRopeError.badShape("invalid vector bounds base=\(base) dim=\(dim) width=\(width)")
+        }
+        let half = pairs
+        let x = Array(v[base..<(base + width)])
+        let rowBase = p * width
+        for i in 0..<width {
+            let pairIdx = i < half ? i : i - half
+            let rot = i < half ? -x[i + half] : x[i - half]
+            v[base + i] = x[i] * cosSin[rowBase + pairIdx] + rot * cosSin[rowBase + half + pairIdx]
+        }
+    }
+}

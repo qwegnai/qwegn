@@ -261,8 +261,12 @@ final class QWGemmAQBenchTests: XCTestCase {
     }
 
     func testEveryHQWidthF32V4AgainstTheIncumbent() throws {
-        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true",
-                          "Cold-cache GPU benchmark requires bare-metal Apple Silicon GPU")
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"
+                && Self.hal.caps.isMetal4TensorCapable
+                && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true",
+            "Cold-cache GPU benchmark requires QW_PERF_GATE=1 on bare-metal Apple Silicon GPU"
+        )
         let n = 4096, k = 4096
         let rounds = 5
         let hq4Bytes = n * (k / 32) * QWQuant.blockBytes

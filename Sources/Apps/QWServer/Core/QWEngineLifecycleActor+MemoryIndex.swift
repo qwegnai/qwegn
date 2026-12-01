@@ -380,9 +380,10 @@ extension QWEngineLifecycleActor {
         manifest.includeTests = includeTests
         manifest.files = built.fileEntries
         let vaultEntries = built.fileEntries.filter { !$0.inCortex }
+        let contentsByPath = Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
         manifest.semanticIndex = vaultEntries.isEmpty
             ? nil
-            : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path)
+            : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path, contentsByPath: contentsByPath)
         try await Self.buildAndSaveVaultV2Artifacts(
             rootURL: rootURL,
             discoveredFiles: files,

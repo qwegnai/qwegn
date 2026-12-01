@@ -57,7 +57,7 @@ extension SettingsView {
 
                 if selectedModelSupportsPLE {
                     Divider()
-                    tuningToggle("Stream PLE N-gram Table from SSD (Saves ~27.3 GiB GPU RAM)", id: "streamNgrams")
+                    tuningToggle("Stream PLE N-gram Table from SSD", id: "streamNgrams")
                     Text("Streams external ngram.bin via a 64 MiB L1 cache instead of wiring into Metal RAM. Auto-engages when context exceeds UMA headroom.")
                         .font(TelemetryTheme.ui(11))
                         .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))

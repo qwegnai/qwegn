@@ -525,7 +525,7 @@
               <div class="chat-composer-right">
                 <div class="chat-effort-control">
                   <label for="chat-param-effort" class="chat-effort-label">Effort</label>
-                  <select id="chat-param-effort" name="chat-param-effort" class="select select-sm chat-effort-select" aria-label="Reasoning effort" onchange="updateChatParam('reasoningEffort', this.value, 'string')"><option value="inherit">Default</option><option value="auto">Auto</option><option value="xhigh">Extra High</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
+                  <select id="chat-param-effort" name="chat-param-effort" class="select select-sm chat-effort-select" aria-label="Reasoning effort" onchange="updateChatParam('reasoningEffort', this.value, 'string')"><option value="inherit">Default</option><option value="auto">Auto</option><option value="off">Off</option><option value="xhigh">Extra High</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
                   <span id="chat-effort-advised" class="chat-effort-advised mono" hidden></span>
                   <button id="chat-effort-warn" type="button" class="chat-effort-warn-btn" interestfor="chat-effort-warn-tip" popovertarget="chat-effort-warn-tip" popovertargetaction="show" aria-label="Decision model must be loaded" aria-expanded="false" hidden>
                     <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13a.8.8 0 0 1-.7 1.2H2.5A.8.8 0 0 1 1.8 13L8 2.2Z"/><line x1="8" y1="6.2" x2="8" y2="9.4"/><circle cx="8" cy="11.7" r="0.6" fill="currentColor" stroke="none"/></svg>
@@ -592,13 +592,13 @@
             <button type="button" class="btn btn-sm" onclick="revealLogsInFinder()">Finder</button>
           </div>
         </div>
-        <div id="logs-filter-chips" class="chip-row" style="margin-bottom:10px;">
-          <button type="button" class="chip-btn is-active" data-log-filter="ALL" onclick="setLogFilter('ALL')">ALL</button>
-          <button type="button" class="chip-btn" data-log-filter="HTTP" onclick="setLogFilter('HTTP')">HTTP</button>
-          <button type="button" class="chip-btn" data-log-filter="INFO" onclick="setLogFilter('INFO')">INFO</button>
-          <button type="button" class="chip-btn" data-log-filter="WARN" onclick="setLogFilter('WARN')">WARN</button>
-          <button type="button" class="chip-btn" data-log-filter="ERROR" onclick="setLogFilter('ERROR')">ERROR</button>
-          <button type="button" class="chip-btn" data-log-filter="DEBUG" onclick="setLogFilter('DEBUG')">DEBUG</button>
+        <div id="logs-filter-chips" class="chip-row" role="group" aria-label="Filter log levels" style="margin-bottom:10px;">
+          <button type="button" class="chip-btn is-active" data-log-filter="ALL" aria-pressed="true" onclick="setLogFilter('ALL')">ALL</button>
+          <button type="button" class="chip-btn" data-log-filter="HTTP" aria-pressed="false" onclick="setLogFilter('HTTP')">HTTP</button>
+          <button type="button" class="chip-btn" data-log-filter="INFO" aria-pressed="false" onclick="setLogFilter('INFO')">INFO</button>
+          <button type="button" class="chip-btn" data-log-filter="WARN" aria-pressed="false" onclick="setLogFilter('WARN')">WARN</button>
+          <button type="button" class="chip-btn" data-log-filter="ERROR" aria-pressed="false" onclick="setLogFilter('ERROR')">ERROR</button>
+          <button type="button" class="chip-btn" data-log-filter="DEBUG" aria-pressed="false" onclick="setLogFilter('DEBUG')">DEBUG</button>
         </div>
         <div id="logs-scroll" class="log-stream-box"></div>
       </article>

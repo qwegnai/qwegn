@@ -470,9 +470,6 @@ public struct QWModelDescriptor: Sendable, Hashable {
         mtpLayers > 0 || capabilities.contains(.mtp)
     }
 
-    /// True when the model supports native speculative decoding (MTP layers/capability).
-    public var usesNativeSpeculative: Bool { supportsNativeMTP }
-
     /// True when routed experts can be streamed via DenseModule's cold-expert streamer.
     public var supportsExpertStreaming: Bool {
         guard (numExperts ?? 0) > 0, !usesMultiStreamHC, !hasPLE else { return false }

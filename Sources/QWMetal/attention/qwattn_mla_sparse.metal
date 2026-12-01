@@ -69,6 +69,8 @@ METAL_FUNC float qwg_mla_read_weight(device const char* blocks,
             device const char* gp = blocks + ((size_t)row * nGroups + (col / group)) * bytesPerGroup;
             return qwg_shvq_read_elem_t<false>(gp, bits, col % group);
         }
+    } else if (isIncumbent == 3u) {
+        return float(((device const half*)blocks)[(size_t)row * K + col]);
     } else {
         const uint nGroups = K / group;
         const uint bytesPerGroup = (group * bits) / 8u + 4u;

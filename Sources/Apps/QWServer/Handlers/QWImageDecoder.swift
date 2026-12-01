@@ -307,45 +307,7 @@ public enum QWImageDecoder {
         let allowRemoteImageURLs: Bool
     }
 
-    final class EncodedImageLRUCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let maxEntries = 8
-        private var order: [EncodedCacheKey] = []
-        private var entries: [EncodedCacheKey: (grid: QWVisionGrid, features: [Float])] = [:]
-
-        func get(_ key: EncodedCacheKey) -> (grid: QWVisionGrid, features: [Float])? {
-            lock.withLock {
-                guard let val = entries[key] else { return nil }
-                if let idx = order.firstIndex(of: key) {
-                    order.remove(at: idx)
-                    order.append(key)
-                }
-                return val
-            }
-        }
-
-        func put(_ key: EncodedCacheKey, value: (grid: QWVisionGrid, features: [Float])) {
-            lock.withLock {
-                if entries[key] != nil, let idx = order.firstIndex(of: key) {
-                    order.remove(at: idx)
-                } else if order.count >= maxEntries, let oldest = order.first {
-                    order.removeFirst()
-                    entries.removeValue(forKey: oldest)
-                }
-                order.append(key)
-                entries[key] = value
-            }
-        }
-
-        func clear() {
-            lock.withLock {
-                order.removeAll()
-                entries.removeAll()
-            }
-        }
-    }
-
-    static let encodedCache = EncodedImageLRUCache()
+    static let encodedCache = QWBoundedLRUCache<EncodedCacheKey, (grid: QWVisionGrid, features: [Float])>(maxEntries: 8)
 
     private static func cacheKey(
         urlOrDataUri: String,

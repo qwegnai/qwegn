@@ -20,11 +20,6 @@ public enum QWLinearWeight: @unchecked Sendable {
         }
     }
 
-    public var isQuant: Bool {
-        if case .quant = self { return true }
-        return false
-    }
-
     public var needsRotation: Bool {
         if case .quant(let v) = self { return v.containerKind.isRotated }
         return false

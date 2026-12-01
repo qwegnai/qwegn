@@ -28,24 +28,6 @@ PATTERNS = [
 COMMENT_STRIPPED_PATTERNS = [
     ('json["model_type"]', re.compile(r"""\bjson\s*\[\s*"model_type"\s*\]""")),
 ]
-# Temporary allowlist for pre-existing unowned legacy hits (flagged to @coordinator).
-LEGACY_EXACT_HITS = {
-    (
-        "Sources/Subsystems/QWMTP/DFlash/QWDFlashConfig.swift",
-        'json["model_type"]',
-        'if let mt = (json["model_type"] as? String)?.lowercased(),',
-    ),
-    (
-        "Sources/Runtime/QWEngine/Core/QWUnifiedEngine.swift",
-        "descriptor.family.rawValue",
-        "packPath: descriptor.family.rawValue,",
-    ),
-    (
-        "Sources/Apps/qwg/QwgReplHelpers.swift",
-        "descriptor.family.rawValue",
-        "modelName: runtimeAssets.descriptor.family.rawValue,",
-    ),
-}
 
 
 def _strip(src: str, strip_strings: bool) -> list[str]:

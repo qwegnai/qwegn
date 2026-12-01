@@ -103,8 +103,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     internal let psoDSASparseAttnNAXH32: (any MTLComputePipelineState)?
     internal let psoDSASparseAttnNAXH64: (any MTLComputePipelineState)?
     internal let psoSparseAttnNAXH32: (any MTLComputePipelineState)?
-    internal let psoSparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState)?
-    internal let psoDSASparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState)?
+    internal let psoSparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState, attendThreads: Int)?
+    internal let psoDSASparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState, attendThreads: Int)?
     public static let splitMaxRows = 15
     public let attnSplits: Int
     internal let partOScratch: QWTensorValue
@@ -460,10 +460,11 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
         self.attnSplits = (splitOK && self.kvLoraRank == 512) ? max(0, min(64, splits)) : 0
         let splitKind = naxOK ? "nax" : "mma"
+        let splitThreads = naxOK ? 128 : 256
         self.psoSparseAttnSplit = (!dsa && self.attnSplits > 1)
-            ? (try hal.pipeline("qwg_mla_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_sparse_attn_combine")) : nil
+            ? (try hal.pipeline("qwg_mla_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_sparse_attn_combine"), splitThreads) : nil
         self.psoDSASparseAttnSplit = (dsa && self.attnSplits > 1)
-            ? (try hal.pipeline("qwg_mla_dsa_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_dsa_sparse_attn_combine")) : nil
+            ? (try hal.pipeline("qwg_mla_dsa_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_dsa_sparse_attn_combine"), splitThreads) : nil
         self.psoProjUV = try hal.pipeline("qwg_mla_proj_uv")
         self.psoProjUVSub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_proj_uv_sub2") : nil
         self.psoProjUVMMA = try hal.pipeline("qwg_mla_proj_uv_mma")

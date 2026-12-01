@@ -147,6 +147,143 @@ public enum QWDocumentIngestor {
         return anchors
     }
 
+    /// Extracts format-agnostic structural spans (ATX headings when present, else natural blank/indent boundaries).
+    public static func extractStructuralSpans(
+        content: String,
+        targetLines: Int = 100,
+        minLinesForSplit: Int = 100,
+        maxSpanLines: Int = 140,
+        overlapLines: Int = 10
+    ) -> [QWMemoryManifest.SpanAnchor] {
+        let lines = content.components(separatedBy: .newlines)
+        guard !lines.isEmpty else { return [] }
+        let atx = extractMarkdownSpans(content: content)
+        let hasSubheadings = atx.contains { $0.label.hasPrefix("## ") || $0.label.hasPrefix("### ") }
+        let looksLikeHeadingDoc = !atx.isEmpty && (
+            hasSubheadings || atx.count <= max(4, lines.count / 12)
+        )
+        if looksLikeHeadingDoc {
+            var expanded: [QWMemoryManifest.SpanAnchor] = []
+            for span in atx {
+                let len = span.endLine - span.startLine + 1
+                if len <= maxSpanLines {
+                    expanded.append(span)
+                } else {
+                    let sub = splitRangeIntoStructuralBlocks(
+                        lines: lines,
+                        rangeStartLine: span.startLine,
+                        rangeEndLine: span.endLine,
+                        targetLines: targetLines,
+                        maxSpanLines: maxSpanLines,
+                        overlapLines: overlapLines,
+                        headingPrefix: span.label
+                    )
+                    expanded.append(contentsOf: sub)
+                }
+            }
+            return expanded
+        }
+        if lines.count <= minLinesForSplit && content.utf8.count <= 4096 {
+            return []
+        }
+        return splitRangeIntoStructuralBlocks(
+            lines: lines,
+            rangeStartLine: 1,
+            rangeEndLine: lines.count,
+            targetLines: targetLines,
+            maxSpanLines: maxSpanLines,
+            overlapLines: overlapLines,
+            headingPrefix: nil
+        )
+    }
+
+    private static func splitRangeIntoStructuralBlocks(
+        lines: [String],
+        rangeStartLine: Int,
+        rangeEndLine: Int,
+        targetLines: Int,
+        maxSpanLines: Int,
+        overlapLines: Int,
+        headingPrefix: String?
+    ) -> [QWMemoryManifest.SpanAnchor] {
+        let totalLo = max(0, rangeStartLine - 1)
+        let totalHi = min(lines.count - 1, rangeEndLine - 1)
+        guard totalLo <= totalHi else { return [] }
+        let spanCount = totalHi - totalLo + 1
+        if spanCount <= maxSpanLines && headingPrefix != nil {
+            return [QWMemoryManifest.SpanAnchor(label: headingPrefix!, startLine: rangeStartLine, endLine: rangeEndLine)]
+        }
+
+        var out: [QWMemoryManifest.SpanAnchor] = []
+        var cur = totalLo
+        let minWindow = max(40, min(65, targetLines - 25))
+        while cur <= totalHi {
+            let remaining = totalHi - cur + 1
+            if remaining <= maxSpanLines {
+                let label = spanLabel(lines: lines, lo: cur, hi: totalHi, prefix: headingPrefix)
+                out.append(QWMemoryManifest.SpanAnchor(label: label, startLine: cur + 1, endLine: totalHi + 1))
+                break
+            }
+            let searchLo = min(totalHi, cur + minWindow)
+            let searchHi = min(totalHi, cur + maxSpanLines - 1)
+            let ideal = min(totalHi, cur + targetLines - 1)
+            var bestBreak: Int? = nil
+            var bestScore = Int.min
+            var sawBlankBoundary = false
+
+            if searchLo <= searchHi {
+                for idx in searchLo...searchHi {
+                    let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if trimmed.isEmpty {
+                        sawBlankBoundary = true
+                        var score = 100 - abs(idx - ideal)
+                        if idx + 1 <= totalHi {
+                            let nextRaw = lines[idx + 1]
+                            let nextTrim = nextRaw.trimmingCharacters(in: .whitespaces)
+                            let nextIndent = nextRaw.prefix { $0 == " " || $0 == "\t" }.count
+                            let isComment = nextTrim.hasPrefix("//") || nextTrim.hasPrefix("/*") || nextTrim.hasPrefix("*") || nextTrim.hasPrefix("--")
+                            let hasStructPunct = nextTrim.contains(":") || nextTrim.contains("{") || nextTrim.contains("(")
+                                || nextTrim.contains("=") || nextTrim.contains("[") || nextTrim.hasPrefix("#")
+                            if !nextTrim.isEmpty && !isComment && nextIndent <= 4 && hasStructPunct {
+                                score += 60
+                            }
+                        }
+                        if score > bestScore {
+                            bestScore = score
+                            bestBreak = idx
+                        }
+                    }
+                }
+            }
+
+            let endIdx = bestBreak ?? ideal
+            let label = spanLabel(lines: lines, lo: cur, hi: endIdx, prefix: headingPrefix)
+            out.append(QWMemoryManifest.SpanAnchor(label: label, startLine: cur + 1, endLine: endIdx + 1))
+            if endIdx >= totalHi { break }
+            if sawBlankBoundary {
+                cur = endIdx + 1
+            } else {
+                cur = max(cur + 1, endIdx + 1 - max(0, min(overlapLines, (endIdx - cur) / 2)))
+            }
+        }
+        return out
+    }
+
+    private static func spanLabel(lines: [String], lo: Int, hi: Int, prefix: String?) -> String {
+        if let prefix, !prefix.isEmpty {
+            let shortPfx = prefix.count > 48 ? String(prefix.prefix(48)) : prefix
+            return "\(shortPfx) #L\(lo + 1)-L\(hi + 1)"
+        }
+        for i in lo...hi {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") || trimmed.hasPrefix("--") {
+                continue
+            }
+            return trimmed.count > 72 ? String(trimmed.prefix(72)) : trimmed
+        }
+        return "L\(lo + 1)-L\(hi + 1)"
+    }
+
     /// Reads formatted UTF-8 text for any manifest `FileEntry`, enforcing symlink containment inside `rootURL`.
     public static func readFormattedText(
         for entry: QWMemoryManifest.FileEntry,

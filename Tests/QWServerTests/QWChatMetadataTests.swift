@@ -12,75 +12,36 @@ import QWVision
 import XCTest
 @testable import QWServer
 
-private final class CapturingMetadataBackend: QWModelBackend, @unchecked Sendable {
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var capturedRequests: [QWModelGenerationRequest] = []
-    let stubTokens: [Int]
-    let stubBytes: Int
-
-    init(config: QWEngineLifecycleActor.Config, stubTokens: [Int], stubBytes: Int) {
-        self.stubTokens = stubTokens
-        self.stubBytes = stubBytes
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: .qwen38_27b,
-            headStorage: "HQ4_G32_M5",
-            visionStatus: "none",
-            contextBudget: config.maxContext,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "variational",
-            gdnPrefillMode: "chunked",
-            prefillScratchEviction: "auto",
-            prefillChunkRows: 512,
-            weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        capturedRequests.append(request)
-        return QWModelCompletionMetrics(
-            tokens: [1],
-            prefillSec: 0.01,
-            decodeSec: 0.01,
-            firstTokenSec: 0.01,
-            activeContextCapacity: config.maxContext,
-            cacheHitTokens: request.usePrefixCache ? stubTokens.count : 0,
-            cacheTier: request.usePrefixCache ? "warm_ram" : nil,
-            cacheActive: request.usePrefixCache,
-            warmCacheBytes: stubBytes,
-            ssdCacheBytes: 0
-        )
-    }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: stubBytes, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
-        )
-        return (stubTokens, stubBytes)
-    }
-
-    func unmountSharedBasePrefixes() {
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-        )
-    }
-}
-
 final class QWChatMetadataTests: XCTestCase {
+    private func makeMetadataBackend(
+        config: QWEngineLifecycleActor.Config, stubTokens: [Int], stubBytes: Int
+    ) -> StubModelBackend {
+        let box = LockedStateBox<StubModelBackend?>(nil)
+        let backend = StubModelBackend(
+            config: config,
+            onMountPrefixCache: { _ in
+                box.get()?.prefixCache = QWPrefixCacheState(
+                    isConfigured: true, warmBytes: stubBytes, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
+                )
+                return (stubTokens, stubBytes)
+            },
+            onUnmountPrefixCache: {
+                QWPrefixCacheState(isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0)
+            },
+            onGenerate: { request, cfg, _, _ in
+                QWModelCompletionMetrics(
+                    tokens: [1], prefillSec: 0.01, decodeSec: 0.01, firstTokenSec: 0.01,
+                    activeContextCapacity: cfg.maxContext,
+                    cacheHitTokens: request.usePrefixCache ? stubTokens.count : 0,
+                    cacheTier: request.usePrefixCache ? "warm_ram" : nil,
+                    cacheActive: request.usePrefixCache,
+                    warmCacheBytes: stubBytes, ssdCacheBytes: 0
+                )
+            }
+        )
+        box.set(backend)
+        return backend
+    }
     override func tearDown() {
         QWTelemetryRegistry.shared.reset()
         let reg = QWEngineTelemetryRegistry.shared
@@ -257,7 +218,7 @@ final class QWChatMetadataTests: XCTestCase {
             host: "127.0.0.1",
             port: 0
         )
-        let backend = CapturingMetadataBackend(config: config, stubTokens: stubTokens, stubBytes: 1_048_576)
+        let backend = makeMetadataBackend(config: config, stubTokens: stubTokens, stubBytes: 1_048_576)
         let actor = QWEngineLifecycleActor(
             config: config,
             logger: QWServerLogger(level: .none),

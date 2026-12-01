@@ -130,11 +130,6 @@ const BUILT_IN_SYSTEM_PRESETS = [
   }
 ];
 
-function getPresetById(presetId) {
-  const all = typeof getAllSystemPresets === "function" ? getAllSystemPresets() : BUILT_IN_SYSTEM_PRESETS;
-  return all.find((p) => p.id === presetId) || null;
-}
-
 /* Matches QWMemoryPack.discoverManifestRoot(inSystemPrompt:) path regex exactly. */
 function detectWorkspacePathInSystemPrompt(promptText) {
   if (typeof promptText !== "string" || !promptText) return "";

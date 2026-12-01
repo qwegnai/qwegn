@@ -311,35 +311,6 @@ public actor QWServerUpdateService {
     }
 
     private static func defaultInstallerLauncher(_ pkgURL: URL) async throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", "Installer", pkgURL.path]
-        return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            nonisolated(unsafe) var resumed = false
-            process.terminationHandler = { proc in
-                let shouldResume = lock.withLock {
-                    guard !resumed else { return false }
-                    resumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: proc.terminationStatus)
-                }
-            }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                let shouldResume = lock.withLock {
-                    guard !resumed else { return false }
-                    resumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        try await QWAsyncProcessRunner.run(executablePath: "/usr/bin/open", arguments: ["-a", "Installer", pkgURL.path])
     }
 }

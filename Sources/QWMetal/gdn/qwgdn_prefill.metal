@@ -136,17 +136,23 @@ kernel void qwg_gdn_prefill_solve(
     const uint qkCh = 2u * qCh;
 
     threadgroup float raw[2080u];              // packed triangle (nM strict, then diag)
+    threadgroup float tgGsum[64u], tgEg[64u], tgEGam[64u], tgBg[64u];
     // MTILDE (folded-decay, per-V-head): the fold lives in DEDICATED
     // storage — writing it back into `raw` is ILLEGAL: glog/beta are per
     // v-head (h = i·3 + hh), so lanes of the other two v-heads would read
-    float gsum[64];
-    float eg[64], eGam[64], bg[64], ucol[64], wcol[64];
-    for (uint r = 0u; r < Lc; r++) {
-        const float gl = glog[(t0 + r) * NVH + h];
-        gsum[r] = (r == 0u) ? gl : (gsum[r - 1u] + gl);
-        eg[r] = QW_EXP(gl);
-        bg[r] = betas[(t0 + r) * NVH + h];
-        eGam[r] = (r == 0u) ? eg[0] : (eGam[r - 1u] * eg[r]);
+    float ucol[64], wcol[64];
+    if (tid < Lc) {
+        const float gl = glog[(t0 + tid) * NVH + h];
+        tgGsum[tid] = gl;
+        tgEg[tid] = QW_EXP(gl);
+        tgBg[tid] = betas[(t0 + tid) * NVH + h];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        for (uint r = 0u; r < Lc; r++) {
+            if (r > 0u) tgGsum[r] = tgGsum[r - 1u] + tgGsum[r];
+            tgEGam[r] = (r == 0u) ? tgEg[0] : (tgEGam[r - 1u] * tgEg[r]);
+        }
     }
     const uint nM = Lc * (Lc - 1u) / 2u, nQ = nM + Lc;
     const uint diagBase = nM;                  // diagonal lives at raw[nM + r]
@@ -172,7 +178,7 @@ kernel void qwg_gdn_prefill_solve(
     // packed entry, same (r,c) table), then the chains are pure fma.
     for (uint p = tid; p < nM; p += 128u) {
         constant auto& entry = c_qwp_m[p];
-        raw[p] = raw[p] * QW_EXP(gsum[entry.r] - gsum[entry.c]);
+        raw[p] = raw[p] * QW_EXP(tgGsum[entry.r] - tgGsum[entry.c]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Fused U-sub & W-sub over M̃ triangle — pure-fma chains
@@ -185,11 +191,12 @@ kernel void qwg_gdn_prefill_solve(
             sw = fma(m_rc, wcol[c], sw);
         }
         float rhs = float(y[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + qkCh + i0]);
-        float U_r = bg[r] * (rhs - su);
+        const float bgr = tgBg[r];
+        float U_r = bgr * (rhs - su);
         ucol[r] = U_r;
         Ubuf[(uint64_t)(t0 + r) * NCOL + i0] = U_r;
 
-        float wh = fma(-bg[r], sw, bg[r] * eGam[r] * float(kbase[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + d]));
+        float wh = fma(-bgr, sw, bgr * tgEGam[r] * float(kbase[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + d]));
         wcol[r] = wh;
         Wbuf[(uint64_t)(t0 + r) * NCOL + i0] = wh;
     }
@@ -199,7 +206,7 @@ kernel void qwg_gdn_prefill_solve(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint p = tid; p < nM; p += 128u) {      // diagonal decay = 1 (untouched)
         constant auto& entry = c_qwp_m[p];
-        raw[p] = raw[p] * QW_EXP(gsum[entry.r] - gsum[entry.c]);
+        raw[p] = raw[p] * QW_EXP(tgGsum[entry.r] - tgGsum[entry.c]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Fused Fold A & Fold B over QKg triangle — pure-fma chains
@@ -214,7 +221,7 @@ kernel void qwg_gdn_prefill_solve(
         float diag = raw[diagBase + t];
         acc_a = fma(diag, ucol[t], acc_a);
         acc_b = fma(-diag, wcol[t], acc_b);
-        acc_b += eGam[t] * float(qbase[(uint64_t)(t0 + t) * QW_GDN_QKV_CH + d]);
+        acc_b += tgEGam[t] * float(qbase[(uint64_t)(t0 + t) * QW_GDN_QKV_CH + d]);
 
         Abuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_a;
         Bbuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_b;
@@ -223,131 +230,6 @@ kernel void qwg_gdn_prefill_solve(
     #undef STAGE_Q
 }
 
-// qwg_gdn_prefill_solve_nilpotent — Phase 1 Nilpotent Triangular Inversion.
-// Solves (I + L) U = B·V and (I + L) W = B·e^Γ·K by evaluating M_inv = (I + L)^(-1)
-// in threadgroup SRAM across subdiagonals in parallel, eliminating the scalar
-kernel void qwg_gdn_prefill_solve_nilpotent(
-        device const half* y      [[buffer(0)]],   // [T][10240] q̂|k̂|v
-        device const float* betas [[buffer(1)]],   // [T][48]
-        device const float* glog  [[buffer(2)]],   // [T][48]
-        device float* Ubuf        [[buffer(3)]],   // [T][48][128] f32
-        device float* Wbuf        [[buffer(4)]],
-        device float* Abuf        [[buffer(5)]],
-        device float* Bbuf        [[buffer(6)]],
-        constant uint& T          [[buffer(7)]],
-        constant uint& L          [[buffer(8)]],
-        uint3 tg [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]) {
-    const uint t0 = tg.x * L;
-    const uint Lc = min(L, T - t0);
-    const uint h  = tg.y;
-    const uint i  = h / QW_GDN_V_PER_QK;
-    const uint d  = tid;
-    const uint i0 = h * NH128 + d;
-    const uint qCh = QW_GDN_QK_HEADS * NH128;
-    const uint qkCh = 2u * qCh;
-
-    threadgroup float raw[2080u];              // packed triangle (nM strict, then diag)
-    threadgroup float Minv[2080u];             // packed strictly lower triangle of (I + L)^(-1)
-
-    float gsum[64];
-    float eg[64], eGam[64], bg[64], ucol[64], wcol[64];
-    for (uint r = 0u; r < Lc; r++) {
-        const float gl = glog[(t0 + r) * NVH + h];
-        gsum[r] = (r == 0u) ? gl : (gsum[r - 1u] + gl);
-        eg[r] = QW_EXP(gl);
-        bg[r] = betas[(t0 + r) * NVH + h];
-        eGam[r] = (r == 0u) ? eg[0] : (eGam[r - 1u] * eg[r]);
-    }
-    const uint nM = Lc * (Lc - 1u) / 2u, nQ = nM + Lc;
-    const uint diagBase = nM;
-    device const half* kbase = y + qCh + i * NH128;
-    device const half* qbase = y + i * NH128;
-
-    #define STAGE_M() do { for (uint p = tid; p < nM; p += 128u) { \
-            constant auto& entry = c_qwp_m[p]; \
-            raw[p] = qw_dot128(kbase + (uint64_t)(t0 + entry.r) * QW_GDN_QKV_CH, \
-                               kbase + (uint64_t)(t0 + entry.c) * QW_GDN_QKV_CH); } } while (0)
-    #define STAGE_Q() do { for (uint p = tid; p < nQ; p += 128u) { \
-            constant auto& entry = c_qwp_q[p]; \
-            raw[(entry.r > entry.c) ? (entry.r * (entry.r - 1u) / 2u + entry.c) : (diagBase + entry.r)] = qw_dot128(qbase + (uint64_t)(t0 + entry.r) * QW_GDN_QKV_CH, \
-                                        kbase + (uint64_t)(t0 + entry.c) * QW_GDN_QKV_CH); } } while (0)
-
-    STAGE_M();
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint p = tid; p < nM; p += 128u) {
-        constant auto& entry = c_qwp_m[p];
-        raw[p] = raw[p] * QW_EXP(gsum[entry.r] - gsum[entry.c]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Parallel Subdiagonal Inversion of strictly lower triangular matrix (I + L)
-    // L[r, c] = bg[r] * raw[r*(r-1)/2 + c] for r > c.
-    for (uint s = 1u; s < Lc; s++) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < Lc - s) {
-            const uint c = tid;
-            const uint r = c + s;
-            const uint prc = r * (r - 1u) / 2u + c;
-            float val = -bg[r] * raw[prc];
-            for (uint k = c + 1u; k < r; k++) {
-                const uint prk = r * (r - 1u) / 2u + k;
-                const uint pkc = k * (k - 1u) / 2u + c;
-                val = fma(-Minv[prk], bg[k] * raw[pkc], val);
-            }
-            Minv[prc] = val;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Dense parallel matrix-vector products (zero loop-carried dependency)
-    float RU[64], RW[64];
-    for (uint r = 0u; r < Lc; r++) {
-        float rhs = float(y[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + qkCh + i0]);
-        RU[r] = bg[r] * rhs;
-        RW[r] = bg[r] * eGam[r] * float(kbase[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + d]);
-    }
-    for (uint r = 0u; r < Lc; r++) {
-        float u = RU[r];
-        float w = RW[r];
-        for (uint c = 0u; c < r; c++) {
-            float minv_rc = Minv[r * (r - 1u) / 2u + c];
-            u = fma(minv_rc, RU[c], u);
-            w = fma(minv_rc, RW[c], w);
-        }
-        ucol[r] = u;
-        wcol[r] = w;
-        Ubuf[(uint64_t)(t0 + r) * NCOL + i0] = u;
-        Wbuf[(uint64_t)(t0 + r) * NCOL + i0] = w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    STAGE_Q();
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint p = tid; p < nM; p += 128u) {
-        constant auto& entry = c_qwp_m[p];
-        raw[p] = raw[p] * QW_EXP(gsum[entry.r] - gsum[entry.c]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = 0u; t < Lc; t++) {
-        float acc_a = 0.0f;
-        float acc_b = 0.0f;
-        for (uint c = t; c-- > 0u;) {
-            float qk_tc = raw[t * (t - 1u) / 2u + c];
-            acc_a = fma(qk_tc, ucol[c], acc_a);
-            acc_b = fma(-qk_tc, wcol[c], acc_b);
-        }
-        float diag = raw[diagBase + t];
-        acc_a = fma(diag, ucol[t], acc_a);
-        acc_b = fma(-diag, wcol[t], acc_b);
-        acc_b += eGam[t] * float(qbase[(uint64_t)(t0 + t) * QW_GDN_QKV_CH + d]);
-
-        Abuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_a;
-        Bbuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_b;
-    }
-    #undef STAGE_M
-    #undef STAGE_Q
-}
 
 // K2 — the sequential chunk-carry chain (grid: 48 heads × 8 v-bands of 16;
 // 128 lanes). One threadgroup per (head, band) keeps its state slab
@@ -717,17 +599,17 @@ kernel void qwg_gdn_prefill_regres(
         uint3 tg   [[threadgroup_position_in_grid]],
         uint  lane [[thread_index_in_simdgroup]],
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint lanesPerRow = 4u;
-    constexpr uint rowsPerSG = 8u;          // 32 / lanesPerRow
-    constexpr uint valuesPerLane = 32u;     // Dk(128) / lanesPerRow
+    constexpr uint lanesPerRow = 8u;
+    constexpr uint rowsPerSG = 4u;          // 32 / lanesPerRow
+    constexpr uint valuesPerLane = 16u;     // Dk(128) / lanesPerRow
 
     const uint h = tg.x;                              // v-head 0..V_HEADS-1
-    const uint rowGroup = tg.y * 4u + sg;             // 0..15 (4 tg.y blocks x 4 simdgroups/TG)
+    const uint rowGroup = tg.y * 4u + sg;             // 0..31 (8 tg.y blocks x 4 simdgroups/TG)
     const uint i = h / QW_GDN_V_PER_QK;               // key-head this v-head shares
     const uint qCh = QW_GDN_QK_HEADS * NH128;
     const uint qkCh = 2u * qCh;
     const uint laneInRow = lane & (lanesPerRow - 1u);
-    const uint rowInSG = lane >> 2u;                  // 0..7
+    const uint rowInSG = lane >> 3u;                  // 0..3
     const uint v = rowGroup * rowsPerSG + rowInSG;    // this lane's value row 0..127
     const uint kBase = laneInRow * valuesPerLane;     // first Dk index this lane owns
 
@@ -761,6 +643,7 @@ kernel void qwg_gdn_prefill_regres(
         float3 red = float3(kvP, upP, rhoP);
         red += simd_shuffle_xor(red, 1u);
         red += simd_shuffle_xor(red, 2u);
+        red += simd_shuffle_xor(red, 4u);
 
         const float vin = float(y[(uint64_t)t * QW_GDN_QKV_CH + qkCh + h * NH128 + v]);
         const float delta = (vin - red.x) * beta;

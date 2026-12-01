@@ -90,52 +90,85 @@ extension QWHttpServer {
             )
 
             final class StreamBlockState: @unchecked Sendable {
-                var openBlockType: String? = nil
-                var openBlockIndex: Int = -1
-                var nextBlockIndex: Int = 0
+                private let lock = NSLock()
+                private var openBlockType: String? = nil
+                private var openBlockIndex: Int = -1
+                private var nextBlockIndex: Int = 0
+
+                func takeCloseIndex() -> Int? {
+                    lock.withLock {
+                        guard openBlockType != nil else { return nil }
+                        openBlockType = nil
+                        return openBlockIndex
+                    }
+                }
+
+                func ensureOpen(type: String) -> (closedPreviousIndex: Int?, openedIndex: Int?, activeIndex: Int) {
+                    lock.withLock {
+                        if openBlockType == type {
+                            return (nil, nil, openBlockIndex)
+                        }
+                        let closed = openBlockType != nil ? openBlockIndex : nil
+                        let idx = nextBlockIndex
+                        nextBlockIndex += 1
+                        openBlockIndex = idx
+                        openBlockType = type
+                        return (closed, idx, idx)
+                    }
+                }
+
+                func allocateBlockIndex() -> Int {
+                    lock.withLock {
+                        let idx = nextBlockIndex
+                        nextBlockIndex += 1
+                        return idx
+                    }
+                }
+
+                var hasOpenedAnyBlock: Bool {
+                    lock.withLock { nextBlockIndex > 0 }
+                }
             }
             let blockState = StreamBlockState()
 
             func closeCurrentBlockIfOpen() {
-                guard blockState.openBlockType != nil else { return }
-                sendEvent("content_block_stop", ["type": "content_block_stop", "index": blockState.openBlockIndex])
-                blockState.openBlockType = nil
+                if let closedIdx = blockState.takeCloseIndex() {
+                    sendEvent("content_block_stop", ["type": "content_block_stop", "index": closedIdx])
+                }
             }
 
             func emitDelta(_ delta: QWChatStreamParser.Delta) {
                 switch delta {
                 case .reasoning(let text):
                     guard thinkingEnabled, !text.isEmpty else { return }
-                    if blockState.openBlockType != "thinking" {
-                        closeCurrentBlockIfOpen()
-                        let idx = blockState.nextBlockIndex
-                        blockState.nextBlockIndex += 1
-                        blockState.openBlockIndex = idx
-                        blockState.openBlockType = "thinking"
+                    let step = blockState.ensureOpen(type: "thinking")
+                    if let closedIdx = step.closedPreviousIndex {
+                        sendEvent("content_block_stop", ["type": "content_block_stop", "index": closedIdx])
+                    }
+                    if let newIdx = step.openedIndex {
                         sendEvent("content_block_start", [
-                            "type": "content_block_start", "index": idx,
+                            "type": "content_block_start", "index": newIdx,
                             "content_block": ["type": "thinking", "thinking": "", "signature": ""] as [String: Any],
                         ])
                     }
                     sendEvent("content_block_delta", [
-                        "type": "content_block_delta", "index": blockState.openBlockIndex,
+                        "type": "content_block_delta", "index": step.activeIndex,
                         "delta": ["type": "thinking_delta", "thinking": text] as [String: Any],
                     ])
                 case .content(let text):
                     guard !text.isEmpty else { return }
-                    if blockState.openBlockType != "text" {
-                        closeCurrentBlockIfOpen()
-                        let idx = blockState.nextBlockIndex
-                        blockState.nextBlockIndex += 1
-                        blockState.openBlockIndex = idx
-                        blockState.openBlockType = "text"
+                    let step = blockState.ensureOpen(type: "text")
+                    if let closedIdx = step.closedPreviousIndex {
+                        sendEvent("content_block_stop", ["type": "content_block_stop", "index": closedIdx])
+                    }
+                    if let newIdx = step.openedIndex {
                         sendEvent("content_block_start", [
-                            "type": "content_block_start", "index": idx,
+                            "type": "content_block_start", "index": newIdx,
                             "content_block": ["type": "text", "text": ""] as [String: Any],
                         ])
                     }
                     sendEvent("content_block_delta", [
-                        "type": "content_block_delta", "index": blockState.openBlockIndex,
+                        "type": "content_block_delta", "index": step.activeIndex,
                         "delta": ["type": "text_delta", "text": text] as [String: Any],
                     ])
                 }
@@ -211,8 +244,7 @@ extension QWHttpServer {
 
             if let calls = effectiveCalls {
                 for call in calls {
-                    let idx = blockState.nextBlockIndex
-                    blockState.nextBlockIndex += 1
+                    let idx = blockState.allocateBlockIndex()
                     sendEvent("content_block_start", [
                         "type": "content_block_start", "index": idx,
                         "content_block": [
@@ -226,7 +258,7 @@ extension QWHttpServer {
                     ])
                     sendEvent("content_block_stop", ["type": "content_block_stop", "index": idx])
                 }
-            } else if blockState.nextBlockIndex == 0 {
+            } else if !blockState.hasOpenedAnyBlock {
                 sendEvent("content_block_start", [
                     "type": "content_block_start", "index": 0,
                     "content_block": ["type": "text", "text": ""] as [String: Any],

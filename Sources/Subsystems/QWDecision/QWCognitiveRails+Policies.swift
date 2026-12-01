@@ -407,7 +407,7 @@ extension QWCognitiveRails {
         )
     }
 
-    // 5. Iterative RAG search sufficiency (packed sufficiency + conflict + candidate query dedup).
+    // 5. Iterative RAG search sufficiency (binary noul sufficiency + conflict + candidate query dedup).
     public func evaluateSearchSufficiency(
         query: String,
         passages: [String],
@@ -416,6 +416,7 @@ extension QWCognitiveRails {
         confidenceRail: Double = 0.70
     ) async -> QWSearchSufficiencyResult {
         let t0 = CFAbsoluteTimeGetCurrent()
+        let rail = confidenceRail.isFinite ? min(0.99, max(0.50, confidenceRail)) : 0.70
         let seen = Set(priorQueries.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         var deduped: [String] = []
         var localSeen = Set<String>()
@@ -440,38 +441,40 @@ extension QWCognitiveRails {
             questions: [
                 QWDecisionQuestion(
                     name: "sufficiency",
-                    kind: .choice,
-                    instructions: "Is the retrieved evidence sufficient to answer accurately?",
-                    criteria: [
-                        QWDecisionCriterion(key: "answer"),
-                        QWDecisionCriterion(key: "search_more"),
-                        QWDecisionCriterion(key: "propose_queries"),
-                        QWDecisionCriterion(key: "unknown"),
-                    ]
+                    kind: .noul,
+                    instructions: "Do the retrieved passages contain enough concrete evidence to answer the query accurately without further searches?"
                 ),
                 QWDecisionQuestion(
                     name: "conflict",
                     kind: .noul,
                     instructions: "Do the retrieved passages contradict one another?"
                 ),
-            ]
+            ],
+            truncation: .autoState
         )
-        guard let resp = try? await decideFn(req) else {
+        guard let resp = try? await decideFn(req),
+              let suffAns = resp.answers.first(where: { $0.name == "sufficiency" }),
+              (suffAns.noul != nil || suffAns.probs.contains(where: { $0.key.lowercased() == "yes" })) else {
             return QWSearchSufficiencyResult(
                 action: .unknown, confidence: 0.0, conflictDetected: false, proposedQueries: deduped,
                 latencyMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             )
         }
-        let suffAns = resp.answers.first(where: { $0.name == "sufficiency" })
-        let confAns = resp.answers.first(where: { $0.name == "conflict" })
-        let conf = suffAns?.confidence ?? 0.0
-        var action = QWSearchSufficiencyAction(rawValue: (suffAns?.choice ?? "unknown").lowercased()) ?? .unknown
-        let conflict = Self.yesProbability(confAns, fallbackBool: confAns?.noul ?? false) >= 0.50
-        if action == .answer && (conf < confidenceRail || conflict) {
-            action = deduped.isEmpty ? .searchMore : .proposeQueries
+        let rawYes = Self.yesProbability(suffAns, fallbackBool: suffAns.noul ?? false)
+        guard rawYes.isFinite else {
+            return QWSearchSufficiencyResult(
+                action: .unknown, confidence: 0.0, conflictDetected: false, proposedQueries: deduped,
+                latencyMs: (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            )
         }
+        let yesProb = min(1.0, max(0.0, rawYes))
+        let confAns = resp.answers.first(where: { $0.name == "conflict" })
+        let conflict = Self.yesProbability(confAns, fallbackBool: confAns?.noul ?? false) >= 0.50
+        let action: QWSearchSufficiencyAction = (yesProb >= rail && !conflict)
+            ? .answer
+            : (deduped.isEmpty ? .searchMore : .proposeQueries)
         return QWSearchSufficiencyResult(
-            action: action, confidence: conf, conflictDetected: conflict, proposedQueries: deduped,
+            action: action, confidence: yesProb, conflictDetected: conflict, proposedQueries: deduped,
             latencyMs: max(resp.usage.latencyMs, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
         )
     }

@@ -147,7 +147,8 @@ final class QWDriverDeepeningTests: XCTestCase {
         admission.releaseRequest(permit)
 
         let coord = QWSpeculativeSessionCoordinator()
-        coord.addMTPStats(proposals: 5, accepted: 3)
+        coord.mtpDraftProposals = 5
+        coord.mtpDraftAccepted = 3
         XCTAssertEqual(coord.mtpDraftProposals, 5)
         XCTAssertEqual(coord.mtpDraftAccepted, 3)
 

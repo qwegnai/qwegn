@@ -104,10 +104,6 @@ enum QWDecisionWeightLoader {
         return (probed.usesRotated, probed.containers, pack)
     }
 
-    static func probeRotatedBasis(root: QWModelRoot, descriptor: QWModelDescriptor) throws -> Bool {
-        try probeQuantProfile(root: root, descriptor: descriptor).usesRotated
-    }
-
     static func load(
         root: QWModelRoot,
         descriptor: QWModelDescriptor,
@@ -497,7 +493,7 @@ enum QWDecisionWeightLoader {
             } else {
                 let f32 = try pack.dequantQ4g(name)
                 let bf16Dst = dst.assumingMemoryBound(to: UInt16.self)
-                for i in 0..<min(count, f32.count) { bf16Dst[i] = f32ToBF16(f32[i]) }
+                for i in 0..<min(count, f32.count) { bf16Dst[i] = QWQuant.f32ToBF16Bits(f32[i]) }
             }
         }
         return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: QWTensorShape([rows, cols], .bf16))
@@ -558,10 +554,10 @@ enum QWDecisionWeightLoader {
         let out = dst.assumingMemoryBound(to: UInt16.self)
         if low == "f32" && expectedSrcBytes >= count * 4 {
             let fp = src.assumingMemoryBound(to: Float.self)
-            for i in 0..<count { out[i] = f32ToBF16(fp[i]) }
+            for i in 0..<count { out[i] = QWQuant.f32ToBF16Bits(fp[i]) }
         } else if low == "f16" && expectedSrcBytes >= count * 2 {
             let hp = src.assumingMemoryBound(to: Float16.self)
-            for i in 0..<count { out[i] = f32ToBF16(Float(hp[i])) }
+            for i in 0..<count { out[i] = QWQuant.f32ToBF16Bits(Float(hp[i])) }
         } else if expectedSrcBytes >= count * 2 {
             dst.copyMemory(from: src, byteCount: count * 2)
         }
@@ -580,14 +576,6 @@ enum QWDecisionWeightLoader {
             let bp = src.assumingMemoryBound(to: UInt16.self)
             for i in 0..<count { dst[i] = Float16(Float(bitPattern: UInt32(bp[i]) << 16)) }
         }
-    }
-
-    @inline(__always)
-    private static func f32ToBF16(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
     }
 
     static func isVisionOrMediaTensorName(_ name: String) -> Bool {

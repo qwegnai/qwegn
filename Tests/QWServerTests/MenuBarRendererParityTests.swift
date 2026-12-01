@@ -162,7 +162,9 @@ final class MenuBarRendererParityTests: XCTestCase {
     /// a server 500 into a green "Active". The check has to be in the
     /// load and the unload themselves, and it has to *show* the failure.
     func testLoadAndUnloadCheckTheStatus() throws {
-        let source = try Self.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let base = try Self.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let proc = (try? Self.read("\(menuBarDirectory)/TelemetryObservable+Process.swift")) ?? ""
+        let source = proc.isEmpty ? base : (base + "\n" + proc)
         for function in ["unloadModel", "reloadModel"] {
             let body = try XCTUnwrap(Self.body(of: function, in: source),
                                       "\(function) is not in the source")

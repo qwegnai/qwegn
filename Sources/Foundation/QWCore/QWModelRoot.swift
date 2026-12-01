@@ -24,6 +24,7 @@ public enum QWWeightSourcePreference: String, Sendable, CaseIterable, Codable {
 
 public enum QWModelRootError: Error, Equatable {
     case missingConfig(String)
+    case missingPath(String)
 }
 
 /// Resolves a model root — a directory *or* a weight file — into its weight
@@ -62,6 +63,19 @@ public struct QWModelRoot: Sendable {
             let legacyConfig = assets.appendingPathComponent("config.json")
             self.configURL = fm.fileExists(atPath: legacyConfig.path) ? legacyConfig : nil
         }
+    }
+
+    /// Resolves a model root that must already exist on disk, preventing parent-directory fallback.
+    public static func existing(
+        url: URL,
+        preference: QWWeightSourcePreference = .auto,
+        fileManager fm: FileManager = .default
+    ) throws -> QWModelRoot {
+        let resolvedURL = Self.resolveSnapshotDirectory(url, fileManager: fm)
+        guard fm.fileExists(atPath: resolvedURL.path) else {
+            throw QWModelRootError.missingPath(url.path)
+        }
+        return QWModelRoot(url: resolvedURL, preference: preference)
     }
 
     /// Resolves a HuggingFace cache repo directory (`models--<org>--<repo>`) or

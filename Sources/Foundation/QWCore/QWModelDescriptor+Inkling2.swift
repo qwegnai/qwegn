@@ -495,12 +495,4 @@ extension QWModelDescriptor {
         let m = ink.expertModesCount(numLayers: d.numLayers)
         f.append("ink2=\(ink.unpaddedVocabSize),\(ink.dRel),\(ink.relExtent),\(ink.sconvKernelSize),\(ink.layersPerAttnResBlock),\(ink.loopGateRank),\(m.nvfp4),\(m.mxfp8),\(m.bf16),\(ink.dspark?.blockSize ?? 0)")
     }
-
-    internal func inkling2SpecialTokens(stops: [Int]) -> QWModelSpecialTokens {
-        QWModelSpecialTokens(
-            eosTokenId: eosTokenId,
-            extraStopTokenIds: stops,
-            usesChatTemplateIds: false
-        )
-    }
 }

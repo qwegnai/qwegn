@@ -158,3 +158,9 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         XCTAssertEqual(observedOutsideLock, ["a", "c", "b"])
     }
 }
+
+private extension QWSlotPinnedLRUStore {
+    func isProtectedLastKey(_ key: Key, excludingSlot: Int? = nil) -> Bool {
+        lock.withLock { isProtectedLastKeyLocked(key, excludingSlot: excludingSlot) }
+    }
+}

@@ -162,7 +162,7 @@ extension QWHCAAttnOperator {
         partMLScratch.bind(enc, index: 7)
         enc.setBytes(&attP, length: MemoryLayout<AttnParams>.stride, index: 8)
         let hgPerTG = useNAX ? 32 : 16
-        let tgThreads = useNAX ? 256 : 128
+        let tgThreads = 256
         let gridSize = useNAXPrefill
             ? MTLSize(width: (qHeads + hgPerTG - 1) / hgPerTG, height: rows, depth: 1)
             : MTLSize(width: rows, height: (qHeads + hgPerTG - 1) / hgPerTG, depth: nSplit)

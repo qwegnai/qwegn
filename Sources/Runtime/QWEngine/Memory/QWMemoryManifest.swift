@@ -157,6 +157,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
     public var denseVectorFile: String?
     public var denseVectorDim: Int?
     public var symbolGraphFile: String?
+    public var spanIndexFile: String?
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
@@ -170,7 +171,8 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         semanticIndex: QWMemorySemanticIndex? = nil,
         denseVectorFile: String? = nil,
         denseVectorDim: Int? = nil,
-        symbolGraphFile: String? = nil
+        symbolGraphFile: String? = nil,
+        spanIndexFile: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.packName = packName
@@ -184,6 +186,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         self.denseVectorFile = denseVectorFile
         self.denseVectorDim = denseVectorDim
         self.symbolGraphFile = symbolGraphFile
+        self.spanIndexFile = spanIndexFile
     }
 
     public static func qwgDirectoryURL(in rootURL: URL) -> URL {
@@ -199,6 +202,10 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
     }
 
     public static func symbolGraphURL(in rootURL: URL, fileName: String = "symbol_graph.json") -> URL {
+        qwgDirectoryURL(in: rootURL).appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    public static func spanIndexURL(in rootURL: URL, fileName: String = "span_index.qidx") -> URL {
         qwgDirectoryURL(in: rootURL).appendingPathComponent(fileName, isDirectory: false)
     }
 

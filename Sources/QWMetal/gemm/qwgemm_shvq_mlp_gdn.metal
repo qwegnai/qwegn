@@ -4,7 +4,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #define QW_SHVQ_ROUTED_DIRECT_LUT 1
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq_23.metalh"
 #include "include/qw_geometry_constants.metalh"
 using namespace metal;
 
@@ -22,28 +22,57 @@ static inline QWSHVQSiluPair qwg_shvq_silu_pair_rows4(device const char* blocks,
     constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
     const uint rowBytes = (K / uint(GROUP)) * groupBytes;
     device const char* g0 = blocks + (size_t)r0 * rowBytes;
-    device const char* g1 = (r0 + 1u < I) ? (g0 + rowBytes) : g0;
-    device const char* g2 = (r0 + 2u < I) ? (g0 + 2u * rowBytes) : g0;
-    device const char* g3 = (r0 + 3u < I) ? (g0 + 3u * rowBytes) : g0;
     device const char* u0 = blocks + (size_t)(I + r0) * rowBytes;
-    device const char* u1 = (r0 + 1u < I) ? (u0 + rowBytes) : u0;
-    device const char* u2 = (r0 + 2u < I) ? (u0 + 2u * rowBytes) : u0;
-    device const char* u3 = (r0 + 3u < I) ? (u0 + 3u * rowBytes) : u0;
+    const uint st1 = (r0 + 1u < I) ? rowBytes : 0u;
+    const uint st2 = (r0 + 2u < I) ? 2u * rowBytes : 0u;
+    const uint st3 = (r0 + 3u < I) ? 3u * rowBytes : 0u;
     QWSHVQSiluPair acc = { float4(0.0f), float4(0.0f) };
     for (uint g = lane; g < nBlocks; g += 32u) {
         const uint col = g << 5u;
-        half4 xlo[4], xhi[4];
-        qwg_shvq_load_half32(x + col, xlo, xhi);
         const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
         const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
-        acc.gate.x += qwg_shvq_slice_dot_tg<BITS>(g0 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.gate.y += qwg_shvq_slice_dot_tg<BITS>(g1 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.gate.z += qwg_shvq_slice_dot_tg<BITS>(g2 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.gate.w += qwg_shvq_slice_dot_tg<BITS>(g3 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.up.x += qwg_shvq_slice_dot_tg<BITS>(u0 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.up.y += qwg_shvq_slice_dot_tg<BITS>(u1 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.up.z += qwg_shvq_slice_dot_tg<BITS>(u2 + groupOff, byteInGroup, xlo, xhi, tgLut);
-        acc.up.w += qwg_shvq_slice_dot_tg<BITS>(u3 + groupOff, byteInGroup, xlo, xhi, tgLut);
+        device const char* gp = g0 + groupOff;
+        device const char* up = u0 + groupOff;
+        if constexpr (BITS == 15) {
+            const uint steps[4] = { 0u, st1, st2, st3 };
+            float4 dmG = float4(0.0f), dmU = float4(0.0f);
+            float scG[4], scU[4];
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                scG[r] = float(*(device const half*)(gp + steps[r]));
+                scU[r] = float(*(device const half*)(up + steps[r]));
+            }
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                half4 xlo, xhi;
+                qwg_load_half8(x + col + w * 8u, xlo, xhi);
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    half4 uLo, uHi;
+                    qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                    dmG[r] += dot(float4(uLo), float4(xlo)) + dot(float4(uHi), float4(xhi));
+                }
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    half4 uLo, uHi;
+                    qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                    dmU[r] += dot(float4(uLo), float4(xlo)) + dot(float4(uHi), float4(xhi));
+                }
+            }
+            acc.gate = fma(dmG, float4(scG[0], scG[1], scG[2], scG[3]), acc.gate);
+            acc.up = fma(dmU, float4(scU[0], scU[1], scU[2], scU[3]), acc.up);
+        } else {
+            half4 xlo[4], xhi[4];
+            qwg_shvq_load_half32(x + col, xlo, xhi);
+            acc.gate.x += qwg_shvq_slice_dot_tg<BITS>(gp, byteInGroup, xlo, xhi, tgLut);
+            acc.gate.y += qwg_shvq_slice_dot_tg<BITS>(gp + st1, byteInGroup, xlo, xhi, tgLut);
+            acc.gate.z += qwg_shvq_slice_dot_tg<BITS>(gp + st2, byteInGroup, xlo, xhi, tgLut);
+            acc.gate.w += qwg_shvq_slice_dot_tg<BITS>(gp + st3, byteInGroup, xlo, xhi, tgLut);
+            acc.up.x += qwg_shvq_slice_dot_tg<BITS>(up, byteInGroup, xlo, xhi, tgLut);
+            acc.up.y += qwg_shvq_slice_dot_tg<BITS>(up + st1, byteInGroup, xlo, xhi, tgLut);
+            acc.up.z += qwg_shvq_slice_dot_tg<BITS>(up + st2, byteInGroup, xlo, xhi, tgLut);
+            acc.up.w += qwg_shvq_slice_dot_tg<BITS>(up + st3, byteInGroup, xlo, xhi, tgLut);
+        }
     }
     acc.gate += simd_shuffle_down(acc.gate, 16);
     acc.gate += simd_shuffle_down(acc.gate, 8);
@@ -74,85 +103,113 @@ static inline void qwg_shvq_silu_pair_rows4_m(device const char* blocks,
         constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
         const uint rowBytes = (K / uint(GROUP)) * groupBytes;
         device const char* g0 = blocks + (size_t)r0 * rowBytes;
-        device const char* g1 = (r0 + 1u < I) ? (g0 + rowBytes) : g0;
-        device const char* g2 = (r0 + 2u < I) ? (g0 + 2u * rowBytes) : g0;
-        device const char* g3 = (r0 + 3u < I) ? (g0 + 3u * rowBytes) : g0;
         device const char* u0 = blocks + (size_t)(I + r0) * rowBytes;
-        device const char* u1 = (r0 + 1u < I) ? (u0 + rowBytes) : u0;
-        device const char* u2 = (r0 + 2u < I) ? (u0 + 2u * rowBytes) : u0;
-        device const char* u3 = (r0 + 3u < I) ? (u0 + 3u * rowBytes) : u0;
-        float4 gate[8], up[8];
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) { gate[m] = float4(0.0f); up[m] = float4(0.0f); }
-        for (uint g = lane; g < nBlocks; g += 32u) {
-            const uint col = g << 5u;
-            const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
-            const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
-            device const char* gp0 = g0 + groupOff;
-            device const char* gp1 = g1 + groupOff;
-            device const char* gp2 = g2 + groupOff;
-            device const char* gp3 = g3 + groupOff;
-            device const char* up_p0 = u0 + groupOff;
-            device const char* up_p1 = u1 + groupOff;
-            device const char* up_p2 = u2 + groupOff;
-            device const char* up_p3 = u3 + groupOff;
-            #pragma unroll
-            for (uint p = 0u; p < 8u; p += 2u) {
-                if (p + 1u < mRows) {
-                    half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                    qwg_shvq_load_half32(x + (size_t)p * K + col, xlo0, xhi0);
-                    qwg_shvq_load_half32(x + (size_t)(p + 1u) * K + col, xlo1, xhi1);
-                    const float2 dg0 = qwg_shvq_slice_dot2_tg<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 dg1 = qwg_shvq_slice_dot2_tg<BITS>(gp1, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 dg2 = qwg_shvq_slice_dot2_tg<BITS>(gp2, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 dg3 = qwg_shvq_slice_dot2_tg<BITS>(gp3, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 du0 = qwg_shvq_slice_dot2_tg<BITS>(up_p0, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 du1 = qwg_shvq_slice_dot2_tg<BITS>(up_p1, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 du2 = qwg_shvq_slice_dot2_tg<BITS>(up_p2, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    const float2 du3 = qwg_shvq_slice_dot2_tg<BITS>(up_p3, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
-                    gate[p] += float4(dg0.x, dg1.x, dg2.x, dg3.x);
-                    gate[p + 1u] += float4(dg0.y, dg1.y, dg2.y, dg3.y);
-                    up[p] += float4(du0.x, du1.x, du2.x, du3.x);
-                    up[p + 1u] += float4(du0.y, du1.y, du2.y, du3.y);
-                } else if (p < mRows) {
-                    half4 xlo0[4], xhi0[4];
-                    qwg_shvq_load_half32(x + (size_t)p * K + col, xlo0, xhi0);
-                    gate[p].x += qwg_shvq_slice_dot_tg<BITS>(gp0, byteInGroup, xlo0, xhi0, tgLut);
-                    gate[p].y += qwg_shvq_slice_dot_tg<BITS>(gp1, byteInGroup, xlo0, xhi0, tgLut);
-                    gate[p].z += qwg_shvq_slice_dot_tg<BITS>(gp2, byteInGroup, xlo0, xhi0, tgLut);
-                    gate[p].w += qwg_shvq_slice_dot_tg<BITS>(gp3, byteInGroup, xlo0, xhi0, tgLut);
-                    up[p].x += qwg_shvq_slice_dot_tg<BITS>(up_p0, byteInGroup, xlo0, xhi0, tgLut);
-                    up[p].y += qwg_shvq_slice_dot_tg<BITS>(up_p1, byteInGroup, xlo0, xhi0, tgLut);
-                    up[p].z += qwg_shvq_slice_dot_tg<BITS>(up_p2, byteInGroup, xlo0, xhi0, tgLut);
-                    up[p].w += qwg_shvq_slice_dot_tg<BITS>(up_p3, byteInGroup, xlo0, xhi0, tgLut);
-                }
-            }
-        }
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < mRows) {
-                gate[m] += simd_shuffle_down(gate[m], 16); up[m] += simd_shuffle_down(up[m], 16);
-                gate[m] += simd_shuffle_down(gate[m], 8);  up[m] += simd_shuffle_down(up[m], 8);
-                gate[m] += simd_shuffle_down(gate[m], 4);  up[m] += simd_shuffle_down(up[m], 4);
-                gate[m] += simd_shuffle_down(gate[m], 2);  up[m] += simd_shuffle_down(up[m], 2);
-                gate[m] += simd_shuffle_down(gate[m], 1);  up[m] += simd_shuffle_down(up[m], 1);
-            }
-        }
-        if (lane == 0u) {
-            const uint c = sgi * 4u;
-            #pragma unroll
-            for (uint m = 0u; m < 8u; ++m) {
-                if (m < mRows) {
+        const uint st1 = (r0 + 1u < I) ? rowBytes : 0u;
+        const uint st2 = (r0 + 2u < I) ? 2u * rowBytes : 0u;
+        const uint st3 = (r0 + 3u < I) ? 3u * rowBytes : 0u;
+        const uint mLim = min(mRows, 4u);
+        for (uint mBase = 0u; mBase < mLim; mBase += 2u) {
+            const uint chunkM = min(2u, mLim - mBase);
+            float4 gate0 = float4(0.0f), gate1 = float4(0.0f);
+            float4 up0 = float4(0.0f), up1 = float4(0.0f);
+            for (uint g = lane; g < nBlocks; g += 32u) {
+                const uint col = g << 5u;
+                const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+                const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
+                device const char* gp = g0 + groupOff;
+                device const char* up_p = u0 + groupOff;
+                const uint steps[4] = { 0u, st1, st2, st3 };
+                if (chunkM == 2u) {
+                    float2 dmG[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
+                    float2 dmU[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
+                    #pragma unroll
+                    for (uint w = 0u; w < 4u; ++w) {
+                        half4 xlo0, xhi0, xlo1, xhi1;
+                        qwg_load_half8(x + (size_t)mBase * K + col + w * 8u, xlo0, xhi0);
+                        qwg_load_half8(x + (size_t)(mBase + 1u) * K + col + w * 8u, xlo1, xhi1);
+                        const float4 fxLo0 = float4(xlo0), fxHi0 = float4(xhi0);
+                        const float4 fxLo1 = float4(xlo1), fxHi1 = float4(xhi1);
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            half4 uLo, uHi;
+                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                            dmG[r].x += dot(float4(uLo), fxLo0) + dot(float4(uHi), fxHi0);
+                            dmG[r].y += dot(float4(uLo), fxLo1) + dot(float4(uHi), fxHi1);
+                        }
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            half4 uLo, uHi;
+                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up_p + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                            dmU[r].x += dot(float4(uLo), fxLo0) + dot(float4(uHi), fxHi0);
+                            dmU[r].y += dot(float4(uLo), fxLo1) + dot(float4(uHi), fxHi1);
+                        }
+                    }
                     #pragma unroll
                     for (uint r = 0u; r < 4u; ++r) {
-                        tgAct[m * 32u + c + r] = half(qwg_swiglu_mul(gate[m][r], up[m][r]));
+                        const float scG = float(*(device const half*)(gp + steps[r]));
+                        const float scU = float(*(device const half*)(up_p + steps[r]));
+                        gate0[r] = fma(dmG[r].x, scG, gate0[r]);
+                        gate1[r] = fma(dmG[r].y, scG, gate1[r]);
+                        up0[r] = fma(dmU[r].x, scU, up0[r]);
+                        up1[r] = fma(dmU[r].y, scU, up1[r]);
+                    }
+                } else {
+                    float4 dmG = float4(0.0f), dmU = float4(0.0f);
+                    #pragma unroll
+                    for (uint w = 0u; w < 4u; ++w) {
+                        half4 xlo0, xhi0;
+                        qwg_load_half8(x + (size_t)mBase * K + col + w * 8u, xlo0, xhi0);
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            half4 uLo, uHi;
+                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                            dmG[r] += dot(float4(uLo), float4(xlo0)) + dot(float4(uHi), float4(xhi0));
+                        }
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            half4 uLo, uHi;
+                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up_p + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
+                            dmU[r] += dot(float4(uLo), float4(xlo0)) + dot(float4(uHi), float4(xhi0));
+                        }
+                    }
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const float scG = float(*(device const half*)(gp + steps[r]));
+                        const float scU = float(*(device const half*)(up_p + steps[r]));
+                        gate0[r] = fma(dmG[r], scG, gate0[r]);
+                        up0[r] = fma(dmU[r], scU, up0[r]);
+                    }
+                }
+            }
+            gate0 += simd_shuffle_down(gate0, 16); up0 += simd_shuffle_down(up0, 16);
+            gate0 += simd_shuffle_down(gate0, 8);  up0 += simd_shuffle_down(up0, 8);
+            gate0 += simd_shuffle_down(gate0, 4);  up0 += simd_shuffle_down(up0, 4);
+            gate0 += simd_shuffle_down(gate0, 2);  up0 += simd_shuffle_down(up0, 2);
+            gate0 += simd_shuffle_down(gate0, 1);  up0 += simd_shuffle_down(up0, 1);
+            if (chunkM == 2u) {
+                gate1 += simd_shuffle_down(gate1, 16); up1 += simd_shuffle_down(up1, 16);
+                gate1 += simd_shuffle_down(gate1, 8);  up1 += simd_shuffle_down(up1, 8);
+                gate1 += simd_shuffle_down(gate1, 4);  up1 += simd_shuffle_down(up1, 4);
+                gate1 += simd_shuffle_down(gate1, 2);  up1 += simd_shuffle_down(up1, 2);
+                gate1 += simd_shuffle_down(gate1, 1);  up1 += simd_shuffle_down(up1, 1);
+            }
+            if (lane == 0u) {
+                const uint c = sgi * 4u;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    tgAct[mBase * 32u + c + r] = half(qwg_swiglu_mul(gate0[r], up0[r]));
+                }
+                if (chunkM == 2u) {
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        tgAct[(mBase + 1u) * 32u + c + r] = half(qwg_swiglu_mul(gate1[r], up1[r]));
                     }
                 }
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgi < mRows) {
+    if (sgi < min(mRows, 4u)) {
         const half val = (rBase + lane < I) ? tgAct[sgi * 32u + lane] : half(0.0h);
         const half rot = fuseFwht ? simd_fwht32(val, lane) : val;
         if (rBase + lane < I) h16[(size_t)sgi * I + rBase + lane] = rot;
@@ -293,7 +350,7 @@ static inline void qwg_gemv_shvq_gdn_rows4_m_body(device const char* blocks,
             const bool fuseFwht = (N & 0x80000000u) != 0u;                             \
             const uint mRows = (N >> 24u) & 0x3Fu;                                     \
             if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                                    \
-                threadgroup half tgActM[8 * 32];                                       \
+                threadgroup half tgActM[4 * 32];                                       \
                 const uint realN = N & 0x00FFFFFFu;                                    \
                 qwg_shvq_silu_pair_rows4_m<BITS, GROUP>(                               \
                     blocks, x, h16, tgActM, realN >> 1u, K, mRows, fuseFwht,           \
@@ -391,6 +448,18 @@ static inline void qwg_gemv_shvq_gdn_rows4_m_body(device const char* blocks,
                 if (row0 + 1u < realN) qwg_shvq_gdn_store_row(row0 + 1u, acc.y, y16, y32, aLog, dtBias, betas, glog); \
                 if (row0 + 2u < realN) qwg_shvq_gdn_store_row(row0 + 2u, acc.z, y16, y32, aLog, dtBias, betas, glog); \
                 if (row0 + 3u < realN) qwg_shvq_gdn_store_row(row0 + 3u, acc.w, y16, y32, aLog, dtBias, betas, glog); \
+            }                                                                          \
+            return;                                                                    \
+        } else if ((N & 0x80000000u) != 0u) {                                          \
+            const uint realN = N & 0x7FFFFFFFu;                                        \
+            const uint row0 = (tg * max(1u, tptg >> 5u) + (ti >> 5u)) * 2u;            \
+            const uint lane = ti & 31u;                                                \
+            if (row0 >= realN) return;                                                 \
+            const float2 acc = qwg_gemv_shvq_rowsN_tg<BITS, GROUP, 2u>(                \
+                blocks, x, row0, realN, K, lane, tgLut).xy;                            \
+            if (lane == 0u) {                                                          \
+                qwg_shvq_gdn_store_row(row0, acc.x, y16, y32, aLog, dtBias, betas, glog); \
+                if (row0 + 1u < realN) qwg_shvq_gdn_store_row(row0 + 1u, acc.y, y16, y32, aLog, dtBias, betas, glog); \
             }                                                                          \
             return;                                                                    \
         }                                                                              \

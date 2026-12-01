@@ -120,7 +120,7 @@ final class QWKVSWRingTests: XCTestCase {
         }
     }
 
-    func testSharedAndPrivatePrefixCompactionAndAdoptionRoundtrip() throws {
+    func testSharedPrefixCompactionAndAdoptionRoundtrip() throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal HAL")
         let geom = try Self.makeHybridGeometry(windows: [512, 0], maxPos: 8192)
         let hal = try QWHal(geometry: geom)
@@ -156,22 +156,11 @@ final class QWKVSWRingTests: XCTestCase {
             XCTAssertEqual(Array(cache.pageIDs(adopter, layer: 0, kind: .k).prefix(6)), [Int32](repeating: -1, count: 6))
             XCTAssertEqual(cache.pageIDs(adopter, layer: 0, kind: .k)[8], -1)
             XCTAssertGreaterThanOrEqual(cache.pageIDs(adopter, layer: 1, kind: .k)[8], 0)
-
-            let expectedPrivBytes = 2 * cache.serializedPlaneBytes(layerIndex: 0, tokenCount: tokenCount)
-                + 2 * cache.serializedPlaneBytes(layerIndex: 1, tokenCount: tokenCount)
-            XCTAssertEqual(expectedPrivBytes, cache.sharedPrefixBytes(tokenCount: tokenCount))
-            let priv = try cache.capturePrivatePrefix(donor, maxBytes: expectedPrivBytes)
-            XCTAssertEqual(priv.memoryBytes, expectedPrivBytes)
-
-            let privAdopter = try cache.allocate(promptTokens: tokenCount)
-            try cache.adoptPrivatePrefix(priv, into: privAdopter)
-            XCTAssertEqual(Array(cache.pageIDs(privAdopter, layer: 0, kind: .k).prefix(6)), [Int32](repeating: -1, count: 6))
-            XCTAssertEqual(cache.allocatedPhysicalPages(privAdopter, layer: 0), 2)
-            XCTAssertEqual(cache.allocatedPhysicalPages(privAdopter, layer: 1), 8)
+            XCTAssertEqual(cache.allocatedPhysicalPages(adopter, layer: 0), 2)
+            XCTAssertEqual(cache.allocatedPhysicalPages(adopter, layer: 1), 9)
 
             cache.finish(donor)
             cache.finish(adopter)
-            cache.finish(privAdopter)
             cache.releaseSharedPrefix(shared)
             XCTAssertEqual(cache.freePageCount, cache.totalPages, "mode=\(mode) must return all pages")
         }

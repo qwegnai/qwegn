@@ -484,7 +484,7 @@ public struct SettingsView: View {
                 formRow(label: "Score Readout:", key: "decisionDefaultScoreReadout") {
                     Picker("", selection: $draftSettings.decisionDefaultScoreReadout) {
                         Text("Mean").tag("mean")
-                        Text("Mode (MAP)").tag("mode")
+                        Text("Argmax (MAP)").tag("argmax")
                         Text("Median").tag("median")
                     }
                     .labelsHidden()

@@ -34,6 +34,7 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
      python3 Scripts/log_papercut.py log --area script --target "<name>" --tried "<cmd>" --expected "<want>" --actual "<err>" --fix "<fix>"
      ```
 5. **Gate, Merge & Clean Only Your Own Worktree:**
+   - Before merging any change touching MCP tool schemas, HTTP routes, CLI flags, or subsystem contracts, sync the corresponding `specs/*.md`, `skills/*/SKILL.md`, and `skills/README.md` (and flag or sync any mirrored user skill copy under `~/.gemini/config/skills/`).
    - Run `make lint && ./Scripts/ci.sh`, record the change under `## [Unreleased]` in `CHANGELOG.md` (zero bare `@` tokens, no version bump), merge to `master`, remove temporary `.venv-oracle`/`Scripts/spike/out` symlinks, and delete **only** your own `.worktrees/<task>` and feature branch.
 
 ## Error Recovery
@@ -47,3 +48,4 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
 | Leftover `.venv-oracle` or `Scripts/spike/out` symlink blocks commit | Run `rm -f .venv-oracle Scripts/spike/out out/vision_decision_oracle` before `git commit` or `git worktree remove`. |
 | `QWChatTemplateGoldenTests` / `QWAttn*` golden tests fail in worktree (`Scripts/spike/out` missing) | Untracked golden fixtures live only in the primary checkout; run golden-fixture suites on `master` post-merge (or symlink `Scripts/spike/out` temporarily and clean up before commit). |
 | Read-only `egm-*` auditor returns `VERDICT: PARTIAL` citing missing shell/grep tools | Capture `git log`, `git diff`, `rg`, and linter outputs into `scratch/` in the orchestrator and send those exact file paths via `send_message` to complete the audit in one turn. |
+| Merged MCP/API/Vault contract change with stale `specs/` or `skills/` | Sync affected `specs/*.md`, `skills/*/SKILL.md`, and `skills/README.md` in a follow-up worktree, pass `make lint` (`lint_skills.py`), merge, and sync any mirrored user skill copy. |

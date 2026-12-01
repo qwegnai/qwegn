@@ -5,7 +5,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
-#include "include/qw_dequant_shvq.metalh"
+#include "include/qw_dequant_shvq4.metalh"
 #include "include/qw_fastmath_safe.metalh"
 using namespace metal;
 
@@ -247,14 +247,19 @@ static inline void qwg_dspine_refine_scores_impl(
         float acc[16] = {0.0f};
         for (uint c = lane; c < chunks; c += 32u) {
             DSpineH8 wv = asDSpineH8(wr[c]);
-            for (uint kp = 0; kp < kLimit; ++kp) {
+            #pragma unroll
+            for (uint kp = 0u; kp < 16u; ++kp) {
+                if (kp >= kLimit) break;
                 DSpineH8 xv = asDSpineH8(x4[(size_t)kp * chunks + c]);
                 float s = 0.0f;
+                #pragma unroll
                 for (int i = 0; i < 8; ++i) s += float(wv.v[i]) * float(xv.v[i]);
                 acc[kp] += s;
             }
         }
-        for (uint kp = 0; kp < kLimit; ++kp) {
+        #pragma unroll
+        for (uint kp = 0u; kp < 16u; ++kp) {
+            if (kp >= kLimit) break;
             float val = simd_sum(acc[kp]);
             if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
         }
@@ -273,33 +278,33 @@ static inline void qwg_dspine_refine_scores_impl(
             device const char* gp = wRow + size_t(col / group) * groupBytes;
             const float sc = float(*(device const half*)gp);
             device const uchar* p = (device const uchar*)(gp + 2 + ((col % group) >> 5u) * sliceBytes);
-            float4 wLo[4], wHi[4];
+            half4 uLo[4], uHi[4];
             #pragma unroll
             for (uint w = 0u; w < 4u; ++w) {
-                half4 uLo, uHi;
                 if constexpr (SUB2) {
-                    if (bits == 1u) qwg_shvq_unpack_oct8<1>(p, w, uLo, uHi);
-                    else qwg_shvq_unpack_oct8<15>(p, w, uLo, uHi);
+                    if (bits == 1u) qwg_shvq_unpack_oct8<1>(p, w, uLo[w], uHi[w]);
+                    else qwg_shvq_unpack_oct8<15>(p, w, uLo[w], uHi[w]);
                 } else {
-                    if (bits == 2u) qwg_shvq_unpack_oct8<2>(p, w, uLo, uHi);
-                    else if (bits == 3u) qwg_shvq_unpack_oct8<3>(p, w, uLo, uHi);
-                    else qwg_shvq_unpack_oct8<4>(p, w, uLo, uHi);
+                    if (bits == 2u) qwg_shvq_unpack_oct8<2>(p, w, uLo[w], uHi[w]);
+                    else if (bits == 3u) qwg_shvq_unpack_oct8<3>(p, w, uLo[w], uHi[w]);
+                    else qwg_shvq_unpack_oct8<4>(p, w, uLo[w], uHi[w]);
                 }
-                wLo[w] = float4(uLo) * sc;
-                wHi[w] = float4(uHi) * sc;
             }
-            for (uint kp = 0u; kp < kLimit; ++kp) {
-                half4 xLo[4], xHi[4];
-                qwg_shvq_load_half32(xBase + (size_t)kp * H + col, xLo, xHi);
+            #pragma unroll
+            for (uint kp = 0u; kp < 16u; ++kp) {
+                if (kp >= kLimit) break;
+                device const half4* xp = (device const half4*)(xBase + (size_t)kp * H + col);
                 float s = 0.0f;
                 #pragma unroll
                 for (uint w = 0u; w < 4u; ++w) {
-                    s += dot(wLo[w], float4(xLo[w])) + dot(wHi[w], float4(xHi[w]));
+                    s += dot(float4(uLo[w]), float4(xp[2u * w])) + dot(float4(uHi[w]), float4(xp[2u * w + 1u]));
                 }
-                acc[kp] += s;
+                acc[kp] = fma(s, sc, acc[kp]);
             }
         }
-        for (uint kp = 0u; kp < kLimit; ++kp) {
+        #pragma unroll
+        for (uint kp = 0u; kp < 16u; ++kp) {
+            if (kp >= kLimit) break;
             const float val = simd_sum(acc[kp]);
             if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
         }
@@ -308,11 +313,16 @@ static inline void qwg_dspine_refine_scores_impl(
         qwg_gemv_hq4_row_m<1>((device const Block_HQ4_G32*)headWeights, xBase, cand, H, lane, out1, headMode == 2u);
         if (lane == 0u) refineTable[kCurr] = out1[0];
     } else {
-        float out16[16];
-        qwg_gemv_hq4_row_m<16>((device const Block_HQ4_G32*)headWeights, xBase, cand, H, lane, out16, headMode == 2u);
-        if (lane == 0u) {
-            for (uint kp = 0; kp < safeTopK; ++kp) {
-                refineTable[(d * 16u + kp) * 16u + kCurr] = out16[kp];
+        for (uint kBase = 0u; kBase < safeTopK; kBase += 4u) {
+            float out4[4];
+            qwg_gemv_hq4_row_m<4>((device const Block_HQ4_G32*)headWeights, xBase + (size_t)kBase * H, cand, H, lane, out4, headMode == 2u);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint kp = 0u; kp < 4u; ++kp) {
+                    if (kBase + kp < safeTopK) {
+                        refineTable[(d * 16u + kBase + kp) * 16u + kCurr] = out4[kp];
+                    }
+                }
             }
         }
     }

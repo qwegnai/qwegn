@@ -20,7 +20,9 @@ public final class QWGDNDecode {
 
     private let hal: QWHal
     private let psoRec: (any MTLComputePipelineState)?
+    private let psoRecK4: (any MTLComputePipelineState)?
     private let psoRecBatch: (any MTLComputePipelineState)?
+    private let psoRecBatchK4: (any MTLComputePipelineState)?
     private let psoRecRows: (any MTLComputePipelineState)?
     private let psoRollbackRows: (any MTLComputePipelineState)?
     private var cachedKDAGates: (any MTLComputePipelineState)?
@@ -63,7 +65,9 @@ public final class QWGDNDecode {
         self.hal = hal
         if enabled {
             self.psoRec = try hal.pipeline("qwg_gdn_recurrent", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
+            self.psoRecK4 = try hal.pipeline("qwg_gdn_recurrent_k4", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRecBatch = try hal.pipeline("qwg_gdn_recurrent_batch", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
+            self.psoRecBatchK4 = try hal.pipeline("qwg_gdn_recurrent_batch_k4", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRecRows = try hal.pipeline("qwg_gdn_recurrent_rows", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRollbackRows = try hal.pipeline("qwg_gdn_rollback_rows")
             if hal.geometry.gdnVectorDecay {
@@ -75,7 +79,9 @@ public final class QWGDNDecode {
             }
         } else {
             self.psoRec = nil
+            self.psoRecK4 = nil
             self.psoRecBatch = nil
+            self.psoRecBatchK4 = nil
             self.psoRecRows = nil
             self.psoRollbackRows = nil
         }
@@ -195,7 +201,11 @@ public final class QWGDNDecode {
         }
 
         guard let psoRec else { throw QWGDNDecodeError.badShape("QWGDNDecode disabled") }
-        enc.setComputePipelineState(psoRec)
+        let baseWidth = recurrentThreadgroupWidth(for: psoRec, headDim: hd)
+        let useK4 = baseWidth == hd * 4 && hd == 128
+            && (psoRecK4.map { $0.effectiveMaxThreadsPerThreadgroup >= hd * 4 } ?? false)
+        let activePSO = useK4 ? psoRecK4! : psoRec
+        enc.setComputePipelineState(activePSO)
         y.bind(enc, index: 0)
         betas.bind(enc, index: 1)
         glog.bind(enc, index: 2)
@@ -216,8 +226,8 @@ public final class QWGDNDecode {
         }
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: recurrentThreadgroupWidth(for: psoRec, headDim: hd), height: 1, depth: 1),
-            pipeline: psoRec
+            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(useK4 ? hd * 4 : hd * 8, unit: max(128, hd)), height: 1, depth: 1),
+            pipeline: activePSO
         )
     }
 
@@ -266,7 +276,11 @@ public final class QWGDNDecode {
             glogStride: UInt32(glogStride), zStride: UInt32(zStride),
             oStride: UInt32(oStride), oRawStride: UInt32(max(0, oScratchStride)))
         guard let psoRecBatch else { throw QWGDNDecodeError.badShape("QWGDNDecode disabled") }
-        enc.setComputePipelineState(psoRecBatch)
+        let baseWidth = recurrentThreadgroupWidth(for: psoRecBatch, headDim: hd)
+        let useK4 = baseWidth == hd * 4 && hd == 128
+            && (psoRecBatchK4.map { $0.effectiveMaxThreadsPerThreadgroup >= hd * 4 } ?? false)
+        let activePSO = useK4 ? psoRecBatchK4! : psoRecBatch
+        enc.setComputePipelineState(activePSO)
         y.bind(enc, index: 0)
         betas.bind(enc, index: 1)
         glog.bind(enc, index: 2)
@@ -282,8 +296,8 @@ public final class QWGDNDecode {
         enc.setBytes(&strides, length: MemoryLayout<BatchStrides>.stride, index: 8)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: 1, depth: rows),
-            threadsPerThreadgroup: MTLSize(width: recurrentThreadgroupWidth(for: psoRecBatch, headDim: hd), height: 1, depth: 1),
-            pipeline: psoRecBatch
+            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(useK4 ? hd * 4 : hd * 8, unit: max(128, hd)), height: 1, depth: 1),
+            pipeline: activePSO
         )
     }
 

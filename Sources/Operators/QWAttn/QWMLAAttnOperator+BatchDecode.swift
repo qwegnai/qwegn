@@ -451,7 +451,7 @@ extension QWMLAAttnOperator {
             isIncumbent: baseInc | (needsPostEpilogue ? 0x10000 : 0)
         )
         let mTiles = (B + 7) / 8
-        let absorbMMA = encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: B, mTiles: mTiles)
+        encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: B, mTiles: mTiles)
 
         let sinkTensor = mlaW.attnSink ?? zeroSinkBuf
         let softScale = effectiveSoftmaxScale(for: mlaW)
@@ -550,7 +550,7 @@ extension QWMLAAttnOperator {
                 kPe.bind(enc, index: 10)
                 sinkTensor.bind(enc, index: 11)
                 enc.dispatchThreadgroups(MTLSize(width: 1, height: qHeads / 16, depth: attnSplits),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                         threadsPerThreadgroup: MTLSize(width: split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128), height: 1, depth: 1))
                 var nSplitU = UInt32(attnSplits)
                 enc.memoryBarrier(scope: .buffers)
                 enc.setComputePipelineState(split.combine)
@@ -574,8 +574,7 @@ extension QWMLAAttnOperator {
         enc.memoryBarrier(scope: .buffers)
 
         let projDst = needsPostEpilogue ? yVhaScratch : attOut
-        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: projDst, absP: &absP,
-                     absorbMMA: absorbMMA, rows: B, mTiles: mTiles)
+        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: projDst, absP: &absP, rows: B, mTiles: mTiles)
 
         if needsPostEpilogue {
             enc.memoryBarrier(scope: .buffers)
@@ -717,7 +716,7 @@ extension QWMLAAttnOperator {
             bits: UInt32(mlaW.kvBProj.bits), group: UInt32(mlaW.kvBProj.groupSize), isIncumbent: isInc
         )
         let mTiles = (B + 7) / 8
-        let absorbMMA = encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: B, mTiles: mTiles)
+        encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: B, mTiles: mTiles)
         enc.memoryBarrier(scope: .buffers)
 
         for b in 0..<B {
@@ -768,7 +767,6 @@ extension QWMLAAttnOperator {
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
         enc.memoryBarrier(scope: .buffers)
-        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: attOut, absP: &absP,
-                     absorbMMA: absorbMMA, rows: B, mTiles: mTiles)
+        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: attOut, absP: &absP, rows: B, mTiles: mTiles)
     }
 }

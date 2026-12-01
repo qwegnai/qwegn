@@ -19,28 +19,10 @@ final class QWAttnPagedPrefillTests: XCTestCase {
         )
     }
 
-    struct SplitMix64 {
-        var state: UInt64
-        init(seed: UInt64) { state = seed }
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextUnit() -> Float {
-            Float(next() >> 11) * (1.0 / 9007199254740992.0) * 0.999998 + 0.000001
-        }
-        mutating func nextNormalish() -> Float {
-            var s: Float = 0
-            for _ in 0..<4 { s += nextUnit() }
-            return (s - 2.0) * 0.9
-        }
-    }
+    typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
-    static func f16Bits(_ v: Float) -> UInt16 { QWQuant.f32tof16Bits(v) }
-    static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    static func f16Bits(_ v: Float) -> UInt16 { AttnTestFixtures.f16Bits(v) }
+    static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
 
     static func synthQGate(n: Int, seed: UInt64) -> [UInt16] {
         var rng = SplitMix64(seed: seed)
@@ -411,7 +393,7 @@ final class QWAttnPagedPrefillTests: XCTestCase {
         XCTAssertLessThan(maxDiff, 5e-3, "Paged prefill delta too large vs decode reference in Q4")
     }
 
-    func testPagedPrefill35BShapePipelineCreation() throws {
+    func testPagedPrefillExecution35BShapeF16() throws {
         let configPath = ("~/.mlx-serve/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit/config.json" as NSString).expandingTildeInPath
         guard FileManager.default.fileExists(atPath: configPath) else {
             throw XCTSkip("needs the local Qwen3.6-35B config (not part of the repository)")
@@ -424,18 +406,6 @@ final class QWAttnPagedPrefillTests: XCTestCase {
         let prefill = try QWAttnPagedPrefill(hal: hal35B, geometry: geo)
         XCTAssertEqual(prefill.geometry.headDim, 256)
         XCTAssertEqual(prefill.geometry.gqaRatio, 8)
-    }
-
-    func testPagedPrefillExecution35BShapeF16() throws {
-        let configPath = ("~/.mlx-serve/models/ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit/config.json" as NSString).expandingTildeInPath
-        guard FileManager.default.fileExists(atPath: configPath) else {
-            throw XCTSkip("needs the local Qwen3.6-35B config (not part of the repository)")
-        }
-        let data = try Data(contentsOf: URL(fileURLWithPath: configPath))
-        let desc = try QWModelDescriptor.decode(configJSON: data)
-        let geo = QWModelGeometry(descriptor: desc)
-        let hal35B = try QWHal(geometry: geo)
-        let prefill = try QWAttnPagedPrefill(hal: hal35B, geometry: geo)
 
         let pos = 32
         let T = 32

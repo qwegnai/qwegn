@@ -483,12 +483,12 @@ kernel void qwg_dflash_mla_attn(
 
     float4 qAbsReg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float qRopeReg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint c = 0u; c < kvChunks; ++c) {
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
         qAbsReg[c] = float4(*(device const half4*)(qAbsRow + c * 128u + lane * 4u)) * p.softmaxScale;
     }
-    for (uint r = 0u; r < ropePerLane; ++r) {
-        qRopeReg[r] = float(qRopeRow[r * 32u + lane]) * p.softmaxScale;
-    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) qRopeReg[r] = float(qRopeRow[r * 32u + lane]) * p.softmaxScale;
 
     float maxLogit = -3.4e38f, lsum = 0.0f;
     bool hasLogit = false;
@@ -505,16 +505,19 @@ kernel void qwg_dflash_mla_attn(
             device const half* kpe = vCache + (size_t)slot * p.ropeDim;
             float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float dotPart = 0.0f;
-            for (uint c = 0u; c < kvChunks; ++c) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
                 ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
                 dotPart += dot(qAbsReg[c], ck[c]);
             }
-            for (uint r = 0u; r < ropePerLane; ++r) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
             const float s = simd_sum(dotPart);
             const float newMax = hasLogit ? max(maxLogit, s) : s;
             const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
             lsum = lsum * corr + prob;
-            for (uint c = 0u; c < kvChunks; ++c) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
             maxLogit = newMax;
             hasLogit = true;
         }
@@ -522,27 +525,25 @@ kernel void qwg_dflash_mla_attn(
         uint kRel = sg * 4u;
         const uint stride4 = nSG * 4u;
         for (; kRel + 3u < ctxLen; kRel += stride4) {
-            const uint s0 = (startK + kRel + 0u) % p.maxCacheSize;
-            const uint s1 = (startK + kRel + 1u) % p.maxCacheSize;
-            const uint s2 = (startK + kRel + 2u) % p.maxCacheSize;
-            const uint s3 = (startK + kRel + 3u) % p.maxCacheSize;
-            float4 ck0[4], ck1[4], ck2[4], ck3[4];
+            const uint s0 = (startK + kRel + 0u) % p.maxCacheSize, s1 = (startK + kRel + 1u) % p.maxCacheSize;
+            const uint s2 = (startK + kRel + 2u) % p.maxCacheSize, s3 = (startK + kRel + 3u) % p.maxCacheSize;
+            half4 ck0[4], ck1[4], ck2[4], ck3[4];
             float4 dot4 = float4(0.0f);
-            for (uint c = 0u; c < kvChunks; ++c) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
                 const uint off = c * 128u + lane * 4u;
-                ck0[c] = float4(*(device const half4*)(kCache + (size_t)s0 * p.kvLoraRank + off));
-                ck1[c] = float4(*(device const half4*)(kCache + (size_t)s1 * p.kvLoraRank + off));
-                ck2[c] = float4(*(device const half4*)(kCache + (size_t)s2 * p.kvLoraRank + off));
-                ck3[c] = float4(*(device const half4*)(kCache + (size_t)s3 * p.kvLoraRank + off));
-                dot4 += float4(dot(qAbsReg[c], ck0[c]), dot(qAbsReg[c], ck1[c]),
-                               dot(qAbsReg[c], ck2[c]), dot(qAbsReg[c], ck3[c]));
+                ck0[c] = *(device const half4*)(kCache + (size_t)s0 * p.kvLoraRank + off);
+                ck1[c] = *(device const half4*)(kCache + (size_t)s1 * p.kvLoraRank + off);
+                ck2[c] = *(device const half4*)(kCache + (size_t)s2 * p.kvLoraRank + off);
+                ck3[c] = *(device const half4*)(kCache + (size_t)s3 * p.kvLoraRank + off);
+                dot4 += float4(dot(qAbsReg[c], float4(ck0[c])), dot(qAbsReg[c], float4(ck1[c])),
+                               dot(qAbsReg[c], float4(ck2[c])), dot(qAbsReg[c], float4(ck3[c])));
             }
-            for (uint r = 0u; r < ropePerLane; ++r) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) {
                 const uint roff = r * 32u + lane;
-                dot4 += qRopeReg[r] * float4(float(vCache[(size_t)s0 * p.ropeDim + roff]),
-                                             float(vCache[(size_t)s1 * p.ropeDim + roff]),
-                                             float(vCache[(size_t)s2 * p.ropeDim + roff]),
-                                             float(vCache[(size_t)s3 * p.ropeDim + roff]));
+                dot4 += qRopeReg[r] * float4(float(vCache[(size_t)s0 * p.ropeDim + roff]), float(vCache[(size_t)s1 * p.ropeDim + roff]),
+                                             float(vCache[(size_t)s2 * p.ropeDim + roff]), float(vCache[(size_t)s3 * p.ropeDim + roff]));
             }
             const float4 s4 = simd_sum(dot4);
             const float blkMax = max(max(s4.x, s4.y), max(s4.z, s4.w));
@@ -550,8 +551,9 @@ kernel void qwg_dflash_mla_attn(
             const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
             const float4 p4 = exp(s4 - newMax);
             lsum = lsum * corr + (p4.x + p4.y + p4.z + p4.w);
-            for (uint c = 0u; c < kvChunks; ++c) {
-                oAcc[c] = oAcc[c] * corr + ck0[c] * p4.x + ck1[c] * p4.y + ck2[c] * p4.z + ck3[c] * p4.w;
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
+                oAcc[c] = oAcc[c] * corr + float4(ck0[c]) * p4.x + float4(ck1[c]) * p4.y + float4(ck2[c]) * p4.z + float4(ck3[c]) * p4.w;
             }
             maxLogit = newMax;
             hasLogit = true;
@@ -562,16 +564,19 @@ kernel void qwg_dflash_mla_attn(
             device const half* kpe = vCache + (size_t)slot * p.ropeDim;
             float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float dotPart = 0.0f;
-            for (uint c = 0u; c < kvChunks; ++c) {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
                 ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
                 dotPart += dot(qAbsReg[c], ck[c]);
             }
-            for (uint r = 0u; r < ropePerLane; ++r) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
             const float s = simd_sum(dotPart);
             const float newMax = hasLogit ? max(maxLogit, s) : s;
             const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
             lsum = lsum * corr + prob;
-            for (uint c = 0u; c < kvChunks; ++c) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
             maxLogit = newMax;
             hasLogit = true;
         }
@@ -583,16 +588,19 @@ kernel void qwg_dflash_mla_attn(
         device const half* kpe = propKPe + (size_t)pIdx * p.ropeDim;
         float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float dotPart = 0.0f;
-        for (uint c = 0u; c < kvChunks; ++c) {
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
             ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
             dotPart += dot(qAbsReg[c], ck[c]);
         }
-        for (uint r = 0u; r < ropePerLane; ++r) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
         const float s = simd_sum(dotPart);
         const float newMax = hasLogit ? max(maxLogit, s) : s;
         const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
         lsum = lsum * corr + prob;
-        for (uint c = 0u; c < kvChunks; ++c) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
         maxLogit = newMax;
         hasLogit = true;
     }
@@ -600,18 +608,15 @@ kernel void qwg_dflash_mla_attn(
     device half* uOut = uLat + ((size_t)m * p.qHeads + qh) * p.kvLoraRank;
     if (nSG == 1u) {
         const float invL = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
-        for (uint c = 0u; c < kvChunks; ++c) {
-            *(device half4*)(uOut + c * 128u + lane * 4u) = half4(oAcc[c] * invL);
-        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) *(device half4*)(uOut + c * 128u + lane * 4u) = half4(oAcc[c] * invL);
         return;
     }
 
-    if (lane == 0u) {
-        shMax[sg] = hasLogit ? maxLogit : -3.4e38f;
-        shL[sg] = hasLogit ? lsum : 0.0f;
-    }
+    if (lane == 0u) { shMax[sg] = hasLogit ? maxLogit : -3.4e38f; shL[sg] = hasLogit ? lsum : 0.0f; }
     if (sg > 0u) {
-        for (uint c = 0u; c < kvChunks; ++c) shO[sg - 1u][c * 32u + lane] = oAcc[c];
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) shO[sg - 1u][c * 32u + lane] = oAcc[c];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -626,16 +631,17 @@ kernel void qwg_dflash_mla_attn(
                 const float w = exp(shMax[s] - gMax);
                 gL += ls * w;
                 if (s == 0u) {
-                    for (uint c = 0u; c < kvChunks; ++c) gO[c] += oAcc[c] * w;
+                    #pragma unroll
+                    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) gO[c] += oAcc[c] * w;
                 } else {
-                    for (uint c = 0u; c < kvChunks; ++c) gO[c] += shO[s - 1u][c * 32u + lane] * w;
+                    #pragma unroll
+                    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) gO[c] += shO[s - 1u][c * 32u + lane] * w;
                 }
             }
         }
         const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
-        for (uint c = 0u; c < kvChunks; ++c) {
-            *(device half4*)(uOut + c * 128u + lane * 4u) = half4(gO[c] * invL);
-        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) *(device half4*)(uOut + c * 128u + lane * 4u) = half4(gO[c] * invL);
     }
 }
 

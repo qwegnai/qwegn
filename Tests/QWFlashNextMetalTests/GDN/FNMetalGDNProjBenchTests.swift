@@ -22,6 +22,10 @@ final class FNMetalGDNProjBenchTests: XCTestCase {
     }
 
     func testGDNProjectionBandwidth() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1",
+            "GPU projection bandwidth benchmark requires QW_PERF_GATE=1"
+        )
         let n = 10240, k = 2560            // the GDN qkv projection shape
         let bytes = n * (k / 32) * 20
         let arena = try QWArena(hal: Self.hal, weights: bytes + (8 << 20), activations: 512 << 20, kv: 0, gdnStates: 0)

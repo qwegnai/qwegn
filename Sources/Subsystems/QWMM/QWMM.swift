@@ -96,15 +96,6 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
         )
     }
 
-    public func withPixelNormalization(mean: [Float], std: [Float]) -> QWMMSpec {
-        QWMMSpec(
-            patch: patch, temporal: temporal, merge: merge, posSide: posSide,
-            imageToken: imageToken, videoToken: videoToken, minPixels: minPixels,
-            maxPixels: maxPixels, usesUnfoldedPatchEmbed: usesUnfoldedPatchEmbed,
-            mropeLayout: mropeLayout, imageMean: mean, imageStd: std
-        )
-    }
-
     public static let qwen3VLReference = QWMMSpec(visionConfig: .qwen3VLReference)
 }
 
@@ -586,68 +577,5 @@ public struct QWX0Plan: Equatable, Sendable {
         self.visionSpanIsVideo = visIsVideo
         self.positions = rope.pos
         self.mropeDelta = rope.delta
-    }
-}
-
-// MARK: - X₀ Slab Interleaving & Vision Pipeline
-
-/// Interleave text embeddings and merged visual tokens into the contiguous X₀ slab.
-public func qwInterleaveX0(
-    textEmbeddings: [Float],
-    visualTokens: [Float],
-    plan: QWX0Plan,
-    hiddenDim: Int
-) throws -> [Float] {
-    let totalRows = plan.rows
-    var x0 = [Float](repeating: 0, count: totalRows * hiddenDim)
-    try qwInterleaveX0(into: &x0, textEmbeddings: textEmbeddings, visualTokens: visualTokens, plan: plan, hiddenDim: hiddenDim)
-    return x0
-}
-
-public func qwInterleaveX0(
-    into x0: inout [Float],
-    textEmbeddings: [Float],
-    visualTokens: [Float],
-    plan: QWX0Plan,
-    hiddenDim: Int
-) throws {
-    guard hiddenDim >= 0 else {
-        throw QWGridError.bufferLength(expected: 0, actual: x0.count)
-    }
-    let (expectedTotal, totalOverflow) = plan.rows.multipliedReportingOverflow(by: hiddenDim)
-    guard !totalOverflow, x0.count == expectedTotal else {
-        throw QWGridError.bufferLength(expected: totalOverflow ? Int.max : expectedTotal, actual: x0.count)
-    }
-    try x0.withUnsafeMutableBufferPointer { x0Buf in
-        try textEmbeddings.withUnsafeBufferPointer { textBuf in
-            try visualTokens.withUnsafeBufferPointer { visBuf in
-                var textOffset = 0
-                var visOffset = 0
-                for span in plan.spans {
-                    let rowStart = span.rowStart
-                    let rowCount = span.rowCount
-                    let dstOffset = rowStart * hiddenDim
-                    let count = rowCount * hiddenDim
-                    switch span.content {
-                    case .text:
-                        guard textOffset + count <= textBuf.count else {
-                            throw QWGridError.bufferLength(expected: textOffset + count, actual: textBuf.count)
-                        }
-                        for i in 0..<count {
-                            x0Buf[dstOffset + i] = textBuf[textOffset + i]
-                        }
-                        textOffset += count
-                    case .vision:
-                        guard visOffset + count <= visBuf.count else {
-                            throw QWGridError.bufferLength(expected: visOffset + count, actual: visBuf.count)
-                        }
-                        for i in 0..<count {
-                            x0Buf[dstOffset + i] = visBuf[visOffset + i]
-                        }
-                        visOffset += count
-                    }
-                }
-            }
-        }
     }
 }

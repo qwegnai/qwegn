@@ -495,7 +495,7 @@ function renderDecisionWorkbench() {
             <option value="json" ${st.stateMode === "json" ? "selected" : ""}>State: JSON</option>
           </select>
           <select class="select select-sm" aria-label="Score readout" onchange="decisionWorkbenchState.scoreReadout=this.value;refreshDecisionSnippetsDOM()">
-            ${["mean", "mode", "median"].map((r) => `<option value="${r}" ${st.scoreReadout === r ? "selected" : ""}>Readout: ${r}</option>`).join("")}
+            ${["mean", "argmax", "median"].map((r) => `<option value="${r}" ${st.scoreReadout === r ? "selected" : ""}>Readout: ${r}</option>`).join("")}
           </select>
           <input class="input mono select-sm" aria-label="Decision chain" value="${escapeHtml(st.chain)}" placeholder="chain (default)" oninput="decisionWorkbenchState.chain=this.value;refreshDecisionSnippetsDOM()" />
           <select class="select select-sm" aria-label="Truncation policy" onchange="decisionWorkbenchState.truncation=this.value;refreshDecisionSnippetsDOM()">

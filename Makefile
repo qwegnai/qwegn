@@ -84,6 +84,7 @@ lint: ## Style, geometry, DAG, capability-seam, skill, and kernel-reachability g
 	@python3 Scripts/lint_geometry_defaults.py Sources
 	@python3 Scripts/lint_package_dag.py
 	@python3 Scripts/lint_capability_seams.py
+	@python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict
 	@python3 Scripts/lint_metal_constant_luts.py
 	@python3 Scripts/test_kernel_inventory.py
 	@./Scripts/build_metallib.sh >/dev/null

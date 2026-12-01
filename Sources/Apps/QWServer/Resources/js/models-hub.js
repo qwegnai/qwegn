@@ -182,7 +182,7 @@ function renderModelsHubMeta(payload) {
 
 function umaFitBadgeHtml(item, physicalMemoryBytes) {
   if (!item.umaFit) return "";
-  const ramText = physicalMemoryBytes > 0 ? `${Math.round(physicalMemoryBytes / 1073741824)} GB` : "UMA";
+  const ramText = physicalMemoryBytes > 0 ? `${Math.round(physicalMemoryBytes / 1073741824)} GiB` : "UMA";
   if (item.umaFit === "fits") {
     return `<span class="model-fit-pill is-fits">Fits ${ramText} UMA</span>`;
   }

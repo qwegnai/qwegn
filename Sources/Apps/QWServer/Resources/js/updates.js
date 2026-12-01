@@ -15,8 +15,8 @@ function isSafeExternalReleaseUrl(rawUrl) {
 function formatUpdateBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
   const mb = bytes / (1024 * 1024);
-  if (mb >= 1) return `${mb.toFixed(1)} MB`;
-  return `${Math.round(bytes / 1024)} KB`;
+  if (mb >= 1) return `${mb.toFixed(1)} MiB`;
+  return `${Math.round(bytes / 1024)} KiB`;
 }
 
 function formatUpdateRelativeTime(iso) {

@@ -48,7 +48,7 @@ extension QWRuntimeDoorPlanner {
             "qwg_gdn_recurrent_rows_f32", "qwg_gdn_recurrent_seq_f32", "qwg_gdn_norm_sigmoid_f32",
             "qwg_gdn_conv", "qwg_gdn_conv_headnorm_t1", "qwg_gdn_conv_headnorm_rows",
             "qwg_gdn_conv_headnorm", "qwg_gdn_conv_rotate",
-            "qwg_gdn_recurrent", "qwg_gdn_recurrent_rows", "qwg_gdn_rollback_rows",
+            "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4", "qwg_gdn_recurrent_rows", "qwg_gdn_rollback_rows",
             "qwg_head_argmax_fin", "qwg_head_argmax_fin_variational", "qwg_verify_copy",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc", "qwg_spec_stats",
             "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve",
@@ -63,7 +63,8 @@ extension QWRuntimeDoorPlanner {
         ] {
             if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
             specs.append(QWHalPipelineSpec(name: name))
-            if name == "qwg_moe_down_shared_combine_q4g_f32" || name == "qwg_moe_gateup_q4g_f32_r1" {
+            if name == "qwg_moe_down_shared_combine_q4g_f32" || name == "qwg_moe_gateup_q4g_f32_r1"
+                || name == "qwg_gemv_q4g_f32_v4" || name == "qwg_gemv_q4g_f32_v4_am" {
                 specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
             }
         }
@@ -194,9 +195,7 @@ extension QWRuntimeDoorPlanner {
                 "qwg_moe_down_shared_combine_q4g_f32",
             ] {
                 specs.append(QWHalPipelineSpec(name: name))
-                if name != "qwg_gemv_q4g_f32_v4" {
-                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
-                }
+                specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
             }
             if halCaps.supportsSimdgroupMMA {
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
@@ -225,9 +224,18 @@ extension QWRuntimeDoorPlanner {
             } else {
                 for g in [32, 64] {
                     let k: QWWeightView.ContainerKind = .nativeAffine(bits: 4, group: g)
-                    if let gu = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: false) { specs.append(QWHalPipelineSpec(name: gu)) }
-                    if let guSc = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: true) { specs.append(QWHalPipelineSpec(name: guSc)) }
-                    if let dn = QWGemm.compactDownKernelName(for: k) { specs.append(QWHalPipelineSpec(name: dn)) }
+                    if let gu = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: false) {
+                        specs.append(QWHalPipelineSpec(name: gu))
+                        specs.append(QWHalPipelineSpec(name: gu, aqSingleRow: true))
+                    }
+                    if let guSc = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: true) {
+                        specs.append(QWHalPipelineSpec(name: guSc))
+                        specs.append(QWHalPipelineSpec(name: guSc, aqSingleRow: true))
+                    }
+                    if let dn = QWGemm.compactDownKernelName(for: k) {
+                        specs.append(QWHalPipelineSpec(name: dn))
+                        specs.append(QWHalPipelineSpec(name: dn, aqSingleRow: true))
+                    }
                 }
             }
         }
@@ -260,6 +268,9 @@ extension QWRuntimeDoorPlanner {
             "qwg_gemv_q4g_f32_v4", "qwg_gemm_q4g_f32_bm32",
         ] {
             specs.append(QWHalPipelineSpec(name: name))
+            if name == "qwg_gemv_q4g_f32_v4" {
+                specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+            }
         }
         if activationKind == .geluTanh {
             specs.append(QWHalPipelineSpec(name: "qwg_vis_gelu_tanh_f16"))

@@ -304,15 +304,6 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
         return best
     }
 
-    private func nodeAtPathLocked(mode: String, edges: [PageEdge]) -> Node? {
-        guard var current = rootsByMode[mode] else { return nil }
-        for edge in edges {
-            guard let next = current.children[edge] else { return nil }
-            current = next
-        }
-        return current
-    }
-
     private func removeLocked(key: Key) {
         guard let info = keyPaths.removeValue(forKey: key),
               let root = rootsByMode[info.mode] else { return }

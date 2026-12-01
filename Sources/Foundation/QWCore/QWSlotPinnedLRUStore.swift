@@ -181,7 +181,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     public static var defaultMaxSlots: Int { 8 }
     public static var defaultRootPrefixTokenCount: Int { 128 }
 
-    private let lock = NSRecursiveLock()
+    let lock = NSRecursiveLock()
     private var _maxSlots: Int
     private var _byteLimit: Int
     private var _entryLimit: Int
@@ -227,10 +227,6 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         self._entryLimit = max(1, entryLimit)
         self._maxSlots = max(1, min(16, maxSlots))
         self.rootPrefixTokenCount = max(1, rootPrefixTokenCount)
-    }
-
-    public func setMaxSlots(_ count: Int) {
-        lock.withLock { _maxSlots = max(1, min(16, count)) }
     }
 
     public func ensureByteLimit(atLeast minimumBytes: Int) {
@@ -326,11 +322,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         lock.withLock { (_order, _entries, _sharedBaseKeys) }
     }
 
-    public func isProtectedLastKey(_ key: Key, excludingSlot: Int? = nil) -> Bool {
-        lock.withLock { isProtectedLastKeyLocked(key, excludingSlot: excludingSlot) }
-    }
-
-    private func isProtectedLastKeyLocked(_ key: Key, excludingSlot: Int? = nil) -> Bool {
+    func isProtectedLastKeyLocked(_ key: Key, excludingSlot: Int? = nil) -> Bool {
         for (slot, lastKey) in _slotLastKey where slot != excludingSlot {
             if lastKey == key && _entries[lastKey] != nil { return true }
         }

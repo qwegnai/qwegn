@@ -1,5 +1,6 @@
 import XCTest
 import QWAttn
+@testable import QWCore
 @testable import QWEngine
 
 /// The warm tier of the HyperStream prefix cache: the RAM holds the hot
@@ -285,6 +286,6 @@ final class FNPrefixWarmStoreTests: XCTestCase {
 
 private extension FNPrefixWarmStore {
     func isProtectedLastEntry(_ name: String, excludingSlot: Int? = nil) -> Bool {
-        core.isProtectedLastKey(name, excludingSlot: excludingSlot)
+        core.lock.withLock { core.isProtectedLastKeyLocked(name, excludingSlot: excludingSlot) }
     }
 }

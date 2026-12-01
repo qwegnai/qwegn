@@ -109,7 +109,7 @@ final class QWHardwareInfoTests: XCTestCase {
         let cases: [(a7: Bool, a8: Bool, a9: Bool, a10: Bool, a11: Bool, expected: String)] = [
             (true, false, false, false, false, "Apple7 — Metal 3.2 simdgroup MMA"),
             (true, true, false, false, false, "Apple8 — Metal 3.2 simdgroup MMA"),
-            (true, true, true, false, false, "Apple9 — simdgroup MMA"),
+            (true, true, true, false, false, "Apple9 — Metal 3.2 simdgroup MMA"),
             (true, true, true, true, false, "Yes (Apple10+)"),
             (true, true, true, true, true, "Yes (Apple11)"),
         ]

@@ -18,16 +18,7 @@ final class QWFPBranchlessDequantTests: XCTestCase {
     }
 
     private func makeSlice<T>(_ hal: QWHal, values: [T]) throws -> (any MTLBuffer, QWFPBufferSlice) {
-        let len = max(values.count * MemoryLayout<T>.stride, 64)
-        guard let buf = hal.device.makeBuffer(length: len, options: .storageModeShared) else {
-            throw XCTSkip("MTLBuffer allocation failed")
-        }
-        values.withUnsafeBytes { raw in
-            if let src = raw.baseAddress, raw.count > 0 {
-                buf.contents().copyMemory(from: src, byteCount: raw.count)
-            }
-        }
-        return (buf, QWFPBufferSlice(buffer: buf, offset: 0, bytes: len))
+        try GEMMTestFixtures.sharedSlice(hal, values: values)
     }
 
     private func referenceFP8E4M3FN(_ b: UInt8) -> Float {

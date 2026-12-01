@@ -22,7 +22,6 @@ struct AttnProjSlabLayout: Sendable {
     var sinkOutByteOffset: Int { (2 * qDim + rDim) * 2 }
     var kOutByteOffset: Int { qGateRSinkRows * 2 }
     var vOutByteOffset: Int { (qGateRSinkRows + kvDim) * 2 }
-    var fusedOutBytes: Int { totalRows * 2 }
 }
 
 struct Ink2AttnProjLoad {

@@ -195,10 +195,10 @@ final class QWMLAGeneralizedTests: XCTestCase {
         let scalar = try hal.pipeline("qwg_mla_sparse_attn")
         let mma = try hal.pipeline("qwg_mla_sparse_attn_mma")
         let combine = try hal.pipeline("qwg_mla_sparse_attn_combine")
-        var variants: [(any MTLComputePipelineState, Int)] = [(scalar, 0), (mma, 1)]
+        var variants: [(any MTLComputePipelineState, Int, Int)] = [(scalar, 0, 256), (mma, 1, 256)]
         if hal.caps.isMetal4TensorCapable {
             let split = try hal.pipeline("qwg_mla_sparse_attn_nax_split")
-            variants += [(try hal.pipeline("qwg_mla_sparse_attn_nax"), 1), (split, 7), (split, 16)]
+            variants += [(try hal.pipeline("qwg_mla_sparse_attn_nax"), 1, 128), (split, 7, 128), (split, 16, 128)]
         }
 
         let qHeads = 64, rank = 512, halfRank = 256, pages = 6
@@ -234,7 +234,7 @@ final class QWMLAGeneralizedTests: XCTestCase {
                 var params: [UInt32] = [UInt32(rows), UInt32(pos0), UInt32(qHeads), 192, UInt32(rank),
                                         UInt32(topK), UInt32(topK), kvMode]
                 var outs = [[UInt16]]()
-                for (pso, nSplit) in variants {
+                for (pso, nSplit, tptg) in variants {
                     let out = hal.device.makeBuffer(length: rows * qHeads * rank * 2, options: .storageModeShared)!
                     let partO = hal.device.makeBuffer(length: rows * max(1, nSplit) * qHeads * rank * 2, options: .storageModeShared)!
                     let partML = hal.device.makeBuffer(length: rows * max(1, nSplit) * qHeads * 8, options: .storageModeShared)!
@@ -247,7 +247,7 @@ final class QWMLAGeneralizedTests: XCTestCase {
                     if nSplit > 1 {
                         enc.setBuffer(partML, offset: 0, index: 8)
                         enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: nSplit),
-                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                                 threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                         var n = UInt32(nSplit)
                         enc.setComputePipelineState(combine)
                         for (idx, b) in [partO, partML, out].enumerated() { enc.setBuffer(b, offset: 0, index: idx) }
@@ -257,10 +257,10 @@ final class QWMLAGeneralizedTests: XCTestCase {
                                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                     } else if nSplit == 1 {
                         enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1),
-                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                                 threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                     } else {
                         enc.dispatchThreadgroups(MTLSize(width: qHeads * rows, height: 1, depth: 1),
-                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                                 threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                     }
                     hal.end(cb, enc)
                     cb.waitUntilCompleted()
@@ -538,6 +538,223 @@ final class QWMLAGeneralizedTests: XCTestCase {
             }
             XCTAssertGreaterThan(maxRef, 0.02, label)
             XCTAssertLessThan(maxErr, 0.015 * max(maxRef, 1.0), label)
+        }
+    }
+
+    func testMLARawF16AbsorbAndProjUVMMAMatchScalarAndCPU() throws {
+        let geo = try QWMLAAttnOperatorTests.mlaGeometry()
+        let hal = try QWHal(geometry: geo)
+        let pAbsScalar = try hal.pipeline("qwg_mla_absorb_q")
+        let pAbsMMA = try hal.pipeline("qwg_mla_absorb_q_mma")
+        let pUvScalar = try hal.pipeline("qwg_mla_proj_uv")
+        let pUvMMA = try hal.pipeline("qwg_mla_proj_uv_mma")
+
+        let T = 20, qHeads = 4, nopeDim = 64, vHeadDim = 128, rank = 256
+        let qFullStride = qHeads * nopeDim
+        let rowStrideW = nopeDim + vHeadDim
+        var s: UInt64 = 0x51A4_F160
+        func nextF16(_ scale: Float) -> UInt16 {
+            s = s &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float(Int64(bitPattern: s >> 11) % 2048 - 1024) / 1024.0
+            return QWQuant.f32tof16Bits(u * scale)
+        }
+        let qFullBits = (0..<(T * qFullStride)).map { _ in nextF16(0.4) }
+        let kvBBits = (0..<(qHeads * rowStrideW * rank)).map { _ in nextF16(0.3) }
+        let uLatBits = (0..<(T * qHeads * rank)).map { _ in nextF16(0.4) }
+
+        let qFullBuf = makeBuffer(qFullBits, device: hal.device)
+        let kvBBuf = makeBuffer(kvBBits, device: hal.device)
+        let uLatBuf = makeBuffer(uLatBits, device: hal.device)
+        let absScalarOut = hal.device.makeBuffer(length: T * qHeads * rank * 2, options: .storageModeShared)!
+        let absMMAOut = hal.device.makeBuffer(length: T * qHeads * rank * 2, options: .storageModeShared)!
+        let uvScalarOut = hal.device.makeBuffer(length: T * qHeads * vHeadDim * 2, options: .storageModeShared)!
+        let uvMMAOut = hal.device.makeBuffer(length: T * qHeads * vHeadDim * 2, options: .storageModeShared)!
+
+        var absP = QWMLAAttnOperator.AbsorbParams(
+            T: UInt32(T), qHeads: UInt32(qHeads), nopeDim: UInt32(nopeDim),
+            vHeadDim: UInt32(vHeadDim), kvLoraRank: UInt32(rank),
+            qFullStride: UInt32(qFullStride), bits: 16, group: 32, isIncumbent: 0x10003
+        )
+        guard let (cb, enc) = hal.begin() else { XCTFail("hal.begin"); return }
+        for (pso, outBuf, mma) in [(pAbsScalar, absScalarOut, false), (pAbsMMA, absMMAOut, true)] {
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(qFullBuf, offset: 0, index: 0)
+            enc.setBuffer(kvBBuf, offset: 0, index: 1)
+            enc.setBuffer(outBuf, offset: 0, index: 2)
+            enc.setBytes(&absP, length: MemoryLayout<QWMLAAttnOperator.AbsorbParams>.stride, index: 3)
+            enc.dispatchThreadgroups(
+                mma ? MTLSize(width: qHeads, height: (T + 31) / 32, depth: rank / 128)
+                    : MTLSize(width: qHeads, height: (T + 7) / 8, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: mma ? 128 : 256, height: 1, depth: 1)
+            )
+        }
+        for (pso, outBuf, mma) in [(pUvScalar, uvScalarOut, false), (pUvMMA, uvMMAOut, true)] {
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(uLatBuf, offset: 0, index: 0)
+            enc.setBuffer(kvBBuf, offset: 0, index: 1)
+            enc.setBuffer(outBuf, offset: 0, index: 2)
+            enc.setBytes(&absP, length: MemoryLayout<QWMLAAttnOperator.AbsorbParams>.stride, index: 3)
+            enc.dispatchThreadgroups(
+                mma ? MTLSize(width: qHeads, height: (T + 31) / 32, depth: vHeadDim / 128)
+                    : MTLSize(width: qHeads, height: (T + 7) / 8, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: mma ? 128 : 256, height: 1, depth: 1)
+            )
+        }
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+
+        let pAbsS = absScalarOut.contents().bindMemory(to: UInt16.self, capacity: T * qHeads * rank)
+        let pAbsM = absMMAOut.contents().bindMemory(to: UInt16.self, capacity: T * qHeads * rank)
+        for t in 0..<T {
+            for h in 0..<qHeads {
+                for c in 0..<rank {
+                    var ref: Float = 0
+                    for r in 0..<nopeDim {
+                        let qv = QWQuant.f16tof32Bits(qFullBits[t * qFullStride + h * nopeDim + r])
+                        let wv = QWQuant.f16tof32Bits(kvBBits[(h * rowStrideW + r) * rank + c])
+                        ref += qv * wv
+                    }
+                    let idx = (t * qHeads + h) * rank + c
+                    XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pAbsS[idx]) - ref), 5e-3)
+                    XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pAbsM[idx]) - ref), 5e-3)
+                }
+            }
+        }
+        let pUvS = uvScalarOut.contents().bindMemory(to: UInt16.self, capacity: T * qHeads * vHeadDim)
+        let pUvM = uvMMAOut.contents().bindMemory(to: UInt16.self, capacity: T * qHeads * vHeadDim)
+        for t in 0..<T {
+            for h in 0..<qHeads {
+                for d in 0..<vHeadDim {
+                    var ref: Float = 0
+                    let wRow = h * rowStrideW + nopeDim + d
+                    for k in 0..<rank {
+                        let uv = QWQuant.f16tof32Bits(uLatBits[(t * qHeads + h) * rank + k])
+                        let wv = QWQuant.f16tof32Bits(kvBBits[wRow * rank + k])
+                        ref += uv * wv
+                    }
+                    let idx = (t * qHeads + h) * vHeadDim + d
+                    XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pUvS[idx]) - ref), 8e-3)
+                    XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pUvM[idx]) - ref), 8e-3)
+                }
+            }
+        }
+    }
+
+    func testHCAVHAInvRopeSub64HeadsAndGroupedWoAMultiRowParity() throws {
+        let geo = try QWMLAAttnOperatorTests.mlaGeometry()
+        let hal = try QWHal(geometry: geo)
+        let pVha = try hal.pipeline("qwg_hca_vha_invrope")
+        let pGemv = try hal.pipeline("qwg_hca_grouped_wo_a_gemv")
+        let pGemvMR = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr")
+        let pWoAMMA = try hal.pipeline("qwg_hca_grouped_wo_a_mma")
+
+        var s: UInt64 = 0xCA00_51C4
+        func nextF16(_ scale: Float) -> UInt16 {
+            s = s &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float(Int64(bitPattern: s >> 11) % 2048 - 1024) / 1024.0
+            return QWQuant.f32tof16Bits(u * scale)
+        }
+
+        // Sub-64 heads (32 < 64) on qwg_hca_vha_invrope verifies barrier non-deadlock and shY/shOut union.
+        let vT = 4, qH = 32, hd = 128, nope = 64, rope = 64, pos0 = 7
+        let attInBits = (0..<(vT * qH * hd)).map { _ in nextF16(0.35) }
+        let mixBits = (0..<(qH * qH)).map { _ in nextF16(0.25) }
+        let invFreq = (0..<(rope / 2)).map { Float($0 + 1) * 0.015 }
+        let attBuf = makeBuffer(attInBits, device: hal.device)
+        let mixBuf = makeBuffer(mixBits, device: hal.device)
+        let invFBuf = makeBuffer(invFreq, device: hal.device)
+        let zOutBuf = hal.device.makeBuffer(length: vT * qH * hd * 2, options: .storageModeShared)!
+        var vhaP = QWHCAAttnOperator.VhaInvRopeParams(
+            T: UInt32(vT), pos0: UInt32(pos0), qHeads: UInt32(qH), headDim: UInt32(hd),
+            nopeDim: UInt32(nope), ropeDim: UInt32(rope), invMscale: 1.0, hasVHA: 0x10001
+        )
+
+        // Multi-row GEMV (T=5, groupIn=1024 > 512) & 2-phase MMA (T=20 > 16, oLoraRank=128).
+        let wT = 20, mrT = 5, oG = 2, oR = 128, gIn = 1024, qUpStride = oG * oR + 32, gOff = 16
+        let zInBits = (0..<(wT * oG * gIn)).map { _ in nextF16(0.3) }
+        let wABits = (0..<(oG * oR * gIn)).map { _ in nextF16(0.25) }
+        let qUpBits = (0..<(wT * qUpStride)).map { _ in nextF16(0.6) }
+        let zInBuf = makeBuffer(zInBits, device: hal.device)
+        let wABuf = makeBuffer(wABits, device: hal.device)
+        let qUpBuf = makeBuffer(qUpBits, device: hal.device)
+        let outRefBuf = hal.device.makeBuffer(length: wT * oG * oR * 2, options: .storageModeShared)!
+        let outMRBuf = hal.device.makeBuffer(length: mrT * oG * oR * 2, options: .storageModeShared)!
+        let outMMABuf = hal.device.makeBuffer(length: wT * oG * oR * 2, options: .storageModeShared)!
+
+        var pAll = QWHCAAttnOperator.GroupedWoAParams(
+            T: UInt32(wT), oGroups: UInt32(oG), oLoraRank: UInt32(oR), groupIn: UInt32(gIn),
+            qUpStride: UInt32(qUpStride), oGateOffset: UInt32(gOff), bits: 16, group: 32, isIncumbent: 0x10003
+        )
+        var pMR = pAll; pMR.T = UInt32(mrT)
+
+        guard let (cb, enc) = hal.begin() else { XCTFail("hal.begin"); return }
+        enc.setComputePipelineState(pVha)
+        enc.setBuffer(attBuf, offset: 0, index: 0)
+        enc.setBuffer(mixBuf, offset: 0, index: 1)
+        enc.setBuffer(invFBuf, offset: 0, index: 2)
+        enc.setBuffer(zOutBuf, offset: 0, index: 3)
+        enc.setBytes(&vhaP, length: MemoryLayout<QWHCAAttnOperator.VhaInvRopeParams>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: hd / 32, height: vT, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pGemv)
+        enc.setBuffer(zInBuf, offset: 0, index: 0); enc.setBuffer(wABuf, offset: 0, index: 1)
+        enc.setBuffer(qUpBuf, offset: 0, index: 2); enc.setBuffer(outRefBuf, offset: 0, index: 3)
+        enc.setBytes(&pAll, length: MemoryLayout<QWHCAAttnOperator.GroupedWoAParams>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: oR / 32, height: oG, depth: wT),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pGemvMR)
+        enc.setBuffer(outMRBuf, offset: 0, index: 3)
+        enc.setBytes(&pMR, length: MemoryLayout<QWHCAAttnOperator.GroupedWoAParams>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: oR / 32, height: oG, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(pWoAMMA)
+        enc.setBuffer(outMMABuf, offset: 0, index: 3)
+        enc.setBytes(&pAll, length: MemoryLayout<QWHCAAttnOperator.GroupedWoAParams>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: oG, height: (wT + 31) / 32, depth: oR / 128),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+
+        let pVhaGot = zOutBuf.contents().bindMemory(to: UInt16.self, capacity: vT * qH * hd)
+        for t in 0..<vT {
+            for h in 0..<qH {
+                var mixed = [Float](repeating: 0, count: hd)
+                for d in 0..<hd {
+                    var acc: Float = 0
+                    for g in 0..<qH {
+                        acc += QWQuant.f16tof32Bits(mixBits[h * qH + g])
+                            * QWQuant.f16tof32Bits(attInBits[(t * qH + g) * hd + d])
+                    }
+                    mixed[d] = acc
+                }
+                for d in 0..<hd {
+                    var expected = mixed[d]
+                    if d >= nope {
+                        let pair = (d - nope) >> 1
+                        let ang = Float(pos0 + t) * invFreq[pair]
+                        let c = cos(ang), sn = sin(ang)
+                        let mate = mixed[d ^ 1]
+                        expected = (d & 1) == 0 ? (mixed[d] * c + mate * sn) : (mixed[d] * c - mate * sn)
+                    }
+                    let got = QWQuant.f16tof32Bits(pVhaGot[(t * qH + h) * hd + d])
+                    XCTAssertLessThan(abs(got - expected), 4e-3)
+                }
+            }
+        }
+
+        let pRef = outRefBuf.contents().bindMemory(to: UInt16.self, capacity: wT * oG * oR)
+        let pMRp = outMRBuf.contents().bindMemory(to: UInt16.self, capacity: mrT * oG * oR)
+        let pMMAp = outMMABuf.contents().bindMemory(to: UInt16.self, capacity: wT * oG * oR)
+        for i in 0..<(mrT * oG * oR) {
+            XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pMRp[i]) - QWQuant.f16tof32Bits(pRef[i])), 5e-3)
+        }
+        for i in 0..<(wT * oG * oR) {
+            XCTAssertLessThan(abs(QWQuant.f16tof32Bits(pMMAp[i]) - QWQuant.f16tof32Bits(pRef[i])), 5e-3)
         }
     }
 }

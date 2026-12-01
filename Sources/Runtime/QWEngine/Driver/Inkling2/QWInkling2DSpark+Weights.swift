@@ -88,17 +88,6 @@ enum DSparkSource {
 }
 
 extension QWInkling2DSpark {
-    @inline(__always)
-    static func bf16ToF32(_ b: UInt16) -> Float { Float(bitPattern: UInt32(b) << 16) }
-
-    @inline(__always)
-    static func f32ToBF16(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
-    }
-
     static func dequantizeMatrixToF32(src: DSparkSource, name: String, nRows: Int, kCols: Int) throws -> [Float] {
         let e = try src.entry(of: name)
         return try src.withBytes(of: name) { raw in
@@ -137,7 +126,7 @@ extension QWInkling2DSpark {
                 return (0..<count).map { fp[$0] }
             }
             let bp = raw.bindMemory(to: UInt16.self)
-            return (0..<count).map { bf16ToF32(bp[$0]) }
+            return (0..<count).map { QWQuant.bf16BitsToF32(bp[$0]) }
         }
     }
 
@@ -147,11 +136,11 @@ extension QWInkling2DSpark {
             let p = raw.bindMemory(to: UInt16.self)
             var out: [(Float, Float, Float, Float)] = []
             for r in 0..<4 {
-                let row = (0..<4).map { bf16ToF32(p[r * 4 + $0]) }
+                let row = (0..<4).map { QWQuant.bf16BitsToF32(p[r * 4 + $0]) }
                 let mx = row.max() ?? 0
                 let ex = row.map { expf($0 - mx) }
                 let sm = ex.reduce(0, +)
-                let a = ex.map { bf16ToF32(f32ToBF16($0 / sm)) }
+                let a = ex.map { QWQuant.bf16BitsToF32(QWQuant.f32ToBF16Bits($0 / sm)) }
                 out.append((a[0], a[1], a[2], a[3]))
             }
             return out
@@ -209,7 +198,7 @@ extension QWInkling2DSpark {
         var biasF64 = [Double](repeating: 0, count: H)
         try src.withBytes(of: "markov_head.hidden_out.bias") { raw in
             let p = raw.bindMemory(to: UInt16.self)
-            for i in 0..<H { biasF64[i] = Double(bf16ToF32(p[i])) }
+            for i in 0..<H { biasF64[i] = Double(QWQuant.bf16BitsToF32(p[i])) }
         }
 
         let headRawPtr: UnsafeRawPointer
@@ -248,7 +237,7 @@ extension QWInkling2DSpark {
                         )
                     } else {
                         let bfPtr = hUnsafe.assumingMemoryBound(to: UInt16.self).advanced(by: start * H)
-                        for i in 0..<(m * H) { headTile[i] = Double(bf16ToF32(bfPtr[i])) }
+                        for i in 0..<(m * H) { headTile[i] = Double(QWQuant.bf16BitsToF32(bfPtr[i])) }
                     }
                     headTile.withUnsafeBufferPointer { hB in
                         outWTile.withUnsafeMutableBufferPointer { wB in
@@ -292,10 +281,10 @@ extension QWInkling2DSpark {
                         }
                     } else {
                         let dstWTile = wUnsafe.assumingMemoryBound(to: UInt16.self).advanced(by: start * R)
-                        for i in 0..<(m * R) { dstWTile[i] = f32ToBF16(Float(outWTile[i])) }
+                        for i in 0..<(m * R) { dstWTile[i] = QWQuant.f32ToBF16Bits(Float(outWTile[i])) }
                     }
                     let dstBTile = bUnsafe.advanced(by: start)
-                    for i in 0..<m { dstBTile[i] = f32ToBF16(Float(outBTile[i])) }
+                    for i in 0..<m { dstBTile[i] = QWQuant.f32ToBF16Bits(Float(outBTile[i])) }
                 }
             }
         }

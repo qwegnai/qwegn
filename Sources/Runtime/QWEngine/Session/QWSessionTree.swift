@@ -300,13 +300,6 @@ public final class QWSessionTree: @unchecked Sendable {
         }
     }
 
-    public func pinRefCount(tokenIds: [Int], kvMode: String = "f16", cacheSalt: String? = nil) -> Int {
-        lock.withLock {
-            let key = pinKey(tokenIds: tokenIds, kvMode: kvMode, cacheSalt: cacheSalt)
-            return pins[key]?.refCount ?? 0
-        }
-    }
-
     public func stats() -> QWSessionTreeStats {
         lock.withLock {
             let roots = nodes.values.filter { $0.parentId == nil }.count
@@ -332,12 +325,6 @@ public final class QWSessionTree: @unchecked Sendable {
         }
         incrementPinLocked(for: node)
         evictOldestLeafIfNeededLocked(preserving: node.id)
-    }
-
-    private func pinKey(tokenIds: [Int], kvMode: String, cacheSalt: String?) -> PinKey {
-        let mode = Self.effectiveMode(kvMode: kvMode, cacheSalt: cacheSalt)
-        let hash = Self.computePrefixHash(tokenIds: tokenIds, kvMode: kvMode, cacheSalt: cacheSalt)
-        return PinKey(prefixHash: hash, mode: mode)
     }
 
     func incrementPinLocked(for node: QWSessionNode) {

@@ -26,17 +26,10 @@ final class QWBF16F16NAXAndCastTests: XCTestCase {
     }
 
     @inline(__always)
-    private static func f32ToBF16(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
-    }
+    private static func f32ToBF16(_ v: Float) -> UInt16 { GEMMTestFixtures.bf16Bits(v) }
 
     @inline(__always)
-    private static func bf16ToF32(_ b: UInt16) -> Float {
-        Float(bitPattern: UInt32(b) << 16)
-    }
+    private static func bf16ToF32(_ b: UInt16) -> Float { GEMMTestFixtures.f32FromBF16(b) }
 
     func testF16ToF32CastParity() throws {
         for count in [64, 2048, 8192] {

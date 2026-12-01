@@ -25,7 +25,6 @@ public final class QWGDNPrefill {
 
     public enum SolveBackend: String, Sendable {
         case scalar = "qwg_gdn_prefill_solve"
-        case nilpotent = "qwg_gdn_prefill_solve_nilpotent"
     }
 
     public static let vHeads = 48
@@ -177,7 +176,7 @@ public final class QWGDNPrefill {
         )
     }
 
-    /// EXP-9 sub-item 1: 192-TG zero-barrier register-resident recurrence
+    /// EXP-9 sub-item 1: 384-TG zero-barrier register-resident recurrence
     /// (`qwg_gdn_prefill_regres`) followed by `qwg_gdn_prefill_norm`.
     public func encodeRegRes(_ enc: any MTLComputeCommandEncoder,
                              y: QWTensorValue, betas: QWTensorValue, glog: QWTensorValue,
@@ -209,7 +208,7 @@ public final class QWGDNPrefill {
         oScratch.bind(enc, index: 4)
         enc.setBytes(&tU, length: 4, index: 5)
         enc.dispatchCheckedThreadgroups(
-            MTLSize(width: vh, height: 4, depth: 1),
+            MTLSize(width: vh, height: 8, depth: 1),
             threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
             pipeline: regPSO
         )

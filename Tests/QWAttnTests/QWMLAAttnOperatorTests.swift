@@ -234,12 +234,12 @@ final class QWMLAAttnOperatorTests: XCTestCase {
         let hal = try QWHal(geometry: geo)
         let scalar = try hal.pipeline("qwg_mla_sparse_attn")
         let mma = try hal.pipeline("qwg_mla_sparse_attn_mma")
-        // nSplit: 0 = per-head scalar grid, 1 = 16-head MMA grid, >1 = split-K NAX + combine.
-        var variants = [(scalar, 0), (mma, 1)]
+        // nSplit: 0 = per-head scalar grid, 1 = 16-head MMA/NAX grid, >1 = split-K NAX + combine.
+        var variants = [(scalar, 0, 256), (mma, 1, 256)]
         let combine = try hal.pipeline("qwg_mla_sparse_attn_combine")
         if hal.caps.isMetal4TensorCapable {
             let split = try hal.pipeline("qwg_mla_sparse_attn_nax_split")
-            variants += [(try hal.pipeline("qwg_mla_sparse_attn_nax"), 1), (split, 7), (split, 16)]
+            variants += [(try hal.pipeline("qwg_mla_sparse_attn_nax"), 1, 128), (split, 7, 128), (split, 16, 128)]
         }
         let qHeads = 64, rank = 512, halfRank = 256, pages = 6
         var rng = SystemRandomNumberGenerator()
@@ -267,7 +267,7 @@ final class QWMLAAttnOperatorTests: XCTestCase {
             var params: [UInt32] = [UInt32(rows), UInt32(pos0), UInt32(qHeads), 192, UInt32(rank),
                                     UInt32(topK), UInt32(topK), 0]
             var outs: [[UInt16]] = []
-            for (pso, nSplit) in variants {
+            for (pso, nSplit, tptg) in variants {
                 let out = hal.device.makeBuffer(length: rows * qHeads * rank * 2, options: .storageModeShared)!
                 let partO = hal.device.makeBuffer(length: rows * max(1, nSplit) * qHeads * rank * 2, options: .storageModeShared)!
                 let partML = hal.device.makeBuffer(length: rows * max(1, nSplit) * qHeads * 8, options: .storageModeShared)!
@@ -280,7 +280,7 @@ final class QWMLAAttnOperatorTests: XCTestCase {
                 if nSplit > 1 {
                     enc.setBuffer(partML, offset: 0, index: 8)
                     enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: nSplit),
-                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                             threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                     var n = UInt32(nSplit)
                     enc.setComputePipelineState(combine)
                     for (i, b) in [partO, partML, out].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
@@ -290,10 +290,10 @@ final class QWMLAAttnOperatorTests: XCTestCase {
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 } else if nSplit == 1 {
                     enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                             threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                 } else {
                     enc.dispatchThreadgroups(MTLSize(width: qHeads * rows, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                             threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
                 }
                 hal.end(cb, enc)
                 cb.waitUntilCompleted()
@@ -513,7 +513,7 @@ final class QWMLAAttnOperatorTests: XCTestCase {
         }
         for kvMode in 0...2 {
             let kPool = makePool(mode: kvMode), vPool = makePool(mode: kvMode)
-            let outCount = rows * qHeads * halfRank
+            let outCount = rows * qHeads * rank
             var mlaP = QWMLAAttnOperator.SparseAttnParams(
                 T: UInt32(rows), pos0: UInt32(pos0), qHeads: UInt32(qHeads), headDim: UInt32(headDim),
                 kvLoraRank: UInt32(rank), topKPools: UInt32(poolStride), listStride: UInt32(poolStride),

@@ -243,6 +243,10 @@ final class QWAttnPagedPrefillGeneralTests: XCTestCase {
     /// context, measured on the GPU and reported. No assertion on the time —
     /// the number is the measurement, and the machine is noisy.
     func testTheGeneralPagedPrefillThroughput() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1",
+            "GPU throughput microbenchmark requires QW_PERF_GATE=1"
+        )
         let geometry = try Self.tinyGeometry()
         let hal = try QWHal(geometry: geometry)
         try XCTSkipUnless(hal.caps.isMetal4TensorCapable && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true",

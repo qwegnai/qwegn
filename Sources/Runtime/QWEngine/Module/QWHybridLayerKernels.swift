@@ -658,7 +658,8 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                                kv: views,
                                                out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
                                                pos: pos, T: T, slidingWindow: layerSW)
-        } else if pos == 0 && T < 128 && driver.geometry.matchesHead256GQA6Kernel
+        } else if driver.hal.caps.isMetal4TensorCapable && pos == 0 && T < 128
+                    && driver.geometry.matchesHead256GQA6Kernel
                     && driver.geometry.attnOutputGate && layerSW == 0 {
             try driver.attnPrefill.encode(enc,
                                           qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),

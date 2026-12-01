@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_basis  # noqa: E402
 import check_metallib_target  # noqa: E402
+import lint_dead_code  # noqa: E402
 import lint_metal_dispatches  # noqa: E402
 import lint_package_dag  # noqa: E402
 import lint_skills  # noqa: E402
@@ -414,6 +415,71 @@ class MetalGateTests(unittest.TestCase):
         spec = check_metallib_target.fc_specialization_entry(*funcs[1].constants[0])
         self.assertEqual(spec["value_type"], "ConstantUInt")
         self.assertEqual(spec["value"], {"data": 4})
+
+
+class DeadCodeLinterTests(unittest.TestCase):
+    def test_swift_dead_transitive_and_test_only_scoping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Sources" / "Core").mkdir(parents=True)
+            (root / "Tests" / "CoreTests").mkdir(parents=True)
+            (root / "Sources" / "Core" / "Live.swift").write_text(
+                """
+                public struct LiveType {
+                    public func liveFn() -> Int { helperLive() }
+                    private func helperLive() -> Int { 1 }
+                    func testOnlyFn() -> Int { 2 }
+                    func deadFn() -> Int { deadLeaf() }
+                    private func deadLeaf() -> Int { 3 }
+                    func validateMenuItem() -> Bool { true }
+                }
+                """,
+                encoding="utf-8",
+            )
+            (root / "Sources" / "Core" / "Main.swift").write_text(
+                "let x = LiveType().liveFn()\n",
+                encoding="utf-8",
+            )
+            (root / "Tests" / "CoreTests" / "LiveTests.swift").write_text(
+                "let t = LiveType().testOnlyFn()\n",
+                encoding="utf-8",
+            )
+            res = lint_dead_code.scan_swift(root, check_test_only=True)
+            dead_names = {(h["name"], h["reason"]) for h in res["dead_swift"]}
+            test_only_names = {h["name"] for h in res["test_only_swift"]}
+            self.assertIn(("deadFn", "direct"), dead_names)
+            self.assertIn(("deadLeaf", "transitive-r2"), dead_names)
+            # Path-scoped allowlist: unrelated validateMenuItem must still be flagged.
+            self.assertIn(("validateMenuItem", "direct"), dead_names)
+            self.assertNotIn("liveFn", {n for n, _ in dead_names})
+            self.assertEqual(test_only_names, {"testOnlyFn"})
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = lint_dead_code.main(["--repo-root", str(root), "--check-test-only", "--strict"])
+            self.assertEqual(rc, 1)
+
+    def test_webui_dead_js_and_dynamic_css_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            js_dir = root / "Sources/Apps/QWServer/Resources/js"
+            css_dir = root / "Sources/Apps/QWServer/Resources/css"
+            js_dir.mkdir(parents=True)
+            css_dir.mkdir(parents=True)
+            (root / "Sources/Apps/QWServer/Resources/index.html").write_text(
+                "<div class='used' onclick='liveClick()'></div>", encoding="utf-8"
+            )
+            (js_dir / "app.js").write_text(
+                "function liveClick() { return `md-h${1}`; }\nfunction deadHelper() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (css_dir / "app.css").write_text(
+                ".used { color: red; }\n.md-h1 { font-size: 1rem; }\n.unused-cls { display: none; }\n",
+                encoding="utf-8",
+            )
+            res = lint_dead_code.scan_webui(root, check_test_only=True)
+            self.assertEqual([h["name"] for h in res["dead_js"]], ["deadHelper"])
+            self.assertEqual([h["selector"] for h in res["dead_css"]], [".unused-cls"])
 
 
 if __name__ == "__main__":

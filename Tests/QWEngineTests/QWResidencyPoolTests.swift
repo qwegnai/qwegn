@@ -76,7 +76,8 @@ final class QWResidencyPoolTests: XCTestCase {
         )
         XCTAssertTrue(reloaded.admitted)
         XCTAssertEqual(reloaded.committedMetalBytes, UInt64(86 * giB))
-        XCTAssertEqual(pool.currentLeases().count, 3)
+        let snapLeases = await pool.snapshot().leases
+        XCTAssertEqual(snapLeases.count, 3)
     }
 
     func testUMARefusalWarmClampAndANEBypassAccounting() async {

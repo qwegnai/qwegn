@@ -4,6 +4,14 @@
 
 using namespace metal;
 
+/// Unpacks a loaded `uint4` (8 packed FP16 values) into register array `dst[8]` without taking `&dst`.
+static inline void qwg_unpack_u4_h8(uint4 raw, thread half (&dst)[8]) {
+    const half4 lo = as_type<half4>(raw.xy);
+    const half4 hi = as_type<half4>(raw.zw);
+    dst[0] = lo.x; dst[1] = lo.y; dst[2] = lo.z; dst[3] = lo.w;
+    dst[4] = hi.x; dst[5] = hi.y; dst[6] = hi.z; dst[7] = hi.w;
+}
+
 // C10 page geometry in HALF units (f16 pool): one pool row = one token =
 // kvHeads(4)·headDim(256)·2 B = 2048 B = 1024 halves; page = 256 rows =
 // 512 KiB. Validated from QWModelGeometry in the Swift binder.

@@ -44,6 +44,7 @@ private final class MinimalStubTrunk: QWTrunkExecutor, @unchecked Sendable {
     ) throws -> Int { 0 }
     func mountStandalonePrefixCache(from _: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
     func unmountSharedBasePrefixes() {}
+    func setRelaxedMinProb(_ value: Double) {}
     func computeEchoPromptLogprobs(
         promptTokens _: [Int], sampling _: QWSamplerConfig,
         topLogprobsCount _: Int, shouldStop _: (@Sendable () -> Bool)?
@@ -86,7 +87,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
     }
 
     private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        SyntheticPackFixtures.sha256Hex(data)
     }
 
     private static func detVec(_ count: Int, seedInit: UInt64, amp: Float, offset: Float = 0) -> [Float] {
@@ -100,37 +101,10 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
         return out
     }
 
-    private static func bf16Bits(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
-    }
-
     private static func makeIncumbentHQ4Data(n: Int, k: Int, seedInit: UInt32, scale: Float) -> Data {
-        let groups = k / 32
-        var seed = seedInit
-        var out = Data(count: n * groups * 20)
-        out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for r in 0..<n {
-                for g in 0..<groups {
-                    let base = (r * groups + g) * 20
-                    let scVal = Float(Float16(scale * (1.0 + 0.1 * Float((r + g) % 5))))
-                    let sc = Float16(scVal).bitPattern
-                    let bi = Float16(-1031.5 * scVal).bitPattern
-                    ptr[base] = UInt8(sc & 0xFF)
-                    ptr[base + 1] = UInt8(sc >> 8)
-                    ptr[base + 2] = UInt8(bi & 0xFF)
-                    ptr[base + 3] = UInt8(bi >> 8)
-                    for i in 0..<16 {
-                        seed = seed &* 1_664_525 &+ 1_013_904_223
-                        ptr[base + 4 + i] = UInt8((seed >> 24) & 0xFF)
-                    }
-                }
-            }
-        }
-        return out
+        SyntheticPackFixtures.makeIncumbentHQ4Data(
+            n: n, k: k, seedInit: seedInit, scale: scale, scaleStep: 0.1, byteShift: 24
+        )
     }
 
     private static func writeQWP1(
@@ -138,52 +112,19 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
         provenance: [String: Any],
         planes: [(String, PlaneSpec)]
     ) throws {
-        var file = Data("QWP1".utf8) + Data(repeating: 0, count: 60)
-        var entries: [String: [String: Any]] = [:]
-        func padTo(_ align: Int) {
-            let rem = file.count % align
-            if rem != 0 { file.append(Data(repeating: 0, count: align - rem)) }
-        }
-        for (name, spec) in planes {
+        let converted: [(String, SyntheticPackFixtures.PlaneSpec)] = planes.map { name, spec in
             switch spec {
-            case .bf16(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 2)
-                for val in vals {
-                    var le = bf16Bits(val).littleEndian
-                    withUnsafeBytes(of: &le) { (buf: UnsafeRawBufferPointer) in raw.append(contentsOf: buf) }
-                }
-                file.append(raw)
-                entries[name] = ["shape": shape, "kind": "bf16", "raw_off": off]
-            case .f32(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 4)
-                for val in vals {
-                    var le = val.bitPattern.littleEndian
-                    withUnsafeBytes(of: &le) { (buf: UnsafeRawBufferPointer) in raw.append(contentsOf: buf) }
-                }
-                file.append(raw)
-                entries[name] = ["shape": shape, "kind": "f32", "raw_off": off]
+            case .bf16(let shape, let vals): return (name, .bf16(shape: shape, values: vals))
+            case .f32(let shape, let vals): return (name, .f32(shape: shape, values: vals))
             case .hq4(let shape, let n, let k, let seed, let scale, let experts, let eHq4):
-                padTo(16_384)
-                let off = file.count
-                file.append(makeIncumbentHQ4Data(n: n, k: k, seedInit: seed, scale: scale))
-                var meta: [String: Any] = ["shape": shape, "hq4_off": off]
-                if let experts { meta["experts"] = experts }
-                if let eHq4 { meta["e_hq4"] = eHq4 }
-                entries[name] = meta
+                return (name, .hq4(shape: shape, n: n, k: k, seed: seed, scale: scale,
+                                   experts: experts, eHq4: eHq4))
             }
         }
-        let hdrData = try JSONSerialization.data(
-            withJSONObject: ["version": 2, "provenance": provenance, "tensors": entries],
-            options: [.sortedKeys]
+        try SyntheticPackFixtures.writeQWP1(
+            at: rootDir, version: 2, provenance: provenance, planes: converted,
+            scaleStep: 0.1, byteShift: 24, padAfterPlane: false
         )
-        var hdrLen = UInt64(hdrData.count).littleEndian
-        withUnsafeBytes(of: &hdrLen) { (buf: UnsafeRawBufferPointer) in file.replaceSubrange(4..<12, with: buf) }
-        file.append(hdrData)
-        try file.write(to: rootDir.appendingPathComponent("model.qwp"))
     }
 
     private func buildSyntheticInkling2Pack(at rootDir: URL, maxPos: Int = 128) throws {
@@ -561,6 +502,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
             func unmountSharedBasePrefixes() {
                 lock.withLock { unmountCount += 1 }
             }
+            func setRelaxedMinProb(_ value: Double) {}
             func computeEchoPromptLogprobs(
                 promptTokens _: [Int], sampling _: QWSamplerConfig,
                 topLogprobsCount _: Int, shouldStop _: (@Sendable () -> Bool)?
@@ -617,7 +559,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
         }
         let burstOutputs = BurstBox()
         let group = DispatchGroup()
-        QWBatchAdmissionTracker.beginPreparing()
+        QWBatchAdmissionCounter.beginPreparing()
         for idx in 0..<4 {
             group.enter()
             DispatchQueue.global().async {
@@ -629,7 +571,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
             }
         }
         usleep(2000)
-        QWBatchAdmissionTracker.endPreparing()
+        QWBatchAdmissionCounter.endPreparing()
         group.wait()
 
         XCTAssertGreaterThanOrEqual(scheduler.peakCoalescedWaveSize, 2)

@@ -60,43 +60,18 @@ public enum QWSMCHelperManager {
         """
     }
 
-    /// LaunchDaemon XML plist bundled inside `Qwegn.app/Contents/Library/LaunchDaemons/`.
-    public static func bundledSMAppServicePlistXML() -> String {
-        """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(QWSMCHelperConstants.daemonLabel)</string>
-            <key>BundleProgram</key>
-            <string>Contents/MacOS/qwg-smc-helper</string>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <true/>
-        </dict>
-        </plist>
-        """
-    }
-
-    /// Finds an executable `qwg-smc-helper` across bundle, CLI sibling, `/Applications`, and `/usr/local/libexec`.
+    /// Finds a verified executable `qwg-smc-helper` across bundle, `/Applications`, and `/usr/local/libexec`.
     public static func locateHelperBinary(
-        bundleURL: URL? = Bundle.main.bundleURL,
-        cliExecutablePath: String? = CommandLine.arguments.first
+        bundleURL: URL? = Bundle.main.bundleURL
     ) -> String? {
         var candidates: [String] = []
         if let bundleURL {
             candidates.append(bundleURL.appendingPathComponent("Contents/MacOS/qwg-smc-helper").path)
             candidates.append(bundleURL.appendingPathComponent("qwg-smc-helper").path)
         }
-        if let cliPath = cliExecutablePath, !cliPath.isEmpty {
-            let resolved = URL(fileURLWithPath: cliPath).resolvingSymlinksInPath().deletingLastPathComponent()
-            candidates.append(resolved.appendingPathComponent("qwg-smc-helper").path)
-        }
         candidates.append("/Applications/Qwegn.app/Contents/MacOS/qwg-smc-helper")
         candidates.append(QWSMCHelperConstants.installedBinaryPath)
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        return candidates.first { isVerifiedHelperBinary(at: $0, appBundleURL: bundleURL) }
     }
 
     /// Probes the live helper socket and `launchd`/`SMAppService` registration state.
@@ -119,7 +94,10 @@ public enum QWSMCHelperManager {
         guard Darwin.geteuid() == 0 else {
             throw ManagerError.rootRequired("sudo qwg fan-helper install")
         }
-        guard FileManager.default.isExecutableFile(atPath: sourceBinaryPath) else {
+        let srcURL = URL(fileURLWithPath: sourceBinaryPath).resolvingSymlinksInPath()
+        var srcStat = Darwin.stat()
+        guard FileManager.default.isExecutableFile(atPath: srcURL.path),
+              isNonWritableRegularFileAndParent(at: srcURL.path, stOut: &srcStat) else {
             throw ManagerError.helperBinaryMissing
         }
         let fm = FileManager.default
@@ -128,7 +106,6 @@ public enum QWSMCHelperManager {
         _ = Darwin.chown(libexecDir, 0, 0)
         _ = Darwin.chmod(libexecDir, 0o755)
 
-        let srcURL = URL(fileURLWithPath: sourceBinaryPath).resolvingSymlinksInPath()
         let dstURL = URL(fileURLWithPath: QWSMCHelperConstants.installedBinaryPath)
         if srcURL.path != dstURL.resolvingSymlinksInPath().path {
             let stageURL = URL(fileURLWithPath: QWSMCHelperConstants.installedBinaryPath + ".staging.\(getpid())")
@@ -174,7 +151,7 @@ public enum QWSMCHelperManager {
         _ = runProcess("/bin/launchctl", args: ["bootout", "system/\(QWSMCHelperConstants.daemonLabel)"])
         let fm = FileManager.default
         try? fm.removeItem(atPath: QWSMCHelperConstants.systemPlistPath)
-        var st = stat()
+        var st = Darwin.stat()
         if Darwin.lstat(QWSMCHelperConstants.socketPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK {
             Darwin.unlink(QWSMCHelperConstants.socketPath)
         }
@@ -221,8 +198,7 @@ public enum QWSMCHelperManager {
             try? service.unregister()
         }
         if FileManager.default.fileExists(atPath: QWSMCHelperConstants.systemPlistPath) || QWSMCHelperClient.ping() {
-            let helperPath = locateHelperBinary(bundleURL: bundleURL) ?? QWSMCHelperConstants.installedBinaryPath
-            guard FileManager.default.isExecutableFile(atPath: helperPath) else {
+            guard let helperPath = locateHelperBinary(bundleURL: bundleURL) else {
                 throw ManagerError.helperBinaryMissing
             }
             let cmd = "\(shellSingleQuoted(helperPath)) --uninstall"
@@ -251,20 +227,68 @@ public enum QWSMCHelperManager {
             .replacingOccurrences(of: ">", with: "&gt;")
     }
 
-    private static func hasDeveloperIDTeamIdentifier(at bundleURL: URL) -> Bool {
+    private static func isVerifiedHelperBinary(at rawPath: String, appBundleURL: URL?) -> Bool {
+        let resolvedPath = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+        var st = Darwin.stat()
+        guard FileManager.default.isExecutableFile(atPath: resolvedPath),
+              isNonWritableRegularFileAndParent(at: resolvedPath, stOut: &st) else {
+            return false
+        }
+        if resolvedPath == QWSMCHelperConstants.installedBinaryPath {
+            return st.st_uid == 0
+        }
+        let helperURL = URL(fileURLWithPath: resolvedPath)
+        guard hasValidStaticCodeSignature(at: helperURL) else { return false }
+        if let appBundleURL, let appTeam = developerTeamIdentifier(at: appBundleURL) {
+            return developerTeamIdentifier(at: helperURL) == appTeam
+        }
+        return st.st_uid == 0 || st.st_uid == Darwin.geteuid()
+    }
+
+    private static func isNonWritableRegularFileAndParent(at resolvedPath: String, stOut: inout Darwin.stat) -> Bool {
+        guard Darwin.lstat(resolvedPath, &stOut) == 0,
+              (stOut.st_mode & S_IFMT) == S_IFREG,
+              (stOut.st_mode & 0o022) == 0 else {
+            return false
+        }
+        let parentDir = URL(fileURLWithPath: resolvedPath).deletingLastPathComponent().resolvingSymlinksInPath().path
+        var parentSt = Darwin.stat()
+        guard Darwin.lstat(parentDir, &parentSt) == 0,
+              (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              (parentSt.st_mode & 0o022) == 0 else {
+            return false
+        }
+        return true
+    }
+
+    private static func hasValidStaticCodeSignature(at binaryURL: URL) -> Bool {
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &code) == errSecSuccess,
+        guard SecStaticCodeCreateWithPath(binaryURL as CFURL, [], &code) == errSecSuccess,
               let staticCode = code else {
             return false
+        }
+        return SecStaticCodeCheckValidity(staticCode, [], nil) == errSecSuccess
+    }
+
+    private static func developerTeamIdentifier(at url: URL) -> String? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let staticCode = code else {
+            return nil
         }
         var info: CFDictionary?
         let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
         guard SecCodeCopySigningInformation(staticCode, flags, &info) == errSecSuccess,
               let dict = info as? [String: Any],
-              let team = dict[kSecCodeInfoTeamIdentifier as String] as? String else {
-            return false
+              let team = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+              !team.isEmpty else {
+            return nil
         }
-        return !team.isEmpty
+        return team
+    }
+
+    private static func hasDeveloperIDTeamIdentifier(at bundleURL: URL) -> Bool {
+        developerTeamIdentifier(at: bundleURL) != nil
     }
 
     private static func runProcess(_ executable: String, args: [String]) -> (status: Int32, output: String) {

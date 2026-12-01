@@ -33,6 +33,7 @@ echo "== geometry defaults, capability seams & package DAG gates"
 python3 Scripts/lint_geometry_defaults.py Sources || { echo "FAIL: geometry-default gate"; exit 1; }
 python3 Scripts/lint_capability_seams.py || { echo "FAIL: capability-seam gate"; exit 1; }
 python3 Scripts/lint_package_dag.py || { echo "FAIL: package DAG gate"; exit 1; }
+python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict || { echo "FAIL: dead-code gate"; exit 1; }
 echo "== paired performance harness tests (no model or GPU)"
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   echo "skipping paired performance harness tests on GitHub Actions CI"

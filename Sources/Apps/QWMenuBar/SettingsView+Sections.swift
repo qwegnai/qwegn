@@ -90,6 +90,7 @@ extension SettingsView {
                 formRow(label: "Reasoning Effort:", key: "reasoningEffort") {
                     Picker("", selection: $draftSettings.reasoningEffort) {
                         Text("Auto (Decision Sidecar)").tag("auto")
+                        Text("Off").tag("off")
                         Text("Low").tag("low")
                         Text("Medium").tag("medium")
                         Text("High").tag("high")
@@ -154,7 +155,7 @@ extension SettingsView {
             }
 
             settingsGroup(title: "Two-Tier Hierarchical Prefix Cache", icon: "internaldrive") {
-                formRow(label: "Warm RAM Limit (GB):", key: "warmRAMLimitGB") {
+                formRow(label: "Warm RAM Limit (GiB):", key: "warmRAMLimitGB") {
                     TextField("4.0", value: $draftSettings.warmRAMLimitGB, formatter: plainNumberFormatter)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -173,7 +174,7 @@ extension SettingsView {
                     isOn: $draftSettings.ssdCacheEnabled
                 )
 
-                formRow(label: "Cold SSD Limit (GB):", key: "ssdCacheLimitGB") {
+                formRow(label: "Cold SSD Limit (GiB):", key: "ssdCacheLimitGB") {
                     TextField("10.0", value: $draftSettings.ssdCacheLimitGB, formatter: plainNumberFormatter)
                         .textFieldStyle(.roundedBorder)
                         .disabled(!draftSettings.ssdCacheEnabled)

@@ -50,7 +50,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         }
     }
 
-    private let core: QWSlotPinnedLRUStore<Key, Entry>
+    let core: QWSlotPinnedLRUStore<Key, Entry>
     private let callbackLock = NSLock()
     private var _onEvict: ((Int, Int) -> Void)?
     private var _onRetain: ((Int, Int, Int, Int) -> Void)?
@@ -107,6 +107,15 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                 _ = core.value(for: exactKey, touchOnHit: true)
                 return exactStored.value
             }
+            if salt != nil {
+                let sharedKey = Key(salt: nil, tokens: tokens)
+                if core.isSharedBaseKey(sharedKey),
+                   let sharedStored = core.value(for: sharedKey, touchOnHit: false),
+                   sharedStored.value.finalNormRow != nil {
+                    _ = core.value(for: sharedKey, touchOnHit: true)
+                    return sharedStored.value
+                }
+            }
         }
         let prefixLimit = min(limit, max(0, tokens.count - 1))
         guard prefixLimit > 0 else { return nil }
@@ -114,7 +123,9 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         var bestKey: Key? = nil
         var bestEntry: Entry? = nil
         var bestLen = 0
-        for (k, stored) in snapshot.entries where k.salt == salt && k.tokens.count <= prefixLimit {
+        for (k, stored) in snapshot.entries where k.tokens.count <= prefixLimit {
+            let matchesSalt = k.salt == salt || (salt != nil && k.salt == nil && snapshot.sharedBaseKeys.contains(k))
+            guard matchesSalt else { continue }
             let n = k.tokens.count
             guard n > bestLen else { continue }
             if tokens[0..<n].elementsEqual(k.tokens) {

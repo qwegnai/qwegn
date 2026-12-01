@@ -210,7 +210,8 @@ public enum QWRuntimeDoorPlanner {
     }
 
     private static let gdnSpecializedKernels: Set<String> = [
-        "qwg_gdn_recurrent", "qwg_gdn_recurrent_batch",
+        "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4",
+        "qwg_gdn_recurrent_batch", "qwg_gdn_recurrent_batch_k4",
         "qwg_gdn_recurrent_rows", "qwg_gdn_prefill_norm",
     ]
 

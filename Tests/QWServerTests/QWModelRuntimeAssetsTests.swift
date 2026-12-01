@@ -363,28 +363,3 @@ private final class RecordingInferenceEngine: QWInferenceEngine, @unchecked Send
         return QWGenerationResult(tokens: [7], stepMs: [], stepTokenCounts: [])
     }
 }
-
-private struct StubModelBackend: QWModelBackend {
-    let descriptor: QWModelDescriptor
-    let parametersInfo: QWEngineParametersInfo
-
-    var family: QWModelDescriptor.Family { descriptor.family }
-    var visionBackend: (any QWVisionBackend)? { nil }
-    var hardwareCapabilities: QWDeviceCaps? { nil }
-    var prefixCache: QWPrefixCacheState { QWPrefixCacheState(isConfigured: false) }
-    var capabilities: Set<QWKnobCapability> { [] }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        QWModelCompletionMetrics(
-            tokens: [],
-            prefillSec: 0.01,
-            decodeSec: 0.01,
-            firstTokenSec: 0.01,
-            activeContextCapacity: config.maxContext
-        )
-    }
-}

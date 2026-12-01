@@ -54,6 +54,7 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
 
     func mountStandalonePrefixCache(from _: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
     func unmountSharedBasePrefixes() {}
+    func setRelaxedMinProb(_ value: Double) {}
 
     func computeEchoPromptLogprobs(
         promptTokens _: [Int], sampling _: QWSamplerConfig,

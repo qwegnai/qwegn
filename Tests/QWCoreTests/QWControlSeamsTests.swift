@@ -209,10 +209,6 @@ final class QWControlSeamsTests: XCTestCase {
     }
 
     func testSpeculativeTokenResolverParityAndRollbacks() throws {
-        XCTAssertEqual(try QWSpeculativeTokenResolver.validateToken(2, vocabulary: 4), 2)
-        XCTAssertThrowsError(try QWSpeculativeTokenResolver.validateToken(4, vocabulary: 4))
-        XCTAssertThrowsError(try QWSpeculativeTokenResolver.validateTokens([1], vocabulary: 0))
-
         // Numerical draft canonicalizes -0/+0 while shippingTarget treats +0 as greater bit key.
         let zeros: [Float] = [-0.0, 0.0]
         try zeros.withUnsafeBufferPointer { buf in
@@ -225,25 +221,35 @@ final class QWControlSeamsTests: XCTestCase {
         })
 
         let relaxedRow: [Float] = [0.0, 4.9, 5.0, -5.0]
-        let resRelaxed = try relaxedRow.withUnsafeBufferPointer { buf in
-            try QWSpeculativeTokenResolver.resolveGreedy(
-                drafts: [1], targetArgmaxes: [2, 3], vocabulary: 4, maxNew: 5,
-                relaxedMargin: 0.25, relaxedMinProb: 0.1, logitRow: { _ in buf }
+        relaxedRow.withUnsafeBufferPointer { buf in
+            XCTAssertTrue(
+                QWSpeculativeTokenResolver.clearsProbabilityFloor(
+                    buf, draftScore: 4.9, maxScore: 5.0, minProbability: 0.1
+                )
+            )
+            XCTAssertFalse(
+                QWSpeculativeTokenResolver.clearsProbabilityFloor(
+                    buf, draftScore: 0.0, maxScore: 5.0, minProbability: 0.1
+                )
             )
         }
-        XCTAssertEqual(resRelaxed.acceptedDrafts, 1)
-        XCTAssertEqual(resRelaxed.rawArgmaxAccepted, 0)
-        XCTAssertEqual(resRelaxed.tokens, [1, 3])
-        XCTAssertEqual(resRelaxed.rollbackCount, 0)
-        XCTAssertTrue(resRelaxed.needsResync(targetArgmaxes: [2, 3]))
 
-        let resStopped = try QWSpeculativeTokenResolver.resolveGreedy(
-            drafts: [1, 2], targetArgmaxes: [1, 2, 9], vocabulary: 16, maxNew: 4, stopIDs: [2]
+        XCTAssertThrowsError(
+            try QWSpeculativeTokenResolver.resolveVerifiedRound(
+                drafts: [], targetArgmaxes: [1], vocabulary: 16,
+                isGreedy: true, isUnconstrainedNow: { true }, boundaryToken: nil,
+                isRepetitionBlocked: { _ in false }, acceptConstrained: { _ in },
+                sampleRow: { _, tok in tok }, onCommittedToken: { _ in }
+            )
         )
-        XCTAssertEqual(resStopped.acceptedDrafts, 2)
-        XCTAssertEqual(resStopped.tokens, [1])
-        XCTAssertTrue(resStopped.stopped)
-        XCTAssertEqual(resStopped.stoppedToken, 2)
+        XCTAssertThrowsError(
+            try QWSpeculativeTokenResolver.resolveVerifiedRound(
+                drafts: [1], targetArgmaxes: [1], vocabulary: 16,
+                isGreedy: true, isUnconstrainedNow: { true }, boundaryToken: nil,
+                isRepetitionBlocked: { _ in false }, acceptConstrained: { _ in },
+                sampleRow: { _, tok in tok }, onCommittedToken: { _ in }
+            )
+        )
 
         var boundaryHit = false
         var committed: [Int] = []

@@ -594,7 +594,7 @@ extension QWMLAAttnOperator {
         )
         let mTiles = (rows + 7) / 8
         mark("mla.absorb_q")
-        let absorbMMA = encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: rows, mTiles: mTiles)
+        encodeAbsorbQ(enc, kvBProj: mlaW.kvBProj, absP: &absP, rows: rows, mTiles: mTiles)
 
         // 3. Decoupled-RoPE DSA or dense-stream attention (c_KV + k_pe + attn_sink) -> uLat
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
@@ -648,7 +648,7 @@ extension QWMLAAttnOperator {
             sinkTensor.bind(enc, index: 11)
             enc.dispatchCheckedThreadgroups(
                 MTLSize(width: rows, height: qHeads / 16, depth: attnSplits),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128), height: 1, depth: 1),
                 pipeline: split.attend
             )
             var nSplitU = UInt32(attnSplits)
@@ -681,10 +681,16 @@ extension QWMLAAttnOperator {
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                     pipeline: activeAttnPSO
                 )
-            } else {
+            } else if naxAvail {
                 enc.dispatchCheckedThreadgroups(
                     MTLSize(width: rows, height: qHeads / 16, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                    pipeline: activeAttnPSO
+                )
+            } else {
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: rows, height: qHeads / 16, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                     pipeline: activeAttnPSO
                 )
             }
@@ -703,8 +709,7 @@ extension QWMLAAttnOperator {
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
         mark("mla.proj_uv")
         let projDst = needsPostEpilogue ? yVhaScratch : attOut
-        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: projDst, absP: &absP,
-                     absorbMMA: absorbMMA, rows: rows, mTiles: mTiles)
+        encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: projDst, absP: &absP, rows: rows, mTiles: mTiles)
 
         if needsPostEpilogue {
             QWCoarsePoolIndex.barrierIfConcurrent(enc)

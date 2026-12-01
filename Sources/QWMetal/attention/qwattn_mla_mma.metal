@@ -13,13 +13,13 @@ static inline uint qw_mla_row(uint l) { return ((l >> 4) & 1u) * 4u + ((l >> 2) 
 static inline uint qw_mla_col(uint l) { return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u; }
 
 static inline __attribute__((always_inline)) void qw_mla_mma_pv_row8(
-    thread simdgroup_float8x8 (&oacc)[16],
+    thread simdgroup_float8x8 (&oacc)[8],
     simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
     threadgroup half* ks, uint ksStride, uint sg, float corr
 ) {
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
-        const uint col = sg * 128u + b * 8u;
+    for (uint b = 0u; b < 8u; ++b) {
+        const uint col = sg * 64u + b * 8u;
         simdgroup_half8x8 kf0, kf1;
         simdgroup_load(kf0, ks + col, ksStride);
         simdgroup_load(kf1, ks + 8u * ksStride + col, ksStride);
@@ -32,13 +32,13 @@ static inline __attribute__((always_inline)) void qw_mla_mma_pv_row8(
 }
 
 static inline __attribute__((always_inline)) void qw_mla_mma_store_row8(
-    thread simdgroup_float8x8 (&oacc)[16],
+    thread simdgroup_float8x8 (&oacc)[8],
     device half* dst, uint sg, uint cl, float inv
 ) {
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         auto e = oacc[b].thread_elements();
-        const uint col = sg * 128u + b * 8u + cl;
+        const uint col = sg * 64u + b * 8u + cl;
         *(device half2*)(dst + col) = half2(half(e[0] * inv), half(e[1] * inv));
     }
 }
@@ -165,7 +165,7 @@ kernel void qwg_mla_absorb_q_mma_sub2(
 
 // 5b. MQA-shared sparse latent attention on simdgroup MMA (f16/q8/q4 KV).
 // Stages 16-token tiles of c_KV (512 dims) once in threadgroup SRAM across MLA_MMA_HG heads.
-// Grid: (T, qHeads / MLA_MMA_HG, 1), Threadgroup: (128, 1, 1).
+// Grid: (T, qHeads / MLA_MMA_HG, 1), Threadgroup: (256, 1, 1).
 #define MLA_MMA_HG   16u
 #define MLA_MMA_TK   16u
 #define MLA_MMA_RANK 512u
@@ -190,12 +190,11 @@ kernel void qwg_mla_sparse_attn_mma(
     if (t >= p.T) return;
 
     threadgroup half  ks[MLA_MMA_TK * MLA_MMA_KS];
-    threadgroup float sbuf[MLA_MMA_HG * MLA_MMA_TK];
+    threadgroup float sbuf[2u * MLA_MMA_HG * MLA_MMA_TK];
     threadgroup half  pbuf[MLA_MMA_HG * MLA_MMA_TK];
     threadgroup float corrH[MLA_MMA_HG];
     threadgroup float mH[MLA_MMA_HG];
     threadgroup float lH[MLA_MMA_HG];
-    threadgroup uint  blkIdx[1024];
 
     const uint halfRank = MLA_MMA_RANK / 2u;
     const uint pq = p.pos0 + t;
@@ -204,38 +203,33 @@ kernel void qwg_mla_sparse_attn_mma(
     const uint tailStart = nPools << 2u;
     const uint slots = (cnt << 2u) + (pq + 1u - tailStart);
     const float scale = rsqrt(float(p.headDim));
+    const bool densePools = (nPools <= p.topKPools);
+    device const int* rowList = blockList + (size_t)t * p.listStride;
 
-    if (nPools <= p.topKPools) {
-        for (uint i = tid; i < cnt; i += 128u) blkIdx[i] = i << 2u;
-    } else {
-        device const int* rowList = blockList + (size_t)t * p.listStride;
-        for (uint i = tid; i < cnt; i += 128u) blkIdx[i] = uint(rowList[i]) << 2u;
-    }
     if (tid < MLA_MMA_HG) { mH[tid] = -1e30f; lH[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint rl = qw_mla_row(lane), cl = qw_mla_col(lane);
-    // S tile owned by this simdgroup: heads sHb*8.., tokens sTb*8..
-    const uint sHb = sg & 1u, sTb = sg >> 1u;
+    const uint sHb = sg & 1u, sTb = (sg >> 1u) & 1u, kHalf = sg >> 2u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_MMA_RANK;
-    // O columns owned by this simdgroup: dims sg*128 .. +128 for all MLA_MMA_HG heads.
-    simdgroup_float8x8 oacc0[16], oacc1[16];
+    // O columns owned by this simdgroup: dims sg*64 .. +64 for all MLA_MMA_HG heads.
+    simdgroup_float8x8 oacc0[8], oacc1[8];
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         oacc0[b] = simdgroup_float8x8(0.0f);
         oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = 0u; s0 < slots; s0 += MLA_MMA_TK) {
-        // Stage 16 latent rows: 16 x 512 halves as half4 (4 per lane-chunk), zero past `slots`.
-        for (uint i = tid; i < MLA_MMA_TK * (MLA_MMA_RANK / 4u); i += 128u) {
+        for (uint i = tid; i < MLA_MMA_TK * (MLA_MMA_RANK / 4u); i += 256u) {
             const uint r = i / (MLA_MMA_RANK / 4u);
             const uint c4 = (i - r * (MLA_MMA_RANK / 4u)) * 4u;
             const uint slot = s0 + r;
             half4 v = half4(0.0h);
             if (slot < slots) {
-                const uint j = (slot < (cnt << 2u)) ? (blkIdx[slot >> 2u] + (slot & 3u))
-                                                    : (tailStart + (slot - (cnt << 2u)));
+                const uint j = (slot < (cnt << 2u))
+                    ? (((densePools ? (slot >> 2u) : uint(rowList[slot >> 2u])) << 2u) + (slot & 3u))
+                    : (tailStart + (slot - (cnt << 2u)));
                 const uint pageSlot = j >> 8u, pageOff = j & 255u;
                 if (c4 < halfRank) {
                     const uint pg = uint(kTable[pageSlot]);
@@ -249,10 +243,9 @@ kernel void qwg_mla_sparse_attn_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // S = q_abs (8 heads x 512) * c^T (512 x 8 tokens).
         {
             simdgroup_float8x8 sacc = simdgroup_float8x8(0.0f);
-            for (uint d = 0u; d < MLA_MMA_RANK / 8u; ++d) {
+            for (uint d = kHalf * 32u; d < kHalf * 32u + 32u; ++d) {
                 simdgroup_half8x8 qf, kf;
                 simdgroup_load(qf, qBase + d * 8u, MLA_MMA_RANK);
                 simdgroup_load(kf, ks + sTb * 8u * MLA_MMA_KS + d * 8u, MLA_MMA_KS, ulong2(0, 0), true);
@@ -263,16 +256,17 @@ kernel void qwg_mla_sparse_attn_mma(
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                sbuf[hr * MLA_MMA_TK + col] = (s0 + col < slots) ? e[i] * scale : -1e30f;
+                sbuf[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Online softmax: 8 threads per head row, 2 tokens each.
-        {
+        if (tid < 128u) {
             const uint hr = tid >> 3u, c0 = (tid & 7u) * 2u;
-            const float a = sbuf[hr * MLA_MMA_TK + c0];
-            const float b = sbuf[hr * MLA_MMA_TK + c0 + 1u];
+            const float a = (s0 + c0 < slots)
+                ? (sbuf[hr * MLA_MMA_TK + c0] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
+            const float b = (s0 + c0 + 1u < slots)
+                ? (sbuf[hr * MLA_MMA_TK + c0 + 1u] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));
@@ -288,8 +282,6 @@ kernel void qwg_mla_sparse_attn_mma(
             sm += simd_shuffle_xor(sm, 2u);
             sm += simd_shuffle_xor(sm, 4u);
             const float corr = (mOld <= -1e29f) ? 0.0f : exp(mOld - mNew);
-            // Every lane reads mH/lH above before lane 0 of the group writes; the barrier
-            // below orders these writes before the next tile's reads.
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if ((tid & 7u) == 0u) {
                 corrH[hr] = corr;
@@ -299,7 +291,6 @@ kernel void qwg_mla_sparse_attn_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // O = diag(corr) O + P (heads x 16 tokens) * c (16 tokens x 128 dims of this simdgroup).
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
             simdgroup_half8x8 pf00, pf01, pf10, pf11;
@@ -327,6 +318,15 @@ kernel void qwg_mla_sparse_attn_mma(
 
 // 6b. Value up-projection on simdgroup MMA for HQ4_G32, SHVQ, and AQ/HQ (rank 512, v 256).
 // Grid: (qHeads, (T + 31) / 32, vHeadDim / 128), Threadgroup: (128, 1, 1).
+union MLAProjUVTgStage {
+    struct {
+        half us[MLA_ABS_TM * (MLA_ABS_TK + 8u)];
+        half ws[MLA_ABS_TK * (MLA_ABS_TN + 8u)];
+        ShvqMlaTgLut tgLut;
+    } tile;
+    float os[16u * (MLA_ABS_TN + 4u)];
+};
+
 template <bool SUB2>
 METAL_FUNC void qwg_mla_proj_uv_mma_impl(
     device const half*       uLat,
@@ -337,10 +337,7 @@ METAL_FUNC void qwg_mla_proj_uv_mma_impl(
     uint                     tid,
     uint                     sg,
     uint                     lane,
-    threadgroup half*        us,
-    threadgroup half*        ws,
-    threadgroup float*       os,
-    threadgroup ShvqMlaTgLut& tgLut
+    threadgroup MLAProjUVTgStage& st
 ) {
     const uint h = tg.x;
     const uint tBase = tg.y * MLA_ABS_TM;
@@ -348,7 +345,7 @@ METAL_FUNC void qwg_mla_proj_uv_mma_impl(
     if (h >= p.qHeads || tBase >= p.T) return;
     const uint inc = p.isIncumbent & 0xFFu;
 
-    if (inc == 2u && qw_mla_load_shvq_lut<SUB2>(tgLut, p.bits, tid, 128u)) {
+    if (inc == 2u && qw_mla_load_shvq_lut<SUB2>(st.tile.tgLut, p.bits, tid, 128u)) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint usStride = MLA_ABS_TK + 8u, wsStride = MLA_ABS_TN + 8u, osStride = MLA_ABS_TN + 4u;
@@ -372,19 +369,19 @@ METAL_FUNC void qwg_mla_proj_uv_mma_impl(
                 a = *(device const half4*)(uSrc + k0);
                 b = *(device const half4*)(uSrc + k0 + 4u);
             }
-            *(threadgroup half4*)(us + uRow * usStride + uCol) = a;
-            *(threadgroup half4*)(us + uRow * usStride + uCol + 4u) = b;
+            *(threadgroup half4*)(st.tile.us + uRow * usStride + uCol) = a;
+            *(threadgroup half4*)(st.tile.us + uRow * usStride + uCol + 4u) = b;
         }
-        qw_mla_unpack_slice32<SUB2>(kvBBlocks, wRow, k0, p, tgLut, ws + tid, wsStride);
+        qw_mla_unpack_slice32<SUB2>(kvBBlocks, wRow, k0, p, st.tile.tgLut, st.tile.ws + tid, wsStride);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < MLA_ABS_TK; kk += 8u) {
             simdgroup_half8x8 af[4], bf[4];
             #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) simdgroup_load(af[i], us + i * 8u * usStride + kk, usStride);
+            for (uint i = 0u; i < 4u; ++i) simdgroup_load(af[i], st.tile.us + i * 8u * usStride + kk, usStride);
             #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) simdgroup_load(bf[j], ws + kk * wsStride + sg * 32u + j * 8u, wsStride);
+            for (uint j = 0u; j < 4u; ++j) simdgroup_load(bf[j], st.tile.ws + kk * wsStride + sg * 32u + j * 8u, wsStride);
             #pragma unroll
             for (uint i = 0u; i < 4u; ++i) {
                 #pragma unroll
@@ -394,20 +391,34 @@ METAL_FUNC void qwg_mla_proj_uv_mma_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        #pragma unroll
-        for (uint j = 0u; j < 4u; ++j) simdgroup_store(acc[i][j], os + i * 8u * osStride + sg * 32u + j * 8u, osStride);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
     const uint outStride = p.qHeads * p.vHeadDim;
     const uint rows = min(MLA_ABS_TM, p.T - tBase);
     const bool skipFwht = (p.isIncumbent & 0x10000u) != 0u;
-    for (uint m = 0u; m < rows; ++m) {
-        const float raw = os[m * osStride + sg * 32u + lane];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) simdgroup_store(acc[i][j], st.os + i * 8u * osStride + sg * 32u + j * 8u, osStride);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint rows0 = min(rows, 16u);
+    for (uint m = 0u; m < rows0; ++m) {
+        const float raw = st.os[m * osStride + sg * 32u + lane];
         const float rot = skipFwht ? raw : qwg_fwht32_lane_f32(raw, lane);
         attOut[(size_t)(tBase + m) * outStride + h * p.vHeadDim + cBase + sg * 32u + lane] = half(rot);
+    }
+    if (rows > 16u) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) simdgroup_store(acc[i + 2u][j], st.os + i * 8u * osStride + sg * 32u + j * 8u, osStride);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint m = 16u; m < rows; ++m) {
+            const float raw = st.os[(m - 16u) * osStride + sg * 32u + lane];
+            const float rot = skipFwht ? raw : qwg_fwht32_lane_f32(raw, lane);
+            attOut[(size_t)(tBase + m) * outStride + h * p.vHeadDim + cBase + sg * 32u + lane] = half(rot);
+        }
     }
 }
 
@@ -421,11 +432,8 @@ kernel void qwg_mla_proj_uv_mma(
     uint                     sg         [[simdgroup_index_in_threadgroup]],
     uint                     lane       [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half us[MLA_ABS_TM * (MLA_ABS_TK + 8u)];
-    threadgroup half ws[MLA_ABS_TK * (MLA_ABS_TN + 8u)];
-    threadgroup float os[MLA_ABS_TM * (MLA_ABS_TN + 4u)];
-    threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_proj_uv_mma_impl<false>(uLat, kvBBlocks, attOut, p, tg, tid, sg, lane, us, ws, os, tgLut);
+    threadgroup MLAProjUVTgStage st;
+    qwg_mla_proj_uv_mma_impl<false>(uLat, kvBBlocks, attOut, p, tg, tid, sg, lane, st);
 }
 
 kernel void qwg_mla_proj_uv_mma_sub2(
@@ -438,11 +446,8 @@ kernel void qwg_mla_proj_uv_mma_sub2(
     uint                     sg         [[simdgroup_index_in_threadgroup]],
     uint                     lane       [[thread_index_in_simdgroup]]
 ) {
-    threadgroup half us[MLA_ABS_TM * (MLA_ABS_TK + 8u)];
-    threadgroup half ws[MLA_ABS_TK * (MLA_ABS_TN + 8u)];
-    threadgroup float os[MLA_ABS_TM * (MLA_ABS_TN + 4u)];
-    threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_proj_uv_mma_impl<true>(uLat, kvBBlocks, attOut, p, tg, tid, sg, lane, us, ws, os, tgLut);
+    threadgroup MLAProjUVTgStage st;
+    qwg_mla_proj_uv_mma_impl<true>(uLat, kvBBlocks, attOut, p, tg, tid, sg, lane, st);
 }
 
 #define MLA_MMA_KPS 72u
@@ -470,12 +475,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
 
     threadgroup half  ks[MLA_MMA_TK * MLA_MMA_KS];
     threadgroup half  kps[MLA_MMA_TK * MLA_MMA_KPS];
-    threadgroup float sbuf[MLA_MMA_HG * MLA_MMA_TK];
+    threadgroup float sbuf[2u * MLA_MMA_HG * MLA_MMA_TK];
     threadgroup half  pbuf[MLA_MMA_HG * MLA_MMA_TK];
     threadgroup float corrH[MLA_MMA_HG];
     threadgroup float mH[MLA_MMA_HG];
     threadgroup float lH[MLA_MMA_HG];
-    threadgroup uint  blkIdx[2560];
 
     const uint halfRank = MLA_MMA_RANK / 2u;
     const uint seqLen = p.pos0 + t + 1u;
@@ -486,15 +490,9 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
     const uint denseLim = p.topK + p.windowTokens;
     const uint slots = isDenseStream ? (seqLen - startTok) : min(min(seqLen, denseLim), 2560u);
     const float scale = (p.softmaxScale > 0.0f) ? p.softmaxScale : rsqrt(float(p.headDim));
+    const bool directSeq = (!isDenseStream && seqLen <= denseLim);
+    device const int* rowList = blockList + (size_t)t * p.listStride;
 
-    if (!isDenseStream) {
-        if (seqLen <= denseLim) {
-            for (uint i = tid; i < slots; i += 128u) blkIdx[i] = i;
-        } else {
-            device const int* rowList = blockList + (size_t)t * p.listStride;
-            for (uint i = tid; i < slots; i += 128u) blkIdx[i] = min(uint(max(rowList[i], 0)), seqLen - 1u);
-        }
-    }
     if (tid < MLA_MMA_HG) {
         const float sk = (p.hasSink != 0u) ? attnSink[h0 + tid] : -1e30f;
         mH[tid] = (sk > -1e29f) ? sk : -1e30f;
@@ -503,24 +501,26 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint rl = qw_mla_row(lane), cl = qw_mla_col(lane);
-    const uint sHb = sg & 1u, sTb = sg >> 1u;
+    const uint sHb = sg & 1u, sTb = (sg >> 1u) & 1u, kHalf = sg >> 2u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_MMA_RANK;
     device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + (size_t)(h0 + sHb * 8u) * p.ropeDim;
-    simdgroup_float8x8 oacc0[16], oacc1[16];
+    simdgroup_float8x8 oacc0[8], oacc1[8];
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         oacc0[b] = simdgroup_float8x8(0.0f);
         oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = 0u; s0 < slots; s0 += MLA_MMA_TK) {
-        for (uint i = tid; i < MLA_MMA_TK * (MLA_MMA_RANK / 4u); i += 128u) {
+        for (uint i = tid; i < MLA_MMA_TK * (MLA_MMA_RANK / 4u); i += 256u) {
             const uint r = i / (MLA_MMA_RANK / 4u);
             const uint c4 = (i - r * (MLA_MMA_RANK / 4u)) * 4u;
             const uint slot = s0 + r;
             half4 v = half4(0.0h);
             if (slot < slots) {
-                const uint j = isDenseStream ? (startTok + slot) : blkIdx[slot];
+                const uint j = isDenseStream
+                    ? (startTok + slot)
+                    : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
                 const uint pageSlot = j >> 8u, pageOff = j & 255u;
                 if (c4 < halfRank) {
                     const uint pg = uint(kTable[pageSlot]);
@@ -534,10 +534,12 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         }
         if (p.ropeDim == 32u || p.ropeDim == 64u) {
             const uint ropeVecs = p.ropeDim >> 2u;
-            for (uint i = tid; i < MLA_MMA_TK * ropeVecs; i += 128u) {
+            for (uint i = tid; i < MLA_MMA_TK * ropeVecs; i += 256u) {
                 const uint r = i / ropeVecs, c4 = (i - r * ropeVecs) * 4u;
                 const uint slot = s0 + r;
-                const uint j = (slot < slots) ? (isDenseStream ? (startTok + slot) : blkIdx[slot]) : 0u;
+                const uint j = (slot < slots)
+                    ? (isDenseStream ? (startTok + slot) : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u)))
+                    : 0u;
                 const half4 rv = (slot < slots)
                     ? *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + c4)
                     : half4(0.0h);
@@ -548,7 +550,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
 
         {
             simdgroup_float8x8 sacc = simdgroup_float8x8(0.0f);
-            for (uint d = 0u; d < MLA_MMA_RANK / 8u; ++d) {
+            for (uint d = kHalf * 32u; d < kHalf * 32u + 32u; ++d) {
                 simdgroup_half8x8 qf, kf;
                 simdgroup_load(qf, qBase + d * 8u, MLA_MMA_RANK);
                 simdgroup_load(kf, ks + sTb * 8u * MLA_MMA_KS + d * 8u, MLA_MMA_KS, ulong2(0, 0), true);
@@ -556,7 +558,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             }
             if (p.ropeDim == 32u || p.ropeDim == 64u) {
                 const uint ropeTiles = p.ropeDim >> 3u;
-                for (uint d = 0u; d < ropeTiles; ++d) {
+                for (uint d = kHalf; d < ropeTiles; d += 2u) {
                     simdgroup_half8x8 qf, kf;
                     simdgroup_load(qf, qRopeBase + d * 8u, p.ropeDim);
                     simdgroup_load(kf, kps + sTb * 8u * MLA_MMA_KPS + d * 8u, MLA_MMA_KPS, ulong2(0, 0), true);
@@ -568,15 +570,17 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                sbuf[hr * MLA_MMA_TK + col] = (s0 + col < slots) ? e[i] * scale : -1e30f;
+                sbuf[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        {
+        if (tid < 128u) {
             const uint hr = tid >> 3u, c0 = (tid & 7u) * 2u;
-            const float a = sbuf[hr * MLA_MMA_TK + c0];
-            const float b = sbuf[hr * MLA_MMA_TK + c0 + 1u];
+            const float a = (s0 + c0 < slots)
+                ? (sbuf[hr * MLA_MMA_TK + c0] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
+            const float b = (s0 + c0 + 1u < slots)
+                ? (sbuf[hr * MLA_MMA_TK + c0 + 1u] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));

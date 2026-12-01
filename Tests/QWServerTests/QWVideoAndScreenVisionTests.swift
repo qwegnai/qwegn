@@ -15,60 +15,34 @@ import QWToken
 import QWVision
 import XCTest
 
-private final class SyntheticVideoVisionBackend: QWVisionBackend, @unchecked Sendable {
-    let visionConfig: QWVisionConfig
-    private(set) var isLoaded: Bool
-    let isVisionEnabled: Bool
-    private let hiddenDim: Int
-    private(set) var encodeCallCount = 0
-
-    init(
+final class QWVideoAndScreenVisionTests: XCTestCase {
+    private static func makeVideoVisionBackend(
         videoTokenId: Int = 248057,
         hiddenDim: Int = 16,
-        isLoaded: Bool = false,
         isVisionEnabled: Bool = true
-    ) {
+    ) -> StubVisionBackend {
         let base = QWVisionConfig.qwen3VLReference
-        self.visionConfig = QWVisionConfig(
-            dim: 64,
-            heads: 4,
-            headDim: 16,
-            depth: 1,
-            mlpInner: 128,
-            patch: base.patch,
-            temporal: base.temporal,
-            merge: base.merge,
-            numPosEmbeds: base.numPosEmbeds,
-            outDim: hiddenDim,
-            imageTokenId: base.imageTokenId,
-            videoTokenId: videoTokenId
+        let cfg = QWVisionConfig(
+            dim: 64, heads: 4, headDim: 16, depth: 1, mlpInner: 128,
+            patch: base.patch, temporal: base.temporal, merge: base.merge,
+            numPosEmbeds: base.numPosEmbeds, outDim: hiddenDim,
+            imageTokenId: base.imageTokenId, videoTokenId: videoTokenId
         )
-        self.isLoaded = isLoaded
-        self.isVisionEnabled = isVisionEnabled
-        self.hiddenDim = hiddenDim
+        return StubVisionBackend(
+            visionConfig: cfg, outDim: hiddenDim, isLoaded: false, isVisionEnabled: isVisionEnabled,
+            onPrepare: { hasImages, _ in
+                guard isVisionEnabled || !hasImages else {
+                    throw QWMultimodalError.badArgument("--no-load-vision")
+                }
+                return hasImages
+            },
+            onEncode: { patches, grid, dim, callCount in
+                let firstVal = patches.first ?? 0
+                return [Float](repeating: firstVal + Float(callCount), count: grid.nToken * dim)
+            }
+        )
     }
 
-    var residentBytes: Int { isLoaded ? 1024 : 0 }
-
-    func prepareForPrompt(hasImages: Bool) throws {
-        guard isVisionEnabled || !hasImages else {
-            throw QWMultimodalError.badArgument("--no-load-vision")
-        }
-        isLoaded = hasImages
-    }
-
-    func setVisionLoaded(_ loaded: Bool) throws {
-        isLoaded = loaded
-    }
-
-    func encode(patches: [Float], grid: QWVisionGridPlan, bins: QWVisionRef.InterpBins, posIds: [Int32]) async throws -> [Float] {
-        encodeCallCount += 1
-        let firstVal = patches.first ?? 0
-        return [Float](repeating: firstVal + Float(encodeCallCount), count: grid.nToken * hiddenDim)
-    }
-}
-
-final class QWVideoAndScreenVisionTests: XCTestCase {
     /// Synthesizes a 4-frame `64x64` H.264 `.mp4` clip (Red, Green, Blue, Yellow at `4 fps`, `1.0 s`) in temp dir.
     private static func writeSyntheticFourColorMP4(to url: URL) async throws {
         try? FileManager.default.removeItem(at: url)
@@ -242,7 +216,7 @@ final class QWVideoAndScreenVisionTests: XCTestCase {
         XCTAssertEqual(mappedAnth.request.extractVideoInputs().count, 1)
 
         // Prepare multimodal turn with conv3d (`videoToken >= 0`) backend + auto-unload on text turn
-        let backend = SyntheticVideoVisionBackend(videoTokenId: 248057, hiddenDim: 16)
+        let backend = Self.makeVideoVisionBackend(videoTokenId: 248057, hiddenDim: 16)
         let mm = try await QWImageDecoder.prepareMultimodalTurn(
             promptTokens: [10, 248057, 20],
             imageUrls: [],
@@ -268,7 +242,7 @@ final class QWVideoAndScreenVisionTests: XCTestCase {
         XCTAssertTrue(textFollowup.unloadedOnText)
 
         // Fallback frame-sequence path when `videoTokenId < 0`
-        let fallbackBackend = SyntheticVideoVisionBackend(videoTokenId: -1, hiddenDim: 16)
+        let fallbackBackend = Self.makeVideoVisionBackend(videoTokenId: -1, hiddenDim: 16)
         let fbTurn = try await QWImageDecoder.prepareMultimodalTurn(
             promptTokens: [10, 248056, 248056, 248056, 248056, 20],
             imageUrls: [],
@@ -280,7 +254,7 @@ final class QWVideoAndScreenVisionTests: XCTestCase {
         XCTAssertEqual(fbTurn.visualSpans.count, 4)
 
         // Disabled vision (`--no-load-vision`) rejects video even when cached
-        let disabledBackend = SyntheticVideoVisionBackend(videoTokenId: 248057, hiddenDim: 16, isVisionEnabled: false)
+        let disabledBackend = Self.makeVideoVisionBackend(videoTokenId: 248057, hiddenDim: 16, isVisionEnabled: false)
         do {
             _ = try await QWImageDecoder.prepareMultimodalTurn(
                 promptTokens: [10, 248057, 20],

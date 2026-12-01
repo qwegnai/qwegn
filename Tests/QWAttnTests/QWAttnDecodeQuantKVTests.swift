@@ -30,7 +30,7 @@ final class QWAttnDecodeQuantKVTests: XCTestCase {
     static func u16s(_ d: Data) -> [UInt16] {
         d.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in Array(raw.bindMemory(to: UInt16.self)) }
     }
-    static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
     static func readF(_ b: [UInt16]) -> [Float] { b.map { f16($0) } }
     static func buf(_ d: Data) -> MTLBuffer {
         let b = hal.device.makeBuffer(length: max(16, d.count), options: .storageModeShared)!
@@ -52,18 +52,7 @@ final class QWAttnDecodeQuantKVTests: XCTestCase {
     }
 
     static func makeEnv(mode: QWKVMode, tokensCeiling: Int) throws -> (QWKVCache, QWArena, QWMRegion) {
-        let pageBytes = QWKVCache.pageBytes(mode: mode, geometry: .qwen38_27b)
-        let needPages = (tokensCeiling + 255) / 256
-        let poolBytes = pageBytes * needPages * 2
-        let tables = QWKVCache.tableSlotBytes * 2 * layers.count * QWKVCache.maxSeqs
-        let pBytes = QWAttnDecode.decodePartialsBytes(geometry: .qwen38_27b)
-        let arena = try QWArena(hal: hal, weights: 0, activations: 0,
-                                kv: poolBytes * layers.count + tables, gdnStates: pBytes)
-        let cache = try QWKVCache(hal: hal, arena: arena, layers: layers, mode: mode, geometry: .qwen38_27b)
-        let g = arena.gdnRegion()
-        let off = try g.allocate(bytes: pBytes)
-        let region = QWMRegion(buffer: g.region.buffer, base: g.region.base + off, length: pBytes)
-        return (cache, arena, region)
+        try AttnTestFixtures.makeDecodeEnv(hal: hal, layers: layers, mode: mode, tokensCeiling: tokensCeiling)
     }
 
     static func runDecode(cache: QWKVCache, handle: QWKVHandle, layer: Int,

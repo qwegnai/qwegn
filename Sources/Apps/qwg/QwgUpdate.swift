@@ -198,7 +198,7 @@ enum QwgUpdateRunner {
             let doneMB = Double(written) / (1024 * 1024)
             let totMB = Double(expected) / (1024 * 1024)
             let line = String(
-                format: "\rDownloading %@: %3d%% (%.1f / %.1f MB)",
+                format: "\rDownloading %@: %3d%% (%.1f / %.1f MiB)",
                 release.pkgAsset?.name ?? "package", pct, doneMB, totMB
             )
             FileHandle.standardOutput.write(Data(line.utf8))
@@ -272,7 +272,7 @@ enum QwgUpdateRunner {
                 : "UP TO DATE"
             lines.append("Status          : \(statusStr)")
             if let asset = rel.pkgAsset {
-                let mb = asset.sizeBytes.map { String(format: " (%.1f MB)", Double($0) / (1024 * 1024)) } ?? ""
+                let mb = asset.sizeBytes.map { String(format: " (%.1f MiB)", Double($0) / (1024 * 1024)) } ?? ""
                 lines.append("Package asset   : \(asset.name)\(mb)")
             }
             if showNotes && !rel.notes.isEmpty {

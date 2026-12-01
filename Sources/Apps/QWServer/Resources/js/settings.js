@@ -368,7 +368,7 @@ function renderSettingsForm(s) {
       <div class="form-field"><label for="settings-decision-readout">Decision Score Readout</label>
         <select id="settings-decision-readout" class="select" data-setting="decisionDefaultScoreReadout">
           <option value="mean" ${(s.decisionDefaultScoreReadout || "mean") === "mean" ? "selected" : ""}>Mean (Calibrated)</option>
-          <option value="mode" ${s.decisionDefaultScoreReadout === "mode" ? "selected" : ""}>Mode (MAP)</option>
+          <option value="argmax" ${s.decisionDefaultScoreReadout === "argmax" ? "selected" : ""}>Argmax (MAP)</option>
           <option value="median" ${s.decisionDefaultScoreReadout === "median" ? "selected" : ""}>Median</option>
         </select>
       </div>
@@ -407,6 +407,7 @@ function renderSettingsForm(s) {
         <select class="select" data-setting="reasoningEffort" data-setting-nullable="true">
           <option value="" ${!s.reasoningEffort ? "selected" : ""}>Server Default</option>
           <option value="auto" ${s.reasoningEffort === "auto" ? "selected" : ""}>Auto (Decision Sidecar)</option>
+          <option value="off" ${s.reasoningEffort === "off" ? "selected" : ""}>Off</option>
           <option value="xhigh" ${s.reasoningEffort === "xhigh" ? "selected" : ""}>Extra High (xhigh)</option>
           <option value="high" ${s.reasoningEffort === "high" ? "selected" : ""}>High</option>
           <option value="medium" ${s.reasoningEffort === "medium" ? "selected" : ""}>Medium</option>
@@ -439,7 +440,7 @@ function renderSettingsForm(s) {
       <div class="form-field spec-native-only" ${isExt ? "hidden" : ""}><label>Draft Strategy <span class="restart-tag">[restart]</span></label>
         <select class="select" data-setting="mtpDraftStrategy">
           <option value="hybrid" ${strategyVal === "hybrid" ? "selected" : ""}>Hybrid (MTP + N-Gram)</option>
-          <option value="mtp" ${strategyVal === "mtp" ? "selected" : ""}>MTP Only</option>
+          <option value="neural" ${strategyVal === "neural" ? "selected" : ""}>MTP Only</option>
           <option value="ngram" ${strategyVal === "ngram" ? "selected" : ""}>N-Gram Only</option>
         </select>
       </div>
@@ -599,7 +600,7 @@ function renderSettingsForm(s) {
     </div>
     <div class="metric-cell" style="padding:14px;">
       <h3 style="margin:0 0 10px;font-size:13px;">Prefix Cache, Logging &amp; Updates</h3>
-      <div class="form-field"><label>Warm RAM Cache Limit (GB; &gt;0 enables prefix cache) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Warm RAM Cache Limit (GiB; &gt;0 enables prefix cache) <span class="restart-tag">[restart]</span></label>
         <input class="input mono" type="number" step="0.5" min="0" data-setting-float="warmRAMLimitGB" value="${s.warmRAMLimitGB}" />
       </div>
       <div class="form-field"><label>Concurrent Session Slots <span class="restart-tag">[restart]</span></label>
@@ -611,7 +612,7 @@ function renderSettingsForm(s) {
           <option value="true" ${ssdEnabledVal ? "selected" : ""}>Enabled</option>
         </select>
       </div>
-      <div class="form-field"><label>Cold SSD Limit (GB) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Cold SSD Limit (GiB) <span class="restart-tag">[restart]</span></label>
         <input id="settings-ssd-limit" class="input mono" type="number" step="0.5" min="0" data-setting-float="ssdCacheLimitGB" value="${ssdLimitVal}" ${ssdEnabledVal ? "" : "disabled"} />
       </div>
       <div class="form-field"><label>Cache Directory <span class="restart-tag">[restart]</span></label>

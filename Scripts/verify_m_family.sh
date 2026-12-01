@@ -37,4 +37,15 @@ swift test --no-parallel \
   --filter QWGDNTests \
   --filter QWHeadTests
 
+echo "== verify_m_family: Apple9 simulated (MTL_DEBUG_LAYER=1)"
+QW_SIMULATE_GPU_FAMILY=apple9 \
+MTL_DEBUG_LAYER=1 \
+swift test --no-parallel \
+  --filter QWHALTests \
+  --filter QWNormTests \
+  --filter QWAttnTests \
+  --filter QWGDNTests \
+  --filter QWGEMMTests \
+  --filter QWMLPTests
+
 echo "verify_m_family: PASS"

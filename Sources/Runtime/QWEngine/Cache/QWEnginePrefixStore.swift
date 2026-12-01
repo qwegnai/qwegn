@@ -15,7 +15,7 @@ final class QWEnginePrefixStore<Value: Sendable> {
 
     static var defaultMaxSlots: Int { QWSlotPinnedLRUStore<Key, Value>.defaultMaxSlots }
     let vocab: Int
-    private let core: QWSlotPinnedLRUStore<Key, Value>
+    let core: QWSlotPinnedLRUStore<Key, Value>
     private let radixTree = QWRadixPrefixTree<Key>(pageTokens: QWKVCache.pageTokens)
     private let pageLedger = QWPrefixPageLedger<Key>()
     private let extractPhysicalPages: (@Sendable (Value) -> Set<QWPrefixPhysicalPage>)?
@@ -275,10 +275,6 @@ final class QWEnginePrefixStore<Value: Sendable> {
             cand.mode == key.mode && key.tokens.starts(with: cand.tokens)
         }
         return stored
-    }
-
-    func isProtectedLastKey(_ key: Key, excludingSlot: Int? = nil) -> Bool {
-        core.isProtectedLastKey(key, excludingSlot: excludingSlot)
     }
 
     @discardableResult

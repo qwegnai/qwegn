@@ -7,6 +7,7 @@ import QWCore
 import QWGEMM
 import QWHAL
 import QWHead
+import QWQuant
 
 final class QWInkling2Forward: @unchecked Sendable {
     struct EmbedP { var T, H, V: UInt32; var eps: Float }
@@ -178,6 +179,7 @@ final class QWInkling2Forward: @unchecked Sendable {
             }
             for name in warmedCompact {
                 _ = try hal.pipeline(name)
+                _ = try hal.pipeline(name, aqSingleRow: true)
             }
         }
         for m in 1...8 {
@@ -211,14 +213,6 @@ final class QWInkling2Forward: @unchecked Sendable {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
-    @inline(__always)
-    private static func f32ToBF16(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
-    }
-
     func forward(
         tokens: [Int],
         posOffset: Int,
@@ -233,6 +227,7 @@ final class QWInkling2Forward: @unchecked Sendable {
         slot: Ink2SlotState? = nil,
         useLSA: Bool = true,
         forceDenseAttention: Bool = false,
+        captureFinalNorm: Bool = false,
         profiler: QWInkling2Profiler? = nil,
         moeSpecBudget: Int = 0
     ) throws {
@@ -276,7 +271,7 @@ final class QWInkling2Forward: @unchecked Sendable {
                 let dstBase = chunkRow * H
                 let srcBase = spanRelRow * H
                 for i in 0..<(rowCount * H) {
-                    dstPtr[dstBase + i] = Self.f32ToBF16(span.embeddings[srcBase + i])
+                    dstPtr[dstBase + i] = QWQuant.f32ToBF16Bits(span.embeddings[srcBase + i])
                 }
                 visRanges.append((chunkRow: chunkRow, rows: rowCount, srcOff: dstBase * 2))
             }
@@ -287,7 +282,7 @@ final class QWInkling2Forward: @unchecked Sendable {
             for (slot, vIdx) in tapVisits.enumerated() { tapMap[vIdx] = slot }
         }
         let finalTapSlot = tapMap[session.executionPlan.count]
-        let needFinalNorm = runHeadRows > 0 || finalTapSlot != nil
+        let needFinalNorm = runHeadRows > 0 || finalTapSlot != nil || captureFinalNorm
 
         let hostStartNs = profiler?.beginHostTimer() ?? 0
         let wallStartNs = DispatchTime.now().uptimeNanoseconds

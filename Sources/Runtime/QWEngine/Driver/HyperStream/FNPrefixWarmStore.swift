@@ -35,10 +35,6 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
     public var isEnabled: Bool { core.isEnabled }
     public var state: (entries: Int, bytes: Int) { core.state }
 
-    public func setMaxSlots(_ count: Int) {
-        core.setMaxSlots(count)
-    }
-
     public func ensureByteLimit(atLeast minimumBytes: Int) {
         core.ensureByteLimit(atLeast: minimumBytes)
     }

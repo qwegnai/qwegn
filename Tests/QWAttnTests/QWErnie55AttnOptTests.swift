@@ -252,7 +252,7 @@ final class QWErnie55AttnOptTests: XCTestCase {
             outRef.bind(e1, index: 6)
             withUnsafeBytes(of: &sparseP) { (r: UnsafeRawBufferPointer) in e1.setBytes(r.baseAddress!, length: r.count, index: 7) }
             mlaQFull.bind(e1, index: 8); kPe.bind(e1, index: 9); sink.bind(e1, index: 10)
-            e1.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            e1.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             e1.setComputePipelineState(psoSparse)
             outCand.bind(e1, index: 6)
             e1.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

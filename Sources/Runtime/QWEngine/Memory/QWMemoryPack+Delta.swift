@@ -264,15 +264,18 @@ extension QWMemoryPack {
                 return true
             }
         }
-        guard let fileName = parts.last else { return false }
-        let stem = (String(fileName) as NSString).deletingPathExtension
-        return stem.hasPrefix("test_")
+        guard let rawFileName = relativePath.split(separator: "/").last else { return false }
+        let rawStem = (String(rawFileName) as NSString).deletingPathExtension
+        let stem = rawStem.lowercased()
+        return stem == "test"
+            || stem == "tests"
+            || stem.hasPrefix("test_")
             || stem.hasSuffix("_test")
             || stem.hasSuffix("_tests")
-            || stem.hasSuffix("test")
-            || stem.hasSuffix("tests")
             || stem.hasSuffix(".test")
             || stem.hasSuffix(".spec")
+            || rawStem.hasSuffix("Test")
+            || rawStem.hasSuffix("Tests")
     }
 
     public static func topModuleGroup(for relativePath: String) -> String {
@@ -282,9 +285,11 @@ extension QWMemoryPack {
         return String(parts.first ?? "root")
     }
 
+    static let allowedHiddenDirectories: Set<String> = [".github", ".agents"]
+
     static func shouldIgnore(relativePath: String, ignoreMatcher: QWMemoryIgnoreMatcher, includePDFs: Bool = true) -> Bool {
         let parts = relativePath.split(separator: "/").map(String.init)
-        for part in parts.dropLast() where excludedDirectories.contains(part) || part.hasPrefix(".") {
+        for part in parts.dropLast() where excludedDirectories.contains(part) || (part.hasPrefix(".") && !allowedHiddenDirectories.contains(part)) {
             return true
         }
         guard let fileName = parts.last else { return true }
@@ -310,7 +315,7 @@ extension QWMemoryPack {
         guard let enumerator = fm.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            options: [.skipsPackageDescendants]
         ) else {
             return []
         }
@@ -322,13 +327,15 @@ extension QWMemoryPack {
             let std = url.standardizedFileURL.path
             guard std.hasPrefix(prefix) else { continue }
             let rel = String(std.dropFirst(prefix.count))
-            let top = rel.split(separator: "/").first.map(String.init) ?? ""
-            if excludedDirectories.contains(top) {
-                enumerator.skipDescendants()
-                continue
-            }
+            let lastName = url.lastPathComponent
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDir {
+                if excludedDirectories.contains(lastName) || (lastName.hasPrefix(".") && !allowedHiddenDirectories.contains(lastName)) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if lastName.hasPrefix(".") {
                 continue
             }
             if ignoreMatcher.isIgnored(relativePath: rel, isDirectory: false) {
@@ -355,6 +362,18 @@ extension QWMemoryPack {
             }
         }
         return map
+    }
+
+    static func sha256Hex(_ data: Data) -> String {
+        let digits = Array("0123456789abcdef".utf8)
+        let digest = SHA256.hash(data: data)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(digits[Int(byte >> 4)])
+            bytes.append(digits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func runGit(in rootURL: URL, args: [String]) -> String? {

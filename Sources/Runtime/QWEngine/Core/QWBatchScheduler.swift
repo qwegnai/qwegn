@@ -7,27 +7,6 @@ import QWCore
 import QWDecision
 import QWHead
 
-/// Tracks requests rendering chat templates or tokenizing so concurrent bursts coalesce cleanly.
-public enum QWBatchAdmissionTracker {
-    public static func beginPreparing() {
-        QWBatchAdmissionCounter.beginPreparing()
-    }
-
-    public static func endPreparing() {
-        QWBatchAdmissionCounter.endPreparing()
-    }
-
-    public static var preparingCount: Int {
-        QWBatchAdmissionCounter.preparingCount
-    }
-}
-
-/// Public entry point callers invoke around template rendering/tokenization to assist batch coalescing.
-public enum QWConcurrentBatchTracker {
-    public static func beginPreparing() { QWBatchAdmissionTracker.beginPreparing() }
-    public static func endPreparing() { QWBatchAdmissionTracker.endPreparing() }
-}
-
 /// Unified request scheduler over any `QWInferenceEngine`.
 public final class QWBatchScheduler: @unchecked Sendable {
     public static let maxSlots = 16
@@ -35,14 +14,14 @@ public final class QWBatchScheduler: @unchecked Sendable {
     private let underlying: any QWInferenceEngine
     let driver: QWEngineDriver?
     private let injectedTrunk: (any QWTrunkExecutor)?
-    private let lock = NSLock()
+    let lock = NSLock()
     private let exclusiveCond = NSCondition()
     private let driverWorker = QWDriverWorkerThread()
     private var activeCount: Int = 0
     private var pendingQueue: [QWBatchScheduledJob] = []
     private var isDriving: Bool = false
     private var isExclusiveRunning: Bool = false
-    private var recordedMaxWaveSize: Int = 0
+    var recordedMaxWaveSize: Int = 0
 
     private var activeTrunk: (any QWTrunkExecutor)? {
         injectedTrunk ?? driver?.trunkExecutor
@@ -198,10 +177,6 @@ public final class QWBatchScheduler: @unchecked Sendable {
         }
     }
 
-    var peakCoalescedWaveSize: Int {
-        lock.withLock { recordedMaxWaveSize }
-    }
-
     /// Runs `request` through single-stream fast path or batched continuous scheduling.
     public func generate(
         request: QWGenerationRequest,
@@ -277,12 +252,12 @@ public final class QWBatchScheduler: @unchecked Sendable {
     }
 
     private func coalescePreparingBurst(maxSlots: Int) {
-        guard QWBatchAdmissionTracker.preparingCount > 0 else { return }
+        guard QWBatchAdmissionCounter.preparingCount > 0 else { return }
         var waitedUs = 0
         while waitedUs < 10_000 {
             let queued = lock.withLock { pendingQueue.count }
             if queued >= maxSlots { break }
-            if QWBatchAdmissionTracker.preparingCount == 0 && waitedUs >= 1_000 { break }
+            if QWBatchAdmissionCounter.preparingCount == 0 && waitedUs >= 1_000 { break }
             usleep(250)
             waitedUs += 250
         }
@@ -318,7 +293,7 @@ public final class QWBatchScheduler: @unchecked Sendable {
     private func driveLoop() {
         while true {
             let maxWave = min(Self.maxSlots, activeMaxBatchSlots)
-            if QWBatchAdmissionTracker.preparingCount > 0 {
+            if QWBatchAdmissionCounter.preparingCount > 0 {
                 coalescePreparingBurst(maxSlots: maxWave)
             }
             enum Wave {

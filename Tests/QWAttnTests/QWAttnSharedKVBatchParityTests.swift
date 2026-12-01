@@ -11,19 +11,7 @@ import QWQuant
 
 final class QWAttnSharedKVBatchParityTests: XCTestCase {
 
-    private struct SplitMix64 {
-        var state: UInt64
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextSigned(_ scale: Double = 1.0) -> Float {
-            Float((Double(next() >> 11) / Double(1 << 53) * 2.0 - 1.0) * scale)
-        }
-    }
+    private typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
     private static func makeGeometry(
         qHeads: Int, kvHeads: Int, headDim: Int, gated: Bool = false, slidingWindow: Int? = nil

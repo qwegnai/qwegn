@@ -335,7 +335,7 @@ final class QWDecisionConfigTests: XCTestCase {
 
     func testGPUTurnArbitratorStepPreemption() async {
         let arb = QWGPUTurnArbitrator()
-        await arb.acquirePrimaryStep()
+        arb.acquirePrimaryStepSync()
         XCTAssertEqual(arb.activePrimarySteps, 1)
 
         let events = EventBox()
@@ -349,15 +349,82 @@ final class QWDecisionConfigTests: XCTestCase {
         arb.releasePrimaryStep()
         await sidecarTask.value
 
-        let primary2 = Task {
-            await arb.withPrimaryStep {
-                await events.append("primary-2")
-            }
+        arb.withPrimaryStepSync {
+            // Synchronous primary executes after sidecar releases GPU.
         }
-        await primary2.value
+        await events.append("primary-2")
         let log = await events.snapshot()
         XCTAssertEqual(log, ["primary-release", "sidecar-run", "primary-2"])
         XCTAssertGreaterThanOrEqual(arb.totalPreemptionsServed, 1)
+    }
+}
+
+private extension QWModelDescriptor {
+    func withDecisionConfig(_ updated: QWDecisionModelConfig?) -> QWModelDescriptor {
+        var nextCaps = capabilities
+        if updated != nil { nextCaps.insert(.decision) } else { nextCaps.remove(.decision) }
+        return QWModelDescriptor(
+            family: family, modelType: modelType, capabilities: nextCaps,
+            hidden: hidden, vocab: vocab, denseIntermediate: denseIntermediate,
+            numLayers: numLayers, layerTypes: layerTypes, fullAttentionInterval: fullAttentionInterval,
+            rmsEps: rmsEps, maxPositionEmbeddings: maxPositionEmbeddings,
+            qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            attnOutputGate: attnOutputGate, partialRotaryFactor: partialRotaryFactor, ropeTheta: ropeTheta,
+            indexerHeads: indexerHeads, indexerKvHeads: indexerKvHeads, indexerHeadDim: indexerHeadDim,
+            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio,
+            numExperts: numExperts, expertsPerTok: expertsPerTok, moeIntermediate: moeIntermediate,
+            sharedExpertIntermediate: sharedExpertIntermediate, expertGateType: expertGateType,
+            hcCount: hcCount, hcLowrank: hcLowrank,
+            gdnQKHeads: gdnQKHeads, gdnVHeads: gdnVHeads, gdnHeadDim: gdnHeadDim,
+            gdnQKVChannels: gdnQKVChannels, gdnZChannels: gdnZChannels, gdnConvKernel: gdnConvKernel,
+            pleLayerIds: pleLayerIds, pleEmbedDim: pleEmbedDim, pleConvKernel: pleConvKernel,
+            ngramSize: ngramSize, headsPerNgram: headsPerNgram, ngramVocabSizeBase: ngramVocabSizeBase,
+            makeNgramVocabDivisibleBy: makeNgramVocabDivisibleBy, splitNgramParts: splitNgramParts,
+            mtpLayers: mtpLayers, mtpUseDedicatedEmbeddings: mtpUseDedicatedEmbeddings, eosTokenId: eosTokenId,
+            mropeSection: mropeSection,
+            visDepth: visDepth, visHidden: visHidden, visHeads: visHeads,
+            visIntermediate: visIntermediate, visPatch: visPatch, visTemporal: visTemporal,
+            visMerge: visMerge, visPosEmbeds: visPosEmbeds, visOut: visOut,
+            imageTokenId: imageTokenId, videoTokenId: videoTokenId,
+            visionStartTokenId: visionStartTokenId, visionEndTokenId: visionEndTokenId,
+            hasQKNorm: hasQKNorm, hasQKVBias: hasQKVBias, hasAttnOutputBias: hasAttnOutputBias,
+            usesPlusOneRMSNorm: usesPlusOneRMSNorm,
+            quantization: quantization, hasMropeSection: hasMropeSection,
+            tieWordEmbeddings: tieWordEmbeddings, normTopKProb: normTopKProb,
+            eosTokenIds: eosTokenIds, envelopeModelType: envelopeModelType,
+            loopSettings: loopSettings, mhcConfig: mhcConfig,
+            firstKDenseReplace: firstKDenseReplace, mlpOnlyLayers: mlpOnlyLayers,
+            decoderSparseStep: decoderSparseStep, moeLayerFreq: moeLayerFreq,
+            routedScalingFactor: routedScalingFactor, swigluLimit: swigluLimit,
+            topkMethod: topkMethod, residentExpertsPerLayer: residentExpertsPerLayer,
+            sharedExpertHasGate: sharedExpertHasGate,
+            mlaUseNoPE: mlaUseNoPE, kvLoraRank: kvLoraRank, qLoraRank: qLoraRank,
+            qkNopeHeadDim: qkNopeHeadDim, qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim,
+            indexKPoolCompress: indexKPoolCompress, indexKPoolAlwaysSelectTail: indexKPoolAlwaysSelectTail,
+            indexShareForMTP: indexShareForMTP, indexerRopeInterleave: indexerRopeInterleave,
+            gdnVectorDecay: gdnVectorDecay, gdnLowRankDim: gdnLowRankDim,
+            gdnGateLowerBound: gdnGateLowerBound, gdnSeparateConv: gdnSeparateConv,
+            hcaConfig: hcaConfig, hybridMLAConfig: hybridMLAConfig,
+            blockSparseGQAConfig: blockSparseGQAConfig,
+            yarnRopeConfig: yarnRopeConfig, ropeScaling: ropeScaling,
+            slidingWindow: slidingWindow, layerSlidingWindows: layerSlidingWindows,
+            activationKind: activationKind, moeLatentSize: moeLatentSize,
+            latentMoeUseNorm: latentMoeUseNorm,
+            moeSplitFeatureRouting: moeSplitFeatureRouting,
+            moeRouterEnableExpertBias: moeRouterEnableExpertBias,
+            routedScalingFactorLearnable: routedScalingFactorLearnable,
+            multimaxHead: multimaxHead, mtpSharedLastLayer: mtpSharedLastLayer,
+            inkling2Config: inkling2Config, dsparkConfig: dsparkConfig,
+            mlaConfig: mlaConfig, kdaConfig: kdaConfig, attentionSinkRelConfig: attentionSinkRelConfig,
+            moeRoutingConfig: moeRoutingConfig, swigluClampConfig: swigluClampConfig,
+            mtpConfig: mtpConfig, visionTowerConfig: visionTowerConfig,
+            ropeInterleave: ropeInterleave, role: role,
+            shortConvConfig: shortConvConfig, normKind: normKind,
+            useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
+            attnGateMode: attnGateMode, decisionConfig: updated,
+            gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
+            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim
+        )
     }
 }
 

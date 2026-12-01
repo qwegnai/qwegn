@@ -16,15 +16,21 @@ private struct QWMemoryQueryHTTPRequest: Decodable {
     let expandASTHops: Int?
     let screen: Bool?
     let includeCortexFiles: Bool?
+    let pathPrefixes: [String]?
+    let excludePaths: [String]?
+    let mode: String?
+    let rerank: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case query, screen
+        case query, screen, mode, rerank
         case workspacePath = "workspace_path"
         case packNames = "pack_names"
         case maxFiles = "max_files"
         case maxTokens = "max_tokens"
         case expandASTHops = "expand_ast_hops"
         case includeCortexFiles = "include_cortex_files"
+        case pathPrefixes = "path_prefixes"
+        case excludePaths = "exclude_paths"
     }
 }
 
@@ -113,6 +119,7 @@ extension QWHttpServer {
             sendJsonResponse(connection, status: 400, object: err)
             return
         }
+        let resolvedMode = QWMountedVaultSet.RecallMode(rawValue: (req.mode ?? "").lowercased()) ?? .hybrid
         let outcome = try await actor.queryVaultV2(
             query: trimmed,
             workspacePath: req.workspacePath,
@@ -122,6 +129,10 @@ extension QWHttpServer {
             expandASTHops: req.expandASTHops ?? 1,
             screen: req.screen ?? true,
             includeCortexFiles: req.includeCortexFiles ?? true,
+            pathPrefixes: req.pathPrefixes,
+            excludePathPrefixes: req.excludePaths,
+            mode: resolvedMode,
+            rerank: req.rerank,
             overrideRoots: allowedWorkspaceRoots
         )
         sendJsonResponse(connection, status: 200, object: outcome)

@@ -111,7 +111,8 @@ final class QWUpdateUITests: XCTestCase {
         XCTAssertFalse(controller.status.isSkipped)
         XCTAssertTrue(controller.shouldShowBadge)
 
-        await controller.startDownloadAndAwait()
+        controller.startDownload()
+        await controller.downloadTask?.value
         XCTAssertEqual(controller.status.phase, .readyToInstall)
         XCTAssertEqual(controller.badgeText, "✓ v99.0.0")
         XCTAssertNotNil(controller.status.verifiedSHA256)
@@ -134,9 +135,9 @@ final class QWUpdateUITests: XCTestCase {
         XCTAssertTrue(appItems.contains("Check for Updates…"))
 
         delegate.openUpdatesWindow(triggerCheck: false)
-        let first = try XCTUnwrap(delegate.currentUpdateWindow)
+        let first = try XCTUnwrap(delegate.updateWindow)
         delegate.openUpdatesWindow(triggerCheck: false)
-        let second = try XCTUnwrap(delegate.currentUpdateWindow)
+        let second = try XCTUnwrap(delegate.updateWindow)
         XCTAssertTrue(first === second)
         XCTAssertEqual(first.identifier?.rawValue, "qwg.updates")
         XCTAssertEqual(first.title, "Software Update")

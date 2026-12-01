@@ -124,15 +124,22 @@ public struct QWHttpIncrementalParser: Sendable {
         }
         let lines = headerStr.components(separatedBy: "\r\n")
         guard let requestLine = lines.first, !requestLine.isEmpty,
-              !requestLine.contains("\n"), !requestLine.contains("\r"), !requestLine.contains("\0") else {
+              requestLine.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
             throw QWHttpParseError.malformedRequestLine
         }
-        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else {
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3 else {
             throw QWHttpParseError.malformedRequestLine
         }
         let method = String(parts[0])
         let path = String(parts[1])
+        let version = String(parts[2])
+        guard !method.isEmpty,
+              method.unicodeScalars.allSatisfy({ $0.value >= 0x41 && $0.value <= 0x5A }),
+              !path.isEmpty,
+              version.hasPrefix("HTTP/1.") else {
+            throw QWHttpParseError.malformedRequestLine
+        }
 
         var headers: [String: String] = [:]
         var parsedContentLength: Int? = nil

@@ -298,23 +298,36 @@ public enum QWQSAEncoders {
         let gqaRatio = heads / max(1, kvHeads)
         let usePrefillNAX = hal.caps.isMetal4TensorCapable
             && rows > 8 && gqaRatio <= 16 && heads % max(1, kvHeads) == 0
-        let useSplitNAX = hal.caps.isMetal4TensorCapable
-            && rows >= 1 && rows <= 8 && gqaRatio <= 16 && heads % max(1, kvHeads) == 0
+        let useSplitK = rows >= 1 && rows <= 8 && heads % max(1, kvHeads) == 0
             && pos0 >= 256 && maxSplits >= 1
-        if useSplitNAX, let partO = splitPartO, let partML = splitPartML {
+            && (!hal.caps.isMetal4TensorCapable ? gqaRatio >= 1 : gqaRatio <= 16)
+        if useSplitK, let partO = splitPartO, let partML = splitPartML {
             let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
                 rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: hal.caps.gpuCores)))
             let minPartOElems = rows * heads * resolvedSplits * 256
             let minPartMLElems = rows * heads * resolvedSplits * 2
             if partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
-                enc.setComputePipelineState(try hal.pipeline(kvMode.sparseGatedNAXSplitKernelName))
-                enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)
-                enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 6)
-                (kMeta ?? k).bind(enc, index: 11)
-                (vMeta ?? v).bind(enc, index: 12)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: rows, height: kvHeads, depth: resolvedSplits),
-                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                if hal.caps.isMetal4TensorCapable {
+                    enc.setComputePipelineState(try hal.pipeline(kvMode.sparseGatedNAXSplitKernelName))
+                    enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)
+                    enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 6)
+                    (kMeta ?? k).bind(enc, index: 11)
+                    (vMeta ?? v).bind(enc, index: 12)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: rows, height: kvHeads, depth: resolvedSplits),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                } else {
+                    let splitPSO = try hal.pipeline(kvMode.sparseGatedSplitKernelName)
+                    enc.setComputePipelineState(splitPSO)
+                    enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)
+                    enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 6)
+                    (kMeta ?? k).bind(enc, index: 11)
+                    (vMeta ?? v).bind(enc, index: 12)
+                    enc.dispatchCheckedThreadgroups(
+                        MTLSize(width: rows, height: kvHeads, depth: resolvedSplits),
+                        threadsPerThreadgroup: MTLSize(width: splitPSO.clampedSimdThreads(gqaRatio * 32), height: 1, depth: 1),
+                        pipeline: splitPSO)
+                }
                 enc.memoryBarrier(scope: .buffers)
                 enc.setComputePipelineState(try hal.pipeline(FNKVStorageMode.sparseGatedNAXCombineKernelName))
                 enc.bindTensors(partO, partML, gate, out, startIndex: 0)

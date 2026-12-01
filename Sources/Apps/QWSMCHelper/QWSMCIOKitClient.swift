@@ -64,10 +64,6 @@ public final class QWSMCClient: @unchecked Sendable {
             get { load(42, as: UInt8.self) }
             set { store(newValue, at: 42) }
         }
-        public var data32: UInt32 {
-            get { load(44, as: UInt32.self) }
-            set { store(newValue, at: 44) }
-        }
         public var bytes: SMCBytes32 {
             get { load(48, as: SMCBytes32.self) }
             set { store(newValue, at: 48) }

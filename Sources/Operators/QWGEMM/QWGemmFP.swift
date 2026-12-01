@@ -92,14 +92,6 @@ public enum QWMoEExpertBank: Sendable {
         if case .weightView(let v) = self { return v }
         return nil
     }
-
-    public func expertCount(rowsPerExpert: Int) -> Int {
-        switch self {
-        case .weightView(let v): return rowsPerExpert > 0 ? v.n / rowsPerExpert : 0
-        case .nvfp4(let b): return b.experts
-        case .mxfp8(let b): return b.experts
-        }
-    }
 }
 
 private struct QWGemmFPBF16Params {

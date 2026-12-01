@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify compiled metallibs target macOS >= 26.2, NAX guards, and AGX M1-M4 codegen."""
+"""Verify compiled metallibs target macOS >= 26.2, NAX guards, and AGX M1-M5 codegen."""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +38,10 @@ M3_AGX_ARCHS = ("applegpu_g13g", "applegpu_g14s", "applegpu_g15g", "applegpu_g16
 CRITICAL_KERNELS = (
     "qwg_lsa_select_blocks",
     "qwg_lsa_select_finalize",
+    "qwg_gdn_prefill_regres",
     "qwg_gdn_recurrent",
+    "qwg_gdn_recurrent_k4",
+    "qwg_gdn_recurrent_batch_k4",
     "qwg_gdn_recurrent_rows",
     "qwg_gdn_recurrent_f32",
     "qwg_gdn_recurrent_rows_f32",
@@ -49,21 +52,150 @@ CRITICAL_KERNELS = (
     "qwg_moe_route_decode",
     "qwg_moe_span_ids",
     "qwg_mla_absorb_q",
+    "qwg_mla_proj_uv_mma",
+    "qwg_mla_proj_uv_mma_sub2",
     "qwg_mla_sparse_attn",
+    "qwg_mla_sparse_attn_mma",
+    "qwg_mla_sparse_attn_mma_split",
+    "qwg_mla_dsa_sparse_attn_mma",
+    "qwg_mla_dsa_sparse_attn_mma_split",
+    "qwg_hca_attn_mma",
+    "qwg_hca_vha_invrope",
+    "qwg_hca_grouped_wo_a_mma",
+    "qwg_hca_grouped_wo_a_mma_sub2",
+    "qwg_hca_grouped_wo_a_gemv",
+    "qwg_hca_grouped_wo_a_gemv_sub2",
+    "qwg_hca_grouped_wo_a_gemv_mr",
+    "qwg_hca_grouped_wo_a_gemv_mr_sub2",
     "qwg_gated_rmsnorm_f16",
     "qwg_gated_rmsnorm_sandwich_residual_f16",
+    "qwg_gated_stage_h_g1_f16",
     "qwg_dflash_gated_rmsnorm",
     "qwg_dflash_gated_rmsnorm_sandwich",
     "qwg_attn_prefill_paged_mma_pair",
     "qwg_attn_prefill_paged_mma_sparse_pair_hd128",
     "qwg_attn_prefill_sink_rel_mma_f16",
     "qwg_attn_decode_general",
+    "qwg_attn_sparse_gated_split_f32",
+    "qwg_attn_sparse_gated_split_f16",
+    "qwg_attn_sparse_gated_split_q8",
+    "qwg_attn_sparse_gated_split_q4",
+    "qwg_attn_sparse_gated_nax_combine",
+    "qwg_mbsa_select_blocks_tiled32_mma",
+    "qwg_mbsa_prefill_paged_mma_f16",
+    "qwg_mbsa_prefill_paged_mma_q8",
+    "qwg_mbsa_prefill_paged_mma_q4",
+    "qwg_vis_flash_attn_f16",
+    "qwg_gemv_shvq4_g32_dx_h16_t4",
 )
-LOW_REG_CEILINGS = {
-    "qwg_head_argmax_fin": (32, 1024),
-    "qwg_lsa_select_blocks": (64, 16384),
-    "qwg_moe_route_decode": (64, 16384),
+# Per-kernel AGX M1-M4 ceilings: (max_temp_regs, max_spill_bytes, max_tgmem_bytes).
+CRITICAL_CODEGEN_CEILINGS: dict[str, tuple[int, int, int]] = {
+    "qwg_lsa_select_blocks": (33, 48, 10796),
+    "qwg_lsa_select_finalize": (40, 48, 17968),
+    "qwg_gdn_prefill_regres": (76, 0, 0),
+    "qwg_gdn_recurrent": (59, 0, 8196),
+    "qwg_gdn_recurrent_k4": (71, 0, 8196),
+    "qwg_gdn_recurrent_batch_k4": (71, 0, 8196),
+    "qwg_gdn_recurrent_rows": (71, 0, 8192),
+    "qwg_gdn_recurrent_f32": (69, 0, 8212),
+    "qwg_gdn_recurrent_rows_f32": (93, 0, 8212),
+    "qwg_head_argmax_fin": (13, 0, 256),
+    "qwg_head_argmax_fin_variational": (16, 0, 404),
+    "qwg_head_argmax_batched_fin": (16, 0, 256),
+    "qwg_moe_route": (20, 0, 8576),
+    "qwg_moe_route_decode": (26, 48, 6164),
+    "qwg_moe_span_ids": (8, 0, 8192),
+    "qwg_mla_absorb_q": (65, 0, 12288),
+    "qwg_mla_proj_uv_mma": (80, 0, 15360),
+    "qwg_mla_proj_uv_mma_sub2": (80, 0, 15360),
+    "qwg_mla_sparse_attn": (96, 0, 20528),
+    "qwg_mla_sparse_attn_mma": (87, 0, 19392),
+    "qwg_mla_sparse_attn_mma_split": (92, 0, 19392),
+    "qwg_mla_dsa_sparse_attn_mma": (90, 0, 21696),
+    "qwg_mla_dsa_sparse_attn_mma_split": (94, 0, 21696),
+    "qwg_hca_attn_mma": (73, 0, 19392),
+    "qwg_hca_vha_invrope": (28, 0, 9216),
+    "qwg_hca_grouped_wo_a_mma": (80, 0, 15360),
+    "qwg_hca_grouped_wo_a_mma_sub2": (80, 0, 15360),
+    "qwg_hca_grouped_wo_a_gemv": (80, 0, 5120),
+    "qwg_hca_grouped_wo_a_gemv_sub2": (76, 0, 5120),
+    "qwg_hca_grouped_wo_a_gemv_mr": (92, 0, 12288),
+    "qwg_hca_grouped_wo_a_gemv_mr_sub2": (88, 0, 12288),
+    "qwg_gated_rmsnorm_f16": (56, 0, 640),
+    "qwg_gated_rmsnorm_sandwich_residual_f16": (60, 0, 640),
+    "qwg_gated_stage_h_g1_f16": (20, 0, 16384),
+    "qwg_dflash_gated_rmsnorm": (41, 0, 20672),
+    "qwg_dflash_gated_rmsnorm_sandwich": (40, 0, 20672),
+    "qwg_attn_prefill_paged_mma_pair": (76, 0, 16384),
+    "qwg_attn_prefill_paged_mma_sparse_pair_hd128": (89, 0, 8704),
+    "qwg_attn_prefill_sink_rel_mma_f16": (96, 16, 10880),
+    "qwg_attn_decode_general": (41, 0, 8256),
+    "qwg_attn_sparse_gated_split_f32": (67, 0, 8192),
+    "qwg_attn_sparse_gated_split_f16": (67, 0, 8192),
+    "qwg_attn_sparse_gated_split_q8": (67, 0, 8192),
+    "qwg_attn_sparse_gated_split_q4": (67, 0, 8192),
+    "qwg_attn_sparse_gated_nax_combine": (32, 0, 0),
+    "qwg_mbsa_select_blocks_tiled32_mma": (56, 0, 13252),
+    "qwg_mbsa_prefill_paged_mma_f16": (89, 0, 8192),
+    "qwg_mbsa_prefill_paged_mma_q8": (89, 0, 8192),
+    "qwg_mbsa_prefill_paged_mma_q4": (89, 0, 8192),
+    "qwg_vis_flash_attn_f16": (94, 0, 14976),
+    "qwg_gemv_shvq4_g32_dx_h16_t4": (95, 0, 0),
 }
+# Per-kernel #m1 (FC238=True) AGX ceilings: (max_r_m12, max_spill_m12, max_r_m34, max_spill_m34, max_tg).
+M1_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int, int]] = {
+    "qwg_gemv_shvq4_g32_dx_h16_t4": (92, 0, 86, 0, 0),
+    "qwg_gemv_q4g_f32_v4": (104, 0, 90, 0, 1024),
+    "qwg_gemv_q4g_f32_v4_am": (104, 0, 87, 0, 256),
+    "qwg_gemv_aq4_g32_f32_v4": (84, 0, 83, 0, 1024),
+    "qwg_gemv_shvq4_g32_f32_v4": (108, 0, 96, 16, 1024),
+    "qwg_moe_compact_q4g_gateup_f32": (108, 0, 89, 0, 512),
+    "qwg_moe_compact_q4g_down_f32": (124, 0, 96, 48, 0),
+    "qwg_moe_compact_shvq4_g32_gateup_f32": (64, 0, 64, 0, 512),
+    "qwg_moe_compact_shvq3_g64_down_f32": (108, 0, 96, 144, 2048),
+}
+M5_AGX_ARCHS: tuple[tuple[str, str, bool], ...] = (
+    ("applegpu_g17g", "26.2", False),
+    ("applegpu_g17p", "26.2", False),
+    ("applegpu_g17s", "26.2", False),
+    ("applegpu_g17d", "27.0", True),
+)
+# Per-kernel AGX M5 ceilings: (max_temp_regs, max_spill_128gpr, max_spill_g17p, max_tgmem).
+M5_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int]] = {
+    "qwg_attn_decode_general": (48, 0, 0, 8256),
+    "qwg_attn_decode_general_q8": (50, 0, 0, 8256),
+    "qwg_attn_decode_general_q4": (48, 0, 0, 8256),
+    "qwg_attn_decode_general_hd128": (48, 0, 0, 4160),
+    "qwg_attn_decode_general_hd128_q8": (50, 0, 0, 4160),
+    "qwg_attn_decode_general_hd128_q4": (48, 0, 0, 4160),
+    "qwg_attn_decode_general_shared_hd128_m2": (60, 0, 0, 4096),
+    "qwg_attn_decode_combine_general": (32, 0, 0, 0),
+    "qwg_attn_decode_combine_batched_general": (32, 0, 0, 0),
+    "qwg_dflash_mla_attn": (104, 0, 32, 14400),
+    "qwg_gdn_prefill_solve": (40, 528, 528, 9344),
+    "qwg_gemv_aq3_g64_dx_h16_gdn_inproj_t4": (108, 0, 48, 0),
+    "qwg_gemv_aq4_g32_dx_h16_t4": (104, 0, 32, 0),
+    "qwg_gemv_aq2_g32_dx_h16_t4": (125, 0, 0, 0),
+    "qwg_gemv_aq4_g64_silu_pair_dx_h16": (114, 0, 80, 640),
+    "qwg_gemv_shvq4_g64_silu_pair_dx_h16": (108, 0, 48, 640),
+    "qwg_gemv_shvq15_g64_silu_pair_dx_h16": (105, 0, 48, 640),
+    "qwg_moe_gateup_shvq15_g64_f32_r1": (126, 48, 144, 512),
+    "qwg_moe_compact_shvq15_g64_gateup_f32": (126, 96, 224, 512),
+    "qwg_moe_compact_shvq4_g32_gateup_f32": (126, 48, 144, 512),
+    "qwg_dspine_refine_scores": (96, 0, 0, 0),
+    "qwg_dspine_refine_scores_sub2": (96, 0, 0, 0),
+}
+M5_SINGLE_ROW_KERNELS: tuple[str, ...] = (
+    "qwg_gemv_aq4_g32_dx_h16_t4",
+    "qwg_gemv_aq2_g32_dx_h16_t4",
+    "qwg_gemv_aq4_g64_silu_pair_dx_h16",
+    "qwg_gemv_shvq4_g64_silu_pair_dx_h16",
+    "qwg_gemv_shvq15_g64_silu_pair_dx_h16",
+    "qwg_moe_gateup_shvq15_g64_f32_r1",
+    "qwg_moe_compact_shvq15_g64_gateup_f32",
+    "qwg_moe_compact_shvq4_g32_gateup_f32",
+)
+QW_FC_SINGLE_ROW_INDEX = 238
 
 
 @dataclass(frozen=True)
@@ -244,7 +376,8 @@ def parse_metallib_sections(text: str) -> tuple[int, int, list[MetallibFunc]]:
     return mod_list_off, priv_size, funcs
 
 
-def fc_specialization_entry(name: str, dtype: str, index: int) -> dict[str, object]:
+def fc_specialization_entry(name: str, dtype: str, index: int,
+                            overrides: dict[int, object] | None = None) -> dict[str, object]:
     up = dtype.upper()
     if "BOOL" in up:
         vtype, val = "ConstantBool", False
@@ -255,6 +388,8 @@ def fc_specialization_entry(name: str, dtype: str, index: int) -> dict[str, obje
         val = 128 if ("HEAD_DIM" in name or "KV_ROW" in name) else (4 if "BITS" in name else 1)
     else:
         vtype, val = "ConstantInt", 0
+    if overrides and index in overrides:
+        val = overrides[index]
     return {
         "id_type": "FunctionConstantIndex",
         "id": {"data": index},
@@ -384,6 +519,77 @@ def compute_agx_cache_key(m3_lib: Path, full: bool, script_path: Path = Path(__f
     return h.hexdigest()[:16]
 
 
+def _supports_tt_arch(tt: list[str], metal_cc: list[str], arch: str, min_os: str, tmp: Path) -> bool:
+    """Return True if host metal-tt supports compiling a minimal kernel for (arch, min_os)."""
+    metallib_tool = find_metal_tool("metallib", check_version=False)
+    if not metallib_tool:
+        return False
+    src, air, lib, cfg, out = (tmp / f"_probe_{arch}.{e}" for e in ("metal", "air", "metallib", "mtlp-json", "bin"))
+    src.write_text("#include <metal_stdlib>\nkernel void _p() {}\n", encoding="utf-8")
+    if subprocess.run([*metal_cc, "-std=metal3.2", "-mmacosx-version-min=15.0", "-c", str(src), "-o", str(air)],
+                      capture_output=True).returncode != 0:
+        return False
+    if subprocess.run([*metallib_tool, str(air), "-o", str(lib)], capture_output=True).returncode != 0:
+        return False
+    cfg.write_text(json.dumps({
+        "libraries": {"paths": [{"label": "p0", "path": str(lib)}]},
+        "pipelines": {"compute_pipelines": [{"compute_function": "alias:p0#_p"}]},
+    }), encoding="utf-8")
+    return subprocess.run([*tt, "-disable-disk-cache", "-arch", arch, "-macos-version-min", min_os, str(cfg), "-o", str(out)],
+                          capture_output=True).returncode == 0
+
+
+def _run_metal_tt_pass(tt: list[str], m3_lib: Path, libs: list[dict[str, object]],
+                       hi_names: set[str], fn_list: list[MetallibFunc], tmp: Path,
+                       cfg_name: str, fc_overrides: dict[int, object] | None = None,
+                       archs: tuple[tuple[str, str], ...] | None = None) -> list[tuple[str, list[KernelCodegenStats]]]:
+    pipelines = []
+    spec_libs = []
+    spec_idx = 0
+    for fn in fn_list:
+        lib_lbl = "lib1" if fn.name in hi_names else "lib0"
+        if fn.constants:
+            spec_lbl = f"spec_{spec_idx}"
+            spec_idx += 1
+            spec_libs.append({
+                "label": spec_lbl,
+                "function": f"alias:{lib_lbl}#{fn.name}",
+                "constant_values": [
+                    fc_specialization_entry(cname, ctype, cidx, fc_overrides)
+                    for cname, ctype, cidx in fn.constants
+                ],
+            })
+            pipelines.append({"compute_function": f"alias:{spec_lbl}#{fn.name}"})
+        else:
+            pipelines.append({"compute_function": f"alias:{lib_lbl}#{fn.name}"})
+
+    libs_obj: dict[str, object] = {"paths": libs}
+    if spec_libs:
+        libs_obj["specialized_functions"] = spec_libs
+    cfg = tmp / cfg_name
+    cfg.write_text(json.dumps({
+        "libraries": libs_obj,
+        "pipelines": {"compute_pipelines": pipelines},
+    }), encoding="utf-8")
+
+    target_archs = archs or tuple((a, "15.0") for a in M3_AGX_ARCHS)
+
+    def compile_arch(spec: tuple[str, str]) -> tuple[str, list[KernelCodegenStats]]:
+        arch, min_os = spec
+        out = tmp / f"{cfg_name}_{arch}.bin"
+        r = subprocess.run(
+            [*tt, "-disable-disk-cache", "-arch", arch, "-macos-version-min", min_os,
+             str(cfg), "-o", str(out)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"AGX backend codegen failed for {m3_lib.name} on {arch} ({min_os}):\n{r.stderr[:1200]}")
+        return arch, parse_metal_tt_binary(out.read_bytes())
+
+    with ThreadPoolExecutor(max_workers=len(target_archs)) as pool:
+        return list(pool.map(compile_arch, target_archs))
+
+
 def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: list[str],
                                   full: bool = False) -> str:
     tt = find_metal_tool("metal-tt", check_version=False)
@@ -394,18 +600,22 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
     cache_key = compute_agx_cache_key(m3_lib, full=full)
     stamp = cache_dir / f"agx_tt_{cache_key}.ok"
     if stamp.is_file():
-        return f"AGX M1-M4 {'full' if full else 'critical'} cache hit ({cache_key})"
+        return f"AGX M1-M5 {'full' if full else 'critical'} cache hit ({cache_key})"
 
     sec_out = subprocess.run([*readobj, "--sections", str(m3_lib)],
                              capture_output=True, text=True, check=True).stdout
     mod_list_off, priv_size, all_funcs = parse_metallib_sections(sec_out)
     by_name = {f.name: f for f in all_funcs}
     targets = all_funcs if full else [by_name[n] for n in CRITICAL_KERNELS if n in by_name]
+    m1_targets = [by_name[n] for n in M1_CODEGEN_CEILINGS if n in by_name]
+    m5_targets = all_funcs if full else [by_name[n] for n in M5_CODEGEN_CEILINGS if n in by_name]
+    m5_srow = [by_name[n] for n in M5_SINGLE_ROW_KERNELS if n in by_name]
     if not targets:
         raise RuntimeError(f"no target kernels found in {m3_lib.name}")
 
-    lo_funcs = [f for f in targets if not f.constants or f.priv_off < (priv_size // 2)]
-    hi_fc_funcs = [f for f in targets if f.constants and f.priv_off >= (priv_size // 2)]
+    all_needed = list({f.name: f for f in [*targets, *m1_targets, *m5_targets, *m5_srow]}.values())
+    hi_fc_funcs = [f for f in all_needed if f.constants and f.priv_off >= (priv_size // 2)]
+    hi_names = {f.name for f in hi_fc_funcs}
 
     with tempfile.TemporaryDirectory(prefix="qwg-agx-tt-") as td:
         tmp = Path(td)
@@ -417,65 +627,64 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
                                           metal_cc, metallib_tool, tmp)
             libs.append({"label": "lib1", "path": str(hi_lib.resolve())})
 
-        pipelines = []
-        spec_libs = []
-        spec_idx = 0
-        for lib_lbl, fn_list in (("lib0", lo_funcs), ("lib1", hi_fc_funcs)):
-            for fn in fn_list:
-                if fn.constants:
-                    spec_lbl = f"spec_{spec_idx}"
-                    spec_idx += 1
-                    spec_libs.append({
-                        "label": spec_lbl,
-                        "function": f"alias:{lib_lbl}#{fn.name}",
-                        "constant_values": [
-                            fc_specialization_entry(cname, ctype, cidx)
-                            for cname, ctype, cidx in fn.constants
-                        ],
-                    })
-                    pipelines.append({"compute_function": f"alias:{spec_lbl}#{fn.name}"})
-                else:
-                    pipelines.append({"compute_function": f"alias:{lib_lbl}#{fn.name}"})
-
-        libs_obj: dict[str, object] = {"paths": libs}
-        if spec_libs:
-            libs_obj["specialized_functions"] = spec_libs
-        cfg = tmp / "agx_m3.mtlp-json"
-        cfg.write_text(json.dumps({
-            "libraries": libs_obj,
-            "pipelines": {"compute_pipelines": pipelines},
-        }), encoding="utf-8")
-
-        def compile_arch(arch: str) -> tuple[str, list[KernelCodegenStats]]:
-            out = tmp / f"out_{arch}.bin"
-            r = subprocess.run(
-                [*tt, "-disable-disk-cache", "-arch", arch, "-macos-version-min", "15.0",
-                 str(cfg), "-o", str(out)],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                raise RuntimeError(f"AGX backend codegen failed for {m3_lib.name} on {arch}:\n{r.stderr[:1200]}")
-            return arch, parse_metal_tt_binary(out.read_bytes())
-
-        with ThreadPoolExecutor(max_workers=len(M3_AGX_ARCHS)) as pool:
-            arch_results = list(pool.map(compile_arch, M3_AGX_ARCHS))
-
-        for arch, kstats in arch_results:
+        for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, targets, tmp, "agx_m3.mtlp-json"):
             for ks in kstats:
                 if ks.tgmem_bytes > MAX_TGMEM_BYTES:
                     raise RuntimeError(
                         f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B"
                     )
-                if ks.name in LOW_REG_CEILINGS:
-                    max_r, max_tg = LOW_REG_CEILINGS[ks.name]
-                    if ks.temp_regs > max_r or ks.tgmem_bytes > max_tg:
+                if ks.name in CRITICAL_CODEGEN_CEILINGS:
+                    max_r, max_spill, max_tg = CRITICAL_CODEGEN_CEILINGS[ks.name]
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
                         raise RuntimeError(
-                            f"{arch} {ks.name}: reg/tgmem regression ({ks.temp_regs}r/{ks.tgmem_bytes}tg > {max_r}r/{max_tg}tg)"
+                            f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
+                        )
+
+        if m1_targets:
+            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m1_targets, tmp,
+                                                   "agx_m3_m1.mtlp-json", {238: True}):
+                is_m12 = arch in ("applegpu_g13g", "applegpu_g14s")
+                for ks in kstats:
+                    r12, s12, r34, s34, max_tg = M1_CODEGEN_CEILINGS[ks.name]
+                    max_r, max_spill = (r12, s12) if is_m12 else (r34, s34)
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
+                        raise RuntimeError(
+                            f"{arch} {ks.name}#m1: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
+                        )
+
+        m5_archs = tuple((a, v) for a, v, opt in M5_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
+        m5_cfg = "agx_m3.mtlp-json" if len(m5_targets) == len(targets) and m5_targets == targets else "agx_m5.mtlp-json"
+        for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, m5_cfg, archs=m5_archs):
+            for ks in kstats:
+                if ks.tgmem_bytes > MAX_TGMEM_BYTES:
+                    raise RuntimeError(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
+                if ks.name in M5_CODEGEN_CEILINGS:
+                    max_r, sp128, sp96, max_tg = M5_CODEGEN_CEILINGS[ks.name]
+                    max_sp = sp96 if arch == "applegpu_g17p" else sp128
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
+                        raise RuntimeError(
+                            f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                            f" > {max_r}r/{max_sp}spill/{max_tg}tg)"
+                        )
+
+        if m5_srow:
+            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_srow, tmp,
+                                                   "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs):
+                max_r = 96 if arch == "applegpu_g17p" else 126
+                for ks in kstats:
+                    if ks.spill_bytes > 0 or ks.temp_regs > max_r:
+                        raise RuntimeError(
+                            f"{arch} {ks.name}#srow: M5 decode codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill > {max_r}r/0spill)"
                         )
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    stamp.write_text(f"{len(targets)} kernels x {len(M3_AGX_ARCHS)} archs ok\n", encoding="utf-8")
-    return f"AGX M1-M4 {'full' if full else 'critical'} verified ({len(targets)} kernels x {len(M3_AGX_ARCHS)} archs)"
+    stamp.write_text(f"{len(targets)}+{len(m1_targets)}m1+{len(m5_targets)}m5 ok\n", encoding="utf-8")
+    return (
+        f"AGX M1-M4 + {len(m5_archs)}x M5 {'full' if full else 'critical'} verified "
+        f"({len(targets)}+{len(m1_targets)}m1 kernels)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

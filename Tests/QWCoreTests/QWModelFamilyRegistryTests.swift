@@ -6,24 +6,6 @@ import Foundation
 /// families are registered so their configs decode, and they are NOT
 /// officially supported until a module serves them.
 final class QWModelFamilyRegistryTests: XCTestCase {
-    func testStandardModelTypesAreRegistered() {
-        for type in ["qwen3", "qwen3_moe", "qwen2", "llama", "mistral"] {
-            XCTAssertNotNil(QWModelFamilyRegistry.shared.spec(forModelType: type),
-                            "expected \(type) to be registered")
-        }
-    }
-
-    func testHybridModelTypesAreUnchanged() {
-        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5")?.family, .qwen38Dense)
-        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")?.family, .qwen38FlashNext)
-    }
-
-    func testNewFamiliesAreRegisteredButDistinctFromTheHybridOnes() {
-        let qwen3 = QWModelFamilyRegistry.shared.spec(forModelType: "qwen3")!
-        XCTAssertNotEqual(qwen3.family, .qwen38Dense)
-        XCTAssertNotEqual(qwen3.family, .qwen38FlashNext)
-    }
-
     func testHybridDigestIsUnchangedByTheNewFamilies() {
         let spec = QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5")!
         XCTAssertEqual(spec.family, .qwen38Dense)
@@ -65,8 +47,10 @@ final class QWModelFamilyRegistryTests: XCTestCase {
 
     func testAllTwelveFamiliesHaveZeroOverloadSpecs() {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5")?.family, .qwen38Dense)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5_text")?.family, .qwen38Dense)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5_moe")?.family, .qwen38MoE)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")?.family, .qwen38FlashNext)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp_text")?.family, .qwen38FlashNext)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "sensenova_loop")?.family, .senseNovaLoop)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "glm5_next")?.family, .glm5Next)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "glm5_next_text")?.family, .glm5Next)

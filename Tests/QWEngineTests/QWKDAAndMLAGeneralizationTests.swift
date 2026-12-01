@@ -497,7 +497,7 @@ final class QWKDAAndMLAGeneralizationTests: XCTestCase {
             sinkT.bind(enc, index: 5); (splitCount > 1 ? partO : outUnsplit).bind(enc, index: 6)
             partML.bind(enc, index: 7); enc.setBytes(&params, length: MemoryLayout<QWHCAAttnOperator.AttnParams>.stride, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: T, height: qHeads / 16, depth: splitCount),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             if splitCount > 1 {
                 enc.memoryBarrier(scope: .buffers)
                 var nSU = UInt32(splitCount)

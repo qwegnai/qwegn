@@ -12,98 +12,44 @@ import QWVision
 import XCTest
 @testable import QWServer
 
-private final class MockMemoryBackend: QWModelBackend, @unchecked Sendable {
-    let descriptor: QWModelDescriptor = .qwen38_27b
-    var family: QWModelDescriptor.Family { descriptor.family }
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState = QWPrefixCacheState(
-        isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-    )
-    let capabilities: Set<QWKnobCapability> = [.lsa]
-    var mountedURLs: [URL] = []
-    var unmountCount: Int = 0
-    var builtTokenCounts: [Int] = []
-    var builtOutputURLs: [URL] = []
-    let stubTokens: [Int]
-    let stubBytes: Int
-
-    init(config: QWEngineLifecycleActor.Config, stubTokens: [Int], stubBytes: Int) {
-        self.stubTokens = stubTokens
-        self.stubBytes = stubBytes
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: config.packPath,
-            modelName: config.modelName,
-            modelDescriptor: .qwen38_27b,
-            headStorage: "HQ4_G32_M5",
-            visionStatus: "none",
-            contextBudget: config.maxContext,
-            kvMode: config.kvMode,
-            mtpDrafts: 0,
-            mtpBackend: "variational",
-            gdnPrefillMode: "chunked",
-            prefillScratchEviction: "auto",
-            prefillChunkRows: 512,
-            weightContainerNote: nil
-        )
-    }
-
-    func generate(
-        request: QWModelGenerationRequest,
-        config: QWEngineLifecycleActor.Config,
-        onToken: ((Int) -> Bool)?
-    ) throws -> QWModelCompletionMetrics {
-        QWModelCompletionMetrics(
-            tokens: [1],
-            prefillSec: 0.01,
-            decodeSec: 0.01,
-            firstTokenSec: 0.01,
-            activeContextCapacity: config.maxContext,
-            cacheHitTokens: stubTokens.count,
-            cacheTier: "warm_ram",
-            cacheActive: true,
-            warmCacheBytes: stubBytes,
-            ssdCacheBytes: 0
-        )
-    }
-
-    func buildStandalonePrefixCache(
-        tokens: [Int],
-        outputURL: URL,
-        pinAsSharedBase: Bool,
-        onPrefillProgress: (@Sendable (Int, Int) -> Void)?
-    ) throws -> Int {
-        builtTokenCounts.append(tokens.count)
-        builtOutputURLs.append(outputURL)
-        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        onPrefillProgress?(max(1, tokens.count / 2), tokens.count)
-        onPrefillProgress?(tokens.count, tokens.count)
-        let payload = Data(repeating: 0x42, count: max(64, stubBytes))
-        try payload.write(to: outputURL)
-        if pinAsSharedBase {
-            mountedURLs.append(outputURL)
-        }
-        return payload.count
-    }
-
-    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
-        mountedURLs.append(fileURL)
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: stubBytes, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
-        )
-        return (stubTokens, stubBytes)
-    }
-
-    func unmountSharedBasePrefixes() {
-        unmountCount += 1
-        prefixCache = QWPrefixCacheState(
-            isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0
-        )
-    }
-}
-
 final class QWServerMemoryPackTests: XCTestCase {
+    private static func makeMemoryBackend(
+        config: QWEngineLifecycleActor.Config, stubTokens: [Int], stubBytes: Int
+    ) -> StubModelBackend {
+        let box = LockedStateBox<StubModelBackend?>(nil)
+        let backend = StubModelBackend(
+            config: config,
+            onBuildPrefixCache: { _, outputURL, _, onPrefillProgress in
+                try FileManager.default.createDirectory(
+                    at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                onPrefillProgress?(max(1, stubTokens.count / 2), stubTokens.count)
+                onPrefillProgress?(stubTokens.count, stubTokens.count)
+                let payload = Data(repeating: 0x42, count: max(64, stubBytes))
+                try payload.write(to: outputURL)
+                return payload.count
+            },
+            onMountPrefixCache: { _ in
+                box.get()?.prefixCache = QWPrefixCacheState(
+                    isConfigured: true, warmBytes: stubBytes, ssdBytes: 0, warmEntries: 1, ssdEntries: 0
+                )
+                return (stubTokens, stubBytes)
+            },
+            onUnmountPrefixCache: {
+                QWPrefixCacheState(isConfigured: true, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0)
+            },
+            onGenerate: { _, cfg, _, _ in
+                QWModelCompletionMetrics(
+                    tokens: [1], prefillSec: 0.01, decodeSec: 0.01, firstTokenSec: 0.01,
+                    activeContextCapacity: cfg.maxContext,
+                    cacheHitTokens: stubTokens.count, cacheTier: "warm_ram", cacheActive: true,
+                    warmCacheBytes: stubBytes, ssdCacheBytes: 0
+                )
+            }
+        )
+        box.set(backend)
+        return backend
+    }
 
     private func makeMinimalTokenizerAndTemplate() throws -> (QWTokenizer, QWChatTemplate) {
         var vocab: [String: Int] = ["<|im_start|>": 0, "<|im_end|>": 1]
@@ -190,7 +136,7 @@ final class QWServerMemoryPackTests: XCTestCase {
             config: initialConfig,
             logger: QWServerLogger(level: .none),
             load: { cfg, _, _ in
-                let backend = MockMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 4_194_304)
+                let backend = Self.makeMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 4_194_304)
                 return QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl)
             }
         )
@@ -259,7 +205,7 @@ final class QWServerMemoryPackTests: XCTestCase {
             config: initialConfig,
             logger: QWServerLogger(level: .none),
             load: { cfg, _, _ in
-                let backend = MockMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 1_048_576)
+                let backend = Self.makeMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 1_048_576)
                 return QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl)
             }
         )
@@ -553,7 +499,7 @@ final class QWServerMemoryPackTests: XCTestCase {
             config: config,
             logger: QWServerLogger(level: .none),
             load: { cfg, _, _ in
-                let backend = MockMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 2048)
+                let backend = Self.makeMemoryBackend(config: cfg, stubTokens: stubTokens, stubBytes: 2048)
                 return QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl)
             }
         )

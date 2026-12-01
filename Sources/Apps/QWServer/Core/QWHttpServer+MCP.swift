@@ -177,7 +177,7 @@ public struct QWMCPDispatcher: Sendable {
         return Data((envelope.tojson + "\n").utf8)
     }
 
-    private static func toolSchema(
+    static func toolSchema(
         _ name: String,
         _ desc: String,
         properties: [(String, QWJson)],

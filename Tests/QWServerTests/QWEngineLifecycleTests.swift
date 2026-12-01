@@ -37,7 +37,7 @@ private final class LoadGate: @unchecked Sendable {
             if alreadyEntered { cont.resume() }
         }
         for _ in 0..<400 {
-            if actor.lifecyclePhase() == .loading { return }
+            if actor.engineState().lifecycle.phase == .loading { return }
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
     }
@@ -58,12 +58,10 @@ final class QWEngineLifecycleTests: XCTestCase {
 
     func testLifecyclePhaseStartsUnloaded() async throws {
         let actor = QWEngineLifecycleActor(config: makeConfig(), logger: QWServerLogger(level: .none))
-        let phase = actor.lifecyclePhase()
-        let model = actor.loadedModelName()
-        let info = actor.lifecycleInfo()
-        XCTAssertEqual(phase, .unloaded)
-        XCTAssertNil(model)
+        let state = actor.engineState()
+        let info = state.lifecycle
         XCTAssertEqual(info.phase, .unloaded)
+        XCTAssertNil(state.loadedModelName)
         XCTAssertNil(info.model)
         XCTAssertNil(info.detail)
         XCTAssertNotNil(info.since)
@@ -84,12 +82,11 @@ final class QWEngineLifecycleTests: XCTestCase {
 
         let load = Task { try await actor.loadExplicit() }
         await gate.waitUntilLoading(actor)
-        XCTAssertEqual(actor.lifecyclePhase(), .loading, "the loading phase must be externally observable")
+        XCTAssertEqual(actor.engineState().lifecycle.phase, .loading, "the loading phase must be externally observable")
 
         gate.releaseLoad()
         _ = try? await load.value
-        let phase = actor.lifecyclePhase()
-        XCTAssertEqual(phase, .failed)
+        XCTAssertEqual(actor.engineState().lifecycle.phase, .failed)
     }
 
     func testAFailedLoadReportsTheReason() async throws {
@@ -108,9 +105,7 @@ final class QWEngineLifecycleTests: XCTestCase {
             // The failure is the load's to report.
         }
 
-        let phase = actor.lifecyclePhase()
-        let info = actor.lifecycleInfo()
-        XCTAssertEqual(phase, .failed)
+        let info = actor.engineState().lifecycle
         XCTAssertEqual(info.phase, .failed)
         XCTAssertEqual(info.detail, "the pack was refused")
         // The pack that failed, not the name the user gave it.
@@ -119,7 +114,7 @@ final class QWEngineLifecycleTests: XCTestCase {
 
     func testThePhaseIsPublishedInTheLifecycleInfo() async throws {
         let actor = QWEngineLifecycleActor(config: makeConfig(), logger: QWServerLogger(level: .none))
-        let info = actor.lifecycleInfo()
+        let info = actor.engineState().lifecycle
         let encoded = try JSONEncoder().encode(info)
         let decoded = try JSONDecoder().decode(QWEngineLifecycleInfo.self, from: encoded)
         XCTAssertEqual(decoded.phase, .unloaded)
@@ -141,7 +136,7 @@ final class QWEngineLifecycleTests: XCTestCase {
         let created = Date()
         let actor = QWEngineLifecycleActor(config: makeConfig(), logger: QWServerLogger(level: .none))
         let asked = Date()
-        let since = actor.lifecycleSince()
+        let since = actor.engineState().lifecycle.since
         XCTAssertNotNil(since)
         guard let since else { return }
         // The phase began when the engine did, and it had begun by the
@@ -156,8 +151,7 @@ final class QWEngineLifecycleTests: XCTestCase {
         // Nothing was resident, so there is no number to report. A zero
         // would be a measurement of something that never happened.
         XCTAssertNil(reclaimed)
-        let phase = actor.lifecyclePhase()
-        XCTAssertEqual(phase, .unloaded)
+        XCTAssertEqual(actor.engineState().lifecycle.phase, .unloaded)
     }
 
     func testAnUnloadDuringALoadLeavesTheEngineSettled() async throws {
@@ -179,8 +173,7 @@ final class QWEngineLifecycleTests: XCTestCase {
         gate.releaseLoad()
         let reclaimed = try await unload.value
         XCTAssertNil(reclaimed, "a failed load reclaimed nothing")
-        let phase = actor.lifecyclePhase()
-        XCTAssertNotEqual(phase, .loading, "the engine cannot stay in the loading phase")
+        XCTAssertNotEqual(actor.engineState().lifecycle.phase, .loading, "the engine cannot stay in the loading phase")
 
         _ = try? await load.value
     }
@@ -200,12 +193,11 @@ final class QWEngineLifecycleTests: XCTestCase {
         let load = Task { try await actor.loadExplicit() }
         await gate.waitUntilLoading(actor)
 
-        let info = actor.lifecycleInfo()
-        XCTAssertEqual(info.phase, .loading)
-        XCTAssertEqual(info.model, "Qwen3.8-27B-hq4g32")
+        let state = actor.engineState()
+        XCTAssertEqual(state.lifecycle.phase, .loading)
+        XCTAssertEqual(state.lifecycle.model, "Qwen3.8-27B-hq4g32")
         // The weights are on their way, but nothing is resident yet.
-        let resident = actor.loadedModelName()
-        XCTAssertNil(resident)
+        XCTAssertNil(state.loadedModelName)
 
         gate.releaseLoad()
         _ = try? await load.value

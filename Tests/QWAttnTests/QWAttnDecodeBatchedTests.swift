@@ -16,28 +16,10 @@ final class QWAttnDecodeBatchedTests: XCTestCase {
     static let hal: QWHal = { try! QWHal(geometry: .qwen38_27b) }()
     static let layer = 3
 
-    struct SplitMix64 {
-        var state: UInt64
-        init(seed: UInt64) { state = seed }
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextUnit() -> Float {
-            Float(next() >> 11) * (1.0 / 9007199254740992.0) * 0.999998 + 0.000001
-        }
-        mutating func nextNormalish() -> Float {
-            var s: Float = 0
-            for _ in 0..<4 { s += nextUnit() }
-            return (s - 2.0) * 0.9
-        }
-    }
+    typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
-    static func f16Bits(_ v: Float) -> UInt16 { QWQuant.f32tof16Bits(v) }
-    static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    static func f16Bits(_ v: Float) -> UInt16 { AttnTestFixtures.f16Bits(v) }
+    static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
 
     /// Synthesize `n` rows of l2-normed-per-head q̂/k̂ (matches the engine's
     /// norming contract) plus small-valued v and gate; returns raw f16 bits.

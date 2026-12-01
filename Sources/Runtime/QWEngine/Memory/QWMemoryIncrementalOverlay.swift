@@ -63,6 +63,8 @@ public struct QWMemoryIncrementalTracker: Sendable {
         lastCheckedUptimeNs = nowUptimeNs
 
         let rootURL = mount.rootURL
+        let ignoreMatcher = QWMemoryIgnoreMatcher(rootURL: rootURL)
+        let includeTests = mount.manifest.includeTests
         var dirtyPaths: Set<String> = []
         var deletedPaths: Set<String> = []
         var candidateNewPaths: Set<String> = []
@@ -81,6 +83,8 @@ public struct QWMemoryIncrementalTracker: Sendable {
                     dirURL: fullDirURL,
                     relDir: relDir,
                     rootURL: rootURL,
+                    ignoreMatcher: ignoreMatcher,
+                    includeTests: includeTests,
                     knownFiles: fileSignatures,
                     newDirSigs: &newDirSigs,
                     candidateNewPaths: &candidateNewPaths
@@ -144,17 +148,16 @@ public struct QWMemoryIncrementalTracker: Sendable {
                 )
             } else {
                 guard let data = try? Data(contentsOf: resolved),
-                      data.count <= 512 * 1024,
-                      !data.prefix(2048).contains(0),
+                      data.count <= QWMemoryPack.maxSingleFileBytes,
+                      !data.prefix(8192).contains(0),
                       let text = String(data: data, encoding: .utf8), !text.isEmpty else {
                     continue
                 }
                 updatedContents[relPath] = text
-                let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                let sha = QWMemoryPack.sha256Hex(data)
                 let mtime = Int64(fileSignatures[relPath]?.sec ?? Int(Date().timeIntervalSince1970))
-                let isMd = lower.hasSuffix(".md") || lower.hasSuffix(".mdx")
-                let kind: QWMemoryManifest.SourceKind = isMd ? .markdown : .code
-                let spans = isMd ? QWDocumentIngestor.extractMarkdownSpans(content: text) : []
+                let kind = QWMemoryManifest.SourceKind.infer(from: relPath)
+                let spans = QWDocumentIngestor.extractStructuralSpans(content: text)
                 let syms = QWMemoryVault.extractSymbols(from: text, relativePath: relPath)
                 entriesByPath[relPath] = QWMemoryManifest.FileEntry(
                     relativePath: relPath, tier: 1, sha256: sha,
@@ -166,7 +169,11 @@ public struct QWMemoryIncrementalTracker: Sendable {
         }
 
         let sortedEntries = entriesByPath.values.sorted { $0.relativePath < $1.relativePath }
-        let updatedSem = sortedEntries.isEmpty ? nil : QWMemorySemanticIndex.build(entries: sortedEntries, rootPath: rootURL.path)
+        let updatedSem = sortedEntries.isEmpty ? nil : QWMemorySemanticIndex.build(
+            entries: sortedEntries,
+            rootPath: rootURL.path,
+            contentsByPath: updatedContents
+        )
         var updatedManifest = mount.manifest
         updatedManifest.files = sortedEntries
         updatedManifest.semanticIndex = updatedSem
@@ -178,25 +185,34 @@ public struct QWMemoryIncrementalTracker: Sendable {
             deletedPaths: deletedPaths,
             rootURL: rootURL
         )
+        var allContents: [String: String] = updatedContents
+        for entry in sortedEntries where allContents[entry.relativePath] == nil {
+            if let c = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL) {
+                allContents[entry.relativePath] = c
+            }
+        }
+        let updatedSpanIndex = QWMemoryInvertedIndex.build(
+            entries: sortedEntries,
+            rootURL: rootURL,
+            contentsByPath: allContents
+        )
         return QWMountedVaultSet.PackMount(
             packName: mount.packName,
             rootURL: rootURL,
             manifest: updatedManifest,
             isPrimaryCortex: mount.isPrimaryCortex,
             symbolGraph: patchedGraph,
-            denseVectors: mount.denseVectors
+            denseVectors: mount.denseVectors,
+            spanIndex: updatedSpanIndex
         )
     }
 
     // MARK: - Helpers
 
     private static let skippedDirNames: Set<String> = [
-        ".git", ".qwg", ".build", "node_modules", ".venv", "venv", "DerivedData", "Pods", "target", "dist", "build", ".worktrees",
-    ]
-    private static let allowedExtensions: Set<String> = [
-        "swift", "metal", "metalh", "h", "hpp", "c", "cc", "cpp", "m", "mm", "py", "rs", "go",
-        "ts", "tsx", "js", "jsx", "kt", "java", "rb", "sh", "sql", "proto", "graphql",
-        "md", "mdx", "rst", "txt", "pdf", "json", "yaml", "yml", "toml",
+        ".git", ".qwg", ".build", ".swiftpm", "node_modules", ".venv", ".venv-oracle",
+        "venv", "__pycache__", "out", "build", "dist", "target", "Pods", "DerivedData",
+        ".worktrees", ".idea", ".vscode", ".next", ".turbo",
     ]
 
     private static func patchSymbolGraph(
@@ -220,21 +236,25 @@ public struct QWMemoryIncrementalTracker: Sendable {
         let patchGraph = QWMemorySymbolGraph.build(files: dirtyOrNewContents.map { ($0.key, $0.value) })
         keptDecls.append(contentsOf: patchGraph.declarations)
 
-        let knownSyms = Set(keptDecls.map(\.symbol))
+        var bySymbol: [String: Set<String>] = [:]
+        for d in keptDecls {
+            bySymbol[d.symbol, default: []].insert(d.relativePath)
+        }
+        let knownSyms = Set(bySymbol.keys)
         var refs = existing.fileReferences.filter { !deletedPaths.contains($0.key) }
         for (relPath, content) in dirtyOrNewContents {
-            let idents = Self.extractSimpleIdentifiers(content)
+            if QWMemorySymbolGraph.isNonCodePath(relPath) {
+                refs.removeValue(forKey: relPath)
+                continue
+            }
+            let idents = QWMemorySymbolGraph.extractIdentifiers(from: content)
             let matched = idents.intersection(knownSyms).filter { sym in
-                keptDecls.contains { $0.symbol == sym && $0.relativePath != relPath }
+                bySymbol[sym]?.contains { $0 != relPath } == true
             }
             if matched.isEmpty { refs.removeValue(forKey: relPath) }
             else { refs[relPath] = matched.sorted() }
         }
         return QWMemorySymbolGraph(declarations: keptDecls, fileReferences: refs)
-    }
-
-    private static func extractSimpleIdentifiers(_ text: String) -> Set<String> {
-        Set(text.split { !$0.isLetter && !$0.isNumber && $0 != "_" }.filter { $0.count >= 3 }.map(String.init))
     }
 
     private static func collectInitialWatchDirs(
@@ -243,7 +263,7 @@ public struct QWMemoryIncrementalTracker: Sendable {
         guard depth < maxDepth else { return }
         let dirURL = relativePrefix.isEmpty ? rootURL : rootURL.appendingPathComponent(relativePrefix, isDirectory: true)
         guard let children = try? FileManager.default.contentsOfDirectory(atPath: dirURL.path) else { return }
-        for name in children where !name.hasPrefix(".") && !skippedDirNames.contains(name) {
+        for name in children where (!name.hasPrefix(".") || QWMemoryPack.allowedHiddenDirectories.contains(name)) && !skippedDirNames.contains(name) {
             let rel = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
             let childURL = rootURL.appendingPathComponent(rel, isDirectory: true)
             guard QWDocumentIngestor.validateContainedURL(childURL, inside: rootURL) != nil,
@@ -255,12 +275,14 @@ public struct QWMemoryIncrementalTracker: Sendable {
 
     private static func scanChangedDirectory(
         dirURL: URL, relDir: String, rootURL: URL,
+        ignoreMatcher: QWMemoryIgnoreMatcher,
+        includeTests: Bool,
         knownFiles: [String: FileStatSignature],
         newDirSigs: inout [String: DirStatSignature],
         candidateNewPaths: inout Set<String>
     ) {
         guard let children = try? FileManager.default.contentsOfDirectory(atPath: dirURL.path) else { return }
-        for name in children where !name.hasPrefix(".") && !skippedDirNames.contains(name) {
+        for name in children where (!name.hasPrefix(".") || QWMemoryPack.allowedHiddenDirectories.contains(name)) && !skippedDirNames.contains(name) {
             let rel = relDir.isEmpty ? name : "\(relDir)/\(name)"
             let childURL = rootURL.appendingPathComponent(rel, isDirectory: false)
             guard let resolved = QWDocumentIngestor.validateContainedURL(childURL, inside: rootURL) else { continue }
@@ -269,14 +291,14 @@ public struct QWMemoryIncrementalTracker: Sendable {
                     newDirSigs[rel] = subDirSig
                     scanChangedDirectory(
                         dirURL: resolved, relDir: rel, rootURL: rootURL,
+                        ignoreMatcher: ignoreMatcher, includeTests: includeTests,
                         knownFiles: knownFiles, newDirSigs: &newDirSigs, candidateNewPaths: &candidateNewPaths
                     )
                 }
-            } else {
-                let ext = (name.lowercased() as NSString).pathExtension
-                if allowedExtensions.contains(ext) && knownFiles[rel] == nil {
-                    candidateNewPaths.insert(rel)
-                }
+            } else if knownFiles[rel] == nil,
+                      !QWMemoryPack.shouldIgnore(relativePath: rel, ignoreMatcher: ignoreMatcher, includePDFs: true),
+                      (includeTests || !QWMemoryPack.isConventionalTestFile(relativePath: rel)) {
+                candidateNewPaths.insert(rel)
             }
         }
     }

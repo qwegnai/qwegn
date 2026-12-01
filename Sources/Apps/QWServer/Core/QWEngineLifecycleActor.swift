@@ -109,86 +109,54 @@ public actor QWEngineLifecycleActor {
                 nextPhase = .failed
                 nextDetail = message
             }
-            lock.lock()
-            self.config = config
-            self.phase = nextPhase
-            self.phaseSince = since
-            self.failureDetail = nextDetail
-            self.capabilities = nextCapabilities
-            self.loadedParams = nextParams
-            self.supportsThinkingTags = nextSupportsThinkingTags
-            self.isInkling2Template = nextIsInkling2Template
-            self.toolCallEnvelope = nextToolCallEnvelope
-            lock.unlock()
+            lock.withLock {
+                self.config = config
+                self.phase = nextPhase
+                self.phaseSince = since
+                self.failureDetail = nextDetail
+                self.capabilities = nextCapabilities
+                self.loadedParams = nextParams
+                self.supportsThinkingTags = nextSupportsThinkingTags
+                self.isInkling2Template = nextIsInkling2Template
+                self.toolCallEnvelope = nextToolCallEnvelope
+            }
         }
 
         func updateConfig(_ newConfig: Config) {
-            lock.lock()
-            self.config = newConfig
-            lock.unlock()
+            lock.withLock { self.config = newConfig }
         }
 
         func isLoaded() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return phase == .loaded
-        }
-
-        func lifecyclePhase() -> QWEngineLifecyclePhase {
-            lock.lock()
-            defer { lock.unlock() }
-            return phase
+            lock.withLock { phase == .loaded }
         }
 
         func loadedModelName() -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            return phase == .loaded ? config.packName : nil
-        }
-
-        func lifecycleSince() -> Date? {
-            lock.lock()
-            defer { lock.unlock() }
-            return phaseSince
-        }
-
-        func lifecycleInfo() -> QWEngineLifecycleInfo {
-            lock.lock()
-            defer { lock.unlock() }
-            let model: String? = (phase == .unloaded) ? nil : config.packName
-            return QWEngineLifecycleInfo(phase: phase, since: phaseSince,
-                                         model: model, detail: failureDetail)
+            lock.withLock { phase == .loaded ? config.packName : nil }
         }
 
         func engineState() -> QWEngineState {
-            lock.lock()
-            defer { lock.unlock() }
-            let model: String? = (phase == .unloaded) ? nil : config.packName
-            let info = QWEngineLifecycleInfo(phase: phase, since: phaseSince,
-                                             model: model, detail: failureDetail)
-            let isRes = (phase == .loaded)
-            return QWEngineState(lifecycle: info,
-                                 isLoaded: isRes,
-                                 loadedModelName: isRes ? config.packName : nil,
-                                 capabilities: capabilities)
+            lock.withLock {
+                let model: String? = (phase == .unloaded) ? nil : config.packName
+                let info = QWEngineLifecycleInfo(phase: phase, since: phaseSince,
+                                                 model: model, detail: failureDetail)
+                let isRes = (phase == .loaded)
+                return QWEngineState(lifecycle: info,
+                                     isLoaded: isRes,
+                                     loadedModelName: isRes ? config.packName : nil,
+                                     capabilities: capabilities)
+            }
         }
 
         func getModelName() -> String {
-            lock.lock()
-            defer { lock.unlock() }
-            return config.modelName
+            lock.withLock { config.modelName }
         }
 
         func getConfig() -> Config {
-            lock.lock()
-            defer { lock.unlock() }
-            return config
+            lock.withLock { config }
         }
 
         func getLoadedParamsInfo() -> QWEngineParametersInfo? {
-            lock.lock()
-            defer { lock.unlock() }
-            return loadedParams
+            lock.withLock { loadedParams }
         }
 
         func getSupportsThinkingTags() -> Bool {
@@ -204,31 +172,25 @@ public actor QWEngineLifecycleActor {
         }
 
         func shouldLogSamplingMessage(_ message: String) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if lastLoggedSamplingMessage == message {
-                return false
+            lock.withLock {
+                if lastLoggedSamplingMessage == message {
+                    return false
+                }
+                lastLoggedSamplingMessage = message
+                return true
             }
-            lastLoggedSamplingMessage = message
-            return true
         }
 
         func resetLoggedSamplingMessage(_ initialMessage: String? = nil) {
-            lock.lock()
-            lastLoggedSamplingMessage = initialMessage
-            lock.unlock()
+            lock.withLock { lastLoggedSamplingMessage = initialMessage }
         }
 
         func updateMountedMemoryPack(_ info: QWEngineInfoResponse.MountedMemoryPackInfo?) {
-            lock.lock()
-            mountedMemoryPack = info
-            lock.unlock()
+            lock.withLock { mountedMemoryPack = info }
         }
 
         func getMountedMemoryPackInfo() -> QWEngineInfoResponse.MountedMemoryPackInfo? {
-            lock.lock()
-            defer { lock.unlock() }
-            return mountedMemoryPack
+            lock.withLock { mountedMemoryPack }
         }
     }
 
@@ -559,26 +521,10 @@ public actor QWEngineLifecycleActor {
         statusBox.isLoaded()
     }
 
-    /// The phase the engine is in right now.
-    nonisolated public func lifecyclePhase() -> QWEngineLifecyclePhase {
-        statusBox.lifecyclePhase()
-    }
-
     /// The loaded model's name, when one is loaded. This is the pack that
     /// is really resident — not the name the user gave it.
     nonisolated public func loadedModelName() -> String? {
         statusBox.loadedModelName()
-    }
-
-    /// When the engine entered the phase it is in right now.
-    nonisolated public func lifecycleSince() -> Date? {
-        statusBox.lifecycleSince()
-    }
-
-    /// The phase, when the engine entered it, the model it holds and why
-    /// it failed — the whole truth, and nothing dressed up.
-    nonisolated public func lifecycleInfo() -> QWEngineLifecycleInfo {
-        statusBox.lifecycleInfo()
     }
 
     /// The engine's state in one look. The phase, the resident pack and

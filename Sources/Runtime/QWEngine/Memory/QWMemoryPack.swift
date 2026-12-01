@@ -87,8 +87,8 @@ public enum QWMemoryPack {
         "xz", "7z", "npy", "npz", "pt", "pth", "onnx", "gguf", "mlx", "parquet", "db", "sqlite"
     ]
 
-    /// Maximum single-file size packed into a memory envelope (256 KiB).
-    public static let maxSingleFileBytes = 256 * 1024
+    /// Maximum single-file size packed into a memory envelope (512 KiB).
+    public static let maxSingleFileBytes = 512 * 1024
 
     /// Discovers, filters, and sorts workspace files by universal structural depth and temporal stability.
     public static func discoverFiles(
@@ -144,14 +144,14 @@ public enum QWMemoryPack {
                 continue
             }
             guard let data = try? Data(contentsOf: containedURL),
-                  !data.contains(0),
+                  !data.prefix(8192).contains(0),
                   let text = String(data: data, encoding: .utf8) else {
                 continue
             }
             let mtime = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = Self.sha256Hex(data)
             let kind = QWMemoryManifest.SourceKind.infer(from: relPath)
-            let spans = kind == .markdown ? QWDocumentIngestor.extractMarkdownSpans(content: text) : []
+            let spans = QWDocumentIngestor.extractStructuralSpans(content: text)
             let discovered = DiscoveredFile(
                 relativePath: relPath,
                 tier: depth,
@@ -245,17 +245,36 @@ public enum QWMemoryPack {
             let file: DiscoveredFile
             let symbols: [String]
             let section: String
-            let sectionTokens: Int
+            let exactTokens: Int?
+            let estimatedTokens: Int
         }
         var prepared: [PreparedSection] = []
+        prepared.reserveCapacity(files.count)
         var totalRawTokens = runningTokens
+        var exceededCap = false
         for (index, file) in files.enumerated() {
             let symbols = QWMemoryVault.extractSymbols(from: file.content, relativePath: file.relativePath)
             let normalizedBody = file.content.hasSuffix("\n") ? file.content : (file.content + "\n")
             let section = "\n[FILE: \(file.relativePath)]\n" + normalizedBody
-            let sectionTokens = try tokenCounter(section)
-            prepared.append(PreparedSection(file: file, symbols: symbols, section: section, sectionTokens: sectionTokens))
-            totalRawTokens += sectionTokens
+            let heuristicTokens = max(1, (section.utf8.count + 3) / 4)
+            let exactTokens: Int?
+            if tokenCap != nil && exceededCap {
+                exactTokens = nil
+            } else {
+                let count = try tokenCounter(section)
+                exactTokens = count
+                if let tokenCap, totalRawTokens + count + 96 > tokenCap {
+                    exceededCap = true
+                }
+            }
+            prepared.append(PreparedSection(
+                file: file,
+                symbols: symbols,
+                section: section,
+                exactTokens: exactTokens,
+                estimatedTokens: heuristicTokens
+            ))
+            totalRawTokens += (exactTokens ?? heuristicTokens)
             onFileProgress?(
                 FileProgressUpdate(
                     processedFiles: index + 1,
@@ -285,8 +304,23 @@ public enum QWMemoryPack {
         var cortexPaths: Set<String> = []
         for item in prepared {
             let file = item.file
-            let sectionTokens = item.sectionTokens
             let isPDF = file.sourceKind == .pdfPageSpan
+            let sectionTokens: Int
+            if let exact = item.exactTokens {
+                sectionTokens = exact
+            } else if let tokenCap {
+                let remaining = tokenCap - runningTokens - 96
+                let perFileCap = max(2048, tokenCap / 5)
+                let guaranteedVault = (!cortexPaths.isEmpty || isPDF) && (
+                    isPDF
+                        || remaining <= 0
+                        || item.section.utf8.count > remaining * 12
+                        || (tokenCap >= 4096 && item.section.utf8.count > perFileCap * 12)
+                )
+                sectionTokens = guaranteedVault ? item.estimatedTokens : (try tokenCounter(item.section))
+            } else {
+                sectionTokens = try tokenCounter(item.section)
+            }
             let exceedsPerFileCap = (tokenCap ?? 0) >= 4096 && sectionTokens > max(2048, (tokenCap ?? 0) / 5)
             if let tokenCap, (!cortexPaths.isEmpty || isPDF), (isPDF || runningTokens + sectionTokens + 96 > tokenCap || exceedsPerFileCap) {
                 entries.append(

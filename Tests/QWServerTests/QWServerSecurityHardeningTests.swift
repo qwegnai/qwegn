@@ -13,29 +13,6 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import QWServer
 
-private final class MockSecVisionBackend: QWVisionBackend, @unchecked Sendable {
-    let outDim: Int
-    var isLoaded: Bool = false
-
-    init(outDim: Int = 16) {
-        self.outDim = outDim
-    }
-
-    func prepareForPrompt(hasImages: Bool) throws {
-        isLoaded = hasImages
-    }
-
-    func encode(
-        patches: [Float],
-        grid: QWVisionGridPlan,
-        bins: QWVisionRef.InterpBins,
-        posIds: [Int32]
-    ) async throws -> [Float] {
-        isLoaded = true
-        return [Float](repeating: 0.25, count: grid.nToken * outDim)
-    }
-}
-
 final class QWServerSecurityHardeningTests: XCTestCase {
     private static func repoRootURL() -> URL {
         URL(fileURLWithPath: #filePath)
@@ -560,7 +537,7 @@ final class QWServerSecurityHardeningTests: XCTestCase {
         CGImageDestinationAddImage(dest, cg, nil)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
 
-        let vision = MockSecVisionBackend()
+        let vision = StubVisionBackend()
         QWImageDecoder.encodedCache.clear()
         let tokens = [1, 151652, QWMMConfig.imageToken, 151653, 2]
 

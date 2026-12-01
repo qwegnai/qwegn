@@ -98,6 +98,29 @@ public enum QWHttpSecurity {
         return false
     }
 
+    public static func isLoopbackHostHeader(_ rawHostHeader: String) -> Bool {
+        let trimmed = rawHostHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("[") {
+            guard let closeIdx = trimmed.firstIndex(of: "]") else { return false }
+            let hostPart = String(trimmed[...closeIdx])
+            let after = trimmed[trimmed.index(after: closeIdx)...]
+            if !after.isEmpty {
+                guard after.hasPrefix(":") else { return false }
+                let portPart = after.dropFirst()
+                guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else { return false }
+            }
+            return isLoopbackHost(hostPart)
+        }
+        let colonCount = trimmed.filter { $0 == ":" }.count
+        if colonCount == 1, let colonIdx = trimmed.firstIndex(of: ":") {
+            let portPart = trimmed[trimmed.index(after: colonIdx)...]
+            guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else { return false }
+            return isLoopbackHost(String(trimmed[..<colonIdx]))
+        }
+        return isLoopbackHost(trimmed)
+    }
+
     public static func isJSONContentType(_ headers: [String: String]) -> Bool {
         guard let raw = headers["content-type"] else { return false }
         let mediaType = raw.split(separator: ";", maxSplits: 1).first?
@@ -207,6 +230,45 @@ public enum QWHttpSecurity {
         return resolvedURL
     }
 
+    private static let sensitiveCredentialSuffixes = [
+        ".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud",
+        "Library/Keychains", "Library/Cookies", "Library/Application Support/Keychain",
+    ]
+
+    private static func sensitiveCredentialPathMatch(_ resolvedURL: URL, homePath: String) -> Bool {
+        for suffix in sensitiveCredentialSuffixes {
+            let blockedHome = (homePath as NSString).appendingPathComponent(suffix)
+            if resolvedURL.path == blockedHome || resolvedURL.path.hasPrefix(blockedHome + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func validateRegisteredPackPath(
+        _ rawPath: String,
+        allowedRoots: [URL],
+        existingAllowedPath: String? = nil,
+        allowEnvOptIn: Bool = true,
+        label: String = "Model pack",
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        let allowUnregistered = allowEnvOptIn && environment["QWG_ALLOW_UNREGISTERED_MODEL_PATHS"] == "1"
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !allowUnregistered, !trimmed.isEmpty else { return }
+        let candURL = URL(fileURLWithPath: trimmed.expandingTildePath)
+        let inRegistered = allowedRoots.contains { canonicalDirectoryContainment(candURL, inside: $0) }
+        let matchesExisting: Bool = {
+            guard let existing = existingAllowedPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !existing.isEmpty else { return false }
+            return candURL.resolvingSymlinksInPath().standardizedFileURL.path
+                == URL(fileURLWithPath: existing.expandingTildePath).resolvingSymlinksInPath().standardizedFileURL.path
+        }()
+        guard inRegistered || matchesExisting else {
+            throw QWMetadataValidationError("\(label) must reside under a registered models or cache directory")
+        }
+    }
+
     public static func validateSafeLogDirectory(
         _ rawDir: String,
         createIfInQwgRoot: Bool = false,
@@ -229,6 +291,10 @@ public enum QWHttpSecurity {
             if resolvedURL.path == blocked || resolvedURL.path.hasPrefix(blocked + "/") {
                 throw QWHttpServerError.invalidLogDirectory("logDir '\(resolvedURL.path)' is inside a protected system path")
             }
+        }
+        let homePath = fileManager.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL.path
+        guard !sensitiveCredentialPathMatch(resolvedURL, homePath: homePath) else {
+            throw QWHttpServerError.invalidLogDirectory("logDir '\(resolvedURL.path)' is inside a protected credential path")
         }
 
         let qwgRoot = QWPaths.rootDirectoryURL.resolvingSymlinksInPath().standardizedFileURL
@@ -337,15 +403,8 @@ public enum QWHttpSecurity {
                 throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is inside a protected system path")
             }
         }
-        let sensitiveSuffixes = [
-            ".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud",
-            "Library/Keychains", "Library/Cookies", "Library/Application Support/Keychain",
-        ]
-        for suffix in sensitiveSuffixes {
-            let blockedHome = (homePath as NSString).appendingPathComponent(suffix)
-            if resolvedURL.path == blockedHome || resolvedURL.path.hasPrefix(blockedHome + "/") {
-                throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is inside a protected credential path")
-            }
+        guard !sensitiveCredentialPathMatch(resolvedURL, homePath: homePath) else {
+            throw QWMetadataValidationError("Workspace root '\(resolvedURL.path)' is inside a protected credential path")
         }
         var isDir: ObjCBool = false
         if fileManager.fileExists(atPath: resolvedURL.path, isDirectory: &isDir), !isDir.boolValue {
@@ -438,323 +497,5 @@ public enum QWHttpSecurity {
             }
         }
         return out
-    }
-}
-
-/// Multiplexes `NWConnection.stateUpdateHandler` notifications onto per-connection teardown callbacks.
-final class QWConnectionCancellationHub: @unchecked Sendable {
-    private let lock = NSLock()
-    private var terminated = false
-    private var handlers: [@Sendable () -> Void] = []
-    let cancelFlag = QWGenerationCancelFlag()
-
-    var isTerminated: Bool {
-        cancelFlag.isCancelled
-    }
-
-    func attach(to connection: NWConnection) {
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .cancelled, .failed:
-                self?.fire()
-            default:
-                break
-            }
-        }
-    }
-
-    func register(_ handler: @escaping @Sendable () -> Void) {
-        let alreadyTerminated = lock.withLock { () -> Bool in
-            if terminated { return true }
-            handlers.append(handler)
-            return false
-        }
-        if alreadyTerminated {
-            handler()
-        }
-    }
-
-    func fire() {
-        cancelFlag.cancel()
-        let pending = lock.withLock { () -> [@Sendable () -> Void]? in
-            guard !terminated else { return nil }
-            terminated = true
-            let list = handlers
-            handlers.removeAll()
-            return list
-        }
-        guard let pending else { return }
-        for handler in pending {
-            handler()
-        }
-    }
-}
-
-/// Bounded-backpressure `.contentProcessed` SSE/NDJSON frame writer reusing a single encoder and scratch buffer.
-final class QWSSEWriter: @unchecked Sendable {
-    private static let ssePrefix = Data("data: ".utf8)
-    private static let sseSuffix = Data("\n\n".utf8)
-    private let lock = NSLock()
-    private let connection: NWConnection
-    private let cancelFlag: QWGenerationCancelFlag?
-    private let encoder: JSONEncoder
-    private let onError: (@Sendable () -> Void)?
-    private let maxInFlightFrames: Int
-    private let maxInFlightBytes: Int
-    private let maxPendingBytes: Int
-    private var scratch = Data()
-    private var inFlightFrames = 0
-    private var inFlightBytes = 0
-    private var pendingBytes = 0
-    private var pendingQueue: [(data: Data, isTerminal: Bool)] = []
-    private var closed = false
-    private var finishQueued = false
-
-    init(
-        connection: NWConnection,
-        cancelFlag: QWGenerationCancelFlag? = nil,
-        dateEncodingStrategy: JSONEncoder.DateEncodingStrategy? = nil,
-        maxInFlightFrames: Int = 32,
-        maxInFlightBytes: Int = 512 * 1024,
-        maxPendingBytes: Int = 8 * 1024 * 1024,
-        onError: (@Sendable () -> Void)? = nil
-    ) {
-        self.connection = connection
-        self.cancelFlag = cancelFlag
-        let enc = JSONEncoder()
-        if let dateEncodingStrategy {
-            enc.dateEncodingStrategy = dateEncodingStrategy
-        }
-        self.encoder = enc
-        self.maxInFlightFrames = max(1, maxInFlightFrames)
-        self.maxInFlightBytes = max(4096, maxInFlightBytes)
-        self.maxPendingBytes = max(self.maxInFlightBytes, maxPendingBytes)
-        self.onError = onError
-        self.scratch.reserveCapacity(2048)
-    }
-
-    var isClosed: Bool {
-        lock.withLock { closed }
-    }
-
-    func sendSSEDataFrame<T: Encodable>(_ object: T) {
-        let payload: Data? = lock.withLock {
-            guard !closed, !finishQueued, !(cancelFlag?.isCancelled ?? false) else { return nil }
-            guard let json = try? encoder.encode(object) else { return nil }
-            scratch.removeAll(keepingCapacity: true)
-            scratch.append(Self.ssePrefix)
-            scratch.append(json)
-            scratch.append(Self.sseSuffix)
-            return Data(scratch)
-        }
-        if let payload { enqueueFrame(payload, isTerminal: false) }
-    }
-
-    func sendSSENamedEvent<T: Encodable>(event: String, object: T) {
-        let payload: Data? = lock.withLock {
-            guard !closed, !finishQueued, !(cancelFlag?.isCancelled ?? false) else { return nil }
-            guard let json = try? encoder.encode(object) else { return nil }
-            scratch.removeAll(keepingCapacity: true)
-            scratch.append(contentsOf: "event: ".utf8)
-            scratch.append(contentsOf: event.utf8)
-            scratch.append(contentsOf: "\ndata: ".utf8)
-            scratch.append(json)
-            scratch.append(Self.sseSuffix)
-            return Data(scratch)
-        }
-        if let payload { enqueueFrame(payload, isTerminal: false) }
-    }
-
-    func sendSSEJsonObject(event: String? = nil, fields: [String: Any]) {
-        guard let json = try? JSONSerialization.data(withJSONObject: fields) else { return }
-        let payload: Data? = lock.withLock {
-            guard !closed, !finishQueued, !(cancelFlag?.isCancelled ?? false) else { return nil }
-            scratch.removeAll(keepingCapacity: true)
-            if let event {
-                scratch.append(contentsOf: "event: ".utf8)
-                scratch.append(contentsOf: event.utf8)
-                scratch.append(contentsOf: "\n".utf8)
-            }
-            scratch.append(Self.ssePrefix)
-            scratch.append(json)
-            scratch.append(Self.sseSuffix)
-            return Data(scratch)
-        }
-        if let payload { enqueueFrame(payload, isTerminal: false) }
-    }
-
-    func sendNDJSONLine<T: Encodable>(_ object: T) {
-        let payload: Data? = lock.withLock {
-            guard !closed, !finishQueued, !(cancelFlag?.isCancelled ?? false) else { return nil }
-            guard let json = try? encoder.encode(object) else { return nil }
-            scratch.removeAll(keepingCapacity: true)
-            scratch.append(json)
-            scratch.append(0x0A)
-            return Data(scratch)
-        }
-        if let payload { enqueueFrame(payload, isTerminal: false) }
-    }
-
-    func sendRaw(_ data: Data) {
-        enqueueFrame(data, isTerminal: false)
-    }
-
-    func finish(with finalData: Data? = nil) {
-        let body = finalData ?? Data()
-        enqueueFrame(body, isTerminal: true)
-    }
-
-    private func enqueueFrame(_ data: Data, isTerminal: Bool) {
-        enum Action {
-            case skip
-            case sendNow(Data, Bool)
-            case abort
-        }
-        let action = lock.withLock { () -> Action in
-            if closed || finishQueued { return .skip }
-            if !isTerminal && (cancelFlag?.isCancelled ?? false) {
-                closed = true
-                pendingQueue.removeAll(keepingCapacity: false)
-                pendingBytes = 0
-                return .abort
-            }
-            if isTerminal { finishQueued = true }
-            if !isTerminal && pendingQueue.isEmpty
-                && inFlightFrames < maxInFlightFrames
-                && (inFlightBytes + data.count) <= maxInFlightBytes {
-                inFlightFrames += 1
-                inFlightBytes += data.count
-                return .sendNow(data, false)
-            }
-            if !isTerminal && pendingBytes + data.count > maxPendingBytes {
-                closed = true
-                pendingQueue.removeAll(keepingCapacity: false)
-                pendingBytes = 0
-                return .abort
-            }
-            if pendingQueue.isEmpty && inFlightFrames == 0 && isTerminal {
-                closed = true
-                inFlightFrames += 1
-                inFlightBytes += data.count
-                return .sendNow(data, true)
-            }
-            pendingQueue.append((data, isTerminal))
-            pendingBytes += data.count
-            return .skip
-        }
-        switch action {
-        case .skip:
-            break
-        case .sendNow(let frame, let terminal):
-            dispatchSend(frame, isTerminal: terminal)
-        case .abort:
-            cancelFlag?.cancel()
-            connection.cancel()
-            onError?()
-        }
-    }
-
-    private func dispatchSend(_ data: Data, isTerminal: Bool) {
-        let byteLen = data.count
-        connection.send(content: data, isComplete: isTerminal, completion: .contentProcessed { error in
-            if error != nil {
-                self.handleCompletedSend(bytes: byteLen, isTerminal: isTerminal, failed: true)
-            } else {
-                self.handleCompletedSend(bytes: byteLen, isTerminal: isTerminal, failed: false)
-            }
-        })
-    }
-
-    private func handleCompletedSend(bytes: Int, isTerminal: Bool, failed: Bool) {
-        enum Next {
-            case abort
-            case drain([(data: Data, isTerminal: Bool)], closeAfter: Bool)
-        }
-        let next = lock.withLock { () -> Next in
-            inFlightFrames = max(0, inFlightFrames - 1)
-            inFlightBytes = max(0, inFlightBytes - bytes)
-            if failed {
-                closed = true
-                pendingQueue.removeAll(keepingCapacity: false)
-                pendingBytes = 0
-                return .abort
-            }
-            if isTerminal {
-                closed = true
-                pendingQueue.removeAll(keepingCapacity: false)
-                pendingBytes = 0
-                return .drain([], closeAfter: true)
-            }
-            var toSend: [(data: Data, isTerminal: Bool)] = []
-            while let head = pendingQueue.first {
-                let fitsWindow = inFlightFrames < maxInFlightFrames && (inFlightFrames == 0 || inFlightBytes + head.data.count <= maxInFlightBytes)
-                guard fitsWindow else { break }
-                pendingQueue.removeFirst()
-                pendingBytes = max(0, pendingBytes - head.data.count)
-                inFlightFrames += 1
-                inFlightBytes += head.data.count
-                if head.isTerminal { closed = true }
-                toSend.append(head)
-                if head.isTerminal { break }
-            }
-            return .drain(toSend, closeAfter: false)
-        }
-        switch next {
-        case .abort:
-            cancelFlag?.cancel()
-            connection.cancel()
-            onError?()
-        case .drain(let frames, let closeAfter):
-            for frame in frames {
-                dispatchSend(frame.data, isTerminal: frame.isTerminal)
-            }
-            if closeAfter {
-                connection.cancel()
-            }
-        }
-    }
-}
-
-/// Lock-free atomic cancellation flag checked on every generated token.
-public final class QWGenerationCancelFlag: @unchecked Sendable {
-    private let flag = Atomic<Bool>(false)
-    public init() {}
-    public var isCancelled: Bool { flag.load(ordering: .acquiring) }
-    public func cancel() { flag.store(true, ordering: .releasing) }
-}
-
-final class QWRequestReadTimeout: @unchecked Sendable {
-    private let lock = NSLock()
-    private var timer: DispatchSourceTimer?
-    private var cancelled = false
-
-    init(seconds: TimeInterval, queue: DispatchQueue, onTimeout: @escaping @Sendable () -> Void) {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + seconds)
-        timer.setEventHandler { [weak self] in
-            let shouldFire = self?.lock.withLock { () -> Bool in
-                guard let self, !self.cancelled else { return false }
-                self.cancelled = true
-                self.timer = nil
-                return true
-            } ?? false
-            timer.cancel()
-            if shouldFire {
-                onTimeout()
-            }
-        }
-        self.timer = timer
-        timer.resume()
-    }
-
-    func cancel() {
-        let pending = lock.withLock { () -> DispatchSourceTimer? in
-            guard !cancelled else { return nil }
-            cancelled = true
-            let current = timer
-            timer = nil
-            return current
-        }
-        pending?.cancel()
     }
 }

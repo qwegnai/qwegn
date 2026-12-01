@@ -218,7 +218,9 @@ function closeLogStream() {
 function setLogFilter(filterName) {
   activeLogFilter = filterName;
   document.querySelectorAll("[data-log-filter]").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.getAttribute("data-log-filter") === filterName);
+    const active = btn.getAttribute("data-log-filter") === filterName;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
   renderLogsView();
 }

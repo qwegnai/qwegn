@@ -250,8 +250,12 @@ public final class QWSystemMetricsSampler: @unchecked Sendable {
     /// Samples the host now: CPU load, the GPU's own utilization when the
     /// host can be read, and unified memory.
     public func sample() -> QWSystemHardwareUtilization {
-        sampleLock.lock()
-        defer { sampleLock.unlock() }
+        sampleLock.withLock {
+            sampleLocked()
+        }
+    }
+
+    private func sampleLocked() -> QWSystemHardwareUtilization {
 
         let cpu = sampleCPULoad()
         let mem = sampleMemoryAndPressure()

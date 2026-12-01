@@ -498,4 +498,186 @@ final class QWMBSAAttnOperatorTests: XCTestCase {
         let maxDiff = zip(gotSingle, gotSplit).map { abs($0 - $1) }.max() ?? 0
         XCTAssertLessThan(maxDiff, 2e-3, "rotated splits=1 vs split-K maxDiff=\(maxDiff)")
     }
+
+    func testMBSAMMAPrefillParityTwoSGAndSingleSG() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "GPU MBSA test skipped on CI")
+        let geo = try Self.makeGeometry()
+        for mode in [QWKVMode.f16, QWKVMode.q8, QWKVMode.q4] {
+            try verifyMMAPrefillMode(mode, basis: .standard, geometry: geo)
+        }
+        try verifyMMAPrefillMode(.f16, basis: .rotated, geometry: geo)
+    }
+
+    private func verifyMMAPrefillMode(_ mode: QWKVMode, basis: QWWeightBasis, geometry geo: QWModelGeometry) throws {
+        let hal = try QWHal(geometry: geo, weightBasis: basis)
+        let maxCtx = 4608
+        let pos0 = 4080
+        let rows = 70
+        let totalKeys = pos0 + rows
+        let headDim = geo.headDim
+        let kvElems = geo.kvChannels
+        let pages = (totalKeys + 255) / 256 + 1
+        let pageBytes = QWKVCache.pageBytes(mode: mode, geometry: geo)
+        let tables = QWKVCache.tableSlotBytes * 2 * QWKVCache.maxSeqs
+        let kvBytes = pageBytes * (pages * 2 + 4) + tables + (1 << 20)
+        let arena = try QWArena(hal: hal, weights: 4 << 20, activations: 0, kv: kvBytes, gdnStates: 4096)
+        let cache = try QWKVCache(hal: hal, arena: arena, layers: [0], mode: mode, geometry: geo)
+        let seq = try cache.allocate(promptTokens: maxCtx)
+        let views = try cache.layerViews(seq, layer: 0)
+        let op = try QWMBSAAttnOperator(
+            hal: hal, geometry: geo, config: geo.blockSparseGQAConfig!,
+            kvMode: mode, layerCount: 1, maxContext: maxCtx, maxPrefillChunk: 128)
+
+        let kInBuf = try XCTUnwrap(hal.device.makeBuffer(length: totalKeys * kvElems * 2, options: .storageModeShared))
+        let vInBuf = try XCTUnwrap(hal.device.makeBuffer(length: totalKeys * kvElems * 2, options: .storageModeShared))
+        var kRows = [[Float]](repeating: [], count: totalKeys)
+        var vRows = [[Float]](repeating: [], count: totalKeys)
+        for t in 0..<totalKeys {
+            let kr = (0..<kvElems).map { sin(Float((t &* 13 &+ $0) % 197) * 0.031) * 0.4 }
+            let vr = (0..<kvElems).map { cos(Float((t &* 7 &+ $0) % 211) * 0.029) * 0.4 }
+            kRows[t] = kr
+            vRows[t] = vr
+            writeF16(kInBuf, byteOffset: t * kvElems * 2, values: kr)
+            writeF16(vInBuf, byteOffset: t * kvElems * 2, values: vr)
+        }
+        let psoWriter = try hal.pipeline("qwg_kv_paged_write_general")
+        guard let (cbW, encW) = hal.begin() else { throw NSError(domain: "hal", code: 20) }
+        encW.setComputePipelineState(psoWriter)
+        views.k.pool.bindTo(encW, index: 0); views.v.pool.bindTo(encW, index: 1)
+        views.k.table.bind(encW, index: 2); views.v.table.bind(encW, index: 3)
+        encW.setBuffer(kInBuf, offset: 0, index: 4); encW.setBuffer(vInBuf, offset: 0, index: 5)
+        encW.setUInt32s(0, totalKeys, startIndex: 6)
+        var modeVal: UInt32 = (mode == .f16 ? 0 : (mode == .q8 ? 1 : 2))
+        encW.setBytes(&modeVal, length: 4, index: 8)
+        encW.dispatchThreadgroups(MTLSize(width: geo.kvHeads, height: totalKeys, depth: 1),
+                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encW.endEncoding(); cbW.commit(); cbW.waitUntilCompleted()
+        XCTAssertEqual(cbW.status, .completed)
+
+        let idxBase = op.idxKCaches[0].region.base + op.idxKCaches[0].offset
+        for t in 0..<totalKeys {
+            let blk = t / 128
+            let amp: Float = (blk == 15) ? 4.0 : 0.05 * Float((blk % 7) + 1)
+            let row = (0..<headDim).map { Float(sin(Double($0) * 0.1 + Double(blk))) * amp }
+            writeF16(op.idxKCaches[0].region.buffer, byteOffset: idxBase + t * headDim * 2, values: row)
+        }
+        let targetK = (0..<headDim).map { Float(sin(Double($0) * 0.1 + Double(15))) }
+        for r in 0..<rows {
+            for h in 0..<geo.kvHeads {
+                writeF16(op.idxQScratch.region.buffer,
+                         byteOffset: op.idxQScratch.region.base + op.idxQScratch.offset + (r * geo.kvHeads + h) * headDim * 2,
+                         values: targetK)
+            }
+        }
+
+        let qPreBuf = try XCTUnwrap(hal.device.makeBuffer(length: rows * geo.qProjOut * 2, options: .storageModeShared))
+        let outTwoSGBuf = try XCTUnwrap(hal.device.makeBuffer(length: rows * geo.qChannels * 2, options: .storageModeShared))
+        let outOneSGBuf = try XCTUnwrap(hal.device.makeBuffer(length: rows * geo.qChannels * 2, options: .storageModeShared))
+        let qPreVals = (0..<(rows * geo.qProjOut)).map { cos(Float($0 % 131) * 0.04) * 0.5 }
+        writeF16(qPreBuf, byteOffset: 0, values: qPreVals)
+        let qPreT = QWTensorValue(region: QWMRegion(buffer: qPreBuf, base: 0, length: qPreBuf.length),
+                                  offset: 0, shape: QWTensorShape([rows * geo.qProjOut], .f16))
+        let outTwoSGT = QWTensorValue(region: QWMRegion(buffer: outTwoSGBuf, base: 0, length: outTwoSGBuf.length),
+                                      offset: 0, shape: QWTensorShape([rows * geo.qChannels], .f16))
+        let outOneSGT = QWTensorValue(region: QWMRegion(buffer: outOneSGBuf, base: 0, length: outOneSGBuf.length),
+                                      offset: 0, shape: QWTensorShape([rows * geo.qChannels], .f16))
+
+        let psoSel = try hal.pipeline("qwg_mbsa_select_blocks_tiled32_mma")
+        let mmaName = mode == .f16 ? "qwg_mbsa_prefill_paged_mma_f16"
+                    : (mode == .q8 ? "qwg_mbsa_prefill_paged_mma_q8" : "qwg_mbsa_prefill_paged_mma_q4")
+        let psoMMA = try hal.pipeline(mmaName)
+        let gqaRatio = max(1, geo.qHeads / max(1, geo.kvHeads))
+        let cfg = geo.blockSparseGQAConfig!
+        let packedHeads = UInt32(geo.kvHeads & 0xFFFF) | (UInt32(geo.kvHeads & 0xFFFF) << 16)
+        let qSlice = op.idxQScratch.slice(byteOffset: 0, count: rows * geo.kvHeads * headDim, dtype: .f16)
+        let numTiles = (rows + 31) / 32
+
+        func runMMAPrefill(outT: QWTensorValue, twoSG: Bool) throws {
+            guard let (cb, enc) = hal.begin() else { throw NSError(domain: "hal", code: 21) }
+            enc.setComputePipelineState(psoSel)
+            qSlice.bind(enc, index: 0); op.idxKCaches[0].bind(enc, index: 1)
+            op.tileBlockListScratch.bind(enc, index: 2)
+            op.tileBlockMaskScratch.bind(enc, index: 3)
+            op.tileBlockCountScratch.bind(enc, index: 4)
+            var p0: (UInt32, UInt32, UInt32, UInt32) = (UInt32(pos0), packedHeads, UInt32(headDim), UInt32(cfg.blockSize))
+            var p1: (UInt32, UInt32, UInt32, UInt32) = (UInt32(cfg.prefixBlocks), UInt32(cfg.localBlocks),
+                                                        UInt32(cfg.remoteBlocks), UInt32(op.tileListStride))
+            var p2: (UInt32, UInt32, UInt32, UInt32) = (UInt32(rows), UInt32(op.listStride), 0, 0)
+            enc.setBytes(&p0, length: 16, index: 5); enc.setBytes(&p1, length: 16, index: 6); enc.setBytes(&p2, length: 16, index: 7)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: geo.kvHeads, height: numTiles, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                            pipeline: psoSel)
+            enc.memoryBarrier(scope: .buffers)
+
+            let subRows = twoSG ? 16 : 8
+            let threads = (twoSG ? 64 : 32) * gqaRatio
+            let numSubTiles = (rows + subRows - 1) / subRows
+            enc.setComputePipelineState(psoMMA)
+            qPreT.bind(enc, index: 0)
+            views.k.pool.bindTo(enc, index: 1); views.v.pool.bindTo(enc, index: 2)
+            views.k.table.bind(enc, index: 3); views.v.table.bind(enc, index: 4)
+            outT.bind(enc, index: 5)
+            var posU = UInt32(pos0), tU = UInt32(rows), stU = UInt32(op.tileListStride), blkU = UInt32(cfg.blockSize)
+            enc.setBytes(&posU, length: 4, index: 6); enc.setBytes(&tU, length: 4, index: 7)
+            op.tileBlockListScratch.bind(enc, index: 8)
+            op.tileBlockMaskScratch.bind(enc, index: 9)
+            op.tileBlockCountScratch.bind(enc, index: 10)
+            enc.setBytes(&stU, length: 4, index: 11); enc.setBytes(&blkU, length: 4, index: 12)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: numSubTiles * geo.kvHeads, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1),
+                                            pipeline: psoMMA)
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+        }
+
+        if 64 * gqaRatio <= psoMMA.effectiveMaxThreadsPerThreadgroup {
+            try runMMAPrefill(outT: outTwoSGT, twoSG: true)
+        }
+        try runMMAPrefill(outT: outOneSGT, twoSG: false)
+
+        if basis == .rotated {
+            if 64 * gqaRatio <= psoMMA.effectiveMaxThreadsPerThreadgroup {
+                let a = readF16(outTwoSGBuf, byteOffset: 0, count: rows * geo.qChannels)
+                let b = readF16(outOneSGBuf, byteOffset: 0, count: rows * geo.qChannels)
+                let d = zip(a, b).map { abs($0 - $1) }.max() ?? 0
+                XCTAssertLessThan(d, 2e-3, "rotated MMA 2-SG vs 1-SG mismatch maxDiff=\(d)")
+            }
+            return
+        }
+
+        guard let (cbRef, encRef) = hal.begin() else { throw NSError(domain: "hal", code: 22) }
+        encRef.setComputePipelineState(op.psoSelectBlocks)
+        qSlice.bind(encRef, index: 0); op.idxKCaches[0].bind(encRef, index: 1)
+        op.blockListScratch.bind(encRef, index: 2); op.blockCountScratch.bind(encRef, index: 3)
+        var sp0: (UInt32, UInt32, UInt32, UInt32) = (UInt32(pos0), UInt32(geo.kvHeads), UInt32(headDim), 128)
+        var sp1: (UInt32, UInt32, UInt32, UInt32) = (4, 8, 16, UInt32(op.listStride))
+        encRef.setBytes(&sp0, length: 16, index: 4); encRef.setBytes(&sp1, length: 16, index: 5)
+        encRef.dispatchThreadgroups(MTLSize(width: geo.kvHeads, height: rows, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encRef.memoryBarrier(scope: .buffers)
+        let outRefBuf = try XCTUnwrap(hal.device.makeBuffer(length: rows * geo.qChannels * 2, options: .storageModeShared))
+        let outRefT = QWTensorValue(region: QWMRegion(buffer: outRefBuf, base: 0, length: outRefBuf.length),
+                                    offset: 0, shape: QWTensorShape([rows * geo.qChannels], .f16))
+        encRef.setComputePipelineState(op.psoSparseAttn)
+        qPreT.bind(encRef, index: 0); views.k.pool.bindTo(encRef, index: 1); views.v.pool.bindTo(encRef, index: 2)
+        views.k.table.bind(encRef, index: 3); views.v.table.bind(encRef, index: 4)
+        op.blockListScratch.bind(encRef, index: 5); op.blockCountScratch.bind(encRef, index: 6); outRefT.bind(encRef, index: 7)
+        var rp: (UInt32, UInt32, UInt32, UInt32) = (UInt32(pos0), UInt32(cfg.blockSize), UInt32(op.listStride), 0)
+        encRef.setBytes(&rp, length: 16, index: 8)
+        encRef.dispatchThreadgroups(MTLSize(width: geo.qHeads, height: rows, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        encRef.endEncoding(); cbRef.commit(); cbRef.waitUntilCompleted()
+        XCTAssertEqual(cbRef.status, .completed)
+
+        let tol: Float = (mode == .f16 ? 2e-3 : (mode == .q8 ? 1e-2 : 4e-2))
+        let refAll = readF16(outRefBuf, byteOffset: 0, count: rows * geo.qChannels)
+        let oneAll = readF16(outOneSGBuf, byteOffset: 0, count: rows * geo.qChannels)
+        let d1 = zip(oneAll, refAll).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertLessThan(d1, tol, "MMA 1-SG prefill mode=\(mode) maxDiff=\(d1)")
+        if 64 * gqaRatio <= psoMMA.effectiveMaxThreadsPerThreadgroup {
+            let twoAll = readF16(outTwoSGBuf, byteOffset: 0, count: rows * geo.qChannels)
+            let d2 = zip(twoAll, refAll).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertLessThan(d2, tol, "MMA 2-SG prefill mode=\(mode) maxDiff=\(d2)")
+        }
+    }
 }

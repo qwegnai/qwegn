@@ -76,6 +76,7 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
     public static func build(
         entries: [QWMemoryManifest.FileEntry],
         rootPath: String? = nil,
+        contentsByPath: [String: String]? = nil,
         epochs: Double = 2.0,
         seed: UInt64 = 20261110
     ) -> QWMemorySemanticIndex {
@@ -97,10 +98,12 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
             paths.append(entry.relativePath)
             let anchorText = entry.relativePath + " " + entry.symbols.joined(separator: " ")
             var bodyCode = ""
-            if let rootURL,
-               let body = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL), !body.isEmpty {
+            let rawBody = contentsByPath?[entry.relativePath]
+                ?? rootURL.flatMap { QWDocumentIngestor.readFormattedText(for: entry, rootURL: $0) }
+            if let body = rawBody, !body.isEmpty {
+                let sampled = Self.sampleDocumentText(body, maxBytes: 24_576)
                 var kept: [Substring] = []
-                for line in body.prefix(6144).split(whereSeparator: \.isNewline) {
+                for line in sampled.split(whereSeparator: \.isNewline) {
                     let t = line.drop(while: { $0 == " " || $0 == "\t" })
                     if t.hasPrefix("//") || t.hasPrefix("/*") || t.hasPrefix("*") || t.hasPrefix("--") {
                         continue
@@ -225,6 +228,18 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
         return Array(hits.prefix(topK))
     }
 
+    /// Samples head, middle, and tail windows so large files retain full-document concept coverage.
+    private static func sampleDocumentText(_ text: String, maxBytes: Int) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        let chunk = max(1024, maxBytes / 3)
+        let utf8 = Array(text.utf8)
+        let head = String(decoding: utf8.prefix(chunk), as: UTF8.self)
+        let midStart = max(0, (utf8.count - chunk) / 2)
+        let mid = String(decoding: utf8[midStart..<min(utf8.count, midStart + chunk)], as: UTF8.self)
+        let tail = String(decoding: utf8.suffix(chunk), as: UTF8.self)
+        return head + "\n" + mid + "\n" + tail
+    }
+
     // MARK: - Decompounded Concept Hashing + `last-epoch-mean` `e-means`
 
     private static let stopwords: Set<String> = [
@@ -273,6 +288,10 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
         "queue": ["schedule", "dispatch", "worker", "job"],
         "net": ["network", "socket", "http", "endpoint", "rpc"],
         "slot": ["pin", "cache", "store", "entry", "lru"],
+        "shader": ["kernel", "metal", "gpu", "compute"],
+        "kernel": ["shader", "metal", "compute", "dispatch"],
+        "matmul": ["gemm", "nax", "tile", "mma"],
+        "gemm": ["matmul", "nax", "tile", "mma"],
     ]
 
     public static func embedText(_ text: String) -> [Float] {
@@ -437,17 +456,23 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
             for c in 0..<k { batchCounts[c] = 0 }
             for i in 0..<(k * d) { batchSums[i] = 0 }
 
-            for _ in 0..<batchSize {
-                let idx = nextInt(n)
-                var bestC = 0
-                var bestDot = -Float.infinity
-                for c in 0..<k {
-                    var dot: Float = 0
-                    for j in 0..<d { dot += vectors[idx * d + j] * centroids[c * d + j] }
-                    if dot > bestDot { bestDot = dot; bestC = c }
+            vectors.withUnsafeBufferPointer { vBuf in
+                centroids.withUnsafeBufferPointer { cBuf in
+                    guard let vPtr = vBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                    for _ in 0..<batchSize {
+                        let idx = nextInt(n)
+                        let vecRow = vPtr.advanced(by: idx * d)
+                        var bestC = 0
+                        var bestDot = -Float.infinity
+                        for c in 0..<k {
+                            var dot: Float = 0
+                            vDSP_dotpr(vecRow, 1, cPtr.advanced(by: c * d), 1, &dot, vDSP_Length(d))
+                            if dot > bestDot { bestDot = dot; bestC = c }
+                        }
+                        batchCounts[bestC] += 1.0
+                        for j in 0..<d { batchSums[bestC * d + j] += vecRow[j] }
+                    }
                 }
-                batchCounts[bestC] += 1.0
-                for j in 0..<d { batchSums[bestC * d + j] += vectors[idx * d + j] }
             }
 
             let progress = Double(step) / Double(max(1, totalSteps - 1))
@@ -481,16 +506,22 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
         refreshCentroids()
         var lists = Array(repeating: [Int](), count: k)
         var finalSums = [Float](repeating: 0, count: k * d)
-        for idx in 0..<n {
-            var bestC = 0
-            var bestDot = -Float.infinity
-            for c in 0..<k {
-                var dot: Float = 0
-                for j in 0..<d { dot += vectors[idx * d + j] * centroids[c * d + j] }
-                if dot > bestDot { bestDot = dot; bestC = c }
+        vectors.withUnsafeBufferPointer { vBuf in
+            centroids.withUnsafeBufferPointer { cBuf in
+                guard let vPtr = vBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                for idx in 0..<n {
+                    let vecRow = vPtr.advanced(by: idx * d)
+                    var bestC = 0
+                    var bestDot = -Float.infinity
+                    for c in 0..<k {
+                        var dot: Float = 0
+                        vDSP_dotpr(vecRow, 1, cPtr.advanced(by: c * d), 1, &dot, vDSP_Length(d))
+                        if dot > bestDot { bestDot = dot; bestC = c }
+                    }
+                    lists[bestC].append(idx)
+                    for j in 0..<d { finalSums[bestC * d + j] += vecRow[j] }
+                }
             }
-            lists[bestC].append(idx)
-            for j in 0..<d { finalSums[bestC * d + j] += vectors[idx * d + j] }
         }
         for c in 0..<k where !lists[c].isEmpty {
             var normSq: Float = 0

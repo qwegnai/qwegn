@@ -418,4 +418,231 @@ final class QWCognitiveVaultV2Tests: XCTestCase {
         XCTAssertEqual(reranked.screenMode, "rerank+local")
         XCTAssertEqual(reranked.recalledItems.first?.relativePath, "Sources/Core/TargetHandler.swift")
     }
+
+    func testMetalShaderIndexingSymbolExtractionAndKernelRecallBeatsChangelog() async throws {
+        let fm = FileManager.default
+        let repoRoot = try makeTempDir(prefix: "vaultv2-metal")
+        defer { try? fm.removeItem(at: repoRoot) }
+
+        let includeDir = repoRoot.appendingPathComponent("Sources/Metal/include", isDirectory: true)
+        let gemmDir = repoRoot.appendingPathComponent("Sources/Metal/gemm", isDirectory: true)
+        try fm.createDirectory(at: includeDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: gemmDir, withIntermediateDirectories: true)
+
+        let changelogLines = (1...80).map { idx in
+            "## [Unreleased \(idx)]\n- NAX bf16 gemm kernel notes and MLAIndexerParams tuning summary \(idx)."
+        }.joined(separator: "\n")
+        try changelogLines.write(to: repoRoot.appendingPathComponent("CHANGELOG.md"), atomically: true, encoding: .utf8)
+
+        try """
+        #pragma once
+        struct MLAIndexerParams {
+            uint headCount;
+            uint poolShift;
+        };
+        METAL_FUNC uint demo_mla_select_pools(constant MLAIndexerParams& p) {
+            return p.headCount;
+        }
+        """.write(to: includeDir.appendingPathComponent("demo_mla_indexer.metalh"), atomically: true, encoding: .utf8)
+
+        try """
+        #include "demo_mla_indexer.metalh"
+        kernel void demo_gemm_bf16_nax_bm32(
+            device const float* W [[buffer(0)]],
+            constant MLAIndexerParams& params [[buffer(1)]]
+        ) {
+            uint h = demo_mla_select_pools(params);
+            (void)W;
+            (void)h;
+        }
+        """.write(to: gemmDir.appendingPathComponent("demo_gemm_bf16_nax.metal"), atomically: true, encoding: .utf8)
+
+        let files = try QWMemoryPack.discoverFiles(in: repoRoot, includeTests: false)
+        let relPaths = Set(files.map(\.relativePath))
+        XCTAssertTrue(relPaths.contains("Sources/Metal/include/demo_mla_indexer.metalh"))
+        XCTAssertTrue(relPaths.contains("Sources/Metal/gemm/demo_gemm_bf16_nax.metal"))
+
+        let built = QWMemoryPack.buildEnvelope(packName: "metal-repo", rootPath: repoRoot.path, files: files, maxTokens: 32_768)
+        let kernelEntry = try XCTUnwrap(built.fileEntries.first { $0.relativePath == "Sources/Metal/gemm/demo_gemm_bf16_nax.metal" })
+        let headerEntry = try XCTUnwrap(built.fileEntries.first { $0.relativePath == "Sources/Metal/include/demo_mla_indexer.metalh" })
+        XCTAssertTrue(kernelEntry.symbols.contains("demo_gemm_bf16_nax_bm32"))
+        XCTAssertFalse(kernelEntry.symbols.contains("void"))
+        XCTAssertTrue(headerEntry.symbols.contains("MLAIndexerParams"))
+        XCTAssertTrue(headerEntry.symbols.contains("demo_mla_select_pools"))
+
+        let vaultEntries = built.fileEntries.map { e in
+            QWMemoryManifest.FileEntry(
+                relativePath: e.relativePath, tier: e.tier, sha256: e.sha256,
+                mtimeEpochSec: e.mtimeEpochSec, byteCount: e.byteCount,
+                tokenOffset: -1, tokenCount: e.tokenCount, inCortex: false,
+                symbols: e.symbols, sourceKind: e.sourceKind, spanAnchors: e.spanAnchors
+            )
+        }
+        let graph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
+        let sem = QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: repoRoot.path, contentsByPath: Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) }))
+        let manifest = QWMemoryManifest(packName: "metal-repo", rootPath: repoRoot.path, files: vaultEntries, semanticIndex: sem)
+        let vaultSet = QWMountedVaultSet(packs: [
+            QWMountedVaultSet.PackMount(packName: "metal-repo", rootURL: repoRoot, manifest: manifest, symbolGraph: graph),
+        ])
+
+        let outcome = await vaultSet.recall(
+            query: "NAX bf16 gemm kernel MLAIndexerParams",
+            options: QWMountedVaultSet.RecallOptions(maxFiles: 3, maxTokens: 4096, includeCortexFiles: true, expandASTHops: 1, screenPassages: false)
+        )
+        XCTAssertEqual(outcome.recalledFiles.first, "Sources/Metal/gemm/demo_gemm_bf16_nax.metal")
+
+        let oneHopOutcome = await vaultSet.recall(
+            query: "demo_gemm_bf16_nax_bm32 NAX bf16 gemm kernel",
+            options: QWMountedVaultSet.RecallOptions(maxFiles: 1, maxTokens: 4096, includeCortexFiles: true, expandASTHops: 1, screenPassages: false)
+        )
+        XCTAssertEqual(oneHopOutcome.recalledFiles, ["Sources/Metal/gemm/demo_gemm_bf16_nax.metal"])
+        XCTAssertTrue(oneHopOutcome.astSlices.contains { $0.symbol == "MLAIndexerParams" && $0.relativePath == "Sources/Metal/include/demo_mla_indexer.metalh" })
+    }
+
+    func testASTOneHopSlicesExcludePrivateGenericMidLineAndChangelogPollution() async throws {
+        let fm = FileManager.default
+        let repoRoot = try makeTempDir(prefix: "vaultv2-ast-clean")
+        defer { try? fm.removeItem(at: repoRoot) }
+
+        let appsDir = repoRoot.appendingPathComponent("Sources/Apps", isDirectory: true)
+        let coreDir = repoRoot.appendingPathComponent("Sources/Core", isDirectory: true)
+        try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: coreDir, withIntermediateDirectories: true)
+
+        try """
+        final class AlphaPull {
+            private enum State { case idle, running }
+            private struct Slot { let id: Int }
+            public let message: String = ""
+            public static func decode(bytes: [UInt8], type: UInt32) -> UInt32 { type }
+        }
+        """.write(to: appsDir.appendingPathComponent("AlphaPull.swift"), atomically: true, encoding: .utf8)
+
+        try """
+        enum SHVQSuites {
+            static func runBench() {}
+        }
+        """.write(to: appsDir.appendingPathComponent("AlphaBench.swift"), atomically: true, encoding: .utf8)
+
+        let sectionOnePad = String(repeating: "Release note line covering legacy quantization milestones.\n", count: 45)
+        let sectionTwoPad = String(repeating: "HTTP keepalive timeout tuning and socket connection drain notes.\n", count: 45)
+        try """
+        # Changelog
+        ## Section One
+        Mentions SHVQSuites State Slot String UInt32 in historical notes.
+        \(sectionOnePad)
+        ## Section Two
+        Discusses unrelated HTTP keepalive timeout tuning without code symbols.
+        \(sectionTwoPad)
+        """.write(to: repoRoot.appendingPathComponent("CHANGELOG.md"), atomically: true, encoding: .utf8)
+
+        try """
+        public protocol RoutePolicy: Sendable {
+            func selectLane() -> Int
+        }
+        """.write(to: coreDir.appendingPathComponent("RoutePolicy.swift"), atomically: true, encoding: .utf8)
+
+        try """
+        public struct DispatchRouter {
+            public func route(policy: RoutePolicy) -> Int {
+                policy.selectLane()
+            }
+        }
+        """.write(to: coreDir.appendingPathComponent("DispatchRouter.swift"), atomically: true, encoding: .utf8)
+
+        let files = try QWMemoryPack.discoverFiles(in: repoRoot, includeTests: false)
+        let graph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
+        let declared = Set(graph.declarations.map(\.symbol))
+        XCTAssertTrue(declared.contains("RoutePolicy"))
+        XCTAssertTrue(declared.contains("SHVQSuites"))
+        XCTAssertFalse(declared.contains("String"))
+        XCTAssertFalse(declared.contains("UInt32"))
+        XCTAssertFalse(declared.contains("State"))
+        XCTAssertFalse(declared.contains("Slot"))
+        XCTAssertFalse(declared.contains("CodingKeys"))
+        XCTAssertNil(graph.fileReferences["CHANGELOG.md"])
+
+        let built = QWMemoryPack.buildEnvelope(packName: "ast-repo", rootPath: repoRoot.path, files: files, maxTokens: 32_768)
+        let entries = built.fileEntries.map { e in
+            QWMemoryManifest.FileEntry(
+                relativePath: e.relativePath, tier: e.tier, sha256: e.sha256,
+                mtimeEpochSec: e.mtimeEpochSec, byteCount: e.byteCount,
+                tokenOffset: -1, tokenCount: e.tokenCount, inCortex: false,
+                symbols: e.symbols, sourceKind: e.sourceKind, spanAnchors: e.spanAnchors
+            )
+        }
+        let manifest = QWMemoryManifest(packName: "ast-repo", rootPath: repoRoot.path, files: entries)
+        let vaultSet = QWMountedVaultSet(packs: [
+            QWMountedVaultSet.PackMount(packName: "ast-repo", rootURL: repoRoot, manifest: manifest, symbolGraph: graph),
+        ])
+
+        let routerOutcome = await vaultSet.recall(
+            query: "DispatchRouter route",
+            options: QWMountedVaultSet.RecallOptions(maxFiles: 1, maxTokens: 4096, includeCortexFiles: true, expandASTHops: 1, screenPassages: false)
+        )
+        XCTAssertEqual(routerOutcome.astSlices.map(\.symbol), ["RoutePolicy"])
+        XCTAssertFalse(routerOutcome.astSlices.contains { $0.symbol == "State" || $0.symbol == "SHVQSuites" })
+
+        let changelogOutcome = await vaultSet.recall(
+            query: "CHANGELOG HTTP keepalive timeout tuning",
+            options: QWMountedVaultSet.RecallOptions(maxFiles: 1, maxTokens: 4096, includeCortexFiles: true, expandASTHops: 1, screenPassages: false)
+        )
+        XCTAssertFalse(changelogOutcome.astSlices.contains { $0.symbol == "SHVQSuites" || $0.symbol == "State" })
+    }
+
+    func testVaultV2RecallLazyDiskLoadingPerformance() async throws {
+        let fm = FileManager.default
+        let repoRoot = try makeTempDir(prefix: "vaultv2-perf")
+        defer { try? fm.removeItem(at: repoRoot) }
+
+        let srcDir = repoRoot.appendingPathComponent("Sources/Mod", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        for i in 0..<80 {
+            let body = "public struct SampleModule\(i) {\n    public func computeLane\(i)() -> Int { \(i) }\n}\n"
+            try body.write(to: srcDir.appendingPathComponent("SampleModule\(i).swift"), atomically: true, encoding: .utf8)
+        }
+        let docBody = (1...24).map { idx in
+            "## Section \(idx)\n" + String(repeating: "Architecture guidance paragraph \(idx) for kernel scheduling.\n", count: 8)
+        }.joined(separator: "\n")
+        try docBody.write(to: repoRoot.appendingPathComponent("Guide.md"), atomically: true, encoding: .utf8)
+
+        let files = try QWMemoryPack.discoverFiles(in: repoRoot, includeTests: false)
+        let built = QWMemoryPack.buildEnvelope(packName: "perf-repo", rootPath: repoRoot.path, files: files, maxTokens: 32_768)
+        let entries = built.fileEntries.map { e in
+            QWMemoryManifest.FileEntry(
+                relativePath: e.relativePath, tier: e.tier, sha256: e.sha256,
+                mtimeEpochSec: e.mtimeEpochSec, byteCount: e.byteCount,
+                tokenOffset: -1, tokenCount: e.tokenCount, inCortex: false,
+                symbols: e.symbols, sourceKind: e.sourceKind, spanAnchors: e.spanAnchors
+            )
+        }
+        let sem = QWMemorySemanticIndex.build(
+            entries: entries,
+            rootPath: repoRoot.path,
+            contentsByPath: Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
+        )
+        let graph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
+        let manifest = QWMemoryManifest(packName: "perf-repo", rootPath: repoRoot.path, files: entries, semanticIndex: sem)
+        let vaultSet = QWMountedVaultSet(packs: [
+            QWMountedVaultSet.PackMount(packName: "perf-repo", rootURL: repoRoot, manifest: manifest, symbolGraph: graph),
+        ])
+
+        var timesMs: [Double] = []
+        for i in 0..<20 {
+            let idx = (i * 3) % 80
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let res = await vaultSet.recall(
+                query: "SampleModule\(idx) computeLane\(idx)",
+                options: QWMountedVaultSet.RecallOptions(maxFiles: 3, maxTokens: 4096, includeCortexFiles: true, expandASTHops: 1, screenPassages: false)
+            )
+            let dtMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            XCTAssertTrue(res.recalledFiles.contains("Sources/Mod/SampleModule\(idx).swift"))
+            timesMs.append(dtMs)
+        }
+        timesMs.sort()
+        let medianMs = timesMs[timesMs.count / 2]
+        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true" {
+            XCTAssertLessThan(medianMs, 10.0, "Lazy Vault recall median latency must stay < 10 ms, got \(medianMs) ms")
+        }
+    }
 }

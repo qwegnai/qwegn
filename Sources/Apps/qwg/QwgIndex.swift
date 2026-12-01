@@ -56,8 +56,8 @@ struct Index: ParsableCommand {
     var clusterBlock: Int = 512
 
     @Option(name: .customLong("max-file-kb"),
-            help: "Maximum size in KiB for a single indexed text file (default: 256).")
-    var maxFileKB: Int = 256
+            help: "Maximum size in KiB for a single indexed text file (default: 512).")
+    var maxFileKB: Int = 512
 
     @Option(name: .customLong("max-tokens"),
             help: "Resident Cortex .qwcache token budget (0 = default 32768 Cortex + Off-Context Vault).")
@@ -84,6 +84,10 @@ struct Index: ParsableCommand {
             help: "Path to the DFlash 2 / DSpine drafter model pack.")
     var dflashDraftPack: String? = nil
 
+    @Flag(name: .customLong("no-profile"),
+          help: "Bypass ~/.qwg/settings.json and per-model knob profiles.")
+    var noProfile: Bool = false
+
     func run() throws {
         let targetRepoPaths = paths.isEmpty ? ["."] : paths
         for docRoot in docs where !docRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -105,7 +109,10 @@ struct Index: ParsableCommand {
         let trimmedPackName = (overridePackName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPackName = trimmedPackName.isEmpty ? rootURL.lastPathComponent : trimmedPackName
 
-        let settings = QWSettingsManager.shared.loadSettings()
+        let ignoreProfile = noProfile || ProcessInfo.processInfo.environment["QWG_NO_PROFILE"] == "1"
+        let loadedSettings = QWSettingsManager.shared.loadSettings()
+        var settings = ignoreProfile ? QWServerSettings() : loadedSettings
+        if ignoreProfile { settings.modelAliases = loadedSettings.modelAliases }
         let rawModelRef = modelOption ?? settings.modelPackPath
         let modelRef = settings.resolveModelReference(rawModelRef)
         let resolvedModelPack = modelRef.packPath
@@ -116,7 +123,8 @@ struct Index: ParsableCommand {
         let effectivePair = QWSettingsManager.shared.effectiveSettings(
             forModel: resolvedModelName,
             packPath: resolvedModelPack,
-            base: settings
+            base: settings,
+            ignoreProfile: ignoreProfile
         )
         let profileKV = effectivePair.profile?.values["kvMode"]?.stringValue
             ?? effectivePair.profile?.values["kv_mode"]?.stringValue
@@ -166,9 +174,10 @@ struct Index: ParsableCommand {
             manifest.includeTests = includeTests
             manifest.files = built.fileEntries
             let vaultOnly = built.fileEntries.filter { !$0.inCortex }
+            let contentsByPath = Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
             manifest.semanticIndex = vaultOnly.isEmpty
                 ? nil
-                : QWMemorySemanticIndex.build(entries: vaultOnly, rootPath: rootURL.path)
+                : QWMemorySemanticIndex.build(entries: vaultOnly, rootPath: rootURL.path, contentsByPath: contentsByPath)
             Self.saveVaultV2ArtifactsSync(
                 rootURL: rootURL, files: files, manifest: &manifest,
                 embedModel: embedModel, settings: settings, noDenseVectors: noDenseVectors
@@ -280,9 +289,10 @@ struct Index: ParsableCommand {
         manifest.includeTests = includeTests
         manifest.files = built.fileEntries
         let vaultEntries = built.fileEntries.filter { !$0.inCortex }
+        let contentsByPath = Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
         manifest.semanticIndex = vaultEntries.isEmpty
             ? nil
-            : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path)
+            : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path, contentsByPath: contentsByPath)
         Self.saveVaultV2ArtifactsSync(
             rootURL: rootURL, files: files, manifest: &manifest,
             embedModel: embedModel, settings: settings, noDenseVectors: noDenseVectors
@@ -557,6 +567,14 @@ struct Index: ParsableCommand {
         if !graph.declarations.isEmpty, (try? graph.save(to: rootURL)) != nil {
             manifest.symbolGraphFile = "symbol_graph.json"
         }
+        let spanIdx = QWMemoryInvertedIndex.build(
+            entries: manifest.files,
+            rootURL: rootURL,
+            contentsByPath: Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
+        )
+        if !spanIdx.units.isEmpty, (try? spanIdx.save(to: QWMemoryManifest.spanIndexURL(in: rootURL))) != nil {
+            manifest.spanIndexFile = "span_index.qidx"
+        }
         guard !noDenseVectors else { return }
         let rawEmbedRef = (embedModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? (settings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : settings.decisionModelPackPath)
@@ -568,7 +586,9 @@ struct Index: ParsableCommand {
         final class VecBox: @unchecked Sendable { var vectors: [[Float]]? = nil }
         let box = VecBox()
         let sem = DispatchSemaphore(value: 0)
-        let snippets = files.map { $0.relativePath + "\n" + String($0.content.prefix(2048)) }
+        let chunkInputs = QWMountedVaultSet.buildDenseChunkInputs(discoveredFiles: files)
+        guard !chunkInputs.isEmpty else { return }
+        let snippets = chunkInputs.map(\.snippet)
         Task {
             defer { sem.signal() }
             let actor = QWEngineLifecycleActor(
@@ -592,11 +612,11 @@ struct Index: ParsableCommand {
             box.vectors = out
         }
         sem.wait()
-        if let vecs = box.vectors, vecs.count == files.count {
+        if let vecs = box.vectors, vecs.count == chunkInputs.count {
             let store = QWMemoryDenseVectorStore(
                 dimension: QWMemoryDenseVectorStore.defaultDimension,
-                relativePaths: files.map(\.relativePath),
-                anchors: files.map { $0.spanAnchors.first?.label },
+                relativePaths: chunkInputs.map(\.path),
+                anchors: chunkInputs.map(\.anchor),
                 vectors: vecs
             )
             if (try? store.save(to: QWMemoryManifest.denseVectorsURL(in: rootURL))) != nil {

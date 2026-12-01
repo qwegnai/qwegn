@@ -54,7 +54,7 @@ public final class QWUpdateController {
     @ObservationIgnored private var launchTask: Task<Void, Never>?
     @ObservationIgnored private var dailyTimer: Timer?
     @ObservationIgnored private var checkTask: Task<Void, Never>?
-    @ObservationIgnored private var downloadTask: Task<Void, Never>?
+    @ObservationIgnored public private(set) var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var signatureSummary: String?
 
     public init(
@@ -178,19 +178,6 @@ public final class QWUpdateController {
             guard let self else { return }
             await self.runDownload()
         }
-    }
-
-    public func startDownloadAndAwait() async {
-        if let existing = downloadTask {
-            await existing.value
-            return
-        }
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runDownload()
-        }
-        downloadTask = task
-        await task.value
     }
 
     public func cancelDownload() {

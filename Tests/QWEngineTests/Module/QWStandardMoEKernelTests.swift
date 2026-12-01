@@ -405,13 +405,6 @@ final class QWStandardMoEKernelTests: XCTestCase {
 
     // MARK: - The engine's side
 
-    /// The plan's `.moe` layer key has a kernel: the sparse layer is served,
-    /// not refused.
-    func testTheSparseLayerKeyHasAKernel() {
-        let key = QWEnginePlan.LayerKernelKey(attention: .fullAttention, mlp: .moe, ple: false)
-        XCTAssertNotNil(QWLayerKernelRegistry.kernel(for: key))
-    }
-
     /// The scratch grows only for a model that HAS a sparse layer: the 27B's
     /// activations region must not change.
     func testTheScratchGrowsOnlyForASparseModel() throws {

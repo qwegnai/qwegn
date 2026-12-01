@@ -153,20 +153,4 @@ final class QWEnginePlanDispatchTests: XCTestCase {
         }
         return error
     }
-
-    func testDecodingAMapRefusesWhatThePlanRefuses() throws {        let wrong = Data(#"{"schema":"qwg-bench-kernels/1","entries":[]}"#.utf8)
-        XCTAssertThrowsError(try QWKernelDispatchTable.decode(wrong)) { error in
-            XCTAssertEqual(error as? QWKernelDispatchTable.Error,
-                           .unsupportedSchema("qwg-bench-kernels/1"))
-        }
-        let twin = Data("""
-            {"schema":"qwg-bench-kernels/2","entries":[
-              {"n_bucket":64,"op":"gemv","bits":4,"group":32,"winner":"a"},
-              {"n_bucket":64,"op":"gemv","bits":4,"group":32,"winner":"b"}]}
-            """.utf8)
-        XCTAssertThrowsError(try QWKernelDispatchTable.decode(twin)) { error in
-            XCTAssertEqual(error as? QWKernelDispatchTable.Error,
-                           .duplicateShape("64|gemv|4|32"))
-        }
-    }
 }

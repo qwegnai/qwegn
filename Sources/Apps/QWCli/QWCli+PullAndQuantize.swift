@@ -406,6 +406,49 @@ extension QWCli {
         init(_ value: T) { self.value = value }
     }
 
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+    }
+
+    private static func sanitizeRedirectRequest(
+        _ request: URLRequest,
+        originalURL: URL?
+    ) -> URLRequest? {
+        guard let targetURL = request.url,
+              let scheme = targetURL.scheme?.lowercased(),
+              let host = targetURL.host?.lowercased() else {
+            return nil
+        }
+        let origHost = originalURL?.host?.lowercased()
+        let allowed: Bool
+        if isLoopbackHost(host) {
+            allowed = (origHost.map(isLoopbackHost) ?? false) && (scheme == "http" || scheme == "https")
+        } else {
+            let isHFHost = host == "huggingface.co" || host == "hf.co"
+                || host.hasSuffix(".huggingface.co") || host.hasSuffix(".hf.co")
+            allowed = scheme == "https" && (isHFHost || (origHost != nil && host == origHost))
+        }
+        guard allowed else { return nil }
+        var sanitized = request
+        if origHost != host {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return sanitized
+    }
+
+    private final class SyncRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(sanitizeRedirectRequest(request, originalURL: task.originalRequest?.url))
+        }
+    }
+
     private static func fetchSyncData(
         url: URL,
         token: String?,
@@ -422,28 +465,33 @@ extension QWCli {
         }
         let sem = DispatchSemaphore(value: 0)
         let box = PullBox<Result<Data, Error>>(.failure(NSError(domain: "QWCli.pull", code: -1)))
-        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        let delegate = SyncRedirectDelegate()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
             if let err {
                 let finalErr: Error = (err as NSError).code == NSURLErrorCancelled ? CancellationError() : err
-                box.lock.lock(); box.value = .failure(finalErr); box.lock.unlock()
+                box.lock.withLock { box.value = .failure(finalErr) }
                 return
             }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 let msg = "HTTP \(http.statusCode) for \(url.absoluteString)"
-                box.lock.lock()
-                box.value = .failure(NSError(domain: "QWCli.pull", code: http.statusCode,
-                                             userInfo: [NSLocalizedDescriptionKey: msg]))
-                box.lock.unlock()
+                box.lock.withLock {
+                    box.value = .failure(NSError(domain: "QWCli.pull", code: http.statusCode,
+                                                 userInfo: [NSLocalizedDescriptionKey: msg]))
+                }
                 return
             }
-            box.lock.lock(); box.value = .success(data ?? Data()); box.lock.unlock()
+            box.lock.withLock { box.value = .success(data ?? Data()) }
         }
         cancelToken?.register { task.cancel() }
         task.resume()
         sem.wait()
         if cancelToken?.isCancelled == true { throw CancellationError() }
-        return try box.value.get()
+        return try box.lock.withLock { box.value }.get()
     }
 
     /// Streams one ranged chunk per request into a shared `.part` file, reporting every received
@@ -488,6 +536,16 @@ extension QWCli {
 
         private func fail(_ error: Error) {
             if firstError == nil { firstError = error }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(sanitizeRedirectRequest(request, originalURL: task.originalRequest?.url))
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -573,7 +631,9 @@ extension QWCli {
         let writer = try FileHandle(forWritingTo: tmpURL)
         defer { try? writer.close() }
         let job = RangedFileDownload(handle: writer, progress: progress)
-        let session = URLSession(configuration: .default, delegate: job, delegateQueue: nil)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: cfg, delegate: job, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         cancelToken?.register { job.cancelAll() }
         for chunk in plan {

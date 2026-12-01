@@ -220,15 +220,13 @@ public final class QWModelBackendRegistry: @unchecked Sendable {
     }
 
     public func register(module: Any.Type, builder: @escaping QWModelBackendBuilder) {
-        lock.lock()
-        defer { lock.unlock() }
-        builders[ObjectIdentifier(module)] = QWModelBackendRegistration(module: module, builder: builder)
+        lock.withLock {
+            builders[ObjectIdentifier(module)] = QWModelBackendRegistration(module: module, builder: builder)
+        }
     }
 
     public func builder(for module: Any.Type) -> QWModelBackendBuilder? {
-        lock.lock()
-        let override = builders[ObjectIdentifier(module)]?.builder
-        lock.unlock()
+        let override = lock.withLock { builders[ObjectIdentifier(module)]?.builder }
         if let override { return override }
         guard let moduleType = module as? any QWInferenceModule.Type else { return nil }
         return { config, descriptor, logger in

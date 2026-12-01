@@ -11,49 +11,14 @@ import QWQuant
 @testable import QWEngine
 
 final class QWDFlashSeedingRegressionTests: XCTestCase {
-    private enum PlaneSpec {
-        case bf16(shape: [Int], values: [Float])
-        case hq4(n: Int, k: Int, seed: UInt32, scale: Float)
-    }
+    private typealias PlaneSpec = SyntheticPackFixtures.PlaneSpec
 
     private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        SyntheticPackFixtures.sha256Hex(data)
     }
 
     private static func detVec(_ count: Int, seedInit: UInt32, amp: Float, offset: Float = 0) -> [Float] {
-        var s = seedInit
-        return (0..<count).map { _ in
-            s = s &* 1664525 &+ 1013904223
-            let u = Float(Int32(bitPattern: s)) / Float(Int32.max)
-            return offset + u * amp
-        }
-    }
-
-    private static func makeIncumbentHQ4Data(n: Int, k: Int, seedInit: UInt32, scale: Float) -> Data {
-        let groups = k / 32
-        let gBytes = 20
-        var seed = seedInit
-        var out = Data(count: n * groups * gBytes)
-        out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for r in 0..<n {
-                for g in 0..<groups {
-                    let base = (r * groups + g) * gBytes
-                    let scVal = Float(Float16(scale * (1.0 + 0.125 * Float((r + g) % 5))))
-                    let sc = Float16(scVal).bitPattern
-                    let bi = Float16(-1031.5 * scVal).bitPattern
-                    ptr[base] = UInt8(sc & 0xFF)
-                    ptr[base + 1] = UInt8(sc >> 8)
-                    ptr[base + 2] = UInt8(bi & 0xFF)
-                    ptr[base + 3] = UInt8(bi >> 8)
-                    for b in 0..<16 {
-                        seed = seed &* 1664525 &+ 1013904223
-                        ptr[base + 4 + b] = UInt8((seed >> 16) & 0xFF)
-                    }
-                }
-            }
-        }
-        return out
+        SyntheticPackFixtures.detVec(count, seedInit: seedInit, amp: amp, offset: offset)
     }
 
     private static func writeQWP1(
@@ -61,44 +26,7 @@ final class QWDFlashSeedingRegressionTests: XCTestCase {
         provenance: [String: Any],
         planes: [(String, PlaneSpec)]
     ) throws {
-        var file = Data("QWP1".utf8) + Data(repeating: 0, count: 8)
-        var entries: [String: [String: Any]] = [:]
-        func padTo(_ align: Int) {
-            let rem = file.count % align
-            if rem != 0 { file.append(Data(repeating: 0, count: align - rem)) }
-        }
-        padTo(256)
-        for (name, spec) in planes {
-            switch spec {
-            case .bf16(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 2)
-                for val in vals {
-                    let bits = val.bitPattern
-                    let roundBias = UInt32(0x7FFF) &+ ((bits >> 16) & 1)
-                    let bf = UInt16(truncatingIfNeeded: (bits &+ roundBias) >> 16).littleEndian
-                    withUnsafeBytes(of: bf) { (buf: UnsafeRawBufferPointer) in raw.append(contentsOf: buf) }
-                }
-                file.append(raw)
-                padTo(256)
-                entries[name] = ["shape": shape, "kind": "bf16", "raw_off": off]
-            case .hq4(let n, let k, let seed, let scale):
-                padTo(16_384)
-                let off = file.count
-                file.append(makeIncumbentHQ4Data(n: n, k: k, seedInit: seed, scale: scale))
-                padTo(16_384)
-                entries[name] = ["shape": [n, k], "hq4_off": off]
-            }
-        }
-        let hdrData = try JSONSerialization.data(
-            withJSONObject: ["provenance": provenance, "tensors": entries],
-            options: [.sortedKeys]
-        )
-        let hdrLen = UInt64(hdrData.count).littleEndian
-        withUnsafeBytes(of: hdrLen) { (buf: UnsafeRawBufferPointer) in file.replaceSubrange(4..<12, with: buf) }
-        file.append(hdrData)
-        try file.write(to: rootDir.appendingPathComponent("model.qwp"))
+        try SyntheticPackFixtures.writeQWP1(at: rootDir, provenance: provenance, planes: planes)
     }
 
     private static func buildSyntheticTargetPack(at rootDir: URL, maxPos: Int = 256) throws -> QWModelDescriptor {

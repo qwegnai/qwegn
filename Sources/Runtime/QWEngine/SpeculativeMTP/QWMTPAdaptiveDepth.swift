@@ -97,20 +97,4 @@ enum QWMTPAdaptiveDepth {
         }
         return completedDrafts < maximumDrafts && normalizedEntropy >= threshold
     }
-
-    /// Caps `.hybrid` NextN neural chain depth to 1 when host-embedding gather is active
-    /// or on sparse MoE (`numExperts > 0`), in both greedy and stochastic (`T > 0`) modes.
-    static func hybridNextNNeuralDepthCap(
-        isStochastic: Bool,
-        stageProfiling: Bool,
-        hasDeviceEmbedding: Bool,
-        numExperts: Int
-    ) -> Int? {
-        QWAdaptiveDraftPolicy.neuralDepthCap(
-            isStochastic: isStochastic,
-            stageProfiling: stageProfiling,
-            hasDeviceEmbedding: hasDeviceEmbedding,
-            numExperts: numExperts
-        )
-    }
 }

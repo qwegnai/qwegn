@@ -12,7 +12,7 @@
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/steel/gemm/loader.h"
 #include "qw_dequant.metalh"
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq4.metalh"
 #include "qw_moe_tile.metalh"
 #include "qw_geometry_constants.metalh"
 

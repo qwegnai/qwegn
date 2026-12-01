@@ -612,61 +612,59 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
     const uint groupBytes = GROUP * BITS / 8 + 4u;
     const uint rowBytes = (K / GROUP) * groupBytes;
     device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    device const char* r1 = (row0 + 1u < realN) ? (r0 + rowBytes) : r0;
-    device const char* r2 = (row0 + 2u < realN) ? (r0 + 2u * rowBytes) : r0;
-    device const char* r3 = (row0 + 3u < realN) ? (r0 + 3u * rowBytes) : r0;
-    float4 acc[8];
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) acc[m] = float4(0.0f);
-    for (uint g = lane; g < nBlocks; g += 32u) {
-        const uint col = g << 5u;
-        const size_t groupOff = size_t(col / GROUP) * groupBytes;
-        const uint byteInGroup = (col % GROUP) * BITS / 8u;
-        device const char* gp0 = r0 + groupOff;
-        device const char* gp1 = r1 + groupOff;
-        device const char* gp2 = r2 + groupOff;
-        device const char* gp3 = r3 + groupOff;
+    const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
+    const uint st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
+    const uint st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
+    for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
+        const uint chunkM = min(4u, mRows - mBase);
+        float4 acc[4];
         #pragma unroll
-        for (uint p = 0u; p < 8u; p += 2u) {
-            if (p + 1u < mRows) {
-                half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                const float2 sumX = float2(
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)p * K + col, xlo0, xhi0),
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)(p + 1u) * K + col, xlo1, xhi1));
-                const float2 d0 = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d1 = qwg_aq_slice_dot2<BITS>(gp1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d2 = qwg_aq_slice_dot2<BITS>(gp2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d3 = qwg_aq_slice_dot2<BITS>(gp3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                acc[p] += float4(d0.x, d1.x, d2.x, d3.x);
-                acc[p + 1u] += float4(d0.y, d1.y, d2.y, d3.y);
-            } else if (p < mRows) {
-                half4 xlo0[4], xhi0[4];
-                const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)p * K + col, xlo0, xhi0);
-                acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].y += qwg_aq_slice_dot<BITS>(gp1, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].z += qwg_aq_slice_dot<BITS>(gp2, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].w += qwg_aq_slice_dot<BITS>(gp3, byteInGroup, xlo0, xhi0, sumX);
+        for (uint m = 0u; m < 4u; ++m) acc[m] = float4(0.0f);
+        for (uint g = lane; g < nBlocks; g += 32u) {
+            const uint col = g << 5u;
+            const size_t groupOff = size_t(col / GROUP) * groupBytes;
+            const uint byteInGroup = (col % GROUP) * BITS / 8u;
+            device const char* gp0 = r0 + groupOff;
+            #pragma unroll
+            for (uint p = 0u; p < 4u; p += 2u) {
+                if (p + 1u < chunkM) {
+                    half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
+                    const float2 sumX = float2(
+                        qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * K + col, xlo0, xhi0),
+                        qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p + 1u) * K + col, xlo1, xhi1));
+                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].x += d.x; acc[p + 1u].x += d.y; }
+                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].y += d.x; acc[p + 1u].y += d.y; }
+                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].z += d.x; acc[p + 1u].z += d.y; }
+                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].w += d.x; acc[p + 1u].w += d.y; }
+                } else if (p < chunkM) {
+                    half4 xlo0[4], xhi0[4];
+                    const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * K + col, xlo0, xhi0);
+                    acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
+                }
             }
         }
-    }
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < mRows) {
-            acc[m] += simd_shuffle_down(acc[m], 16);
-            acc[m] += simd_shuffle_down(acc[m], 8);
-            acc[m] += simd_shuffle_down(acc[m], 4);
-            acc[m] += simd_shuffle_down(acc[m], 2);
-            acc[m] += simd_shuffle_down(acc[m], 1);
-        }
-    }
-    if (lane == 0u) {
         #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < mRows) {
-                device OutT* ym = y + (size_t)m * realN;
-                #pragma unroll
-                for (uint r = 0u; r < 4u; ++r) {
-                    if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
+        for (uint m = 0u; m < 4u; ++m) {
+            if (m < chunkM) {
+                acc[m] += simd_shuffle_down(acc[m], 16);
+                acc[m] += simd_shuffle_down(acc[m], 8);
+                acc[m] += simd_shuffle_down(acc[m], 4);
+                acc[m] += simd_shuffle_down(acc[m], 2);
+                acc[m] += simd_shuffle_down(acc[m], 1);
+            }
+        }
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                if (m < chunkM) {
+                    device OutT* ym = y + (size_t)(mBase + m) * realN;
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
+                    }
                 }
             }
         }

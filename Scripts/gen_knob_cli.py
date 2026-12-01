@@ -113,7 +113,7 @@ CLI_HELP = {
     "repetitionPenalty": "Repetition penalty factor.",
     "seed": "Deterministic RNG seed (-1 for random, written --seed=-1).",
     "enableThinking": "Enable or disable model thinking.",
-    "reasoningEffort": "Reasoning effort: auto, low, medium, high or xhigh.",
+    "reasoningEffort": "Reasoning effort: auto, off, low, medium, high or xhigh.",
     "systemPrompt": "System prompt text.",
     "speculativeEnabled": "Enable speculative decoding.",
     "mtpDrafts": "MTP speculation depth (0 is serial decode).",

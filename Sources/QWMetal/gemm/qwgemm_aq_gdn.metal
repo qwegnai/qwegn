@@ -70,6 +70,34 @@ static inline void qwg_gemv_aq_gdn_inproj_rows4_body(device const char* blocks,
     }
 }
 
+/// Two rows per simdgroup for high-core-count M1-M4 decode occupancy.
+template <int BITS, int GROUP>
+static inline void qwg_gemv_aq_gdn_inproj_rows2_body(device const char* blocks,
+                                                     device const half* x,
+                                                     device float* y32,
+                                                     uint realN,
+                                                     constant uint& K,
+                                                     device half* y16,
+                                                     device const float* aLog,
+                                                     device const float* dtBias,
+                                                     device float* betas,
+                                                     device float* glog,
+                                                     uint tg,
+                                                     uint ti,
+                                                     uint tptg = 128u) {
+#pragma clang fp contract(off) reassociate(off)
+    uint simd_per_tg = max(1u, tptg >> 5u);
+    uint simd_id = ti >> 5u;
+    uint lane = ti & 31u;
+    uint row0 = (tg * simd_per_tg + simd_id) * 2u;
+    if (row0 >= realN) return;
+    float4 acc = qwg_gemv_aq_rowsN<BITS, GROUP, 2u>(blocks, x, row0, realN, K, lane);
+    if (lane == 0u) {
+        qwg_aq_gdn_inproj_store_row(row0, acc.x, y16, y32, aLog, dtBias, betas, glog);
+        if (row0 + 1u < realN) qwg_aq_gdn_inproj_store_row(row0 + 1u, acc.y, y16, y32, aLog, dtBias, betas, glog);
+    }
+}
+
 /// Multi-row (M = 2..4) GDN in-projection over 4 output rows per simdgroup, loading each weight block once.
 template <int BITS, int GROUP>
 static inline void qwg_gemv_aq_gdn_inproj_rows4_m_body(device const char* blocks,
@@ -96,66 +124,58 @@ static inline void qwg_gemv_aq_gdn_inproj_rows4_m_body(device const char* blocks
     const uint groupBytes = GROUP * BITS / 8 + 4u;
     const uint rowBytes = (realK / GROUP) * groupBytes;
     device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    device const char* r1 = (row0 + 1u < realN) ? (r0 + rowBytes) : r0;
-    device const char* r2 = (row0 + 2u < realN) ? (r0 + 2u * rowBytes) : r0;
-    device const char* r3 = (row0 + 3u < realN) ? (r0 + 3u * rowBytes) : r0;
-    float4 acc[8];
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) acc[m] = float4(0.0f);
-    for (uint g = lane; g < nBlocks; g += 32u) {
-        const uint col = g << 5u;
-        const size_t groupOff = size_t(col / GROUP) * groupBytes;
-        const uint byteInGroup = (col % GROUP) * BITS / 8u;
-        device const char* gp0 = r0 + groupOff;
-        device const char* gp1 = r1 + groupOff;
-        device const char* gp2 = r2 + groupOff;
-        device const char* gp3 = r3 + groupOff;
-        #pragma unroll
-        for (uint p = 0u; p < 8u; p += 2u) {
-            if (p + 1u < mRows) {
-                half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                const float2 sumX = float2(
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)p * realK + col, xlo0, xhi0),
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)(p + 1u) * realK + col, xlo1, xhi1));
-                const float2 d0 = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d1 = qwg_aq_slice_dot2<BITS>(gp1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d2 = qwg_aq_slice_dot2<BITS>(gp2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                const float2 d3 = qwg_aq_slice_dot2<BITS>(gp3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                acc[p] += float4(d0.x, d1.x, d2.x, d3.x);
-                acc[p + 1u] += float4(d0.y, d1.y, d2.y, d3.y);
-            } else if (p < mRows) {
-                half4 xlo0[4], xhi0[4];
-                const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)p * realK + col, xlo0, xhi0);
-                acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].y += qwg_aq_slice_dot<BITS>(gp1, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].z += qwg_aq_slice_dot<BITS>(gp2, byteInGroup, xlo0, xhi0, sumX);
-                acc[p].w += qwg_aq_slice_dot<BITS>(gp3, byteInGroup, xlo0, xhi0, sumX);
+    const size_t st1 = (row0 + 1u < realN) ? rowBytes : 0u;
+    const size_t st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
+    const size_t st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
+    const uint ctrlStride = 2u * QW_GDN_V_HEADS;
+    for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
+        const uint mLim = min(4u, mRows - mBase);
+        float4 acc[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+        for (uint g = lane; g < nBlocks; g += 32u) {
+            const uint col = g << 5u;
+            const size_t groupOff = size_t(col / GROUP) * groupBytes;
+            const uint byteInGroup = (col % GROUP) * BITS / 8u;
+            device const char* gp0 = r0 + groupOff;
+            #pragma unroll
+            for (uint p = 0u; p < 4u; p += 2u) {
+                if (p + 1u < mLim) {
+                    half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
+                    const float2 sumX = float2(
+                        qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * realK + col, xlo0, xhi0),
+                        qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p + 1u) * realK + col, xlo1, xhi1));
+                    const float2 d0 = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
+                    const float2 d1 = qwg_aq_slice_dot2<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
+                    const float2 d2 = qwg_aq_slice_dot2<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
+                    const float2 d3 = qwg_aq_slice_dot2<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
+                    acc[p] += float4(d0.x, d1.x, d2.x, d3.x);
+                    acc[p + 1u] += float4(d0.y, d1.y, d2.y, d3.y);
+                } else if (p < mLim) {
+                    half4 xlo0[4], xhi0[4];
+                    const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * realK + col, xlo0, xhi0);
+                    acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
+                    acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
+                }
             }
         }
-    }
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < mRows) {
+        #pragma unroll
+        for (uint m = 0u; m < 4u; ++m) if (m < mLim) {
             acc[m] += simd_shuffle_down(acc[m], 16);
             acc[m] += simd_shuffle_down(acc[m], 8);
             acc[m] += simd_shuffle_down(acc[m], 4);
             acc[m] += simd_shuffle_down(acc[m], 2);
             acc[m] += simd_shuffle_down(acc[m], 1);
         }
-    }
-    if (lane == 0u) {
-        const uint ctrlStride = 2u * QW_GDN_V_HEADS;
-        #pragma unroll
-        for (uint m = 0u; m < 8u; ++m) {
-            if (m < mRows) {
-                device half* ym = y16 + (size_t)m * realN;
-                device float* bm = controls + (size_t)m * ctrlStride;
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) if (m < mLim) {
+                device half* ym = y16 + (size_t)(mBase + m) * realN;
+                device float* bm = controls + (size_t)(mBase + m) * ctrlStride;
                 device float* gm = bm + QW_GDN_V_HEADS;
                 #pragma unroll
                 for (uint r = 0u; r < 4u; ++r) {
-                    if (row0 + r < realN) {
-                        qwg_aq_gdn_inproj_store_row(row0 + r, acc[m][r], ym, nullptr, aLog, dtBias, bm, gm);
-                    }
+                    if (row0 + r < realN) qwg_aq_gdn_inproj_store_row(row0 + r, acc[m][r], ym, nullptr, aLog, dtBias, bm, gm);
                 }
             }
         }
@@ -217,6 +237,10 @@ static inline void qwg_gemv_aq_gdn_inproj_body(device const char* blocks,
                     blocks, x, y32, N & 0x3FFFFFFFu, K, y16, aLog, dtBias, \
                     betas, glog, tg, ti, tptg);                        \
             }                                                          \
+        } else if ((N & 0x80000000u) != 0u) {                          \
+            qwg_gemv_aq_gdn_inproj_rows2_body<BITS, GROUP>(            \
+                blocks, x, y32, N & 0x7FFFFFFFu, K, y16, aLog, dtBias, \
+                betas, glog, tg, ti, tptg);                            \
         } else {                                                       \
             qwg_gemv_aq_gdn_inproj_body<BITS, GROUP>(                  \
                 blocks, x, y32, N, K, y16, aLog, dtBias, betas, glog, tg, ti, tptg); \

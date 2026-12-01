@@ -119,9 +119,10 @@ extension QWHttpServer {
             return QWCognitiveRails(runner: nil)
         }
         let act = self.actor
-        return QWCognitiveRails(decideFn: { req in
-            try await act.decide(req).response
-        })
+        return QWCognitiveRails(
+            decideFn: { req in try await act.decide(req).response },
+            decideBatchFn: { reqs in try await act.decideBatch(reqs).map(\.response) }
+        )
     }
 
     func handleCognitiveRoute(connection: NWConnection, path: String, body: Data, trace: QWRequestTraceContext? = nil) async {
@@ -246,10 +247,13 @@ extension QWHttpServer {
         }
     }
 
+    private static let maxShadowRouteLogBytes = 16 * 1024 * 1024
+
     private static func appendShadowRouteLog(input: QWRouteTurnInput, result: QWRouteTurnResult) {
         let logDir = QWPaths.rootDirectoryURL.appendingPathComponent("logs", isDirectory: true)
         let fm = FileManager.default
         try? fm.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: [.posixPermissions: NSNumber(value: Int16(0o700))])
+        _ = Darwin.chmod(logDir.path, mode_t(0o700))
         let file = logDir.appendingPathComponent("decision-routes.jsonl", isDirectory: false)
         let record: [String: Any] = [
             "timestamp_epoch_ms": Int64(Date().timeIntervalSince1970 * 1000),
@@ -266,19 +270,30 @@ extension QWHttpServer {
         guard let lineData = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else { return }
         var out = lineData
         out.append(0x0A)
-        let fd = open(file.path, O_WRONLY | O_CREAT | O_APPEND, mode_t(0o600))
-        if fd >= 0 {
-            out.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if n <= 0 { break }
+        let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              Int64(st.st_size) + Int64(out.count) <= Int64(Self.maxShadowRouteLogBytes) else {
+            return
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        out.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
                     written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
                 }
             }
-            Darwin.close(fd)
-            chmod(file.path, mode_t(0o600))
         }
     }
 }

@@ -20,7 +20,7 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 | `.llamaDense` | `llama` | Standard dense Llama (`defaultAttnOutputGate: false`) |
 | `.mistralDense` | `mistral` | Registered descriptor (`isOfficialSupported: false`; trait-decoded `slidingWindow` routed through `QWAttnDecodeApply` general decode) |
 | `.inkling2Loop` | `inkling2_loop`, `inkling2_loop_text` | Looped hybrid GDN + full attention (`mhc` mixing) |
-| `.bailingMoeV3` | `bailing_moe_v3`, `bailing_moe_v3_text` | Sparse MoE + hybrid gate (`bailing_moe_v3`) |
+| `.bailingMoeV3` | `bailing_moe_v3`, `bailing_moe_v3_text`, `bailing_moe_v3_vl` | Sparse MoE + hybrid gate (`bailing_moe_v3`) |
 | `.lfm2` | `lfm2`, `lfm2_text`, `lfm2_vl` | Causal GQA + ShortConv-3 (`conv` + `full_attention`), optional `SigLIP2` vision & verbalizer decision config (`d1-3B`) |
 | `.lfm3` | `lfm3`, `lfm3_text`, `lfm3_vl` | Sandwich RMSNorm + ShortConv-7 + SWA-256 + `full_attention` + nested `PerKindRoPEConfig` + optional `LFM3-VL` vision & packed-set decision config (`d1-2B`) |
 | `.lfm2Encoder` | `d1_omni`, `lfm2_encoder` | Bidirectional ShortConv (`isCentered: true`) + full encoder attention + `.optionMarkers` / multi-chain `.markerScorer` (`d1-omni-600M`, `.aimodel` CoreAI) |
@@ -38,7 +38,7 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 - Geometry, layer cadence, RoPE/YaRN parameters, MoE/Latent/HCA/MLA fields, and `QWVisionConfig` come strictly from the model's `assets/config.json` (and companion pack files under `~/.qwg/models`), never hardcoded or synthesized when absent (`Scripts/lint_geometry_defaults.py` enforces zero hidden geometry fallbacks across `Sources/`).
 - `QWModelDescriptor.verifyInternalConsistency()` re-derives `qProjOut`, `rotaryDims`, MRoPE sums, `gdnQKVChannels`, `gdnZChannels`, full-attention cadence, and PLE linear-layer IDs prior to runtime plan construction.
 - `QWModelDescriptor.decode` uses unified trait-based decoding via `QWModelFamilyRegistry.shared` (`QWStandardConfigDecoder`), propagating `slidingWindow` (served via `QWAttnDecodeApply` general decode without fast-path shared-prefix assumptions), `tieWordEmbeddings`, and `normGammaShift`.
-- All families resolve through `QWModuleRegistry` onto the unified `DenseModule` / `QWEngineDriver` (routing `hcCount > 1` / `.qwen38FlashNext` execution to `QWHyperStreamRuntime`, with `DriverWeightKernels.resolveHeadSpec` and `QWWeightAllocationPlan` supporting tied embeddings and `.nativeAffine` heads/MTP).
+- All generative families resolve through `QWModuleRegistry` onto `DenseModule` / `QWEngineDriver` (routing `hcCount > 1` to `QWHyperStreamRuntime` and `.recurrentLoop` to `QWInkling2Runtime`, with `DriverWeightKernels.resolveHeadSpec` and `QWWeightAllocationPlan` supporting tied embeddings and `.nativeAffine` heads/MTP). `DriverStartup.ensureDriverServes` rejects `.speculativeDrafter` and `.decisionEncoder`; encoder and `ShortConv` decision packs (`.lfm2Encoder`, `.modernBert`, `ShortConv`-only `.lfm2`/`.lfm3`) execute on `QWDecisionPackEngine`.
 
 ## 4. `geometryDigestV2` vs `geometryDigestV3`
 - **`geometryDigestV2` (`qwg-geo-v2:...`)**: Preserved **byte-identical** for on-disk `.qwp` pack headers and `.qlsa` sidecar trailers so existing packs validate without re-packing.

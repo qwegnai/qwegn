@@ -133,8 +133,6 @@ public final class QWTokenMaskScratch: @unchecked Sendable {
 
     @inline(__always)
     func word(at index: Int) -> UInt64 { words[index] }
-
-    var activeWordCount: Int { (activeVocabSize + 63) >> 6 }
 }
 
 public enum QWTokenConstraintError: Error, CustomStringConvertible, Equatable {

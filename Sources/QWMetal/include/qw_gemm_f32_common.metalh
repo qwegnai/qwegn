@@ -159,17 +159,24 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
                                            threadgroup typename Traits::TgLut& tgLut) {
     if (ep == 3u) {
         const uint rowBase = tg.x * 32u;
+        const uint loopM = (MAX_M == 1u) ? 1u : mN;
         for (uint pass = 0u; pass < 2u; ++pass) {
             const uint row0 = rowBase + pass * 16u + sg * 4u;
             float4 acc[MAX_M];
             #pragma unroll
             for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
             if (row0 < p.N) {
-                if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
-                else                       Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+                if constexpr (MAX_M == 1u) {
+                    acc[0] = Traits::template rows4_f32<32u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, lane, tgLut);
+                } else if constexpr (MAX_M == 4u) {
+                    qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
+                } else {
+                    Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+                }
             }
             if (lane == 0u) {
-                for (uint m = 0u; m < mN; ++m) {
+                #pragma unroll
+                for (uint m = 0u; m < loopM; ++m) {
                     const float o[4] = { acc[m].x, acc[m].y, acc[m].z, acc[m].w };
                     for (uint r = 0u; r < 4u; ++r) {
                         const uint col = pass * 16u + sg * 4u + r;
@@ -181,10 +188,10 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint m = sg; m < mN; m += 4u) {
+        for (uint m = sg; m < loopM; m += 4u) {
             const float v = qwg_fwht32_lane_f32(tgC[m * 32u + lane], lane);
             const uint row = rowBase + lane;
-            const size_t outRow = multi ? size_t(m) : size_t(tg.y);
+            const size_t outRow = (MAX_M == 1u) ? size_t(tg.y) : (multi ? size_t(m) : size_t(tg.y));
             if (row < p.N) y[outRow * p.N + row] = v;
         }
         return;
@@ -193,32 +200,42 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
         const uint hl = lane & 15u;
         const uint row0 = (tg.x * 4u + sg) * 8u + (lane >> 4u) * 4u;
         if (row0 >= p.N) return;
+        const uint loopM = (MAX_M == 1u) ? 1u : mN;
         float4 acc[MAX_M];
         #pragma unroll
         for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
-        if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 16u>(w, x, M, row0, p.N, p.K, tg.y, hl, acc, tgLut);
-        else                       Traits::template rows4_m8_f32<16u>(w, x, M, row0, p.N, p.K, hl, acc, tgLut);
+        if constexpr (MAX_M == 1u) {
+            acc[0] = Traits::template rows4_f32<16u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, hl, tgLut);
+        } else if constexpr (MAX_M == 4u) {
+            qwg_gemv_v4_rows4_dispatch<Traits, 16u>(w, x, M, row0, p.N, p.K, tg.y, hl, acc, tgLut);
+        } else {
+            Traits::template rows4_m8_f32<16u>(w, x, M, row0, p.N, p.K, hl, acc, tgLut);
+        }
         if (hl != 0u) return;
-        for (uint m = 0u; m < mN; ++m) {
-            qwg_gemv_f32_store4(y + size_t(multi ? m : tg.y) * p.N, row0, p.N, ep, p.scale, acc[m]);
+        #pragma unroll
+        for (uint m = 0u; m < loopM; ++m) {
+            const size_t outRow = (MAX_M == 1u) ? size_t(tg.y) : size_t(multi ? m : tg.y);
+            qwg_gemv_f32_store4(y + outRow * p.N, row0, p.N, ep, p.scale, acc[m]);
         }
         return;
     }
     const uint row0 = (tg.x * 4u + sg) * 4u;
     if (row0 >= p.N) return;
-    if (multi) {
-        float4 acc[MAX_M];
-        #pragma unroll
-        for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
-        if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
-        else                       Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
-        if (lane == 0u) {
+    if constexpr (MAX_M > 1u) {
+        if (multi) {
+            float4 acc[MAX_M];
             #pragma unroll
-            for (uint m = 0u; m < MAX_M; ++m) {
-                if (m < M) qwg_gemv_f32_store4(y + size_t(m) * p.N, row0, p.N, ep, p.scale, acc[m]);
+            for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
+            if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
+            else                       Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint m = 0u; m < MAX_M; ++m) {
+                    if (m < M) qwg_gemv_f32_store4(y + size_t(m) * p.N, row0, p.N, ep, p.scale, acc[m]);
+                }
             }
+            return;
         }
-        return;
     }
     const float4 acc = Traits::template rows4_f32<32u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, lane, tgLut);
     if (lane == 0u) qwg_gemv_f32_store4(y + size_t(tg.y) * p.N, row0, p.N, ep, p.scale, acc);
@@ -240,6 +257,10 @@ METAL_FUNC void qwg_gemv_f32_v4_body(typename Traits::WeightPtr w,
     if constexpr (Traits::has_tg_lut()) {
         tgLut.load(tid, 128u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (QW_AQ_SINGLE_ROW) {
+        qwg_gemv_f32_v4_multi_body<Traits, 1u>(w, x, y, p, ep, 1u, false, 1u, halves, tg, sg, lane, tgC, tgLut);
+        return;
     }
     const bool multi = M > 1u && M <= 8u;
     const uint mN = multi ? M : 1u;
@@ -303,13 +324,15 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
     const uint M = p.epi >> 8u;
     const uint row0 = (tg.x * 4u + sg) * 4u;
     const uint slots = (p.N + 15u) >> 4u;
-    if (M > 1u && M <= 4u) {
-        qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
-        return;
-    }
-    if (M > 4u && M <= 8u) {
-        qwg_gemv_f32_v4_am_multi_impl<Traits, 8u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
-        return;
+    if (!QW_AQ_SINGLE_ROW) {
+        if (M > 1u && M <= 4u) {
+            qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            return;
+        }
+        if (M > 4u && M <= 8u) {
+            qwg_gemv_f32_v4_am_multi_impl<Traits, 8u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            return;
+        }
     }
     const float4 acc = (row0 < p.N)
         ? Traits::template rows4_f32<32u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, lane, tgLut)

@@ -21,7 +21,6 @@ public enum QWNaxKernelRegistry {
         "qwg_attn_prefill_sink_rel_sparse_nax_f16",
         "qwg_attn_prefill_sink_rel_sparse_nax_q4",
         "qwg_attn_prefill_sink_rel_sparse_nax_q8",
-        "qwg_attn_sparse_gated_nax_combine",
         "qwg_attn_sparse_gated_nax_f16",
         "qwg_attn_sparse_gated_nax_f32",
         "qwg_attn_sparse_gated_nax_q4",

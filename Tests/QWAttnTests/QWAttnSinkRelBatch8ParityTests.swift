@@ -29,20 +29,7 @@ final class QWAttnSinkRelBatch8ParityTests: XCTestCase {
         return QWModelGeometry(descriptor: try QWModelDescriptor.decode(configJSON: data))
     }
 
-    private struct SplitMix64 {
-        var state: UInt64
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextSigned(_ scale: Double = 1.0) -> Float {
-            let unit = Double(next() >> 11) / Double(1 << 53)
-            return Float((unit * 2.0 - 1.0) * scale)
-        }
-    }
+    private typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
     private static func synthBF16(count: Int, seed: UInt64, scale: Double) -> [Float] {
         var rng = SplitMix64(state: seed)
@@ -83,61 +70,10 @@ final class QWAttnSinkRelBatch8ParityTests: XCTestCase {
         hal: QWHal, mode: QWKVMode, kRaw: [Float], vRaw: [Float],
         totalTokens: Int, ringCap: Int, slidingWindow: Int, nKV: Int, headDim: Int
     ) -> QWSinkRelKVCache {
-        let rowBytes = QWAttnSinkRel.kvRowBytes(mode: mode, nKV: nKV, headDim: headDim)
-        let payBytes = max(16, ringCap * rowBytes.payload)
-        let metaBytes = max(16, ringCap * max(4, rowBytes.meta))
-        let kBuf = hal.device.makeBuffer(length: payBytes, options: .storageModeShared)!
-        let vBuf = hal.device.makeBuffer(length: payBytes, options: .storageModeShared)!
-        let kmBuf = hal.device.makeBuffer(length: metaBytes, options: .storageModeShared)!
-        let vmBuf = hal.device.makeBuffer(length: metaBytes, options: .storageModeShared)!
-        memset(kBuf.contents(), 0, payBytes); memset(vBuf.contents(), 0, payBytes)
-        memset(kmBuf.contents(), 0, metaBytes); memset(vmBuf.contents(), 0, metaBytes)
-
-        func writeStream(src: [Float], payBuf: any MTLBuffer, metaBuf: any MTLBuffer) {
-            for pos in 0..<totalTokens {
-                let slot = slidingWindow > 0 ? (pos % ringCap) : pos
-                for kvh in 0..<nKV {
-                    let srcOff = (pos * nKV + kvh) * headDim
-                    let rowHead = slot * nKV + kvh
-                    let vals = (0..<headDim).map { Float(Float16(src[srcOff + $0])) }
-                    switch mode {
-                    case .f16:
-                        let dst = payBuf.contents().assumingMemoryBound(to: UInt16.self)
-                        for d in 0..<headDim { dst[rowHead * headDim + d] = Float16(vals[d]).bitPattern }
-                    case .q8:
-                        let sc16 = Float16(max((vals.map(abs).max() ?? 0) / 127.0, 6.103515625e-5))
-                        let invSc = Float(sc16) > 0 ? (1.0 / Float(sc16)) : 0.0
-                        let dst = payBuf.contents().assumingMemoryBound(to: Int8.self)
-                        metaBuf.contents().assumingMemoryBound(to: UInt16.self)[rowHead] = sc16.bitPattern
-                        for d in 0..<headDim {
-                            dst[rowHead * headDim + d] = Int8(max(-127, min(127, Int((vals[d] * invSc).rounded(.toNearestOrEven)))))
-                        }
-                    case .q4:
-                        let mn16 = Float16(vals.min() ?? 0)
-                        let sc16 = Float16(max(((vals.max() ?? 0) - Float(mn16)) / 15.0, 6.103515625e-5))
-                        let invSc = 1.0 / max(Float(sc16), 1e-7)
-                        let dst = payBuf.contents().assumingMemoryBound(to: UInt8.self)
-                        let meta = metaBuf.contents().assumingMemoryBound(to: UInt16.self)
-                        meta[rowHead * 2] = sc16.bitPattern
-                        meta[rowHead * 2 + 1] = mn16.bitPattern
-                        for p in 0..<(headDim / 2) {
-                            let q0 = max(0, min(15, Int(((vals[p * 2] - Float(mn16)) * invSc).rounded(.toNearestOrEven))))
-                            let q1 = max(0, min(15, Int(((vals[p * 2 + 1] - Float(mn16)) * invSc).rounded(.toNearestOrEven))))
-                            dst[rowHead * (headDim / 2) + p] = UInt8(q0 | (q1 << 4))
-                        }
-                    }
-                }
-            }
-        }
-        writeStream(src: kRaw, payBuf: kBuf, metaBuf: kmBuf)
-        writeStream(src: vRaw, payBuf: vBuf, metaBuf: vmBuf)
-        return QWSinkRelKVCache(
-            kCache: QWMRegion(buffer: kBuf, base: 0, length: payBytes),
-            vCache: QWMRegion(buffer: vBuf, base: 0, length: payBytes),
-            kMeta: mode == .f16 ? nil : QWMRegion(buffer: kmBuf, base: 0, length: metaBytes),
-            vMeta: mode == .f16 ? nil : QWMRegion(buffer: vmBuf, base: 0, length: metaBytes),
-            ringCap: ringCap, mode: mode
-        )
+        AttnTestFixtures.buildSinkRelKVCache(
+            hal: hal, mode: mode, kRaw: kRaw, vRaw: vRaw, totalTokens: totalTokens,
+            ringCap: ringCap, slidingWindow: slidingWindow, nKV: nKV, headDim: headDim
+        ).kv
     }
 
     func testBatch8LinearAndTreeMatchT1BitExact() throws {

@@ -130,6 +130,19 @@ extension QWEngineLifecycleActor {
             manifest.symbolGraphFile = nil
         }
 
+        let contentsByPath = Dictionary(uniqueKeysWithValues: discoveredFiles.map { ($0.relativePath, $0.content) })
+        let spanIdx = QWMemoryInvertedIndex.build(
+            entries: manifest.files,
+            rootURL: rootURL,
+            contentsByPath: contentsByPath
+        )
+        if !spanIdx.units.isEmpty {
+            try spanIdx.save(to: QWMemoryManifest.spanIndexURL(in: rootURL))
+            manifest.spanIndexFile = "span_index.qidx"
+        } else {
+            manifest.spanIndexFile = nil
+        }
+
         guard enableDenseVectors, let embedBatchFn, !discoveredFiles.isEmpty else {
             return
         }
@@ -218,7 +231,12 @@ extension QWEngineLifecycleActor {
                     spanAnchors: entry.spanAnchors
                 )
             }
-            let semIdx = allVaultEntries.isEmpty ? nil : QWMemorySemanticIndex.build(entries: allVaultEntries, rootPath: rootURL.path)
+            let contentsByPath = Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
+            let semIdx = allVaultEntries.isEmpty ? nil : QWMemorySemanticIndex.build(
+                entries: allVaultEntries,
+                rootPath: rootURL.path,
+                contentsByPath: contentsByPath
+            )
             QWMemoryPack.ensureGitExclude(in: rootURL)
             manifest = QWMemoryManifest(
                 packName: effName,
@@ -271,6 +289,10 @@ extension QWEngineLifecycleActor {
         expandASTHops: Int = 1,
         screen: Bool = true,
         includeCortexFiles: Bool = true,
+        pathPrefixes: [String]? = nil,
+        excludePathPrefixes: [String]? = nil,
+        mode: QWMountedVaultSet.RecallMode = .hybrid,
+        rerank: Bool? = nil,
         overrideRoots: [String] = []
     ) async throws -> QWVaultV2RecallOutcome {
         var set = vaultSetBox.snapshot(refreshIncremental: true)
@@ -301,7 +323,11 @@ extension QWEngineLifecycleActor {
             includeCortexFiles: includeCortexFiles,
             expandASTHops: max(0, expandASTHops),
             screenPassages: screen,
-            packFilter: filterSet
+            packFilter: filterSet,
+            pathPrefixes: pathPrefixes,
+            excludePathPrefixes: excludePathPrefixes,
+            mode: mode,
+            rerank: rerank
         )
         let embedFn: QWMountedVaultSet.EmbedQueryFn?
         if isDecisionSidecarLoaded() {
@@ -317,13 +343,19 @@ extension QWEngineLifecycleActor {
             q: String,
             passages: [QWRerankPassageInput]
         ) -> (evaluated: [QWRerankScreenItem], mode: String, latencyMs: Double) in
-            guard let self, self.isDecisionSidecarLoaded() else {
+            guard let self, self.isDecisionSidecarLoaded(), rerank != false else {
+                return await QWCognitiveRails(runner: nil).evaluatePassageScreen(
+                    query: q, passages: passages, relevanceThreshold: 0.15
+                )
+            }
+            let hasCrossEncoder = await self.isSequencePairCrossEncoderSidecarLoaded()
+            if rerank == nil && !hasCrossEncoder {
                 return await QWCognitiveRails(runner: nil).evaluatePassageScreen(
                     query: q, passages: passages, relevanceThreshold: 0.15
                 )
             }
             let rerankFn: QWCognitiveRails.RerankFn?
-            if await self.isSequencePairCrossEncoderSidecarLoaded() {
+            if hasCrossEncoder {
                 rerankFn = { (queryStr: String, docs: [String]) -> [QWRerankPairScore] in
                     try await self.rerankDocuments(query: queryStr, documents: docs).scores
                 }

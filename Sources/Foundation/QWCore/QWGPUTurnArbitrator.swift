@@ -9,7 +9,6 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
         var activePrimaryCount: Int = 0
         var sidecarActive: Bool = false
         var waitingSidecars: [CheckedContinuation<Void, Never>] = []
-        var waitingPrimaries: [CheckedContinuation<Void, Never>] = []
         var syncWaitingPrimaries: Int = 0
         var totalPreemptionsServed: Int = 0
     }
@@ -19,16 +18,8 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
 
     public init() {}
 
-    public var hasPendingSidecarWaiters: Bool {
-        lock.withLock { !$0.waitingSidecars.isEmpty || $0.sidecarActive }
-    }
-
     public var activePrimarySteps: Int {
         lock.withLock { $0.activePrimaryCount }
-    }
-
-    public var isSidecarActive: Bool {
-        lock.withLock { $0.sidecarActive }
     }
 
     public var totalPreemptionsServed: Int {
@@ -81,34 +72,11 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
         }
     }
 
-    /// Acquires permission to submit one primary prefill/decode chunk. Fast-paths synchronously
-    /// when no decision sidecar holds or awaits the GPU.
-    public func acquirePrimaryStep() async {
-        let fastAcquired = lock.withLock { s -> Bool in
-            guard !s.sidecarActive && s.waitingSidecars.isEmpty else { return false }
-            s.activePrimaryCount += 1
-            return true
-        }
-        if fastAcquired { return }
-        await withCheckedContinuation { cont in
-            let resumeNow = lock.withLock { s -> Bool in
-                if !s.sidecarActive && s.waitingSidecars.isEmpty {
-                    s.activePrimaryCount += 1
-                    return true
-                }
-                s.waitingPrimaries.append(cont)
-                return false
-            }
-            if resumeNow { cont.resume() }
-        }
-    }
-
     /// Releases a primary step turn, immediately waking the next queued sidecar if all
     /// primary GPU steps have completed.
     public func releasePrimaryStep() {
-        let (nextSidecar, primariesToWake, shouldBroadcastSync): (
+        let (nextSidecar, shouldBroadcastSync): (
             CheckedContinuation<Void, Never>?,
-            [CheckedContinuation<Void, Never>],
             Bool
         ) = lock.withLock { s in
             s.activePrimaryCount = max(0, s.activePrimaryCount - 1)
@@ -116,43 +84,19 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
                 if !s.waitingSidecars.isEmpty {
                     s.sidecarActive = true
                     s.totalPreemptionsServed += 1
-                    return (s.waitingSidecars.removeFirst(), [], false)
-                } else {
-                    var woken: [CheckedContinuation<Void, Never>] = []
-                    if !s.waitingPrimaries.isEmpty {
-                        s.activePrimaryCount += s.waitingPrimaries.count
-                        woken = s.waitingPrimaries
-                        s.waitingPrimaries.removeAll()
-                    }
-                    return (nil, woken, s.syncWaitingPrimaries > 0)
+                    return (s.waitingSidecars.removeFirst(), false)
                 }
+                return (nil, s.syncWaitingPrimaries > 0)
             }
-            return (nil, [], false)
+            return (nil, false)
         }
         if let nextSidecar {
             nextSidecar.resume()
         }
-        for cont in primariesToWake { cont.resume() }
         if shouldBroadcastSync {
             syncCondition.lock()
             syncCondition.broadcast()
             syncCondition.unlock()
-        }
-    }
-
-    /// Runs one primary GPU step under the arbitrator, guaranteeing release on throw.
-    public func withPrimaryStep<T>(
-        isolation: isolated (any Actor)? = #isolation,
-        _ body: () async throws -> T
-    ) async rethrows -> T {
-        await acquirePrimaryStep()
-        do {
-            let result = try await body()
-            releasePrimaryStep()
-            return result
-        } catch {
-            releasePrimaryStep()
-            throw error
         }
     }
 
@@ -182,28 +126,20 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
 
     /// Releases sidecar ownership, handing FIFO to the next sidecar or waking paused primary steps.
     public func releaseSidecarTurn() {
-        let (nextSidecar, primariesToWake, shouldBroadcastSync): (
+        let (nextSidecar, shouldBroadcastSync): (
             CheckedContinuation<Void, Never>?,
-            [CheckedContinuation<Void, Never>],
             Bool
         ) = lock.withLock { s in
             if !s.waitingSidecars.isEmpty {
                 s.totalPreemptionsServed += 1
-                return (s.waitingSidecars.removeFirst(), [], false)
+                return (s.waitingSidecars.removeFirst(), false)
             }
             s.sidecarActive = false
-            var woken: [CheckedContinuation<Void, Never>] = []
-            if !s.waitingPrimaries.isEmpty {
-                s.activePrimaryCount += s.waitingPrimaries.count
-                woken = s.waitingPrimaries
-                s.waitingPrimaries.removeAll()
-            }
-            return (nil, woken, s.syncWaitingPrimaries > 0)
+            return (nil, s.syncWaitingPrimaries > 0)
         }
         if let nextSidecar {
             nextSidecar.resume()
         }
-        for cont in primariesToWake { cont.resume() }
         if shouldBroadcastSync {
             syncCondition.lock()
             syncCondition.broadcast()

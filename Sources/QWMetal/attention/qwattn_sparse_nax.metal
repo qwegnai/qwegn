@@ -1,15 +1,117 @@
 // qwattn_sparse_nax.metal — M5 NAX (tensor-op) sparse gated attention for prefill rows (T >= 4).
 // One threadgroup per (row, kv head) holds all GQA query heads; Q·Kᵀ and P·V run on matmul2d tiles.
 // KV cache modes: f32 (0), f16 (1), q8 (2), q4 (3); dequantised on the fly. Q, gate, out stay f32.
-#if !defined(QW_DISABLE_NAX)
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "include/qw_weight_basis.metalh"
+using namespace metal;
+
+METAL_FUNC void qwg_fwht32_vec8_f32(thread float (&w)[8], ushort lane) {
+    if (!QW_FWHT_ROTATED) return;
+    #pragma unroll
+    for (short k = 0; k < 8; k += 2) {
+        const float a = w[k], b = w[k + 1];
+        w[k] = a + b;
+        w[k + 1] = a - b;
+    }
+    #pragma unroll
+    for (short k = 0; k < 8; k += 4) {
+        const float a0 = w[k], b0 = w[k + 2];
+        const float a1 = w[k + 1], b1 = w[k + 3];
+        w[k] = a0 + b0;     w[k + 2] = a0 - b0;
+        w[k + 1] = a1 + b1; w[k + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (short k = 0; k < 4; ++k) {
+        const float a = w[k], b = w[k + 4];
+        w[k] = a + b;
+        w[k + 4] = a - b;
+    }
+    const bool hi8 = (lane & 1u) != 0u;
+    #pragma unroll
+    for (short k = 0; k < 8; ++k) {
+        const float p = simd_shuffle_xor(w[k], ushort(1));
+        w[k] = hi8 ? (p - w[k]) : (w[k] + p);
+    }
+    const bool hi16 = (lane & 8u) != 0u;
+    #pragma unroll
+    for (short k = 0; k < 8; ++k) {
+        const float p = simd_shuffle_xor(w[k], ushort(8));
+        w[k] = (hi16 ? (p - w[k]) : (w[k] + p)) * 0.17677669529663689f;
+    }
+}
+
+kernel void qwg_attn_sparse_gated_nax_combine(device const float*  partO    [[buffer(0)]],
+                                              device const float2* partML   [[buffer(1)]],
+                                              device const float*  gate     [[buffer(2)]],
+                                              device float*        out      [[buffer(3)]],
+                                              constant uint&       T        [[buffer(4)]],
+                                              constant uint&       nh       [[buffer(5)]],
+                                              constant uint&       splits   [[buffer(6)]],
+                                              device half*         out16    [[buffer(7)]],
+                                              constant uint&       hasOut16 [[buffer(8)]],
+                                              uint   tg   [[threadgroup_position_in_grid]],
+                                              ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 256u;
+    const uint tq = tg / nh;
+    const uint h = tg - tq * nh;
+    if (tq >= T || h >= nh || splits == 0u) return;
+    const uint block32 = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
+    const uint fcol = (((lane >> 2u) & 2u) | (lane & 1u)) * 8u;
+    const uint d = block32 * 32u + fcol;
+    const size_t mlBase = size_t(tq * nh + h) * splits;
+    float mMax = -1e30f;
+    for (uint z = 0u; z < splits; ++z) {
+        const float2 ml = partML[mlBase + z];
+        if (ml.y > 0.0f) mMax = max(mMax, ml.x);
+    }
+    float lSum = 0.0f;
+    float w[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint z = 0u; z < splits; ++z) {
+        const float2 ml = partML[mlBase + z];
+        if (ml.y > 0.0f) {
+            const float alpha = fast::exp2(ml.x - mMax);
+            lSum += ml.y * alpha;
+            const size_t pBase = (mlBase + z) * D + d;
+            const float4 p0 = *(device const float4*)(partO + pBase);
+            const float4 p1 = *(device const float4*)(partO + pBase + 4u);
+            w[0] += alpha * p0.x;
+            w[1] += alpha * p0.y;
+            w[2] += alpha * p0.z;
+            w[3] += alpha * p0.w;
+            w[4] += alpha * p1.x;
+            w[5] += alpha * p1.y;
+            w[6] += alpha * p1.z;
+            w[7] += alpha * p1.w;
+        }
+    }
+    const float invL = (lSum > 0.0f) ? (1.0f / lSum) : 0.0f;
+    const size_t outIdx = size_t(tq * nh + h) * D + d;
+    const float4 g0 = *(device const float4*)(gate + outIdx);
+    const float4 g1 = *(device const float4*)(gate + outIdx + 4u);
+    w[0] = (w[0] * invL) / (1.0f + exp(-g0.x));
+    w[1] = (w[1] * invL) / (1.0f + exp(-g0.y));
+    w[2] = (w[2] * invL) / (1.0f + exp(-g0.z));
+    w[3] = (w[3] * invL) / (1.0f + exp(-g0.w));
+    w[4] = (w[4] * invL) / (1.0f + exp(-g1.x));
+    w[5] = (w[5] * invL) / (1.0f + exp(-g1.y));
+    w[6] = (w[6] * invL) / (1.0f + exp(-g1.z));
+    w[7] = (w[7] * invL) / (1.0f + exp(-g1.w));
+    qwg_fwht32_vec8_f32(w, lane);
+    if (hasOut16 != 0u) {
+        *(device half4*)(out16 + outIdx)      = half4(half(w[0]), half(w[1]), half(w[2]), half(w[3]));
+        *(device half4*)(out16 + outIdx + 4u) = half4(half(w[4]), half(w[5]), half(w[6]), half(w[7]));
+    } else {
+        *(device float4*)(out + outIdx)      = float4(w[0], w[1], w[2], w[3]);
+        *(device float4*)(out + outIdx + 4u) = float4(w[4], w[5], w[6], w[7]);
+    }
+}
+
+#if !defined(QW_DISABLE_NAX)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #if !defined(__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__) || __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ < 260200
 #error "NAX cooperative_tensor kernels require -mmacosx-version-min=26.2 or newer (Apple MPP operand_index ABI)."
 #endif
-#include "include/qw_weight_basis.metalh"
-using namespace metal;
 
 template <uint KV_MODE>
 static inline half2 qwg_fn_kv_meta_half(device const half* meta, uint seg, ushort dh) {
@@ -51,41 +153,6 @@ static inline vec<half, 8> qwg_fn_kv_load_vec8(device const uchar* buf, uint seg
                             fma(half(b4.z >> 4u),   sc, mn),
                             fma(half(b4.w & 0x0Fu), sc, mn),
                             fma(half(b4.w >> 4u),   sc, mn));
-    }
-}
-
-METAL_FUNC void qwg_fwht32_vec8_f32(thread float (&w)[8], ushort lane) {
-    if (!QW_FWHT_ROTATED) return;
-    #pragma unroll
-    for (short k = 0; k < 8; k += 2) {
-        const float a = w[k], b = w[k + 1];
-        w[k] = a + b;
-        w[k + 1] = a - b;
-    }
-    #pragma unroll
-    for (short k = 0; k < 8; k += 4) {
-        const float a0 = w[k], b0 = w[k + 2];
-        const float a1 = w[k + 1], b1 = w[k + 3];
-        w[k] = a0 + b0;     w[k + 2] = a0 - b0;
-        w[k + 1] = a1 + b1; w[k + 3] = a1 - b1;
-    }
-    #pragma unroll
-    for (short k = 0; k < 4; ++k) {
-        const float a = w[k], b = w[k + 4];
-        w[k] = a + b;
-        w[k + 4] = a - b;
-    }
-    const bool hi8 = (lane & 1u) != 0u;
-    #pragma unroll
-    for (short k = 0; k < 8; ++k) {
-        const float p = simd_shuffle_xor(w[k], ushort(1));
-        w[k] = hi8 ? (p - w[k]) : (w[k] + p);
-    }
-    const bool hi16 = (lane & 8u) != 0u;
-    #pragma unroll
-    for (short k = 0; k < 8; ++k) {
-        const float p = simd_shuffle_xor(w[k], ushort(8));
-        w[k] = (hi16 ? (p - w[k]) : (w[k] + p)) * 0.17677669529663689f;
     }
 }
 
@@ -599,72 +666,6 @@ kernel void NAME(device const float* q      [[buffer(0)]], \
     qwg_attn_sparse_gated_nax_impl<MODE, true>( \
         q, k, v, nullptr, list, nullptr, T, nh, nkv, pos0, kMeta, vMeta, nullptr, 0u, \
         partO, partML, splits, xchg, tg, dh, lane); \
-}
-
-kernel void qwg_attn_sparse_gated_nax_combine(device const float*  partO    [[buffer(0)]],
-                                              device const float2* partML   [[buffer(1)]],
-                                              device const float*  gate     [[buffer(2)]],
-                                              device float*        out      [[buffer(3)]],
-                                              constant uint&       T        [[buffer(4)]],
-                                              constant uint&       nh       [[buffer(5)]],
-                                              constant uint&       splits   [[buffer(6)]],
-                                              device half*         out16    [[buffer(7)]],
-                                              constant uint&       hasOut16 [[buffer(8)]],
-                                              uint   tg   [[threadgroup_position_in_grid]],
-                                              ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr uint D = 256u;
-    const uint tq = tg / nh;
-    const uint h = tg - tq * nh;
-    if (tq >= T || h >= nh || splits == 0u) return;
-    const uint block32 = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u);
-    const uint fcol = (((lane >> 2u) & 2u) | (lane & 1u)) * 8u;
-    const uint d = block32 * 32u + fcol;
-    const size_t mlBase = size_t(tq * nh + h) * splits;
-    float mMax = -1e30f;
-    for (uint z = 0u; z < splits; ++z) {
-        const float2 ml = partML[mlBase + z];
-        if (ml.y > 0.0f) mMax = max(mMax, ml.x);
-    }
-    float lSum = 0.0f;
-    float w[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint z = 0u; z < splits; ++z) {
-        const float2 ml = partML[mlBase + z];
-        if (ml.y > 0.0f) {
-            const float alpha = fast::exp2(ml.x - mMax);
-            lSum += ml.y * alpha;
-            const size_t pBase = (mlBase + z) * D + d;
-            const float4 p0 = *(device const float4*)(partO + pBase);
-            const float4 p1 = *(device const float4*)(partO + pBase + 4u);
-            w[0] += alpha * p0.x;
-            w[1] += alpha * p0.y;
-            w[2] += alpha * p0.z;
-            w[3] += alpha * p0.w;
-            w[4] += alpha * p1.x;
-            w[5] += alpha * p1.y;
-            w[6] += alpha * p1.z;
-            w[7] += alpha * p1.w;
-        }
-    }
-    const float invL = (lSum > 0.0f) ? (1.0f / lSum) : 0.0f;
-    const size_t outIdx = size_t(tq * nh + h) * D + d;
-    const float4 g0 = *(device const float4*)(gate + outIdx);
-    const float4 g1 = *(device const float4*)(gate + outIdx + 4u);
-    w[0] = (w[0] * invL) / (1.0f + exp(-g0.x));
-    w[1] = (w[1] * invL) / (1.0f + exp(-g0.y));
-    w[2] = (w[2] * invL) / (1.0f + exp(-g0.z));
-    w[3] = (w[3] * invL) / (1.0f + exp(-g0.w));
-    w[4] = (w[4] * invL) / (1.0f + exp(-g1.x));
-    w[5] = (w[5] * invL) / (1.0f + exp(-g1.y));
-    w[6] = (w[6] * invL) / (1.0f + exp(-g1.z));
-    w[7] = (w[7] * invL) / (1.0f + exp(-g1.w));
-    qwg_fwht32_vec8_f32(w, lane);
-    if (hasOut16 != 0u) {
-        *(device half4*)(out16 + outIdx)      = half4(half(w[0]), half(w[1]), half(w[2]), half(w[3]));
-        *(device half4*)(out16 + outIdx + 4u) = half4(half(w[4]), half(w[5]), half(w[6]), half(w[7]));
-    } else {
-        *(device float4*)(out + outIdx)      = float4(w[0], w[1], w[2], w[3]);
-        *(device float4*)(out + outIdx + 4u) = float4(w[4], w[5], w[6], w[7]);
-    }
 }
 
 DEFINE_ATTN_SPARSE_GATED_NAX_KERNEL(qwg_attn_sparse_gated_nax_f32, 0u)

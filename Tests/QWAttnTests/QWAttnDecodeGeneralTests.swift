@@ -21,7 +21,7 @@ final class QWAttnDecodeGeneralTests: XCTestCase {
 
     // ── data helpers ───────────────────────────────────────────────────────
 
-    static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
     static func h16(_ v: Float) -> UInt16 { Float16(v).bitPattern }
 
     /// A deterministic value in [-1, 1] — the oracle's data, exactly f16.
@@ -200,19 +200,7 @@ final class QWAttnDecodeGeneralTests: XCTestCase {
     /// The cache + the partials scratch for a sequence up to `tokensCeiling`.
     static func makeEnv(hal: QWHal, geometry: QWModelGeometry, layers: [Int],
                         tokensCeiling: Int) throws -> (QWKVCache, QWArena, QWMRegion) {
-        let pageBytes = QWKVCache.pageBytes(mode: .f16, geometry: geometry)
-        let needPages = (tokensCeiling + 255) / 256
-        let poolBytes = pageBytes * needPages * 2
-        let tables = QWKVCache.tableSlotBytes * 2 * layers.count * QWKVCache.maxSeqs
-        let pBytes = QWAttnDecode.decodePartialsBytes(geometry: geometry)
-        let arena = try QWArena(hal: hal, weights: 0, activations: 0,
-                                kv: poolBytes * layers.count + tables, gdnStates: pBytes)
-        let cache = try QWKVCache(hal: hal, arena: arena, layers: layers, mode: .f16,
-                                  geometry: geometry)
-        let g = arena.gdnRegion()
-        let off = try g.allocate(bytes: pBytes)
-        let region = QWMRegion(buffer: g.region.buffer, base: g.region.base + off, length: pBytes)
-        return (cache, arena, region)
+        try AttnTestFixtures.makeDecodeEnv(hal: hal, geometry: geometry, layers: layers, tokensCeiling: tokensCeiling)
     }
 
     /// The partials row of one (head, split): [O headDim][m][l].

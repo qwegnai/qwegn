@@ -22,6 +22,12 @@ final class QWSettingsCoherenceTests: XCTestCase {
     private let menuBarDirectory = "Sources/Apps/QWMenuBar"
     private let serverDirectory = "Sources/Apps/QWServer"
 
+    private func readTelemetrySources() throws -> String {
+        let base = try MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let proc = (try? MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable+Process.swift")) ?? ""
+        return proc.isEmpty ? base : (base + "\n" + proc)
+    }
+
     // MARK: - 1. The setting the app never showed
 
     func testKeepServerRunningAfterQuitIsASettingWithAnEffect() {
@@ -59,7 +65,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
     // MARK: - 2. Restart means one thing
 
     func testTheProcessRestartHasItsOwnName() throws {
-        let source = try MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let source = try readTelemetrySources()
         let body = try XCTUnwrap(MenuBarRendererParityTests.body(of: "restartServerProcess", in: source))
         XCTAssertTrue(body.contains("stopEngineAsync"))
         XCTAssertTrue(body.contains("startEngine"))
@@ -193,7 +199,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
     }
 
     func testTheAppArmsTheWatchdogFromTheSetting() throws {
-        let source = try MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let source = try readTelemetrySources()
         XCTAssertTrue(source.contains("QWServerLifecycleRules.parentPidArguments"))
         XCTAssertFalse(source.contains("\"--parent-pid\""),
                        "the app must not hard-code the watchdog argument")
@@ -213,7 +219,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
     }
 
     func testTheAppAsksTheServerBeforeCallingItGone() throws {
-        let source = try MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let source = try readTelemetrySources()
         let body = try XCTUnwrap(MenuBarRendererParityTests.body(of: "applyUnreachableState", in: source))
         XCTAssertTrue(body.contains("QWServerLifecycleRules.liveness"))
         XCTAssertTrue(body.contains("serverProcessIsAlive"))
@@ -231,7 +237,7 @@ final class QWSettingsCoherenceTests: XCTestCase {
     }
 
     func testTheAppRereadsTheSettingsAfterASave() throws {
-        let source = try MenuBarRendererParityTests.read("\(menuBarDirectory)/TelemetryObservable.swift")
+        let source = try readTelemetrySources()
         let body = try XCTUnwrap(MenuBarRendererParityTests.body(of: "saveSettings", in: source))
         XCTAssertTrue(body.contains("loadSettings()"),
                       "the settings are read back from the file, not from a launch-time copy")

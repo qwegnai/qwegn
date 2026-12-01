@@ -4,6 +4,7 @@
 
 import Darwin
 import Foundation
+import SystemConfiguration
 
 /// Canonical paths, identifiers, and safety invariants for the SMC helper daemon.
 public enum QWSMCHelperConstants {
@@ -266,6 +267,16 @@ public final class QWSMCHelperServer: @unchecked Sendable {
         }
     }
 
+    private static func currentConsoleUserUID() -> uid_t? {
+        var uid: uid_t = 0
+        guard let user = SCDynamicStoreCopyConsoleUser(nil, &uid, nil) as String?,
+              !user.isEmpty,
+              user != "loginwindow" else {
+            return nil
+        }
+        return uid
+    }
+
     /// Verifies Unix socket peer UID via `LOCAL_PEERCRED`.
     public static func isPeerAuthorized(fd: Int32, allowedUIDs: Set<uid_t>? = nil) -> Bool {
         var cred = xucred()
@@ -277,7 +288,8 @@ public final class QWSMCHelperServer: @unchecked Sendable {
         if let allowedUIDs {
             return cred.cr_uid == 0 || allowedUIDs.contains(cred.cr_uid)
         }
-        return cred.cr_uid == 0 || cred.cr_uid == Darwin.geteuid() || (cred.cr_uid >= 500 && cred.cr_uid < 65534)
+        return cred.cr_uid == 0 || cred.cr_uid == Darwin.geteuid()
+            || (currentConsoleUserUID().map { cred.cr_uid == $0 } ?? false)
     }
 
     /// Binds and starts listening on `socketPath`; safe to call before spawning `serve`.
@@ -311,9 +323,13 @@ public final class QWSMCHelperServer: @unchecked Sendable {
             }
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, len) }
-        }
+        let bindRes: Int32 = {
+            let prevMask = Darwin.umask(0o117)
+            defer { _ = Darwin.umask(prevMask) }
+            return withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, len) }
+            }
+        }()
         guard bindRes == 0 else {
             let err = errno
             Darwin.close(fd)
@@ -373,7 +389,7 @@ public final class QWSMCHelperServer: @unchecked Sendable {
         defer { Darwin.close(clientFD) }
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        var tv = timeval(tv_sec: 0, tv_usec: 250_000)
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -383,7 +399,14 @@ public final class QWSMCHelperServer: @unchecked Sendable {
         }
         var buf = [UInt8](repeating: 0, count: 256)
         var req = Data()
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + 250_000_000
         while req.count < 256 {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs { break }
+            let remainingMs = max(1, Int32((deadlineNs - nowNs + 999_999) / 1_000_000))
+            var pfd = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, remainingMs)
+            if ready <= 0 || (pfd.revents & Int16(POLLIN)) == 0 { break }
             let n = buf.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.read(clientFD, base, raw.count)

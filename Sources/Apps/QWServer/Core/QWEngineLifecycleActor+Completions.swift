@@ -258,10 +258,10 @@ extension QWEngineLifecycleActor {
         let vocab = loaded.descriptor.vocab
         let specialTokens = tok.resolveSpecialTokens(fallback: loaded.descriptor.specialTokens)
 
-        QWConcurrentBatchTracker.beginPreparing()
+        QWBatchAdmissionCounter.beginPreparing()
         var preparingActive = true
         defer {
-            if preparingActive { QWConcurrentBatchTracker.endPreparing() }
+            if preparingActive { QWBatchAdmissionCounter.endPreparing() }
         }
 
         let prompts = try Self.resolveCompletionPrompts(
@@ -292,8 +292,8 @@ extension QWEngineLifecycleActor {
             tracksPreparation: Bool
         ) async throws -> CompletionExecutionChoice {
             var localPreparing = tracksPreparation
-            if tracksPreparation { QWConcurrentBatchTracker.beginPreparing() }
-            defer { if localPreparing { QWConcurrentBatchTracker.endPreparing() } }
+            if tracksPreparation { QWBatchAdmissionCounter.beginPreparing() }
+            defer { if localPreparing { QWBatchAdmissionCounter.endPreparing() } }
 
             let promptTokens = promptItem.tokens
             let maxNew = requestedMaxNew == 0
@@ -327,7 +327,7 @@ extension QWEngineLifecycleActor {
             if maxNew == 0 {
                 if localPreparing {
                     localPreparing = false
-                    QWConcurrentBatchTracker.endPreparing()
+                    QWBatchAdmissionCounter.endPreparing()
                 }
                 let lpOut = echo && collectLP ? Self.buildCompletionLogprobs(entries: promptLPEntries, startOffset: 0) : nil
                 let fullText = echo ? promptItem.echoText : ""
@@ -374,7 +374,7 @@ extension QWEngineLifecycleActor {
 
             if localPreparing {
                 localPreparing = false
-                QWConcurrentBatchTracker.endPreparing()
+                QWBatchAdmissionCounter.endPreparing()
             }
             let metrics = try await withCheckedThrowingContinuation { cont in
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -422,7 +422,7 @@ extension QWEngineLifecycleActor {
 
         if prompts.count > 1 && !echo && requestedMaxNew > 0 {
             preparingActive = false
-            QWConcurrentBatchTracker.endPreparing()
+            QWBatchAdmissionCounter.endPreparing()
             var byIdx = [CompletionExecutionChoice?](repeating: nil, count: prompts.count)
             try await withThrowingTaskGroup(of: CompletionExecutionChoice.self) { group in
                 for (choiceIdx, promptItem) in prompts.enumerated() {
@@ -445,7 +445,7 @@ extension QWEngineLifecycleActor {
                 let tracksLocal = !preparingActive
                 if choiceIdx == 0 && preparingActive {
                     preparingActive = false
-                    QWConcurrentBatchTracker.endPreparing()
+                    QWBatchAdmissionCounter.endPreparing()
                 }
                 let c = try await runPrompt(
                     choiceIdx: choiceIdx,

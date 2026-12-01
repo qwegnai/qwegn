@@ -1,0 +1,17 @@
+// qwgdn_decode_types.metalh — Shared batch descriptor structs for GDN decode kernels.
+#pragma once
+#include <metal_stdlib>
+using namespace metal;
+
+struct QWGDNBatchPtrTable8 {
+    ulong addrs[8];
+};
+
+struct QWGDNBatchStrides {
+    uint yStride;
+    uint betasStride;
+    uint glogStride;
+    uint zStride;
+    uint oStride;
+    uint oRawStride;
+};

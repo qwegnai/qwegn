@@ -81,72 +81,6 @@ final class QWKVCacheTests: XCTestCase {
         return (cache, arena)
     }
 
-    func testPrivatePrefixSurvivesDonorFinishAndTwoIndependentAdopters() throws {
-        let (cache, arena) = try makeCache(tokensCeiling: 1024)
-        let free = cache.freePageCount
-        for count in [0, 1, 255, 256, 257] {
-            let donor = try cache.allocate(promptTokens: max(1, count))
-            let original = Self.kvSlice(from: 0, count: count)
-            for layer in Self.layers {
-                for kind in QWKVKind.allCases {
-                    try cache.append(donor, positions: 0..<count, layer: layer, kind: kind, src: original)
-                }
-            }
-            let cost = count * cache.f16RowBytes * Self.layers.count * 2
-            if cost > 0 {
-                XCTAssertThrowsError(try cache.capturePrivatePrefix(donor, maxBytes: cost - 1))
-            }
-            let prefix = try cache.capturePrivatePrefix(donor, maxBytes: cost)
-            XCTAssertEqual(prefix.memoryBytes, cost)
-            XCTAssertEqual(prefix.tokenCount, count)
-            cache.finish(donor)
-            XCTAssertEqual(cache.freePageCount, free, "immutable bytes must not pin donor pages")
-            let first = try cache.allocate(promptTokens: count + 1)
-            let second = try cache.allocate(promptTokens: count + 1)
-            try cache.adoptPrivatePrefix(prefix, into: first)
-            try cache.adoptPrivatePrefix(prefix, into: second)
-            for layer in Self.layers {
-                for kind in QWKVKind.allCases {
-                    XCTAssertEqual(readKV(cache: cache, h: first, layer: layer, kind: kind, tokens: count), original)
-                    XCTAssertEqual(readKV(cache: cache, h: second, layer: layer, kind: kind, tokens: count), original)
-                    XCTAssertTrue(Set(cache.pageIDs(first, layer: layer, kind: kind))
-                        .isDisjoint(with: cache.pageIDs(second, layer: layer, kind: kind)))
-                    try cache.append(first, positions: count..<(count + 1), layer: layer, kind: kind,
-                                     src: Self.kvSlice(from: 999, count: 1))
-                    XCTAssertEqual(readKV(cache: cache, h: second, layer: layer, kind: kind, tokens: count), original)
-                }
-            }
-            cache.finish(first); cache.finish(second)
-            XCTAssertEqual(cache.freePageCount, free)
-        }
-        _ = arena
-    }
-
-    func testPrivatePrefixRejectsForeignNonemptyAndShortDestinations() throws {
-        let (cache, arena) = try makeCache(tokensCeiling: 1024)
-        let donor = try cache.allocate(promptTokens: 257)
-        cache.markWritten(donor, upTo: 257)
-        let prefix = try cache.capturePrivatePrefix(donor, maxBytes: 8 << 20)
-        cache.finish(donor)
-        let short = try cache.allocate(promptTokens: 1)
-        XCTAssertThrowsError(try cache.adoptPrivatePrefix(prefix, into: short))
-        XCTAssertEqual(cache.written(short), 0)
-        try cache.grow(short, to: 257)
-        cache.markWritten(short, upTo: 1)
-        XCTAssertThrowsError(try cache.adoptPrivatePrefix(prefix, into: short))
-        XCTAssertEqual(cache.written(short), 1)
-        cache.finish(short)
-        XCTAssertThrowsError(try cache.adoptPrivatePrefix(prefix, into: short))
-        XCTAssertThrowsError(try cache.capturePrivatePrefix(short, maxBytes: 8 << 20))
-        let (foreign, foreignArena) = try makeCache(tokensCeiling: 1024)
-        let other = try foreign.allocate(promptTokens: 257)
-        XCTAssertThrowsError(try foreign.adoptPrivatePrefix(prefix, into: other))
-        XCTAssertThrowsError(try foreign.capturePrivatePrefix(donor, maxBytes: 8 << 20))
-        XCTAssertEqual(foreign.written(other), 0)
-        foreign.finish(other)
-        _ = arena; _ = foreignArena
-    }
-
     func testSharedPrefixTwoAdoptersCowAndFinishedDonorBoundaries() throws {
         let (cache, arena) = try makeCache(tokensCeiling: 1024)
         let total = cache.totalPages
@@ -659,10 +593,10 @@ final class QWKVCacheTests: XCTestCase {
         XCTAssertEqual(nonzero, 0, "finish must zero the whole device slot (stale-binding law)")
     }
 
-    /// Verifies that zero-copy shared prefix caching, COW page splitting, private
-    /// prefix capture/adoption, and plane serialization work seamlessly across
-    /// all KV quantization modes (f16, q8, q4) with zero memory/page leaks.
-    func testSharedAndPrivatePrefixAcrossAllKVModes() throws {
+    /// Verifies that zero-copy shared prefix caching, COW page splitting, and
+    /// plane export work seamlessly across all KV quantization modes (f16, q8, q4)
+    /// with zero memory/page leaks.
+    func testSharedPrefixAcrossAllKVModes() throws {
         for mode in QWKVMode.allCases {
             let (cache, _) = try makeCache(tokensCeiling: 2048, mode: mode)
             let total = cache.totalPages
@@ -709,29 +643,14 @@ final class QWKVCacheTests: XCTestCase {
                 }
             }
 
-            // 4. Capture & Adopt Private Prefix
-            let privateCost = cache.serializedPlaneBytes(tokenCount: count) * Self.layers.count * 2
-            let privatePrefix = try cache.capturePrivatePrefix(donor, maxBytes: privateCost)
-            XCTAssertEqual(privatePrefix.mode, mode)
-            XCTAssertEqual(privatePrefix.tokenCount, count)
-            XCTAssertEqual(privatePrefix.memoryBytes, privateCost)
-
-            let privateAdopter = try cache.allocate(promptTokens: count)
-            try cache.adoptPrivatePrefix(privatePrefix, into: privateAdopter)
-            XCTAssertEqual(cache.written(privateAdopter), count)
-
-            // 5. Export shared prefix planes and reconstruct private prefix
+            // 4. Export shared prefix planes
             let exportedPlanes = cache.exportSharedPrefixPlanes(shared)
             XCTAssertEqual(exportedPlanes.count, Self.layers.count * 2)
-            let reconstructed = cache.makePrivatePrefix(tokenCount: count, planes: exportedPlanes)
-            XCTAssertEqual(reconstructed.mode, mode)
-            XCTAssertEqual(reconstructed.tokenCount, count)
 
-            // 6. Cleanup and verify page leaks = 0
+            // 5. Cleanup and verify page leaks = 0
             cache.finish(donor)
             cache.finish(adopter1)
             cache.finish(adopter2)
-            cache.finish(privateAdopter)
             cache.releaseSharedPrefix(shared)
             XCTAssertEqual(cache.freePageCount, total, "mode \(mode) must return all pages with 0 leak")
         }

@@ -174,16 +174,18 @@ extension QWEngineDriver: QWSessionInferenceEngine {
 
     func runStandardGeneration(
         request: QWGenerationRequest,
-        onToken: ((Int) -> Bool)?
+        onToken: ((Int) -> Bool)?,
+        onStopToken: ((Int) -> Void)? = nil
     ) throws -> QWGenerationResult {
         try withDriverGenerateLock {
-            try generateLocked(request: request, onToken: onToken)
+            try generateLocked(request: request, onToken: onToken, onStopToken: onStopToken)
         }
     }
 
     private func generateLocked(
         request: QWGenerationRequest,
-        onToken: ((Int) -> Bool)?
+        onToken: ((Int) -> Bool)?,
+        onStopToken: ((Int) -> Void)? = nil
     ) throws -> QWGenerationResult {
         // The records this generation reports must be its own: a record
         // left by an earlier turn is not this turn's measurement.
@@ -283,7 +285,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
                     maxNew: request.maxNew,
                     stopIds: request.stopIDs,
                     onToken: effectiveOnToken,
-                    onStopToken: { stoppedToken = $0 }
+                    onStopToken: { stoppedToken = $0; onStopToken?($0) }
                 )
                 : try generate(
                     session: session,
@@ -312,7 +314,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
                 stopIds: request.stopIDs,
                 speculative: useSpeculative,
                 onToken: effectiveOnToken,
-                onStopToken: { stoppedToken = $0 }
+                onStopToken: { stoppedToken = $0; onStopToken?($0) }
             )
         }
 
@@ -337,6 +339,10 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         } else if useSpeculative {
             specSummary = String(format: "mtp=%d/%d", mtpDraftAccepted, mtpDraftProposals)
         }
+        let resolvedStopToken = stoppedToken ?? lastStopToken
+        if stoppedToken == nil, let resolvedStopToken {
+            onStopToken?(resolvedStopToken)
+        }
         return QWGenerationResult(
             tokens: tokens,
             stepMs: stepMs,
@@ -345,7 +351,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             firstTokenSeconds: stats?.firstTokenSec ?? experimental?.prefillSec,
             decodeSeconds: stats?.decodeSec ?? experimental?.decodeSec,
             prefillGPUSeconds: gpuSeconds > 0 ? gpuSeconds : nil,
-            stopTokenID: stoppedToken ?? lastStopToken,
+            stopTokenID: resolvedStopToken,
             cache: cache,
             speculativeSummary: specSummary,
             tokenLogprobs: collectedLogprobs

@@ -252,4 +252,93 @@ final class QWGemmM2M3UltraTests: XCTestCase {
         XCTAssertEqual(memcmp(b1B.contents(), b2B.contents(), vHeads * 4), 0)
         XCTAssertEqual(memcmp(g1B.contents(), g2B.contents(), vHeads * 4), 0)
     }
+
+    func testAqAndShvqGdnInProjRows2MatchesRows4BitExact() throws {
+        let geom = QWModelGeometry.qwen38_27b
+        let hal = try makeHal(basis: .rotated, geometry: geom)
+        let nTotal = geom.gdnTotalN, k = 128, vHeads = geom.gdnVHeads
+        let (_, xTV) = try makeBuf(hal, (0..<k).map { Float16(sin(Double($0) * 0.13) * 0.25) })
+        let (_, aLogTV) = try makeBuf(hal, [Float](repeating: -0.5, count: vHeads))
+        let (_, dtBiasTV) = try makeBuf(hal, [Float](repeating: 0.1, count: vHeads))
+
+        let cases: [(kernel: String, data: Data)] = [
+            ("qwg_gemv_aq4_g32_dx_h16_gdn_inproj_t4", makeHQ4Data(rows: nTotal, k: k)),
+            ("qwg_gemv_shvq4_g32_dx_h16_gdn_inproj_t4", makeSHVQData(bits: 4, group: 32, rows: nTotal, k: k)),
+        ]
+        for entry in cases {
+            let wTV = try weightTensor(hal, entry.data)
+            let (y4B, y4T) = try makeBuf(hal, [Float16](repeating: 0, count: nTotal))
+            let (y2B, y2T) = try makeBuf(hal, [Float16](repeating: 0, count: nTotal))
+            let (b4B, b4T) = try makeBuf(hal, [Float](repeating: 0, count: vHeads))
+            let (b2B, b2T) = try makeBuf(hal, [Float](repeating: 0, count: vHeads))
+            let (g4B, g4T) = try makeBuf(hal, [Float](repeating: 0, count: vHeads))
+            let (g2B, g2T) = try makeBuf(hal, [Float](repeating: 0, count: vHeads))
+            let pso = try hal.pipeline(entry.kernel, aqSingleRow: true)
+            let (cb, enc) = try XCTUnwrap(hal.begin())
+            enc.setComputePipelineState(pso)
+            enc.bindTensors(wTV, xTV, startIndex: 0)
+            y4T.bind(enc, index: 3); enc.setUInt32s(nTotal | 0x4000_0000, k, startIndex: 4); y4T.bind(enc, index: 8)
+            enc.bindTensors(aLogTV, dtBiasTV, b4T, g4T, startIndex: 9)
+            enc.dispatchThreadgroups(MTLSize(width: (nTotal + 15) / 16, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            y2T.bind(enc, index: 3); enc.setUInt32s(nTotal | 0x8000_0000, k, startIndex: 4); y2T.bind(enc, index: 8)
+            enc.bindTensors(aLogTV, dtBiasTV, b2T, g2T, startIndex: 9)
+            enc.dispatchThreadgroups(MTLSize(width: (nTotal + 7) / 8, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            hal.end(cb, enc); cb.waitUntilCompleted()
+            XCTAssertNil(cb.error, entry.kernel)
+            XCTAssertEqual(memcmp(y4B.contents(), y2B.contents(), nTotal * 2), 0, "\(entry.kernel) y16 rows2 vs rows4")
+            XCTAssertEqual(memcmp(b4B.contents(), b2B.contents(), vHeads * 4), 0, "\(entry.kernel) betas rows2 vs rows4")
+            XCTAssertEqual(memcmp(g4B.contents(), g2B.contents(), vHeads * 4), 0, "\(entry.kernel) glog rows2 vs rows4")
+        }
+    }
+
+    func testSelectDenseNAXBmAcrossM5Family() {
+        let m5Base10 = makeCaps(gpuCores: 10, apple9: true, apple10: true)
+        let m5Pro20 = makeCaps(gpuCores: 20, apple9: true, apple10: true)
+        let m5Max40 = makeCaps(gpuCores: 40, apple9: true, apple10: true)
+        let m5Ultra80 = makeCaps(gpuCores: 80, apple9: true, apple10: true)
+
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 16, nTiles: 32, caps: m5Max40), 16)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 32, nTiles: 32, caps: m5Max40), 32)
+        // Saturated grid keeps BM=64 across M5..M5 Ultra.
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 32, caps: m5Base10), 64)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 32, caps: m5Pro20), 64)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 128, nTiles: 40, caps: m5Max40), 64)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 128, nTiles: 40, caps: m5Ultra80), 64)
+        // Narrow N / moderate M underfilling 40c Max or 80c Ultra drops BM=64 -> BM=32 for 2x grid occupancy.
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 32, caps: m5Max40), 32)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 64, caps: m5Ultra80), 32)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 128, nTiles: 32, caps: m5Ultra80), 32)
+    }
+
+    func testDenseNAXBM32MultiRowParity() throws {
+        let hal = try makeHal(basis: .rotated)
+        let rows = 64, n = 128, k = 128
+        let xVals = (0..<(rows * k)).map { Float16(sin(Double($0) * 0.03) * 0.25) }
+        let (_, xTV) = try makeBuf(hal, xVals)
+        let wTV = try weightTensor(hal, makeHQ4Data(rows: n, k: k))
+        let (y64B, y64T) = try makeBuf(hal, [Float16](repeating: 0, count: rows * n))
+        let (y32B, y32T) = try makeBuf(hal, [Float16](repeating: 0, count: rows * n))
+        let pso = try hal.pipeline(hal.caps.isMetal4TensorCapable ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg")
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(wTV, xTV, y64T, y64T, startIndex: 0)
+        enc.setUInt32s(n, k, startIndex: 5)
+        enc.setUInt32s(k, n, startIndex: 9)
+        enc.setUInt32s(rows, startIndex: 4)
+        enc.dispatchThreadgroups(MTLSize(width: n / 64, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.bindTensors(wTV, xTV, y32T, y32T, startIndex: 0)
+        enc.setUInt32s(rows | 0x4000_0000, startIndex: 4)
+        enc.dispatchThreadgroups(MTLSize(width: n / 64, height: rows / 32, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        hal.end(cb, enc); cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let p64 = y64B.contents().bindMemory(to: Float16.self, capacity: rows * n)
+        let p32 = y32B.contents().bindMemory(to: Float16.self, capacity: rows * n)
+        var maxDiff: Float = 0
+        for idx in 0..<(rows * n) { maxDiff = max(maxDiff, abs(Float(p64[idx]) - Float(p32[idx]))) }
+        XCTAssertLessThan(maxDiff, 1e-2)
+    }
 }

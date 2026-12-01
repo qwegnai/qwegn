@@ -71,29 +71,9 @@ final class QWInkling2WavefrontBatchTests: XCTestCase {
     }
 
     private static func makeIncumbentHQ4Data(n: Int, k: Int, seedInit: UInt32, scale: Float) -> Data {
-        let groups = k / 32
-        var seed = seedInit
-        var out = Data(count: n * groups * 20)
-        out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for r in 0..<n {
-                for g in 0..<groups {
-                    let base = (r * groups + g) * 20
-                    let scVal = Float(Float16(scale * (1.0 + 0.1 * Float((r + g) % 5))))
-                    let sc = Float16(scVal).bitPattern
-                    let bi = Float16(-1031.5 * scVal).bitPattern
-                    ptr[base] = UInt8(sc & 0xFF)
-                    ptr[base + 1] = UInt8(sc >> 8)
-                    ptr[base + 2] = UInt8(bi & 0xFF)
-                    ptr[base + 3] = UInt8(bi >> 8)
-                    for i in 0..<16 {
-                        seed = seed &* 1664525 &+ 1013904223
-                        ptr[base + 4 + i] = UInt8((seed >> 24) & 0xFF)
-                    }
-                }
-            }
-        }
-        return out
+        SyntheticPackFixtures.makeIncumbentHQ4Data(
+            n: n, k: k, seedInit: seedInit, scale: scale, scaleStep: 0.1, byteShift: 24
+        )
     }
 
     private static func writeQWP1(
@@ -101,52 +81,19 @@ final class QWInkling2WavefrontBatchTests: XCTestCase {
         provenance: [String: Any],
         planes: [(String, PlaneSpec)]
     ) throws {
-        var file = Data("QWP1".utf8) + Data(repeating: 0, count: 60)
-        var entries: [String: [String: Any]] = [:]
-        func padTo(_ align: Int) {
-            let rem = file.count % align
-            if rem != 0 { file.append(Data(repeating: 0, count: align - rem)) }
-        }
-        for (name, spec) in planes {
+        let converted: [(String, SyntheticPackFixtures.PlaneSpec)] = planes.map { name, spec in
             switch spec {
-            case .bf16(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 2)
-                for bf in QWInk2TestRef.bf16Array(vals) {
-                    var le = bf.littleEndian
-                    withUnsafeBytes(of: &le) { (buf: UnsafeRawBufferPointer) in raw.append(contentsOf: buf) }
-                }
-                file.append(raw)
-                entries[name] = ["shape": shape, "kind": "bf16", "raw_off": off]
-            case .f32(let shape, let vals):
-                padTo(256)
-                let off = file.count
-                var raw = Data(capacity: vals.count * 4)
-                for val in vals {
-                    var le = val.bitPattern.littleEndian
-                    withUnsafeBytes(of: &le) { (buf: UnsafeRawBufferPointer) in raw.append(contentsOf: buf) }
-                }
-                file.append(raw)
-                entries[name] = ["shape": shape, "kind": "f32", "raw_off": off]
+            case .bf16(let shape, let vals): return (name, .bf16(shape: shape, values: vals))
+            case .f32(let shape, let vals): return (name, .f32(shape: shape, values: vals))
             case .hq4(let shape, let n, let k, let seed, let scale, let experts, let eHq4):
-                padTo(16_384)
-                let off = file.count
-                file.append(makeIncumbentHQ4Data(n: n, k: k, seedInit: seed, scale: scale))
-                var meta: [String: Any] = ["shape": shape, "hq4_off": off]
-                if let experts { meta["experts"] = experts }
-                if let eHq4 { meta["e_hq4"] = eHq4 }
-                entries[name] = meta
+                return (name, .hq4(shape: shape, n: n, k: k, seed: seed, scale: scale,
+                                   experts: experts, eHq4: eHq4))
             }
         }
-        let hdrData = try JSONSerialization.data(
-            withJSONObject: ["version": 2, "provenance": provenance, "tensors": entries],
-            options: [.sortedKeys]
+        try SyntheticPackFixtures.writeQWP1(
+            at: rootDir, version: 2, provenance: provenance, planes: converted,
+            scaleStep: 0.1, byteShift: 24, padAfterPlane: false
         )
-        var hdrLen = UInt64(hdrData.count).littleEndian
-        withUnsafeBytes(of: &hdrLen) { (buf: UnsafeRawBufferPointer) in file.replaceSubrange(4..<12, with: buf) }
-        file.append(hdrData)
-        try file.write(to: rootDir.appendingPathComponent("model.qwp"))
     }
 
     private func buildSyntheticInkling2Pack(at rootDir: URL, maxPos: Int = 2048) throws {
@@ -333,14 +280,14 @@ final class QWInkling2WavefrontBatchTests: XCTestCase {
 
         for i in 0..<count {
             let req = requests[i]
-            QWBatchAdmissionTracker.beginPreparing()
+            QWBatchAdmissionCounter.beginPreparing()
             workGroup.enter()
             queue.async {
                 readySem.signal()
                 goGroup.wait()
                 let outcome: Result<QWGenerationResult, any Error>
                 do {
-                    QWBatchAdmissionTracker.endPreparing()
+                    QWBatchAdmissionCounter.endPreparing()
                     outcome = .success(try scheduler.generate(request: req, onToken: nil))
                 } catch {
                     outcome = .failure(error)

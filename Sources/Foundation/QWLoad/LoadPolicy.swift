@@ -14,10 +14,6 @@ public struct LoadPolicy: Sendable {
     /// Preserve BF16/HQ8 precision on safetensors decision packs <= 8B parameters (`ADR-009`).
     public var preserveBF16DecisionWeights: Bool
 
-    public var preferredSafetensorsPrecision: String {
-        preserveBF16DecisionWeights ? "bf16" : "hq4_g32"
-    }
-
     public init(descriptor: QWModelDescriptor,
                 env: [String: String] = ProcessInfo.processInfo.environment) {
         directIO = env["QW_PLANE_BUFFERED"] != "1"

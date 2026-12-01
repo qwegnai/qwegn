@@ -480,7 +480,7 @@ final class QWErnie55HybridE2ETests: XCTestCase {
                        "Repetitive prompt ECHO PLD + commit pair seeding must be bit-exact with greedy baseline")
     }
 
-    func testPrivatePrefixRollbackAndStandaloneQWCacheBitExactParity() throws {
+    func testSharedPrefixRollbackAndStandaloneQWCacheBitExactParity() throws {
         try XCTSkipUnless(QWDeviceCaps.current?.isMetal4TensorCapable == true,
                           "ERNIE-5.5 hybrid driver E2E requires bare-metal Apple Silicon GPU")
         let rootDir = FileManager.default.temporaryDirectory
@@ -502,7 +502,7 @@ final class QWErnie55HybridE2ETests: XCTestCase {
         let s = try driver.makeSession(promptTokens: fullPrompt.count)
         let firstTok = try driver.prefill(s, tokens: fullPrompt)
         let inPlaceSnap = try driver.snapshotSession(s)
-        let privatePrefix = try driver.capturePrivatePrefix(s, maxBytes: 64 << 20)
+        let sharedPrefix = try driver.captureSharedPrefix(s, maxBytes: 64 << 20)
         _ = try driver.decodeStep(s, token: firstTok)
         _ = try driver.decodeStep(s, token: 5)
         try driver.rollbackSession(s, to: inPlaceSnap)
@@ -516,10 +516,9 @@ final class QWErnie55HybridE2ETests: XCTestCase {
         XCTAssertEqual(rolledBack, expected,
                        "In-place session rollback over HCA + MLA-DSA q4 state must match fresh greedy decode")
 
-        // 1b. Private prefix adoption into a fresh session
-        let s2 = try driver.makeSession(promptTokens: fullPrompt.count)
+        // 1b. Shared prefix adoption into a fresh session
+        let s2 = try driver.makeSession(adopting: sharedPrefix, promptTokens: fullPrompt.count)
         defer { driver.finishSession(s2) }
-        try driver.adoptPrivatePrefix(privatePrefix, into: s2)
         var adoptedOut = [firstTok]
         var cur2 = firstTok
         for _ in 1..<maxNew {
@@ -527,7 +526,7 @@ final class QWErnie55HybridE2ETests: XCTestCase {
             adoptedOut.append(cur2)
         }
         XCTAssertEqual(adoptedOut, expected,
-                       "Private prefix adoption over HCA + MLA-DSA q4 state must match fresh greedy decode")
+                       "Shared prefix adoption over HCA + MLA-DSA q4 state must match fresh greedy decode")
 
         // 2a. Standalone `.qwcache` non-boundary open HCA block (`14 + 2`, 2 open compressor slots) vs explicit 2-chunk prefill
         let sTwoChunk = try driver.makeSession(promptTokens: fullPrompt.count)
@@ -616,7 +615,7 @@ final class QWErnie55HybridE2ETests: XCTestCase {
         }
         let box = Box()
         let group = DispatchGroup()
-        QWBatchAdmissionTracker.beginPreparing()
+        QWBatchAdmissionCounter.beginPreparing()
         for idx in 0..<prompts.count {
             group.enter()
             DispatchQueue.global().async {
@@ -627,7 +626,7 @@ final class QWErnie55HybridE2ETests: XCTestCase {
             }
         }
         usleep(2000)
-        QWBatchAdmissionTracker.endPreparing()
+        QWBatchAdmissionCounter.endPreparing()
         group.wait()
 
         for idx in 0..<prompts.count {

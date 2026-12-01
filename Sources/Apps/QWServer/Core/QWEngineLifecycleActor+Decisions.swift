@@ -260,10 +260,6 @@ extension QWEngineLifecycleActor {
         decisionStatusBox.isLoaded()
     }
 
-    nonisolated public func residencyLeases() -> [QWResidencyLease] {
-        residencyPool.currentLeases()
-    }
-
     /// Hot-loads a decision sidecar alongside the primary model after UMA admission checks.
     @discardableResult
     public func loadDecisionSidecar(

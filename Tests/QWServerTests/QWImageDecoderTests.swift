@@ -13,35 +13,6 @@ private extension QWImageDecoder {
     }
 }
 
-private final class MockOnDemandVisionBackend: QWVisionBackend, @unchecked Sendable {
-    let outDim: Int
-    var isLoaded: Bool = false
-    var loadTransitions: Int = 0
-    var unloadTransitions: Int = 0
-
-    init(outDim: Int = 16) {
-        self.outDim = outDim
-    }
-
-    func prepareForPrompt(hasImages: Bool) throws {
-        if hasImages {
-            if !isLoaded {
-                isLoaded = true
-                loadTransitions += 1
-            }
-        } else if isLoaded {
-            isLoaded = false
-            unloadTransitions += 1
-        }
-    }
-
-    func encode(patches: [Float], grid: QWVisionGridPlan,
-                bins: QWVisionRef.InterpBins, posIds: [Int32]) async throws -> [Float] {
-        try prepareForPrompt(hasImages: true)
-        return [Float](repeating: 0.25, count: grid.nToken * outDim)
-    }
-}
-
 final class QWImageDecoderTests: XCTestCase {
     private func makeRedPngDataUri(width: Int = 4, height: Int = 4) -> String {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -91,7 +62,7 @@ final class QWImageDecoderTests: XCTestCase {
         XCTAssertEqual(resized.image.height % 32, 0)
         XCTAssertEqual(resized.image.rgb.count, resized.image.width * resized.image.height * 3)
 
-        let backend = MockOnDemandVisionBackend()
+        let backend = StubVisionBackend()
         XCTAssertFalse(backend.isLoaded)
 
         // Prompt with an image -> loads vision on demand and expands <|image_pad|> (248056)
@@ -267,7 +238,7 @@ final class QWImageDecoderTests: XCTestCase {
     func testEncodedImageLRUCacheSkipsRepeatEncodeAndVisionReload() async throws {
         QWImageDecoder.clearEncodedImageCache()
         let dataUri = makeRedPngDataUri(width: 32, height: 32)
-        let backend = MockOnDemandVisionBackend()
+        let backend = StubVisionBackend()
         let promptWithPad = [10, 248056, 20]
 
         var firstEncodeMs: Double = -1
@@ -436,5 +407,36 @@ final class QWImageDecoderTests: XCTestCase {
         }
         try fileData.write(to: tmp.appendingPathComponent("model.safetensors"))
         return try QWVisionWeights(dir: tmp.path)
+    }
+
+    func testPinnedHTTPResponseParserRejectsMalformedHeaderLinesAndSplits() throws {
+        var colonless = QWPinnedHTTPResponseParser(maxBytes: 1024)
+        XCTAssertThrowsError(try colonless.feed(Data("HTTP/1.1 200 OK\r\nColonlessHeader\r\n\r\n".utf8)))
+
+        var emptyName = QWPinnedHTTPResponseParser(maxBytes: 1024)
+        XCTAssertThrowsError(try emptyName.feed(Data("HTTP/1.1 200 OK\r\n: value\r\n\r\n".utf8)))
+
+        var spaceName = QWPinnedHTTPResponseParser(maxBytes: 1024)
+        XCTAssertThrowsError(try spaceName.feed(Data("HTTP/1.1 200 OK\r\nBad Name: value\r\n\r\n".utf8)))
+
+        var splitParser = QWPinnedHTTPResponseParser(maxBytes: 1024)
+        XCTAssertNil(try splitParser.feed(Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".utf8)))
+        let body = try splitParser.feed(Data("\r\nOK".utf8))
+        XCTAssertEqual(body, Data("OK".utf8))
+    }
+
+    func testValidateAndResolveRemoteURLRejectsControlScalars() throws {
+        for raw in [
+            "https://ex\u{0000}ample.com/img.png",
+            "https://ex\u{0001}ample.com/img.png",
+            "https://ex\u{007F}ample.com/img.png",
+        ] {
+            let url = try XCTUnwrap(URL(dataRepresentation: Data(raw.utf8), relativeTo: nil))
+            XCTAssertThrowsError(try QWImageDecodePolicy.validateAndResolveRemoteURL(url)) { err in
+                guard case .disallowedImageSource = err as? QWImageDecoderError else {
+                    return XCTFail("Expected disallowedImageSource for control scalar URL, got \(err)")
+                }
+            }
+        }
     }
 }

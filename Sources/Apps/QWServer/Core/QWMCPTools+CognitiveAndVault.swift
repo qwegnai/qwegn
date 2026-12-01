@@ -7,35 +7,15 @@ import QWEngine
 import QWToken
 
 extension QWMCPDispatcher {
+    static let defaultMCPVaultRecallTokenBudget: Int = 3_000
+
     private static func objProp(_ type: String) -> QWJson {
         .object([("type", .string(type))])
     }
 
-    private static func schema(
-        _ name: String,
-        _ desc: String,
-        properties: [(String, QWJson)],
-        required: [String],
-        readOnly: Bool = true
-    ) -> QWJson {
-        var fields: [(String, QWJson)] = [
-            ("name", .string(name)),
-            ("description", .string(desc)),
-            ("inputSchema", .object([
-                ("type", .string("object")),
-                ("properties", .object(properties)),
-                ("required", .array(required.map { .string($0) })),
-            ])),
-        ]
-        if readOnly {
-            fields.append(("annotations", .object([("readOnlyHint", .bool(true))])))
-        }
-        return .object(fields)
-    }
-
     static func cognitiveAndVaultToolDefinitions() -> [QWJson] {
         [
-            schema(
+            toolSchema(
                 "qwg_rerank_screen",
                 "Rerank candidate passages against a query while filtering prompt injections via System-1 + local screen.",
                 properties: [
@@ -47,7 +27,7 @@ extension QWMCPDispatcher {
                 ],
                 required: ["query", "passages"]
             ),
-            schema(
+            toolSchema(
                 "qwg_compact_select",
                 "Select keep/summarize/drop actions for conversation turns while pinning system, pinned, and tail turns.",
                 properties: [
@@ -59,7 +39,7 @@ extension QWMCPDispatcher {
                 required: ["turns"],
                 readOnly: false
             ),
-            schema(
+            toolSchema(
                 "qwg_episodic_recover",
                 "Recover compacted historical turns from the encrypted-perm episodic store using BM25 + substring match.",
                 properties: [
@@ -69,7 +49,7 @@ extension QWMCPDispatcher {
                 ],
                 required: ["session_id", "query"]
             ),
-            schema(
+            toolSchema(
                 "qwg_skill_select",
                 "Run two-stage skill catalog shortlisting and verification, filtering missing-on-disk skills.",
                 properties: [
@@ -79,18 +59,19 @@ extension QWMCPDispatcher {
                 ],
                 required: ["user_turn", "catalog"]
             ),
-            schema(
+            toolSchema(
                 "qwg_search_enough",
-                "Evaluate whether retrieved evidence suffices to answer a query, detecting conflicts and deduping follow-up queries.",
+                "Evaluate whether retrieved evidence suffices to answer a query (confidence = P(sufficient), gated by confidence_rail), detecting conflicts and deduping candidate_queries into proposed_queries.",
                 properties: [
                     ("query", objProp("string")),
                     ("passages", objProp("array")),
                     ("candidate_queries", objProp("array")),
                     ("prior_queries", objProp("array")),
+                    ("confidence_rail", objProp("number")),
                 ],
                 required: ["query", "passages"]
             ),
-            schema(
+            toolSchema(
                 "qwg_supervise",
                 "Supervise a delegated background task with exit-code and silence fact overrides plus alert streak filtering.",
                 properties: [
@@ -102,7 +83,7 @@ extension QWMCPDispatcher {
                 ],
                 required: ["task_id"]
             ),
-            schema(
+            toolSchema(
                 "qwg_route_turn",
                 "Classify per-turn difficulty, domain, and costly risk with sticky 32K context guard and shadow mode support.",
                 properties: [
@@ -114,7 +95,7 @@ extension QWMCPDispatcher {
                 ],
                 required: ["prompt"]
             ),
-            schema(
+            toolSchema(
                 "qwg_vault_mount",
                 "Mount one or more workspace or documentation/PDF roots into the Cognitive Vault v2 (auto-indexing manifests when needed).",
                 properties: [
@@ -126,17 +107,24 @@ extension QWMCPDispatcher {
                 required: [],
                 readOnly: false
             ),
-            schema(
+            toolSchema(
                 "qwg_vault_query",
-                "Query mounted Cognitive Vault v2 codebases and PDF/Markdown docs with span-windowed Hybrid RRF, 1-hop AST slices, and default prompt-injection screening.",
+                "Query Cognitive Vault v2 via span-windowed Hybrid RRF + 1-hop AST slices or exact 'occurrences' mode with path_prefixes/exclude_paths filters and prompt-injection screening (defaults to max_tokens=3000 for inline MCP responses; pass format='markdown' to avoid JSON escaping and duplicate AST slices).",
                 properties: [
                     ("workspace_path", objProp("string")),
                     ("query", objProp("string")),
                     ("pack_names", objProp("array")),
+                    ("path_prefixes", objProp("array")),
+                    ("exclude_paths", objProp("array")),
                     ("max_files", objProp("integer")),
                     ("max_tokens", objProp("integer")),
                     ("expand_ast_hops", objProp("integer")),
                     ("screen", objProp("boolean")),
+                    ("rerank", objProp("boolean")),
+                    ("mode", .object([
+                        ("type", .string("string")),
+                        ("enum", .array([.string("hybrid"), .string("occurrences")])),
+                    ])),
                     ("format", .object([
                         ("type", .string("string")),
                         ("enum", .array([.string("json"), .string("markdown")])),
@@ -144,7 +132,7 @@ extension QWMCPDispatcher {
                 ],
                 required: ["query"]
             ),
-            schema(
+            toolSchema(
                 "qwg_vault_status",
                 "Report mounted Memory Pack and Cognitive Vault v2 multi-pack status, AST declaration counts, and PDF/vector health.",
                 properties: [
@@ -232,11 +220,13 @@ extension QWMCPDispatcher {
                 let passages: [String]
                 let candidate_queries: [String]?
                 let prior_queries: [String]?
+                let confidence_rail: Double?
             }
             let a = try decoder.decode(Args.self, from: rawData)
             let res = await makeCognitiveRails().evaluateSearchSufficiency(
                 query: a.query, passages: a.passages,
-                candidateQueries: a.candidate_queries ?? [], priorQueries: a.prior_queries ?? []
+                candidateQueries: a.candidate_queries ?? [], priorQueries: a.prior_queries ?? [],
+                confidenceRail: a.confidence_rail ?? 0.70
             )
             return try encode(res)
 
@@ -280,33 +270,45 @@ extension QWMCPDispatcher {
                 let workspace_path: String?
                 let query: String
                 let pack_names: [String]?
+                let path_prefixes: [String]?
+                let exclude_paths: [String]?
                 let max_files: Int?
                 let max_tokens: Int?
                 let expand_ast_hops: Int?
                 let screen: Bool?
+                let rerank: Bool?
+                let mode: String?
                 let format: String?
             }
             let a = try decoder.decode(Args.self, from: rawData)
             let screenOn = a.screen ?? true
+            let resolvedMode = QWMountedVaultSet.RecallMode(rawValue: (a.mode ?? "").lowercased()) ?? .hybrid
             let outcome = try await actor.queryVaultV2(
                 query: a.query,
                 workspacePath: a.workspace_path,
                 packNames: a.pack_names,
                 maxFiles: a.max_files ?? 4,
-                maxTokens: a.max_tokens ?? QWMemoryVault.defaultVaultRecallTokenBudget,
+                maxTokens: a.max_tokens ?? Self.defaultMCPVaultRecallTokenBudget,
                 expandASTHops: a.expand_ast_hops ?? 1,
                 screen: screenOn,
-                includeCortexFiles: true
+                includeCortexFiles: true,
+                pathPrefixes: a.path_prefixes,
+                excludePathPrefixes: a.exclude_paths,
+                mode: resolvedMode,
+                rerank: a.rerank
             )
             if a.format?.lowercased() == "markdown" {
                 let metaLine = "[QWG VAULT META: recalled=\(outcome.recalledItems.count) ast_slices=\(outcome.astSlices.count) quarantined=\(outcome.quarantinedCount) screen_mode=\(outcome.screenMode) tokens=\(outcome.estimatedTokens)]"
                 if outcome.recallBlock.isEmpty {
                     return "<|memory_vault_recall|>\n\(metaLine)\n[QWG VAULT RECALL: 0 matching spans]\n</|memory_vault_recall|>"
                 }
-                return outcome.recallBlock.replacingOccurrences(
-                    of: "<|memory_vault_recall|>\n",
-                    with: "<|memory_vault_recall|>\n\(metaLine)\n"
-                )
+                let marker = "<|memory_vault_recall|>\n"
+                if let range = outcome.recallBlock.range(of: marker) {
+                    var copy = outcome.recallBlock
+                    copy.replaceSubrange(range, with: "\(marker)\(metaLine)\n")
+                    return copy
+                }
+                return "\(marker)\(metaLine)\n\(outcome.recallBlock)"
             }
             let resolvedWs: String
             if let ws = a.workspace_path, !ws.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

@@ -25,6 +25,24 @@ extension QWQuant {
     }
 
     @inline(__always)
+    public static func bf16BitsToF32(_ bits: UInt16) -> Float {
+        Float(bitPattern: UInt32(bits) << 16)
+    }
+
+    @inline(__always)
+    public static func f32ToBF16Bits(_ value: Float) -> UInt16 {
+        let u = value.bitPattern
+        if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return UInt16((u >> 16) | 0x0040)
+        }
+        if (u & 0x7FFF_FFFF) == 0x7F80_0000 {
+            return UInt16(truncatingIfNeeded: u >> 16)
+        }
+        let lsb = (u >> 16) & 1
+        return UInt16(truncatingIfNeeded: (u &+ 0x7FFF &+ lsb) >> 16)
+    }
+
+    @inline(__always)
     public static func bf16ToF16Array(
         src: UnsafePointer<UInt16>, dst: UnsafeMutablePointer<UInt16>, count: Int
     ) {

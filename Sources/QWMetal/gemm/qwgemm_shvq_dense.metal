@@ -4,7 +4,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #define QW_SHVQ_ROUTED_DIRECT_LUT 1
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq_23.metalh"
 #include "qw_fastmath_safe.metalh"
 using namespace metal;
 

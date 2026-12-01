@@ -716,10 +716,6 @@ public final class QWEngineDriver: @unchecked Sendable {
         admission.syncCommitFailure(for: session, cb: cb)
     }
 
-    func addMTPStats(proposals: Int = 0, accepted: Int = 0) {
-        speculativeCoordinator.addMTPStats(proposals: proposals, accepted: accepted)
-    }
-
     deinit {
         guard let std = standardState else { return }
         std.coldWriteController.closeAndDrain()
@@ -763,7 +759,8 @@ public final class QWEngineDriver: @unchecked Sendable {
                     mtpBackend: mtpBackend?.rawValue, mtpDrafts: mtpDrafts,
                     dflashDraftPackPath: dflashDraftPackPath ?? cfg.dflashDraftPackPath,
                     dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
-                    mtpDraftStrategy: cfg.mtpDraftStrategy
+                    mtpDraftStrategy: cfg.mtpDraftStrategy,
+                    mtpRelaxedMinProb: mtpRelaxedMinProb
                 )
             }
             let root = QWModelRoot(url: URL(fileURLWithPath: packPath))

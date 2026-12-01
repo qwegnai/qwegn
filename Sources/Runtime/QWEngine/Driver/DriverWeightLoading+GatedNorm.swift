@@ -1,4 +1,4 @@
-// DriverWeightLoading+GigaChat4.swift — Raw BF16/F16 low-rank GatedNorm loaders
+// DriverWeightLoading+GatedNorm.swift — Raw BF16/F16 low-rank GatedNorm loaders
 // for trunk sandwich norms, MLA latent norms, and NextN MTP norms.
 import Foundation
 import Metal
@@ -11,15 +11,6 @@ import QWNorm
 import QWQuant
 
 extension QWEngineDriver.WeightLoader {
-    private static func f32ToBF16Bits(_ value: Float) -> UInt16 {
-        let u = value.bitPattern
-        if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
-            return UInt16((u >> 16) | 0x0040)
-        }
-        let lsb = (u >> 16) & 1
-        return UInt16(truncatingIfNeeded: (u &+ 0x7FFF &+ lsb) >> 16)
-    }
-
     mutating func rawGatedNormTensor(_ name: String, _ elems: Int) throws -> QWTensorValue {
         let resolved = resolveName(name)
         if let pk, let io {
@@ -45,7 +36,7 @@ extension QWEngineDriver.WeightLoader {
                 .advanced(by: t.region.base + t.offset)
                 .assumingMemoryBound(to: UInt16.self)
             for idx in 0..<elems {
-                dstPtr[idx] = Self.f32ToBF16Bits(floats[idx])
+                dstPtr[idx] = QWQuant.f32ToBF16Bits(floats[idx])
             }
             return t
         }
@@ -80,7 +71,7 @@ extension QWEngineDriver.WeightLoader {
             .advanced(by: t.region.base + t.offset)
             .assumingMemoryBound(to: UInt16.self)
         for idx in 0..<elems {
-            dstPtr[idx] = Self.f32ToBF16Bits(floats[idx])
+            dstPtr[idx] = QWQuant.f32ToBF16Bits(floats[idx])
         }
         return t
     }

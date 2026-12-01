@@ -51,7 +51,6 @@ final class QWInkling2Profiler: @unchecked Sendable {
         ProcessInfo.processInfo.environment["QW_PREFILL_PROFILE"] == "1"
     static let decodeEnabled: Bool =
         ProcessInfo.processInfo.environment["QW_DECODE_PROFILE"] == "1"
-    static var isAnyEnabled: Bool { prefillEnabled || decodeEnabled }
 
     static func isEnabled(for mode: Ink2ProfileMode) -> Bool {
         switch mode {
@@ -146,11 +145,6 @@ final class QWInkling2Profiler: @unchecked Sendable {
         self.lock = OSAllocatedUnfairLock(initialState: Storage(stageBox: sp))
     }
 
-    var hasHardwareStageCounters: Bool {
-        guard isEnabled else { return false }
-        return lock.withLock { $0?.stageBox != nil }
-    }
-
     /// Switches the active compute encoder to a timestamped stage segment when supported.
     func beginStage(
         _ stage: Ink2Stage,
@@ -224,15 +218,6 @@ final class QWInkling2Profiler: @unchecked Sendable {
         let end = cb.gpuEndTime
         guard start > 0, end > start else { return }
         record(stage: stage, cbDurationMs: (end - start) * 1000.0)
-    }
-
-    func recordBlit(count: Int = 1) {
-        guard isEnabled, count > 0 else { return }
-        lock.withLock { st in
-            guard let st else { return }
-            st.blitCount += count
-            st.activeStage = nil
-        }
     }
 
     func beginHostTimer() -> UInt64 {

@@ -71,6 +71,7 @@ struct QWQuantHQ4 {
     using ActSlice = QWActSlice32F32;
 
     METAL_FUNC static constexpr bool has_tg_lut() { return false; }
+    METAL_FUNC static constexpr bool has_streamed_rows4() { return false; }
 
     METAL_FUNC static size_t row_stride(uint K) {
         return size_t(K >> 5u);
@@ -170,6 +171,7 @@ struct QWQuantAQ {
     using ActSlice = QWActSlice32F32;
 
     METAL_FUNC static constexpr bool has_tg_lut() { return false; }
+    METAL_FUNC static constexpr bool has_streamed_rows4() { return false; }
     METAL_FUNC static constexpr uint group_bytes() { return 4u + ((uint(GROUP) * uint(BITS)) >> 3u); }
     METAL_FUNC static constexpr uint slices_per_group() { return uint(GROUP) >> 5u; }
     METAL_FUNC static constexpr uint slice_payload_bytes() { return 4u * uint(BITS); }

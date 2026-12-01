@@ -329,10 +329,24 @@ function renderLifecycle(model) {
       : "dot dot-idle";
   }
   const label = document.getElementById("vel-status-text");
-  if (label) label.textContent = phase || "unknown";
+  if (label) label.textContent = phase || "—";
   const liveText = document.getElementById("sparkline-live-text");
   if (liveText) {
-    liveText.textContent = generation === "prefill" || generation === "decode" ? "Live" : "Idle";
+    if (generation === "prefill" || generation === "decode") {
+      liveText.textContent = "Live";
+    } else if (phase === "loaded" && generation === "idle") {
+      liveText.textContent = "Idle";
+    } else if (phase === "loading") {
+      liveText.textContent = "Loading";
+    } else if (phase === "unloading") {
+      liveText.textContent = "Unloading";
+    } else if (phase === "unloaded") {
+      liveText.textContent = "Unloaded";
+    } else if (phase === "failed") {
+      liveText.textContent = "Failed";
+    } else {
+      liveText.textContent = "—";
+    }
   }
 }
 

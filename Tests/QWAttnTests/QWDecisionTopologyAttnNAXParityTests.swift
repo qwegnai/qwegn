@@ -10,20 +10,7 @@ import QWAlloc
 final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
     static let hal: QWHal = { try! QWHal(geometry: .qwen38_27b) }()
 
-    private struct SplitMix64 {
-        var state: UInt64
-        mutating func next() -> UInt64 {
-            state = state &+ 0x9E3779B97F4A7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            return z ^ (z >> 31)
-        }
-        mutating func nextSigned(_ scale: Float = 0.75) -> Float {
-            let u = Float(next() >> 11) * (1.0 / 9007199254740992.0)
-            return (u * 2.0 - 1.0) * scale
-        }
-    }
+    private typealias SplitMix64 = AttnTestFixtures.SplitMix64
 
     private func makeF16Tensor(values: [Float], shape: [Int]) throws -> QWTensorValue {
         let ts = QWTensorShape(shape, .f16)
@@ -63,9 +50,9 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
         seed: UInt64
     ) throws -> (maxDiff: Float, naxOut: [Float16]) {
         var rng = SplitMix64(state: seed)
-        let qVals = (0..<(seqLen * qHeads * headDim)).map { _ in rng.nextSigned() }
-        let kVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSigned() }
-        let vVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSigned() }
+        let qVals = (0..<(seqLen * qHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let kVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let vVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
         let qT = try makeF16Tensor(values: qVals, shape: [seqLen, qHeads * headDim])
         let kT = try makeF16Tensor(values: kVals, shape: [seqLen, kvHeads * headDim])
         let vT = try makeF16Tensor(values: vVals, shape: [seqLen, kvHeads * headDim])
@@ -146,9 +133,9 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
         seed: UInt64
     ) throws -> (maxDiff: Float, scalarOut: [Float16]) {
         var rng = SplitMix64(state: seed)
-        let qRaw = (0..<(seqLen * qHeads * headDim)).map { _ in Float(Float16(rng.nextSigned())) }
-        let kRaw = (0..<(seqLen * kvHeads * headDim)).map { _ in Float(Float16(rng.nextSigned())) }
-        let vRaw = (0..<(seqLen * kvHeads * headDim)).map { _ in Float(Float16(rng.nextSigned())) }
+        let qRaw = (0..<(seqLen * qHeads * headDim)).map { _ in Float(Float16(rng.nextSignedF32())) }
+        let kRaw = (0..<(seqLen * kvHeads * headDim)).map { _ in Float(Float16(rng.nextSignedF32())) }
+        let vRaw = (0..<(seqLen * kvHeads * headDim)).map { _ in Float(Float16(rng.nextSignedF32())) }
         let qT = try makeF16Tensor(values: qRaw, shape: [seqLen, qHeads * headDim])
         let kT = try makeF16Tensor(values: kRaw, shape: [seqLen, kvHeads * headDim])
         let vT = try makeF16Tensor(values: vRaw, shape: [seqLen, kvHeads * headDim])

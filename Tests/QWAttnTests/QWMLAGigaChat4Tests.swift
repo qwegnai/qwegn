@@ -374,7 +374,7 @@ final class QWMLAGigaChat4Tests: XCTestCase {
         let vsDefDiff = zip(refVals, defVals).map { abs($0 - $1) }.max() ?? 0
         XCTAssertGreaterThan(vsDefDiff, 1e-2, "softmaxScaleOverride must visibly alter attention distribution vs default rsqrt(256)=0.0625")
 
-        for (label, pso, gY, tptg) in [("mma", psoMMA, qHeads / 16, 128), ("nax", psoNAX, qHeads / 16, 128), ("h32", psoH32, qHeads / 32, 256), ("h64", psoH64, qHeads / 64, 512)] {
+        for (label, pso, gY, tptg) in [("mma", psoMMA, qHeads / 16, 256), ("nax", psoNAX, qHeads / 16, 128), ("h32", psoH32, qHeads / 32, 256), ("h64", psoH64, qHeads / 64, 512)] {
             guard let (cb, e) = hal.begin() else { XCTFail("hal.begin"); return }
             e.setComputePipelineState(pso)
             qAbs.bind(e, index: 0); kv.k.pool.bindTo(e, index: 1); kv.v.pool.bindTo(e, index: 2)

@@ -60,8 +60,8 @@ public struct QWGKnobOptions: ParsableArguments {
     /// The knob's value, whichever spelling the user used.
     public var enableThinking: Bool? { enableThinkingOption ?? enableThinkingFlag }
 
-    /// Reasoning effort: auto, low, medium, high or xhigh.
-    @Option(name: [.customLong("reasoning-effort")], help: "Reasoning effort: auto, low, medium, high or xhigh.", transform: { $0.lowercased() })
+    /// Reasoning effort: auto, off, low, medium, high or xhigh.
+    @Option(name: [.customLong("reasoning-effort")], help: "Reasoning effort: auto, off, low, medium, high or xhigh.", transform: { $0.lowercased() })
     public var reasoningEffort: String?
 
     /// System prompt text.

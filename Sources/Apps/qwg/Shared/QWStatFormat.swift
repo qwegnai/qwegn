@@ -48,7 +48,7 @@ enum QWStatFormat {
     /// A byte count in MiB. "unavailable" when there was none.
     static func mebibytes(_ bytes: Int?) -> String {
         guard let bytes else { return "unavailable" }
-        return String(format: "%.1f", Double(bytes) / (1024 * 1024)) + " MB"
+        return String(format: "%.1f", Double(bytes) / (1024 * 1024)) + " MiB"
     }
 
     /// The latency distribution of a sorted sample of step times.

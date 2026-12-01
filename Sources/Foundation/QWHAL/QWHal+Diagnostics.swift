@@ -37,17 +37,6 @@ public extension QWHal {
         URL(fileURLWithPath: metallibPath).lastPathComponent
     }
 
-    /// Snapshot of all compiled PSOs in this HAL, sorted deterministically by key.
-    func compiledPSODiagnostics() -> [QWPSODiagnosticRow] {
-        let libName = metallibName
-        let entries: [(String, any MTLComputePipelineState)] = psoState.withLock { state in
-            state.map.map { ($0.key, $0.value) }
-        }
-        return entries
-            .sorted { $0.0 < $1.0 }
-            .map { Self.makePSODiagnosticRow(name: $0.0, metallib: libName, pso: $0.1) }
-    }
-
     /// Formats the startup device/metallib banner emitted when `QW_DUMP_PSOS=1`.
     func formatPSODiagnosticHeader() -> String {
         let capStr = QWHalSimulation.maxThreadsPerThreadgroup.map(String.init)

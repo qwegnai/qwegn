@@ -68,12 +68,12 @@ static inline uint qw_hca_row(uint l) { return ((l >> 4) & 1u) * 4u + ((l >> 2) 
 static inline uint qw_hca_col(uint l) { return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u; }
 
 static inline __attribute__((always_inline)) void qw_hca_mma_pv_row8(
-    thread simdgroup_float8x8 (&oacc)[16],
+    thread simdgroup_float8x8 (&oacc)[8],
     simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
     threadgroup half* ks, uint ksStride, uint sg, uint sgCols, uint bTiles, float corr
 ) {
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         if (b < bTiles) {
             const uint col = sg * sgCols + b * 8u;
             simdgroup_half8x8 kf0, kf1;
@@ -89,11 +89,11 @@ static inline __attribute__((always_inline)) void qw_hca_mma_pv_row8(
 }
 
 static inline __attribute__((always_inline)) void qw_hca_mma_store_row8(
-    thread simdgroup_float8x8 (&oacc)[16],
+    thread simdgroup_float8x8 (&oacc)[8],
     device half* dst, uint sg, uint sgCols, uint cl, uint bTiles, float inv
 ) {
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         if (b < bTiles) {
             auto e = oacc[b].thread_elements();
             const uint col = sg * sgCols + b * 8u + cl;
@@ -403,7 +403,7 @@ kernel void qwg_hca_lsa_q_prep(
 }
 
 // 4. Joint MQA attention (headDim % 128 == 0, <= 512) over compressed summaries + SWA ring.
-// Grid: (T, qHeads / 16, nSplit), Threadgroup: (128, 1, 1).
+// Grid: (T, qHeads / 16, nSplit), Threadgroup: (256, 1, 1).
 #define HCA_HG   16u
 #define HCA_TK   16u
 #define HCA_KS   520u
@@ -432,7 +432,7 @@ kernel void qwg_hca_attn_mma(
     if (t >= p.T || h0 >= p.qHeads || hd == 0u || hd > 512u || (hd & 127u) != 0u) return;
 
     threadgroup half  ks[HCA_TK * HCA_KS];
-    threadgroup float sbuf[HCA_HG * HCA_TK];
+    threadgroup float sbuf[2u * HCA_HG * HCA_TK];
     threadgroup half  pbuf[HCA_HG * HCA_TK];
     threadgroup float corrH[HCA_HG];
     threadgroup float mH[HCA_HG];
@@ -467,22 +467,23 @@ kernel void qwg_hca_attn_mma(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint rl = qw_hca_row(lane), cl = qw_hca_col(lane);
-    const uint sHb = sg & 1u, sTb = sg >> 1u;
-    const uint sgCols = hd >> 2u;
+    const uint sHb = sg & 1u, sTb = (sg >> 1u) & 1u, kHalf = sg >> 2u;
+    const uint sgCols = hd >> 3u;
     const uint bTiles = sgCols >> 3u;
     const uint vecCols = hd >> 2u;
+    const uint dHalf = hd >> 4u;
     device const half* qBase = qUpGate + (size_t)t * p.qUpStride + (size_t)(h0 + sHb * 8u) * hd;
     device const int* rowList = blockList + (size_t)t * p.listStride;
 
-    simdgroup_float8x8 oacc0[16], oacc1[16];
+    simdgroup_float8x8 oacc0[8], oacc1[8];
     #pragma clang loop unroll(full)
-    for (uint b = 0u; b < 16u; ++b) {
+    for (uint b = 0u; b < 8u; ++b) {
         oacc0[b] = simdgroup_float8x8(0.0f);
         oacc1[b] = simdgroup_float8x8(0.0f);
     }
 
     for (uint s0 = sBegin; s0 < sEnd; s0 += HCA_TK) {
-        for (uint i = tid; i < HCA_TK * vecCols; i += 128u) {
+        for (uint i = tid; i < HCA_TK * vecCols; i += 256u) {
             const uint r = i / vecCols;
             const uint c4 = (i - r * vecCols) * 4u;
             const uint slot = s0 + r;
@@ -502,7 +503,7 @@ kernel void qwg_hca_attn_mma(
 
         {
             simdgroup_float8x8 sacc = simdgroup_float8x8(0.0f);
-            for (uint d = 0u; d < (hd >> 3u); ++d) {
+            for (uint d = kHalf * dHalf; d < kHalf * dHalf + dHalf; ++d) {
                 simdgroup_half8x8 qf, kf;
                 simdgroup_load(qf, qBase + d * 8u, hd);
                 simdgroup_load(kf, ks + sTb * 8u * HCA_KS + d * 8u, HCA_KS, ulong2(0, 0), true);
@@ -513,15 +514,17 @@ kernel void qwg_hca_attn_mma(
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                sbuf[hr * HCA_TK + col] = (s0 + col < sEnd) ? e[i] * scale : -1e30f;
+                sbuf[(kHalf * HCA_HG + hr) * HCA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        {
+        if (tid < 128u) {
             const uint hr = tid >> 3u, c0 = (tid & 7u) * 2u;
-            const float a = sbuf[hr * HCA_TK + c0];
-            const float b = sbuf[hr * HCA_TK + c0 + 1u];
+            const float a = (s0 + c0 < sEnd)
+                ? (sbuf[hr * HCA_TK + c0] + sbuf[(HCA_HG + hr) * HCA_TK + c0]) * scale : -1e30f;
+            const float b = (s0 + c0 + 1u < sEnd)
+                ? (sbuf[hr * HCA_TK + c0 + 1u] + sbuf[(HCA_HG + hr) * HCA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));

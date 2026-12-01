@@ -234,8 +234,8 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         XCTAssertNotEqual(mistralSW.geometryDigestV3Hex, mistral.geometryDigestV3Hex)
         XCTAssertEqual(mistralSW.slidingWindow, 4096)
         XCTAssertEqual(mistralSW.ropeScaling, .linear(factor: 2.0))
-        XCTAssertFalse(qwen3Dense.usesNativeSpeculative)
-        XCTAssertTrue(QWModelDescriptor.qwen38_27b.usesNativeSpeculative)
+        XCTAssertFalse(qwen3Dense.supportsNativeMTP)
+        XCTAssertTrue(QWModelDescriptor.qwen38_27b.supportsNativeMTP)
         XCTAssertEqual(qwen3Dense.maxSpeculativeDrafts, 15)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "mistral")?.isOfficialSupported, false)
     }

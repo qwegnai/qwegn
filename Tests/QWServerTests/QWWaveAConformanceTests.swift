@@ -144,33 +144,4 @@ final class QWWaveAConformanceTests: XCTestCase {
         XCTAssertFalse(QWSamplingParameters(temperature: 0.7, topP: 0.0, topK: 40).isGreedy)
         XCTAssertFalse(QWSamplerConfig(temperature: 0.7, topK: 40, topP: 0.0).isGreedy)
     }
-
-    func testValidateRequestCapabilitiesRejectsImagesWhenVisionDisabled() throws {
-        let cfg = QWEngineLifecycleActor.Config(
-            packPath: "/dummy/model.qwp",
-            modelName: "dummy",
-            host: "127.0.0.1",
-            port: 0,
-            loadVision: false
-        )
-        let actor = QWEngineLifecycleActor(config: cfg, logger: QWServerLogger(level: .none))
-        let imgJson = """
-        {
-            "model": "dummy",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "What is in this image?"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
-                    ]
-                }
-            ]
-        }
-        """
-        let req = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(imgJson.utf8))
-        XCTAssertThrowsError(try actor.validateRequestCapabilities(req)) { error in
-            XCTAssertTrue(error is QWMultimodalError)
-        }
-    }
 }

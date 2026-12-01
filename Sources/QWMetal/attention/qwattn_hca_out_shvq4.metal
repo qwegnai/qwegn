@@ -13,7 +13,7 @@
 #include "mlx/backend/metal/kernels/steel/defines.h"
 #include "mlx/backend/metal/kernels/steel/utils/integral_constant.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
-#include "../include/qw_dequant_shvq.metalh"
+#include "../include/qw_dequant_shvq4.metalh"
 #include "../include/qw_weight_basis.metalh"
 using namespace metal;
 using namespace mlx::steel;

@@ -13,11 +13,7 @@ final class QWMoECompactQWPParityTests: XCTestCase {
     private static let hal: QWHal = { try! QWHal(geometry: .qwen38_27b) }()
 
     private func runStep(_ encode: (any MTLComputeCommandEncoder) throws -> Void) throws {
-        guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-        try encode(enc)
-        Self.hal.end(cb, enc)
-        cb.waitUntilCompleted()
-        XCTAssertNil(cb.error, "GPU step failed: \(String(describing: cb.error))")
+        try GEMMTestFixtures.runStep(hal: Self.hal, encode)
     }
 
     private func makeBank(kind: QWWeightView.ContainerKind, rows: Int, k: Int, seedInit: UInt32) -> Data {
@@ -53,11 +49,7 @@ final class QWMoECompactQWPParityTests: XCTestCase {
     }
 
     private func makeFloats(count: Int, seedInit: UInt32, scale: Float = 0.25) -> [Float] {
-        var seed = seedInit
-        return (0..<count).map { _ in
-            seed = seed &* 1664525 &+ 1013904223
-            return (Float(Int32(bitPattern: seed) >> 16) / 32768.0) * scale
-        }
+        GEMMTestFixtures.makeFloats(count: count, seedInit: seedInit, scale: scale)
     }
 
     private func verifyCompactMatchesT1(

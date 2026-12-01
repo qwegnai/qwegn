@@ -17,12 +17,14 @@ static inline void qwg_shared_merge_row(
         thread float& l,
         thread float (&acc)[8]) {
     float pd = 0.0f;
+    #pragma unroll
     for (uint i = 0; i < 8u; ++i) pd += q[i] * float(kk[i]);
     const float score = simd_sum(pd) * QW_ATTN_SCALE;
     const float mn = max(m, score);
     const float correction = score > m ? metal::exp(m - score) : 1.0f;
     const float p = metal::exp(score - mn);
     l = l * correction + p;
+    #pragma unroll
     for (uint i = 0; i < 8u; ++i) acc[i] = acc[i] * correction + p * float(vv[i]);
     m = mn;
 }
@@ -36,13 +38,14 @@ static inline void qwg_shared_load_pool_row(
     if (live) {
         if (KV == 0u) {
             const uint off = (row & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
-            *(thread uint4*)kk = *(const device uint4*)(kpool + uint64_t(ktab[row >> 8]) * QW_PGEL + off);
-            *(thread uint4*)vv = *(const device uint4*)(vpool + uint64_t(vtab[row >> 8]) * QW_PGEL + off);
+            qwg_unpack_u4_h8(*(const device uint4*)(kpool + uint64_t(ktab[row >> 8]) * QW_PGEL + off), kk);
+            qwg_unpack_u4_h8(*(const device uint4*)(vpool + uint64_t(vtab[row >> 8]) * QW_PGEL + off), vv);
         } else {
             QW_KV_LOAD8(kk, kpool, ktab[row >> 8], row & 255u, kvh, d0, KV);
             QW_KV_LOAD8(vv, vpool, vtab[row >> 8], row & 255u, kvh, d0, KV);
         }
     } else {
+        #pragma unroll
         for (uint i = 0; i < 8u; ++i) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
     }
 }
@@ -75,8 +78,10 @@ static inline void qwg_decode_general_shared_body(
         m[b] = -1e30f; l[b] = 0.0f;
         if (live) {
             const device half* qp = qgate + uint64_t(b) * QW_QPROJ_OUT + head * QW_Q_STRIDE * QW_HEAD_DIM + d0;
+            #pragma unroll
             for (uint i = 0; i < 8u; ++i) q[b][i] = float(qp[i]);
         } else {
+            #pragma unroll
             for (uint i = 0; i < 8u; ++i) q[b][i] = 0.0f;
         }
         #pragma unroll
@@ -114,31 +119,33 @@ static inline void qwg_decode_general_shared_body(
         #pragma unroll
         for (uint b = 0; b < B; ++b) {
             if (r < tiledEnd[b]) {
-                float scores[QW_MAXKEYS];
+                float myScore = -1e30f;
+                float bm = -1e30f;
                 for (uint j = 0; j < keysPerPhase; ++j) {
                     half kk[8];
                     if (live) {
-                        *(thread uint4*)kk = *(threadgroup const uint4*)&stageK[j * STAGE_DIM + d0];
+                        qwg_unpack_u4_h8(*(threadgroup const uint4*)&stageK[j * STAGE_DIM + d0], kk);
                     } else {
                         #pragma unroll
                         for (uint i = 0; i < 8u; ++i) kk[i] = half(0.0h);
                     }
                     float pd = 0.0f;
+                    #pragma unroll
                     for (uint i = 0; i < 8u; ++i) pd += q[b][i] * float(kk[i]);
-                    scores[j] = simd_sum(pd) * QW_ATTN_SCALE;
+                    const float sj = simd_sum(pd) * QW_ATTN_SCALE;
+                    if (lane == j) myScore = sj;
+                    bm = (j == 0u) ? sj : max(bm, sj);
                 }
-                float bm = scores[0];
-                for (uint j = 1; j < keysPerPhase; ++j) bm = max(bm, scores[j]);
                 const float mb = max(m[b], bm);
                 float lp = 0.0f, op[8];
                 #pragma unroll
                 for (uint i = 0; i < 8u; ++i) op[i] = 0.0f;
                 for (uint j = 0; j < keysPerPhase; ++j) {
-                    const float pj = metal::exp(scores[j] - mb);
+                    const float pj = metal::exp(simd_broadcast(myScore, ushort(j)) - mb);
                     lp += pj;
                     half vv[8];
                     if (live) {
-                        *(thread uint4*)vv = *(threadgroup const uint4*)&stageV[j * STAGE_DIM + d0];
+                        qwg_unpack_u4_h8(*(threadgroup const uint4*)&stageV[j * STAGE_DIM + d0], vv);
                     } else {
                         #pragma unroll
                         for (uint i = 0; i < 8u; ++i) vv[i] = half(0.0h);
@@ -165,9 +172,10 @@ static inline void qwg_decode_general_shared_body(
         if (C + b >= k0[b] && (C + b - k0[b]) < per) {
             half kk[8], vv[8];
             if (live) {
-                *(thread uint4*)kk = *(const device uint4*)(knew + uint64_t(b) * QW_ROW + kvh * QW_HEAD_DIM + d0);
-                *(thread uint4*)vv = *(const device uint4*)(vnew + uint64_t(b) * QW_ROW + kvh * QW_HEAD_DIM + d0);
+                qwg_unpack_u4_h8(*(const device uint4*)(knew + uint64_t(b) * QW_ROW + kvh * QW_HEAD_DIM + d0), kk);
+                qwg_unpack_u4_h8(*(const device uint4*)(vnew + uint64_t(b) * QW_ROW + kvh * QW_HEAD_DIM + d0), vv);
             } else {
+                #pragma unroll
                 for (uint i = 0; i < 8u; ++i) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
             }
             qwg_shared_merge_row(q[b], kk, vv, m[b], l[b], acc[b]);
@@ -175,6 +183,7 @@ static inline void qwg_decode_general_shared_body(
         const uint splitStride = max(QW_MAXSPLITS, splits);
         device float* dst = partials + (uint64_t(b) * QW_Q_HEADS * splitStride + head * splitStride + tg.y) * (QW_HEAD_DIM + 2u);
         if (live) {
+            #pragma unroll
             for (uint i = 0; i < 8u; ++i) dst[d0 + i] = acc[b][i];
         }
         if (lane == 0u) { dst[QW_HEAD_DIM] = m[b]; dst[QW_HEAD_DIM + 1u] = l[b]; }

@@ -171,15 +171,6 @@ final class QWSMCHelperTests: XCTestCase {
         XCTAssertEqual(sysPlist["RunAtLoad"] as? Bool, true)
         XCTAssertEqual(sysPlist["KeepAlive"] as? Bool, true)
 
-        let bundleXML = QWSMCHelperManager.bundledSMAppServicePlistXML()
-        let bundlePlist = try XCTUnwrap(
-            PropertyListSerialization.propertyList(from: Data(bundleXML.utf8), format: nil) as? [String: Any]
-        )
-        XCTAssertEqual(bundlePlist["Label"] as? String, QWSMCHelperConstants.daemonLabel)
-        XCTAssertEqual(bundlePlist["BundleProgram"] as? String, "Contents/MacOS/qwg-smc-helper")
-        XCTAssertEqual(bundlePlist["RunAtLoad"] as? Bool, true)
-        XCTAssertEqual(bundlePlist["KeepAlive"] as? Bool, true)
-
         XCTAssertEqual(
             QWSMCHelperManager.shellSingleQuoted("/Users/a b/O'Reilly/qwg-smc-helper"),
             "'/Users/a b/O'\\''Reilly/qwg-smc-helper'"

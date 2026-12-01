@@ -141,7 +141,7 @@ public enum QWHardwareBanner {
         } else if caps?.familyApple10 == true {
             tensorCapable = "Yes (Apple10+)"
         } else if caps?.familyApple9 == true {
-            tensorCapable = "No (Apple9 — simdgroup MMA)"
+            tensorCapable = "No (Apple9 — Metal 3.2 simdgroup MMA)"
         } else if caps?.familyApple8 == true {
             tensorCapable = "No (Apple8 — Metal 3.2 simdgroup MMA)"
         } else if caps?.familyApple7 == true {

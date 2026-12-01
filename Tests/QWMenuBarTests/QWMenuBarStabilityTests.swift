@@ -116,15 +116,15 @@ final class QWMenuBarStabilityTests: XCTestCase {
         // Multibyte UTF-8 ("é" is 2 bytes) straddling byte 16 must split cleanly.
         let payload = Data((String(repeating: "a", count: 15) + "é" + String(repeating: "b", count: 20)).utf8)
         buffer.append(payload) { emitted.append($0) }
-        XCTAssertLessThanOrEqual(buffer.bufferedByteCount, 16)
+        XCTAssertLessThanOrEqual(buffer.testBufferedByteCount, 16)
         buffer.flush { emitted.append($0) }
-        XCTAssertEqual(buffer.bufferedByteCount, 0)
+        XCTAssertEqual(buffer.testBufferedByteCount, 0)
         XCTAssertEqual(emitted.joined(), String(repeating: "a", count: 15) + "é" + String(repeating: "b", count: 20))
 
         var lines: [String] = []
         buffer.append(Data("first\r\nsecond\npart".utf8)) { lines.append($0) }
         XCTAssertEqual(lines, ["first", "second"])
-        XCTAssertEqual(buffer.bufferedByteCount, 4)
+        XCTAssertEqual(buffer.testBufferedByteCount, 4)
         buffer.flush { lines.append($0) }
         XCTAssertEqual(lines, ["first", "second", "part"])
     }
@@ -171,5 +171,11 @@ final class QWMenuBarStabilityTests: XCTestCase {
         XCTAssertFalse(TelemetryObservable.isVerifiedQWGProcess(pid: ProcessInfo.processInfo.processIdentifier))
         XCTAssertFalse(TelemetryObservable.isVerifiedQWGProcess(pid: 0))
         XCTAssertFalse(TelemetryObservable.isVerifiedQWGProcess(pid: -1))
+    }
+}
+
+private extension ChildPipeLineBuffer {
+    var testBufferedByteCount: Int {
+        lock.withLock { buffer.count }
     }
 }

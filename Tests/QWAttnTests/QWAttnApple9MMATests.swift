@@ -648,7 +648,7 @@ final class QWAttnApple9MMATests: XCTestCase {
             enc.setBytes(&pNoPE, length: MemoryLayout<SparseAttnParams>.stride, index: 7)
             enc.setBuffer(partMLBuf, offset: 0, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: rows, height: qHeads / 16, depth: nSplit),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.memoryBarrier(scope: .buffers)
             var nSU = UInt32(nSplit)
             enc.setComputePipelineState(combinePSO)
@@ -711,7 +711,7 @@ final class QWAttnApple9MMATests: XCTestCase {
                 enc.setBuffer(kPeBuf, offset: 0, index: 10)
                 enc.setBuffer(sinkBuf, offset: 0, index: 11)
                 enc.dispatchThreadgroups(MTLSize(width: dsaRows, height: qHeads / 16, depth: dsaSplits),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 enc.memoryBarrier(scope: .buffers)
                 var nSU = UInt32(dsaSplits)
                 enc.setComputePipelineState(dsaCombinePSO)

@@ -68,59 +68,73 @@ final class QWEngineSessionRollbackTests: XCTestCase {
         Data(bytes: tensor.region.pointer.advanced(by: tensor.offset), count: tensor.bytes)
     }
 
-    func testPrivatePrefixValidatesBothCachesBeforeStateOrCursorMutation() throws {
+    func testSharedPrefixValidatesBothCachesBeforeStateOrCursorMutation() throws {
         let f = try fixture(), donor = f.session
         donor.position = 258
         donor.roundRecord = QWRoundRecord(pendingToken: 1234, consumedCount: 258,
             outputCount: donor.generated, mtpPhysicalRows: 257, absolutePosition: 258)
         f.cache.markWritten(donor.kv, upTo: 258)
         f.mtpCache.markWritten(try XCTUnwrap(donor.mtpKV), upTo: 257)
-        XCTAssertThrowsError(try QWEngineSessionState.capturePrivatePrefix(donor, cache: f.cache,
+        XCTAssertThrowsError(try QWEngineSessionState.captureSharedPrefix(donor, cache: f.cache,
             mtpCache: f.mtpCache, maxBytes: 1))
-        let prefix = try QWEngineSessionState.capturePrivatePrefix(donor, cache: f.cache,
+        let prefix = try QWEngineSessionState.captureSharedPrefix(donor, cache: f.cache,
             mtpCache: f.mtpCache, maxBytes: 8 << 20)
         f.cache.finish(donor.kv); f.mtpCache.finish(try XCTUnwrap(donor.mtpKV))
         donor.sessionFinished = true
         let g = f.arena.gdnRegion()
         let rec = try g.allocate(donor.recSlab.shape), ring = try g.allocate(donor.ringSlab.shape)
         let hidden = try g.allocate(try XCTUnwrap(donor.trunkHidden).shape)
-        let destination = QWEngineSession(kv: try f.cache.allocate(promptTokens: 258),
-            mtpKV: try f.mtpCache.allocate(promptTokens: 1), rec: [], ring: [],
-            recSlab: rec, ringSlab: ring, trunkHidden: hidden)
+        var createdSessions: [QWEngineSession] = []
         defer {
-            f.cache.finish(destination.kv)
-            if let handle = destination.mtpKV { f.mtpCache.finish(handle) }
+            for s in createdSessions {
+                f.cache.finish(s.kv)
+                if let handle = s.mtpKV { f.mtpCache.finish(handle) }
+            }
+        }
+        func adoptSharedPrefix(promptTokens: Int, prefix value: QWEngineSharedPrefix,
+                               verificationPending: Bool = false) throws -> QWEngineSession {
+            let trunkH = try f.cache.allocate(adopting: value.trunk, promptTokens: promptTokens)
+            let mtpH: QWKVHandle?
+            do {
+                mtpH = try value.mtp.map { try f.mtpCache.allocate(adopting: $0, promptTokens: promptTokens) }
+            } catch {
+                f.cache.finish(trunkH)
+                throw error
+            }
+            let session = QWEngineSession(kv: trunkH, mtpKV: mtpH, rec: [], ring: [],
+                                          recSlab: rec, ringSlab: ring, trunkHidden: hidden)
+            createdSessions.append(session)
+            session.verificationPending = verificationPending
+            try QWEngineSessionState.validate(session, cache: f.cache, mtpCache: f.mtpCache)
+            try value.state.validateDestination(session, requiresRoundMetadata: true)
+            let views = try f.cache.layerViewsAll(trunkH, layers: [0])
+            let mtpViews = try mtpH.map { [try f.mtpCache.layerViews($0, layer: 0)] } ?? []
+            value.state.publish(into: session)
+            session.attnKVViews = views
+            session.mtpKVViews = mtpViews
+            return session
         }
         memset(rec.region.pointer.advanced(by: rec.offset), 0xa5, rec.bytes)
         let before = bytes(rec)
-        func adopt(_ value: QWEnginePrivatePrefix) throws {
-            try QWEngineSessionState.adoptPrivatePrefix(geometry: QWTestGeometry.g27, value, into: destination, cache: f.cache,
-                                                        mtpCache: f.mtpCache, attnLayers: [0])
-        }
-        XCTAssertThrowsError(try adopt(prefix), "short MTP must refuse before trunk publication")
-        XCTAssertEqual(f.cache.written(destination.kv), 0)
-        XCTAssertEqual(f.mtpCache.written(try XCTUnwrap(destination.mtpKV)), 0)
+        XCTAssertThrowsError(try adoptSharedPrefix(promptTokens: 1, prefix: prefix),
+                             "short prompt must refuse before slab publication")
         XCTAssertEqual(bytes(rec), before)
-        XCTAssertFalse(destination.stateFailed, "pre-mutation refusal does not poison")
-        try f.mtpCache.grow(try XCTUnwrap(destination.mtpKV), to: 258)
         let foreign = try fixture()
-        let foreignPrefix = try QWEngineSessionState.capturePrivatePrefix(foreign.session,
+        let foreignPrefix = try QWEngineSessionState.captureSharedPrefix(foreign.session,
             cache: foreign.cache, mtpCache: foreign.mtpCache, maxBytes: 8 << 20)
-        XCTAssertThrowsError(try adopt(foreignPrefix))
+        XCTAssertThrowsError(try adoptSharedPrefix(promptTokens: 258, prefix: foreignPrefix))
         XCTAssertEqual(bytes(rec), before)
-        XCTAssertEqual(f.cache.written(destination.kv), 0)
-        destination.verificationPending = true
-        XCTAssertThrowsError(try adopt(prefix))
-        destination.verificationPending = false
-        try adopt(prefix)
-        XCTAssertEqual(bytes(rec), prefix.recData)
-        XCTAssertEqual(bytes(ring), prefix.ringData)
-        XCTAssertEqual(bytes(hidden), prefix.trunkHiddenData)
+        XCTAssertThrowsError(try adoptSharedPrefix(promptTokens: 258, prefix: prefix, verificationPending: true))
+        XCTAssertEqual(bytes(rec), before)
+        let destination = try adoptSharedPrefix(promptTokens: 258, prefix: prefix)
+        XCTAssertEqual(bytes(rec), prefix.state.recData)
+        XCTAssertEqual(bytes(ring), prefix.state.ringData)
+        XCTAssertEqual(bytes(hidden), prefix.state.trunkHiddenData)
         XCTAssertEqual(destination.roundRecord, donor.roundRecord)
         XCTAssertEqual(f.cache.written(destination.kv), 258)
         XCTAssertEqual(f.mtpCache.written(try XCTUnwrap(destination.mtpKV)), 257)
-        XCTAssertThrowsError(try adopt(prefix))
-        XCTAssertThrowsError(try QWEngineSessionState.capturePrivatePrefix(donor, cache: f.cache,
+        XCTAssertThrowsError(try prefix.state.validateDestination(destination, requiresRoundMetadata: true))
+        XCTAssertThrowsError(try QWEngineSessionState.captureSharedPrefix(donor, cache: f.cache,
             mtpCache: f.mtpCache, maxBytes: 8 << 20))
     }
 

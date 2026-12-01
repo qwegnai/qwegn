@@ -91,7 +91,7 @@ final class QWMenuBarDecisionTests: XCTestCase {
         settings.decisionModelPackPath = "/tmp/d1-omni-600M.aimodel"
         settings.decisionComputeUnit = "ane"
         settings.decisionLoadVision = false
-        settings.decisionDefaultScoreReadout = "mode"
+        settings.decisionDefaultScoreReadout = "argmax"
         settings.decisionDefaultTruncation = "tail"
         settings.decisionAlwaysEmitBox = true
 

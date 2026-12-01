@@ -6,6 +6,7 @@ import Metal
 import QWAlloc
 import QWCore
 import QWHAL
+import QWQuant
 
 /// Parsed configuration for `QW_TRACE_ACTIVATIONS` (+ optional step/layer filters).
 public struct QWActivationTraceConfig: Sendable, Equatable {
@@ -171,7 +172,7 @@ public final class QWActivationTracer: @unchecked Sendable {
 
     @inline(__always)
     public static func bf16BitsToFloat(_ bits: UInt16) -> Float {
-        Float(bitPattern: UInt32(bits) << 16)
+        QWQuant.bf16BitsToF32(bits)
     }
 
     public static func computeStats(

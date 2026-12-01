@@ -3,6 +3,7 @@
 #include "include/qw_dequant.metalh"
 #include "include/qw_geometry_constants.metalh"
 #include "include/qw_gdn_norm.metalh"
+#include "qwgdn_decode_types.metalh"
 using namespace metal;
 
 // qwgdn_decode.metal — C12: GDN recurrent decode step (post-conv q̂k̂vz,
@@ -104,19 +105,6 @@ kernel void qwg_gdn_replay_state(
         }
     }
 }
-
-struct QWGDNBatchPtrTable8 {
-    ulong addrs[8];
-};
-
-struct QWGDNBatchStrides {
-    uint yStride;
-    uint betasStride;
-    uint glogStride;
-    uint zStride;
-    uint oStride;
-    uint oRawStride;
-};
 
 static inline void qwg_gdn_recurrent_row(
         device const half* y,

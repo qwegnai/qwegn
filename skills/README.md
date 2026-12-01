@@ -41,7 +41,7 @@ cp -R skills/qwegn-* ./.agents/skills/
 | Skill | Invocation | Description & Developer Use Case | Qwegn MCP Tools |
 | :--- | :---: | :--- | :--- |
 | [`qwegn-mcp-setup`](./qwegn-mcp-setup/SKILL.md) | **User-only** (`/qwegn-mcp-setup`) | **Setup & Health Check:** Wire `qwg serve` (`POST /mcp`) or standalone `qwg mcp -m d1-2B-bf16` into your coding harness, index Vault v2 packs, and smoke-test sidecar health (`0` idle context tokens). | `qwg_status`, `qwg_vault_status`, `qwg_vault_mount` |
-| [`qwegn-vault`](./qwegn-vault/SKILL.md) | Model | **Multi-Repo & PDF Recon:** Query mounted codebases, `1-hop` AST declaration slices, and `#pN` PDF/Markdown specs with default prompt-injection screening before running blind `grep` loops. | `qwg_vault_mount`, `qwg_vault_query`, `qwg_vault_status`, `qwg_search_enough` |
+| [`qwegn-vault`](./qwegn-vault/SKILL.md) | Model | **Multi-Repo & PDF Recon:** Query mounted codebases, `1-hop` AST declaration slices, exact identifier occurrences (`mode: "occurrences"`), and `#pN` PDF/Markdown specs with `path_prefixes`/`exclude_paths` filtering and default prompt-injection screening before running `grep` loops. | `qwg_vault_mount`, `qwg_vault_query`, `qwg_vault_status`, `qwg_search_enough` |
 | [`qwegn-guard`](./qwegn-guard/SKILL.md) | Model | **Safety & Injection Rails:** Classify mutating, destructive, or network shell commands (`allow`/`confirm`/`deny`) before execution and filter untrusted web/RAG chunks before context injection. | `qwg_guard`, `qwg_rerank_screen` |
 | [`qwegn-compaction-and-episodic`](./qwegn-compaction-and-episodic/SKILL.md) | Model | **Zero-Amnesia Compaction:** Shrink long transcripts via calibrated `keep`/`summarize`/`drop` turn selection while recovering exact commit SHAs, paths, and errors from a `0o600` local BM25 store. | `qwg_compact_select`, `qwg_episodic_recover` |
 | [`qwegn-orchestrate`](./qwegn-orchestrate/SKILL.md) | Model | **System-1 Orchestration (`< 15 ms`):** Supervise async workers without blind polling, shortlist 30+ skill catalogs, route model tiers with a sticky `>= 32K` KV guard, and evaluate closed-set rubrics. | `qwg_supervise`, `qwg_skill_select`, `qwg_route_turn`, `qwg_decide`, `qwg_ask` |
@@ -51,7 +51,7 @@ cp -R skills/qwegn-* ./.agents/skills/
 
 ```markdown
 ## Local Qwegn MCP Substrate (`qwegn`)
-- **Recon first (`qwegn-vault`):** Start unfamiliar repo or PDF/spec lookups with `qwg_vault_query` (default-screened, `expand_ast_hops: 1`); mount secondary repos/docs via `qwg_vault_mount`.
+- **Recon first (`qwegn-vault`):** Start unfamiliar repo, PDF/spec, or exhaustive caller lookups with `qwg_vault_query` (`mode: "hybrid"` with `expand_ast_hops: 1` or `mode: "occurrences"`, plus `path_prefixes`/`exclude_paths`); mount secondary repos/docs via `qwg_vault_mount`.
 - **Gate mutations & untrusted text (`qwegn-guard`):** Pass exact mutating/network shell strings to `qwg_guard`; screen external chunks via `qwg_rerank_screen`.
 - **Zero-amnesia context (`qwegn-compaction-and-episodic`):** Compact via `qwg_compact_select` (`archive_session_id` set); recover dropped SHAs/errors via `qwg_episodic_recover`.
 - **Supervise & route (`qwegn-orchestrate`):** Poll workers via `qwg_supervise`, shortlist skills via `qwg_skill_select`, route tiers via `qwg_route_turn`, score rubrics via `qwg_decide`.

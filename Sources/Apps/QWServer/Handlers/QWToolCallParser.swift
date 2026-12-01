@@ -468,6 +468,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
         ("<ernie:think>", "</ernie:think>"),
     ]
 
+    private let lock = NSLock()
     private var mode: Mode
     let allowToolCalls: Bool
     private var allowReasoningTags: Bool
@@ -484,9 +485,12 @@ public final class QWChatStreamParser: @unchecked Sendable {
     var ink2ToolPayloads: [String] = []
     var ink2IncompleteToolPayload: String? = nil
 
-    public private(set) var reasoning = ""
-    public private(set) var content = ""
-    public private(set) var toolText = ""
+    private var _reasoning = ""
+    private var _content = ""
+    private var _toolText = ""
+
+    public var reasoning: String { lock.withLock { _reasoning } }
+    public var content: String { lock.withLock { _content } }
 
     public init(startsInReasoning: Bool,
                 allowToolCalls: Bool = true,
@@ -510,23 +514,29 @@ public final class QWChatStreamParser: @unchecked Sendable {
         allowInk2Markers: Bool? = nil,
         toolEnvelopes: [QWToolCallEnvelope]? = nil
     ) {
-        guard buffer.isEmpty && reasoning.isEmpty && content.isEmpty && toolText.isEmpty else { return }
-        if let allowReasoningTags { self.allowReasoningTags = allowReasoningTags }
-        if let allowInk2Markers { self.allowInk2Markers = allowInk2Markers }
-        if let toolEnvelopes, !toolEnvelopes.isEmpty {
-            self.toolEnvelopes = toolEnvelopes
-            self.toolOpenTags = toolEnvelopes.map(\.openTag)
+        lock.withLock {
+            guard buffer.isEmpty && _reasoning.isEmpty && _content.isEmpty && _toolText.isEmpty else { return }
+            if let allowReasoningTags { self.allowReasoningTags = allowReasoningTags }
+            if let allowInk2Markers { self.allowInk2Markers = allowInk2Markers }
+            if let toolEnvelopes, !toolEnvelopes.isEmpty {
+                self.toolEnvelopes = toolEnvelopes
+                self.toolOpenTags = toolEnvelopes.map(\.openTag)
+            }
+            mode = (startsInReasoning && self.allowReasoningTags) ? .reasoning : .content
         }
-        mode = (startsInReasoning && self.allowReasoningTags) ? .reasoning : .content
     }
 
     public func feed(_ piece: String) -> [Delta] {
-        buffer += piece
-        return drain(final: false)
+        lock.withLock {
+            buffer += piece
+            return drain(final: false)
+        }
     }
 
     public func finish() -> [Delta] {
-        drain(final: true)
+        lock.withLock {
+            drain(final: true)
+        }
     }
 
     /// Longest suffix of `text` that is a proper prefix of one of `tags`.
@@ -557,10 +567,10 @@ public final class QWChatStreamParser: @unchecked Sendable {
         guard !text.isEmpty else { return }
         let s = String(text)
         if mode == .reasoning {
-            reasoning += s
+            _reasoning += s
             out.append(.reasoning(s))
         } else {
-            content += s
+            _content += s
             contentEmitted = true
             out.append(.content(s))
         }
@@ -604,7 +614,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
                         let unclosed = QWToolCallParser.hasUnclosedLiteralContainer(inner)
                         let hasTail = !afterOpen[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         if balanced || (!unclosed && (final || hasTail)) {
-                            toolText += String(buffer[..<close.upperBound])
+                            _toolText += String(buffer[..<close.upperBound])
                             buffer = String(afterOpen[close.upperBound...])
                             mode = .content
                             leadingPending = false
@@ -613,7 +623,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
                     }
                 }
                 if final {
-                    toolText += buffer
+                    _toolText += buffer
                     buffer = ""
                 }
                 return out
@@ -695,32 +705,34 @@ public final class QWChatStreamParser: @unchecked Sendable {
 
     /// Final structured result. Call after `finish()`.
     public func result(tools: [QWJson]?, truncated: Bool) -> QWToolCallParser.ParseResult {
-        var (calls, _) = allowToolCalls
-            ? QWToolCallParser.parseToolSegments(toolText, tools: tools, dropIncomplete: truncated, envelopes: toolEnvelopes)
-            : ([], false)
-        if allowToolCalls {
-            let inkCalls = QWToolCallParser.parseInk2ToolPayloads(
-                ink2ToolPayloads, trailingIncomplete: ink2IncompleteToolPayload,
-                tools: tools, dropIncomplete: truncated
+        lock.withLock {
+            var (calls, _) = allowToolCalls
+                ? QWToolCallParser.parseToolSegments(_toolText, tools: tools, dropIncomplete: truncated, envelopes: toolEnvelopes)
+                : ([], false)
+            if allowToolCalls {
+                let inkCalls = QWToolCallParser.parseInk2ToolPayloads(
+                    ink2ToolPayloads, trailingIncomplete: ink2IncompleteToolPayload,
+                    tools: tools, dropIncomplete: truncated
+                )
+                calls.append(contentsOf: inkCalls)
+            }
+            let trimmedContent = _content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedReasoning = _reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finish: String
+            if !calls.isEmpty && !truncated {
+                finish = "tool_calls"
+            } else if truncated {
+                finish = "length"
+            } else {
+                finish = "stop"
+            }
+            return QWToolCallParser.ParseResult(
+                content: trimmedContent.isEmpty ? nil : trimmedContent,
+                toolCalls: calls.isEmpty ? nil : calls,
+                reasoningContent: trimmedReasoning.isEmpty ? nil : trimmedReasoning,
+                finishReason: finish
             )
-            calls.append(contentsOf: inkCalls)
         }
-        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finish: String
-        if !calls.isEmpty && !truncated {
-            finish = "tool_calls"
-        } else if truncated {
-            finish = "length"
-        } else {
-            finish = "stop"
-        }
-        return QWToolCallParser.ParseResult(
-            content: trimmedContent.isEmpty ? nil : trimmedContent,
-            toolCalls: calls.isEmpty ? nil : calls,
-            reasoningContent: trimmedReasoning.isEmpty ? nil : trimmedReasoning,
-            finishReason: finish
-        )
     }
 }
 

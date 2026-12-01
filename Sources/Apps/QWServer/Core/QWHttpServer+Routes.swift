@@ -7,6 +7,17 @@ import QWEngine
 import QWHAL
 import QWVision
 
+internal extension QWDeviceCaps {
+    var metalFamilyDisplayName: String? {
+        if familyApple11 { return "Metal 4 (Apple11)" }
+        if familyApple10 { return "Metal 4" }
+        if familyApple9 { return "Metal 3.2 (Apple9)" }
+        if familyApple8 { return "Metal 3.2 (Apple8)" }
+        if familyApple7 { return "Metal 3.2 (Apple7)" }
+        return nil
+    }
+}
+
 extension QWHttpServer {
     func handleEngineInfoRoute(connection: NWConnection) {
         let hw = QWMachineHardwareInfo.current()
@@ -21,19 +32,7 @@ extension QWHttpServer {
         // The Metal family the device really supports, from
         // the probes the HAL made. A device that supports
         // none of them has no version to report.
-        let metalVer: String? = if caps?.familyApple11 == true {
-            "Metal 4 (Apple11)"
-        } else if caps?.familyApple10 == true {
-            "Metal 4"
-        } else if caps?.familyApple9 == true {
-            "Metal 4 (Apple9)"
-        } else if caps?.familyApple8 == true {
-            "Metal 3.2 (Apple8)"
-        } else if caps?.familyApple7 == true {
-            "Metal 3.2 (Apple7)"
-        } else {
-            nil
-        }
+        let metalVer = caps?.metalFamilyDisplayName
         // The HAL's DRAM bandwidth is a constant from one
         // machine, not a measurement of this one. It is not
         // published as a fact about this host.
@@ -161,19 +160,7 @@ extension QWHttpServer {
         let config = self.actor.getConfig()
         let caps = QWDeviceCaps.current
         let hw = QWMachineHardwareInfo.current()
-        let metalFamily: String? = if caps?.familyApple11 == true {
-            "Metal 4 (Apple11)"
-        } else if caps?.familyApple10 == true {
-            "Metal 4"
-        } else if caps?.familyApple9 == true {
-            "Metal 4 (Apple9)"
-        } else if caps?.familyApple8 == true {
-            "Metal 3.2 (Apple8)"
-        } else if caps?.familyApple7 == true {
-            "Metal 3.2 (Apple7)"
-        } else {
-            nil
-        }
+        let metalFamily = caps?.metalFamilyDisplayName
         let mounted = self.actor.getMountedMemoryPackInfo()
         let currentHW = QWSystemMetricsSampler.shared.current()
         let sidecar = self.actor.decisionSidecarStatus()
@@ -407,36 +394,7 @@ extension QWHttpServer {
     }
 
     func runProcessAsync(executablePath: String, arguments: [String]) async throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            nonisolated(unsafe) var resumed = false
-            process.terminationHandler = { proc in
-                let shouldResume = lock.withLock {
-                    guard !resumed else { return false }
-                    resumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(returning: proc.terminationStatus)
-                }
-            }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                let shouldResume = lock.withLock {
-                    guard !resumed else { return false }
-                    resumed = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
+        try await QWAsyncProcessRunner.run(executablePath: executablePath, arguments: arguments)
     }
 
     func handleMemoryInspectRoute(connection: NWConnection, body: Data) async throws {
@@ -544,6 +502,19 @@ extension QWHttpServer {
                 newSettings.modelsDir = trimmedModelsDir
             }
             let resolvedLogDir = try QWHttpSecurity.validateSafeLogDirectory(newSettings.logDir, createIfInQwgRoot: false)
+            let oldResolvedLogDir = URL(fileURLWithPath: oldSettings.logDir.expandingTildePath, isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL
+            if resolvedLogDir.path != oldResolvedLogDir.path {
+                guard Self.isLoopbackClientEndpoint(connection.endpoint) else {
+                    let err = ServerErrorPayload(
+                        message: "Modifying logDir is restricted to local loopback clients (127.0.0.1 / ::1).",
+                        type: "permission_error",
+                        code: 403
+                    )
+                    sendJsonResponse(connection, status: 403, object: err)
+                    return
+                }
+            }
             try QWHttpSecurity.validateSafeLogFileName(newSettings.logFileName)
             newSettings.logDir = resolvedLogDir.path
             newSettings.logFileName = newSettings.logFileName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -574,6 +545,11 @@ extension QWHttpServer {
             let modelChanged = (newSettings.modelPackPath != oldSettings.modelPackPath)
                 || (newSettings.modelName != oldSettings.modelName)
             let allowUnregistered = ProcessInfo.processInfo.environment["QWG_ALLOW_UNREGISTERED_MODEL_PATHS"] == "1"
+            let registeredPackRoots = [
+                newSettings.resolvedModelsDirectoryURL,
+                QWPaths.modelsDirectoryURL,
+                QWPaths.hfHubCacheDirectoryURL,
+            ]
             let resolvedPackPath: String
             if modelChanged {
                 let targetRefInput = newSettings.modelPackPath.isEmpty ? newSettings.modelName : newSettings.modelPackPath
@@ -581,19 +557,14 @@ extension QWHttpServer {
                     targetRefInput,
                     allowArbitraryFilesystemPaths: allowUnregistered
                 )
-                if !allowUnregistered && !targetRefInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let packCand = ref.packPath.isEmpty ? targetRefInput.expandingTildePath : ref.packPath
-                    let candURL = URL(fileURLWithPath: packCand)
-                    let inRegistered = QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: newSettings.resolvedModelsDirectoryURL)
-                        || QWHttpSecurity.canonicalDirectoryContainment(candURL, inside: QWPaths.modelsDirectoryURL)
-                    let matchesExisting = !oldSettings.modelPackPath.isEmpty
-                        && candURL.resolvingSymlinksInPath().standardizedFileURL.path
-                        == URL(fileURLWithPath: oldSettings.modelPackPath.expandingTildePath).resolvingSymlinksInPath().standardizedFileURL.path
-                    guard inRegistered || matchesExisting else {
-                        throw QWMetadataValidationError("Selected model pack must reside under the configured models directory")
-                    }
-                }
-                resolvedPackPath = ref.packPath.isEmpty ? targetRefInput.expandingTildePath : ref.packPath
+                let packCand = ref.packPath.isEmpty ? targetRefInput.expandingTildePath : ref.packPath
+                try QWHttpSecurity.validateRegisteredPackPath(
+                    packCand,
+                    allowedRoots: registeredPackRoots,
+                    existingAllowedPath: oldSettings.modelPackPath,
+                    label: "Selected model pack"
+                )
+                resolvedPackPath = packCand
                 let targetModelName = ref.modelName.isEmpty ? newSettings.modelName : ref.modelName
                 if let profile = QWSettingsManager.shared.loadProfile(forModel: targetModelName, from: settingsFileURL) {
                     newSettings.applyModelConfigDefaults(packPath: resolvedPackPath)
@@ -607,14 +578,33 @@ extension QWHttpServer {
                 ).packPath
             }
             let backendChanged = newSettings.mtpBackend.lowercased() != oldSettings.mtpBackend.lowercased()
-            let packExplicitlyChanged = newSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedDraftPack = newSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let packExplicitlyChanged = trimmedDraftPack
                 != oldSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if packExplicitlyChanged && !trimmedDraftPack.isEmpty {
+                try QWHttpSecurity.validateRegisteredPackPath(
+                    trimmedDraftPack,
+                    allowedRoots: registeredPackRoots,
+                    existingAllowedPath: oldSettings.dflashDraftPackPath,
+                    label: "Drafter model pack"
+                )
+            }
             if modelChanged || (backendChanged && !packExplicitlyChanged) {
                 let desc = QWModelCatalog.loadPrimaryDescriptor(at: resolvedPackPath)
                 newSettings.reconcileStaleDrafterSelection(for: desc)
             }
             if let mounted = actor.getMountedMemoryPackInfo(), mounted.enforcesKVMode {
                 newSettings.kvMode = mounted.enforcedKVMode
+            }
+            let sidecarPath = newSettings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sidecarPathChanged = sidecarPath != oldSettings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if sidecarPathChanged && !sidecarPath.isEmpty {
+                try QWHttpSecurity.validateRegisteredPackPath(
+                    sidecarPath,
+                    allowedRoots: registeredPackRoots,
+                    existingAllowedPath: oldSettings.decisionModelPackPath,
+                    label: "Decision model pack"
+                )
             }
             try newSettings.validateBeforeLaunch()
             try QWSettingsManager.shared.saveSettings(newSettings, to: settingsFileURL)
@@ -630,7 +620,6 @@ extension QWHttpServer {
                 || newSettings.decisionComputeUnit != oldSettings.decisionComputeUnit
                 || newSettings.decisionLoadVision != oldSettings.decisionLoadVision
             if sidecarChanged {
-                let sidecarPath = newSettings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
                 if sidecarPath.isEmpty {
                     _ = await actor.unloadDecisionSidecar()
                 } else {

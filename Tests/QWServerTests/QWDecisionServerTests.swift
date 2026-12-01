@@ -8,26 +8,6 @@ import QWEngine
 import QWToken
 @testable import QWServer
 
-private final class MockHTTPDecisionBackend: QWDecisionExecutionBackend, @unchecked Sendable {
-    let decisionConfig: QWDecisionModelConfig
-    let maxContextLength: Int
-    let handler: @Sendable (QWDecisionBackendBatchRequest) throws -> QWDecisionBackendOutput
-
-    init(
-        decisionConfig: QWDecisionModelConfig,
-        maxContextLength: Int = 4096,
-        handler: @escaping @Sendable (QWDecisionBackendBatchRequest) throws -> QWDecisionBackendOutput
-    ) {
-        self.decisionConfig = decisionConfig
-        self.maxContextLength = maxContextLength
-        self.handler = handler
-    }
-
-    func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {
-        try handler(request)
-    }
-}
-
 final class QWDecisionServerTests: XCTestCase {
     private func makeTestTokenizer() throws -> QWTokenizer {
         var vocab: [String: Int] = [:]
@@ -95,7 +75,7 @@ final class QWDecisionServerTests: XCTestCase {
                     head: .pooledClassifier(pooling: .firstToken, numLabels: 3, id2label: labels),
                     defaultScoreReadout: "mean"
                 )
-                let backend = MockHTTPDecisionBackend(decisionConfig: cfg) { req in
+                let backend = StubDecisionBackend(decisionConfig: cfg) { req in
                     let slots = req.slots.map { _ in QWDecisionSlotOutput(pooledLogits: [0.1, 2.4, 0.3]) }
                     return QWDecisionBackendOutput(slotOutputs: slots, promptTokens: 24, latencyMs: 1.5)
                 }
@@ -118,7 +98,7 @@ final class QWDecisionServerTests: XCTestCase {
                 hasGridReadout: true,
                 defaultScoreReadout: "mean"
             )
-            let backend = MockHTTPDecisionBackend(decisionConfig: cfg) { req in
+            let backend = StubDecisionBackend(decisionConfig: cfg) { req in
                 var outputs: [QWDecisionSlotOutput] = []
                 outputs.reserveCapacity(req.slots.count)
                 var boxEdgeCounter = 0
@@ -422,11 +402,37 @@ final class QWDecisionServerTests: XCTestCase {
         // 8. Telemetry honesty: 0-token decisions must NEVER inject 0.0 tok/s into QWRequestRecordStore.
         XCTAssertTrue(QWRequestRecordStore.shared.recent(64).isEmpty)
 
-        // 9. ADR-010 reasoning.effort = "auto" 3-tier rubric with 0.7 fail-open rail.
-        XCTAssertEqual(QWChatPolicyResolver.resolveAutoReasoningEffort(tier: "trivial", confidence: 0.85), "off")
-        XCTAssertEqual(QWChatPolicyResolver.resolveAutoReasoningEffort(tier: "moderate", confidence: 0.72), "low")
-        XCTAssertEqual(QWChatPolicyResolver.resolveAutoReasoningEffort(tier: "deep", confidence: 0.91), "xhigh")
-        XCTAssertNil(QWChatPolicyResolver.resolveAutoReasoningEffort(tier: "trivial", confidence: 0.69))
+        // 9. ADR-010 reasoning.effort = "auto" live route resolution (override, sticky, and fallback).
+        func decodeRoute(
+            tier: String, effort: String, diff: String, conf: Double, risk: Double = 0.2, sticky: Bool = false
+        ) throws -> QWRouteTurnResult {
+            let obj: [String: Any] = [
+                "recommended_tier": tier, "recommended_effort": effort,
+                "difficulty": diff, "domain": "code",
+                "costly_risk": risk, "confidence": conf,
+                "sticky_guard_applied": sticky, "mode": "on",
+                "would_switch": !sticky, "latency_ms": 1.2,
+            ]
+            return try JSONDecoder().decode(QWRouteTurnResult.self, from: JSONSerialization.data(withJSONObject: obj))
+        }
+        let ov = QWChatPolicyResolver.resolveAutoDecisionRoute(
+            from: try decodeRoute(tier: "deep", effort: "xhigh", diff: "hard", conf: 0.91)
+        )
+        XCTAssertEqual(ov.effort, "xhigh")
+        XCTAssertEqual(ov.reason, "override")
+        XCTAssertTrue(ov.applyEffort)
+
+        let fb = QWChatPolicyResolver.resolveAutoDecisionRoute(
+            from: try decodeRoute(tier: "fast", effort: "off", diff: "trivial", conf: 0.55, risk: 0.1)
+        )
+        XCTAssertEqual(fb.reason, "fallback")
+        XCTAssertTrue(fb.applyEffort)
+
+        let st = QWChatPolicyResolver.resolveAutoDecisionRoute(
+            from: try decodeRoute(tier: "balanced", effort: "medium", diff: "medium", conf: 0.85, sticky: true)
+        )
+        XCTAssertEqual(st.reason, "sticky")
+        XCTAssertFalse(st.applyEffort)
     }
 
     func testGPUTurnArbitratorSyncPrimaryPreemption() async throws {

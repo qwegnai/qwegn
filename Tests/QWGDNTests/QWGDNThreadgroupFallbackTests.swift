@@ -139,6 +139,83 @@ final class QWGDNThreadgroupFallbackTests: XCTestCase {
         }
     }
 
+    func testGDNRecurrentK4MatchesK8BitExactIncludingOptionalOutputs() throws {
+        let hal = try makeHal()
+        let psoRec = try hal.pipeline("qwg_gdn_recurrent")
+        let psoRecK4 = try hal.pipeline("qwg_gdn_recurrent_k4")
+        let psoBatchK4 = try hal.pipeline("qwg_gdn_recurrent_batch_k4")
+        try XCTSkipIf(min(psoRec.maxTotalThreadsPerThreadgroup,
+                          psoRecK4.maxTotalThreadsPerThreadgroup,
+                          psoBatchK4.maxTotalThreadsPerThreadgroup) < 1024,
+                      "1024-thread GDN baseline not supported on this device")
+
+        let vh = 48, hd = 128, qkv = 10240, zCh = 6144, bRows = 2
+        let yF16 = (0..<(bRows * qkv)).map { Float16(sin(Float($0) * 0.013) * 0.25) }
+        let zF16 = (0..<(bRows * zCh)).map { Float16(cos(Float($0) * 0.017) * 0.4) }
+        let wF16 = (0..<hd).map { Float16(0.8 + 0.2 * sin(Float($0) * 0.09)) }
+        let beta = (0..<(bRows * vh)).map { 0.15 + 0.6 * Float($0 % vh) / Float(vh) }
+        let glog = (0..<(bRows * vh)).map { -0.05 - 0.3 * Float($0 % 7) / 7.0 }
+        let s0 = (0..<(vh * hd * hd)).map { sin(Float($0) * 0.0031) * 0.1 }
+
+        func run(cap: Int) throws -> (o: Data, oScr: Data, ogs: Data, innov: Data, st: Data,
+                                      bo: Data, boScr: Data, bst0: Data, bst1: Data) {
+            let dec = try QWGDNDecode(hal: hal)
+            let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 8 << 20, kv: 0, gdnStates: 32 << 20)
+            let act = arena.activationsRegion()
+            let stReg = arena.gdnRegion()
+
+            let yT = try alloc(act, QWTensorShape([bRows * qkv], .f16), yF16)
+            let zT = try alloc(act, QWTensorShape([bRows * zCh], .f16), zF16)
+            let wT = try alloc(act, QWTensorShape([hd], .f16), wF16)
+            let bT = try alloc(act, QWTensorShape([bRows * vh], .f32), beta)
+            let gT = try alloc(act, QWTensorShape([bRows * vh], .f32), glog)
+
+            let oT = try act.allocate(QWTensorShape([zCh], .f16))
+            let oScrT = try act.allocate(QWTensorShape([zCh], .f32))
+            let ogsT = try act.allocate(QWTensorShape([vh], .f32))
+            let innovT = try act.allocate(QWTensorShape([zCh], .f32))
+            let stSingle = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+
+            let boT = try act.allocate(QWTensorShape([bRows * zCh], .f16))
+            let boScrT = try act.allocate(QWTensorShape([bRows * zCh], .f32))
+            let bst0 = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let bst1 = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(cap) {
+                try dec.encode(enc,
+                               y: yT.slice(byteOffset: 0, count: qkv, dtype: .f16),
+                               betas: bT.slice(byteOffset: 0, count: vh, dtype: .f32),
+                               glog: gT.slice(byteOffset: 0, count: vh, dtype: .f32),
+                               state: stSingle,
+                               z: zT.slice(byteOffset: 0, count: zCh, dtype: .f16),
+                               w: wT, o: oT, oScratch: oScrT,
+                               outGroupSum: ogsT, innovation: innovT)
+                try dec.encodeBatch(enc, y: yT, yStride: qkv, betas: bT, betasStride: vh,
+                                    glog: gT, glogStride: vh, states: [bst0, bst1],
+                                    z: zT, zStride: zCh, w: wT, o: boT, oStride: zCh,
+                                    oScratch: boScrT, oScratchStride: zCh)
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            return (bytes(of: oT), bytes(of: oScrT), bytes(of: ogsT), bytes(of: innovT), bytes(of: stSingle),
+                    bytes(of: boT), bytes(of: boScrT), bytes(of: bst0), bytes(of: bst1))
+        }
+
+        let k8 = try run(cap: 1024)
+        let k4 = try run(cap: 512)
+        XCTAssertEqual(k4.o, k8.o)
+        XCTAssertEqual(k4.oScr, k8.oScr)
+        XCTAssertEqual(k4.ogs, k8.ogs)
+        XCTAssertEqual(k4.innov, k8.innov)
+        XCTAssertEqual(k4.st, k8.st)
+        XCTAssertEqual(k4.bo, k8.bo)
+        XCTAssertEqual(k4.boScr, k8.boScr)
+        XCTAssertEqual(k4.bst0, k8.bst0)
+        XCTAssertEqual(k4.bst1, k8.bst1)
+    }
+
     func testGDNF32ParityAcrossThreadgroupWidths() throws {
         let hal = try makeHal()
         let vh = 48, hd = 128, qkv = 10240, zCh = 6144, rows = 3

@@ -13,69 +13,24 @@ import QWToken
 import UniformTypeIdentifiers
 import XCTest
 
-private final class PolicyTestVisionBackend: QWVisionBackend, @unchecked Sendable {
-    var isLoaded: Bool
-    let keepResident: Bool
-    let allowOnDemand: Bool
-    let outDim: Int
-
-    init(isLoaded: Bool, keepResident: Bool, allowOnDemand: Bool, outDim: Int = 16) {
-        self.isLoaded = isLoaded
-        self.keepResident = keepResident
-        self.allowOnDemand = allowOnDemand
-        self.outDim = outDim
-    }
-
-    var isVisionEnabled: Bool { isLoaded || keepResident || allowOnDemand }
-
-    func prepareForPrompt(hasImages: Bool) throws {
-        if hasImages {
-            guard isVisionEnabled else {
-                throw QWVisionError.badLayout("vision disabled")
+final class QWVisionPolicyAndDecoderTests: XCTestCase {
+    private func makePolicyVisionBackend(
+        isLoaded: Bool, keepResident: Bool, allowOnDemand: Bool
+    ) -> StubVisionBackend {
+        StubVisionBackend(
+            isLoaded: isLoaded, keepResident: keepResident, allowOnDemand: allowOnDemand,
+            onPrepare: { hasImages, wasLoaded in
+                if hasImages {
+                    guard wasLoaded || keepResident || allowOnDemand else {
+                        throw QWVisionError.badLayout("vision disabled")
+                    }
+                    return true
+                }
+                return keepResident ? wasLoaded : false
             }
-            isLoaded = true
-        } else if !keepResident {
-            isLoaded = false
-        }
-    }
-
-    func encode(patches: [Float], grid: QWVisionGridPlan,
-                bins: QWVisionRef.InterpBins, posIds: [Int32]) async throws -> [Float] {
-        try prepareForPrompt(hasImages: true)
-        return [Float](repeating: 0.5, count: grid.nToken * outDim)
-    }
-}
-
-private final class PolicyStubModelBackend: QWModelBackend, @unchecked Sendable {
-    let family: QWModelDescriptor.Family = .qwen38Dense
-    let descriptor: QWModelDescriptor
-    let parametersInfo: QWEngineParametersInfo
-    let visionBackend: (any QWVisionBackend)? = nil
-    let hardwareCapabilities: QWDeviceCaps? = nil
-    var prefixCache: QWPrefixCacheState {
-        QWPrefixCacheState(isConfigured: false, warmBytes: 0, ssdBytes: 0, warmEntries: 0, ssdEntries: 0)
-    }
-    var capabilities: Set<QWKnobCapability> { [] }
-    var supportsTokenConstraints: Bool { false }
-
-    init(descriptor: QWModelDescriptor, packPath: String) {
-        self.descriptor = descriptor
-        self.parametersInfo = QWEngineParametersInfo(
-            modelPackPath: packPath, modelName: "stub", modelDescriptor: descriptor,
-            headStorage: "BF16", visionStatus: "disabled", contextBudget: 4096,
-            kvMode: .q4, mtpDrafts: 0, mtpBackend: "none", gdnPrefillMode: "chunked",
-            prefillScratchEviction: "auto", prefillChunkRows: 256, weightContainerNote: nil
         )
     }
 
-    func generate(request: QWModelGenerationRequest, config: QWEngineLifecycleActor.Config,
-                  onToken: ((Int) -> Bool)?) throws -> QWModelCompletionMetrics {
-        QWModelCompletionMetrics(tokens: [descriptor.eosTokenId], prefillSec: 0.01,
-                                 decodeSec: 0.01, firstTokenSec: 0.01, activeContextCapacity: 4096)
-    }
-}
-
-final class QWVisionPolicyAndDecoderTests: XCTestCase {
     private func makeMinimalTokenizer() throws -> QWTokenizer {
         var vocab: [String: Int] = [:]
         var nextId = 0
@@ -157,7 +112,7 @@ final class QWVisionPolicyAndDecoderTests: XCTestCase {
         let uri = try makePngDataUri(width: 32, height: 32, rgbaBytes: [UInt8](repeating: 255, count: 32 * 32 * 4))
         let tokens = [10, 248056, 20]
 
-        let enabled = PolicyTestVisionBackend(isLoaded: false, keepResident: true, allowOnDemand: false)
+        let enabled = makePolicyVisionBackend(isLoaded: false, keepResident: true, allowOnDemand: false)
         _ = try await QWImageDecoder.prepareMultimodalTurn(
             promptTokens: tokens, imageUrls: [uri], hiddenDim: 16, visionBackend: enabled
         )
@@ -168,14 +123,14 @@ final class QWVisionPolicyAndDecoderTests: XCTestCase {
         XCTAssertFalse(residentTextTurn.unloadedOnText)
 
         // On-demand backend actually unloads on text turn -> unloadedOnText must be true.
-        let onDemand = PolicyTestVisionBackend(isLoaded: true, keepResident: false, allowOnDemand: true)
+        let onDemand = makePolicyVisionBackend(isLoaded: true, keepResident: false, allowOnDemand: true)
         let onDemandTextTurn = try await QWImageDecoder.prepareMultimodalTurn(
             promptTokens: [10, 20], imageUrls: [], hiddenDim: 16, visionBackend: onDemand
         )
         XCTAssertTrue(onDemandTextTurn.unloadedOnText)
 
         // Disabled backend must NOT serve cached visual encodings for the previously cached image.
-        let disabled = PolicyTestVisionBackend(isLoaded: false, keepResident: false, allowOnDemand: false)
+        let disabled = makePolicyVisionBackend(isLoaded: false, keepResident: false, allowOnDemand: false)
         do {
             _ = try await QWImageDecoder.prepareMultimodalTurn(
                 promptTokens: tokens, imageUrls: [uri], hiddenDim: 16, visionBackend: disabled
@@ -219,7 +174,21 @@ final class QWVisionPolicyAndDecoderTests: XCTestCase {
         let cfg = QWEngineLifecycleActor.Config(
             packPath: "/dummy/model.qwp", modelName: "stub", host: "127.0.0.1", port: 0, loadVision: false
         )
-        let backend = PolicyStubModelBackend(descriptor: desc, packPath: "/dummy/model.qwp")
+        let info = QWEngineParametersInfo(
+            modelPackPath: "/dummy/model.qwp", modelName: "stub", modelDescriptor: desc,
+            headStorage: "BF16", visionStatus: "disabled", contextBudget: 4096,
+            kvMode: .q4, mtpDrafts: 0, mtpBackend: "none", gdnPrefillMode: "chunked",
+            prefillScratchEviction: "auto", prefillChunkRows: 256, weightContainerNote: nil
+        )
+        let backend = StubModelBackend(
+            descriptor: desc, parametersInfo: info,
+            prefixCache: QWPrefixCacheState(isConfigured: false),
+            capabilities: [], supportsTokenConstraints: false,
+            onGenerate: { _, _, _, _ in
+                QWModelCompletionMetrics(tokens: [desc.eosTokenId], prefillSec: 0.01,
+                                         decodeSec: 0.01, firstTokenSec: 0.01, activeContextCapacity: 4096)
+            }
+        )
         let actor = QWEngineLifecycleActor(
             config: cfg,
             logger: QWServerLogger(level: .none),

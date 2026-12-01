@@ -224,6 +224,8 @@ extension CupertinoTelemetryView {
                 case "optionMarkers": return "Markers"
                 case "optionMarkers+CoreAI": return "Markers ANE"
                 case "verbalizer+CoreAI": return "Verbalizer ANE"
+                case "sequencePair+CoreAI": return "CrossEncoder ANE"
+                case "coreai": return "CoreAI ANE"
                 case "sequencePair", "pooled_classifier", "encoder_pointer": return "CrossEncoder"
                 default: return raw.isEmpty ? nil : raw
                 }

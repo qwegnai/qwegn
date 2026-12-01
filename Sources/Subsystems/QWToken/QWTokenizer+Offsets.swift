@@ -71,11 +71,6 @@ extension QWTokenizer {
         return encoded[0]
     }
 
-    /// Exact vocab or added-token ID lookup for a piece string.
-    public func pieceTokenId(_ pieceString: String) -> Int? {
-        tokenId(for: pieceString)
-    }
-
     /// Encodes `text` with `encode` identity preserved and aligns each token to source offsets.
     public func encodeWithOffsets(_ text: String, addSpecialTokens: Bool = false) throws -> QWTokenizedSpanList {
         let ids = try encode(text, addSpecialTokens: addSpecialTokens)

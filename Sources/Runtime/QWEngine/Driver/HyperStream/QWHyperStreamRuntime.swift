@@ -40,6 +40,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     var _lastResult: QWGenerationResult?
     var _lastSpecProposals: Int = 0
     var _lastSpecAccepted: Int = 0
+    var _configuredRelaxedMinProb: Double = QWSpeculativeParameters.defaultRelaxedMinProb
     public let arena: QWArena
     public let ctx: FNGPUContext
     public let capacity: Int
@@ -192,9 +193,11 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 mtpDrafts: Int = 0,
                 dflashDraftPackPath: String? = nil,
                 dflashSelectorTopK: Int? = nil,
-                mtpDraftStrategy: String = "hybrid") throws {
+                mtpDraftStrategy: String = "hybrid",
+                mtpRelaxedMinProb: Double = QWSpeculativeParameters.defaultRelaxedMinProb) throws {
         let tLoad0 = ContinuousClock.now
         _ = mtpDraftStrategy
+        self._configuredRelaxedMinProb = mtpRelaxedMinProb
         self.evictPrefillScratch = evictPrefillScratch
         self.lsaConfig = lsaConfig
         self.prefixCacheDirectory = prefixCacheDirectory

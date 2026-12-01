@@ -4,7 +4,7 @@
 #pragma once
 #include <metal_stdlib>
 #include "qw_dequant_multi.metalh"
-#include "qw_dequant_shvq.metalh"
+#include "qw_dequant_shvq4.metalh"
 #include "qw_mla_params.metalh"
 using namespace metal;
 
@@ -185,6 +185,25 @@ METAL_FUNC void qw_mla_absorb_quad_slice(device const char* kvBBlocks,
                 if (m < validM) acc[m] = fma(float4(shQ[m][r]), w4, acc[m]);
             }
         }
+    } else if (inc == 3u) {
+        device const half* hPtr = (device const half*)kvBBlocks
+            + (size_t)(headRowBase + r0) * p.kvLoraRank + col0;
+        if (validM == 1u) {
+            float4 a0 = float4(0.0f);
+            for (uint r = r0; r < r1; ++r, hPtr += p.kvLoraRank) {
+                const float4 w4 = float4(*(device const half4*)hPtr);
+                a0 = fma(float4(shQ[0][r]), w4, a0);
+            }
+            acc[0] = a0;
+            return;
+        }
+        for (uint r = r0; r < r1; ++r, hPtr += p.kvLoraRank) {
+            const float4 w4 = float4(*(device const half4*)hPtr);
+            #pragma unroll
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m < validM) acc[m] = fma(float4(shQ[m][r]), w4, acc[m]);
+            }
+        }
     } else {
         const uint nGroups = p.kvLoraRank / p.group;
         const uint bytesPerGroup = 4u + ((p.group * p.bits) >> 3u);
@@ -257,6 +276,10 @@ METAL_FUNC void qw_mla_unpack_slice32(device const char* kvBBlocks,
             dst[(base + 6u) * dstStride] = uHi.z;
             dst[(base + 7u) * dstStride] = uHi.w;
         }
+    } else if (inc == 3u) {
+        device const half* hSrc = (device const half*)kvBBlocks + (size_t)row * p.kvLoraRank + col0;
+        #pragma unroll
+        for (uint i = 0u; i < 32u; ++i) dst[i * dstStride] = hSrc[i];
     } else {
         const uint nGroups = p.kvLoraRank / p.group;
         const uint bytesPerGroup = 4u + ((p.group * p.bits) >> 3u);
@@ -323,6 +346,13 @@ METAL_FUNC void qw_mla_unpack_slice32_reg(device const char* kvBBlocks,
             qw_mla_shvq_oct8<SUB2>(pay, w, p.bits, tgLut, uLo, uHi);
             wLo[w] = float4(uLo) * sc;
             wHi[w] = float4(uHi) * sc;
+        }
+    } else if (inc == 3u) {
+        device const half* hSrc = (device const half*)kvBBlocks + (size_t)row * p.kvLoraRank + col0;
+        #pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            wLo[w] = float4(*(device const half4*)(hSrc + w * 8u));
+            wHi[w] = float4(*(device const half4*)(hSrc + w * 8u + 4u));
         }
     } else {
         const uint nGroups = p.kvLoraRank / p.group;

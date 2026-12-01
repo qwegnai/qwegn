@@ -12,6 +12,10 @@ final class FNMetalRouteBenchTests: XCTestCase {
     static let hal: QWHal = { try! QWHal(geometry: .qwen38_27b) }()
 
     func testRouteDispatchCost() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1",
+            "GPU route dispatch benchmark requires QW_PERF_GATE=1"
+        )
         let E = 512, K = 10, layers = 48
         let arena = try QWArena(hal: Self.hal, weights: 1 << 20, activations: 4 << 20, kv: 0, gdnStates: 0)
         let act = arena.activationsRegion()
@@ -37,6 +41,10 @@ final class FNMetalRouteBenchTests: XCTestCase {
     }
 
     func testTrivialDispatchFloor() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1",
+            "GPU trivial dispatch floor benchmark requires QW_PERF_GATE=1"
+        )
         // A near-empty kernel 48 times: the per-dispatch floor on this GPU for comparison.
         let arena = try QWArena(hal: Self.hal, weights: 1 << 20, activations: 4 << 20, kv: 0, gdnStates: 0)
         let act = arena.activationsRegion()

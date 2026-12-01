@@ -40,8 +40,8 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
         return QWModelGeometry(descriptor: try QWModelDescriptor.decode(configJSON: data))
     }
 
-    private static func f16Bits(_ v: Float) -> UInt16 { QWQuant.f32tof16Bits(v) }
-    private static func f16(_ bits: UInt16) -> Float { QWQuant.f16tof32Bits(bits) }
+    private static func f16Bits(_ v: Float) -> UInt16 { AttnTestFixtures.f16Bits(v) }
+    private static func f16(_ bits: UInt16) -> Float { AttnTestFixtures.f16(bits) }
     private static func f16Ordered(_ bits: UInt16) -> Int {
         (bits & 0x8000) != 0 ? -Int(bits & 0x7FFF) : Int(bits & 0x7FFF)
     }
@@ -109,16 +109,11 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
         batchRows: Int,
         maxSplits: Int = QWAttnDecode.maxSplits
     ) throws -> (cache: QWKVCache, arena: QWArena, partials: QWMRegion) {
-        let pageBytes = QWKVCache.pageBytes(mode: mode, geometry: geometry)
-        let pages = (tokensCeiling + 255) / 256
-        let tables = QWKVCache.tableSlotBytes * 2 * QWKVCache.maxSeqs
-        let pBytes = QWAttnDecode.decodePartialsBytesBatched(T: max(1, batchRows), geometry: geometry, maxSplits: maxSplits)
-        let arena = try QWArena(hal: hal, weights: 0, activations: 0,
-                                kv: pageBytes * pages * 2 + tables, gdnStates: pBytes + 4096)
-        let cache = try QWKVCache(hal: hal, arena: arena, layers: [layer], mode: mode, geometry: geometry)
-        let g = arena.gdnRegion()
-        let off = try g.allocate(bytes: pBytes)
-        return (cache, arena, QWMRegion(buffer: g.region.buffer, base: g.region.base + off, length: pBytes))
+        let env = try AttnTestFixtures.makeDecodeEnv(
+            hal: hal, geometry: geometry, layers: [layer], mode: mode,
+            tokensCeiling: tokensCeiling, batchRows: batchRows, maxSplits: maxSplits, extraGDNBytes: 4096
+        )
+        return (env.0, env.1, env.2)
     }
 
     private static func writePagedKV(

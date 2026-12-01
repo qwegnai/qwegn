@@ -86,7 +86,7 @@ final class QWHALTests: XCTestCase {
         XCTAssertEqual(m2.gpuFamilyLabel, "Apple8")
 
         let m4 = makeCaps(a7: true, a8: true, a9: true, a10: false, a11: false)
-        XCTAssertTrue(m4.supportsMetal4Library)
+        XCTAssertFalse(m4.supportsMetal4Library)
         XCTAssertFalse(m4.isMetal4TensorCapable)
         XCTAssertTrue(m4.supportsSimdgroupMMA)
         XCTAssertTrue(m4.hasDynamicCaching)
@@ -261,5 +261,17 @@ final class QWHALTests: XCTestCase {
             XCTAssertTrue(QWHal.formatPSODiagnosticLine(simRow).contains("effMaxTPTG=\(simRow.effectiveMaxThreadsPerThreadgroup)"))
             XCTAssertTrue(Self.hal.formatPSODiagnosticHeader().contains("maxTPTGCap=384"))
         }
+    }
+}
+
+private extension QWHal {
+    func compiledPSODiagnostics() -> [QWPSODiagnosticRow] {
+        let libName = metallibName
+        let entries: [(String, any MTLComputePipelineState)] = psoState.withLock { state in
+            state.map.map { ($0.key, $0.value) }
+        }
+        return entries
+            .sorted { $0.0 < $1.0 }
+            .map { Self.makePSODiagnosticRow(name: $0.0, metallib: libName, pso: $0.1) }
     }
 }

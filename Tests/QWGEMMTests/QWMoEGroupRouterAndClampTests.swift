@@ -2,11 +2,11 @@
 import Foundation
 import Metal
 import XCTest
-@testable import QWAlloc
-@testable import QWCore
+import QWAlloc
+import QWCore
 @testable import QWGEMM
-@testable import QWHAL
-@testable import QWQuant
+import QWHAL
+import QWQuant
 
 final class QWMoEGroupRouterAndClampTests: XCTestCase {
     private func makeGeometry(

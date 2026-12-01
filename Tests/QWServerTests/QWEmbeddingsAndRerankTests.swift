@@ -7,45 +7,6 @@ import QWToken
 import XCTest
 @testable import QWServer
 
-private final class MockEmbedAndRerankBackend: QWDecisionExecutionBackend, QWEmbeddingExecutionBackend, @unchecked Sendable {
-    let decisionConfig: QWDecisionModelConfig
-    let maxContextLength: Int = 4096
-    let embeddingDimension: Int = 4
-
-    init() {
-        self.decisionConfig = QWDecisionModelConfig(
-            framing: .sequencePair(maxLength: 4096),
-            topology: .bidirectionalEncoder(isolateMediaPrefix: false),
-            head: .pooledClassifier(pooling: .meanNonPad, numLabels: 2, id2label: [0: "no", 1: "yes"])
-        )
-    }
-
-    func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {
-        let outs: [QWDecisionSlotOutput] = request.slots.map { slot in
-            let seq = request.sequences[slot.sequenceIndex]
-            let isHit = seq.tokenIds.contains(90010)
-            let isYesPair = (seq.pairIndex == 1)
-            let score: Float = (isHit == isYesPair) ? 3.0 : -3.0
-            return QWDecisionSlotOutput(pooledLogits: [0.0, score])
-        }
-        return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: request.sequences.reduce(0) { $0 + $1.tokenIds.count }, latencyMs: 1.5)
-    }
-
-    func embedBatch(
-        tokenBatches: [[Int]],
-        pooling: QWDecisionModelConfig.PoolingKind,
-        normalize: Bool,
-        truncateDimensions: Int?
-    ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double) {
-        _ = pooling
-        let vecs = tokenBatches.map { toks -> [Float] in
-            let raw: [Float] = [Float(toks.count), 1.0, 2.0, 3.0]
-            return QWEmbeddingMath.postProcess(raw, normalize: normalize, truncateDimensions: truncateDimensions)
-        }
-        return (vecs, tokenBatches.reduce(0) { $0 + $1.count }, 1.2)
-    }
-}
-
 final class QWEmbeddingsAndRerankTests: XCTestCase {
     private func makeTestTokenizer() throws -> QWTokenizer {
         var vocab: [String: Int] = [:]
@@ -84,7 +45,36 @@ final class QWEmbeddingsAndRerankTests: XCTestCase {
             config: QWEngineLifecycleActor.Config(packPath: "/tmp/unused", modelName: "primary"),
             logger: QWServerLogger(level: .none),
             decisionLoader: { path, _, _, _, _ in
-                let backend = MockEmbedAndRerankBackend()
+                let backend = StubEmbeddingDecisionBackend(
+                    decisionConfig: QWDecisionModelConfig(
+                        framing: .sequencePair(maxLength: 4096),
+                        topology: .bidirectionalEncoder(isolateMediaPrefix: false),
+                        head: .pooledClassifier(pooling: .meanNonPad, numLabels: 2, id2label: [0: "no", 1: "yes"])
+                    ),
+                    onEvaluate: { request in
+                        let outs: [QWDecisionSlotOutput] = request.slots.map { slot in
+                            let seq = request.sequences[slot.sequenceIndex]
+                            let isHit = seq.tokenIds.contains(90010)
+                            let isYesPair = (seq.pairIndex == 1)
+                            let score: Float = (isHit == isYesPair) ? 3.0 : -3.0
+                            return QWDecisionSlotOutput(pooledLogits: [0.0, score])
+                        }
+                        return QWDecisionBackendOutput(
+                            slotOutputs: outs,
+                            promptTokens: request.sequences.reduce(0) { $0 + $1.tokenIds.count },
+                            latencyMs: 1.5
+                        )
+                    },
+                    onEmbed: { tokenBatches, _, normalize, truncateDimensions in
+                        let vecs = tokenBatches.map { toks -> [Float] in
+                            let raw: [Float] = [Float(toks.count), 1.0, 2.0, 3.0]
+                            return QWEmbeddingMath.postProcess(
+                                raw, normalize: normalize, truncateDimensions: truncateDimensions
+                            )
+                        }
+                        return (vecs, tokenBatches.reduce(0) { $0 + $1.count }, 1.2)
+                    }
+                )
                 let runner = QWDecisionRunner(tokenizer: tok, backend: backend)
                 return QWLoadedDecisionSidecar(
                     runner: runner, modelName: "bge-reranker-mock", packPath: path,

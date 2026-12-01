@@ -58,3 +58,10 @@ final class QWLinearWeightTests: XCTestCase {
         }
     }
 }
+
+private extension QWLinearWeight {
+    var isQuant: Bool {
+        if case .quant = self { return true }
+        return false
+    }
+}

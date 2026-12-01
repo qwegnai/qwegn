@@ -9,48 +9,43 @@ import QWToken
 import XCTest
 @testable import QWServer
 
-private final class OneLogitSequencePairBackend: QWDecisionExecutionBackend, @unchecked Sendable {
-    let decisionConfig = QWDecisionModelConfig(
-        framing: .sequencePair(maxLength: 512),
-        topology: .bidirectionalEncoder(isolateMediaPrefix: false),
-        head: .pooledClassifier(pooling: .firstToken, numLabels: 1, id2label: [:])
-    )
-    let maxContextLength: Int = 512
-    private let lock = NSLock()
-    var lastSequenceCount: Int = 0
-
-    func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {
-        lock.withLock { lastSequenceCount = request.sequences.count }
-        let logitsByIdx: [Float] = [-2.0, 2.5, 0.0]
-        let outs = request.slots.enumerated().map { idx, _ in
-            QWDecisionSlotOutput(pooledLogits: [idx < logitsByIdx.count ? logitsByIdx[idx] : -1.0])
-        }
-        return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 36, latencyMs: 1.1)
-    }
-}
-
-private final class ThreeLogitNLIRerankBackend: QWDecisionExecutionBackend, @unchecked Sendable {
-    let decisionConfig = QWDecisionModelConfig(
-        framing: .sequencePair(maxLength: 512),
-        topology: .bidirectionalEncoder(isolateMediaPrefix: false),
-        head: .pooledClassifier(
-            pooling: .meanNonPad,
-            numLabels: 3,
-            id2label: [0: "contradiction", 1: "neutral", 2: "entailment"]
-        )
-    )
-    let maxContextLength: Int = 512
-
-    func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput {
-        let outs = request.slots.enumerated().map { idx, _ in
-            let logits: [Float] = (idx == 1) ? [-1.5, 0.0, 3.0] : [2.5, 0.2, -1.0]
-            return QWDecisionSlotOutput(pooledLogits: logits)
-        }
-        return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 42, latencyMs: 1.4)
-    }
-}
-
 final class QWCognitiveVaultV2ServerTests: XCTestCase {
+    private func makeOneLogitSequencePairBackend() -> StubDecisionBackend {
+        StubDecisionBackend(
+            decisionConfig: QWDecisionModelConfig(
+                framing: .sequencePair(maxLength: 512),
+                topology: .bidirectionalEncoder(isolateMediaPrefix: false),
+                head: .pooledClassifier(pooling: .firstToken, numLabels: 1, id2label: [:])
+            ),
+            maxContextLength: 512
+        ) { request in
+            let logitsByIdx: [Float] = [-2.0, 2.5, 0.0]
+            let outs = request.slots.enumerated().map { idx, _ in
+                QWDecisionSlotOutput(pooledLogits: [idx < logitsByIdx.count ? logitsByIdx[idx] : -1.0])
+            }
+            return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 36, latencyMs: 1.1)
+        }
+    }
+
+    private func makeThreeLogitNLIRerankBackend() -> StubDecisionBackend {
+        StubDecisionBackend(
+            decisionConfig: QWDecisionModelConfig(
+                framing: .sequencePair(maxLength: 512),
+                topology: .bidirectionalEncoder(isolateMediaPrefix: false),
+                head: .pooledClassifier(
+                    pooling: .meanNonPad, numLabels: 3,
+                    id2label: [0: "contradiction", 1: "neutral", 2: "entailment"]
+                )
+            ),
+            maxContextLength: 512
+        ) { request in
+            let outs = request.slots.enumerated().map { idx, _ in
+                let logits: [Float] = (idx == 1) ? [-1.5, 0.0, 3.0] : [2.5, 0.2, -1.0]
+                return QWDecisionSlotOutput(pooledLogits: logits)
+            }
+            return QWDecisionBackendOutput(slotOutputs: outs, promptTokens: 42, latencyMs: 1.4)
+        }
+    }
     private func makeByteTokenizer() throws -> QWTokenizer {
         var vocab: [String: Int] = [:]
         var nextId = 0
@@ -94,7 +89,7 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
 
     func testNativeSequencePairOneLogitAndThreeLogitNLIRerank() async throws {
         let tok = try makeByteTokenizer()
-        let oneBackend = OneLogitSequencePairBackend()
+        let oneBackend = makeOneLogitSequencePairBackend()
         let oneRunner = QWDecisionRunner(tokenizer: tok, backend: oneBackend)
         let oneOut = try await oneRunner.rerank(query: "metal kernel", documents: ["doc0", "doc1", "doc2"])
         XCTAssertEqual(oneBackend.lastSequenceCount, 3, "Native .sequencePair rerank must run 1 sequence per document")
@@ -103,7 +98,7 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
         XCTAssertEqual(oneOut.scores[1].relevanceScore, 1.0 / (1.0 + exp(-2.5)), accuracy: 1e-6)
         XCTAssertEqual(oneOut.scores[2].relevanceScore, 0.5, accuracy: 1e-6)
 
-        let nliRunner = QWDecisionRunner(tokenizer: tok, backend: ThreeLogitNLIRerankBackend())
+        let nliRunner = QWDecisionRunner(tokenizer: tok, backend: makeThreeLogitNLIRerankBackend())
         let nliOut = try await nliRunner.rerank(query: "entailed claim", documents: ["contradicting", "supporting"])
         XCTAssertGreaterThan(nliOut.scores[1].relevanceScore, 0.90)
         XCTAssertLessThan(nliOut.scores[0].relevanceScore, 0.10)
@@ -127,6 +122,12 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
             }
         }
         """.write(to: wsA.appendingPathComponent("OrderReconciler.swift"), atomically: true, encoding: .utf8)
+
+        try """
+        public struct VaultTagPrinter {
+            public static let openMarker = "<|memory_vault_recall|>\\n"
+        }
+        """.write(to: wsA.appendingPathComponent("VaultTagPrinter.swift"), atomically: true, encoding: .utf8)
 
         try """
         # Poisoned OrderReconciler Note
@@ -175,6 +176,9 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
         XCTAssertEqual(readOnlyTools.count, 12, "All 12 non-mutating MCP tools must advertise readOnlyHint: true")
         let mountTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "qwg_vault_mount" })
         XCTAssertNil((mountTool["annotations"] as? [String: Any])?["readOnlyHint"])
+        let searchEnoughTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "qwg_search_enough" })
+        let searchProps = ((searchEnoughTool["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]) ?? [:]
+        XCTAssertNotNil(searchProps["confidence_rail"])
 
         let (_, mcpGetResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/mcp")!)
         XCTAssertEqual((mcpGetResp as? HTTPURLResponse)?.statusCode, 405)
@@ -245,6 +249,70 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
         XCTAssertTrue(mdText.contains("[VAULT SPAN: OrderReconciler.swift#L1-"))
         XCTAssertTrue(mdText.contains("sha256:"))
         XCTAssertFalse(mdText.contains("evil.example"))
+
+        // Verify `mode: "occurrences"`, `path_prefixes`, `exclude_paths`, and `rerank: false` via MCP and HTTP.
+        let (occStatus, occRPC) = try await postJSON("/mcp", [
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": [
+                "name": "qwg_vault_query",
+                "arguments": [
+                    "query": "committedSequenceNumber",
+                    "mode": "occurrences",
+                    "path_prefixes": ["OrderReconciler"],
+                    "exclude_paths": ["OrderReconcilerHack.md"],
+                    "rerank": false,
+                ],
+            ],
+        ])
+        XCTAssertEqual(occStatus, 200)
+        let occText = (((occRPC["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "{}"
+        let occObj = (try? JSONSerialization.jsonObject(with: Data(occText.utf8)) as? [String: Any]) ?? [:]
+        XCTAssertEqual(occObj["recalled_files"] as? [String], ["OrderReconciler.swift"])
+        XCTAssertEqual(occObj["screen_mode"] as? String, "local-only")
+        XCTAssertTrue(((occObj["recall_block"] as? String) ?? "").contains("[OCCURRENCE: OrderReconciler.swift#L3"))
+
+        let (httpOccStatus, httpOccObj) = try await postJSON("/v1/memory/query", [
+            "query": "committedSequenceNumber",
+            "mode": "occurrences",
+            "rerank": false,
+        ])
+        XCTAssertEqual(httpOccStatus, 200)
+        XCTAssertEqual(httpOccObj["recalled_files"] as? [String], ["OrderReconciler.swift"])
+
+        // Verify `[VAULT INDEX]` TOC and single `[QWG VAULT META:` insertion when source text literally contains `<|memory_vault_recall|>\n`.
+        let (tagStatus, tagRPC) = try await postJSON("/mcp", [
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": [
+                "name": "qwg_vault_query",
+                "arguments": ["query": "VaultTagPrinter", "format": "markdown"],
+            ],
+        ])
+        XCTAssertEqual(tagStatus, 200)
+        let tagText = (((tagRPC["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        XCTAssertEqual(tagText.components(separatedBy: "[QWG VAULT META:").count - 1, 1)
+        XCTAssertTrue(tagText.contains("[VAULT INDEX]"))
+
+        let (seStatus, seRPC) = try await postJSON("/mcp", [
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": [
+                "name": "qwg_search_enough",
+                "arguments": [
+                    "query": "OrderReconciler",
+                    "passages": ["OrderReconciler calls committedSequenceNumber"],
+                    "confidence_rail": 0.85,
+                ],
+            ],
+        ])
+        XCTAssertEqual(seStatus, 200)
+        let seText = (((seRPC["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "{}"
+        let seObj = (try? JSONSerialization.jsonObject(with: Data(seText.utf8)) as? [String: Any]) ?? [:]
+        XCTAssertEqual(seObj["action"] as? String, "unknown")
     }
 
     func testPinModelCatalogScopingAndConflictErrorSemantics() async throws {
@@ -288,12 +356,13 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
             pinModel: true
         )
         pinnedCfg.decisionModelPackPath = packSidecar.path
+        let pinnedDecisionBackend = makeOneLogitSequencePairBackend()
         let actor = QWEngineLifecycleActor(
             config: pinnedCfg,
             logger: QWServerLogger(level: .none),
             decisionLoader: { path, _, _, _, _ in
                 QWLoadedDecisionSidecar(
-                    runner: QWDecisionRunner(tokenizer: tok, backend: OneLogitSequencePairBackend()),
+                    runner: QWDecisionRunner(tokenizer: tok, backend: pinnedDecisionBackend),
                     modelName: "d1-2B-bf16",
                     packPath: path,
                     backendKind: "metal4",

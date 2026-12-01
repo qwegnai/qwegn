@@ -156,18 +156,112 @@ extension QWInkling2Runtime {
     }
 
     func buildStandalonePrefixCache(
-        tokens _: [Int], outputURL _: URL, pinAsSharedBase _: Bool,
-        onPrefillProgress _: (@Sendable (Int, Int) -> Void)?
+        tokens: [Int], outputURL: URL, pinAsSharedBase: Bool,
+        onPrefillProgress: (@Sendable (Int, Int) -> Void)?
     ) throws -> Int {
-        throw QWEngineError.state("standalone .qwcache export is not supported for Inkling-2 checkpoints")
+        try execLock.withLock {
+            guard !tokens.isEmpty else {
+                throw QWEngineError.state("cannot build empty standalone prefix cache")
+            }
+            guard tokens.count < capacity else {
+                throw QWEngineError.state("standalone prefix cache length \(tokens.count) meets/exceeds capacity \(capacity)")
+            }
+            for tok in tokens where tok < 0 || tok >= descriptor.vocab {
+                throw QWModuleError.invalidToken(tok)
+            }
+            session.primarySlotState.resetConvStates()
+            resetSharedAuxOperators()
+            prefillProfiler?.reset()
+
+            var pos = 0
+            var lastChunkRows = 0
+            let denseTailTokens = 64
+            while pos < tokens.count {
+                let rem = tokens.count - pos
+                let chunkSize: Int
+                if rem > session.maxChunk {
+                    let nChunks = (rem + session.maxChunk - 1) / session.maxChunk
+                    chunkSize = min(session.maxChunk, max(64, ((rem + nChunks - 1) / nChunks + 63) & ~63))
+                } else if let lsa = lsaOperator,
+                          tokens.count > lsa.config.denseBypassThreshold,
+                          rem > denseTailTokens {
+                    chunkSize = rem - denseTailTokens
+                } else {
+                    chunkSize = rem
+                }
+                let nextEnd = pos + chunkSize
+                let chunk = Array(tokens[pos..<nextEnd])
+                let isLast = (nextEnd == tokens.count)
+                let forceDenseTail = isLast && lsaOperator != nil && chunk.count <= denseTailTokens
+                let tapBuf = dspark?.tapBuf ?? (dflash != nil ? dflashTapBuf : nil)
+                let tapVisits = dspark?.config.targetLayerIds ?? dflash?.config.targetLayerIds ?? []
+                try withGPUTurn {
+                    try forwardPass.forward(
+                        tokens: chunk, posOffset: pos, runHeadRows: 0,
+                        greedyHead: false, updateState: true,
+                        captureTapBuf: tapBuf, tapVisits: tapVisits,
+                        forceDenseAttention: forceDenseTail,
+                        captureFinalNorm: isLast,
+                        profiler: prefillProfiler
+                    )
+                    if let ds = dspark {
+                        try ds.ingestContextTaps(
+                            count: chunk.count, posOffset: pos, rowStride: chunk.count, profiler: prefillProfiler
+                        )
+                    } else if let df = dflash, let dtBuf = dflashTapBuf,
+                              let capSlice = QWDFlashConfig.prefillCaptureSlice(
+                                  startPos: pos, rows: chunk.count, windowEnd: tokens.count,
+                                  maxCacheSize: df.config.maxCacheSize
+                              ) {
+                        try ingestDFlashPrefillSlice(df: df, tapBuf: dtBuf, chunkRows: chunk.count, slice: capSlice)
+                    }
+                }
+                pos = nextEnd
+                lastChunkRows = chunk.count
+                onPrefillProgress?(pos, tokens.count)
+            }
+            let finalNormRow = QWInkling2PrefixCache.captureFinalNormRow(
+                session: session, lastChunkRows: max(1, lastChunkRows), hidden: descriptor.hidden
+            )
+            let entry = QWInkling2PrefixCache.capture(
+                slot: session.primarySlotState, kvModeRaw: session.kvModeRaw,
+                dspark: dspark, dflash: dflash, lsaOperator: lsaOperator,
+                tokens: tokens, salt: nil,
+                slidingWindow: ink2.slidingWindowSize, finalNormRow: finalNormRow
+            )
+            let writtenBytes = try QWInkling2PrefixCache.writeStandaloneFile(
+                entry: entry, to: outputURL,
+                geometryDigest: descriptor.geometryDigestV3Hex,
+                kvModeRaw: session.kvModeRaw, slidingWindow: ink2.slidingWindowSize,
+                hidden: descriptor.hidden, vocab: descriptor.vocab
+            )
+            if pinAsSharedBase {
+                prefixCache.storeSharedBase(entry: entry)
+            }
+            return writtenBytes
+        }
     }
 
-    func mountStandalonePrefixCache(from _: URL) throws -> (tokens: [Int], byteCount: Int) {
-        throw QWEngineError.state("standalone .qwcache mount is not supported for Inkling-2 checkpoints")
+    func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
+        try execLock.withLock {
+            let entry = try QWInkling2PrefixCache.readStandaloneFile(
+                from: fileURL,
+                expectedGeometryDigest: descriptor.geometryDigestV3Hex,
+                expectedKVModeRaw: session.kvModeRaw,
+                expectedSlidingWindow: ink2.slidingWindowSize,
+                expectedHidden: descriptor.hidden,
+                expectedVocab: descriptor.vocab,
+                slot: session.primarySlotState,
+                lsaOperator: lsaOperator,
+                hasDFlash: dflash != nil
+            )
+            prefixCache.storeSharedBase(entry: entry)
+            return (entry.key.tokens, entry.byteCount)
+        }
     }
 
     func unmountSharedBasePrefixes() {
-        execLock.withLock { prefixCache.clear() }
+        execLock.withLock { prefixCache.removeSharedBaseEntries() }
     }
 
     func elapsedSeconds(_ duration: Duration) -> Double {

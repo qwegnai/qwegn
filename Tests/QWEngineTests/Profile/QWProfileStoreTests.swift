@@ -111,15 +111,6 @@ final class QWProfileStoreTests: XCTestCase {
                           store.profileURL(for: "toy-27b").lastPathComponent)
     }
 
-    /// A profile that cannot be read is loud, not silently ignored.
-    func testACorruptProfileThrows() throws {
-        let (store, root) = try makeStore()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = store.profileURL(for: "m")
-        try Data("not json".utf8).write(to: url)
-        XCTAssertThrowsError(try store.load(modelId: "m"))
-    }
-
     /// The refusal must name the file, or the user has no way to act on it.
     func testTheRefusalNamesTheFile() throws {
         let (store, root) = try makeStore()

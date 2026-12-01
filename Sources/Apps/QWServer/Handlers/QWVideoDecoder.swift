@@ -32,20 +32,6 @@ public enum QWVideoDecoder {
         case localFile(path: String)
     }
 
-    private final class SyncBridgeBox<T: Sendable>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var result: Result<T, Error>?
-        func store(_ value: Result<T, Error>) { lock.withLock { result = value } }
-        func take() throws -> T {
-            try lock.withLock {
-                guard let result else {
-                    throw QWImageDecoderError.imageDecodeFailed("Video decode operation did not complete")
-                }
-                return try result.get()
-            }
-        }
-    }
-
     struct VideoCacheKey: Hashable, Sendable {
         let digest: String
         let hiddenDim: Int
@@ -63,45 +49,7 @@ public enum QWVideoDecoder {
         let allowRemoteURLs: Bool
     }
 
-    final class EncodedVideoLRUCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let maxEntries = 6
-        private var order: [VideoCacheKey] = []
-        private var entries: [VideoCacheKey: [(grid: QWVisionGrid, features: [Float])]] = [:]
-
-        func get(_ key: VideoCacheKey) -> [(grid: QWVisionGrid, features: [Float])]? {
-            lock.withLock {
-                guard let val = entries[key] else { return nil }
-                if let idx = order.firstIndex(of: key) {
-                    order.remove(at: idx)
-                    order.append(key)
-                }
-                return val
-            }
-        }
-
-        func put(_ key: VideoCacheKey, value: [(grid: QWVisionGrid, features: [Float])]) {
-            lock.withLock {
-                if entries[key] != nil, let idx = order.firstIndex(of: key) {
-                    order.remove(at: idx)
-                } else if order.count >= maxEntries, let oldest = order.first {
-                    order.removeFirst()
-                    entries.removeValue(forKey: oldest)
-                }
-                order.append(key)
-                entries[key] = value
-            }
-        }
-
-        func clear() {
-            lock.withLock {
-                order.removeAll()
-                entries.removeAll()
-            }
-        }
-    }
-
-    static let encodedCache = EncodedVideoLRUCache()
+    static let encodedCache = QWBoundedLRUCache<VideoCacheKey, [(grid: QWVisionGrid, features: [Float])]>(maxEntries: 6)
 
     /// Formats a CLI/REPL user prompt by prepending native tokenizer image/video blocks when not already present.
     public static func formatPromptWithMedia(
@@ -285,7 +233,7 @@ public enum QWVideoDecoder {
         spec: QWMMSpec = .qwen3VLReference
     ) throws -> DecodedVideoFrames {
         let sem = DispatchSemaphore(value: 0)
-        let box = SyncBridgeBox<DecodedVideoFrames>()
+        let box = QWSyncResultBox<DecodedVideoFrames>()
         Task.detached(priority: .userInitiated) {
             do {
                 let res = try await decodeSmartResized(input: input, policy: policy, spec: spec)
@@ -296,7 +244,7 @@ public enum QWVideoDecoder {
             sem.signal()
         }
         sem.wait()
-        return try box.take()
+        return try box.take(missingError: QWImageDecoderError.imageDecodeFailed("Video decode operation did not complete"))
     }
 
     /// Asynchronously resolves `input` under `policy` and extracts factor-aligned RGB frames via `AVFoundation`.

@@ -7,16 +7,12 @@ import QWServer
 final class ChildPipeLineBuffer: @unchecked Sendable {
     static let defaultMaxBufferBytes = 64 * 1024
 
-    private let lock = NSLock()
+    let lock = NSLock()
     private let maxBufferBytes: Int
-    private var buffer = Data()
+    var buffer = Data()
 
     init(maxBufferBytes: Int = ChildPipeLineBuffer.defaultMaxBufferBytes) {
         self.maxBufferBytes = max(1, maxBufferBytes)
-    }
-
-    var bufferedByteCount: Int {
-        lock.withLock { buffer.count }
     }
 
     func append(_ chunk: Data, emit: (String) -> Void) {

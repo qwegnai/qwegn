@@ -1,0 +1,376 @@
+// qw_dequant_shvq_23.metalh — SHVQ strided-row and multi-row GEMV / MoE
+// accumulators (SHVQ{1,15,2,3,4}) extending qw_dequant_shvq4.metalh.
+
+#pragma once
+#include "qw_dequant_shvq4.metalh"
+
+METAL_FUNC bool qwg_shvq15_oct_f4(uint u12, thread float4 &fLo, thread float4 &fHi) {
+    const uint2 raw64 = ((constant const uint2*)kShvqLut15PackedI8)[u12 & 0x07FFu];
+    fLo = float4(as_type<char4>(raw64.x));
+    fHi = float4(as_type<char4>(raw64.y));
+    return (u12 & 0x0800u) != 0u;
+}
+
+template <int BITS, typename ActT, uint MAX_M>
+METAL_FUNC void qwg_shvq_slice_dot_strided_row(device const char* gp, uint byteInGroup,
+                                               device const ActT* xCol, uint K, uint mRows,
+                                               threadgroup const ShvqTgLut<BITS> &tgLut,
+                                               thread float (&dm)[MAX_M], thread float& scOut) {
+    scOut = qwg_shvq_eff_scale<BITS>(gp);
+    device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) dm[m] = 0.0f;
+    uint u15[4];
+    if constexpr (BITS == 15) qwg_shvq15_slice_u12x4(p, u15);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        float4 fLo, fHi;
+        bool neg = false;
+        if constexpr (BITS == 15) {
+            neg = qwg_shvq15_oct_f4(u15[w], fLo, fHi);
+        } else {
+            half4 hLo, hHi;
+            qwg_shvq_unpack_oct8_tg<BITS>(p, w, tgLut, hLo, hHi);
+            fLo = float4(hLo); fHi = float4(hHi);
+        }
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m < mRows) {
+                device const ActT* xp = xCol + size_t(m) * K + w * 8u;
+                float d;
+                if constexpr (sizeof(ActT) == 2u) {
+                    d = dot(fLo, float4(*(device const half4*)xp)) + dot(fHi, float4(*(device const half4*)(xp + 4u)));
+                } else {
+                    device const float4* pm = (device const float4*)xp;
+                    d = dot(fLo, pm[0]) + dot(fHi, pm[1]);
+                }
+                dm[m] += neg ? -d : d;
+            }
+        }
+    }
+}
+
+template <int BITS, int GROUP, uint ROWS, bool HAS_TG>
+METAL_FUNC float4 qwg_gemv_shvq_rowsN_impl(device const char* blocks,
+                                           device const half* x,
+                                           uint row0,
+                                           uint N,
+                                           uint K,
+                                           uint lane,
+                                           threadgroup const ShvqTgLut<BITS>* tgLut) {
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* r0 = blocks + (size_t)row0 * rowBytes;
+    device const char* r1 = (ROWS > 1u && row0 + 1u < N) ? (r0 + rowBytes) : r0;
+    device const char* r2 = (ROWS > 2u && row0 + 2u < N) ? (r0 + 2u * rowBytes) : r0;
+    device const char* r3 = (ROWS > 3u && row0 + 3u < N) ? (r0 + 3u * rowBytes) : r0;
+    float4 acc = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        half4 xlo[4], xhi[4];
+        qwg_shvq_load_half32(x + col, xlo, xhi);
+        const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+        const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
+        if constexpr (HAS_TG) {
+            acc.x += qwg_shvq_slice_dot_tg<BITS>(r0 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 1u) acc.y += qwg_shvq_slice_dot_tg<BITS>(r1 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 2u) acc.z += qwg_shvq_slice_dot_tg<BITS>(r2 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 3u) acc.w += qwg_shvq_slice_dot_tg<BITS>(r3 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+        } else {
+            acc.x += qwg_shvq_slice_dot<BITS>(r0 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 1u) acc.y += qwg_shvq_slice_dot<BITS>(r1 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 2u) acc.z += qwg_shvq_slice_dot<BITS>(r2 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 3u) acc.w += qwg_shvq_slice_dot<BITS>(r3 + groupOff, byteInGroup, xlo, xhi);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = qwg_simd_reduce_down<32u>(acc[r]);
+    return acc;
+}
+
+template <int BITS, int GROUP, uint ROWS>
+METAL_FUNC float4 qwg_gemv_shvq_rowsN_tg(device const char* blocks, device const half* x,
+                                         uint row0, uint N, uint K, uint lane,
+                                         threadgroup const ShvqTgLut<BITS> &tgLut) {
+    return qwg_gemv_shvq_rowsN_impl<BITS, GROUP, ROWS, true>(blocks, x, row0, N, K, lane, &tgLut);
+}
+
+template <int BITS, int GROUP, uint ROWS>
+METAL_FUNC float4 qwg_gemv_shvq_rowsN(device const char* blocks, device const half* x,
+                                      uint row0, uint N, uint K, uint lane) {
+    return qwg_gemv_shvq_rowsN_impl<BITS, GROUP, ROWS, false>(blocks, x, row0, N, K, lane, nullptr);
+}
+
+template <int BITS, int GROUP, uint MAX_M = 8u>
+METAL_FUNC void qwg_gemv_shvq_rows4_m_acc(device const char* blocks,
+                                          device const half* x,
+                                          uint row0,
+                                          uint realN,
+                                          uint K,
+                                          uint mRows,
+                                          uint lane,
+                                          threadgroup const ShvqTgLut<BITS> &tgLut,
+                                          thread float4 (&acc)[MAX_M]) {
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* rowBase = blocks + (size_t)row0 * rowBytes;
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+        const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
+        if constexpr (MAX_M <= 4u) {
+            float dm[4][MAX_M], sc[4];
+            uint u15[4][4];
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const bool validR = (row0 + r < realN);
+                device const char* gpR = rowBase + size_t(r) * rowBytes + groupOff;
+                sc[r] = validR ? qwg_shvq_eff_scale<BITS>(gpR) : 0.0f;
+                if constexpr (BITS == 15) {
+                    if (validR) qwg_shvq15_slice_u12x4((device const uchar*)(gpR + 2u + byteInGroup), u15[r]);
+                    else { u15[r][0] = 0u; u15[r][1] = 0u; u15[r][2] = 0u; u15[r][3] = 0u; }
+                }
+                #pragma unroll
+                for (uint m = 0u; m < MAX_M; ++m) dm[r][m] = 0.0f;
+            }
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                half4 hxLo[MAX_M], hxHi[MAX_M];
+                #pragma unroll
+                for (uint m = 0u; m < MAX_M; ++m) {
+                    if (m < mRows) qwg_load_half8(x + size_t(m) * K + col + w * 8u, hxLo[m], hxHi[m]);
+                    else { hxLo[m] = half4(0.0h); hxHi[m] = half4(0.0h); }
+                }
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    if (row0 + r < realN) {
+                        float4 fLo, fHi;
+                        bool neg = false;
+                        if constexpr (BITS == 15) { neg = qwg_shvq15_oct_f4(u15[r][w], fLo, fHi); }
+                        else {
+                            half4 hLo, hHi;
+                            qwg_shvq_unpack_oct8_impl<BITS, true>(
+                                (device const uchar*)(rowBase + size_t(r) * rowBytes + groupOff + 2u + byteInGroup),
+                                w, &tgLut, hLo, hHi);
+                            fLo = float4(hLo); fHi = float4(hHi);
+                        }
+                        #pragma unroll
+                        for (uint m = 0u; m < MAX_M; ++m) if (m < mRows) {
+                            const float d = dot(fLo, float4(hxLo[m])) + dot(fHi, float4(hxHi[m]));
+                            dm[r][m] += neg ? -d : d;
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint m = 0u; m < MAX_M; ++m) if (m < mRows) {
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) if (row0 + r < realN) acc[m][r] = fma(dm[r][m], sc[r], acc[m][r]);
+            }
+        } else {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                if (row0 + r < realN) {
+                    float dm[MAX_M];
+                    float sc;
+                    qwg_shvq_slice_dot_strided_row<BITS, half, MAX_M>(
+                        rowBase + size_t(r) * rowBytes + groupOff, byteInGroup,
+                        x + col, K, mRows, tgLut, dm, sc);
+                    #pragma unroll
+                    for (uint m = 0u; m < MAX_M; ++m) {
+                        if (m < mRows) acc[m][r] = fma(dm[m], sc, acc[m][r]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) {
+        if (m < mRows) acc[m] = qwg_simd_reduce_down<32u>(acc[m]);
+    }
+}
+
+template <int BITS, int GROUP>
+METAL_FUNC void qwg_gemv_shvq_rows2_m16_acc(device const char* blocks,
+                                            device const half* x,
+                                            uint row0,
+                                            uint realN,
+                                            uint K,
+                                            uint mRows,
+                                            uint lane,
+                                            threadgroup const ShvqTgLut<BITS> &tgLut,
+                                            thread float2 (&acc)[16]) {
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* r0 = blocks + (size_t)row0 * rowBytes;
+    const bool hasR1 = (row0 + 1u < realN);
+    #pragma unroll
+    for (uint m = 0u; m < 16u; ++m) acc[m] = float2(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+        const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            if (r == 0u || hasR1) {
+                float dm[16];
+                float sc;
+                qwg_shvq_slice_dot_strided_row<BITS, half, 16u>(
+                    r0 + size_t(r) * rowBytes + groupOff, byteInGroup,
+                    x + col, K, mRows, tgLut, dm, sc);
+                #pragma unroll
+                for (uint m = 0u; m < 16u; ++m) {
+                    if (m < mRows) {
+                        if (r == 0u) acc[m].x = fma(dm[m], sc, acc[m].x);
+                        else         acc[m].y = fma(dm[m], sc, acc[m].y);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < 16u; ++m) {
+        if (m < mRows) acc[m] = qwg_simd_reduce_down<32u>(acc[m]);
+    }
+}
+
+template <int BITS, int GROUP, typename OutT = float, uint MAX_M = 8u>
+METAL_FUNC void qwg_gemv_shvq_rows4_m(device const char* blocks,
+                                      device const half* x,
+                                      device OutT* y,
+                                      uint row0,
+                                      uint realN,
+                                      uint K,
+                                      uint mRows,
+                                      uint lane,
+                                      threadgroup const ShvqTgLut<BITS> &tgLut) {
+    float4 acc[MAX_M];
+    qwg_gemv_shvq_rows4_m_acc<BITS, GROUP, MAX_M>(blocks, x, row0, realN, K, mRows, lane, tgLut, acc);
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m < mRows) {
+                device OutT* ym = y + (size_t)m * realN;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) {
+                    if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
+                }
+            }
+        }
+    }
+}
+
+template <int BITS, int GROUP, uint ROWS, uint LS, bool HAS_TG, bool REDUCE>
+METAL_FUNC float4 qwg_gemv_shvq_rows_f32_impl(device const char* blocks,
+                                               device const float* x,
+                                               size_t rowBase,
+                                               uint rowsLeft,
+                                               uint K,
+                                               uint start,
+                                               uint step,
+                                               threadgroup const ShvqTgLut<BITS>* tgLut) {
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    constexpr uint slicesPerGroup = uint(GROUP) >> 5u;
+    constexpr uint slicePayloadBytes = qwg_shvq_slice_bytes(BITS);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* r0 = blocks + rowBase * rowBytes;
+    device const char* r1 = (ROWS > 1u && rowsLeft > 1u) ? (r0 + rowBytes) : r0;
+    device const char* r2 = (ROWS > 2u && rowsLeft > 2u) ? (r0 + 2u * rowBytes) : r0;
+    device const char* r3 = (ROWS > 3u && rowsLeft > 3u) ? (r0 + 3u * rowBytes) : r0;
+    float4 acc = float4(0.0f);
+    const uint gStep = (LS > 0u) ? LS : step;
+    for (uint g = start; g < nBlocks; g += gStep) {
+        const uint col = g << 5u;
+        float4 xlo[4], xhi[4];
+        qwg_shvq_load_float32(x + col, xlo, xhi);
+        const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
+        const uint byteInGroup = (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
+        if constexpr (HAS_TG) {
+            acc.x += qwg_shvq_slice_dot_tg<BITS>(r0 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 1u) acc.y += qwg_shvq_slice_dot_tg<BITS>(r1 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 2u) acc.z += qwg_shvq_slice_dot_tg<BITS>(r2 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+            if constexpr (ROWS > 3u) acc.w += qwg_shvq_slice_dot_tg<BITS>(r3 + groupOff, byteInGroup, xlo, xhi, *tgLut);
+        } else {
+            acc.x += qwg_shvq_slice_dot<BITS>(r0 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 1u) acc.y += qwg_shvq_slice_dot<BITS>(r1 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 2u) acc.z += qwg_shvq_slice_dot<BITS>(r2 + groupOff, byteInGroup, xlo, xhi);
+            if constexpr (ROWS > 3u) acc.w += qwg_shvq_slice_dot<BITS>(r3 + groupOff, byteInGroup, xlo, xhi);
+        }
+    }
+    if constexpr (REDUCE) {
+        if constexpr (ROWS == 1u) acc.x = qwg_simd_reduce_down<LS>(acc.x);
+        else acc = qwg_simd_reduce_down<LS>(acc);
+    }
+    return acc;
+}
+
+template <int BITS, int GROUP, uint LS = 32u>
+METAL_FUNC float4 qwg_gemv_shvq_rows4_f32(device const char* blocks, device const float* x,
+                                          uint row0, uint N, uint K, uint lane,
+                                          threadgroup const ShvqTgLut<BITS> &tgLut) {
+    const uint left = (row0 < N) ? (N - row0) : 0u;
+    return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 4u, LS, true, true>(
+        blocks, x, size_t(row0), left, K, lane, LS, &tgLut);
+}
+
+template <int BITS, int GROUP, uint LS = 32u>
+METAL_FUNC void qwg_gemv_shvq_rows4_m2_f32(device const char* blocks,
+                                           device const float* x0, device const float* x1,
+                                           uint row0, uint N, uint K, uint lane,
+                                           thread float4 &acc0, thread float4 &acc1,
+                                           threadgroup const ShvqTgLut<BITS> &tgLut) {
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = qwg_shvq_group_bytes(BITS, GROUP);
+    constexpr uint slicesPerGroup = uint(GROUP) >> 5u;
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* r0 = blocks + (size_t)row0 * rowBytes;
+    device const char* r1 = (row0 + 1u < N) ? (r0 + rowBytes) : r0;
+    device const char* r2 = (row0 + 2u < N) ? (r0 + 2u * rowBytes) : r0;
+    device const char* r3 = (row0 + 3u < N) ? (r0 + 3u * rowBytes) : r0;
+    acc0 = float4(0.0f); acc1 = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += LS) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
+        const uint byteInGroup = (g & (slicesPerGroup - 1u)) * qwg_shvq_slice_bytes(BITS);
+        float4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
+        qwg_shvq_load_float32(x0 + col, xlo0, xhi0);
+        qwg_shvq_load_float32(x1 + col, xlo1, xhi1);
+        const float2 d0 = qwg_shvq_slice_dot2_tg<BITS>(r0 + groupOff, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
+        const float2 d1 = qwg_shvq_slice_dot2_tg<BITS>(r1 + groupOff, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
+        const float2 d2 = qwg_shvq_slice_dot2_tg<BITS>(r2 + groupOff, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
+        const float2 d3 = qwg_shvq_slice_dot2_tg<BITS>(r3 + groupOff, byteInGroup, xlo0, xhi0, xlo1, xhi1, tgLut);
+        acc0 += float4(d0.x, d1.x, d2.x, d3.x); acc1 += float4(d0.y, d1.y, d2.y, d3.y);
+    }
+    acc0 = qwg_simd_reduce_down<LS>(acc0); acc1 = qwg_simd_reduce_down<LS>(acc1);
+}
+
+template <int BITS, int GROUP>
+METAL_FUNC float4 qwg_gemv_shvq_rows4_part_f32(device const char* blocks, device const float* x,
+                                               uint row0, uint N, uint K,
+                                               uint tid, uint nThreads) {
+    const uint left = (row0 < N) ? (N - row0) : 0u;
+    return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 4u, 0u, false, false>(
+        blocks, x, size_t(row0), left, K, tid, nThreads, nullptr);
+}
+
+template <int BITS, int GROUP>
+METAL_FUNC float qwg_gemv_shvq_row_f32_tg(device const char* blocks, device const float* x,
+                                          size_t row, uint K, uint lane,
+                                          threadgroup const ShvqTgLut<BITS> &tgLut) {
+    return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 1u, 32u, true, true>(
+        blocks, x, row, 1u, K, lane, 32u, &tgLut).x;
+}
+
+template <int BITS, int GROUP>
+METAL_FUNC float4 qwg_moe_rows4_shvq_f32(device const char* blocks, device const float* x,
+                                         size_t rowBase, uint rowsLeft, uint K, uint lane,
+                                         threadgroup const ShvqTgLut<BITS> &tgLut) {
+    return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 4u, 32u, true, true>(
+        blocks, x, rowBase, rowsLeft, K, lane, 32u, &tgLut);
+}

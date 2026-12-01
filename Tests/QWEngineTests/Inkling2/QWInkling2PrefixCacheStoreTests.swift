@@ -1,8 +1,13 @@
 // QWInkling2PrefixCacheStoreTests.swift — Tests QWSlotPinnedLRUStore-backed QWInkling2PrefixCache behaviors.
+import Darwin
 import Foundation
 import Metal
 import XCTest
+import QWAlloc
+import QWAttn
+import QWCore
 @testable import QWEngine
+import QWMTP
 
 final class QWInkling2PrefixCacheStoreTests: XCTestCase {
     private func makeEntry(
@@ -146,5 +151,224 @@ final class QWInkling2PrefixCacheStoreTests: XCTestCase {
         XCTAssertFalse(outcome.dflashOk)
         let restoredConv = Data(bytes: slab.contents(), count: convBytes.count)
         XCTAssertEqual(restoredConv, convBytes)
+    }
+
+    func testExactMatchRequiresFinalNormRowAndHonorsAllowExactLimitAndMaxEntries() {
+        let cache = QWInkling2PrefixCache(warmByteLimit: 1024 * 1024, maxEntries: 8)
+        cache.store(entry: makeEntry(tokens: [1, 2, 3], finalNormRow: Data(repeating: 7, count: 8)))
+        cache.store(entry: makeEntry(tokens: [1, 2, 3, 4, 5], finalNormRow: nil))
+
+        let fallback = cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5], salt: nil, limit: 5, allowExact: true)
+        XCTAssertEqual(fallback?.key.tokens, [1, 2, 3])
+
+        cache.store(entry: makeEntry(tokens: [1, 2, 3, 4, 5], finalNormRow: Data(repeating: 9, count: 8)))
+        let exact = cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5], salt: nil, limit: 5, allowExact: true)
+        XCTAssertEqual(exact?.key.tokens, [1, 2, 3, 4, 5])
+        XCTAssertEqual(exact?.finalNormRow, Data(repeating: 9, count: 8))
+
+        let grown = cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5, 6], salt: nil, limit: 6, allowExact: true)
+        XCTAssertEqual(grown?.key.tokens, [1, 2, 3, 4, 5])
+        let disallowedExact = cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5], salt: nil, limit: 4, allowExact: true)
+        XCTAssertEqual(disallowedExact?.key.tokens, [1, 2, 3])
+
+        cache.reconfigure(warmByteLimit: 1024 * 1024, maxEntries: 32)
+        for i in 1...16 {
+            cache.store(entry: makeEntry(tokens: [100 + i, 200 + i], finalNormRow: Data(repeating: 2, count: 8)))
+        }
+        XCTAssertEqual(cache.state?.entries, 18)
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [101, 201], salt: nil, limit: 2, allowExact: true)?.key.tokens,
+            [101, 201]
+        )
+    }
+
+    private func makeStandaloneSlot(
+        device: any MTLDevice,
+        capacity: Int,
+        convBytes: Int,
+        visitSpecs: [(isSliding: Bool, ringCap: Int, rowBytes: Int, metaRowBytes: Int)]
+    ) throws -> Ink2SlotState {
+        let convBuf = try XCTUnwrap(device.makeBuffer(length: convBytes, options: .storageModeShared))
+        var stateBufs: [any MTLBuffer] = [convBuf]
+        let visits: [Ink2VisitKV] = try visitSpecs.map { spec in
+            let payBytes = max(16, spec.ringCap * spec.rowBytes)
+            let metaBytes = max(16, spec.ringCap * max(4, spec.metaRowBytes))
+            let kBuf = try XCTUnwrap(device.makeBuffer(length: payBytes, options: .storageModeShared))
+            let vBuf = try XCTUnwrap(device.makeBuffer(length: payBytes, options: .storageModeShared))
+            let kmBuf = try XCTUnwrap(device.makeBuffer(length: metaBytes, options: .storageModeShared))
+            let vmBuf = try XCTUnwrap(device.makeBuffer(length: metaBytes, options: .storageModeShared))
+            stateBufs.append(contentsOf: [kBuf, vBuf, kmBuf, vmBuf])
+            let kvView = QWSinkRelKVCache(
+                kCache: QWMRegion(buffer: kBuf, base: 0, length: payBytes),
+                vCache: QWMRegion(buffer: vBuf, base: 0, length: payBytes),
+                kMeta: spec.metaRowBytes > 0 ? QWMRegion(buffer: kmBuf, base: 0, length: metaBytes) : nil,
+                vMeta: spec.metaRowBytes > 0 ? QWMRegion(buffer: vmBuf, base: 0, length: metaBytes) : nil,
+                ringCap: spec.ringCap,
+                mode: spec.metaRowBytes > 0 ? .q8 : .f16
+            )
+            return Ink2VisitKV(
+                isSliding: spec.isSliding, ringCap: spec.ringCap,
+                kCache: kBuf, vCache: vBuf, kMeta: kmBuf, vMeta: vmBuf,
+                rowBytes: spec.rowBytes, metaRowBytes: spec.metaRowBytes, kvCacheView: kvView
+            )
+        }
+        return Ink2SlotState(
+            slotIndex: 0, capacity: capacity, visitKVs: visits,
+            convStatesSlab: convBuf, residentStateBytes: convBytes, stateBuffers: stateBufs
+        )
+    }
+
+    func testStandaloneFileRoundTripPermissionsAndValidation() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(), "Metal device required")
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw-ink2-save-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let tokens = [11, 22, 33, 44, 55, 66]
+        let slidingWindow = 4, capacity = 32, hidden = 8, vocab = 256, convBytes = 24
+        let digest = "geom-v3-ink2-test"
+
+        for (modeRaw, metaRowBytes) in [(UInt32(0), 0), (UInt32(1), 8)] {
+            let slot = try makeStandaloneSlot(
+                device: device, capacity: capacity, convBytes: convBytes,
+                visitSpecs: [
+                    (isSliding: true, ringCap: slidingWindow, rowBytes: 32, metaRowBytes: metaRowBytes),
+                    (isSliding: false, ringCap: capacity, rowBytes: 32, metaRowBytes: metaRowBytes),
+                ]
+            )
+            let convData = Data((0..<convBytes).map { UInt8(($0 * 7 + Int(modeRaw)) & 0xFF) })
+            let s0Rows = slidingWindow
+            let s1Rows = tokens.count
+            let s0 = QWInkling2PrefixCache.VisitSlice(
+                isSliding: true, startAbsPos: tokens.count - slidingWindow, rowCount: s0Rows,
+                kPay: Data((0..<(s0Rows * 32)).map { UInt8(($0 + 1) & 0xFF) }),
+                vPay: Data((0..<(s0Rows * 32)).map { UInt8(($0 + 2) & 0xFF) }),
+                kMeta: Data((0..<(s0Rows * metaRowBytes)).map { UInt8(($0 + 3) & 0xFF) }),
+                vMeta: Data((0..<(s0Rows * metaRowBytes)).map { UInt8(($0 + 4) & 0xFF) })
+            )
+            let s1 = QWInkling2PrefixCache.VisitSlice(
+                isSliding: false, startAbsPos: 0, rowCount: s1Rows,
+                kPay: Data((0..<(s1Rows * 32)).map { UInt8(($0 + 5) & 0xFF) }),
+                vPay: Data((0..<(s1Rows * 32)).map { UInt8(($0 + 6) & 0xFF) }),
+                kMeta: Data((0..<(s1Rows * metaRowBytes)).map { UInt8(($0 + 7) & 0xFF) }),
+                vMeta: Data((0..<(s1Rows * metaRowBytes)).map { UInt8(($0 + 8) & 0xFF) })
+            )
+            let normRow = Data((0..<(hidden * 2)).map { UInt8(($0 + 0x20) & 0xFF) })
+            let dTap = Data([0xA1, 0xB2, 0xC3, 0xD4])
+            let ds0 = QWInkling2DSpark.KVSlice(
+                isSliding: true, startPos: 2, count: 4,
+                kData: Data([1, 2, 3, 4]), vData: Data([5, 6, 7, 8])
+            )
+            let ds1 = QWInkling2DSpark.KVSlice(
+                isSliding: false, startPos: 0, count: 6,
+                kData: Data([9, 10]), vData: Data([11, 12])
+            )
+            let dfBlob = Data([0xD1, 0xD2, 0xD3, 0xD4, 0xD5])
+            let lsaBlob = Data([0xE1, 0xE2, 0xE3, 0xE4])
+            let entry = QWInkling2PrefixCache.Entry(
+                key: QWInkling2PrefixCache.Key(salt: "ignored-on-save", tokens: tokens),
+                convData: convData, visitSlices: [s0, s1],
+                dsparkSlices: [ds0, ds1], dsparkLastTap: dTap,
+                dflashState: dfBlob, lsaIndexerData: lsaBlob, finalNormRow: normRow,
+                byteCount: 1
+            )
+
+            let fileURL = tmpDir.appendingPathComponent("cache-mode-\(modeRaw).qwcache")
+            let written = try QWInkling2PrefixCache.writeStandaloneFile(
+                entry: entry, to: fileURL, geometryDigest: digest,
+                kvModeRaw: modeRaw, slidingWindow: slidingWindow, hidden: hidden, vocab: vocab
+            )
+            XCTAssertGreaterThan(written, 0)
+
+            let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+            let loaded = try QWInkling2PrefixCache.readStandaloneFile(
+                from: fileURL, expectedGeometryDigest: digest, expectedKVModeRaw: modeRaw,
+                expectedSlidingWindow: slidingWindow, expectedHidden: hidden, expectedVocab: vocab,
+                slot: slot, lsaOperator: nil, hasDFlash: true
+            )
+            XCTAssertNil(loaded.key.salt)
+            XCTAssertEqual(loaded.key.tokens, tokens)
+            XCTAssertEqual(loaded.convData, convData)
+            XCTAssertEqual(loaded.visitSlices.count, 2)
+            for (gotSlice, wantSlice) in zip(loaded.visitSlices, [s0, s1]) {
+                XCTAssertEqual(gotSlice.isSliding, wantSlice.isSliding)
+                XCTAssertEqual(gotSlice.startAbsPos, wantSlice.startAbsPos)
+                XCTAssertEqual(gotSlice.rowCount, wantSlice.rowCount)
+                XCTAssertEqual(gotSlice.kPay, wantSlice.kPay)
+                XCTAssertEqual(gotSlice.vPay, wantSlice.vPay)
+                XCTAssertEqual(gotSlice.kMeta, wantSlice.kMeta)
+                XCTAssertEqual(gotSlice.vMeta, wantSlice.vMeta)
+            }
+            XCTAssertEqual(loaded.finalNormRow, normRow)
+            XCTAssertEqual(loaded.dsparkLastTap, dTap)
+            XCTAssertEqual(loaded.dsparkSlices?.count, 2)
+            XCTAssertEqual(loaded.dsparkSlices?[0].kData, ds0.kData)
+            XCTAssertEqual(loaded.dsparkSlices?[1].vData, ds1.vData)
+            XCTAssertEqual(loaded.dflashState, dfBlob)
+            XCTAssertEqual(loaded.lsaIndexerData, lsaBlob)
+
+            if modeRaw == 0 {
+                // Reject mismatched geometryDigest and kvModeRaw.
+                XCTAssertThrowsError(try QWInkling2PrefixCache.readStandaloneFile(
+                    from: fileURL, expectedGeometryDigest: "wrong-digest", expectedKVModeRaw: modeRaw,
+                    expectedSlidingWindow: slidingWindow, expectedHidden: hidden, expectedVocab: vocab,
+                    slot: slot, lsaOperator: nil, hasDFlash: true
+                ))
+                XCTAssertThrowsError(try QWInkling2PrefixCache.readStandaloneFile(
+                    from: fileURL, expectedGeometryDigest: digest, expectedKVModeRaw: 2,
+                    expectedSlidingWindow: slidingWindow, expectedHidden: hidden, expectedVocab: vocab,
+                    slot: slot, lsaOperator: nil, hasDFlash: true
+                ))
+
+                let rawData = try Data(contentsOf: fileURL)
+                let badMagicURL = tmpDir.appendingPathComponent("bad-magic.qwcache")
+                var badMagic = rawData; badMagic[0] ^= 0xFF
+                try badMagic.write(to: badMagicURL)
+                XCTAssertThrowsError(try QWInkling2PrefixCache.readStandaloneFile(
+                    from: badMagicURL, expectedGeometryDigest: digest, expectedKVModeRaw: modeRaw,
+                    expectedSlidingWindow: slidingWindow, expectedHidden: hidden, expectedVocab: vocab,
+                    slot: slot, lsaOperator: nil, hasDFlash: true
+                ))
+
+                let truncatedURL = tmpDir.appendingPathComponent("truncated.qwcache")
+                try rawData.dropLast(1).write(to: truncatedURL)
+                XCTAssertThrowsError(try QWInkling2PrefixCache.readStandaloneFile(
+                    from: truncatedURL, expectedGeometryDigest: digest, expectedKVModeRaw: modeRaw,
+                    expectedSlidingWindow: slidingWindow, expectedHidden: hidden, expectedVocab: vocab,
+                    slot: slot, lsaOperator: nil, hasDFlash: true
+                ))
+            }
+        }
+    }
+
+    func testStoreSharedBaseAndRemoveSharedBaseEntriesPreservesWarmEntries() {
+        let cache = QWInkling2PrefixCache(warmByteLimit: 1024, maxEntries: 8)
+        let warmEntry = makeEntry(
+            tokens: [1, 2, 3], salt: "turn-a", finalNormRow: Data(repeating: 1, count: 8), bytes: 64
+        )
+        let sharedEntry = makeEntry(
+            tokens: [10, 20, 30, 40], salt: nil, finalNormRow: Data(repeating: 2, count: 8), bytes: 64
+        )
+        cache.store(entry: warmEntry)
+        cache.storeSharedBase(entry: sharedEntry)
+
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [10, 20, 30, 40, 50], salt: "any-turn", limit: 5)?.key.tokens,
+            [10, 20, 30, 40]
+        )
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [1, 2, 3, 4], salt: "turn-a", limit: 4)?.key.tokens,
+            [1, 2, 3]
+        )
+
+        cache.removeSharedBaseEntries()
+        XCTAssertNil(cache.matchLongestPrefix(tokens: [10, 20, 30, 40, 50], salt: "any-turn", limit: 5))
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [1, 2, 3, 4], salt: "turn-a", limit: 4)?.key.tokens,
+            [1, 2, 3]
+        )
     }
 }

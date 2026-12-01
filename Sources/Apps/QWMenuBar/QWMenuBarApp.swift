@@ -110,16 +110,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     private let telemetry: TelemetryObservable
     private var keyMonitor: Any?
 
-    private var settingsWindow: NSWindow?
+    public private(set) var settingsWindow: NSWindow?
     private var logsWindow: NSWindow?
-    private var updateWindow: NSWindow?
+    public private(set) var updateWindow: NSWindow?
     private var isTerminating = false
     private var lastStatusState: MenuBarStatusState?
     private var lastStatusTitle: String?
     private var hasRenderedStatusItem = false
-
-    internal var currentSettingsWindow: NSWindow? { settingsWindow }
-    internal var currentUpdateWindow: NSWindow? { updateWindow }
 
     public init(telemetry: TelemetryObservable = TelemetryObservable()) {
         self.telemetry = telemetry

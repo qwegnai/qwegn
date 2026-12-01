@@ -18,24 +18,12 @@ final class QWGemmFPMoESwiGLUNAXTests: XCTestCase {
     }
 
     private func sharedSlice<T>(_ hal: QWHal, values: [T]) throws -> QWFPBufferSlice {
-        let len = max(values.count * MemoryLayout<T>.stride, 64)
-        guard let buf = hal.device.makeBuffer(length: len, options: .storageModeShared) else {
-            throw XCTSkip("MTLBuffer allocation failed")
-        }
-        values.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            if let src = raw.baseAddress, raw.count > 0 { buf.contents().copyMemory(from: src, byteCount: raw.count) }
-        }
-        return QWFPBufferSlice(buffer: buf, offset: 0, bytes: len)
+        try GEMMTestFixtures.sharedSlice(hal, values: values).1
     }
 
-    private func bf16Bits(_ v: Float) -> UInt16 {
-        var bits = v.bitPattern
-        if (bits & 0x7F80_0000) == 0x7F80_0000 { return UInt16(truncatingIfNeeded: bits >> 16) }
-        bits = bits &+ 0x7FFF &+ ((bits >> 16) & 1)
-        return UInt16(truncatingIfNeeded: bits >> 16)
-    }
+    private func bf16Bits(_ v: Float) -> UInt16 { GEMMTestFixtures.bf16Bits(v) }
 
-    private func f32FromBF16(_ u: UInt16) -> Float { Float(bitPattern: UInt32(u) << 16) }
+    private func f32FromBF16(_ u: UInt16) -> Float { GEMMTestFixtures.f32FromBF16(u) }
 
     private func roundBF16(_ v: Double) -> Double { Double(f32FromBF16(bf16Bits(Float(v)))) }
 

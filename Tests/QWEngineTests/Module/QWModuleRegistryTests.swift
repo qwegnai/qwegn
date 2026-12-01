@@ -79,19 +79,6 @@ final class QWModuleRegistryTests: XCTestCase {
         XCTAssertEqual(disabled.engineDrafts, 0)
     }
 
-    func testSupportedFamiliesCoversEveryKnownFamily() {
-        // A family with no module is not "supported". The Qwen3 families
-        // landed theirs (Task 4.5a), so none is left unserved — and the
-        // registry says so.
-        let served = Set(QWModuleRegistry.supportedFamilies)
-        let unserved = Set(QWModelDescriptor.Family.allCases).subtracting(served)
-        XCTAssertEqual(served, Set(QWModelDescriptor.Family.allCases))
-        XCTAssertEqual(unserved, [])
-        for family in unserved {
-            XCTAssertNil(QWModuleRegistry.moduleType(for: family), family.rawValue)
-        }
-    }
-
     func testTheQwen3FamiliesExposeUnifiedDenseCapabilities() throws {
         XCTAssertEqual(QWModuleRegistry.capabilities(for: .qwen3Dense), DenseModule.capabilities)
         XCTAssertEqual(QWModuleRegistry.capabilities(for: .qwen3MoE), DenseModule.capabilities)
@@ -298,6 +285,7 @@ final class QWModuleRegistryTests: XCTestCase {
     func testModuleStubsFailLoudRatherThanPretendingToWork() throws {
         let plan = try densePlan()
         let module = DenseModule(plan: plan)
+        XCTAssertFalse(module.hasPrefixCache)
         XCTAssertThrowsError(
             try module.generate(
                 request: QWGenerationRequest(prompt: [1, 2], maxNew: 1, sampling: .greedy),

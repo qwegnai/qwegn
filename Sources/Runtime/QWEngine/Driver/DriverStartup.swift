@@ -317,6 +317,7 @@ extension QWEngineDriver {
 
     private static func ensureDriverServes(descriptor: QWModelDescriptor) throws {
         guard descriptor.role != .speculativeDrafter,
+              descriptor.role != .decisionEncoder,
               QWModuleRegistry.moduleType(forPackModelId: descriptor.modelType) != nil else {
             throw QWEngineDriverError.unsupportedModel(descriptor.modelType)
         }

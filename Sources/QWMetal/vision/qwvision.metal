@@ -187,6 +187,78 @@ static inline void vis_stage_tile_32x64(
     }
 }
 
+static inline uint qw_vis_mma_row(uint l) {
+    return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u);
+}
+
+static inline uint qw_vis_mma_col(uint l) {
+    return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u;
+}
+
+static inline __attribute__((always_inline)) void vis_qk_tile64(
+    threadgroup const half* q_tg, threadgroup const half* k_tg,
+    uint sgi, thread simdgroup_float8x8& s0, thread simdgroup_float8x8& s1,
+    thread simdgroup_float8x8& s2, thread simdgroup_float8x8& s3
+) {
+    #pragma unroll
+    for (uint kd = 0u; kd < 8u; ++kd) {
+        simdgroup_half8x8 qf, kf;
+        simdgroup_load(qf, q_tg + (sgi * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_load(kf, k_tg + 0u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s0, qf, kf, s0);
+        simdgroup_load(kf, k_tg + 1u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s1, qf, kf, s1);
+        simdgroup_load(kf, k_tg + 2u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s2, qf, kf, s2);
+        simdgroup_load(kf, k_tg + 3u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s3, qf, kf, s3);
+    }
+}
+
+static inline __attribute__((always_inline)) void vis_pv_half64(
+    thread simdgroup_float8x8 (&oacc)[8],
+    simdgroup_half8x8 pt0, simdgroup_half8x8 pt1, simdgroup_half8x8 pt2, simdgroup_half8x8 pt3,
+    threadgroup const half* v_tg, float corr
+) {
+    #pragma unroll
+    for (uint nd = 0u; nd < 8u; ++nd) {
+        auto oe = oacc[nd].thread_elements();
+        oe[0] *= corr; oe[1] *= corr;
+        oacc[nd].thread_elements() = oe;
+        simdgroup_half8x8 vf;
+        simdgroup_load(vf, v_tg + 0u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(oacc[nd], pt0, vf, oacc[nd]);
+        simdgroup_load(vf, v_tg + 1u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(oacc[nd], pt1, vf, oacc[nd]);
+        simdgroup_load(vf, v_tg + 2u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(oacc[nd], pt2, vf, oacc[nd]);
+        simdgroup_load(vf, v_tg + 3u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(oacc[nd], pt3, vf, oacc[nd]);
+    }
+}
+
+static inline __attribute__((always_inline)) void vis_store_half64(
+    thread simdgroup_float8x8 (&oacc)[8],
+    device half* oBase, uint globalRow, uint dim, uint c0, uint headDim,
+    uint mmaCol, float invSum
+) {
+    #pragma unroll
+    for (uint nd = 0u; nd < 8u; ++nd) {
+        const uint gc = c0 + nd * 8u + mmaCol;
+        if (gc < headDim) {
+            auto oe = oacc[nd].thread_elements();
+            float v0 = oe[0] * invSum;
+            if (!qw_is_finite_bits(v0)) v0 = 0.0f;
+            oBase[(size_t)globalRow * dim + gc] = half(v0);
+            if (gc + 1u < headDim) {
+                float v1 = oe[1] * invSum;
+                if (!qw_is_finite_bits(v1)) v1 = 0.0f;
+                oBase[(size_t)globalRow * dim + gc + 1u] = half(v1);
+            }
+        }
+    }
+}
+
 // O(N) tiled online-softmax FlashAttention over cu_seqlens segments in FP16 with FP32 accumulators.
 kernel void qwg_vis_flash_attn_f16(
     device const half* qkv       [[buffer(0)]],
@@ -216,91 +288,67 @@ kernel void qwg_vis_flash_attn_f16(
     device const half* vBase = qkv + 2u * dim + hOff;
     device half* oBase = out + hOff;
 
+    threadgroup half  q_tg[32u * 64u];
     threadgroup half  kv_tg[32u * 64u];
     threadgroup half  p_tg[32u * 32u];
-    threadgroup float work_tg[32u * 68u];
+    threadgroup float work_tg[32u * 36u];
+    threadgroup float row_tg[32u];
 
     const uint rowInSg = lane >> 2u;
     const uint colGroup = lane & 3u;
     const uint sgRow = sgi * 8u + rowInSg;
+    const uint mmaRow = qw_vis_mma_row(lane);
+    const uint mmaCol = qw_vis_mma_col(lane);
+    const uint mmaSgRow = sgi * 8u + mmaRow;
 
-    simdgroup_half8x8 qf0[8], qf1[8];
-    if (headDim <= 128u) {
-        vis_stage_tile_32x64(qBase, q0, hi, 0u, headDim, qkvStride, kv_tg, tid);
+    if (headDim <= 64u) {
+        vis_stage_tile_32x64(qBase, q0, hi, 0u, headDim, qkvStride, q_tg, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kd = 0u; kd < 8u; ++kd) {
-            if (kd * 8u >= headDim) break;
-            simdgroup_load(qf0[kd], kv_tg + (sgi * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), false);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (headDim > 64u) {
-            vis_stage_tile_32x64(qBase, q0, hi, 64u, headDim, qkvStride, kv_tg, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint kd = 0u; kd < 8u; ++kd) {
-                if (64u + kd * 8u >= headDim) break;
-                simdgroup_load(qf1[kd], kv_tg + (sgi * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), false);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
     }
 
     for (uint dPass = 0u; dPass < headDim; dPass += 128u) {
         float rowMax = 0.0f;
         float rowSum = 0.0f;
         bool rowBad = false;
-        float oReg[32];
-        for (uint i = 0u; i < 32u; ++i) oReg[i] = 0.0f;
+        simdgroup_float8x8 oAccLo[8], oAccHi[8];
+        #pragma unroll
+        for (uint nd = 0u; nd < 8u; ++nd) {
+            oAccLo[nd] = simdgroup_float8x8(0.0f);
+            oAccHi[nd] = simdgroup_float8x8(0.0f);
+        }
 
         for (uint k0 = lo; k0 < hi; k0 += 32u) {
-            simdgroup_float8x8 sacc[4];
-            for (uint kt = 0u; kt < 4u; ++kt) sacc[kt] = simdgroup_float8x8(0.0f);
-
+            simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
             for (uint d0 = 0u; d0 < headDim; d0 += 64u) {
-                if (headDim > 128u) {
-                    vis_stage_tile_32x64(qBase, q0, hi, d0, headDim, qkvStride, kv_tg, tid);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint kd = 0u; kd < 8u; ++kd) {
-                        if (d0 + kd * 8u >= headDim) break;
-                        simdgroup_load(qf0[kd], kv_tg + (sgi * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), false);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (headDim > 64u) {
+                    vis_stage_tile_32x64(qBase, q0, hi, d0, headDim, qkvStride, q_tg, tid);
                 }
                 vis_stage_tile_32x64(kBase, k0, hi, d0, headDim, qkvStride, kv_tg, tid);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                const bool useHi = (headDim <= 128u && d0 >= 64u);
-                for (uint kd = 0u; kd < 8u; ++kd) {
-                    if (d0 + kd * 8u >= headDim) break;
-                    const simdgroup_half8x8 qFrag = useHi ? qf1[kd] : qf0[kd];
-                    for (uint kt = 0u; kt < 4u; ++kt) {
-                        simdgroup_half8x8 kf;
-                        simdgroup_load(kf, kv_tg + (kt * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), true);
-                        simdgroup_multiply_accumulate(sacc[kt], qFrag, kf, sacc[kt]);
-                    }
-                }
+                vis_qk_tile64(q_tg, kv_tg, sgi, s0, s1, s2, s3);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            for (uint kt = 0u; kt < 4u; ++kt) {
-                simdgroup_store(sacc[kt], work_tg + (sgi * 8u) * 36u + kt * 8u, 36, ulong2(0, 0), false);
-            }
+            simdgroup_store(s0, work_tg + (sgi * 8u) * 36u + 0u, 36, ulong2(0, 0), false);
+            simdgroup_store(s1, work_tg + (sgi * 8u) * 36u + 8u, 36, ulong2(0, 0), false);
+            simdgroup_store(s2, work_tg + (sgi * 8u) * 36u + 16u, 36, ulong2(0, 0), false);
+            simdgroup_store(s3, work_tg + (sgi * 8u) * 36u + 24u, 36, ulong2(0, 0), false);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            float vals[8];
             float localMax = -1e30f;
             bool localBad = false;
+            #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 const uint col = colGroup * 8u + j;
                 if (k0 + col < hi) {
                     const float v = work_tg[sgRow * 36u + col] * scale;
                     if (!qw_is_finite_bits(v)) {
                         localBad = true;
-                        vals[j] = -1e30f;
+                        work_tg[sgRow * 36u + col] = -1e30f;
                     } else {
-                        vals[j] = v;
+                        work_tg[sgRow * 36u + col] = v;
                         localMax = max(localMax, v);
                     }
-                } else {
-                    vals[j] = -1e30f;
                 }
             }
             localMax = max(localMax, simd_shuffle_xor(localMax, 1u));
@@ -310,26 +358,29 @@ kernel void qwg_vis_flash_attn_f16(
             badBits |= simd_shuffle_xor(badBits, 2u);
             if (badBits != 0u) rowBad = true;
 
+            float corr = 1.0f;
             if (k0 == lo) {
                 rowMax = localMax;
             } else {
                 const float mnew = max(rowMax, localMax);
                 if (mnew > rowMax && qw_is_finite_bits(mnew)) {
-                    const float corr = metal::exp(rowMax - mnew);
-                    if (!qw_is_finite_bits(corr)) {
+                    const float c = metal::exp(rowMax - mnew);
+                    if (!qw_is_finite_bits(c)) {
                         rowBad = true;
                     } else {
-                        rowSum *= corr;
-                        for (uint i = 0u; i < 32u; ++i) oReg[i] *= corr;
+                        rowSum *= c;
+                        corr = c;
                     }
                 }
                 rowMax = mnew;
             }
+            if (colGroup == 0u) row_tg[sgRow] = corr;
 
             float localSum = 0.0f;
+            #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 const uint col = colGroup * 8u + j;
-                float pVal = (k0 + col < hi && !rowBad) ? metal::exp(vals[j] - rowMax) : 0.0f;
+                float pVal = (k0 + col < hi && !rowBad) ? metal::exp(work_tg[sgRow * 36u + col] - rowMax) : 0.0f;
                 if (!qw_is_finite_bits(pVal)) {
                     pVal = 0.0f;
                     rowBad = true;
@@ -343,57 +394,36 @@ kernel void qwg_vis_flash_attn_f16(
             if (!qw_is_finite_bits(rowSum)) rowBad = true;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            simdgroup_half8x8 pf[4];
-            for (uint kt = 0u; kt < 4u; ++kt) {
-                simdgroup_load(pf[kt], p_tg + (sgi * 8u) * 32u + kt * 8u, 32, ulong2(0, 0), false);
-            }
+            const float myCorr = (k0 > lo) ? row_tg[mmaSgRow] : 1.0f;
+            simdgroup_half8x8 pt0, pt1, pt2, pt3;
+            simdgroup_load(pt0, p_tg + (sgi * 8u) * 32u + 0u, 32, ulong2(0, 0), false);
+            simdgroup_load(pt1, p_tg + (sgi * 8u) * 32u + 8u, 32, ulong2(0, 0), false);
+            simdgroup_load(pt2, p_tg + (sgi * 8u) * 32u + 16u, 32, ulong2(0, 0), false);
+            simdgroup_load(pt3, p_tg + (sgi * 8u) * 32u + 24u, 32, ulong2(0, 0), false);
 
-            for (uint sub = 0u; sub < 2u; ++sub) {
-                const uint c0 = dPass + sub * 64u;
-                if (c0 >= headDim) break;
-                const uint validCols = min(64u, headDim - c0);
-                vis_stage_tile_32x64(vBase, k0, hi, c0, headDim, qkvStride, kv_tg, tid);
+            vis_stage_tile_32x64(vBase, k0, hi, dPass, headDim, qkvStride, kv_tg, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            vis_pv_half64(oAccLo, pt0, pt1, pt2, pt3, kv_tg, myCorr);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (dPass + 64u < headDim) {
+                vis_stage_tile_32x64(vBase, k0, hi, dPass + 64u, headDim, qkvStride, kv_tg, tid);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                simdgroup_float8x8 pvAcc[8];
-                for (uint nd = 0u; nd < 8u; ++nd) pvAcc[nd] = simdgroup_float8x8(0.0f);
-                for (uint kt = 0u; kt < 4u; ++kt) {
-                    if (k0 + kt * 8u >= hi) break;
-                    for (uint nd = 0u; nd < 8u; ++nd) {
-                        if (nd * 8u >= validCols) break;
-                        simdgroup_half8x8 vf;
-                        simdgroup_load(vf, kv_tg + (kt * 8u) * 64u + nd * 8u, 64, ulong2(0, 0), false);
-                        simdgroup_multiply_accumulate(pvAcc[nd], pf[kt], vf, pvAcc[nd]);
-                    }
-                }
-                for (uint nd = 0u; nd < 8u; ++nd) {
-                    simdgroup_store(pvAcc[nd], work_tg + (sgi * 8u) * 68u + nd * 8u, 68, ulong2(0, 0), false);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                for (uint i = 0u; i < 16u; ++i) {
-                    const uint col = colGroup + 4u * i;
-                    oReg[sub * 16u + i] += work_tg[sgRow * 68u + col];
-                }
+                vis_pv_half64(oAccHi, pt0, pt1, pt2, pt3, kv_tg, myCorr);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 
-        const uint globalRow = q0 + sgRow;
         const bool ok = !rowBad && qw_is_finite_bits(rowSum) && (rowSum > 0.0f);
-        const float invSum = ok ? (1.0f / rowSum) : 0.0f;
+        if (colGroup == 0u) row_tg[sgRow] = ok ? (1.0f / rowSum) : 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint globalRow = q0 + mmaSgRow;
+        const float invSum = row_tg[mmaSgRow];
         if (globalRow < hi) {
-            for (uint sub = 0u; sub < 2u; ++sub) {
-                const uint c0 = dPass + sub * 64u;
-                if (c0 >= headDim) break;
-                for (uint i = 0u; i < 16u; ++i) {
-                    const uint gc = c0 + colGroup + 4u * i;
-                    if (gc < headDim) {
-                        float val = ok ? (oReg[sub * 16u + i] * invSum) : 0.0f;
-                        if (!qw_is_finite_bits(val)) val = 0.0f;
-                        oBase[(size_t)globalRow * dim + gc] = half(val);
-                    }
-                }
+            vis_store_half64(oAccLo, oBase, globalRow, dim, dPass, headDim, mmaCol, invSum);
+            if (dPass + 64u < headDim) {
+                vis_store_half64(oAccHi, oBase, globalRow, dim, dPass + 64u, headDim, mmaCol, invSum);
             }
         }
         if (dPass + 128u < headDim) {
