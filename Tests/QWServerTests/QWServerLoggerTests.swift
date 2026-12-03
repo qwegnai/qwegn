@@ -104,4 +104,28 @@ final class QWServerLoggerTests: XCTestCase {
         XCTAssertEqual(captured.count, 4)
         XCTAssertEqual(logger.getRecentLogs().count, 4)
     }
+
+    func testLogChildOutputLineAvoidsDuplicateFileSinkWriteForPreformattedLines() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwg_log_dedup_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let logFile = tmpDir.appendingPathComponent("qwg.log")
+
+        let logger = QWServerLogger(level: .info)
+        logger.configureFileSink(path: logFile.path)
+
+        let preformatted = "[2026-12-02 09:16:17] ERROR Stream failure on /v1/messages: Gumbel mismatch"
+        let unformatted = "Fatal error: child trap"
+        logger.logChildOutputLine(preformatted)
+        logger.logChildOutputLine(unformatted)
+
+        let recent = logger.getRecentLogs()
+        XCTAssertEqual(recent.count, 2)
+        XCTAssertEqual(recent[0], preformatted + "\n")
+        XCTAssertTrue(recent[1].contains("[qwg] Fatal error: child trap"))
+
+        let persisted = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertFalse(persisted.contains("Gumbel mismatch"), "Preformatted child line must not double-write to shared qwg.log")
+        XCTAssertTrue(persisted.contains("[qwg] Fatal error: child trap"), "Unformatted child stderr/crash line must persist")
+    }
 }

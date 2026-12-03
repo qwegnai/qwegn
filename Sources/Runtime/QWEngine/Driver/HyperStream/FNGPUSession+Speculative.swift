@@ -44,7 +44,8 @@ extension QWHyperStreamRuntime {
     }
 
     func speculativeStep(
-        _ session: inout FNGPUSessionData, token: Int, vStack: FNGPUDecodeStack, mtp: FNGPUMTP
+        _ session: inout FNGPUSessionData, token: Int, vStack: FNGPUDecodeStack, mtp: FNGPUMTP,
+        stopIDs: Set<Int> = [], remainingMaxNew: Int = .max
     ) throws -> Int {
         let prevCount = session.history.count, cfg = session.sampler.config
         let isGreedy = cfg.isGreedy, hasExplicitSeed = cfg.hasExplicitSeed
@@ -103,25 +104,32 @@ extension QWHyperStreamRuntime {
         }
         session.specProposals += dCount
 
-        let (tok0, accepted, committedTokens, needsResync) = try resolveSpeculativeRound(
+        let (tok0, accepted, keptDraftRows, committedTokens, needsResync, stopped) = try resolveSpeculativeRound(
             &session, drafts: drafts, stepMTP: stepMTP, stream: stream, verifyReq: verifyReq,
             activeRows: activeRows, isUnconstrained: isUnconstrained, isGreedy: isGreedy,
-            trackRep: trackRep, repByRow: repByRow)
+            trackRep: trackRep, repByRow: repByRow, stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
 
-        let rejected = dCount - accepted
+        let rejected = dCount - keptDraftRows
         if rejected > 0 {
             session.history.removeLast(rejected)
             if residentKVHistory.count == prevCount + activeRows { residentKVHistory.removeLast(rejected) }
             vStack.rollbackVerifyRows(rejectedCount: rejected)
             session.mtpActive = true
         }
-        session.specAccepted += accepted
-        session.chainPolicy.observeAcceptance(draftCount: session.mtpSourcedDrafts, accepted: accepted)
+        let retainedAccepted = min(accepted, keptDraftRows)
+        session.specAccepted += retainedAccepted
+        session.chainPolicy.observeAcceptance(draftCount: session.mtpSourcedDrafts, accepted: retainedAccepted)
 
-        let (chainGPUMs, localChainMs) = try updatePostVerifyMTPDrafts(
-            &session, stepMTP: stepMTP, stream: stream, vStack: vStack,
-            committedTokens: committedTokens, prevCount: prevCount, activeRows: activeRows,
-            accepted: accepted, needsResync: needsResync, isGreedy: isGreedy, hasExplicitSeed: hasExplicitSeed)
+        let (chainGPUMs, localChainMs): (Double, Double)
+        if stopped || committedTokens.isEmpty {
+            session.mtpChain = []; session.mtpProposals = []; session.mtpOverflowLogits = nil
+            chainGPUMs = 0; localChainMs = 0
+        } else {
+            (chainGPUMs, localChainMs) = try updatePostVerifyMTPDrafts(
+                &session, stepMTP: stepMTP, stream: stream, vStack: vStack,
+                committedTokens: committedTokens, prevCount: prevCount, activeRows: activeRows,
+                accepted: keptDraftRows, needsResync: needsResync, isGreedy: isGreedy, hasExplicitSeed: hasExplicitSeed)
+        }
         if let stream { session.mtpStreamState = try stream.frozenState() }
 
         session.headToken = -1
@@ -140,9 +148,11 @@ extension QWHyperStreamRuntime {
     private func resolveSpeculativeRound(
         _ session: inout FNGPUSessionData, drafts: [Int], stepMTP: FNGPUMTP?, stream: QWMTPRandomStream?,
         verifyReq: FNGPUStochasticVerifyRequest?, activeRows: Int, isUnconstrained: Bool,
-        isGreedy: Bool, trackRep: Bool, repByRow: [[Int]]
-    ) throws -> (tok0: Int, accepted: Int, tokens: [Int], needsResync: Bool) {
+        isGreedy: Bool, trackRep: Bool, repByRow: [[Int]],
+        stopIDs: Set<Int>, remainingMaxNew: Int
+    ) throws -> (tok0: Int, accepted: Int, keptDraftRows: Int, tokens: [Int], needsResync: Bool, stopped: Bool) {
         let dCount = drafts.count
+        let roundBudget = max(1, min(activeRows, remainingMaxNew))
         if isGreedy {
             let v = head.argmaxTokens(count: activeRows)
             session.mtpDraft = stepMTP?.mtpHead.argmaxToken() ?? session.mtpDraft
@@ -152,29 +162,56 @@ extension QWHyperStreamRuntime {
             } ?? true
             let probeClone = session.constraint?.makeSpeculativeProbe()
             let roundConstraint = probeClone ?? session.constraint
+            var provisionalSeen = session.seenTokens
+            var provisionalList = session.seenTokenList
+            var provisionalRecent = session.recentGeneratedTokens
             let res = try QWSpeculativeTokenResolver.resolveVerifiedRound(
                 drafts: drafts, targetArgmaxes: v, vocabulary: vocab, isGreedy: true,
                 isUnconstrainedNow: { roundConstraint?.isUnconstrainedNow ?? true },
                 boundaryToken: roundConstraint?.speculationBoundaryToken,
                 canSpeculateConstrained: canSpecConstrained,
-                isRepetitionBlocked: { session.seenTokens.contains($0) },
+                isRepetitionBlocked: { provisionalSeen.contains($0) },
                 acceptConstrained: { try roundConstraint?.accept($0) },
                 sampleRow: { row, argmaxTok in
-                    try sampleFromHead(argmaxToken: argmaxTok, seenTokens: session.seenTokens,
-                                       seenTokenList: session.seenTokenList, sampler: session.sampler, row: row,
+                    try sampleFromHead(argmaxToken: argmaxTok, seenTokens: provisionalSeen,
+                                       seenTokenList: provisionalList, sampler: session.sampler, row: row,
                                        constraint: roundConstraint, draftToken: row < dCount ? drafts[row] : nil,
                                        relaxedMargin: row < session.mtpSourcedDrafts ? rowMargin : 0,
                                        relaxedMinProb: session.relaxedMinProb)
                 },
-                onCommittedToken: { if trackRep { session.recordSeenToken($0, vocab: vocab) } }
+                onCommittedToken: { tok in
+                    guard trackRep, tok >= 0, tok < vocab else { return }
+                    QWTrunkRuntimeSupport.recordGeneratedTokenForPenalty(
+                        tok, vocab: vocab, window: FNGPUSessionData.repetitionPenaltyWindow,
+                        recentGenerated: &provisionalRecent, activeLoopTokens: &provisionalList)
+                    provisionalSeen.removeAll(keepingCapacity: true)
+                    for t in provisionalList { provisionalSeen.insert(t) }
+                }
             )
-            let tok0 = res.firstToken
-            if probeClone != nil { try session.constraint?.accept(tok0) }
-            if !res.trailingTokens.isEmpty {
-                session.pendingTokens.append(contentsOf: res.trailingTokens)
-                if probeClone != nil { session.pendingConstraintAcceptCount += res.trailingTokens.count }
+            var emitted: [Int] = []
+            var stoppedTok: Int? = nil
+            for tok in res.tokens.prefix(roundBudget) {
+                if stopIDs.contains(tok) { stoppedTok = tok; break }
+                emitted.append(tok)
             }
-            return (tok0, res.acceptedDrafts, res.tokens, res.needsResync(targetArgmaxes: v))
+            if trackRep { for t in emitted { session.recordSeenToken(t, vocab: vocab) } }
+            let totalOut = emitted.count + (stoppedTok != nil ? 1 : 0)
+            let keptDraftRows = min(dCount, max(0, totalOut - 1))
+            let tok0: Int
+            if let first = emitted.first {
+                tok0 = first
+                if probeClone != nil { try session.constraint?.accept(first) }
+                let trailing = Array(emitted.dropFirst())
+                if !trailing.isEmpty {
+                    session.pendingTokens.append(contentsOf: trailing)
+                    if probeClone != nil { session.pendingConstraintAcceptCount += trailing.count }
+                }
+                if let stopTok = stoppedTok { session.pendingTokens.append(stopTok) }
+            } else {
+                tok0 = stoppedTok ?? res.firstToken
+            }
+            let resync = res.needsResync(targetArgmaxes: v) || emitted.count != res.tokens.count
+            return (tok0, res.acceptedDrafts, keptDraftRows, emitted, resync, stoppedTok != nil)
         }
         guard let stream else { throw FNGPUError.notHQ4("stochastic MTP random stream") }
         let gpuRes = verifyReq != nil ? try head.selector.readGPUVerifyResolution(draftCount: dCount) : nil
@@ -184,7 +221,7 @@ extension QWHyperStreamRuntime {
         let roundSampler = session.sampler
         let res = try QWSpeculativeRoundResolver.resolve(
             draftProposals: proposals, gpuResolution: gpuRes, stream: stream, isGreedy: false,
-            maxNew: activeRows, stopIDs: [], constraint: session.constraint, margin: 0, minProbability: 0
+            maxNew: roundBudget, stopIDs: stopIDs, constraint: session.constraint, margin: 0, minProbability: 0
         ) { row, _, probe in
             let rowPtr = UnsafeBufferPointer(start: logitsPtr.advanced(by: row * vocab), count: vocab)
             let rep = trackRep ? repByRow[row] : []
@@ -193,14 +230,25 @@ extension QWHyperStreamRuntime {
             }
             return try roundSampler.distribution(logits: rowPtr, repetitionHistory: rep)
         }
-        let tok0 = res.firstToken ?? 0
-        if session.constraint != nil {
-            try session.constraint?.accept(tok0)
-            session.pendingConstraintAcceptCount += res.trailingTokens.count
+        let totalOut = res.tokens.count + (res.stoppedToken != nil ? 1 : 0)
+        let keptDraftRows = min(dCount, max(0, totalOut - 1))
+        let tok0: Int
+        if let first = res.firstToken {
+            tok0 = first
+            if session.constraint != nil {
+                try session.constraint?.accept(first)
+                session.pendingConstraintAcceptCount += res.trailingTokens.count
+            }
+            if !res.trailingTokens.isEmpty { session.pendingTokens.append(contentsOf: res.trailingTokens) }
+            if let stopTok = res.stoppedToken { session.pendingTokens.append(stopTok) }
+        } else {
+            tok0 = res.stoppedToken ?? 0
         }
-        if !res.trailingTokens.isEmpty { session.pendingTokens.append(contentsOf: res.trailingTokens) }
         if trackRep { for t in res.tokens { session.recordSeenToken(t, vocab: vocab) } }
-        return (tok0, res.acceptedDrafts, res.tokens, !res.usedGPUFastPath || res.constraintBoundaryReached)
+        return (
+            tok0, res.acceptedDrafts, keptDraftRows, res.tokens,
+            !res.usedGPUFastPath || res.constraintBoundaryReached, res.stopped
+        )
     }
 
     private func buildStochasticDraftProposals(

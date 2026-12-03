@@ -20,8 +20,26 @@ public enum QWDFlashFootprint {
         return lower == "dflash2" || lower == "dflash" || lower == "dspine"
     }
 
-    public static func adjustedPerTokenKVBytes(_ perTokenBytes: Int, usesDFlash: Bool) -> Int {
-        usesDFlash ? (512 + (((max(0, perTokenBytes - 512) * 12) + 12) / 13)) : perTokenBytes
+    public static func adjustedPerTokenKVBytes(
+        _ perTokenBytes: Int,
+        usesDFlash: Bool,
+        descriptor: QWModelDescriptor? = nil
+    ) -> Int {
+        guard usesDFlash else { return perTokenBytes }
+        guard let desc = descriptor else {
+            return 512 + (((max(0, perTokenBytes - 512) * 12) + 12) / 13)
+        }
+        let mtpAttn = max(0, desc.mtpLayers)
+        guard mtpAttn > 0 else { return perTokenBytes }
+        let trunkAttn = max(
+            1,
+            desc.layerTypes.isEmpty ? desc.numLayers : desc.layerTypes.filter { $0 == "full_attention" }.count
+        )
+        let rotaryDim = max(2, Int((Double(desc.headDim) * desc.partialRotaryFactor).rounded()))
+        let sharedRopeBytes = 4 * rotaryDim * 2
+        let totalAttn = trunkAttn + mtpAttn
+        return sharedRopeBytes
+            + (((max(0, perTokenBytes - sharedRopeBytes) * trunkAttn) + (totalAttn - 1)) / totalAttn)
     }
 
     public static func kvBytesPerTokenPerLayer(config: QWDFlashConfig) -> Int {
@@ -215,8 +233,11 @@ extension QWDFlashDrafter {
                 geometry: geometry, M: rows, N: vocabRows
             )
         case .bf16(let w):
+            let slicedW = vocabRows < geometry.vocab
+                ? w.slice(byteOffset: 0, count: vocabRows * geometry.hidden, dtype: .bf16)
+                : w
             try QWHead.encodeBF16(
-                enc, hal: hal, w: w, x: xNorm16, y: yLogits32,
+                enc, hal: hal, w: slicedW, x: xNorm16, y: yLogits32,
                 geometry: geometry, M: rows, N: vocabRows
             )
         }

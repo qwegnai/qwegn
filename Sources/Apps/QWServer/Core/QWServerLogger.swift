@@ -471,7 +471,7 @@ public final class QWServerLogger: @unchecked Sendable {
     }
 
     /// Forwards a line captured from a child `qwg` process without double-prefixing timestamps
-    /// when the child line is already formatted by `QWServerLogger`.
+    /// or duplicating preformatted lines that the child's own `QWServerLogger` file sink already persisted.
     public func logChildOutputLine(_ rawLine: String) {
         let utf8 = Array(rawLine.utf8)
         let isPreformatted = utf8.count >= 21
@@ -487,7 +487,7 @@ public final class QWServerLogger: @unchecked Sendable {
             line.utf8CString.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 let byteCount = max(0, raw.count - 1)
                 if byteCount > 0, let base = raw.baseAddress {
-                    emitOutput(streamFD: STDOUT_FILENO, buffer: base, count: byteCount)
+                    Self.writeAll(fd: STDOUT_FILENO, buffer: base, count: byteCount)
                 }
             }
             broadcast(line)

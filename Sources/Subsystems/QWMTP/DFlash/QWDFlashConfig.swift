@@ -75,6 +75,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
     public let ropeYarn: QWModelDescriptor.YarnRopeConfig?
     public let ropeInterleave: Bool
     public let softmaxScale: Float
+    public let contextInputNorm: String
 
     public var isMLA: Bool { attentionMode == .mla }
 
@@ -118,7 +119,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
         swigluLimit: Float = 0.0,
         ropeYarn: QWModelDescriptor.YarnRopeConfig? = nil,
         ropeInterleave: Bool? = nil,
-        softmaxScale: Float? = nil
+        softmaxScale: Float? = nil,
+        contextInputNorm: String = "none"
     ) {
         self.hiddenSize = hiddenSize; self.numLayers = numLayers
         self.numAttentionHeads = numAttentionHeads; self.numKeyValueHeads = numKeyValueHeads
@@ -162,6 +164,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
             }
             self.softmaxScale = Float(baseScale * mAll * mAll)
         }
+        self.contextInputNorm = contextInputNorm
     }
 
     public struct PrefillCaptureSlice: Sendable, Equatable {
@@ -456,8 +459,12 @@ public struct QWDFlashConfig: Sendable, Equatable {
                 throw QWDFlashError.state("DFlash2 drafter headDim must be 128 (got \(cfg.headDim))")
             }
         }
-        guard cfg.vocabSize <= 393_216 else {
-            throw QWDFlashError.state("DFlash2 drafter vocabSize \(cfg.vocabSize) exceeds 393216")
+        guard cfg.convKernelSize == 0 || cfg.convKernelSize == 2 else {
+            throw QWDFlashError.state("DFlash2 drafter convKernelSize must be 0 or 2 (got \(cfg.convKernelSize))")
+        }
+        let ctxInNorm = cfg.contextInputNorm.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ctxInNorm.isEmpty || ctxInNorm == "none" else {
+            throw QWDFlashError.state("DFlash2 drafter unsupported context_input_norm '\(cfg.contextInputNorm)'")
         }
         let root = QWModelRoot(url: resolvedURL)
         guard let cfgURL = root.configURL,
@@ -705,7 +712,9 @@ public struct QWDFlashConfig: Sendable, Equatable {
             useSandwichNorm: useSandwich,
             swigluLimit: swigluLim,
             ropeYarn: parsedYarn,
-            ropeInterleave: ropeInterleave
+            ropeInterleave: ropeInterleave,
+            contextInputNorm: (dflash["context_input_norm"] as? String)
+                ?? (json["context_input_norm"] as? String) ?? "none"
         )
     }
 }

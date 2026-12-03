@@ -13,187 +13,18 @@ import QWLoad
 import QWQuant
 
 extension QWDFlashDrafter {
-    public func encodeCaptureTargetHidden(
-        _ enc: any MTLComputeCommandEncoder,
-        source: QWTensorValue,
-        srcRowOffset: Int,
-        dstRowOffset: Int,
-        rows: Int,
-        slot: Int
-    ) {
-        guard rows > 0, (0..<config.targetLayerIds.count).contains(slot) else { return }
-        enc.setComputePipelineState(psoCaptureTarget)
-        source.bind(enc, index: 0)
-        targetHidden.bind(enc, index: 1)
-        var sOff = UInt32(srcRowOffset), dOff = UInt32(dstRowOffset), slotU = UInt32(slot)
-        var hiddenU4 = UInt32(config.hiddenSize / 8)
-        var totalSlots = UInt32(config.targetLayerIds.count)
-        enc.setBytes(&sOff, length: 4, index: 2)
-        enc.setBytes(&dOff, length: 4, index: 3)
-        enc.setBytes(&slotU, length: 4, index: 4)
-        enc.setBytes(&hiddenU4, length: 4, index: 5)
-        enc.setBytes(&totalSlots, length: 4, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-    }
-
-    public func encodeCaptureHCTargetHidden(
-        _ enc: any MTLComputeCommandEncoder,
-        base: QWTensorValue,
-        srcRowOffset: Int,
-        dstRowOffset: Int,
-        rows: Int,
-        slot: Int,
-        hc: Int,
-        deferredInject: (src: QWTensorValue, inj: QWTensorValue, isMHC: Bool)? = nil
-    ) {
-        guard rows > 0, hc > 0, (0..<config.targetLayerIds.count).contains(slot) else { return }
-        enc.setComputePipelineState(psoCaptureHC)
-        base.bind(enc, index: 0)
-        if let inj = deferredInject {
-            inj.src.bind(enc, index: 1)
-            inj.inj.bind(enc, index: 2)
-        } else {
-            base.bind(enc, index: 1)
-            base.bind(enc, index: 2)
-        }
-        targetHidden.bind(enc, index: 3)
-        var sOff = UInt32(srcRowOffset), dOff = UInt32(dstRowOffset), slotU = UInt32(slot)
-        var hiddenU4 = UInt32(config.hiddenSize / 8)
-        var totalSlots = UInt32(config.targetLayerIds.count)
-        var hcU = UInt32(hc)
-        var flagsU = UInt32(deferredInject.map { $0.isMHC ? 2 : 1 } ?? 0)
-        enc.setBytes(&sOff, length: 4, index: 4)
-        enc.setBytes(&dOff, length: 4, index: 5)
-        enc.setBytes(&slotU, length: 4, index: 6)
-        enc.setBytes(&hiddenU4, length: 4, index: 7)
-        enc.setBytes(&totalSlots, length: 4, index: 8)
-        enc.setBytes(&hcU, length: 4, index: 9)
-        enc.setBytes(&flagsU, length: 4, index: 10)
-        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-    }
-
-    public func encodeStagePropBF16(
-        _ enc: any MTLComputeCommandEncoder,
-        table: QWTensorValue,
-        propX: QWTensorValue,
-        anchorToken: Int,
-        maskToken: Int,
-        rows: Int
-    ) {
-        encodeStagePropBF16(
-            enc, tableBuffer: table.region.buffer, byteOffset: table.region.base + table.offset,
-            propX: propX, anchorToken: anchorToken, maskToken: maskToken, rows: rows
-        )
-    }
-
-    public func encodeStagePropBF16(
-        _ enc: any MTLComputeCommandEncoder,
-        tableBuffer: any MTLBuffer,
-        byteOffset: Int,
-        propX: QWTensorValue,
-        anchorToken: Int,
-        maskToken: Int,
-        rows: Int
-    ) {
-        guard rows > 0 else { return }
-        let safeAnchor = Self.clampToken(anchorToken, vocab: config.vocabSize)
-        let safeMask = Self.clampToken(maskToken, vocab: config.vocabSize)
-        enc.setComputePipelineState(psoStagePropBF16)
-        enc.setBuffer(tableBuffer, offset: byteOffset, index: 0)
-        propX.bind(enc, index: 1)
-        var anchorI = Int32(safeAnchor), maskI = Int32(safeMask)
-        var hiddenU = UInt32(config.hiddenSize), vocabU = UInt32(config.vocabSize)
-        enc.setBytes(&anchorI, length: 4, index: 2)
-        enc.setBytes(&maskI, length: 4, index: 3)
-        enc.setBytes(&hiddenU, length: 4, index: 4)
-        enc.setBytes(&vocabU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (config.hiddenSize + 255) / 256, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-    }
-
-    public func encodeStageProp(
-        _ enc: any MTLComputeCommandEncoder,
-        embedTable: QWDeviceEmbedTable,
-        propX: QWTensorValue,
-        anchorToken: Int,
-        maskToken: Int,
-        rows: Int
-    ) throws {
-        guard rows > 0 else { return }
-        let safeAnchor = Self.clampToken(anchorToken, vocab: config.vocabSize)
-        let safeMask = Self.clampToken(maskToken, vocab: config.vocabSize)
-        switch embedTable.storage {
-        case .bf16(let table):
-            encodeStagePropBF16(enc, table: table, propX: propX,
-                                anchorToken: safeAnchor, maskToken: safeMask, rows: rows)
-        case .nativeAffine(let blocks, let bits, let group):
-            let tokPtr = propTokens.region.buffer.contents()
-                .advanced(by: propTokens.region.base + propTokens.offset)
-                .assumingMemoryBound(to: Int32.self)
-            tokPtr[0] = Int32(safeAnchor)
-            for r in 1..<rows { tokPtr[r] = Int32(safeMask) }
-            try QWGemmAQ.encodeEmbedAQ(
-                enc, hal: hal, blocks: blocks,
-                token: propTokens.slice(byteOffset: 0, count: rows),
-                out: propX, hidden: config.hiddenSize, hc: 1, bits: bits, group: group, rows: rows
-            )
-        }
-    }
-
-    private struct DFlashTapPackP {
-        var srcPlaneStrideU4: UInt32
-        var srcRowOffset: UInt32
-        var dstRowOffset: UInt32
-        var hiddenU4: UInt32
-        var totalSlots: UInt32
-        var useRowMap: UInt32
-        var rowMap: (
-            UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
-            UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32
-        )
-    }
-
-    public func encodePackBF16Taps(
-        _ enc: any MTLComputeCommandEncoder,
-        source: any MTLBuffer,
-        srcOffset: Int = 0,
-        srcPlaneStrideElems: Int,
-        srcRowOffset: Int = 0,
-        dstRowOffset: Int = 0,
-        rows: Int,
-        rowMap: [Int]? = nil
-    ) {
-        let totalSlots = config.targetLayerIds.count
-        guard rows > 0, totalSlots > 0 else { return }
-        if let rowMap {
-            precondition(rows <= 16, "encodePackBF16Taps rowMap supports at most 16 rows, got \(rows)")
-            precondition(rowMap.count == rows, "encodePackBF16Taps rowMap count \(rowMap.count) != rows \(rows)")
-        }
-        let useMap = (rowMap != nil)
-        func rm(_ idx: Int) -> UInt32 {
-            guard useMap, let rowMap, idx < rowMap.count else { return 0 }
-            return UInt32(rowMap[idx])
-        }
-        var p = DFlashTapPackP(
-            srcPlaneStrideU4: UInt32(srcPlaneStrideElems / 8),
-            srcRowOffset: UInt32(srcRowOffset),
-            dstRowOffset: UInt32(dstRowOffset),
-            hiddenU4: UInt32(config.hiddenSize / 8),
-            totalSlots: UInt32(totalSlots),
-            useRowMap: useMap ? 1 : 0,
-            rowMap: (rm(0), rm(1), rm(2), rm(3), rm(4), rm(5), rm(6), rm(7),
-                     rm(8), rm(9), rm(10), rm(11), rm(12), rm(13), rm(14), rm(15))
-        )
-        enc.setComputePipelineState(psoPackBF16Taps)
-        enc.setBuffer(source, offset: srcOffset, index: 0)
-        targetHidden.bind(enc, index: 1)
-        enc.setBytes(&p, length: MemoryLayout<DFlashTapPackP>.stride, index: 2)
-        enc.dispatchThreadgroups(
-            MTLSize(width: rows, height: totalSlots, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
-        )
+    /// Separates physical codebook rows (`codebookVocab`), ambient target distribution (`distributionVocab`),
+    /// and eligible candidate slice (`scoreVocab <= min(codebookVocab, distributionVocab)`).
+    public static func resolveProposalVocabs(
+        codebookVocab: Int,
+        draftVocab: Int?,
+        targetVocab: Int?
+    ) -> (codebookVocab: Int, distributionVocab: Int, scoreVocab: Int) {
+        let cbVocab = max(1, codebookVocab)
+        let distVocab = max(1, targetVocab ?? cbVocab)
+        let cappedDraft = draftVocab.map { min(cbVocab, max(1, $0)) } ?? cbVocab
+        let scoreVocab = max(1, min(distVocab, cappedDraft))
+        return (cbVocab, distVocab, scoreVocab)
     }
 
     func encodeLinearMatmul(
@@ -421,6 +252,7 @@ extension QWDFlashDrafter {
         pendingToken: Int,
         draftCount: Int,
         draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
         headStorage: QWHeadStorage? = nil,
         encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
                            _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
@@ -437,7 +269,7 @@ extension QWDFlashDrafter {
         return try withoutActuallyEscaping(encodeAnchorMaskEmbed) { anchorEmbed in
             try encodeAndCommitPropose(
                 hal: hal, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
-                draftCount: draftCount, draftVocab: draftVocab, headStorage: headStorage,
+                draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab, headStorage: headStorage,
                 encodeHeadLogits: encodeHeadLogits, encodeAnchorMaskEmbed: anchorEmbed,
                 embedding: nil, stochastic: nil, preEncode: nil, preContextUpdate: nil,
                 journalCopy: (journalBuffer, journalByteOffset)
@@ -452,6 +284,7 @@ extension QWDFlashDrafter {
         pendingToken: Int,
         draftCount: Int,
         draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
         headStorage: QWHeadStorage? = nil,
         encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
                            _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
@@ -465,7 +298,7 @@ extension QWDFlashDrafter {
     ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal]) {
         let cb = try encodeAndCommitPropose(
             hal: hal, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
-            draftCount: draftCount, draftVocab: draftVocab, headStorage: headStorage,
+            draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab, headStorage: headStorage,
             encodeHeadLogits: encodeHeadLogits, encodeAnchorMaskEmbed: encodeAnchorMaskEmbed,
             embedding: embedding, stochastic: stochastic, preEncode: preEncode,
             preContextUpdate: preContextUpdate,
@@ -478,25 +311,32 @@ extension QWDFlashDrafter {
         try completed?(cb)
 
         let D = draftCount
-        let V = config.vocabSize
+        let vocabs = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize, draftVocab: draftVocab, targetVocab: targetVocab
+        )
         let topK = config.selectorTopK
-        let safeAnchor = Self.clampToken(pendingToken, vocab: V)
-        let vocabRows = draftVocab.map { min(V, max(1, $0)) } ?? V
+        let safeAnchor = Self.clampToken(pendingToken, vocab: vocabs.codebookVocab)
         if let stochastic {
             if let bs = dspineScratch {
                 return try selectDSpineStochastic(
-                    temperature: stochastic.temperature, stream: stochastic.stream, draftCount: D, topK: topK, bs: bs
+                    temperature: stochastic.temperature, stream: stochastic.stream,
+                    draftCount: D, topK: topK, bs: bs,
+                    validVocab: vocabs.scoreVocab, distributionVocab: vocabs.distributionVocab
                 )
             }
             return try selectStochastic(
                 temperature: stochastic.temperature, stream: stochastic.stream,
-                anchorToken: safeAnchor, draftCount: D, topK: topK, validVocab: vocabRows
+                anchorToken: safeAnchor, draftCount: D, topK: topK,
+                validVocab: vocabs.scoreVocab, distributionVocab: vocabs.distributionVocab
             )
         } else {
-            let ptr = draftTokensOut.region.buffer.contents()
+            let outBuf = draftTokensOut.region.buffer
+            let ptr = outBuf.contents()
                 .advanced(by: draftTokensOut.region.base + draftTokensOut.offset)
                 .assumingMemoryBound(to: Int32.self)
-            let drafts = (0..<D).map { Self.clampToken(Int(ptr[$0]), vocab: vocabRows) }
+            let drafts = withExtendedLifetime(outBuf) {
+                (0..<D).map { Self.clampToken(Int(ptr[$0]), vocab: vocabs.scoreVocab) }
+            }
             return (drafts, [])
         }
     }
@@ -508,6 +348,7 @@ extension QWDFlashDrafter {
         pendingToken: Int,
         draftCount: Int,
         draftVocab: Int?,
+        targetVocab: Int?,
         headStorage: QWHeadStorage?,
         encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
                            _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
@@ -526,15 +367,15 @@ extension QWDFlashDrafter {
             throw QWDFlashError.state("QWDFlashDrafter: invalid draftCount \(D) (expected 1...\(maxDrafts))")
         }
         let H = config.hiddenSize
-        let V = config.vocabSize
-        let vocabRows = draftVocab.map { min(V, max(1, $0)) } ?? V
-        guard vocabRows <= 393_216 else {
-            throw QWDFlashError.state("QWDFlashDrafter: vocabRows \(vocabRows) exceeds 393216 limit")
-        }
+        let vocabs = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize, draftVocab: draftVocab, targetVocab: targetVocab
+        )
+        let V = vocabs.codebookVocab
+        let vocabRows = vocabs.scoreVocab
         let R = config.selectorRank
         let topK = config.selectorTopK
         let hasConv = config.convKernelSize > 0
-        let convProjDim = hasConv ? (2 * config.convKernelSize * (H / config.convGroupSize)) : 0
+        let convProjDim = hasConv ? (2 * config.convKernelSize * (H / max(1, config.convGroupSize))) : 0
         let safeAnchor = Self.clampToken(pendingToken, vocab: V)
         let safeMask = Self.clampToken(config.maskTokenId, vocab: V)
 
@@ -607,7 +448,7 @@ extension QWDFlashDrafter {
                 propRotSlice: propRotSlice, propRot32Slice: propRot32Slice, mla: mla
             )
         } else {
-            if config.isDSpine {
+            if config.numLayers > 0 && (config.isDSpine || !hasConv) {
                 encodeRMSNorm(enc, x: propX, gamma: layers[0].ln1, y: propNorm, yRot: propRot, rows: M, mode: 2)
             }
 
@@ -653,7 +494,7 @@ extension QWDFlashDrafter {
                 enc.dispatchThreadgroups(MTLSize(width: config.numAttentionHeads, height: M, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-                if config.isDSpine {
+                if config.isDSpine || !hasConv {
                     try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M)
                     encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propDown, yRot: propRot, rows: M, mode: 3)
                 } else if let acBase = lw.attnConvBase, let mcProj = lw.mlpConvProj,
@@ -671,6 +512,9 @@ extension QWDFlashDrafter {
                     encodeDSpineBridgeLayer(enc, layer: l, anchorToken: safeAnchor, rows: M, bw: bw, bs: bs)
                 } else if let mcBase = lw.mlpConvBase, let pDyn = propDyn {
                     encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propX, rows: M, mode: 1)
+                } else {
+                    let nextGamma = (l + 1 < config.numLayers) ? layers[l + 1].ln1 : finalNorm
+                    encodeRMSNorm(enc, x: propX, gamma: nextGamma, y: propDown, yRot: propRot, rows: M, mode: 3)
                 }
             }
 
@@ -738,7 +582,7 @@ extension QWDFlashDrafter {
             var anchorI = Int32(safeAnchor), draftCountU = UInt32(D), selectorVocabU = UInt32(vocabRows)
             var softcapF = config.finalLogitSoftcapping
             var softcapModeU = config.selectorSoftcapMode.rawValue
-            var rankU = UInt32(R)
+            var rankU = UInt32(R), codebookVocabU = UInt32(V)
             enc.setComputePipelineState(psoSelectorGreedy)
             hProjOut.bind(enc, index: 0)
             unaryOut.bind(enc, index: 1)
@@ -753,6 +597,7 @@ extension QWDFlashDrafter {
             enc.setBytes(&softcapF, length: 4, index: 10)
             enc.setBytes(&softcapModeU, length: 4, index: 11)
             enc.setBytes(&rankU, length: 4, index: 12)
+            enc.setBytes(&codebookVocabU, length: 4, index: 13)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }

@@ -222,6 +222,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
             dflashSpecs: preparedDFlash.specs
         ))
 
+        let tWeights0 = ContinuousClock.now
         let st: QWSafeTensorsContainer?
         let weights: QWInkling2Weights
         if let pack = qwpPack {
@@ -236,6 +237,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
                 device: hal.device, st: openedSt, descriptor: desc, ink2: ink2
             )
         }
+        let tScratch0 = ContinuousClock.now
         let session = try QWInkling2Session(
             device: hal.device, descriptor: desc, ink2: ink2, capacity: finalCap,
             kvModeRaw: kvModeRaw, enableSpeculative: true,
@@ -250,6 +252,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         let forwardPass = try QWInkling2Forward(
             hal: hal, weights: weights, session: session, lsaOperator: lsaOperator
         )
+        let tDrafter0 = ContinuousClock.now
         let builtDSpark: QWInkling2DSpark?
         let builtDFlash: QWDFlashDrafter?
         let builtDFlashTapBuf: (any MTLBuffer)?
@@ -278,6 +281,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
             builtDFlash = nil
             builtDFlashTapBuf = nil
         }
+        let tDrafterEnd = ContinuousClock.now
         let wavePlan = Self.planCompanionWaveSlots(
             sizing: sizing,
             maxConcurrentSessions: maxConcurrentSessions
@@ -293,6 +297,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
                 builtWaveSlots.append(comp)
             }
         }
+        let tResidency0 = ContinuousClock.now
         self.weights = weights
         self.session = session
         self.waveSlots = builtWaveSlots
@@ -337,18 +342,22 @@ final class QWInkling2Runtime: @unchecked Sendable {
             maxEntries: max(32, warmAdm.maxConcurrentSessions)
         )
         let psoM = hal.psoMetrics
+        let tDone = ContinuousClock.now
+        let assetsAndPrewarmSec = QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: tWeights0)
+        let kvBaseSec = QWLoadTimingBreakdown.elapsedSeconds(from: tScratch0, to: tDrafter0)
+            + QWLoadTimingBreakdown.elapsedSeconds(from: tDrafterEnd, to: tResidency0)
         self.loadTiming = QWLoadTimingBreakdown(
-            totalSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: ContinuousClock.now),
-            assetsAndPackSeconds: 0,
-            weightLoadSeconds: 0,
-            kvAndScratchInitSeconds: 0,
-            drafterInitSeconds: 0,
+            totalSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: tDone),
+            assetsAndPackSeconds: max(0, assetsAndPrewarmSec - psoM.wallSeconds),
+            weightLoadSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tWeights0, to: tScratch0),
+            kvAndScratchInitSeconds: kvBaseSec,
+            drafterInitSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tDrafter0, to: tDrafterEnd),
             psoPrewarmSeconds: psoM.wallSeconds,
             psoCompiledCount: psoM.compiled,
             psoCachedCount: psoM.cached,
             postFreezeMissCount: hal.postFreezeMissCount,
             postFreezeMissedKeys: hal.postFreezeMissedKeys,
-            residencySeconds: 0
+            residencySeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tResidency0, to: tDone)
         )
         wireCacheCallbacks()
     }
@@ -495,10 +504,10 @@ final class QWInkling2Runtime: @unchecked Sendable {
         let targetDrafts = min(15, max(requestedMtpDrafts, request.speculative.mtpDrafts))
         let wantsSpec = request.speculative.enabled && targetDrafts > 0
             && !request.collectLogprobs && Self.canSpeculate(constraint: request.constraint)
-        let useDFlashSpec = wantsSpec && isUnconstrained && !isNgramOnly
+        let useDFlashSpec = wantsSpec && !isNgramOnly
             && dflashActive && dflash != nil && dflashTapBuf != nil && activeMtpDrafts > 0
             && specMarg.margin == 0
-        let useDSparkSpec = !useDFlashSpec && wantsSpec && isUnconstrained && !isNgramOnly
+        let useDSparkSpec = !useDFlashSpec && wantsSpec && request.constraint == nil && !isNgramOnly
             && dsparkActive && dspark != nil && activeMtpDrafts > 0
             && sampler.config.isGreedy && !usePenalty && specMarg.margin == 0
 
@@ -526,6 +535,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
                     let specRes = try runDFlashSpeculativeDecode(
                         dflash: df, tapBuf: tapBuf, requestedDrafts: targetDrafts,
                         allowPLD: allowPLD, sampler: sampler,
+                        constraint: request.constraint, allowedScratch: &allowedScratch,
                         promptTokens: request.prompt, pos: &pos, effectiveMaxNew: effectiveMaxNew,
                         stopIDs: request.stopIDs, generated: &generated,
                         recentGeneratedForPenalty: &recentGeneratedForPenalty,
@@ -564,7 +574,9 @@ final class QWInkling2Runtime: @unchecked Sendable {
                 while !decodeDone && generated.count < effectiveMaxNew {
                     let stepStart = clock.now
                     let lastTok = generated[generated.count - 1]
-                    let stepGreedyHead = canUseGreedyHeadBase && (!usePenalty || penaltyHistory.isEmpty)
+                    let stepUnconstrained = (request.constraint == nil || request.constraint?.isUnconstrainedNow == true)
+                    let stepGreedyHead = sampler.config.isGreedy && stepUnconstrained && lpSampler == nil
+                        && (!usePenalty || penaltyHistory.isEmpty)
                     try withGPUTurn {
                         try forwardPass.forward(
                             tokens: [lastTok], posOffset: pos, runHeadRows: 1,

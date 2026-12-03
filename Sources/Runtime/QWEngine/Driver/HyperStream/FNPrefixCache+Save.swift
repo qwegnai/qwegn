@@ -49,9 +49,11 @@ extension QWHyperStreamRuntime {
         }
         let fm = FileManager.default
         let hasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
-        let hasDFlash = (useSpec || hasPrefixCacheTier) && dflash != nil && dflashPrefixMarker != nil
+        let hasDFlash = isSingleStreamDFlashSlot
+            && (useSpec || hasPrefixCacheTier) && dflash != nil && dflashPrefixMarker != nil
+        let effectiveMarker = hasDFlash ? dflashPrefixMarker : nil
         let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
-                                      dflashMarker: hasDFlash ? dflashPrefixMarker : nil)
+                                      dflashMarker: effectiveMarker)
         let filename = String(format: "fn_entry_%016llx_%d.qwcache", hash, N)
         if customOutputFileURL == nil, prefixCacheWarmStore?.contains(name: filename) == true { return }
         if customOutputFileURL == nil, prefixCacheSSDByteLimit > 0, let cacheDir, fm.fileExists(atPath: cacheDir.appendingPathComponent(filename).path) { return }
@@ -157,18 +159,18 @@ extension QWHyperStreamRuntime {
         totalBytes = isCompactInPlace ? compactTotalBytes : fullTotalBytes
 
         let rootHash = FNPrefixWarmStore.rootHash(history: history, kvMode: kvMode,
-                                                  hasMTP: hasMTP, dflashMarker: dflashPrefixMarker)
+                                                  hasMTP: hasMTP, dflashMarker: effectiveMarker)
         var resolvedSlot: Int? = nil
         if fitsWarm, let warm = prefixCacheWarmStore {
             if isSharedBase {
                 warm.makeRoom(for: totalBytes, activeSlot: nil)
             } else {
                 let slot = warm.resolveSlot(rootHash: rootHash, history: history, kvMode: kvMode,
-                                            hasMTP: hasMTP, dflashMarker: dflashPrefixMarker)
+                                            hasMTP: hasMTP, dflashMarker: effectiveMarker)
                 resolvedSlot = slot
                 warm.prepareSlotForStore(slot: slot, rootHash: rootHash, history: history,
                                          incomingBytes: totalBytes, kvMode: kvMode,
-                                         hasMTP: hasMTP, dflashMarker: dflashPrefixMarker)
+                                         hasMTP: hasMTP, dflashMarker: effectiveMarker)
             }
         }
 
@@ -318,7 +320,7 @@ extension QWHyperStreamRuntime {
                 } else {
                     _ = warm.storeWithSlotPinning(
                         name: filename, blob: out, history: history,
-                        kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashPrefixMarker, isSharedBase: false
+                        kvMode: kvMode, hasMTP: hasMTP, dflashMarker: effectiveMarker, isSharedBase: false
                     )
                 }
                 onCacheRetained?(N, out.count, warm.state.bytes, warm.byteLimit)

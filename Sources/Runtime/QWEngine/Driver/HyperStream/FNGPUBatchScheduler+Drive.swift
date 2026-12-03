@@ -115,7 +115,8 @@ extension FNGPUBatchScheduler {
                !coordinator.hasPending && QWBatchAdmissionCounter.preparingCount == 0 {
                 cleanupExtraSlotsBeforeSingleMode()
                 job0.inBatchMode = false
-                if job0.generatedTokens.count <= 1 {
+                if job0.generatedTokens.count <= 1
+                    && (engine.dflash == nil || job0.session.dflashCacheOffset == job0.session.history.count) {
                     job0.session.useSpec = job0.useSpec
                 }
             }
@@ -191,8 +192,11 @@ extension FNGPUBatchScheduler {
         }
         do {
             let prevRounds = job.session.roundTokenCounts.count
+            let remainingMaxNew = max(1, min(job.maxNew, capLimit) - job.generatedTokens.count)
             let started = Date()
-            let nextTok = try engine.encodeDecodeToken(&job.session, token: job.lastToken, position: job.position)
+            let nextTok = try engine.encodeDecodeToken(
+                &job.session, token: job.lastToken, position: job.position,
+                stopIDs: job.stopIDs, remainingMaxNew: remainingMaxNew)
             job.position += 1
             let measured = Date().timeIntervalSince(started) * 1000.0
             let reported = job.session.stepMs > 0 ? job.session.stepMs : measured

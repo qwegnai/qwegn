@@ -22,8 +22,10 @@ public enum FNGPUDFlash {
 
     public static func isDFlashName(_ raw: String?) -> Bool { QWDFlashFootprint.isDFlashName(raw) }
 
-    public static func adjustedPerTokenKVBytes(_ perTokenBytes: Int, usesDFlash: Bool) -> Int {
-        QWDFlashFootprint.adjustedPerTokenKVBytes(perTokenBytes, usesDFlash: usesDFlash)
+    public static func adjustedPerTokenKVBytes(
+        _ perTokenBytes: Int, usesDFlash: Bool, descriptor: QWModelDescriptor? = nil
+    ) -> Int {
+        QWDFlashFootprint.adjustedPerTokenKVBytes(perTokenBytes, usesDFlash: usesDFlash, descriptor: descriptor)
     }
 
     static func resolveDrafterPackPath(targetDescriptor: QWModelDescriptor?, explicitPath: String?) -> String {
@@ -44,7 +46,7 @@ public enum FNGPUDFlash {
     ) -> (nativeMTPWeightBytes: Int, dflashWeightBytes: Int, dflashScratchBytes: Int) {
         QWDFlashFootprint.estimateFootprint(
             targetDescriptor: targetDescriptor, targetPackPath: targetPackPath,
-            dflashPackPath: dflashPackPath, isDFlash: isDFlash)
+            dflashPackPath: dflashPackPath, isDFlash: isDFlash, sessionSlotCount: 1)
     }
 
     static func prefillWindowEnd(historyCount: Int, targetEnd: Int?) -> Int { min(historyCount, targetEnd ?? historyCount) }
@@ -153,18 +155,20 @@ public enum FNGPUDFlash {
 
     static func step(
         _ engine: QWHyperStreamRuntime, session: inout FNGPUSessionData, token: Int,
-        vStack: FNGPUDecodeStack, dflash: QWDFlashDrafter
+        vStack: FNGPUDecodeStack, dflash: QWDFlashDrafter,
+        stopIDs: Set<Int> = [], remainingMaxNew: Int = .max
     ) throws -> Int {
         guard let dSlot = dflash.sessionSlots.first else {
             throw QWDFlashError.state("FNGPUDFlash: missing DFlash session slot")
         }
         let prevCount = session.history.count
         let dflashCap = min(maxDrafts, max(1, dflash.config.blockSize - 1))
-        let maxCap = max(1, min(min(session.maxDrafts, dflashCap), engine.activeCapacity - prevCount - 2))
+        let budgetCap = remainingMaxNew == .max ? maxDrafts : max(1, remainingMaxNew - 1)
+        let maxCap = max(1, min(min(session.maxDrafts, min(dflashCap, budgetCap)), engine.activeCapacity - prevCount - 2))
         let stepT0 = Date(), trackRep = session.sampler.config.repetitionPenalty != 1.0
         let isUnconstrained = session.constraint?.isUnconstrainedNow ?? true, isGreedy = session.sampler.config.isGreedy
         let allowPLD = isUnconstrained && isGreedy && session.seenTokens.isEmpty && !session.sampler.config.hasExplicitSeed
-        let preCtx = consumePendingContextUpdate(&session, slot: dSlot)
+        var pendingPreCtx = consumePendingContextUpdate(&session, slot: dSlot)
         let canonical = (!isUnconstrained && QWConstrainedSpeculationGate.isEnabled)
             ? (session.constraint?.proposeCanonicalDrafts(maxCount: maxCap) ?? []) : []
         var drafts = !canonical.isEmpty ? canonical : (allowPLD
@@ -172,18 +176,24 @@ public enum FNGPUDFlash {
                                        mode: session.draftMode, maxDrafts: maxCap, recycler: session.tokenRecycler) : [])
         let usedPLD = !drafts.isEmpty
         var proposals: [QWMTPGumbelProposal] = [], draftGPUMs = 0.0
-        let stream: QWMTPRandomStream? = (!usedPLD && !isGreedy) ? QWMTPRandomStream(cloning: try session.ensureDFlashStreamState()) : nil
-        if !usedPLD {
+        let runNeuralPropose = !usedPLD && session.draftMode != .ngram
+        let stream: QWMTPRandomStream? = !isGreedy
+            ? QWMTPRandomStream(cloning: try session.ensureDFlashStreamState()) : nil
+        if runNeuralPropose {
             let draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
             let draftStream: QWMTPRandomStream? = try stream.map { s in
                 let ds = QWMTPRandomStream(seed: s.seed, drawIndex: try s.reserveDraws(UInt64(draftCount + 1) * UInt64(engine.vocab)))
                 try ds.beginGumbelRound(drafts: draftCount, vocabulary: engine.vocab, maxDrafts: dflashCap)
                 return ds
             }
+            let proposePreCtx = pendingPreCtx
+            pendingPreCtx = nil
             do {
                 let proposed = try dflash.propose(
                     hal: engine.ctx.hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
-                    pendingToken: token, draftCount: draftCount, draftVocab: resolveDraftVocab(fullVocab: engine.vocab),
+                    pendingToken: token, draftCount: draftCount,
+                    draftVocab: resolveDraftVocab(fullVocab: engine.vocab),
+                    targetVocab: engine.vocab,
                     headStorage: engine.dflashHeadStorage,
                     encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                         try encodeHeadLogits(enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
@@ -194,7 +204,7 @@ public enum FNGPUDFlash {
                                                    anchorToken: anchorToken, maskToken: maskToken, rows: rows)
                     },
                     stochastic: draftStream.map { (Float(max(session.sampler.config.temperature, 1e-6)), $0) },
-                    preContextUpdate: preCtx,
+                    preContextUpdate: proposePreCtx,
                     completed: { cb in draftGPUMs = max(0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0) })
                 drafts = proposed.drafts; proposals = proposed.proposals
             } catch { draftStream?.cancelActiveRound(); throw error }
@@ -212,38 +222,40 @@ public enum FNGPUDFlash {
             history: session.history, embedTable: engine.embedTable, head: engine.head,
             readStream: false, verifyAllRows: true, mtp: nil, activeRows: activeRows,
             relaxedMargin: margin, relaxedRows: margin > 0 ? activeRows : 0,
-            relaxedMinProb: session.relaxedMinProb, dflash: dflash, preContextUpdate: usedPLD ? preCtx : nil)
+            relaxedMinProb: session.relaxedMinProb, dflash: dflash, preContextUpdate: pendingPreCtx)
         session.specProposals += dCount
-        let (tok0, accepted) = try resolveVerifiedTokens(
+        let (tok0, accepted, keptDraftRows) = try resolveVerifiedTokens(
             engine, session: &session, drafts: drafts, proposals: proposals, stream: stream,
             prevCount: prevCount, prevBefore: prevBefore, trackRep: trackRep,
-            verifyMargin: margin, usedPLD: usedPLD)
-        if accepted < dCount {
-            let rejected = dCount - accepted
+            verifyMargin: margin, usedPLD: usedPLD, stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
+        if keptDraftRows < dCount {
+            let rejected = dCount - keptDraftRows
             session.history.removeLast(rejected)
             if engine.residentKVHistory.count == prevCount + activeRows { engine.residentKVHistory.removeLast(rejected) }
             vStack.rollbackVerifyRows(rejectedCount: rejected)
         }
         let roundMs = Date().timeIntervalSince(stepT0) * 1000.0
-        session.specAccepted += accepted
-        if !usedPLD {
+        let retainedAccepted = min(accepted, keptDraftRows)
+        session.specAccepted += retainedAccepted
+        if !usedPLD && dCount > 0 {
             session.dflashPolicy.observeRound(
-                draftCount: dCount, accepted: accepted, roundMs: roundMs,
+                draftCount: dCount, accepted: retainedAccepted, roundMs: roundMs,
                 isGreedy: isGreedy, hasExplicitSeed: session.sampler.config.hasExplicitSeed)
         }
-        session.dflashPendingCtxPos = prevCount; session.dflashPendingCtxCount = 1 + accepted
-        session.dflashCacheOffset = prevCount + 1 + accepted; session.headToken = -1
+        session.dflashPendingCtxPos = prevCount; session.dflashPendingCtxCount = 1 + keptDraftRows
+        session.dflashCacheOffset = prevCount + 1 + keptDraftRows; session.headToken = -1
         let divisor = Double(1 + session.pendingTokens.count)
         session.stepMs = roundMs / divisor; session.lastStepGPUMillis = (draftGPUMs + vStack.lastGPUMillis) / divisor
         session.roundTokenCounts.append(1)
         return tok0
     }
 
-    private static func resolveVerifiedTokens(
+    static func resolveVerifiedTokens(
         _ engine: QWHyperStreamRuntime, session: inout FNGPUSessionData,
         drafts: [Int], proposals: [QWMTPGumbelProposal], stream: QWMTPRandomStream?,
-        prevCount: Int, prevBefore: Int?, trackRep: Bool, verifyMargin: Float, usedPLD: Bool
-    ) throws -> (tok0: Int, accepted: Int) {
+        prevCount: Int, prevBefore: Int?, trackRep: Bool, verifyMargin: Float, usedPLD: Bool,
+        stopIDs: Set<Int> = [], remainingMaxNew: Int = .max
+    ) throws -> (tok0: Int, accepted: Int, keptDraftRows: Int) {
         let dCount = drafts.count, vocab = engine.vocab
         let startUnconstrained = session.constraint?.isUnconstrainedNow ?? true
         let isGreedy = session.sampler.config.isGreedy
@@ -261,7 +273,9 @@ public enum FNGPUDFlash {
                 seenTokenList: session.seenTokenList, drafts: drafts, vocab: vocab)
             : []
         let rowMargin: Float = (!usedPLD && !startUnconstrained && isGreedy) ? session.relaxedMargin : verifyMargin
-        let relaxedSampler = (isGreedy && rowMargin > 0)
+        let needCPURelaxedSampler = isGreedy && rowMargin > 0
+            && (verifyMargin == 0 || session.constraint != nil || trackRep)
+        let relaxedSampler = needCPURelaxedSampler
             ? QWSampler(config: QWSamplerConfig(
                 temperature: 1.0, topK: vocab, topP: 1.0,
                 uniformVersion: session.sampler.config.uniformVersion,
@@ -271,19 +285,21 @@ public enum FNGPUDFlash {
         let draftProps: [QWSpeculativeRoundResolver.DraftProposal] = !proposals.isEmpty
             ? proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
             : drafts.map { .greedyToken($0) }
+        let roundBudget = max(1, min(1 + dCount, remainingMaxNew))
         let res = try QWSpeculativeRoundResolver.resolve(
-            draftProposals: draftProps, stream: stream, isGreedy: isGreedy, maxNew: 1 + dCount,
-            stopIDs: [], constraint: session.constraint, margin: rowMargin, minProbability: session.relaxedMinProb
+            draftProposals: draftProps, stream: stream, isGreedy: isGreedy, maxNew: roundBudget,
+            stopIDs: stopIDs, constraint: session.constraint, margin: rowMargin, minProbability: session.relaxedMinProb
         ) { row, _, probe in
             let rep = trackRep ? repByRow[row] : []
             let rowPtr = UnsafeBufferPointer(start: logitsPtr.advanced(by: row * vocab), count: vocab)
             let isConstrainedRow = try probe?.writeAllowedTokens(into: &roundSampler.allowedScratch) ?? false
             if isGreedy {
-                if rowMargin > 0, row < dCount, let relaxedSampler {
+                if rowMargin > 0, row < dCount, (verifyMargin == 0 || isConstrainedRow || trackRep), let relaxedSampler {
                     return isConstrainedRow
-                        ? try relaxedSampler.constrainedDistribution(
-                            logits: rowPtr, allowed: roundSampler.allowedScratch.withUnsafeBufferPointer { $0 },
-                            repetitionHistory: rep)
+                        ? try roundSampler.allowedScratch.withUnsafeBufferPointer { allowedPtr in
+                            try relaxedSampler.constrainedDistribution(
+                                logits: rowPtr, allowed: allowedPtr, repetitionHistory: rep)
+                        }
                         : try relaxedSampler.distribution(logits: rowPtr, repetitionHistory: rep)
                 }
                 let tok = isConstrainedRow
@@ -296,13 +312,21 @@ public enum FNGPUDFlash {
                 : try roundSampler.distribution(logits: rowPtr, repetitionHistory: rep)
         }
         if let stream { session.dflashStreamState = try stream.frozenState() }
-        let tok0 = res.firstToken ?? 0
-        if session.constraint != nil {
-            try session.constraint?.accept(tok0)
-            session.pendingConstraintAcceptCount += res.trailingTokens.count
+        let totalOutcome = res.tokens.count + (res.stoppedToken != nil ? 1 : 0)
+        let keptDraftRows = min(dCount, max(0, totalOutcome - 1))
+        let tok0: Int
+        if let first = res.firstToken {
+            tok0 = first
+            if session.constraint != nil {
+                try session.constraint?.accept(first)
+                session.pendingConstraintAcceptCount += res.trailingTokens.count
+            }
+            if !res.trailingTokens.isEmpty { session.pendingTokens.append(contentsOf: res.trailingTokens) }
+            if let stopTok = res.stoppedToken { session.pendingTokens.append(stopTok) }
+        } else {
+            tok0 = res.stoppedToken ?? 0
         }
-        if !res.trailingTokens.isEmpty { session.pendingTokens.append(contentsOf: res.trailingTokens) }
         if trackRep { for t in res.tokens { session.recordSeenToken(t, vocab: vocab) } }
-        return (tok0, res.acceptedDrafts)
+        return (tok0, res.acceptedDrafts, keptDraftRows)
     }
 }

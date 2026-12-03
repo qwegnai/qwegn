@@ -114,6 +114,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     var residentKVHistoryBySlot: [Int: [Int64]] { get { residentKVWatermark.historyBySlot } set { residentKVWatermark.historyBySlot = newValue } }
     var residentKVHistory: [Int64] { get { residentKVWatermark.currentHistory } set { residentKVWatermark.currentHistory = newValue } }
     var residentKVHasMTP: Bool { get { residentKVWatermark.currentHasMTP } set { residentKVWatermark.currentHasMTP = newValue } }
+    var isSingleStreamDFlashSlot: Bool { currentPartitionTotalSlots == 1 && currentPartitionSlot == 0 }
+    var activeDFlashPrefixMarker: String? { isSingleStreamDFlashSlot ? dflashPrefixMarker : nil }
     public var activeCapacity: Int {
         layerRecords.compactMap(\.attnState).first?.capacity ?? capacity
     }
@@ -228,7 +230,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                             weightBasis: useStandardBasis ? .standard : .rotated)
         self.hal = hal
         let useDFlash = FNGPUDFlash.isDFlashName(mtpBackend) && mtpDrafts > 0
-        let perTokBytes = FNGPUDFlash.adjustedPerTokenKVBytes(resolvedKVMode.perTokenBytes, usesDFlash: useDFlash)
+        let perTokBytes = FNGPUDFlash.adjustedPerTokenKVBytes(
+            resolvedKVMode.perTokenBytes, usesDFlash: useDFlash, descriptor: desc)
         let dflashFootprint = FNGPUDFlash.estimateFootprint(
             targetDescriptor: desc, targetPackPath: expanded,
             dflashPackPath: dflashDraftPackPath, isDFlash: useDFlash)
@@ -331,6 +334,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             && prewarmDoors != QWKernelInventory.flash && prewarmDoors != QWKernelInventory.all {
             _ = try hal.prewarm(specs: prewarmDoors.map { QWHalPipelineSpec(name: $0) })
         }
+        let tWeights0 = ContinuousClock.now
 
         let H = desc.hidden
         let C = desc.hcCount ?? 4
@@ -405,6 +409,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         }
         let sharedGDN = records.compactMap(\.gdn).first
         let sharedAttn = records.compactMap(\.attn).first
+        let tScratch0 = ContinuousClock.now
         let sharedDecodeScr: FNGPUScratch? = try records.first.map { firstRec in
             try FNGPUScratch(arena: arena, T: 1, hidden: H, hc: C, lowrank: firstRec.lowrank,
                              moe: firstRec.weights.moe, ple: nil, gdn: sharedGDN, attn: sharedAttn,
@@ -433,6 +438,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.head = try FNGPUHead(arena: arena, hal: hal, head: headBank, mixerDown: mixerDown, mixerUp: mixerUp,
                                   normWeight: mixerNorm, eps: desc.rmsEps, hidden: H, hc: C, lowrank: lowrank, maxRows: 8)
 
+        var drafterElapsed: Double = 0
         let loadVerifyStack = useDFlash || FNGPUMTP.isAvailable(in: loader)
         if loadVerifyStack {
             var vSlots: [FNGPUDecodeStack.Slot] = []
@@ -463,12 +469,14 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             }
             self.verifyStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: vSlots, hidden: H, hc: C, rows: 8,
                                                     gpuPLETable: gpuPLE)
+            let tDrafterStart = ContinuousClock.now
             if useDFlash {
                 let drafter = try QWDFlashDrafter(
                     geometry: QWModelGeometry(descriptor: desc), hal: hal,
                     packPath: resolvedDFlashPackPath,
                     drafts: max(1, min(FNGPUDFlash.maxDrafts, mtpDrafts)),
                     selectorTopK: dflashSelectorTopK,
+                    sessionSlotCount: 1,
                     preopenedPack: preparedDFlash.pack,
                     preloadedConfig: preparedDFlash.config)
                 self.dflash = drafter
@@ -494,6 +502,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                                         sharedQSAScores2: sharedQSAScores2, staging: staging,
                                         yarnFactor: yarnFactor)
             }
+            drafterElapsed = QWLoadTimingBreakdown.elapsedSeconds(from: tDrafterStart, to: ContinuousClock.now)
         } else {
             self.verifyStack = nil
             self.mtp = nil
@@ -529,6 +538,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             gpuPLETable: self.gpuPLETable,
             mtp: self.mtp
         ) + dflashBytes
+        let tResidency0 = ContinuousClock.now
         loader.st?.adviseDontNeed()
         hal.adoptPendingResidency()
         hal.primeResidency()
@@ -550,19 +560,21 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         arena.kvRegion().markSteadyState(); arena.kvVSub?.markSteadyState()
         arena.kvAuxSub?.markSteadyState(); arena.gdnRegion().markSteadyState()
         let psoM = hal.psoMetrics
-        let totalLoadSec = QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: ContinuousClock.now)
+        let tDone = ContinuousClock.now
+        let assetsAndPrewarmSec = QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: tWeights0)
+        let scratchAndHeadSec = QWLoadTimingBreakdown.elapsedSeconds(from: tScratch0, to: tResidency0)
         self.loadTiming = QWLoadTimingBreakdown(
-            totalSeconds: totalLoadSec,
-            assetsAndPackSeconds: 0,
-            weightLoadSeconds: 0,
-            kvAndScratchInitSeconds: 0,
-            drafterInitSeconds: 0,
+            totalSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tLoad0, to: tDone),
+            assetsAndPackSeconds: max(0, assetsAndPrewarmSec - psoM.wallSeconds),
+            weightLoadSeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tWeights0, to: tScratch0),
+            kvAndScratchInitSeconds: max(0, scratchAndHeadSec - drafterElapsed),
+            drafterInitSeconds: drafterElapsed,
             psoPrewarmSeconds: psoM.wallSeconds,
             psoCompiledCount: psoM.compiled,
             psoCachedCount: psoM.cached,
             postFreezeMissCount: hal.postFreezeMissCount,
             postFreezeMissedKeys: hal.postFreezeMissedKeys,
-            residencySeconds: 0
+            residencySeconds: QWLoadTimingBreakdown.elapsedSeconds(from: tResidency0, to: tDone)
         )
         wireRuntimeCallbacks()
     }

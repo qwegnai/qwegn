@@ -133,4 +133,77 @@ final class QWInkling2StochasticSpecTests: XCTestCase {
             XCTFail("expected .distribution DraftProposal")
         }
     }
+
+    func testConstrainedDFlashResolutionEnforcesMaskAfterMidBatchThinkTransition() throws {
+        final class BoundaryMockConstraint: QWTokenConstraint, @unchecked Sendable {
+            var constrained = false
+            var acceptedHistory: [Int] = []
+
+            init(constrained: Bool = false, acceptedHistory: [Int] = []) {
+                self.constrained = constrained
+                self.acceptedHistory = acceptedHistory
+            }
+
+            var isUnconstrainedNow: Bool { !constrained }
+            var allowsSpeculation: Bool { true }
+            var speculationBoundaryToken: Int? { 5 }
+
+            func allowedTokens() -> [Int]? {
+                constrained ? [7] : nil
+            }
+
+            func writeAllowedTokens(into buffer: inout [Int]) throws -> Bool {
+                guard constrained else { return false }
+                buffer = [7]
+                return true
+            }
+
+            func accept(_ token: Int) throws {
+                acceptedHistory.append(token)
+                if token == 5 { constrained = true }
+            }
+
+            func reset() {
+                constrained = false
+                acceptedHistory.removeAll()
+            }
+
+            func makeSpeculativeProbe() -> (any QWTokenConstraint)? {
+                BoundaryMockConstraint(constrained: constrained, acceptedHistory: acceptedHistory)
+            }
+        }
+
+        let V = 16
+        let liveConstraint = BoundaryMockConstraint()
+        XCTAssertTrue(QWInkling2Runtime.canSpeculate(constraint: liveConstraint))
+
+        let sampler = QWSampler(config: .greedy)
+        var allowedScratch: [Int] = []
+        // Row 0 unconstrained argmax is 5 (triggers constrained mode on row 1).
+        // Row 1 unconstrained argmax is 2, while constrained allowed token is 7 (draft proposed 2 -> must reject and emit 7).
+        var row0 = [Float](repeating: -5.0, count: V); row0[5] = 8.0
+        var row1 = [Float](repeating: -5.0, count: V); row1[2] = 9.0; row1[7] = 1.0
+
+        let res = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: [.greedyToken(5), .greedyToken(2)],
+            stream: nil, isGreedy: true, maxNew: 4, stopIDs: [],
+            constraint: liveConstraint
+        ) { row, _, probe in
+            let logits = row == 0 ? row0 : row1
+            let hasMask = try probe?.writeAllowedTokens(into: &allowedScratch) ?? false
+            let tok = try logits.withUnsafeBufferPointer { rPtr in
+                hasMask
+                    ? try allowedScratch.withUnsafeBufferPointer {
+                        try sampler.constrainedToken(logits: rPtr, allowed: $0, repetitionHistory: [])
+                    }
+                    : try sampler.penalisedGreedyToken(logits: rPtr, repetitionHistory: [])
+            }
+            return try QWSamplingDistribution.sparse(vocabulary: V, ids: [tok], weights: [1.0])
+        }
+        XCTAssertEqual(res.acceptedDrafts, 1)
+        XCTAssertEqual(res.tokens, [5, 7])
+        for tok in res.tokens { try liveConstraint.accept(tok) }
+        XCTAssertEqual(liveConstraint.acceptedHistory, [5, 7])
+        XCTAssertFalse(liveConstraint.isUnconstrainedNow)
+    }
 }

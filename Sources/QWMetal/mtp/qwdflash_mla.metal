@@ -122,28 +122,24 @@ static inline float dflash_eval_gated_norm_elem(
     return yi;
 }
 
-// Standalone GatedNorm: mode 0=f32->unrot f16, 1=f16->rot f16, 2=f32->unrot+rot f16, 5=finalNorm.
+// Standalone GatedNorm: mode 0=f32->unrot f16, 1=f16->rot f16, 2=f32->unrot+rot f16, 3=f32+=f16(y)->rot f16, 5=finalNorm.
 kernel void qwg_dflash_gated_rmsnorm(
-        device const void* x              [[buffer(0)]],
-        device const ushort* normW        [[buffer(1)]],
-        device const ushort* gateUp       [[buffer(2)]],
-        device const ushort* gateDown     [[buffer(3)]],
-        device half* y                    [[buffer(4)]],
-        device half* yRot                 [[buffer(5)]],
-        device float* yRot32              [[buffer(6)]],
-        constant DFlashGatedNormParams& p [[buffer(7)]],
-        uint row  [[threadgroup_position_in_grid]],
-        uint tid  [[thread_index_in_threadgroup]],
+        device void* x [[buffer(0)]], device const ushort* normW [[buffer(1)]],
+        device const ushort* gateUp [[buffer(2)]], device const ushort* gateDown [[buffer(3)]],
+        device half* y [[buffer(4)]], device half* yRot [[buffer(5)]],
+        device float* yRot32 [[buffer(6)]], constant DFlashGatedNormParams& p [[buffer(7)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
-    threadgroup float shPart[16];
-    threadgroup float shH[5120];
-    threadgroup float shG1[32];
-
+    threadgroup float shPart[16], shH[5120], shG1[32];
     const uint sg = tid >> 5u, lane = tid & 31u, nSg = max(1u, tptg >> 5u);
     float sq = 0.0f;
     if (p.mode == 1u) {
         device const half* xr = (device const half*)x + (size_t)row * p.hidden;
         for (uint i = tid; i < p.hidden; i += tptg) { float v = float(xr[i]); shH[i] = v; sq += v * v; }
+    } else if (p.mode == 3u) {
+        device float* xr = (device float*)x + (size_t)row * p.hidden;
+        device const half* dr = y + (size_t)row * p.hidden;
+        for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i] + float(dr[i]); xr[i] = v; shH[i] = v; sq += v * v; }
     } else {
         device const float* xr = (device const float*)x + (size_t)row * p.hidden;
         for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i]; shH[i] = v; sq += v * v; }
@@ -158,11 +154,10 @@ kernel void qwg_dflash_gated_rmsnorm(
     for (uint blk = sg; blk < nBlk; blk += nSg) {
         const uint i = (blk << 5u) + lane;
         const float yi = dflash_eval_gated_norm_elem(i, shH, shG1, gateDown, p.rank, p.gatingWeight, p.scale);
-        if (p.mode == 0u) {
-            yRow[i] = half(yi);
-        } else if (p.mode == 1u) {
-            yRow[i] = half(FC_DRAFTER_ROTATED ? dflash_mla_simd_fwht32_f32(yi, lane) : yi);
-        } else if (p.mode == 5u) {
+        if (p.mode == 0u) { yRow[i] = half(yi); }
+        else if (p.mode == 1u) { yRow[i] = half(FC_DRAFTER_ROTATED ? dflash_mla_simd_fwht32_f32(yi, lane) : yi); }
+        else if (p.mode == 3u) { yRotRow[i] = half(FC_DRAFTER_ROTATED ? dflash_mla_simd_fwht32_f32(yi, lane) : yi); }
+        else if (p.mode == 5u) {
             yRow[i] = half(yi);
             const float rv = FC_HEAD_ROTATED ? dflash_mla_simd_fwht32_f32(yi, lane) : yi;
             yRotRow[i] = half(rv);

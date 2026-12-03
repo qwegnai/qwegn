@@ -637,14 +637,18 @@ extension QWDFlashDrafter {
                     outPre16: hasConv ? propNorm : propRot, rotateOut: !hasConv,
                     rows: M, mlaPSO: mla.pso
                 )
-            } else {
-                if let acBase = lw.attnConvBase, let pDyn = propDyn {
-                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1)
-                }
+            } else if let acBase = lw.attnConvBase, let pDyn = propDyn {
+                encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1)
                 encodeDFlashNorm(
                     enc, x: propX, norm: lw.postAttentionNorm,
                     y: propNorm, yRot: propRot, rows: M,
                     mode: hasConv ? 0 : 2, mlaPSO: mla.pso
+                )
+            } else {
+                encodeDFlashNorm(
+                    enc, x: propX, norm: lw.postAttentionNorm,
+                    y: propDown, yRot: propRot, rows: M,
+                    mode: 3, mlaPSO: mla.pso
                 )
             }
 
@@ -685,6 +689,13 @@ extension QWDFlashDrafter {
                         mode: hasConv ? 0 : 2, mlaPSO: mla.pso
                     )
                 }
+            } else {
+                let nextNorm = isLast ? mla.finalNorm : mla.layers[l + 1].inputNorm
+                encodeDFlashNorm(
+                    enc, x: propX, norm: nextNorm,
+                    y: propDown, yRot: propRot, rows: M,
+                    mode: 3, mlaPSO: mla.pso
+                )
             }
         }
 

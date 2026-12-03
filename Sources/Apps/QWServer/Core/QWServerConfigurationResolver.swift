@@ -470,6 +470,11 @@ public enum QWServerConfigurationResolver {
             if let envBs = environment["QW_DFLASH_BLOCK_SIZE"] ?? environment["QWG_DFLASH_BLOCK_SIZE"],
                let bs = Int(envBs), (2...16).contains(bs) { sources["mtpDrafts"] = "env (QWG_DFLASH_BLOCK_SIZE=\(bs))"; return bs - 1 }
             if let envStr = environment["QWG_MTP_DRAFTS"], let d = Int(envStr) { sources["mtpDrafts"] = "env"; return d }
+            if let p = cliDFlashDraftPack, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               fileSettings.mtpDrafts <= 0 {
+                sources["mtpDrafts"] = "cli (--dflash-draft-pack)"
+                return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: p.canonicalPath).maxDrafts
+            }
             sources["mtpDrafts"] = "config-file"; return fileSettings.mtpDrafts
         }()
 

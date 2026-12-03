@@ -364,13 +364,21 @@ extension QWDFlashDrafter {
         stream: QWMTPRandomStream,
         draftCount D: Int,
         topK: Int,
-        bs: DSpineBridgeScratch
+        bs: DSpineBridgeScratch,
+        validVocab: Int? = nil,
+        distributionVocab: Int? = nil
     ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal]) {
-        let V = config.vocabSize
-        let tablePtr = bs.refineTable.region.buffer.contents()
+        let vocabs = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize, draftVocab: validVocab, targetVocab: distributionVocab
+        )
+        let distVocab = vocabs.distributionVocab
+        let scoreVocab = vocabs.scoreVocab
+        let tBuf = bs.refineTable.region.buffer
+        let cBuf = candidatesOut.region.buffer
+        let tablePtr = tBuf.contents()
             .advanced(by: bs.refineTable.region.base + bs.refineTable.offset)
             .assumingMemoryBound(to: Float.self)
-        let cPtr = candidatesOut.region.buffer.contents()
+        let cPtr = cBuf.contents()
             .advanced(by: candidatesOut.region.base + candidatesOut.offset)
             .assumingMemoryBound(to: Int32.self)
 
@@ -378,17 +386,24 @@ extension QWDFlashDrafter {
         var drafts: [Int] = []
         var proposals: [QWMTPGumbelProposal] = []
         for pos in 0..<D {
-            var scored: [(id: Int, score: Double)] = []
-            scored.reserveCapacity(topK)
-            let rowBase = (pos * 16 + senderIdx) * 16
-            for k in 0..<topK {
-                let cand = Int(cPtr[pos * 16 + k])
-                scored.append((cand, Double(tablePtr[rowBase + k])))
+            let scored: [(id: Int, score: Double)] = withExtendedLifetime((tBuf, cBuf)) {
+                var out: [(id: Int, score: Double)] = []
+                out.reserveCapacity(topK)
+                let rowBase = (pos * 16 + senderIdx) * 16
+                for k in 0..<topK {
+                    let cand = Int(cPtr[pos * 16 + k])
+                    guard (0..<scoreVocab).contains(cand), cand != 0x7fff_ffff else { continue }
+                    out.append((cand, Double(tablePtr[rowBase + k])))
+                }
+                return out
             }
-            let dist = try Self.buildSparseDistribution(vocab: V, candidates: scored, temperature: temperature)
+            let dist = try Self.buildSparseDistribution(vocab: distVocab, candidates: scored, temperature: temperature)
             let proposal = try stream.sampleGumbelProposal(dist)
-            let tok = Self.clampToken(proposal.token, vocab: V)
-            if let chosenK = (0..<topK).first(where: { Int(cPtr[pos * 16 + $0]) == tok }) {
+            let tok = Self.clampToken(proposal.token, vocab: scoreVocab)
+            let chosenK: Int? = withExtendedLifetime(cBuf) {
+                (0..<topK).first(where: { Int(cPtr[pos * 16 + $0]) == tok })
+            }
+            if let chosenK {
                 senderIdx = chosenK
             }
             drafts.append(tok)

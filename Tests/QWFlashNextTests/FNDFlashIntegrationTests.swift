@@ -4,6 +4,8 @@ import XCTest
 import Foundation
 import QWAttn
 import QWCore
+import QWHead
+import QWMTP
 @testable import QWEngine
 
 final class FNDFlashIntegrationTests: XCTestCase {
@@ -69,6 +71,29 @@ final class FNDFlashIntegrationTests: XCTestCase {
         XCTAssertEqual(FNGPUDFlash.adjustedPerTokenKVBytes(11_752, usesDFlash: true), 10_888)
 
         let desc = Self.makeFlashNextDescriptor()
+        XCTAssertEqual(FNGPUDFlash.adjustedPerTokenKVBytes(31_296, usesDFlash: true, descriptor: desc), 28_928)
+        XCTAssertEqual(FNGPUDFlash.adjustedPerTokenKVBytes(18_096, usesDFlash: true, descriptor: desc), 16_744)
+        XCTAssertEqual(FNGPUDFlash.adjustedPerTokenKVBytes(11_752, usesDFlash: true, descriptor: desc), 10_888)
+        let noMtpDesc = QWModelDescriptor(
+            family: .qwen38FlashNext, modelType: "qwen4_exp", capabilities: [],
+            hidden: 2560, vocab: 248320, denseIntermediate: nil, numLayers: 48,
+            layerTypes: desc.layerTypes, fullAttentionInterval: 4, rmsEps: 1e-6,
+            maxPositionEmbeddings: 262_144, qHeads: 24, kvHeads: 2, headDim: 256,
+            attnOutputGate: false, partialRotaryFactor: 0.25, ropeTheta: 1e7,
+            indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+            indexerBudget: nil, indexerCompressRatio: nil,
+            numExperts: 256, expertsPerTok: 8, moeIntermediate: 640,
+            sharedExpertIntermediate: 640, expertGateType: nil,
+            hcCount: 4, hcLowrank: 320,
+            gdnQKHeads: 16, gdnVHeads: 48, gdnHeadDim: 128,
+            gdnQKVChannels: 10240, gdnZChannels: 6144, gdnConvKernel: 4,
+            pleLayerIds: nil, pleEmbedDim: nil, pleConvKernel: nil,
+            ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil,
+            makeNgramVocabDivisibleBy: nil, splitNgramParts: nil,
+            mtpLayers: 0, mtpUseDedicatedEmbeddings: false, eosTokenId: 248044
+        )
+        XCTAssertEqual(FNGPUDFlash.adjustedPerTokenKVBytes(18_096, usesDFlash: true, descriptor: noMtpDesc), 18_096)
+
         let off = FNGPUDFlash.estimateFootprint(
             targetDescriptor: desc, targetPackPath: nil, dflashPackPath: nil, isDFlash: false)
         XCTAssertEqual(off.nativeMTPWeightBytes, 0)
@@ -234,5 +259,67 @@ final class FNDFlashIntegrationTests: XCTestCase {
         XCTAssertEqual(FNGPUDFlash.resolveDraftVocab(fullVocab: 248_320), 98_304)
         XCTAssertNil(FNGPUDFlash.resolveDraftVocab(fullVocab: 32_768))
         XCTAssertNil(FNGPUDFlash.resolveDraftVocab(fullVocab: 98_304))
+    }
+
+    func testStopIDsAndMaxNewTruncateSpeculativeOutcomeAndRollbackCount() throws {
+        let vocab = 128
+        let drafts = [10, 99, 12, 13]
+
+        // 1. Row-0 stop token: res.firstToken == nil, stoppedToken == 99 -> 0 draft rows kept.
+        let stopRow0 = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: drafts.map { .greedyToken($0) },
+            stream: nil, isGreedy: true, maxNew: 5, stopIDs: [99]
+        ) { _, _, _ in
+            try QWSamplingDistribution.sparse(vocabulary: vocab, ids: [99], weights: [1.0])
+        }
+        XCTAssertNil(stopRow0.firstToken)
+        XCTAssertEqual(stopRow0.stoppedToken, 99)
+        let kept0 = min(drafts.count, max(0, stopRow0.tokens.count + (stopRow0.stoppedToken != nil ? 1 : 0) - 1))
+        XCTAssertEqual(kept0, 0)
+
+        // 2. Mid-round stop token at row 1: token 10 emitted, stop 99 queued, drafts[1..3] rolled back (kept=1).
+        let rowTargets = [10, 99, 12, 13, 14]
+        let stopMid = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: drafts.map { .greedyToken($0) },
+            stream: nil, isGreedy: true, maxNew: 5, stopIDs: [99]
+        ) { row, _, _ in
+            try QWSamplingDistribution.sparse(vocabulary: vocab, ids: [rowTargets[row]], weights: [1.0])
+        }
+        XCTAssertEqual(stopMid.tokens, [10])
+        XCTAssertEqual(stopMid.stoppedToken, 99)
+        let keptMid = min(drafts.count, max(0, stopMid.tokens.count + (stopMid.stoppedToken != nil ? 1 : 0) - 1))
+        XCTAssertEqual(keptMid, 1)
+
+        // 3. remainingMaxNew = 2 cap: [10, 11] emitted, drafts[1..3] rolled back (kept=1).
+        let allMatch = [10, 11, 12, 13, 14]
+        let capped = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: [10, 11, 12, 13].map { .greedyToken($0) },
+            stream: nil, isGreedy: true, maxNew: 2, stopIDs: []
+        ) { row, _, _ in
+            try QWSamplingDistribution.sparse(vocabulary: vocab, ids: [allMatch[row]], weights: [1.0])
+        }
+        XCTAssertEqual(capped.tokens, [10, 11])
+        let keptCap = min(4, max(0, capped.tokens.count + (capped.stoppedToken != nil ? 1 : 0) - 1))
+        XCTAssertEqual(keptCap, 1)
+    }
+
+    func testStochasticNonNeuralDraftsSampleFromStreamInsteadOfCollapsingToMode() throws {
+        let vocab = 64
+        let stream = QWMTPRandomStream(seed: 0x9E37_79B9, drawIndex: 0)
+        let targetDist = try QWSamplingDistribution.sparse(
+            vocabulary: vocab, ids: [5, 22], weights: [0.51, 0.49]
+        )
+        var seenTokens = Set<Int>()
+        for _ in 0..<24 {
+            let res = try QWSpeculativeRoundResolver.resolve(
+                draftProposals: [.greedyToken(19)],
+                stream: stream, isGreedy: false, maxNew: 2, stopIDs: []
+            ) { _, _, _ in targetDist }
+            if let first = res.firstToken {
+                seenTokens.insert(first)
+            }
+        }
+        XCTAssertEqual(seenTokens, Set([5, 22]))
+        XCTAssertGreaterThan(try stream.frozenState().drawsConsumed, 0)
     }
 }

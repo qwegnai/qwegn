@@ -8,6 +8,7 @@ import QWAlloc
 import QWCore
 import QWGEMM
 import QWHAL
+import QWHead
 import QWQuant
 
 final class QWDFlashInkling2UnitTests: XCTestCase {
@@ -238,6 +239,7 @@ final class QWDFlashInkling2UnitTests: XCTestCase {
             enc.setBytes(&capF, length: 4, index: 10)
             enc.setBytes(&modeU, length: 4, index: 11)
             enc.setBytes(&rankU, length: 4, index: 12)
+            enc.setBytes(&vU, length: 4, index: 13)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.endEncoding()
@@ -421,5 +423,107 @@ final class QWDFlashInkling2UnitTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testConvKernelSizeZeroDrafterAppliesLayerResiduals() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+            "Metal conv_kernel_size=0 drafter test requires bare-metal Apple Silicon GPU"
+        )
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("qwg_dflash_noconv_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let H = 128, I = 128, V = 64, R = 128
+        let cfgJSON: [String: Any] = [
+            "model_type": "qwen3",
+            "hidden_size": H,
+            "intermediate_size": I,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "vocab_size": V,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": ["rope_theta": 10000],
+            "dflash_config": [
+                "block_size": 8,
+                "mask_token_id": 63,
+                "target_layer_ids": [1, 2],
+                "conv_kernel_size": 0,
+                "selector_rank": R,
+                "selector_top_k": 16,
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: cfgJSON).write(to: tmp.appendingPathComponent("config.json"))
+        let ones128 = [UInt16](repeating: Self.bf16Bits(1.0), count: H)
+        let zero = { (n: Int) in [UInt16](repeating: 0, count: n) }
+        let halfVal = { (n: Int) in [UInt16](repeating: Self.bf16Bits(0.5), count: n) }
+        var down = zero(H * I)
+        for c in 0..<I { down[1 * I + c] = Self.bf16Bits(0.5) }
+        try Self.writeSafeTensorsFile(
+            to: tmp.appendingPathComponent("model.safetensors"),
+            tensors: [
+                ("fc.weight", [H, 2 * H], zero(H * 2 * H)),
+                ("hidden_norm.weight", [H], ones128),
+                ("norm.weight", [H], ones128),
+                ("candidate_selector.hidden_projection.weight", [R, H], zero(R * H)),
+                ("candidate_selector.predecessor_codebook", [V, R], zero(V * R)),
+                ("candidate_selector.successor_codebook", [V, R], zero(V * R)),
+                ("layers.0.input_layernorm.weight", [H], ones128),
+                ("layers.0.post_attention_layernorm.weight", [H], ones128),
+                ("layers.0.self_attn.q_norm.weight", [128], ones128),
+                ("layers.0.self_attn.k_norm.weight", [128], ones128),
+                ("layers.0.self_attn.q_proj.weight", [128, H], zero(128 * H)),
+                ("layers.0.self_attn.k_proj.weight", [128, H], zero(128 * H)),
+                ("layers.0.self_attn.v_proj.weight", [128, H], zero(128 * H)),
+                ("layers.0.self_attn.o_proj.weight", [H, 128], zero(H * 128)),
+                ("layers.0.mlp.gate_proj.weight", [I, H], halfVal(I * H)),
+                ("layers.0.mlp.up_proj.weight", [I, H], halfVal(I * H)),
+                ("layers.0.mlp.down_proj.weight", [H, I], down),
+            ]
+        )
+
+        let target = try Self.makeSyntheticInkling2Target(vocab: V, hidden: H, numLayers: 4)
+        let geom = QWModelGeometry(descriptor: target)
+        try QWDFlashConfig.validateDrafter(targetDescriptor: target, packPath: tmp.path, drafts: 2)
+        let hal = try QWHal(geometry: geom, weightBasis: .rotated)
+        let drafter = try QWDFlashDrafter(
+            geometry: geom, hal: hal,
+            packPath: tmp.path, drafts: 2, sessionSlotCount: 1, headRotated: false
+        )
+
+        let headBuf = try XCTUnwrap(hal.device.makeBuffer(length: V * H * 2, options: .storageModeShared))
+        let headW = QWTensorValue(
+            region: QWMRegion(buffer: headBuf, base: 0, length: V * H * 2),
+            offset: 0, shape: QWTensorShape([V * H], .bf16)
+        )
+        let hPtr = headBuf.contents().assumingMemoryBound(to: UInt16.self)
+        for i in 0..<(V * H) { hPtr[i] = 0 }
+        hPtr[1 * H + 0] = Self.bf16Bits(1.0)
+        hPtr[2 * H + 1] = Self.bf16Bits(10.0)
+
+        let propRes = try drafter.propose(
+            hal: hal, slot: drafter.sessionSlots[0], cacheOffset: 0,
+            pendingToken: 3, draftCount: 1,
+            headStorage: .bf16(headW),
+            encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
+                try QWDFlashDrafter.encodeSlicedHeadLogits(
+                    enc, hal: hal, headStorage: .bf16(headW), geometry: geom,
+                    xRot16: xRot16, xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32,
+                    rows: rows, vocabRows: vocabRows
+                )
+            },
+            embedding: { _, row16 in
+                let ptr = row16.region.buffer.contents()
+                    .advanced(by: row16.region.base + row16.offset)
+                    .assumingMemoryBound(to: Float16.self)
+                ptr[0] = 1.0
+                for c in 1..<H { ptr[c] = 0.0 }
+            }
+        )
+        XCTAssertEqual(propRes.drafts, [2])
     }
 }

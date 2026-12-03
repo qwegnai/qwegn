@@ -126,6 +126,8 @@ extension QWInkling2Runtime {
         requestedDrafts: Int,
         allowPLD: Bool,
         sampler: QWSampler,
+        constraint: (any QWTokenConstraint)? = nil,
+        allowedScratch: inout [Int],
         promptTokens: [Int],
         pos: inout Int,
         effectiveMaxNew: Int,
@@ -177,14 +179,25 @@ extension QWInkling2Runtime {
             return max(0, min(cap, remB - 1, remC))
         }
 
+        func proposeCanonicalOrPLD() -> [Int] {
+            let maxCount = maxVerifyDrafts(cap: pldCap)
+            guard maxCount > 0 else { return [] }
+            if let constraint, !constraint.isUnconstrainedNow, QWConstrainedSpeculationGate.isEnabled {
+                let canonical = constraint.proposeCanonicalDrafts(maxCount: maxCount)
+                if !canonical.isEmpty { return canonical }
+            }
+            guard allowPLD && isGreedy && (constraint?.isUnconstrainedNow ?? true) else { return [] }
+            return makePLDDrafts(history: history, maxCount: maxCount, allowRecyclerFallback: false)
+        }
+
         func proposeNextDrafts(
             anchor: Int,
             stream: QWMTPRandomStream?,
             pendingIngest: (rowStride: Int, oldPos: Int, kept: Int)? = nil
         ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal], usedPLD: Bool) {
-            if pendingIngest == nil && allowPLD && isGreedy {
-                let pld = makePLDDrafts(history: history, maxCount: maxVerifyDrafts(cap: pldCap), allowRecyclerFallback: false)
-                if !pld.isEmpty { return (pld, [], true) }
+            if pendingIngest == nil {
+                let fast = proposeCanonicalOrPLD()
+                if !fast.isEmpty { return (fast, [], true) }
             }
             let cnt = maxVerifyDrafts(cap: linCap)
             guard cnt > 0 else {
@@ -215,6 +228,7 @@ extension QWInkling2Runtime {
                         hal: hal, slot: dSlot, cacheOffset: pos, pendingToken: anchor,
                         draftCount: cnt,
                         draftVocab: QWDFlashDrafter.resolveDraftVocab(fullVocab: V, defaultCap: nil) ?? V,
+                        targetVocab: V,
                         headStorage: self.weights.lmHeadStorage,
                         encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
                             try self.forwardPass.encodeDFlashHeadLogits(
@@ -257,6 +271,7 @@ extension QWInkling2Runtime {
             }
         }
 
+        guard Self.canSpeculate(constraint: constraint) else { return (stats, false) }
         var nextProposal = try proposeNextDrafts(anchor: generated[generated.count - 1], stream: stream)
         if nextProposal.drafts.isEmpty { return (stats, false) }
 
@@ -276,7 +291,7 @@ extension QWInkling2Runtime {
             verifyTokens.append(contentsOf: drafts)
             let B = verifyTokens.count
 
-            let runGreedyHead = isGreedy && (!usePenalty || penaltyHistory.isEmpty)
+            let runGreedyHead = isGreedy && constraint == nil && (!usePenalty || penaltyHistory.isEmpty)
             try withGPUTurn {
                 try forwardPass.forward(
                     tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: runGreedyHead,
@@ -293,8 +308,9 @@ extension QWInkling2Runtime {
                 stream: stream,
                 isGreedy: isGreedy,
                 maxNew: effectiveMaxNew - generated.count,
-                stopIDs: stopIDs
-            ) { row, draftPrefix, _ in
+                stopIDs: stopIDs,
+                constraint: constraint
+            ) { row, draftPrefix, probe in
                 if runGreedyHead {
                     return try QWSamplingDistribution.sparse(vocabulary: V, ids: [Int(headTokPtr[row])], weights: [1.0])
                 }
@@ -307,14 +323,24 @@ extension QWInkling2Runtime {
                         vocab: V
                     )
                     : []
+                let hasMask = try probe?.writeAllowedTokens(into: &allowedScratch) ?? false
                 if isGreedy {
-                    let tok = try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
+                    let tok = hasMask
+                        ? try allowedScratch.withUnsafeBufferPointer {
+                            try sampler.constrainedToken(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                        }
+                        : try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
                     return try QWSamplingDistribution.sparse(vocabulary: V, ids: [tok], weights: [1.0])
                 }
-                return try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
+                return hasMask
+                    ? try allowedScratch.withUnsafeBufferPointer {
+                        try sampler.constrainedDistribution(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                    }
+                    : try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
             }
             let (accepted, emitted, stopped, cancelled) = try consumeResolvedRound(
                 roundRes, vocab: V, effectiveMaxNew: effectiveMaxNew, stopIDs: stopIDs,
+                constraint: constraint,
                 usePenalty: usePenalty,
                 recentGeneratedForPenalty: &recentGeneratedForPenalty,
                 penaltyHistory: &penaltyHistory,
@@ -342,6 +368,10 @@ extension QWInkling2Runtime {
                 try flushPendingIngest()
                 return (stats, stopped || cancelled || generated.count >= effectiveMaxNew)
             }
+            guard Self.canSpeculate(constraint: constraint) else {
+                try flushPendingIngest()
+                return (stats, false)
+            }
             if !usedPLD {
                 if accepted == 0 { lowYieldStreak += 1 } else { lowYieldStreak = 0 }
                 if lowYieldStreak >= 2 { cooldownSteps = 3; lowYieldStreak = 0 }
@@ -349,14 +379,14 @@ extension QWInkling2Runtime {
             var hasCooldownPLD = false
             while cooldownSteps > 0 && generated.count < effectiveMaxNew {
                 try flushPendingIngest()
-                if allowPLD && isGreedy {
-                    let pld = makePLDDrafts(history: history, maxCount: maxVerifyDrafts(cap: pldCap), allowRecyclerFallback: false)
-                    if !pld.isEmpty { cooldownSteps = 0; nextProposal = (pld, [], true); hasCooldownPLD = true; break }
-                }
+                guard Self.canSpeculate(constraint: constraint) else { return (stats, false) }
+                let fast = proposeCanonicalOrPLD()
+                if !fast.isEmpty { cooldownSteps = 0; nextProposal = (fast, [], true); hasCooldownPLD = true; break }
                 let cStart = clock.now
                 let stepPos = pos
                 let aTok = generated[generated.count - 1]
-                let stepGreedy = isGreedy && (!usePenalty || penaltyHistory.isEmpty)
+                let stepUnconstrained = (constraint == nil || constraint?.isUnconstrainedNow == true)
+                let stepGreedy = isGreedy && stepUnconstrained && (!usePenalty || penaltyHistory.isEmpty)
                 try withGPUTurn {
                     try forwardPass.forward(
                         tokens: [aTok], posOffset: stepPos, runHeadRows: 1, greedyHead: stepGreedy,
@@ -374,21 +404,31 @@ extension QWInkling2Runtime {
                     cTok = Int(headTokPtr[0])
                 } else {
                     let singleRes = try QWSpeculativeRoundResolver.resolve(
-                        draftProposals: [], stream: stream, isGreedy: isGreedy, maxNew: 1, stopIDs: []
-                    ) { _, _, _ in
+                        draftProposals: [], stream: stream, isGreedy: isGreedy,
+                        maxNew: 1, stopIDs: [], constraint: constraint
+                    ) { _, _, probe in
                         let rowPtr = UnsafeBufferPointer(start: logitsPtr, count: V)
                         let rep = usePenalty ? penaltyHistory : []
+                        let hasMask = try probe?.writeAllowedTokens(into: &allowedScratch) ?? false
                         if isGreedy {
-                            let gTok = try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
+                            let gTok = hasMask
+                                ? try allowedScratch.withUnsafeBufferPointer {
+                                    try sampler.constrainedToken(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                                }
+                                : try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
                             return try QWSamplingDistribution.sparse(vocabulary: V, ids: [gTok], weights: [1.0])
                         }
-                        return try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
+                        return hasMask
+                            ? try allowedScratch.withUnsafeBufferPointer {
+                                try sampler.constrainedDistribution(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                            }
+                            : try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
                     }
                     cTok = singleRes.firstToken ?? 0
                 }
                 stepMs.append(elapsedSeconds(cStart.duration(to: clock.now)) * 1000.0)
                 let outcome = try consumeSpeculativeToken(
-                    cTok, vocab: V, stopIDs: stopIDs, usePenalty: usePenalty,
+                    cTok, vocab: V, stopIDs: stopIDs, constraint: constraint, usePenalty: usePenalty,
                     recentGeneratedForPenalty: &recentGeneratedForPenalty, penaltyHistory: &penaltyHistory,
                     history: &history, generated: &generated, stopTokenID: &stopTokenID,
                     onStopToken: onStopToken, onToken: onToken)
@@ -398,11 +438,13 @@ extension QWInkling2Runtime {
                 cooldownSteps -= 1
             }
             if !hasCooldownPLD {
-                let pld = (allowPLD && isGreedy)
-                    ? makePLDDrafts(history: history, maxCount: maxVerifyDrafts(cap: pldCap), allowRecyclerFallback: false)
-                    : []
-                if !pld.isEmpty {
-                    try flushPendingIngest(); nextProposal = (pld, [], true)
+                guard Self.canSpeculate(constraint: constraint) else {
+                    try flushPendingIngest()
+                    return (stats, false)
+                }
+                let fast = proposeCanonicalOrPLD()
+                if !fast.isEmpty {
+                    try flushPendingIngest(); nextProposal = (fast, [], true)
                 } else {
                     let pi = pendingIngest; pendingIngest = nil
                     nextProposal = try proposeNextDrafts(

@@ -153,12 +153,16 @@ extension QWEngineDriver {
         let canAdapt = resolvedStrategy != .mtp
         let activeCount = canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count
         session.dflashRoundStartNs = canAdapt ? DispatchTime.now().uptimeNanoseconds : nil
-        table.tokens.contents().assumingMemoryBound(to: Int32.self)[0] = Int32(pending)
+        let tokPtr = table.tokens.contents().assumingMemoryBound(to: Int32.self)
+        withExtendedLifetime(table.tokens) { tokPtr[0] = Int32(pending) }
+        let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
         let draftCB: any MTLCommandBuffer
         do {
             draftCB = try dflashDrafter.enqueueGreedyPropose(
                 hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
-                pendingToken: pending, draftCount: activeCount, headStorage: headStorage,
+                pendingToken: pending, draftCount: activeCount,
+                draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
+                headStorage: headStorage,
                 encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
                     try self.encodeDFlashHeadLogits(
                         enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
@@ -191,12 +195,15 @@ extension QWEngineDriver {
         }
         let activeCount = canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count
         session.dflashRoundStartNs = canAdapt ? DispatchTime.now().uptimeNanoseconds : nil
+        let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
         if let owner { try owner.stream.beginGumbelRound(drafts: activeCount, vocabulary: geometry.vocab, maxDrafts: 15) }
         let proposed: (drafts: [Int], proposals: [QWMTPGumbelProposal])
         do {
             proposed = try dflashDrafter.propose(
                 hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
-                pendingToken: pending, draftCount: activeCount, headStorage: headStorage,
+                pendingToken: pending, draftCount: activeCount,
+                draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
+                headStorage: headStorage,
                 encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
                     try self.encodeDFlashHeadLogits(
                         enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)

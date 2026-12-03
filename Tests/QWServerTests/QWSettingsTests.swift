@@ -350,6 +350,22 @@ final class QWSettingsTests: XCTestCase {
         XCTAssertEqual(resolvedBlock.mtpDrafts, 7)
         XCTAssertEqual(resolvedBlock.dflashDraftPackPath, "/cli/dflash2")
         XCTAssertEqual(resolvedBlock.dflashSelectorTopK, 4)
+
+        var zeroDraftSettings = QWServerSettings()
+        zeroDraftSettings.mtpDrafts = 0
+        zeroDraftSettings.speculativeDecodingEnabled = false
+        let zeroData = try JSONEncoder().encode(zeroDraftSettings)
+        let tmpCfg = FileManager.default.temporaryDirectory.appendingPathComponent("qwg_df_cli_\(UUID().uuidString).json")
+        try zeroData.write(to: tmpCfg)
+        defer { try? FileManager.default.removeItem(at: tmpCfg) }
+        let packOnly = try QWServerConfigurationResolver.resolve(
+            cliConfigPath: tmpCfg.path,
+            cliDFlashDraftPack: "/cli/dflash2",
+            environment: [:]
+        )
+        XCTAssertTrue(packOnly.speculativeDecodingEnabled)
+        XCTAssertEqual(packOnly.mtpBackend, "dflash2")
+        XCTAssertGreaterThanOrEqual(packOnly.mtpDrafts, 7)
     }
 
     func testMultiModelAliasesPersistencePruningAndResolution() throws {

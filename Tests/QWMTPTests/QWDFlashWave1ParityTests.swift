@@ -6,6 +6,7 @@ import XCTest
 @testable import QWMTP
 import QWCore
 import QWHAL
+import QWHead
 
 final class QWDFlashWave1ParityTests: XCTestCase {
     private static func bf16Bits(_ x: Float) -> UInt16 {
@@ -219,6 +220,7 @@ final class QWDFlashWave1ParityTests: XCTestCase {
             enc.setBytes(&capF, length: 4, index: 10)
             enc.setBytes(&modeU, length: 4, index: 11)
             enc.setBytes(&rankU, length: 4, index: 12)
+            enc.setBytes(&vU, length: 4, index: 13)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.endEncoding()
@@ -228,6 +230,161 @@ final class QWDFlashWave1ParityTests: XCTestCase {
 
             let dPtr = outBuf.contents().assumingMemoryBound(to: Int32.self)
             XCTAssertEqual((0..<D).map { Int(dPtr[$0]) }, expected, "selector rank=\(rank) mismatch")
+        }
+    }
+
+    func testResolveProposalVocabsAndSlicedGumbelRoundParity() throws {
+        // 1. Qwen3.8-Flash-Next + DFlash2 sliced head: codebook=248320, draftVocab=98304, targetVocab=248320.
+        let fnVocabs = QWDFlashDrafter.resolveProposalVocabs(
+            codebookVocab: 248_320, draftVocab: 98_304, targetVocab: 248_320
+        )
+        XCTAssertEqual(fnVocabs.codebookVocab, 248_320)
+        XCTAssertEqual(fnVocabs.distributionVocab, 248_320)
+        XCTAssertEqual(fnVocabs.scoreVocab, 98_304)
+
+        // 2. Inkling-2 padded vs unpadded vocab: codebook=201024, draftVocab=nil, targetVocab=200058.
+        let inkVocabs = QWDFlashDrafter.resolveProposalVocabs(
+            codebookVocab: 201_024, draftVocab: nil, targetVocab: 200_058
+        )
+        XCTAssertEqual(inkVocabs.codebookVocab, 201_024)
+        XCTAssertEqual(inkVocabs.distributionVocab, 200_058)
+        XCTAssertEqual(inkVocabs.scoreVocab, 200_058)
+
+        // 3. End-to-end Gumbel round with sliced draft candidates (98304) inside full target vocab (248320).
+        let stream = QWMTPRandomStream(seed: 0x1234_5678, drawIndex: 0)
+        let draftCount = 3
+        let draftStream = QWMTPRandomStream(
+            seed: stream.seed,
+            drawIndex: try stream.reserveDraws(UInt64(draftCount + 1) * UInt64(fnVocabs.distributionVocab))
+        )
+        try draftStream.beginGumbelRound(
+            drafts: draftCount, vocabulary: fnVocabs.distributionVocab, maxDrafts: 7
+        )
+        var proposals: [QWSpeculativeRoundResolver.DraftProposal] = []
+        for pos in 0..<draftCount {
+            let cands: [(id: Int, score: Double)] = [
+                (100 + pos, 3.2),
+                (50_000 + pos, 2.4),
+                (98_303, 1.1)
+            ]
+            let dist = try QWDFlashDrafter.buildSparseDistribution(
+                vocab: fnVocabs.distributionVocab, candidates: cands, temperature: 1.0
+            )
+            XCTAssertEqual(dist.vocabulary, 248_320)
+            let prop = try draftStream.sampleGumbelProposal(dist)
+            XCTAssertLessThan(prop.token, fnVocabs.scoreVocab)
+            proposals.append(.distribution(token: prop.token, distribution: prop.distribution))
+        }
+        let targetDist = try QWSamplingDistribution.sparse(
+            vocabulary: fnVocabs.distributionVocab,
+            ids: [proposals[0].token, 200_000],
+            weights: [0.8, 0.2]
+        )
+        let res = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: proposals, stream: stream, isGreedy: false, maxNew: 8, stopIDs: []
+        ) { _, _, _ in targetDist }
+        XCTAssertFalse(res.tokens.isEmpty)
+    }
+
+    func testSelectorGreedyPreservesAnchorAboveSlicedVocabWhileFilteringPaddedCandidates() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+            "Metal selector parity requires bare-metal Apple Silicon GPU"
+        )
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .rotated)
+        let dev = hal.device
+        let psoSel = try hal.pipeline("qwg_dflash_selector_greedy")
+
+        for rank in [256, 128] {
+            let codebookVocab = 8
+            let candVocab = 4
+            let anchor = 6 // >= candVocab (4), < codebookVocab (8)
+            let topK = 3, D = 1
+            var unary = [Float](repeating: -10.0, count: 16)
+            var cands = [Int32](repeating: -1, count: 16)
+            unary[0] = 1.0; cands[0] = 1
+            unary[1] = 1.0; cands[1] = 2
+            unary[2] = 50.0; cands[2] = 5 // >= candVocab (must be rejected despite huge unary)
+
+            let hProj = [Float](repeating: 1.0, count: rank)
+            var pred = [UInt16](repeating: 0, count: codebookVocab * rank)
+            var succ = [UInt16](repeating: 0, count: codebookVocab * rank)
+            for r in 0..<rank {
+                // Wrongly clamped pred=0 favors token 1; true pred=6 favors token 2.
+                pred[0 * rank + r] = Self.bf16Bits(1.0)
+                pred[anchor * rank + r] = Self.bf16Bits(-1.0)
+                succ[1 * rank + r] = Self.bf16Bits(0.5)
+                succ[2 * rank + r] = Self.bf16Bits(-0.5)
+                succ[5 * rank + r] = Self.bf16Bits(-1.0)
+            }
+
+            let hBuf = try sharedBuffer(dev, hProj)
+            let uBuf = try sharedBuffer(dev, unary)
+            let cBuf = try sharedBuffer(dev, cands)
+            let pBuf = try sharedBuffer(dev, pred)
+            let sBuf = try sharedBuffer(dev, succ)
+            let outBuf = try zeroBuffer(dev, byteCount: 4)
+
+            let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+            var anchorI = Int32(anchor), dU = UInt32(D), tkU = UInt32(topK)
+            var candVU = UInt32(candVocab), cbVU = UInt32(codebookVocab)
+            var capF: Float = 0, modeU: UInt32 = 0, rankU = UInt32(rank)
+            enc.setComputePipelineState(psoSel)
+            enc.setBuffer(hBuf, offset: 0, index: 0)
+            enc.setBuffer(uBuf, offset: 0, index: 1)
+            enc.setBuffer(cBuf, offset: 0, index: 2)
+            enc.setBuffer(pBuf, offset: 0, index: 3)
+            enc.setBuffer(sBuf, offset: 0, index: 4)
+            enc.setBuffer(outBuf, offset: 0, index: 5)
+            enc.setBytes(&anchorI, length: 4, index: 6)
+            enc.setBytes(&dU, length: 4, index: 7)
+            enc.setBytes(&tkU, length: 4, index: 8)
+            enc.setBytes(&candVU, length: 4, index: 9)
+            enc.setBytes(&capF, length: 4, index: 10)
+            enc.setBytes(&modeU, length: 4, index: 11)
+            enc.setBytes(&rankU, length: 4, index: 12)
+            enc.setBytes(&cbVU, length: 4, index: 13)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+
+            let winner = outBuf.contents().assumingMemoryBound(to: Int32.self)[0]
+            XCTAssertEqual(winner, 2, "rank=\(rank) failed to preserve anchor>=candVocab or filter cand>=candVocab")
+        }
+    }
+
+    func testDFlashConfigValidatesConvKernelSizeAndContextInputNorm() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("qwdflash_cfg_val_\(UUID().uuidString)")
+        let assets = tmp.appendingPathComponent("assets")
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        FileManager.default.createFile(atPath: tmp.appendingPathComponent("model.qwp").path, contents: Data())
+
+        let target = QWModelDescriptor.qwen38_27b
+        let badConv: [String: Any] = [
+            "hidden_size": target.hidden, "num_hidden_layers": 5, "vocab_size": target.vocab, "head_dim": 128,
+            "dflash_config": ["block_size": 8, "target_layer_ids": [5, 19, 33, 47, 61], "conv_kernel_size": 3]
+        ]
+        try JSONSerialization.data(withJSONObject: badConv).write(to: assets.appendingPathComponent("config.json"))
+        XCTAssertThrowsError(try QWDFlashConfig.validateDrafter(targetDescriptor: target, packPath: tmp.path, drafts: 4)) { err in
+            XCTAssertTrue("\(err)".contains("convKernelSize"), "Unexpected error: \(err)")
+        }
+
+        let badNorm: [String: Any] = [
+            "hidden_size": target.hidden, "num_hidden_layers": 5, "vocab_size": target.vocab, "head_dim": 128,
+            "dflash_config": [
+                "block_size": 8, "target_layer_ids": [5, 19, 33, 47, 61],
+                "conv_kernel_size": 2, "context_input_norm": "rms_norm"
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: badNorm).write(to: assets.appendingPathComponent("config.json"))
+        XCTAssertThrowsError(try QWDFlashConfig.validateDrafter(targetDescriptor: target, packPath: tmp.path, drafts: 4)) { err in
+            XCTAssertTrue("\(err)".contains("context_input_norm"), "Unexpected error: \(err)")
         }
     }
 }

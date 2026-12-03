@@ -137,28 +137,31 @@ extension QWHyperStreamRuntime {
         let rawHist = tokens.map(Int64.init)
         let cacheHistory = QWVisualSpan.saltedCacheHistory(history: rawHist, visualSpans: [], cacheSalt: cacheSalt)
         let mtpFlags: [Bool] = (mtp != nil) ? [true, false] : [false]
+        let markers: [String?] = dflashPrefixMarker.map { [$0, nil] } ?? [nil]
         let hasColdSSD = prefixCacheSSDByteLimit > 0 && prefixCacheDirectory != nil
         if hasColdSSD {
             Self.ssdWriteQueue.sync {}
         }
-        for hasMTP in mtpFlags {
-            let hash = Self.fnPrefixHash(
-                tokens: cacheHistory[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashPrefixMarker)
-            let name = String(format: "fn_entry_%016llx_%d.qwcache", hash, cacheHistory.count)
-            if prefixCacheWarmStore?.contains(name: name) == true {
-                return true
-            }
-            if cacheHistory != rawHist, let warm = prefixCacheWarmStore {
-                let rawHash = Self.fnPrefixHash(
-                    tokens: rawHist[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashPrefixMarker)
-                let rawName = String(format: "fn_entry_%016llx_%d.qwcache", rawHash, rawHist.count)
-                if warm.isSharedBaseEntry(rawName) && warm.contains(name: rawName) {
+        for marker in markers {
+            for hasMTP in mtpFlags {
+                let hash = Self.fnPrefixHash(
+                    tokens: cacheHistory[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
+                let name = String(format: "fn_entry_%016llx_%d.qwcache", hash, cacheHistory.count)
+                if prefixCacheWarmStore?.contains(name: name) == true {
                     return true
                 }
-            }
-            if hasColdSSD, let cacheDir = prefixCacheDirectory,
-               FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(name).path) {
-                return true
+                if cacheHistory != rawHist, let warm = prefixCacheWarmStore {
+                    let rawHash = Self.fnPrefixHash(
+                        tokens: rawHist[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
+                    let rawName = String(format: "fn_entry_%016llx_%d.qwcache", rawHash, rawHist.count)
+                    if warm.isSharedBaseEntry(rawName) && warm.contains(name: rawName) {
+                        return true
+                    }
+                }
+                if hasColdSSD, let cacheDir = prefixCacheDirectory,
+                   FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(name).path) {
+                    return true
+                }
             }
         }
         return false

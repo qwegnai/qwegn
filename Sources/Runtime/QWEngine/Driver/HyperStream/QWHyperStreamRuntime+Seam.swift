@@ -107,7 +107,8 @@ extension QWHyperStreamRuntime {
         let isCheckpointEnd = (targetEnd != nil && pos + rows == limitPos && limitPos < history.count)
         let runHeadNow = isLast || isCheckpointEnd
         let runMTP = (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && mtp != nil
-        let runDFlash = (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && dflash != nil
+        let runDFlash = isSingleStreamDFlashSlot
+            && (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && dflash != nil
         session.lastRows = rows
         if rows == 1 {
             // Same single-row staging: the id goes into head.token, the gather runs on-device.
@@ -286,7 +287,8 @@ extension QWHyperStreamRuntime {
                 session.dflashCacheOffset = 0
                 session.dflashPendingCtxPos = 0
                 session.dflashPendingCtxCount = 0
-                residentKVHasMTP = (session.useSpec || canUsePrefixCache) && (mtp != nil || dflash != nil)
+                residentKVHasMTP = (session.useSpec || canUsePrefixCache)
+                    && (mtp != nil || (isSingleStreamDFlashSlot && dflash != nil))
             }
             session.prefillProgressBasePos = session.prefillPos
             highWaterPos = max(highWaterPos, min(activeCap, history.count + 8))
@@ -309,7 +311,7 @@ extension QWHyperStreamRuntime {
             for retainLen in retainPoints where session.prefillPos < retainLen {
                 let baseSlice = cacheHistory.prefix(retainLen)
                 let baseHash = Self.fnPrefixHash(tokens: baseSlice, kvMode: kvMode, hasMTP: hasMTP,
-                                                  dflashMarker: dflashPrefixMarker)
+                                                  dflashMarker: activeDFlashPrefixMarker)
                 let baseName = String(format: "fn_entry_%016llx_%d.qwcache", baseHash, retainLen)
                 if prefixCacheWarmStore?.contains(name: baseName) != true {
                     let baseLimit = min(limit, retainLen)
@@ -355,7 +357,8 @@ extension QWHyperStreamRuntime {
 
     /// Runs one decode step and returns the token the model produced (using `sampler: QWSampler`).
     public func encodeDecodeToken(_ session: inout FNGPUSessionData, token: Int,
-                                   position: Int) throws -> Int {
+                                   position: Int, stopIDs: Set<Int> = [],
+                                   remainingMaxNew: Int = .max) throws -> Int {
         if session.pendingPrefixSave { flushPendingPrefixCache(&session) }
         // A speculative round that committed two tokens already fed both to
         // the model. The second one is handed back now, without a GPU round.
@@ -383,17 +386,22 @@ extension QWHyperStreamRuntime {
         let canSpecConstraint = session.constraint.map {
             $0.isUnconstrainedNow || (QWConstrainedSpeculationGate.isEnabled && $0.allowsSpeculation)
         } ?? true
-        if session.useSpec, let vStack = verifyStack,
+        if session.useSpec, remainingMaxNew > 1, let vStack = verifyStack,
            canSpecConstraint,
            session.history.count + 8 < activeCap {
             if let mtp {
-                return try speculativeStep(&session, token: token, vStack: vStack, mtp: mtp)
+                return try speculativeStep(
+                    &session, token: token, vStack: vStack, mtp: mtp,
+                    stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
             }
-            if let dflash {
-                return try FNGPUDFlash.step(self, session: &session, token: token, vStack: vStack, dflash: dflash)
+            if isSingleStreamDFlashSlot, let dflash {
+                return try FNGPUDFlash.step(
+                    self, session: &session, token: token, vStack: vStack, dflash: dflash,
+                    stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
             }
         }
-        let dflashSlot = dflash?.sessionSlots.first
+        let activeDFlash = isSingleStreamDFlashSlot ? dflash : nil
+        let dflashSlot = activeDFlash?.sessionSlots.first
         let preContextUpdate = FNGPUDFlash.consumePendingContextUpdate(&session, slot: dflashSlot)
         // The gather reads the token from the device, so the token to feed is
         // staged before the step runs.
@@ -408,9 +416,9 @@ extension QWHyperStreamRuntime {
         let stepT0 = Date()
         let r = try decodeStack.forwardToken(history: session.history, embedTable: embedTable,
                                               head: head, readStream: false,
-                                              dflash: dflash, dflashSlot: dflashSlot,
+                                              dflash: activeDFlash, dflashSlot: dflashSlot,
                                               preContextUpdate: preContextUpdate)
-        if dflash != nil {
+        if activeDFlash != nil {
             session.dflashCacheOffset = session.history.count
         }
         session.stepMs = Date().timeIntervalSince(stepT0) * 1000.0

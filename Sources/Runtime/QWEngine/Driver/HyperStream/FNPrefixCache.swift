@@ -79,31 +79,41 @@ extension QWHyperStreamRuntime {
             ? [true]
             : (mtp != nil ? (primaryHasMTP ? [true, false] : [false, true]) : [false])
 
+        let candidateMarkers: [String?] = {
+            if isSingleStreamDFlashSlot { return [dflashPrefixMarker] }
+            if let marker = dflashPrefixMarker { return [nil, marker] }
+            return [nil]
+        }()
+
         // The warm tier answers first: the RAM holds the hot prefixes,
         // and a hit there costs no disk at all.
         if allowExact {
-            for hasMTP in candidateMTPFlags {
-                let exactHash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
-                                                  dflashMarker: dflashPrefixMarker)
-                let exactName = String(format: "fn_entry_%016llx_%d.qwcache", exactHash, history.count)
-                if let warm = prefixCacheWarmStore, let blob = warm.blob(name: exactName),
-                   let restored = try? restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
-                                                     isExact: true, nextTokenAfterPrefix: nil, gpuSec: &gpuSec) {
-                    var warmHit = restored
-                    warmHit.tier = .warmRAM
-                    return warmHit
+            for marker in candidateMarkers {
+                for hasMTP in candidateMTPFlags {
+                    let exactHash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
+                                                      dflashMarker: marker)
+                    let exactName = String(format: "fn_entry_%016llx_%d.qwcache", exactHash, history.count)
+                    if let warm = prefixCacheWarmStore, let blob = warm.blob(name: exactName),
+                       let restored = try? restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
+                                                         isExact: true, nextTokenAfterPrefix: nil, gpuSec: &gpuSec) {
+                        var warmHit = restored
+                        warmHit.tier = .warmRAM
+                        return warmHit
+                    }
                 }
             }
         }
         if let warm = prefixCacheWarmStore {
             var bestWarmHit: (hit: QWTwoTierPrefixCache.WarmLookupHit<Data>, hasMTP: Bool)?
-            for hasMTP in candidateMTPFlags {
-                if let match = warm.lookupWarmHit(exactName: "", history: history, rawHistory: rawHist,
-                                                  kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashPrefixMarker,
-                                                  allowExact: false),
-                   match.matchedTokens < history.count {
-                    if bestWarmHit == nil || match.matchedTokens > bestWarmHit!.hit.matchedTokens {
-                        bestWarmHit = (match, hasMTP)
+            for marker in candidateMarkers {
+                for hasMTP in candidateMTPFlags {
+                    if let match = warm.lookupWarmHit(exactName: "", history: history, rawHistory: rawHist,
+                                                      kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker,
+                                                      allowExact: false),
+                       match.matchedTokens < history.count {
+                        if bestWarmHit == nil || match.matchedTokens > bestWarmHit!.hit.matchedTokens {
+                            bestWarmHit = (match, hasMTP)
+                        }
                     }
                 }
             }
@@ -126,14 +136,16 @@ extension QWHyperStreamRuntime {
         guard prefixCacheSSDByteLimit > 0, let cacheDir else { return nil }
         Self.ssdWriteQueue.sync {}
         if allowExact {
-            for hasMTP in candidateMTPFlags {
-                let exactHash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
-                                                  dflashMarker: dflashPrefixMarker)
-                let exactName = String(format: "fn_entry_%016llx_%d.qwcache", exactHash, history.count)
-                let exactURL = cacheDir.appendingPathComponent(exactName)
-                if fm.fileExists(atPath: exactURL.path),
-                   let restored = try? readPrefixFile(url: exactURL, expectedTokens: history[...], hasMTP: hasMTP, isExact: true, nextTokenAfterPrefix: nil, gpuSec: &gpuSec) {
-                    return restored
+            for marker in candidateMarkers {
+                for hasMTP in candidateMTPFlags {
+                    let exactHash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
+                                                      dflashMarker: marker)
+                    let exactName = String(format: "fn_entry_%016llx_%d.qwcache", exactHash, history.count)
+                    let exactURL = cacheDir.appendingPathComponent(exactName)
+                    if fm.fileExists(atPath: exactURL.path),
+                       let restored = try? readPrefixFile(url: exactURL, expectedTokens: history[...], hasMTP: hasMTP, isExact: true, nextTokenAfterPrefix: nil, gpuSec: &gpuSec) {
+                        return restored
+                    }
                 }
             }
         }
@@ -156,15 +168,17 @@ extension QWHyperStreamRuntime {
         var bestHasMTP = primaryHasMTP
         outerLoop: for cand in candidates {
             let prefixSlice = history.prefix(cand.len)
-            for hasMTP in candidateMTPFlags {
-                let expectedHash = Self.fnPrefixHash(tokens: prefixSlice, kvMode: kvMode, hasMTP: hasMTP,
-                                                     dflashMarker: dflashPrefixMarker)
-                let expectedHex = String(format: "%016llx", expectedHash)
-                if cand.hex == expectedHex {
-                    bestLen = cand.len
-                    bestURL = cand.url
-                    bestHasMTP = hasMTP
-                    break outerLoop
+            for marker in candidateMarkers {
+                for hasMTP in candidateMTPFlags {
+                    let expectedHash = Self.fnPrefixHash(tokens: prefixSlice, kvMode: kvMode, hasMTP: hasMTP,
+                                                         dflashMarker: marker)
+                    let expectedHex = String(format: "%016llx", expectedHash)
+                    if cand.hex == expectedHex {
+                        bestLen = cand.len
+                        bestURL = cand.url
+                        bestHasMTP = hasMTP
+                        break outerLoop
+                    }
                 }
             }
         }
@@ -204,7 +218,7 @@ extension QWHyperStreamRuntime {
             } else {
                 _ = warm.storeWithSlotPinning(
                     name: url.lastPathComponent, blob: data, history: tokArray,
-                    kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashPrefixMarker, isSharedBase: false
+                    kvMode: kvMode, hasMTP: hasMTP, dflashMarker: activeDFlashPrefixMarker, isSharedBase: false
                 )
             }
         }
@@ -244,7 +258,7 @@ extension QWHyperStreamRuntime {
 
             let N = Int(hdr.tokenCount)
             let isCompactInPlace = (hdr.hasMTP & 2) != 0
-            let wantDFlash = (dflash != nil && dflashPrefixMarker != nil)
+            let wantDFlash = (isSingleStreamDFlashSlot && dflash != nil && dflashPrefixMarker != nil)
             let fileHasDFlash = (hdr.hasMTP & FNPrefixHeader.dflashBit) != 0
             guard hdr.magic == FNPrefixHeader.magic,
                   hdr.version == FNPrefixHeader.version,

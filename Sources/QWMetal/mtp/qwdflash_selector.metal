@@ -217,7 +217,7 @@ static inline float dflash_apply_softcap(float x, float cap) {
     return cap * tanh(clamp(x / cap, -15.0f, 15.0f));
 }
 
-// Greedy sequential pairwise CandidateSelector over BF16 codebooks [vocab, rank].
+// Greedy sequential pairwise CandidateSelector over BF16 codebooks [codebookVocab, rank].
 // Grid = (1, 1, 1), threadsPerThreadgroup = (256, 1, 1).
 kernel void qwg_dflash_selector_greedy(
         device const float* hiddenProj   [[buffer(0)]],
@@ -233,8 +233,10 @@ kernel void qwg_dflash_selector_greedy(
         constant float& softcap          [[buffer(10)]],
         constant uint& softcapMode       [[buffer(11)]],
         constant uint& rank              [[buffer(12)]],
+        constant uint& codebookVocab     [[buffer(13)]],
         uint ti [[thread_index_in_threadgroup]]) {
-    if (vocab == 0u) {
+    const uint candVocab = min(vocab, codebookVocab);
+    if (candVocab == 0u || codebookVocab == 0u) {
         if (ti == 0u) {
             for (uint pos = 0; pos < draftCount; ++pos) draftTokensOut[pos] = 0;
         }
@@ -248,7 +250,7 @@ kernel void qwg_dflash_selector_greedy(
     threadgroup float sSums[8];
     threadgroup int   sWinner;
 
-    int pred = (anchorToken >= 0 && anchorToken < int(vocab) && anchorToken != 0x7fffffff) ? anchorToken : 0;
+    int pred = (anchorToken >= 0 && anchorToken < int(codebookVocab) && anchorToken != 0x7fffffff) ? anchorToken : 0;
     const bool fastRank256 = (rank == 256u)
         && (((size_t)predBook & 15u) == 0u)
         && (((size_t)succBook & 15u) == 0u)
@@ -275,7 +277,7 @@ kernel void qwg_dflash_selector_greedy(
                 const uint k = simd_id + pass * 8u;
                 if (k < safeTopK) {
                     const int rawCand = candidates[pos * 16u + k];
-                    const bool validCand = (rawCand >= 0 && rawCand < int(vocab) && rawCand != 0x7fffffff);
+                    const bool validCand = (rawCand >= 0 && rawCand < int(candVocab) && rawCand != 0x7fffffff);
                     const int cand = validCand ? rawCand : 0;
                     const uint4 sb = *((device const uint4*)(succBook + (size_t)cand * 256u + r8));
                     const float4 s0 = float4(
@@ -333,7 +335,7 @@ kernel void qwg_dflash_selector_greedy(
 
         for (uint k = 0; k < safeTopK; ++k) {
             int rawCand = candidates[pos * 16u + k];
-            bool validCand = (rawCand >= 0 && rawCand < int(vocab) && rawCand != 0x7fffffff);
+            bool validCand = (rawCand >= 0 && rawCand < int(candVocab) && rawCand != 0x7fffffff);
             int cand = validCand ? rawCand : 0;
             float localSum = 0.0f;
             for (uint r = ti; r < rank; r += 256u) {

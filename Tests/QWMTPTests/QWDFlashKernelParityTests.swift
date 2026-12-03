@@ -756,6 +756,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
         enc.setBytes(&softcapF, length: 4, index: 10)
         enc.setBytes(&softcapModeU, length: 4, index: 11)
         enc.setBytes(&rankU, length: 4, index: 12)
+        enc.setBytes(&vocabU, length: 4, index: 13)
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.endEncoding()
         cb.commit()

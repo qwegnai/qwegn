@@ -115,6 +115,10 @@ extension QWServerConfigurationResolver {
                 sources["mtpBackend"] = "cli (--dflash-window)"
                 return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: resolvedDFlashDraftPackPath).backend
             }
+            if let p = cliDFlashDraftPack, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sources["mtpBackend"] = "cli (--dflash-draft-pack)"
+                return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: resolvedDFlashDraftPackPath).backend
+            }
             if let b = environment["QWG_MTP_BACKEND"], !b.isEmpty { sources["mtpBackend"] = "env"; return b }
             if !resolvedPack.isEmpty, let desc = targetDescriptor, desc.dsparkConfig != nil,
                QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil,
@@ -306,6 +310,10 @@ extension QWServerConfigurationResolver {
             }
             if let bs = cliDFlashBlockSize, (2...16).contains(bs) {
                 sources["speculativeDecodingEnabled"] = "cli (--dflash-window)"
+                return true
+            }
+            if let p = cliDFlashDraftPack, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sources["speculativeDecodingEnabled"] = "cli (--dflash-draft-pack)"
                 return true
             }
             if let b = cliMTPBackend, !b.isEmpty {
