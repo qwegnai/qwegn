@@ -353,8 +353,13 @@ public struct ChatCompletionRequest: Codable, Sendable {
         QWChatPolicyResolver.normalizeReasoningEffort(raw, fallback: fallback)
     }
 
-    public func effectiveReasoningEffort(defaultValue: String) -> String {
-        QWChatPolicyResolver.normalizeReasoningEffort(rawReasoningEffort, fallback: defaultValue)
+    public func effectiveReasoningEffort(
+        defaultValue: String,
+        supportedEfforts: Set<String>? = nil
+    ) -> String {
+        QWChatPolicyResolver.normalizeReasoningEffort(
+            rawReasoningEffort, fallback: defaultValue, supportedEfforts: supportedEfforts
+        )
     }
 
     public var hasExplicitThinkingSetting: Bool {

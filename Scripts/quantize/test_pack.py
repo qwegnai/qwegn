@@ -330,9 +330,13 @@ class PleOutOfCoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dtype F32"):
                 quantize_model(src, Path(temp) / "r1")
         with tempfile.TemporaryDirectory() as temp:
-            src = self._fake_checkpoint(temp, shape0=(3, 96))
-            with self.assertRaisesRegex(ValueError, r"\[rows, 160\]"):
+            src = self._fake_checkpoint(temp, shape0=(3, 100))
+            with self.assertRaisesRegex(ValueError, r"expected \[rows, k\*32\]"):
                 quantize_model(src, Path(temp) / "r2")
+        with tempfile.TemporaryDirectory() as temp:
+            src = self._fake_checkpoint(temp, shape0=(3, 96))
+            with self.assertRaisesRegex(ValueError, "disagree on row_bytes"):
+                quantize_model(src, Path(temp) / "r2b")
         with tempfile.TemporaryDirectory() as temp:
             src = self._fake_checkpoint(temp, shard_idx=(0, 2))
             with self.assertRaisesRegex(ValueError, "not 0..N-1"):

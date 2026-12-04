@@ -140,6 +140,7 @@ public final class QWGDNPrefill {
             threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
             pipeline: activeSolvePSO
         )
+        enc.memoryBarrier(scope: .buffers)
 
         let activeScanPSO: any MTLComputePipelineState
         if let kn = kernelName {
@@ -163,6 +164,7 @@ public final class QWGDNPrefill {
             threadsPerThreadgroup: MTLSize(width: scanThreadsPerThreadgroup, height: 1, depth: 1),
             pipeline: activeScanPSO
         )
+        enc.memoryBarrier(scope: .buffers)
 
         enc.setComputePipelineState(psoNorm)
         oScratch.bind(enc, index: 0)
@@ -212,6 +214,7 @@ public final class QWGDNPrefill {
             threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),
             pipeline: regPSO
         )
+        enc.memoryBarrier(scope: .buffers)
 
         enc.setComputePipelineState(psoNorm)
         oScratch.bind(enc, index: 0)

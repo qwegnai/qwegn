@@ -29,7 +29,7 @@ METAL_FUNC void qwg_gemv_f32_store4(device float* yRow, uint row0, uint N,
 }
 
 METAL_FUNC void qwg_gemv_am_fold4(float4 acc, uint row0, uint N, uint ep, float scale,
-                                  device float* yRow, thread uint& bh, thread uint& bl) {
+                                  bool writeY, device float* yRow, thread uint& bh, thread uint& bl) {
     bh = 0u;
     bl = 0u;
     if (row0 >= N) return;
@@ -38,7 +38,7 @@ METAL_FUNC void qwg_gemv_am_fold4(float4 acc, uint row0, uint N, uint ep, float 
         const uint row = row0 + r;
         if (row >= N) break;
         const float v = qwg_apply_v4_epi_f32(o[r], ep, scale);
-        yRow[row] = v;
+        if (writeY) yRow[row] = v;
         const uint hi = qw_sortable_f32_u32(v);
         const uint lo = ~row;
         if (r == 0u || hi > bh || (hi == bh && lo > bl)) { bh = hi; bl = lo; }
@@ -274,7 +274,8 @@ METAL_FUNC void qwg_gemv_f32_v4_body(typename Traits::WeightPtr w,
 template <typename Traits, uint MAX_M>
 METAL_FUNC void qwg_gemv_f32_v4_am_multi_impl(typename Traits::WeightPtr w, device const float* x,
                                               device float* y, device uint* keysHi, device uint* keysLo,
-                                              QWGemmF32V4Params p, uint ep, uint M, uint row0, uint slots,
+                                              QWGemmF32V4Params p, uint ep, uint M, bool writeY,
+                                              uint row0, uint slots,
                                               uint3 tg, uint tid, uint sg, uint lane,
                                               threadgroup uint* bHi, threadgroup uint* bLo,
                                               threadgroup typename Traits::TgLut& tgLut) {
@@ -290,7 +291,7 @@ METAL_FUNC void qwg_gemv_f32_v4_am_multi_impl(typename Traits::WeightPtr w, devi
         for (uint m = 0u; m < MAX_M; ++m) {
             if (m < M) {
                 uint bh, bl;
-                qwg_gemv_am_fold4(acc[m], row0, p.N, ep, p.scale, y + size_t(m) * p.N, bh, bl);
+                qwg_gemv_am_fold4(acc[m], row0, p.N, ep, p.scale, writeY, y + size_t(m) * p.N, bh, bl);
                 bHi[m * 4u + sg] = bh;
                 bLo[m * 4u + sg] = bl;
             }
@@ -321,16 +322,17 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint ep = p.epi & 0xFFu;
-    const uint M = p.epi >> 8u;
+    const uint M = (p.epi >> 8u) & 0xFFu;
+    const bool writeY = (p.epi & 0x10000u) == 0u;
     const uint row0 = (tg.x * 4u + sg) * 4u;
     const uint slots = (p.N + 15u) >> 4u;
     if (!QW_AQ_SINGLE_ROW) {
         if (M > 1u && M <= 4u) {
-            qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
             return;
         }
         if (M > 4u && M <= 8u) {
-            qwg_gemv_f32_v4_am_multi_impl<Traits, 8u>(w, x, y, keysHi, keysLo, p, ep, M, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            qwg_gemv_f32_v4_am_multi_impl<Traits, 8u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
             return;
         }
     }
@@ -339,7 +341,7 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
         : float4(0.0f);
     if (lane == 0u) {
         uint bh, bl;
-        qwg_gemv_am_fold4(acc, row0, p.N, ep, p.scale, y + size_t(tg.y) * p.N, bh, bl);
+        qwg_gemv_am_fold4(acc, row0, p.N, ep, p.scale, writeY, y + size_t(tg.y) * p.N, bh, bl);
         bHi[sg] = bh;
         bLo[sg] = bl;
     }
@@ -367,13 +369,15 @@ METAL_FUNC void qwg_gemv_f32_v4_am2_body(typename Traits::WeightPtr w,
         tgLut.load(tid, 128u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    const bool writeY = (N & 0x80000000u) == 0u;
+    const uint realN = N & 0x7FFFFFFFu;
     const uint row0 = (tg.x * 4u + sg) * 4u;
     float4 a0 = float4(0.0f), a1 = float4(0.0f);
-    if (row0 < N) Traits::template rows4_m2_f32<32u>(w, x, x + K, row0, N, K, lane, a0, a1, tgLut);
+    if (row0 < realN) Traits::template rows4_m2_f32<32u>(w, x, x + K, row0, realN, K, lane, a0, a1, tgLut);
     if (lane == 0u) {
         uint bh0, bl0, bh1, bl1;
-        qwg_gemv_am_fold4(a0, row0, N, 0u, 1.0f, y, bh0, bl0);
-        qwg_gemv_am_fold4(a1, row0, N, 0u, 1.0f, y + N, bh1, bl1);
+        qwg_gemv_am_fold4(a0, row0, realN, 0u, 1.0f, writeY, y, bh0, bl0);
+        qwg_gemv_am_fold4(a1, row0, realN, 0u, 1.0f, writeY, y + realN, bh1, bl1);
         bHi0[sg] = bh0; bLo0[sg] = bl0;
         bHi1[sg] = bh1; bLo1[sg] = bl1;
     }
@@ -382,7 +386,7 @@ METAL_FUNC void qwg_gemv_f32_v4_am2_body(typename Traits::WeightPtr w,
         uint bh0, bl0, bh1, bl1;
         qwg_gemv_am_reduce4(bHi0, bLo0, 0u, bh0, bl0);
         qwg_gemv_am_reduce4(bHi1, bLo1, 0u, bh1, bl1);
-        const uint slots = (N + 15u) >> 4u;
+        const uint slots = (realN + 15u) >> 4u;
         keysHi[tg.x] = bh0; keysLo[tg.x] = bl0;
         keysHi[slots + tg.x] = bh1; keysLo[slots + tg.x] = bl1;
     }

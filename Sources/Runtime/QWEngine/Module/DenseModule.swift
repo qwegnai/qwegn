@@ -74,7 +74,7 @@ public final class DenseModule: QWInferenceModule, QWInferenceEngine, @unchecked
         let usesLatentOrCompressed = plan.usesAnyMLA
             || plan.layers.contains { $0.attention == .hcaCompressed }
         let isHyperStreamPlan = plan.modelCapabilities.contains(.ple)
-            || (plan.modelCapabilities.contains(.hyperConnections) && plan.modelCapabilities.contains(.qsaIndexer))
+            || plan.modelCapabilities.contains(.hyperConnections)
         if !usesLatentOrCompressed {
             try QWEngineDriver.validateServing(
                 headDim: plan.headDim,

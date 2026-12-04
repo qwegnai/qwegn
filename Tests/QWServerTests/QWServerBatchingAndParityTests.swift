@@ -78,7 +78,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         return backend
     }
 
-    private func makeByteTokenizerAndTemplate() throws -> (QWTokenizer, QWChatTemplate) {
+    private func makeByteTokenizerAndTemplate(specialToolEnvelope: Bool = false) throws -> (QWTokenizer, QWChatTemplate) {
         var vocab: [String: Int] = [:]
         for b in 0..<256 {
             vocab[String(format: "<0x%02X>", b)] = b
@@ -91,8 +91,8 @@ final class QWServerBatchingAndParityTests: XCTestCase {
                 ["id": 257, "content": "<|im_end|>", "special": true],
                 ["id": 258, "content": "<think>", "special": false],
                 ["id": 259, "content": "</think>", "special": false],
-                ["id": 260, "content": "<tool_call>", "special": false],
-                ["id": 261, "content": "</tool_call>", "special": false]
+                ["id": 260, "content": "<tool_call>", "special": specialToolEnvelope],
+                ["id": 261, "content": "</tool_call>", "special": specialToolEnvelope]
             ]
         ]
         let tok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: tokObj))
@@ -488,5 +488,51 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let msgObj = try XCTUnwrap(startObj["message"] as? [String: Any])
         let msgUsage = try XCTUnwrap(msgObj["usage"] as? [String: Any])
         XCTAssertGreaterThan((msgUsage["input_tokens"] as? Int) ?? 0, 0)
+    }
+
+    func testSpecialToolEnvelopeTokensPreservedWhenToolsActive() async throws {
+        let (tok, tpl) = try makeByteTokenizerAndTemplate(specialToolEnvelope: true)
+        let config = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/Qwen4-35B-A3B.qwp", modelName: "test-model", maxContext: 4096, kvMode: .f16,
+            host: "127.0.0.1", port: 0
+        )
+        let openId = try XCTUnwrap(tok.tokenId(for: "<tool_call>"))
+        let closeId = try XCTUnwrap(tok.tokenId(for: "</tool_call>"))
+        let bodyIds = try tok.encode("<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>", addSpecialTokens: false)
+        let generatedIds = [openId] + bodyIds + [closeId]
+        let backend = makeParityBackend(config: config) { _ in generatedIds }
+        let actor = QWEngineLifecycleActor(
+            config: config,
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl) }
+        )
+
+        let toolReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {
+          "messages":[{"role":"user","content":"weather in tokyo"}],
+          "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],
+          "enable_thinking":false
+        }
+        """.utf8))
+        let toolRes = try await withTimeout(seconds: 5.0) {
+            try await actor.handleChatCompletion(request: toolReq)
+        }
+        XCTAssertTrue(toolRes.content.contains("<tool_call>"))
+        XCTAssertTrue(toolRes.content.contains("</tool_call>"))
+        let parsed = QWToolCallParser.parse(text: toolRes.content, tools: toolReq.tools)
+        XCTAssertEqual(parsed.finishReason, "tool_calls")
+        XCTAssertEqual(parsed.toolCalls?.count, 1)
+        XCTAssertEqual(parsed.toolCalls?.first?.function.name, "get_weather")
+        XCTAssertEqual(parsed.toolCalls?.first?.function.arguments, #"{"city":"Tokyo"}"#)
+
+        let plainReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {"messages":[{"role":"user","content":"plain"}],"enable_thinking":false}
+        """.utf8))
+        let plainRes = try await withTimeout(seconds: 5.0) {
+            try await actor.handleChatCompletion(request: plainReq)
+        }
+        XCTAssertFalse(plainRes.content.contains("<tool_call>"))
+        XCTAssertFalse(plainRes.content.contains("</tool_call>"))
+        XCTAssertNil(QWToolCallParser.parse(text: plainRes.content, tools: plainReq.tools).toolCalls)
     }
 }

@@ -1,4 +1,4 @@
-// QWHyperStreamRuntime.swift — High-level GPU inference engine for Qwen3.8-Flash-Next (48 layers, MoE + GDN + QSA + PLE).
+// QWHyperStreamRuntime.swift — High-level GPU inference engine for HyperStream architectures (MoE + GDN + QSA/attention + HC + PLE).
 // Integrates FNGPUDecodeStack, FNGPUPrefillStack, and FNGPUHead for CLI (`qwg run`/`repl`) and HTTP server (`qwg serve`).
 
 import Foundation
@@ -231,7 +231,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.hal = hal
         let useDFlash = FNGPUDFlash.isDFlashName(mtpBackend) && mtpDrafts > 0
         let perTokBytes = FNGPUDFlash.adjustedPerTokenKVBytes(
-            resolvedKVMode.perTokenBytes, usesDFlash: useDFlash, descriptor: desc)
+            resolvedKVMode.perTokenBytes(descriptor: desc), usesDFlash: useDFlash, descriptor: desc)
         let dflashFootprint = FNGPUDFlash.estimateFootprint(
             targetDescriptor: desc, targetPackPath: expanded,
             dflashPackPath: dflashDraftPackPath, isDFlash: useDFlash)
@@ -317,8 +317,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             headRotated: !useStandardBasis,
             isEnabled: useDFlash
         )
-        let useQSAClusterEarly = lsaConfig.mode == .qsaCluster
-            || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens)
+        let supportsEmeansCluster = (desc.indexerHeadDim ?? 0) == 128 && (desc.indexerHeads ?? 0) == 4
+        let useQSAClusterEarly = supportsEmeansCluster && (lsaConfig.mode == .qsaCluster
+            || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens))
         let plannedSpecs = QWRuntimeDoorPlanner.planHyperStream(
             geometry: modelGeometry,
             halCaps: hal.caps,
@@ -337,15 +338,16 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let tWeights0 = ContinuousClock.now
 
         let H = desc.hidden
-        let C = desc.hcCount ?? 4
+        guard let C = desc.hcCount, C > 1, let lowrank = desc.hcLowrank, lowrank > 0 else {
+            throw FNGPUError.notHQ4("hyper_connections geometry missing")
+        }
         let W = C * H
-        let lowrank = desc.hcLowrank ?? 320
         self.hidden = H
         self.hc = C
         self.width = W
         self.vocab = desc.vocab
 
-        let prefix = "model.language_model."
+        let prefix = loader.prefix
         defer { FNGPULoader.releaseRepackStageBuffer() }
         let hasHiBitDense = self.pack?.tensors.values.contains(where: { $0.shape.count == 2 && $0.hqBits > 4 }) ?? false
         let weightsArenaBytes = (self.pack != nil)
@@ -512,8 +514,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             self.dflashHeadStorage = nil
         }
         // Native flat QSA wins <= 262K; above 262K, auto mode engages e-means-4096 coarse clustering.
-        let useQSACluster = lsaConfig.mode == .qsaCluster
-            || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens)
+        let useQSACluster = supportsEmeansCluster && (lsaConfig.mode == .qsaCluster
+            || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens))
         if useQSACluster, let attnM = sharedAttn {
             var allStates: [(FNGPUAttnDecodeState, FNGPUAttnDecodeState?)] = []
             for (slotIdx, rec) in records.enumerated() {
@@ -605,7 +607,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 history: [Int64(promptTokens[0])],
                 sampler: QWSampler(config: sampling),
                 useSpec: false,
-                collectLogprobs: false,
+                collectLogprobs: true,
                 topLogprobsCount: max(0, min(20, topLogprobsCount)),
                 usePrefixCache: false
             )

@@ -30,8 +30,10 @@ public enum QWModelCapabilities {
         if descriptor.vocab <= 393_216 && descriptor.hidden > 0 {
             caps.insert(.dflash)
         }
-        if !usesMultiStreamHC {
+        if descriptor.yarnRopeConfig != nil || !usesMultiStreamHC {
             caps.insert(.ropeYaRN)
+        }
+        if !usesMultiStreamHC {
             caps.insert(.mtpAdaptive)
         }
         if !usesMultiStreamHC && !descriptor.linearAttentionLayers.isEmpty {

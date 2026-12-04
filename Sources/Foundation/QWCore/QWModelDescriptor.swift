@@ -16,6 +16,8 @@ public struct QWModelDescriptor: Sendable, Hashable {
         case qwen38Dense = "qwen3.8-27b"          // control adapter
         case qwen38MoE = "qwen3.8-moe"
         case qwen38FlashNext = "qwen3.8-flash-next"
+        case qwen4Dense = "qwen4-dense"
+        case qwen4MoE = "qwen4-moe"
         case senseNovaLoop = "sensenova_loop"
         case glm5Next = "glm5_next"
         case ernie55MoE = "ernie5_5_moe"
@@ -206,6 +208,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let ngramVocabSizeBase: Int?
     public let makeNgramVocabDivisibleBy: Int?
     public let splitNgramParts: Int?
+    public let ngramSeed: Int?
 
     // MTP head
     public let mtpLayers: Int
@@ -334,7 +337,9 @@ public struct QWModelDescriptor: Sendable, Hashable {
                 gatedNormConfig: GatedNormConfig? = nil,
                 gdnGatingConfig: GDNGatingConfig? = nil,
                 finalLogitSoftcapping: Float? = nil,
-                v2DigestHeadDim: Int? = nil) {
+                v2DigestHeadDim: Int? = nil,
+                ngramSeed: Int? = nil) {
+        self.ngramSeed = ngramSeed
         self.family = family; self.modelType = modelType
         self.role = role ?? (capabilities.contains(.vision) ? .multimodalConditionalLM : .causalLM)
         self.shortConvConfig = shortConvConfig
@@ -417,7 +422,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
         self.hasQKVBias = hasQKVBias
         self.hasAttnOutputBias = hasAttnOutputBias
         let defaultPlusOne = QWModelFamilyRegistry.shared.spec(forModelType: modelType)?.usesPlusOneRMSNorm
-            ?? [.qwen38Dense, .qwen38MoE, .senseNovaLoop].contains(family)
+            ?? [.qwen38Dense, .qwen38MoE, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
         self.usesPlusOneRMSNorm = usesPlusOneRMSNorm ?? defaultPlusOne
         self.quantization = quantization; self.hasMropeSection = hasMropeSection
         self.tieWordEmbeddings = tieWordEmbeddings; self.normTopKProb = normTopKProb
@@ -577,7 +582,8 @@ public struct QWModelDescriptor: Sendable, Hashable {
             useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
-            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim
+            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
+            ngramSeed: ngramSeed
         )
     }
 

@@ -18,7 +18,7 @@ import QWToken
 struct Qwg: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "qwg",
-        abstract: "QWEngine — native Swift+Metal inference for Qwen3.8-27B and Qwen3.8-Flash-Next.",
+        abstract: "QWEngine — native Swift+Metal inference for Apple Silicon.",
         version: QWVersion.current,
         subcommands: [Init.self, Inspect.self, Plan.self, Quantize.self, LsaConvert.self, Index.self, Pull.self, Run.self, Repl.self, Bench.self, Decide.self, Calibrate.self, Mcp.self, Serve.self, Telemetry.self, FanHelper.self, Update.self])
 }
@@ -231,12 +231,13 @@ struct Run: ParsableCommand {
             : effectiveUserPrompt
         msgs.append(.object([("role", .string("user")), ("content", .string(formattedUserPrompt))]))
 
-        let effectiveEffort = ChatCompletionRequest.normalizeReasoningEffort(knobs.reasoningEffort, fallback: "xhigh")
-
         var tplOpts = QWChatTemplateOptions()
         tplOpts.addGenerationPrompt = true
         tplOpts.enableThinking = .bool(isThinking)
         if isThinking {
+            let effectiveEffort = runtimeAssets.chatTemplate.resolveReasoningEffort(
+                knobs.reasoningEffort, fallback: "xhigh"
+            )
             tplOpts.reasoningEffort = .string(effectiveEffort)
         }
         let wire = try runtimeAssets.chatTemplate.render(messages: msgs, options: tplOpts)

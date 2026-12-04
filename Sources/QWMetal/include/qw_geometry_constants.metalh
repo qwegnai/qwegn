@@ -50,6 +50,8 @@ constant uint  QW_FC_KV_LORA_RANK [[function_constant(226)]];
 constant bool  QW_FC_INDEX_KPOOL  [[function_constant(227)]];
 constant bool  QW_FC_MHC_ADDITIVE_EPS [[function_constant(230)]];
 constant float QW_FC_MHC_HC_EPS   [[function_constant(231)]];
+constant uint  QW_FC_INDEX_HEADS  [[function_constant(239)]];
+constant uint  QW_FC_INDEX_HEAD_DIM [[function_constant(240)]];
 
 constant uint  QW_HIDDEN       = QW_FC_HIDDEN;
 constant uint  QW_VOCAB        = QW_FC_VOCAB;
@@ -87,3 +89,5 @@ constant float QW_SWIGLU_LIMIT = QW_FC_SWIGLU_LIMIT;
 constant float QW_ROUTED_SCALE = QW_FC_ROUTED_SCALE;
 constant uint  QW_KV_LORA_RANK = QW_FC_KV_LORA_RANK;
 constant bool  QW_INDEX_KPOOL  = QW_FC_INDEX_KPOOL;
+constant uint  QW_INDEX_HEADS  = is_function_constant_defined(QW_FC_INDEX_HEADS) ? QW_FC_INDEX_HEADS : 4u;
+constant uint  QW_INDEX_HEAD_DIM = is_function_constant_defined(QW_FC_INDEX_HEAD_DIM) ? QW_FC_INDEX_HEAD_DIM : 128u;

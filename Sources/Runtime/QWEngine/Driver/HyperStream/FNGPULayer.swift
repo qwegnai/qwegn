@@ -384,13 +384,15 @@ public enum FNGPULayerPasses {
                                          lsaClusters: c.lsaClusters)
             barrier(enc)
         }
+        let useNaxAttnOut = hal.caps.supportsSimdgroupMMA && T >= 64
+            && a.oProj.n % 64 == 0 && a.oProj.k % 64 == 0 && a.oProj.k <= s.width
         try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: hal, q: s.q32, k: c.k, v: c.v, gate: s.gateF32, list: s.list,
                                               out: s.attnOut32, rows: T, heads: NH, kvHeads: NKV, pos0: pos,
                                               kvMode: c.kvMode, kMeta: c.kMeta, vMeta: c.vMeta,
-                                              out16: T >= 64 ? s.naxX16 : nil)
+                                              out16: useNaxAttnOut ? s.naxX16 : nil)
         barrier(enc)
         try denseProj(enc, hal: hal, s: s, weight: a.oProj, x: s.attnOut32, y: out, rows: T,
-                      x16Precast: T >= 64 ? s.naxX16 : nil)
+                      x16Precast: useNaxAttnOut ? s.naxX16 : nil)
         barrier(enc)
     }
 

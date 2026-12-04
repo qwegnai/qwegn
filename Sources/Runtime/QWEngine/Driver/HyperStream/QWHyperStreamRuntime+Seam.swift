@@ -9,6 +9,7 @@ import QWHead
 import QWQuant
 import QWAttn
 import QWHyperPLE
+import QWMTP
 
 extension QWHyperStreamRuntime {
     /// Prefill arena budget: ~1.45 MB per prefill row plus tiled QSA score scratch.
@@ -232,6 +233,14 @@ extension QWHyperStreamRuntime {
         session.recentGeneratedTokens.removeAll(keepingCapacity: true)
         session.seenTokens.removeAll(keepingCapacity: true)
         session.seenTokenList.removeAll(keepingCapacity: true)
+        let activeScale = max(0.35, min(1.5, Double(layerRecords.count * hidden) / Double(48 * 2560)))
+        if activeScale < 0.85 {
+            session.chainPolicy = QWAdaptiveDraftPolicy(
+                mode: .autoregressiveChain,
+                initialPassMs: 0.88,
+                initialRowMs: [0, 7.8, 10.0, 13.0, 15.7, 18.4, 21.1, 23.8, 26.5]
+            )
+        }
     }
 
     /// Flushes a deferred prefix cache save after the first token has been emitted to the caller.
@@ -413,11 +422,16 @@ extension QWHyperStreamRuntime {
         session.history.append(Int64(token))
         if residentKVHistory.count == prevCount { residentKVHistory.append(Int64(token)) }
         highWaterPos = max(highWaterPos, session.history.count)
+        let skipGreedyLogits = session.sampler.config.isGreedy && session.constraint == nil
+            && session.sampler.config.repetitionPenalty == 1.0 && !session.collectLogprobs
+            && ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] == nil
+            && ProcessInfo.processInfo.environment["QW_TRACE_ACTIVATIONS"] == nil
         let stepT0 = Date()
         let r = try decodeStack.forwardToken(history: session.history, embedTable: embedTable,
                                               head: head, readStream: false,
                                               dflash: activeDFlash, dflashSlot: dflashSlot,
-                                              preContextUpdate: preContextUpdate)
+                                              preContextUpdate: preContextUpdate,
+                                              skipGreedyLogits: skipGreedyLogits)
         if activeDFlash != nil {
             session.dflashCacheOffset = session.history.count
         }

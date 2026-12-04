@@ -17,7 +17,7 @@ final class FNMetalSparseAttnTests: XCTestCase {
     func testSparseGatedAttnPrefillRows() throws { try check(4, 0) }
     func testSparseGatedAttnPrefillDeep() throws { try check(8, 300) }
     func testSparseGatedAttnKVModesParity() throws {
-        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "Sparse NAX attention requires Metal 4 tensor hardware")
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA, "Sparse attention KV modes parity requires Apple Silicon GPU")
         try checkKVMode(.f16, rows: 8, maxRelErr: 2e-3)
         try checkKVMode(.q8, rows: 8, maxRelErr: 1.5e-2)
         try checkKVMode(.q4, rows: 8, maxRelErr: 8e-2)
@@ -90,8 +90,8 @@ final class FNMetalSparseAttnTests: XCTestCase {
         XCTAssertLessThan(rel, maxRelErr, "KV mode \(mode) rel err \(rel) exceeded \(maxRelErr)")
     }
     func testQSASelectLongContextParity() throws {
-        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable,
-                          "32 KiB-TG / multi-TG atomic QSA/LSA selector requires Metal 4 hardware")
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA,
+                          "QSA/LSA selector test requires Apple Silicon GPU")
         // ~470 positive scores against a 512 budget: the threshold lands on the zero-score ties.
         try checkQSASelect(rows: 2, pos0: 4000)
         try checkQSASelect(rows: 16, pos0: 8000)

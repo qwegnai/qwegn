@@ -289,7 +289,7 @@ struct Repl: ParsableCommand {
             tplOpts.enableThinking = .bool(turnShouldThink)
             tplOpts.reasoning = .bool(turnShouldThink)
             if turnShouldThink {
-                let templateEffort = ChatCompletionRequest.normalizeReasoningEffort(
+                let templateEffort = runtimeAssets.chatTemplate.resolveReasoningEffort(
                     slashSession.currentReasoningEffort, fallback: "xhigh"
                 )
                 tplOpts.reasoningEffort = .string(templateEffort)

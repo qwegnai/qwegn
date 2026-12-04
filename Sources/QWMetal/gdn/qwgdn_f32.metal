@@ -29,7 +29,8 @@ kernel void qwg_gdn_conv_prep_f32(device const float* x        [[buffer(0)]],   
                                   device float*       stD      [[buffer(15)]],  // [3][10240]
                                   uint tg [[threadgroup_position_in_grid]],
                                   uint d  [[thread_position_in_threadgroup]]) {
-    constexpr uint DK = 128u, KH = 16u, VH = 48u, CONV = 10240u, KEYDIM = 2048u;
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint CONV = QW_GDN_QKV_CH, KEYDIM = KH * DK;
     const uint T = tPacked & 0xFFu;
     const uint p0 = (tPacked >> 8u) & 7u;
     const bool hasRing = (tPacked & 0x8000u) != 0u;
@@ -103,16 +104,18 @@ kernel void qwg_gdn_recurrent_f32(
         uint3 tg                   [[threadgroup_position_in_grid]],
         uint  tid                  [[thread_index_in_threadgroup]],
         uint3 tptg3                [[threads_per_threadgroup]]) {
-    const uint h = tg.x;                 // v-head 0..47
-    const uint c = tid & 127u;           // v-column (32 consecutive per SG)
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint VPK = QW_GDN_V_PER_QK, KEYDIM = KH * DK;
+    const uint h = tg.x;                 // v-head 0..VH-1
+    const uint c = tid & (DK - 1u);      // v-column (32 consecutive per SG)
     const uint kch = tid >> 7u;          // k-chunk 0..7
     const uint kChunks = max(1u, tptg3.x >> 7u);
-    const uint i = h / 3u;               // KEY head it shares
+    const uint i = h / VPK;              // KEY head it shares
     const float beta = betas[h];
     const float eg = exp(glog[h]);
-    device float* S = state + (uint64_t)h * 16384u;          // S[k][c] at k*128+c
-    device const float* qrow = y + (uint64_t)i * 128u;
-    device const float* krow = y + 2048u + (uint64_t)i * 128u;
+    device float* S = state + (uint64_t)h * (DK * DK);       // S[k][c] at k*DK+c
+    device const float* qrow = y + (uint64_t)i * DK;
+    device const float* krow = y + KEYDIM + (uint64_t)i * DK;
     threadgroup float2 red[1024];
     threadgroup float rho_shared;
     threadgroup float redNorm[4];
@@ -167,7 +170,7 @@ kernel void qwg_gdn_recurrent_f32(
     }
     const float kv = kv_u.x;
     const float u  = kv_u.y;
-    const float delta = (float(y[4096u + (uint64_t)h * 128u + c]) - kv) * beta;
+    const float delta = (float(y[2u * KEYDIM + (uint64_t)h * DK + c]) - kv) * beta;
 
     const float o = u + rho_shared * delta;
     if (kch == 0u) {
@@ -197,10 +200,12 @@ kernel void qwg_gdn_recurrent_f32(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (kch == 0u) {
-        const uint idx = h * 128u + c;
+        const uint idx = h * DK + c;
         const float total = redNorm[0] + redNorm[1] + redNorm[2] + redNorm[3];
-        const float rms = rsqrt(total * (1.0f / 128.0f) + QW_RMS_EPS);
-        const float gate = 1.0f / (1.0f + exp(-z[idx]));
+        const float rms = rsqrt(total * (1.0f / float(DK)) + QW_RMS_EPS);
+        const float zv = z[idx];
+        const float sig = 1.0f / (1.0f + exp(-zv));
+        const float gate = QW_GDN_NORM_SIGMOID ? sig : (zv * sig);
         float x = o * rms * nw[c] * gate;
         const uint lane = c & 31u;
         x = qwg_fwht32_lane_f32(x, lane);
@@ -226,7 +231,8 @@ kernel void qwg_gdn_conv_prep_seq_f32(device const float* x       [[buffer(0)]],
                                       constant uint&      baStride [[buffer(13)]],
                                       uint2 tg [[threadgroup_position_in_grid]],
                                       uint  d  [[thread_index_in_threadgroup]]) {
-    constexpr uint DK = 128u, KH = 16u, VH = 48u, CONV = 10240u, KEYDIM = 2048u;
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint CONV = QW_GDN_QKV_CH, KEYDIM = KH * DK;
     threadgroup float qPart[4], kPart[4];
     const uint hIdx = tg.x, t = tg.y;
     device float* yT = y + (uint64_t)t * CONV;
@@ -406,7 +412,9 @@ kernel void qwg_gdn_norm_sigmoid_f32(
     const float total = redNorm[0] + redNorm[1] + redNorm[2] + redNorm[3];
     const float rms = rsqrt(total * (1.0f / 128.0f) + QW_RMS_EPS);
     const float zn = z[(uint64_t)t * ZSTRIDE + (uint64_t)h * VD + c];
-    float x = o * rms * float(nw[c]) * (1.0f / (1.0f + exp(-zn)));
+    const float sig = 1.0f / (1.0f + exp(-zn));
+    const float gate = QW_GDN_NORM_SIGMOID ? sig : (zn * sig);
+    float x = o * rms * float(nw[c]) * gate;
     const uint lane = tid & 31u;
     x = qwg_fwht32_lane_f32(x, lane);
     const float rotVal = x;
@@ -436,16 +444,18 @@ kernel void qwg_gdn_recurrent_rows_f32(
         uint3 tg                      [[threadgroup_position_in_grid]],
         uint  tid                     [[thread_index_in_threadgroup]],
         uint3 tptg3                   [[threads_per_threadgroup]]) {
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint VPK = QW_GDN_V_PER_QK, KEYDIM = KH * DK, VALDIM = VH * DK, CONV = QW_GDN_QKV_CH;
     const uint R = rPacked & 0xFFu;
     const uint sp0 = (rPacked >> 8u) & 7u;
     const bool hasRing = (rPacked & 0x8000u) != 0u;
-    const uint h = tg.x;                 // v-head 0..47
-    const uint c = tid & 127u;           // v-column
+    const uint h = tg.x;                 // v-head 0..VH-1
+    const uint c = tid & (DK - 1u);      // v-column
     const uint kch = tid >> 7u;          // k-chunk 0..7
     const uint kChunks = max(1u, tptg3.x >> 7u);
-    const uint i = h / 3u;               // KEY head it shares
+    const uint i = h / VPK;              // KEY head it shares
     const uint k0 = kch * QW_GDN_F32_KC;
-    const uint64_t hOff = (uint64_t)h * 16384u;
+    const uint64_t hOff = (uint64_t)h * (DK * DK);
     device float* S0 = state + hOff;
     device float* S1 = stateRow0 + hOff;
     device float* S2 = stateRow1 + hOff;
@@ -464,11 +474,11 @@ kernel void qwg_gdn_recurrent_rows_f32(
     device const float* SPrev = S0;
 
     for (uint t = 0u; t < R; ++t) {
-        device const float* yT = y + (uint64_t)t * 10240u;
-        device const float* qrow = yT + (uint64_t)i * 128u;
-        device const float* krow = yT + 2048u + (uint64_t)i * 128u;
-        const float beta = betas[t * 48u + h];
-        const float eg = exp(glog[t * 48u + h]);
+        device const float* yT = y + (uint64_t)t * CONV;
+        device const float* qrow = yT + (uint64_t)i * DK;
+        device const float* krow = yT + KEYDIM + (uint64_t)i * DK;
+        const float beta = betas[t * VH + h];
+        const float eg = exp(glog[t * VH + h]);
 
         if (tid < 32u) {
             device const float4* k4 = (device const float4*)krow;
@@ -518,7 +528,7 @@ kernel void qwg_gdn_recurrent_rows_f32(
         }
         const float kv = kv_u.x;
         const float u  = kv_u.y;
-        const float delta = (float(yT[4096u + (uint64_t)h * 128u + c]) - kv) * beta;
+        const float delta = (float(yT[2u * KEYDIM + (uint64_t)h * DK + c]) - kv) * beta;
 
         const float o = u + rho_shared * delta;
         if (kch == 0u) {
@@ -529,7 +539,7 @@ kernel void qwg_gdn_recurrent_rows_f32(
         }
 
         device float* SOut = hasRing
-            ? (stateRow1 + (uint64_t)((sp0 + t + 1u) & 7u) * (48u * 16384u) + hOff)
+            ? (stateRow1 + (uint64_t)((sp0 + t + 1u) & 7u) * ((uint64_t)VH * DK * DK) + hOff)
             : SOuts[t & 3u];
         if (kChunks == 8u) {
             #pragma unroll
@@ -552,14 +562,16 @@ kernel void qwg_gdn_recurrent_rows_f32(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (kch == 0u) {
-            const uint idx = h * 128u + c;
+            const uint idx = h * DK + c;
             const float total = redNorm[0] + redNorm[1] + redNorm[2] + redNorm[3];
-            const float rms = rsqrt(total * (1.0f / 128.0f) + QW_RMS_EPS);
-            const float gate = 1.0f / (1.0f + exp(-z[t * zStride + idx]));
+            const float rms = rsqrt(total * (1.0f / float(DK)) + QW_RMS_EPS);
+            const float zv = z[t * zStride + idx];
+            const float sig = 1.0f / (1.0f + exp(-zv));
+            const float gate = QW_GDN_NORM_SIGMOID ? sig : (zv * sig);
             float x = o * rms * nw[c] * gate;
             const uint lane = c & 31u;
             x = qwg_fwht32_lane_f32(x, lane);
-            out[t * 6144u + idx] = x;
+            out[t * VALDIM + idx] = x;
         }
         if (t + 1u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
     }

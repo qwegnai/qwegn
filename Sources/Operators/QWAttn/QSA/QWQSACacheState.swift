@@ -10,6 +10,7 @@ import QWRope
 public enum QWQSAError: Error, Equatable, CustomStringConvertible {
     case selectionLimitExceeded(positions: Int, limit: Int)
     case kvModeNotImplemented(String)
+    case unsupportedGeometry(String)
 
     public var description: String {
         switch self {
@@ -17,6 +18,8 @@ public enum QWQSAError: Error, Equatable, CustomStringConvertible {
             return "QWQSAError selectionLimitExceeded: positions=\(positions) limit=\(limit)"
         case .kvModeNotImplemented(let mode):
             return "QWQSAError kvModeNotImplemented: \(mode)"
+        case .unsupportedGeometry(let detail):
+            return "QWQSAError unsupportedGeometry: \(detail)"
         }
     }
 }
@@ -118,6 +121,22 @@ public enum QWQSAKVStorageMode: String, Sendable {
         case .q4:  return 11_752
         }
     }
+
+    /// Config-sourced bytes per token for QSA + KV caches across all full-attention & MTP layers.
+    public func perTokenBytes(descriptor d: QWModelDescriptor) -> Int {
+        let qsaBase = max(1, d.numLayers - d.linearAttentionLayers.count)
+        let qsaLayers = qsaBase + max(1, d.mtpLayers)
+        let kvPerLayer: Int = switch self {
+        case .f32: 2 * d.kvHeads * d.headDim * 4
+        case .f16: 2 * d.kvHeads * d.headDim * 2
+        case .q8:  2 * d.kvHeads * d.headDim + 2 * d.kvHeads * 2
+        case .q4:  d.kvHeads * d.headDim + 2 * d.kvHeads * max(1, (d.headDim + 127) / 128) * 4
+        }
+        let idxDim = d.indexerHeadDim ?? 0
+        let compress = max(1, d.indexerCompressRatio ?? 4)
+        let idxPerLayer = idxDim > 0 ? (idxDim * 2 + (idxDim * 2) / compress) : 0
+        return qsaLayers * (kvPerLayer + idxPerLayer) + d.rotaryDims * 8
+    }
 }
 
 public typealias FNKVStorageMode = QWQSAKVStorageMode
@@ -200,9 +219,6 @@ public final class QWQSACacheState: @unchecked Sendable {
         func kvF16(_ sub: QWSubAllocator, _ n: Int) throws -> QWTensorValue {
             try sub.allocate(QWTensorShape([max(1, n)], .f16))
         }
-        func up32(_ t: QWTensorValue, _ vals: [Float]) {
-            arena.write(t, from: vals)
-        }
         let kvElems = capacity * a.kvHeads * a.headDim
         switch kvMode {
         case .f32:
@@ -233,14 +249,23 @@ public final class QWQSACacheState: @unchecked Sendable {
         if let sr = sharedRope {
             cos = sr.cos; sin = sr.sin; bcos = sr.bcos; bsin = sr.bsin
         } else {
-            cos = try f32(capacity * a.rotaryDim)
-            sin = try f32(capacity * a.rotaryDim)
-            bcos = try f32(blocks * a.rotaryDim)
-            bsin = try f32(blocks * a.rotaryDim)
-            let (c, s) = a.rope.tables(count: capacity, stride: 1)
-            up32(cos, c); up32(sin, s)
-            let (bc, bs) = a.rope.tables(count: blocks, stride: a.compress)
-            up32(bcos, bc); up32(bsin, bs)
+            let cosT = try f32(capacity * a.rotaryDim)
+            let sinT = try f32(capacity * a.rotaryDim)
+            let bcosT = try f32(blocks * a.rotaryDim)
+            let bsinT = try f32(blocks * a.rotaryDim)
+            withExtendedLifetime(arena) {
+                a.rope.writeTables(
+                    count: capacity, stride: 1,
+                    cosDst: arena.cpuPointer(of: cosT).assumingMemoryBound(to: Float.self),
+                    sinDst: arena.cpuPointer(of: sinT).assumingMemoryBound(to: Float.self)
+                )
+                a.rope.writeTables(
+                    count: blocks, stride: a.compress,
+                    cosDst: arena.cpuPointer(of: bcosT).assumingMemoryBound(to: Float.self),
+                    sinDst: arena.cpuPointer(of: bsinT).assumingMemoryBound(to: Float.self)
+                )
+            }
+            cos = cosT; sin = sinT; bcos = bcosT; bsin = bsinT
         }
         rot32 = try f32(hidden)
         src = try f32(a.bankRows)

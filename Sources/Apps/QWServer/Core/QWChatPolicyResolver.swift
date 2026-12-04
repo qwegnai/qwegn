@@ -162,7 +162,42 @@ public enum QWChatPolicyResolver {
         return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr))", "override", true)
     }
 
-    public static func normalizeReasoningEffort(_ raw: String?, fallback: String = "xhigh") -> String {
+    public static func normalizeReasoningEffort(
+        _ raw: String?,
+        fallback: String = "xhigh",
+        supportedEfforts: Set<String>? = nil
+    ) -> String {
+        if let allowed = supportedEfforts {
+            let activeAllowed = allowed.filter { $0 != "off" && $0 != "none" }
+            if !activeAllowed.isEmpty {
+                func pick(_ candidate: String?) -> String? {
+                    guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                          !trimmed.isEmpty else {
+                        return nil
+                    }
+                    if activeAllowed.contains(trimmed) { return trimmed }
+                    let preferences: [String]
+                    switch trimmed {
+                    case "xhigh", "max", "maximum", "deep":
+                        preferences = ["xhigh", "high", "medium", "low"]
+                    case "high":
+                        preferences = ["high", "xhigh", "medium", "low"]
+                    case "medium", "mid", "med", "normal", "auto", "default":
+                        preferences = ["medium", "high", "low", "xhigh"]
+                    case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "false", "disabled", "disable":
+                        preferences = ["low", "medium", "high", "xhigh"]
+                    default:
+                        preferences = []
+                    }
+                    return preferences.first(where: { activeAllowed.contains($0) })
+                }
+                return pick(raw)
+                    ?? pick(fallback)
+                    ?? ["xhigh", "high", "medium", "low"].first(where: { activeAllowed.contains($0) })
+                    ?? activeAllowed.sorted().first
+                    ?? "xhigh"
+            }
+        }
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty else {
             if fallback.lowercased() == raw?.lowercased() {

@@ -198,11 +198,11 @@ extension QWModelDescriptor {
             var hybrid_mla_v_head_dim: Int? = nil
             var use_fast_hadamard: Bool? = nil
             var mqa_split_kv_b_proj: Bool? = nil
-            let linear_key_head_dim: Int?
-            let linear_num_key_heads: Int?
-            let linear_num_value_heads: Int?
-            let linear_value_head_dim: Int?
-            let linear_conv_kernel_dim: Int?
+            var linear_key_head_dim: Int? = nil
+            var linear_num_key_heads: Int? = nil
+            var linear_num_value_heads: Int? = nil
+            var linear_value_head_dim: Int? = nil
+            var linear_conv_kernel_dim: Int? = nil
             var linear_attention_type: String? = nil
             var linear_gating_type: String? = nil
             var linear_sigmoid_gate_scale: Float? = nil
@@ -215,13 +215,13 @@ extension QWModelDescriptor {
             var kda_lower_bound: Float? = nil
             var linear_silu: Bool? = nil
             var linear_attn_config: RawLinearAttnConfig? = nil
-            let num_experts: Int?
+            var num_experts: Int? = nil
             var n_routed_experts: Int? = nil
-            let num_experts_per_tok: Int?
-            let moe_intermediate_size: Int?
+            var num_experts_per_tok: Int? = nil
+            var moe_intermediate_size: Int? = nil
             var moe_latent_size: Int? = nil
             var latent_moe_use_norm: Bool? = nil
-            let shared_expert_intermediate_size: Int?
+            var shared_expert_intermediate_size: Int? = nil
             var moe_shared_expert_intermediate_size: Int? = nil
             var n_shared_experts: Int? = nil
             var num_shared_experts: Int? = nil
@@ -251,35 +251,38 @@ extension QWModelDescriptor {
             var hidden_act: String? = nil
             var activation_situ_beta: Float? = nil
             var activation_situ_linear_beta: Float? = nil
-            let indexer_budget: Int?
+            var indexer_budget: Int? = nil
             var index_topk: Int? = nil
-            let indexer_compress_ratio: Int?
+            var indexer_compress_ratio: Int? = nil
             var index_kpool: Int? = nil
-            let indexer_head_dim: Int?
+            var indexer_head_dim: Int? = nil
             var index_head_dim: Int? = nil
-            let indexer_kv_heads: Int?
-            let indexer_n_heads: Int?
+            var indexer_kv_heads: Int? = nil
+            var indexer_n_heads: Int? = nil
             var index_n_heads: Int? = nil
             var index_kpool_compress: Bool? = nil
             var index_kpool_always_select_tail: Bool? = nil
             var index_share_for_mtp_iteration: Bool? = nil
             var indexer_rope_interleave: Bool? = nil
-            let hc_count: Int?
-            let hc_lowrank: Int?
+            var hc_count: Int? = nil
+            var hc_lowrank: Int? = nil
             var enable_hyper_connections: Bool? = nil
             var num_residual_streams: Int? = nil
             var mhc_sinkhorn_iterations: Int? = nil
             var hc_mult: Int? = nil
             var hc_sinkhorn_iters: Int? = nil
             var hc_eps: Float? = nil
-            let ple_layer_ids: [Int]?
-            let ple_embed_dim: Int?
-            let ple_conv_kernel_size: Int?
-            let ngram_size: Int?
-            let heads_per_ngram: Int?
-            let ngram_vocab_size_base: Int?
-            let make_ngram_vocab_size_divisible_by: Int?
-            let split_ngram_parts: Int?
+            var ple_layer_ids: [Int]? = nil
+            var ple_embed_dim: Int? = nil
+            var ple_conv_kernel_size: Int? = nil
+            var ngram_size: Int? = nil
+            var heads_per_ngram: Int? = nil
+            var ngram_vocab_size_base: Int? = nil
+            var make_ngram_vocab_size_divisible_by: Int? = nil
+            var split_ngram_parts: Int? = nil
+            var enable_qwen4_ple: Bool? = nil
+            var enable_qwen4_qsa: Bool? = nil
+            var seed: Int? = nil
             let mtp_num_hidden_layers: Int?
             var num_nextn_predict_layers: Int? = nil
             var mtp_num_layers: Int? = nil
@@ -299,7 +302,7 @@ extension QWModelDescriptor {
             var multimax: String? = nil
             var tie_word_embeddings: Bool? = nil
             var eos_token_id: JSONIntOrList? = nil
-            let intermediate_size: Int?           // dense models / first_k_dense_replace
+            var intermediate_size: Int? = nil           // dense models / first_k_dense_replace
             var quantization: QWQuantizationSpec? = nil
             var quantization_config: QWQuantizationSpec? = nil
             var loop_settings: RawLoopSettings? = nil

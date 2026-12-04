@@ -27,9 +27,10 @@ inline void qwg_attn_prep_impl(device const float* src,
                                threadgroup float*  sMax,
                                threadgroup float*  staged,
                                uint tg, uint d) {
-    constexpr uint D = 256u;
-    constexpr uint ROT = 64u;
-    constexpr uint HALF = ROT / 2u;
+    const uint D = QW_HEAD_DIM;
+    const uint DI = QW_INDEX_HEAD_DIM;
+    const uint ROT = QW_ROPE_DIMS;
+    const uint HALF = ROT / 2u;
     const uint perTok = nh + 2u * nkv + nh;
     const uint t = tg / perTok;
     const uint r = tg - t * perTok;
@@ -39,8 +40,10 @@ inline void qwg_attn_prep_impl(device const float* src,
     const uint sg = d >> 5u, lane = d & 31u;
     if (role == 2u) {
         const float v = src[rowBase + vOff + h * D + d];
-        if (ikOff > 0u && h == 0u && d < 128u) {
-            idxK[(size_t)t * 128u + d] = half(src[rowBase + ikOff + d]);
+        if (ikOff > 0u && h == 0u) {
+            for (uint kd = d; kd < DI; kd += D) {
+                idxK[(size_t)t * DI + kd] = half(src[rowBase + ikOff + kd]);
+            }
         }
         const size_t seg = (size_t)t * nkv + h;
         if constexpr (KV_MODE == 0u) {
@@ -52,7 +55,7 @@ inline void qwg_attn_prep_impl(device const float* src,
             if (lane == 0u) partial[sg] = sm;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float mx = 0.0f;
-            for (uint i = 0u; i < 8u; i++) mx = fmax(mx, partial[i]);
+            for (uint i = 0u; i < (D >> 5u); i++) mx = fmax(mx, partial[i]);
             const half sc16 = half(fmax(mx / 127.0f, 6.103515625e-5f));
             const float inv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
             ((device char*)vOut)[seg * D + d] = (char)(int)clamp(round(v * inv), -127.0f, 127.0f);
@@ -92,8 +95,8 @@ inline void qwg_attn_prep_impl(device const float* src,
     const float ss = simd_sum(x * x);
     if (lane == 0u) partial[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float total = partial[0] + partial[1] + partial[2] + partial[3]
-                      + partial[4] + partial[5] + partial[6] + partial[7];
+    float total = 0.0f;
+    for (uint i = 0u; i < (D >> 5u); i++) total += partial[i];
     const float inv = rsqrt(total / float(D) + QW_RMS_EPS);
     staged[d] = x * inv * (1.0f + w[d]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -116,7 +119,7 @@ inline void qwg_attn_prep_impl(device const float* src,
         if (lane == 0u) partial[sg] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float mx = 0.0f;
-        for (uint i = 0u; i < 8u; i++) mx = fmax(mx, partial[i]);
+        for (uint i = 0u; i < (D >> 5u); i++) mx = fmax(mx, partial[i]);
         const half sc16 = half(fmax(mx / 127.0f, 6.103515625e-5f));
         const float qinv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
         ((device char*)kOut)[seg * D + d] = (char)(int)clamp(round(o * qinv), -127.0f, 127.0f);

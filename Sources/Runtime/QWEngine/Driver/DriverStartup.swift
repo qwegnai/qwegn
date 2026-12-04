@@ -140,6 +140,13 @@ extension QWEngineDriver {
             }
         }
         let isHyperStream = ((targetDescriptor?.hcCount ?? 0) > 1) || resolvedPackIsHyperStream
+        if !isHyperStream, let td = targetDescriptor,
+           (!td.pleModuleIndices.isEmpty
+            || (td.indexerHeads != nil && td.mlaConfig == nil && td.blockSparseGQAConfig == nil)) {
+            throw QWEngineDriverError.unsupportedModel(
+                "\(td.modelType): QSA/HyperPLE requires hc_count > 1 (HyperStream runtime)"
+            )
+        }
         let isInkling2: Bool = {
             if let td = targetDescriptor, case .recurrentLoop(_, let ink) = td.executionTopology, ink != nil {
                 return true

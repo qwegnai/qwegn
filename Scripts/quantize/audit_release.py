@@ -158,8 +158,10 @@ def audit_release(release: Path, checkpoint: Path | None = None,
         ver = loc.get("version")
         if ver not in (1, 2):
             raise ValueError(f"L5: unsupported location version {ver!r}")
-        if loc.get("row_bytes") != NGRAM_ROW_BYTES:
-            raise ValueError(f"L5: row_bytes {loc.get('row_bytes')} != 320")
+        loc_row_bytes = loc.get("row_bytes")
+        if not isinstance(loc_row_bytes, int) or loc_row_bytes <= 0 or loc_row_bytes % 2 != 0 or (loc_row_bytes // 2) % 32 != 0:
+            raise ValueError(f"L5: invalid row_bytes {loc_row_bytes!r}")
+        exp_dim = loc_row_bytes // 2
         shards = loc.get("shards", [])
         if not shards:
             raise ValueError("L5: empty shards[]")
@@ -169,9 +171,9 @@ def audit_release(release: Path, checkpoint: Path | None = None,
         src_dir = Path(checkpoint) if checkpoint else Path(prov.get("source", ""))
         for s in shards:
             shape = s.get("shape")
-            if (s.get("dtype") != "BF16" or s.get("row_bytes") != NGRAM_ROW_BYTES
+            if (s.get("dtype") != "BF16" or s.get("row_bytes") != loc_row_bytes
                     or not isinstance(shape, list) or len(shape) != 2
-                    or shape[1] != 160 or shape[0] <= 0):
+                    or shape[1] != exp_dim or shape[0] <= 0):
                 raise ValueError(f"L5: malformed shard descriptor {s}")
             if s.get("first_row") != cum:
                 raise ValueError(
@@ -181,7 +183,7 @@ def audit_release(release: Path, checkpoint: Path | None = None,
                 sf = src_dir / s["file"]
                 if not sf.is_file():
                     raise ValueError(f"L5: missing checkpoint shard {sf}")
-                need_end = s["base_off"] + shape[0] * NGRAM_ROW_BYTES
+                need_end = s["base_off"] + shape[0] * loc_row_bytes
                 if sf.stat().st_size < need_end:
                     raise ValueError(f"L5: {sf.name} truncated (< {need_end})")
         if cum != loc.get("total_rows"):

@@ -2,7 +2,7 @@
 
 > Normative specification for `QWModelDescriptor`, `QWModelRole`, `QWModelFamilyRegistry`, config-sourced geometry, and digest versioning (`Sources/Foundation/QWCore/`).
 
-## 1. Zero-Overload 19-Family Contract
+## 1. Zero-Overload 21-Family Contract
 Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an explicit `QWModelDescriptor.Family` case; no family case may be overloaded onto another architecture's traits or kernels. Unknown `model_type` strings throw `QWModelDescriptorError.unsupportedModelType`.
 
 | `QWModelDescriptor.Family` | `model_type` keys in `builtinSpecs` | Role / Key Architectural Traits |
@@ -10,6 +10,8 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 | `.qwen38Dense` | `qwen3_5`, `qwen3_5_text` | `defaultAttnOutputGate: true`, `+1` RMSNorm, Qwen chat template IDs |
 | `.qwen38MoE` | `qwen3_5_moe`, `qwen3_5_moe_text` | Sparse MoE + attention output gate, `+1` RMSNorm |
 | `.qwen38FlashNext` | `qwen4_exp`, `qwen4_exp_text` | Hybrid QSA + GDN + HyperPLE (`maxSpeculativeDrafts: 3`, sigmoid expert gate) |
+| `.qwen4Dense` | `qwen4`, `qwen4_text` | Hybrid GDN (`output_gate_type`) + QSA (`16h×256d` default, optional disable) + HC + dense SwiGLU (`+1` RMSNorm) |
+| `.qwen4MoE` | `qwen4_moe`, `qwen4_moe_text` | Hybrid GDN (`output_gate_type`) + QSA (`4h×128/256d`) + HC + softmax MoE + optional HyperPLE (`+1` RMSNorm) |
 | `.senseNovaLoop` | `sensenova_loop`, `sensenova_loop_text` | Looped middle blocks (`LoopSettings`) + `MHCConfig` Sinkhorn mixing |
 | `.glm5Next` | `glm5_next`, `glm5_next_text` | Hybrid NoPE MLA (`HCAConfig`/`HybridMLAConfig`) + KDA, standard RMSNorm, sigmoid gate |
 | `.ernie55MoE` | `ernie5_5_moe`, `ernie5_5_moe_text` | Latent-MoE + HCA/MLA-DSA hybrid, standard RMSNorm, sigmoid gate |

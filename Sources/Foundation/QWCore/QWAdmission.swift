@@ -149,6 +149,21 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         let mtpBlock = d.qProjOut * d.hidden + 2 * d.kvHeads * d.headDim * d.hidden
             + d.qHeads * d.headDim * d.hidden + mlpPerLayerElems + 2 * d.hidden * d.hidden
         t += hq4(d.mtpLayers * mtpBlock)
+        if let hc = d.hcCount, hc > 1 {
+            let lowrank = d.hcLowrank ?? 320
+            t += hq4(2 * d.numLayers * 2 * hc * d.hidden * lowrank)
+            if let ixH = d.indexerHeads, let ixD = d.indexerHeadDim {
+                t += hq4(attnLayers.count * (ixH * ixD + ixD) * d.hidden)
+            }
+            if !d.pleModuleIndices.isEmpty,
+               let ngramBase = d.ngramVocabSizeBase, ngramBase > 0,
+               let pleDim = d.pleEmbedDim, pleDim > 0 {
+                let tableCount = max(1, (d.ngramSize ?? 3) - 1) * max(1, d.headsPerNgram ?? 8)
+                let subDim = max(32, pleDim / tableCount)
+                let rowBytes = max(1, (subDim / 32) * 18)
+                t += ngramBase * tableCount * rowBytes
+            }
+        }
         return t
     }
 
@@ -354,7 +369,19 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                 ? attnLayers * contextTokens * ((d.kvLoraRank ?? 512) + (d.qkRopeHeadDim ?? 64))
                 : 2 * effectiveGQAKeyTokens(descriptor: d, contextTokens: contextTokens, prefillChunk: prefillChunk)
                     * d.kvHeads * d.headDim
-            kv = kvDtype.kvBytes(elements: kvElems)
+            var totalKV = kvDtype.kvBytes(elements: kvElems)
+            if d.mlaConfig == nil && d.hybridMLAConfig == nil && !d.mlaUseNoPE,
+               let ixDim = d.indexerHeadDim, ixDim > 0 {
+                let comp = max(1, d.indexerCompressRatio ?? 4)
+                let pooledTokens = (contextTokens + comp - 1) / comp
+                let qsaAttnLayers = attnLayers + ((d.hcCount ?? 1) > 1 ? d.mtpLayers : 0)
+                totalKV += qsaAttnLayers * (contextTokens + pooledTokens) * ixDim * 2
+                if (d.hcCount ?? 1) > 1 && d.mtpLayers > 0 {
+                    let mtpElems = 2 * d.mtpLayers * contextTokens * d.kvHeads * d.headDim
+                    totalKV += kvDtype.kvBytes(elements: mtpElems)
+                }
+            }
+            kv = totalKV
         }
         let gdnLayers = execPlan.filter { d.isLinearAttention($0) }.count
         let rec = d.gdnVHeads * d.gdnHeadDim * d.gdnHeadDim

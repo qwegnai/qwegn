@@ -17,11 +17,19 @@ public enum QWQSAEncoders {
                                        src: QWTensorValue, iqNorm: QWTensorValue, cos: QWTensorValue,
                                        sin: QWTensorValue, idxQ: QWTensorValue, idxK: QWTensorValue,
                                        rows: Int, rowStride: Int, iqOff: Int, ikOff: Int) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_index_prep"))
+        let idxH = hal.geometry.indexerHeads > 0 ? hal.geometry.indexerHeads : 4
+        let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
+        let prepPso = try hal.pipeline("qwg_index_prep")
+        guard idxD > 0 && idxD <= 256 && idxD % 32 == 0 && idxH * idxD <= 4096
+                && idxD <= prepPso.effectiveMaxThreadsPerThreadgroup(simulatedMax: hal.caps.threadsPerTG) else {
+            throw QWQSAError.unsupportedGeometry("index_prep idxH=\(idxH) idxD=\(idxD) exceeds kernel limits")
+        }
+        enc.setComputePipelineState(prepPso)
         enc.bindTensors(src, iqNorm, cos, sin, idxQ, idxK, startIndex: 0)
         enc.setUInt32s(rows, rowStride, iqOff, ikOff, startIndex: 6)
-        enc.dispatchThreadgroups(MTLSize(width: rows * 5, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: rows * (idxH + 1), height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: idxD, height: 1, depth: 1),
+                                        pipeline: prepPso, simulatedMax: hal.caps.threadsPerTG)
     }
 
     /// Pooled block keys: mean of `compress` raw keys, RMSNorm, RoPE at the block start. One TG per block.
@@ -29,11 +37,18 @@ public enum QWQSAEncoders {
                                        idxK: QWTensorValue, ikNorm: QWTensorValue, bcos: QWTensorValue,
                                        bsin: QWTensorValue, pooled: QWTensorValue,
                                        blocks: Int, compress: Int) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_index_pool"))
+        let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
+        let poolPso = try hal.pipeline("qwg_index_pool")
+        guard idxD > 0 && idxD <= 256 && idxD % 32 == 0
+                && idxD <= poolPso.effectiveMaxThreadsPerThreadgroup(simulatedMax: hal.caps.threadsPerTG) else {
+            throw QWQSAError.unsupportedGeometry("index_pool idxD=\(idxD) unsupported")
+        }
+        enc.setComputePipelineState(poolPso)
         enc.bindTensors(idxK, ikNorm, bcos, bsin, pooled, startIndex: 0)
         enc.setUInt32s(compress, startIndex: 5)
-        enc.dispatchThreadgroups(MTLSize(width: blocks, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: blocks, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: idxD, height: 1, depth: 1),
+                                        pipeline: poolPso, simulatedMax: hal.caps.threadsPerTG)
     }
 
     /// Dynamic Ward clustering over newly completed 512-token (128-pooled-block) superblocks.
@@ -85,7 +100,11 @@ public enum QWQSAEncoders {
                                        rows: Int, blockTopK: Int, pos0: Int = 0,
                                        scores: QWTensorValue,
                                        lsaClusters: QWQSACacheState.LSAClusterState? = nil) throws {
-        if let clusters = lsaClusters, let cScratch = clusters.emeansScratch {
+        let idxH = hal.geometry.indexerHeads > 0 ? hal.geometry.indexerHeads : 4
+        let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
+        let idxRowElems = idxH * idxD
+        let canCluster = idxH == 4 && idxD == 128
+        if canCluster, let clusters = lsaClusters, let cScratch = clusters.emeansScratch {
             let probe = max(544, blockTopK + 32)
             let bg = QWCoarsePoolIndex.batchGeometry(
                 pos0: pos0, units: rows, budgetBlocks: blockTopK,
@@ -173,13 +192,13 @@ public enum QWQSAEncoders {
         guard tileRows >= 1 && maxBlocks <= totalScoreElems else {
             throw QWQSAError.selectionLimitExceeded(positions: pos0 + rows, limit: totalScoreElems * 4)
         }
-        if let clusters = lsaClusters, !clusters.isEmeans, (pos0 + rows) / 512 > 0 {
+        if canCluster, let clusters = lsaClusters, !clusters.isEmeans, (pos0 + rows) / 512 > 0 {
             let lsaPso = try hal.pipeline("qwg_lsa_qsa_select")
             var r0 = 0
             while r0 < rows {
                 let subRows = min(tileRows, rows - r0)
                 let subPos0 = pos0 + r0
-                let qSlice = idxQ.slice(byteOffset: r0 * 4 * 128 * 4, count: subRows * 4 * 128, dtype: .f32)
+                let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
                 let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
                 enc.setComputePipelineState(lsaPso)
                 enc.bindTensors(
@@ -195,45 +214,57 @@ public enum QWQSAEncoders {
             }
             return
         }
-        let useMatScores = QWQSAEnvironmentToggles.qsaMatEnabled && tileRows >= 16
-        let useTiledScores = tileRows >= 8
-        let scoreMatPso = useMatScores ? try hal.pipeline("qwg_qsa_scores_mat") : nil
-        let scorePso = try hal.pipeline(useTiledScores ? "qwg_qsa_scores_tiled" : "qwg_qsa_scores")
+        let useMatCandidate = QWQSAEnvironmentToggles.qsaMatEnabled && tileRows >= 16
+        let useTiledScores = tileRows >= 8 && idxRowElems <= 512
+        let bn = idxD > 128 ? 32 : 64
+        let rawMatPso = useMatCandidate ? try hal.pipeline("qwg_qsa_scores_mat") : nil
+        let matFitsTG = rawMatPso.map { $0.effectiveMaxThreadsPerThreadgroup(simulatedMax: hal.caps.threadsPerTG) >= 256 } ?? false
+        let scoreMatPso = matFitsTG ? rawMatPso : nil
+        let rawScoresPso = try hal.pipeline("qwg_qsa_scores")
+        let tiledPso = useTiledScores ? try hal.pipeline("qwg_qsa_scores_tiled") : nil
         let radixPso = try hal.pipeline("qwg_qsa_topk_radix")
+        let simMax = hal.caps.threadsPerTG
         var r0 = 0
         while r0 < rows {
             let subRows = min(tileRows, rows - r0)
             let subPos0 = pos0 + r0
             let subMaxBlocks = max(1, (subPos0 + subRows) / 4)
             let subNumChunks = max(1, (subMaxBlocks + 255) / 256)
-            let qSlice = idxQ.slice(byteOffset: r0 * 4 * 128 * 4, count: subRows * 4 * 128, dtype: .f32)
+            let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
             let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
             if let scoreMatPso, subRows >= 16 {
                 enc.setComputePipelineState(scoreMatPso)
                 enc.bindTensors(qSlice, pooled, scores, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: (subMaxBlocks + 63) / 64, height: (subRows + 15) / 16, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            } else if useTiledScores && subRows >= 8 {
-                enc.setComputePipelineState(scorePso)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: (subMaxBlocks + bn - 1) / bn, height: (subRows + 15) / 16, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: scoreMatPso, simulatedMax: simMax)
+            } else if let tiledPso, subRows >= 8 {
+                enc.setComputePipelineState(tiledPso)
                 enc.bindTensors(qSlice, pooled, scores, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
-                enc.dispatchThreadgroups(MTLSize(width: subNumChunks, height: (subRows + 7) / 8, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: subNumChunks, height: (subRows + 7) / 8, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: tiledPso, simulatedMax: simMax)
             } else {
-                enc.setComputePipelineState(try hal.pipeline("qwg_qsa_scores"))
+                enc.setComputePipelineState(rawScoresPso)
                 enc.bindTensors(qSlice, pooled, scores, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
-                enc.dispatchThreadgroups(MTLSize(width: subNumChunks, height: subRows, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: subNumChunks, height: subRows, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: rawScoresPso, simulatedMax: simMax)
             }
             enc.memoryBarrier(scope: .buffers)
             enc.setComputePipelineState(radixPso)
             enc.bindTensors(scores, listSlice, startIndex: 0)
             enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 2)
-            enc.dispatchThreadgroups(MTLSize(width: subRows, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: subRows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: radixPso, simulatedMax: simMax)
             if r0 + subRows < rows {
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -250,16 +281,20 @@ public enum QWQSAEncoders {
                                          idxK: QWTensorValue? = nil, ikOff: Int = 0,
                                          kvMode: FNKVStorageMode = .f32,
                                          kMeta: QWTensorValue? = nil, vMeta: QWTensorValue? = nil) throws {
+        let d = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
+        guard d == 256 else {
+            throw QWQSAError.unsupportedGeometry("attn_prep headDim=\(d) unsupported (expected 256)")
+        }
         enc.setComputePipelineState(try hal.pipeline(kvMode.prepKernelName))
         enc.bindTensors(src, qNorm, kNorm, cos, sin, q, k, v, gate, startIndex: 0)
-        enc.setUInt32s(rows, heads, kvHeads, rowStride, heads * 512, heads * 512 + kvHeads * 256, startIndex: 9)
+        enc.setUInt32s(rows, heads, kvHeads, rowStride, heads * 2 * d, heads * 2 * d + kvHeads * d, startIndex: 9)
         (idxK ?? v).bind(enc, index: 15)
         enc.setUInt32s(idxK != nil ? ikOff : 0, startIndex: 16)
         (kMeta ?? k).bind(enc, index: 17)
         (vMeta ?? v).bind(enc, index: 18)
         let perTok = heads + 2 * kvHeads + heads
         enc.dispatchThreadgroups(MTLSize(width: rows * perTok, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: min(256, d), height: 1, depth: 1))
     }
 
     /// Computes wave-aligned Split-K split count for QSA NAX decode (`rows <= 8`).
@@ -304,7 +339,8 @@ public enum QWQSAEncoders {
         if useSplitK, let partO = splitPartO, let partML = splitPartML {
             let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
                 rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: hal.caps.gpuCores)))
-            let minPartOElems = rows * heads * resolvedSplits * 256
+            let d = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
+            let minPartOElems = rows * heads * resolvedSplits * d
             let minPartMLElems = rows * heads * resolvedSplits * 2
             if partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
                 if hal.caps.isMetal4TensorCapable {

@@ -21,7 +21,10 @@ public enum QWGDNF32 {
         enc.setUInt32s(tPacked, xStride, baStride, startIndex: 11)
         (ringBase ?? stC ?? stOut).bind(enc, index: 14)
         (stD ?? stIn).bind(enc, index: 15)
-        enc.dispatchCheckedThreadgroups(MTLSize(width: 64, height: 1, depth: 1),
+        let kHeads = hal.geometry.gdnQKHeads
+        let vHeads = hal.geometry.gdnVHeads
+        let totalTG = (kHeads + vHeads) > 0 ? (kHeads + vHeads) : 64
+        enc.dispatchCheckedThreadgroups(MTLSize(width: totalTG, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                                         pipeline: psoConv)
     }
@@ -51,7 +54,10 @@ public enum QWGDNF32 {
         enc.setComputePipelineState(psoConvSeq)
         enc.bindTensors(x, w, stIn, stOut, b, a, aLog, dtBias, y, glog, beta, startIndex: 0)
         enc.setUInt32s(rows, xStride, stride, startIndex: 11)
-        enc.dispatchCheckedThreadgroups(MTLSize(width: 64, height: rows, depth: 1),
+        let kHeads = hal.geometry.gdnQKHeads
+        let vHeads = hal.geometry.gdnVHeads
+        let totalTG = (kHeads + vHeads) > 0 ? (kHeads + vHeads) : 64
+        enc.dispatchCheckedThreadgroups(MTLSize(width: totalTG, height: rows, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                                         pipeline: psoConvSeq)
     }
@@ -65,7 +71,8 @@ public enum QWGDNF32 {
         let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
         enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
-        enc.dispatchCheckedThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
+        let vHeads = hal.geometry.gdnVHeads > 0 ? hal.geometry.gdnVHeads : 48
+        enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
                                         pipeline: pso)
     }
@@ -105,7 +112,8 @@ public enum QWGDNF32 {
             finalOut.bind(enc, index: 10)
             finalOut.bind(enc, index: 11)
         }
-        enc.dispatchCheckedThreadgroups(MTLSize(width: 48, height: 1, depth: 1),
+        let vHeads = hal.geometry.gdnVHeads > 0 ? hal.geometry.gdnVHeads : 48
+        enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
                                         pipeline: pso)
     }

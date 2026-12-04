@@ -20,8 +20,8 @@ final class FNMetalGDNF32Tests: XCTestCase {
     }
 
     func testF32GDNKernelsMatchFp16Originals() throws {
-        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable,
-                          "1024-thread GDN recurrent kernel requires bare-metal Apple Silicon GPU")
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA,
+                          "GDN f32 kernel test requires Apple Silicon GPU")
         let T = 2, C = 10240, VH = 48, D = 128
         let arena = try QWArena(hal: Self.hal, weights: 64 << 20, activations: 512 << 20, kv: 0, gdnStates: 0)
         // The context prewarms the doors it is given; this test wants

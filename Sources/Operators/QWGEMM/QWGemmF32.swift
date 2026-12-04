@@ -209,7 +209,8 @@ extension QWGemm {
     public static func encodeHQ4F32V4Argmax(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                             x: QWTensorValue, y: QWTensorValue,
                                             keysHi: QWTensorValue, keysLo: QWTensorValue,
-                                            rows: Int = 1, epi: UInt32 = 0, scale: Float = 1) throws {
+                                            rows: Int = 1, epi: UInt32 = 0, scale: Float = 1,
+                                            writeLogits: Bool = true) throws {
         let slots = blockArgmaxSlots(weight.n)
         precondition(keysHi.shape.elementCount >= rows * slots && keysLo.shape.elementCount >= rows * slots,
                      "v4 argmax key buffers need \(rows * slots) slots")
@@ -227,7 +228,8 @@ extension QWGemm {
             }
             enc.setComputePipelineState(try hal.pipeline(name))
             enc.bindTensors(weight.blocks, x, keysHi, keysLo, startIndex: 0)
-            enc.setUInt32s(weight.n, weight.k, startIndex: 4)
+            let nPacked = writeLogits ? weight.n : (weight.n | 0x8000_0000)
+            enc.setUInt32s(nPacked, weight.k, startIndex: 4)
             y.bind(enc, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -245,6 +247,7 @@ extension QWGemm {
             name = aqName
         }
         enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: rows == 1))
+        let logitSkipBit = writeLogits ? 0 : 0x10000
         if rows > 8 {
             weight.blocks.bind(enc, index: 0)
             enc.setPod(scale, index: 6)
@@ -252,7 +255,7 @@ extension QWGemm {
             while r0 < rows {
                 let r = min(8, rows - r0)
                 let fuse = r > 1
-                let packedEpi = fuse ? (Int(epi) | (r << 8)) : Int(epi)
+                let packedEpi = (fuse ? (Int(epi) | (r << 8)) : Int(epi)) | logitSkipBit
                 x.slice(byteOffset: r0 * weight.k * 4, count: r * weight.k, dtype: .f32).bind(enc, index: 1)
                 y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32).bind(enc, index: 2)
                 keysHi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysHi.shape.dtype).bind(enc, index: 7)
@@ -268,7 +271,7 @@ extension QWGemm {
         keysHi.bind(enc, index: 7)   // the kernel's key slots sit past the scalar constants (3-6)
         keysLo.bind(enc, index: 8)
         let fuseRows = rows > 1 && rows <= 8
-        let packedEpi = fuseRows ? (Int(epi) | (rows << 8)) : Int(epi)
+        let packedEpi = (fuseRows ? (Int(epi) | (rows << 8)) : Int(epi)) | logitSkipBit
         enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
         enc.setPod(scale, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: slots, height: fuseRows ? 1 : rows, depth: 1),

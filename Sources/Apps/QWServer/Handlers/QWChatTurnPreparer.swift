@@ -190,8 +190,13 @@ public enum QWChatTurnPreparer {
         tplOpts.addGenerationPrompt = true
         tplOpts.enableThinking = .bool(shouldThink)
         tplOpts.reasoning = .bool(shouldThink)
-        let effort = request.effectiveReasoningEffort(defaultValue: config.reasoningEffort)
-        tplOpts.reasoningEffort = .string(effort)
+        if shouldThink {
+            let effort = request.effectiveReasoningEffort(
+                defaultValue: config.reasoningEffort,
+                supportedEfforts: chatTemplate.supportedReasoningEfforts
+            )
+            tplOpts.reasoningEffort = .string(effort)
+        }
         if hasActiveTools, let tools = request.tools {
             tplOpts.tools = .array(tools)
         }

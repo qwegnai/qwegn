@@ -59,7 +59,10 @@ public final class FNGPUMTP: @unchecked Sendable {
         self.ctx = ctx
         self.embedTable = embedTable
         let d = loader.descriptor
-        let H = d.hidden, C = d.hcCount ?? 4, W = C * H, lowrank = d.hcLowrank ?? 320
+        guard let C = d.hcCount, C > 1, let lowrank = d.hcLowrank, lowrank > 0 else {
+            throw FNGPUError.notHQ4("mtp hyper_connections geometry missing")
+        }
+        let H = d.hidden, W = C * H
         self.hidden = H; self.hc = C; self.width = W; self.eps = d.rmsEps
 
         preNormEmb = try FNGPULoader.f32Buffer(arena, try loader.tensor("mtp.pre_fc_norm_embedding.weight"))
@@ -197,18 +200,20 @@ public final class FNGPUMTP: @unchecked Sendable {
                                        attnState: st, pos: pos, inInject: inInj, deferOutInject: true)
         }
         guard projectRows > 0 else { return }
+        let writeDraftLogits = stochasticDraft != nil
         if usedTailScratch {
             let tailInj = (base: scratch1.h2, src: scratch1.moeOut, scale: scratch1.injB)
-            try mtpHead.encode(enc, hal: hal, stream: scratch1.pleGVN, inInject: tailInj, rows: 1)
+            try mtpHead.encode(enc, hal: hal, stream: scratch1.pleGVN, inInject: tailInj, rows: 1,
+                               writeLogits: writeDraftLogits)
         } else if let draft = draftTokens, T >= 2 && T <= 8 {
             let tailInj = (base: s.h2, src: s.moeOut, scale: s.injB)
             try mtpHead.encode(enc, hal: hal, stream: streamOut, inInject: tailInj, rows: 1,
                                selectRowFrom: (verified: tokens, draft: draft, totalRows: T),
-                               stochasticDraft: stochasticDraft)
+                               stochasticDraft: stochasticDraft, writeLogits: writeDraftLogits)
         } else if projectRows == T {
             let tailInj = (base: s.h2, src: s.moeOut, scale: s.injB)
             try mtpHead.encode(enc, hal: hal, stream: streamOut, inInject: tailInj, rows: T,
-                               stochasticDraft: stochasticDraft)
+                               stochasticDraft: stochasticDraft, writeLogits: writeDraftLogits)
         } else {
             let r = T - 1
             let lastStream = streamOut.slice(byteOffset: r * width * 4, count: width, dtype: .f32)
@@ -216,7 +221,7 @@ public final class FNGPUMTP: @unchecked Sendable {
                            src: s.moeOut.slice(byteOffset: r * hidden * 4, count: hidden, dtype: .f32),
                            scale: s.injB.slice(byteOffset: r * hc * 4, count: hc, dtype: .f32))
             try mtpHead.encode(enc, hal: hal, stream: lastStream, inInject: tailInj, rows: 1,
-                               stochasticDraft: stochasticDraft)
+                               stochasticDraft: stochasticDraft, writeLogits: writeDraftLogits)
         }
     }
 

@@ -14,7 +14,8 @@ from hq_blocks import (VALID_GROUPS, dequant_hq8_g32_m5, dequant_hq8_g32_m5_rot,
                        quant_hq_blocks, unpacked_safetensors_shape, validate_source_quant_config)
 from pack_ngram import (HEAD_DIM, NGRAM_BIN_NAME, NGRAM_ROW_BYTES, PLE_LOCATION_NAME,
                         _NG_RPS, _NG_SECTOR, audit_ngram_bin, build_ngram_bin,
-                        is_ple_ngram, scan_ple_and_router, write_ple_location_file)
+                        copy_compat_assets, is_ple_ngram, resolve_tokenizer_dir,
+                        scan_ple_and_router, write_ple_location_file)
 from shvq import (any_block_bytes, dequant_any_blocks, format_any_quant_spec,
                   parse_any_quant_spec, quant_any_blocks)
 
@@ -39,14 +40,10 @@ def resolve_assets_dir(root: Path) -> Path:
 
 HQ8_DENY = re.compile(r"\.experts\.|ngram_embedding|linear_attn\.in_proj_(qkv|z)\.|^mtp\.")
 HQ8_DENSE_SUFFIXES = (
-    ".linear_attn.out_proj.weight",
-    ".self_attn.q_proj.weight",
-    ".self_attn.k_proj.weight",
-    ".self_attn.v_proj.weight",
-    ".self_attn.o_proj.weight",
-    ".self_attn.indexer.index_qk_proj.weight",
-    ".ple.key_proj.weight",
-    ".ple.value_proj.weight",
+    ".linear_attn.out_proj.weight", ".linear_attn.in_proj_a.weight", ".linear_attn.in_proj_b.weight",
+    ".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
+    ".self_attn.v_proj.weight", ".self_attn.o_proj.weight",
+    ".self_attn.indexer.index_qk_proj.weight", ".ple.key_proj.weight", ".ple.value_proj.weight",
 )
 
 
@@ -387,7 +384,8 @@ def quantize_model(source: Path, destination: Path,
                    group_size: int | None = None,
                    dense_quant: str | None = None,
                    expert_quant: str | None = None,
-                   expert_down_quant: str | None = None):
+                   expert_down_quant: str | None = None,
+                   source_id: str | None = None):
     import torch as _t
     from safetensors import safe_open
     from safetensors.torch import load_file
@@ -437,17 +435,16 @@ def quantize_model(source: Path, destination: Path,
                   quant=quant, group_size=group_size, dense_quant=dense_quant,
                   expert_quant=expert_quant, expert_down_quant=expert_down_quant)
     fp8_block_size = validate_source_quant_config(config)
-    if not (source / "tokenizer.json").is_file():
-        raise FileNotFoundError(f"required asset missing: {source / 'tokenizer.json'}")
+    tok_dir = resolve_tokenizer_dir(source)
     embedded_chat_template = None
-    if not (source / "chat_template.jinja").is_file():
-        tok_cfg_path = source / "tokenizer_config.json"
+    if not (tok_dir / "chat_template.jinja").is_file():
+        tok_cfg_path = tok_dir / "tokenizer_config.json"
         if tok_cfg_path.is_file():
             tok_cfg = json.loads(tok_cfg_path.read_text())
             if isinstance(tok_cfg.get("chat_template"), str):
                 embedded_chat_template = tok_cfg["chat_template"]
         if not embedded_chat_template:
-            embedded_chat_template = synthesize_base_chat_template(source)
+            embedded_chat_template = synthesize_base_chat_template(tok_dir)
 
     shard_names, expected_shapes, raw_all_shapes, raw_dtypes, tensor_shard = {}, {}, {}, {}, {}
     for path in files:
@@ -494,17 +491,18 @@ def quantize_model(source: Path, destination: Path,
                     f"hybrid manifest: {name} is neither an HQ8 target nor an "
                     f"HQ4 plane in the reference pack (fail-closed)")
 
+    prov_source = source_id or (source.name if str(source).startswith(("/Users/", "/home/")) else str(source))
     sha256_source_hex = None
     if reuse_ngram_from is not None and (reuse_qwp := Path(reuse_ngram_from) / "model.qwp").is_file():
         reuse_prov = read_header(reuse_qwp)[0].get("provenance", {})
-        if ((reuse_prov.get("source") == str(source)
+        if ((reuse_prov.get("source") in (str(source), prov_source)
              or (reuse_prov.get("source_revision") and reuse_prov.get("source_revision") == source.name))
                 and reuse_prov.get("sha256_source")):
             sha256_source_hex = reuse_prov["sha256_source"]
             print(f"reusing sha256_source from {reuse_qwp}", flush=True)
     if sha256_source_hex is None and ref_qwp is not None:
         ref_prov = read_header(ref_qwp)[0].get("provenance", {})
-        if (ref_prov.get("source") == str(source)
+        if (ref_prov.get("source") in (str(source), prov_source)
                 and ref_prov.get("sha256_source")):
             sha256_source_hex = ref_prov["sha256_source"]
             print(f"reusing sha256_source from {ref_qwp}", flush=True)
@@ -614,6 +612,8 @@ def quantize_model(source: Path, destination: Path,
                 continue
             shutil.copyfile(src, assets / src.name)
             manifest[src.name] = {"sha256": sha256(src), "bytes": src.stat().st_size}
+        if tok_dir != source:
+            copy_compat_assets(tok_dir, assets, manifest, sha256)
         if embedded_chat_template and not (assets / "chat_template.jinja").is_file():
             tpl_dst = assets / "chat_template.jinja"
             tpl_dst.write_text(embedded_chat_template, encoding="utf-8")
@@ -656,7 +656,7 @@ def quantize_model(source: Path, destination: Path,
         weights = staging / "model.qwp"
         pack_file(stream(), weights, {
             **identity,
-            "source": str(source), "sha256_source": sha256_source_hex,
+            "source": prov_source, "sha256_source": sha256_source_hex,
             "source_revision": (source.name if source.parent.name == "snapshots"
                                 and len(source.name) == 40
                                 and all(c in "0123456789abcdef" for c in source.name)
@@ -711,6 +711,7 @@ if __name__ == "__main__":
     ap.add_argument("--flat-root", action="store_true",
                     help="write a FLAT model root: config.json, model.qwp and "
                          "ngram.bin side by side instead of under assets/")
+    ap.add_argument("--source-id", default=None, help="override public provenance source ID")
     a = ap.parse_args()
     if a.audit_ngram:
         info = audit_ngram_bin(Path(a.audit_ngram))
@@ -735,7 +736,7 @@ if __name__ == "__main__":
                        ngram_quant=a.ngram_quant, l1_hot=a.l1_hot,
                        quant=a.quant, group_size=a.group_size,
                        dense_quant=a.dense_quant, expert_quant=a.expert_quant,
-                       expert_down_quant=a.expert_down_quant)
+                       expert_down_quant=a.expert_down_quant, source_id=a.source_id)
         sys.exit(0)
     if a.selfpack:
         N, K = 256, 1024

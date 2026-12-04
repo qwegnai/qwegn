@@ -27,7 +27,8 @@ swift test --no-parallel \
   --filter QWMLPTests \
   --filter QWHeadTests \
   --filter QWMTPTests \
-  --filter QWStateTests
+  --filter QWStateTests \
+  --filter QWFlashNextMetalTests
 
 echo "== verify_m_family: Apple7 non-pow2 simulated (maxTPTG=384)"
 QW_SIMULATE_GPU_FAMILY=apple7 \
@@ -35,7 +36,8 @@ QW_SIMULATE_MAX_TPTG=384 \
 swift test --no-parallel \
   --filter QWHALTests \
   --filter QWGDNTests \
-  --filter QWHeadTests
+  --filter QWHeadTests \
+  --filter QWFlashNextMetalTests
 
 echo "== verify_m_family: Apple9 simulated (MTL_DEBUG_LAYER=1)"
 QW_SIMULATE_GPU_FAMILY=apple9 \
@@ -46,6 +48,7 @@ swift test --no-parallel \
   --filter QWAttnTests \
   --filter QWGDNTests \
   --filter QWGEMMTests \
-  --filter QWMLPTests
+  --filter QWMLPTests \
+  --filter QWFlashNextMetalTests
 
 echo "verify_m_family: PASS"

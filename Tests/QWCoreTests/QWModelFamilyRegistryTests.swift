@@ -51,6 +51,10 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen3_5_moe")?.family, .qwen38MoE)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")?.family, .qwen38FlashNext)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp_text")?.family, .qwen38FlashNext)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4")?.family, .qwen4Dense)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_text")?.family, .qwen4Dense)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_moe")?.family, .qwen4MoE)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_moe_text")?.family, .qwen4MoE)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "sensenova_loop")?.family, .senseNovaLoop)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "glm5_next")?.family, .glm5Next)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "glm5_next_text")?.family, .glm5Next)
@@ -76,7 +80,7 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "gigachat4")?.family, .gigachat4)
 
         let expected: Set<QWModelDescriptor.Family> = [
-            .qwen38Dense, .qwen38MoE, .qwen38FlashNext, .senseNovaLoop, .glm5Next,
+            .qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop, .glm5Next,
             .ernie55MoE, .maxwellMoE, .qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense,
             .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4,
         ]

@@ -9,7 +9,8 @@ import QWMTP
 
 enum FNMTPChain {
     /// Chained single-row MTP passes after each verify round (d2/d3 drafts); capped by maxDrafts - 1.
-    static let passes = Int(ProcessInfo.processInfo.environment["QWG_MTP_CHAIN"] ?? "") ?? 2
+    static let envPasses: Int? = ProcessInfo.processInfo.environment["QWG_MTP_CHAIN"].flatMap(Int.init)
+    static let passes = envPasses ?? 2
     static let debug = ProcessInfo.processInfo.environment["QWG_CHAIN_DEBUG"] != nil
 }
 
@@ -88,6 +89,10 @@ extension QWHyperStreamRuntime {
                     seed: stream.seed, philoxOffsetBase: lcWin.start),
                 repetitionHistoryByRow: repByRow)
         }
+        let skipGreedyLogits = isGreedy && isUnconstrained && !trackRep && !session.collectLogprobs
+            && session.relaxedMargin == 0
+            && ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] == nil
+            && ProcessInfo.processInfo.environment["QW_TRACE_ACTIVATIONS"] == nil
         let stepT0 = Date()
         do {
             _ = try vStack.forwardRows(
@@ -95,7 +100,8 @@ extension QWHyperStreamRuntime {
                 readStream: false, verifyAllRows: true, mtp: stepMTP, activeRows: activeRows,
                 relaxedMargin: (isGreedy && isUnconstrained) ? session.relaxedMargin : 0,
                 relaxedRows: session.mtpSourcedDrafts + 1, relaxedMinProb: session.relaxedMinProb,
-                stochasticVerify: verifyReq, mtpStochasticDraft: draftReq)
+                stochasticVerify: verifyReq, mtpStochasticDraft: draftReq,
+                skipGreedyLogits: skipGreedyLogits)
         } catch { stream?.cancelActiveRound(); throw error }
         let verifyMs = Date().timeIntervalSince(stepT0) * 1000.0
         if !isGreedy && !hasExplicitSeed {
@@ -285,8 +291,12 @@ extension QWHyperStreamRuntime {
         }
         let mtpMax = min(FNGPUSessionData.defaultMTPDrafts, session.maxDrafts)
         let allowChain = isGreedy || needsResync || (prop0?.isSparse ?? false)
-        let passes = (FNMTPChain.passes > 0 && mtpMax > 1 && session.mtpActive && !session.periodicDrafts && allowChain)
-            ? session.chainPolicy.selectChainPasses(maxPasses: min(FNMTPChain.passes, mtpMax - 1)) : 0
+        let maxChain = FNMTPChain.envPasses ?? QWAdaptiveDraftPolicy.neuralDepthCap(
+            isStochastic: !isGreedy, stageProfiling: false, hasDeviceEmbedding: true,
+            numExperts: geometry.numExperts
+        ).map { max(0, $0 - 1) } ?? FNMTPChain.passes
+        let passes = (maxChain > 0 && mtpMax > 1 && session.mtpActive && !session.periodicDrafts && allowChain)
+            ? session.chainPolicy.selectChainPasses(maxPasses: min(maxChain, mtpMax - 1)) : 0
         guard passes > 0 || needsResync else {
             if let prop0 {
                 session.mtpDraft = prop0.token; session.mtpChain = [prop0.token]

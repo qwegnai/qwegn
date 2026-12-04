@@ -18,7 +18,7 @@ ALLOWLIST = {
 GEMM_BUCKET_FAMILY = re.compile(r"\b(?:plan|shape)\s*\.\s*family\b")
 PATTERNS = [
     ("model family comparison", re.compile(r"(?:\b\w+\s*\.\s*)?\.?family\s*(?:==|!=)\s*\.(?!f[1-9]\w*)")),
-    ("family case equality", re.compile(r"\.(?:qwen38\w*|glm5Next|ernie55MoE|maxwellMoE|senseNovaLoop|inkling2Loop|bailingMoeV3|gigachat4|qwen3Dense|qwen3MoE|qwen2Dense|llamaDense|mistralDense|lfm2|lfm3|lfm2Encoder|modernBert)\s*(?:==|!=)")),
+    ("family case equality", re.compile(r"\.(?:qwen38\w*|qwen4Dense|qwen4MoE|glm5Next|ernie55MoE|maxwellMoE|senseNovaLoop|inkling2Loop|bailingMoeV3|gigachat4|qwen3Dense|qwen3MoE|qwen2Dense|llamaDense|mistralDense|lfm2|lfm3|lfm2Encoder|modernBert)\s*(?:==|!=)")),
     ("switch on model family", re.compile(r"\bswitch\s+[^\{\n]*\.family\b")),
     ("contains model family", re.compile(r"\.contains\s*\(\s*[^)]*\.family\b")),
     ("modelType comparison", re.compile(r"\.modelType\s*(?:==|!=)")),

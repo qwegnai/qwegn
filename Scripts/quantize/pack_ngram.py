@@ -48,8 +48,26 @@ _ROUTER_OK = re.compile(
 )
 
 
+def resolve_tokenizer_dir(source: Path) -> Path:
+    if (source / "tokenizer.json").is_file():
+        return source
+    compat = source / "tokenizer-compat"
+    if (compat / "tokenizer.json").is_file():
+        return compat
+    raise FileNotFoundError(f"required asset missing: {source / 'tokenizer.json'}")
+
+
+def copy_compat_assets(tok_dir: Path, assets: Path, manifest: dict, sha256_fn) -> None:
+    import shutil
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "vocab.json", "merges.txt"):
+        src = tok_dir / name
+        if src.is_file():
+            shutil.copyfile(src, assets / name)
+            manifest[name] = {"sha256": sha256_fn(src), "bytes": src.stat().st_size}
+
+
 def is_ple_ngram(name: str) -> bool:
-    return PLE_NGRAM_MARK in name
+    return PLE_NGRAM_MARK in name or name.endswith(".ple.ple_embedding.ngram_embedding.weight")
 
 
 def scan_ple_and_router(files: list[Path], shard_names: dict,
@@ -63,14 +81,14 @@ def scan_ple_and_router(files: list[Path], shard_names: dict,
             head = json.loads(f.read(hlen))
         for name in shard_names[path]:
             e = head[name]
-            if e["dtype"] == "I64" and not is_ple_ngram(name):
+            if e["dtype"] in ("I64", "I32") and not is_ple_ngram(name):
                 if not _ROUTER_OK.match(name):
                     raise ValueError(
-                        f"{name}: I64 tensor outside PLE router allow-list")
+                        f"{name}: {e['dtype']} tensor outside PLE router allow-list")
                 lo, hi = e["data_offsets"]
                 i64_constants[name] = {
                     "file": path.name, "key": name, "shape": list(e["shape"]),
-                    "dtype": "I64", "bytes": hi - lo, "base_off": 8 + hlen + lo,
+                    "dtype": e["dtype"], "bytes": hi - lo, "base_off": 8 + hlen + lo,
                 }
                 del expected_shapes[name]
                 continue
@@ -81,36 +99,44 @@ def scan_ple_and_router(files: list[Path], shard_names: dict,
             if dtype != "BF16":
                 raise ValueError(
                     f"{name}: PLE ngram shard dtype {dtype} — expected BF16")
-            if len(shape) != 2 or shape[1] != 160:
+            if len(shape) != 2 or shape[1] <= 0 or shape[1] % _NG_GROUP != 0:
                 raise ValueError(
-                    f"{name}: PLE ngram shard shape {shape} — expected [rows, 160]")
+                    f"{name}: PLE ngram shard shape {shape} — expected [rows, k*{_NG_GROUP}]")
+            bf16_row_bytes = int(shape[1]) * 2
             span = hi - lo
-            if span % 320 or span // 320 != shape[0]:
+            if span % bf16_row_bytes or span // bf16_row_bytes != shape[0]:
                 raise ValueError(
-                    f"{name}: span {span} B != {shape[0]} * 320")
-            idx = int(name.split("shard_")[1].split(".")[0])
+                    f"{name}: span {span} B != {shape[0]} * {bf16_row_bytes}")
+            if "shard_" in name:
+                idx = int(name.split("shard_")[1].split(".")[0])
+            else:
+                idx = 0
             if idx in ple_seen:
                 raise ValueError(f"PLE ngram shard_{idx} appears twice")
             ple_seen[idx] = True
             ple_shards.append((idx, {
                 "file": path.name, "key": name, "shape": list(shape),
-                "dtype": dtype, "row_bytes": 320, "base_off": 8 + hlen + lo,
+                "dtype": dtype, "row_bytes": bf16_row_bytes, "base_off": 8 + hlen + lo,
             }))
             del expected_shapes[name]
     if sorted(ple_seen) != list(range(len(ple_seen))):
         raise ValueError(
             f"PLE ngram shard indices not 0..N-1 ({sorted(ple_seen)[:5]}…)")
+    if len({d["row_bytes"] for _, d in ple_shards}) > 1:
+        raise ValueError("PLE ngram shards disagree on row_bytes")
     for name, d in i64_constants.items():
         p = source / d["file"]
-        n = d["bytes"] // 8
-        if d["bytes"] % 8 or d["shape"][0] != n:
+        elem_b = 8 if d["dtype"] == "I64" else 4
+        fmt_c = "q" if elem_b == 8 else "i"
+        n = d["bytes"] // elem_b
+        if d["bytes"] % elem_b or d["shape"][0] != n:
             raise ValueError(f"{name}: byte span {d['bytes']} vs shape {d['shape']}")
         with p.open("rb") as f:
             f.seek(d["base_off"])
             raw = f.read(d["bytes"])
         if len(raw) != d["bytes"]:
             raise ValueError(f"{name}: short read of router constants")
-        d["values"] = list(struct.unpack(f"<{n}q", raw))
+        d["values"] = list(struct.unpack(f"<{n}{fmt_c}", raw))
     ple_shards.sort(key=lambda t: t[0])
     rows_base = 0
     ordered_shards = []
@@ -124,9 +150,10 @@ def scan_ple_and_router(files: list[Path], shard_names: dict,
 
 def write_ple_location_file(shards: list[dict], out_path: Path,
                             router_constants=None) -> dict:
+    loc_row_bytes = shards[0]["row_bytes"] if shards else NGRAM_ROW_BYTES
     payload = {
         "version": 2 if router_constants else 1,
-        "row_bytes": 320,
+        "row_bytes": loc_row_bytes,
         "total_rows": sum(d["shape"][0] for d in shards),
         "shards": [{"shard": i, **d} for i, d in enumerate(shards)],
     }
@@ -193,11 +220,11 @@ def _rows_per_sector(row_bytes: int) -> int:
     return _NG_SECTOR // row_bytes
 
 
-def _bf16_rows_to_f32(raw: bytes, np):
-    """BF16 little-endian row bytes -> a float32 array of (rows, HEAD_DIM)."""
+def _bf16_rows_to_f32(raw: bytes, np, head_dim: int = HEAD_DIM):
+    """BF16 little-endian row bytes -> a float32 array of (rows, head_dim)."""
     u16 = np.frombuffer(raw, dtype="<u2")
     u32 = u16.astype("<u4") << np.uint32(16)
-    return u32.reshape(-1, HEAD_DIM).view("<f4")
+    return u32.reshape(-1, head_dim).view("<f4")
 
 
 def _encode_q8(rows_f32, np) -> bytes:
@@ -219,7 +246,7 @@ def _encode_q8(rows_f32, np) -> bytes:
     stored empty instead.
     """
     n = rows_f32.shape[0]
-    groups = HEAD_DIM // _NG_GROUP
+    groups = rows_f32.shape[1] // _NG_GROUP
     x = rows_f32.reshape(n, groups, _NG_GROUP)
     amax = np.abs(x).max(axis=-1)
     scale32 = (amax / np.float32(127.0)).astype(np.float32)
@@ -445,14 +472,15 @@ def _encode_vq2_voronoi_mps(rows_f32, ctx: dict, np) -> bytes:
         return out.tobytes()
 
 
-def _encode_rows(quant: str, bf16_bytes: bytes, codebook_f16=None, device: str = "cpu", voronoi_ctx=None) -> bytes:
+def _encode_rows(quant: str, bf16_bytes: bytes, head_dim: int = HEAD_DIM,
+                 codebook_f16=None, device: str = "cpu", voronoi_ctx=None) -> bytes:
     """Re-encode a run of BF16 rows into the requested row format."""
     import numpy as np
     if quant == "vq2_g32":
         quant = "vq2"
     elif quant == "vq4_g32":
         quant = "vq4"
-    rows = _bf16_rows_to_f32(bf16_bytes, np)
+    rows = _bf16_rows_to_f32(bf16_bytes, np, head_dim=head_dim)
     if not np.isfinite(rows).all():
         raise ValueError("ngram.bin: a non-finite value in an n-gram row")
     if quant == "q8":
@@ -473,8 +501,11 @@ def _encode_rows(quant: str, bf16_bytes: bytes, codebook_f16=None, device: str =
     raise ValueError(f"ngram.bin: unknown row format {quant!r}")
 
 
-def _sample_shard_rows_for_vq2(shards: list[dict], source: Path, max_rows: int = 16_384):
+def _sample_shard_rows_for_vq2(shards: list[dict], source: Path, max_rows: int = 16_384,
+                                 head_dim: int | None = None):
     import numpy as np
+    src_row_bytes = int(shards[0]["row_bytes"])
+    dim = head_dim or (src_row_bytes // 2)
     total = sum(d["shape"][0] for d in shards)
     take_per_shard = [max(1, int(round(max_rows * d["shape"][0] / max(total, 1)))) for d in shards]
     chunks = []
@@ -484,10 +515,10 @@ def _sample_shard_rows_for_vq2(shards: list[dict], source: Path, max_rows: int =
         picks = range(0, rows, step)
         with (Path(source) / d["file"]).open("rb") as f:
             for r in list(picks)[:want]:
-                f.seek(d["base_off"] + r * NGRAM_ROW_BYTES)
-                buf = f.read(NGRAM_ROW_BYTES)
-                if len(buf) == NGRAM_ROW_BYTES:
-                    chunks.append(_bf16_rows_to_f32(buf, np))
+                f.seek(d["base_off"] + r * src_row_bytes)
+                buf = f.read(src_row_bytes)
+                if len(buf) == src_row_bytes:
+                    chunks.append(_bf16_rows_to_f32(buf, np, head_dim=dim))
     arr = np.concatenate(chunks, axis=0)
     if not np.isfinite(arr).all():
         raise ValueError("ngram.bin: a non-finite value in an n-gram row")
@@ -528,14 +559,18 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
     entry_count = sum(d["shape"][0] for d in shards)
     if entry_count <= 0:
         raise ValueError("ngram.bin: empty table")
+    src_row_bytes = int(shards[0]["row_bytes"])
+    head_dim = src_row_bytes // 2
+    if head_dim <= 0 or head_dim % _NG_GROUP or src_row_bytes != head_dim * 2:
+        raise ValueError(f"ngram.bin: invalid source row_bytes {src_row_bytes}")
     if l1_seed > entry_count:
         raise ValueError(f"ngram.bin: l1_seed {l1_seed} > {entry_count}")
     if quant == "vq2" and codebook_f16 is None:
-        sample = _sample_shard_rows_for_vq2(shards, source)
+        sample = _sample_shard_rows_for_vq2(shards, source, head_dim=head_dim)
         codebook_f16 = train_vq2_codebook(sample, seed=0, device=device)
     elif quant == "vq4" and codebook_f16 is None:
         from pack_ngram_vq4 import train_vq4_codebook
-        sample = _sample_shard_rows_for_vq2(shards, source)
+        sample = _sample_shard_rows_for_vq2(shards, source, head_dim=head_dim)
         codebook_f16 = train_vq4_codebook(sample, seed=0, device=device)
     if quant == "vq2":
         import numpy as np
@@ -555,7 +590,7 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
     else:
         cb_bytes = b""
         voronoi_ctx = None
-    row_bytes = _row_bytes(quant, HEAD_DIM)
+    row_bytes = _row_bytes(quant, head_dim)
     rps = _rows_per_sector(row_bytes)
     sectors = (entry_count + rps - 1) // rps
     hn = hashlib.sha256()
@@ -572,20 +607,21 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
         out.write(b"\x00" * _NG_SECTOR)
         for d in shards:
             rows = d["shape"][0]
-            if d["row_bytes"] != NGRAM_ROW_BYTES:
+            if d["row_bytes"] != src_row_bytes:
                 raise ValueError(
-                    f"ngram.bin: row_bytes {d['row_bytes']} != {NGRAM_ROW_BYTES}")
+                    f"ngram.bin: row_bytes {d['row_bytes']} != {src_row_bytes}")
             with (Path(source) / d["file"]).open("rb") as f:
                 f.seek(d["base_off"])
                 remaining = rows
                 while remaining:
                     want = min(remaining, chunk_rows)
-                    buf = f.read(want * NGRAM_ROW_BYTES)
-                    if len(buf) != want * NGRAM_ROW_BYTES:
+                    buf = f.read(want * src_row_bytes)
+                    if len(buf) != want * src_row_bytes:
                         raise ValueError(
                             f"ngram.bin: short read in {d['file']}")
                     enc = (buf if quant == "bf16"
-                           else _encode_rows(quant, buf, codebook_f16=codebook_f16,
+                           else _encode_rows(quant, buf, head_dim=head_dim,
+                                             codebook_f16=codebook_f16,
                                              device=device, voronoi_ctx=voronoi_ctx))
                     hn.update(enc)
                     pos = 0
@@ -623,7 +659,7 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
         header[0:8] = _NG_MAGIC
         struct.pack_into("<HHIQHHI", header, 8,
                          _NG_VERSION[quant], 0, _NG_DTYPE[quant], entry_count,
-                         HEAD_DIM, row_bytes, l1_seed)
+                         head_dim, row_bytes, l1_seed)
         struct.pack_into("<Q", header, 32, _NG_SECTOR)
         header[44] = _NG_NOTE_LEN
         header[45:45 + _NG_NOTE_LEN] = note

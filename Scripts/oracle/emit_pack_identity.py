@@ -25,6 +25,61 @@ def f32hex(x) -> str:
 
 def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
     mt = tc.get("model_type") or parent_mt or ""
+    if mt in ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
+        tc = dict(tc)
+        is_moe = mt in ("qwen4_moe", "qwen4_moe_text")
+        if tc.get("layer_types") is None:
+            interval = tc.get("full_attention_interval") or 4
+            tc["layer_types"] = [
+                "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+                for i in range(tc["num_hidden_layers"])
+            ]
+        if tc.get("head_dim") is None and tc.get("attention_head_size") is None and tc.get("qk_head_dim") is None:
+            tc["head_dim"] = 256
+        if "hc_count" not in tc:
+            tc["hc_count"] = 4
+        if tc.get("hc_count") and tc.get("hc_lowrank") is None:
+            tc["hc_lowrank"] = 320
+        if "linear_attention" in tc["layer_types"]:
+            tc.setdefault("linear_conv_kernel_dim", 4)
+            tc.setdefault("linear_key_head_dim", 128)
+            tc.setdefault("linear_value_head_dim", 128)
+            tc.setdefault("linear_num_key_heads", 16)
+            tc.setdefault("linear_num_value_heads", 32)
+        if tc.get("enable_qwen4_qsa") is False or ("indexer_n_heads" in tc and tc["indexer_n_heads"] is None):
+            for k in ("indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio"):
+                tc[k] = None
+        else:
+            if tc.get("indexer_n_heads") is None and tc.get("index_n_heads") is not None:
+                tc["indexer_n_heads"] = tc["index_n_heads"]
+            if tc.get("indexer_head_dim") is None and tc.get("index_head_dim") is not None:
+                tc["indexer_head_dim"] = tc["index_head_dim"]
+            if tc.get("indexer_budget") is None and tc.get("index_topk") is not None:
+                tc["indexer_budget"] = tc["index_topk"]
+            if tc.get("indexer_compress_ratio") is None and tc.get("index_kpool") is not None:
+                tc["indexer_compress_ratio"] = tc["index_kpool"]
+            tc.setdefault("indexer_n_heads", 4 if is_moe else 16)
+            tc.setdefault("indexer_kv_heads", 1)
+            tc.setdefault("indexer_head_dim", 256)
+            tc.setdefault("indexer_budget", 2048)
+            tc.setdefault("indexer_compress_ratio", 4)
+        if is_moe:
+            if tc.get("num_experts") is None and tc.get("n_routed_experts") is None:
+                tc["num_experts"] = 512
+            tc.setdefault("num_experts_per_tok", 10)
+            tc.setdefault("moe_intermediate_size", 512)
+            if tc.get("shared_expert_intermediate_size") is None and tc.get("moe_shared_expert_intermediate_size") is None:
+                tc["shared_expert_intermediate_size"] = 512
+        if tc.get("enable_qwen4_ple") is False:
+            tc["ple_layer_ids"] = []
+        if tc.get("ple_layer_ids"):
+            tc.setdefault("ple_embed_dim", tc["hidden_size"])
+            tc.setdefault("ple_conv_kernel_size", 4)
+            tc.setdefault("ngram_size", 3)
+            tc.setdefault("heads_per_ngram", 8)
+            tc.setdefault("ngram_vocab_size_base", 20_000_000)
+            tc.setdefault("make_ngram_vocab_size_divisible_by", 128)
+            tc.setdefault("split_ngram_parts", 512)
     num_layers = tc["num_hidden_layers"]
     raw_ratios = tc.get("compress_ratios")
     if tc.get("layer_types") is not None:
@@ -49,7 +104,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
     else:
         raw_layer_types = ["full_attention"] * num_layers
     layer_kinds = "".join(
-        "F" if t in ("full_attention", "deepseek_sparse_attention")
+        "F" if t in ("full_attention", "deepseek_sparse_attention", "indexed_attention")
         else ("C" if t == "compressed_attention" else ("S" if t == "sliding_attention" else "L"))
         for t in raw_layer_types
     )
@@ -100,6 +155,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
                    or gran in ("head_wise", "element_wise")
                    or mt in (
                        "qwen3_5", "qwen3_5_text", "qwen4_exp", "qwen4_exp_text",
+                       "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text",
                        "lfm3", "lfm3_text", "lfm3_vl",
                    ))
     qgate = 1 if gate_on else 0
@@ -191,6 +247,10 @@ def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
 MODEL_ID = {
     "qwen4_exp_text": "qwen3.8-flash-next",
     "qwen4_exp": "qwen3.8-flash-next",
+    "qwen4": "qwen4-dense",
+    "qwen4_text": "qwen4-dense",
+    "qwen4_moe": "qwen4-moe",
+    "qwen4_moe_text": "qwen4-moe",
     "qwen3_5": "qwen3.8-27b",
     "qwen3_5_text": "qwen3.8-27b",
     "qwen3": "qwen3-dense",

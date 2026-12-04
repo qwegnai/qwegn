@@ -82,7 +82,7 @@ public final class FNGPUDecodeStack {
             self.gpuPLE = nil
         }
         let needsHostPLECut = (self.gpuPLE == nil) && !pleTargets.isEmpty
-        let c = QWLayerStackSchedule.decodeCuts(slotCount: slots.count, hasPLE: needsHostPLECut)
+        let c = QWLayerStackSchedule.decodeCuts(slotCount: slots.count, hasPLE: true)
         self.cuts = c
         var chunkHasPLE: [Bool] = []
         for idx in 0..<(c.count - 1) {
@@ -107,7 +107,8 @@ public final class FNGPUDecodeStack {
                             dflash: QWDFlashDrafter? = nil,
                             preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
                             stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
-                            mtpStochasticDraft: FNGPUStochasticDraftRequest? = nil) throws -> (stream: [Float], token: Int) {
+                            mtpStochasticDraft: FNGPUStochasticDraftRequest? = nil,
+                            skipGreedyLogits: Bool = false) throws -> (stream: [Float], token: Int) {
         let k = activeRows ?? rows
         precondition(k >= 1 && k <= rows && !history.isEmpty && history.count >= k && embedTable.hc * embedTable.hidden == width)
         precondition(!verifyAllRows || Self.supportsRollbackWindow(k),
@@ -123,7 +124,8 @@ public final class FNGPUDecodeStack {
                            relaxedMinProb: relaxedMinProb, dflash: dflash,
                            preContextUpdate: preContextUpdate,
                            stochasticVerify: stochasticVerify,
-                           mtpStochasticDraft: mtpStochasticDraft)
+                           mtpStochasticDraft: mtpStochasticDraft,
+                           skipGreedyLogits: skipGreedyLogits)
     }
 
     /// Rolls back `rejectedCount` verify rows (`1 <= rejectedCount < rows`) after draft rejection,
@@ -172,7 +174,8 @@ public final class FNGPUDecodeStack {
                          dflashSlot: QWDFlashSessionSlot? = nil,
                          preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
                          stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
-                         mtpStochasticDraft: FNGPUStochasticDraftRequest? = nil) throws -> (stream: [Float], token: Int) {
+                         mtpStochasticDraft: FNGPUStochasticDraftRequest? = nil,
+                         skipGreedyLogits: Bool = false) throws -> (stream: [Float], token: Int) {
         let k = activeRows ?? rows
         // Rows at or beyond `relaxedRows` verify by exact argmax.
         let relaxedLimit = min(relaxedRows ?? k, k)
@@ -293,7 +296,8 @@ public final class FNGPUDecodeStack {
                                                   minLogProb: QWVariationalAcceptance.minLogProb(forMinProbability: relaxedMinProb))
                         : nil
                     try head.encode(enc, hal: ctx.hal, stream: cur, inInject: tailInj, rows: k,
-                                    variational: variational, stochasticVerify: stochasticVerify)
+                                    variational: variational, stochasticVerify: stochasticVerify,
+                                    writeLogits: !skipGreedyLogits || variational != nil)
                     if let mtp {
                         enc.memoryBarrier(scope: .buffers)
                         try mtp.encode(&enc, cb: cb, streamPrev: cur, tokens: head.token, pos: pos, rows: k,
@@ -307,7 +311,8 @@ public final class FNGPUDecodeStack {
                                 last.scratch.moeOut.slice(byteOffset: r * h * 4, count: h, dtype: .f32),
                                 last.scratch.injB.slice(byteOffset: r * c * 4, count: c, dtype: .f32))
                     }
-                    try head.encode(enc, hal: ctx.hal, stream: view(cur, row: k - 1), inInject: tailInj, rows: 1)
+                    try head.encode(enc, hal: ctx.hal, stream: view(cur, row: k - 1), inInject: tailInj, rows: 1,
+                                    writeLogits: !skipGreedyLogits)
                     if let mtp, k == 1 {
                         enc.memoryBarrier(scope: .buffers)
                         try mtp.encode(&enc, cb: cb, streamPrev: cur, tokens: head.token, pos: pos, rows: 1, projectRows: 1)
@@ -379,11 +384,12 @@ public final class FNGPUDecodeStack {
                              readStream: Bool = true, mtp: FNGPUMTP? = nil,
                              dflash: QWDFlashDrafter? = nil,
                              dflashSlot: QWDFlashSessionSlot? = nil,
-                             preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil) throws -> (token: Int, stream: [Float]) {
+                             preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
+                             skipGreedyLogits: Bool = false) throws -> (token: Int, stream: [Float]) {
         precondition(!history.isEmpty && embedTable.hc * embedTable.hidden == width)
         let r = try runRows(history: history, stage: .gathered(embedTable), head: head, readStream: readStream,
                             mtp: mtp, dflash: dflash, dflashSlot: dflashSlot,
-                            preContextUpdate: preContextUpdate)
+                            preContextUpdate: preContextUpdate, skipGreedyLogits: skipGreedyLogits)
         return (r.token, r.stream)
     }
 
@@ -392,11 +398,12 @@ public final class FNGPUDecodeStack {
                              readStream: Bool = true, mtp: FNGPUMTP? = nil,
                              dflash: QWDFlashDrafter? = nil,
                              dflashSlot: QWDFlashSessionSlot? = nil,
-                             preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil) throws -> (token: Int, stream: [Float]) {
+                             preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
+                             skipGreedyLogits: Bool = false) throws -> (token: Int, stream: [Float]) {
         precondition(!history.isEmpty && streamIn.count == width)
         let r = try runRows(history: history, stage: .host(streamIn), head: head, readStream: readStream,
                             mtp: mtp, dflash: dflash, dflashSlot: dflashSlot,
-                            preContextUpdate: preContextUpdate)
+                            preContextUpdate: preContextUpdate, skipGreedyLogits: skipGreedyLogits)
         return (r.token, r.stream)
     }
 

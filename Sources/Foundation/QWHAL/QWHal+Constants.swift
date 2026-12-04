@@ -91,7 +91,10 @@ extension QWHal {
         fc.setConstantValue(&aq4, type: .bool, index: 232)
         var postSilu = swigluClamp?.postSilu ?? (geometry.swigluClampConfig?.mode == .postSilu && geometry.swigluLimit != nil)
         fc.setConstantValue(&postSilu, type: .bool, index: 233)
-        var normSig = gdnNormSigmoid ?? geometry.kdaConfig.map { $0.outputNormAct == .sigmoid } ?? geometry.gdnVectorDecay
+        var normSig = gdnNormSigmoid
+            ?? geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
+            ?? geometry.kdaConfig.map { $0.outputNormAct == .sigmoid }
+            ?? geometry.gdnVectorDecay
         fc.setConstantValue(&normSig, type: .bool, index: 234)
         var gateScale = gdnGateScale ?? Float(1.0)
         fc.setConstantValue(&gateScale, type: .float, index: 235)
@@ -106,6 +109,8 @@ extension QWHal {
         fc.setConstantValue(&headRotated, type: .bool, index: 237)
         var singleRow = aqSingleRow
         fc.setConstantValue(&singleRow, type: .bool, index: 238)
+        setU32(geometry.indexerHeads > 0 ? geometry.indexerHeads : 4, at: 239)
+        setU32(geometry.indexerHeadDim > 0 ? geometry.indexerHeadDim : 128, at: 240)
         return fc
     }
 

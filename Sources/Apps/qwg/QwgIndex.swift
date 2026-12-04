@@ -84,6 +84,11 @@ struct Index: ParsableCommand {
             help: "Path to the DFlash 2 / DSpine drafter model pack.")
     var dflashDraftPack: String? = nil
 
+    @Flag(name: .customLong("stream-ngrams"),
+          inversion: .prefixedNo,
+          help: "Stream PLE N-gram tables from NVMe instead of GPU residency.")
+    var streamNgrams: Bool? = nil
+
     @Flag(name: .customLong("no-profile"),
           help: "Bypass ~/.qwg/settings.json and per-model knob profiles.")
     var noProfile: Bool = false
@@ -332,6 +337,10 @@ struct Index: ParsableCommand {
         )
         let requiredCapacity = min(hardCeiling, max(4096, ((memoryTokens.count + 4096 + 255) / 256) * 256))
         let configuredChunk = QWPrefillLimits.clampedRows(effectivePair.settings.prefillChunkSize)
+        var tuning = effectivePair.settings.resolvedEngineTuning
+        if let streamNgrams {
+            tuning.streamNgrams = streamNgrams
+        }
         let options = QWEngineBuildOptions(
             packPath: resolvedModelPack,
             maxTokens: requiredCapacity,
@@ -342,7 +351,8 @@ struct Index: ParsableCommand {
             mtpDrafts: indexSpec.drafts,
             mtpBackend: indexSpec.backend,
             dflashDraftPackPath: indexSpec.dflashDraftPackPath,
-            lsaConfig: lsaConfig
+            lsaConfig: lsaConfig,
+            tuning: tuning
         )
 
         let fileSummary = built.vaultFileCount > 0

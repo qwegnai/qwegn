@@ -387,6 +387,9 @@ func qwgIndexSpeculationParsingAndResolution() throws {
 
     let parsedDSpine = try Index.parse(["--mtp-backend", "DSpine", "."])
     #expect(parsedDSpine.mtpBackend == "dspine")
+    #expect(parsedDSpine.streamNgrams == nil)
+    #expect(try Index.parse(["--stream-ngrams", "."]).streamNgrams == true)
+    #expect(try Index.parse(["--no-stream-ngrams", "."]).streamNgrams == false)
 
     let fxDesc = QWModelDescriptor(
         family: .qwen38FlashNext, modelType: "qwen4_exp",

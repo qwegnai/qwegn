@@ -51,6 +51,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
     let ink2InvokeToolId: Int?
     let ink2EndMessageId: Int?
     let ink2ControlIds: Set<Int>
+    let preservedSpecialIds: Set<Int>
     let onToken: ((String) -> Void)?
     let onTokenLogprob: ((ChatLogprobTokenEntry) -> Void)?
     let modelBackend: any QWModelBackend
@@ -58,6 +59,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
     init(
         tok: QWTokenizer,
         isInkling2: Bool,
+        hasActiveTools: Bool,
         initialPrefix: String,
         initialHealUTF8: Int,
         startsInThinking: Bool,
@@ -75,10 +77,11 @@ private final class ChatStreamCapture: @unchecked Sendable {
         self.ink2TextId = isInkling2 ? tok.tokenId(for: "<|content_text|>") : nil
         self.ink2InvokeToolId = isInkling2 ? tok.tokenId(for: "<|content_invoke_tool_json|>") : nil
         self.ink2EndMessageId = isInkling2 ? tok.tokenId(for: "<|end_message|>") : nil
-        self.ink2ControlIds = Set([
+        let ink2Ids = Set([
             self.ink2MessageModelId, self.ink2ThinkingId, self.ink2TextId,
             self.ink2InvokeToolId, self.ink2EndMessageId,
         ].compactMap { $0 })
+        self.ink2ControlIds = ink2Ids
         self.stopScanner = QWEngineLifecycleActor.IncrementalStopScanner(stops: customStops)
         self.endThinkCloseTag = endThinkCloseTag
         let closeBytes = Array(endThinkCloseTag.utf8)
@@ -87,6 +90,14 @@ private final class ChatStreamCapture: @unchecked Sendable {
             : [closeBytes, Self.endThinkUTF8]
         let envs = (toolCallEnvelope == .standard) ? [.standard] : [toolCallEnvelope, .standard]
         self.toolEnvelopes = envs
+        var preserved = ink2Ids
+        if hasActiveTools {
+            for env in envs {
+                if let openId = tok.tokenId(for: env.openTag) { preserved.insert(openId) }
+                if let closeId = tok.tokenId(for: env.closeTag) { preserved.insert(closeId) }
+            }
+        }
+        self.preservedSpecialIds = preserved
         self.toolOpenTargets = envs.map { Array($0.openTag.utf8) }
         self.toolCloseTargets = envs.map { Array($0.closeTag.utf8) }
         self.streamDecoder = QWStreamDecoder(tok)
@@ -216,7 +227,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
                     stoppedByCustomRule = true
                     return (false, nil)
                 }
-            } else if let decoded = try? streamDecoder.decode(id, skipSpecialTokens: !ink2ControlIds.contains(id)) {
+            } else if let decoded = try? streamDecoder.decode(id, skipSpecialTokens: !preservedSpecialIds.contains(id)) {
                 piece = (decoded.isEmpty && wasInThinking && id == endThinkTokenId) ? endThinkCloseTag : decoded
             }
             guard !piece.isEmpty else { return (true, nil) }
@@ -453,6 +464,7 @@ extension QWEngineLifecycleActor {
         )
         let capture = ChatStreamCapture(
             tok: tok, isInkling2: loaded.chatTemplate.isInkling2Template,
+            hasActiveTools: prepared.hasActiveTools,
             initialPrefix: prepared.isConstrainedJson ? "{" : "",
             initialHealUTF8: heal.stripUTF8Count, startsInThinking: prepared.shouldThink,
             customStops: prepared.customStopStrings, endThinkCloseTag: prepared.endThinkCloseTag,

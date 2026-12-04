@@ -332,6 +332,9 @@ extension QWModelDescriptor {
         appendCapabilityV3DigestFields(d, into: &f)
         appendLFMAndDecisionDigestFields(d, into: &f)
         appendGigaChat4V3DigestFields(d, into: &f)
+        if d.hasPLE, let seed = d.ngramSeed, seed != 1234 {
+            f.append("ngram_seed=\(seed)")
+        }
         return f
     }
 
@@ -588,7 +591,8 @@ extension QWModelDescriptor {
             useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
-            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim
+            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
+            ngramSeed: ngramSeed
         )
     }
 }

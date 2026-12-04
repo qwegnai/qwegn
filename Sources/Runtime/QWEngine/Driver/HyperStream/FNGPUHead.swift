@@ -116,7 +116,8 @@ public final class FNGPUHead {
                        selectRowFrom: (verified: QWTensorValue, draft: QWTensorValue, totalRows: Int)? = nil,
                        variational: QWVariationalAcceptance? = nil,
                        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
-                       stochasticDraft: FNGPUStochasticDraftRequest? = nil) throws {
+                       stochasticDraft: FNGPUStochasticDraftRequest? = nil,
+                       writeLogits: Bool = true) throws {
         precondition(rows >= 1 && rows <= maxRows)
         lastRows = rows
         let scale = Float(hc)
@@ -176,7 +177,8 @@ public final class FNGPUHead {
             )
         } else {
             try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: weight, x: rotM, y: logits,
-                                            keysHi: keysHi, keysLo: keysLo, rows: rows)
+                                            keysHi: keysHi, keysLo: keysLo, rows: rows,
+                                            writeLogits: writeLogits)
             enc.memoryBarrier(scope: .buffers)
             try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
                                        token: token, slots: QWGemm.blockArgmaxSlots(vocab), rows: rows,

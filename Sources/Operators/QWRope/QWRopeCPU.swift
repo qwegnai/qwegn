@@ -70,45 +70,61 @@ public struct QWRopeCPU: Sendable, Hashable {
 
     /// Generates half-split duplicated `(cos, sin)` tables for positions `0..<count` scaled by `stride`.
     public func tables(count: Int, stride: Int = 1) -> (cos: [Float], sin: [Float]) {
+        guard count > 0, rotaryDim > 0 else {
+            precondition(count >= 0 && stride >= 0, "QWRopeCPU count and stride must be non-negative")
+            return ([], [])
+        }
+        let (total, ov) = count.multipliedReportingOverflow(by: rotaryDim)
+        precondition(!ov, "QWRopeCPU table size overflow")
+        var c = [Float](repeating: 0, count: total)
+        var s = [Float](repeating: 0, count: total)
+        c.withUnsafeMutableBufferPointer { cb in
+            s.withUnsafeMutableBufferPointer { sb in
+                guard let cp = cb.baseAddress, let sp = sb.baseAddress else { return }
+                writeTables(count: count, stride: stride, cosDst: cp, sinDst: sp)
+            }
+        }
+        return (c, s)
+    }
+
+    /// Writes half-split duplicated `(cos, sin)` tables directly into caller-owned unified buffers.
+    public func writeTables(
+        count: Int,
+        stride: Int = 1,
+        cosDst: UnsafeMutablePointer<Float>,
+        sinDst: UnsafeMutablePointer<Float>
+    ) {
         precondition(count >= 0 && stride >= 0, "QWRopeCPU count and stride must be non-negative")
-        guard count > 0, rotaryDim > 0 else { return ([], []) }
+        guard count > 0, rotaryDim > 0 else { return }
         let (_, posOv) = (count - 1).multipliedReportingOverflow(by: stride)
         precondition(!posOv, "QWRopeCPU position overflow")
-        let (total, ov) = count.multipliedReportingOverflow(by: rotaryDim)
+        let (_, ov) = count.multipliedReportingOverflow(by: rotaryDim)
         precondition(!ov, "QWRopeCPU table size overflow")
         let half = rotaryDim / 2
         let rDim = rotaryDim
         let inv = inverseFrequencies()
         let scale = attentionScaling
-        var c = [Float](repeating: 0, count: total)
-        var s = [Float](repeating: 0, count: total)
         struct PtrBox: @unchecked Sendable {
             let cp: UnsafeMutablePointer<Float>
             let sp: UnsafeMutablePointer<Float>
         }
         let chunks = max(1, min(count, ProcessInfo.processInfo.activeProcessorCount))
         let per = (count + chunks - 1) / chunks
-        c.withUnsafeMutableBufferPointer { cb in
-            s.withUnsafeMutableBufferPointer { sb in
-                guard let cp = cb.baseAddress, let sp = sb.baseAddress else { return }
-                let box = PtrBox(cp: cp, sp: sp)
-                DispatchQueue.concurrentPerform(iterations: chunks) { ch in
-                    let lo = ch * per, hi = min(count, lo + per)
-                    guard lo < hi else { return }
-                    for p in lo..<hi {
-                        let pos = Double(p * stride)
-                        let base = p * rDim
-                        for i in 0..<half {
-                            let angle = pos * inv[i]
-                            let cv = Float(cos(angle)) * scale, sv = Float(sin(angle)) * scale
-                            box.cp[base + i] = cv; box.cp[base + i + half] = cv
-                            box.sp[base + i] = sv; box.sp[base + i + half] = sv
-                        }
-                    }
+        let box = PtrBox(cp: cosDst, sp: sinDst)
+        DispatchQueue.concurrentPerform(iterations: chunks) { ch in
+            let lo = ch * per, hi = min(count, lo + per)
+            guard lo < hi else { return }
+            for p in lo..<hi {
+                let pos = Double(p * stride)
+                let base = p * rDim
+                for i in 0..<half {
+                    let angle = pos * inv[i]
+                    let cv = Float(cos(angle)) * scale, sv = Float(sin(angle)) * scale
+                    box.cp[base + i] = cv; box.cp[base + i + half] = cv
+                    box.sp[base + i] = sv; box.sp[base + i + half] = sv
                 }
             }
         }
-        return (c, s)
     }
 
     /// Generates half-split duplicated `(cos, sin)` tables for explicit absolute `positions`.

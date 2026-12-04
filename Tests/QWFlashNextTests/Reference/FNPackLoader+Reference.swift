@@ -190,8 +190,8 @@ extension FNPackLoader {
         return FNModel(
             vocab: d.vocab, hidden: d.hidden,
             hc: try requireField(d.hcCount, "hc_count"),
-            embedding: try tensor(Self.prefix + "embed_tokens.weight"), layers: layers,
-            finalMixer: try hyperConnection(prefix: Self.prefix + "hyper_connection_mixer.", withInjection: false),
+            embedding: try tensor(prefix + "embed_tokens.weight"), layers: layers,
+            finalMixer: try hyperConnection(prefix: prefix + "hyper_connection_mixer.", withInjection: false),
             lmHead: try tensor("lm_head.weight"))
     }
 }

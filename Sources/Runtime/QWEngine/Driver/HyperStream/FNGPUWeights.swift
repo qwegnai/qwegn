@@ -260,6 +260,9 @@ public enum FNGPULoader {
         let isFull = (prefix != nil) || d.isFullAttention(index)
         let mixer: FNGPUMixer
         if !isFull {
+            guard d.gdnHeadDim == 128 else {
+                throw FNGPUError.notHQ4("layer \(index): linear_attn head_dim=\(d.gdnHeadDim) unsupported (expected 128)")
+            }
             let gp = p + "linear_attn."
             let kHeads = d.gdnQKHeads, vHeads = d.gdnVHeads, kDim = d.gdnHeadDim, vDim = d.gdnHeadDim, hidden = d.hidden
             let convDim = 2 * kHeads * kDim + vHeads * vDim, valDim = vHeads * vDim
@@ -317,13 +320,47 @@ public enum FNGPULoader {
                 inProjBA32: ba32,
                 states: states, convState: convState, vHeads: vHeads, kHeads: kHeads, kDim: kDim, vDim: vDim, convDim: convDim))
         } else {
+            guard d.headDim == 256 else {
+                throw FNGPUError.notHQ4("layer \(index): self_attn head_dim=\(d.headDim) unsupported (expected 256)")
+            }
+            guard let ixHeads = d.indexerHeads,
+                  let ixKVHeads = d.indexerKvHeads,
+                  let ixHeadDim = d.indexerHeadDim,
+                  let ixCompress = d.indexerCompressRatio,
+                  let ixBudget = d.indexerBudget,
+                  ixCompress == 4, ixBudget / ixCompress == 512,
+                  ixHeadDim > 0 && ixHeadDim <= 256 && ixHeadDim % 32 == 0,
+                  ixHeads * ixHeadDim <= 4096 else {
+                throw FNGPUError.notHQ4(
+                    "layer \(index): HyperStream self_attn requires QSA indexer geometry (compress=4, topK=512, headDim<=256, idxH*idxD<=4096)"
+                )
+            }
             let ap = p + "self_attn.", ixp = ap + "indexer."
             let names = [ap + "q_proj.weight", ap + "k_proj.weight", ap + "v_proj.weight", ixp + "index_qk_proj.weight"]
             let (bankView, rows) = try concatHQ4Bank(arena, loader, names, k: d.hidden, staging: staging)
             let oView = try hq4Bank(arena, loader, ap + "o_proj.weight", n: d.hidden, k: d.qHeads * d.headDim, staging: staging)
-            let ixHeads = d.indexerHeads!, ixKVHeads = d.indexerKvHeads!, ixHeadDim = d.indexerHeadDim!
-            let ixCompress = d.indexerCompressRatio!, ixBudget = d.indexerBudget!
-            let rope = QWRopeCPU(rotaryDim: d.rotaryDims, theta: d.ropeTheta, yarnFactor: yarnFactor, originalMaxPosition: d.maxPositionEmbeddings)
+            let rope: QWRopeCPU
+            if let f = yarnFactor {
+                rope = QWRopeCPU(
+                    rotaryDim: d.rotaryDims,
+                    theta: d.ropeTheta,
+                    yarnFactor: f,
+                    originalMaxPosition: d.yarnRopeConfig?.originalMaxPositionEmbeddings ?? d.maxPositionEmbeddings,
+                    betaFast: Float(d.yarnRopeConfig?.betaFast ?? 32),
+                    betaSlow: Float(d.yarnRopeConfig?.betaSlow ?? 1)
+                )
+            } else if let yc = d.yarnRopeConfig {
+                rope = QWRopeCPU(
+                    rotaryDim: d.rotaryDims,
+                    theta: d.ropeTheta,
+                    yarnFactor: Float(yc.factor),
+                    originalMaxPosition: yc.originalMaxPositionEmbeddings,
+                    betaFast: Float(yc.betaFast),
+                    betaSlow: Float(yc.betaSlow)
+                )
+            } else {
+                rope = QWRopeCPU(rotaryDim: d.rotaryDims, theta: d.ropeTheta, originalMaxPosition: d.maxPositionEmbeddings)
+            }
             mixer = .attention(FNGPUAttnMixer(
                 bank: bankView, oProj: oView,
                 qNorm: try f32(arena, try loader.tensor(ap + "q_norm.weight")),
@@ -335,7 +372,13 @@ public enum FNGPULoader {
                 rotaryDim: rope.rotaryDim, compress: ixCompress, blockTopK: ixBudget / ixCompress,
                 bankRows: rows, rope: rope))
         }
-        let mp = p + "mlp.", experts = d.numExperts!, inter = d.moeIntermediate!, sharedInter = d.sharedExpertIntermediate!
+        guard let experts = d.numExperts,
+              let inter = d.moeIntermediate,
+              let sharedInter = d.sharedExpertIntermediate,
+              let topK = d.expertsPerTok else {
+            throw FNGPUError.notHQ4("layer \(index): HyperStream requires MoE expert geometry (dense MLP unsupported)")
+        }
+        let mp = p + "mlp."
         let (guView, dnView) = try stackedExpertBanks(arena, loader, mp, experts: experts, inter: inter, hidden: d.hidden, staging: staging)
         let sharedGU = try concatHQ4Bank(arena, loader, [mp + "shared_expert.gate_proj.weight", mp + "shared_expert.up_proj.weight"], k: d.hidden, staging: staging).view
         let sharedDown = try hq4Bank(arena, loader, mp + "shared_expert.down_proj.weight", n: d.hidden, k: sharedInter, staging: staging)
@@ -364,16 +407,22 @@ public enum FNGPULoader {
             gateUp: guView, down: dnView, sharedGateUp: sharedGU, sharedDown: sharedDown,
             sharedGateScalar: try f32(arena, sharedGateScalarArr),
             latentD: latentD, latentU: latentU, latentLabels: latentLabels,
-            experts: experts, topK: d.expertsPerTok!, intermediate: inter, sharedIntermediate: sharedInter,
+            experts: experts, topK: topK, intermediate: inter, sharedIntermediate: sharedInter,
             numLatentGroups: numLatentGroups, latentDim: latentDim)
         var ple: FNGPUPLE? = nil
         if prefix == nil && d.pleModuleIndices.contains(index) {
-            let pp = p + "ple.", eDim = d.pleEmbedDim!, wDim = d.hcCount! * d.hidden, hDim = d.hidden
+            guard let eDim = d.pleEmbedDim,
+                  let hcCount = d.hcCount,
+                  let kernel = d.pleConvKernel,
+                  let dilation = d.ngramSize else {
+                throw FNGPUError.notHQ4("layer \(index): HyperPLE metadata missing from descriptor")
+            }
+            let pp = p + "ple.", wDim = hcCount * d.hidden, hDim = d.hidden
             let keyValueBank = try concatHQ4Bank(arena, loader, [pp + "key_proj.weight", pp + "value_proj.weight"], k: eDim, staging: staging).view
             let kBytes = wDim * keyValueBank.rowBytes, vBytes = hDim * keyValueBank.rowBytes
             let keyBank = keyValueBank.subview(blocks: keyValueBank.blocks.slice(byteOffset: 0, count: kBytes / 2, dtype: .f16), n: wDim, k: eDim)!
             let valueBank = keyValueBank.subview(blocks: keyValueBank.blocks.slice(byteOffset: kBytes, count: vBytes / 2, dtype: .f16), n: hDim, k: eDim)!
-            let kernel = d.pleConvKernel!, dilation = d.ngramSize!, histCount = (kernel - 1) * dilation * wDim
+            let histCount = (kernel - 1) * dilation * wDim
             let histRing = try arena.activationsRegion().allocate(QWTensorShape([8 * histCount], .f32))
             memset(arena.cpuPointer(of: histRing), 0, histRing.bytes)
             ple = FNGPUPLE(keyValueBank: keyValueBank, keyBank: keyBank, valueBank: valueBank,

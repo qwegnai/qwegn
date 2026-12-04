@@ -120,17 +120,17 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.family = family
         self.defaultAttnOutputGate = defaultAttnOutputGate
         self.defaultExpertGateType = defaultExpertGateType
-        self.usesPlusOneRMSNorm = usesPlusOneRMSNorm ?? [.qwen38Dense, .qwen38MoE, .senseNovaLoop].contains(family)
+        self.usesPlusOneRMSNorm = usesPlusOneRMSNorm ?? [.qwen38Dense, .qwen38MoE, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
         self.usesQwenChatTemplateIds = usesQwenChatTemplateIds
-            ?? [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .senseNovaLoop].contains(family)
+            ?? [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
         self.defaultHasQKNorm = defaultHasQKNorm ?? ![.qwen2Dense, .llamaDense, .mistralDense, .gigachat4].contains(family)
         self.defaultAllFullAttention = defaultAllFullAttention
             ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense].contains(family)
         self.defaultNormTopKProb = defaultNormTopKProb
-            ?? [.qwen38MoE, .qwen38FlashNext, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4].contains(family)
+            ?? [.qwen38MoE, .qwen38FlashNext, .qwen4MoE, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4].contains(family)
         self.requiresSparseMoEConfig = requiresSparseMoEConfig ?? (family == .qwen3MoE)
         self.disallowsMoEConfig = disallowsMoEConfig
-            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .qwen38Dense, .senseNovaLoop].contains(family)
+            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .qwen38Dense, .qwen4Dense, .senseNovaLoop].contains(family)
         self.maxSpeculativeDrafts = maxSpeculativeDrafts ?? 15
         self.supportsExpertStreaming = supportsExpertStreaming ?? true
         self.isOfficialSupported = isOfficialSupported
@@ -149,7 +149,7 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.allowsAutoMap = allowsAutoMap
         self.allowsOptionalEosTokenId = allowsOptionalEosTokenId
         self.usesLayerNormByDefault = usesLayerNormByDefault
-        self.isHyperStreamTrunk = isHyperStreamTrunk ?? (family == .qwen38FlashNext)
+        self.isHyperStreamTrunk = isHyperStreamTrunk ?? [.qwen38FlashNext, .qwen4Dense, .qwen4MoE].contains(family)
         self.isRecurrentLoopTrunk = isRecurrentLoopTrunk ?? (family == .inkling2Loop)
         self.moeRouterEnableExpertBias = moeRouterEnableExpertBias
         self.defaultMTPIsDense = defaultMTPIsDense
@@ -306,6 +306,7 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             family: .qwen38FlashNext,
             defaultAttnOutputGate: true,
             defaultExpertGateType: "sigmoid",
+            usesPlusOneRMSNorm: true,
             maxSpeculativeDrafts: 3,
             supportsExpertStreaming: false,
             isHyperStreamTrunk: true
@@ -315,8 +316,61 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             family: .qwen38FlashNext,
             defaultAttnOutputGate: true,
             defaultExpertGateType: "sigmoid",
+            usesPlusOneRMSNorm: true,
             maxSpeculativeDrafts: 3,
             supportsExpertStreaming: false,
+            isHyperStreamTrunk: true
+        ),
+        QWModelFamilySpec(
+            modelType: "qwen4",
+            family: .qwen4Dense,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            defaultAllFullAttention: false,
+            disallowsMoEConfig: true,
+            maxSpeculativeDrafts: 3,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultPartialRotaryOne: true,
+            isHyperStreamTrunk: true
+        ),
+        QWModelFamilySpec(
+            modelType: "qwen4_text",
+            family: .qwen4Dense,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            defaultAllFullAttention: false,
+            disallowsMoEConfig: true,
+            maxSpeculativeDrafts: 3,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultPartialRotaryOne: true,
+            isHyperStreamTrunk: true
+        ),
+        QWModelFamilySpec(
+            modelType: "qwen4_moe",
+            family: .qwen4MoE,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: true,
+            maxSpeculativeDrafts: 3,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultPartialRotaryOne: true,
+            isHyperStreamTrunk: true
+        ),
+        QWModelFamilySpec(
+            modelType: "qwen4_moe_text",
+            family: .qwen4MoE,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: true,
+            maxSpeculativeDrafts: 3,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultPartialRotaryOne: true,
             isHyperStreamTrunk: true
         ),
         QWModelFamilySpec(

@@ -68,6 +68,7 @@ extension QWModelDescriptor {
 
         try validateUnsupportedFeatures(text: t, env: env, familySpec: familySpec,
                                         rawRoot: rawRoot, rawText: rawText, inv: inv)
+        try applyQwen4Defaults(to: t, family: family, rawText: rawText, inv: inv)
 
         try inv(t.hidden_size > 0, "hidden_size \(t.hidden_size) <= 0")
         try inv(t.vocab_size > 0, "vocab_size \(t.vocab_size) <= 0")
@@ -112,7 +113,7 @@ extension QWModelDescriptor {
             throw DescriptorError.invariant("flat config missing 'layer_types'")
         }
         let normalizedLayerTypes = rawLayerTypes.map { kind -> String in
-            kind == "deepseek_sparse_attention" ? "full_attention" : kind
+            (kind == "deepseek_sparse_attention" || kind == "indexed_attention") ? "full_attention" : kind
         }
         try inv(normalizedLayerTypes.count == t.num_hidden_layers,
                 "layer_types count \(normalizedLayerTypes.count) != num_hidden_layers \(t.num_hidden_layers)")
@@ -577,8 +578,8 @@ extension QWModelDescriptor {
 
         let parsedBlockSparseGQA = try decodeBlockSparseGQAConfig(text: t, inv: inv)
         let parsedGatedNorm = try decodeGatedNormConfig(text: t, inv: inv)
-        let parsedGDNGating = try decodeGDNGatingConfig(
-            text: t, hasLinearLayers: hasLinearLayers, resolvedNormEps: resolvedNormEps, inv: inv
+        let parsedGDNGating = try decodeQwen4GDNGatingConfig(
+            text: t, family: family, hasLinearLayers: hasLinearLayers, resolvedNormEps: resolvedNormEps, inv: inv
         )
         let parsedSoftcap = try decodeFinalLogitSoftcapping(text: t, inkling2: parsedInk2, inv: inv)
 
@@ -785,7 +786,8 @@ extension QWModelDescriptor {
             gatedNormConfig: parsedGatedNorm,
             gdnGatingConfig: parsedGDNGating,
             finalLogitSoftcapping: parsedSoftcap,
-            v2DigestHeadDim: resolvedV2DigestHeadDim)
+            v2DigestHeadDim: resolvedV2DigestHeadDim,
+            ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil)
         let issues = descriptor.verifyInternalConsistency()
         if !issues.isEmpty {
             throw DescriptorError.invariant(issues.joined(separator: "; "))

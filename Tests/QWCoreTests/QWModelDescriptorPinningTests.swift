@@ -13,7 +13,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAll14FamiliesKeepBitIdenticalGeometryDigestV2AndTraitDefaults() throws {
-        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 19)
+        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 21)
         XCTAssertEqual(
             QWModelDescriptor.qwen38_27b.geometryDigestV2Hex,
             "9d6adc557a95b06707e353ac6379c9daa0ab1e597a86d779fbe4a0cd9e1b2a36"
@@ -241,7 +241,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAllTwelveFamiliesSpecPredicatesHaveConsistentTraits() {
-        for fnName in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "sensenova_loop",
+        for fnName in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "sensenova_loop",
                        "glm5_next", "ernie5_5_moe", "maxwell_moe", "inkling2_loop", "bailing_moe_v3",
                        "gigachat4", "qwen3", "qwen3_moe", "qwen2", "llama", "mistral",
                        "lfm2", "lfm3", "d1_omni", "modernbert"] {
@@ -250,5 +250,154 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         let fnSpec = QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")
         XCTAssertEqual(fnSpec?.maxSpeculativeDrafts, 3)
         XCTAssertEqual(fnSpec?.supportsExpertStreaming, false)
+    }
+
+    func testQwen4DenseAndMoEConfigDefaultsAndOutputGateType() throws {
+        let qwen4MoEMinimal = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 8, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(qwen4MoEMinimal.family, .qwen4MoE)
+        XCTAssertEqual(qwen4MoEMinimal.headDim, 256)
+        XCTAssertEqual(qwen4MoEMinimal.partialRotaryFactor, 1.0)
+        XCTAssertEqual(qwen4MoEMinimal.hcCount, 4)
+        XCTAssertEqual(qwen4MoEMinimal.hcLowrank, 320)
+        XCTAssertEqual(qwen4MoEMinimal.gdnQKHeads, 16)
+        XCTAssertEqual(qwen4MoEMinimal.gdnVHeads, 32)
+        XCTAssertEqual(qwen4MoEMinimal.indexerHeads, 4)
+        XCTAssertEqual(qwen4MoEMinimal.indexerHeadDim, 256)
+        XCTAssertEqual(qwen4MoEMinimal.numExperts, 512)
+        XCTAssertEqual(qwen4MoEMinimal.expertsPerTok, 10)
+        XCTAssertTrue(qwen4MoEMinimal.normTopKProb)
+        XCTAssertTrue(qwen4MoEMinimal.usesPlusOneRMSNorm)
+        XCTAssertEqual(qwen4MoEMinimal.moeRoutingConfig?.scoreFunction, "softmax")
+        XCTAssertEqual(qwen4MoEMinimal.gdnGatingConfig?.outputNormAct, .silu)
+        XCTAssertNil(qwen4MoEMinimal.pleEmbedDim)
+
+        let qwen4MoE35B = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "hc_count": 4, "hc_lowrank": 256,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "indexer_budget": 2048, "indexer_compress_ratio": 4,
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512, "output_gate_type": "sigmoid",
+            "ple_layer_ids": [2], "ple_embed_dim": 2048, "ngram_size": 3, "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 10000000, "make_ngram_vocab_size_divisible_by": 512,
+            "split_ngram_parts": 128, "mtp_num_hidden_layers": 1,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 1048576, "eos_token_id": 248044,
+            "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(qwen4MoE35B.family, .qwen4MoE)
+        XCTAssertEqual(qwen4MoE35B.layerTypes, ["linear_attention", "linear_attention", "linear_attention", "full_attention"])
+        XCTAssertEqual(qwen4MoE35B.hcLowrank, 256)
+        XCTAssertEqual(qwen4MoE35B.gdnGatingConfig?.outputNormAct, .sigmoid)
+        XCTAssertEqual(qwen4MoE35B.pleModuleIndices, [1])
+        XCTAssertEqual(qwen4MoE35B.ngramSeed, 1234)
+        XCTAssertEqual(qwen4MoE35B.geometryDigestV2Hex == qwen4MoEMinimal.geometryDigestV2Hex, false)
+
+        let qwen4Dense = try decodeString("""
+        {
+          "model_type": "qwen4",
+          "text_config": {
+            "model_type": "qwen4_text", "hidden_size": 4096, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(qwen4Dense.family, .qwen4Dense)
+        XCTAssertEqual(qwen4Dense.indexerHeads, 16)
+        XCTAssertEqual(qwen4Dense.indexerHeadDim, 256)
+        XCTAssertEqual(qwen4Dense.denseIntermediate, 12288)
+        XCTAssertNil(qwen4Dense.numExperts)
+        XCTAssertTrue(qwen4Dense.verifyInternalConsistency().isEmpty)
+
+        let qwen4DenseNoQSA = try decodeString("""
+        {
+          "model_type": "qwen4",
+          "text_config": {
+            "model_type": "qwen4_text", "hidden_size": 4096, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "enable_qwen4_qsa": false,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertNil(qwen4DenseNoQSA.indexerHeads)
+        XCTAssertFalse(qwen4DenseNoQSA.capabilities.contains(.qsaIndexer))
+        XCTAssertTrue(qwen4DenseNoQSA.usesPlusOneRMSNorm)
+
+        let qwen4DensePleOff = try decodeString("""
+        {
+          "model_type": "qwen4",
+          "text_config": {
+            "model_type": "qwen4_text", "hidden_size": 4096, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "enable_qwen4_ple": false, "ple_layer_ids": [2], "output_gate_type": "swish",
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(qwen4DensePleOff.pleLayerIds, [])
+        XCTAssertEqual(qwen4DensePleOff.gdnGatingConfig?.outputNormAct, .silu)
+
+        let fnOmittedGate = try decodeString("""
+        {
+          "model_type": "qwen4_exp",
+          "text_config": {
+            "model_type": "qwen4_exp_text", "hidden_size": 2560, "vocab_size": 248320,
+            "intermediate_size": 8192,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 2,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "head_dim": 256, "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+          }
+        }
+        """)
+        XCTAssertEqual(fnOmittedGate.gdnGatingConfig?.outputNormAct, .sigmoid)
+
+        let qwen4MoE = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "ple_layer_ids": [2], "ple_embed_dim": 2048, "ngram_vocab_size_base": 10000000,
+            "mtp_num_hidden_layers": 1, "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+          }
+        }
+        """)
+        let resBytes = try QWAdmissionPlan.modelResidentBytes(descriptor: qwen4MoE)
+        XCTAssertGreaterThan(resBytes, 29 << 30, "HyperStream admission must price PLE + HC + backbone weights")
+        let st1M = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: qwen4MoE, kvDtype: .q4, contextTokens: 1_048_576, scratchPerSeq: 0
+        )
+        XCTAssertGreaterThan(st1M.kv, 7 << 30, "QSA 1M KV state must include indexK/pooled and MTP KV")
     }
 }

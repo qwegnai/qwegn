@@ -424,7 +424,7 @@ final class QWServerSchemaTests: XCTestCase {
         XCTAssertTrue(gate.isStopped())
     }
 
-    func testChatTurnPreparerSynthesizesSchemaAndForcedToolInstructions() throws {
+    private static func makeSyntheticTokenizer() throws -> QWTokenizer {
         var vocab: [String: Int] = [:]
         for b in 0..<256 {
             vocab[String(format: "<0x%02X>", b)] = b
@@ -449,8 +449,11 @@ final class QWServerSchemaTests: XCTestCase {
                 ["id": 259, "content": "</tool_call>", "special": true]
             ]
         ]
-        let tokData = try JSONSerialization.data(withJSONObject: tokObj)
-        let tok = try QWTokenizer(json: tokData)
+        return try QWTokenizer(json: try JSONSerialization.data(withJSONObject: tokObj))
+    }
+
+    func testChatTurnPreparerSynthesizesSchemaAndForcedToolInstructions() throws {
+        let tok = try Self.makeSyntheticTokenizer()
         let templateURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Scripts/spike/assets/chat_template.jinja")
@@ -572,5 +575,91 @@ final class QWServerSchemaTests: XCTestCase {
             XCTAssertEqual(ollamaTool, expectedToolJson)
             XCTAssertEqual(anthSchema, expectedSchemaJson)
         }
+    }
+
+    func testChatTemplateSupportedReasoningEffortDetectionAndHarmonization() throws {
+        let q4StyleSource = """
+        {%- set reasoning_effort = reasoning_effort | default(none) -%}
+        {%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+            {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+        {%- endif -%}
+        {%- if enable_thinking is defined and enable_thinking is true -%}
+            {%- if reasoning_effort == 'off' -%}
+                {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+            {%- endif -%}
+        {%- elif enable_thinking is defined and enable_thinking is false -%}
+            {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+                {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+            {%- endif -%}
+        {%- endif -%}
+        {%- for m in messages -%}{{ m.role }}:{{ m.content }}{% if loop.last %}|<think>{% if enable_thinking is false %}</think>{% else %}effort={{ reasoning_effort | default('high', true) }}{% endif %}{% endif %}{%- endfor -%}
+        """
+        let q38StyleSource = """
+        {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') -%}
+        {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') -%}
+            {{- raise_exception('Unexpected reasoning effort') -}}
+        {%- endif -%}
+        {%- for m in messages -%}{{ m.role }}:{{ m.content }}{%- endfor -%}
+        """
+        let q4Template = try QWChatTemplate(source: q4StyleSource)
+        let q38Template = try QWChatTemplate(source: q38StyleSource)
+        let unconstrainedTemplate = try QWChatTemplate(source: "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}")
+
+        XCTAssertEqual(q4Template.supportedReasoningEfforts, Set(["xhigh", "high", "low", "off"]))
+        XCTAssertEqual(q38Template.supportedReasoningEfforts, Set(["xhigh", "medium", "low"]))
+        XCTAssertNil(unconstrainedTemplate.supportedReasoningEfforts)
+
+        XCTAssertEqual(q4Template.resolveReasoningEffort("medium"), "high")
+        XCTAssertEqual(q4Template.resolveReasoningEffort("high"), "high")
+        XCTAssertEqual(q4Template.resolveReasoningEffort("xhigh"), "xhigh")
+        XCTAssertEqual(q4Template.resolveReasoningEffort("low"), "low")
+        XCTAssertEqual(q4Template.resolveReasoningEffort("off"), "low")
+        XCTAssertEqual(q38Template.resolveReasoningEffort("high"), "xhigh")
+        XCTAssertEqual(q38Template.resolveReasoningEffort("medium"), "medium")
+
+        let tok = try Self.makeSyntheticTokenizer()
+        let cfg = QWEngineLifecycleActor.Config(packPath: "/tmp/synthetic-pack")
+
+        let offReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {"model":"test","messages":[{"role":"user","content":"hi"}],"enable_thinking":false}
+        """.utf8))
+        let offPrep = try QWChatTurnPreparer.preparePrompt(
+            request: offReq, config: cfg, chatTemplate: q4Template, tokenizer: tok,
+            vocabularySize: 260, supportsTokenConstraints: false
+        )
+        XCTAssertFalse(offPrep.shouldThink)
+        XCTAssertTrue(offPrep.templateOptions.reasoningEffort.isUndefined)
+        XCTAssertTrue(offPrep.wire.contains("</think>"))
+
+        let medReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {"model":"test","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"reasoning_effort":"medium"}
+        """.utf8))
+        let medPrep = try QWChatTurnPreparer.preparePrompt(
+            request: medReq, config: cfg, chatTemplate: q4Template, tokenizer: tok,
+            vocabularySize: 260, supportsTokenConstraints: false
+        )
+        XCTAssertTrue(medPrep.shouldThink)
+        XCTAssertEqual(medPrep.templateOptions.reasoningEffort, .string("high"))
+        XCTAssertTrue(medPrep.wire.contains("effort=high"))
+
+        let conflictReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {"model":"test","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"reasoning_effort":"off"}
+        """.utf8))
+        let conflictPrep = try QWChatTurnPreparer.preparePrompt(
+            request: conflictReq, config: cfg, chatTemplate: q4Template, tokenizer: tok,
+            vocabularySize: 260, supportsTokenConstraints: false
+        )
+        XCTAssertTrue(conflictPrep.shouldThink)
+        XCTAssertEqual(conflictPrep.templateOptions.reasoningEffort, .string("low"))
+
+        let noneEffortReq = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {"model":"test","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"none"}}
+        """.utf8))
+        let noneEffortPrep = try QWChatTurnPreparer.preparePrompt(
+            request: noneEffortReq, config: cfg, chatTemplate: q4Template, tokenizer: tok,
+            vocabularySize: 260, supportsTokenConstraints: false
+        )
+        XCTAssertFalse(noneEffortPrep.shouldThink)
+        XCTAssertTrue(noneEffortPrep.templateOptions.reasoningEffort.isUndefined)
     }
 }

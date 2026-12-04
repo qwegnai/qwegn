@@ -471,7 +471,7 @@ extension QWHyperStreamRuntime {
                 if let a = rec.attnState, let clusters = a.lsaClusters {
                     try QWGemm.encodeFnLSAClusterRange(
                         enc, hal: arena.hal, pooled: a.pooled, clusters: clusters,
-                        pos0: 0, count: pendingN, indexDim: 128)
+                        pos0: 0, count: pendingN, indexDim: rec.attn?.indexHeadDim ?? 128)
                 }
             }
             encEnded = true

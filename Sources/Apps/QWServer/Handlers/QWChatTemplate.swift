@@ -36,6 +36,7 @@ public struct QWChatTemplate: Sendable {
     public let thinkOpenTag: String?
     public let thinkCloseTag: String?
     public let supportsThinkingTags: Bool
+    public let supportedReasoningEfforts: Set<String>?
     public var usesStandardToolCallHint: Bool { !isInkling2Template && toolCallEnvelope == .standard }
 
     public init(source: String, tokenizerContext: [String: QWJson] = [:]) throws {
@@ -50,6 +51,7 @@ public struct QWChatTemplate: Sendable {
         self.thinkOpenTag = detectedThink?.open
         self.thinkCloseTag = detectedThink?.close
         self.supportsThinkingTags = Self.supportsThinkingTags(inNormalizedSource: normalizedSource, detectedThink: detectedThink)
+        self.supportedReasoningEfforts = Self.detectSupportedReasoningEfforts(in: normalizedSource)
     }
 
     public static func supportsThinkingTags(inSource source: String) -> Bool {
@@ -105,6 +107,31 @@ public struct QWChatTemplate: Sendable {
         }
         let tagName = String(source[nameRange])
         return ("<\(tagName)>", "</\(tagName)>")
+    }
+
+    private static func detectSupportedReasoningEfforts(in source: String) -> Set<String>? {
+        guard let guardRe = try? NSRegularExpression(
+                  pattern: #"[A-Za-z0-9_]*reasoning_effort\s+not\s+in\s*[\(\[]([^\)\]]+)[\)\]]"#
+              ),
+              let itemRe = try? NSRegularExpression(pattern: #"['"]([A-Za-z0-9_.-]+)['"]"#),
+              let match = guardRe.firstMatch(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)),
+              let tupleRange = Range(match.range(at: 1), in: source) else {
+            return nil
+        }
+        let tupleSlice = String(source[tupleRange])
+        let items = itemRe.matches(in: tupleSlice, range: NSRange(tupleSlice.startIndex..<tupleSlice.endIndex, in: tupleSlice))
+            .compactMap { m -> String? in
+                guard let r = Range(m.range(at: 1), in: tupleSlice) else { return nil }
+                return String(tupleSlice[r]).lowercased()
+            }
+        return items.isEmpty ? nil : Set(items)
+    }
+
+    /// Resolves `requested` (falling back to `fallback`) against `supportedReasoningEfforts` when declared by the template.
+    public func resolveReasoningEffort(_ requested: String?, fallback: String = "xhigh") -> String {
+        QWChatPolicyResolver.normalizeReasoningEffort(
+            requested, fallback: fallback, supportedEfforts: supportedReasoningEfforts
+        )
     }
 
     public func tokenizerTokenString(_ key: String) -> String? {

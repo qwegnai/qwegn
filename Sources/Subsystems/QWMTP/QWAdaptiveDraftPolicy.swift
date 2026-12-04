@@ -31,10 +31,10 @@ public struct QWAdaptiveDraftPolicy: Sendable {
     private var lastAcceptedAll: Bool = false
     private var consecutiveFullAccepts: Int = 0
 
-    public init(mode: Mode, initialPassMs: Double = 1.3) {
+    public init(mode: Mode, initialPassMs: Double = 1.3, initialRowMs: [Double]? = nil) {
         self.mode = mode
         self.passMs = initialPassMs
-        self.rowMs = [0, 15, 18, 22, 25, 29, 32, 35, 38]
+        self.rowMs = initialRowMs ?? [0, 15, 18, 22, 25, 29, 32, 35, 38]
         switch mode {
         case .blockDiffusion(let isSparseMoE):
             self.acc = [0.78, 0.70, 0.65, 0.62, 0.60, 0.58, 0.56, 0.55, 0.54, 0.53, 0.52, 0.51, 0.50, 0.50, 0.50]

@@ -617,7 +617,8 @@ extension QWModelDescriptor {
             useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
-            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim
+            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
+            ngramSeed: ngramSeed
         )
     }
 
@@ -626,6 +627,6 @@ extension QWModelDescriptor {
         if let spec = QWModelFamilyRegistry.shared.spec(forModelType: modelType) {
             return spec.usesQwenChatTemplateIds && vocab > 248046
         }
-        return [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .senseNovaLoop].contains(family) && vocab > 248046
+        return [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family) && vocab > 248046
     }
 }

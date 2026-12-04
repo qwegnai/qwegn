@@ -20,6 +20,7 @@ qwg quantize ~/.qwg/hf/<model> --out ~/.qwg/models/<pack> --quant q4g
 | **ERNIE-5.5-Flash-Preview** | `ernie5_5_moe` | `280B` / `14B` | Fast `HQ4_M5+HQ8+SHVQ15/3` (`77.91 GiB` disk / `76.37 GiB` GPU, `2.36 bpw`) · Precision `HQ8+SHVQ15/3` (`81.57 GiB` disk / `80.02 GiB` GPU, `2.52 bpw`) + `dspark.qwp` (`4.39 GiB`) + `flashindexer.qwp` | `1,545 tok/s` *(Fast)* / `1,051` *(Mixed)* | `110.6` `DSpark` (`89.5` JSON) / `81/100` *(Mixed Code)* | `16K` `3/3` needle (`1,260 / 37.5`, `60.9` `@65.6K`) | [`qwegnai/ERNIE-5.5-Flash-Preview-QWP-Mixed-Fast`](https://huggingface.co/qwegnai/ERNIE-5.5-Flash-Preview-QWP-Mixed-Fast) · [`qwegnai/ERNIE-5.5-Flash-Preview-QWP-Mixed`](https://huggingface.co/qwegnai/ERNIE-5.5-Flash-Preview-QWP-Mixed) |
 | **Edge0-145B** | `qwen4_exp` | `145B` / sparse | `HQ8_G32 + HQ4_G64 + VQ2` PLE (`56.0 + 27.1 GiB`) | `2,572 tok/s` | `135.6` spec / `69.2 tok/s` | `300K` (`1,886 tok/s`, `1M` UMA) | [`qwegnai/Edge0-145B-QWP-Mixed`](https://huggingface.co/qwegnai/Edge0-145B-QWP-Mixed) |
 | **Ling-3.2-air** | `bailing_moe_v3_vl` | `124B` / `5.5B` | `HQ8_G32 + SHVQ3_G64` (`52.23 GiB`, `3.41 bpw`) | `2,847 tok/s` | `110.5` pred / `103.7` NextN / `78.3` | `262K` (`3/3` `@16.9K`) | [`qwegnai/Ling-3.2-air-QWP-Mixed`](https://huggingface.co/qwegnai/Ling-3.2-air-QWP-Mixed) |
+| **Qwen4-35B-A3B** | `qwen4_moe` | `56.82B` / `35B` MoE + PLE | `HQ4_G64 + VQ2` PLE (`20.35 + 10.90 GiB`) | `5,136 tok/s` (`5,068` `@10.4K`) | `304.3` pred / `195.1` srv / `196.5` CLI `d=3` | `1M` QSA (`e-means` `@>2K`) | [`qwegnai/Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4) |
 | **Qwen3.8-Flash-Next** | `qwen4_exp` | 48L / 512 exp | `HQ8_G32 + HQ4_G64 + VQ2` PLE (`71.3 + 27.1 GiB`) | `3,035 tok/s` | `177.2` `DFlash2` / `81.5 tok/s` | `1M` `e-means` (`1,888 / 63.7 tok/s`) | [`qwegnai/Qwen3.8-Flash-Next-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen3.8-Flash-Next-QWP-Mixed) |
 | **Maxwell-V1-Flash** | `maxwell_moe` | `36.8B` / `~3.2B` | `HQ8_G32 + SHVQ3/4_G64` (`17.18 GiB`, `3.84 bpw`) | `5,324 tok/s` | `210.5` spec / `104.0` srv / `100.4` | `524K` (`1,620 / 20.8` `@64K`) | — |
 | **GigaChat4-37B-A4B** | `gigachat4` | `37.6B` / `4B` | `SHVQ4_G32` (`20.34 GiB`) + bundled `MLA DFlash2` (`456 MiB`) | `4,770 tok/s` | `323.8` pred / `164.4` srv / `137.2` CLI | `1M` UMA (`3/3` `@300K`, `<27 GiB`) | [`qwegnai/GigaChat4-37B-A4B-QWP_4`](https://huggingface.co/qwegnai/GigaChat4-37B-A4B-QWP_4) |
@@ -122,6 +123,16 @@ Official speculative drafters on Hugging Face:
 
 32L Hybrid GDN + Decoupled-RoPE `MLA-DSA` MoE ([`qwegnai/GigaChat4-37B-A4B-QWP_4`](https://huggingface.co/qwegnai/GigaChat4-37B-A4B-QWP_4): `24` `sigmoid(b)*2` GDN + `8` `MLA-DSA` `512D` latent KV `32H` `128D+64D`, `4` dense `8192` + `28 × 192` routed experts sigmoid `top-8` + `1` shared `2048` with `SwiGLU` clamp `10.0`, rank-`16` sandwich `GatedNorm`, `final_logit_softcapping = 30.0`, Layer-32 `NextN` MTP, bundled 5L Matrix-Absorbed MLA `DFlash 2` drafter in `dflash_draft/` / standalone [`qwegnai/GigaChat4-37B-A4B-DFlash2-QWP_4`](https://huggingface.co/qwegnai/GigaChat4-37B-A4B-DFlash2-QWP_4), and GCML `<|thought|>` / `<|function call|>` protocol; `20.34 GiB` `4.65 bpw` + `456.1 MiB` drafter — **`4,770 tok/s`** `@4K` / `3,401` `@10.4K` prefill, **`323.8 tok/s`** predictable spec `7.38 tok/step` / **`164.4 tok/s`** SSE / **`137.2 tok/s`** CLI `code128` / **`122.2 tok/s`** forced-192 (`102.3–121.0 tok/s` across `0.5K–65.6K`) / **`126.2 tok/s`** `B=4` serve, `15 ms` `31.3×` warm cache, **`3/3` needles @ `16K`/`128K`/`300K`**, **`1M` native context in `26.99 GiB` RAM**, **`291/291` API / `100%` (`37/37`) cap / `67/88` (`76.1%`) agentic / `100%` fidelity / `70/100` `Code-100` / `45/92` `Core-92` (`68.3K` tok) / `29/50` `Hard-50` / `90.9%` (`85.4%+`) `HumanEval+` / `87.5%` `IFEval` / `50.0%` `GPQA` / `66.7%` `MMLU-Pro` / `20.0%` `AIME25` / `8/8` `Promptfoo`**, `0` steady-state allocations).
 
+### Qwen4-35B-A3B
+
+*40L Day-0 Hybrid MoE (`30 GDN + 10 QSA`, `4×` HC) + `VQ2_G32` PLE + `Qwen4` ViT*
+
+<p align="center">
+  <img src="../assets/qwegn_model_qwen4_35b_a3b.svg" alt="Qwen4-35B-A3B" width="100%">
+</p>
+
+40L Hybrid MoE ([`qwegnai/Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4): `30` `sigmoid`-gate GDN + `10` compressed Key-Pool QSA, `256` routed experts `8+1` active, `4`-branch Hyper-Connections with `hc_lowrank=256`, `VQ2_G32` partial-layer `HyperPLE` at `ple_layer_ids=[2]`, native MTP-`1`, `Qwen4` ViT, `1M` max context; `20.35 GiB` `QWP1` `583 HQ4_G64 + 752 BF16` + `10.90 GiB` `assets/ngram.bin` = `31.25 GiB` total with `--stream-ngrams` & `--no-load-vision` residency toggles — **`5,067.6 tok/s`** `@10.4K` / **`5,136`** `@4K` prefill, **`304.3 tok/s`** predictable MTP `7.38 tok/step` / **`195.1 tok/s`** server / **`192.89–196.48 tok/s`** CLI `d=3`, `29 ms` `67.5×` warm cache, **`291/291 (100%)` API / `36/36 (100%)` fidelity / `97.3%` capability / `70/88` agentic / `71/100` `Code-100` (`44/50` HE, `27/50` MBPP) / `9/9` live QA**, verified across Apple `M1`–`M5`).
+
 ### Qwen3.8-Flash-Next
 
 *48L MoE + `DFlash 2` + `VQ2_G32` PLE*
@@ -186,4 +197,4 @@ Official speculative drafters on Hugging Face:
 
 All standard Hugging Face and MLX-compatible architectures registered in `QWModelFamilyRegistry` run on the unified runtime and save per-model tuning profiles in `~/.qwg/profiles/`:
 
-`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`.
+`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`.
