@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.47.3-green.svg" alt="Release v0.47.3"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.47.4-green.svg" alt="Release v0.47.4"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.47.3:** Cross-model `DFlash 2` / `DSpine` speculative-decoding hardening release separating physical codebook rows, target sampling vocabulary, and sliced/unpadded draft candidate bounds across `QWHyperStreamRuntime`, `QWEngineDriver`, and `QWInkling2Runtime` (resolving stochastic Gumbel round mismatches under sliced draft heads and padded vocabularies, enforcing row-sequential constrained verification, stop/budget rollback, and `B=4` single-slot drafter isolation, and wiring `conv_kernel_size == 0` layer residuals), alongside `v0.47.1`–`v0.47.2` `M1`–`M5` Metal kernel spill elimination (`+11.81%` Flash-Next, `+6.84%` GigaChat4, `+5.23%` ERNIE-5.5, `+2.58%` Inkling-2-Mini simulated M2 decode gains; `0 B` spills across `51+9m1` critical AGX ceilings), Universal Cognitive Vault v2, and SMC/HTTP security hardening. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.47.4:** Restores `M2` / `Apple8` sparse-MoE `NextN` speculative verification throughput (`+41.9%` on `B=4` streaming under simulated `Apple8 + TPTG=512`, `174.49 -> 247.66 tok/s`, preserving bit-exact single-stream greedy parity on `Qwen3.6-35B-A3B`) by coalescing `B >= 2` sparse-MoE verification, adding a register-resident 512-thread `qwg_gdn_recurrent_rows_k4` verify kernel (`0 B` spill across `Apple7`–`Apple9`), enabling fused zero-logit-allocation verify argmax with uniform non-finite logit rejection, and adding deterministic `QWSpeculationBackoff`, alongside `v0.47.1`–`v0.47.3` cross-model `DFlash 2` / `DSpine` vocabulary hardening and `M1`–`M5` Metal spill elimination (`291/291` `100%` `llmprobe` conformance, `100%` fidelity, `80/100` code eval). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -243,7 +243,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.47.3},
+  version = {0.47.4},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

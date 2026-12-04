@@ -14,9 +14,14 @@ struct QWSpeculationBackoff: Equatable, Sendable {
 
     private(set) var windowRounds: Int = 0
     private(set) var windowAccepted: Int = 0
+    private(set) var windowProposed: Int = 0
     private(set) var serialLeft: Int = 0
     private(set) var currentCooldown: Int?
     private(set) var recommendedDrafts: Int
+
+    var minAcceptancePercent: Int {
+        min(100, max(0, Int((minAcceptance * 100.0).rounded())))
+    }
 
     init(
         drafts: Int,
@@ -37,23 +42,26 @@ struct QWSpeculationBackoff: Equatable, Sendable {
         drafts > 0 && serialLeft == 0
     }
 
-    mutating func recordSpeculativeRound(acceptedDrafts: Int) {
-        guard drafts > 0 else { return }
+    mutating func recordSpeculativeRound(acceptedDrafts: Int, draftedPairs: Int? = nil) {
+        let proposed = max(0, draftedPairs ?? drafts)
+        guard proposed > 0 else { return }
+        let clampedAccepted = min(proposed, max(0, acceptedDrafts))
         windowRounds += 1
-        windowAccepted += acceptedDrafts
+        windowAccepted += clampedAccepted
+        windowProposed += proposed
         guard windowRounds >= window else { return }
-        let rate = Double(windowAccepted) / Double(windowRounds * drafts)
         let cooldown = currentCooldown ?? initialCooldown
-        if rate < minAcceptance {
+        if windowAccepted * 100 < windowProposed * minAcceptancePercent {
             serialLeft = cooldown
             currentCooldown = min(maxCooldown, cooldown * 2)
             recommendedDrafts = max(1, drafts / 2)
         } else {
             currentCooldown = initialCooldown
-            recommendedDrafts = rate < 0.60 ? max(1, drafts - 1) : drafts
+            recommendedDrafts = windowAccepted * 100 < windowProposed * 60 ? max(1, drafts - 1) : drafts
         }
         windowRounds = 0
         windowAccepted = 0
+        windowProposed = 0
     }
 
     mutating func recordSerialStep() {

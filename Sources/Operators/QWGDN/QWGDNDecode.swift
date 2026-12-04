@@ -24,6 +24,7 @@ public final class QWGDNDecode {
     private let psoRecBatch: (any MTLComputePipelineState)?
     private let psoRecBatchK4: (any MTLComputePipelineState)?
     private let psoRecRows: (any MTLComputePipelineState)?
+    private let psoRecRowsK4: (any MTLComputePipelineState)?
     private let psoRollbackRows: (any MTLComputePipelineState)?
     private var cachedKDAGates: (any MTLComputePipelineState)?
     private var cachedKDAGatesMMA: (any MTLComputePipelineState)?
@@ -55,6 +56,17 @@ public final class QWGDNDecode {
         pso.clampedPowerOfTwoThreads(headDim * 8, unit: max(128, headDim))
     }
 
+    private func selectRecurrentPipeline(
+        base: any MTLComputePipelineState,
+        k4: (any MTLComputePipelineState)?,
+        headDim: Int
+    ) -> (pipeline: any MTLComputePipelineState, idealWidth: Int) {
+        let baseWidth = recurrentThreadgroupWidth(for: base, headDim: headDim)
+        let useK4 = baseWidth == headDim * 4 && headDim == 128
+            && (k4.map { $0.effectiveMaxThreadsPerThreadgroup >= headDim * 4 } ?? false)
+        return (useK4 ? k4! : base, useK4 ? headDim * 4 : headDim * 8)
+    }
+
     private var instVHeads: Int { max(1, hal.geometry.gdnVHeads) }
     private var instHeadDim: Int { max(1, hal.geometry.gdnHeadDim) }
     private var instQKVCh: Int { max(1, hal.geometry.gdnQKVChannels) }
@@ -69,6 +81,7 @@ public final class QWGDNDecode {
             self.psoRecBatch = try hal.pipeline("qwg_gdn_recurrent_batch", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRecBatchK4 = try hal.pipeline("qwg_gdn_recurrent_batch_k4", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRecRows = try hal.pipeline("qwg_gdn_recurrent_rows", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
+            self.psoRecRowsK4 = try hal.pipeline("qwg_gdn_recurrent_rows_k4", gdnNormSigmoid: normSigmoid, gdnGateScale: gateScale)
             self.psoRollbackRows = try hal.pipeline("qwg_gdn_rollback_rows")
             if hal.geometry.gdnVectorDecay {
                 if hal.geometry.kdaConfig?.isFullRank == true {
@@ -83,6 +96,7 @@ public final class QWGDNDecode {
             self.psoRecBatch = nil
             self.psoRecBatchK4 = nil
             self.psoRecRows = nil
+            self.psoRecRowsK4 = nil
             self.psoRollbackRows = nil
         }
     }
@@ -201,10 +215,7 @@ public final class QWGDNDecode {
         }
 
         guard let psoRec else { throw QWGDNDecodeError.badShape("QWGDNDecode disabled") }
-        let baseWidth = recurrentThreadgroupWidth(for: psoRec, headDim: hd)
-        let useK4 = baseWidth == hd * 4 && hd == 128
-            && (psoRecK4.map { $0.effectiveMaxThreadsPerThreadgroup >= hd * 4 } ?? false)
-        let activePSO = useK4 ? psoRecK4! : psoRec
+        let (activePSO, idealWidth) = selectRecurrentPipeline(base: psoRec, k4: psoRecK4, headDim: hd)
         enc.setComputePipelineState(activePSO)
         y.bind(enc, index: 0)
         betas.bind(enc, index: 1)
@@ -226,7 +237,7 @@ public final class QWGDNDecode {
         }
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(useK4 ? hd * 4 : hd * 8, unit: max(128, hd)), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(idealWidth, unit: max(128, hd)), height: 1, depth: 1),
             pipeline: activePSO
         )
     }
@@ -276,10 +287,7 @@ public final class QWGDNDecode {
             glogStride: UInt32(glogStride), zStride: UInt32(zStride),
             oStride: UInt32(oStride), oRawStride: UInt32(max(0, oScratchStride)))
         guard let psoRecBatch else { throw QWGDNDecodeError.badShape("QWGDNDecode disabled") }
-        let baseWidth = recurrentThreadgroupWidth(for: psoRecBatch, headDim: hd)
-        let useK4 = baseWidth == hd * 4 && hd == 128
-            && (psoRecBatchK4.map { $0.effectiveMaxThreadsPerThreadgroup >= hd * 4 } ?? false)
-        let activePSO = useK4 ? psoRecBatchK4! : psoRecBatch
+        let (activePSO, idealWidth) = selectRecurrentPipeline(base: psoRecBatch, k4: psoRecBatchK4, headDim: hd)
         enc.setComputePipelineState(activePSO)
         y.bind(enc, index: 0)
         betas.bind(enc, index: 1)
@@ -296,7 +304,7 @@ public final class QWGDNDecode {
         enc.setBytes(&strides, length: MemoryLayout<BatchStrides>.stride, index: 8)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: 1, depth: rows),
-            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(useK4 ? hd * 4 : hd * 8, unit: max(128, hd)), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(idealWidth, unit: max(128, hd)), height: 1, depth: 1),
             pipeline: activePSO
         )
     }
@@ -392,7 +400,8 @@ public final class QWGDNDecode {
             }
         }
         guard let psoRecRows else { throw QWGDNDecodeError.badShape("QWGDNDecode disabled") }
-        enc.setComputePipelineState(psoRecRows)
+        let (activePSO, idealWidth) = selectRecurrentPipeline(base: psoRecRows, k4: psoRecRowsK4, headDim: hd)
+        enc.setComputePipelineState(activePSO)
         y.bind(enc, index: 0)
         betas.bind(enc, index: 1)
         glog.bind(enc, index: 2)
@@ -410,8 +419,8 @@ public final class QWGDNDecode {
         enc.setBytes(&strideU, length: 4, index: 9)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: recurrentThreadgroupWidth(for: psoRecRows, headDim: hd), height: 1, depth: 1),
-            pipeline: psoRecRows
+            threadsPerThreadgroup: MTLSize(width: activePSO.clampedPowerOfTwoThreads(idealWidth, unit: max(128, hd)), height: 1, depth: 1),
+            pipeline: activePSO
         )
     }
 

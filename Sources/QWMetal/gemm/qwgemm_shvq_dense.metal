@@ -14,6 +14,13 @@ static inline uint qwg_shvq_sortable(float v) {
     return qw_sortable_f32_u32(v);
 }
 
+static inline void qwg_shvq_argmax_step(float v, uint row, thread uint& bh, thread uint& bl) {
+    const bool isNonFinite = !qw_is_finite_bits(v);
+    const uint kh = isNonFinite ? 0xFFFFFFFFu : qwg_shvq_sortable(v);
+    const uint kl = isNonFinite ? 0u : ~row;
+    if (kh > bh || (kh == bh && kl > bl)) { bh = kh; bl = kl; }
+}
+
 template <int BITS, int GROUP, uint ROWS, typename OutT = half>
 static inline void qwg_gemv_shvq_dx_body(device const char* blocks,
                                          device const half* x,
@@ -72,9 +79,7 @@ static inline void qwg_head_gemv_shvq_argmax_m_body(
                 if (row < realN) {
                     const float v = vals[r];
                     if (!skipY) y[size_t(m) * realN + row] = v;
-                    const uint kh = qwg_shvq_sortable(v);
-                    const uint kl = ~row;
-                    if (kh > bh || (kh == bh && kl > bl)) { bh = kh; bl = kl; }
+                    qwg_shvq_argmax_step(v, row, bh, bl);
                 }
             }
             sh[m * QW_SHVQ_HEAD_C + sg] = bh;
@@ -122,9 +127,7 @@ static inline void qwg_head_gemv_shvq_argmax_m16_body(
                 if (row < realN) {
                     const float v = vals[r];
                     if (!skipY) y[size_t(m) * realN + row] = v;
-                    const uint kh = qwg_shvq_sortable(v);
-                    const uint kl = ~row;
-                    if (kh > bh || (kh == bh && kl > bl)) { bh = kh; bl = kl; }
+                    qwg_shvq_argmax_step(v, row, bh, bl);
                 }
             }
             sh[m * QW_SHVQ_HEAD_C + sg] = bh;
@@ -486,9 +489,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
                     if (row < realN) {                                                  \
                         const float v = vals[r];                                        \
                         if (!skipY) y[row] = v;                                         \
-                        const uint kh = qwg_shvq_sortable(v);                           \
-                        const uint kl = ~row;                                           \
-                        if (kh > bh || (kh == bh && kl > bl)) { bh = kh; bl = kl; }     \
+                        qwg_shvq_argmax_step(v, row, bh, bl);                           \
                     }                                                                   \
                 }                                                                       \
                 sh[sg] = bh;                                                            \
@@ -504,8 +505,9 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             }                                                                           \
             if (lane == 0u) {                                                           \
                 if (row < realN && !skipY) y[row] = vx;                                 \
-                sh[sg] = qwg_shvq_sortable(vx);                                         \
-                sl[sg] = (row < realN) ? ~row : 0u;                                     \
+                const bool nf = (row < realN) && !qw_is_finite_bits(vx);                \
+                sh[sg] = nf ? 0xFFFFFFFFu : qwg_shvq_sortable(vx);                      \
+                sl[sg] = (row < realN && !nf) ? ~row : 0u;                              \
             }                                                                           \
         }                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                \

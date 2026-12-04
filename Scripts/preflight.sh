@@ -42,7 +42,14 @@ UMA_FREE_GIB="$(vm_stat 2>/dev/null | awk -v ps="$PAGE_SIZE" '
     printf "%.1f", (f + s + i + p) * ps / (1024 * 1024 * 1024)
   }' || echo "unknown")"
 
-CORUNNERS="$(pgrep -fl '(^|/)(qwg|swift-test|llmprobe|mlx-serve|ollama)(\s|$)|Qwegn\.app' 2>/dev/null | grep -v 'preflight\.sh' || true)"
+CORUNNERS="$(pgrep -fl '(^|/)(qwg|swift-test|xctest|llmprobe|mlx-serve|ollama|qwegn-gym)([[:space:]]|$)|qwegn_gym\.cli|Qwegn\.app' 2>/dev/null | grep -Ev 'preflight\.sh|qwg-smc-helper|pgrep -fl' || true)"
+ENGINE_LOCK="free"
+if [ -f "$HOME/.qwg/qwg-engine.lock" ]; then
+  LOCK_PID="$(tr -dc '0-9' < "$HOME/.qwg/qwg-engine.lock" 2>/dev/null || true)"
+  if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+    ENGINE_LOCK="held (pid=$LOCK_PID)"
+  fi
+fi
 PORT_8080="$(lsof -nP -iTCP:8080 -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {print $1 ":" $2}' | tr '\n' ' ' || true)"
 
 echo "preflight:"
@@ -54,15 +61,16 @@ else
   echo "  symlinks:   WARN (${STRAY_LINKS[*]})"
 fi
 echo "  uma_free:   ${UMA_FREE_GIB} GiB (free+spec+inactive+purgeable)"
-if [ -z "$CORUNNERS" ]; then
+if [ -z "$CORUNNERS" ] && [ "$ENGINE_LOCK" = "free" ]; then
   echo "  gpu_idle:   yes (0 active co-runners)"
 else
   echo "  gpu_idle:   NO"
-  echo "$CORUNNERS" | sed 's/^/    /'
+  [ -n "$CORUNNERS" ] && echo "$CORUNNERS" | sed 's/^/    /'
 fi
+echo "  engine_lock: $ENGINE_LOCK"
 echo "  port_8080:  ${PORT_8080:-free}"
 
-if [ "$REQUIRE_QUIET_GPU" -eq 1 ] && [ -n "$CORUNNERS" ]; then
-  echo "REFUSING: active GPU co-runners detected" >&2
+if [ "$REQUIRE_QUIET_GPU" -eq 1 ] && { [ -n "$CORUNNERS" ] || [ "$ENGINE_LOCK" != "free" ]; }; then
+  echo "REFUSING: active GPU co-runners or qwg-engine.lock detected" >&2
   exit 2
 fi

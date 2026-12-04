@@ -56,9 +56,11 @@ final class QWVerifyWindowTests: XCTestCase {
         let weight = try arena.weightsRegion().allocate(QWTensorShape([h * vocabulary], .f16))
         let head = try QWHead(hal: hal, geometry: .qwen38_27b)
         memset(weight.region.pointer.advanced(by: weight.offset), 0, weight.bytes)
+        let aligned: (Int) -> Int = { ($0 + 255) / 256 * 256 }
+        let argmaxSlots = QWHead.batchedArgmaxSlots(QWTestGeometry.g27.vocab)
         let expectedTargetBytes = 256 + QWTokenSelector.allocationBytes(
             vocabLimit: QWTestGeometry.g27.vocab, vocabulary: QWTestGeometry.g27.vocab, maxRows: 3
-        )
+        ) + 2 * aligned(3 * argmaxSlots * 4)
         XCTAssertEqual(
             QWVerifyWindow.allocationBytes(geometry: QWTestGeometry.g27, rows: 3, gpuTargets: true) -
                 QWVerifyWindow.allocationBytes(geometry: QWTestGeometry.g27, rows: 3),
@@ -248,6 +250,71 @@ final class QWVerifyWindowTests: XCTestCase {
                                  "verification cannot succeed without every layer/row journal capture")
             XCTAssertEqual(bytes(window.hidden), bytes(window.embeddings))
         }
+    }
+
+    func testFusedGreedyArgmaxSkipsLogitsPreservesHiddenRotationAndRejectsRelaxed() throws {
+        let hal = try QWHal(geometry: .qwen38_27b), hidden = QWModelGeometry.qwen38_27b.hidden, vocabulary = 33
+        let rows = 3
+        let arena = try QWArena(hal: hal, weights: hidden * vocabulary * 2 + 512,
+                                activations: 1 << 20, kv: 0, gdnStates: 0)
+        let weight = try arena.weightsRegion().allocate(QWTensorShape([hidden * vocabulary], .f16))
+        let wPtr = weight.region.pointer.advanced(by: weight.offset).assumingMemoryBound(to: Float16.self)
+        for r in 0..<vocabulary {
+            for c in 0..<hidden { wPtr[r * hidden + c] = Float16(Float((r * 7 + c) % 11 - 5) * 0.03125) }
+        }
+        let window = try QWVerifyWindow(geometry: QWTestGeometry.g27, allocator: arena.activationsRegion(),
+                                        rows: rows, vocabulary: vocabulary, gpuTargets: true)
+        let hPtr = window.hidden.region.pointer.advanced(by: window.hidden.offset).assumingMemoryBound(to: Float16.self)
+        for r in 0..<rows {
+            for c in 0..<hidden { hPtr[r * hidden + c] = Float16(Float((r * 5 + c) % 9 - 4) * 0.0625) }
+        }
+        let initialHiddenBytes = Data(bytes: window.hidden.region.pointer.advanced(by: window.hidden.offset),
+                                      count: window.hidden.bytes)
+        let sentinel: Float = -999.0
+        let lPtr = window.logits.region.pointer.advanced(by: window.logits.offset).assumingMemoryBound(to: Float.self)
+        for idx in 0..<(rows * vocabulary) { lPtr[idx] = sentinel }
+
+        let head = try QWHead(hal: hal, geometry: .qwen38_27b)
+        func submit(greedyArgmaxOnly: Bool) throws {
+            let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+            do {
+                try window.encodeHead(enc, hal: hal, head: head, storage: .f16(weight),
+                                      unrotateForF16Head: true, softcap: 30.0,
+                                      greedyArgmaxOnly: greedyArgmaxOnly)
+            } catch { enc.endEncoding(); throw error }
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+        }
+
+        try submit(greedyArgmaxOnly: true)
+        let fusedTargets = try window.completedTargets()
+        let hiddenAfterFused = Data(bytes: window.hidden.region.pointer.advanced(by: window.hidden.offset),
+                                    count: window.hidden.bytes)
+        for idx in 0..<(rows * vocabulary) {
+            XCTAssertEqual(lPtr[idx], sentinel, "fused greedy argmax must not materialize logits")
+        }
+        XCTAssertThrowsError(try window.greedyDecisionWithTargets(
+            drafts: Array(repeating: fusedTargets[0], count: rows - 1),
+            maxNew: rows, relaxedMargin: 0.25))
+
+        // Reset hidden to initial values before running full-logit path so FWHT rounding matches bit-exact.
+        let hDst = window.hidden.region.pointer.advanced(by: window.hidden.offset)
+        withExtendedLifetime(window.hidden.region.buffer) {
+            initialHiddenBytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.baseAddress else { return }
+                hDst.copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        try submit(greedyArgmaxOnly: false)
+        let fullTargets = try window.completedTargets()
+        let hiddenAfterFull = Data(bytes: window.hidden.region.pointer.advanced(by: window.hidden.offset),
+                                   count: window.hidden.bytes)
+        XCTAssertEqual(fusedTargets, fullTargets)
+        XCTAssertEqual(hiddenAfterFused, hiddenAfterFull, "fused path must apply identical symmetric FWHT restoration")
+        XCTAssertNoThrow(try window.greedyDecisionWithTargets(
+            drafts: Array(repeating: fullTargets[0], count: rows - 1),
+            maxNew: rows, relaxedMargin: 0.25))
     }
 }
 

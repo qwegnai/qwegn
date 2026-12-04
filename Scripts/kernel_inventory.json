@@ -112,6 +112,7 @@
     "qwg_gdn_recurrent_k4",
     "qwg_gdn_recurrent_rows",
     "qwg_gdn_recurrent_rows_f32",
+    "qwg_gdn_recurrent_rows_k4",
     "qwg_gdn_recurrent_seq_f32",
     "qwg_gdn_replay_state",
     "qwg_gdn_rollback_rows",

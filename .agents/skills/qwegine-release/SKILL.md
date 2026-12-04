@@ -46,7 +46,8 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 | Failure | Fix |
 | :--- | :--- |
 | `codesign` fails with `bundle format unrecognized` on `qwegine_QWServer.bundle` | Re-run `./Scripts/build_app.sh` so `normalize_resource_bundle` converts the flat bundle to `Contents/Info.plist` + `Contents/Resources/`. |
-| GitHub Actions `macos-26` job times out with `steps: []` (`not acquired by Runner`) | Rerun `release` solo first via `gh run rerun <id> --repo qwegnai/qwegn`, then rerun `ci` after `release` completes (`Law 26`). |
+| GitHub Actions `macos-26` job times out with `steps: []` (`not acquired by Runner`) | If the sibling workflow (`ci` or `release`) is already `in_progress` on `macos-26`, watch it to completion first; if both timed out, rerun `release` solo first, then `ci` sequentially (`Law 26`). |
+| `gh run rerun <id> && gh run watch <id> --exit-status` exits `1` immediately | `gh run rerun` transitions asynchronously; poll `gh run view <id> --repo qwegnai/qwegn --json attempt,status` until `attempt` increments (`status != "completed"`) before calling `gh run watch`. |
 | `release.yml` fails *after* public tag push | Never force-push public tags: fix in a worktree, bump patch `X.Y.(Z+1)`, publish the new tag, and mark the broken release `--prerelease`. |
 | `release.yml` succeeds but `ci.yml` fails on `main` (or `master` moved ahead) | Fix in clean worktree, pass local `make ci`, apply only that diff via `git -C <master> show --format= <FIX_SHA> | git -C ~/Developer/ai/qwegine-publish apply`, verify `0` `$HOME` leaks, push `main` only. |
 | Bare `@` token triggers unintended GitHub contributor mention | Strip/reword bare `@<token>` in `CHANGELOG.md` before tagging (`rg -n '@[A-Za-z0-9_.-]+' CHANGELOG.md`). |

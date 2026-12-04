@@ -222,8 +222,16 @@ extension QWEngineDriver {
         var rawIds: [Int] = []
         rawIds.reserveCapacity(B)
         for b in 0..<B {
+            let tokId = scratch.readToken(b)
+            guard (0..<geometry.vocab).contains(tokId) else {
+                throw QWEngineDriverError.state("batched head row \(b) rejected non-finite logits or invalid token \(tokId)")
+            }
+            rawIds.append(tokId)
+        }
+        for b in 0..<B {
             let pos = sessions[b].position
             sessions[b].position += 1; sessions[b].generated += 1
+            sessions[b].neuralDraftBackoff?.recordSerialStep()
             sessions[b].batchedDecodeTouched = true; sessions[b].mlaIndexerStash = nil
             kvCache.markWritten(sessions[b].kv, upTo: pos + 1)
             if geometry.hasAnySlidingWindow {
@@ -232,7 +240,6 @@ extension QWEngineDriver {
                     currentPosition: pos + 1,
                     safetyMargin: geometry.descriptor.maxSpeculativeDrafts + QWKVCache.pageTokens)
             }
-            rawIds.append(scratch.readToken(b))
         }
         return (rawIds, Date().timeIntervalSince(tStep0) * 1000, scratch)
     }
@@ -275,7 +282,9 @@ extension QWEngineDriver {
             enc.memoryBarrier(scope: .buffers)
         }
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
-        if greedyOnly && multimaxParams == nil {
+        if greedyOnly,
+           multimaxParams == nil,
+           softcap == 0 || QWHead.supportsStage1SoftcapArgmax(headStorage) {
             try head.encodeBatchedGreedyArgmax(
                 enc, storage: headStorage, x: xBatch,
                 keysHi: scratch.keysHiView(rows: B),
@@ -294,7 +303,8 @@ extension QWEngineDriver {
         enc.memoryBarrier(scope: .buffers)
         for b in 0..<B {
             try head.encodeArgmax(enc, y: scratch.logitRow(b), keysHi: scratch.keysHiRow(b),
-                                  keysLo: scratch.keysLoRow(b), token: scratch.tokenRow(b), N: geometry.vocab)
+                                  keysLo: scratch.keysLoRow(b), token: scratch.tokenRow(b),
+                                  N: geometry.vocab, rejectNonFinite: true)
             enc.memoryBarrier(scope: .buffers)
         }
     }
@@ -400,6 +410,8 @@ extension QWEngineDriver {
                     canRunBatchedDecode: canRunBatchedDecode,
                     hasSpeculative: stepIndices.contains { canSpeculateSlot(active[$0]) },
                     allowsSpeculativeBatch: geometry.numExperts == 0
+                        || (dflashDrafter == nil && dsparkDrafter == nil)
+                        || stepIndices.count >= 3
                 )
                 if useBatched {
                     do { try drainActiveCommits() } catch {

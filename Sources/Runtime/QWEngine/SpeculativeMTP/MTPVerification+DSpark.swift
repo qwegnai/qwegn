@@ -297,22 +297,28 @@ extension QWEngineDriver {
         session: QWEngineSession,
         pending: Int,
         table: QWMTPEmbeddingTable,
-        priorCommitCB: (any MTLCommandBuffer)?
+        priorCommitCB: (any MTLCommandBuffer)?,
+        isUnconstrained: Bool
     ) throws -> (window: QWVerifyWindow, drafts: [Int], draftedPairs: Int) {
         switch draftPlan {
         case .pld(let chosen):
+            let fusedGreedy = canUseFusedVerifyArgmax(
+                owner: nil, isUnconstrained: isUnconstrained, roundUsedPLD: true)
             let window = try verifyTokensCore(
                 session, explicitTokens: [pending] + chosen, rowCount: 1 + chosen.count,
                 pendingToken: nil, useDeviceEmbed: table, priorCommitCB: priorCommitCB,
-                inFlightDraftCBs: []).window
+                inFlightDraftCBs: [], greedyArgmaxOnly: fusedGreedy).window
             lastRoundUsedPLD = true
             mtpDraftProposals += chosen.count
             return (window, chosen, chosen.count)
         case .asyncNeural(let draftCBs, let neuralCount):
+            let fusedGreedy = canUseFusedVerifyArgmax(
+                owner: nil, isUnconstrained: isUnconstrained, roundUsedPLD: false)
             let (verifiedWindow, resolvedTokens) = try verifyTokensCore(
                 session, explicitTokens: nil, rowCount: 1 + neuralCount,
                 pendingToken: pending, useDeviceEmbed: table,
-                priorCommitCB: priorCommitCB, inFlightDraftCBs: draftCBs)
+                priorCommitCB: priorCommitCB, inFlightDraftCBs: draftCBs,
+                greedyArgmaxOnly: fusedGreedy)
             let drafts = Array(resolvedTokens.dropFirst())
             lastRoundUsedPLD = false
             mtpDraftProposals += drafts.count

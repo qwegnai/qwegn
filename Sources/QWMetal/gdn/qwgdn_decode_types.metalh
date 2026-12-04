@@ -15,3 +15,61 @@ struct QWGDNBatchStrides {
     uint oStride;
     uint oRawStride;
 };
+
+static inline uint qwg_gdn_row_bad_mask(float delta, half kElem, uint row) {
+    const bool badDelta = (as_type<uint>(delta) & 0x7F800000u) == 0x7F800000u;
+    const bool badKey = (as_type<ushort>(kElem) & 0x7C00u) == 0x7C00u;
+    return (badDelta || badKey) ? ((1u << (row + 1u)) - 1u) : 0u;
+}
+
+static inline void qwg_gdn_finalize_unstable_suffix(
+        device const float* glog,
+        device atomic_uint* unstableSuffixMask,
+        uint badMask,
+        uint rowCount,
+        uint vHeads,
+        bool vectorDecay,
+        uint h,
+        uint c,
+        uint kch,
+        uint tid) {
+    if (vectorDecay) {
+        if (kch == 0u) {
+            for (uint s = 0u; s < rowCount; ++s) {
+                float cum = 1.0f;
+                for (uint rr = s; rr < rowCount; ++rr) {
+                    const float d = glog[((uint64_t)rr * vHeads + h) * 128u + c];
+                    if ((as_type<uint>(d) & 0x7F800000u) == 0x7F800000u || d < 1.0e-3f || d > 1.0e38f) {
+                        badMask |= (1u << s);
+                        break;
+                    }
+                    cum *= d;
+                    if ((as_type<uint>(cum) & 0x7F800000u) == 0x7F800000u || cum < 1.0e-3f || cum > 1.0e38f) {
+                        badMask |= (1u << s);
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (tid == 0u) {
+        for (uint s = 0u; s < rowCount; ++s) {
+            float cum = 0.0f;
+            for (uint rr = s; rr < rowCount; ++rr) {
+                const float d = glog[(uint64_t)rr * vHeads + h];
+                if ((as_type<uint>(d) & 0x7F800000u) == 0x7F800000u || d < -6.907755f || d > 88.0f) {
+                    badMask |= (1u << s);
+                    break;
+                }
+                cum += d;
+                if ((as_type<uint>(cum) & 0x7F800000u) == 0x7F800000u || cum < -6.907755f) {
+                    badMask |= (1u << s);
+                    break;
+                }
+            }
+        }
+    }
+    badMask = simd_or(badMask);
+    if ((tid & 31u) == 0u && badMask != 0u) {
+        atomic_fetch_or_explicit(unstableSuffixMask, badMask, memory_order_relaxed);
+    }
+}

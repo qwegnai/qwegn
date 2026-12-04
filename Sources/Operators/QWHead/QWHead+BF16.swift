@@ -368,4 +368,16 @@ extension QWHead {
             allowSinglePassM16: allowSinglePassM16
         )
     }
+
+    /// Returns whether `storage` applies logit softcapping inside Stage 1 of
+    /// `encodeBatchedGreedyArgmax`, preserving Stage-1 key tie-breaking parity.
+    public static func supportsStage1SoftcapArgmax(_ storage: QWHeadStorage) -> Bool {
+        switch storage {
+        case .f16, .bf16:
+            return true
+        case .q4g(let weight):
+            return weight.view.isIncumbentContainer
+                || (!weight.view.isSHVQ && weight.view.bits == 4 && weight.view.groupSize == 32)
+        }
+    }
 }

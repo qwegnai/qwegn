@@ -58,6 +58,7 @@ public final class QWHead {
     private let psoGemvArgmax: any MTLComputePipelineState
     private let psoCombine: any MTLComputePipelineState
     private let psoArgmax: any MTLComputePipelineState
+    private let psoArgmaxChecked: any MTLComputePipelineState
     private let psoArgmaxSoftcap: any MTLComputePipelineState
     private let psoArgmaxFin: any MTLComputePipelineState
     private let psoMultiMax: any MTLComputePipelineState
@@ -71,6 +72,7 @@ public final class QWHead {
         self.psoGemvArgmax = try hal.pipeline("qwg_head_gemv_q4g_argmax")
         self.psoCombine = try hal.pipeline("qwg_head_combine")
         self.psoArgmax = try hal.pipeline("qwg_head_argmax")
+        self.psoArgmaxChecked = try hal.pipeline("qwg_mtp_argmax_target_checked")
         self.psoArgmaxSoftcap = try hal.pipeline("qwg_head_argmax_softcap")
         self.psoArgmaxFin = try hal.pipeline("qwg_head_argmax_fin")
         self.psoMultiMax = try hal.pipeline("qwg_multimax_f32")
@@ -394,9 +396,16 @@ public final class QWHead {
     public static func encodeArgmax(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                                     y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                                     token: QWTensorValue, N: Int,
-                                    softcap: Float = 0.0) throws {
+                                    softcap: Float = 0.0,
+                                    rejectNonFinite: Bool = false) throws {
+        if rejectNonFinite && softcap > 0 {
+            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap > 0")
+        }
+        let psoAmax = try hal.pipeline(
+            rejectNonFinite ? "qwg_mtp_argmax_target_checked" : "qwg_head_argmax"
+        )
         try encodeArgmax(enc,
-                         psoArgmax: try hal.pipeline("qwg_head_argmax"),
+                         psoArgmax: psoAmax,
                          psoArgmaxFin: try hal.pipeline("qwg_head_argmax_fin"),
                          psoArgmaxSoftcap: softcap > 0 ? try hal.pipeline("qwg_head_argmax_softcap") : nil,
                          y: y, keysHi: keysHi, keysLo: keysLo, token: token, N: N,
@@ -406,8 +415,14 @@ public final class QWHead {
     public func encodeArgmax(_ enc: any MTLComputeCommandEncoder,
                              y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                              token: QWTensorValue, N: Int,
-                             softcap: Float = 0.0) throws {
-        try Self.encodeArgmax(enc, psoArgmax: psoArgmax, psoArgmaxFin: psoArgmaxFin,
+                             softcap: Float = 0.0,
+                             rejectNonFinite: Bool = false) throws {
+        if rejectNonFinite && softcap > 0 {
+            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap > 0")
+        }
+        try Self.encodeArgmax(enc,
+                              psoArgmax: rejectNonFinite ? psoArgmaxChecked : psoArgmax,
+                              psoArgmaxFin: psoArgmaxFin,
                               psoArgmaxSoftcap: psoArgmaxSoftcap,
                               y: y, keysHi: keysHi, keysLo: keysLo, token: token, N: N,
                               softcap: softcap)
@@ -446,11 +461,10 @@ public final class QWHead {
                 )
                 return
             }
-            try Self.encodeQ4g(enc, hal: hal, weight: w, x: x, y: y,
-                               softcap: writeLogits ? softcap : 0.0)
+            try Self.encodeQ4g(enc, hal: hal, weight: w, x: x, y: y, softcap: softcap)
             enc.memoryBarrier(scope: .buffers)
             try encodeArgmax(enc, y: y, keysHi: keysHi, keysLo: keysLo, token: token,
-                             N: N, softcap: writeLogits ? 0.0 : softcap)
+                             N: N, softcap: 0.0, rejectNonFinite: true)
             return
         }
         var nU = UInt32(N) | 0x8000_0000 | (writeLogits ? 0 : 0x4000_0000), kU = UInt32(K), nTG32 = UInt32(nTG)

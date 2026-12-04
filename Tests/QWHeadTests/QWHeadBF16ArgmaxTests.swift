@@ -484,4 +484,195 @@ final class QWHeadBF16ArgmaxTests: XCTestCase {
             }
         }
     }
+
+    func testFusedBatchedArgmaxF16HQ4AQ4ParityM2M3() throws {
+        try skipUnlessMetal()
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let n = 67, hidden = 64, g32 = hidden / 32, maxM = 3
+        let geo = makeGeometry(hidden: hidden, vocab: n)
+        let slots = QWHead.batchedArgmaxSlots(n)
+        let arena = try QWArena(
+            hal: hal, weights: n * hidden * 2 + n * g32 * 20 * 2 + 2048,
+            activations: maxM * (hidden * 2 + n * 4 + slots * 8) + 8192,
+            kv: 64, gdnStates: 64
+        )
+        let a = arena.activationsRegion()
+        let xF16 = try a.allocate(QWTensorShape([maxM * hidden], .f16))
+        let yRef = try a.allocate(QWTensorShape([maxM * n], .f32))
+        let keysHi = try a.allocate(QWTensorShape([maxM * slots], .i32))
+        let keysLo = try a.allocate(QWTensorShape([maxM * slots], .i32))
+        let tokens = try a.allocate(QWTensorShape([maxM], .i32))
+
+        var xHost = [Float16](repeating: 0, count: maxM * hidden)
+        for m in 0..<maxM {
+            for c in 0..<hidden { xHost[m * hidden + c] = Float16(Float((m * 11 + c * 3) % 13 - 6) * 0.125) }
+        }
+        arena.write(xF16, from: xHost)
+
+        let wF16 = try arena.weightsRegion().allocate(QWTensorShape([n * hidden], .f16))
+        var f16Host = [Float16](repeating: 0, count: n * hidden)
+        for r in 0..<n {
+            for c in 0..<hidden { f16Host[r * hidden + c] = Float16(Float((r * 7 + c * 5) % 19 - 9) * 0.0625) }
+        }
+        arena.write(wF16, from: f16Host)
+
+        let blkHQ4 = try arena.weightsRegion().allocate(QWTensorShape([n * g32 * 10], .f16))
+        let blkAQ4 = try arena.weightsRegion().allocate(QWTensorShape([n * g32 * 10], .f16))
+        var qHost = [UInt16](repeating: 0, count: n * g32 * 10)
+        for r in 0..<n {
+            for g in 0..<g32 {
+                let base = (r * g32 + g) * 10
+                qHost[base] = Float16(0.0625 * Float((r % 5) + 1)).bitPattern
+                qHost[base + 1] = Float16(Float(r % 3) * -0.03125).bitPattern
+                for j in 2..<10 { qHost[base + j] = UInt16(truncatingIfNeeded: (r &* 29 &+ g &* 13 &+ j) &* 0x101) }
+            }
+        }
+        arena.write(blkHQ4, from: qHost)
+        arena.write(blkAQ4, from: qHost)
+
+        let hq4W = try XCTUnwrap(QWHeadWeight(
+            blocks: blkHQ4, n: n, k: hidden, bits: 4, groupSize: 32,
+            isRotated: true, isIncumbentContainer: true, isSHVQ: false
+        ))
+        let aq4W = try XCTUnwrap(QWHeadWeight(
+            blocks: blkAQ4, n: n, k: hidden, bits: 4, groupSize: 32,
+            isRotated: true, isIncumbentContainer: false, isSHVQ: false
+        ))
+        let head = try QWHead(hal: hal, geometry: geo)
+        let storages: [(String, QWHeadStorage)] = [
+            ("f16", .f16(wF16)), ("hq4", .q4g(hq4W)), ("aq4", .q4g(aq4W))
+        ]
+        for (label, storage) in storages {
+            for m in [2, 3] {
+                let xm = xF16.slice(byteOffset: 0, count: m * hidden, dtype: .f16)
+                let ym = yRef.slice(byteOffset: 0, count: m * n, dtype: .f32)
+                let tokSlice = tokens.slice(byteOffset: 0, count: m, dtype: .i32)
+                for cap in [Float(0.0), Float(30.0)] {
+                    try runGPU(hal) { enc in
+                        try head.encode(enc, storage: storage, x: xm, y: ym, M: m, softcap: cap)
+                    }
+                    let refLogits = arena.read(ym, as: Float.self, count: m * n)
+                    try runGPU(hal) { enc in
+                        try QWHead.encodeBatchedGreedyArgmax(
+                            enc, hal: hal, storage: storage, x: xm,
+                            keysHi: keysHi, keysLo: keysLo, tokens: tokSlice,
+                            geometry: geo, M: m, softcap: cap
+                        )
+                    }
+                    let got = arena.read(tokSlice, as: Int32.self, count: m)
+                    for b in 0..<m {
+                        let rowSlice = Array(refLogits[(b * n)..<(b * n + n)])
+                        XCTAssertEqual(got[b], cpuArgmax(rowSlice), "\(label) M=\(m) b=\(b) cap=\(cap)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testBatchedGreedyArgmaxRejectsNonFiniteLogitsAcrossFormats() throws {
+        try skipUnlessMetal()
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let n = 37, hidden = 64, g32 = hidden / 32, maxM = 2
+        let geo = makeGeometry(hidden: hidden, vocab: n)
+        let slots = max(QWHead.batchedArgmaxSlots(n), (n + 31) / 32)
+        let arena = try QWArena(
+            hal: hal, weights: n * hidden * 2 * 2 + n * g32 * 20 * 3 + 2048,
+            activations: maxM * (hidden * 2 + slots * 8) + 8192,
+            kv: 64, gdnStates: 64
+        )
+        let a = arena.activationsRegion()
+        let xF16 = try a.allocate(QWTensorShape([maxM * hidden], .f16))
+        let keysHi = try a.allocate(QWTensorShape([maxM * slots], .i32))
+        let keysLo = try a.allocate(QWTensorShape([maxM * slots], .i32))
+        let tokens = try a.allocate(QWTensorShape([maxM], .i32))
+
+        let wF16 = try arena.weightsRegion().allocate(QWTensorShape([n * hidden], .f16))
+        let wBF16 = try arena.weightsRegion().allocate(QWTensorShape([n * hidden], .bf16))
+        let wHQ4Blk = try arena.weightsRegion().allocate(QWTensorShape([n * g32 * 10], .f16))
+        let wAQ4Blk = try arena.weightsRegion().allocate(QWTensorShape([n * g32 * 10], .f16))
+        let wSHVQBlk = try arena.weightsRegion().allocate(QWTensorShape([n * g32 * 9], .f16))
+
+        arena.write(wF16, from: [Float16](repeating: 0.25, count: n * hidden))
+        arena.write(wBF16, from: [UInt16](repeating: bf16Bits(0.25), count: n * hidden))
+        var qHost = [UInt16](repeating: 0x0101, count: n * g32 * 10)
+        for idx in 0..<(n * g32) {
+            qHost[idx * 10] = Float16(0.5).bitPattern
+            qHost[idx * 10 + 1] = Float16(-0.125).bitPattern
+        }
+        arena.write(wHQ4Blk, from: qHost)
+        arena.write(wAQ4Blk, from: qHost)
+        var sHost = [UInt16](repeating: 0x0101, count: n * g32 * 9)
+        for idx in 0..<(n * g32) { sHost[idx * 9] = Float16(0.5).bitPattern }
+        arena.write(wSHVQBlk, from: sHost)
+
+        let hq4W = try XCTUnwrap(QWHeadWeight(
+            blocks: wHQ4Blk, n: n, k: hidden, bits: 4, groupSize: 32,
+            isRotated: true, isIncumbentContainer: true, isSHVQ: false))
+        let aq4W = try XCTUnwrap(QWHeadWeight(
+            blocks: wAQ4Blk, n: n, k: hidden, bits: 4, groupSize: 32,
+            isRotated: true, isIncumbentContainer: false, isSHVQ: false))
+        let shvqW = try XCTUnwrap(QWHeadWeight(
+            blocks: wSHVQBlk, n: n, k: hidden, bits: 4, groupSize: 32,
+            isRotated: true, isIncumbentContainer: false, isSHVQ: true))
+
+        let storages: [(String, QWHeadStorage)] = [
+            ("f16", .f16(wF16)), ("bf16", .bf16(wBF16)),
+            ("hq4", .q4g(hq4W)), ("aq4", .q4g(aq4W)), ("shvq4", .q4g(shvqW)),
+        ]
+        for (label, storage) in storages {
+            for m in [1, 2] {
+                let xView = QWTensorValue(region: xF16.region, offset: xF16.offset,
+                                          shape: QWTensorShape([m * hidden], .f16))
+                let khView = QWTensorValue(region: keysHi.region, offset: keysHi.offset,
+                                           shape: QWTensorShape([m * slots], .i32))
+                let klView = QWTensorValue(region: keysLo.region, offset: keysLo.offset,
+                                           shape: QWTensorShape([m * slots], .i32))
+                let tokView = QWTensorValue(region: tokens.region, offset: tokens.offset,
+                                            shape: QWTensorShape([m], .i32))
+                for badVal in [Float16.nan, Float16.infinity, -Float16.infinity] {
+                    var xHost = [Float16](repeating: 0.25, count: m * hidden)
+                    xHost[0] = badVal
+                    arena.write(xView, from: xHost)
+                    for cap in [Float(0.0), Float(30.0)] {
+                        try runGPU(hal) { enc in
+                            try QWHead.encodeBatchedGreedyArgmax(
+                                enc, hal: hal, storage: storage, x: xView,
+                                keysHi: khView, keysLo: klView, tokens: tokView,
+                                geometry: geo, M: m, softcap: cap
+                            )
+                        }
+                        let got = arena.read(tokView, as: Int32.self, count: m)
+                        XCTAssertEqual(got[0], -1, "\(label) m=\(m) cap=\(cap) should reject \(badVal)")
+                        if m > 1 {
+                            XCTAssertGreaterThanOrEqual(got[1], 0, "\(label) m=\(m) cap=\(cap) finite row must succeed")
+                            XCTAssertLessThan(Int(got[1]), n, "\(label) m=\(m) cap=\(cap) finite row out of vocab")
+                        }
+                    }
+                }
+            }
+        }
+        // Single-row greedy heads (`encodeGreedyQ4g`, softcap == 0) must also reject non-finite logits.
+        let head = try QWHead(hal: hal, geometry: geo)
+        let ySingle = try a.allocate(QWTensorShape([n], .f32))
+        let xSingle = QWTensorValue(region: xF16.region, offset: xF16.offset, shape: QWTensorShape([hidden], .f16))
+        let khSingle = QWTensorValue(region: keysHi.region, offset: keysHi.offset, shape: QWTensorShape([slots], .i32))
+        let klSingle = QWTensorValue(region: keysLo.region, offset: keysLo.offset, shape: QWTensorShape([slots], .i32))
+        let tokSingle = QWTensorValue(region: tokens.region, offset: tokens.offset, shape: QWTensorShape([1], .i32))
+        for (label, weight) in [("hq4", hq4W), ("aq4", aq4W), ("shvq4", shvqW)] {
+            for badVal in [Float16.nan, Float16.infinity, -Float16.infinity] {
+                var xHost = [Float16](repeating: 0.25, count: hidden)
+                xHost[0] = badVal
+                arena.write(xSingle, from: xHost)
+                try runGPU(hal) { enc in
+                    try head.encodeGreedyQ4g(
+                        enc, x: xSingle, w: weight, y: ySingle,
+                        keysHi: khSingle, keysLo: klSingle, token: tokSingle,
+                        writeLogits: false, softcap: 0.0
+                    )
+                }
+                XCTAssertEqual(arena.read(tokSingle, as: Int32.self, count: 1)[0], -1,
+                               "encodeGreedyQ4g \(label) should reject \(badVal)")
+            }
+        }
+    }
 }

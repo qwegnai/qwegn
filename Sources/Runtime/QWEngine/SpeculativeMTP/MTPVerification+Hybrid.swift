@@ -359,19 +359,10 @@ extension QWEngineDriver {
         let effectiveCount = adaptiveDraftCount(count: count, defaultTrunkBits: defaultTrunkBits)
         let resolvedStrategy = (try? QWDraftStrategy.resolve(mtpDraftStrategy)) ?? .hybrid
         let (extraPending, previousToken) = pendingHistoryContext(session: session, pending: pending)
-        let canUseCanonical = (owner == nil || owner?.config.isGreedy == true) && !mtpStageProfiling
-        let canUseContextPLD = canUseCanonical && resolvedStrategy != .mtp
-        if canUseCanonical,
-           let chosen = proposeCanonicalOrFilteredDrafts(
-               constraint: activeConstraint?.constraint,
-               maxCount: count,
-               fallbackCandidates: {
-                   canUseContextPLD ? tryZeroCostContextDrafts(
-                       session: session, pending: pending, extraPending: extraPending,
-                       previousToken: previousToken, count: count, strategy: resolvedStrategy
-                   ) : nil
-               }),
-           !chosen.isEmpty {
+        if let chosen = zeroCostContextDrafts(
+            session: session, pending: pending, count: count,
+            owner: owner, constraint: activeConstraint?.constraint
+        ), !chosen.isEmpty {
             lastRoundUsedPLD = true
             lastDraftedPairs = 0
             mtpDraftProposals += chosen.count
@@ -379,6 +370,9 @@ extension QWEngineDriver {
                 drafts: chosen,
                 draftProposals: owner != nil ? chosen.map { .greedyToken($0) } : [],
                 draftedPairs: 0)
+        }
+        guard !isSparseMoENeuralBackoffEligible || (session.neuralDraftBackoff?.shouldSpeculate ?? true) else {
+            throw QWEngineDriverError.state("sparse MoE neural speculative drafting skipped during cooldown")
         }
 
         var neuralCount = useFullNeuralDepth(resolvedStrategy) ? effectiveCount : 1

@@ -428,18 +428,12 @@ extension QWEngineDriver {
         headStorage: QWHeadStorage, headAQ4: Bool, hasMLA: Bool
     ) throws {
         var specs: [QWHalPipelineSpec] = []
-        switch headStorage {
-        case .f16:
-            for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_m\(m)")) }
-        case .bf16:
-            break
-        case .q4g:
-            for m in 2...8 {
-                specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: headAQ4))
-                specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: headAQ4))
-                if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_rp_m\(m)", isAQ4: headAQ4)) }
-            }
-        }
+        QWRuntimeDoorPlanner.appendBatchedHeadSpecs(
+            into: &specs,
+            geometry: geometry,
+            headKind: .from(headStorage: headStorage, headAQ4: headAQ4),
+            includeM16: false
+        )
         guard geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil else {
             try hal.prewarm(specs: specs)
             return
@@ -585,6 +579,16 @@ extension QWEngineDriver {
             geometry: geometry, allocator: gsub, layers: gdnLayerCount, rows: mtpDrafts + 1)
         _ = try hal.pipeline("qwg_gdn_replay_state")
         _ = try hal.pipeline("qwg_verify_copy")
+        if mtpDrafts + 1 > 8 {
+            var m16Specs: [QWHalPipelineSpec] = []
+            QWRuntimeDoorPlanner.appendBatchedHeadM16Specs(
+                into: &m16Specs,
+                headKind: .from(headStorage: headStorage, headAQ4: headAQ4)
+            )
+            for spec in m16Specs {
+                _ = try hal.pipeline(spec.name, isAQ4: spec.isAQ4)
+            }
+        }
         let verifyWindow = try QWVerifyWindow(
             geometry: geometry, allocator: asub, rows: mtpDrafts + 1, layerMajor: true,
             gpuTargets: true, q4Head: verifyHeadQ4Enabled || headIsQ4g, useGroupedNAX: useGroupedNAX)

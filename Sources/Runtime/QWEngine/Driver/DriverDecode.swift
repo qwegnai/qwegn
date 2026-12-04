@@ -246,6 +246,7 @@ extension QWEngineDriver {
         let next = try selectConstrainedToken(session: session, rawArgmax: rawId)
         session.roundRecord.pendingToken = next
         session.roundRecord.outputCount = session.generated
+        session.neuralDraftBackoff?.recordSerialStep()
         return next
     }
 

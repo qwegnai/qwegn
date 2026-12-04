@@ -277,4 +277,109 @@ final class QWGDNThreadgroupFallbackTests: XCTestCase {
             XCTAssertEqual(rowsOuts[i].1, rowsOuts[0].1, "f32 rows state mismatch at \(widths[i])")
         }
     }
+
+    func testEncodeRowsK4ParityAndSuffixMaskTriggers() throws {
+        let hal = try makeHal()
+        let vh = 48, hd = 128, qkv = 10240, zCh = 6144
+        let psoRows = try hal.pipeline("qwg_gdn_recurrent_rows")
+        let psoRowsK4 = try hal.pipeline("qwg_gdn_recurrent_rows_k4")
+        let caps = [128, 256, 512].filter { $0 <= psoRows.maxTotalThreadsPerThreadgroup }
+        XCTAssertTrue(caps.contains(128))
+        let hasK4Width = min(psoRows.maxTotalThreadsPerThreadgroup, psoRowsK4.maxTotalThreadsPerThreadgroup) >= 512
+
+        func runCase(
+            rows: Int,
+            cap: Int,
+            distinctStateOut: Bool,
+            withInnovation: Bool,
+            mutateY: ((inout [Float16]) -> Void)? = nil,
+            mutateGlog: ((inout [Float]) -> Void)? = nil
+        ) throws -> (o: Data, innov: Data?, stOut: Data, mask: UInt32) {
+            var yF16 = (0..<(rows * qkv)).map { Float16(sin(Float($0) * 0.011) * 0.22) }
+            let zF16 = (0..<(rows * zCh)).map { Float16(cos(Float($0) * 0.017) * 0.35) }
+            let wF16 = (0..<hd).map { Float16(0.82 + 0.18 * sin(Float($0) * 0.09)) }
+            let beta = (0..<(rows * vh)).map { 0.15 + 0.6 * Float($0 % vh) / Float(vh) }
+            var glog = (0..<(rows * vh)).map { -0.04 - 0.12 * Float($0 % 7) / 7.0 }
+            let s0 = (0..<(vh * hd * hd)).map { sin(Float($0) * 0.0029) * 0.08 }
+            mutateY?(&yF16)
+            mutateGlog?(&glog)
+
+            let dec = try QWGDNDecode(hal: hal)
+            let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 8 << 20, kv: 0, gdnStates: 32 << 20)
+            let act = arena.activationsRegion()
+            let stReg = arena.gdnRegion()
+
+            let yT = try alloc(act, QWTensorShape([rows * qkv], .f16), yF16)
+            let zT = try alloc(act, QWTensorShape([rows * zCh], .f16), zF16)
+            let wT = try alloc(act, QWTensorShape([hd], .f16), wF16)
+            let bT = try alloc(act, QWTensorShape([rows * vh], .f32), beta)
+            let gT = try alloc(act, QWTensorShape([rows * vh], .f32), glog)
+            let oT = try act.allocate(QWTensorShape([rows * zCh], .f16))
+            let innovT = withInnovation ? try act.allocate(QWTensorShape([rows * zCh], .f32)) : nil
+            let stIn = try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0)
+            let stOut = distinctStateOut ? try alloc(stReg, QWTensorShape([vh, hd, hd], .f32), s0) : nil
+            let maskT = try alloc(act, QWTensorShape([1], .i32), [UInt32(0)])
+
+            guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+            try QWHalSimulation.$maxThreadsPerThreadgroup.withValue(cap) {
+                try dec.encodeRows(
+                    enc, y: yT, betas: bT, glog: gT, state: stIn, zBase: zT, w: wT, o: oT,
+                    innovation: innovT, rows: rows, zStride: zCh, stateOut: stOut, unstableSuffixMask: maskT
+                )
+            }
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            let maskVal = maskT.region.pointer.advanced(by: maskT.offset).assumingMemoryBound(to: UInt32.self).pointee
+            return (bytes(of: oT), innovT.map { bytes(of: $0) }, bytes(of: stOut ?? stIn), maskVal)
+        }
+
+        for rows in [1, 2, 4, 8] {
+            for distinctStateOut in [false, true] {
+                for withInnovation in [true, false] {
+                    if !distinctStateOut && !withInnovation && rows != 4 { continue }
+                    let ref = try runCase(rows: rows, cap: caps[0], distinctStateOut: distinctStateOut, withInnovation: withInnovation)
+                    XCTAssertEqual(ref.mask, 0)
+                    for cap in caps.dropFirst() {
+                        let res = try runCase(rows: rows, cap: cap, distinctStateOut: distinctStateOut, withInnovation: withInnovation)
+                        XCTAssertEqual(res.o, ref.o, "rows=\(rows) cap=\(cap) out mismatch")
+                        XCTAssertEqual(res.innov, ref.innov, "rows=\(rows) cap=\(cap) innov mismatch")
+                        XCTAssertEqual(res.stOut, ref.stOut, "rows=\(rows) cap=\(cap) state mismatch")
+                        XCTAssertEqual(res.mask, ref.mask, "rows=\(rows) cap=\(cap) mask mismatch")
+                    }
+                }
+            }
+        }
+
+        if hasK4Width {
+            // Test all unstableSuffixMask triggers between baseline (128) and k4 (512).
+            let refLow = try runCase(rows: 4, cap: 128, distinctStateOut: true, withInnovation: false,
+                                     mutateGlog: { $0[2 * vh + 5] = -7.0 })
+            let k4Low = try runCase(rows: 4, cap: 512, distinctStateOut: true, withInnovation: false,
+                                    mutateGlog: { $0[2 * vh + 5] = -7.0 })
+            XCTAssertEqual(refLow.mask, 0x7)
+            XCTAssertEqual(k4Low.mask, refLow.mask)
+
+            let refCum = try runCase(rows: 4, cap: 128, distinctStateOut: true, withInnovation: false,
+                                     mutateGlog: { g in for r in 0..<4 { g[r * vh + 3] = -2.0 } })
+            let k4Cum = try runCase(rows: 4, cap: 512, distinctStateOut: true, withInnovation: false,
+                                    mutateGlog: { g in for r in 0..<4 { g[r * vh + 3] = -2.0 } })
+            XCTAssertEqual(refCum.mask, 0x1)
+            XCTAssertEqual(k4Cum.mask, refCum.mask)
+
+            let refBadKey = try runCase(rows: 2, cap: 128, distinctStateOut: false, withInnovation: false,
+                                        mutateY: { $0[1 * qkv + 2048 + 7] = .nan })
+            let k4BadKey = try runCase(rows: 2, cap: 512, distinctStateOut: false, withInnovation: false,
+                                       mutateY: { $0[1 * qkv + 2048 + 7] = .nan })
+            XCTAssertEqual(refBadKey.mask, 0x3)
+            XCTAssertEqual(k4BadKey.mask, refBadKey.mask)
+
+            let refBadDelta = try runCase(rows: 4, cap: 128, distinctStateOut: false, withInnovation: false,
+                                          mutateGlog: { $0[3 * vh + 11] = .infinity })
+            let k4BadDelta = try runCase(rows: 4, cap: 512, distinctStateOut: false, withInnovation: false,
+                                         mutateGlog: { $0[3 * vh + 11] = .infinity })
+            XCTAssertEqual(refBadDelta.mask, 0xF)
+            XCTAssertEqual(k4BadDelta.mask, refBadDelta.mask)
+        }
+    }
 }

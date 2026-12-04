@@ -64,6 +64,18 @@ extension QWEngineDriver {
                 return false
             }
         }
+        if isSparseMoENeuralBackoffEligible,
+           let backoff = session.neuralDraftBackoff,
+           !backoff.shouldSpeculate {
+            guard canSpeculateConstraint(effConstraint),
+                  let pending = session.roundRecord.pendingToken,
+                  hasZeroCostContextDrafts(
+                      session: session, pending: pending, count: count,
+                      owner: session.stochastic, constraint: effConstraint
+                  ) else {
+                return false
+            }
+        }
         let draftCapacity = (dflashDrafter != nil || dsparkDrafter != nil ? nil : mtpDraftEncoder?.positionCapacity) ?? ropeRows
         return session.position > 0
             && session.position <= ropeRows - verifyWindow.rows
@@ -244,7 +256,8 @@ extension QWEngineDriver {
                 let commitCB = pendingCommitCB
                 pendingCommitCB = nil
                 let verified = try verifyAsyncSlotDraftPlan(
-                    draftPlan, session: session, pending: pending, table: table, priorCommitCB: commitCB)
+                    draftPlan, session: session, pending: pending, table: table,
+                    priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
                 window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
             } else if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
                asyncSpecAllowed, let dflashDrafter,
@@ -259,7 +272,8 @@ extension QWEngineDriver {
                 let commitCB = pendingCommitCB
                 pendingCommitCB = nil
                 let verified = try verifyAsyncSlotDraftPlan(
-                    draftPlan, session: session, pending: pending, table: table, priorCommitCB: commitCB)
+                    draftPlan, session: session, pending: pending, table: table,
+                    priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
                 window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
             } else if !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
                !mtpAdaptiveDepth, asyncSpecAllowed, dflashDrafter == nil, dsparkDrafter == nil, !isWeightFreeSpeculation,
@@ -349,6 +363,8 @@ extension QWEngineDriver {
                 if let mtpCache, let handle = session.mtpKV {
                     mtpCache.markWritten(handle, upTo: basePairs + draftedPairs)
                 }
+                let fusedGreedy = canUseFusedVerifyArgmax(
+                    owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: lastRoundUsedPLD)
                 if canOverlapPriorCommit {
                     let embedTable = mtpDeviceEmbedding
                     let commitCB = pendingCommitCB
@@ -356,10 +372,13 @@ extension QWEngineDriver {
                     window = try verifyTokensCore(
                         session, explicitTokens: [pending] + drafts, rowCount: 1 + drafts.count,
                         pendingToken: nil, useDeviceEmbed: embedTable,
-                        priorCommitCB: commitCB, inFlightDraftCBs: [], completed: verifyCompleted).window
+                        priorCommitCB: commitCB, inFlightDraftCBs: [],
+                        greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted).window
                 } else {
                     try drainPendingCommitIfNeeded()
-                    window = try verifyTokensLocked(session, tokens: [pending] + drafts, completed: verifyCompleted)
+                    window = try verifyTokensLocked(
+                        session, tokens: [pending] + drafts,
+                        greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted)
                 }
             }
             var rawDecision: QWGreedyRoundDecision
@@ -642,6 +661,21 @@ extension QWEngineDriver {
         session.roundRecord.outputCount = session.generated
         session.roundRecord.mtpPhysicalRows = basePairs + retainedPairs
         mtpDraftAccepted += decision.acceptedDrafts
+        if isSparseMoENeuralBackoffEligible, !usedPLDThisRound, draftedPairs > 0 {
+            var backoff = session.neuralDraftBackoff ?? QWSpeculationBackoff(
+                drafts: max(1, verifyWindow.rows - 1),
+                minAcceptance: 0.25,
+                window: 8,
+                initialCooldown: 16,
+                maxCooldown: 128
+            )
+            let acceptedNeural = min(draftedPairs, decision.acceptedDrafts)
+            backoff.recordSpeculativeRound(
+                acceptedDrafts: acceptedNeural,
+                draftedPairs: draftedPairs
+            )
+            session.neuralDraftBackoff = backoff
+        }
         if dflashDrafter != nil {
             if !mtpStageProfiling && !usedPLDThisRound {
                 let roundMs = session.dflashRoundStartNs.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }

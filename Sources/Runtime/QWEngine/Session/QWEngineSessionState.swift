@@ -25,6 +25,7 @@ public struct QWEngineSessionSnapshot: Sendable {
     let dsparkCacheOffset: Int
     let sparseStateData: Data?
     let stochastic: QWStochasticState?
+    let neuralDraftBackoff: QWSpeculationBackoff?
 
     init(source: QWEngineSession, kvGeneration: UInt64, mtpKVGeneration: UInt64?,
          position: Int, promptTokenCount: Int = 0, generated: Int, roundRecord: QWRoundRecord,
@@ -33,7 +34,8 @@ public struct QWEngineSessionSnapshot: Sendable {
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
          sparseStateData: Data? = nil,
-         stochastic: QWStochasticState? = nil) {
+         stochastic: QWStochasticState? = nil,
+         neuralDraftBackoff: QWSpeculationBackoff? = nil) {
         self.source = source
         self.kvGeneration = kvGeneration
         self.mtpKVGeneration = mtpKVGeneration
@@ -54,6 +56,7 @@ public struct QWEngineSessionSnapshot: Sendable {
         self.dsparkCacheOffset = dsparkCacheOffset
         self.sparseStateData = sparseStateData
         self.stochastic = stochastic
+        self.neuralDraftBackoff = neuralDraftBackoff
     }
 }
 
@@ -85,7 +88,8 @@ enum QWEngineSessionState {
             dsparkRingData: session.dsparkSlot?.snapshotData(),
             dsparkCacheOffset: session.dsparkCacheOffset,
             sparseStateData: sparseStateData,
-            stochastic: try session.stochastic?.frozenState())
+            stochastic: try session.stochastic?.frozenState(),
+            neuralDraftBackoff: session.neuralDraftBackoff)
     }
 
     static func restore(_ session: QWEngineSession, to snapshot: QWEngineSessionSnapshot,
@@ -173,6 +177,7 @@ enum QWEngineSessionState {
             session.dsparkCacheOffset = 0
         }
         session.trunkHiddenValid = snapshot.trunkHiddenValid
+        session.neuralDraftBackoff = snapshot.neuralDraftBackoff
     }
 
     static func validate(_ session: QWEngineSession, cache: QWKVCache,

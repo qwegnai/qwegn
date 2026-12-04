@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "../include/qw_fastmath_safe.metalh"
 using namespace metal;
 
 struct QWHeadH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
@@ -103,5 +104,6 @@ kernel void qwg_head_softcap_f32(
         uint gid [[thread_position_in_grid]]) {
     if (gid >= count || !(softcap > 0.0f)) return;
     const float v = logits[gid];
+    if (!qw_is_finite_bits(v)) return;
     logits[gid] = precise::tanh(clamp(v / softcap, -15.0f, 15.0f)) * softcap;
 }

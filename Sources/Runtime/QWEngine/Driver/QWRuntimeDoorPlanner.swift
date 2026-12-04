@@ -212,7 +212,7 @@ public enum QWRuntimeDoorPlanner {
     private static let gdnSpecializedKernels: Set<String> = [
         "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4",
         "qwg_gdn_recurrent_batch", "qwg_gdn_recurrent_batch_k4",
-        "qwg_gdn_recurrent_rows", "qwg_gdn_prefill_norm",
+        "qwg_gdn_recurrent_rows", "qwg_gdn_recurrent_rows_k4", "qwg_gdn_prefill_norm",
     ]
 
     private static let swigluClampKernels: Set<String> = [
@@ -272,6 +272,7 @@ public enum QWRuntimeDoorPlanner {
         if hasKernelPrefix(name, "dflash_") || hasKernelPrefix(name, "dspine_") { return false }
         if hasKernelPrefix(name, "dspark_") { return hasDSpark }
         if hasKernelPrefix(name, "echo_") { return hasEcho }
+        if name == "qwg_mtp_argmax_target_checked" { return true }
         if hasKernelPrefix(name, "mtp_") { return needsMTP }
         if hasKernelPrefix(name, "quantize_") || hasKernelPrefix(name, "repack_") {
             return profile.isOnlineQuantized
@@ -370,7 +371,7 @@ public enum QWRuntimeDoorPlanner {
             }
             switch profile.headKind {
             case .bf16:
-                return hasKernelPrefix(name, "head_bf16_")
+                return hasKernelPrefix(name, "head_bf16_") || hasKernelPrefix(name, "head_f16_")
             case .f16:
                 return hasKernelPrefix(name, "head_f16_")
             case .q4g(_, _, let bits, let group, let isSHVQ):

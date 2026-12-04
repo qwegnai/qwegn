@@ -37,6 +37,7 @@ public final class QWEngineSession: @unchecked Sendable {
     public internal(set) var dflashCacheOffset: Int = 0
     var dflashPolicy: QWAdaptiveDraftPolicy
     var dflashRoundStartNs: UInt64?
+    var neuralDraftBackoff: QWSpeculationBackoff? = nil
     let dsparkSlot: QWDSparkDrafter.SessionSlot?
     public internal(set) var dsparkCacheOffset: Int = 0
     var dsparkRoundStartNs: UInt64?

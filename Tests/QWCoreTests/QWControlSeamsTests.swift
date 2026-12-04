@@ -266,4 +266,42 @@ final class QWControlSeamsTests: XCTestCase {
         XCTAssertEqual(committed, [3, 4])
         XCTAssertEqual(try QWSpeculativeTokenResolver.retainedPairRows(retainedRows: 3, draftCount: 2, acceptedDrafts: 1), 2)
     }
+
+    func testSparseMoECoalescedBatchedStepPolicy() {
+        func allowsSpec(numExperts: Int, hasBlockDrafter: Bool, stepCount: Int) -> Bool {
+            numExperts == 0 || !hasBlockDrafter || stepCount >= 3
+        }
+        // Dense models always permit speculative batch coalescing.
+        XCTAssertTrue(QWBatchPartitionSelection.shouldRunBatchedStep(
+            stepIndices: [0, 1], activeCount: 2, roundRobinIndex: 0,
+            canRunBatchedDecode: true, hasSpeculative: true,
+            allowsSpeculativeBatch: allowsSpec(numExperts: 0, hasBlockDrafter: true, stepCount: 2)
+        ))
+        // Sparse MoE with NextN (no block drafter) coalesces at B=2 and B=4.
+        for b in [2, 4] {
+            let indices = Array(0..<b)
+            XCTAssertTrue(QWBatchPartitionSelection.shouldRunBatchedStep(
+                stepIndices: indices, activeCount: b, roundRobinIndex: 0,
+                canRunBatchedDecode: true, hasSpeculative: true,
+                allowsSpeculativeBatch: allowsSpec(numExperts: 128, hasBlockDrafter: false, stepCount: b)
+            ), "expected batched decode for NextN MoE at B=\(b)")
+        }
+        // Sparse MoE with DFlash/DSpark drops to solo at B=2 but coalesces at B>=3.
+        XCTAssertFalse(QWBatchPartitionSelection.shouldRunBatchedStep(
+            stepIndices: [0, 1], activeCount: 2, roundRobinIndex: 0,
+            canRunBatchedDecode: true, hasSpeculative: true,
+            allowsSpeculativeBatch: allowsSpec(numExperts: 128, hasBlockDrafter: true, stepCount: 2)
+        ))
+        XCTAssertTrue(QWBatchPartitionSelection.shouldRunBatchedStep(
+            stepIndices: [0, 1, 2], activeCount: 3, roundRobinIndex: 0,
+            canRunBatchedDecode: true, hasSpeculative: true,
+            allowsSpeculativeBatch: allowsSpec(numExperts: 128, hasBlockDrafter: true, stepCount: 3)
+        ))
+        // Non-speculative MoE slots still coalesce even when block drafter disallows spec batching.
+        XCTAssertTrue(QWBatchPartitionSelection.shouldRunBatchedStep(
+            stepIndices: [0, 1], activeCount: 2, roundRobinIndex: 0,
+            canRunBatchedDecode: true, hasSpeculative: false,
+            allowsSpeculativeBatch: allowsSpec(numExperts: 128, hasBlockDrafter: true, stepCount: 2)
+        ))
+    }
 }

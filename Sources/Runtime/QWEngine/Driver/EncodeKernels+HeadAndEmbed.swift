@@ -187,7 +187,7 @@ extension QWEngineDriver {
             try encodeTargetHead(enc, x: x)
             enc.memoryBarrier(scope: .buffers)
             try head.encodeArgmax(enc, y: sc.logits, keysHi: sc.keysHi, keysLo: sc.keysLo,
-                                  token: sc.token, N: geometry.vocab)
+                                  token: sc.token, N: geometry.vocab, rejectNonFinite: true)
         }
     }
 

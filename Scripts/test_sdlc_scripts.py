@@ -487,5 +487,50 @@ class DeadCodeLinterTests(unittest.TestCase):
             self.assertEqual([h["selector"] for h in res["dead_css"]], [".unused-cls"])
 
 
+class PreflightScriptTests(unittest.TestCase):
+    def test_bsd_ere_corunner_matching_and_engine_lock_refusal(self) -> None:
+        import os
+        import re
+        import subprocess
+
+        preflight_sh = Path(__file__).resolve().parent / "preflight.sh"
+        script_txt = preflight_sh.read_text(encoding="utf-8")
+        self.assertNotIn(r"(\s|$)", script_txt)
+        m = re.search(r"pgrep -fl '([^']+)'", script_txt)
+        self.assertIsNotNone(m)
+        pat = m.group(1) if m else ""
+
+        def bsd_match(cmd_line: str) -> bool:
+            proc = subprocess.run(
+                ["/usr/bin/grep", "-Eq", pat],
+                input=cmd_line + "\n",
+                text=True,
+                check=False,
+            )
+            return proc.returncode == 0
+
+        self.assertTrue(bsd_match("37508 /usr/local/bin/qwg serve /tmp/model --port 51186"))
+        self.assertTrue(bsd_match("41002 /Applications/Xcode.app/Contents/Developer/usr/bin/xctest Tests"))
+        self.assertTrue(bsd_match("68097 .venv/bin/python -m qwegn_gym.cli train --config run.yaml"))
+        self.assertFalse(bsd_match("85688 /usr/local/libexec/qwg-smc-helper"))
+
+        with tempfile.TemporaryDirectory() as tmp_home:
+            lock_dir = Path(tmp_home) / ".qwg"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            (lock_dir / "qwg-engine.lock").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            env = os.environ.copy()
+            env["HOME"] = tmp_home
+            proc = subprocess.run(
+                ["/bin/bash", str(preflight_sh), "--require-quiet-gpu"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("engine_lock: held", proc.stdout)
+            self.assertIn("gpu_idle:   NO", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -176,3 +176,156 @@ kernel void qwg_gdn_recurrent_batch_k4(
         o_out + (uint64_t)b * strides.oStride,
         nullptr, nullptr, red, rho_shared, redNorm, tg.x, tid);
 }
+
+static inline void qwg_k4_load_slice(
+        device const float* S_in,
+        thread float (&sreg)[QW_K4_KC],
+        uint kBase,
+        uint c) {
+    #pragma clang loop unroll_count(4)
+    for (uint j = 0u; j < QW_K4_KC; ++j) sreg[j] = S_in[(kBase + j) * 128u + c];
+}
+
+static inline void qwg_k4_store_slice(
+        device float* S_out,
+        thread const float (&sreg)[QW_K4_KC],
+        uint kBase,
+        uint c) {
+    #pragma clang loop unroll_count(4)
+    for (uint j = 0u; j < QW_K4_KC; ++j) S_out[(kBase + j) * 128u + c] = sreg[j];
+}
+
+static inline void qwg_k4_decay_project_slice(
+        thread float (&sreg)[QW_K4_KC],
+        device const half* qrow,
+        device const half* krow,
+        device const float* grow,
+        float eg_scalar,
+        uint kBase,
+        uint c,
+        threadgroup float2* redSlice) {
+    float kvp = 0.0f, up = 0.0f;
+    #pragma clang loop unroll_count(4)
+    for (uint j = 0u; j < QW_K4_KC; ++j) {
+        const uint k = kBase + j;
+        const float eg = QW_GDN_VECTOR_DECAY ? grow[k] : eg_scalar;
+        const float s = sreg[j] * eg;
+        sreg[j] = s;
+        kvp = fma(s, float(krow[k]), kvp);
+        up  = fma(s, float(qrow[k]), up);
+    }
+    redSlice[c] = float2(kvp, up);
+}
+
+static inline void qwg_k4_update_slice_regs(
+        thread float (&sreg)[QW_K4_KC],
+        device const half* krow,
+        float delta,
+        uint kBase) {
+    #pragma clang loop unroll_count(4)
+    for (uint j = 0u; j < QW_K4_KC; ++j) sreg[j] = sreg[j] + float(krow[kBase + j]) * delta;
+}
+
+kernel void qwg_gdn_recurrent_rows_k4(
+        device const half*        y                  [[buffer(0)]],
+        device const float*       betas              [[buffer(1)]],
+        device const float*       glog               [[buffer(2)]],
+        device const float*       state              [[buffer(3)]],
+        device const half*        zBase              [[buffer(4)]],
+        device const half*        w                  [[buffer(5)]],
+        device half*              o_out              [[buffer(6)]],
+        device float*             innovation         [[buffer(7)]],
+        constant uint&            R                  [[buffer(8)]],
+        constant uint&            zStride            [[buffer(9)]],
+        device float*             stateOut           [[buffer(10)]],
+        device atomic_uint*       unstableSuffixMask [[buffer(11)]],
+        uint3 tg                                     [[threadgroup_position_in_grid]],
+        uint tid                                     [[thread_index_in_threadgroup]]) {
+    const uint h = tg.x;
+    const uint c = tid & 127u;
+    const uint kch = tid >> 7u;
+    const uint i = h / QW_GDN_V_PER_QK;
+    const uint qCh = QW_GDN_QK_HEADS * 128u;
+    const uint qkCh = 2u * qCh;
+    const uint k0 = kch * QW_K4_KC;
+    const uint k1 = (kch + 4u) * QW_K4_KC;
+    device const float* S_in = state + (uint64_t)h * 16384u;
+    device float* S_out = ((stateOut != nullptr) ? stateOut : (device float*)state) + (uint64_t)h * 16384u;
+
+    float sreg0[QW_K4_KC];
+    float sreg1[QW_K4_KC];
+    qwg_k4_load_slice(S_in, sreg0, k0, c);
+    qwg_k4_load_slice(S_in, sreg1, k1, c);
+
+    const bool hasInnovation = (R & 0x80000000u) == 0u;
+    const bool hasUnstableMask = (R & 0x40000000u) == 0u;
+    const uint rowCount = R & 0x3FFFFFFFu;
+    threadgroup float2 red[1024];
+    threadgroup float rho_shared;
+    threadgroup float redNorm[4];
+    uint badMask = 0u;
+
+    for (uint r = 0u; r < rowCount; ++r) {
+        device const half* yRow = y + (uint64_t)r * QW_GDN_QKV_CH;
+        device const half* qrow = yRow + (uint64_t)i * 128u;
+        device const half* krow = yRow + qCh + (uint64_t)i * 128u;
+        const float beta = betas[(uint64_t)r * QW_GDN_V_HEADS + h];
+        const float eg_scalar = QW_GDN_VECTOR_DECAY ? 1.0f : exp(glog[(uint64_t)r * QW_GDN_V_HEADS + h]);
+        device const float* grow = QW_GDN_VECTOR_DECAY ? (glog + ((uint64_t)r * QW_GDN_V_HEADS + h) * 128u) : nullptr;
+
+        if (tid < 32u) {
+            device const half4* k4 = (device const half4*)krow;
+            device const half4* q4 = (device const half4*)qrow;
+            half4 kh = k4[tid];
+            half4 qh = q4[tid];
+            float partial = float(kh.x) * float(qh.x) + float(kh.y) * float(qh.y)
+                          + float(kh.z) * float(qh.z) + float(kh.w) * float(qh.w);
+            float rho_sum = simd_sum(partial);
+            if (tid == 0u) rho_shared = rho_sum;
+        }
+
+        qwg_k4_decay_project_slice(sreg0, qrow, krow, grow, eg_scalar, k0, c, red + kch * 128u);
+        qwg_k4_decay_project_slice(sreg1, qrow, krow, grow, eg_scalar, k1, c, red + (kch + 4u) * 128u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float2 kv_u = float2(0.0f, 0.0f);
+        for (uint q = 0u; q < QW_K4_CHUNKS; q++) kv_u += red[q * 128u + c];
+        const float delta = (float(yRow[qkCh + (uint64_t)h * 128u + c]) - kv_u.x) * beta;
+        const float o = kv_u.y + rho_shared * delta;
+
+        if (kch == 0u) {
+            if (hasInnovation && innovation != nullptr) {
+                innovation[(uint64_t)r * QW_GDN_Z_CH + (uint64_t)h * 128u + c] = delta;
+            }
+            if (hasUnstableMask && unstableSuffixMask != nullptr && rowCount <= 16u) {
+                badMask |= qwg_gdn_row_bad_mask(delta, krow[c], r);
+            }
+            const float sq = simd_sum(o * o);
+            if ((tid & 31u) == 0u) redNorm[tid >> 5u] = sq;
+        }
+
+        qwg_k4_update_slice_regs(sreg0, krow, delta, k0);
+        qwg_k4_update_slice_regs(sreg1, krow, delta, k1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (kch == 0u && o_out != nullptr) {
+            const uint idx = h * 128u + c;
+            const float total = redNorm[0] + redNorm[1] + redNorm[2] + redNorm[3];
+            const float rms = rsqrt(total * (1.0f / 128.0f) + QW_RMS_EPS);
+            o_out[(uint64_t)r * QW_GDN_Z_CH + idx] = qw_gdn_gated_norm_elem(
+                o, rms, w[c], zBase[(uint64_t)r * zStride + idx], c & 31u);
+        }
+        if (r + 1u < rowCount) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    qwg_k4_store_slice(S_out, sreg0, k0, c);
+    qwg_k4_store_slice(S_out, sreg1, k1, c);
+
+    if (hasUnstableMask && unstableSuffixMask != nullptr && rowCount <= 16u) {
+        qwg_gdn_finalize_unstable_suffix(
+            glog, unstableSuffixMask, badMask, rowCount,
+            QW_GDN_V_HEADS, QW_GDN_VECTOR_DECAY, h, c, kch, tid);
+    }
+}

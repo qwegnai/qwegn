@@ -17,13 +17,28 @@ import QWMTP
 import QWQuant
 
 extension QWEngineDriver {
+    func canUseFusedVerifyArgmax(
+        owner: QWStochasticSession?,
+        isUnconstrained: Bool,
+        roundUsedPLD: Bool
+    ) -> Bool {
+        owner == nil
+            && isUnconstrained
+            && (roundUsedPLD || effectiveRelaxedMargin == 0)
+            && !mtpStageProfiling
+            && !mtpVerificationProfiling
+    }
+
     func verifyTokensLocked(_ session: QWEngineSession, tokens: [Int],
+                            greedyArgmaxOnly: Bool = false,
                             completed: ((any MTLCommandBuffer) throws -> Void)? = nil) throws -> QWVerifyWindow {
         let (window, _) = try verifyTokensCore(
             session, explicitTokens: tokens, rowCount: tokens.count, pendingToken: nil,
             useDeviceEmbed: (coldEvents == nil && !mtpStageProfiling && !mtpVerificationProfiling)
                 ? mtpDeviceEmbedding : nil,
-            priorCommitCB: nil, inFlightDraftCBs: [], completed: completed)
+            priorCommitCB: nil, inFlightDraftCBs: [],
+            greedyArgmaxOnly: greedyArgmaxOnly,
+            completed: completed)
         return window
     }
 
@@ -35,6 +50,7 @@ extension QWEngineDriver {
         useDeviceEmbed: QWMTPEmbeddingTable?,
         priorCommitCB: (any MTLCommandBuffer)?,
         inFlightDraftCBs: [any MTLCommandBuffer],
+        greedyArgmaxOnly: Bool = false,
         completed: ((any MTLCommandBuffer) throws -> Void)? = nil
     ) throws -> (window: QWVerifyWindow, resolvedTokens: [Int]) {
         func drainUpstreamCBsOnError() {
@@ -128,6 +144,7 @@ extension QWEngineDriver {
                                     multimaxParams: multimaxParams,
                                     headInput: hasSandwichGatedNorm ? verifyWindow.normalized : nil,
                                     softcap: geometry.finalLogitSoftcapping ?? 0.0,
+                                    greedyArgmaxOnly: greedyArgmaxOnly,
                                     outOfPlaceGDN: gdnReplayCheckpoint.layers > 0,
                                     windowEncoder: {
                                         try self.encodeLayerMajorVerification(

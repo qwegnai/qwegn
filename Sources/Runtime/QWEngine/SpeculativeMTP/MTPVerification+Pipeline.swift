@@ -23,6 +23,52 @@ extension QWEngineDriver {
         }
     }
 
+    var isSparseMoENeuralBackoffEligible: Bool {
+        geometry.numExperts > 0
+            && !isWeightFreeSpeculation
+            && dflashDrafter == nil
+            && dsparkDrafter == nil
+            && (mtpDraftEncoder != nil || echoDrafter != nil)
+            && !mtpStageProfiling
+            && !mtpVerificationProfiling
+    }
+
+    func zeroCostContextDrafts(
+        session: QWEngineSession,
+        pending: Int,
+        count: Int,
+        owner: QWStochasticSession?,
+        constraint: (any QWTokenConstraint)?
+    ) -> [Int]? {
+        let resolvedStrategy = (try? QWDraftStrategy.resolve(mtpDraftStrategy)) ?? .hybrid
+        let (extraPending, previousToken) = pendingHistoryContext(session: session, pending: pending)
+        let canUseCanonical = (owner == nil || owner?.config.isGreedy == true) && !mtpStageProfiling
+        guard canUseCanonical else { return nil }
+        let canUseContextPLD = resolvedStrategy != .mtp
+        return proposeCanonicalOrFilteredDrafts(
+            constraint: constraint,
+            maxCount: count,
+            fallbackCandidates: {
+                canUseContextPLD ? tryZeroCostContextDrafts(
+                    session: session, pending: pending, extraPending: extraPending,
+                    previousToken: previousToken, count: count, strategy: resolvedStrategy
+                ) : nil
+            }
+        )
+    }
+
+    func hasZeroCostContextDrafts(
+        session: QWEngineSession,
+        pending: Int,
+        count: Int,
+        owner: QWStochasticSession?,
+        constraint: (any QWTokenConstraint)?
+    ) -> Bool {
+        !(zeroCostContextDrafts(
+            session: session, pending: pending, count: count, owner: owner, constraint: constraint
+        )?.isEmpty ?? true)
+    }
+
     func prepareAsyncNeuralDraft(
         session: QWEngineSession,
         hidden: QWTensorValue,
@@ -36,21 +82,17 @@ extension QWEngineDriver {
         owner: QWStochasticSession? = nil
     ) throws -> AsyncNeuralDraftPlan? {
         let resolvedStrategy = (try? QWDraftStrategy.resolve(mtpDraftStrategy)) ?? .hybrid
-        let (extraPending, previousToken) = pendingHistoryContext(session: session, pending: pending)
+        let (extraPending, _) = pendingHistoryContext(session: session, pending: pending)
         let isStochastic = owner != nil
-        let canUseCanonical = owner == nil || owner?.config.isGreedy == true
-        if canUseCanonical,
-           let chosen = proposeCanonicalOrFilteredDrafts(
-               constraint: activeConstraint?.constraint,
-               maxCount: count,
-               fallbackCandidates: {
-                   resolvedStrategy != .mtp ? tryZeroCostContextDrafts(
-                       session: session, pending: pending, extraPending: extraPending,
-                       previousToken: previousToken, count: count, strategy: resolvedStrategy
-                   ) : nil
-               }
-           ), !chosen.isEmpty {
+        if let chosen = zeroCostContextDrafts(
+            session: session, pending: pending, count: count,
+            owner: owner, constraint: activeConstraint?.constraint
+        ), !chosen.isEmpty {
             return .pld(chosen)
+        }
+        if isSparseMoENeuralBackoffEligible,
+           !(session.neuralDraftBackoff?.shouldSpeculate ?? true) {
+            return nil
         }
         let neuralCount: Int
         if echoDrafter != nil {
@@ -168,10 +210,12 @@ extension QWEngineDriver {
     ) {
         switch draftPlan {
         case .pld(let chosen):
+            let fusedGreedy = canUseFusedVerifyArgmax(
+                owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: true)
             let window = try verifyTokensCore(
                 session, explicitTokens: [pending] + chosen, rowCount: 1 + chosen.count,
                 pendingToken: nil, useDeviceEmbed: table, priorCommitCB: priorCommitCB,
-                inFlightDraftCBs: []).window
+                inFlightDraftCBs: [], greedyArgmaxOnly: fusedGreedy).window
             lastRoundUsedPLD = true
             lastDraftedPairs = 0
             mtpDraftProposals += chosen.count
@@ -194,10 +238,13 @@ extension QWEngineDriver {
                     repetitionHistoryByRow: [], draftCount: neuralCount)
             }
             defer { verifyWindow.stochasticVerifyBox.pending = nil }
+            let fusedGreedy = canUseFusedVerifyArgmax(
+                owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: false)
             let (verifiedWindow, resolvedTokens) = try verifyTokensCore(
                 session, explicitTokens: nil, rowCount: 1 + neuralCount,
                 pendingToken: pending, useDeviceEmbed: table,
-                priorCommitCB: priorCommitCB, inFlightDraftCBs: draftCBs)
+                priorCommitCB: priorCommitCB, inFlightDraftCBs: draftCBs,
+                greedyArgmaxOnly: fusedGreedy)
             let drafts = Array(resolvedTokens.dropFirst())
             lastRoundUsedPLD = false
             lastDraftedPairs = neuralCount

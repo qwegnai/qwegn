@@ -250,4 +250,83 @@ final class QWGreedyGenerationLoopTests: XCTestCase {
         )
         XCTAssertEqual(budget16TightLive, 5 * gib)
     }
+
+    func testSpeculationBackoffIntegerThresholdAndDeterminism() {
+        XCTAssertNil(QWSpeculationBackoff.armed(position: QWSpeculationBackoff.minPosition - 1, drafts: 3))
+        XCTAssertNotNil(QWSpeculationBackoff.armed(position: QWSpeculationBackoff.minPosition, drafts: 3))
+
+        var b = QWSpeculationBackoff(
+            drafts: 1, minAcceptance: 0.25, window: 8, initialCooldown: 16, maxCooldown: 128
+        )
+        XCTAssertEqual(b.minAcceptancePercent, 25)
+        // Exact 2/8 == 25% stays active (no cooldown).
+        for i in 0..<8 { b.recordSpeculativeRound(acceptedDrafts: i < 2 ? 1 : 0, draftedPairs: 1) }
+        XCTAssertTrue(b.shouldSpeculate)
+        XCTAssertEqual(b.serialLeft, 0)
+
+        // 1/8 == 12% < 25% triggers exponential backoff 16 -> 32 -> 64 -> 128 -> 128.
+        for expectedCooldown in [16, 32, 64, 128, 128] {
+            for i in 0..<8 { b.recordSpeculativeRound(acceptedDrafts: i == 0 ? 1 : 0, draftedPairs: 1) }
+            XCTAssertFalse(b.shouldSpeculate)
+            XCTAssertEqual(b.serialLeft, expectedCooldown)
+            for _ in 0..<expectedCooldown { b.recordSerialStep() }
+            XCTAssertTrue(b.shouldSpeculate)
+        }
+
+        // Passing a window resets cooldown back to initialCooldown.
+        for i in 0..<8 { b.recordSpeculativeRound(acceptedDrafts: i < 3 ? 1 : 0, draftedPairs: 1) }
+        XCTAssertTrue(b.shouldSpeculate)
+        for _ in 0..<8 { b.recordSpeculativeRound(acceptedDrafts: 0, draftedPairs: 1) }
+        XCTAssertEqual(b.serialLeft, 16)
+    }
+
+    func testCooldownBypassedWhenZeroCostPLDAvailable() throws {
+        var backoff = QWSpeculationBackoff(
+            drafts: 1, minAcceptance: 0.25, window: 4, initialCooldown: 3, maxCooldown: 12
+        )
+        for _ in 0..<4 { backoff.recordSpeculativeRound(acceptedDrafts: 0, draftedPairs: 1) }
+        XCTAssertFalse(backoff.shouldSpeculate)
+        XCTAssertEqual(backoff.serialLeft, 3)
+
+        var step = 0
+        var events: [String] = []
+        let out = try QWGreedyGenerationLoop.run(
+            vocab: QWTestGeometry.g27.vocab,
+            first: 10,
+            maxNew: 8,
+            stopIDs: [],
+            onToken: nil,
+            ordinary: { pending in
+                step += 1
+                backoff.recordSerialStep()
+                events.append("serial:\(pending)")
+                return pending + 1
+            },
+            committedRound: { remaining in
+                step += 1
+                let wasCooldown = !backoff.shouldSpeculate
+                events.append(wasCooldown ? "pld-during-cooldown" : "neural-resumed")
+                let candidate = [30, 31]
+                let toks = Array(candidate.prefix(min(remaining, candidate.count)))
+                return QWGreedyRoundDecision(
+                    acceptedDrafts: max(0, toks.count - 1),
+                    tokens: toks,
+                    stopped: false
+                )
+            },
+            canSpeculate: {
+                let pldHit = (step == 1)
+                return backoff.shouldSpeculate || pldHit
+            }
+        )
+        XCTAssertEqual(events, [
+            "serial:10",
+            "pld-during-cooldown",
+            "serial:31",
+            "serial:32",
+            "neural-resumed",
+        ])
+        XCTAssertEqual(out.tokens, [10, 11, 30, 31, 32, 33, 30, 31])
+        XCTAssertTrue(backoff.shouldSpeculate)
+    }
 }

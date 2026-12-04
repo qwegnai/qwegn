@@ -50,8 +50,18 @@ static inline uint qw_sortable(float v) {
     return qw_sortable_f32_u32(v);
 }
 
+static inline uint2 qw_head_argmax_keys(float v, uint row) {
+    const bool bad = !qw_is_finite_bits(v);
+    return uint2(bad ? 0xFFFFFFFFu : qw_sortable(v), bad ? 0u : ~row);
+}
+
+static inline void qw_head_argmax_step(float v, uint row, thread uint& bh, thread uint& bl) {
+    const uint2 k = qw_head_argmax_keys(v, row);
+    if (k.x > bh || (k.x == bh && k.y > bl)) { bh = k.x; bl = k.y; }
+}
+
 static inline float qw_head_apply_softcap(float v, float cap) {
-    return (cap > 0.0f) ? (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap) : v;
+    return (!qw_is_finite_bits(v) || !(cap > 0.0f)) ? v : (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap);
 }
 
 kernel void qwg_head_gemv_split(
@@ -118,12 +128,7 @@ kernel void qwg_head_gemv_q4g_argmax(
                 if (row < realN) {
                     const float v = vals[r];
                     if (!skipY) y[row] = v;
-                    const uint kh = qw_sortable(v);
-                    const uint kl = ~row;
-                    if (kh > bh || (kh == bh && kl > bl)) {
-                        bh = kh;
-                        bl = kl;
-                    }
+                    qw_head_argmax_step(v, row, bh, bl);
                 }
             }
             sh[sg] = bh;
@@ -140,8 +145,9 @@ kernel void qwg_head_gemv_q4g_argmax(
             if (row < realN && !skipY) {
                 y[row] = vx;
             }
-            sh[sg] = qw_sortable(vx);
-            sl[sg] = (row < realN) ? ~row : 0u;
+            const bool nf = (row < realN) && !qw_is_finite_bits(vx);
+            sh[sg] = nf ? 0xFFFFFFFFu : qw_sortable(vx);
+            sl[sg] = (row < realN && !nf) ? ~row : 0u;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -181,10 +187,9 @@ kernel void qwg_mtp_head_gemv_q4g_argmax(
         if (writeLogits != 0u && row < N) {
             y[row] = vx;
         }
-        const uint raw = as_type<uint>(vx);
-        const bool invalid = (row < N) && ((raw & 0x7fffffffu) > 0x7f800000u || raw == 0x7f800000u);
-        sh[sg] = invalid ? 0xffffffffu : qw_sortable_f32_u32(vx);
-        sl[sg] = (invalid || row >= N) ? 0u : ~row;
+        const uint2 key = (row < N) ? qw_head_argmax_keys(vx, row) : uint2(0u, 0u);
+        sh[sg] = key.x;
+        sl[sg] = key.y;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ti == 0u) {
@@ -348,13 +353,13 @@ kernel void qwg_head_argmax_fin_variational(
         }
         uint outTok = ~bl2;
         uint gate = 0u;
-        if (margin > 0.0f && (row + 1u) < totalRows) {
+        if (bl2 != 0u && margin > 0.0f && (row + 1u) < totalRows) {
             const uint dTok = draftTok[row + 1u];
             if (dTok < vocab && dTok != outTok) {
                 const uint rawMax = (bh2 & 0x80000000u) ? (bh2 ^ 0x80000000u) : ~bh2;
                 const float maxLogit = as_type<float>(rawMax);
                 const float draftLogit = logits[(size_t)row * vocab + dTok];
-                if (draftLogit >= maxLogit - margin) {
+                if (qw_is_finite_bits(draftLogit) && draftLogit >= maxLogit - margin) {
                     if (qw_is_finite_bits(minLogProb)) {
                         gate = 1u;
                         sDraft = dTok;
@@ -427,12 +432,7 @@ kernel void qwg_head_argmax_fin_variational(
                     if (row < realN) {                                      \
                         const float v = vals[r];                            \
                         if (!skipY) y[row] = v;                             \
-                        const uint kh = qw_sortable(v);                     \
-                        const uint kl = ~row;                               \
-                        if (kh > bh || (kh == bh && kl > bl)) {             \
-                            bh = kh;                                        \
-                            bl = kl;                                        \
-                        }                                                   \
+                        qw_head_argmax_step(v, row, bh, bl);                \
                     }                                                       \
                 }                                                           \
                 sh[sg] = bh;                                                \
@@ -450,8 +450,9 @@ kernel void qwg_head_argmax_fin_variational(
                 if (row < realN && !skipY) {                                \
                     y[row] = vx;                                            \
                 }                                                           \
-                sh[sg] = qw_sortable(vx);                                   \
-                sl[sg] = (row < realN) ? ~row : 0u;                         \
+                const bool nf = (row < realN) && !qw_is_finite_bits(vx);    \
+                sh[sg] = nf ? 0xFFFFFFFFu : qw_sortable(vx);                \
+                sl[sg] = (row < realN && !nf) ? ~row : 0u;                  \
             }                                                               \
         }                                                                   \
         threadgroup_barrier(mem_flags::mem_threadgroup);                    \

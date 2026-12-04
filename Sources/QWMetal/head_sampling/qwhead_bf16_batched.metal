@@ -9,7 +9,7 @@ using namespace metal;
 struct QWHeadH8BF { half v[8]; } __attribute__((__packed__, __aligned__(16)));
 
 static inline float qw_head_softcap(float v, float cap) {
-    return (cap > 0.0f) ? (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap) : v;
+    return (!qw_is_finite_bits(v) || !(cap > 0.0f)) ? v : (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap);
 }
 
 static inline float qw_head_dot4_fma(float4 a, float4 b, float acc) {
@@ -243,9 +243,12 @@ static inline void qw_head_publish_argmax(
                 for (uint r = 0u; r < ROWS; ++r) {
                     const uint row = row0 + r;
                     if (row < realN) {
-                        const float v = qw_head_softcap(vals[r][m], softcap);
-                        const uint kh = qw_sortable_f32_u32(v);
-                        const uint kl = ~row;
+                        const float raw = vals[r][m];
+                        const bool isNonFinite = (as_type<uint>(raw) & 0x7F800000u) == 0x7F800000u;
+                        const uint kh = isNonFinite
+                            ? 0xFFFFFFFFu
+                            : qw_sortable_f32_u32(qw_head_softcap(raw, softcap));
+                        const uint kl = isNonFinite ? 0u : ~row;
                         if (r == 0u || kh > bh || (kh == bh && kl > bl)) {
                             bh = kh;
                             bl = kl;

@@ -197,4 +197,166 @@ final class QWHeadArgmaxEdgeTests: XCTestCase {
             XCTAssertEqual(arena.read(tokReject, as: Int32.self, count: rows), [10, 7])
         }
     }
+
+    func testArgmaxSoftcapAndMtpRejectAllNonFiniteValues() throws {
+        let hal = try makeHal()
+        let n = 20, k = 32
+        let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 256 << 10, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+        let logitsT = try act.allocate(QWTensorShape([n], .f32))
+        let softcapIn = try act.allocate(QWTensorShape([n], .f32))
+        let nTG = QWHead.argmaxSlots(n)
+        let kh = try act.allocate(QWTensorShape([nTG], .i32))
+        let kl = try act.allocate(QWTensorShape([nTG], .i32))
+        let tok = try act.allocate(QWTensorShape([1], .i32))
+
+        // qwg_head_argmax_softcap preserves IEEE totalOrder (NaN < -Inf < finite < +Inf) without clamping ±Inf.
+        var softcapHost = [Float](repeating: -10.0, count: n)
+        softcapHost[1] = -Float.infinity
+        softcapHost[3] = 500.0
+        softcapHost[7] = Float.infinity
+        softcapHost[11] = Float.nan
+        arena.write(logitsT, from: softcapHost)
+        guard let (cbCapAmax, encCapAmax) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWHead.encodeArgmax(encCapAmax, hal: hal, y: logitsT, keysHi: kh, keysLo: kl,
+                                token: tok, N: n, softcap: 30.0)
+        hal.end(cbCapAmax, encCapAmax)
+        cbCapAmax.waitUntilCompleted()
+        XCTAssertNil(cbCapAmax.error)
+        XCTAssertEqual(arena.read(tok, as: Int32.self, count: 1)[0], 7,
+                       "encodeArgmax(softcap:) must keep +Inf above saturated 30.0")
+
+        softcapHost[3] = -50.0
+        softcapHost[7] = -Float.infinity
+        arena.write(logitsT, from: softcapHost)
+        guard let (cbCapFin, encCapFin) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWHead.encodeArgmax(encCapFin, hal: hal, y: logitsT, keysHi: kh, keysLo: kl,
+                                token: tok, N: n, softcap: 30.0)
+        hal.end(cbCapFin, encCapFin)
+        cbCapFin.waitUntilCompleted()
+        XCTAssertNil(cbCapFin.error)
+        XCTAssertEqual(arena.read(tok, as: Int32.self, count: 1)[0], 0,
+                       "encodeArgmax(softcap:) must rank finite -10.0 above -Inf and NaN")
+
+        for badVal in [Float.nan, Float.infinity, -Float.infinity] {
+            var host = [Float](repeating: -1.0, count: n)
+            host[3] = 4.0
+            host[11] = badVal
+            arena.write(softcapIn, from: host)
+            guard let (cbCap, encCap) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+            try QWHead.encodeSoftcapF32(encCap, hal: hal, logits: softcapIn, count: n, softcap: 30.0)
+            hal.end(cbCap, encCap)
+            cbCap.waitUntilCompleted()
+            XCTAssertNil(cbCap.error)
+            let capped = arena.read(softcapIn, as: Float.self, count: n)
+            XCTAssertFalse(capped[11].isFinite, "qwg_head_softcap_f32 must preserve non-finite \(badVal)")
+        }
+
+        // qwg_head_argmax_fin_variational must keep -1 when bl2 == 0u (Stage 1 non-finite sentinel).
+        let varDraft = try act.allocate(QWTensorShape([2], .i32))
+        arena.write(varDraft, from: [Int32(0), Int32(3)])
+        let finiteLogits = [Float](repeating: -10.0, count: 2 * n)
+        let logits2 = try allocF32(arena, finiteLogits)
+        let kh2 = try act.allocate(QWTensorShape([2 * nTG], .i32))
+        let kl2 = try act.allocate(QWTensorShape([2 * nTG], .i32))
+        let tok2 = try act.allocate(QWTensorShape([2], .i32))
+        arena.write(kh2, from: [UInt32](repeating: 0xFFFF_FFFF, count: 2 * nTG))
+        arena.write(kl2, from: [UInt32](repeating: 0, count: 2 * nTG))
+        let varCfg = QWVariationalAcceptance(logits: logits2, draftTokens: varDraft,
+                                             vocab: n, totalRows: 2,
+                                             margin: 5.0, minLogProb: -.infinity)
+        guard let (cbVar, encVar) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWGemm.encodeArgmaxFin(encVar, hal: hal, keysHi: kh2, keysLo: kl2,
+                                   token: tok2, slots: nTG, rows: 2, variational: varCfg)
+        hal.end(cbVar, encVar)
+        cbVar.waitUntilCompleted()
+        XCTAssertNil(cbVar.error)
+        XCTAssertEqual(arena.read(tok2, as: Int32.self, count: 2)[0], -1,
+                       "variational argmax fin must return -1 when stage 1 flags non-finite")
+
+        // qwg_mtp_head_gemv_q4g_argmax must also reject NaN, +Inf, and -Inf in x.
+        let blk = try arena.weightsRegion().allocate(QWTensorShape([n * 10], .f16))
+        memset(arena.cpuPointer(of: blk), 0, n * 20)
+        // Set row 0 HQ4 scale to 1.0 (f16 0x3C00) and non-zero nibble bytes so x * w propagates Inf/NaN.
+        let wPtr = arena.cpuPointer(of: blk)
+        wPtr.storeBytes(of: UInt16(0x3C00), as: UInt16.self)
+        wPtr.advanced(by: 4).storeBytes(of: UInt32(0x1111_1111), as: UInt32.self)
+        let xMtp = try act.allocate(QWTensorShape([k], .f16))
+        let yMtp = try act.allocate(QWTensorShape([n], .f32))
+        let gemvTG = QWHead.gemvArgmaxSlots(n)
+        let khMtp = try act.allocate(QWTensorShape([gemvTG], .i32))
+        let klMtp = try act.allocate(QWTensorShape([gemvTG], .i32))
+        let psoMtp = try hal.pipeline("qwg_mtp_head_gemv_q4g_argmax")
+        for badF16 in [Float16.nan, Float16.infinity, -Float16.infinity] {
+            var xHost = [Float16](repeating: 0.0, count: k)
+            xHost[0] = badF16
+            arena.write(xMtp, from: xHost)
+            guard let (cbM, encM) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+            encM.setComputePipelineState(psoMtp)
+            encM.bindTensors(blk, xMtp, startIndex: 0)
+            yMtp.bind(encM, index: 3)
+            encM.setUInt32s(n, k, startIndex: 4)
+            encM.bindTensors(khMtp, klMtp, startIndex: 6)
+            encM.setUInt32s(1, startIndex: 8)
+            encM.dispatchThreadgroups(MTLSize(width: gemvTG, height: 1, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            encM.memoryBarrier(scope: .buffers)
+            try QWGemm.encodeArgmaxFin(encM, hal: hal, keysHi: khMtp, keysLo: klMtp, token: tok, slots: gemvTG)
+            hal.end(cbM, encM)
+            cbM.waitUntilCompleted()
+            XCTAssertNil(cbM.error)
+            XCTAssertEqual(arena.read(tok, as: Int32.self, count: 1)[0], -1,
+                           "qwg_mtp_head_gemv_q4g_argmax must reject \(badF16)")
+        }
+
+        // Checked F32 argmax (`rejectNonFinite: true`) and BF16 materialized softcap (`qw_head_softcap`) must handle NaN/+Inf/-Inf.
+        let bfGeo = QWModelGeometry(descriptor: QWModelDescriptor(
+            family: .qwen3Dense, modelType: "qwen3", capabilities: [],
+            hidden: k, vocab: n, denseIntermediate: k * 2, numLayers: 1,
+            layerTypes: ["full_attention"], fullAttentionInterval: 1, rmsEps: 1e-6,
+            maxPositionEmbeddings: 256, qHeads: 2, kvHeads: 1, headDim: 64,
+            attnOutputGate: false, partialRotaryFactor: 1.0, ropeTheta: 10000.0,
+            indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+            indexerBudget: nil, indexerCompressRatio: nil,
+            numExperts: nil, expertsPerTok: nil, moeIntermediate: nil,
+            sharedExpertIntermediate: nil, expertGateType: nil,
+            hcCount: nil, hcLowrank: nil,
+            gdnQKHeads: 0, gdnVHeads: 0, gdnHeadDim: 0,
+            gdnQKVChannels: 0, gdnZChannels: 0, gdnConvKernel: 0,
+            pleLayerIds: nil, pleEmbedDim: nil, pleConvKernel: nil,
+            ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil,
+            makeNgramVocabDivisibleBy: nil, splitNgramParts: nil,
+            mtpLayers: 0, mtpUseDedicatedEmbeddings: false, eosTokenId: 2
+        ))
+        let wBF = try arena.weightsRegion().allocate(QWTensorShape([n * k], .bf16))
+        var wBFHost = [UInt16](repeating: 0, count: n * k)
+        wBFHost[0] = 0x3F80 // bf16 1.0 on row 0 col 0
+        arena.write(wBF, from: wBFHost)
+        let yBF = try act.allocate(QWTensorShape([n], .f32))
+        for badF16 in [Float16.nan, Float16.infinity, -Float16.infinity] {
+            var badLogits = [Float](repeating: -1.0, count: n)
+            badLogits[4] = Float(badF16)
+            arena.write(logitsT, from: badLogits)
+            guard let (cbChk, encChk) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+            try QWHead.encodeArgmax(encChk, hal: hal, y: logitsT, keysHi: kh, keysLo: kl,
+                                    token: tok, N: n, softcap: 0.0, rejectNonFinite: true)
+            hal.end(cbChk, encChk)
+            cbChk.waitUntilCompleted()
+            XCTAssertNil(cbChk.error)
+            XCTAssertEqual(arena.read(tok, as: Int32.self, count: 1)[0], -1,
+                           "encodeArgmax(rejectNonFinite:true) must reject \(badF16)")
+
+            var xHost = [Float16](repeating: 0.0, count: k)
+            xHost[0] = badF16
+            arena.write(xMtp, from: xHost)
+            guard let (cbBF, encBF) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+            try QWHead.encodeBF16(encBF, hal: hal, w: wBF, x: xMtp, y: yBF,
+                                  geometry: bfGeo, M: 1, N: n, softcap: 30.0)
+            hal.end(cbBF, encBF)
+            cbBF.waitUntilCompleted()
+            XCTAssertNil(cbBF.error)
+            XCTAssertFalse(arena.read(yBF, as: Float.self, count: n)[0].isFinite,
+                           "encodeBF16 softcap must preserve non-finite \(badF16)")
+        }
+    }
 }

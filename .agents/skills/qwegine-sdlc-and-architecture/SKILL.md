@@ -15,7 +15,8 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
 ## Procedure
 
 1. **Preflight & Isolated Worktree (`Law 2`, Code Mode):**
-   - Run `./Scripts/preflight.sh` (pass `--require-quiet-gpu` before GPU tests/benchmarks).
+   - Run `./Scripts/preflight.sh` (pass `--require-quiet-gpu` before GPU tests/benchmarks to check co-runners and `~/.qwg/qwg-engine.lock`).
+   - When sequenced after another active conversation (`@[conversation:"..."]`) or external GPU job, never kill foreign PIDs or poll with `sleep`: inspect the sibling's `transcript.jsonl` tail + `./Scripts/preflight.sh` and defer via `schedule` (`DurationSeconds`) until both the sibling's final step and `engine_lock: free` confirm completion.
    - Create an isolated worktree and branch from `master` before editing any file:
      ```bash
      git worktree add -b feat/<task> .worktrees/<task> master
@@ -42,7 +43,7 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
 | Failure | Fix |
 | :--- | :--- |
 | Editing in primary checkout (`[primary]` warning from `./Scripts/preflight.sh`) | Stash or reset primary checkout, create `.worktrees/<task>`, and `cd .worktrees/<task>` before editing. |
-| Active GPU co-runner reported (`gpu_idle: NO`) | Park `Qwegn.app` / `qwg serve` or hand the user one copy-paste command and stop; never benchmark on a dirty GPU. |
+| Active GPU co-runner or `engine_lock: held` (`gpu_idle: NO`) | Park your own `Qwegn.app` / `qwg serve`; if held by another session/training job, either wait via `schedule` (`DurationSeconds`) when requested or hand the operator one copy-paste command and stop (`Law 8`, `Law 12`). |
 | Parallel `swift test` `.build` lock contention or GPU failure | Run `swift test --no-parallel` strictly one SwiftPM invocation per checkout (`Law 13`). |
 | Same experiment/build fix failed twice (`Law 21`) | Stop, run `python3 Scripts/log_papercut.py log ...`, and escalate or switch strategy — never attempt a 3rd identical retry. |
 | Leftover `.venv-oracle` or `Scripts/spike/out` symlink blocks commit | Run `rm -f .venv-oracle Scripts/spike/out out/vision_decision_oracle` before `git commit` or `git worktree remove`. |

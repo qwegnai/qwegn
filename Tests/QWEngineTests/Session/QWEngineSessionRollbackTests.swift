@@ -259,4 +259,26 @@ final class QWEngineSessionRollbackTests: XCTestCase {
         f.cache.finish(old)
         try f.cache.validate(replacement)
     }
+
+    func testNeuralDraftBackoffSnapshotAndRestoreRoundtrip() throws {
+        let f = try fixture()
+        var seeded = QWSpeculationBackoff(
+            drafts: 1, minAcceptance: 0.25, window: 4, initialCooldown: 16, maxCooldown: 128
+        )
+        for _ in 0..<4 { seeded.recordSpeculativeRound(acceptedDrafts: 0, draftedPairs: 1) }
+        XCTAssertEqual(seeded.serialLeft, 16)
+        f.session.neuralDraftBackoff = seeded
+
+        let snap = try QWEngineSessionState.snapshot(f.session, cache: f.cache, mtpCache: f.mtpCache)
+        for _ in 0..<5 { f.session.neuralDraftBackoff?.recordSerialStep() }
+        XCTAssertEqual(f.session.neuralDraftBackoff?.serialLeft, 11)
+
+        try restore(snap, into: f)
+        XCTAssertEqual(f.session.neuralDraftBackoff, seeded)
+        XCTAssertEqual(f.session.neuralDraftBackoff?.serialLeft, 16)
+
+        f.session.neuralDraftBackoff = nil
+        try restore(snap, into: f)
+        XCTAssertEqual(f.session.neuralDraftBackoff, seeded)
+    }
 }
