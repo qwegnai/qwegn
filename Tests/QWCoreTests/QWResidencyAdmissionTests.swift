@@ -154,6 +154,32 @@ final class QWResidencyAdmissionTests: XCTestCase {
         )
         XCTAssertFalse(explicitReserveRefused.admitted)
     }
+
+    func testPLEAdmissibilityRespectsExplicitOSReserveOverride() {
+        let tight128 = QWSyntheticDeviceMemorySnapshot(
+            physicalBytes: 128 * GiB,
+            reclaimableBytes: 104 * GiB,
+            maxWorkingSetBytes: 118 * GiB
+        )
+        XCTAssertTrue(QWResidencyAdmission.isPLEAdmissible(
+            weightsEstimate: 4 * GiB,
+            packDiskBytes: 68 * GiB,
+            fixedScratchBytes: 2 * GiB,
+            pleFileBytes: 27 * GiB,
+            minKVBytes: 1 * GiB,
+            osReserveGiB: 8.0,
+            snapshot: tight128.capture()
+        ))
+        XCTAssertFalse(QWResidencyAdmission.isPLEAdmissible(
+            weightsEstimate: 4 * GiB,
+            packDiskBytes: 68 * GiB,
+            fixedScratchBytes: 2 * GiB,
+            pleFileBytes: 27 * GiB,
+            minKVBytes: 1 * GiB,
+            osReserveGiB: 32.0,
+            snapshot: tight128.capture()
+        ))
+    }
 }
 
 private struct QWSyntheticDeviceMemorySnapshot: QWDeviceMemorySnapshotSource, Equatable {

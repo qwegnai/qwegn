@@ -63,6 +63,27 @@ extension QWEngineDriver {
         _ = madvise(ptr, pscByteLength, MADV_DONTNEED)
     }
 
+    /// Recovers the Metal command queue after a command-buffer fault and drops transient scratch.
+    func recoverFromCommandQueueFaultIfNeeded(_ error: any Error) {
+        guard QWHal.isCommandQueuePoisonError(error) else { return }
+        _ = hal.recoverCommandQueue(after: error)
+        evictPrefillScratch()
+    }
+
+    func commitFailureError(
+        for session: QWEngineSession,
+        cb: (any MTLCommandBuffer)? = nil,
+        context: String
+    ) -> any Error {
+        if let cb, cb.error != nil || cb.status == .error {
+            return hal.annotatedCommandBufferError(cb, context: context)
+        }
+        if let err = session.lastCommitError {
+            return err
+        }
+        return QWEngineDriverError.state(context)
+    }
+
     // MARK: - session lifecycle ──────────────────────────────────────────────
 
     /// Admit a sequence: KV handle + a pre-carved, ZEROED GDN slot (both

@@ -182,7 +182,7 @@ public struct QWAdmissionPlan: Sendable, Equatable {
     }
 
     private static func hybridModelResidentBytes(descriptor d: QWModelDescriptor) throws -> Int {
-        let hq8 = { (elems: Int) in (elems / 32) * 34 }
+        let hq8 = { (elems: Int) in (elems / 32) * 36 }
         let parseSHVQ = { (tag: String?, fallbackBits: Int) -> (group: Int, blockBytes: Int) in
             let fallbackPayload = fallbackBits == 15 ? (64 * 3) / 16 : (64 * fallbackBits) / 8
             guard let raw = tag?.lowercased(), raw.hasPrefix("shvq") else {

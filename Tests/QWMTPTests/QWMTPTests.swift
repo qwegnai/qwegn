@@ -96,7 +96,7 @@ final class QWMTPTests: XCTestCase {
         let y = Self.zeros(N, .f32)
         guard let (cb, enc) = Self.hal.begin() else { XCTFail("cmdbuffer"); return }
         try QWGemm.encode(enc, hal: Self.hal, plan: plan, x: Self.tv(x, K, .f16),
-                          wQ4: w.view, y: Self.tv(y, N, .f32))
+                          wQ4: w, y: Self.tv(y, N, .f32))
         enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
         let got = y.contents().bindMemory(to: Float.self, capacity: N)
         var worst = 0.0, wi = -1
@@ -161,7 +161,7 @@ final class QWMTPTests: XCTestCase {
         func plane(_ base: String, _ n: Int, _ k: Int) throws -> QWWeightView {
             try XCTUnwrap(QWHeadWeight(
                 blocks: Self.tv(Self.buf(try Self.load("\(base).bin")), n * (k / 32) * 10, .f16),
-                n: n, k: k, isRotated: true)).view
+                n: n, k: k, isRotated: true))
         }
         let H = 5120, K = 10240, QG = 12288, KK = 1024
 
@@ -257,7 +257,7 @@ final class QWMTPTests: XCTestCase {
         func plane(_ base: String, _ n: Int, _ k: Int) throws -> QWWeightView {
             try XCTUnwrap(QWHeadWeight(
                 blocks: Self.tv(Self.buf(try Self.load("\(base).bin")), n * (k / 32) * 10, .f16),
-                n: n, k: k, isRotated: true)).view
+                n: n, k: k, isRotated: true))
         }
         func viol(_ got: [Float], _ ref: [Float], _ tag: String, absTol: Double = 1e-2, maxUlp: Int = 64) {
             var v = 0, wst = 0.0, wi = -1, ratio = 0.0

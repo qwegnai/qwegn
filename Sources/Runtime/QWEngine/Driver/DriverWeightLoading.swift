@@ -135,7 +135,9 @@ extension QWEngineDriver {
                         enc.dispatchThreadgroups(MTLSize(width: (n + 255) / 256, height: 1, depth: 1),
                                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                         hl.end(cb, enc); cb.waitUntilCompleted()
-                        if let e = cb.error { throw QWEngineDriverError.state("bf16→f16 cb: \(e.localizedDescription)") }
+                        if cb.error != nil || cb.status == .error {
+                            throw hl.annotatedCommandBufferError(cb, context: "bf16->f16 cb")
+                        }
                         done += n
                     }
                 }

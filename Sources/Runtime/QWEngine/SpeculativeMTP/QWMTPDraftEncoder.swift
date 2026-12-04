@@ -622,7 +622,7 @@ final class QWMTPDraftEncoder {
             case .f16, .bf16:
                 q4View = nil
             case .q4g(let weight):
-                q4View = weight.view
+                q4View = weight
             }
         }
         guard softcap <= 0, let view = q4View else {

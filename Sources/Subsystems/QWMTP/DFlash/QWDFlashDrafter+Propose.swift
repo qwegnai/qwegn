@@ -306,7 +306,7 @@ extension QWDFlashDrafter {
         )
         cb.waitUntilCompleted()
         guard cb.status == .completed, cb.error == nil else {
-            throw QWDFlashError.state("QWDFlashDrafter GPU failure: \(String(describing: cb.error))")
+            throw hal.annotatedCommandBufferError(cb, context: "QWDFlashDrafter.propose")
         }
         try completed?(cb)
 

@@ -12,6 +12,7 @@ Mixed raw BF16/FP16 and quantized weight tensors (including `DFlash` / `DSpine` 
 2. Compute `.raw` bytes via `shape.reduce(1, *) * rawElemBytes`; compute `.hq4` bytes from `experts * eHq4` (3D MoE banks) or `n * (k / hqGroup) * hqBlockBytes`.
 3. `QWCheckpointTensorLoader.mapCachedMoESlab` enforces explicit `sysconf(_SC_PAGESIZE)` modulus alignment checks before `mmap`/zero-copy projection.
 4. `DriverWeightKernels.resolveHeadSpec` and `QWWeightAllocationPlan` resolve tied embeddings (`tieWordEmbeddings` fallback to `model.embed_tokens.weight`) and `.nativeAffine` SafeTensors heads/MTP uniformly within the single `QWEngineDriver`.
+5. Hybrid 8-bit group-32 packs (`Scripts/quantize/pack.py --hybrid-hq8-from`) emit interleaved `36 B` `Block_AQ8_G32` (`hq4_off` + `hq:{bits:8,group:32}`), `QWAdmission.hybridModelResidentBytes` prices 8-bit groups at `36 B`, and `QWCheckpointTensorLoader.span` / `stackedSpan` fail loud (`QWCheckpointLoaderError.unsupportedLegacyPlanarHQ8`) on deprecated `34 B` planar `hq8_off` entries.
 
 ## 3. Zero-Copy Buffer Lifetimes & Checked POSIX I/O
 - **Zero-copy retention (`PlaneIO.mapZeroCopyRange` & `DispatchData`):** Both `MTLBuffer(bytesNoCopy:)` and `DispatchData` mappings retain the backing `QWQuant.Pack` via `nonisolated(unsafe)` lifetime extension across deallocation (`withExtendedLifetime(...) {}`) without `@Sendable` capture warnings, preventing premature `munmap` under async consumers.

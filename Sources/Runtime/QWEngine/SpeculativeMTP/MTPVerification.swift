@@ -53,24 +53,43 @@ extension QWEngineDriver {
         greedyArgmaxOnly: Bool = false,
         completed: ((any MTLCommandBuffer) throws -> Void)? = nil
     ) throws -> (window: QWVerifyWindow, resolvedTokens: [Int]) {
-        func drainUpstreamCBsOnError() {
+        func drainUpstreamCBsReturningError() -> (any Error)? {
+            var firstError: (any Error)? = nil
             if let priorCommitCB {
                 priorCommitCB.waitUntilCompleted()
-                _ = syncCommitFailure(for: session, cb: priorCommitCB)
+                if syncCommitFailure(for: session, cb: priorCommitCB) {
+                    firstError = commitFailureError(
+                        for: session, cb: priorCommitCB, context: "prior speculative commit GPU failure"
+                    )
+                }
+            } else {
+                _ = syncCommitFailure(for: session)
             }
             for cb in inFlightDraftCBs {
                 cb.waitUntilCompleted()
-                if cb.status != .completed {
+                if cb.status != .completed || cb.error != nil {
                     recordCommandBufferError(for: cb)
                     session.stateFailed = true
+                    if firstError == nil, cb.error != nil || cb.status == .error {
+                        firstError = hal.annotatedCommandBufferError(cb, context: "draft GPU failure")
+                    }
                 }
             }
+            if firstError == nil, session.stateFailed, let commitErr = session.lastCommitError {
+                firstError = commitErr
+            }
+            return firstError
+        }
+        func drainUpstreamCBsOnError() {
+            _ = drainUpstreamCBsReturningError()
         }
         guard verifiedSession == nil, let verifyWindow, let gdnReplayCheckpoint,
               (2...verifyWindow.rows).contains(rowCount), !session.sessionFinished, !session.stateFailed,
               !session.verificationPending, session.trunkHiddenValid,
               session.position > 0, session.position <= ropeRows - rowCount else {
-            drainUpstreamCBsOnError()
+            if let gpuErr = drainUpstreamCBsReturningError() {
+                throw gpuErr
+            }
             throw QWEngineDriverError.state("verify requires a seeded live session, B=2/3, and available positions")
         }
         do {
@@ -161,17 +180,17 @@ extension QWEngineDriver {
             if let priorCommitCB {
                 priorCommitCB.waitUntilCompleted()
                 if syncCommitFailure(for: session, cb: priorCommitCB) {
-                    throw QWEngineDriverError.state("greedy commit GPU failure: \(String(describing: priorCommitCB.error))")
+                    throw commitFailureError(for: session, cb: priorCommitCB, context: "greedy commit GPU failure")
                 }
             } else if syncCommitFailure(for: session) {
-                throw QWEngineDriverError.state("greedy commit GPU failure")
+                throw commitFailureError(for: session, context: "greedy commit GPU failure")
             }
             for draftCB in inFlightDraftCBs {
                 draftCB.waitUntilCompleted()
-                guard draftCB.status == .completed else {
+                guard draftCB.status == .completed, draftCB.error == nil else {
                     recordCommandBufferError(for: draftCB)
                     session.stateFailed = true
-                    throw QWEngineDriverError.state("draft GPU failure: \(String(describing: draftCB.error))")
+                    throw hal.annotatedCommandBufferError(draftCB, context: "draft GPU failure")
                 }
             }
             if let f = commandFrame.drainColdEvents(waitUntilIdle: false) {
@@ -187,10 +206,10 @@ extension QWEngineDriver {
                     session.position, rowCount, wallUs / 1000, gpuUs / 1000, allCBs.count,
                     decodeTel.coldStageUs / 1000, decodeTel.coldWaitUs / 1000, decodeTel.coldIOUs / 1000, decodeTel.coldStaged).utf8))
             }
-            guard finalCB.status == .completed else {
+            guard finalCB.status == .completed, finalCB.error == nil else {
                 recordCommandBufferError(for: finalCB)
                 session.stateFailed = true
-                throw QWEngineDriverError.state("verify GPU failure: \(String(describing: finalCB.error))")
+                throw hal.annotatedCommandBufferError(finalCB, context: "verify GPU failure")
             }
             finishedCleanly = true
             let resolvedTokens: [Int]

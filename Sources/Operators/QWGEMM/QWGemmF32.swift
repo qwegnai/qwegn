@@ -431,8 +431,7 @@ extension QWGemm {
         if rows <= 16 { return 16 }
         if rows <= 32 { return 32 }
         if sgBM64Override == "0" { return 32 }
-        let allow64 = (sgBM64Override == "1") || true
-        if allow64 && nTiles * ((rows + 63) / 64) >= max(1, caps.gpuCores) * 2 {
+        if nTiles * ((rows + 63) / 64) >= max(1, caps.gpuCores) * 2 {
             return 64
         }
         return 32

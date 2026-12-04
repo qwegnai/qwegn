@@ -28,12 +28,14 @@ extension QWGemm {
                                                 gv: QWTensorValue, gvNorm: QWTensorValue,
                                                 rows: Int, hidden: Int, hc: Int, kvStride: Int, eps: Float) throws {
         precondition(kvStride >= hc * hidden)
-        enc.setComputePipelineState(try hal.pipeline("qwg_ple_fused_gate_norm"))
+        let pso = try hal.pipeline("qwg_ple_fused_gate_norm")
+        enc.setComputePipelineState(pso)
         enc.bindTensors(kv, queryNorm, normKey, normConv, gv, gvNorm, startIndex: 0)
         enc.setUInt32s(hidden, hc, kvStride, startIndex: 6)
         enc.setPod(eps, index: 9)
-        enc.dispatchThreadgroups(MTLSize(width: hc, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: hc, height: rows, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 
     /// out f32 [T, W] = (residual ? residual + : 0) gv + SiLU(causal dilated depthwise conv over gvNorm).
@@ -100,43 +102,51 @@ public struct FNGPUPLETable: @unchecked Sendable {
     public static func isResidentMappingAdmissible(binRows: FNNgramBinRows, weightsURL: URL,
                                                    hasPLE: Bool, streamNgrams: Bool, hal: QWHal,
                                                    weightsEstimate: Int, fixedScratchBytes: Int,
-                                                   minKVBytes: Int, availableBytes: Int) -> Bool {
+                                                   minKVBytes: Int, availableBytes: Int,
+                                                   osReserveGiB: Double? = nil) -> Bool {
         guard hasPLE, !streamNgrams else { return false }
         let packDiskBytes = (try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0
+        let liveSnap = QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
+        let liveAvail = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB, physicalMemoryBytes: liveSnap.physicalBytes)
+        let physBytes = (availableBytes > 0 && availableBytes < liveAvail)
+            ? (availableBytes + max(0, liveSnap.physicalBytes - liveAvail))
+            : liveSnap.physicalBytes
         let snap = QWDeviceMemorySnapshot(
-            physicalBytes: availableBytes > 0 ? (availableBytes + QWCapacityBudget.osReserveBytes) : 0,
-            reclaimableBytes: QWAdmission.reclaimableMemoryBytes(),
-            maxWorkingSetBytes: hal.caps.maxWorkingSetBytes
+            physicalBytes: physBytes,
+            reclaimableBytes: liveSnap.reclaimableBytes,
+            maxWorkingSetBytes: liveSnap.maxWorkingSetBytes
         )
         return QWResidencyAdmission.isPLEAdmissible(
             weightsEstimate: weightsEstimate, packDiskBytes: packDiskBytes,
             fixedScratchBytes: fixedScratchBytes, pleFileBytes: binRows.fileBytes,
-            minKVBytes: minKVBytes, snapshot: snap)
+            minKVBytes: minKVBytes, osReserveGiB: osReserveGiB, snapshot: snap)
     }
 
     public static func openIfAdmissible(backing: any FNNgramRows, weightsURL: URL,
                                         hasPLE: Bool, streamNgrams: Bool = false, hal: QWHal,
                                         weightsEstimate: Int, fixedScratchBytes: Int,
-                                        minKVBytes: Int, availableBytes: Int) -> FNGPUPLETable? {
+                                        minKVBytes: Int, availableBytes: Int,
+                                        osReserveGiB: Double? = nil) -> FNGPUPLETable? {
         guard ProcessInfo.processInfo.environment["QWG_PLE_GPU_GATHER"] != "0",
               let binRows = backing as? FNNgramBinRows,
               (binRows.dtype == .vq2g32 || binRows.dtype == .vq4g32),
               isResidentMappingAdmissible(
                   binRows: binRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
                   hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
-                  minKVBytes: minKVBytes, availableBytes: availableBytes) else { return nil }
+                  minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB) else { return nil }
         return FNGPUPLETable(binRows: binRows, device: hal.device)
     }
 
     public static func resolveBacking(assetsURL: URL, weightsURL: URL,
                                       hasPLE: Bool, streamNgrams: Bool, hal: QWHal,
                                       weightsEstimate: Int, fixedScratchBytes: Int,
-                                      minKVBytes: Int, availableBytes: Int) throws -> (rows: any FNNgramRows, gpuTable: FNGPUPLETable?, residentBytes: Int) {
+                                      minKVBytes: Int, availableBytes: Int,
+                                      osReserveGiB: Double? = nil) throws -> (rows: any FNNgramRows, gpuTable: FNGPUPLETable?, residentBytes: Int) {
         let baseRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: false)
         let gpuPLE = openIfAdmissible(
             backing: baseRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
             hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
-            minKVBytes: minKVBytes, availableBytes: availableBytes)
+            minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB)
         if let gpuPLE {
             return (baseRows, gpuPLE, gpuPLE.buffer.length)
         }
@@ -144,7 +154,7 @@ public struct FNGPUPLETable: @unchecked Sendable {
            isResidentMappingAdmissible(
                binRows: binRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
                hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
-               minKVBytes: minKVBytes, availableBytes: availableBytes) {
+               minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB) {
             let mappedRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: true)
             return (mappedRows, nil, binRows.fileBytes)
         }
@@ -161,7 +171,8 @@ extension QWGemm {
         guard rowsPerTarget > 0, numTargets > 0 else { return }
         precondition(table.headDim % 32 == 0, "VQ PLE gather requires headDim % 32 == 0")
         let isVQ4 = table.dtype == .vq4g32
-        enc.setComputePipelineState(try hal.pipeline(isVQ4 ? "qwg_ple_vq4_gather" : "qwg_ple_vq2_gather"))
+        let pso = try hal.pipeline(isVQ4 ? "qwg_ple_vq4_gather" : "qwg_ple_vq2_gather")
+        enc.setComputePipelineState(pso)
         enc.setBuffer(table.buffer, offset: 0, index: 0)
         rowIds.bind(enc, index: 1)
         targetFloatOffsets.bind(enc, index: 2)
@@ -172,18 +183,21 @@ extension QWGemm {
         let totalTeams = numTargets * rowsPerTarget * groupsPerRow
         let teamsPerTG = isVQ4 ? 32 : 16
         let tgs = max(1, min(1024, (totalTeams + teamsPerTG - 1) / teamsPerTG))
-        enc.dispatchThreadgroups(MTLSize(width: tgs, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: tgs, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 
     /// Residual injection into the HC streams: out[t, c, :] = base[t, c, :] + src[t, :] * inj[t, c].
     public static func encodeFnInject(_ enc: any MTLComputeCommandEncoder, hal: QWHal, base: QWTensorValue,
                                       src: QWTensorValue, inj: QWTensorValue, out: QWTensorValue,
                                       rows: Int, hidden: Int, hc: Int) throws {
-        enc.setComputePipelineState(try hal.pipeline("qwg_inject"))
+        let pso = try hal.pipeline("qwg_inject")
+        enc.setComputePipelineState(pso)
         enc.bindTensors(base, src, inj, out, startIndex: 0)
         enc.setUInt32s(hidden, hc, startIndex: 4)
-        enc.dispatchThreads(MTLSize(width: hc * hidden, height: rows, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreads(MTLSize(width: hc * hidden, height: rows, depth: 1),
+                                   threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                   pipeline: pso)
     }
 }

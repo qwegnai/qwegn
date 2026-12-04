@@ -153,8 +153,8 @@ extension QWEngineDriver {
                 )
                 hal.end(cb, enc)
                 cb.waitUntilCompleted()
-                guard cb.status == .completed else {
-                    throw QWEngineDriverError.state("sparse BF16 decision head failed (status=\(cb.status.rawValue))")
+                guard cb.status == .completed, cb.error == nil else {
+                    throw hal.annotatedCommandBufferError(cb, context: "sparse BF16 decision head failed")
                 }
                 let ptr = outTensor.region.pointer.advanced(by: outTensor.offset)
                     .assumingMemoryBound(to: Float.self)

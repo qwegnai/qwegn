@@ -651,8 +651,18 @@ final class QWDSparkDrafter: @unchecked Sendable {
         completedCB.waitUntilCompleted()
         let stages = pendingProfileStages
         pendingProfileStages = nil
-        guard completedCB.status == .completed else {
-            throw QWEngineDriverError.state("DSpark propose GPU failure: \(String(describing: completedCB.error))")
+        if let stages {
+            stages.blockCB.waitUntilCompleted()
+            if stages.blockCB.error != nil || stages.blockCB.status == .error {
+                throw hal.annotatedCommandBufferError(stages.blockCB, context: "QWDSparkDrafter.profileBlock")
+            }
+            stages.headCB.waitUntilCompleted()
+            if stages.headCB.error != nil || stages.headCB.status == .error {
+                throw hal.annotatedCommandBufferError(stages.headCB, context: "QWDSparkDrafter.profileHead")
+            }
+        }
+        guard completedCB.status == .completed, completedCB.error == nil else {
+            throw hal.annotatedCommandBufferError(completedCB, context: "QWDSparkDrafter.propose")
         }
         let seqPtr = tokSeqBuf.contents().assumingMemoryBound(to: Int32.self)
         let activeCount: Int

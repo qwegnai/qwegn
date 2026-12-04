@@ -449,7 +449,7 @@ extension QWInkling2Forward {
             encodeRotateToF16(
                 efHead, srcBF16: session.normBuf, srcOff: headStartRow * H * 2,
                 dst: session.qwpF16InBuf, count: runHeadRows * H,
-                rotate: hw.view.isRotated, outIsF32: false
+                rotate: hw.isRotated, outIsF32: false
             )
             let x16HeadTV = session.qwpF16InTV.slice(byteOffset: 0, count: runHeadRows * H, dtype: .f16)
             if greedyHead {
@@ -468,7 +468,7 @@ extension QWInkling2Forward {
                 if runHeadRows == 1 {
                     try QWHead.encodeQ4g(efHead, hal: hal, weight: hw, x: x16HeadTV, y: logitsTV)
                 } else {
-                    try QWHead.encodeBatched(efHead, hal: hal, view: hw.view, x: x16HeadTV, y: logitsTV, m: runHeadRows)
+                    try QWHead.encodeBatched(efHead, hal: hal, view: hw, x: x16HeadTV, y: logitsTV, m: runHeadRows)
                 }
                 if cap > 0 {
                     encodeSoftcapF32(efHead, data: session.logitsF32Buf, count: runHeadRows * V, softcap: cap)
@@ -502,25 +502,18 @@ extension QWInkling2Forward {
             )
         case .q4g(let hw):
             let resolvedHead: QWHeadWeight
-            if V == hw.view.n {
+            if V == hw.n {
                 resolvedHead = hw
             } else {
-                guard let subView = hw.view.subview(blocks: hw.view.blocks, n: V, k: H),
-                      let subHead = QWHeadWeight(
-                          blocks: subView.blocks, n: V, k: H,
-                          bits: subView.bits, groupSize: subView.groupSize,
-                          isRotated: subView.isRotated,
-                          isIncumbentContainer: subView.isIncumbentContainer,
-                          isSHVQ: subView.isSHVQ
-                      ) else {
+                guard let subView = hw.subview(blocks: hw.blocks, n: V, k: H) else {
                     throw QWInkling2Error.badState("invalid Inkling-2 Q4G lmHead subview for vocab=\(V)")
                 }
-                resolvedHead = subHead
+                resolvedHead = subView
             }
             if rows == 1 {
                 try QWHead.encodeQ4g(enc, hal: hal, weight: resolvedHead, x: xRot16, y: logitsOut)
             } else {
-                try QWHead.encodeBatched(enc, hal: hal, view: resolvedHead.view, x: xRot16, y: logitsOut,
+                try QWHead.encodeBatched(enc, hal: hal, view: resolvedHead, x: xRot16, y: logitsOut,
                                          m: rows, preferNAX: true)
             }
         case .f16:
@@ -546,9 +539,7 @@ extension QWInkling2Forward {
             }
         }
         let hostStartNs = profiler?.beginHostTimer() ?? 0
-        let cbOpt = (profiler == nil)
-            ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-            : hal.queue.makeCommandBuffer()
+        let cbOpt = hal.makeCommandBuffer(retained: profiler != nil)
         guard let cb = cbOpt else {
             throw QWInkling2Error.badState("failed to create head command buffer for exact cache hit")
         }
@@ -569,8 +560,8 @@ extension QWInkling2Forward {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("Metal execution failed on exact cache hit: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 exact cache hit failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: 1)
     }

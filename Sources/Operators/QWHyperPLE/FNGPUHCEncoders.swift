@@ -68,11 +68,13 @@ extension QWGemm {
             }
             name = aqName
         }
-        enc.setComputePipelineState(try hal.pipeline(name))
+        let pso = try hal.pipeline(name)
+        enc.setComputePipelineState(pso)
         enc.bindTensors(upWeight.blocks, hcLow, xn, mixed, rotMixed, startIndex: 0)
         enc.setUInt32s(hidden, hc, upWeight.k, startIndex: 5)
-        enc.dispatchThreadgroups(MTLSize(width: hidden / 32, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: hidden / 32, height: rows, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 }
 

@@ -10,8 +10,18 @@ import QWCore
 import QWHAL
 import QWQuant
 
-public enum QWCheckpointLoaderError: Error, Equatable, Sendable {
+public enum QWCheckpointLoaderError: Error, Equatable, Sendable, CustomStringConvertible {
     case notHQ4(String)
+    case unsupportedLegacyPlanarHQ8(String)
+
+    public var description: String {
+        switch self {
+        case .notHQ4(let name):
+            return "QWCheckpointLoaderError: '\(name)' is not a supported quantized tensor plane"
+        case .unsupportedLegacyPlanarHQ8(let name):
+            return "QWCheckpointLoaderError: '\(name)' uses deprecated 34B planar HQ8_G32_M5 (hq8_off); repack to interleaved 36B Block_AQ8_G32 (hq4_off + hq:{bits:8,group:32})"
+        }
+    }
 }
 
 /// Device embedding table backed by native MLX affine blocks or a raw BF16 plane.
@@ -184,6 +194,9 @@ public enum QWCheckpointTensorLoader {
 
     public static func span(_ pack: QWQuant.Pack, _ name: String) throws -> PackSpan {
         let e = try pack.entry(name)
+        if e.hq8Quantized {
+            throw QWCheckpointLoaderError.unsupportedLegacyPlanarHQ8(name)
+        }
         guard PlaneLayout.resolve(e) == .hq4,
               let off = PlaneLayout.hq4.offset(e),
               let bytes = PlaneLayout.hq4.byteCount(e),
@@ -197,6 +210,9 @@ public enum QWCheckpointTensorLoader {
 
     public static func stackedSpan(_ pack: QWQuant.Pack, _ name: String) throws -> (span: PackSpan, n: Int, k: Int) {
         let e = try pack.entry(name)
+        if e.hq8Quantized {
+            throw QWCheckpointLoaderError.unsupportedLegacyPlanarHQ8(name)
+        }
         guard PlaneLayout.resolve(e) == .hq4,
               e.shape.count == 3,
               let off = PlaneLayout.hq4.offset(e),

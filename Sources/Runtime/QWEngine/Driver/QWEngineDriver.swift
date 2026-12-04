@@ -741,11 +741,6 @@ public final class QWEngineDriver: @unchecked Sendable {
         prefixCacheDirectory: URL?, prefixCacheSSDByteLimit: Int, mtpRelaxedMinProb: Double
     ) throws -> SpecializedTrunk {
         if cfg.isHyperStream {
-            let evictPrefill: Bool = switch cfg.prefillScratchEviction {
-            case .always: true
-            case .never: false
-            case .auto: Double(ProcessInfo.processInfo.physicalMemory) / 1_000_000_000.0 <= 36.5
-            }
             let runtime = try autoreleasepool {
                 try QWHyperStreamRuntime(
                     packPath: packPath, maxTokens: maxTokens, kvMode: resolvedRawKV,
@@ -753,7 +748,7 @@ public final class QWEngineDriver: @unchecked Sendable {
                     prefillChunkSize: prefillChunkSize,
                     prefixCacheDirectory: prefixCacheDirectory,
                     prefixCacheWarmByteLimit: warmLimit, prefixCacheSSDByteLimit: prefixCacheSSDByteLimit,
-                    maxConcurrentSessions: sessions, evictPrefillScratch: evictPrefill,
+                    maxConcurrentSessions: sessions, prefillScratchEviction: cfg.prefillScratchEviction,
                     prewarmDoors: QWKernelInventory.flash, lsaConfig: lsaConfig,
                     streamNgrams: resolvedTuning.streamNgrams, ropeYarnFactor: ropeYarnFactor,
                     mtpBackend: mtpBackend?.rawValue, mtpDrafts: mtpDrafts,

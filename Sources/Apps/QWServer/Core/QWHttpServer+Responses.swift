@@ -326,12 +326,13 @@ extension QWHttpServer {
                         allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                         toolEnvelopes: self.actor.activeToolEnvelopes()
                     )
-                    session.begin()
-                    emitter.emitLifecycleEvent(type: "response.created", status: "in_progress")
-                    emitter.emitLifecycleEvent(type: "response.in_progress", status: "in_progress")
+                    session.armDeferredBegin {
+                        emitter.emitLifecycleEvent(type: "response.created", status: "in_progress")
+                        emitter.emitLifecycleEvent(type: "response.in_progress", status: "in_progress")
+                    }
                 },
                 onToken: { piece in
-                    session.stopKeepaliveIfRunning()
+                    session.ensureStartedAndStopKeepalive()
                     for delta in streamParser.feed(piece) {
                         emitter.handleDelta(delta, allowReasoning: !thinkingExplicitlyDisabled)
                     }
@@ -341,7 +342,7 @@ extension QWHttpServer {
         } catch {
             if reservedClientEntry { _ = responsesStore.delete(template.id) }
             if shouldStop() { return }
-            if !session.isStarted {
+            if session.cancelPreStartIfUnstarted() {
                 sendChatError(connection, error: error, path: trace?.route ?? "/v1/responses", trace: trace)
                 return
             }
@@ -360,6 +361,7 @@ extension QWHttpServer {
             if reservedClientEntry { _ = responsesStore.delete(template.id) }
             return
         }
+        session.ensureStartedAndStopKeepalive()
         for delta in streamParser.finish() {
             emitter.handleDelta(delta, allowReasoning: !thinkingExplicitlyDisabled)
         }

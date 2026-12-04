@@ -378,7 +378,13 @@ extension QWHyperStreamRuntime {
         residentKVHasMTP = mtp != nil || dflash != nil
         highWaterPos = max(highWaterPos, min(activeCapacity, tokens.count + 4))
         beginSession(&session, maxNew: 1)
-        let first = try encodePrefillChunk(&session, chunk: 0..<tokens.count, runsHead: true)
+        let first: Int
+        do {
+            first = try encodePrefillChunk(&session, chunk: 0..<tokens.count, runsHead: true)
+        } catch {
+            recoverFromCommandQueueFault(error)
+            throw error
+        }
         try savePrefixCacheOrThrow(
             history: session.history,
             lastChunkRows: max(1, session.lastRows),

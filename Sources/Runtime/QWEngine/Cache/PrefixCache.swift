@@ -151,7 +151,7 @@ extension QWEngineDriver {
             cb.waitUntilCompleted()
             session.lastCommitCB = nil
             if syncCommitFailure(for: session, cb: cb) {
-                throw QWEngineDriverError.state("commit GPU failure \(context)")
+                throw commitFailureError(for: session, cb: cb, context: "commit GPU failure \(context)")
             }
         }
     }
@@ -184,7 +184,7 @@ extension QWEngineDriver {
             let cb = session.lastCommitCB
             if syncCommitFailure(for: session, cb: cb?.status == .error ? cb : nil) {
                 session.lastCommitCB = nil
-                throw QWEngineDriverError.state("commit GPU failure during streaming speculative generation")
+                throw commitFailureError(for: session, cb: cb, context: "commit GPU failure during streaming speculative generation")
             }
         }
         return decision

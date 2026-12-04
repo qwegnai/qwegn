@@ -51,6 +51,9 @@ extension QWDFlashDrafter {
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                     hal.end(cb, enc)
                     cb.waitUntilCompleted()
+                    if cb.error != nil || cb.status == .error {
+                        throw hal.annotatedCommandBufferError(cb, context: "QWDFlashDrafter.loadSafeTensorsF16")
+                    }
                     done += n
                 }
             }

@@ -231,7 +231,7 @@ public final class FNGPUDecodeStack {
         defer {
             openEnc?.endEncoding()
             if let g = pleGroup { g.wait() }
-            cbs.last?.waitUntilCompleted()
+            for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
             withExtendedLifetime(arena) {}
         }
         var cur = streamA, nxt = streamB
@@ -243,6 +243,9 @@ public final class FNGPUDecodeStack {
             }
             let cb = pair.0
             var enc = pair.1
+            if ctx.hal.commandBufferDiagnosticsEnabled {
+                enc.label = "fn-decode-\(lo)..\(hi)"
+            }
             openEnc = enc
             if c == 0 {
                 switch stage {
@@ -345,11 +348,13 @@ public final class FNGPUDecodeStack {
         }
         lastStreamTensor = cur
         let waitStart = trace?.clock
-        cbs.last?.waitUntilCompleted()
+        for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
         trace?.waitedForCompletion(since: waitStart)
         var gpuTotal = 0.0
         for cb in cbs {
-            if let err = cb.error { throw err }
+            if cb.error != nil || cb.status == .error {
+                throw ctx.hal.annotatedCommandBufferError(cb, context: "FNGPUDecodeStack")
+            }
             gpuTotal += (cb.gpuEndTime - cb.gpuStartTime) * 1000
         }
         lastGPUMillis = gpuTotal
@@ -447,7 +452,7 @@ public final class FNGPUDecodeStack {
         defer {
             openEnc?.endEncoding()
             if let g = pleGroup { g.wait() }
-            cbs.last?.waitUntilCompleted()
+            for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
             withExtendedLifetime(arena) {}
         }
         var cur = streamA, nxt = streamB
@@ -458,6 +463,9 @@ public final class FNGPUDecodeStack {
             }
             let cb = pair.0
             let enc = pair.1
+            if ctx.hal.commandBufferDiagnosticsEnabled {
+                enc.label = "fn-batch-decode-\(lo)..\(hi)"
+            }
             openEnc = enc
             if c == 0 {
                 try embedTable.gather(enc: enc, hal: ctx.hal, token: tokensBuf, out: streamA,
@@ -501,10 +509,12 @@ public final class FNGPUDecodeStack {
             }
         }
         lastStreamTensor = cur
-        cbs.last?.waitUntilCompleted()
+        for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
         var gpuTotal = 0.0
         for cb in cbs {
-            if let err = cb.error { throw err }
+            if cb.error != nil || cb.status == .error {
+                throw ctx.hal.annotatedCommandBufferError(cb, context: "FNGPUDecodeStack")
+            }
             gpuTotal += (cb.gpuEndTime - cb.gpuStartTime) * 1000
         }
         lastGPUMillis = gpuTotal

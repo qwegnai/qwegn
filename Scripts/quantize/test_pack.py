@@ -544,19 +544,21 @@ class HybridHQ8PackTests(unittest.TestCase):
             quantize_model(source, reference)
             quantize_model(source, hybrid, hybrid_hq8_from=reference)
             header, counts = audit_pack(hybrid / "model.qwp")
-            self.assertEqual(counts["hq8_g32_m5"], 2)
+            self.assertEqual(counts["hq8_g32"], 2)
             self.assertEqual(header["provenance"]["quant_recorded"],
                              "hq8_hq4_hybrid_v1")
             for name in self.HQ8_NAMES:
                 entry = header["tensors"][name]
-                self.assertIn("hq8_off", entry)
-                self.assertIn("hq8_s_off", entry)
-                self.assertNotIn("hq4_off", entry)
+                self.assertIn("hq4_off", entry)
+                self.assertEqual(entry.get("hq"), {"bits": 8, "group": 32})
+                self.assertNotIn("hq8_off", entry)
+                self.assertNotIn("hq8_s_off", entry)
             expert = header["tensors"][
                 "model.language_model.layers.0.mlp.experts.gate_up_proj"]
             self.assertIn("hq4_off", expert)
             denied = header["tensors"][self.DENY_NAME]
             self.assertIn("hq4_off", denied)
+            self.assertNotIn("hq", denied)
             self.assertNotIn("hq8_off", denied)
             self.assertEqual(expert["hq4_off"] % 16384, 0)
             compared, skipped = compare_planes(

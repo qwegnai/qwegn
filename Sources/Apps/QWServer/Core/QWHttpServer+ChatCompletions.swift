@@ -142,11 +142,12 @@ extension QWHttpServer {
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()
                         )
-                        session.begin()
-                        sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, role: "assistant"))
+                        session.armDeferredBegin {
+                            sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, role: "assistant"))
+                        }
                     },
                     onToken: { tokenPiece in
-                        session.stopKeepaliveIfRunning()
+                        session.ensureStartedAndStopKeepalive()
                         for delta in streamParser.feed(tokenPiece) {
                             let chunkLP = lpBox.drain()
                             switch delta {
@@ -170,7 +171,7 @@ extension QWHttpServer {
                 )
             } catch {
                 if shouldStop() { return }
-                if !session.isStarted {
+                if session.cancelPreStartIfUnstarted() {
                     sendChatError(connection, error: error, path: effectiveTrace.route, trace: effectiveTrace)
                     return
                 }
@@ -180,6 +181,7 @@ extension QWHttpServer {
             }
 
             guard !shouldStop() else { return }
+            session.ensureStartedAndStopKeepalive()
             for delta in streamParser.finish() {
                 let chunkLP = lpBox.drain()
                 switch delta {

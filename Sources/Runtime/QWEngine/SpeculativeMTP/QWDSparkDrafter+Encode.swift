@@ -201,7 +201,7 @@ extension QWDSparkDrafter {
             }
         }
         switch driver.headStorage {
-        case .q4g(let hw): return hw.view.isRotated
+        case .q4g(let hw): return hw.isRotated
         case .f16, .bf16: return false
         }
     }
@@ -252,7 +252,7 @@ extension QWDSparkDrafter {
             if rows == 1 {
                 try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut)
             } else {
-                try QWHead.encodeBatched(enc, hal: hal, view: hw.view, x: xIn, gs: gsIn, y: yOut, m: rows)
+                try QWHead.encodeBatched(enc, hal: hal, view: hw, x: xIn, gs: gsIn, y: yOut, m: rows)
             }
         case .bf16(let w):
             try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,

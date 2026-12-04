@@ -329,14 +329,14 @@ extension QWDFlashDrafter {
         case .bf16:
             throw QWDFlashError.state("DSpine refine scores do not support raw .bf16 headStorage")
         case .q4g(let hw):
-            if hw.view.isSHVQ {
-                headMode = 0x8000_0000 | UInt32(hw.view.bits) | (UInt32(hw.view.groupSize) << 8)
-                useSub2Refine = hw.view.bits == 1 || hw.view.bits == 15
+            if hw.isSHVQ {
+                headMode = 0x8000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
+                useSub2Refine = hw.bits == 1 || hw.bits == 15
             } else {
-                headMode = hw.view.isIncumbentContainer ? 1 : 2
+                headMode = hw.isIncumbentContainer ? 1 : 2
             }
             enc.setComputePipelineState(useSub2Refine ? dspinePSO.psoRefineScoresSub2 : dspinePSO.psoRefineScores)
-            hw.view.blocks.bind(enc, index: 0)
+            hw.blocks.bind(enc, index: 0)
             bs.refineRot.bind(enc, index: 1)
         }
         candidatesOut.bind(enc, index: 2)

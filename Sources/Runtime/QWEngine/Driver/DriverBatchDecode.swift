@@ -254,9 +254,9 @@ extension QWEngineDriver {
         flushPendingColdUnloads()
         if let coldFailure { throw QWEngineDriverError.state("cold event staging: \(coldFailure)") }
         for sliceCb in cbs {
-            if let err = sliceCb.error {
+            if sliceCb.error != nil || sliceCb.status == .error {
                 commandBufferErrors += 1
-                throw QWEngineDriverError.state("batched decode cb: \(err.localizedDescription)")
+                throw hal.annotatedCommandBufferError(sliceCb, context: "batched decode cb")
             }
             if sliceCb.status != .completed {
                 throw QWEngineDriverError.state("batched decode cb did not complete")
@@ -341,6 +341,7 @@ extension QWEngineDriver {
                 finishAndCompleteSlot(slot)
             } catch {
                 finishSession(slot.session)
+                recoverFromCommandQueueFaultIfNeeded(error)
                 slot.job.complete(.failure(error))
             }
             wave.clearBlock()
@@ -356,6 +357,7 @@ extension QWEngineDriver {
                 try drainActiveCommits()
             } catch {
                 for b in stride(from: active.count - 1, through: 0, by: -1) { failSlot(at: b, error: error) }
+                recoverFromCommandQueueFaultIfNeeded(error)
                 for job in jobs { job.complete(.failure(error)) }
                 return
             }
@@ -377,6 +379,7 @@ extension QWEngineDriver {
                 } catch let kvErr as QWKVError where !active.isEmpty {
                     if case .outOfPages = kvErr { deferred.append(job) } else { job.complete(.failure(kvErr)) }
                 } catch {
+                    recoverFromCommandQueueFaultIfNeeded(error)
                     job.complete(.failure(error))
                 }
             }
@@ -416,6 +419,7 @@ extension QWEngineDriver {
                 if useBatched {
                     do { try drainActiveCommits() } catch {
                         for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
+                        recoverFromCommandQueueFaultIfNeeded(error)
                         continue
                     }
                     let greedyOnly = multimaxParams == nil && stepIndices.allSatisfy { idx in
@@ -429,6 +433,7 @@ extension QWEngineDriver {
                             permit: permit, headScratch: scratch, greedyOnly: greedyOnly)
                     } catch {
                         for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
+                        recoverFromCommandQueueFaultIfNeeded(error)
                         continue
                     }
                     var failed: [(Int, any Error)] = []
@@ -442,6 +447,9 @@ extension QWEngineDriver {
                         } catch { failed.append((slotIdx, error)) }
                     }
                     for (slotIdx, slotError) in failed.sorted(by: { $0.0 > $1.0 }) { failSlot(at: slotIdx, error: slotError) }
+                    if let poisonErr = failed.first(where: { QWHal.isCommandQueuePoisonError($0.1) })?.1 {
+                        recoverFromCommandQueueFaultIfNeeded(poisonErr)
+                    }
                     pruneSlots { $0.output.finished }
                     wave.advanceRoundRobin(
                         stepIndices: localEligible, activeCount: decodingIndices.count,
@@ -458,6 +466,7 @@ extension QWEngineDriver {
                     if !allowAsyncSolo {
                         do { try drainActiveCommits() } catch {
                             failSlot(at: idx, error: error)
+                            recoverFromCommandQueueFaultIfNeeded(error)
                             continue
                         }
                     }
@@ -467,6 +476,7 @@ extension QWEngineDriver {
                             try stepSingleSlot(&active[idx], allowAsyncCommit: allowAsyncSolo, permit: permit)
                         } catch {
                             failSlot(at: idx, error: error)
+                            recoverFromCommandQueueFaultIfNeeded(error)
                             break
                         }
                     }
@@ -499,6 +509,7 @@ extension QWEngineDriver {
                     }
                 } catch {
                     failSlot(at: pfIdx, error: error)
+                    recoverFromCommandQueueFaultIfNeeded(error)
                 }
             }
         }

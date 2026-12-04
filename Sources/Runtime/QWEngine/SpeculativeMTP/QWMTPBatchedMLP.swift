@@ -181,44 +181,6 @@ struct QWMTPBatchedMLP {
             throw QWEngineDriverError.state("unsupported batched trunk projection")
         }
         guard Self.usesQ4GMKernel(weight) else {
-            let minSimdRows = hal.caps.isMetal4TensorCapable ? 5 : 12
-            if verifyAqNaxEnabled,
-               hal.caps.supportsSimdgroupMMA,
-               count >= minSimdRows,
-               (2...rows).contains(count),
-               (hal.caps.isMetal4TensorCapable || !weight.isSHVQ),
-               weight.n >= 4096,
-               weight.n % 64 == 0,
-               weight.k % 64 == 0,
-               QWGemmAQ.naxF32KernelName(
-                   bits: weight.bits, group: weight.groupSize,
-                   isSHVQ: weight.isSHVQ, useNAX: hal.caps.isMetal4TensorCapable
-               ) != nil,
-               input.shape.dtype == .f16,
-               input.shape.dims.count == 1,
-               input.shape.dims[0] == count * weight.k,
-               output.shape.dtype == .f16,
-               output.shape.dims.count == 1,
-               output.shape.dims[0] >= count * weight.n {
-                let activeOutput = QWTensorValue(
-                    region: output.region,
-                    offset: output.offset,
-                    shape: QWTensorShape([count * weight.n], .f16)
-                )
-                if valid(input, alignment: 8),
-                   valid(activeOutput, alignment: 2),
-                   valid(weight.blocks, alignment: 4),
-                   !overlaps(activeOutput, input),
-                   !overlaps(activeOutput, weight.blocks) {
-                    enc.memoryBarrier(scope: .buffers)
-                    try QWGemm.encodeNaxF32(
-                        enc, hal: hal, weight: weight,
-                        x16: input, y16: input, y32: activeOutput, rows: count
-                    )
-                    enc.memoryBarrier(scope: .buffers)
-                    return
-                }
-            }
             try encodeAQGemvRows(enc, input: input, weight: weight, output: output,
                                  n: weight.n, k: weight.k, activeRows: count)
             return
@@ -390,6 +352,7 @@ struct QWMTPBatchedMLP {
             shape: QWTensorShape([activeRows * n], .f16))
         guard weight.n == n, weight.k == k,
               input.shape.dtype == .f16, input.shape.dims.count == 1, input.shape.dims[0] == activeRows * k,
+              output.shape.dtype == .f16, output.shape.dims.count == 1, output.shape.dims[0] >= activeRows * n,
               valid(input, alignment: 8), valid(activeOutput, alignment: 2),
               valid(weight.blocks, alignment: 4),
               !overlaps(activeOutput, input), !overlaps(activeOutput, weight.blocks) else {

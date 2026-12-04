@@ -177,9 +177,10 @@ extension QWHCAAttnOperator {
             && (oLoraRank % 64 == 0) && (groupIn % 32 == 0)
         let useNax0 = allowNAX && rows >= Self.woANaxMinRows
         let useMma0 = !useNax0 && rows >= 16 && (oLoraRank % 128 == 0) && (groupIn % 32 == 0)
-        let slcBytes = max(1, (qHeads * headDim + oGroups * oLoraRank) * 2)
-        let slcRows = max(64, ((24 << 20) / slcBytes) & ~63)
-        let chunkRows = (useNax0 || useMma0) && rows > slcRows ? slcRows : rows
+        let kEff = max(1, qHeads * headDim + oGroups * oLoraRank)
+        let chunkRows = (useNax0 || useMma0)
+            ? QWGemm.naxRowChunk(rows: rows, k: kEff, gpuCores: hal.caps.gpuCores)
+            : rows
 
         var rowStart = 0
         var activeMode = -1

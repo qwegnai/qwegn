@@ -208,9 +208,8 @@ extension QWInkling2DSpark {
             headRawPtr = UnsafeRawPointer(tv.region.buffer.contents().advanced(by: tv.region.base + tv.offset))
             quantHeadView = nil
         case .q4g(let hw):
-            let v = hw.view
-            headRawPtr = UnsafeRawPointer(v.blocks.region.buffer.contents().advanced(by: v.blocks.region.base + v.blocks.offset))
-            quantHeadView = v
+            headRawPtr = UnsafeRawPointer(hw.blocks.region.buffer.contents().advanced(by: hw.blocks.region.base + hw.blocks.offset))
+            quantHeadView = hw
         case .f16:
             throw QWInkling2Error.badState("unsupported .f16 lmHeadStorage in foldMarkovHead")
         }

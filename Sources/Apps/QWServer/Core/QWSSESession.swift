@@ -70,6 +70,7 @@ final class QWSSESession: @unchecked Sendable {
     static let defaultKeepaliveIntervalNs: UInt64 = 5_000_000_000
 
     private let lock = NSLock()
+    private let startLock = NSLock()
     private let format: WireFormat
     private let headersPacket: Data
     private let keepaliveIntervalNs: UInt64?
@@ -77,6 +78,7 @@ final class QWSSESession: @unchecked Sendable {
     private let stopChecker: @Sendable () -> Bool
     private let keepaliveGate = QWStreamKeepaliveGate()
     private var keepaliveTask: Task<Void, Never>?
+    private var pendingOnBegin: (@Sendable () -> Void)?
     private var started = false
     private var finished = false
 
@@ -97,10 +99,6 @@ final class QWSSESession: @unchecked Sendable {
         self.keepaliveIntervalNs = keepaliveIntervalNs
         self.transport = transport
         self.stopChecker = stopChecker
-    }
-
-    var isStarted: Bool {
-        lock.withLock { started }
     }
 
     var isClosed: Bool {
@@ -124,16 +122,73 @@ final class QWSSESession: @unchecked Sendable {
         return Data(raw.utf8)
     }
 
-    /// Commits deferred HTTP 200 headers and optionally launches the keepalive timer loop.
+    /// Commits HTTP 200 headers immediately and optionally launches the keepalive timer loop.
     func begin(startKeepalive: Bool? = nil) {
-        let shouldStart = lock.withLock { () -> Bool in
+        ensureStarted()
+        startKeepaliveLoopIfNeeded(startKeepalive: startKeepalive)
+    }
+
+    /// Arms deferred HTTP 200 headers and keepalives without flushing headers until first token or keepalive tick.
+    func armDeferredBegin(startKeepalive: Bool? = nil, onBegin: (@Sendable () -> Void)? = nil) {
+        let shouldArm = lock.withLock { () -> Bool in
             guard !started, !finished else { return false }
-            started = true
+            pendingOnBegin = onBegin
             return true
         }
-        guard shouldStart else { return }
-        transport.sendRaw(headersPacket)
+        guard shouldArm else { return }
+        startKeepaliveLoopIfNeeded(startKeepalive: startKeepalive)
+    }
 
+    /// Flushes deferred headers/preamble if not yet started, and cancels the keepalive timer loop.
+    func ensureStartedAndStopKeepalive() {
+        ensureStarted()
+        if keepaliveGate.stopIfRunning() {
+            let taskToCancel = lock.withLock { () -> Task<Void, Never>? in
+                let t = keepaliveTask
+                keepaliveTask = nil
+                return t
+            }
+            taskToCancel?.cancel()
+        }
+    }
+
+    /// Atomically cancels a deferred stream before HTTP 200 headers are flushed.
+    /// Returns `true` iff headers were not started (caller owns the connection for an HTTP JSON error);
+    /// returns `false` if headers were already flushed (caller must emit an in-stream error event).
+    func cancelPreStartIfUnstarted() -> Bool {
+        startLock.withLock {
+            let (wasUnstarted, taskToCancel) = lock.withLock { () -> (Bool, Task<Void, Never>?) in
+                let t = keepaliveTask
+                keepaliveTask = nil
+                pendingOnBegin = nil
+                if started {
+                    return (false, t)
+                }
+                finished = true
+                return (true, t)
+            }
+            keepaliveGate.stop()
+            taskToCancel?.cancel()
+            return wasUnstarted
+        }
+    }
+
+    private func ensureStarted() {
+        startLock.withLock {
+            let (shouldFlush, onBegin) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?) in
+                guard !started, !finished else { return (false, nil) }
+                started = true
+                let cb = pendingOnBegin
+                pendingOnBegin = nil
+                return (true, cb)
+            }
+            guard shouldFlush else { return }
+            transport.sendRaw(headersPacket)
+            onBegin?()
+        }
+    }
+
+    private func startKeepaliveLoopIfNeeded(startKeepalive: Bool?) {
         let wantKeepalive = startKeepalive ?? (format == .sse && keepaliveIntervalNs != nil)
         guard wantKeepalive, let interval = keepaliveIntervalNs, interval > 0 else {
             return
@@ -142,6 +197,9 @@ final class QWSSESession: @unchecked Sendable {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: interval)
                 guard let self, !Task.isCancelled else { break }
+                guard !self.keepaliveGate.isStopped(),
+                      !self.stopChecker(), !self.transport.isClosed else { break }
+                self.ensureStarted()
                 let keepRunning = self.keepaliveGate.runIfActive {
                     guard !self.stopChecker(), !self.transport.isClosed else { return false }
                     self.transport.sendRaw(Self.keepaliveComment)
@@ -151,7 +209,7 @@ final class QWSSESession: @unchecked Sendable {
             }
         }
         let shouldCancelImmediately = lock.withLock { () -> Bool in
-            if finished || keepaliveGate.isStopped() {
+            if finished || keepaliveGate.isStopped() || keepaliveTask != nil {
                 return true
             }
             keepaliveTask = task
@@ -160,16 +218,6 @@ final class QWSSESession: @unchecked Sendable {
         if shouldCancelImmediately {
             task.cancel()
         }
-    }
-
-    func stopKeepaliveIfRunning() {
-        let taskToCancel = lock.withLock { () -> Task<Void, Never>? in
-            guard keepaliveGate.stopIfRunning() else { return nil }
-            let t = keepaliveTask
-            keepaliveTask = nil
-            return t
-        }
-        taskToCancel?.cancel()
     }
 
     func stopAll() {
@@ -215,8 +263,8 @@ final class QWSSESession: @unchecked Sendable {
     func finishWithOpenAIError(_ error: any Error) {
         guard markFinishedAndStopKeepalive() else { return }
         let payload = ServerErrorPayload(message: "\(error)", type: "server_error", code: 500)
-        transport.sendSSEDataFrame(payload)
-        transport.finish(with: Self.sseDoneMarker)
+        transport.sendSSENamedEvent(event: "error", object: payload)
+        transport.finish(with: nil)
     }
 
     func finishWithNamedSSEError(
@@ -246,8 +294,9 @@ final class QWSSESession: @unchecked Sendable {
     }
 
     private func markFinishedAndStopKeepalive() -> Bool {
+        keepaliveGate.stop()
         let (shouldFinish, taskToCancel) = lock.withLock { () -> (Bool, Task<Void, Never>?) in
-            keepaliveGate.stop()
+            pendingOnBegin = nil
             let t = keepaliveTask
             keepaliveTask = nil
             guard !finished else { return (false, t) }

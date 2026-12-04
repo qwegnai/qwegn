@@ -199,16 +199,16 @@ extension QWDFlashDrafter {
         switch headStorage {
         case .q4g(let hw):
             let w: QWWeightView
-            if vocabRows < hw.view.n {
-                let sliced = hw.view.blocks.slice(
-                    byteOffset: 0, count: (vocabRows * hw.view.rowBytes) / 2, dtype: .f16
+            if vocabRows < hw.n {
+                let sliced = hw.blocks.slice(
+                    byteOffset: 0, count: (vocabRows * hw.rowBytes) / 2, dtype: .f16
                 )
-                guard let sub = hw.view.subview(blocks: sliced, n: vocabRows, k: hw.view.k) else {
+                guard let sub = hw.subview(blocks: sliced, n: vocabRows, k: hw.k) else {
                     throw QWDFlashError.state("QWDFlashDrafter: failed to slice lm_head to vocabRows=\(vocabRows)")
                 }
                 w = sub
             } else {
-                w = hw.view
+                w = hw
             }
             if rows >= 2 {
                 let x16 = w.isRotated ? xRot16 : xNorm16
@@ -216,13 +216,7 @@ extension QWDFlashDrafter {
             } else if w.isRotated, let xRot32 {
                 try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: w, x: xRot32, y: yLogits32, rows: rows)
             } else {
-                guard let subHead = QWHeadWeight(
-                    blocks: w.blocks, n: w.n, k: w.k, bits: w.bits, groupSize: w.groupSize,
-                    isRotated: w.isRotated, isIncumbentContainer: w.isIncumbentContainer, isSHVQ: w.isSHVQ
-                ) else {
-                    throw QWDFlashError.state("QWDFlashDrafter: invalid head weight for vocabRows=\(w.n)")
-                }
-                try QWHead.encodeQ4g(enc, hal: hal, weight: subHead, x: w.isRotated ? xRot16 : xNorm16, y: yLogits32)
+                try QWHead.encodeQ4g(enc, hal: hal, weight: w, x: w.isRotated ? xRot16 : xNorm16, y: yLogits32)
             }
         case .f16(let w):
             let slicedW = vocabRows < geometry.vocab

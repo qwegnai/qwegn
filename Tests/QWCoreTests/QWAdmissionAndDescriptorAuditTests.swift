@@ -110,6 +110,37 @@ final class QWAdmissionAndDescriptorAuditTests: XCTestCase {
         let b64 = try QWAdmissionPlan.modelResidentBytes(descriptor: d64)
         XCTAssertNotEqual(b32, b64)
 
+        let d64DoubleVocab = QWModelDescriptor(
+            family: d64.family, modelType: d64.modelType, capabilities: d64.capabilities,
+            hidden: d64.hidden, vocab: d64.vocab * 2, denseIntermediate: d64.denseIntermediate,
+            numLayers: d64.numLayers, layerTypes: d64.layerTypes, fullAttentionInterval: d64.fullAttentionInterval,
+            rmsEps: d64.rmsEps, maxPositionEmbeddings: d64.maxPositionEmbeddings,
+            qHeads: d64.qHeads, kvHeads: d64.kvHeads, headDim: d64.headDim, attnOutputGate: d64.attnOutputGate,
+            partialRotaryFactor: d64.partialRotaryFactor, ropeTheta: d64.ropeTheta,
+            indexerHeads: d64.indexerHeads, indexerKvHeads: d64.indexerKvHeads, indexerHeadDim: d64.indexerHeadDim,
+            indexerBudget: d64.indexerBudget, indexerCompressRatio: d64.indexerCompressRatio,
+            numExperts: d64.numExperts, expertsPerTok: d64.expertsPerTok, moeIntermediate: d64.moeIntermediate,
+            sharedExpertIntermediate: d64.sharedExpertIntermediate, expertGateType: d64.expertGateType,
+            hcCount: d64.hcCount, hcLowrank: d64.hcLowrank,
+            gdnQKHeads: d64.gdnQKHeads, gdnVHeads: d64.gdnVHeads, gdnHeadDim: d64.gdnHeadDim,
+            gdnQKVChannels: d64.gdnQKVChannels, gdnZChannels: d64.gdnZChannels, gdnConvKernel: d64.gdnConvKernel,
+            pleLayerIds: d64.pleLayerIds, pleEmbedDim: d64.pleEmbedDim, pleConvKernel: d64.pleConvKernel,
+            ngramSize: d64.ngramSize, headsPerNgram: d64.headsPerNgram, ngramVocabSizeBase: d64.ngramVocabSizeBase,
+            makeNgramVocabDivisibleBy: d64.makeNgramVocabDivisibleBy, splitNgramParts: d64.splitNgramParts,
+            mtpLayers: d64.mtpLayers, mtpUseDedicatedEmbeddings: d64.mtpUseDedicatedEmbeddings,
+            eosTokenId: d64.eosTokenId, mropeSection: d64.mropeSection,
+            hasQKNorm: d64.hasQKNorm, usesPlusOneRMSNorm: d64.usesPlusOneRMSNorm,
+            quantization: d64.quantization, hasMropeSection: d64.hasMropeSection,
+            tieWordEmbeddings: d64.tieWordEmbeddings, normTopKProb: d64.normTopKProb,
+            loopSettings: d64.loopSettings, routedScalingFactor: d64.routedScalingFactor,
+            swigluLimit: d64.swigluLimit, gdnGateLowerBound: d64.gdnGateLowerBound,
+            gdnSeparateConv: d64.gdnSeparateConv, hybridMLAConfig: d64.hybridMLAConfig,
+            yarnRopeConfig: d64.yarnRopeConfig, activationKind: d64.activationKind, moeLatentSize: d64.moeLatentSize
+        )
+        let vocabDelta = try QWAdmissionPlan.modelResidentBytes(descriptor: d64DoubleVocab) - b64
+        let deltaElems = d64.vocab * d64.hidden
+        XCTAssertEqual(vocabDelta, deltaElems * 2 + (deltaElems / 32) * 36)
+
         let baseLoop = makeLoopGatedDescriptor(numLayers: 4, evalCount: 1)
         let doubledLoop = makeLoopGatedDescriptor(numLayers: 4, evalCount: 2)
         let sBase = QWAdmissionPlan.perSequenceStateBytes(

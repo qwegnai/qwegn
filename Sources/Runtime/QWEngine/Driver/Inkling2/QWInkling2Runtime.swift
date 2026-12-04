@@ -362,13 +362,25 @@ final class QWInkling2Runtime: @unchecked Sendable {
         wireCacheCallbacks()
     }
 
+    func recoverFromCommandQueueFaultIfNeeded(_ error: any Error) {
+        guard QWHal.isCommandQueuePoisonError(error) else { return }
+        _ = hal.recoverCommandQueue(after: error)
+        session.resetConvStates()
+        resetSharedAuxOperators()
+    }
+
     func runGeneration(
         request: QWGenerationRequest,
         onToken: ((Int) -> Bool)?,
         onStopToken: ((Int) -> Void)?
     ) throws -> QWGenerationResult {
         try execLock.withLock {
-            try runGenerationLocked(request: request, onToken: onToken, onStopToken: onStopToken)
+            do {
+                return try runGenerationLocked(request: request, onToken: onToken, onStopToken: onStopToken)
+            } catch {
+                recoverFromCommandQueueFaultIfNeeded(error)
+                throw error
+            }
         }
     }
 

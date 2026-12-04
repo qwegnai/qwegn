@@ -406,9 +406,9 @@ final class QWSafeTensorsMTPParityTests: XCTestCase {
         XCTAssertEqual(prefillDriver.weightFormat, .nativeAffine(bits: 4, groupSize: 64))
         XCTAssertNil(prefillDriver.weightFormatDeclineReason)
         if case .q4g(let hw) = prefillDriver.headStorage {
-            XCTAssertEqual(hw.view.bits, 8)
-            XCTAssertEqual(hw.view.groupSize, 64)
-            XCTAssertFalse(hw.view.isRotated)
+            XCTAssertEqual(hw.bits, 8)
+            XCTAssertEqual(hw.groupSize, 64)
+            XCTAssertFalse(hw.isRotated)
         } else {
             XCTFail("Expected quantized .q4g(AQ8_G64) tied headStorage")
         }
@@ -599,9 +599,9 @@ final class QWSafeTensorsMTPParityTests: XCTestCase {
         XCTAssertEqual(driver.weightFormat, .nativeAffine(bits: 4, groupSize: 64))
         XCTAssertNil(driver.weightFormatDeclineReason)
         if case .q4g(let hw) = driver.headStorage {
-            XCTAssertEqual(hw.view.bits, 4)
-            XCTAssertEqual(hw.view.groupSize, 64)
-            XCTAssertFalse(hw.view.isRotated)
+            XCTAssertEqual(hw.bits, 4)
+            XCTAssertEqual(hw.groupSize, 64)
+            XCTAssertFalse(hw.isRotated)
         } else {
             XCTFail("Expected .q4g(AQ4_G64) tied headStorage")
         }

@@ -141,8 +141,8 @@ extension QWHead {
         let canSinglePassM16: Bool = {
             guard M > 8, allowSinglePassM16 else { return M <= 8 }
             guard vocabN < (1 << 24) else { return false }
-            if case .q4g(let weight) = storage, !weight.view.isSHVQ {
-                return weight.view.isIncumbentContainer || (weight.view.bits == 4 && weight.view.groupSize == 32)
+            if case .q4g(let weight) = storage, !weight.isSHVQ {
+                return weight.isIncumbentContainer || (weight.bits == 4 && weight.groupSize == 32)
             }
             return true
         }()
@@ -229,7 +229,7 @@ extension QWHead {
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         case .q4g(let weight):
-            let view = weight.view
+            let view = weight
             guard view.k == hidden, vocabN <= view.n,
                   x.shape.dtype == .f16, x.shape.elementCount == M * hidden else {
                 throw QWHeadError.badShape("Q4G batched argmax weight/input mismatch")
@@ -376,8 +376,8 @@ extension QWHead {
         case .f16, .bf16:
             return true
         case .q4g(let weight):
-            return weight.view.isIncumbentContainer
-                || (!weight.view.isSHVQ && weight.view.bits == 4 && weight.view.groupSize == 32)
+            return weight.isIncumbentContainer
+                || (!weight.isSHVQ && weight.bits == 4 && weight.groupSize == 32)
         }
     }
 }

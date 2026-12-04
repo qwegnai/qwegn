@@ -85,8 +85,8 @@ extension QWDSparkDrafter {
         enc.endEncoding()
         blockCB.commit()
         blockCB.waitUntilCompleted()
-        guard blockCB.status == .completed else {
-            throw QWEngineDriverError.state("DSpark block forward GPU failure: \(String(describing: blockCB.error))")
+        guard blockCB.status == .completed, blockCB.error == nil else {
+            throw hal.annotatedCommandBufferError(blockCB, context: "QWDSparkDrafter.blockForward")
         }
         try completed?(blockCB)
 
@@ -131,8 +131,8 @@ extension QWDSparkDrafter {
             stepEnc.endEncoding()
             stepCB.commit()
             stepCB.waitUntilCompleted()
-            guard stepCB.status == .completed else {
-                throw QWEngineDriverError.state("DSpark Markov step GPU failure: \(String(describing: stepCB.error))")
+            guard stepCB.status == .completed, stepCB.error == nil else {
+                throw hal.annotatedCommandBufferError(stepCB, context: "QWDSparkDrafter.markovStep")
             }
             try completed?(stepCB)
 

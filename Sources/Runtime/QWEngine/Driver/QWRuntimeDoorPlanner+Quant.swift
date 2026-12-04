@@ -109,8 +109,6 @@ extension QWRuntimeDoorPlanner {
                     } else if isLMHeadTensor(name) {
                         if kindTag == "f16" {
                             headKind = .f16
-                        } else if entry.hq8Off != nil {
-                            headKind = .q4g(isIncumbent: false, isAQ4: true, bits: 8, group: 32, isSHVQ: false)
                         } else {
                             headKind = .bf16
                         }
@@ -166,9 +164,6 @@ extension QWRuntimeDoorPlanner {
                 if entry.isIncumbentHQ4 { return .incumbentHQ4G32 }
                 if entry.hq?.vq == "aq" { return .nativeAffine(bits: bits, group: group) }
                 return .rotatedHQ(bits: bits, group: group)
-            }
-            if entry.hq8Quantized {
-                return .rotatedHQ(bits: 8, group: 32)
             }
             return nil
         }
@@ -378,8 +373,8 @@ extension QWRuntimeDoorPlanner {
             case .f16: return .f16
             case .bf16: return .bf16(includeF16Fallback: false)
             case .q4g(let hw):
-                return .q4g(isIncumbent: hw.view.isIncumbentContainer, isAQ4: headAQ4,
-                            bits: hw.view.bits, group: hw.view.groupSize, isSHVQ: hw.view.isSHVQ)
+                return .q4g(isIncumbent: hw.isIncumbentContainer, isAQ4: headAQ4,
+                            bits: hw.bits, group: hw.groupSize, isSHVQ: hw.isSHVQ)
             }
         }
     }

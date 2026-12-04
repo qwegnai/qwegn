@@ -262,7 +262,7 @@ final class QWHeadTests: XCTestCase {
 
         for isRotated in [true, false] {
             let nonIncView = try XCTUnwrap(QWWeightView(
-                blocks: w.view.blocks, n: Self.N, k: Self.K,
+                blocks: w.blocks, n: Self.N, k: Self.K,
                 bits: 4, groupSize: 32, isRotated: isRotated, isIncumbentContainer: false))
             XCTAssertFalse(nonIncView.isIncumbentContainer)
             guard let (cb, enc) = Self.hal.begin() else { XCTFail("no cmdbuffer"); return }

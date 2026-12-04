@@ -10,7 +10,6 @@ public enum QWQuantError: Error, CustomStringConvertible {
     case tensorMissing(String)
     case truncated
     case notQuantPlane(String)
-    case hq8SwitchOff(String)
     case notRawPlane(String)
     case modelFileMissing(String)
 
@@ -24,8 +23,6 @@ public enum QWQuantError: Error, CustomStringConvertible {
         case .tensorMissing(let n): return "QWQuant: tensor '\(n)' not in pack"
         case .truncated: return "QWQuant: truncated pack"
         case .notQuantPlane(let n): return "QWQuant: '\(n)' is a verbatim-bf16 tensor (no hq4/q8 planes)"
-        case .hq8SwitchOff(let n):
-            return "QWQuant: '\(n)' is HQ8-packed but QW_DENSE_W8 is off — set QW_DENSE_W8=1"
         case .notRawPlane(let n): return "QWQuant: '\(n)' is a quantized plane (no raw_off)"
         case .modelFileMissing(let p): return "QWQuant: model weights not found: \(p)"
         }

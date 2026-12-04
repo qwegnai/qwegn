@@ -522,4 +522,42 @@ final class QWDFlashDiscoveryTests: XCTestCase {
             XCTAssertTrue(settingsJS.contains(needle), "Missing expected WebUI settings symbol '\(needle)' in settings.js")
         }
     }
+
+    func testAutoDiscoverySkipsUnsupportedDrafterPacks() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let drafterDir = modelsDir.appendingPathComponent("AAA-Drafter-DFlash2", isDirectory: true)
+        let primaryDir = modelsDir.appendingPathComponent("ZZZ-Primary", isDirectory: true)
+        try writeJSON(
+            [
+                "model_type": "qwen4_exp_text",
+                "hidden_size": 2560,
+                "vocab_size": 248320,
+                "num_hidden_layers": 5,
+                "dflash_config": [
+                    "target_layer_ids": [0, 12, 24, 36, 47],
+                    "mask_token_id": 248044,
+                    "block_size": 8,
+                ],
+            ],
+            to: drafterDir.appendingPathComponent("assets/config.json")
+        )
+        try writeMockPrimaryPack(at: primaryDir, config: flashNextConfig())
+
+        let cfgURL = root.appendingPathComponent("settings.json")
+        var settings = QWServerSettings()
+        settings.modelPackPath = ""
+        settings.modelName = ""
+        settings.modelsDir = modelsDir.path
+        try QWSettingsManager.shared.saveSettings(settings, to: cfgURL)
+
+        let resolved = try QWServerConfigurationResolver.resolve(
+            cliConfigPath: cfgURL.path,
+            environment: [:]
+        )
+        XCTAssertEqual(resolved.modelPackPath, primaryDir.path)
+        XCTAssertEqual(resolved.modelName, "ZZZ-Primary")
+    }
 }

@@ -359,11 +359,11 @@ extension QWEngineDriver {
         let headStorage = try Self.loadHead(loader: &L, headIsQ4g: cfg.headIsQ4g,
                                             headFormat: cfg.headFormat, geometry: geometry)
         if case .q4g(let hw) = headStorage {
-            switch hw.view.containerKind {
+            switch hw.containerKind {
             case .incumbentHQ4G32:
                 break
             case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
-                let isSHVQ = hw.view.containerKind.isSHVQ
+                let isSHVQ = hw.containerKind.isSHVQ
                 for name in [QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: isSHVQ),
                              QWGemmAQ.decodeKernelName(bits: bits, group: group, isSHVQ: isSHVQ),
                              QWGemmAQ.decodeM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ),
@@ -560,7 +560,7 @@ extension QWEngineDriver {
         scratch: Scratch, ropeApply: QWRopeApply, effectiveRopeRows: Int, kvMode: QWKVMode
     ) throws -> MTPVerificationResources {
         let headAQ4: Bool = {
-            if case .q4g(let hw) = headStorage { return !hw.view.isIncumbentContainer }
+            if case .q4g(let hw) = headStorage { return !hw.isIncumbentContainer }
             return false
         }()
         try Self.prewarmBatchedDecodePipelines(

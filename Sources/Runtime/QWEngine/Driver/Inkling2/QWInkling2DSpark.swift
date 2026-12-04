@@ -212,7 +212,7 @@ final class QWInkling2DSpark: @unchecked Sendable {
                 throw QWInkling2Error.badState("DSpark requires shared storage for lm_head fold")
             }
         case .q4g(let hw):
-            guard hw.view.blocks.region.buffer.storageMode == .shared else {
+            guard hw.blocks.region.buffer.storageMode == .shared else {
                 throw QWInkling2Error.badState("DSpark requires shared storage for q4g lm_head fold")
             }
         case .f16:

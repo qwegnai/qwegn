@@ -190,7 +190,7 @@ extension QWEngineDriver {
                 hal.end(cb, enc)
                 committedCbs.append(cb)
                 stepCBs?.append(cb)
-                guard let seedCB = hal.queue.makeCommandBuffer() else {
+                guard let seedCB = hal.makeCommandBuffer(retained: true) else {
                     throw QWEngineDriverError.state("MTP seed cmdbuffer slice")
                 }
                 cb = seedCB
@@ -242,9 +242,9 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("cold event staging: \(coldFailure)")
         }
         for sliceCb in allCbs {
-            if let e = sliceCb.error {
+            if sliceCb.error != nil || sliceCb.status == .error {
                 if hasSpecState { session.stateFailed = true }
-                throw QWEngineDriverError.state("prefill cb: \(e.localizedDescription)")
+                throw hal.annotatedCommandBufferError(sliceCb, context: "prefill cb")
             }
             if sliceCb.status != .completed {
                 if hasSpecState { session.stateFailed = true }

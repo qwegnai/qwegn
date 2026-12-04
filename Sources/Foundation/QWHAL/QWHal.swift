@@ -28,9 +28,10 @@ public struct QWDeviceCaps: Sendable {
     /// Measured L2-resident read bandwidth, B/s (only populated on verified reference hardware).
     public let measuredL2BWBps: Double?
     public let isSimulated: Bool
+    public let supportsMetal4OSFloor: Bool
 
-    public var isMetal4TensorCapable: Bool { familyApple10 || familyApple11 }
-    public var supportsMetal4Library: Bool { familyApple10 || familyApple11 }
+    public var isMetal4TensorCapable: Bool { (familyApple10 || familyApple11) && supportsMetal4OSFloor }
+    public var supportsMetal4Library: Bool { (familyApple10 || familyApple11) && supportsMetal4OSFloor }
     public var supportsSimdgroupMMA: Bool {
         familyApple7 || familyApple8 || familyApple9 || familyApple10 || familyApple11
     }
@@ -49,7 +50,8 @@ public struct QWDeviceCaps: Sendable {
         name: String, familyApple7: Bool, familyApple8: Bool, familyApple9: Bool,
         familyApple10: Bool, familyApple11: Bool, unifiedMemory: Bool,
         maxWorkingSetBytes: Int, maxBufferLength: Int, gpuCores: Int, threadsPerTG: Int,
-        measuredReadBWBps: Double?, measuredL2BWBps: Double?, isSimulated: Bool
+        measuredReadBWBps: Double?, measuredL2BWBps: Double?, isSimulated: Bool,
+        supportsMetal4OSFloor: Bool = true
     ) {
         self.name = name
         self.familyApple7 = familyApple7
@@ -65,6 +67,7 @@ public struct QWDeviceCaps: Sendable {
         self.measuredReadBWBps = measuredReadBWBps
         self.measuredL2BWBps = measuredL2BWBps
         self.isSimulated = isSimulated
+        self.supportsMetal4OSFloor = supportsMetal4OSFloor
     }
 }
 
@@ -121,6 +124,9 @@ extension QWDeviceCaps {
             simulated = true
         }
         let isRefM5Max = apple10 && !apple11 && !simulated && dev.name == "Apple M5 Max"
+        let osFloor = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
+        )
         return QWDeviceCaps(
             name: dev.name,
             familyApple7: apple7,
@@ -135,7 +141,8 @@ extension QWDeviceCaps {
             threadsPerTG: threadsPerTG,
             measuredReadBWBps: isRefM5Max ? 585e9 : nil,
             measuredL2BWBps: isRefM5Max ? 950e9 : nil,
-            isSimulated: simulated
+            isSimulated: simulated,
+            supportsMetal4OSFloor: osFloor
         )
     }
 
@@ -224,9 +231,16 @@ public final class QWHal: @unchecked Sendable {
         case concurrent
     }
 
+    struct MutableQueueState: @unchecked Sendable {
+        var queue: any MTLCommandQueue
+        var recoveryCount: Int = 0
+        var diagnosticsActive: Bool
+    }
+
     public let device: any MTLDevice
     public let caps: QWDeviceCaps
-    public let queue: any MTLCommandQueue
+    let queueState: OSAllocatedUnfairLock<MutableQueueState>
+    public var queue: any MTLCommandQueue { queueState.withLock { $0.queue } }
     /// Fixed 4.06 MiB (4,259,840 B) private scratch buffer for multi-TG GatedNorm staging (`hScratch` + `g1Scratch`).
     public let gatedNormScratch: any MTLBuffer
     /// Lock-free snapshot residency state (see QWResidency.swift).
@@ -366,7 +380,8 @@ public final class QWHal: @unchecked Sendable {
             throw QWHalError.noDevice
         }
         gnScratch.label = "qwg-gated-norm-scratch"
-        queue = q
+        let diagActive = ProcessInfo.processInfo.environment["QW_CMD_BUFFER_DIAG"] == "1"
+        queueState = OSAllocatedUnfairLock(initialState: MutableQueueState(queue: q, diagnosticsActive: diagActive))
         gatedNormScratch = gnScratch
 
         let mtlPath: String
@@ -554,16 +569,14 @@ public final class QWHal: @unchecked Sendable {
 
     /// Begin with explicit compute dispatch type.
     public func begin(_ mode: ComputeDispatchMode) -> (any MTLCommandBuffer, any MTLComputeCommandEncoder)? {
-        guard let cb = queue.makeCommandBuffer() else { return nil }
+        guard let cb = makeCommandBuffer(retained: true) else { return nil }
         return openComputeEncoder(on: cb, mode: mode)
     }
 
-    /// Allocates an unretained-reference command buffer (unless `QWG_RETAINED_CB=1`).
+    /// Allocates an unretained-reference command buffer (unless `QWG_RETAINED_CB=1` or diagnostics active).
     /// Callers must guarantee every referenced Metal resource outlives GPU completion.
     public func makeUnretainedCommandBuffer() -> (any MTLCommandBuffer)? {
-        prefersRetainedCommandBuffers
-            ? queue.makeCommandBuffer()
-            : queue.makeCommandBufferWithUnretainedReferences()
+        makeCommandBuffer(retained: false)
     }
 
     /// Begin a hot-path compute encoder on an unretained-reference command buffer.
@@ -617,7 +630,7 @@ public final class QWHal: @unchecked Sendable {
     /// so host-side staging can finish while later command buffers are already committed.
     public func begin(_ mode: ComputeDispatchMode, waitingFor event: any MTLSharedEvent,
                       value: UInt64) -> (any MTLCommandBuffer, any MTLComputeCommandEncoder)? {
-        guard let cb = queue.makeCommandBuffer() else { return nil }
+        guard let cb = makeCommandBuffer(retained: true) else { return nil }
         cb.encodeWaitForEvent(event, value: value)
         return openComputeEncoder(on: cb, mode: mode)
     }

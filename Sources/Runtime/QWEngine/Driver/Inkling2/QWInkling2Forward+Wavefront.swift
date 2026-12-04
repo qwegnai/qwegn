@@ -147,9 +147,7 @@ extension QWInkling2Forward {
         for b in 0..<B { tokPtr[b] = Int32(tokens[b]) }
 
         let hostStartNs = profiler?.beginHostTimer() ?? 0
-        let cbOpt = (profiler == nil)
-            ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-            : hal.queue.makeCommandBuffer()
+        let cbOpt = hal.makeCommandBuffer(retained: profiler != nil)
         guard let cb = cbOpt else {
             throw QWInkling2Error.badState("failed to create wavefront command buffer")
         }
@@ -320,8 +318,8 @@ extension QWInkling2Forward {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("Metal wavefront execution failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 wavefront execution failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: B)
     }

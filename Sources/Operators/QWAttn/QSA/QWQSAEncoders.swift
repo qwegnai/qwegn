@@ -205,8 +205,9 @@ public enum QWQSAEncoders {
                     qSlice, pooled, clusters.centroids, clusters.bucketMembers,
                     clusters.bucketSizes, scores, listSlice, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, maxBlocks, startIndex: 7)
-                enc.dispatchThreadgroups(MTLSize(width: subRows, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.dispatchCheckedThreadgroups(MTLSize(width: subRows, height: 1, depth: 1),
+                                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                                pipeline: lsaPso)
                 if r0 + subRows < rows {
                     enc.memoryBarrier(scope: .buffers)
                 }
@@ -285,7 +286,8 @@ public enum QWQSAEncoders {
         guard d == 256 else {
             throw QWQSAError.unsupportedGeometry("attn_prep headDim=\(d) unsupported (expected 256)")
         }
-        enc.setComputePipelineState(try hal.pipeline(kvMode.prepKernelName))
+        let prepPSO = try hal.pipeline(kvMode.prepKernelName)
+        enc.setComputePipelineState(prepPSO)
         enc.bindTensors(src, qNorm, kNorm, cos, sin, q, k, v, gate, startIndex: 0)
         enc.setUInt32s(rows, heads, kvHeads, rowStride, heads * 2 * d, heads * 2 * d + kvHeads * d, startIndex: 9)
         (idxK ?? v).bind(enc, index: 15)
@@ -293,8 +295,9 @@ public enum QWQSAEncoders {
         (kMeta ?? k).bind(enc, index: 17)
         (vMeta ?? v).bind(enc, index: 18)
         let perTok = heads + 2 * kvHeads + heads
-        enc.dispatchThreadgroups(MTLSize(width: rows * perTok, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: min(256, d), height: 1, depth: 1))
+        enc.dispatchCheckedThreadgroups(MTLSize(width: rows * perTok, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: min(256, d), height: 1, depth: 1),
+                                        pipeline: prepPSO)
     }
 
     /// Computes wave-aligned Split-K split count for QSA NAX decode (`rows <= 8`).
@@ -380,7 +383,8 @@ public enum QWQSAEncoders {
         let kernelName = usePrefillNAX
             ? kvMode.sparseGatedNAXKernelName
             : (useGQA3 ? kvMode.sparseGatedGQA3KernelName : kvMode.sparseGatedKernelName)
-        enc.setComputePipelineState(try hal.pipeline(kernelName))
+        let attnPSO = try hal.pipeline(kernelName)
+        enc.setComputePipelineState(attnPSO)
         enc.bindTensors(q, k, v, gate, list, out, startIndex: 0)
         enc.setUInt32s(rows, heads, kvHeads, pos0, startIndex: 6)
         (kMeta ?? k).bind(enc, index: 10)
@@ -392,8 +396,9 @@ public enum QWQSAEncoders {
                                      threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         } else {
             let tgCount = useGQA3 ? rows * (heads / 3) : rows * heads
-            enc.dispatchThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: attnPSO)
         }
     }
 }

@@ -72,15 +72,15 @@ extension QWHttpServer {
                 result = try await actor.handleTextCompletion(
                     request: req,
                     onStreamReady: {
-                        session.begin()
+                        session.armDeferredBegin()
                     },
                     onEchoPrompt: { idx, text, logprobs in
-                        session.stopKeepaliveIfRunning()
+                        session.ensureStartedAndStopKeepalive()
                         let choice = CompletionChoice(text: text, index: idx, logprobs: logprobs, finishReason: nil)
                         sendChunk(CompletionResponse(id: reqId, model: replyModel, choices: [choice], created: created))
                     },
                     onChoiceToken: { idx, piece, logprobs in
-                        session.stopKeepaliveIfRunning()
+                        session.ensureStartedAndStopKeepalive()
                         let choice = CompletionChoice(text: piece, index: idx, logprobs: logprobs, finishReason: nil)
                         sendChunk(CompletionResponse(id: reqId, model: replyModel, choices: [choice], created: created))
                     },
@@ -91,7 +91,7 @@ extension QWHttpServer {
                     logCompletionCancelled()
                     return
                 }
-                if !session.isStarted {
+                if session.cancelPreStartIfUnstarted() {
                     sendCompletionError(connection, error: error, trace: effectiveTrace)
                     return
                 }
@@ -104,6 +104,7 @@ extension QWHttpServer {
                 logCompletionCancelled()
                 return
             }
+            session.ensureStartedAndStopKeepalive()
             let finalChoices = result.choices.map {
                 CompletionChoice(text: "", index: $0.index, logprobs: nil, finishReason: $0.finishReason)
             }

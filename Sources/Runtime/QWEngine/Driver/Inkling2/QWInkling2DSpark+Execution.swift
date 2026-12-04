@@ -462,37 +462,37 @@ extension QWInkling2DSpark {
                              yBF16: baseLogitsBF16Buf, yOff: 0, m: draftCount, minNaxRows: 17)
         case .q4g(let hw):
             encodeRotateToF16(enc, srcBF16: propNormBuf, srcOff: H * 2,
-                              dst: baseLogitsF16InBuf, count: draftCount * H, rotate: hw.view.isRotated)
+                              dst: baseLogitsF16InBuf, count: draftCount * H, rotate: hw.isRotated)
             let x16 = baseLogitsF16InTV.slice(byteOffset: 0, count: draftCount * H, dtype: .f16)
             let useNAX = hal.caps.isMetal4TensorCapable
             let canUseNax = draftCount >= 3 && hal.caps.supportsSimdgroupMMA
-                && (H % 64) == 0 && hw.view.n == V
-                && ((hw.view.n % 64) == 0 || !hw.view.isIncumbentContainer)
-                && (hw.view.isIncumbentContainer
-                    || QWGemmAQ.naxF32KernelName(bits: hw.view.bits, group: hw.view.groupSize, isSHVQ: hw.view.isSHVQ, useNAX: useNAX) != nil)
+                && (H % 64) == 0 && hw.n == V
+                && ((hw.n % 64) == 0 || !hw.isIncumbentContainer)
+                && (hw.isIncumbentContainer
+                    || QWGemmAQ.naxF32KernelName(bits: hw.bits, group: hw.groupSize, isSHVQ: hw.isSHVQ, useNAX: useNAX) != nil)
             if canUseNax {
                 let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
                                           offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
-                try QWGemm.encodeNaxF32(enc, hal: hal, weight: hw.view, x16: x16, y16: x16, y32: yBF16, rows: draftCount)
-            } else if hw.view.isSHVQ {
+                try QWGemm.encodeNaxF32(enc, hal: hal, weight: hw, x16: x16, y16: x16, y32: yBF16, rows: draftCount)
+            } else if hw.isSHVQ {
                 let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
                                           offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
                 try QWGemmAQ.encodeDecodeBF16(
-                    enc, hal: hal, blocks: hw.view.blocks, x: x16, yBF16: yBF16,
-                    n: V, k: H, bits: hw.view.bits, group: hw.view.groupSize, rows: draftCount, isSHVQ: true
+                    enc, hal: hal, blocks: hw.blocks, x: x16, yBF16: yBF16,
+                    n: V, k: H, bits: hw.bits, group: hw.groupSize, rows: draftCount, isSHVQ: true
                 )
-            } else if !hw.view.isSHVQ && hw.view.bits == 4 && hw.view.groupSize == 32 && draftCount <= 16 {
+            } else if !hw.isSHVQ && hw.bits == 4 && hw.groupSize == 32 && draftCount <= 16 {
                 let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
                                           offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
                 try QWGemm.encodeHQ4DecodeBF16(
-                    enc, hal: hal, weight: hw.view, x16: x16, yBF16: yBF16, rows: draftCount
+                    enc, hal: hal, weight: hw, x16: x16, yBF16: yBF16, rows: draftCount
                 )
             } else {
                 let y32 = baseLogitsF32TV.slice(byteOffset: 0, count: draftCount * V, dtype: .f32)
                 if draftCount == 1 {
                     try QWHead.encodeQ4g(enc, hal: hal, weight: hw, x: x16, y: y32)
                 } else {
-                    try QWHead.encodeBatched(enc, hal: hal, view: hw.view, x: x16, y: y32, m: draftCount)
+                    try QWHead.encodeBatched(enc, hal: hal, view: hw, x: x16, y: y32, m: draftCount)
                 }
                 var outCnt = UInt32(draftCount * V)
                 var zeroCap: Float = 0.0
@@ -589,9 +589,7 @@ extension QWInkling2DSpark {
     }
 
     func makeDSparkCB(profiler: QWInkling2Profiler?) -> (any MTLCommandBuffer)? {
-        (profiler == nil)
-            ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-            : hal.queue.makeCommandBuffer()
+        hal.makeCommandBuffer(retained: profiler != nil)
     }
 
     @discardableResult
@@ -617,8 +615,8 @@ extension QWInkling2DSpark {
             return cb
         }
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark ingest failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark ingest failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: 0)
         return nil
@@ -637,8 +635,8 @@ extension QWInkling2DSpark {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark draft failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark draft failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: 0)
         let ptr = draftTokBuf.contents().assumingMemoryBound(to: Int32.self)
@@ -679,8 +677,8 @@ extension QWInkling2DSpark {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark round CB failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark round CB failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: ingestTaps ? kept : 0)
         guard ingestTaps, nextDraftCount > 0, nextDraftCount < config.blockSize else { return [] }

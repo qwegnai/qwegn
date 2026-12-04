@@ -26,21 +26,7 @@ public enum QWHeadError: Error, CustomStringConvertible {
     }
 }
 
-public struct QWHeadWeight: Sendable {
-    public let view: QWWeightView
-    public init?(blocks: QWTensorValue, n: Int, k: Int, bits: Int = 4, groupSize: Int = 32,
-                 isRotated: Bool, isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false) {
-        guard let v = QWWeightView(blocks: blocks, n: n, k: k, bits: bits,
-                                   groupSize: groupSize, isRotated: isRotated,
-                                   isIncumbentContainer: isIncumbentContainer, isSHVQ: isSHVQ) else { return nil }
-        self.view = v
-    }
-    public init?(nibbles: QWTensorValue, scales: QWTensorValue? = nil, mins: QWTensorValue? = nil,
-                 n: Int, k: Int, isRotated: Bool, isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false) {
-        self.init(blocks: nibbles, n: n, k: k, isRotated: isRotated,
-                  isIncumbentContainer: isIncumbentContainer, isSHVQ: isSHVQ)
-    }
-}
+public typealias QWHeadWeight = QWWeightView
 
 public enum QWHeadStorage: Sendable {
     case f16(QWTensorValue)
@@ -167,7 +153,7 @@ public final class QWHead {
             if M == 1 {
                 try encode(enc, x: x, gs: gs, w: weight, y: y, softcap: softcap)
             } else {
-                try Self.encodeBatched(enc, hal: hal, view: weight.view,
+                try Self.encodeBatched(enc, hal: hal, view: weight,
                                        x: x, gs: gs, y: y, m: M, softcap: softcap)
             }
         }
@@ -259,7 +245,7 @@ public final class QWHead {
                                  weight: QWHeadWeight, x: QWTensorValue,
                                  gs: QWTensorValue? = nil, y: QWTensorValue,
                                  softcap: Float = 0.0) throws {
-        let view = weight.view
+        let view = weight
         if !view.isIncumbentContainer {
             try QWGemmAQ.encode(enc, hal: hal, blocks: view.blocks, x: x, y: y,
                                 n: view.n, k: view.k, bits: view.bits, group: view.groupSize,
@@ -285,16 +271,16 @@ public final class QWHead {
                        x: QWTensorValue, gs: QWTensorValue? = nil, w: QWHeadWeight,
                        y: QWTensorValue, partials: QWTensorValue? = nil,
                        softcap: Float = 0.0) throws {
-        let K = w.view.k, N = w.view.n
+        let K = w.k, N = w.n
         guard K == geometry.hidden else { throw QWHeadError.badShape("head K=\(K) ≠ hidden") }
         guard x.shape.elementCount == K, x.shape.dtype == .f16,
               y.shape.elementCount >= Self.yElems(N), y.shape.dtype == .f32 else {
             throw QWHeadError.badShape("x/y shape-dtype mismatch")
         }
-        if !w.view.isIncumbentContainer {
-            try QWGemmAQ.encode(enc, hal: hal, blocks: w.view.blocks, x: x, y: y,
-                                n: N, k: K, bits: w.view.bits, group: w.view.groupSize,
-                                isSHVQ: w.view.isSHVQ)
+        if !w.isIncumbentContainer {
+            try QWGemmAQ.encode(enc, hal: hal, blocks: w.blocks, x: x, y: y,
+                                n: N, k: K, bits: w.bits, group: w.groupSize,
+                                isSHVQ: w.isSHVQ)
             if softcap > 0 {
                 enc.memoryBarrier(scope: .buffers)
                 try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)
@@ -305,7 +291,7 @@ public final class QWHead {
         let nBand = Self.bandFor(N)
         if S == 1 {
             try QWGemm.encode(enc, hal: hal, plan: f2plan, x: x,
-                              xGroupSum: gs, wQ4: w.view, y: y)
+                              xGroupSum: gs, wQ4: w, y: y)
             if softcap > 0 {
                 enc.memoryBarrier(scope: .buffers)
                 try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)
@@ -320,7 +306,7 @@ public final class QWHead {
         }
         var nU = UInt32(N), kU = UInt32(K), sU = UInt32(S), nbU = UInt32(nBand)
         enc.setComputePipelineState(psoGemv)
-        w.view.blocks.bind(enc, index: 0)
+        w.blocks.bind(enc, index: 0)
         x.bind(enc, index: 1)
         y.bind(enc, index: 3)
         enc.setBytes(&nU, length: 4, index: 4)
@@ -437,7 +423,7 @@ public final class QWHead {
                                 token: QWTensorValue,
                                 writeLogits: Bool = true,
                                 softcap: Float = 0.0) throws {
-        let K = w.view.k, N = w.view.n
+        let K = w.k, N = w.n
         let nTG = (N + 31) / 32
         guard K == geometry.hidden,
               x.shape.elementCount == K, x.shape.dtype == .f16,
@@ -452,8 +438,8 @@ public final class QWHead {
             if !writeLogits,
                keysHi.shape.elementCount >= fastSlots,
                keysLo.shape.elementCount >= fastSlots,
-               !w.view.isSHVQ,
-               (w.view.isIncumbentContainer || (w.view.bits == 4 && w.view.groupSize == 32)) {
+               !w.isSHVQ,
+               (w.isIncumbentContainer || (w.bits == 4 && w.groupSize == 32)) {
                 try Self.encodeBatchedGreedyArgmax(
                     enc, hal: hal, storage: .q4g(w), x: x,
                     keysHi: keysHi, keysLo: keysLo, tokens: token,
@@ -468,18 +454,18 @@ public final class QWHead {
             return
         }
         var nU = UInt32(N) | 0x8000_0000 | (writeLogits ? 0 : 0x4000_0000), kU = UInt32(K), nTG32 = UInt32(nTG)
-        if w.view.isIncumbentContainer {
+        if w.isIncumbentContainer {
             enc.setComputePipelineState(psoGemvArgmax)
         } else {
-            guard let name = QWGemmAQ.headArgmaxKernelName(bits: w.view.bits,
-                                                           group: w.view.groupSize,
-                                                           isSHVQ: w.view.isSHVQ) else {
+            guard let name = QWGemmAQ.headArgmaxKernelName(bits: w.bits,
+                                                           group: w.groupSize,
+                                                           isSHVQ: w.isSHVQ) else {
                 throw QWHeadError.badShape("no affine-quantised head kernel for "
-                                           + "\(w.view.bits)-bit group \(w.view.groupSize)")
+                                           + "\(w.bits)-bit group \(w.groupSize)")
             }
-            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: w.view.isSHVQ))
+            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: w.isSHVQ))
         }
-        w.view.blocks.bind(enc, index: 0)
+        w.blocks.bind(enc, index: 0)
         x.bind(enc, index: 1)
         y.bind(enc, index: 3)
         enc.setBytes(&nU, length: 4, index: 4)

@@ -179,7 +179,7 @@ extension QWEngineDriver {
                                 writeLogits: Bool = true) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
         if multimaxParams == nil, case .q4g(let weight) = headStorage,
-           head.splits == 1 || !weight.view.isIncumbentContainer {
+           head.splits == 1 || !weight.isIncumbentContainer {
             try head.encodeGreedyQ4g(enc, x: x, w: weight, y: sc.logits,
                                      keysHi: sc.keysHi, keysLo: sc.keysLo, token: sc.token,
                                      writeLogits: writeLogits, softcap: softcap)
@@ -201,9 +201,11 @@ extension QWEngineDriver {
             .assumingMemoryBound(to: UInt16.self)
         if let pack {
             let byteOffset = embedRawOff + token * H * 2
-            try pack.withRawPointer(at: byteOffset, byteCount: H * 2) { raw in
-                let src = raw.assumingMemoryBound(to: UInt16.self)
-                QWQuant.bf16ToF16Array(src: src, dst: dstBase, count: H)
+            try withExtendedLifetime(dst.region.buffer) {
+                try pack.withRawPointer(at: byteOffset, byteCount: H * 2) { raw in
+                    let src = raw.assumingMemoryBound(to: UInt16.self)
+                    QWQuant.bf16ToF16Array(src: src, dst: dstBase, count: H)
+                }
             }
             return
         }
@@ -337,22 +339,24 @@ extension QWEngineDriver {
         let dstBase = dst.region.buffer.contents().advanced(by: dst.region.base + dst.offset)
             .assumingMemoryBound(to: UInt16.self)
         if let pack {
-            try pack.withRawPointer(at: embedRawOff, byteCount: geometry.vocab * H * 2) { rawBase in
-                let rawAddr = Int(bitPattern: rawBase)
-                let dstAddr = Int(bitPattern: dstBase)
-                if count >= 64 {
-                    DispatchQueue.concurrentPerform(iterations: count) { t in
-                        let tok = tokens[start + t]
-                        let src = UnsafeRawPointer(bitPattern: rawAddr)!.advanced(by: tok * H * 2)
-                            .assumingMemoryBound(to: UInt16.self)
-                        let out = UnsafeMutablePointer<UInt16>(bitPattern: dstAddr)!.advanced(by: t * H)
-                        QWQuant.bf16ToF16Array(src: src, dst: out, count: H)
-                    }
-                } else {
-                    for t in 0..<count {
-                        let tok = tokens[start + t]
-                        let src = rawBase.advanced(by: tok * H * 2).assumingMemoryBound(to: UInt16.self)
-                        QWQuant.bf16ToF16Array(src: src, dst: dstBase.advanced(by: t * H), count: H)
+            try withExtendedLifetime(dst.region.buffer) {
+                try pack.withRawPointer(at: embedRawOff, byteCount: geometry.vocab * H * 2) { rawBase in
+                    let rawAddr = Int(bitPattern: rawBase)
+                    let dstAddr = Int(bitPattern: dstBase)
+                    if count >= 64 {
+                        DispatchQueue.concurrentPerform(iterations: count) { t in
+                            let tok = tokens[start + t]
+                            let src = UnsafeRawPointer(bitPattern: rawAddr)!.advanced(by: tok * H * 2)
+                                .assumingMemoryBound(to: UInt16.self)
+                            let out = UnsafeMutablePointer<UInt16>(bitPattern: dstAddr)!.advanced(by: t * H)
+                            QWQuant.bf16ToF16Array(src: src, dst: out, count: H)
+                        }
+                    } else {
+                        for t in 0..<count {
+                            let tok = tokens[start + t]
+                            let src = rawBase.advanced(by: tok * H * 2).assumingMemoryBound(to: UInt16.self)
+                            QWQuant.bf16ToF16Array(src: src, dst: dstBase.advanced(by: t * H), count: H)
+                        }
                     }
                 }
             }

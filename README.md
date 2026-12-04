@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.48.0-green.svg" alt="Release v0.48.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.48.1-green.svg" alt="Release v0.48.1"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.48.0:** Adds Day-0 `Qwen4` Dense and `Qwen4-MoE` support across Apple Silicon `M1`–`M5+` ([`Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4): `40L` `30 GDN + 10 QSA`, `256` experts `8+1`, `4`-branch HC, `VQ2_G32` PLE, `Qwen4` ViT, **`5,067.6 tok/s`** prefill, **`195.1 tok/s`** server decode / **`304.3 tok/s`** predictable MTP / **`192.89–196.48 tok/s`** CLI `d=3`, **`291/291` `100%`** `llmprobe` conformance, **`100%`** fidelity, **`97.3%`** capability, **`71/100`** code eval), `QWHyperStreamRuntime` & Metal throughput wins (`Qwen3.8-Flash-Next-QWP-Mixed` `d=3` `84.07 -> 88.99 tok/s`), chat-template `reasoning_effort` / `<tool_call>` harmonization, and M1–M5 dispatch/capability hardening. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.48.1:** Hardens Apple Silicon `M1`–`M5+` reliability with automatic poisoned `MTLCommandQueue` recovery and `QW_CMD_BUFFER_DIAG=1` encoder fault diagnostics across all runtimes (`QWHyperStreamRuntime`, `QWEngineDriver`, `QWInkling2Runtime`) and speculative drafters (`DFlash`/`DSpine`, `ECHO`, `DSpark`, `QWMTPDraftChain`), `128 GiB` HyperStream prefill scratch eviction and checked 256-thread PLE/HC/QSA dispatches, deferred streaming `HTTP 200` headers with atomic pre-start cancellation (`cancelPreStartIfUnstarted`), HTTP `500`/`400` JSON errors for prefill failures, named mid-stream `event: error` frames, supported-model server auto-discovery filtering, restored HyperStream `ple: true` layer-kind validation, unified `Block_AQ8_G32` hybrid `HQ8_G32` loading, and macOS `26.2` NAX OS-floor gating — building on `v0.48.0`'s Day-0 `Qwen4` Dense/`Qwen4-MoE` support ([`Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4): **`5,067.6 tok/s`** prefill, **`195.1 tok/s`** server decode / **`304.3 tok/s`** predictable MTP, **`291/291` `100%`** `llmprobe` conformance). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -244,7 +244,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.48.0},
+  version = {0.48.1},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

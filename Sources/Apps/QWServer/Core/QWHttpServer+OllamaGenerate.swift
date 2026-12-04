@@ -126,9 +126,10 @@ extension QWHttpServer {
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink)
                         )
-                        session.begin(startKeepalive: false)
+                        session.armDeferredBegin(startKeepalive: false)
                     },
                     onToken: { piece in
+                        session.ensureStartedAndStopKeepalive()
                         for delta in streamParser.feed(piece) {
                             if case .content(let t) = delta { emitChunk(t) }
                         }
@@ -137,7 +138,7 @@ extension QWHttpServer {
                 )
             } catch {
                 if shouldStop() { return }
-                if !session.isStarted {
+                if session.cancelPreStartIfUnstarted() {
                     logger.log(.error, "HTTP POST \(effectiveTrace.route) failed | \(effectiveTrace.logTag): \(error)")
                     sendJsonResponse(connection, status: Self.ollamaErrorStatus(for: error), object: ["error": "\(error)"])
                     return
@@ -147,6 +148,7 @@ extension QWHttpServer {
                 return
             }
             guard !shouldStop() else { return }
+            session.ensureStartedAndStopKeepalive()
             for delta in streamParser.finish() {
                 if case .content(let t) = delta { emitChunk(t) }
             }

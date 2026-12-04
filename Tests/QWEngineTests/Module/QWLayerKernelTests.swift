@@ -15,20 +15,12 @@ final class QWLayerKernelTests: XCTestCase {
     private static let served: Set<QWEnginePlan.LayerKernelKey> = [
         .init(attention: .gdn, mlp: .dense, ple: false),
         .init(attention: .gdn, mlp: .moe, ple: false),
-        .init(attention: .gdn, mlp: .dense, ple: true),
-        .init(attention: .gdn, mlp: .moe, ple: true),
         .init(attention: .kda, mlp: .dense, ple: false),
         .init(attention: .kda, mlp: .moe, ple: false),
-        .init(attention: .kda, mlp: .dense, ple: true),
-        .init(attention: .kda, mlp: .moe, ple: true),
         .init(attention: .fullAttention, mlp: .dense, ple: false),
         .init(attention: .fullAttention, mlp: .moe, ple: false),
-        .init(attention: .fullAttention, mlp: .dense, ple: true),
-        .init(attention: .fullAttention, mlp: .moe, ple: true),
         .init(attention: .qsaSparse, mlp: .dense, ple: false),
         .init(attention: .qsaSparse, mlp: .moe, ple: false),
-        .init(attention: .qsaSparse, mlp: .dense, ple: true),
-        .init(attention: .qsaSparse, mlp: .moe, ple: true),
         .init(attention: .mlaCompressed, mlp: .dense, ple: false),
         .init(attention: .mlaCompressed, mlp: .moe, ple: false),
         .init(attention: .hcaCompressed, mlp: .dense, ple: false),
@@ -133,5 +125,48 @@ final class QWLayerKernelTests: XCTestCase {
         XCTAssertTrue(QWFourSlotRollbackRing.supportsWindow(4))
         XCTAssertTrue(QWFourSlotRollbackRing.supportsWindow(8))
         XCTAssertFalse(QWFourSlotRollbackRing.supportsWindow(9))
+    }
+
+    func testHyperStreamLayerKindValidationAcceptsPLEPlans() throws {
+        func makeHyperPlan(
+            capabilities: Set<QWModelDescriptor.Capability>,
+            pleLayerIds: [Int],
+            hybridMLAConfig: QWModelDescriptor.HybridMLAConfig? = nil
+        ) throws -> QWEnginePlan {
+            let desc = QWModelDescriptor(
+                family: .qwen38Dense, modelType: "qwen4_exp", capabilities: capabilities,
+                hidden: 64, vocab: 32, denseIntermediate: 128, numLayers: 2,
+                layerTypes: ["linear_attention", "full_attention"],
+                fullAttentionInterval: 2, rmsEps: 1e-6, maxPositionEmbeddings: 2048,
+                qHeads: 4, kvHeads: 2, headDim: 16, attnOutputGate: false,
+                partialRotaryFactor: 1.0, ropeTheta: 10000,
+                indexerHeads: 4, indexerKvHeads: 1, indexerHeadDim: 128,
+                indexerBudget: 512, indexerCompressRatio: 4,
+                numExperts: 8, expertsPerTok: 2, moeIntermediate: 64,
+                sharedExpertIntermediate: 64, expertGateType: "sigmoid",
+                hcCount: 4, hcLowrank: 32,
+                gdnQKHeads: 2, gdnVHeads: 4, gdnHeadDim: 16, gdnQKVChannels: 64,
+                gdnZChannels: 64, gdnConvKernel: 4,
+                pleLayerIds: pleLayerIds, pleEmbedDim: 64, pleConvKernel: 2,
+                ngramSize: 2, headsPerNgram: 1, ngramVocabSizeBase: 32,
+                makeNgramVocabDivisibleBy: 1, splitNgramParts: nil,
+                mtpLayers: 0, mtpUseDedicatedEmbeddings: false, eosTokenId: 0,
+                hybridMLAConfig: hybridMLAConfig
+            )
+            return try QWEnginePlan(geometry: QWModelGeometry(descriptor: desc), modelId: "toy-hyper-ple",
+                                    geometryDigest: "d", prefillChunkRows: 8, kvStorageMode: "q4")
+        }
+
+        let plePlan = try makeHyperPlan(capabilities: [.moe, .qsaIndexer, .hyperConnections, .ple], pleLayerIds: [1, 2])
+        XCTAssertTrue(plePlan.layers.allSatisfy { $0.hasPLE })
+        XCTAssertThrowsError(try QWLayerKernelRegistry.resolve(plan: plePlan))
+        XCTAssertNoThrow(try QWHyperStreamRuntime.validateLayerKinds(plan: plePlan))
+
+        let mlaCfg = QWModelDescriptor.HybridMLAConfig(
+            qHeads: 4, qLoraRank: 32, kvLoraRank: 32,
+            qkNopeHeadDim: 16, qkRopeHeadDim: 16, vHeadDim: 16
+        )
+        let mlaPlan = try makeHyperPlan(capabilities: [.moe], pleLayerIds: [], hybridMLAConfig: mlaCfg)
+        XCTAssertThrowsError(try QWHyperStreamRuntime.validateLayerKinds(plan: mlaPlan))
     }
 }

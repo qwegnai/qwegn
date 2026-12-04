@@ -172,7 +172,7 @@ extension QWEngineDriver {
         cb?.waitUntilCompleted()
         session.lastCommitCB = nil
         guard !syncCommitFailure(for: session, cb: cb) else {
-            throw QWEngineDriverError.state("commit GPU failure before snapshotSession")
+            throw commitFailureError(for: session, cb: cb, context: "commit GPU failure before snapshotSession")
         }
         return try QWEngineSessionState.snapshot(
             session, cache: kvCache, mtpCache: mtpCache,
@@ -214,7 +214,7 @@ extension QWEngineDriver {
         cb?.waitUntilCompleted()
         session.lastCommitCB = nil
         guard !syncCommitFailure(for: session, cb: cb) else {
-            throw QWEngineDriverError.state("commit GPU failure before captureSharedPrefix")
+            throw commitFailureError(for: session, cb: cb, context: "commit GPU failure before captureSharedPrefix")
         }
         return try QWEngineSessionState.captureSharedPrefix(session, cache: kvCache,
                                                            mtpCache: mtpCache, maxBytes: maxBytes,

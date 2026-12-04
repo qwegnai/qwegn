@@ -16,10 +16,10 @@ extension QWEngineDriver {
 
     func waitForPriorCommitCB(_ cb: any MTLCommandBuffer, session: QWEngineSession) throws {
         cb.waitUntilCompleted()
-        if cb.status != .completed {
+        if cb.status != .completed || cb.error != nil {
             admission.commandBufferErrors += 1
             session.stateFailed = true
-            throw QWEngineDriverError.state("greedy commit GPU failure: \(String(describing: cb.error))")
+            throw hal.annotatedCommandBufferError(cb, context: "greedy commit GPU failure")
         }
     }
 

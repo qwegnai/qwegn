@@ -92,6 +92,17 @@ extension QWHyperStreamRuntime {
         cachedPrefill = nil; prefillArena = nil
     }
 
+    /// Replaces a poisoned `MTLCommandQueue` and invalidates live recurrent/KV/scratch state so later requests recover.
+    func recoverFromCommandQueueFault(_ error: any Error) {
+        guard hal.recoverCommandQueue(after: error) else { return }
+        cachedPrefill = nil
+        prefillArena = nil
+        highWaterPos = activeCapacity
+        wipeSessionState()
+        residentKVHistoryBySlot.removeAll(keepingCapacity: true)
+        residentKVWatermark.hasMTPBySlot.removeAll(keepingCapacity: true)
+    }
+
     /// Runs ONE prefill chunk and advances the session's cursor. The head
     /// runs on the last chunk, and its token is the first generated one.
     private func prefillChunk(_ session: inout FNGPUSessionData, history: [Int64], cacheHistory: [Int64],

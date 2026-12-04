@@ -52,6 +52,7 @@ public final class QWEngineSession: @unchecked Sendable {
     var mlaBatchState: QWMLAAttnOperator.SessionState?
     var batchedDecodeTouched = false
     var stateFailed = false
+    var lastCommitError: (any Error)? = nil
     var verificationPending = false
     var lastCommitCB: (any MTLCommandBuffer)?
     var stochastic: QWStochasticSession?

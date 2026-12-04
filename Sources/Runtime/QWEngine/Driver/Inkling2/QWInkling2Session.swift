@@ -529,9 +529,7 @@ final class QWInkling2Session: @unchecked Sendable {
 
     func commitVerifyConv(hal: QWHal, kept: Int, profiler: QWInkling2Profiler? = nil) throws {
         guard kept > 0, convVerifyInputsBuf != nil else { return }
-        let cbOpt = (profiler == nil)
-            ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-            : hal.queue.makeCommandBuffer()
+        let cbOpt = hal.makeCommandBuffer(retained: profiler != nil)
         guard let cb = cbOpt else { throw QWInkling2Error.badState("failed to create sconv verify commit CB") }
         var encOpt: (any MTLComputeCommandEncoder)? = nil
         profiler?.beginStage(.sconv, on: cb, encoder: &encOpt, hal: hal)
@@ -542,7 +540,7 @@ final class QWInkling2Session: @unchecked Sendable {
         encOpt?.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error { throw QWInkling2Error.badState("sconv verify commit failed: \(err.localizedDescription)") }
+        if cb.error != nil || cb.status == .error { throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 sconv verify commit failed") }
     }
 
     func encodeCommitVerifyConv(

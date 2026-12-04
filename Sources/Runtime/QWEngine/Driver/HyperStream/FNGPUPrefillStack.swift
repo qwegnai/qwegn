@@ -213,7 +213,7 @@ public final class FNGPUPrefillStack {
         defer {
             openEnc?.endEncoding()
             pleGroup.wait()
-            cbs.last?.waitUntilCompleted()
+            for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
             withExtendedLifetime(arena) {}
         }
         trace?.preparedPLE()
@@ -238,6 +238,9 @@ public final class FNGPUPrefillStack {
             }
             let cb = pair.0
             var enc = pair.1
+            if ctx.hal.commandBufferDiagnosticsEnabled {
+                enc.label = "fn-prefill-\(chunkStart)..\(chunkEnd)"
+            }
             openEnc = enc
             if isFirstChunk {
                 switch stage {
@@ -328,11 +331,13 @@ public final class FNGPUPrefillStack {
             trace?.preparedNextPLE(since: prepareStart)
         }
         let waitStart = trace?.clock
-        cbs.last?.waitUntilCompleted()
+        for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
         trace?.waitedForCompletion(since: waitStart)
         var gpuTotal = 0.0
         for cb in cbs {
-            if let err = cb.error { throw err }
+            if cb.error != nil || cb.status == .error {
+                throw ctx.hal.annotatedCommandBufferError(cb, context: "FNGPUPrefillStack")
+            }
             gpuTotal += (cb.gpuEndTime - cb.gpuStartTime) * 1000
         }
         lastGPUMillis = gpuTotal

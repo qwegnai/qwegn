@@ -145,7 +145,7 @@ enum QWMTPDraftChain {
                 guard sub.status == .completed, sub.error == nil else {
                     if let activeDriver { activeDriver.commandBufferErrors += 1 }
                     gpuFailure()
-                    throw QWEngineDriverError.state("draft chain GPU failure: \(String(describing: sub.error))")
+                    throw hal.annotatedCommandBufferError(sub, context: "QWMTPDraftChain")
                 }
                 try completed?(sub)
             }
@@ -241,7 +241,7 @@ enum QWMTPDraftChain {
             guard sub.status == .completed, sub.error == nil else {
                 if let activeDriver { activeDriver.commandBufferErrors += 1 }
                 gpuFailure()
-                throw QWEngineDriverError.state("device draft chain GPU failure: \(String(describing: sub.error))")
+                throw hal.annotatedCommandBufferError(sub, context: "QWMTPDraftChain.device")
             }
             try completed?(sub)
         }

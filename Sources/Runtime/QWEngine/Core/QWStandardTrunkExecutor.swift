@@ -60,7 +60,12 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         onToken: ((Int) -> Bool)?,
         onStopToken: ((Int) -> Void)?
     ) throws -> QWGenerationResult {
-        try driver.runStandardGeneration(request: request, onToken: onToken, onStopToken: onStopToken)
+        do {
+            return try driver.runStandardGeneration(request: request, onToken: onToken, onStopToken: onStopToken)
+        } catch {
+            driver.recoverFromCommandQueueFaultIfNeeded(error)
+            throw error
+        }
     }
 
     func setRelaxedMinProb(_ value: Double) {
@@ -78,12 +83,17 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         pinAsSharedBase: Bool,
         onPrefillProgress: (@Sendable (Int, Int) -> Void)?
     ) throws -> Int {
-        try driver.buildStandardStandalonePrefixCache(
-            tokens: tokens,
-            outputURL: outputURL,
-            pinAsSharedBase: pinAsSharedBase,
-            onPrefillProgress: onPrefillProgress
-        )
+        do {
+            return try driver.buildStandardStandalonePrefixCache(
+                tokens: tokens,
+                outputURL: outputURL,
+                pinAsSharedBase: pinAsSharedBase,
+                onPrefillProgress: onPrefillProgress
+            )
+        } catch {
+            driver.recoverFromCommandQueueFaultIfNeeded(error)
+            throw error
+        }
     }
 
     func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
@@ -100,12 +110,17 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         topLogprobsCount: Int,
         shouldStop: (@Sendable () -> Bool)?
     ) throws -> [QWTokenLogprob] {
-        try driver.computeStandardEchoPromptLogprobs(
-            prompt: promptTokens,
-            sampling: sampling,
-            topLogprobsCount: topLogprobsCount,
-            shouldStop: shouldStop
-        )
+        do {
+            return try driver.computeStandardEchoPromptLogprobs(
+                prompt: promptTokens,
+                sampling: sampling,
+                topLogprobsCount: topLogprobsCount,
+                shouldStop: shouldStop
+            )
+        } catch {
+            driver.recoverFromCommandQueueFaultIfNeeded(error)
+            throw error
+        }
     }
 
     func evaluateDecisionLogits(
@@ -114,12 +129,17 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         candidateTokenIds: [Int],
         visualSpans: [QWVisualSpan]
     ) throws -> [QWDecisionSlotOutput] {
-        try driver.evaluateStandardDecisionLogits(
-            tokens: tokens,
-            positions: positions,
-            candidateTokenIds: candidateTokenIds,
-            visualSpans: visualSpans
-        )
+        do {
+            return try driver.evaluateStandardDecisionLogits(
+                tokens: tokens,
+                positions: positions,
+                candidateTokenIds: candidateTokenIds,
+                visualSpans: visualSpans
+            )
+        } catch {
+            driver.recoverFromCommandQueueFaultIfNeeded(error)
+            throw error
+        }
     }
 
     func runScheduledBatch(

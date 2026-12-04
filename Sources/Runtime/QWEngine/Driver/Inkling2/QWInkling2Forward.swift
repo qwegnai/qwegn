@@ -287,9 +287,7 @@ final class QWInkling2Forward: @unchecked Sendable {
         let hostStartNs = profiler?.beginHostTimer() ?? 0
         let wallStartNs = DispatchTime.now().uptimeNanoseconds
         func nextCB() -> (any MTLCommandBuffer)? {
-            (profiler == nil)
-                ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-                : hal.queue.makeCommandBuffer()
+            hal.makeCommandBuffer(retained: profiler != nil)
         }
         guard var cb = nextCB() else {
             throw QWInkling2Error.badState("failed to create command buffer")
@@ -303,8 +301,8 @@ final class QWInkling2Forward: @unchecked Sendable {
             cb.commit()
             if profiler != nil {
                 cb.waitUntilCompleted()
-                if let err = cb.error {
-                    throw QWInkling2Error.badState("Metal execution failed: \(err.localizedDescription)")
+                if cb.error != nil || cb.status == .error {
+                    throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 Metal slice failed")
                 }
                 profiler?.finishCommandBuffer(cb, tokens: 0)
             } else {
@@ -487,8 +485,8 @@ final class QWInkling2Forward: @unchecked Sendable {
                 try flushCommandBufferSlice()
                 if let doneCB = pendingCBs.last {
                     doneCB.waitUntilCompleted()
-                    if let err = doneCB.error {
-                        throw QWInkling2Error.badState("Metal trace failed at visit \(visit): \(err.localizedDescription)")
+                    if doneCB.error != nil || doneCB.status == .error {
+                        throw hal.annotatedCommandBufferError(doneCB, context: "Inkling-2 Metal trace failed at visit \(visit)")
                     }
                 }
                 let rowOff = curXOff + (t - 1) * H * 2
@@ -519,14 +517,14 @@ final class QWInkling2Forward: @unchecked Sendable {
         var gpuSeconds = 0.0
         for prev in pendingCBs {
             prev.waitUntilCompleted()
-            if let err = prev.error {
-                throw QWInkling2Error.badState("Metal execution failed: \(err.localizedDescription)")
+            if prev.error != nil || prev.status == .error {
+                throw hal.annotatedCommandBufferError(prev, context: "Inkling-2 Metal execution failed")
             }
             gpuSeconds += max(0.0, prev.gpuEndTime - prev.gpuStartTime)
         }
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("Metal execution failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 Metal execution failed")
         }
         gpuSeconds += max(0.0, cb.gpuEndTime - cb.gpuStartTime)
         let wallSeconds = Double(DispatchTime.now().uptimeNanoseconds &- wallStartNs) * 1e-9

@@ -118,10 +118,7 @@ extension QWEngineDriver {
         if let cb = session.lastCommitCB {
             session.lastCommitCB = nil
             if canOverlapPriorCommit {
-                if cb.status == .error || syncCommitFailure(for: session) {
-                    recordCommandBufferError(for: cb)
-                    session.stateFailed = true
-                }
+                _ = syncCommitFailure(for: session, cb: cb.status == .error ? cb : nil)
                 pendingCommitCB = cb
             } else if echoDrafter != nil || mtpDraftEncoder != nil || dflashDrafter != nil || dsparkDrafter != nil || isWeightFreeSpeculation {
                 cb.waitUntilCompleted()
@@ -155,7 +152,16 @@ extension QWEngineDriver {
               rr.consumedCount == session.position, rr.absolutePosition == session.position, rr.outputCount == session.generated,
               maxNew > 0, session.generated <= Int.max - verifyWindow.rows,
               (0..<geometry.vocab).contains(pending), stopIDs.allSatisfy({ (0..<geometry.vocab).contains($0) }) else {
-            pendingCommitCB?.waitUntilCompleted()
+            if let cb = pendingCommitCB {
+                cb.waitUntilCompleted()
+                _ = syncCommitFailure(for: session, cb: cb)
+                if cb.error != nil || cb.status == .error {
+                    throw hal.annotatedCommandBufferError(cb, context: "prior speculative commit GPU failure")
+                }
+            }
+            if session.stateFailed, let commitErr = session.lastCommitError {
+                throw commitErr
+            }
             throw QWEngineDriverError.state("greedy round requires a seeded boundary and valid output budget")
         }
         let activeDraftEncoder = (dflashDrafter == nil && dsparkDrafter == nil) ? mtpDraftEncoder : nil
@@ -591,10 +597,10 @@ extension QWEngineDriver {
         cb.commit()
         if mtpStageProfiling || drain {
             cb.waitUntilCompleted()
-            guard cb.status == .completed else {
+            guard cb.status == .completed, cb.error == nil else {
                 recordCommandBufferError(for: cb)
                 session.stateFailed = true
-                throw QWEngineDriverError.state("greedy commit GPU failure: \(String(describing: cb.error))")
+                throw hal.annotatedCommandBufferError(cb, context: "greedy commit GPU failure")
             }
         }
         let usedPLDThisRound = lastRoundUsedPLD

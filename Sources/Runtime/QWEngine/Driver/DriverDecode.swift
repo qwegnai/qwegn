@@ -54,6 +54,11 @@ extension QWEngineDriver {
         if let prevCB = session.lastCommitCB {
             session.lastCommitCB = nil
             prevCB.waitUntilCompleted()
+            if prevCB.error != nil || prevCB.status == .error {
+                admission.commandBufferErrors += 1
+                session.stateFailed = true
+                throw hal.annotatedCommandBufferError(prevCB, context: "prior speculative commit GPU failure before serial step")
+            }
             if prevCB.status != .completed {
                 admission.commandBufferErrors += 1
                 session.stateFailed = true
@@ -175,9 +180,9 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("cold event staging: \(coldFailure)")
         }
         for stepCb in allCbs {
-            if let e = stepCb.error {
+            if stepCb.error != nil || stepCb.status == .error {
                 if hasSpecState { session.stateFailed = true }
-                throw QWEngineDriverError.state("step cb: \(e.localizedDescription)")
+                throw hal.annotatedCommandBufferError(stepCb, context: "step cb")
             }
             if stepCb.status != .completed {
                 if hasSpecState { session.stateFailed = true }
@@ -384,9 +389,9 @@ extension QWEngineDriver {
         let tWait0 = Date()
         curCB.waitUntilCompleted()
         decodeTel.coldWaitUs += Date().timeIntervalSince(tWait0) * 1e6
-        if let err = curCB.error {
+        if curCB.error != nil || curCB.status == .error {
             commandBufferErrors += 1
-            throw QWEngineDriverError.state("cold expert route cb: \(err.localizedDescription)")
+            throw hal.annotatedCommandBufferError(curCB, context: "cold expert route cb")
         }
         if curCB.status != .completed {
             commandBufferErrors += 1
@@ -511,9 +516,9 @@ extension QWEngineDriver {
         let tWait0 = Date()
         curCB.waitUntilCompleted()
         decodeTel.coldWaitUs += Date().timeIntervalSince(tWait0) * 1e6
-        if let err = curCB.error {
+        if curCB.error != nil || curCB.status == .error {
             commandBufferErrors += 1
-            throw QWEngineDriverError.state("cold expert route cb: \(err.localizedDescription)")
+            throw hal.annotatedCommandBufferError(curCB, context: "cold expert route cb")
         }
         if curCB.status != .completed {
             commandBufferErrors += 1

@@ -275,9 +275,8 @@ def pack_file(tensors, out_path: Path, provenance: dict,
                     if "hq4_off" not in ref or "raw_off" in ref:
                         continue
                     if name in index:
-                        if "hq8_off" not in index[name]:
-                            raise ValueError(
-                                f"copy tensor duplicates cooked tensor: {name}")
+                        if "hq8_off" not in index[name] and index[name].get("hq") != {"bits": 8, "group": 32}:
+                            raise ValueError(f"copy tensor duplicates cooked tensor: {name}")
                         continue  # requantized to HQ8 in this pack
                     pad_q4g()
                     if "experts" in ref:
@@ -523,7 +522,7 @@ def quantize_model(source: Path, destination: Path,
         }
     else:
         identity = {}
-    stats = {"hq4_g32_m5": 0, "hq8_g32_m5": 0, "bf16": 0, "expert_hq4": 0,
+    stats = {"hq4_g32_m5": 0, "hq8_g32": 0, "bf16": 0, "expert_hq4": 0,
              "ple_out_of_core": len(ple_shards)}
 
     def stream():
@@ -574,8 +573,8 @@ def quantize_model(source: Path, destination: Path,
                 raw = (is_raw_plane(name) or arr.ndim != 2 or arr.shape[1] % GROUP != 0)
                 if hybrid_hq8_from is not None and not raw:
                     if hq8_target(name):
-                        stats["hq8_g32_m5"] += 1
-                        yield name, arr, "hq8"
+                        stats["hq8_g32"] = stats.get("hq8_g32", 0) + 1
+                        yield name, arr, "hq8_g32"
                     continue
                 if raw:
                     if (isinstance(arr, _t.Tensor) and arr.dtype == _t.float32

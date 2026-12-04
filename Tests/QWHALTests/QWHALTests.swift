@@ -101,6 +101,26 @@ final class QWHALTests: XCTestCase {
         XCTAssertTrue(m6.isMetal4TensorCapable)
         XCTAssertTrue(m6.supportsMetal4Library)
         XCTAssertEqual(m6.gpuFamilyLabel, "Apple11")
+
+        let m5Pre262 = QWDeviceCaps(
+            name: "Test GPU", familyApple7: true, familyApple8: true, familyApple9: true,
+            familyApple10: true, familyApple11: false, unifiedMemory: true,
+            maxWorkingSetBytes: 1 << 30, maxBufferLength: 1 << 30, gpuCores: 16,
+            threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true,
+            supportsMetal4OSFloor: false
+        )
+        XCTAssertFalse(m5Pre262.supportsMetal4Library)
+        XCTAssertFalse(m5Pre262.isMetal4TensorCapable)
+
+        let m6Pre262 = QWDeviceCaps(
+            name: "Test GPU", familyApple7: true, familyApple8: true, familyApple9: true,
+            familyApple10: true, familyApple11: true, unifiedMemory: true,
+            maxWorkingSetBytes: 1 << 30, maxBufferLength: 1 << 30, gpuCores: 16,
+            threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true,
+            supportsMetal4OSFloor: false
+        )
+        XCTAssertFalse(m6Pre262.supportsMetal4Library)
+        XCTAssertFalse(m6Pre262.isMetal4TensorCapable)
     }
 
     func testNaxKernelRegistryAndPoisonGuard() throws {
@@ -261,6 +281,49 @@ final class QWHALTests: XCTestCase {
             XCTAssertTrue(QWHal.formatPSODiagnosticLine(simRow).contains("effMaxTPTG=\(simRow.effectiveMaxThreadsPerThreadgroup)"))
             XCTAssertTrue(Self.hal.formatPSODiagnosticHeader().contains("maxTPTGCap=384"))
         }
+    }
+
+    func testCommandQueuePoisonDetectionAndRecovery() throws {
+        let unrelatedErr = NSError(domain: NSCocoaErrorDomain, code: 42)
+        let cmdErr = NSError(domain: MTLCommandBufferErrorDomain, code: Int(MTLCommandBufferError.internal.rawValue))
+        let ioGpuErr = NSError(domain: "IOGPUCommandQueueErrorDomain", code: 1)
+        let wrappedErr = NSError(domain: "QWTestWrapper", code: 9, userInfo: [NSUnderlyingErrorKey: ioGpuErr])
+        XCTAssertFalse(QWHal.isCommandQueuePoisonError(unrelatedErr))
+        XCTAssertTrue(QWHal.isCommandQueuePoisonError(cmdErr))
+        XCTAssertTrue(QWHal.isCommandQueuePoisonError(ioGpuErr))
+        XCTAssertTrue(QWHal.isCommandQueuePoisonError(wrappedErr))
+
+        let localHal = try QWHal(metallibPath: Self.hal.metallibPath, geometry: .qwen38_27b)
+        let initialQueue = localHal.queue
+        XCTAssertFalse(localHal.recoverCommandQueue(after: unrelatedErr))
+        XCTAssertTrue(localHal.queue === initialQueue)
+
+        let probeBuf = try XCTUnwrap(localHal.device.makeBuffer(length: 4, options: .storageModeShared))
+        localHal.makeResident([probeBuf])
+        XCTAssertNotNil(localHal.makeCommandBuffer(retained: false))
+        XCTAssertNotNil(localHal.makeCommandBuffer(retained: true))
+        XCTAssertFalse(localHal.commandBufferDiagnosticsEnabled)
+        XCTAssertTrue(localHal.recoverCommandQueue(after: wrappedErr))
+        XCTAssertFalse(localHal.queue === initialQueue)
+        XCTAssertTrue(localHal.commandBufferDiagnosticsEnabled)
+        XCTAssertNotNil(localHal.makeCommandBuffer(retained: false))
+        XCTAssertNotNil(localHal.makeCommandBuffer(retained: true))
+
+        let pso = try localHal.pipeline("qw_probe")
+        guard let (cb, enc) = localHal.beginUnretained(.serial) else { return XCTFail("beginUnretained nil") }
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(probeBuf, offset: 0, index: 0)
+        enc.dispatchCheckedThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1),
+            pipeline: pso
+        )
+        localHal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+        XCTAssertNil(cb.error)
+        XCTAssertEqual(probeBuf.contents().load(as: Float.self), 1.0)
+        localHal.evictResident([probeBuf])
     }
 }
 

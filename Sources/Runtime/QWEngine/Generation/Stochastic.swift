@@ -128,7 +128,10 @@ extension QWEngineDriver {
                         session.lastCommitCB = nil
                         self.recordCommandBufferError(for: cb)
                         session.stateFailed = true
-                        throw QWEngineDriverError.state("commit GPU failure during streaming speculative generation")
+                        throw self.commitFailureError(
+                            for: session, cb: cb,
+                            context: "commit GPU failure during streaming speculative generation"
+                        )
                     }
                 }
                 return round.decision
@@ -157,7 +160,10 @@ extension QWEngineDriver {
                 _ = syncCommitFailure(for: session, cb: nil)
             }
             guard !session.stateFailed else {
-                throw QWEngineDriverError.state("commit GPU failure during experimental stochastic generation")
+                throw commitFailureError(
+                    for: session,
+                    context: "commit GPU failure during experimental stochastic generation"
+                )
             }
             lastExperimentalGeneration = QWExperimentalGenerationStats(
                 promptTokens: prompt.count, generatedTokens: output.tokens.count,
@@ -216,7 +222,10 @@ extension QWEngineDriver {
                         session.lastCommitCB = nil
                         self.recordCommandBufferError(for: cb)
                         session.stateFailed = true
-                        throw QWEngineDriverError.state("commit GPU failure during streaming speculative generation")
+                        throw self.commitFailureError(
+                            for: session, cb: cb,
+                            context: "commit GPU failure during streaming speculative generation"
+                        )
                     }
                 }
                 return round.decision
@@ -234,7 +243,7 @@ extension QWEngineDriver {
             _ = syncCommitFailure(for: session, cb: nil)
         }
         guard !session.stateFailed else {
-            throw QWEngineDriverError.state("commit GPU failure during experimental generation")
+            throw commitFailureError(for: session, context: "commit GPU failure during experimental generation")
         }
         lastExperimentalGeneration = QWExperimentalGenerationStats(
             promptTokens: prompt.count, generatedTokens: output.tokens.count,

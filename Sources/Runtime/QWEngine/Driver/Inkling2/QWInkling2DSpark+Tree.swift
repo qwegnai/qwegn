@@ -458,8 +458,7 @@ extension QWInkling2DSpark {
         anchor: Int, template: DSparkTreeTemplate, profiler: QWInkling2Profiler? = nil
     ) throws -> [Int] {
         let hostStartNs = profiler?.beginHostTimer() ?? 0
-        let cbOpt = (profiler == nil) ? (hal.queue.makeCommandBufferWithUnretainedReferences() ?? hal.queue.makeCommandBuffer())
-                                      : hal.queue.makeCommandBuffer()
+        let cbOpt = makeDSparkCB(profiler: profiler)
         guard let cb = cbOpt else {
             throw QWInkling2Error.badState("failed to create DSpark tree draft CB")
         }
@@ -470,8 +469,8 @@ extension QWInkling2DSpark {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark tree draft failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark tree draft failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: 0)
         let ptr = treeTokBuf.contents().assumingMemoryBound(to: Int32.self)
@@ -565,8 +564,8 @@ extension QWInkling2DSpark {
             return ([], cb)
         }
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark unified round CB failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark unified round CB failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: ingestTaps ? keptNodes.count : 0)
         guard ingestTaps else { return ([], nil) }
@@ -602,8 +601,8 @@ extension QWInkling2DSpark {
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DSpark ingest+draft CB failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark ingest+draft CB failed")
         }
         profiler?.finishCommandBuffer(cb, tokens: count)
         return readNextDraftTokens(nextDraft)

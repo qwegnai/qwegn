@@ -87,8 +87,8 @@ extension QWInkling2Runtime {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
-        if let err = cb.error {
-            throw QWInkling2Error.badState("DFlash prefill tap ingest failed: \(err.localizedDescription)")
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DFlash prefill tap ingest failed")
         }
     }
 
@@ -114,8 +114,8 @@ extension QWInkling2Runtime {
             enc.endEncoding()
             cb.commit()
             cb.waitUntilCompleted()
-            if let err = cb.error {
-                throw QWInkling2Error.badState("DFlash post-verify ingest failed: \(err.localizedDescription)")
+            if cb.error != nil || cb.status == .error {
+                throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DFlash post-verify ingest failed")
             }
         }
     }

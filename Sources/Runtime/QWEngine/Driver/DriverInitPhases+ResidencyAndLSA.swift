@@ -145,7 +145,7 @@ extension QWEngineDriver {
         }
         switch headStorage {
         case .f16(let t), .bf16(let t): appendUnique(t.region.buffer)
-        case .q4g(let w): appendUnique(w.view.blocks.region.buffer)
+        case .q4g(let w): appendUnique(w.blocks.region.buffer)
         }
         if let emb = mtpDeviceEmbedding {
             appendUnique(emb.buffer)
@@ -238,7 +238,7 @@ extension QWEngineDriver {
         }
         switch headStorage {
         case .f16(let t), .bf16(let t): useUnique(t.region.buffer, usage: .read)
-        case .q4g(let w): useUnique(w.view.blocks.region.buffer, usage: .read)
+        case .q4g(let w): useUnique(w.blocks.region.buffer, usage: .read)
         }
         if let emb = mtpDeviceEmbedding {
             useUnique(emb.buffer, usage: .read)

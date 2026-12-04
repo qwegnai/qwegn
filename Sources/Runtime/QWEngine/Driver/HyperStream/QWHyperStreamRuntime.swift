@@ -120,6 +120,23 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         layerRecords.compactMap(\.attnState).first?.capacity ?? capacity
     }
 
+    static func validateLayerKinds(plan: QWEnginePlan) throws {
+        for layer in plan.layers {
+            let key = layer.kernelKey
+            let attnOK = switch key.attention {
+            case .gdn, .kda, .qsaSparse, .fullAttention: true
+            case .mlaCompressed, .hcaCompressed: false
+            }
+            let mlpOK = switch key.mlp {
+            case .dense, .moe: true
+            }
+            guard attnOK && mlpOK else {
+                throw QWModuleError.notImplemented(
+                    "QWHyperStreamRuntime does not implement \(key.attention.rawValue)/\(key.mlp.rawValue) (ple=\(key.ple))")
+            }
+        }
+    }
+
     /// Resolves KV capacity, adding 1,024-token decode headroom for `alignedCap >= 4096` when RAM permits.
     public static func resolveKVCapacity(
         alignedCap: Int,
@@ -186,7 +203,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 prefixCacheWarmByteLimit: Int = 0,
                 prefixCacheSSDByteLimit: Int = 0,
                 maxConcurrentSessions: Int = FNPrefixWarmStore.defaultMaxSlots,
-                evictPrefillScratch: Bool = Double(ProcessInfo.processInfo.physicalMemory) / 1_000_000_000.0 <= 36.5,
+                prefillScratchEviction: QWPrefillScratchEvictionPolicy = .auto,
                 prewarmDoors: [String] = [],
                 lsaConfig: QWLSAConfig = QWLSAConfig(),
                 streamNgrams: Bool = false,
@@ -200,7 +217,6 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let tLoad0 = ContinuousClock.now
         _ = mtpDraftStrategy
         self._configuredRelaxedMinProb = mtpRelaxedMinProb
-        self.evictPrefillScratch = evictPrefillScratch
         self.lsaConfig = lsaConfig
         self.prefixCacheDirectory = prefixCacheDirectory
         let resolvedMaxSessions = max(1, min(16, maxConcurrentSessions))
@@ -246,17 +262,22 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             : rawPackDiskBytes
         let fnFixedScratchEstimate = (1408 << 20) + (836 << 20)
             + (useDFlash ? max(0, dflashFootprint.dflashScratchBytes - (112 << 20)) : 0)
-        let retainedPrefillBytes = (!evictPrefillScratch && resolvedChunk > 1024)
+        let maxPrefillCapBytes = (resolvedChunk > 1024)
             ? Self.prefillActivationBytes(maxRows: resolvedChunk, capacity: min(maxTokens, desc.maxPositionEmbeddings)) : 0
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
         let minKVBytes = min(maxTokens, desc.maxPositionEmbeddings) * perTokBytes
         let resolvedPLE = try FNGPUPLETable.resolveBacking(
             assetsURL: location.assets, weightsURL: location.weights, hasPLE: !desc.pleModuleIndices.isEmpty,
             streamNgrams: streamNgrams, hal: hal, weightsEstimate: fnWeightsEstimate,
-            fixedScratchBytes: fnFixedScratchEstimate + retainedPrefillBytes,
-            minKVBytes: minKVBytes, availableBytes: availBytes)
+            fixedScratchBytes: fnFixedScratchEstimate + (prefillScratchEviction == .never ? maxPrefillCapBytes : 0),
+            minKVBytes: minKVBytes, availableBytes: availBytes, osReserveGiB: osReserveGiB)
         let gpuPLE = resolvedPLE.gpuTable
         self.gpuPLETable = gpuPLE
+        let plannedWiredBytes = max(fnWeightsEstimate, packDiskBytes) + resolvedPLE.residentBytes
+            + fnFixedScratchEstimate + minKVBytes
+        let resolvedEvictPrefill = prefillScratchEviction.shouldEvict(wiredEngineBytes: plannedWiredBytes)
+        self.evictPrefillScratch = resolvedEvictPrefill
+        let retainedPrefillBytes = (!resolvedEvictPrefill && resolvedChunk > 1024) ? maxPrefillCapBytes : 0
         let ngramCacheBytes = (desc.pleModuleIndices.isEmpty || resolvedPLE.residentBytes > 0) ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
         let rows = FNNgramCachedRows(backing: resolvedPLE.rows, capacityBytes: ngramCacheBytes)
         let admission = QWResidencyAdmission.planHyperStream(
@@ -294,7 +315,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.plan = try QWEngineBootstrap.makePlan(
             geometry: modelGeometry, packPath: expanded,
             prefillChunkRows: resolvedChunk, kvStorageMode: resolvedKVMode.rawValue)
-        self.layerKernels = try QWLayerKernelRegistry.resolve(plan: self.plan)
+        try Self.validateLayerKinds(plan: self.plan)
+        self.layerKernels = []
         self.hasVisionWeights = desc.capabilities.contains(.vision)
             && desc.visDepth > 0
             && QWVisionOnDemandBackend.hasVisionWeights(modelPath: expanded)
@@ -594,36 +616,41 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     ) throws -> [QWTokenLogprob] {
         guard promptTokens.count >= 2 else { return [] }
         return try batchScheduler.runExclusive {
-            let activeCap = activeCapacity
-            guard promptTokens.count < activeCap else {
-                throw FNGPUError.contextDoesNotFit(
-                    requested: promptTokens.count + 1,
-                    maxFitting: FNGPUDFlash.maxFittingContext(activeCapacity: activeCap)
+            do {
+                let activeCap = activeCapacity
+                guard promptTokens.count < activeCap else {
+                    throw FNGPUError.contextDoesNotFit(
+                        requested: promptTokens.count + 1,
+                        maxFitting: FNGPUDFlash.maxFittingContext(activeCapacity: activeCap)
+                    )
+                }
+                wipeSessionState()
+                defer { wipeSessionState() }
+                var session = FNGPUSessionData(
+                    history: [Int64(promptTokens[0])],
+                    sampler: QWSampler(config: sampling),
+                    useSpec: false,
+                    collectLogprobs: true,
+                    topLogprobsCount: max(0, min(20, topLogprobsCount)),
+                    usePrefixCache: false
                 )
-            }
-            wipeSessionState()
-            defer { wipeSessionState() }
-            var session = FNGPUSessionData(
-                history: [Int64(promptTokens[0])],
-                sampler: QWSampler(config: sampling),
-                useSpec: false,
-                collectLogprobs: true,
-                topLogprobsCount: max(0, min(20, topLogprobsCount)),
-                usePrefixCache: false
-            )
-            beginSession(&session, maxNew: 0)
-            _ = try encodePrefillChunk(&session, chunk: 0..<1, runsHead: true)
-            var out: [QWTokenLogprob] = []
-            out.reserveCapacity(promptTokens.count - 1)
-            recordTokenLogprob(&session, token: promptTokens[1], row: 0)
-            if let lp = session.tokenLogprobs.last { out.append(lp) }
-            for i in 1..<(promptTokens.count - 1) {
-                if shouldStop?() == true { break }
-                _ = try encodeDecodeToken(&session, token: promptTokens[i], position: i)
-                recordTokenLogprob(&session, token: promptTokens[i + 1], row: 0)
+                beginSession(&session, maxNew: 0)
+                _ = try encodePrefillChunk(&session, chunk: 0..<1, runsHead: true)
+                var out: [QWTokenLogprob] = []
+                out.reserveCapacity(promptTokens.count - 1)
+                recordTokenLogprob(&session, token: promptTokens[1], row: 0)
                 if let lp = session.tokenLogprobs.last { out.append(lp) }
+                for i in 1..<(promptTokens.count - 1) {
+                    if shouldStop?() == true { break }
+                    _ = try encodeDecodeToken(&session, token: promptTokens[i], position: i)
+                    recordTokenLogprob(&session, token: promptTokens[i + 1], row: 0)
+                    if let lp = session.tokenLogprobs.last { out.append(lp) }
+                }
+                return out
+            } catch {
+                recoverFromCommandQueueFault(error)
+                throw error
             }
-            return out
         }
     }
 
@@ -703,11 +730,16 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 let chunkCap = dynamicPrefillChunkRows(forTotalTokens: targetEnd - cur)
                 while cur < targetEnd {
                     let end = min(targetEnd, cur + chunkCap)
-                    _ = try encodePrefillChunk(
-                        &session,
-                        chunk: cur..<end,
-                        runsHead: end == targetEnd
-                    )
+                    do {
+                        _ = try encodePrefillChunk(
+                            &session,
+                            chunk: cur..<end,
+                            runsHead: end == targetEnd
+                        )
+                    } catch {
+                        recoverFromCommandQueueFault(error)
+                        throw error
+                    }
                     cur = end
                 }
                 let logitsPtr = arena.cpuPointer(of: head.logits).assumingMemoryBound(to: Float.self)

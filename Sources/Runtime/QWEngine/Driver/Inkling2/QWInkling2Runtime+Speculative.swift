@@ -154,8 +154,8 @@ extension QWInkling2Runtime {
             guard let cb = pendingRoundCB else { return }
             pendingRoundCB = nil
             cb.waitUntilCompleted()
-            if let err = cb.error {
-                throw QWInkling2Error.badState("DSpark async round CB failed: \(err.localizedDescription)")
+            if cb.error != nil || cb.status == .error {
+                throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark async round CB failed")
             }
         }
         defer {

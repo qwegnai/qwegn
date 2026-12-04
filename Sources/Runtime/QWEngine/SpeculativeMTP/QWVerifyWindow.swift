@@ -174,7 +174,7 @@ struct QWVerifyWindow {
            stochasticVerifyBox.pending == nil, targetSelector != nil,
            let journal = targetTokens, let keysHi = argmaxKeysHi, let keysLo = argmaxKeysLo,
            stage1SoftcapOK {
-            if case .q4g(let weight) = storage, weight.view.n != vocabulary {
+            if case .q4g(let weight) = storage, weight.n != vocabulary {
                 throw QWEngineDriverError.state("verify head vocab mismatch")
             }
             let input = QWTensorValue(region: srcHidden.region, offset: srcHidden.offset,
@@ -264,7 +264,7 @@ struct QWVerifyWindow {
                     try QWGemm.encodeFwht32(enc, hal: hal, x: input)
                 }
             case .q4g(let weight):
-                guard weight.view.n == vocabulary else {
+                guard weight.n == vocabulary else {
                     throw QWEngineDriverError.state("verify head vocab mismatch")
                 }
                 let input = QWTensorValue(region: srcHidden.region, offset: srcHidden.offset,
@@ -273,7 +273,7 @@ struct QWVerifyWindow {
                                          shape: QWTensorShape([count * geometry.hidden / 128], .f32))
                 let output = QWTensorValue(region: logits.region, offset: logits.offset,
                                            shape: QWTensorShape([count * vocabulary], .f32))
-                try QWHead.encodeBatched(enc, hal: hal, view: weight.view,
+                try QWHead.encodeBatched(enc, hal: hal, view: weight,
                                          x: input, gs: sums, y: output, m: count, softcap: softcap)
             }
         }

@@ -92,6 +92,7 @@ extension FNGPUBatchScheduler {
                         }
                     } catch {
                         finishJob(slot: s, job: job, error: error)
+                        recoverAfterCommandQueueFault(error)
                     }
                 }
                 if coordinator.hasPending && coordinator.hasFreeSlot {
@@ -141,6 +142,7 @@ extension FNGPUBatchScheduler {
                     try stepInterleavedPrefillSlice(slot: pfSlot, job: pfJob, hasDecodingPeers: hasDecodingNow)
                 } catch {
                     finishJob(slot: pfSlot, job: pfJob, error: error)
+                    recoverAfterCommandQueueFault(error)
                 }
             }
         }
@@ -217,6 +219,7 @@ extension FNGPUBatchScheduler {
             }
         } catch {
             finishJob(slot: 0, job: job, error: error)
+            recoverAfterCommandQueueFault(error)
         }
     }
 
@@ -264,6 +267,7 @@ extension FNGPUBatchScheduler {
             for s in validSlots {
                 if let job = coordinator.job(at: s) { finishJob(slot: s, job: job, error: error) }
             }
+            recoverAfterCommandQueueFault(error)
             return
         }
 
@@ -294,6 +298,7 @@ extension FNGPUBatchScheduler {
                 }
             } catch {
                 finishJob(slot: s, job: job, error: error)
+                recoverAfterCommandQueueFault(error)
             }
         }
     }
@@ -415,5 +420,19 @@ extension FNGPUBatchScheduler {
                 finishJob(slot: s, job: job)
             }
         }
+    }
+
+    private func recoverAfterCommandQueueFault(_ error: any Error) {
+        guard QWHal.isCommandQueuePoisonError(error) else { return }
+        for s in coordinator.activeSlotIndices() {
+            if let activeJob = coordinator.job(at: s) {
+                finishJob(slot: s, job: activeJob, error: error)
+            }
+        }
+        cleanupExtraSlotsBeforeSingleMode()
+        if !slotStates.isEmpty {
+            slotStates[0].highWaterPos = 0
+        }
+        engine.recoverFromCommandQueueFault(error)
     }
 }

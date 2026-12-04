@@ -413,12 +413,12 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
         let vocab = logitsOut.shape.elementCount
         let needFullLogits = writeLogits || driver.multimaxParams != nil || !selectGreedy
         if !needFullLogits, driver.mtpDraftHead == nil, case .q4g(let headW) = driver.headStorage,
-           !headW.view.isIncumbentContainer {
+           !headW.isIncumbentContainer {
             let nTG = (vocab + 31) / 32
             let keyBytes = nTG * 4
             let keysHi = QWTensorValue(region: partials, offset: 0, shape: QWTensorShape([nTG], .i32))
             let keysLo = QWTensorValue(region: partials, offset: keyBytes, shape: QWTensorShape([nTG], .i32))
-            try QWGemmAQ.encodeHeadArgmax(enc, hal: driver.hal, view: headW.view, x: postNorm,
+            try QWGemmAQ.encodeHeadArgmax(enc, hal: driver.hal, view: headW, x: postNorm,
                                           y: logitsOut, keysHi: keysHi, keysLo: keysLo, writeLogits: false)
             var nTG32 = UInt32(nTG)
             enc.memoryBarrier(scope: .buffers)
@@ -609,7 +609,9 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
         for sub in cbs where sub.status != .completed || sub.error != nil { driver.commandBufferErrors += 1 }
         if let coldFailure { throw QWEngineDriverError.state("ECHO cold event staging: \(coldFailure)") }
         for sub in cbs {
-            if let err = sub.error { throw QWEngineDriverError.state("ECHO draft GPU failure: \(err.localizedDescription)") }
+            if sub.error != nil || sub.status == .error {
+                throw driver.hal.annotatedCommandBufferError(sub, context: "QWEchoDraftEncoder")
+            }
             if sub.status != .completed {
                 throw QWEngineDriverError.state("ECHO draft GPU completion failed (status=\(sub.status.rawValue))")
             }

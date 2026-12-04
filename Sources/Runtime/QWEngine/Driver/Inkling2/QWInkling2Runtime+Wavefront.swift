@@ -64,6 +64,7 @@ extension QWInkling2Runtime {
             let res = try runGenerationLocked(request: job.request, onToken: job.onToken, onStopToken: nil)
             job.complete(.success(res))
         } catch {
+            recoverFromCommandQueueFaultIfNeeded(error)
             job.complete(.failure(error))
         }
     }
@@ -291,6 +292,7 @@ extension QWInkling2Runtime {
                         releaseSlot(slotIdx)
                     }
                 } catch {
+                    recoverFromCommandQueueFaultIfNeeded(error)
                     job.complete(.failure(error))
                     releaseSlot(slotIdx)
                 }
@@ -345,6 +347,7 @@ extension QWInkling2Runtime {
                             V: V, logitsPtr: logitsPtr, headTokPtr: headTokPtr
                         )
                     } catch {
+                        recoverFromCommandQueueFaultIfNeeded(error)
                         active[0].failedError = error
                         active[0].finished = true
                     }
@@ -368,6 +371,7 @@ extension QWInkling2Runtime {
                             )
                         }
                     } catch {
+                        recoverFromCommandQueueFaultIfNeeded(error)
                         for b in 0..<active.count {
                             active[b].failedError = error
                             active[b].finished = true

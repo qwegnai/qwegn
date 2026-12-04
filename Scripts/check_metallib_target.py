@@ -89,6 +89,14 @@ CRITICAL_KERNELS = (
     "qwg_mbsa_prefill_paged_mma_q4",
     "qwg_vis_flash_attn_f16",
     "qwg_gemv_shvq4_g32_dx_h16_t4",
+    "qwg_qsa_scores",
+    "qwg_qsa_scores_tiled",
+    "qwg_qsa_scores_mat",
+    "qwg_qsa_topk_radix",
+    "qwg_ple_vq2_gather",
+    "qwg_ple_fused_gate_norm",
+    "qwg_hc_norm_down_inject_aq8_g32_f32",
+    "qwg_hc_up_mix_h32_aq8_g32_f32",
 )
 # Per-kernel AGX M1-M4 ceilings: (max_temp_regs, max_spill_bytes, max_tgmem_bytes).
 CRITICAL_CODEGEN_CEILINGS: dict[str, tuple[int, int, int]] = {

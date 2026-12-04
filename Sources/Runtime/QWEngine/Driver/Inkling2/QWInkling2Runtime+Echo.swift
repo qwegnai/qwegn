@@ -27,33 +27,38 @@ extension QWInkling2Runtime {
         return try execLock.withLock {
             resetEphemeralEvalState()
             defer { resetEphemeralEvalState() }
-            let sampler = QWSampler(config: sampling)
-            let topK = max(0, min(20, topLogprobsCount))
-            let V = ink2.unpaddedVocabSize
-            let nEval = promptTokens.count - 1
-            var out: [QWTokenLogprob] = []
-            out.reserveCapacity(nEval)
-            let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
-            var pos = 0
-            while pos < nEval {
-                if shouldStop?() == true { break }
-                let end = min(nEval, pos + 16)
-                let chunk = Array(promptTokens[pos..<end])
-                try withGPUTurn {
-                    try forwardPass.forward(tokens: chunk, posOffset: pos, runHeadRows: chunk.count, updateState: true)
-                }
-                withExtendedLifetime(session.logitsF32Buf) {
-                    for row in 0..<chunk.count {
-                        let rowPtr = logitsPtr.advanced(by: row * V)
-                        let buf = UnsafeBufferPointer(start: rowPtr, count: V)
-                        out.append(sampler.computeTokenLogprob(
-                            logits: buf, chosenToken: promptTokens[pos + row + 1], topK: topK
-                        ))
+            do {
+                let sampler = QWSampler(config: sampling)
+                let topK = max(0, min(20, topLogprobsCount))
+                let V = ink2.unpaddedVocabSize
+                let nEval = promptTokens.count - 1
+                var out: [QWTokenLogprob] = []
+                out.reserveCapacity(nEval)
+                let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
+                var pos = 0
+                while pos < nEval {
+                    if shouldStop?() == true { break }
+                    let end = min(nEval, pos + 16)
+                    let chunk = Array(promptTokens[pos..<end])
+                    try withGPUTurn {
+                        try forwardPass.forward(tokens: chunk, posOffset: pos, runHeadRows: chunk.count, updateState: true)
                     }
+                    withExtendedLifetime(session.logitsF32Buf) {
+                        for row in 0..<chunk.count {
+                            let rowPtr = logitsPtr.advanced(by: row * V)
+                            let buf = UnsafeBufferPointer(start: rowPtr, count: V)
+                            out.append(sampler.computeTokenLogprob(
+                                logits: buf, chosenToken: promptTokens[pos + row + 1], topK: topK
+                            ))
+                        }
+                    }
+                    pos = end
                 }
-                pos = end
+                return out
+            } catch {
+                recoverFromCommandQueueFaultIfNeeded(error)
+                throw error
             }
-            return out
         }
     }
 
@@ -85,43 +90,47 @@ extension QWInkling2Runtime {
         return try execLock.withLock {
             resetEphemeralEvalState()
             defer { resetEphemeralEvalState() }
+            do {
+                let sortedPositions = Array(Set(positions)).sorted()
+                let maxChunk = max(1, session.maxChunk)
+                var capturedByPosition: [Int: QWDecisionSlotOutput] = [:]
+                capturedByPosition.reserveCapacity(sortedPositions.count)
+                var curPos = 0
 
-            let sortedPositions = Array(Set(positions)).sorted()
-            let maxChunk = max(1, session.maxChunk)
-            var capturedByPosition: [Int: QWDecisionSlotOutput] = [:]
-            capturedByPosition.reserveCapacity(sortedPositions.count)
-            var curPos = 0
-
-            for targetPos in sortedPositions {
-                while curPos <= targetPos {
-                    let remaining = (targetPos + 1) - curPos
-                    let chunkCount = min(maxChunk, remaining)
-                    let nextEnd = curPos + chunkCount
-                    let isTargetChunk = (nextEnd == targetPos + 1)
-                    let chunk = Array(tokens[curPos..<nextEnd])
-                    try withGPUTurn {
-                        try forwardPass.forward(
-                            tokens: chunk,
-                            posOffset: curPos,
-                            runHeadRows: isTargetChunk ? 1 : 0,
-                            greedyHead: false,
-                            updateState: true,
-                            visualSpans: visualSpans
+                for targetPos in sortedPositions {
+                    while curPos <= targetPos {
+                        let remaining = (targetPos + 1) - curPos
+                        let chunkCount = min(maxChunk, remaining)
+                        let nextEnd = curPos + chunkCount
+                        let isTargetChunk = (nextEnd == targetPos + 1)
+                        let chunk = Array(tokens[curPos..<nextEnd])
+                        try withGPUTurn {
+                            try forwardPass.forward(
+                                tokens: chunk,
+                                posOffset: curPos,
+                                runHeadRows: isTargetChunk ? 1 : 0,
+                                greedyHead: false,
+                                updateState: true,
+                                visualSpans: visualSpans
+                            )
+                        }
+                        curPos = nextEnd
+                    }
+                    let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
+                    let slotOut = withExtendedLifetime(session.logitsF32Buf) {
+                        QWTrunkRuntimeSupport.extractDecisionSlotOutput(
+                            logitsRow: logitsPtr,
+                            vocab: vocabCount,
+                            candidateTokenIds: candidateTokenIds
                         )
                     }
-                    curPos = nextEnd
+                    capturedByPosition[targetPos] = slotOut
                 }
-                let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
-                let slotOut = withExtendedLifetime(session.logitsF32Buf) {
-                    QWTrunkRuntimeSupport.extractDecisionSlotOutput(
-                        logitsRow: logitsPtr,
-                        vocab: vocabCount,
-                        candidateTokenIds: candidateTokenIds
-                    )
-                }
-                capturedByPosition[targetPos] = slotOut
+                return positions.map { capturedByPosition[$0] ?? QWDecisionSlotOutput() }
+            } catch {
+                recoverFromCommandQueueFaultIfNeeded(error)
+                throw error
             }
-            return positions.map { capturedByPosition[$0] ?? QWDecisionSlotOutput() }
         }
     }
 }

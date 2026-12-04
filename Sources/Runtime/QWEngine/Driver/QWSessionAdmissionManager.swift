@@ -17,7 +17,7 @@ final class QWSessionAdmissionManager: @unchecked Sendable {
 
     private let _commandBufferErrors = Atomic<Int>(0)
     private let recordedFailedCBsLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
-    private let failedCommitSessionsLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
+    private let failedCommitSessionsLock = OSAllocatedUnfairLock<[ObjectIdentifier: any Error]>(initialState: [:])
 
     var commandBufferErrors: Int {
         get { _commandBufferErrors.load(ordering: .acquiring) }
@@ -75,7 +75,12 @@ final class QWSessionAdmissionManager: @unchecked Sendable {
         recordCommandBufferError(for: cb)
         if let session {
             let oid = ObjectIdentifier(session)
-            failedCommitSessionsLock.withLock { _ = $0.insert(oid) }
+            let err: any Error = cb.error ?? NSError(
+                domain: MTLCommandBufferErrorDomain,
+                code: Int(MTLCommandBufferError.internal.rawValue),
+                userInfo: [NSLocalizedDescriptionKey: "async commit GPU failure (status=\(cb.status.rawValue))"]
+            )
+            failedCommitSessionsLock.withLock { $0[oid] = err }
         }
     }
 
@@ -84,11 +89,21 @@ final class QWSessionAdmissionManager: @unchecked Sendable {
         if let cb, cb.status != .completed {
             recordCommandBufferError(for: cb)
             session.stateFailed = true
+            if session.lastCommitError == nil {
+                session.lastCommitError = cb.error ?? NSError(
+                    domain: MTLCommandBufferErrorDomain,
+                    code: Int(MTLCommandBufferError.internal.rawValue),
+                    userInfo: [NSLocalizedDescriptionKey: "commit GPU failure (status=\(cb.status.rawValue))"]
+                )
+            }
         }
         let oid = ObjectIdentifier(session)
-        let asyncFailed = failedCommitSessionsLock.withLock { $0.remove(oid) != nil }
-        if asyncFailed {
+        let asyncErr = failedCommitSessionsLock.withLock { $0.removeValue(forKey: oid) }
+        if let asyncErr {
             session.stateFailed = true
+            if session.lastCommitError == nil {
+                session.lastCommitError = asyncErr
+            }
         }
         return session.stateFailed
     }

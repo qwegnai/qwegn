@@ -167,4 +167,30 @@ final class QWLoadSafetyHardeningTests: XCTestCase {
         let pack = try QWQuant.Pack(url: packURL, descriptor: .qwen38_27b)
         XCTAssertThrowsError(try QWCheckpointTensorLoader.span(pack, "raw_and_hq4"))
     }
+
+    func testSpanRejectsDeprecatedPlanarHQ8WithExplicitError() throws {
+        let hdrObj: [String: Any] = [
+            "provenance": [
+                "model_id": QWModelDescriptor.qwen38_27b.family.rawValue,
+                "geometry_digest": QWModelDescriptor.qwen38_27b.geometryDigestV3Hex,
+            ],
+            "tensors": [
+                "planar_hq8": ["shape": [64, 256], "hq8_off": 256, "hq8_s_off": 16640],
+            ],
+        ]
+        let hdrData = try JSONSerialization.data(withJSONObject: hdrObj)
+        var out = Data(QWQuant.magic.utf8)
+        out.append(contentsOf: withUnsafeBytes(of: UInt64(hdrData.count).littleEndian) {
+            (raw: UnsafeRawBufferPointer) in Array(raw)
+        })
+        out.append(Data(repeating: 0, count: 16896))
+        out.append(hdrData)
+        let packURL = dir.appendingPathComponent("planar_hq8.qwp")
+        try out.write(to: packURL)
+
+        let pack = try QWQuant.Pack(url: packURL, descriptor: .qwen38_27b)
+        XCTAssertThrowsError(try QWCheckpointTensorLoader.span(pack, "planar_hq8")) { error in
+            XCTAssertEqual(error as? QWCheckpointLoaderError, .unsupportedLegacyPlanarHQ8("planar_hq8"))
+        }
+    }
 }

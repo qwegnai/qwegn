@@ -193,30 +193,31 @@ extension QWHttpServer {
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()
                         )
-                        session.begin()
-                        sendEvent("message_start", [
-                            "type": "message_start",
-                            "message": [
-                                "id": msgId, "type": "message", "role": "assistant", "model": replyModel,
-                                "content": [Any](),
-                                "stop_reason": NSNull(), "stop_sequence": NSNull(),
-                                "usage": ["input_tokens": promptTokenBox.value, "output_tokens": 0],
-                            ] as [String: Any],
-                        ])
-                        sendEvent("ping", ["type": "ping"])
+                        session.armDeferredBegin {
+                            sendEvent("message_start", [
+                                "type": "message_start",
+                                "message": [
+                                    "id": msgId, "type": "message", "role": "assistant", "model": replyModel,
+                                    "content": [Any](),
+                                    "stop_reason": NSNull(), "stop_sequence": NSNull(),
+                                    "usage": ["input_tokens": promptTokenBox.value, "output_tokens": 0],
+                                ] as [String: Any],
+                            ])
+                            sendEvent("ping", ["type": "ping"])
+                        }
                     },
                     onPromptTokensComputed: { count in
                         promptTokenBox.set(count)
                     },
                     onToken: { piece in
-                        session.stopKeepaliveIfRunning()
+                        session.ensureStartedAndStopKeepalive()
                         for d in streamParser.feed(piece) { emitDelta(d) }
                     },
                     shouldStop: shouldStop
                 )
             } catch {
                 if shouldStop() { return }
-                if !session.isStarted {
+                if session.cancelPreStartIfUnstarted() {
                     sendAnthropicCaughtError(connection, error: error, trace: effectiveTrace)
                     return
                 }
@@ -230,6 +231,7 @@ extension QWHttpServer {
             }
 
             guard !shouldStop() else { return }
+            session.ensureStartedAndStopKeepalive()
             for d in streamParser.finish() { emitDelta(d) }
             closeCurrentBlockIfOpen()
 

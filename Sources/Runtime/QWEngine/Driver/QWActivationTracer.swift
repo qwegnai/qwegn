@@ -358,7 +358,7 @@ extension QWEngineDriver {
                     "[qwg-act] gpu_error step=\(step) phase=\(phase) pos=\(pos) "
                     + "stage=\(stage) status=\(cb.status.rawValue) err=\(String(describing: cb.error))"
                 )
-                throw QWEngineDriverError.state("trace flush GPU failure at \(stage): \(String(describing: cb.error))")
+                throw hal.annotatedCommandBufferError(cb, context: "trace flush GPU failure at \(stage)")
             }
             guard let nextPair = hal.beginUnretained() else {
                 throw QWEngineDriverError.state("trace cmdbuffer reopen failed at \(stage)")

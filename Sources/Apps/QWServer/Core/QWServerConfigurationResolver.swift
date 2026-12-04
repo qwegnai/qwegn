@@ -109,8 +109,8 @@ public enum QWServerConfigurationResolver {
                 sources["pack"] = "config-file"
                 return rawFileSettings.modelPackPath.expandingTildePath
             }
-            let discovered = QWServerSettings.scanModelsDirectory()
-            if let first = discovered.first(where: { !$0.packPath.isEmpty }) {
+            let discovered = QWServerSettings.scanModelsDirectory(in: rawFileSettings.resolvedModelsDirectoryURL.path)
+            if let first = discovered.first(where: { $0.supported && !$0.packPath.isEmpty }) {
                 sources["pack"] = "discovered (~/.qwg/models/\(first.name))"
                 return first.packPath
             }

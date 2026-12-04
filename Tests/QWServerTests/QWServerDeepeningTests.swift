@@ -136,11 +136,11 @@ final class QWServerDeepeningTests: XCTestCase {
             stopChecker: { cancelFlag.isCancelled }
         )
 
-        XCTAssertFalse(sseSession.isStarted)
         XCTAssertTrue(sseTransport.snapshotFrames().isEmpty, "Pre-stream failures before begin() must emit zero headers")
 
         sseSession.begin()
-        XCTAssertTrue(sseSession.isStarted)
+        XCTAssertEqual(sseTransport.snapshotFrames().count, 1, "begin() must emit HTTP 200 headers only once")
+        XCTAssertFalse(sseSession.cancelPreStartIfUnstarted(), "Started session must emit in-stream error, not HTTP JSON")
         sseSession.begin()
         XCTAssertEqual(sseTransport.snapshotFrames().count, 1, "begin() must emit HTTP 200 headers only once")
 
@@ -189,7 +189,7 @@ final class QWServerDeepeningTests: XCTestCase {
 
         session.begin()
         try await Task.sleep(nanoseconds: 65_000_000)
-        session.stopKeepaliveIfRunning()
+        session.ensureStartedAndStopKeepalive()
         let countAtStop = transport.snapshotFrames().count
         XCTAssertGreaterThan(countAtStop, 1, "Idle stream should emit at least one : keepalive comment")
         XCTAssertTrue(transport.combinedOutput.contains(": keepalive\n\n"))
@@ -217,9 +217,10 @@ final class QWServerDeepeningTests: XCTestCase {
         openAISession.begin()
         openAISession.finishWithOpenAIError(CompletionInvalidInputError("bad runtime"))
         let openAIWire = openAITransport.combinedOutput
+        XCTAssertTrue(openAIWire.contains("event: error\n"))
         XCTAssertTrue(openAIWire.contains("\"message\":\"bad runtime\""))
         XCTAssertTrue(openAIWire.contains("\"type\":\"server_error\""))
-        XCTAssertTrue(openAIWire.hasSuffix("data: [DONE]\n\n"))
+        XCTAssertFalse(openAIWire.contains("[DONE]"))
 
         let namedTransport = MockSSETransport()
         let namedSession = QWSSESession(
@@ -237,6 +238,65 @@ final class QWServerDeepeningTests: XCTestCase {
         let namedWire = namedTransport.combinedOutput
         XCTAssertTrue(namedWire.contains("event: response.failed\n"))
         XCTAssertFalse(namedWire.contains("[DONE]"))
+    }
+
+    func testSSESessionDeferredBeginKeepsPreTokenFailuresUnstartedAndSerializesPreamble() async throws {
+        let preErrorTransport = MockSSETransport()
+        let preErrorSession = QWSSESession(
+            format: .sse,
+            keepaliveIntervalNs: 200_000_000,
+            transport: preErrorTransport,
+            stopChecker: { false }
+        )
+        defer { preErrorSession.stopAll() }
+        preErrorSession.armDeferredBegin {
+            preErrorSession.sendSSEDataFrame(["role": "assistant"])
+        }
+        XCTAssertTrue(preErrorTransport.snapshotFrames().isEmpty)
+        XCTAssertTrue(preErrorSession.cancelPreStartIfUnstarted())
+        preErrorSession.ensureStartedAndStopKeepalive()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertTrue(preErrorTransport.snapshotFrames().isEmpty, "Cancelled pre-start session must never flush late keepalive/headers")
+
+        let tokenTransport = MockSSETransport()
+        let tokenSession = QWSSESession(
+            format: .sse,
+            keepaliveIntervalNs: 10_000_000,
+            transport: tokenTransport,
+            stopChecker: { false }
+        )
+        defer { tokenSession.stopAll() }
+        tokenSession.armDeferredBegin {
+            tokenSession.sendSSEDataFrame(["role": "assistant"])
+        }
+        tokenSession.ensureStartedAndStopKeepalive()
+        tokenSession.sendSSEDataFrame(["content": "hi"])
+        tokenSession.finish(doneMarker: true)
+        let wire = tokenTransport.combinedOutput
+        let hdrRange = try XCTUnwrap(wire.range(of: "HTTP/1.1 200 OK\r\n"))
+        let roleRange = try XCTUnwrap(wire.range(of: "\"role\":\"assistant\""))
+        let tokRange = try XCTUnwrap(wire.range(of: "\"content\":\"hi\""))
+        XCTAssertLessThan(hdrRange.lowerBound, roleRange.lowerBound)
+        XCTAssertLessThan(roleRange.lowerBound, tokRange.lowerBound)
+
+        let slowTransport = MockSSETransport()
+        let slowSession = QWSSESession(
+            format: .sse,
+            keepaliveIntervalNs: 10_000_000,
+            transport: slowTransport,
+            stopChecker: { false }
+        )
+        defer { slowSession.stopAll() }
+        slowSession.armDeferredBegin {
+            slowSession.sendSSEDataFrame(["role": "assistant"])
+        }
+        try await Task.sleep(nanoseconds: 55_000_000)
+        slowSession.ensureStartedAndStopKeepalive()
+        let slowWire = slowTransport.combinedOutput
+        XCTAssertFalse(slowSession.cancelPreStartIfUnstarted())
+        XCTAssertTrue(slowWire.contains(": keepalive\n\n"))
+        XCTAssertEqual(slowWire.components(separatedBy: "HTTP/1.1 200 OK\r\n").count - 1, 1)
+        XCTAssertEqual(slowWire.components(separatedBy: "\"role\":\"assistant\"").count - 1, 1)
     }
 
     func testChatPolicyResolverThinkingStreamConstraintAndSampling() throws {
