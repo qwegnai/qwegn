@@ -131,11 +131,10 @@ public enum QWGemmAQ {
         return "qwg_gemm_shvq4_g\(group)_nax_tg16_f32"
     }
 
-    public static func moeGateUpF32R1KernelName(bits: Int, group: Int, isSHVQ: Bool = false, hasSoftcap: Bool = false) -> String? {
+    public static func moeGateUpF32R1KernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {
         guard isSupported(bits: bits, group: group, isSHVQ: isSHVQ) else { return nil }
-        let suffix = hasSoftcap ? "_sc" : ""
-        return isSHVQ ? "qwg_moe_gateup_shvq\(bits)_g\(group)_f32_r1\(suffix)"
-            : "qwg_moe_gateup_aq\(bits)_g\(group)_f32_r1\(suffix)"
+        return isSHVQ ? "qwg_moe_gateup_shvq\(bits)_g\(group)_f32_r1"
+            : "qwg_moe_gateup_aq\(bits)_g\(group)_f32_r1"
     }
 
     public static func moeDownSharedCombineF32KernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {

@@ -1,0 +1,164 @@
+// QWHead+PipelineSpecs.swift — Operator-owned Metal pipeline requirements for QWHead.
+import Foundation
+import QWCore
+import QWGEMM
+import QWHAL
+
+public enum QWHeadPipelineKind: Sendable, Equatable {
+    case f16
+    case bf16(includeF16Fallback: Bool)
+    case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool)
+
+    public static func from(headStorage: QWHeadStorage, headAQ4: Bool) -> Self {
+        switch headStorage {
+        case .f16:
+            return .f16
+        case .bf16:
+            return .bf16(includeF16Fallback: false)
+        case .q4g(let hw):
+            return .q4g(
+                isIncumbent: hw.isIncumbentContainer,
+                isAQ4: headAQ4,
+                bits: hw.bits,
+                group: hw.groupSize,
+                isSHVQ: hw.isSHVQ
+            )
+        }
+    }
+}
+
+extension QWHead {
+    public static func requiredBatchedM16Specs(kind: QWHeadPipelineKind) -> [QWHalPipelineSpec] {
+        switch kind {
+        case .f16:
+            return [QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16")]
+        case .bf16(let includeF16Fallback):
+            var specs = [
+                QWHalPipelineSpec(name: "qwg_head_bf16_m16"),
+                QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m16"),
+            ]
+            if includeF16Fallback {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16"))
+            }
+            return specs
+        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ):
+            if !isSHVQ && bits == 4 && group == 32 {
+                return [QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: isAQ4)]
+            }
+            if let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                return [QWHalPipelineSpec(name: m16Name)]
+            }
+            return []
+        }
+    }
+
+    public static func requiredBatchedSpecs(
+        kind: QWHeadPipelineKind,
+        geometry: QWModelGeometry,
+        includeM16: Bool
+    ) -> [QWHalPipelineSpec] {
+        var specs: [QWHalPipelineSpec] = [QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin")]
+        if (geometry.finalLogitSoftcapping ?? 0) > 0 {
+            specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin_softcap"))
+        }
+        func appendF16() {
+            for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_m\(m)")) }
+            for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m\(m)")) }
+        }
+        switch kind {
+        case .f16:
+            appendF16()
+        case .bf16(let includeF16Fallback):
+            for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m\(m)")) }
+            for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)")) }
+            if includeF16Fallback { appendF16() }
+        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ):
+            if !isSHVQ && bits == 4 && group == 32 {
+                for m in 2...8 {
+                    specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: isAQ4))
+                    if m >= 4 {
+                        specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_rp_m\(m)", isAQ4: isAQ4))
+                    }
+                }
+                for m in 1...8 {
+                    specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: isAQ4))
+                }
+            } else {
+                if let name = QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                    if isSHVQ { specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true)) }
+                }
+                if let m4Name = QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: m4Name))
+                }
+                if isSHVQ && !includeM16,
+                   let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: true) {
+                    specs.append(QWHalPipelineSpec(name: m16Name))
+                }
+            }
+        }
+        if includeM16 {
+            specs.append(contentsOf: requiredBatchedM16Specs(kind: kind))
+        }
+        return specs
+    }
+
+    public static func requiredStandardSpecs(
+        kind: QWHeadPipelineKind,
+        geometry: QWModelGeometry,
+        includeM16: Bool,
+        includeVariational: Bool
+    ) -> [QWHalPipelineSpec] {
+        var specs: [QWHalPipelineSpec] = [
+            "qwg_head_gemv_split", "qwg_head_combine",
+            "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_head_argmax_fin",
+            "qwg_multimax_f32", "qwg_head_softcap_f32",
+            "qwg_head_argmax_batched_fin", "qwg_head_argmax_batched_fin_softcap",
+            "qwg_spec_collect_trunc", "qwg_spec_sample_trunc",
+            "qwg_spec_stats", "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve",
+        ].map { QWHalPipelineSpec(name: $0) }
+        if includeVariational {
+            specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_fin_variational"))
+        }
+        switch kind {
+        case .bf16:
+            specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m1"))
+        case .f16:
+            break
+        case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ):
+            specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax"))
+            if isAQ4 {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax", isAQ4: true))
+            }
+            if !isIncumbent {
+                if let name = QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                }
+                if let name = QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                    if isSHVQ { specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true)) }
+                }
+                if let name = QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                }
+                if let name = QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                }
+                if let name = QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                }
+                if let name = QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                }
+            }
+        }
+        specs.append(contentsOf: requiredBatchedSpecs(
+            kind: kind,
+            geometry: geometry,
+            includeM16: includeM16
+        ))
+        return specs
+    }
+}

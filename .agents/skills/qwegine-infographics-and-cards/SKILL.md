@@ -16,10 +16,12 @@ Follow these five steps whenever creating or updating benchmark/architecture SVG
 
 1. **Apply Evergreen Infographic Layout & Machine Card:**
    - Place the **Qwegn inference engine logo badge in the top-right corner** and include the exact **inference machine specification card** (`Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory · 585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+`).
-   - Present **current canonical model and engine performance only** inside `assets/qwegn_*.svg` and `~/.qwg/models/*/media/`; record `before -> after` deltas, legacy pack baselines, and speedup multipliers in `CHANGELOG.md` and `docs/tuning.md`.
+   - Present **current canonical model and engine performance only** inside `assets/qwegn_*.svg` and `~/.qwg/models/*/media/`; record `before -> after` deltas, legacy pack baselines, and speedup multipliers in `CHANGELOG.md` and `docs/tuning.md`. Hold prompt harness, KV mode, speculation setting, and filled-context measurement constant across every point on an X-axis scaling curve (never splice short-prompt admission probes onto filled-context curves).
+   - For whitepapers and architecture docs, cite only papers actually implemented in the engine, re-run numbers after architectural changes, and describe only the final architecture.
    - Never include internal host or operator paths (`/Users/...`, `/home/...`, `~/Developer/...`, or private harness directories) in `assets/*.svg`, `media/*.{svg,png}`, HTML dashboards, or model cards (`docs/open-source-standards.md` `S11`); cite public benchmark suite names (`EvalPlus`, `Inspect AI`, `lm-eval`, `Promptfoo`) instead, using `~/.qwg/models/<pack>` only in user-facing CLI examples.
 2. **Author CoreSVG 1.1–Compatible SVG Halos & Text:**
    - Render chart value halos as two stacked `<text>` elements (`fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round"` behind `fill="#..."`), never SVG2 `paint-order="stroke"`.
+   - Ban `<filter>` (`feDropShadow`) and `<clipPath>` wrappers around text-bearing `<g>` groups (causes offscreen bitmap rasterization blur on GitHub); author GitHub README/doc SVGs at `viewBox="0 0 960 H"` with `>= 13px` fonts, embed full-width `<img width="100%">` instead of 2-column Markdown tables, and avoid literal `|` inside backticks in Markdown table cells.
    - Keep bullet rows as plain single-spaced text (`• Label: value`) without `x="..."` overrides on nested `<tspan>` elements inside translated `<g>` groups.
    - Place multi-series chart legends on a dedicated row (`>= 12px` below the chart title) so legend swatches never collide with long headers.
 3. **Rasterize `2×` Retina PNG & Visually Inspect (`read_file`):**
@@ -47,3 +49,5 @@ Follow these five steps whenever creating or updating benchmark/architecture SVG
 | `qwg inspect` reports `"q4g"` on mixed-plane `.qwp` packs | Run `.venv-oracle/bin/python Scripts/quantize/audit_release.py --release <dir>` or read the QWP1 footer JSON directly. |
 | `hf repo create` rejected by newer `hf` CLI | Use plural `hf repos create <org>/<repo> --type model --public --exist-ok`. |
 | Internal path (`~/Developer/...`, `/Users/...`) appears in SVG, HTML, or HF card | Replace local runner paths with public benchmark names, re-rasterize `2×` PNGs, verify with the Step 3 `grep` check, and re-upload `media/` + `README.md`. |
+| Infographic renders blurry on GitHub | Strip `<filter>` / `<clipPath>` wrappers around text groups, target `960px` `viewBox` with `>= 13px` fonts, and replace 2-column Markdown image tables with full-width `<img>` blocks. |
+| Rightmost Markdown table column truncated or malformed | GFM parses `\|` inside inline backticks as column separators; avoid literal `<\|...\|>` tokens inside Markdown table cells (use `<memory_delta>` or escape pipes). |

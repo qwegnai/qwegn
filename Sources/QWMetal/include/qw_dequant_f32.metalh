@@ -99,11 +99,14 @@ METAL_FUNC void qwg_gemv_hq4_rows4_m2_f32(device const Block_HQ4_G32* blocks,
     acc1 = float4(0.0f);
     for (uint g = lane; g < nBlocks; g += LS) {
         const uint col = g << 5u;
-        const Block_HQ4_G32 b0 = r0[g], b1 = r1[g], b2 = r2[g], b3 = r3[g];
-        const float s0 = float(b0.scale), z0 = float(b0.bias);
-        const float s1 = float(b1.scale), z1 = float(b1.bias);
-        const float s2 = float(b2.scale), z2 = float(b2.bias);
-        const float s3 = float(b3.scale), z3 = float(b3.bias);
+        device const Block_HQ4_G32* b0 = r0 + g;
+        device const Block_HQ4_G32* b1 = r1 + g;
+        device const Block_HQ4_G32* b2 = r2 + g;
+        device const Block_HQ4_G32* b3 = r3 + g;
+        const float s0 = float(b0->scale), z0 = float(b0->bias);
+        const float s1 = float(b1->scale), z1 = float(b1->bias);
+        const float s2 = float(b2->scale), z2 = float(b2->bias);
+        const float s3 = float(b3->scale), z3 = float(b3->bias);
         #pragma unroll
         for (uint w = 0u; w < 4u; ++w) {
             device const float4* p0 = (device const float4*)(x0 + col + w * 8u);
@@ -111,16 +114,16 @@ METAL_FUNC void qwg_gemv_hq4_rows4_m2_f32(device const Block_HQ4_G32* blocks,
             const float4 xlo0 = p0[0], xhi0 = p0[1];
             const float4 xlo1 = p1[0], xhi1 = p1[1];
             float4 wLo, wHi;
-            qwg_unpack_hq4_word8_vec_f32(b0.qs[w], s0, z0, wLo, wHi);
+            qwg_unpack_hq4_word8_vec_f32(b0->qs[w], s0, z0, wLo, wHi);
             acc0.x += dot(wLo, xlo0) + dot(wHi, xhi0);
             acc1.x += dot(wLo, xlo1) + dot(wHi, xhi1);
-            qwg_unpack_hq4_word8_vec_f32(b1.qs[w], s1, z1, wLo, wHi);
+            qwg_unpack_hq4_word8_vec_f32(b1->qs[w], s1, z1, wLo, wHi);
             acc0.y += dot(wLo, xlo0) + dot(wHi, xhi0);
             acc1.y += dot(wLo, xlo1) + dot(wHi, xhi1);
-            qwg_unpack_hq4_word8_vec_f32(b2.qs[w], s2, z2, wLo, wHi);
+            qwg_unpack_hq4_word8_vec_f32(b2->qs[w], s2, z2, wLo, wHi);
             acc0.z += dot(wLo, xlo0) + dot(wHi, xhi0);
             acc1.z += dot(wLo, xlo1) + dot(wHi, xhi1);
-            qwg_unpack_hq4_word8_vec_f32(b3.qs[w], s3, z3, wLo, wHi);
+            qwg_unpack_hq4_word8_vec_f32(b3->qs[w], s3, z3, wLo, wHi);
             acc0.w += dot(wLo, xlo0) + dot(wHi, xhi0);
             acc1.w += dot(wLo, xlo1) + dot(wHi, xhi1);
         }
@@ -139,55 +142,42 @@ METAL_FUNC void qwg_gemv_hq4_rows4_m4_f32(device const Block_HQ4_G32* blocks,
                                           thread float4 (&acc)[4]) {
     const uint nBlocks = K >> 5u;
     device const Block_HQ4_G32* r0 = blocks + (size_t)row0 * nBlocks;
-    device const Block_HQ4_G32* r1 = (row0 + 1u < N) ? (r0 + nBlocks) : r0;
-    device const Block_HQ4_G32* r2 = (row0 + 2u < N) ? (r0 + 2u * nBlocks) : r0;
-    device const Block_HQ4_G32* r3 = (row0 + 3u < N) ? (r0 + 3u * nBlocks) : r0;
-    device const float* xm0 = x;
-    device const float* xm1 = x + K;
-    device const float* xm2 = x + 2u * K;
-    device const float* xm3 = x + (size_t)min(3u, M - 1u) * K;
     acc[0] = float4(0.0f);
     acc[1] = float4(0.0f);
     acc[2] = float4(0.0f);
     acc[3] = float4(0.0f);
     for (uint g = lane; g < nBlocks; g += LS) {
         const uint col = g << 5u;
-        const Block_HQ4_G32 b0 = r0[g], b1 = r1[g], b2 = r2[g], b3 = r3[g];
-        const float s0 = float(b0.scale), z0 = float(b0.bias);
-        const float s1 = float(b1.scale), z1 = float(b1.bias);
-        const float s2 = float(b2.scale), z2 = float(b2.bias);
-        const float s3 = float(b3.scale), z3 = float(b3.bias);
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            device const float4* p0 = (device const float4*)(xm0 + col + w * 8u);
-            device const float4* p1 = (device const float4*)(xm1 + col + w * 8u);
-            device const float4* p2 = (device const float4*)(xm2 + col + w * 8u);
-            device const float4* p3 = (device const float4*)(xm3 + col + w * 8u);
-            const float4 xlo0 = p0[0], xhi0 = p0[1];
-            const float4 xlo1 = p1[0], xhi1 = p1[1];
-            const float4 xlo2 = p2[0], xhi2 = p2[1];
-            const float4 xlo3 = p3[0], xhi3 = p3[1];
-            float4 wLo, wHi;
-            qwg_unpack_hq4_word8_vec_f32(b0.qs[w], s0, z0, wLo, wHi);
-            acc[0].x += dot(wLo, xlo0) + dot(wHi, xhi0);
-            acc[1].x += dot(wLo, xlo1) + dot(wHi, xhi1);
-            acc[2].x += dot(wLo, xlo2) + dot(wHi, xhi2);
-            acc[3].x += dot(wLo, xlo3) + dot(wHi, xhi3);
-            qwg_unpack_hq4_word8_vec_f32(b1.qs[w], s1, z1, wLo, wHi);
-            acc[0].y += dot(wLo, xlo0) + dot(wHi, xhi0);
-            acc[1].y += dot(wLo, xlo1) + dot(wHi, xhi1);
-            acc[2].y += dot(wLo, xlo2) + dot(wHi, xhi2);
-            acc[3].y += dot(wLo, xlo3) + dot(wHi, xhi3);
-            qwg_unpack_hq4_word8_vec_f32(b2.qs[w], s2, z2, wLo, wHi);
-            acc[0].z += dot(wLo, xlo0) + dot(wHi, xhi0);
-            acc[1].z += dot(wLo, xlo1) + dot(wHi, xhi1);
-            acc[2].z += dot(wLo, xlo2) + dot(wHi, xhi2);
-            acc[3].z += dot(wLo, xlo3) + dot(wHi, xhi3);
-            qwg_unpack_hq4_word8_vec_f32(b3.qs[w], s3, z3, wLo, wHi);
-            acc[0].w += dot(wLo, xlo0) + dot(wHi, xhi0);
-            acc[1].w += dot(wLo, xlo1) + dot(wHi, xhi1);
-            acc[2].w += dot(wLo, xlo2) + dot(wHi, xhi2);
-            acc[3].w += dot(wLo, xlo3) + dot(wHi, xhi3);
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 4u; ++r) {
+            device const Block_HQ4_G32* b = r0 + ((row0 + r < N) ? (size_t)r * nBlocks : 0u) + g;
+            const float s = float(b->scale), z = float(b->bias);
+            float4 rAcc = float4(0.0f);
+            #pragma clang loop unroll(disable)
+            for (uint w = 0u; w < 4u; ++w) {
+                float4 wLo, wHi;
+                qwg_unpack_hq4_word8_vec_f32(b->qs[w], s, z, wLo, wHi);
+                #pragma unroll
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < M) {
+                        device const float4* pm = (device const float4*)(x + (size_t)m * K + col + w * 8u);
+                        const float d = dot(wLo, pm[0]) + dot(wHi, pm[1]);
+                        if (m == 0u)      rAcc.x += d;
+                        else if (m == 1u) rAcc.y += d;
+                        else if (m == 2u) rAcc.z += d;
+                        else              rAcc.w += d;
+                    }
+                }
+            }
+            if (r == 0u) {
+                acc[0].x += rAcc.x; acc[1].x += rAcc.y; acc[2].x += rAcc.z; acc[3].x += rAcc.w;
+            } else if (r == 1u) {
+                acc[0].y += rAcc.x; acc[1].y += rAcc.y; acc[2].y += rAcc.z; acc[3].y += rAcc.w;
+            } else if (r == 2u) {
+                acc[0].z += rAcc.x; acc[1].z += rAcc.y; acc[2].z += rAcc.z; acc[3].z += rAcc.w;
+            } else {
+                acc[0].w += rAcc.x; acc[1].w += rAcc.y; acc[2].w += rAcc.z; acc[3].w += rAcc.w;
+            }
         }
     }
     #pragma unroll
@@ -197,57 +187,6 @@ METAL_FUNC void qwg_gemv_hq4_rows4_m4_f32(device const Block_HQ4_G32* blocks,
         acc[m] += simd_shuffle_down(acc[m], 4);
         acc[m] += simd_shuffle_down(acc[m], 2);
         acc[m] += simd_shuffle_down(acc[m], 1);
-    }
-}
-
-template <uint LS = 32u>
-METAL_FUNC void qwg_gemv_hq4_rows4_m8_f32(device const Block_HQ4_G32* blocks,
-                                          device const float* x,
-                                          uint M, uint row0, uint N, uint K, uint lane,
-                                          thread float4 (&acc)[8]) {
-    const uint nBlocks = K >> 5u;
-    device const Block_HQ4_G32* r0 = blocks + (size_t)row0 * nBlocks;
-    device const Block_HQ4_G32* rPtr[4] = {
-        r0,
-        (row0 + 1u < N) ? (r0 + nBlocks) : r0,
-        (row0 + 2u < N) ? (r0 + 2u * nBlocks) : r0,
-        (row0 + 3u < N) ? (r0 + 3u * nBlocks) : r0
-    };
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) acc[m] = float4(0.0f);
-    for (uint g = lane; g < nBlocks; g += LS) {
-        const uint col = g << 5u;
-        #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) {
-            const Block_HQ4_G32 b = rPtr[r][g];
-            const float s = float(b.scale), z = float(b.bias);
-            #pragma unroll
-            for (uint w = 0u; w < 4u; ++w) {
-                float4 wLo, wHi;
-                qwg_unpack_hq4_word8_vec_f32(b.qs[w], s, z, wLo, wHi);
-                #pragma unroll
-                for (uint m = 0u; m < 8u; ++m) {
-                    if (m < M) {
-                        device const float4* pm = (device const float4*)(x + size_t(m) * K + col + w * 8u);
-                        const float d = dot(wLo, pm[0]) + dot(wHi, pm[1]);
-                        if (r == 0u)      acc[m].x += d;
-                        else if (r == 1u) acc[m].y += d;
-                        else if (r == 2u) acc[m].z += d;
-                        else              acc[m].w += d;
-                    }
-                }
-            }
-        }
-    }
-    #pragma unroll
-    for (uint m = 0u; m < 8u; ++m) {
-        if (m < M) {
-            if (LS == 32u) acc[m] += simd_shuffle_down(acc[m], 16);
-            acc[m] += simd_shuffle_down(acc[m], 8);
-            acc[m] += simd_shuffle_down(acc[m], 4);
-            acc[m] += simd_shuffle_down(acc[m], 2);
-            acc[m] += simd_shuffle_down(acc[m], 1);
-        }
     }
 }
 

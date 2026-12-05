@@ -596,4 +596,8 @@ public final class QWKVCache: @unchecked Sendable {
             }
         }
     }
+
+    public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
+        ["qwg_kv_paged_write", "qwg_kv_paged_write_general"].map { QWHalPipelineSpec(name: $0) }
+    }
 }

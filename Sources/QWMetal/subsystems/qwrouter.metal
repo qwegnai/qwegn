@@ -273,11 +273,19 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
                                  uint lane [[thread_index_in_simdgroup]]) {
     // tgp.y = row (verify batches): each row is an independent T = 1 route on its own slices.
     const uint tg = tgp.x, row = tgp.y, tid = tpt.x;
-    threadgroup QWRUnionScratch unionSc;
+    threadgroup union {
+        QWRUnionScratch unionSc;
+        struct {
+            float sGroupP[1024];
+            uchar sGroupValid[1024];
+            float sGroupScore[64];
+            uchar sGroupHas[64];
+        } route;
+    } tgShared;
     if ((normTopK & 4u) != 0u) {
         // MoE-Spec (arXiv:2602.16052) union-aware budgeting across verify window (256-thread 1-TG):
         // E holds verify rows M (2..16), K holds topK (<= 16, M*K <= 256), IS holds expertBudget B.
-        qwg_router_union_prune_tg(idx0, wts0, E, K, IS, (normTopK & 1u) != 0u, tid, sgi, lane, unionSc);
+        qwg_router_union_prune_tg(idx0, wts0, E, K, IS, (normTopK & 1u) != 0u, tid, sgi, lane, tgShared.unionSc);
         return;
     }
     const bool splitFeature = (normTopK & 8u) != 0u;
@@ -322,10 +330,6 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
     threadgroup float sVal[2][16];
     threadgroup uint  sIdx[2][16];
     threadgroup float wsel[32];
-    threadgroup float sGroupP[1024];
-    threadgroup uchar sGroupValid[1024];
-    threadgroup float sGroupScore[64];
-    threadgroup uchar sGroupHas[64];
     threadgroup uint  sWinMask[2];
 
     const uint JN = min((E + 31u) >> 5u, 16u);
@@ -379,8 +383,8 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
         p[1] = cand[1] ? (ex1 / total) : -1e30f;
     }
     if (nGroup > 1u && topkGroup > 0u && topkGroup < nGroup && nGroup <= 64u && (E % nGroup) == 0u) {
-        if (valid[0]) { sGroupP[e[0]] = p[0]; sGroupValid[e[0]] = cand[0] ? 1u : 0u; }
-        if (valid[1]) { sGroupP[e[1]] = p[1]; sGroupValid[e[1]] = cand[1] ? 1u : 0u; }
+        if (valid[0]) { tgShared.route.sGroupP[e[0]] = p[0]; tgShared.route.sGroupValid[e[0]] = cand[0] ? 1u : 0u; }
+        if (valid[1]) { tgShared.route.sGroupP[e[1]] = p[1]; tgShared.route.sGroupValid[e[1]] = cand[1] ? 1u : 0u; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint epg = E / nGroup;
         for (uint g = sgi; g < nGroup; g += 16u) {
@@ -390,8 +394,8 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
             bool has1 = false, has2 = false;
             for (uint k = lane; k < epg; k += 32u) {
                 const uint id = gBase + k;
-                if (sGroupValid[id] != 0u) {
-                    const float v = sGroupP[id];
+                if (tgShared.route.sGroupValid[id] != 0u) {
+                    const float v = tgShared.route.sGroupP[id];
                     if (!has1 || v > m1) {
                         if (has1) { m2 = m1; has2 = true; }
                         m1 = v; i1 = id; has1 = true;
@@ -415,7 +419,7 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
                     score = gMax1;
                 }
             }
-            if (lane == 0u) { sGroupScore[g] = score; sGroupHas[g] = any1 ? 1u : 0u; }
+            if (lane == 0u) { tgShared.route.sGroupScore[g] = score; tgShared.route.sGroupHas[g] = any1 ? 1u : 0u; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgi == 0u) {
@@ -427,8 +431,8 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
                 bool bhas = false;
                 for (uint pass = 0u; pass < 2u; ++pass) {
                     const uint g = lane + 32u * pass;
-                    if (g < nGroup && !gTaken[pass] && sGroupHas[g] != 0u) {
-                        const float v = sGroupScore[g];
+                    if (g < nGroup && !gTaken[pass] && tgShared.route.sGroupHas[g] != 0u) {
+                        const float v = tgShared.route.sGroupScore[g];
                         if (!bhas || v > bv) { bv = v; bi = g; bhas = true; }
                     }
                 }

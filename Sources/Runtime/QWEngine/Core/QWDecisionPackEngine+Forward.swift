@@ -572,7 +572,7 @@ extension QWDecisionPackEngine {
                 m: rows, inDtype: .f16, outDtype: .f32
             )
         case .quant(let view):
-            if hal.caps.supportsSimdgroupMMA && (view.n % 64 == 0 || !view.isIncumbentContainer) && view.k % 64 == 0 {
+            if hal.caps.supportsSimdgroupMMA && view.k % 64 == 0 {
                 let yTmp16 = y32.slice(byteOffset: 0, count: rows * view.n, dtype: .f16)
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16, y16: yTmp16, y32: y32, rows: rows)
             } else {
@@ -600,7 +600,7 @@ extension QWDecisionPackEngine {
                 m: rows, inDtype: .f16, outDtype: .f16
             )
         case .quant(let view):
-            if hal.caps.supportsSimdgroupMMA && (view.n % 64 == 0 || !view.isIncumbentContainer) && view.k % 64 == 0 {
+            if hal.caps.supportsSimdgroupMMA && view.k % 64 == 0 {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16, y16: y16, y32: y16, rows: rows)
             } else {
                 let y32 = scratch32.slice(byteOffset: 0, count: rows * view.n, dtype: .f32)

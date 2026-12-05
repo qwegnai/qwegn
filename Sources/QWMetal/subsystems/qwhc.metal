@@ -132,8 +132,8 @@ kernel void qwg_hc_mix_h32(device const float*  gate       [[buffer(0)]],
 }
 
 // Fused H_32(hcLow) + hc.up HQ4 [hc*hidden, R] + sigmoid + 4-stream hc_mix + H_32(mixed -> rotMixed).
-// Dispatch: (hidden / 32, T, 1) threadgroups of 256 threads; R <= 512 and R % 32 == 0.
-// Each 32-lane simdgroup splits into two 16-lane half-simdgroups to process stream pairs (0,1) and (2,3) concurrently.
+// Dispatch: (hidden / 32, T or 1, 1) threadgroups of 256 threads; R <= 512 and R % 32 == 0.
+// Bits 8..15 of hc optionally pack multi-row M in 1..4 (grid.y = 1) to share weight reads across batch tokens.
 kernel void qwg_hc_up_mix_h32_q4g_f32(device const Block_HQ4_G32* upBlocks [[buffer(0)]],
                                       device const float*         hcLow    [[buffer(1)]],
                                       device const float*         xn       [[buffer(2)]],
@@ -145,72 +145,72 @@ kernel void qwg_hc_up_mix_h32_q4g_f32(device const Block_HQ4_G32* upBlocks [[buf
                                       uint2 tg   [[threadgroup_position_in_grid]],
                                       uint  sg   [[simdgroup_index_in_threadgroup]],
                                       uint  lane [[thread_index_in_simdgroup]]) {
-    threadgroup float sRot[512];
-    threadgroup float sMix[32];
+    threadgroup float sRot[4 * 512];
+    threadgroup float sMix[4 * 32];
     const uint b = tg.x;
-    const uint realHC = hc & 0xFFu;
+    const uint realHC = hc & 0xFFu, packedM = (hc >> 8u) & 0xFFu;
     if (R > 512u || (R & 31u) != 0u || realHC == 0u) return;
+    const uint M = (packedM > 0u) ? min(packedM, 4u) : 1u;
+    const uint tBase = (packedM > 0u) ? 0u : tg.y;
     const uint nBlocks = R >> 5u;
     const uint halfId = lane >> 4u;
     const uint g = lane & 15u;
     const uint h0 = b * 32u + sg * 4u;
-    const uint t = tg.y;
-    for (uint jb = sg; jb < nBlocks; jb += 8u) {
-        float v = hcLow[(size_t)t * R + jb * 32u + lane];
-        v = qwg_fwht32_lane_f32(v, lane);
-        sRot[jb * 32u + lane] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 lo[4], hi[4];
-    if (g < nBlocks) {
-        threadgroup const float* xg = sRot + (g << 5u);
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            threadgroup const float4* p4 = (threadgroup const float4*)(xg + w * 8u);
-            lo[w] = p4[0];
-            hi[w] = p4[1];
+    for (uint m = 0u; m < M; ++m) {
+        for (uint jb = sg; jb < nBlocks; jb += 8u) {
+            const float v = hcLow[(size_t)(tBase + m) * R + jb * 32u + lane];
+            sRot[m * 512u + jb * 32u + lane] = qwg_fwht32_lane_f32(v, lane);
         }
     }
-    float4 prodEven = float4(0.0f);
-    float4 prodOdd = float4(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 prod[4];
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) prod[m] = float4(0.0f);
     #pragma unroll
     for (uint p = 0u; p < 2u; ++p) {
         const uint c = halfId * 2u + p;
-        float4 u = float4(0.0f);
-        if (g < nBlocks && c < realHC) {
-            const size_t rowBase = (size_t)(c * hidden + h0) * nBlocks + g;
-            u.x = qwg_dot_hq4_block_f32_reg(upBlocks[rowBase], lo, hi);
-            u.y = qwg_dot_hq4_block_f32_reg(upBlocks[rowBase + nBlocks], lo, hi);
-            u.z = qwg_dot_hq4_block_f32_reg(upBlocks[rowBase + 2u * nBlocks], lo, hi);
-            u.w = qwg_dot_hq4_block_f32_reg(upBlocks[rowBase + 3u * nBlocks], lo, hi);
-        }
-        u += simd_shuffle_down(u, 8);
-        u += simd_shuffle_down(u, 4);
-        u += simd_shuffle_down(u, 2);
-        u += simd_shuffle_down(u, 1);
-        if (g == 0u && c < realHC) {
-            const float4 gate = 1.0f / (1.0f + exp(-u));
-            const float4 xnc = *(device const float4*)(xn + ((size_t)t * realHC + c) * hidden + h0);
-            if (p == 0u) prodEven = gate * xnc;
-            else prodOdd = gate * xnc;
+        #pragma unroll
+        for (uint rr = 0u; rr < 4u; ++rr) {
+            float u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (g < nBlocks && c < realHC) {
+                const Block_HQ4_G32 blk = upBlocks[(size_t)(c * hidden + h0 + rr) * nBlocks + g];
+                const float sc = float(blk.scale), bs = float(blk.bias);
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    float4 wLo, wHi;
+                    qwg_unpack_hq4_word8_vec_f32(blk.qs[w], sc, bs, wLo, wHi);
+                    for (uint m = 0u; m < M; ++m) {
+                        threadgroup const float4* p4 = (threadgroup const float4*)(sRot + m * 512u + (g << 5u) + w * 8u);
+                        u[m] += dot(wLo, p4[0]) + dot(wHi, p4[1]);
+                    }
+                }
+            }
+            for (uint m = 0u; m < M; ++m) {
+                u[m] += simd_shuffle_down(u[m], 8);
+                u[m] += simd_shuffle_down(u[m], 4);
+                u[m] += simd_shuffle_down(u[m], 2);
+                u[m] += simd_shuffle_down(u[m], 1);
+                if (g == 0u && c < realHC) {
+                    const float gate = 1.0f / (1.0f + exp(-u[m]));
+                    prod[m][rr] += gate * xn[((size_t)(tBase + m) * realHC + c) * hidden + h0 + rr];
+                }
+            }
         }
     }
-    const float4 p2 = simd_shuffle_down(prodEven, 16);
-    const float4 p3 = simd_shuffle_down(prodOdd, 16);
-    if (lane == 0u) {
-        const float4 acc = ((prodEven + prodOdd) + p2) + p3;
-        const float4 mv = acc / float(realHC);
-        *(device float4*)(mixed + (size_t)t * hidden + h0) = mv;
-        sMix[sg * 4u + 0u] = mv.x;
-        sMix[sg * 4u + 1u] = mv.y;
-        sMix[sg * 4u + 2u] = mv.z;
-        sMix[sg * 4u + 3u] = mv.w;
+    for (uint m = 0u; m < M; ++m) {
+        const float4 p2 = simd_shuffle_down(prod[m], 16);
+        if (lane == 0u) {
+            const float4 mv = (prod[m] + p2) / float(realHC);
+            *(device float4*)(mixed + (size_t)(tBase + m) * hidden + h0) = mv;
+            sMix[m * 32u + sg * 4u + 0u] = mv.x;
+            sMix[m * 32u + sg * 4u + 1u] = mv.y;
+            sMix[m * 32u + sg * 4u + 2u] = mv.z;
+            sMix[m * 32u + sg * 4u + 3u] = mv.w;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float v = sMix[lane];
-        v = qwg_fwht32_lane_f32(v, lane);
-        rotMixed[(size_t)t * hidden + b * 32u + lane] = v;
+    if (sg < M) {
+        rotMixed[(size_t)(tBase + sg) * hidden + b * 32u + lane] = qwg_fwht32_lane_f32(sMix[sg * 32u + lane], lane);
     }
 }
 

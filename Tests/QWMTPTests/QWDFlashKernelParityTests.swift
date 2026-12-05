@@ -599,7 +599,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
         var policy = QWDFlashAdaptivePolicy(isSparseMoE: true)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
         policy.observeRound(draftCount: 3, accepted: 1, roundMs: 31.0)
-        XCTAssertTrue([2, 3, 5, 7].contains(policy.selectDraftCount(maxDrafts: 7)))
+        XCTAssertTrue([1, 2, 3, 5, 7].contains(policy.selectDraftCount(maxDrafts: 7)))
         XCTAssertEqual(QWDFlashDrafter.siluThreadgroups(i: 7680), 8)
         XCTAssertEqual(QWDFlashDrafter.rowPairedMinimumRows, 4)
     }

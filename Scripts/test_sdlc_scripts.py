@@ -284,6 +284,21 @@ class CICacheAndDAGResilienceTests(unittest.TestCase):
             self.assertEqual(len(errs), 1)
             self.assertIn("S11 internal host/operator path forbidden", errs[0])
 
+    def test_s12_public_svgs_reject_filter_and_paint_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            (assets / "qwegn_ok.svg").write_text(
+                '<svg viewBox="0 0 960 200"><text fill="#fff">OK</text></svg>\n', encoding="utf-8"
+            )
+            self.assertEqual(lint_style.check_public_surfaces((str(assets),)), [])
+            (assets / "qwegn_bad.svg").write_text(
+                '<svg><filter id="s"/><text paint-order="stroke">Bad</text></svg>\n', encoding="utf-8"
+            )
+            errs = lint_style.check_public_surfaces((str(assets),))
+            self.assertEqual(len(errs), 1)
+            self.assertIn("S12", errs[0])
+
 
 class MetalGateTests(unittest.TestCase):
     def test_lint_metal_dispatches_safe_and_unsafe_patterns(self) -> None:

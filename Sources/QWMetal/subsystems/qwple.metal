@@ -260,3 +260,59 @@ kernel void qwg_ple_vq4_gather(device const uchar* ngramFile          [[buffer(0
         outBase[outIdx + 3ul] = val.w;
     }
 }
+
+struct QWPLEHashParams {
+    long eosToken;
+    long prefix[4];
+    uint numTargets;
+    uint rows;
+    uint ngram;
+    uint headsPerNgram;
+    uint prefixLen;
+    uint _pad;
+};
+
+// On-device n-gram PLE row-ID hashing matching FNNgramEmbedding.writeTokenRowIds bit-for-bit.
+kernel void qwg_ple_ngram_row_ids(device const int*   tokens      [[buffer(0)]],
+                                  device const long*  multipliers [[buffer(1)]],
+                                  device const uint*  headSizes   [[buffer(2)]],
+                                  device const uint*  headOffsets [[buffer(3)]],
+                                  device uint*        rowIds      [[buffer(4)]],
+                                  constant QWPLEHashParams& p     [[buffer(5)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    const uint hc = (p.ngram - 1u) * p.headsPerNgram;
+    const uint total = p.numTargets * p.rows * hc;
+    if (gid >= total) return;
+    const uint targetStride = p.rows * hc;
+    const uint pIdx = gid / targetStride;
+    const uint rem = gid - pIdx * targetStride;
+    const uint t = rem / hc;
+    const uint head = rem - t * hc;
+    const uint n = 2u + head / p.headsPerNgram;
+    const uint mBase = pIdx * p.ngram;
+    ulong acc = ulong(long(tokens[t])) * ulong(multipliers[mBase]);
+    bool hitEos = false;
+    for (uint s = 1u; s < n; ++s) {
+        long v;
+        if (!hitEos) {
+            long raw;
+            if (t >= s) {
+                raw = long(tokens[t - s]);
+            } else {
+                const uint pSlot = s - t - 1u;
+                raw = (pSlot < p.prefixLen) ? p.prefix[pSlot] : p.eosToken;
+            }
+            if (raw == p.eosToken) { hitEos = true; v = p.eosToken; }
+            else { v = raw; }
+        } else {
+            v = p.eosToken;
+        }
+        acc ^= ulong(v) * ulong(multipliers[mBase + s]);
+    }
+    const long mixed = long(acc);
+    const uint hIdx = pIdx * hc + head;
+    const long size = long(headSizes[hIdx]);
+    long residue = mixed % size;
+    if (residue < 0l) residue += size;
+    rowIds[gid] = uint(residue + long(headOffsets[hIdx]));
+}

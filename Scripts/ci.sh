@@ -1,11 +1,26 @@
 #!/usr/bin/env bash
-# CI: build + codegen freshness + test + CLI smoke. Perf benches run separately
+# CI: build + lint + test + CLI smoke. Perf benches run separately
 # (BENCH_PROTOCOL.md: one authoritative bench at a time, no co-runners).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CI_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qwegine_ci.XXXXXX")"
 trap 'rm -rf "$CI_TMP_DIR"' EXIT
-echo "== build"
+
+run_gate() {
+  local name="$1"
+  shift
+  local log="$CI_TMP_DIR/${name}.log"
+  if ! "$@" > "$log" 2>&1; then
+    echo "FAIL: $name"
+    cat "$log"
+    return 1
+  fi
+}
+
+echo "== build (swift + metallib)"
+./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 &
+METALLIB_PID=$!
+
 set +e
 swift build > "$CI_TMP_DIR/build.log" 2>&1
 bstatus=$?
@@ -13,105 +28,128 @@ set -e
 if [ "$bstatus" -ne 0 ]; then
   echo "FAIL: swift build exit $bstatus"
   cat "$CI_TMP_DIR/build.log"
+  wait "$METALLIB_PID" || true
   exit "$bstatus"
 fi
 tail -3 "$CI_TMP_DIR/build.log"
-echo "== style gate (Swift + Metal + Python)"
-python3 Scripts/lint_style.py Sources Tests Scripts || { echo "FAIL: style gate"; exit 1; }
-echo "== skill hygiene & SDLC script gates"
-python3 Scripts/lint_skills.py || { echo "FAIL: skill hygiene gate"; exit 1; }
-python3 Scripts/test_sdlc_scripts.py || { echo "FAIL: SDLC script tests"; exit 1; }
-echo "== kernel reachability (metallib vs dispatch sites)"
-python3 Scripts/test_kernel_inventory.py || { echo "FAIL: kernel inventory tests"; exit 1; }
-./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 || { cat "$CI_TMP_DIR/metallib.log"; echo "FAIL: metallib build"; exit 1; }
-python3 Scripts/check_metallib_target.py || { echo "FAIL: metallib target gate"; exit 1; }
-python3 Scripts/lint_metal_dispatches.py || { echo "FAIL: metal dispatch gate"; exit 1; }
-python3 Scripts/lint_kernels.py || { echo "FAIL: kernel reachability gate"; exit 1; }
-python3 Scripts/check_basis.py || { echo "FAIL: basis gate"; exit 1; }
-python3 Scripts/lint_metal_constant_luts.py || { echo "FAIL: metal constant LUT gate"; exit 1; }
-echo "== geometry defaults, capability seams & package DAG gates"
-python3 Scripts/lint_geometry_defaults.py Sources || { echo "FAIL: geometry-default gate"; exit 1; }
-python3 Scripts/lint_capability_seams.py || { echo "FAIL: capability-seam gate"; exit 1; }
-python3 Scripts/lint_package_dag.py || { echo "FAIL: package DAG gate"; exit 1; }
-python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict || { echo "FAIL: dead-code gate"; exit 1; }
-echo "== paired performance harness tests (no model or GPU)"
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  echo "skipping paired performance harness tests on GitHub Actions CI"
-else
-  python3 -m unittest discover -s Scripts -p 'test_paired*perf.py' || { echo "FAIL: paired performance harness"; exit 1; }
+
+if ! wait "$METALLIB_PID"; then
+  echo "FAIL: metallib build"
+  cat "$CI_TMP_DIR/metallib.log"
+  exit 1
 fi
-echo "== test"
-# THE EXIT-CODE LAW (C22): `swift test | tail` leaks TAIL's exit code (0)
-# through pipefail when the upstream swift exits nonzero via SIGPIPE-style
-# early close — a red suite could pass CI. Capture exit status explicitly.
+
+echo "== lint & static gates (parallel)"
+lint_pids=()
+lint_names=()
+launch_lint() {
+  local name="$1"
+  shift
+  run_gate "$name" "$@" &
+  lint_pids+=($!)
+  lint_names+=("$name")
+}
+
+launch_lint style python3 Scripts/lint_style.py Sources Tests Scripts
+launch_lint skills python3 Scripts/lint_skills.py
+launch_lint sdlc python3 Scripts/test_sdlc_scripts.py
+launch_lint kernel_inv python3 Scripts/test_kernel_inventory.py
+launch_lint metallib_target python3 Scripts/check_metallib_target.py
+launch_lint metal_dispatches python3 Scripts/lint_metal_dispatches.py
+launch_lint kernel_reach python3 Scripts/lint_kernels.py
+launch_lint basis python3 Scripts/check_basis.py
+launch_lint constant_luts python3 Scripts/lint_metal_constant_luts.py
+launch_lint geometry_defaults python3 Scripts/lint_geometry_defaults.py Sources
+launch_lint capability_seams python3 Scripts/lint_capability_seams.py
+launch_lint package_dag python3 Scripts/lint_package_dag.py
+launch_lint dead_code python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict
+if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+  launch_lint paired_perf python3 -m unittest discover -s Scripts -p 'test_paired*perf.py'
+fi
+
+lint_failed=0
+for i in "${!lint_pids[@]}"; do
+  if ! wait "${lint_pids[$i]}"; then
+    lint_failed=1
+  fi
+done
+if [ "$lint_failed" -ne 0 ]; then
+  exit 1
+fi
+
+echo "== test (parallel host/CPU/UI suites)"
 set +e
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  echo "running host/CLI/server/quant/token/UI suites on GitHub Actions (skipping bare-metal Metal & golden suites)"
-  swift test --no-parallel \
-    --filter QWCoreTests \
-    --filter QWQuantTests \
-    --filter QWTokenTests \
-    --filter QWDecisionTests \
-    --filter QWCliTests \
-    --filter QWServerTests \
-    --filter QWMenuBarTests \
-    > "$CI_TMP_DIR/test.log" 2>&1
-  tstatus=$?
-else
-  swift test --no-parallel > "$CI_TMP_DIR/test.log" 2>&1
-  tstatus=$?
-fi
+swift test --parallel \
+  --filter QWCoreTests \
+  --filter QWQuantTests \
+  --filter QWTokenTests \
+  --filter QWDecisionTests \
+  --filter QWCliTests \
+  --filter QWServerTests \
+  --filter QWMenuBarTests \
+  > "$CI_TMP_DIR/test_parallel.log" 2>&1
+tstatus=$?
 set -e
 if [ "$tstatus" -ne 0 ]; then
-  echo "FAIL: swift test exit $tstatus"
-  cat "$CI_TMP_DIR/test.log"
+  echo "FAIL: swift test (parallel) exit $tstatus"
+  cat "$CI_TMP_DIR/test_parallel.log"
   exit "$tstatus"
 fi
-tail -5 "$CI_TMP_DIR/test.log"
+tail -5 "$CI_TMP_DIR/test_parallel.log"
+
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  echo "skipping bare-metal Metal & golden suites on GitHub Actions CI"
+else
+  echo "== test (serial GPU/Metal suites)"
+  set +e
+  swift test --no-parallel \
+    --filter QWAllocTests \
+    --filter QWAttnTests \
+    --filter QWEngineTests \
+    --filter QWFlashNextMetalTests \
+    --filter QWFlashNextTests \
+    --filter QWGDNTests \
+    --filter QWGEMMTests \
+    --filter QWHALTests \
+    --filter QWHeadTests \
+    --filter QWKVTests \
+    --filter QWLoadTests \
+    --filter QWMLPTests \
+    --filter QWMMTests \
+    --filter QWMTPTests \
+    --filter QWNormTests \
+    --filter QWRopeTests \
+    --filter QWStateTests \
+    > "$CI_TMP_DIR/test_serial.log" 2>&1
+  tstatus=$?
+  set -e
+  if [ "$tstatus" -ne 0 ]; then
+    echo "FAIL: swift test (serial GPU) exit $tstatus"
+    cat "$CI_TMP_DIR/test_serial.log"
+    exit "$tstatus"
+  fi
+  tail -5 "$CI_TMP_DIR/test_serial.log"
+fi
+
 echo "== cli smoke"
-# THE SMOKE LAW (C22): exercise a REAL verb on the fixture pack — a bare
-# `qwg` root exits 64 by ArgumentParser contract (no default subcommand),
-# so the old skeleton-print smoke is meaningless.
 ./.build/debug/qwg inspect Tests/QWQuantTests/fixtures/selfpack.qwp | grep -q '"geometryGuard" : "ok"' || { echo "FAIL: inspect smoke"; exit 1; }
 ./.build/debug/qwg inspect Tests/QWQuantTests/fixtures/selfpack.qwp --dequant w_test --out "$CI_TMP_DIR/ci_dq.npy" | grep -q wrote || { echo "FAIL: dequant smoke"; exit 1; }
-echo "== phase 2: the bench's winner map"
-# The bench must produce a winner map the ENGINE can read. The map's schema
-# is checked against the engine's constant AND against the pin, so a schema
-# change that moves only one of them goes red. The bench runs in RELEASE:
-# the debug build takes minutes, the release build takes 11.7 s.
-set +e
-swift build -c release --product qwg-bench-kernels > "$CI_TMP_DIR/bench_build.log" 2>&1
-bbstatus=$?
-set -e
-if [ "$bbstatus" -ne 0 ]; then
-  echo "FAIL: swift build qwg-bench-kernels exit $bbstatus"
-  cat "$CI_TMP_DIR/bench_build.log"
-  exit "$bbstatus"
-fi
-tail -1 "$CI_TMP_DIR/bench_build.log"
-python3 Scripts/check_swifterror_abi.py ./.build/release/qwg-bench-kernels || { echo "FAIL: swifterror ABI gate"; exit 1; }
-set +e
-swift build -c release --product qwg > "$CI_TMP_DIR/qwg_release.log" 2>&1
-qbstatus=$?
-set -e
-if [ "$qbstatus" -ne 0 ]; then
-  echo "FAIL: swift build qwg release exit $qbstatus"
-  cat "$CI_TMP_DIR/qwg_release.log"
-  exit "$qbstatus"
-fi
-tail -1 "$CI_TMP_DIR/qwg_release.log"
-python3 Scripts/check_swifterror_abi.py ./.build/release/qwg || { echo "FAIL: swifterror ABI gate (qwg)"; exit 1; }
-set +e
-swift build -c release --product qwg-menu > "$CI_TMP_DIR/qwg_menu_release.log" 2>&1
-mbstatus=$?
-set -e
-if [ "$mbstatus" -ne 0 ]; then
-  echo "FAIL: swift build qwg-menu release exit $mbstatus"
-  cat "$CI_TMP_DIR/qwg_menu_release.log"
-  exit "$mbstatus"
-fi
-tail -1 "$CI_TMP_DIR/qwg_menu_release.log"
-python3 Scripts/check_swifterror_abi.py ./.build/release/qwg-menu || { echo "FAIL: swifterror ABI gate (qwg-menu)"; exit 1; }
+
+echo "== phase 2: release builds & ABI gates"
+for prod in qwg-bench-kernels qwg qwg-menu; do
+  set +e
+  swift build -c release --product "$prod" > "$CI_TMP_DIR/${prod}_release.log" 2>&1
+  bstatus=$?
+  set -e
+  if [ "$bstatus" -ne 0 ]; then
+    echo "FAIL: swift build $prod release exit $bstatus"
+    cat "$CI_TMP_DIR/${prod}_release.log"
+    exit "$bstatus"
+  fi
+  tail -1 "$CI_TMP_DIR/${prod}_release.log"
+  python3 Scripts/check_swifterror_abi.py "./.build/release/$prod" || { echo "FAIL: swifterror ABI gate ($prod)"; exit 1; }
+done
+
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   echo "skipping qwg-bench-kernels execution on GitHub Actions paravirtual GPU"
 else

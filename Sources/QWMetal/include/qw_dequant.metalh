@@ -25,6 +25,24 @@ constant bool QW_FC_AQ_SINGLE_ROW [[function_constant(238)]];
 constant bool QW_AQ_SINGLE_ROW = is_function_constant_defined(QW_FC_AQ_SINGLE_ROW) ? QW_FC_AQ_SINGLE_ROW : false;
 #endif
 
+#ifndef QW_FC_LOW_GPR_DEFINED
+#define QW_FC_LOW_GPR_DEFINED
+constant bool QW_FC_LOW_GPR [[function_constant(241)]];
+constant bool QW_LOW_GPR = is_function_constant_defined(QW_FC_LOW_GPR) ? QW_FC_LOW_GPR : false;
+#endif
+
+#ifndef QW_FC_HAS_SOFTCAP_DEFINED
+#define QW_FC_HAS_SOFTCAP_DEFINED
+constant bool QW_FC_HAS_SOFTCAP [[function_constant(242)]];
+constant bool QW_HAS_SOFTCAP = is_function_constant_defined(QW_FC_HAS_SOFTCAP) ? QW_FC_HAS_SOFTCAP : false;
+#endif
+
+#ifndef QW_FC_ROW_BUCKET_DEFINED
+#define QW_FC_ROW_BUCKET_DEFINED
+constant uint QW_FC_ROW_BUCKET [[function_constant(243)]];
+constant uint QW_ROW_BUCKET = is_function_constant_defined(QW_FC_ROW_BUCKET) ? QW_FC_ROW_BUCKET : 0u;
+#endif
+
 struct Block_HQ4_G32 {
     union { half scale; half d; };
     union { half bias;  half m; };

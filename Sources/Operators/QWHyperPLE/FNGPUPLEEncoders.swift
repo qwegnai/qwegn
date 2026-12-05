@@ -66,6 +66,23 @@ extension QWGemm {
     }
 }
 
+public enum FNPLEBackingMode: String, Sendable {
+    case gpuShared = "GPU shared (UMA zero-copy)"
+    case mmapStream = "CPU mmap stream"
+    case preadStream = "CPU pread stream"
+
+    public func residencyDescription(residentBytes: Int, fileBytes: Int) -> String {
+        switch self {
+        case .gpuShared:
+            return String(format: "%@, %.2f GB", rawValue, Double(residentBytes) / Double(1 << 30))
+        case .mmapStream:
+            return String(format: "%@ (%.2f GB host, 0.00 GB GPU)", rawValue, Double(fileBytes) / Double(1 << 30))
+        case .preadStream:
+            return "\(rawValue) (0.00 GB GPU)"
+        }
+    }
+}
+
 /// Resident Metal view over a QNGRAM v3 `vq2g32` or `vq4g32` file for zero-`pread` GPU PLE gather.
 public struct FNGPUPLETable: @unchecked Sendable {
     public let buffer: any MTLBuffer
@@ -141,14 +158,22 @@ public struct FNGPUPLETable: @unchecked Sendable {
                                       hasPLE: Bool, streamNgrams: Bool, hal: QWHal,
                                       weightsEstimate: Int, fixedScratchBytes: Int,
                                       minKVBytes: Int, availableBytes: Int,
-                                      osReserveGiB: Double? = nil) throws -> (rows: any FNNgramRows, gpuTable: FNGPUPLETable?, residentBytes: Int) {
+                                      osReserveGiB: Double? = nil) throws -> (
+        rows: any FNNgramRows,
+        gpuTable: FNGPUPLETable?,
+        residentBytes: Int,
+        backingMode: FNPLEBackingMode,
+        residencyNote: String?
+    ) {
         let baseRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: false)
         let gpuPLE = openIfAdmissible(
             backing: baseRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
             hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
             minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB)
         if let gpuPLE {
-            return (baseRows, gpuPLE, gpuPLE.buffer.length)
+            let mode = FNPLEBackingMode.gpuShared
+            return (baseRows, gpuPLE, gpuPLE.buffer.length, mode,
+                    hasPLE ? mode.residencyDescription(residentBytes: gpuPLE.buffer.length, fileBytes: gpuPLE.buffer.length) : nil)
         }
         if let binRows = baseRows as? FNNgramBinRows,
            isResidentMappingAdmissible(
@@ -156,9 +181,13 @@ public struct FNGPUPLETable: @unchecked Sendable {
                hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
                minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB) {
             let mappedRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: true)
-            return (mappedRows, nil, binRows.fileBytes)
+            let mode = FNPLEBackingMode.mmapStream
+            return (mappedRows, nil, binRows.fileBytes, mode,
+                    hasPLE ? mode.residencyDescription(residentBytes: 0, fileBytes: binRows.fileBytes) : nil)
         }
-        return (baseRows, nil, 0)
+        let mode = FNPLEBackingMode.preadStream
+        return (baseRows, nil, 0, mode,
+                hasPLE ? mode.residencyDescription(residentBytes: 0, fileBytes: 0) : nil)
     }
 }
 
@@ -186,6 +215,57 @@ extension QWGemm {
         enc.dispatchCheckedThreadgroups(MTLSize(width: tgs, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                                         pipeline: pso)
+    }
+
+    /// Computes n-gram PLE row IDs on-device matching `FNNgramEmbedding.writeTokenRowIds` bit-for-bit.
+    public static func encodeFnPLENgramRowIds(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        tokens: QWTensorValue,
+        multipliers: QWTensorValue,
+        headSizes: QWTensorValue,
+        headOffsets: QWTensorValue,
+        rowIds: QWTensorValue,
+        eosToken: Int64,
+        numTargets: Int,
+        rows: Int,
+        ngram: Int,
+        headsPerNgram: Int,
+        prefix: (Int64, Int64, Int64, Int64)
+    ) throws {
+        guard numTargets > 0, rows > 0, (2...5).contains(ngram), headsPerNgram > 0 else { return }
+        struct QWPLEHashParams {
+            var eosToken: Int64
+            var prefix: (Int64, Int64, Int64, Int64)
+            var numTargets: UInt32
+            var rows: UInt32
+            var ngram: UInt32
+            var headsPerNgram: UInt32
+            var prefixLen: UInt32
+            var pad: UInt32
+        }
+        let hc = (ngram - 1) * headsPerNgram
+        let total = numTargets * rows * hc
+        let pso = try hal.pipeline("qwg_ple_ngram_row_ids")
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(tokens, multipliers, headSizes, headOffsets, rowIds, startIndex: 0)
+        let params = QWPLEHashParams(
+            eosToken: eosToken,
+            prefix: prefix,
+            numTargets: UInt32(numTargets),
+            rows: UInt32(rows),
+            ngram: UInt32(ngram),
+            headsPerNgram: UInt32(headsPerNgram),
+            prefixLen: UInt32(ngram - 1),
+            pad: 0
+        )
+        enc.setPod(params, index: 5)
+        let tgW = min(256, max(32, ((total + 31) / 32) * 32))
+        enc.dispatchCheckedThreads(
+            MTLSize(width: total, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1),
+            pipeline: pso
+        )
     }
 
     /// Residual injection into the HC streams: out[t, c, :] = base[t, c, :] + src[t, :] * inj[t, c].

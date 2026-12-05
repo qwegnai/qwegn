@@ -171,6 +171,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     public init(engine: QWHyperStreamRuntime) {
         self.engine = engine
+        engine.materializeDeferredGDNStates()
         let numLayers = engine.layerRecords.count
         var s0GdnStates = [[QWTensorValue]](repeating: [], count: numLayers)
         var s0GdnStateParity = [Int](repeating: 0, count: numLayers)
@@ -268,7 +269,9 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     func ensureBatchResources() throws {
         if batchStack != nil && slotStates.count == Self.maxSlots { return }
-        let bArena = try QWArena(hal: engine.hal, weights: 0, activations: 512 << 20, kv: 0, gdnStates: 0, keepAlive: false)
+        let batchBytes = FNGPUScratch.MemoryBudget.batchArenaBytes(
+            descriptor: engine.descriptor, maxSlots: Self.maxSlots, capacity: engine.capacity)
+        let bArena = try QWArena(hal: engine.hal, weights: 0, activations: batchBytes, kv: 0, gdnStates: 0, keepAlive: false)
         let act = bArena.activationsRegion()
         let numLayers = engine.layerRecords.count
 
@@ -348,6 +351,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     func syncSlotFromEngine(_ slotIdx: Int) {
         guard slotIdx >= 0 && slotIdx < slotStates.count else { return }
+        engine.materializeDeferredGDNStates()
         for (i, rec) in engine.layerRecords.enumerated() {
             if let g = rec.gdn {
                 slotStates[slotIdx].gdnStateParity[i] = g.stateParity
@@ -366,6 +370,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             if let g = rec.gdn {
                 g.states = slotStates[slotIdx].gdnStates[i]
                 g.stateParity = slotStates[slotIdx].gdnStateParity[i]
+                g.clearDeferredReplay()
                 g.convState = slotStates[slotIdx].gdnConvState[i]
                 g.convParity = slotStates[slotIdx].gdnConvParity[i]
             }

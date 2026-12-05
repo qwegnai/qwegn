@@ -57,6 +57,22 @@ extension QWEngineDriver: QWSessionInferenceEngine {
     }
     public var supportsTokenConstraints: Bool { true }
 
+    public func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        try trunkExecutor.exportPrefillTaps(
+            sequences: sequences,
+            targetLayerIds: targetLayerIds,
+            virtualLayerCapture: virtualLayerCapture,
+            topK: topK,
+            onChunk: onChunk
+        )
+    }
+
     /// The cache the engine holds. The bytes are what the cache says it
     /// charged; an engine with no cache reports no cache at all.
     public var prefixCache: QWPrefixCacheState { trunkExecutor.prefixCacheState }

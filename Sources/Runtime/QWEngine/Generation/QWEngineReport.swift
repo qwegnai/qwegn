@@ -119,6 +119,8 @@ public struct QWEngineReport: Sendable {
     /// the model's own bytes are the container, and when the engine does not
     /// report one.
     public var weightFormatDeclineReason: String?
+    /// Resolved PLE table backing (GPU shared zero-copy vs CPU mmap/pread stream).
+    public var pleResidencyNote: String?
 
     /// The detail lines, ending with a newline when there are any.
     public var detailText: String {
@@ -131,7 +133,8 @@ public struct QWEngineReport: Sendable {
                 pipelineSeconds: Double? = nil, loadTiming: QWLoadTimingBreakdown? = nil,
                 detailLines: String = "",
                 contextCapacity: Int? = nil, weightFormat: String? = nil,
-                weightFormatDeclineReason: String? = nil) {
+                weightFormatDeclineReason: String? = nil,
+                pleResidencyNote: String? = nil) {
         self.capacityLog = capacityLog
         self.arenaBytes = arenaBytes
         self.weightUsedBytes = weightUsedBytes
@@ -143,5 +146,6 @@ public struct QWEngineReport: Sendable {
         self.contextCapacity = contextCapacity
         self.weightFormat = weightFormat
         self.weightFormatDeclineReason = weightFormatDeclineReason
+        self.pleResidencyNote = pleResidencyNote
     }
 }

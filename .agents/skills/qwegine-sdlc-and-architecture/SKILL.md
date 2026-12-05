@@ -22,10 +22,10 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
      git worktree add -b feat/<task> .worktrees/<task> master
      ```
 2. **Pre-Coding Architecture & YAGNI Scope Gate (`ADR-012`, `ADR-019`, `ADR-022`):**
-   - Read relevant `specs/` files and verify layer boundaries (`python3 Scripts/lint_package_dag.py` and `python3 Scripts/lint_capability_seams.py`).
+   - Read relevant `specs/` files, review [security-invariants.md](./references/security-invariants.md), and verify layer/dead-code boundaries (`python3 Scripts/lint_package_dag.py`, `python3 Scripts/lint_capability_seams.py`, and `python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict`); keep test-only helpers in `Tests/<Target>/Support/` (never `Sources/`) and never leave silent `{}` default implementations on required protocol methods (`QWTrunkExecutor`).
    - Enforce headless-first scope: `0` new `/ui` tabs, `0` new `Qwegn.app` `440pt` cards, `0` new `QWKnobRegistry` knobs unless human-operated weekly, and `/mcp` kept `<= 16` cohesive tools.
    - Check [disqualified-patterns.md](./references/disqualified-patterns.md) before proposing UI chrome, native agents, Swift quantizers, or unprivileged hardware gauges.
-   - Gate any speculative compute/transport subsystem (ANE offload, multi-Mac cluster, new quant/attention paradigm) behind a bounded `Scripts/spike/` paired A/B (`>= +10%` or noise-floor separation + `100%` SHA-256 parity, `<= 2` attempts) before touching `Sources/`.
+   - Before starting any external-critique or research-paper spike, write a primary-source claim-vs-code/hardware-roofline truth table, gate speculative compute/transport subsystems behind a bounded `Scripts/spike/` paired A/B (`>= +10%` or noise-floor separation + `100%` SHA-256 parity, `<= 2` attempts) before touching `Sources/`, and archive rejected spike patches outside `master`.
 3. **Read-Only Grounding & Separate Critic (`Law 3`, `Law 19`):**
    - Delegate bounded read-only codebase audits and pre-implementation / post-fix critics to isolated subagents returning `VERDICT: PASS|FAIL|PARTIAL` with evidence. Keep judge and builder separate; never poll background runs in a sleep loop.
    - **Stage shell outputs before spawning `egm-*` auditors:** Built-in `egm-*` subagents expose `read_file` only (no shell or grep tools). Run bounded read-only commands (`git log`, `git diff --stat`, targeted `git diff`, `rg` scans, and `Scripts/lint_*.py` / `check_metallib_target.py`) into the conversation's `scratch/` directory first and pass those exact absolute file paths in the initial prompt to avoid a `VERDICT: PARTIAL` round-trip.
@@ -36,7 +36,9 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
      ```
 5. **Gate, Merge & Clean Only Your Own Worktree:**
    - Before merging any change touching MCP tool schemas, HTTP routes, CLI flags, or subsystem contracts, sync the corresponding `specs/*.md`, `skills/*/SKILL.md`, and `skills/README.md` (and flag or sync any mirrored user skill copy under `~/.gemini/config/skills/`).
-   - Run `make lint && ./Scripts/ci.sh`, record the change under `## [Unreleased]` in `CHANGELOG.md` (zero bare `@` tokens, no version bump), merge to `master`, remove temporary `.venv-oracle`/`Scripts/spike/out` symlinks, and delete **only** your own `.worktrees/<task>` and feature branch.
+   - Check `pgrep -fl "swift-build|swift-test"` before SwiftPM runs (`Law 13`); if a sibling worktree advances `master`, `git rebase master` and re-run targeted gates before `git merge --ff-only`.
+   - For external community PRs, preserve original commit authorship across dual-repo sync, add the contributor's GitHub handle (never private email) to `CONTRIBUTORS.md` / `README.md`, and verify via `gh api repos/qwegnai/qwegn/contributors`.
+   - Run `make lint && ./Scripts/ci.sh`, record the change under `## [Unreleased]` in `CHANGELOG.md` (zero bare `@` tokens, no version bump), merge to `master`, `unlink` temporary `.venv-oracle`, `Scripts/spike/out`, and `out/vision_decision_oracle` symlinks **before** `git worktree remove --force`, delete **only** your own feature branch, and re-run `./Scripts/build_metallib.sh` in the primary checkout whenever a merged commit touched `.metal`/`.metalh`.
 
 ## Error Recovery
 
@@ -50,3 +52,8 @@ Follow these five steps on every Qwegn engineering task to prevent scope creep, 
 | `QWChatTemplateGoldenTests` / `QWAttn*` golden tests fail in worktree (`Scripts/spike/out` missing) | Untracked golden fixtures live only in the primary checkout; run golden-fixture suites on `master` post-merge (or symlink `Scripts/spike/out` temporarily and clean up before commit). |
 | Read-only `egm-*` auditor returns `VERDICT: PARTIAL` citing missing shell/grep tools | Capture `git log`, `git diff`, `rg`, and linter outputs into `scratch/` in the orchestrator and send those exact file paths via `send_message` to complete the audit in one turn. |
 | Merged MCP/API/Vault contract change with stale `specs/` or `skills/` | Sync affected `specs/*.md`, `skills/*/SKILL.md`, and `skills/README.md` in a follow-up worktree, pass `make lint` (`lint_skills.py`), merge, and sync any mirrored user skill copy. |
+| Primary `master` A/B runs stale kernels after merging a Metal worktree | `Sources/QWMetal/*.metallib` are gitignored; run `./Scripts/build_metallib.sh` in the primary checkout immediately after merging `.metal`/`.metalh` edits. |
+| `MTLCreateSystemDefaultDevice()` returns `nil` in agent shell | Check `env \| grep SANDBOX_RUNTIME`; macOS seatbelt sandboxes hide Metal devices — hand the GPU command to the operator or run outside the sandbox. |
+| `qwg` OOMs or refuses load while `mlx-serve` holds UMA | Unload explicitly via `curl -sX POST http://127.0.0.1:<mlx_port>/v1/unload-model` and verify free RAM before starting `qwg`. |
+| Debug `swift test` crashes with `SIGBUS` / `EXC_BAD_ACCESS` in `___chkstk_darwin` | macOS worker threads have a `512 KiB` stack; box large immutable runtime structs (`GdnW`/`AttnW`/`MoEW`/`LayerW`) as `final class ...: @unchecked Sendable` and un-nest large frames. |
+| Interactive CLI (`hermes mcp remove`) hangs background automation | Pass explicit non-interactive stdin + timeout (e.g. `input="y\n", timeout=30`) or edit config files directly. |

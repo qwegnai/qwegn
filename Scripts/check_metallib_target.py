@@ -36,134 +36,21 @@ CONST_BARRIER_ARG_RE = re.compile(
     r"(?:\s*\|\s*(?:metal::)?mem_flags::(mem_threadgroup|mem_device|mem_none|mem_texture))*\s*$"
 )
 M3_AGX_ARCHS = ("applegpu_g13g", "applegpu_g14s", "applegpu_g15g", "applegpu_g16s")
-CRITICAL_KERNELS = (
-    "qwg_lsa_select_blocks",
-    "qwg_lsa_select_finalize",
-    "qwg_gdn_prefill_regres",
-    "qwg_gdn_recurrent",
-    "qwg_gdn_recurrent_k4",
-    "qwg_gdn_recurrent_batch_k4",
-    "qwg_gdn_recurrent_rows",
-    "qwg_gdn_recurrent_rows_k4",
-    "qwg_gdn_recurrent_f32",
-    "qwg_gdn_recurrent_rows_f32",
-    "qwg_head_argmax_fin",
-    "qwg_head_argmax_fin_variational",
-    "qwg_head_argmax_batched_fin",
-    "qwg_moe_route",
-    "qwg_moe_route_decode",
-    "qwg_moe_span_ids",
-    "qwg_mla_absorb_q",
-    "qwg_mla_proj_uv_mma",
-    "qwg_mla_proj_uv_mma_sub2",
-    "qwg_mla_sparse_attn",
-    "qwg_mla_sparse_attn_mma",
-    "qwg_mla_sparse_attn_mma_split",
-    "qwg_mla_dsa_sparse_attn_mma",
-    "qwg_mla_dsa_sparse_attn_mma_split",
-    "qwg_hca_attn_mma",
-    "qwg_hca_vha_invrope",
-    "qwg_hca_grouped_wo_a_mma",
-    "qwg_hca_grouped_wo_a_mma_sub2",
-    "qwg_hca_grouped_wo_a_gemv",
-    "qwg_hca_grouped_wo_a_gemv_sub2",
-    "qwg_hca_grouped_wo_a_gemv_mr",
-    "qwg_hca_grouped_wo_a_gemv_mr_sub2",
-    "qwg_gated_rmsnorm_f16",
-    "qwg_gated_rmsnorm_sandwich_residual_f16",
-    "qwg_gated_stage_h_g1_f16",
-    "qwg_dflash_gated_rmsnorm",
-    "qwg_dflash_gated_rmsnorm_sandwich",
-    "qwg_attn_prefill_paged_mma_pair",
-    "qwg_attn_prefill_paged_mma_sparse_pair_hd128",
-    "qwg_attn_prefill_sink_rel_mma_f16",
-    "qwg_attn_decode_general",
-    "qwg_attn_sparse_gated_split_f32",
-    "qwg_attn_sparse_gated_split_f16",
-    "qwg_attn_sparse_gated_split_q8",
-    "qwg_attn_sparse_gated_split_q4",
-    "qwg_attn_sparse_gated_nax_combine",
-    "qwg_mbsa_select_blocks_tiled32_mma",
-    "qwg_mbsa_prefill_paged_mma_f16",
-    "qwg_mbsa_prefill_paged_mma_q8",
-    "qwg_mbsa_prefill_paged_mma_q4",
-    "qwg_vis_flash_attn_f16",
-    "qwg_gemv_shvq4_g32_dx_h16_t4",
-    "qwg_qsa_scores",
-    "qwg_qsa_scores_tiled",
-    "qwg_qsa_scores_mat",
-    "qwg_qsa_topk_radix",
-    "qwg_ple_vq2_gather",
-    "qwg_ple_fused_gate_norm",
-    "qwg_hc_norm_down_inject_aq8_g32_f32",
-    "qwg_hc_up_mix_h32_aq8_g32_f32",
-)
-# Per-kernel AGX M1-M4 ceilings: (max_temp_regs, max_spill_bytes, max_tgmem_bytes).
+M3_LOW_GPR_ARCHS = ("applegpu_g15g", "applegpu_g16s")
+CEILINGS_PATH = ROOT / "Scripts" / "agx_codegen_ceilings.json"
+_CEILINGS = json.loads(CEILINGS_PATH.read_text(encoding="utf-8"))
+CRITICAL_KERNELS: tuple[str, ...] = tuple(_CEILINGS["CRITICAL_KERNELS"])
 CRITICAL_CODEGEN_CEILINGS: dict[str, tuple[int, int, int]] = {
-    "qwg_lsa_select_blocks": (33, 48, 10796),
-    "qwg_lsa_select_finalize": (40, 48, 17968),
-    "qwg_gdn_prefill_regres": (76, 0, 0),
-    "qwg_gdn_recurrent": (59, 0, 8196),
-    "qwg_gdn_recurrent_k4": (71, 0, 8196),
-    "qwg_gdn_recurrent_batch_k4": (71, 0, 8196),
-    "qwg_gdn_recurrent_rows": (71, 0, 8192),
-    "qwg_gdn_recurrent_rows_k4": (71, 0, 8192),
-    "qwg_gdn_recurrent_f32": (69, 0, 8212),
-    "qwg_gdn_recurrent_rows_f32": (93, 0, 8212),
-    "qwg_head_argmax_fin": (13, 0, 256),
-    "qwg_head_argmax_fin_variational": (16, 0, 404),
-    "qwg_head_argmax_batched_fin": (16, 0, 256),
-    "qwg_moe_route": (20, 0, 8576),
-    "qwg_moe_route_decode": (26, 48, 6164),
-    "qwg_moe_span_ids": (8, 0, 8192),
-    "qwg_mla_absorb_q": (65, 0, 12288),
-    "qwg_mla_proj_uv_mma": (80, 0, 15360),
-    "qwg_mla_proj_uv_mma_sub2": (80, 0, 15360),
-    "qwg_mla_sparse_attn": (96, 0, 20528),
-    "qwg_mla_sparse_attn_mma": (87, 0, 19392),
-    "qwg_mla_sparse_attn_mma_split": (92, 0, 19392),
-    "qwg_mla_dsa_sparse_attn_mma": (90, 0, 21696),
-    "qwg_mla_dsa_sparse_attn_mma_split": (94, 0, 21696),
-    "qwg_hca_attn_mma": (73, 0, 19392),
-    "qwg_hca_vha_invrope": (28, 0, 9216),
-    "qwg_hca_grouped_wo_a_mma": (80, 0, 15360),
-    "qwg_hca_grouped_wo_a_mma_sub2": (80, 0, 15360),
-    "qwg_hca_grouped_wo_a_gemv": (80, 0, 5120),
-    "qwg_hca_grouped_wo_a_gemv_sub2": (76, 0, 5120),
-    "qwg_hca_grouped_wo_a_gemv_mr": (92, 0, 12288),
-    "qwg_hca_grouped_wo_a_gemv_mr_sub2": (88, 0, 12288),
-    "qwg_gated_rmsnorm_f16": (56, 0, 640),
-    "qwg_gated_rmsnorm_sandwich_residual_f16": (60, 0, 640),
-    "qwg_gated_stage_h_g1_f16": (20, 0, 16384),
-    "qwg_dflash_gated_rmsnorm": (41, 0, 20672),
-    "qwg_dflash_gated_rmsnorm_sandwich": (40, 0, 20672),
-    "qwg_attn_prefill_paged_mma_pair": (76, 0, 16384),
-    "qwg_attn_prefill_paged_mma_sparse_pair_hd128": (89, 0, 8704),
-    "qwg_attn_prefill_sink_rel_mma_f16": (96, 16, 10880),
-    "qwg_attn_decode_general": (41, 0, 8256),
-    "qwg_attn_sparse_gated_split_f32": (67, 0, 8192),
-    "qwg_attn_sparse_gated_split_f16": (67, 0, 8192),
-    "qwg_attn_sparse_gated_split_q8": (67, 0, 8192),
-    "qwg_attn_sparse_gated_split_q4": (67, 0, 8192),
-    "qwg_attn_sparse_gated_nax_combine": (32, 0, 0),
-    "qwg_mbsa_select_blocks_tiled32_mma": (56, 0, 13252),
-    "qwg_mbsa_prefill_paged_mma_f16": (89, 0, 8192),
-    "qwg_mbsa_prefill_paged_mma_q8": (89, 0, 8192),
-    "qwg_mbsa_prefill_paged_mma_q4": (89, 0, 8192),
-    "qwg_vis_flash_attn_f16": (94, 0, 14976),
-    "qwg_gemv_shvq4_g32_dx_h16_t4": (95, 0, 0),
+    k: (int(v[0]), int(v[1]), int(v[2])) for k, v in _CEILINGS["CRITICAL_CODEGEN_CEILINGS"].items()
 }
-# Per-kernel #m1 (FC238=True) AGX ceilings: (max_r_m12, max_spill_m12, max_r_m34, max_spill_m34, max_tg).
 M1_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int, int]] = {
-    "qwg_gemv_shvq4_g32_dx_h16_t4": (92, 0, 86, 0, 0),
-    "qwg_gemv_q4g_f32_v4": (104, 0, 90, 0, 1024),
-    "qwg_gemv_q4g_f32_v4_am": (104, 0, 87, 0, 256),
-    "qwg_gemv_aq4_g32_f32_v4": (84, 0, 83, 0, 1024),
-    "qwg_gemv_shvq4_g32_f32_v4": (108, 0, 96, 16, 1024),
-    "qwg_moe_compact_q4g_gateup_f32": (108, 0, 89, 0, 512),
-    "qwg_moe_compact_q4g_down_f32": (124, 0, 96, 48, 0),
-    "qwg_moe_compact_shvq4_g32_gateup_f32": (64, 0, 64, 0, 512),
-    "qwg_moe_compact_shvq3_g64_down_f32": (108, 0, 96, 144, 2048),
+    k: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), int(v[4])) for k, v in _CEILINGS["M1_CODEGEN_CEILINGS"].items()
+}
+M2_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int, int]] = {
+    k: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), int(v[4])) for k, v in _CEILINGS["M2_CODEGEN_CEILINGS"].items()
+}
+M4_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int, int]] = {
+    k: (int(v[0]), int(v[1]), int(v[2]), int(v[3]), int(v[4])) for k, v in _CEILINGS["M4_CODEGEN_CEILINGS"].items()
 }
 M5_AGX_ARCHS: tuple[tuple[str, str, bool], ...] = (
     ("applegpu_g17g", "26.2", False),
@@ -171,42 +58,19 @@ M5_AGX_ARCHS: tuple[tuple[str, str, bool], ...] = (
     ("applegpu_g17s", "26.2", False),
     ("applegpu_g17d", "27.0", True),
 )
-# Per-kernel AGX M5 ceilings: (max_temp_regs, max_spill_128gpr, max_spill_g17p, max_tgmem).
-M5_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int]] = {
-    "qwg_attn_decode_general": (48, 0, 0, 8256),
-    "qwg_attn_decode_general_q8": (50, 0, 0, 8256),
-    "qwg_attn_decode_general_q4": (48, 0, 0, 8256),
-    "qwg_attn_decode_general_hd128": (48, 0, 0, 4160),
-    "qwg_attn_decode_general_hd128_q8": (50, 0, 0, 4160),
-    "qwg_attn_decode_general_hd128_q4": (48, 0, 0, 4160),
-    "qwg_attn_decode_general_shared_hd128_m2": (60, 0, 0, 4096),
-    "qwg_attn_decode_combine_general": (32, 0, 0, 0),
-    "qwg_attn_decode_combine_batched_general": (32, 0, 0, 0),
-    "qwg_dflash_mla_attn": (104, 0, 32, 14400),
-    "qwg_gdn_prefill_solve": (40, 528, 528, 9344),
-    "qwg_gemv_aq3_g64_dx_h16_gdn_inproj_t4": (108, 0, 48, 0),
-    "qwg_gemv_aq4_g32_dx_h16_t4": (104, 0, 32, 0),
-    "qwg_gemv_aq2_g32_dx_h16_t4": (125, 0, 0, 0),
-    "qwg_gemv_aq4_g64_silu_pair_dx_h16": (114, 0, 80, 640),
-    "qwg_gemv_shvq4_g64_silu_pair_dx_h16": (108, 0, 48, 640),
-    "qwg_gemv_shvq15_g64_silu_pair_dx_h16": (105, 0, 48, 640),
-    "qwg_moe_gateup_shvq15_g64_f32_r1": (126, 48, 144, 512),
-    "qwg_moe_compact_shvq15_g64_gateup_f32": (126, 96, 224, 512),
-    "qwg_moe_compact_shvq4_g32_gateup_f32": (126, 48, 144, 512),
-    "qwg_dspine_refine_scores": (96, 0, 0, 0),
-    "qwg_dspine_refine_scores_sub2": (96, 0, 0, 0),
-}
-M5_SINGLE_ROW_KERNELS: tuple[str, ...] = (
-    "qwg_gemv_aq4_g32_dx_h16_t4",
-    "qwg_gemv_aq2_g32_dx_h16_t4",
-    "qwg_gemv_aq4_g64_silu_pair_dx_h16",
-    "qwg_gemv_shvq4_g64_silu_pair_dx_h16",
-    "qwg_gemv_shvq15_g64_silu_pair_dx_h16",
-    "qwg_moe_gateup_shvq15_g64_f32_r1",
-    "qwg_moe_compact_shvq15_g64_gateup_f32",
-    "qwg_moe_compact_shvq4_g32_gateup_f32",
+M6_AGX_ARCHS: tuple[tuple[str, str, bool], ...] = (
+    ("applegpu_g18g", "27.0", True),
+    ("applegpu_g18p", "27.0", True),
+    ("applegpu_g18s", "27.0", True),
+    ("applegpu_g18d", "27.0", True),
 )
+M5_CODEGEN_CEILINGS: dict[str, tuple[int, int, int, int]] = {
+    k: (int(v[0]), int(v[1]), int(v[2]), int(v[3])) for k, v in _CEILINGS["M5_CODEGEN_CEILINGS"].items()
+}
+M5_SINGLE_ROW_KERNELS: tuple[str, ...] = tuple(_CEILINGS["M5_SINGLE_ROW_KERNELS"])
 QW_FC_SINGLE_ROW_INDEX = 238
+QW_FC_LOW_GPR_INDEX = 241
+QW_FC_ROW_BUCKET_INDEX = 243
 
 
 @dataclass(frozen=True)
@@ -396,7 +260,7 @@ def fc_specialization_entry(name: str, dtype: str, index: int,
         vtype, val = "ConstantFloat", 0.0
     elif "UINT" in up:
         vtype = "ConstantUInt"
-        val = 128 if ("HEAD_DIM" in name or "KV_ROW" in name) else (4 if "BITS" in name else 1)
+        val = 0 if "ROW_BUCKET" in name else (128 if ("HEAD_DIM" in name or "KV_ROW" in name) else (4 if "BITS" in name else 1))
     else:
         vtype, val = "ConstantInt", 0
     if overrides and index in overrides:
@@ -527,6 +391,8 @@ def compute_agx_cache_key(m3_lib: Path, full: bool, script_path: Path = Path(__f
     h.update(b"full" if full else b"critical")
     h.update(m3_lib.read_bytes())
     h.update(script_path.read_bytes())
+    if CEILINGS_PATH.is_file():
+        h.update(CEILINGS_PATH.read_bytes())
     return h.hexdigest()[:16]
 
 
@@ -634,18 +500,42 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
     by_name = {f.name: f for f in all_funcs}
     targets = all_funcs if full else [by_name[n] for n in CRITICAL_KERNELS if n in by_name]
     m1_targets = [by_name[n] for n in M1_CODEGEN_CEILINGS if n in by_name]
+    m2_targets = [by_name[n] for n in M2_CODEGEN_CEILINGS if n in by_name]
+    m4_targets = [by_name[n] for n in M4_CODEGEN_CEILINGS if n in by_name]
     m5_targets = all_funcs if full else [by_name[n] for n in M5_CODEGEN_CEILINGS if n in by_name]
     m5_srow = [by_name[n] for n in M5_SINGLE_ROW_KERNELS if n in by_name]
     if not targets:
         raise RuntimeError(f"no target kernels found in {m3_lib.name}")
 
-    all_needed = list({f.name: f for f in [*targets, *m1_targets, *m5_targets, *m5_srow]}.values())
+    all_needed = list({f.name: f for f in [*targets, *m1_targets, *m2_targets, *m4_targets, *m5_targets, *m5_srow]}.values())
     hi_fc_funcs = [f for f in all_needed if f.constants and f.priv_off >= (priv_size // 2)]
     hi_names = {f.name for f in hi_fc_funcs}
 
     xcode_major = detect_xcode_major()
     strict_regs = xcode_major is None or xcode_major >= STRICT_CODEGEN_XCODE_MAJOR
     violations: list[str] = []
+
+    def check_bucket_ceilings(ceilings: dict[str, tuple[int, int, int, int, int]],
+                              tag: str, fcs: dict[int, object], fn_list: list[MetallibFunc]) -> None:
+        if not fn_list:
+            return
+        m12_archs = tuple((a, "15.0") for a in M3_AGX_ARCHS if a not in M3_LOW_GPR_ARCHS)
+        m34_archs = tuple((a, "15.0") for a in M3_LOW_GPR_ARCHS)
+        m3_passes = ([(f"agx_m3_{tag}_128.mtlp-json", fcs, m12_archs)] if m12_archs else []) + (
+            [(f"agx_m3_{tag}_96.mtlp-json", {**fcs, QW_FC_LOW_GPR_INDEX: True}, m34_archs)] if m34_archs else []
+        )
+        for cfg_n, pass_fcs, pass_archs in m3_passes:
+            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, fn_list, tmp, cfg_n, pass_fcs, archs=pass_archs):
+                is_m12 = arch in ("applegpu_g13g", "applegpu_g14s")
+                for ks in kstats:
+                    r12, s12, r34, s34, tg = ceilings[ks.name]
+                    base_r, base_s = (r12, s12) if is_m12 else (r34, s34)
+                    max_r, max_spill, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
+                        violations.append(
+                            f"{arch} {ks.name}#{tag}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
+                        )
 
     with tempfile.TemporaryDirectory(prefix="qwg-agx-tt-") as td:
         tmp = Path(td)
@@ -657,53 +547,72 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
                                           metal_cc, metallib_tool, tmp)
             libs.append({"label": "lib1", "path": str(hi_lib.resolve())})
 
-        for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, targets, tmp, "agx_m3.mtlp-json"):
-            for ks in kstats:
-                if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                    violations.append(
-                        f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B"
-                    )
-                if ks.name in CRITICAL_CODEGEN_CEILINGS:
-                    max_r, max_spill, max_tg = effective_ceiling(*CRITICAL_CODEGEN_CEILINGS[ks.name], strict_regs)
-                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
-                        violations.append(
-                            f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
-                        )
-
-        if m1_targets:
-            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m1_targets, tmp,
-                                                   "agx_m3_m1.mtlp-json", {238: True}):
-                is_m12 = arch in ("applegpu_g13g", "applegpu_g14s")
+        m3_low_archs = tuple((a, "15.0") for a in M3_LOW_GPR_ARCHS)
+        m3_128_archs = tuple((a, "15.0") for a in M3_AGX_ARCHS if a not in M3_LOW_GPR_ARCHS)
+        crit_passes = (
+            ([("agx_m3.mtlp-json", None, m3_128_archs)] if m3_128_archs else [])
+            + ([("agx_m3_low.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, m3_low_archs)] if m3_low_archs else [])
+        )
+        for cfg_name, crit_fcs, crit_archs in crit_passes:
+            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, targets, tmp, cfg_name, crit_fcs, archs=crit_archs):
                 for ks in kstats:
-                    r12, s12, r34, s34, tg = M1_CODEGEN_CEILINGS[ks.name]
-                    base_r, base_s = (r12, s12) if is_m12 else (r34, s34)
-                    max_r, max_spill, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
-                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
+                    if ks.tgmem_bytes > MAX_TGMEM_BYTES:
                         violations.append(
-                            f"{arch} {ks.name}#m1: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
+                            f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B"
                         )
+                    if ks.name in CRITICAL_CODEGEN_CEILINGS:
+                        max_r, max_spill, max_tg = effective_ceiling(*CRITICAL_CODEGEN_CEILINGS[ks.name], strict_regs)
+                        if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
+                            violations.append(
+                                f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                                f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
+                            )
+
+        check_bucket_ceilings(M1_CODEGEN_CEILINGS, "m1", {QW_FC_SINGLE_ROW_INDEX: True}, m1_targets)
+        check_bucket_ceilings(M2_CODEGEN_CEILINGS, "m2", {QW_FC_ROW_BUCKET_INDEX: 2}, m2_targets)
+        check_bucket_ceilings(M4_CODEGEN_CEILINGS, "m4", {QW_FC_ROW_BUCKET_INDEX: 4}, m4_targets)
 
         m5_archs = tuple((a, v) for a, v, opt in M5_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
+        m6_archs = tuple((a, v) for a, v, opt in M6_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
         m5_cfg = "agx_m3.mtlp-json" if len(m5_targets) == len(targets) and m5_targets == targets else "agx_m5.mtlp-json"
-        for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, m5_cfg, archs=m5_archs):
-            for ks in kstats:
-                if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                    violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
-                if ks.name in M5_CODEGEN_CEILINGS:
-                    base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
-                    base_s = sp96 if arch == "applegpu_g17p" else sp128
-                    max_r, max_sp, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
-                    if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
-                        violations.append(
-                            f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                            f" > {max_r}r/{max_sp}spill/{max_tg}tg)"
-                        )
+        all_m56 = m5_archs + m6_archs
+        m56_128 = tuple(a for a in all_m56 if a[0] != "applegpu_g17p")
+        m5_passes = ([(m5_cfg, None, m56_128)] if m56_128 else []) + (
+            [("agx_m5_p96.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, (("applegpu_g17p", "26.2"),))]
+            if any(a[0] == "applegpu_g17p" for a in all_m56) else []
+        )
+        for cfg_name, fcs, p_archs in m5_passes:
+            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, cfg_name, fcs, archs=p_archs):
+                for ks in kstats:
+                    if ks.tgmem_bytes > MAX_TGMEM_BYTES:
+                        violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
+                    if ks.name in M5_CODEGEN_CEILINGS:
+                        base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
+                        base_s = sp96 if arch == "applegpu_g17p" else sp128
+                        max_r, max_sp, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
+                        if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
+                            violations.append(
+                                f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
+                                f" > {max_r}r/{max_sp}spill/{max_tg}tg)"
+                            )
+        for tag, fcs, b_ceilings, b_targets in (
+            ("m2", {QW_FC_ROW_BUCKET_INDEX: 2}, M2_CODEGEN_CEILINGS, m2_targets),
+            ("m4", {QW_FC_ROW_BUCKET_INDEX: 4}, M4_CODEGEN_CEILINGS, m4_targets),
+        ):
+            if b_targets and m56_128:
+                for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, b_targets, tmp,
+                                                       f"agx_m5_{tag}.mtlp-json", fcs, archs=m56_128):
+                    for ks in kstats:
+                        _, _, r128, s128, tg = b_ceilings[ks.name]
+                        max_r, max_sp, max_tg = effective_ceiling(min(126, r128 + 30), s128, tg, strict_regs)
+                        if ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
+                            violations.append(
+                                f"{arch} {ks.name}#{tag}: M5 bucket regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_sp}spill/{max_tg}tg)"
+                            )
 
         if m5_srow:
             for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_srow, tmp,
-                                                   "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs):
+                                                   "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs + m6_archs):
                 max_r = 96 if arch == "applegpu_g17p" else (126 if strict_regs else 128)
                 max_sp = 0 if strict_regs else 1024
                 for ks in kstats:
@@ -718,7 +627,7 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
     cache_dir.mkdir(parents=True, exist_ok=True)
     stamp.write_text(f"{len(targets)}+{len(m1_targets)}m1+{len(m5_targets)}m5 ok\n", encoding="utf-8")
     return (
-        f"AGX M1-M4 + {len(m5_archs)}x M5 {'full' if full else 'critical'} verified "
+        f"AGX M1-M4 + {len(m5_archs)}x M5 + {len(m6_archs)}x M6 {'full' if full else 'critical'} verified "
         f"({len(targets)}+{len(m1_targets)}m1 kernels)"
     )
 

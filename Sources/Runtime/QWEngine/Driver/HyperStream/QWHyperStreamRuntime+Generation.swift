@@ -89,6 +89,16 @@ extension QWHyperStreamRuntime {
         }
     }
 
+    func ensureWarmPrefixStore(minimumByteLimit: Int) {
+        let target = max(minimumByteLimit, QWResidencyAdmission.minViableWarmCacheBytes)
+        if let warm = prefixCacheWarmStore, warm.isEnabled {
+            warm.ensureByteLimit(atLeast: target)
+        } else {
+            prefixCacheWarmStore = FNPrefixWarmStore(byteLimit: target, maxSlots: maxConcurrentSessions)
+            wireWarmStoreCallbacks()
+        }
+    }
+
     func recordCacheEvaluation(_ sessionData: FNGPUSessionData) {
         let (hit, matched, tier, sink) = stateLock.withLock {
             _prefixCacheHit = sessionData.prefixCacheHit
@@ -178,7 +188,8 @@ extension QWHyperStreamRuntime {
             loadTiming: loadTiming,
             detailLines: naxLogMessage + prefillStackNote + dflashReportLine,
             contextCapacity: capacity,
-            weightFormat: headWeightFormatLabel
+            weightFormat: headWeightFormatLabel,
+            pleResidencyNote: pleResidencyNote
         )
     }
 

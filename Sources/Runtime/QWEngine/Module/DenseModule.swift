@@ -147,6 +147,25 @@ public final class DenseModule: QWInferenceModule, QWInferenceEngine, @unchecked
         engine?.unmountSharedBasePrefixes()
     }
 
+    public func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        guard let engine else {
+            throw QWModuleError.notImplemented("DenseModule has no engine yet")
+        }
+        try engine.exportPrefillTaps(
+            sequences: sequences,
+            targetLayerIds: targetLayerIds,
+            virtualLayerCapture: virtualLayerCapture,
+            topK: topK,
+            onChunk: onChunk
+        )
+    }
+
     /// The kernel each layer of the loaded model runs. The plan resolved the
     /// kinds when the model was loaded; the hot loop looks a kernel up.
     public var layerKernels: [any QWLayerKernel] { kernels }

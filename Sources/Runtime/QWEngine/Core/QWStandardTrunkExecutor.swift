@@ -73,6 +73,27 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         driver.mtpRelaxedMinProb = value
     }
 
+    func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        do {
+            try driver.extractStandardPrefillTaps(
+                sequences: sequences,
+                targetLayerIds: targetLayerIds,
+                virtualLayerCapture: virtualLayerCapture,
+                topK: topK,
+                onChunk: onChunk
+            )
+        } catch {
+            driver.recoverFromCommandQueueFaultIfNeeded(error)
+            throw error
+        }
+    }
+
     func configurePrefixCache(_ config: QWCacheConfig) throws {
         try driver.configureStandardPrefixCache(config: config)
     }

@@ -1,0 +1,441 @@
+// qw_dequant_aq_stream.metalh — Bit-exact word-streamed AQ slice dots for low-GPR execution.
+#pragma once
+#include <metal_stdlib>
+using namespace metal;
+
+template <int BITS>
+METAL_FUNC void qwg_aq_word_accum_f32(device const uint* pw,
+                                      uint w,
+                                      float4 lo,
+                                      float4 hi,
+                                      thread float& acc0,
+                                      thread float& acc1) {
+#pragma clang fp contract(off) reassociate(off)
+    if constexpr (BITS == 2) {
+        const uint pword = pw[w >> 1u];
+        const ushort rawHalf = ushort((w & 1u) == 0u ? pword : (pword >> 16u));
+        const half2 kBias = half2(-1024.0h);
+        const uchar uLo = uchar(rawHalf & 0xFFu);
+        const uchar uHi = uchar(rawHalf >> 8u);
+        const half2 cl0 = as_type<half2>(ushort2(uLo & 0x03u, uHi & 0x03u) | ushort2(0x6400u)) + kBias;
+        const half2 cl1 = as_type<half2>(ushort2(uLo & 0x0Cu, uHi & 0x0Cu) | ushort2(0x6400u)) + kBias;
+        const half2 cl2 = as_type<half2>(ushort2(uLo & 0x30u, uHi & 0x30u) | ushort2(0x6400u)) + kBias;
+        const half2 cl3 = as_type<half2>(ushort2(uLo & 0xC0u, uHi & 0xC0u) | ushort2(0x6400u)) + kBias;
+        if ((w & 1u) == 0u) {
+            acc0 = fma(float(cl0.x), lo.x, acc0);
+            acc0 = fma(float(cl1.x), lo.y, acc0);
+            acc0 = fma(float(cl2.x), lo.z, acc0);
+            acc0 = fma(float(cl3.x), lo.w, acc0);
+            acc0 = fma(float(cl0.y), hi.x, acc0);
+            acc0 = fma(float(cl1.y), hi.y, acc0);
+            acc0 = fma(float(cl2.y), hi.z, acc0);
+            acc0 = fma(float(cl3.y), hi.w, acc0);
+        } else {
+            acc1 = fma(float(cl0.x), lo.x, acc1);
+            acc1 = fma(float(cl1.x), lo.y, acc1);
+            acc1 = fma(float(cl2.x), lo.z, acc1);
+            acc1 = fma(float(cl3.x), lo.w, acc1);
+            acc1 = fma(float(cl0.y), hi.x, acc1);
+            acc1 = fma(float(cl1.y), hi.y, acc1);
+            acc1 = fma(float(cl2.y), hi.z, acc1);
+            acc1 = fma(float(cl3.y), hi.w, acc1);
+        }
+    } else if constexpr (BITS == 3) {
+        uint vw;
+        if (w == 0u)      { vw = pw[0]; }
+        else if (w == 1u) { vw = (pw[0] >> 24u) | (pw[1] << 8u); }
+        else if (w == 2u) { vw = (pw[1] >> 16u) | (pw[2] << 16u); }
+        else              { vw = pw[2] >> 8u; }
+        qwg_aq_accum_pair8<3u, 0x0007u>(ushort2(ushort(vw), ushort(vw >> 12u)), lo, hi, acc0, acc1);
+    } else if constexpr (BITS == 4) {
+        qwg_aq_accum_pair8<4u, 0x000Fu>(as_type<ushort2>(pw[w]), lo, hi, acc0, acc1);
+    } else if constexpr (BITS == 6) {
+        const uint h = w >> 1u;
+        uint uA, uB;
+        if ((w & 1u) == 0u) {
+            const uint w0 = pw[3u * h], w1 = pw[3u * h + 1u];
+            uA = w0;
+            uB = (w0 >> 24u) | (w1 << 8u);
+        } else {
+            const uint w1 = pw[3u * h + 1u], w2 = pw[3u * h + 2u];
+            uA = (w1 >> 16u) | (w2 << 16u);
+            uB = w2 >> 8u;
+        }
+        const ushort2 r01 = ushort2(ushort(uA), ushort(uB));
+        const ushort2 r23 = ushort2(ushort(uA >> 12u), ushort(uB >> 12u));
+        const half2 c0 = as_type<half2>((r01 & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c1 = as_type<half2>(((r01 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c2 = as_type<half2>((r23 & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c3 = as_type<half2>(((r23 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+        acc0 = fma(float(c0.x), lo.x, acc0);
+        acc1 = fma(float(c0.y), hi.x, acc1);
+        acc0 = fma(float(c1.x), lo.y, acc0);
+        acc1 = fma(float(c1.y), hi.y, acc1);
+        acc0 = fma(float(c2.x), lo.z, acc0);
+        acc1 = fma(float(c2.y), hi.z, acc1);
+        acc0 = fma(float(c3.x), lo.w, acc0);
+        acc1 = fma(float(c3.y), hi.w, acc1);
+    } else {
+        const ushort2 rLo = as_type<ushort2>(pw[2u * w]);
+        const ushort2 rHi = as_type<ushort2>(pw[2u * w + 1u]);
+        const half2 cLoXZ = as_type<half2>((rLo & ushort2(0x00FFu)) | ushort2(0x6400u));
+        const half2 cLoYW = as_type<half2>((rLo >> 8u) | ushort2(0x6400u));
+        const half2 cHiXZ = as_type<half2>((rHi & ushort2(0x00FFu)) | ushort2(0x6400u));
+        const half2 cHiYW = as_type<half2>((rHi >> 8u) | ushort2(0x6400u));
+        acc0 = fma(float(cLoXZ.x), lo.x, acc0);
+        acc0 = fma(float(cLoYW.x), lo.y, acc0);
+        acc0 = fma(float(cLoXZ.y), lo.z, acc0);
+        acc0 = fma(float(cLoYW.y), lo.w, acc0);
+        acc1 = fma(float(cHiXZ.x), hi.x, acc1);
+        acc1 = fma(float(cHiYW.x), hi.y, acc1);
+        acc1 = fma(float(cHiXZ.y), hi.z, acc1);
+        acc1 = fma(float(cHiYW.y), hi.w, acc1);
+    }
+}
+
+template <int BITS>
+METAL_FUNC void qwg_aq_word_accum2_f32(device const uint* pw,
+                                       uint w,
+                                       float4 lo0, float4 hi0,
+                                       float4 lo1, float4 hi1,
+                                       thread float2& acc0,
+                                       thread float2& acc1) {
+#pragma clang fp contract(off) reassociate(off)
+    if constexpr (BITS == 2) {
+        const uint pword = pw[w >> 1u];
+        const ushort rawHalf = ushort((w & 1u) == 0u ? pword : (pword >> 16u));
+        const half2 kBias = half2(-1024.0h);
+        const uchar uLo = uchar(rawHalf & 0xFFu);
+        const uchar uHi = uchar(rawHalf >> 8u);
+        const half2 cl0 = as_type<half2>(ushort2(uLo & 0x03u, uHi & 0x03u) | ushort2(0x6400u)) + kBias;
+        const half2 cl1 = as_type<half2>(ushort2(uLo & 0x0Cu, uHi & 0x0Cu) | ushort2(0x6400u)) + kBias;
+        const half2 cl2 = as_type<half2>(ushort2(uLo & 0x30u, uHi & 0x30u) | ushort2(0x6400u)) + kBias;
+        const half2 cl3 = as_type<half2>(ushort2(uLo & 0xC0u, uHi & 0xC0u) | ushort2(0x6400u)) + kBias;
+        if ((w & 1u) == 0u) {
+            acc0 = fma(float2(float(cl0.x)), float2(lo0.x, lo1.x), acc0);
+            acc0 = fma(float2(float(cl1.x)), float2(lo0.y, lo1.y), acc0);
+            acc0 = fma(float2(float(cl2.x)), float2(lo0.z, lo1.z), acc0);
+            acc0 = fma(float2(float(cl3.x)), float2(lo0.w, lo1.w), acc0);
+            acc0 = fma(float2(float(cl0.y)), float2(hi0.x, hi1.x), acc0);
+            acc0 = fma(float2(float(cl1.y)), float2(hi0.y, hi1.y), acc0);
+            acc0 = fma(float2(float(cl2.y)), float2(hi0.z, hi1.z), acc0);
+            acc0 = fma(float2(float(cl3.y)), float2(hi0.w, hi1.w), acc0);
+        } else {
+            acc1 = fma(float2(float(cl0.x)), float2(lo0.x, lo1.x), acc1);
+            acc1 = fma(float2(float(cl1.x)), float2(lo0.y, lo1.y), acc1);
+            acc1 = fma(float2(float(cl2.x)), float2(lo0.z, lo1.z), acc1);
+            acc1 = fma(float2(float(cl3.x)), float2(lo0.w, lo1.w), acc1);
+            acc1 = fma(float2(float(cl0.y)), float2(hi0.x, hi1.x), acc1);
+            acc1 = fma(float2(float(cl1.y)), float2(hi0.y, hi1.y), acc1);
+            acc1 = fma(float2(float(cl2.y)), float2(hi0.z, hi1.z), acc1);
+            acc1 = fma(float2(float(cl3.y)), float2(hi0.w, hi1.w), acc1);
+        }
+    } else if constexpr (BITS == 3) {
+        uint vw;
+        if (w == 0u)      { vw = pw[0]; }
+        else if (w == 1u) { vw = (pw[0] >> 24u) | (pw[1] << 8u); }
+        else if (w == 2u) { vw = (pw[1] >> 16u) | (pw[2] << 16u); }
+        else              { vw = pw[2] >> 8u; }
+        qwg_aq_accum_pair8_2<3u, 0x0007u>(ushort2(ushort(vw), ushort(vw >> 12u)), lo0, hi0, lo1, hi1, acc0, acc1);
+    } else if constexpr (BITS == 4) {
+        qwg_aq_accum_pair8_2<4u, 0x000Fu>(as_type<ushort2>(pw[w]), lo0, hi0, lo1, hi1, acc0, acc1);
+    } else if constexpr (BITS == 6) {
+        const uint h = w >> 1u;
+        uint uA, uB;
+        if ((w & 1u) == 0u) {
+            const uint w0 = pw[3u * h], w1 = pw[3u * h + 1u];
+            uA = w0;
+            uB = (w0 >> 24u) | (w1 << 8u);
+        } else {
+            const uint w1 = pw[3u * h + 1u], w2 = pw[3u * h + 2u];
+            uA = (w1 >> 16u) | (w2 << 16u);
+            uB = w2 >> 8u;
+        }
+        const ushort2 r01 = ushort2(ushort(uA), ushort(uB));
+        const ushort2 r23 = ushort2(ushort(uA >> 12u), ushort(uB >> 12u));
+        const half2 c0 = as_type<half2>((r01 & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c1 = as_type<half2>(((r01 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c2 = as_type<half2>((r23 & ushort2(0x003Fu)) | ushort2(0x6400u));
+        const half2 c3 = as_type<half2>(((r23 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+        acc0 = fma(float2(float(c0.x)), float2(lo0.x, lo1.x), acc0);
+        acc1 = fma(float2(float(c0.y)), float2(hi0.x, hi1.x), acc1);
+        acc0 = fma(float2(float(c1.x)), float2(lo0.y, lo1.y), acc0);
+        acc1 = fma(float2(float(c1.y)), float2(hi0.y, hi1.y), acc1);
+        acc0 = fma(float2(float(c2.x)), float2(lo0.z, lo1.z), acc0);
+        acc1 = fma(float2(float(c2.y)), float2(hi0.z, hi1.z), acc1);
+        acc0 = fma(float2(float(c3.x)), float2(lo0.w, lo1.w), acc0);
+        acc1 = fma(float2(float(c3.y)), float2(hi0.w, hi1.w), acc1);
+    } else {
+        const ushort2 rLo = as_type<ushort2>(pw[2u * w]);
+        const ushort2 rHi = as_type<ushort2>(pw[2u * w + 1u]);
+        const half2 cLoXZ = as_type<half2>((rLo & ushort2(0x00FFu)) | ushort2(0x6400u));
+        const half2 cLoYW = as_type<half2>((rLo >> 8u) | ushort2(0x6400u));
+        const half2 cHiXZ = as_type<half2>((rHi & ushort2(0x00FFu)) | ushort2(0x6400u));
+        const half2 cHiYW = as_type<half2>((rHi >> 8u) | ushort2(0x6400u));
+        acc0 = fma(float2(float(cLoXZ.x)), float2(lo0.x, lo1.x), acc0);
+        acc0 = fma(float2(float(cLoYW.x)), float2(lo0.y, lo1.y), acc0);
+        acc0 = fma(float2(float(cLoXZ.y)), float2(lo0.z, lo1.z), acc0);
+        acc0 = fma(float2(float(cLoYW.y)), float2(lo0.w, lo1.w), acc0);
+        acc1 = fma(float2(float(cHiXZ.x)), float2(hi0.x, hi1.x), acc1);
+        acc1 = fma(float2(float(cHiYW.x)), float2(hi0.y, hi1.y), acc1);
+        acc1 = fma(float2(float(cHiXZ.y)), float2(hi0.z, hi1.z), acc1);
+        acc1 = fma(float2(float(cHiYW.y)), float2(hi0.w, hi1.w), acc1);
+    }
+}
+
+template <int BITS>
+METAL_FUNC float qwg_aq_finalize_dot_f32(device const char* gp,
+                                         float acc0,
+                                         float acc1,
+                                         float sumX) {
+#pragma clang fp contract(off) reassociate(off)
+    const half2 sb = *(device const half2*)gp;
+    if constexpr (BITS == 2) {
+        return fma(acc0 + acc1, float(sb.x), float(sb.y) * sumX);
+    } else {
+        const float raw = acc0 + acc1;
+        const float unscaled = fma(-1024.0f, sumX, raw);
+        const float biasTerm = float(sb.y) * sumX;
+        return fma(unscaled, float(sb.x), biasTerm);
+    }
+}
+
+template <int BITS>
+METAL_FUNC float2 qwg_aq_finalize_dot2_f32(device const char* gp,
+                                           float2 acc0,
+                                           float2 acc1,
+                                           float2 sumX) {
+#pragma clang fp contract(off) reassociate(off)
+    const half2 sb = *(device const half2*)gp;
+    if constexpr (BITS == 2) {
+        return fma(acc0 + acc1, float2(float(sb.x)), float2(float(sb.y)) * sumX);
+    } else {
+        const float2 raw = acc0 + acc1;
+        const float2 unscaled = fma(float2(-1024.0f), sumX, raw);
+        const float2 biasTerm = float2(float(sb.y)) * sumX;
+        return fma(unscaled, float2(float(sb.x)), biasTerm);
+    }
+}
+
+template <int BITS>
+METAL_FUNC void qwg_aq_slice_dot_rows4_m1_acc_stream(device const char* gp0,
+                                                     size_t st1, size_t st2, size_t st3,
+                                                     uint rows, uint byteInGroup,
+                                                     device const float* xg,
+                                                     thread float4& outAcc) {
+#pragma clang fp contract(off) reassociate(off)
+    const size_t steps[4] = { 0u, st1, st2, st3 };
+    float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float4 s = float4(0.0f);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p4 = (device const float4*)(xg + w * 8u);
+        float4 lo = p4[0];
+        float4 hi = p4[1];
+        const float4 pair = lo + hi;
+        s = (w == 0u) ? pair : (s + pair);
+        if constexpr (BITS == 2) {
+            constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+            lo *= kScale;
+            hi *= kScale;
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r < rows) {
+                device const uint* pw = (device const uint*)(gp0 + steps[r] + 4u + byteInGroup);
+                qwg_aq_word_accum_f32<BITS>(pw, w, lo, hi, acc0[r], acc1[r]);
+            }
+        }
+    }
+    const float sumX = (s.x + s.y) + (s.z + s.w);
+    if (rows > 0u) outAcc.x += qwg_aq_finalize_dot_f32<BITS>(gp0, acc0[0], acc1[0], sumX);
+    if (rows > 1u) outAcc.y += qwg_aq_finalize_dot_f32<BITS>(gp0 + steps[1], acc0[1], acc1[1], sumX);
+    if (rows > 2u) outAcc.z += qwg_aq_finalize_dot_f32<BITS>(gp0 + steps[2], acc0[2], acc1[2], sumX);
+    if (rows > 3u) outAcc.w += qwg_aq_finalize_dot_f32<BITS>(gp0 + steps[3], acc0[3], acc1[3], sumX);
+}
+
+template <int BITS>
+METAL_FUNC float qwg_aq_slice_dot_1row_m1_stream(device const char* gp,
+                                                 uint byteInGroup,
+                                                 device const float* xg) {
+#pragma clang fp contract(off) reassociate(off)
+    float acc0 = 0.0f, acc1 = 0.0f;
+    float4 s = float4(0.0f);
+    device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p4 = (device const float4*)(xg + w * 8u);
+        float4 lo = p4[0], hi = p4[1];
+        const float4 pair = lo + hi;
+        s = (w == 0u) ? pair : (s + pair);
+        if constexpr (BITS == 2) {
+            constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+            lo *= kScale; hi *= kScale;
+        }
+        qwg_aq_word_accum_f32<BITS>(pw, w, lo, hi, acc0, acc1);
+    }
+    const float sumX = (s.x + s.y) + (s.z + s.w);
+    return qwg_aq_finalize_dot_f32<BITS>(gp, acc0, acc1, sumX);
+}
+
+template <int BITS>
+METAL_FUNC float2 qwg_aq_slice_dot_1row_m2_stream(device const char* gp,
+                                                  uint byteInGroup,
+                                                  device const float* xg0,
+                                                  device const float* xg1) {
+#pragma clang fp contract(off) reassociate(off)
+    float2 acc0 = float2(0.0f), acc1 = float2(0.0f);
+    float4 s0 = float4(0.0f), s1 = float4(0.0f);
+    device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* px0 = (device const float4*)(xg0 + w * 8u);
+        device const float4* px1 = (device const float4*)(xg1 + w * 8u);
+        float4 lo0 = px0[0], hi0 = px0[1], lo1 = px1[0], hi1 = px1[1];
+        const float4 pA = lo0 + hi0, pB = lo1 + hi1;
+        s0 = (w == 0u) ? pA : (s0 + pA);
+        s1 = (w == 0u) ? pB : (s1 + pB);
+        if constexpr (BITS == 2) {
+            constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+            lo0 *= kScale; hi0 *= kScale; lo1 *= kScale; hi1 *= kScale;
+        }
+        qwg_aq_word_accum2_f32<BITS>(pw, w, lo0, hi0, lo1, hi1, acc0, acc1);
+    }
+    const float2 sumX = float2((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w));
+    return qwg_aq_finalize_dot2_f32<BITS>(gp, acc0, acc1, sumX);
+}
+
+template <int BITS>
+METAL_FUNC float2 qwg_aq_slice_dot_rows2_m1_stream(device const char* gp0,
+                                                   size_t st1,
+                                                   uint byteInGroup,
+                                                   device const float* xg) {
+#pragma clang fp contract(off) reassociate(off)
+    float acc0_0 = 0.0f, acc1_0 = 0.0f, acc0_1 = 0.0f, acc1_1 = 0.0f;
+    float4 s = float4(0.0f);
+    device const uint* pw0 = (device const uint*)(gp0 + 4u + byteInGroup);
+    device const uint* pw1 = (device const uint*)(gp0 + st1 + 4u + byteInGroup);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p4 = (device const float4*)(xg + w * 8u);
+        float4 lo = p4[0], hi = p4[1];
+        const float4 pair = lo + hi;
+        s = (w == 0u) ? pair : (s + pair);
+        if constexpr (BITS == 2) {
+            constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+            lo *= kScale; hi *= kScale;
+        }
+        qwg_aq_word_accum_f32<BITS>(pw0, w, lo, hi, acc0_0, acc1_0);
+        qwg_aq_word_accum_f32<BITS>(pw1, w, lo, hi, acc0_1, acc1_1);
+    }
+    const float sumX = (s.x + s.y) + (s.z + s.w);
+    return float2(qwg_aq_finalize_dot_f32<BITS>(gp0, acc0_0, acc1_0, sumX),
+                  qwg_aq_finalize_dot_f32<BITS>(gp0 + st1, acc0_1, acc1_1, sumX));
+}
+
+template <int BITS>
+METAL_FUNC void qwg_aq_slice_dot_rows4_m2_acc_stream(device const char* gp0,
+                                                     size_t st1, size_t st2, size_t st3,
+                                                     uint rows, uint byteInGroup,
+                                                     device const float* xg0,
+                                                     device const float* xg1,
+                                                     thread float4& out0,
+                                                     thread float4& out1) {
+#pragma clang fp contract(off) reassociate(off)
+    const size_t steps[4] = { 0u, st1, st2, st3 };
+    float4 s0 = float4(0.0f), s1 = float4(0.0f);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* px0 = (device const float4*)(xg0 + w * 8u);
+        device const float4* px1 = (device const float4*)(xg1 + w * 8u);
+        const float4 pA = px0[0] + px0[1], pB = px1[0] + px1[1];
+        s0 = (w == 0u) ? pA : (s0 + pA);
+        s1 = (w == 0u) ? pB : (s1 + pB);
+    }
+    const float2 sumX = float2((s0.x + s0.y) + (s0.z + s0.w), (s1.x + s1.y) + (s1.z + s1.w));
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < rows) {
+            device const char* gp = gp0 + steps[r];
+            device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+            float2 acc0 = float2(0.0f), acc1 = float2(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                device const float4* px0 = (device const float4*)(xg0 + w * 8u);
+                device const float4* px1 = (device const float4*)(xg1 + w * 8u);
+                float4 lo0 = px0[0], hi0 = px0[1], lo1 = px1[0], hi1 = px1[1];
+                if constexpr (BITS == 2) {
+                    constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+                    lo0 *= kScale; hi0 *= kScale; lo1 *= kScale; hi1 *= kScale;
+                }
+                qwg_aq_word_accum2_f32<BITS>(pw, w, lo0, hi0, lo1, hi1, acc0, acc1);
+            }
+            const float2 d = qwg_aq_finalize_dot2_f32<BITS>(gp, acc0, acc1, sumX);
+            if (r == 0u)      { out0.x += d.x; out1.x += d.y; }
+            else if (r == 1u) { out0.y += d.x; out1.y += d.y; }
+            else if (r == 2u) { out0.z += d.x; out1.z += d.y; }
+            else              { out0.w += d.x; out1.w += d.y; }
+        }
+    }
+}
+
+template <int BITS>
+METAL_FUNC void qwg_aq_slice_dot_rows4_m4_acc_stream(device const char* gp0,
+                                                     size_t st1, size_t st2, size_t st3,
+                                                     uint rows, uint byteInGroup,
+                                                     thread device const float* const (&xs)[4],
+                                                     uint mCount,
+                                                     thread float4 (&accM)[4]) {
+#pragma clang fp contract(off) reassociate(off)
+    const size_t steps[4] = { 0u, st1, st2, st3 };
+    float4 sumX = float4(0.0f);
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        if (m < mCount) {
+            float4 s = float4(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                device const float4* p4 = (device const float4*)(xs[m] + w * 8u);
+                const float4 pair = p4[0] + p4[1];
+                s = (w == 0u) ? pair : (s + pair);
+            }
+            sumX[m] = (s.x + s.y) + (s.z + s.w);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < rows) {
+            device const char* gp = gp0 + steps[r];
+            device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+            float acc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float acc1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                #pragma unroll
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < mCount) {
+                        device const float4* p4 = (device const float4*)(xs[m] + w * 8u);
+                        float4 lo = p4[0], hi = p4[1];
+                        if constexpr (BITS == 2) {
+                            constexpr float4 kScale = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
+                            lo *= kScale; hi *= kScale;
+                        }
+                        qwg_aq_word_accum_f32<BITS>(pw, w, lo, hi, acc0[m], acc1[m]);
+                    }
+                }
+            }
+            const half2 sb = *(device const half2*)gp;
+            const float sx = float(sb.x), bx = float(sb.y);
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                if (m < mCount) {
+                    const float d = (BITS == 2)
+                        ? fma(acc0[m] + acc1[m], sx, bx * sumX[m])
+                        : fma(fma(-1024.0f, sumX[m], acc0[m] + acc1[m]), sx, bx * sumX[m]);
+                    accM[m][r] += d;
+                }
+            }
+        }
+    }
+}

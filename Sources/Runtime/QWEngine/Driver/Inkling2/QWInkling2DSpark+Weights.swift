@@ -28,14 +28,7 @@ enum DSparkSource {
     }
 
     func containerKind(of name: String) throws -> QWWeightView.ContainerKind? {
-        guard let e = try entry(of: name), PlaneLayout.resolve(e) == .hq4 else { return nil }
-        let rotated = e.hq?.vq != "aq"
-        if e.isSHVQ {
-            guard rotated else { return nil }
-            return .shvq(bits: e.hqBits, group: e.hqGroup)
-        }
-        if e.isIncumbentHQ4 { return .incumbentHQ4G32 }
-        return rotated ? .rotatedHQ(bits: e.hqBits, group: e.hqGroup) : .nativeAffine(bits: e.hqBits, group: e.hqGroup)
+        try entry(of: name).flatMap(QWCheckpointTensorLoader.containerKind(from:))
     }
 
     func isRawBF16(of name: String) throws -> Bool {

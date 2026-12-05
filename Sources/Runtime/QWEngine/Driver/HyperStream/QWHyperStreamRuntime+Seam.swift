@@ -12,10 +12,19 @@ import QWHyperPLE
 import QWMTP
 
 extension QWHyperStreamRuntime {
-    /// Prefill arena budget: ~1.45 MB per prefill row plus tiled QSA score scratch.
-    static func prefillActivationBytes(maxRows: Int, capacity: Int = 4096) -> Int {
-        let qsaScoreBytes = max(min(maxRows, FNGPUScratch.defaultQSAScoreTileRows) * max(1, capacity / 4), min(maxRows, 4096) * 2048) * 4
-        return maxRows * 1_450_000 + qsaScoreBytes + (16 << 20)
+    /// Geometry-derived prefill activation arena budget for up to `maxRows` tokens.
+    static func prefillActivationBytes(descriptor: QWModelDescriptor, maxRows: Int, capacity: Int = 4096) -> Int {
+        FNGPUScratch.MemoryBudget.prefillActivationBytes(descriptor: descriptor, maxRows: maxRows, capacity: capacity)
+    }
+
+    /// Geometry-derived total fixed non-KV scratch bytes for HyperStream UMA admission planning.
+    static func fixedRuntimeScratchBytes(
+        descriptor: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool,
+        dflashScratchBytes: Int, capacity: Int
+    ) -> Int {
+        FNGPUScratch.MemoryBudget.fixedRuntimeScratchBytes(
+            descriptor: descriptor, hasMTP: hasMTP, hasDFlash: hasDFlash,
+            dflashScratchBytes: dflashScratchBytes, capacity: capacity)
     }
 
     /// Computes actual resident GPU weight bytes from the checkpoint rather than a static placeholder.
@@ -55,7 +64,7 @@ extension QWHyperStreamRuntime {
     /// Dynamic prefill ceiling: respects configured `maxPrefillRows`.
     var dynamicMaxPrefillRows: Int { max(32, maxPrefillRows) }
 
-    private func ensurePrefillStack(rows: Int, allowShrink: Bool = true) throws -> FNGPUPrefillStack {
+    func ensurePrefillStack(rows: Int, allowShrink: Bool = true) throws -> FNGPUPrefillStack {
         let cap = dynamicMaxPrefillRows
         let allocRows = max(32, min(cap, ((rows + 31) / 32) * 32))
         if let cached = cachedPrefill, rows <= cached.stack.maxRows,
@@ -63,18 +72,18 @@ extension QWHyperStreamRuntime {
             cached.stack.setActiveRows(rows)
             return cached.stack
         }
-        let neededBytes = Self.prefillActivationBytes(maxRows: allocRows, capacity: capacity)
+        let neededBytes = Self.prefillActivationBytes(descriptor: descriptor, maxRows: allocRows, capacity: capacity)
         let pArena: QWArena
         if let existing = prefillArena, existing.regionSizes.act >= neededBytes,
            !(evictPrefillScratch && allowShrink
-             && existing.regionSizes.act > Self.prefillActivationBytes(maxRows: 1024, capacity: capacity)
+             && existing.regionSizes.act > Self.prefillActivationBytes(descriptor: descriptor, maxRows: 1024, capacity: capacity)
              && allocRows <= 512) {
             existing.activationsSub.reset()
             pArena = existing
         } else {
             cachedPrefill = nil; prefillArena = nil
-            let arenaRows = (!evictPrefillScratch && allocRows > 1024) ? cap : allocRows
-            let arenaBytes = Self.prefillActivationBytes(maxRows: arenaRows, capacity: capacity)
+            let arenaRows = !evictPrefillScratch ? cap : allocRows
+            let arenaBytes = Self.prefillActivationBytes(descriptor: descriptor, maxRows: arenaRows, capacity: capacity)
             let created = try QWArena(hal: hal, weights: 0, activations: arenaBytes, kv: 0, gdnStates: 0, keepAlive: false)
             created.prefault()
             prefillArena = created; pArena = created

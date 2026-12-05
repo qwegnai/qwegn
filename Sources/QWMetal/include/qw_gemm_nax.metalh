@@ -303,9 +303,9 @@ METAL_FUNC void qmm_t_nax_split_impl(
     const int K_g = K / 32, y_row = int(tid.y) * BM, y_col = int(tid.x) * BN;
     const short tm = SM * short(simd_gid / WN), tn = SN * short(simd_gid % WN);
     const short sgp_sm = short(min(int(SM), M - (y_row + int(tm))));
-    const short sgp_sn = (AQ_BITS == 0) ? SN : short(min(int(SN), N - (y_col + int(tn))));
-    const short tgp_bn = (AQ_BITS == 0) ? BN : short(min(BN, N - y_col));
-    if (sgp_sm <= 0 || (AQ_BITS > 0 && sgp_sn <= 0)) return;
+    const short sgp_sn = short(min(int(SN), N - (y_col + int(tn))));
+    const short tgp_bn = short(min(BN, N - y_col));
+    if (sgp_sm <= 0 || sgp_sn <= 0) return;
 
     xh += y_row * static_cast<int64_t>(K);
     if constexpr (splitLo) xl += y_row * static_cast<int64_t>(K);
@@ -327,7 +327,7 @@ METAL_FUNC void qmm_t_nax_split_impl(
     if constexpr (splitLo) xl += tm * K;
 
     dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
-        dispatch_bool(AQ_BITS == 0 || tgp_bn == BN, [&](auto kAlignedN) {
+        dispatch_bool(tgp_bn == BN, [&](auto kAlignedN) {
             #pragma unroll 4
             for (int g = 0; g < K_g; ++g) {
                 NAXTile<half, TM, TK> Ah, Al;

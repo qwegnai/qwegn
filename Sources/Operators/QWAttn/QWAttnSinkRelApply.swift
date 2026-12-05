@@ -339,9 +339,7 @@ public final class QWAttnSinkRel: @unchecked Sendable {
     }
 
     internal static func gcd(_ a: Int, _ b: Int) -> Int {
-        var x = abs(a), y = abs(b)
-        while y != 0 { let t = x % y; x = y; y = t }
-        return max(1, x)
+        QWAttnSplitPolicy.gcd(a, b)
     }
 
     /// Fixed key-block span (128 sliding / 256 global) keeping Split-KV reduction order identical across T=1 and T=2...16.
@@ -364,22 +362,11 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         maxSplits: Int = maxSplits,
         gqa: Int? = nil
     ) -> Int {
-        guard keys > 0 else { return 1 }
-        let activeKeys = slidingWindow > 0 ? min(keys, slidingWindow) : keys
-        let minActive = slidingWindow > 0 ? 128 : 256
-        if activeKeys <= minActive { return 1 }
-        let tgZ = (batchTokens >= 2) ? ((batchTokens + 15) / 16) : max(1, batchTokens)
-        let gChunks = (batchTokens >= 2) ? max(1, ((gqa ?? 4) + 3) / 4) : 1
-        let groups = max(1, kvHeads * tgZ * gChunks)
-        let effTps = (batchTokens >= 2) ? max(tokensPerSplit, 1024) : max(tokensPerSplit, 512)
-        let raw = max(2, min(maxSplits, (activeKeys + effTps - 1) / effTps))
-        let cores = max(1, gpuCores)
-        let step = cores / Self.gcd(cores, groups)
-        let aligned = ((raw + step - 1) / step) * step
-        let candidate = (aligned <= maxSplits)
-            ? aligned
-            : (step <= maxSplits ? (maxSplits / step) * step : raw)
-        return max(1, min(maxSplits, candidate))
+        QWAttnSplitPolicy.sinkRelSplits(
+            keys: keys, kvHeads: kvHeads, batchTokens: batchTokens,
+            slidingWindow: slidingWindow, gpuCores: gpuCores,
+            tokensPerSplit: tokensPerSplit, maxSplits: maxSplits, gqa: gqa
+        )
     }
 
     private func prefillPipeline(_ mode: QWKVMode) throws -> any MTLComputePipelineState {

@@ -87,6 +87,8 @@ public struct QWEngineParametersInfo: Sendable {
     /// not. Absent when the model's own bytes are the container: there is
     /// nothing to explain.
     public let weightContainerNote: String?
+    /// Resolved PLE storage mode (GPU shared zero-copy vs CPU mmap/pread stream), when PLE is present.
+    public let pleResidencyNote: String?
 
     public init(
         modelPackPath: String,
@@ -104,7 +106,8 @@ public struct QWEngineParametersInfo: Sendable {
         prefillChunkRows: Int = QWPrefillLimits.chunkRows,
         weightsSizeBytes: Int? = nil,
         kvCacheSizeBytes: Int? = nil,
-        weightContainerNote: String? = nil
+        weightContainerNote: String? = nil,
+        pleResidencyNote: String? = nil
     ) {
         self.modelPackPath = modelPackPath
         self.modelName = modelName
@@ -122,6 +125,7 @@ public struct QWEngineParametersInfo: Sendable {
         self.weightsSizeBytes = weightsSizeBytes
         self.weightContainerNote = weightContainerNote
         self.kvCacheSizeBytes = kvCacheSizeBytes
+        self.pleResidencyNote = pleResidencyNote
     }
 }
 
@@ -198,8 +202,14 @@ public enum QWHardwareBanner {
                 out += String(format: "  • PLE                : %d layer(s) [%@], embed dim %d\n",
                               ple.count, ple.map(String.init).joined(separator: ", "), d.pleEmbedDim ?? 0)
             }
+            if let pleRes = params.pleResidencyNote {
+                out += String(format: "  • PLE Residency      : %@\n", pleRes)
+            }
         } else {
             out += "  • Architecture       : (unknown — the backend passed no descriptor; not assumed)\n"
+            if let pleRes = params.pleResidencyNote {
+                out += String(format: "  • PLE Residency      : %@\n", pleRes)
+            }
         }
         out += String(format: "  • Multimodal Vision  : %@\n", params.visionStatus)
         out += String(format: "  • LM Head Storage    : %@\n", params.headStorage)

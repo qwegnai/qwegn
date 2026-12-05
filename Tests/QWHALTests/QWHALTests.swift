@@ -121,6 +121,30 @@ final class QWHALTests: XCTestCase {
         )
         XCTAssertFalse(m6Pre262.supportsMetal4Library)
         XCTAssertFalse(m6Pre262.isMetal4TensorCapable)
+
+        func makeArchCaps(a9: Bool, a10: Bool, a11: Bool, arch: String) -> QWDeviceCaps {
+            QWDeviceCaps(
+                name: "Test GPU", familyApple7: true, familyApple8: true, familyApple9: a9,
+                familyApple10: a10, familyApple11: a11, unifiedMemory: true,
+                maxWorkingSetBytes: 1 << 30, maxBufferLength: 1 << 30, gpuCores: 20,
+                threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true,
+                supportsMetal4OSFloor: true, architectureName: arch
+            )
+        }
+        XCTAssertEqual(m1.registerBudgetTier, .staticM1M2)
+        XCTAssertEqual(m2.registerBudgetTier, .staticM1M2)
+        XCTAssertEqual(m4.registerBudgetTier, .gpr96Pro)
+        XCTAssertEqual(makeArchCaps(a9: true, a10: false, a11: false, arch: "applegpu_g15g").registerBudgetTier, .gpr96Pro)
+        XCTAssertEqual(makeArchCaps(a9: true, a10: true, a11: false, arch: "applegpu_g17g").registerBudgetTier, .gpr128Max)
+        XCTAssertEqual(makeArchCaps(a9: true, a10: true, a11: false, arch: "applegpu_g17p").registerBudgetTier, .gpr96Pro)
+        XCTAssertEqual(makeArchCaps(a9: true, a10: true, a11: false, arch: "applegpu_g17s").registerBudgetTier, .gpr128Max)
+        XCTAssertEqual(makeArchCaps(a9: true, a10: true, a11: true, arch: "applegpu_g18s").registerBudgetTier, .gpr128Max)
+
+        XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 10), 6 << 20)
+        XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 20), 12 << 20)
+        XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 40), 24 << 20)
+        XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 60), 48 << 20)
+        XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 80), 48 << 20)
     }
 
     func testNaxKernelRegistryAndPoisonGuard() throws {
@@ -324,6 +348,32 @@ final class QWHALTests: XCTestCase {
         XCTAssertNil(cb.error)
         XCTAssertEqual(probeBuf.contents().load(as: Float.self), 1.0)
         localHal.evictResident([probeBuf])
+    }
+
+    func testLowGPRRegisterBudgetTierMapsHalCompilation() throws {
+        for (a7, a8, a9, a10, arch, expectedTier, expectLowGPR) in [
+            (true, false, false, false, "applegpu_g13g", QWRegisterBudgetTier.staticM1M2, false),
+            (true, true, false, false, "applegpu_g14s", QWRegisterBudgetTier.staticM1M2, false),
+            (true, true, true, true, "applegpu_g17p", QWRegisterBudgetTier.gpr96Pro, true),
+            (true, true, true, true, "applegpu_g17s", QWRegisterBudgetTier.gpr128Max, false),
+            (true, true, true, false, "applegpu_g16s", QWRegisterBudgetTier.gpr96Pro, true),
+            (true, true, true, false, "applegpu_g15g", QWRegisterBudgetTier.gpr96Pro, true),
+        ] {
+            let caps = QWDeviceCaps(
+                name: "Test GPU", familyApple7: a7, familyApple8: a8, familyApple9: a9,
+                familyApple10: a10, familyApple11: false, unifiedMemory: true,
+                maxWorkingSetBytes: 1 << 30, maxBufferLength: 1 << 30, gpuCores: 20,
+                threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil,
+                isSimulated: true, architectureName: arch
+            )
+            XCTAssertEqual(caps.registerBudgetTier, expectedTier)
+            XCTAssertEqual(caps.registerBudgetTier == .gpr96Pro, expectLowGPR)
+        }
+        let halPro = try QWHal(metallibPath: Self.hal.metallibPath, geometry: .qwen38_27b)
+        let fcFalse = QWHal.makeFunctionConstants(geometry: .qwen38_27b, lowGPR: false)
+        let fcTrue = QWHal.makeFunctionConstants(geometry: .qwen38_27b, lowGPR: true)
+        XCTAssertNotNil(try halPro.metallib.makeFunction(name: "qw_probe", constantValues: fcFalse))
+        XCTAssertNotNil(try halPro.metallib.makeFunction(name: "qw_probe", constantValues: fcTrue))
     }
 }
 

@@ -238,15 +238,8 @@ extension QWSampler {
                                       mass: massD, fullMass: sumD)
     }
 
-    /// Computes the full-vocabulary log-probability (`logit - logsumexp`) of `chosenToken`
-    /// and optionally the top `topK` (`0..20`) highest-probability candidate tokens.
-    public func computeTokenLogprob(logits: UnsafeBufferPointer<Float>,
-                                    chosenToken: Int,
-                                    topK: Int = 0) -> QWTokenLogprob {
+    private func computeLogZRaw(logits: UnsafeBufferPointer<Float>, base: UnsafePointer<Float>) -> (dmax: Float, sum: Float, logZ: Float) {
         let n = logits.count
-        guard n > 0, chosenToken >= 0, chosenToken < n, let base = logits.baseAddress else {
-            return QWTokenLogprob(tokenId: chosenToken, logprob: 0)
-        }
         if eScratch.count != n { eScratch = [Float](repeating: 0, count: n) }
         if shiftedScratch.count != n { shiftedScratch = [Float](repeating: 0, count: n) }
         var dmax: Float = 0
@@ -262,11 +255,11 @@ extension QWSampler {
             }
         }
         let logZ = dmax + Foundation.log(max(sum, Float.leastNormalMagnitude))
-        let chosenLP = logits[chosenToken] - logZ
-        let k = min(max(0, topK), min(20, n))
-        guard k > 0 else {
-            return QWTokenLogprob(tokenId: chosenToken, logprob: chosenLP)
-        }
+        return (dmax, sum, logZ)
+    }
+
+    private func selectTopKIndices(logits: UnsafeBufferPointer<Float>, k: Int) {
+        let n = logits.count
         heapScratch.removeAll(keepingCapacity: true)
         heapScratch.reserveCapacity(k)
         @inline(__always) func heapLess(_ a: Int, _ b: Int) -> Bool {
@@ -328,10 +321,57 @@ extension QWSampler {
             let la = logits[a], lb = logits[b]
             return la != lb ? la > lb : a < b
         }
+    }
+
+    /// Computes the full-vocabulary log-probability (`logit - logsumexp`) of `chosenToken`
+    /// and optionally the top `topK` (`0..20`) highest-probability candidate tokens.
+    public func computeTokenLogprob(logits: UnsafeBufferPointer<Float>,
+                                    chosenToken: Int,
+                                    topK: Int = 0) -> QWTokenLogprob {
+        let n = logits.count
+        guard n > 0, chosenToken >= 0, chosenToken < n, let base = logits.baseAddress else {
+            return QWTokenLogprob(tokenId: chosenToken, logprob: 0)
+        }
+        let (_, _, logZ) = computeLogZRaw(logits: logits, base: base)
+        let chosenLP = logits[chosenToken] - logZ
+        let k = min(max(0, topK), min(20, n))
+        guard k > 0 else {
+            return QWTokenLogprob(tokenId: chosenToken, logprob: chosenLP)
+        }
+        selectTopKIndices(logits: logits, k: k)
         let candidates = topKScratch.map { idx in
             QWTokenLogprob.Candidate(tokenId: idx, logprob: logits[idx] - logZ)
         }
         return QWTokenLogprob(tokenId: chosenToken, logprob: chosenLP, topCandidates: candidates)
+    }
+
+    /// Extracts descending top-K token IDs and FP16 log-probabilities (`logit - logsumexp`).
+    public func extractTopKLogprobs(
+        logits: UnsafeBufferPointer<Float>,
+        topK: Int,
+        intoIndices: UnsafeMutablePointer<Int32>,
+        intoLogprobsF16Bits: UnsafeMutablePointer<UInt16>
+    ) throws {
+        let n = logits.count
+        guard n > 0, let base = logits.baseAddress else {
+            throw QWSamplerError.invalid("empty logits buffer")
+        }
+        guard topK >= 1, topK <= n else {
+            throw QWSamplerError.invalid("topK \(topK) out of range 1...\(n)")
+        }
+        guard Self.allFiniteSIMD(logits) else {
+            throw QWSamplerError.invalid("non-finite logits in top-K extraction")
+        }
+        let (dmax, sum, logZ) = computeLogZRaw(logits: logits, base: base)
+        guard dmax.isFinite, sum.isFinite, sum > 0, logZ.isFinite else {
+            throw QWSamplerError.invalid("non-finite logsumexp in top-K extraction")
+        }
+        selectTopKIndices(logits: logits, k: topK)
+        for j in 0..<topK {
+            let idx = topKScratch[j]
+            intoIndices[j] = Int32(idx)
+            intoLogprobsF16Bits[j] = Float16(logits[idx] - logZ).bitPattern
+        }
     }
 
     /// Identifies tokens forming consecutive periodic cycles (period <= 96), >=6x trailing bursts,

@@ -566,6 +566,29 @@ extension QWInkling2Forward {
         profiler?.finishCommandBuffer(cb, tokens: 1)
     }
 
+    /// Projects rows `startRow..<(startRow + count)` already materialized in `session.normBuf` to F32 logits.
+    func projectFinalNormLogits(startRow: Int, count: Int) throws {
+        guard (1...16).contains(count), startRow >= 0, startRow + count <= session.maxChunk else {
+            throw QWInkling2Error.badState(
+                "invalid projectFinalNormLogits range \(startRow)..<\(startRow + count) max=\(session.maxChunk)"
+            )
+        }
+        guard let cb = hal.makeCommandBuffer(retained: false) else {
+            throw QWInkling2Error.badState("failed to create command buffer for Inkling-2 head projection")
+        }
+        guard let enc = cb.makeComputeCommandEncoder() else {
+            throw QWInkling2Error.badState("failed to create compute encoder for Inkling-2 head projection")
+        }
+        hal.touchKeepAlive(enc)
+        try encodeHeadProjection(enc, headStartRow: startRow, runHeadRows: count, greedyHead: false)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if cb.error != nil || cb.status == .error {
+            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 head projection failed")
+        }
+    }
+
     func encodeLoopCoreTransition(
         visit: Int,
         lIdx: Int,

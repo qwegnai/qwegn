@@ -1,13 +1,18 @@
 // QWRuntimeDoorPlanner.swift — Capability- and container-driven PSO prewarm planning.
 import Foundation
 import QWAlloc
+import QWAttn
 import QWCore
 import QWDecision
+import QWGDN
 import QWGEMM
 import QWHAL
+import QWHead
 import QWKV
 import QWMTP
+import QWNorm
 import QWQuant
+import QWRope
 
 public enum QWRuntimeDoorPlanner {
     public static func drafterSpecs(
@@ -90,6 +95,7 @@ public enum QWRuntimeDoorPlanner {
         profile: ActiveQuantProfile,
         hasLSA: Bool,
         mtpDrafts: Int,
+        isVariationalMTP: Bool = false,
         hasDSpark: Bool,
         hasEcho: Bool,
         dflashSpecs: [QWHalPipelineSpec],
@@ -97,19 +103,19 @@ public enum QWRuntimeDoorPlanner {
         gdnNormSigmoid: Bool?,
         gdnGateScale: Float?
     ) -> [QWHalPipelineSpec] {
-        var specs: [QWHalPipelineSpec] = []
+        var specs: [QWHalPipelineSpec] = [
+            "qwg_bf16_to_f16", "qwg_cast_f16_to_f32", "qwg_cast_f32_to_f16",
+            "qwg_fwht32_f16", "qwg_verify_copy", "qwg_zero_pad_attn_f16",
+        ].map { QWHalPipelineSpec(name: $0) }
+
+        if profile.isOnlineQuantized {
+            specs.append(QWHalPipelineSpec(name: "qwg_quantize_bf16_to_hq4_g32_m5"))
+            specs.append(QWHalPipelineSpec(name: "qwg_repack_mlx_affine_to_aq_m5"))
+        }
+
         let hasMLA = geometry.usesAnyMLA
         let isDSA = geometry.usesDecoupledRopeMLA
         let hasIndexer = geometry.mlaHasIndexer
-        let mlaOutMode = geometry.mlaConfig?.outputGateMode ?? .none
-        let hasMLAGateProj = hasMLA
-        let hasMLAVHA = hasMLA && (
-            isDSA
-                || mlaOutMode != .none
-                || geometry.attnOutputGate
-                || geometry.mlaConfig?.useVHA == true
-                || (geometry.hybridMLAConfig == nil && mlaOutMode == .elementWiseFromHidden)
-        )
         let hasHCA = geometry.hcaConfig != nil
         let hasMBSA = geometry.blockSparseGQAConfig != nil
         let hasSinkRel = geometry.attentionSinkRelConfig != nil
@@ -120,309 +126,99 @@ public enum QWRuntimeDoorPlanner {
         let hasGatedNorm = geometry.gatedNormConfig != nil
         let hasMoE = geometry.numExperts > 0
         let needsMTP = mtpDrafts > 0
-        let kvSuffix = kvMode == .f16 ? "_f16" : (kvMode == .q8 ? "_q8" : "_q4")
 
-        for name in QWKernelInventory.dense {
-            if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
-            guard shouldIncludeStandardKernel(
-                name: name,
-                geometry: geometry,
+        if hasMLA {
+            specs.append(contentsOf: QWMLAAttnOperator.requiredPipelineSpecs(
                 halCaps: halCaps,
-                kvSuffix: kvSuffix,
-                hasMLA: hasMLA,
                 isDSA: isDSA,
                 hasIndexer: hasIndexer,
-                hasMLAGateProj: hasMLAGateProj,
-                hasMLAVHA: hasMLAVHA,
-                hasHCA: hasHCA,
-                hasMBSA: hasMBSA,
-                hasSinkRel: hasSinkRel,
-                hasStdAttn: hasStdAttn,
-                hasGDN: hasGDN,
-                hasKDA: hasKDA,
-                hasMHC: hasMHC,
-                hasGatedNorm: hasGatedNorm,
-                hasMoE: hasMoE,
-                hasLSA: hasLSA,
-                needsMTP: needsMTP,
-                hasDSpark: hasDSpark,
-                hasEcho: hasEcho,
-                profile: profile,
-                weightFormat: weightFormat
-            ) else {
-                continue
-            }
-
-            if hasGDN && gdnSpecializedKernels.contains(name) {
-                specs.append(QWHalPipelineSpec(
-                    name: name,
-                    gdnNormSigmoid: gdnNormSigmoid,
-                    gdnGateScale: gdnGateScale
-                ))
-            } else if case .q4g(_, let isAQ4, _, _, _) = profile.headKind,
-                      hasKernelPrefix(name, "head_q4g_") {
-                specs.append(QWHalPipelineSpec(name: name, isAQ4: isAQ4))
-            } else {
-                specs.append(QWHalPipelineSpec(name: name))
-                if name == "qwg_head_gemv_q4g_argmax",
-                   case .q4g(_, let isAQ4, _, _, _) = profile.headKind, isAQ4 {
-                    specs.append(QWHalPipelineSpec(name: name, isAQ4: true))
-                }
-                if name == "qwg_moe_gateup_q4g_f32_r1"
-                    || name == "qwg_moe_gateup_q4g_f32_r1_sc"
-                    || name == "qwg_moe_down_shared_combine_q4g_f32" {
-                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
-                }
-            }
-
-            if !swigluClamps.isEmpty && supportsSwiGLUClamp(name) {
-                for clamp in swigluClamps {
-                    specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp))
-                    if name == "qwg_moe_gateup_q4g_f32_r1" {
-                        specs.append(QWHalPipelineSpec(name: name, swigluClamp: clamp, aqSingleRow: true))
-                    }
-                }
-            }
+                hasSub2SHVQ: profile.hasSub2SHVQ
+            ))
+        } else if hasHCA {
+            specs.append(contentsOf: QWHCAAttnOperator.requiredPipelineSpecs(
+                halCaps: halCaps,
+                hasSub2SHVQ: profile.hasSub2SHVQ
+            ))
+        } else if hasMBSA {
+            specs.append(contentsOf: QWMBSAAttnOperator.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
+        } else if hasSinkRel {
+            specs.append(contentsOf: QWAttnSinkRel.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
+        }
+        if hasStdAttn {
+            specs.append(contentsOf: QWAttnDecode.requiredStandardSpecs(
+                geometry: geometry,
+                halCaps: halCaps,
+                kvMode: kvMode
+            ))
+        }
+        if hasLSA {
+            specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs())
         }
 
-        // Specialized AQ/SHVQ container doors (including string-interpolated QWGemmAQ names).
-        appendQuantContainerSpecs(
-            into: &specs,
-            halCaps: halCaps,
-            containers: profile.containerKinds,
-            headKind: profile.headKind,
-            hasGDN: hasGDN,
+        specs.append(contentsOf: QWKVCache.requiredPipelineSpecs())
+        specs.append(contentsOf: QWRopeApply.requiredPipelineSpecs())
+        specs.append(contentsOf: QWNorm.requiredStandardSpecs(
+            hasGatedNorm: hasGatedNorm,
             hasMoE: hasMoE,
             swigluClamps: swigluClamps
-        )
+        ))
+        if hasGDN {
+            specs.append(contentsOf: QWGDNDecode.requiredPipelineSpecs(
+                hasKDA: hasKDA,
+                gdnNormSigmoid: gdnNormSigmoid,
+                gdnGateScale: gdnGateScale
+            ))
+        }
+        if hasMHC {
+            specs.append(contentsOf: QWMHCSplitRouter.requiredPipelineSpecs())
+        }
 
-        // Specialized AQ4 variants used during batched decode and MTP/head dispatch.
-        appendBatchedDecodeSpecs(
-            into: &specs,
-            geometry: geometry,
-            profile: profile,
+        let needsBF16Dense = profile.hasFPQuant || profile.headKind == .bf16 || hasMoE
+        specs.append(contentsOf: QWGemm.requiredStandardSpecs(
+            halCaps: halCaps,
+            weightFormat: weightFormat,
+            containers: profile.containerKinds,
+            hasIncumbentHQ4: profile.hasIncumbentHQ4,
+            hasAQ4G32: profile.hasAQ4G32,
+            hasFPQuant: profile.hasFPQuant,
+            hasMoE: hasMoE,
+            hasColdExperts: profile.hasColdExperts,
             hasGDN: hasGDN,
             needsMTP: needsMTP,
+            needsBF16Dense: needsBF16Dense,
             swigluClamps: swigluClamps
-        )
+        ))
+
+        specs.append(contentsOf: QWHead.requiredStandardSpecs(
+            kind: profile.headKind.headPipelineKind(includeBF16F16Fallback: true),
+            geometry: geometry,
+            includeM16: needsMTP,
+            includeVariational: needsMTP && isVariationalMTP
+        ))
+
+        specs.append(contentsOf: QWMTPDraftEncoder.requiredPipelineSpecs(needsMTP: needsMTP))
+        if hasDSpark { specs.append(contentsOf: QWDSparkDrafter.requiredPipelineSpecs()) }
+        if hasEcho { specs.append(contentsOf: QWEchoDraftEncoder.requiredPipelineSpecs()) }
+
+        let includeBatchMLP = needsMTP || (geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil)
+        let includeAQ4 = profile.hasAQ4G32 || (profile.containerKinds.isEmpty && !profile.hasFPQuant)
+        specs.append(contentsOf: QWMTPBatchedMLP.requiredPipelineSpecs(
+            hasGDN: hasGDN,
+            includeBatchMLP: includeBatchMLP,
+            includeAQ4: includeAQ4,
+            swigluClamps: swigluClamps
+        ))
+
         specs.append(contentsOf: dflashSpecs)
+        if !halCaps.isMetal4TensorCapable {
+            specs.removeAll { QWNaxKernelRegistry.names.contains($0.name) }
+        }
         return dedupSpecs(specs)
-    }
-
-    private static let gdnSpecializedKernels: Set<String> = [
-        "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4",
-        "qwg_gdn_recurrent_batch", "qwg_gdn_recurrent_batch_k4",
-        "qwg_gdn_recurrent_rows", "qwg_gdn_recurrent_rows_k4", "qwg_gdn_prefill_norm",
-    ]
-
-    private static let swigluClampKernels: Set<String> = [
-        "qwg_gemm_q4g_h16_swiglu", "qwg_gemm_q4g_sg_swiglu",
-        "qwg_gemv_q4g_silu_pair", "qwg_gemv_q4g_silu_pair_h16",
-        "qwg_gemv_q4g_silu_pair_dx_h16", "qwg_silu_mul_f16",
-        "qwg_silu_mul_f32", "qwg_silu_mul_split_f16",
-        "qwg_swiglu_softcap_f16", "qwg_moe_route_decode",
-    ]
-
-    internal static func supportsSwiGLUClamp(_ name: String) -> Bool {
-        swigluClampKernels.contains(name)
-            || (hasKernelPrefix(name, "moe_gateup_") && name.hasSuffix("_r1"))
-            || (hasKernelPrefix(name, "moe_compact_") && name.hasSuffix("_gateup_f32"))
-            || hasKernelPrefix(name, "moe_nax_swiglu_")
-            || hasKernelPrefix(name, "moe_sg_swiglu_")
     }
 
     private static let qwgPrefix = "qwg" + "_"
 
     public static func hasKernelPrefix(_ name: String, _ suffix: String) -> Bool {
         name.hasPrefix(qwgPrefix + suffix)
-    }
-
-    private static func shouldIncludeStandardKernel(
-        name: String,
-        geometry: QWModelGeometry,
-        halCaps: QWDeviceCaps,
-        kvSuffix: String,
-        hasMLA: Bool,
-        isDSA: Bool,
-        hasIndexer: Bool,
-        hasMLAGateProj: Bool,
-        hasMLAVHA: Bool,
-        hasHCA: Bool,
-        hasMBSA: Bool,
-        hasSinkRel: Bool,
-        hasStdAttn: Bool,
-        hasGDN: Bool,
-        hasKDA: Bool,
-        hasMHC: Bool,
-        hasGatedNorm: Bool,
-        hasMoE: Bool,
-        hasLSA: Bool,
-        needsMTP: Bool,
-        hasDSpark: Bool,
-        hasEcho: Bool,
-        profile: ActiveQuantProfile,
-        weightFormat: QWWeightFormat
-    ) -> Bool {
-        // Vision / HyperStream / Inkling2 / Decision / Drafter exclusives.
-        if hasKernelPrefix(name, "decision_") || hasKernelPrefix(name, "shortconv_")
-            || hasKernelPrefix(name, "vis_") || name == "qwg_layernorm_f16"
-            || name == "qwg_post_rmsnorm_residual_add_f16" || name == "qwg_head_sparse_vocab_rows_bf16" {
-            return false
-        }
-        if hasKernelPrefix(name, "dflash_") || hasKernelPrefix(name, "dspine_") { return false }
-        if hasKernelPrefix(name, "dspark_") { return hasDSpark }
-        if hasKernelPrefix(name, "echo_") { return hasEcho }
-        if name == "qwg_mtp_argmax_target_checked" { return true }
-        if hasKernelPrefix(name, "mtp_") { return needsMTP }
-        if hasKernelPrefix(name, "quantize_") || hasKernelPrefix(name, "repack_") {
-            return profile.isOnlineQuantized
-        }
-
-        // Attention families.
-        if hasKernelPrefix(name, "mla_") {
-            guard hasMLA else { return false }
-            if !profile.hasSub2SHVQ && name.hasSuffix("_sub2") { return false }
-            if name == "qwg_mla_head_gate_proj" { return hasMLAGateProj }
-            if name == "qwg_mla_vha_gate_rot" {
-                _ = hasMLAVHA
-                return true
-            }
-            if name == "qwg_mla_pool_keys" || name == "qwg_mla_gate_weights_proj"
-                || name == "qwg_mla_indexer_score_select" || name == "qwg_mla_flashindexer_select_heads"
-                || name == "qwg_mla_indexer_score_mma" || name == "qwg_mla_indexer_select" {
-                return hasIndexer
-            }
-            if name.contains("_dsa_") || name == "qwg_mla_q_rope_idx_prep" { return isDSA }
-            if name == "qwg_mla_latent_prep" || name.hasPrefix("qwg_mla_sparse_attn") { return !isDSA }
-            return true
-        }
-        if hasKernelPrefix(name, "hca_") {
-            guard hasHCA else { return false }
-            if !profile.hasSub2SHVQ && name.hasSuffix("_sub2") { return false }
-            return true
-        }
-        if hasKernelPrefix(name, "mbsa_") {
-            guard hasMBSA else { return false }
-            if name == "qwg_mbsa_index_prep_f16" { return true }
-            if name.hasSuffix("_f16") || name.hasSuffix("_q8") || name.hasSuffix("_q4") {
-                return name.hasSuffix(kvSuffix)
-            }
-            return true
-        }
-        if hasKernelPrefix(name, "attn_decode_sink_rel_") || hasKernelPrefix(name, "attn_prefill_sink_rel_") {
-            guard hasSinkRel else { return false }
-            if name.hasSuffix("_f16") || name.hasSuffix("_q8") || name.hasSuffix("_q4") {
-                return name.hasSuffix(kvSuffix)
-            }
-            return true
-        }
-        if name == "qwg_attn_topology_prefill_f16" || hasKernelPrefix(name, "attn_topology_prefill_nax")
-            || name == "qwg_attn_headwise_sigmoid_gate_f16" {
-            return false
-        }
-        if hasKernelPrefix(name, "lsa_") || hasKernelPrefix(name, "emeans_") {
-            if hasKernelPrefix(name, "emeans_mla_") { return hasMLA && hasIndexer }
-            if name == "qwg_emeans_cluster_1024" || name == "qwg_emeans_collect" || name == "qwg_emeans_finalize" {
-                return hasLSA || (hasMLA && hasIndexer)
-            }
-            return hasLSA
-        }
-        if name == "qwg_kv_paged_write" || name == "qwg_kv_paged_write_general" {
-            return true
-        }
-        if hasKernelPrefix(name, "attn_") {
-            guard hasStdAttn else { return false }
-            if hasKernelPrefix(name, "attn_prefill_paged_")
-                && (name.hasSuffix("_pair") || name.hasSuffix("_hd128") || name.hasSuffix("_q8") || name.hasSuffix("_q4")) {
-                if name.contains("_mma_") {
-                    let wantHD128 = geometry.headDim <= 128
-                    if name.contains("_hd128") != wantHD128 { return false }
-                }
-                if kvSuffix == "_f16" {
-                    return name.hasSuffix("_pair") || name.hasSuffix("_hd128")
-                }
-                return name.hasSuffix(kvSuffix)
-            }
-            if name.hasSuffix("_f16") || name.hasSuffix("_q8") || name.hasSuffix("_q4") {
-                return name.hasSuffix(kvSuffix)
-            }
-            return true
-        }
-
-        // GDN / KDA / mHC / GatedNorm.
-        if hasKernelPrefix(name, "gdn_") { return hasGDN }
-        if hasKernelPrefix(name, "kda_") { return hasKDA }
-        if hasKernelPrefix(name, "mhc_") { return hasMHC }
-        if hasKernelPrefix(name, "gated_") { return hasGatedNorm }
-
-        // Head variants.
-        if hasKernelPrefix(name, "head_") {
-            switch name {
-            case "qwg_head_gemv_split", "qwg_head_combine",
-                 "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_head_argmax_fin",
-                 "qwg_multimax_f32", "qwg_head_softcap_f32":
-                return true
-            case "qwg_head_argmax_batched_fin", "qwg_head_argmax_batched_fin_softcap":
-                return true
-            case "qwg_head_argmax_fin_variational":
-                return false
-            default:
-                break
-            }
-            switch profile.headKind {
-            case .bf16:
-                return hasKernelPrefix(name, "head_bf16_") || hasKernelPrefix(name, "head_f16_")
-            case .f16:
-                return hasKernelPrefix(name, "head_f16_")
-            case .q4g(_, _, let bits, let group, let isSHVQ):
-                if hasKernelPrefix(name, "head_bf16_") || hasKernelPrefix(name, "head_f16_") { return false }
-                if hasKernelPrefix(name, "head_q4g_") || name == "qwg_head_gemv_q4g_argmax" { return true }
-                return matchesAQFormat(name: name, bits: bits, group: group, isSHVQ: isSHVQ)
-            }
-        }
-
-        // MoE & Quant container pruning.
-        if hasKernelPrefix(name, "moe_") || hasKernelPrefix(name, "router_") || name == "qwg_cold_event_bridge" {
-            guard hasMoE else { return false }
-            if name == "qwg_moe_promote_copy" || name == "qwg_moe_resident_ids" || name == "qwg_cold_event_bridge" {
-                return profile.hasColdExperts
-            }
-            if name.contains("nvfp4") || name.contains("mxfp8") { return profile.hasFPQuant }
-            if name.contains("compact_q4g") || name == "qwg_moe_gateup_q4g_f32_r1"
-                || name == "qwg_moe_gateup_q4g_f32_r1_sc" || name == "qwg_moe_down_shared_combine_q4g_f32" {
-                return profile.hasIncumbentHQ4 || matchesContainerPrefix(name: name, kinds: profile.containerKinds)
-            }
-            if name.contains("_aq") || name.contains("_shvq") {
-                return matchesContainerPrefix(name: name, kinds: profile.containerKinds)
-            }
-            return true
-        }
-
-        if name.contains("nvfp4") || name.contains("mxfp8") { return profile.hasFPQuant }
-        if name.contains("_aq") || name.contains("_shvq") {
-            return matchesContainerPrefix(name: name, kinds: profile.containerKinds)
-        }
-        if hasKernelPrefix(name, "gemm_q4g_") || hasKernelPrefix(name, "gemv_q4g_") {
-            if needsMTP && (name == "qwg_gemv_q4g_v4" || name == "qwg_gemv_q4g_v4_h16"
-                            || name == "qwg_gemv_q4g_silu_pair" || name == "qwg_gemv_q4g_silu_pair_h16") {
-                return true
-            }
-            // Keep resolveCorePipelines' selected format kernels as well as active HQ4/AQ4.
-            if profile.hasIncumbentHQ4 || profile.hasAQ4G32 || isCorePipelineKernel(name, format: weightFormat, useNAX: halCaps.isMetal4TensorCapable) {
-                return true
-            }
-            return false
-        }
-        if hasKernelPrefix(name, "gemv_bf16_") || hasKernelPrefix(name, "gemm_bf16_") {
-            return profile.hasFPQuant || profile.headKind == .bf16 || hasMoE
-        }
-        if name == "qwg_silu_mul_f32" { return hasMoE }
-        if name == "qwg_embed_aq_f32" || name == "qwg_embed_bf16_f32" || name == "qwg_f32_gemv"
-            || name == "qwg_f32_gemv_bm" || name == "qwg_h32_f32" || name == "qwg_latent_norm_h32_f32"
-            || name == "qwg_add_f32" {
-            return false
-        }
-        _ = geometry
-        return true
     }
 }

@@ -70,11 +70,10 @@ metallib: ## Compile Sources/QWMetal/*.metal into kernel.metallib
 
 # ----------------------------------------------------------------- test --
 
-test: ## Run the XCTest suite (serial: parallel GPU bundles are unsafe)
-ifeq ($(GITHUB_ACTIONS),true)
-	@swift test --no-parallel --filter QWCoreTests --filter QWQuantTests --filter QWTokenTests --filter QWDecisionTests --filter QWCliTests --filter QWServerTests --filter QWMenuBarTests
-else
-	@swift test --no-parallel
+test: ## Run the XCTest suite (parallel host/CPU/UI + serial GPU bundles)
+	@swift test --parallel --filter QWCoreTests --filter QWQuantTests --filter QWTokenTests --filter QWDecisionTests --filter QWCliTests --filter QWServerTests --filter QWMenuBarTests
+ifneq ($(GITHUB_ACTIONS),true)
+	@swift test --no-parallel --filter QWAllocTests --filter QWAttnTests --filter QWEngineTests --filter QWFlashNextMetalTests --filter QWFlashNextTests --filter QWGDNTests --filter QWGEMMTests --filter QWHALTests --filter QWHeadTests --filter QWKVTests --filter QWLoadTests --filter QWMLPTests --filter QWMMTests --filter QWMTPTests --filter QWNormTests --filter QWRopeTests --filter QWStateTests
 endif
 
 lint: ## Style, geometry, DAG, capability-seam, skill, and kernel-reachability gates

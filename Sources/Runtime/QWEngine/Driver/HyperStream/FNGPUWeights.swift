@@ -27,17 +27,37 @@ public final class FNGPUGDNMixer: @unchecked Sendable {
     public var state: QWTensorValue { states[stateParity & QWFourSlotRollbackRing.ringMask] }
     public var convState: [QWTensorValue]          // eight f32 [3, convDim] ring buffers, stepped each call
     public var convParity = 0                      // index of the conv state read by the next call
+    public let replayLog: QWTensorValue?           // double-buffered [24, (kHeads+vHeads)*kDim+vHeads] f32 deferred rollback log
+    public var pendingReplayCount = 0              // rows in replayLog[replayBank] pending on states[deferredBaseSlot]
+    public var deferredBaseSlot = 0
+    public var replayBank = 0
+    public var lastVerifyUsedDeferred = false
+    public var lastVerifyPreBaseSlot = 0
+    public var lastVerifyLogStart = 0
+    public var lastVerifyLogBank = 0
+    public var lastVerifyRows = 0
     public let vHeads: Int, kHeads: Int, kDim: Int, vDim: Int, convDim: Int
+
+    public func clearDeferredReplay() {
+        pendingReplayCount = 0
+        deferredBaseSlot = stateParity & QWFourSlotRollbackRing.ringMask
+        replayBank = 0
+        lastVerifyUsedDeferred = false
+        lastVerifyPreBaseSlot = 0
+        lastVerifyLogStart = 0
+        lastVerifyLogBank = 0
+        lastVerifyRows = 0
+    }
 
     init(qkv: QWWeightView, z: QWWeightView, qkvZ: QWWeightView?, out: QWWeightView, inProjBA: QWWeightView,
          conv: QWTensorValue, normWeight: QWTensorValue, aLog: QWTensorValue, dtBias: QWTensorValue,
          inProjB: QWTensorValue, inProjA: QWTensorValue, inProjBA32: QWTensorValue? = nil,
-         states: [QWTensorValue], convState: [QWTensorValue],
+         states: [QWTensorValue], convState: [QWTensorValue], replayLog: QWTensorValue? = nil,
          vHeads: Int, kHeads: Int, kDim: Int, vDim: Int, convDim: Int) {
         self.qkv = qkv; self.z = z; self.qkvZ = qkvZ; self.out = out; self.inProjBA = inProjBA
         self.conv = conv; self.normWeight = normWeight; self.aLog = aLog; self.dtBias = dtBias
         self.inProjB = inProjB; self.inProjA = inProjA; self.inProjBA32 = inProjBA32
-        self.states = states; self.convState = convState
+        self.states = states; self.convState = convState; self.replayLog = replayLog
         self.vHeads = vHeads; self.kHeads = kHeads; self.kDim = kDim; self.vDim = vDim; self.convDim = convDim
     }
 }
@@ -126,6 +146,7 @@ public struct FNGPULayerWeights: Sendable {
 
 public enum FNGPUError: Error, Equatable {
     case notHQ4(String)
+    case unsupportedStageContract(String)
     case selectionLimitExceeded(positions: Int, limit: Int)
     case contextDoesNotFit(requested: Int, maxFitting: Int)
     case kvModeNotImplemented(String)
@@ -304,6 +325,9 @@ public enum FNGPULoader {
             let stateRing = try arena.activationsRegion().allocate(QWTensorShape([8 * stateCount], .f32))
             memset(arena.cpuPointer(of: stateRing), 0, stateCount * 4)
             let states = (0..<8).map { s in stateRing.slice(byteOffset: s * stateCount * 4, count: stateCount, dtype: .f32) }
+            let replayRowStride = (kHeads + vHeads) * kDim + vHeads
+            let replayLog = try arena.activationsRegion().allocate(
+                QWTensorShape([2 * QWGDNF32.deferredReplayBankRows * replayRowStride], .f32))
             let bArr = try loader.tensor(gp + "in_proj_b.weight")
             let aArr = try loader.tensor(gp + "in_proj_a.weight")
             let ba32 = try f32(arena, bArr + aArr)
@@ -318,7 +342,8 @@ public enum FNGPULoader {
                 inProjB: inProjB32,
                 inProjA: inProjA32,
                 inProjBA32: ba32,
-                states: states, convState: convState, vHeads: vHeads, kHeads: kHeads, kDim: kDim, vDim: vDim, convDim: convDim))
+                states: states, convState: convState, replayLog: replayLog,
+                vHeads: vHeads, kHeads: kHeads, kDim: kDim, vDim: vDim, convDim: convDim))
         } else {
             guard d.headDim == 256 else {
                 throw FNGPUError.notHQ4("layer \(index): self_attn head_dim=\(d.headDim) unsupported (expected 256)")

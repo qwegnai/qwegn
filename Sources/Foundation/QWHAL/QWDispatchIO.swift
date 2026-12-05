@@ -120,6 +120,10 @@ public final class QWDispatchIO: @unchecked Sendable {
             return .shortRead(expected: expected, actual: actual)
         case .invalidArgument:
             return .readFailed(offset: offset, length: length, errno: EINVAL)
+        case .writeFailed(let off, let len, let err):
+            return .writeFailed(offset: off, length: len, errno: err)
+        case .shortWrite(let off, _, _):
+            return .writeFailed(offset: off, length: length, errno: EIO)
         }
     }
 

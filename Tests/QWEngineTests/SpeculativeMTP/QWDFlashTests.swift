@@ -785,9 +785,10 @@ final class QWDFlashTests: XCTestCase {
             let hal = try QWHal(geometry: QWModelGeometry(descriptor: targetDesc))
             let drafter = try QWDFlashDrafter(geometry: QWModelGeometry(descriptor: targetDesc), hal: hal, packPath: packDir.path)
             XCTAssertTrue(drafter.usesVirtualLayerCapture)
-            XCTAssertEqual(drafter.targetLayerSlotMap.count, 56)
+            XCTAssertEqual(drafter.targetLayerSlotMap.count, 57)
             XCTAssertEqual(drafter.targetLayerSlotMap[41], 0)
             XCTAssertEqual(drafter.targetLayerSlotMap[9], -1)
+            XCTAssertEqual(drafter.targetLayerSlotMap[56], -1)
         }
         try makeDraftCfg([57]).write(to: assets.appendingPathComponent("config.json"))
         XCTAssertThrowsError(try QWDFlashConfig.validateDrafter(targetDescriptor: targetDesc, packPath: packDir.path))

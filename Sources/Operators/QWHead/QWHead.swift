@@ -172,8 +172,7 @@ public final class QWHead {
               y.shape.dtype == .f32, y.shape.elementCount >= m * view.n else {
             throw QWHeadError.badShape("batched HQ4_G32 head x/y shape-dtype mismatch")
         }
-        if preferNAX && hal.caps.isMetal4TensorCapable
-            && (view.n % 64 == 0 || !view.isIncumbentContainer) && (view.k % 64) == 0 {
+        if preferNAX && hal.caps.isMetal4TensorCapable && (view.k % 64) == 0 {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x, y16: x, y32: y, rows: m)
             if softcap > 0 {
                 enc.memoryBarrier(scope: .buffers)

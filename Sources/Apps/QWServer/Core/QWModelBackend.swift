@@ -406,7 +406,8 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             gdnPrefillMode: config.gdnPrefill,
             prefillScratchEviction: config.evictPrefillScratch,
             prefillChunkRows: config.prefillChunkSize,
-            weightContainerNote: engine.report.weightFormatDeclineReason
+            weightContainerNote: engine.report.weightFormatDeclineReason,
+            pleResidencyNote: engine.report.pleResidencyNote
         )
 
         return QWUnifiedModelBackend(

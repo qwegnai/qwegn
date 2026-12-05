@@ -72,11 +72,8 @@ extension QWDFlashDrafter {
         let t = try wSub.allocate(QWTensorShape([s.bytes / 2], .f16))
         let dst = t.region.buffer.contents().advanced(by: t.region.base + t.offset)
         try io.load(name, layout: .hq4, into: dst)
-        let rot = (e.hq?.vq != "aq")
-        guard let v = QWWeightView(
-            blocks: t, n: n, k: k, bits: s.bits, groupSize: s.group,
-            isRotated: rot, isIncumbentContainer: rot && s.isIncumbent, isSHVQ: rot && s.isSHVQ
-        ) else {
+        guard let kind = QWCheckpointTensorLoader.containerKind(from: e),
+              let v = QWWeightView(blocks: t, n: n, k: k, containerKind: kind) else {
             throw QWDFlashError.weightMissing(name, "invalid DFlash quant view")
         }
         return v
@@ -98,12 +95,8 @@ extension QWDFlashDrafter {
             return (spec.name, spec.n, s)
         }
         let firstEntry = try pack.entry(specs[0].name)
-        let rot = (firstEntry.hq?.vq != "aq")
-        guard let first = spans.first?.span,
-              spans.allSatisfy({
-                  $0.span.bits == first.bits && $0.span.group == first.group
-                      && $0.span.isIncumbent == first.isIncumbent && $0.span.isSHVQ == first.isSHVQ
-              }) else {
+        guard let firstKind = QWCheckpointTensorLoader.containerKind(from: firstEntry),
+              try specs.allSatisfy({ try QWCheckpointTensorLoader.containerKind(from: pack.entry($0.name)) == firstKind }) else {
             throw QWDFlashError.weightMissing(specs.first?.name ?? "concat", "mismatched DFlash concat formats")
         }
         let totalN = specs.reduce(0) { $0 + $1.n }
@@ -111,8 +104,7 @@ extension QWDFlashDrafter {
         let blocks = try wSub.allocate(QWTensorShape([totalBytes / 2], .f16))
         let basePtr = blocks.region.buffer.contents().advanced(by: blocks.region.base + blocks.offset)
         guard let big = QWWeightView(
-            blocks: blocks, n: totalN, k: k, bits: first.bits, groupSize: first.group,
-            isRotated: rot, isIncumbentContainer: rot && first.isIncumbent, isSHVQ: rot && first.isSHVQ
+            blocks: blocks, n: totalN, k: k, containerKind: firstKind
         ) else {
             throw QWDFlashError.weightMissing(specs.first?.name ?? "concat", "invalid DFlash concat")
         }

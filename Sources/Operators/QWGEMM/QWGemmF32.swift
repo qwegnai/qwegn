@@ -142,24 +142,30 @@ extension QWGemm {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
+    private static func v4RowBucket(for rows: Int) -> UInt8 {
+        if rows == 2 { return 2 }
+        if rows >= 3 && rows <= 4 { return 4 }
+        return 0
+    }
+
     private static func encodeHQ4Gemv(_ enc: any MTLComputeCommandEncoder, hal: QWHal, kernel: String,
                                       weight: QWWeightView, x: QWTensorValue, y: QWTensorValue,
                                       rows: Int, rowsPerTG: Int, epi: UInt32, scale: Float,
                                       v4: Bool = false) throws {
-        enc.setComputePipelineState(try hal.pipeline(kernel, aqSingleRow: v4 && rows == 1))
-        if rows > 8 && v4 {
+        if rows > 4 && v4 {
             let xBytes = x.shape.dtype == .f16 ? 2 : 4
             let yBytes = y.shape.dtype == .f16 ? 2 : 4
-            weight.blocks.bind(enc, index: 0)
-            enc.setPod(scale, index: 6)
             var r0 = 0
             while r0 < rows {
-                let r = min(8, rows - r0)
+                let r = min(4, rows - r0)
                 let fuse = r >= 2
                 let packedEpi = fuse ? (Int(epi) | (r << 8)) : Int(epi)
+                enc.setComputePipelineState(try hal.pipeline(kernel, aqSingleRow: r == 1, aqRowBucket: v4RowBucket(for: r)))
+                weight.blocks.bind(enc, index: 0)
                 x.slice(byteOffset: r0 * weight.k * xBytes, count: r * weight.k, dtype: x.shape.dtype).bind(enc, index: 1)
                 y.slice(byteOffset: r0 * weight.n * yBytes, count: r * weight.n, dtype: y.shape.dtype).bind(enc, index: 2)
                 enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
+                enc.setPod(scale, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: (weight.n + rowsPerTG - 1) / rowsPerTG,
                                                  height: fuse ? 1 : r, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -167,8 +173,10 @@ extension QWGemm {
             }
             return
         }
+        let rowBucket: UInt8 = v4 ? v4RowBucket(for: rows) : 0
+        enc.setComputePipelineState(try hal.pipeline(kernel, aqSingleRow: v4 && rows == 1, aqRowBucket: rowBucket))
         enc.bindTensors(weight.blocks, x, y, startIndex: 0)
-        let fuseMultiRow = (rows >= 2 && rows <= 8 && v4)
+        let fuseMultiRow = (rows >= 2 && rows <= 4 && v4)
         let packedEpi = (fuseMultiRow ? (Int(epi) | (rows << 8)) : Int(epi))
         enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
         enc.setPod(scale, index: 6)
@@ -246,31 +254,34 @@ extension QWGemm {
             }
             name = aqName
         }
-        enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: rows == 1))
         let logitSkipBit = writeLogits ? 0 : 0x10000
-        if rows > 8 {
-            weight.blocks.bind(enc, index: 0)
-            enc.setPod(scale, index: 6)
+        if rows > 4 {
             var r0 = 0
             while r0 < rows {
-                let r = min(8, rows - r0)
+                let r = min(4, rows - r0)
                 let fuse = r > 1
                 let packedEpi = (fuse ? (Int(epi) | (r << 8)) : Int(epi)) | logitSkipBit
+                let chunkBucket: UInt8 = (r >= 2 && r <= 4) ? 4 : 0
+                enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: r == 1, aqRowBucket: chunkBucket))
+                weight.blocks.bind(enc, index: 0)
                 x.slice(byteOffset: r0 * weight.k * 4, count: r * weight.k, dtype: .f32).bind(enc, index: 1)
-                y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32).bind(enc, index: 2)
+                (writeLogits ? y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32) : y).bind(enc, index: 2)
                 keysHi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysHi.shape.dtype).bind(enc, index: 7)
                 keysLo.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysLo.shape.dtype).bind(enc, index: 8)
                 enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
+                enc.setPod(scale, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: slots, height: fuse ? 1 : r, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 r0 += r
             }
             return
         }
+        let rowBucket: UInt8 = (rows >= 2 && rows <= 4) ? 4 : 0
+        enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: rows == 1, aqRowBucket: rowBucket))
         enc.bindTensors(weight.blocks, x, y, startIndex: 0)
         keysHi.bind(enc, index: 7)   // the kernel's key slots sit past the scalar constants (3-6)
         keysLo.bind(enc, index: 8)
-        let fuseRows = rows > 1 && rows <= 8
+        let fuseRows = rows > 1 && rows <= 4
         let packedEpi = (fuseRows ? (Int(epi) | (rows << 8)) : Int(epi)) | logitSkipBit
         enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
         enc.setPod(scale, index: 6)
@@ -376,8 +387,7 @@ extension QWGemm {
     /// Dense HQ4/AQ/SHVQ GEMM on the NAX/MPP units with single-pass f16 activations: y32[rows, N] = x16 . W^T.
     public static func encodeNaxF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                     x16: QWTensorValue, y16: QWTensorValue, y32: QWTensorValue, rows: Int) throws {
-        precondition((weight.n % 64 == 0 || !weight.isIncumbentContainer) && weight.k % 64 == 0,
-                     "dense NAX needs K multiple of 64 (and N multiple of 64 for incumbent HQ4)")
+        precondition(weight.k % 64 == 0, "dense NAX needs K multiple of 64")
         // BM64 measures faster than BM128 at every M for both containers (M5 Max: 60-64 vs 26-56 TFLOPS).
         let useNAX = hal.caps.isMetal4TensorCapable
         let name: String
@@ -457,19 +467,15 @@ extension QWGemm {
     /// Row chunk that keeps the f16 activation panel re-read by every column tile resident in the SLC.
     /// Scales cache budget by GPU tier: 48 MiB (>=56c Ultra), 24 MiB (25..55c Max), 12 MiB (13..24c Pro), 6 MiB (<13c Base).
     public static func naxRowChunk(rows: Int, k: Int, gpuCores: Int = 40) -> Int {
-        let budget: Int
+        let budget = QWDeviceCaps.slcBudgetBytes(forGPUCores: gpuCores)
         let minChunk: Int
         if gpuCores >= 56 {
-            budget = 48 << 20
             minChunk = 1024
         } else if gpuCores >= 25 {
-            budget = 24 << 20
             minChunk = 512
         } else if gpuCores >= 13 {
-            budget = 12 << 20
             minChunk = 256
         } else {
-            budget = 6 << 20
             minChunk = 128
         }
         guard rows * k * 2 > budget else { return rows }
@@ -485,7 +491,7 @@ extension QWGemm {
                                           x16Precast: QWTensorValue? = nil,
                                           minNaxRows: Int = 64) throws {
         if hal.caps.supportsSimdgroupMMA && rows >= minNaxRows && epi == 0 && scale == 1 &&
-           weight.n % 64 == 0 && weight.k % 64 == 0 && weight.k <= maxTileWidth {
+           weight.k % 64 == 0 && weight.k <= maxTileWidth {
             let count = rows * weight.k
             if let precast = x16Precast {
                 let xHi = precast.slice(byteOffset: 0, count: count, dtype: .f16)

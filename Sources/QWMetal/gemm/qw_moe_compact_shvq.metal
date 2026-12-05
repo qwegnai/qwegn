@@ -28,21 +28,7 @@ kernel void qwg_moe_compact_shvq##BITS##_g##GROUP##_gateup_f32( \
     uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float tgAct[128]; \
     threadgroup ShvqTgLut<BITS> tgLut; \
-    qwg_moe_compact_shvq_gateup_impl<QWQuantSHVQ<BITS, GROUP>, QWMoECompactSHVQParams, false>( \
-        w, x, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, \
-        actOut, coldW, p, tg, tid, sgi, lane, tgAct, tgLut); \
-} \
-kernel void qwg_moe_compact_shvq##BITS##_g##GROUP##_gateup_f32_sc( \
-    device const char* w [[buffer(0)]], device const float* x [[buffer(1)]], \
-    device const int32_t* expertOff [[buffer(2)]], device const int32_t* activeExperts [[buffer(3)]], \
-    device const uint* activeArgs [[buffer(4)]], device const int32_t* sortedTok [[buffer(5)]], \
-    device const int32_t* sortedPairIdx [[buffer(6)]], device float* actOut [[buffer(7)]], \
-    device const char* coldW [[buffer(8)]], constant QWMoECompactSHVQParams& p [[buffer(9)]], \
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
-    uint sgi [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
-    threadgroup float tgAct[128]; \
-    threadgroup ShvqTgLut<BITS> tgLut; \
-    qwg_moe_compact_shvq_gateup_impl<QWQuantSHVQ<BITS, GROUP>, QWMoECompactSHVQParams, true>( \
+    qwg_moe_compact_shvq_gateup_impl<QWQuantSHVQ<BITS, GROUP>, QWMoECompactSHVQParams>( \
         w, x, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, \
         actOut, coldW, p, tg, tid, sgi, lane, tgAct, tgLut); \
 } \

@@ -225,7 +225,6 @@ public enum FNGPULayerPasses {
                 try QWGemm.encodeF32Gemv(enc, hal: hal, weight: g.inProjB, x: mixed, y: s.gdnB, rows: T, n: VH, k: H, epilogue: 0, scale: 1)
                 try QWGemm.encodeF32Gemv(enc, hal: hal, weight: g.inProjA, x: mixed, y: s.gdnA, rows: T, n: VH, k: H, epilogue: 0, scale: 1)
             }
-            barrier(enc)
             try denseProj(enc, hal: hal, s: s, weight: g.qkv, x: s.rot32, y: s.qkv32, rows: T,
                           x16Precast: T >= 64 ? s.naxX16 : nil)
             try denseProj(enc, hal: hal, s: s, weight: g.z, x: s.rot32, y: s.z32, rows: T,
@@ -258,10 +257,66 @@ public enum FNGPULayerPasses {
                                            ringBase: g.convState[0], ringParity: p0)
             barrier(enc)
             if T == 1 {
-                let stIn = g.states[g.stateParity & QWFourSlotRollbackRing.ringMask]
-                try QWGDNF32.encodeRecurrentRowsF32(enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
-                                                    state: stIn, z: zIn, zStride: zStride,
-                                                    normWeight: g.normWeight, out: s.outNorm32, rows: 1)
+                if g.pendingReplayCount > 0, let replayLog = g.replayLog {
+                    let inSlot = g.deferredBaseSlot & QWFourSlotRollbackRing.ringMask
+                    let outSlot = inSlot == 0 ? 1 : 0
+                    try QWGDNF32.encodeRecurrentRowsF32(
+                        enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                        state: g.states[inSlot], z: zIn, zStride: zStride,
+                        normWeight: g.normWeight, out: s.outNorm32, rows: 1,
+                        deferred: .init(stateEnd: g.states[outSlot], replayLog: replayLog,
+                                        replayCount: g.pendingReplayCount, readBank: g.replayBank))
+                    g.stateParity = outSlot
+                    g.clearDeferredReplay()
+                } else {
+                    let stIn = g.states[g.stateParity & QWFourSlotRollbackRing.ringMask]
+                    try QWGDNF32.encodeRecurrentRowsF32(enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                                                        state: stIn, z: zIn, zStride: zStride,
+                                                        normWeight: g.normWeight, out: s.outNorm32, rows: 1)
+                    g.lastVerifyUsedDeferred = false
+                }
+            } else if let replayLog = g.replayLog, try QWGDNF32.supportsDeferredReplay(hal: hal) {
+                let oldReplay = g.pendingReplayCount
+                let inSlot = (oldReplay > 0 ? g.deferredBaseSlot : g.stateParity) & QWFourSlotRollbackRing.ringMask
+                let needsMid = (oldReplay + (T - 1)) > QWGDNF32.deferredReplayBankRows
+                let readBank = g.replayBank
+                if needsMid {
+                    let midSlot = inSlot == 0 ? 1 : 0
+                    let endSlot = 2
+                    let writeBank = 1 - readBank
+                    try QWGDNF32.encodeRecurrentRowsF32(
+                        enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                        state: g.states[inSlot], z: zIn, zStride: zStride,
+                        normWeight: g.normWeight, out: s.outNorm32, rows: T,
+                        deferred: .init(stateEnd: g.states[endSlot], replayLog: replayLog,
+                                        stateMid: g.states[midSlot], replayCount: oldReplay, readBank: readBank))
+                    g.lastVerifyUsedDeferred = true
+                    g.lastVerifyPreBaseSlot = midSlot
+                    g.lastVerifyLogStart = 0
+                    g.lastVerifyLogBank = writeBank
+                    g.lastVerifyRows = T
+                    g.stateParity = endSlot
+                    g.deferredBaseSlot = endSlot
+                    g.replayBank = writeBank
+                    g.pendingReplayCount = 0
+                } else {
+                    let endSlot = inSlot == 0 ? 1 : 0
+                    try QWGDNF32.encodeRecurrentRowsF32(
+                        enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                        state: g.states[inSlot], z: zIn, zStride: zStride,
+                        normWeight: g.normWeight, out: s.outNorm32, rows: T,
+                        deferred: .init(stateEnd: g.states[endSlot], replayLog: replayLog,
+                                        replayCount: oldReplay, readBank: readBank))
+                    g.lastVerifyUsedDeferred = true
+                    g.lastVerifyPreBaseSlot = inSlot
+                    g.lastVerifyLogStart = oldReplay
+                    g.lastVerifyLogBank = readBank
+                    g.lastVerifyRows = T
+                    g.stateParity = endSlot
+                    g.deferredBaseSlot = endSlot
+                    g.replayBank = readBank
+                    g.pendingReplayCount = 0
+                }
             } else {
                 let sp0 = g.stateParity & QWFourSlotRollbackRing.ringMask
                 g.stateParity = (sp0 + T) & QWFourSlotRollbackRing.ringMask
@@ -269,9 +324,23 @@ public enum FNGPULayerPasses {
                                                     state: g.states[sp0], z: zIn, zStride: zStride,
                                                     normWeight: g.normWeight, out: s.outNorm32, rows: T,
                                                     ringBase: g.states[0], ringParity: sp0)
+                g.lastVerifyUsedDeferred = false
             }
             barrier(enc)
         } else {
+            if g.pendingReplayCount > 0, let replayLog = g.replayLog {
+                let inSlot = g.deferredBaseSlot & QWFourSlotRollbackRing.ringMask
+                let outSlot = inSlot == 0 ? 1 : 0
+                try QWGDNF32.encodeRecurrentRowsF32(
+                    enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                    state: g.states[inSlot], z: s.outNorm32, zStride: g.vHeads * g.vDim,
+                    normWeight: g.normWeight, out: s.outNorm32, rows: 0,
+                    deferred: .init(stateEnd: g.states[outSlot], replayLog: replayLog,
+                                    replayCount: g.pendingReplayCount, readBank: g.replayBank))
+                g.stateParity = outSlot
+                g.clearDeferredReplay()
+                barrier(enc)
+            }
             let p0 = g.convParity & QWFourSlotRollbackRing.ringMask
             let p1 = (p0 + 1) & QWFourSlotRollbackRing.ringMask
             let st = g.convState[p0], stNext = g.convState[p1]
@@ -363,7 +432,8 @@ public enum FNGPULayerPasses {
                 let idxQLast = view(s.idxQ, byteOffset: r * a.indexHeads * ID * 4, count: a.indexHeads * ID, dtype: .f32)
                 try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: idxQLast, pooled: c.pooled, list: listLast, rows: 1,
                                              blockTopK: a.blockTopK, pos0: posLast, scores: s.qsaScores,
-                                             lsaClusters: c.lsaClusters)
+                                             lsaClusters: c.lsaClusters,
+                                             partScores: c.qsaTopKPartScores, partIdx: c.qsaTopKPartIdx)
                 barrier(enc)
             }
             try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: hal, q: qLast, k: c.k, v: c.v, gate: gateLast, list: listLast,
@@ -381,7 +451,8 @@ public enum FNGPULayerPasses {
             let listSel = view(s.list, byteOffset: selectStart * a.blockTopK * 4, count: selectRows * a.blockTopK, dtype: .i32)
             try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: idxQSel, pooled: c.pooled, list: listSel, rows: selectRows,
                                          blockTopK: a.blockTopK, pos0: pos + selectStart, scores: s.qsaScores,
-                                         lsaClusters: c.lsaClusters)
+                                         lsaClusters: c.lsaClusters,
+                                         partScores: c.qsaTopKPartScores, partIdx: c.qsaTopKPartIdx)
             barrier(enc)
         }
         let useNaxAttnOut = hal.caps.supportsSimdgroupMMA && T >= 64
@@ -449,9 +520,14 @@ public enum FNGPULayerPasses {
         if needSelect {
             let maxBlocks = max(1, c.qsaScores.shape.elementCount / max(1, c.rows))
             let rScores = view(c.qsaScores, byteOffset: row * maxBlocks * 4, count: maxBlocks, dtype: .i32)
+            let partOff = row < min(c.rows, 8) ? (row * 4096) : 0
+            let rPartS: QWTensorValue? = row < min(c.rows, 8)
+                ? view(c.qsaTopKPartScores, byteOffset: partOff * 4, count: 4096, dtype: .i32) : nil
+            let rPartI: QWTensorValue? = row < min(c.rows, 8)
+                ? view(c.qsaTopKPartIdx, byteOffset: partOff * 4, count: 4096, dtype: .i32) : nil
             try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
                                          blockTopK: a.blockTopK, pos0: pos, scores: rScores,
-                                         lsaClusters: c.lsaClusters)
+                                         lsaClusters: c.lsaClusters, partScores: rPartS, partIdx: rPartI)
             barrier(enc)
         }
         let partOSlice: QWTensorValue? = row < min(c.rows, 8)
@@ -521,7 +597,8 @@ public enum FNGPULayerPasses {
         if needSelect {
             try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: c.idxQ, pooled: c.pooled, list: c.list, rows: T,
                                          blockTopK: a.blockTopK, pos0: pos, scores: c.qsaScores,
-                                         lsaClusters: c.lsaClusters)
+                                         lsaClusters: c.lsaClusters,
+                                         partScores: c.qsaTopKPartScores, partIdx: c.qsaTopKPartIdx)
             barrier(enc)
         }
         let useSplitBuf = T <= min(c.rows, 8)

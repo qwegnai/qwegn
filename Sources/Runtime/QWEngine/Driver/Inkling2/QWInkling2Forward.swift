@@ -170,14 +170,19 @@ final class QWInkling2Forward: @unchecked Sendable {
             _ = try hal.pipeline("qwg_gemv_q4g_dx_bf16_t4", isAQ4: false)
             _ = try hal.pipeline("qwg_gemv_q4g_dx_bf16_t4", isAQ4: true)
             let hasSoftcap = (session.ink2.mlpGateSoftcap > 0 || session.ink2.mlpUpSoftcap > 0)
-            var warmedCompact = Set<String>()
+            var warmedGateUp = Set<String>()
+            var warmedDown = Set<String>()
             for lw in weights.layers {
                 if case .qwp(let gu, let dn) = lw.experts {
-                    if let n = QWGemm.compactGateUpKernelName(for: gu.containerKind, hasSoftcap: hasSoftcap) { warmedCompact.insert(n) }
-                    if let n = QWGemm.compactDownKernelName(for: dn.containerKind) { warmedCompact.insert(n) }
+                    if let n = QWGemm.compactGateUpKernelName(for: gu.containerKind) { warmedGateUp.insert(n) }
+                    if let n = QWGemm.compactDownKernelName(for: dn.containerKind) { warmedDown.insert(n) }
                 }
             }
-            for name in warmedCompact {
+            for name in warmedGateUp {
+                _ = try hal.pipeline(name, hasSoftcap: hasSoftcap)
+                _ = try hal.pipeline(name, aqSingleRow: true, hasSoftcap: hasSoftcap)
+            }
+            for name in warmedDown {
                 _ = try hal.pipeline(name)
                 _ = try hal.pipeline(name, aqSingleRow: true)
             }

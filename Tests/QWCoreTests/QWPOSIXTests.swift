@@ -51,4 +51,35 @@ final class QWPOSIXTests: XCTestCase {
             XCTAssertThrowsError(try QWPOSIX.preadUpTo(fd: 0, into: base, count: 1, offset: -5))
         }
     }
+
+    func testPwriteExactRoundTripAndValidation() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwposix_write_\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fd = Darwin.open(tmp.path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+
+        let a: [UInt8] = [1, 2, 3, 4]
+        let b: [UInt8] = [5, 6, 7]
+        try a.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            try QWPOSIX.pwriteExact(fd: fd, from: raw.baseAddress!, count: raw.count, offset: 0)
+        }
+        try b.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            try QWPOSIX.pwriteExact(fd: fd, from: raw.baseAddress!, count: raw.count, offset: 4)
+        }
+
+        var readBack = [UInt8](repeating: 0, count: 7)
+        try readBack.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            try QWPOSIX.preadExact(fd: fd, into: raw.baseAddress!, count: 7, offset: 0)
+        }
+        XCTAssertEqual(readBack, [1, 2, 3, 4, 5, 6, 7])
+
+        try a.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            XCTAssertThrowsError(try QWPOSIX.pwriteExact(fd: -1, from: raw.baseAddress!, count: 1, offset: 0))
+            XCTAssertThrowsError(try QWPOSIX.pwriteExact(fd: fd, from: raw.baseAddress!, count: -1, offset: 0))
+            XCTAssertThrowsError(try QWPOSIX.pwriteExact(fd: fd, from: raw.baseAddress!, count: 1, offset: -2))
+        }
+    }
 }

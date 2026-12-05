@@ -156,15 +156,15 @@ public struct QWLayerPrefillContext {
     let rows: Int
     /// Which prefill path the recurrent layers take.
     let mode: GDNPrefillMode
-    /// Trailing DFlash/DSpine prefill capture slice for this chunk, or `nil` when outside the ring window.
-    let dflashCapture: QWDFlashConfig.PrefillCaptureSlice?
+    /// Trailing tap capture sink + slice for this prefill chunk (DFlash2 or offline tap export).
+    let tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)?
     /// Optional activation trace step index when `QW_TRACE_ACTIVATIONS=1`.
     let traceStep: Int?
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
          session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
          rows: Int, mode: GDNPrefillMode,
-         dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = nil,
+         tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)? = nil,
          traceStep: Int? = nil) {
         self.driver = driver
         self._enc = enc
@@ -174,7 +174,7 @@ public struct QWLayerPrefillContext {
         self.weights = weights
         self.rows = rows
         self.mode = mode
-        self.dflashCapture = dflashCapture
+        self.tapCapture = tapCapture
         self.traceStep = traceStep
     }
 }

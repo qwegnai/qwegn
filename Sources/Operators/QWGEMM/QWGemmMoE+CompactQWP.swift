@@ -17,40 +17,24 @@ private struct QWMoECompactQWPParams {
 
 extension QWGemm {
     /// Returns the compact GateUp+SwiGLU(+FWHT32) kernel name for a QWP container, if supported.
-    public static func compactGateUpKernelName(for kind: QWWeightView.ContainerKind, hasSoftcap: Bool = false) -> String? {
+    public static func compactGateUpKernelName(for kind: QWWeightView.ContainerKind) -> String? {
         switch kind {
-        case .incumbentHQ4G32:
-            return hasSoftcap ? "qwg_moe_compact_q4g_gateup_f32_sc" : "qwg_moe_compact_q4g_gateup_f32"
-        case .nativeAffine(4, 32), .rotatedHQ(4, 32):
-            return hasSoftcap ? "qwg_moe_compact_aq4_g32_gateup_f32_sc" : "qwg_moe_compact_aq4_g32_gateup_f32"
-        case .nativeAffine(4, 64), .rotatedHQ(4, 64):
-            return hasSoftcap ? "qwg_moe_compact_aq4_g64_gateup_f32_sc" : "qwg_moe_compact_aq4_g64_gateup_f32"
-        case .nativeAffine(8, 32), .rotatedHQ(8, 32):
-            return hasSoftcap ? "qwg_moe_compact_aq8_g32_gateup_f32_sc" : "qwg_moe_compact_aq8_g32_gateup_f32"
-        case .shvq(1, 32):
-            return hasSoftcap ? "qwg_moe_compact_shvq1_g32_gateup_f32_sc" : "qwg_moe_compact_shvq1_g32_gateup_f32"
-        case .shvq(1, 64):
-            return hasSoftcap ? "qwg_moe_compact_shvq1_g64_gateup_f32_sc" : "qwg_moe_compact_shvq1_g64_gateup_f32"
-        case .shvq(15, 32):
-            return hasSoftcap ? "qwg_moe_compact_shvq15_g32_gateup_f32_sc" : "qwg_moe_compact_shvq15_g32_gateup_f32"
-        case .shvq(15, 64):
-            return hasSoftcap ? "qwg_moe_compact_shvq15_g64_gateup_f32_sc" : "qwg_moe_compact_shvq15_g64_gateup_f32"
-        case .shvq(2, 32):
-            return hasSoftcap ? "qwg_moe_compact_shvq2_g32_gateup_f32_sc" : "qwg_moe_compact_shvq2_g32_gateup_f32"
-        case .shvq(2, 64):
-            return hasSoftcap ? "qwg_moe_compact_shvq2_g64_gateup_f32_sc" : "qwg_moe_compact_shvq2_g64_gateup_f32"
-        case .shvq(2, 128):
-            return hasSoftcap ? "qwg_moe_compact_shvq2_g128_gateup_f32_sc" : "qwg_moe_compact_shvq2_g128_gateup_f32"
-        case .shvq(3, 32):
-            return hasSoftcap ? "qwg_moe_compact_shvq3_g32_gateup_f32_sc" : "qwg_moe_compact_shvq3_g32_gateup_f32"
-        case .shvq(3, 64):
-            return hasSoftcap ? "qwg_moe_compact_shvq3_g64_gateup_f32_sc" : "qwg_moe_compact_shvq3_g64_gateup_f32"
-        case .shvq(4, 32):
-            return hasSoftcap ? "qwg_moe_compact_shvq4_g32_gateup_f32_sc" : "qwg_moe_compact_shvq4_g32_gateup_f32"
-        case .shvq(4, 64):
-            return hasSoftcap ? "qwg_moe_compact_shvq4_g64_gateup_f32_sc" : "qwg_moe_compact_shvq4_g64_gateup_f32"
-        default:
-            return nil
+        case .incumbentHQ4G32:                       return "qwg_moe_compact_q4g_gateup_f32"
+        case .nativeAffine(4, 32), .rotatedHQ(4, 32): return "qwg_moe_compact_aq4_g32_gateup_f32"
+        case .nativeAffine(4, 64), .rotatedHQ(4, 64): return "qwg_moe_compact_aq4_g64_gateup_f32"
+        case .nativeAffine(8, 32), .rotatedHQ(8, 32): return "qwg_moe_compact_aq8_g32_gateup_f32"
+        case .shvq(1, 32):                            return "qwg_moe_compact_shvq1_g32_gateup_f32"
+        case .shvq(1, 64):                            return "qwg_moe_compact_shvq1_g64_gateup_f32"
+        case .shvq(15, 32):                           return "qwg_moe_compact_shvq15_g32_gateup_f32"
+        case .shvq(15, 64):                           return "qwg_moe_compact_shvq15_g64_gateup_f32"
+        case .shvq(2, 32):                            return "qwg_moe_compact_shvq2_g32_gateup_f32"
+        case .shvq(2, 64):                            return "qwg_moe_compact_shvq2_g64_gateup_f32"
+        case .shvq(2, 128):                           return "qwg_moe_compact_shvq2_g128_gateup_f32"
+        case .shvq(3, 32):                            return "qwg_moe_compact_shvq3_g32_gateup_f32"
+        case .shvq(3, 64):                            return "qwg_moe_compact_shvq3_g64_gateup_f32"
+        case .shvq(4, 32):                            return "qwg_moe_compact_shvq4_g32_gateup_f32"
+        case .shvq(4, 64):                            return "qwg_moe_compact_shvq4_g64_gateup_f32"
+        default:                                      return nil
         }
     }
 
@@ -103,7 +87,7 @@ extension QWGemm {
         swigluClamp: QWSwiGLUClampSpec? = nil
     ) throws {
         let hasSoftcap = (gateSoftcap > 0 || upSoftcap > 0)
-        guard let guKernel = compactGateUpKernelName(for: gateUp.containerKind, hasSoftcap: hasSoftcap),
+        guard let guKernel = compactGateUpKernelName(for: gateUp.containerKind),
               let dnKernel = compactDownKernelName(for: down.containerKind) else {
             throw QWGemmError.badWeights(
                 "unsupported QWP compact MoE containers: \(gateUp.formatName) / \(down.formatName)")
@@ -188,17 +172,17 @@ extension QWGemm {
             numExperts: UInt32(experts), residentE: UInt32(guResidentE),
             flags: (applyFwht ?? (down.isRotated && (intermediate % 32 == 0))) ? 1 : 0,
             gateCap: gateSoftcap, upCap: upSoftcap)
-        let indBuf = activeIndirect.region.buffer
-        let indBase = activeIndirect.region.base + activeIndirect.offset
+        // Direct host grid avoids AGX same-encoder indirect-buffer sync hazards; kernels early-return on tg.y >= activeArgs[0].
+        let activeGridY = max(1, min(experts, pairs))
         enc.setComputePipelineState(try hal.pipeline(
-            guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp, aqSingleRow: tokens == 1))
+            guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp,
+            aqSingleRow: tokens == 1, hasSoftcap: hasSoftcap))
         enc.bindTensors(
             gateUp.blocks, x, expertOff, activeExperts, activeIndirect,
             sortedTok, sortedPairIdx, actBuf, (coldGateUp ?? gateUp).blocks, startIndex: 0)
         enc.setPod(guParams, index: 9)
         enc.dispatchThreadgroups(
-            indirectBuffer: indBuf,
-            indirectBufferOffset: indBase + QWGemmFP.MoEActiveBucketPlan.gateUpIndirectByteOffset,
+            MTLSize(width: max(1, bucketPlan.gateUpGridX), height: activeGridY, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         barrier()
 
@@ -212,8 +196,7 @@ extension QWGemm {
             sortedPairIdx, dnAccBuf, (coldDown ?? down).blocks, startIndex: 0)
         enc.setPod(dnParams, index: 8)
         enc.dispatchThreadgroups(
-            indirectBuffer: indBuf,
-            indirectBufferOffset: indBase + QWGemmFP.MoEActiveBucketPlan.downIndirectByteOffset,
+            MTLSize(width: max(1, bucketPlan.downGridX), height: activeGridY, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         barrier()
 

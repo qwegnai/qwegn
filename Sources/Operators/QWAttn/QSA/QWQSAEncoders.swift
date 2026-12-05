@@ -99,7 +99,9 @@ public enum QWQSAEncoders {
                                        idxQ: QWTensorValue, pooled: QWTensorValue, list: QWTensorValue,
                                        rows: Int, blockTopK: Int, pos0: Int = 0,
                                        scores: QWTensorValue,
-                                       lsaClusters: QWQSACacheState.LSAClusterState? = nil) throws {
+                                       lsaClusters: QWQSACacheState.LSAClusterState? = nil,
+                                       partScores: QWTensorValue? = nil,
+                                       partIdx: QWTensorValue? = nil) throws {
         let idxH = hal.geometry.indexerHeads > 0 ? hal.geometry.indexerHeads : 4
         let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
         let idxRowElems = idxH * idxD
@@ -224,6 +226,8 @@ public enum QWQSAEncoders {
         let rawScoresPso = try hal.pipeline("qwg_qsa_scores")
         let tiledPso = useTiledScores ? try hal.pipeline("qwg_qsa_scores_tiled") : nil
         let radixPso = try hal.pipeline("qwg_qsa_topk_radix")
+        let partRadixPso = (partScores != nil && partIdx != nil) ? try hal.pipeline("qwg_qsa_topk_part_radix") : nil
+        let mergeRadixPso = (partScores != nil && partIdx != nil) ? try hal.pipeline("qwg_qsa_topk_merge_radix") : nil
         let simMax = hal.caps.threadsPerTG
         var r0 = 0
         while r0 < rows {
@@ -253,19 +257,43 @@ public enum QWQSAEncoders {
                 enc.setComputePipelineState(rawScoresPso)
                 enc.bindTensors(qSlice, pooled, scores, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
+                enc.setThreadgroupMemoryLength(max(16, idxRowElems * 4), index: 0)
                 enc.dispatchCheckedThreadgroups(
                     MTLSize(width: subNumChunks, height: subRows, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                     pipeline: rawScoresPso, simulatedMax: simMax)
             }
             enc.memoryBarrier(scope: .buffers)
-            enc.setComputePipelineState(radixPso)
-            enc.bindTensors(scores, listSlice, startIndex: 0)
-            enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 2)
-            enc.dispatchCheckedThreadgroups(
-                MTLSize(width: subRows, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                pipeline: radixPso, simulatedMax: simMax)
+            let minRowBlocks = (subPos0 + 1) / 4
+            let neededPartElems = subRows * 4096
+            if subRows <= 8, blockTopK == 512, minRowBlocks > 4096, subNumChunks <= 128,
+               let partScores, let partIdx, let partRadixPso, let mergeRadixPso,
+               partScores.shape.elementCount >= neededPartElems,
+               partIdx.shape.elementCount >= neededPartElems {
+                enc.setComputePipelineState(partRadixPso)
+                enc.bindTensors(scores, partScores, partIdx, startIndex: 0)
+                enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: 8, height: subRows, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: partRadixPso, simulatedMax: simMax)
+                enc.memoryBarrier(scope: .buffers)
+                enc.setComputePipelineState(mergeRadixPso)
+                enc.bindTensors(partScores, partIdx, listSlice, startIndex: 0)
+                enc.setUInt32s(subRows, blockTopK, startIndex: 3)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: subRows, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: mergeRadixPso, simulatedMax: simMax)
+            } else {
+                enc.setComputePipelineState(radixPso)
+                enc.bindTensors(scores, listSlice, startIndex: 0)
+                enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 2)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: subRows, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                    pipeline: radixPso, simulatedMax: simMax)
+            }
             if r0 + subRows < rows {
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -308,17 +336,9 @@ public enum QWQSAEncoders {
         maxSplits: Int = 32,
         gpuCores: Int = 40
     ) -> Int {
-        let clampedMax = max(1, maxSplits)
-        let activeKeys = min(2051, max(1, pos0 + rows))
-        let rawSplits = min(clampedMax, max(1, (activeKeys + 95) / 96))
-        let baseTGs = max(1, rows * max(1, kvHeads))
-        let targetCapTGs = min(rawSplits * baseTGs, 2 * max(1, gpuCores))
-        if targetCapTGs <= gpuCores {
-            return max(1, min(clampedMax, rawSplits))
-        }
-        let waves = max(1, targetCapTGs / max(1, gpuCores))
-        let alignedSplits = max(1, (waves * max(1, gpuCores)) / baseTGs)
-        return min(clampedMax, min(rawSplits, alignedSplits))
+        QWAttnSplitPolicy.qsaNAXSplits(
+            rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: gpuCores
+        )
     }
 
     /// Full-attention core (`q`, `gate`, `out` f32; `k`, `v` in `.f32`, `.f16`, `.q8`, or `.q4`).
@@ -334,15 +354,19 @@ public enum QWQSAEncoders {
                                                 maxSplits: Int = 32,
                                                 splits: Int? = nil) throws {
         let gqaRatio = heads / max(1, kvHeads)
+        let dHead = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
         let usePrefillNAX = hal.caps.isMetal4TensorCapable
             && rows > 8 && gqaRatio <= 16 && heads % max(1, kvHeads) == 0
+        let useMMA = !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA
+            && gqaRatio <= 16 && heads % max(1, kvHeads) == 0 && dHead == 256
+        let minSplitPos = 256
         let useSplitK = rows >= 1 && rows <= 8 && heads % max(1, kvHeads) == 0
-            && pos0 >= 256 && maxSplits >= 1
-            && (!hal.caps.isMetal4TensorCapable ? gqaRatio >= 1 : gqaRatio <= 16)
+            && pos0 >= minSplitPos && maxSplits >= 1
+            && ((!hal.caps.isMetal4TensorCapable && !useMMA) ? gqaRatio >= 1 : gqaRatio <= 16)
         if useSplitK, let partO = splitPartO, let partML = splitPartML {
             let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
                 rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: hal.caps.gpuCores)))
-            let d = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
+            let d = dHead
             let minPartOElems = rows * heads * resolvedSplits * d
             let minPartMLElems = rows * heads * resolvedSplits * 2
             if partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
@@ -355,6 +379,17 @@ public enum QWQSAEncoders {
                     enc.dispatchThreadgroups(
                         MTLSize(width: rows, height: kvHeads, depth: resolvedSplits),
                         threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                } else if useMMA {
+                    let mmaSplitPSO = try hal.pipeline(kvMode.sparseGatedMMASplitKernelName)
+                    enc.setComputePipelineState(mmaSplitPSO)
+                    enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)
+                    enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 6)
+                    (kMeta ?? k).bind(enc, index: 11)
+                    (vMeta ?? v).bind(enc, index: 12)
+                    enc.dispatchCheckedThreadgroups(
+                        MTLSize(width: rows, height: kvHeads, depth: resolvedSplits),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                        pipeline: mmaSplitPSO)
                 } else {
                     let splitPSO = try hal.pipeline(kvMode.sparseGatedSplitKernelName)
                     enc.setComputePipelineState(splitPSO)
@@ -379,10 +414,11 @@ public enum QWQSAEncoders {
                 return
             }
         }
-        let useGQA3 = !usePrefillNAX && (rows >= 2 || pos0 >= 64) && heads % 3 == 0 && gqaRatio % 3 == 0
+        let useGQA3 = !usePrefillNAX && !useMMA && (rows >= 2 || pos0 >= 64) && heads % 3 == 0 && gqaRatio % 3 == 0
         let kernelName = usePrefillNAX
             ? kvMode.sparseGatedNAXKernelName
-            : (useGQA3 ? kvMode.sparseGatedGQA3KernelName : kvMode.sparseGatedKernelName)
+            : (useMMA ? kvMode.sparseGatedMMAKernelName
+                      : (useGQA3 ? kvMode.sparseGatedGQA3KernelName : kvMode.sparseGatedKernelName))
         let attnPSO = try hal.pipeline(kernelName)
         enc.setComputePipelineState(attnPSO)
         enc.bindTensors(q, k, v, gate, list, out, startIndex: 0)
@@ -394,6 +430,10 @@ public enum QWQSAEncoders {
         if usePrefillNAX {
             enc.dispatchThreadgroups(MTLSize(width: rows, height: kvHeads, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        } else if useMMA {
+            enc.dispatchCheckedThreadgroups(MTLSize(width: rows, height: kvHeads, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                            pipeline: attnPSO)
         } else {
             let tgCount = useGQA3 ? rows * (heads / 3) : rows * heads
             enc.dispatchCheckedThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
@@ -436,10 +476,13 @@ extension QWGemm {
                                          idxQ: QWTensorValue, pooled: QWTensorValue, list: QWTensorValue,
                                          rows: Int, blockTopK: Int, pos0: Int = 0,
                                          scores: QWTensorValue,
-                                         lsaClusters: QWQSACacheState.LSAClusterState? = nil) throws {
+                                         lsaClusters: QWQSACacheState.LSAClusterState? = nil,
+                                         partScores: QWTensorValue? = nil,
+                                         partIdx: QWTensorValue? = nil) throws {
         try QWQSAEncoders.encodeQSASelect(enc, hal: hal, idxQ: idxQ, pooled: pooled, list: list,
                                           rows: rows, blockTopK: blockTopK, pos0: pos0,
-                                          scores: scores, lsaClusters: lsaClusters)
+                                          scores: scores, lsaClusters: lsaClusters,
+                                          partScores: partScores, partIdx: partIdx)
     }
 
     public static func encodeFnAttnPrepF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal, src: QWTensorValue,

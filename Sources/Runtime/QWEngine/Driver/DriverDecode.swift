@@ -141,6 +141,15 @@ extension QWEngineDriver {
         cb = activeCB ?? cb
         enc = activeEnc ?? enc
 
+        if let dflashDrafter {
+            let finalSlot = dflashDrafter.tapCaptureSink.slot(
+                forVirtualLayer: geometry.executionPlan.count, physicalLayer: geometry.numLayers)
+            if finalSlot >= 0 {
+                dflashDrafter.encodeCaptureTargetHidden(
+                    enc, source: sc.ln1, srcRowOffset: 0, dstRowOffset: 0, rows: 1, slot: finalSlot)
+            }
+        }
+
         try encodeTargetHeadGreedy(enc, x: sc.ln1,
                                    writeLogits: session.stochastic != nil || activeCollectLogprobs
                                        || activeConstraint != nil || traceStep != nil)

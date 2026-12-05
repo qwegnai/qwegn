@@ -210,6 +210,7 @@ extension QWEngineDriver {
                 profile: profile,
                 hasLSA: hasLSA,
                 mtpDrafts: startup.mtpDrafts,
+                isVariationalMTP: resolvedCfg.mtpBackend == .variational,
                 hasDSpark: hasDSpark,
                 hasEcho: hasEcho,
                 dflashSpecs: preparedDFlash.specs,

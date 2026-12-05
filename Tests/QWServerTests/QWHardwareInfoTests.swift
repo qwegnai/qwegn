@@ -124,4 +124,22 @@ final class QWHardwareInfoTests: XCTestCase {
             XCTAssertTrue(banner.contains(c.expected), "Banner missing '\(c.expected)'")
         }
     }
+
+    func testHardwareBannerRendersPLEResidencyWhenProvided() {
+        let hw = QWMachineHardwareInfo(
+            modelIdentifier: "Mac16,9", cpuBrand: "Apple M4 Max",
+            physicalCores: 16, logicalCores: 16, physicalMemoryBytes: 128 << 30,
+            osProductVersion: "27.2", kernelRelease: "27.2.0"
+        )
+        let withNote = QWEngineParametersInfo(
+            modelPackPath: "/models/fn", modelName: "fn",
+            pleResidencyNote: "GPU shared (UMA zero-copy), 7.64 GB"
+        )
+        let rendered = QWHardwareBanner.renderBanner(hardware: hw, caps: nil, params: withNote, host: "127.0.0.1", port: 8080)
+        XCTAssertTrue(rendered.contains("PLE Residency      : GPU shared (UMA zero-copy), 7.64 GB"))
+
+        let withoutNote = QWEngineParametersInfo(modelPackPath: "/models/plain", modelName: "plain")
+        let plainRendered = QWHardwareBanner.renderBanner(hardware: hw, caps: nil, params: withoutNote, host: "127.0.0.1", port: 8080)
+        XCTAssertFalse(plainRendered.contains("PLE Residency"))
+    }
 }

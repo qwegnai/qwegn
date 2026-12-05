@@ -84,33 +84,15 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         return max(max(1, config.maxSelectedBlocks), ((raw + 31) / 32) * 32)
     }
 
-    private static func gcd(_ a: Int, _ b: Int) -> Int {
-        var x = abs(a), y = abs(b)
-        while y != 0 { (x, y) = (y, x % y) }
-        return max(1, x)
-    }
-
     public static func targetSplits(
         rows: Int,
         kvHeads: Int,
         maxKeys: Int,
         gpuCores: Int = 40
     ) -> Int {
-        let r = max(1, rows)
-        let kvh = max(1, kvHeads)
-        let cap = r == 1 ? 64 : 32
-        let raw = r == 1
-            ? min(cap, max(8, (maxKeys + 191) / 192))
-            : min(cap, max(4, 32 / r))
-        guard gpuCores > 0 else { return raw }
-        let activeGroups = r * kvh
-        let step = gpuCores / gcd(activeGroups, gpuCores)
-        guard step <= cap else { return raw }
-        let aligned = (raw / step) * step
-        if aligned >= 1 {
-            return min(cap, aligned)
-        }
-        return step * 64 <= maxKeys ? min(cap, step) : raw
+        QWAttnSplitPolicy.mbsaTargetSplits(
+            rows: rows, kvHeads: kvHeads, maxKeys: maxKeys, gpuCores: gpuCores
+        )
     }
 
     public init(

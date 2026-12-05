@@ -11,8 +11,17 @@ import QuartzCore
 import QWCore
 import Synchronization
 
+public enum QWRegisterBudgetTier: String, Sendable, Equatable {
+    case staticM1M2
+    case gpr96Pro
+    case gpr128Max
+}
+
 public struct QWDeviceCaps: Sendable {
+    public static let fallbackGPUCores = 16
+
     public let name: String
+    public let architectureName: String
     public let familyApple7: Bool
     public let familyApple8: Bool
     public let familyApple9: Bool
@@ -37,6 +46,23 @@ public struct QWDeviceCaps: Sendable {
     }
     public var hasDynamicCaching: Bool { familyApple9 || familyApple10 || familyApple11 }
 
+    public var registerBudgetTier: QWRegisterBudgetTier {
+        if !hasDynamicCaching { return .staticM1M2 }
+        if (!familyApple10 && !familyApple11) || architectureName.lowercased().contains("g17p") {
+            return .gpr96Pro
+        }
+        return .gpr128Max
+    }
+
+    public static func slcBudgetBytes(forGPUCores gpuCores: Int) -> Int {
+        if gpuCores >= 56 { return 48 << 20 }
+        if gpuCores >= 25 { return 24 << 20 }
+        if gpuCores >= 13 { return 12 << 20 }
+        return 6 << 20
+    }
+
+    public var slcBudgetBytes: Int { Self.slcBudgetBytes(forGPUCores: gpuCores) }
+
     public var gpuFamilyLabel: String {
         if familyApple11 { return "Apple11" }
         if familyApple10 { return "Apple10" }
@@ -51,9 +77,11 @@ public struct QWDeviceCaps: Sendable {
         familyApple10: Bool, familyApple11: Bool, unifiedMemory: Bool,
         maxWorkingSetBytes: Int, maxBufferLength: Int, gpuCores: Int, threadsPerTG: Int,
         measuredReadBWBps: Double?, measuredL2BWBps: Double?, isSimulated: Bool,
-        supportsMetal4OSFloor: Bool = true
+        supportsMetal4OSFloor: Bool = true,
+        architectureName: String = ""
     ) {
         self.name = name
+        self.architectureName = architectureName
         self.familyApple7 = familyApple7
         self.familyApple8 = familyApple8
         self.familyApple9 = familyApple9
@@ -123,7 +151,16 @@ extension QWDeviceCaps {
             threadsPerTG = min(1024, max(1, simMax))
             simulated = true
         }
-        let isRefM5Max = apple10 && !apple11 && !simulated && dev.name == "Apple M5 Max"
+        var archName = dev.architecture.name
+        if let rawArch = env["QW_SIMULATE_GPU_ARCH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawArch.isEmpty {
+            archName = rawArch
+            simulated = true
+        }
+        let bw = referenceBandwidth(
+            architectureName: archName, deviceName: dev.name,
+            apple10: apple10, apple11: apple11, simulated: simulated
+        )
         let osFloor = ProcessInfo.processInfo.isOperatingSystemAtLeast(
             OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
         )
@@ -139,11 +176,27 @@ extension QWDeviceCaps {
             maxBufferLength: min(dev.maxBufferLength, Int.max),
             gpuCores: cores,
             threadsPerTG: threadsPerTG,
-            measuredReadBWBps: isRefM5Max ? 585e9 : nil,
-            measuredL2BWBps: isRefM5Max ? 950e9 : nil,
+            measuredReadBWBps: bw?.readBps,
+            measuredL2BWBps: bw?.l2Bps,
             isSimulated: simulated,
-            supportsMetal4OSFloor: osFloor
+            supportsMetal4OSFloor: osFloor,
+            architectureName: archName
         )
+    }
+
+    private static func referenceBandwidth(
+        architectureName: String,
+        deviceName: String,
+        apple10: Bool,
+        apple11: Bool,
+        simulated: Bool
+    ) -> (readBps: Double, l2Bps: Double)? {
+        guard apple10 && !apple11 && !simulated else { return nil }
+        let arch = architectureName.lowercased()
+        if arch == "applegpu_g17s" || (arch.isEmpty && deviceName == "Apple M5 Max") {
+            return (585e9, 950e9)
+        }
+        return nil
     }
 
     private static func probeGPUCores() -> Int {
@@ -163,7 +216,7 @@ extension QWDeviceCaps {
                 entry = IOIteratorNext(iterator)
             }
         }
-        return 16
+        return fallbackGPUCores
     }
 
     private static func decodeGPUCoreCount(_ rawValue: Any?) -> Int? {
@@ -533,10 +586,13 @@ public final class QWHal: @unchecked Sendable {
         _ name: String,
         isAQ4: Bool = false,
         swigluClamp: QWSwiGLUClampSpec? = nil,
-        aqSingleRow: Bool = false
+        aqSingleRow: Bool = false,
+        aqRowBucket: UInt8 = 0,
+        hasSoftcap: Bool = false
     ) throws -> any MTLComputePipelineState {
         try lookupOrCompilePipeline(QWHalPipelineSpec(
-            name: name, isAQ4: isAQ4, swigluClamp: swigluClamp, aqSingleRow: aqSingleRow
+            name: name, isAQ4: isAQ4, swigluClamp: swigluClamp, aqSingleRow: aqSingleRow,
+            aqRowBucket: aqRowBucket, hasSoftcap: hasSoftcap
         ))
     }
 

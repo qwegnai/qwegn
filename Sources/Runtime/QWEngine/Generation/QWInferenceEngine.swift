@@ -59,6 +59,15 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
 
     /// Non-mutating probe checking whether `tokens` (plus optional `cacheSalt`) are currently resident.
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool
+
+    /// Runs prefill-only forward passes over `sequences` and streams unrotated BF16 taps + optional top-K logprobs.
+    func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws
 }
 
 extension QWInferenceEngine {
@@ -92,6 +101,16 @@ extension QWInferenceEngine {
     }
 
     public func unmountSharedBasePrefixes() {}
+
+    public func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        throw QWModuleError.notImplemented("exportPrefillTaps")
+    }
 }
 
 /// An engine whose caller drives the steps: it makes a session, prefills

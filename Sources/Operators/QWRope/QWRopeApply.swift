@@ -277,5 +277,15 @@ public final class QWRopeApply: @unchecked Sendable {
         enc.dispatchThreadgroups(MTLSize(width: S, height: geometry.qHeads + geometry.kvHeads, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
+
+    public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
+        [
+            "qwg_extract_rope_norm_qk",
+            "qwg_extract_rope_qk_general",
+            "qwg_rope_norm_qk",
+            "qwg_rope_qk_general",
+            "qwg_rope_zero_tail_f16",
+        ].map { QWHalPipelineSpec(name: $0) }
+    }
 }
 

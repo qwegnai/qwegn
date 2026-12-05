@@ -271,4 +271,100 @@ extension FNMetalSparseAttnTests {
                               "M3 Split-K vs scalar mismatch (mode=\(mode), T=\(T), splits=\(sp), t=\(splitThreads))")
         }
     }
+
+    func testMMAParityAcrossKVModesAndSplits() throws {
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA, "QSA MMA test requires Apple Silicon GPU")
+        for mode: FNKVStorageMode in [.f32, .f16, .q8, .q4] {
+            try checkMMAParity(rows: 2, heads: 12, kvHeads: 4, pos0: 37, mode: mode, splitsList: [])
+            try checkMMAParity(rows: 1, heads: 16, kvHeads: 4, pos0: 300, mode: mode, splitsList: [1, 4, 20])
+            try checkMMAParity(rows: 4, heads: 24, kvHeads: 2, pos0: 2500, mode: mode, splitsList: [1, 4, 20])
+        }
+    }
+
+    private func checkMMAParity(rows T: Int, heads nh: Int, kvHeads nkv: Int, pos0: Int,
+                                mode: FNKVStorageMode, splitsList: [Int]) throws {
+        let D = 256, maxSplits = 32
+        let fx = try makeSplitKFixture(rows: T, heads: nh, kvHeads: nkv, pos0: pos0, mode: mode, maxSplits: maxSplits)
+        let arena = fx.arena
+        let outMMA = try arena.activationsRegion().allocate(QWTensorShape([T * nh * D], .f32))
+        let outMMA16 = try arena.activationsRegion().allocate(QWTensorShape([T * nh * D], .f16))
+
+        let gqa = nh / max(1, nkv)
+        let scalarName = (T >= 2 || pos0 >= 64) && nh % 3 == 0 && gqa % 3 == 0
+            ? mode.sparseGatedGQA3KernelName : mode.sparseGatedKernelName
+        guard let (cbRef, encRef) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+        encRef.setComputePipelineState(try Self.hal.pipeline(scalarName))
+        encRef.bindTensors(fx.q, fx.k, fx.v, fx.gate, fx.list, fx.outScalar, startIndex: 0)
+        encRef.setUInt32s(T, nh, nkv, pos0, startIndex: 6)
+        fx.kMeta.bind(encRef, index: 10); fx.vMeta.bind(encRef, index: 11); fx.outScalar.bind(encRef, index: 12)
+        encRef.setUInt32s(0, startIndex: 13)
+        let refTG = scalarName == mode.sparseGatedGQA3KernelName ? T * (nh / 3) : T * nh
+        encRef.dispatchThreadgroups(MTLSize(width: refTG, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        let mmaPSO = try Self.hal.pipeline(mode.sparseGatedMMAKernelName)
+        encRef.setComputePipelineState(mmaPSO)
+        encRef.bindTensors(fx.q, fx.k, fx.v, fx.gate, fx.list, outMMA, startIndex: 0)
+        encRef.setUInt32s(T, nh, nkv, pos0, startIndex: 6)
+        fx.kMeta.bind(encRef, index: 10); fx.vMeta.bind(encRef, index: 11); outMMA.bind(encRef, index: 12)
+        encRef.setUInt32s(0, startIndex: 13)
+        encRef.dispatchCheckedThreadgroups(MTLSize(width: T, height: nkv, depth: 1),
+                                           threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                           pipeline: mmaPSO)
+        Self.hal.end(cbRef, encRef)
+        cbRef.waitUntilCompleted()
+        XCTAssertNil(cbRef.error)
+
+        let refScalar = arena.read(fx.outScalar, as: Float.self, count: T * nh * D)
+        let gotMMA = arena.read(outMMA, as: Float.self, count: T * nh * D)
+        XCTAssertLessThan(Self.splitRelErr(gotMMA, refScalar), 3e-3,
+                          "MMA vs scalar mismatch (mode=\(mode), T=\(T), gqa=\(gqa), pos0=\(pos0))")
+
+        if mode == .q4 && T == 2 {
+            guard let (cb16, enc16) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+            enc16.setComputePipelineState(mmaPSO)
+            enc16.bindTensors(fx.q, fx.k, fx.v, fx.gate, fx.list, outMMA, startIndex: 0)
+            enc16.setUInt32s(T, nh, nkv, pos0, startIndex: 6)
+            fx.kMeta.bind(enc16, index: 10); fx.vMeta.bind(enc16, index: 11); outMMA16.bind(enc16, index: 12)
+            enc16.setUInt32s(1, startIndex: 13)
+            enc16.dispatchCheckedThreadgroups(MTLSize(width: T, height: nkv, depth: 1),
+                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                              pipeline: mmaPSO)
+            Self.hal.end(cb16, enc16)
+            cb16.waitUntilCompleted()
+            XCTAssertNil(cb16.error)
+            let got16 = arena.read(outMMA16, as: UInt16.self, count: T * nh * D).map { Float(Float16(bitPattern: $0)) }
+            XCTAssertLessThan(Self.splitRelErr(got16, refScalar), 3e-3, "MMA out16 mismatch")
+        }
+
+        let splitPSO = try Self.hal.pipeline(mode.sparseGatedMMASplitKernelName)
+        let combinePSO = try Self.hal.pipeline(FNKVStorageMode.sparseGatedNAXCombineKernelName)
+        for sp in splitsList {
+            arena.write(fx.partO, from: [Float](repeating: .nan, count: T * nh * maxSplits * D))
+            guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+            enc.setComputePipelineState(splitPSO)
+            enc.bindTensors(fx.q, fx.k, fx.v, fx.list, fx.partO, fx.partML, startIndex: 0)
+            enc.setUInt32s(T, nh, nkv, pos0, sp, startIndex: 6)
+            fx.kMeta.bind(enc, index: 11); fx.vMeta.bind(enc, index: 12)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: T, height: nkv, depth: sp),
+                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                              pipeline: splitPSO)
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(combinePSO)
+            enc.bindTensors(fx.partO, fx.partML, fx.gate, fx.outSplit, startIndex: 0)
+            enc.setUInt32s(T, nh, sp, startIndex: 4)
+            fx.outSplit.bind(enc, index: 7)
+            enc.setUInt32s(0, startIndex: 8)
+            enc.dispatchThreadgroups(MTLSize(width: T * nh, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            Self.hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            let got = arena.read(fx.outSplit, as: Float.self, count: T * nh * D)
+            XCTAssertLessThan(Self.splitRelErr(got, gotMMA), sp == 1 ? 1e-6 : 5e-4,
+                              "MMA Split-K vs unsplit MMA mismatch (mode=\(mode), T=\(T), splits=\(sp))")
+            XCTAssertLessThan(Self.splitRelErr(got, refScalar), 3e-3,
+                              "MMA Split-K vs scalar mismatch (mode=\(mode), T=\(T), splits=\(sp))")
+        }
+    }
 }

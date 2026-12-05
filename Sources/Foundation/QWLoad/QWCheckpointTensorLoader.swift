@@ -176,6 +176,21 @@ public enum QWCheckpointTensorLoader {
         }
     }
 
+    public static func containerKind(from entry: QWQTensorEntry) -> QWWeightView.ContainerKind? {
+        guard PlaneLayout.resolve(entry) == .hq4 else { return nil }
+        let rotated = entry.hq?.vq != "aq"
+        if entry.isSHVQ {
+            guard rotated else { return nil }
+            return .shvq(bits: entry.hqBits, group: entry.hqGroup)
+        }
+        if entry.isIncumbentHQ4 {
+            return .incumbentHQ4G32
+        }
+        return rotated
+            ? .rotatedHQ(bits: entry.hqBits, group: entry.hqGroup)
+            : .nativeAffine(bits: entry.hqBits, group: entry.hqGroup)
+    }
+
     /// Builds a validated weight view, throwing `.notHQ4(name)` when container layout mismatches.
     static func makeWeightView(
         blocks: QWTensorValue, n: Int, k: Int,

@@ -31,11 +31,7 @@ extension QWEngineDriver {
     func encodeGemvH16(_ enc: any MTLComputeCommandEncoder, pso: any MTLComputePipelineState,
                                n: Int, k: Int, x: QWTensorValue, wQ4: QWWeightView,
                                y16: QWTensorValue, y32: QWTensorValue?) {
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(wQ4.blocks, x, startIndex: 0)
-        (y32 ?? y16).bind(enc, index: 3)
-        enc.setUInt32s(n, k, startIndex: 4)
-        y16.bind(enc, index: 8)
+        QWGemm.encodeGemvH16(enc, pso: pso, n: n, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
     }
 
     static func resolveWeightPSO(
@@ -68,20 +64,11 @@ extension QWEngineDriver {
     }
 
     /// Selects rows4 / rows2 / rows1 dispatch for incumbent HQ4 decode GEMVs on M1-M4 (`!isMetal4TensorCapable`).
-    /// Keeps M5+ untouched and prevents 38-80 core M2/M3 Max & Ultra dies from dropping off the rows4 cliff to rows1.
     static func selectIncumbentGemvRowsMode(
         n: Int, isMetal4TensorCapable: Bool, gpuCores: Int
     ) -> (nArg: Int, tgCount: Int) {
-        if !isMetal4TensorCapable {
-            let cores = max(1, gpuCores)
-            if n >= cores * 128 {
-                return (n | 0x4000_0000, (n + 15) / 16)
-            }
-            if n >= cores * 48 {
-                return (n | 0x8000_0000, (n + 7) / 8)
-            }
-        }
-        return (n, (n + 3) / 4)
+        QWGemm.selectIncumbentGemvRowsMode(
+            n: n, isMetal4TensorCapable: isMetal4TensorCapable, gpuCores: gpuCores)
     }
 
     func gemvH16T4(_ enc: any MTLComputeCommandEncoder,
@@ -105,13 +92,7 @@ extension QWEngineDriver {
                 aqKernel: { QWGemmAQ.decodeKernelName(bits: wQ4.bits, group: wQ4.groupSize, isSHVQ: wQ4.isSHVQ) }
             )
         }
-        let mode = (wQ4.isIncumbentContainer || !hal.caps.isMetal4TensorCapable)
-            ? Self.selectIncumbentGemvRowsMode(
-                n: n, isMetal4TensorCapable: hal.caps.isMetal4TensorCapable, gpuCores: hal.caps.gpuCores)
-            : (nArg: n | 0x4000_0000, tgCount: (n + 15) / 16)
-        encodeGemvH16(enc, pso: pso, n: mode.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
-        enc.dispatchThreadgroups(MTLSize(width: mode.tgCount, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        QWGemm.encodeGemvH16T4(enc, hal: hal, pso: pso, n: n, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
     }
 
     func gemvH16GdnInProjT4(_ enc: any MTLComputeCommandEncoder,
@@ -127,14 +108,9 @@ extension QWEngineDriver {
             aqSingleRow: true,
             aqKernel: { QWGemmAQ.gdnInProjDecodeKernelName(bits: wQ4.bits, group: wQ4.groupSize, isSHVQ: wQ4.isSHVQ) }
         )
-        let mode = (wQ4.isIncumbentContainer || !hal.caps.isMetal4TensorCapable)
-            ? Self.selectIncumbentGemvRowsMode(
-                n: n, isMetal4TensorCapable: hal.caps.isMetal4TensorCapable, gpuCores: hal.caps.gpuCores)
-            : (nArg: n | 0x4000_0000, tgCount: (n + 15) / 16)
-        encodeGemvH16(enc, pso: pso, n: mode.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
-        enc.bindTensors(aLog, dtBias, betas, glog, startIndex: 9)
-        enc.dispatchThreadgroups(MTLSize(width: mode.tgCount, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        QWGemm.encodeGemvH16GdnInProjT4(
+            enc, hal: hal, pso: pso, n: n, k: k, x: x, wQ4: wQ4,
+            y16: y16, y32: y32, aLog: aLog, dtBias: dtBias, betas: betas, glog: glog)
     }
 
     func gemmBatchedH16(_ enc: any MTLComputeCommandEncoder,
@@ -146,38 +122,15 @@ extension QWEngineDriver {
         guard hal.caps.supportsSimdgroupMMA else {
             throw QWEngineDriverError.unsupportedModel("prefill H16 GEMM requires Apple7+ simdgroup or Apple10+ NAX hardware")
         }
-        // BM64 beats BM128 at every M (QWGemm.encodeNaxF32); rows are chunked to keep x in the SLC.
         let pso = try Self.resolveWeightPSO(
             for: wQ4, weightFormat: weightFormat, hal: hal,
             defaultPSO: psoGemmBatchedH16, opName: "prefill GEMM",
             incumbentKernel: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg",
             aqKernel: { QWGemmAQ.gemmKernelName(bits: wQ4.bits, group: wQ4.groupSize, isSHVQ: wQ4.isSHVQ, useNAX: useNAX) }
         )
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(wQ4.blocks, x, y16, y16, startIndex: 0) // index 3 is dummy slot for unused y32
-        enc.setUInt32s(n, k, startIndex: 5)
-        let xs = xStride ?? k, ys = yStride ?? n
-        enc.setUInt32s(xs, ys, startIndex: 9)
-        let chunk = QWGemm.naxRowChunk(rows: m, k: k, gpuCores: hal.caps.gpuCores)
-        let nTiles = (n + 63) / 64
-        var r0 = 0
-        while r0 < m {
-            let r = min(chunk, m - r0)
-            let bm = useNAX
-                ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps)
-                : QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
-            let bn = (useNAX && bm == 16) ? 128 : 64
-            let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
-            if r0 > 0 {
-                x.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
-                let y = y16.slice(byteOffset: r0 * ys * 2, count: r * ys)
-                y.bind(enc, index: 2); y.bind(enc, index: 3)
-            }
-            enc.setUInt32s(r | modeBits, startIndex: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (n + bn - 1) / bn, height: (r + bm - 1) / bm, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            r0 += r
-        }
+        QWGemm.encodeBatchedH16(
+            enc, hal: hal, pso: pso, m: m, n: n, k: k,
+            x: x, wQ4: wQ4, y16: y16, xStride: xStride, yStride: yStride)
     }
 
     func gemmBatchedH16SwiGLU(_ enc: any MTLComputeCommandEncoder,
@@ -197,29 +150,9 @@ extension QWEngineDriver {
             swigluClamp: swigluClamp,
             aqKernel: { QWGemmAQ.swigluGemmKernelName(bits: wQ4.bits, group: wQ4.groupSize, isSHVQ: wQ4.isSHVQ, useNAX: useNAX) }
         )
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(wQ4.blocks, x, out16, startIndex: 0)
-        let xs = xStride ?? k, ys = yStride ?? i
-        let chunk = QWGemm.naxRowChunk(rows: m, k: k, gpuCores: hal.caps.gpuCores)
-        var r0 = 0
-        while r0 < m {
-            let r = min(chunk, m - r0)
-            let nTiles = i / 32
-            let bm = useNAX
-                ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps)
-                : QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
-            let use64 = useNAX && bm == 16 && (i & 63) == 0
-            let bn = use64 ? 64 : 32
-            let modeBits = (use64 || bm == 16) ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
-            if r0 > 0 {
-                x.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
-                out16.slice(byteOffset: r0 * ys * 2, count: r * ys).bind(enc, index: 2)
-            }
-            enc.setUInt32s(r | modeBits, i, k, xs, ys, startIndex: 3)
-            enc.dispatchThreadgroups(MTLSize(width: i / bn, height: (r + bm - 1) / bm, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            r0 += r
-        }
+        QWGemm.encodeBatchedH16SwiGLU(
+            enc, hal: hal, pso: pso, m: m, i: i, k: k,
+            x: x, wQ4: wQ4, out16: out16, xStride: xStride, yStride: yStride)
     }
 
     func gemmBatchedH16GdnInProj(_ enc: any MTLComputeCommandEncoder,
@@ -229,39 +162,10 @@ extension QWEngineDriver {
         guard let pso = psoGemmBatchedH16GdnInProj else {
             preconditionFailure("GDN in-proj batched GEMM requires Apple7+ simdgroup or Apple10+ NAX hardware")
         }
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(wQ4.blocks, x, qkv16, y32, startIndex: 0)
-        enc.setUInt32s(n, k, startIndex: 5)
-        z16.bind(enc, index: 7)
-        let qkvC = geometry.gdnQKVChannels, zC = geometry.gdnZChannels
-        let abCols = max(1, n - qkvC - zC)
-        let useNAX = hal.caps.isMetal4TensorCapable
-        let nTiles = (n + 63) / 64
-        let chunk = QWGemm.naxRowChunk(rows: m, k: k, gpuCores: hal.caps.gpuCores)
-        var r0 = 0
-        while r0 < m {
-            let r = min(chunk, m - r0)
-            let gdnBm: Int
-            let modeBits: Int
-            if useNAX {
-                gdnBm = 64
-                modeBits = 0
-            } else {
-                let sgBm = QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
-                gdnBm = sgBm == 64 ? 64 : 32
-                modeBits = gdnBm == 64 ? 0x4000_0000 : 0
-            }
-            if r0 > 0 {
-                x.slice(byteOffset: r0 * k * 2, count: r * k).bind(enc, index: 1)
-                qkv16.slice(byteOffset: r0 * qkvC * 2, count: r * qkvC).bind(enc, index: 2)
-                y32.slice(byteOffset: r0 * abCols * 4, count: r * abCols).bind(enc, index: 3)
-                z16.slice(byteOffset: r0 * zC * 2, count: r * zC).bind(enc, index: 7)
-            }
-            enc.setUInt32s(r | modeBits, startIndex: 4)
-            enc.dispatchThreadgroups(MTLSize(width: nTiles, height: (r + gdnBm - 1) / gdnBm, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            r0 += r
-        }
+        QWGemm.encodeBatchedH16GdnInProj(
+            enc, hal: hal, pso: pso, m: m, n: n, k: k,
+            qkvChannels: geometry.gdnQKVChannels, zChannels: geometry.gdnZChannels,
+            x: x, wQ4: wQ4, qkv16: qkv16, z16: z16, y32: y32)
     }
 
     func encodeSiluMulF16(_ enc: any MTLComputeCommandEncoder,
@@ -360,24 +264,8 @@ extension QWEngineDriver {
             aqSingleRow: true,
             aqKernel: { QWGemmAQ.siluPairKernelName(bits: wQ4.bits, group: wQ4.groupSize, isSHVQ: wQ4.isSHVQ) }
         )
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(wQ4.blocks, x, startIndex: 0)
-        h16.bind(enc, index: 3)
-        let intermediate = wQ4.n / 2
-        if wQ4.isIncumbentContainer && !fuseFwht32 {
-            enc.setUInt32s(wQ4.n, wQ4.k, startIndex: 4)
-            h16.bind(enc, index: 8)
-            enc.dispatchThreadgroups(MTLSize(width: (intermediate + 3) / 4, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        } else {
-            let useFusedFwht = fuseFwht32 && intermediate > 0 && (intermediate % 32 == 0)
-            let nPacked = useFusedFwht ? (wQ4.n | 0xC000_0000) : (wQ4.n | 0x8000_0000)
-            enc.setUInt32s(nPacked, wQ4.k, startIndex: 4)
-            h16.bind(enc, index: 8)
-            let tgWidth = useFusedFwht ? (intermediate / 32) : ((intermediate + 7) / 8)
-            enc.dispatchThreadgroups(MTLSize(width: tgWidth, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        }
+        QWGemm.encodeMlpSiluPairH16(
+            enc, pso: pso, x: x, wQ4: wQ4, h16: h16, fuseFwht32: fuseFwht32)
     }
 
     func encodeFwht32Fast(_ enc: any MTLComputeCommandEncoder,

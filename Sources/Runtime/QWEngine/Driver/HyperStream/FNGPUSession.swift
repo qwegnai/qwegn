@@ -6,7 +6,9 @@
 import Foundation
 import QWAlloc
 import QWCore
+import QWGDN
 import QWHead
+import QWHyperPLE
 import QWMTP
 import QWAttn
 
@@ -233,10 +235,35 @@ extension QWHyperStreamRuntime {
         if let g = gdn {
             resetRecurrentSlice(g.states, parity: &g.stateParity, arena: arena)
             resetRecurrentSlice(g.convState, parity: &g.convParity, arena: arena)
+            g.clearDeferredReplay()
         }
         if let p = ple {
             resetRecurrentSlice(p.history, parity: &p.parity, arena: arena)
         }
+    }
+
+    /// Materializes any deferred GDN replay logs onto `g.states[g.stateParity]` before host reads or slot swaps.
+    func materializeDeferredGDNStates() {
+        let pending = layerRecords.compactMap { rec -> FNGPUGDNMixer? in
+            guard let g = rec.gdn, g.pendingReplayCount > 0, g.replayLog != nil else { return nil }
+            return g
+        }
+        guard !pending.isEmpty, let (cb, enc) = ctx.hal.begin() else { return }
+        for g in pending {
+            guard let replayLog = g.replayLog else { continue }
+            let inSlot = g.deferredBaseSlot & QWFourSlotRollbackRing.ringMask
+            let outSlot = inSlot == 0 ? 1 : 0
+            try? QWGDNF32.encodeRecurrentRowsF32(
+                enc, hal: ctx.hal, y: g.convState[0], betas: g.aLog, glog: g.dtBias,
+                state: g.states[inSlot], z: g.convState[0], zStride: g.vHeads * g.vDim,
+                normWeight: g.normWeight, out: g.convState[0], rows: 0,
+                deferred: .init(stateEnd: g.states[outSlot], replayLog: replayLog,
+                                replayCount: g.pendingReplayCount, readBank: g.replayBank))
+            g.stateParity = outSlot
+            g.clearDeferredReplay()
+        }
+        ctx.hal.end(cb, enc)
+        cb.waitUntilCompleted()
     }
 
     @inline(__always)

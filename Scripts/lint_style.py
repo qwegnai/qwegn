@@ -17,6 +17,7 @@ MARKS = ('// MARK', '// region', '// region:', '# MARK')
 LEAKED_PATH_RE = re.compile(
     r'(?:/Users/[A-Za-z0-9_][A-Za-z0-9_.-]*|/home/[A-Za-z0-9_][A-Za-z0-9_.-]*|~/Developer/[A-Za-z0-9_])'
 )
+SVG_FORBIDDEN_RE = re.compile(r'<filter\b|paint-order=')
 PUBLIC_SURFACES = ('assets', 'docs', 'README.md', 'CHANGELOG.md')
 
 
@@ -98,10 +99,13 @@ def check_public_surfaces(surfaces=PUBLIC_SURFACES):
         for path in targets:
             if os.path.basename(path) == 'open-source-standards.md':
                 continue
+            is_public_svg = path.endswith('.svg') and os.path.basename(path).startswith('qwegn_')
             with open(path, encoding='utf-8', errors='replace') as fh:
                 for idx, line in enumerate(fh, 1):
                     if LEAKED_PATH_RE.search(line):
                         errs.append(f"{path}:{idx}: S11 internal host/operator path forbidden in public asset/doc")
+                    if is_public_svg and SVG_FORBIDDEN_RE.search(line):
+                        errs.append(f"{path}:{idx}: S12 <filter> and paint-order= forbidden in public SVGs (GitHub blur / CoreSVG halo bug)")
     return errs
 
 

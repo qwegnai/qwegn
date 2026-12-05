@@ -348,6 +348,7 @@ extension QWHyperStreamRuntime {
                     arena.cpuPointer(of: g.states[0]).copyMemory(from: basePtr.advanced(by: off), byteCount: sBytes)
                     off += sBytes
                     g.stateParity = 0
+                    g.clearDeferredReplay()
                     arena.cpuPointer(of: g.convState[0]).copyMemory(from: basePtr.advanced(by: off), byteCount: csBytes)
                     off += csBytes
                     g.convParity = 0

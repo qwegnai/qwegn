@@ -138,14 +138,15 @@ extension QWGemm {
         let singleRow = dedupToks == 0
         if bank.isIncumbentContainer {
             enc.setComputePipelineState(try hal.pipeline(
-                hasSoftcap ? "qwg_moe_gateup_q4g_f32_r1_sc" : "qwg_moe_gateup_q4g_f32_r1",
-                swigluClamp: clamp, aqSingleRow: singleRow))
+                "qwg_moe_gateup_q4g_f32_r1",
+                swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
         } else {
             guard let aqName = QWGemmAQ.moeGateUpF32R1KernelName(bits: bank.bits, group: bank.groupSize,
-                                                                 isSHVQ: bank.isSHVQ, hasSoftcap: hasSoftcap) else {
+                                                                 isSHVQ: bank.isSHVQ) else {
                 throw QWGemmError.badWeights("no affine-quantised moe gateup r1 kernel for \(bank.bits)-bit group \(bank.groupSize)")
             }
-            enc.setComputePipelineState(try hal.pipeline(aqName, swigluClamp: clamp, aqSingleRow: singleRow))
+            enc.setComputePipelineState(try hal.pipeline(
+                aqName, swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
         }
         enc.bindTensors(bank.blocks, x, ids, out, startIndex: 0)
         enc.setUInt32s(rowsPerExpert, bank.k, ePacked, startIndex: 4)

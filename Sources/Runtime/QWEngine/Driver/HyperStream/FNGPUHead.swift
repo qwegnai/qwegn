@@ -5,6 +5,7 @@ import QWHAL
 import QWAlloc
 import QWGEMM
 import QWHead
+import QWMTP
 
 public struct FNGPUStochasticVerifyRequest: Sendable {
     public let draftProposals: QWTokenSelector
@@ -65,6 +66,7 @@ public final class FNGPUHead {
     let rotW: QWTensorValue      // f32 [maxRows * width]  rotated stream
     let low: QWTensorValue       // f32 [maxRows * lowrank] silu'd down output (natural)
     let mixed: QWTensorValue     // f32 [maxRows * hidden] mixed hidden
+    public var mixedHidden: QWTensorValue { mixed }
     let rotM: QWTensorValue      // f32 [maxRows * hidden] rotated hidden (head input)
     let logits: QWTensorValue    // f32 [maxRows * vocab]
     let keysHi: QWTensorValue, keysLo: QWTensorValue
@@ -109,6 +111,83 @@ public final class FNGPUHead {
         )
     }
 
+    /// Runs only the final HC mixer (`norm + down + upMix`) into `mixed` and `rotM` without touching `logits`/`token`.
+    public func encodeMixerOnly(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        stream: QWTensorValue,
+        inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
+        rows: Int = 1,
+        selectRowFrom: (verified: QWTensorValue, draft: QWTensorValue, totalRows: Int)? = nil
+    ) throws {
+        precondition(rows >= 1 && rows <= maxRows)
+        let scale = Float(hc)
+        let fusedDown = (selectRowFrom == nil && rows <= 8)
+            ? try QWGemm.encodeFnHCNormDownInjectDecode(
+                enc, hal: hal, downWeight: mixerDown,
+                x: inInject?.base ?? stream, src: inInject?.src, inj: inInject?.scale,
+                xOut: inInject != nil ? stream : nil, normWeight: normWeight, xn: xn, yLow: low,
+                injWeight: normWeight, yInj: low, width: width, hidden: hidden, eps: eps,
+                hc: 0, scale: scale, rows: rows
+            )
+            : false
+        if !fusedDown {
+            if let sel = selectRowFrom, let inj = inInject, rows == 1 {
+                try QWGemm.encodeFnHCInjectNormRotSel(enc, hal: hal, base: inj.base, src: inj.src, inj: inj.scale,
+                                                      xOut: stream, weight: normWeight, xn: xn, rot: rotW,
+                                                      verifiedTok: sel.verified, draftTok: sel.draft,
+                                                      width: width, hidden: hidden, eps: eps,
+                                                      totalRows: sel.totalRows)
+            } else if let inj = inInject {
+                try QWGemm.encodeFnHCInjectNormRot(enc, hal: hal, base: inj.base, src: inj.src, inj: inj.scale,
+                                                   xOut: stream, weight: normWeight, xn: xn, rot: rotW,
+                                                   rows: rows, width: width, hidden: hidden, eps: eps)
+            } else {
+                try QWGemm.encodeFnHCNormRot(enc, hal: hal, x: stream, weight: normWeight, xn: xn, rot: rotW,
+                                             rows: rows, width: width, hidden: hidden, eps: eps)
+            }
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: mixerDown, x: rotW, y: low, rows: rows, epi: 1, scale: scale)
+        }
+        enc.memoryBarrier(scope: .buffers)
+        try QWGemm.encodeFnHCUpMixRot(enc, hal: hal, upWeight: mixerUp, hcLow: low, xn: xn,
+                                      mixed: mixed, rotMixed: rotM, rows: rows, hidden: hidden, hc: hc)
+        enc.memoryBarrier(scope: .buffers)
+    }
+
+    /// Captures canonical `tap == numLayers` (`head.mixed`) over arbitrary row counts in `maxRows` chunks.
+    public func encodeCaptureMixedTaps(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        tapSink: QWTapCaptureSink,
+        slot: Int,
+        stream: QWTensorValue,
+        deferredInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)?,
+        srcRowOffset: Int,
+        dstRowOffset: Int,
+        rows: Int
+    ) throws {
+        guard rows > 0, slot >= 0 else { return }
+        var r0 = 0
+        while r0 < rows {
+            let m = min(maxRows, rows - r0)
+            let sRow = srcRowOffset + r0
+            let streamSlice = stream.slice(byteOffset: sRow * width * 4, count: m * width, dtype: .f32)
+            let chunkInj: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = deferredInject.map { inj in
+                (inj.base.slice(byteOffset: sRow * width * 4, count: m * width, dtype: .f32),
+                 inj.src.slice(byteOffset: sRow * hidden * 4, count: m * hidden, dtype: .f32),
+                 inj.scale.slice(byteOffset: sRow * hc * 4, count: m * hc, dtype: .f32))
+            }
+            try encodeMixerOnly(enc, hal: hal, stream: streamSlice, inInject: chunkInj, rows: m)
+            tapSink.encodeCaptureHCTargetHidden(
+                enc, base: mixed, srcRowOffset: 0, dstRowOffset: dstRowOffset + r0,
+                rows: m, slot: slot, hc: 1, deferredInject: nil
+            )
+            r0 += m
+            if r0 < rows { enc.memoryBarrier(scope: .buffers) }
+        }
+    }
+
     /// The final mixer + LM head + argmax (or stochastic LC verify / draft selection) for `rows` streams.
     public func encode(_ enc: any MTLComputeCommandEncoder, hal: QWHal, stream: QWTensorValue,
                        inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
@@ -120,27 +199,7 @@ public final class FNGPUHead {
                        writeLogits: Bool = true) throws {
         precondition(rows >= 1 && rows <= maxRows)
         lastRows = rows
-        let scale = Float(hc)
-        if let sel = selectRowFrom, let inj = inInject, rows == 1 {
-            try QWGemm.encodeFnHCInjectNormRotSel(enc, hal: hal, base: inj.base, src: inj.src, inj: inj.scale,
-                                                  xOut: stream, weight: normWeight, xn: xn, rot: rotW,
-                                                  verifiedTok: sel.verified, draftTok: sel.draft,
-                                                  width: width, hidden: hidden, eps: eps,
-                                                  totalRows: sel.totalRows)
-        } else if let inj = inInject {
-            try QWGemm.encodeFnHCInjectNormRot(enc, hal: hal, base: inj.base, src: inj.src, inj: inj.scale,
-                                               xOut: stream, weight: normWeight, xn: xn, rot: rotW,
-                                               rows: rows, width: width, hidden: hidden, eps: eps)
-        } else {
-            try QWGemm.encodeFnHCNormRot(enc, hal: hal, x: stream, weight: normWeight, xn: xn, rot: rotW,
-                                         rows: rows, width: width, hidden: hidden, eps: eps)
-        }
-        enc.memoryBarrier(scope: .buffers)
-        try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: mixerDown, x: rotW, y: low, rows: rows, epi: 1, scale: scale)
-        enc.memoryBarrier(scope: .buffers)
-        try QWGemm.encodeFnHCUpMixRot(enc, hal: hal, upWeight: mixerUp, hcLow: low, xn: xn,
-                                      mixed: mixed, rotMixed: rotM, rows: rows, hidden: hidden, hc: hc)
-        enc.memoryBarrier(scope: .buffers)
+        try encodeMixerOnly(enc, hal: hal, stream: stream, inInject: inInject, rows: rows, selectRowFrom: selectRowFrom)
         let activeLogits = logits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
         if let sv = stochasticVerify {
             try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)

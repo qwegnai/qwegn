@@ -168,8 +168,13 @@ extension FNGPULayerPasses {
                 let rIdxQ = view(c.idxQ, byteOffset: b * NI * ID * 4, count: NI * ID, dtype: .f32)
                 let rList = view(c.list, byteOffset: b * BK * 4, count: BK, dtype: .i32)
                 let rScores = view(c.qsaScores, byteOffset: b * maxBlocks * 4, count: maxBlocks, dtype: .i32)
+                let rPartS: QWTensorValue? = b < min(c.rows, 8)
+                    ? view(c.qsaTopKPartScores, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
+                let rPartI: QWTensorValue? = b < min(c.rows, 8)
+                    ? view(c.qsaTopKPartIdx, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
                 try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
-                                             blockTopK: a.blockTopK, pos0: pos, scores: rScores)
+                                             blockTopK: a.blockTopK, pos0: pos, scores: rScores,
+                                             partScores: rPartS, partIdx: rPartI)
             }
             barrier(enc)
         }

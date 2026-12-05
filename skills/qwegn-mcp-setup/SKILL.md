@@ -35,3 +35,4 @@ Run this checklist when connecting an external coding agent to a local Qwegn MCP
 | `sidecar_loaded: false` in `qwg_status` | Restart `qwg serve` with `--decision-model d1-2B-bf16` (or pass `-m d1-2B-bf16` to `qwg mcp`). |
 | Connection refused on `127.0.0.1:8080` | Launch `qwg serve <model-pack>`, switch to standalone `qwg mcp -m d1-2B-bf16`, or inspect ports via `lsof -nP -iTCP -sTCP:LISTEN \| rg qwg`. |
 | `qwg_vault_status` reports empty `mounted_packs` | Call `qwg_vault_mount` with absolute `paths` / `docs` or pass `--repo <abs-path>` to `qwg serve`. |
+| `omp models refresh` classifies Qwegn on `:8080` as `llama.cpp` | Add `"llama.cpp"` to `disabledProviders` in `~/.omp/agent/models.yml` and configure an explicit `qwegn` provider with `discovery:`. |

@@ -574,7 +574,7 @@ public enum QWMoEOperator {
             && (w.coldGateUp.map { $0.containerKind == w.gateUp.containerKind && $0.k == w.gateUp.k } ?? true)
             && (w.coldDown.map { $0.containerKind == w.down.containerKind && $0.k == w.down.k } ?? true)
             && s.act32.shape.elementCount >= T * K * I
-            && s.dnAcc.shape.elementCount >= T * K * H
+            && s.dnAcc.shape.dtype == .f32 && s.dnAcc.shape.elementCount >= T * K * H
             && out32.shape.dtype == .f32 && out32.shape.elementCount >= T * H
         if canCompactQWP,
            let expOff = s.expOff, let sortedPair = s.sortedPair,

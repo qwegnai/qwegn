@@ -24,4 +24,13 @@ struct QWMHCSplitRouter {
                                               options: .storageModePrivate) else { return nil }
         partials = buf
     }
+
+    static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
+        [
+            "qwg_mhc_enter_f16", "qwg_mhc_exit_head_f16", "qwg_mhc_merge_f16",
+            "qwg_mhc_router_finalize_f16", "qwg_mhc_router_finalize_moe_f16",
+            "qwg_mhc_router_norm_f16", "qwg_mhc_router_norm_rows_f16",
+            "qwg_mhc_router_partial_f32",
+        ].map { QWHalPipelineSpec(name: $0) }
+    }
 }

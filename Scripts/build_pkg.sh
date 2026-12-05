@@ -142,7 +142,8 @@ chmod 755 "$PKGROOT/usr/local/share/qwegn/uninstall.sh"
 cp "$ROOT/requirements.txt" "$ROOT/LICENSE" "$ROOT/README.md" "$PKGROOT/usr/local/share/qwegn/"
 cp "$ROOT/Scripts/convert_lsa_sidecar.py" "$PKGROOT/usr/local/share/qwegn/Scripts/"
 cp "$ROOT/Scripts/oracle/emit_pack_identity.py" "$PKGROOT/usr/local/share/qwegn/Scripts/oracle/"
-for py in "$ROOT"/Scripts/quantize/*.py; do
+for py in "$ROOT"/Scripts/quantize/*.py "$ROOT"/Scripts/quantize/*.bin; do
+  [ -e "$py" ] || continue
   base="$(basename "$py")"
   [[ "$base" == test_* ]] && continue
   cp "$py" "$PKGROOT/usr/local/share/qwegn/Scripts/quantize/$base"

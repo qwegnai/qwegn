@@ -60,6 +60,11 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         promptTokens _: [Int], sampling _: QWSamplerConfig,
         topLogprobsCount _: Int, shouldStop _: (@Sendable () -> Bool)?
     ) throws -> [QWTokenLogprob] { [] }
+
+    func exportPrefillTaps(
+        sequences _: [[Int]], targetLayerIds _: [Int], virtualLayerCapture _: Bool,
+        topK _: Int, onChunk _: (Int, QWTapExportChunk) throws -> Void
+    ) throws {}
 }
 
 final class QWEngineSeamsTests: XCTestCase {

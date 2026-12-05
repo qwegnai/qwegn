@@ -3,6 +3,7 @@ import QWAlloc
 import QWAttn
 import QWCore
 import QWHAL
+import QWKV
 import QWQuant
 @testable import QWEngine
 
@@ -533,5 +534,179 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             residencySeconds: 0.0
         )
         XCTAssertTrue(breakdown.summaryLine.contains("missed=[qwg_hc_down_inject_aq8_g32_f32]"))
+    }
+
+    func testVariationalArgmaxGatedOnMTPAndBackend() {
+        let geometry = makeHybridGDNGeometry()
+        let profile = QWRuntimeDoorPlanner.ActiveQuantProfile(
+            containerKinds: [.incumbentHQ4G32],
+            headKind: .q4g(isIncumbent: true, isAQ4: false, bits: 4, group: 32, isSHVQ: false),
+            hasFPQuant: false,
+            hasSub2SHVQ: false,
+            hasDenseLayers: true,
+            hasMoELayers: false,
+            hasSharedExpert: false,
+            hasColdExperts: false,
+            isOnlineQuantized: false
+        )
+        let noMtpNames = Set(QWRuntimeDoorPlanner.planStandard(
+            geometry: geometry, halCaps: Self.naxCaps, kvMode: .f16, weightFormat: .hq4G32,
+            profile: profile, hasLSA: false, mtpDrafts: 0, isVariationalMTP: true,
+            hasDSpark: false, hasEcho: false, dflashSpecs: [], swigluClamps: [],
+            gdnNormSigmoid: true, gdnGateScale: 2.0
+        ).map(\.name))
+        XCTAssertFalse(noMtpNames.contains("qwg_head_argmax_fin_variational"))
+
+        let stdMtpNames = Set(QWRuntimeDoorPlanner.planStandard(
+            geometry: geometry, halCaps: Self.naxCaps, kvMode: .f16, weightFormat: .hq4G32,
+            profile: profile, hasLSA: false, mtpDrafts: 4, isVariationalMTP: false,
+            hasDSpark: false, hasEcho: false, dflashSpecs: [], swigluClamps: [],
+            gdnNormSigmoid: true, gdnGateScale: 2.0
+        ).map(\.name))
+        XCTAssertFalse(stdMtpNames.contains("qwg_head_argmax_fin_variational"))
+
+        let varMtpNames = Set(QWRuntimeDoorPlanner.planStandard(
+            geometry: geometry, halCaps: Self.naxCaps, kvMode: .f16, weightFormat: .hq4G32,
+            profile: profile, hasLSA: false, mtpDrafts: 4, isVariationalMTP: true,
+            hasDSpark: false, hasEcho: false, dflashSpecs: [], swigluClamps: [],
+            gdnNormSigmoid: true, gdnGateScale: 2.0
+        ).map(\.name))
+        XCTAssertTrue(varMtpNames.contains("qwg_head_argmax_fin_variational"))
+
+        let hyperNoVar = Set(QWRuntimeDoorPlanner.planHyperStream(
+            geometry: geometry, halCaps: Self.naxCaps, kvModeSuffix: "_f16", pack: nil,
+            containerKinds: [], hasDFlash: false, hasMTP: true, isVariationalMTP: false,
+            hasQSACluster: false, dflashSpecs: []
+        ).map(\.name))
+        XCTAssertFalse(hyperNoVar.contains("qwg_head_argmax_fin_variational"))
+
+        let hyperWithVar = Set(QWRuntimeDoorPlanner.planHyperStream(
+            geometry: geometry, halCaps: Self.naxCaps, kvModeSuffix: "_f16", pack: nil,
+            containerKinds: [], hasDFlash: false, hasMTP: true, isVariationalMTP: true,
+            hasQSACluster: false, dflashSpecs: []
+        ).map(\.name))
+        XCTAssertTrue(hyperWithVar.contains("qwg_head_argmax_fin_variational"))
+    }
+
+    func testPlanStandardCoversInventoryMinusExcluded() {
+        let apple7Caps = QWDeviceCaps(
+            name: "Apple M1 Max", familyApple7: true, familyApple8: false,
+            familyApple9: false, familyApple10: false, familyApple11: false,
+            unifiedMemory: true, maxWorkingSetBytes: 16 << 30, maxBufferLength: 16 << 30,
+            gpuCores: 32, threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true
+        )
+        let mhc = QWModelDescriptor.MHCConfig(start: 0, end: 4, streams: 4, iterations: 20, hcEps: 1e-6, hasExitHead: true)
+        let gatedNorm = GatedNormConfig(rank: 16, gatingWeight: 2.0, zeroCentered: false)
+        let kda = QWModelDescriptor.KDAConfig(
+            qkHeads: 16, vHeads: 32, headDim: 64, convKernel: 4, gateProjection: .lowRank(dim: 64)
+        )
+        let mbsa = QWModelDescriptor.BlockSparseGQAConfig(
+            blockSize: 16, prefixBlocks: 1, localBlocks: 4, remoteBlocks: 2, indexerHeads: 4, indexerHeadDim: 64
+        )
+        let sinkRel = QWModelDescriptor.AttentionSinkRelConfig(hasSink: true, dRel: 64, relExtent: 128)
+        let hca = QWModelDescriptor.HCAConfig(
+            compressRatios: [4], defaultCompressRatio: 4, qHeads: 16, kvHeads: 4, headDim: 128,
+            qLoraRank: 512, kvLoraRank: 512, qkNopeHeadDim: 128, qkRopeHeadDim: 64,
+            vHeadDim: 128, oGroups: 8, oLoraRank: 512, slidingWindow: 1024, compressRopeTheta: 1e6
+        )
+        func makeGeo(
+            headDim: Int = 128,
+            mla: QWModelDescriptor.MLAConfig? = nil,
+            hca: QWModelDescriptor.HCAConfig? = nil,
+            mbsa: QWModelDescriptor.BlockSparseGQAConfig? = nil,
+            sinkRel: QWModelDescriptor.AttentionSinkRelConfig? = nil
+        ) -> QWModelGeometry {
+            QWModelGeometry(descriptor: QWModelDescriptor(
+                family: .qwen38Dense, modelType: "qwen3_5", capabilities: [.moe],
+                hidden: 2048, vocab: 32768, denseIntermediate: 6144, numLayers: 4,
+                layerTypes: ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                fullAttentionInterval: 4, rmsEps: 1e-6, maxPositionEmbeddings: 131072,
+                qHeads: 16, kvHeads: 4, headDim: headDim, attnOutputGate: false,
+                partialRotaryFactor: 0.25, ropeTheta: 1e6,
+                indexerHeads: 32, indexerKvHeads: 1, indexerHeadDim: 128, indexerBudget: 2048, indexerCompressRatio: 4,
+                numExperts: 32, expertsPerTok: 4, moeIntermediate: 1024, sharedExpertIntermediate: 1024, expertGateType: "sigmoid",
+                hcCount: nil, hcLowrank: nil,
+                gdnQKHeads: 16, gdnVHeads: 32, gdnHeadDim: 64, gdnQKVChannels: 6144, gdnZChannels: 2048, gdnConvKernel: 4,
+                pleLayerIds: nil, pleEmbedDim: nil, pleConvKernel: nil,
+                ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil, makeNgramVocabDivisibleBy: nil, splitNgramParts: nil,
+                mtpLayers: 2, mtpUseDedicatedEmbeddings: false, eosTokenId: 2,
+                mhcConfig: mhc, hcaConfig: hca, blockSparseGQAConfig: mbsa, mlaConfig: mla, kdaConfig: kda,
+                attentionSinkRelConfig: sinkRel, gatedNormConfig: gatedNorm
+            ))
+        }
+        let mlaSparse = QWModelDescriptor.MLAConfig(
+            qHeads: 16, qProjection: .factored(rank: 1536), kvLoraRank: 512,
+            qkNopeHeadDim: 128, qkRopeHeadDim: 0, vHeadDim: 128, sparsity: .keyPool, outputGateMode: .none
+        )
+        let geometries = [
+            makeGeo(headDim: 128),
+            makeGeo(headDim: 256),
+            makeMLAMoEGeometry(),
+            makeGeo(mla: mlaSparse),
+            makeGeo(hca: hca),
+            makeGeo(mbsa: mbsa),
+            makeGeo(sinkRel: sinkRel),
+        ]
+        let allContainers: Set<QWWeightView.ContainerKind> = [
+            .incumbentHQ4G32,
+            .nativeAffine(bits: 4, group: 32), .nativeAffine(bits: 4, group: 64),
+            .nativeAffine(bits: 8, group: 32), .nativeAffine(bits: 8, group: 64),
+            .shvq(bits: 1, group: 32), .shvq(bits: 1, group: 64),
+            .shvq(bits: 15, group: 32), .shvq(bits: 15, group: 64),
+            .shvq(bits: 2, group: 32), .shvq(bits: 2, group: 64), .shvq(bits: 2, group: 128),
+            .shvq(bits: 3, group: 32), .shvq(bits: 3, group: 64),
+            .shvq(bits: 4, group: 32), .shvq(bits: 4, group: 64),
+        ]
+        let profiles: [QWRuntimeDoorPlanner.ActiveQuantProfile] = [
+            .init(containerKinds: allContainers,
+                  headKind: .q4g(isIncumbent: true, isAQ4: false, bits: 4, group: 32, isSHVQ: false),
+                  hasFPQuant: true, hasSub2SHVQ: true, hasDenseLayers: true, hasMoELayers: true,
+                  hasSharedExpert: true, hasColdExperts: true, isOnlineQuantized: true),
+            .init(containerKinds: allContainers, headKind: .bf16,
+                  hasFPQuant: false, hasSub2SHVQ: true, hasDenseLayers: true, hasMoELayers: true,
+                  hasSharedExpert: true, hasColdExperts: false, isOnlineQuantized: false),
+            .init(containerKinds: [.incumbentHQ4G32], headKind: .f16,
+                  hasFPQuant: false, hasSub2SHVQ: false, hasDenseLayers: true, hasMoELayers: true,
+                  hasSharedExpert: false, hasColdExperts: false, isOnlineQuantized: false),
+        ]
+
+        var covered = Set<String>()
+        var apple7Covered = Set<String>()
+        for caps in [Self.naxCaps, apple7Caps] {
+            for kv in QWKVMode.allCases {
+                for geo in geometries {
+                    for profile in profiles {
+                        let names = QWRuntimeDoorPlanner.planStandard(
+                            geometry: geo, halCaps: caps, kvMode: kv, weightFormat: .hq4G32,
+                            profile: profile, hasLSA: true, mtpDrafts: 4, isVariationalMTP: true,
+                            hasDSpark: true, hasEcho: true, dflashSpecs: [],
+                            swigluClamps: [QWSwiGLUClampSpec(limit: 7.0)],
+                            gdnNormSigmoid: true, gdnGateScale: 2.0
+                        ).map(\.name)
+                        covered.formUnion(names)
+                        if !caps.isMetal4TensorCapable { apple7Covered.formUnion(names) }
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(apple7Covered.isDisjoint(with: QWNaxKernelRegistry.names))
+
+        let excluded: Set<String> = Set(QWKernelInventory.dense.filter { name in
+            QWRuntimeDoorPlanner.hasKernelPrefix(name, "decision_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "shortconv_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "vis_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "dflash_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "dspine_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "attn_topology_prefill_nax")
+                || [
+                    "qwg_layernorm_f16", "qwg_post_rmsnorm_residual_add_f16", "qwg_head_sparse_vocab_rows_bf16",
+                    "qwg_attn_topology_prefill_f16", "qwg_attn_headwise_sigmoid_gate_f16",
+                    "qwg_embed_aq_f32", "qwg_embed_bf16_f32", "qwg_f32_gemv", "qwg_f32_gemv_bm",
+                    "qwg_h32_f32", "qwg_latent_norm_h32_f32", "qwg_add_f32",
+                ].contains(name)
+        })
+        let expected = Set(QWKernelInventory.dense).subtracting(excluded)
+        let missing = expected.subtracting(covered)
+        XCTAssertTrue(missing.isEmpty, "Missing standard inventory kernels: \(missing.sorted())")
     }
 }

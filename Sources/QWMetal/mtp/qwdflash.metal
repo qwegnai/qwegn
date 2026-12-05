@@ -52,6 +52,20 @@ static inline void dflash_cond_fwht32_to_h8(thread float (&f)[8], thread half (&
     for (int i = 0; i < 8; ++i) v[i] = half(f[i]);
 }
 
+static inline uint4 dflash_pack_u4(float4 f0, float4 f1) {
+    return uint4(as_type<uint2>(half4(f0)), as_type<uint2>(half4(f1)));
+}
+
+static inline uint4 dflash_cond_fwht32_u4(thread float4& f0, thread float4& f1, uint lane_id, bool rotated) {
+    if (rotated) {
+        float f[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
+        dflash_fwht32_always(f, lane_id);
+        f0 = float4(f[0], f[1], f[2], f[3]);
+        f1 = float4(f[4], f[5], f[6], f[7]);
+    }
+    return dflash_pack_u4(f0, f1);
+}
+
 // Standard Qwen3RMSNorm (multiplies by gamma directly, NO +1).
 // mode 0/1/2: RMSNorm; mode 3: x+=y -> yRot; mode 4: bridge; mode 5: y + yRot + yRot32.
 kernel void qwg_dflash_rmsnorm(
@@ -71,19 +85,18 @@ kernel void qwg_dflash_rmsnorm(
     if (mode == 1u) {
         device const uint4* xr = (device const uint4*)x + (size_t)tg * hiddenU4;
         for (uint u = ti; u < hiddenU4; u += 32u) {
-            DFlashH8 hv = asDFlashH8(xr[u]);
-            for (int i = 0; i < 8; i++) {
-                float v = float(hv.v[i]);
-                acc += v * v;
-            }
+            const uint4 xw = xr[u];
+            const float4 v0 = float4(as_type<half4>(xw.xy));
+            const float4 v1 = float4(as_type<half4>(xw.zw));
+            acc += dot(v0, v0) + dot(v1, v1);
         }
     } else if (mode == 3u || mode == 4u) {
         device float4* xr = (device float4*)x + (size_t)tg * hiddenF4;
         device const uint4* dr = ((mode == 4u) ? gamma : (device const uint4*)y) + (size_t)tg * hiddenU4;
         for (uint u = ti; u < hiddenU4; u += 32u) {
-            DFlashH8 dv = asDFlashH8(dr[u]);
-            float4 v0 = xr[u * 2u + 0u] + float4(float(dv.v[0]), float(dv.v[1]), float(dv.v[2]), float(dv.v[3]));
-            float4 v1 = xr[u * 2u + 1u] + float4(float(dv.v[4]), float(dv.v[5]), float(dv.v[6]), float(dv.v[7]));
+            const uint4 dw = dr[u];
+            float4 v0 = xr[u * 2u + 0u] + float4(as_type<half4>(dw.xy));
+            float4 v1 = xr[u * 2u + 1u] + float4(as_type<half4>(dw.zw));
             xr[u * 2u + 0u] = v0;
             xr[u * 2u + 1u] = v1;
             acc += dot(v0, v0) + dot(v1, v1);
@@ -107,9 +120,7 @@ kernel void qwg_dflash_rmsnorm(
         for (uint u = ti; u < hiddenU4; u += 32u) {
             float4 v0 = xr[u * 2u + 0u] * invDenom;
             float4 v1 = xr[u * 2u + 1u] * invDenom;
-            DFlashH8 ov = {{half(v0.x), half(v0.y), half(v0.z), half(v0.w),
-                            half(v1.x), half(v1.y), half(v1.z), half(v1.w)}};
-            yr[u] = *(thread uint4*)&ov;
+            yr[u] = dflash_pack_u4(v0, v1);
         }
         return;
     }
@@ -117,42 +128,31 @@ kernel void qwg_dflash_rmsnorm(
     if (mode == 1u) {
         device const uint4* xr = (device const uint4*)x + (size_t)tg * hiddenU4;
         for (uint u = ti; u < hiddenU4; u += 32u) {
-            DFlashH8 hv = asDFlashH8(xr[u]), gv = asDFlashH8(gamma[u]), rv;
-            float f[8];
-            for (int i = 0; i < 8; i++) {
-                f[i] = float(hv.v[i]) * rstd * float(gv.v[i]);
-            }
-            dflash_cond_fwht32_to_h8(f, rv.v, ti, FC_DRAFTER_ROTATED);
-            yr[u] = *(thread uint4*)&rv;
+            const uint4 xw = xr[u], gw = gamma[u];
+            float4 f0 = float4(as_type<half4>(xw.xy)) * rstd * float4(as_type<half4>(gw.xy));
+            float4 f1 = float4(as_type<half4>(xw.zw)) * rstd * float4(as_type<half4>(gw.zw));
+            yr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_DRAFTER_ROTATED);
         }
     } else {
         device const float4* xr = (device const float4*)x + (size_t)tg * hiddenF4;
         device float4* y32r = (mode == 5u) ? ((device float4*)yRot32 + (size_t)tg * hiddenF4) : nullptr;
         for (uint u = ti; u < hiddenU4; u += 32u) {
-            float4 v0 = xr[u * 2u + 0u];
-            float4 v1 = xr[u * 2u + 1u];
-            DFlashH8 gv = asDFlashH8(gamma[u]), ov, rv;
-            float xv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-            float f[8];
-            for (int i = 0; i < 8; i++) {
-                f[i] = xv[i] * rstd * float(gv.v[i]);
-                ov.v[i] = half(f[i]);
-            }
+            const uint4 gw = gamma[u];
+            float4 f0 = xr[u * 2u + 0u] * rstd * float4(as_type<half4>(gw.xy));
+            float4 f1 = xr[u * 2u + 1u] * rstd * float4(as_type<half4>(gw.zw));
+            const uint4 ovU = dflash_pack_u4(f0, f1);
             if (mode == 0u) {
-                yr[u] = *(thread uint4*)&ov;
+                yr[u] = ovU;
             } else if (mode == 3u) {
-                dflash_cond_fwht32_to_h8(f, rv.v, ti, FC_DRAFTER_ROTATED);
-                yrr[u] = *(thread uint4*)&rv;
+                yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_DRAFTER_ROTATED);
             } else if (mode == 5u) {
-                yr[u] = *(thread uint4*)&ov;
-                dflash_cond_fwht32_to_h8(f, rv.v, ti, FC_HEAD_ROTATED);
-                yrr[u] = *(thread uint4*)&rv;
-                y32r[u * 2u + 0u] = float4(f[0], f[1], f[2], f[3]);
-                y32r[u * 2u + 1u] = float4(f[4], f[5], f[6], f[7]);
+                yr[u] = ovU;
+                yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_HEAD_ROTATED);
+                y32r[u * 2u + 0u] = f0;
+                y32r[u * 2u + 1u] = f1;
             } else {
-                yr[u] = *(thread uint4*)&ov;
-                dflash_cond_fwht32_to_h8(f, rv.v, ti, FC_DRAFTER_ROTATED);
-                yrr[u] = *(thread uint4*)&rv;
+                yr[u] = ovU;
+                yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_DRAFTER_ROTATED);
             }
         }
     }

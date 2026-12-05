@@ -278,7 +278,8 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         )
         self.ropeMscale = mscale
 
-        let splits = Int(ProcessInfo.processInfo.environment["QW_HCA_ATTN_SPLIT"] ?? "") ?? 8
+        let splits = Int(ProcessInfo.processInfo.environment["QW_HCA_ATTN_SPLIT"] ?? "")
+            ?? QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: hal.caps.gpuCores)
         self.attnSplits = (self.headDim >= 128 && self.headDim <= 512 && self.headDim % 128 == 0 && self.qHeads % 16 == 0)
             ? max(1, min(32, splits)) : 1
 

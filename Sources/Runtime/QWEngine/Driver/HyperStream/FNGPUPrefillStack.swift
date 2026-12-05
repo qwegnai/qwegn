@@ -99,6 +99,20 @@ public final class FNGPUPrefillStack {
         }
     }
 
+    /// Slices the last layer's deferred FFN residual-injection buffers for `count` rows starting at `rowOffset`.
+    public func lastLayerDeferredInject(
+        rowOffset: Int, rows count: Int
+    ) -> (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? {
+        slots.last.map { s in
+            let w = s.scratch.width, h = s.scratch.hidden, c = s.scratch.hc
+            return (
+                s.scratch.h2.slice(byteOffset: rowOffset * w * 4, count: count * w, dtype: .f32),
+                s.scratch.moeOut.slice(byteOffset: rowOffset * h * 4, count: count * h, dtype: .f32),
+                s.scratch.injB.slice(byteOffset: rowOffset * c * 4, count: count * c, dtype: .f32)
+            )
+        }
+    }
+
     /// Runs the whole prompt (or chunk starting at `startPos`). `streamIn` holds the T width-wide rows (the embedding, expanded over the hc groups).
     /// The last row's logits come back from the head; the stream itself never leaves the device.
     public func forward(history: [Int64], streamIn: [Float], head: FNGPUHead, startPos: Int = 0,
@@ -106,6 +120,7 @@ public final class FNGPUPrefillStack {
                         mtp: FNGPUMTP? = nil, projectMTP: Bool = false,
                         dflash: QWDFlashDrafter? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
                         dflashWindowEnd: Int? = nil,
+                        tapSink: QWTapCaptureSink? = nil,
                         pleParity: Int = 0, plePrecomputed: Bool = false,
                         nextChunkStartPos: Int? = nil,
                         nextChunkCount: Int? = nil) throws -> (token: Int, stream: [Float]) {
@@ -114,6 +129,7 @@ public final class FNGPUPrefillStack {
                               readStream: readStream, runHead: runHead,
                               mtp: mtp, projectMTP: projectMTP,
                               dflash: dflash, dflashSlot: dflashSlot, dflashWindowEnd: dflashWindowEnd,
+                              tapSink: tapSink,
                               pleParity: pleParity, plePrecomputed: plePrecomputed,
                               nextChunkStartPos: nextChunkStartPos,
                               nextChunkCount: nextChunkCount)
@@ -125,6 +141,7 @@ public final class FNGPUPrefillStack {
                         mtp: FNGPUMTP? = nil, projectMTP: Bool = false,
                         dflash: QWDFlashDrafter? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
                         dflashWindowEnd: Int? = nil,
+                        tapSink: QWTapCaptureSink? = nil,
                         pleParity: Int = 0, plePrecomputed: Bool = false,
                         nextChunkStartPos: Int? = nil,
                         nextChunkCount: Int? = nil) throws -> (token: Int, stream: [Float]) {
@@ -133,6 +150,7 @@ public final class FNGPUPrefillStack {
                               readStream: readStream, runHead: runHead,
                               mtp: mtp, projectMTP: projectMTP,
                               dflash: dflash, dflashSlot: dflashSlot, dflashWindowEnd: dflashWindowEnd,
+                              tapSink: tapSink,
                               pleParity: pleParity, plePrecomputed: plePrecomputed,
                               nextChunkStartPos: nextChunkStartPos,
                               nextChunkCount: nextChunkCount)
@@ -170,16 +188,17 @@ public final class FNGPUPrefillStack {
                             mtp: FNGPUMTP?, projectMTP: Bool,
                             dflash: QWDFlashDrafter? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
                             dflashWindowEnd: Int? = nil,
+                            tapSink: QWTapCaptureSink? = nil,
                             pleParity: Int, plePrecomputed: Bool,
                             nextChunkStartPos: Int?,
                             nextChunkCount: Int? = nil) throws -> (token: Int, stream: [Float]) {
-        let dflashCapture = dflash.flatMap { df in
+        let dflashCapture = (tapSink == nil) ? dflash.flatMap { df in
             FNGPUDFlash.prefillCaptureSlice(
                 startPos: startPos, rows: rows,
                 historyCount: dflashWindowEnd ?? history.count,
                 maxCacheSize: df.config.maxCacheSize
             )
-        }
+        } : nil
         let trace = FNGPUExecutionTrace.enabled ? FNGPUExecutionTrace() : nil
         if let gple = gpuPLE {
             let idPtr = arena.cpuPointer(of: gple.rowIds).assumingMemoryBound(to: UInt32.self)
@@ -275,7 +294,13 @@ public final class FNGPUPrefillStack {
                                                   attnState: slot.attn, pos: startPos, pleEmbed: pleBuf,
                                                   inInject: inInj, deferOutInject: deferOut)
                 swap(&cur, &nxt)
-                if let dflash, let cap = dflashCapture {
+                if let tapSink {
+                    FNGPUDFlash.encodeLayerCapture(
+                        enc, tapSink: tapSink, layerIndex: i, deferOut: deferOut,
+                        base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
+                        cur: cur, srcRowOffset: 0, dstRowOffset: 0,
+                        rows: rows, hc: slot.scratch.hc)
+                } else if let dflash, let cap = dflashCapture {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, dflash: dflash, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
@@ -285,6 +310,28 @@ public final class FNGPUPrefillStack {
             }
             if isLastChunk {
                 lastStreamTensor = cur
+                let lastDeferred = slots.last.map { ($0.scratch.h2, $0.scratch.moeOut, $0.scratch.injB) }
+                if let tapSink {
+                    let finalSlot = tapSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count)
+                    if finalSlot >= 0 {
+                        try head.encodeCaptureMixedTaps(
+                            enc, hal: ctx.hal, tapSink: tapSink, slot: finalSlot,
+                            stream: cur, deferredInject: lastDeferred,
+                            srcRowOffset: 0, dstRowOffset: 0, rows: rows
+                        )
+                        enc.memoryBarrier(scope: .buffers)
+                    }
+                } else if let dflash, let cap = dflashCapture {
+                    let finalSlot = dflash.tapCaptureSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count)
+                    if finalSlot >= 0 {
+                        try head.encodeCaptureMixedTaps(
+                            enc, hal: ctx.hal, tapSink: dflash.tapCaptureSink, slot: finalSlot,
+                            stream: cur, deferredInject: lastDeferred,
+                            srcRowOffset: cap.localStart, dstRowOffset: 0, rows: cap.captureRows
+                        )
+                        enc.memoryBarrier(scope: .buffers)
+                    }
+                }
                 let last = cur.slice(byteOffset: (rows - 1) * width * 4, count: width, dtype: .f32)
                 if needHead {
                     let tailInj = slots.last.map { s -> (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue) in

@@ -77,6 +77,32 @@ public enum QWGDNF32 {
                                         pipeline: pso)
     }
 
+    /// Deferred-replay configuration for `encodeRecurrentRowsF32`, replacing R full-state DRAM writes with 1 write + tiny (k, delta, eg) log.
+    public struct DeferredReplay: Sendable {
+        public let stateEnd: QWTensorValue
+        public let replayLog: QWTensorValue
+        public let stateMid: QWTensorValue?
+        public let replayCount: Int
+        public let readBank: Int
+
+        public init(stateEnd: QWTensorValue, replayLog: QWTensorValue,
+                    stateMid: QWTensorValue? = nil, replayCount: Int = 0, readBank: Int = 0) {
+            self.stateEnd = stateEnd
+            self.replayLog = replayLog
+            self.stateMid = stateMid
+            self.replayCount = replayCount
+            self.readBank = readBank
+        }
+    }
+
+    public static let deferredReplayBankRows = 12
+
+    /// True when `qwg_gdn_recurrent_rows_f32` runs at full `1024`-thread (`kChunks == 8`) register-resident width.
+    public static func supportsDeferredReplay(hal: QWHal) throws -> Bool {
+        let pso = try hal.pipeline("qwg_gdn_recurrent_rows_f32")
+        return pso.clampedPowerOfTwoThreads(1024, unit: 128) == 1024
+    }
+
     /// Verify rows: R tokens through the T = 1 recurrence in one dispatch (state carried in registers).
     /// Row t reads y[t * 10240], betas/glog[t * 48], z[t * zStride] and writes out[t * 6144].
     public static func encodeRecurrentRowsF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
@@ -85,8 +111,9 @@ public enum QWGDNF32 {
                                               stateRow1: QWTensorValue? = nil, stateRow2: QWTensorValue? = nil,
                                               z: QWTensorValue, zStride: Int,
                                               normWeight: QWTensorValue, out: QWTensorValue, rows: Int,
-                                              ringBase: QWTensorValue? = nil, ringParity: Int = 0) throws {
-        if rows == 1 {
+                                              ringBase: QWTensorValue? = nil, ringParity: Int = 0,
+                                              deferred: DeferredReplay? = nil) throws {
+        if rows == 1 && deferred == nil {
             try encodeRecurrentF32(enc, hal: hal, y: y, betas: betas, glog: glog, state: state, z: z,
                                    normWeight: normWeight, out: out)
             return
@@ -95,22 +122,32 @@ public enum QWGDNF32 {
         let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
         enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
-        let rPacked = ringBase != nil ? (0x8000 | ((ringParity & 7) << 8) | rows) : rows
-        enc.setUInt32s(rPacked, startIndex: 7)
-        enc.setUInt32s(zStride, startIndex: 8)
-        if let base = ringBase {
-            (stateRow0 ?? state).bind(enc, index: 9)
-            base.bind(enc, index: 10)
-            (stateRow2 ?? state).bind(enc, index: 11)
-        } else if let s1 = stateRow1 {
-            (stateRow0 ?? state).bind(enc, index: 9)
-            s1.bind(enc, index: 10)
-            (stateRow2 ?? state).bind(enc, index: 11)
+        if let def = deferred, tptg == 1024 {
+            let midFlag = def.stateMid != nil ? 0x20000 : 0
+            let rPacked = 0x10000 | midFlag | ((def.readBank & 1) << 18) | ((def.replayCount & 0xF) << 20) | (rows & 0xFF)
+            enc.setUInt32s(rPacked, startIndex: 7)
+            enc.setUInt32s(zStride, startIndex: 8)
+            def.stateEnd.bind(enc, index: 9)
+            def.replayLog.bind(enc, index: 10)
+            (def.stateMid ?? def.stateEnd).bind(enc, index: 11)
         } else {
-            let finalOut = stateRow0 ?? state
-            state.bind(enc, index: 9)
-            finalOut.bind(enc, index: 10)
-            finalOut.bind(enc, index: 11)
+            let rPacked = ringBase != nil ? (0x8000 | ((ringParity & 7) << 8) | rows) : rows
+            enc.setUInt32s(rPacked, startIndex: 7)
+            enc.setUInt32s(zStride, startIndex: 8)
+            if let base = ringBase {
+                (stateRow0 ?? state).bind(enc, index: 9)
+                base.bind(enc, index: 10)
+                (stateRow2 ?? state).bind(enc, index: 11)
+            } else if let s1 = stateRow1 {
+                (stateRow0 ?? state).bind(enc, index: 9)
+                s1.bind(enc, index: 10)
+                (stateRow2 ?? state).bind(enc, index: 11)
+            } else {
+                let finalOut = stateRow0 ?? state
+                state.bind(enc, index: 9)
+                finalOut.bind(enc, index: 10)
+                finalOut.bind(enc, index: 11)
+            }
         }
         let vHeads = hal.geometry.gdnVHeads > 0 ? hal.geometry.gdnVHeads : 48
         enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1),

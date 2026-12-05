@@ -92,7 +92,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let unaryOut: QWTensorValue
     let candidatesOut: QWTensorValue
     let hiddenProjOut: QWTensorValue?
-    let draftTokensOut: QWTensorValue
+    public let draftTokensOut: QWTensorValue
     let dspineScratch: DSpineBridgeScratch?
 
     let psoCaptureTarget: any MTLComputePipelineState
@@ -154,8 +154,8 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         let virtualCap = self.config.usesVirtualCapture(for: geometry.descriptor)
         self.usesVirtualLayerCapture = virtualCap
         let layerBound = virtualCap ? max(geometry.numLayers, geometry.numVirtualLayers) : geometry.numLayers
-        var slotMap = [Int](repeating: -1, count: layerBound)
-        for (slot, lid) in self.config.targetLayerIds.enumerated() where (0..<layerBound).contains(lid) {
+        var slotMap = [Int](repeating: -1, count: layerBound + 1)
+        for (slot, lid) in self.config.targetLayerIds.enumerated() where (0...layerBound).contains(lid) {
             slotMap[lid] = slot
         }
         self.targetLayerSlotMap = slotMap

@@ -565,6 +565,16 @@ extension QWEngineDriver {
                 destination: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16))
             enc.memoryBarrier(scope: .buffers)
         }
+        if let dflashDrafter {
+            let finalSlot = dflashDrafter.tapCaptureSink.slot(
+                forVirtualLayer: plan.count, physicalLayer: geometry.numLayers)
+            if finalSlot >= 0 {
+                dflashDrafter.encodeCaptureTargetHidden(
+                    enc, source: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16),
+                    srcRowOffset: 0, dstRowOffset: 0, rows: activeRows, slot: finalSlot)
+                enc.memoryBarrier(scope: .buffers)
+            }
+        }
     }
 
 }

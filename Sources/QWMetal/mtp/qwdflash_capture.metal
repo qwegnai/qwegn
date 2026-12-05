@@ -22,13 +22,15 @@ kernel void qwg_dflash_capture_target_hidden(
         constant uint& hiddenU4      [[buffer(5)]],
         constant uint& totalSlots    [[buffer(6)]],
         uint tg [[threadgroup_position_in_grid]],
-        uint ti [[thread_index_in_threadgroup]]) {
+        uint ti [[thread_index_in_threadgroup]],
+        uint tptg [[threads_per_threadgroup]]) {
     const uint rowStrideU4 = totalSlots * hiddenU4;
     device const uint4* xr = src + (size_t)(srcRowOffset + tg) * hiddenU4;
     device uint4* yr = dst + (size_t)(dstRowOffset + tg) * rowStrideU4 + (size_t)slot * hiddenU4;
-    for (uint u = ti; u < hiddenU4; u += 32u) {
+    const uint lane = ti & 31u;
+    for (uint u = ti; u < hiddenU4; u += tptg) {
         DFlashCapH8 hv = asDFlashCapH8(xr[u]);
-        if (FC_DRAFTER_ROTATED) { fwht32_inplace(hv.v, ti); }
+        if (FC_DRAFTER_ROTATED) { fwht32_inplace(hv.v, lane); }
         yr[u] = *(thread uint4*)&hv;
     }
 }
@@ -49,14 +51,16 @@ kernel void qwg_dflash_capture_hc_hidden(
         constant uint& hc            [[buffer(9)]],
         constant uint& flags         [[buffer(10)]],
         uint tg [[threadgroup_position_in_grid]],
-        uint ti [[thread_index_in_threadgroup]]) {
+        uint ti [[thread_index_in_threadgroup]],
+        uint tptg [[threads_per_threadgroup]]) {
     const uint hidden = hiddenU4 << 3u;
     const uint sRow = srcRowOffset + tg;
     const uint dRow = dstRowOffset + tg;
     const float invHC = 1.0f / float(hc);
     device const float* rowBase = base + (size_t)sRow * hc * hidden;
     device uint4* yr = dst + (size_t)dRow * totalSlots * hiddenU4 + (size_t)slot * hiddenU4;
-    for (uint u = ti; u < hiddenU4; u += 32u) {
+    const uint lane = ti & 31u;
+    for (uint u = ti; u < hiddenU4; u += tptg) {
         float f[8];
         if ((flags & 2u) != 0u) {
             DFlashCapH8 bv = asDFlashCapH8(*((device const uint4*)src + (size_t)sRow * hiddenU4 + u));
@@ -100,7 +104,7 @@ kernel void qwg_dflash_capture_hc_hidden(
         }
         DFlashCapH8 rv;
         if (FC_DRAFTER_ROTATED) {
-            fwht32_f32_to_h8(f, rv.v, ti);
+            fwht32_f32_to_h8(f, rv.v, lane);
         } else {
             for (int h = 0; h < 8; ++h) rv.v[h] = half(f[h]);
         }

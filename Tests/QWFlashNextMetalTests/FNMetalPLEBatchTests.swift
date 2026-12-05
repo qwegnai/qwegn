@@ -584,6 +584,152 @@ final class FNMetalPLEBatchTests: XCTestCase {
         XCTAssertEqual(wordOffset, 5_368_709_120)
         XCTAssertGreaterThan(wordOffset, UInt64(UInt32.max))
     }
+
+    func testMultiRowHCNormDownInjectAndUpMixParity() throws {
+        let hal = try QWHal(geometry: .qwen38_27b)
+        try XCTSkipUnless(hal.caps.supportsSimdgroupMMA, "Multi-row HC test requires Apple Silicon GPU")
+        let arena = try QWArena(hal: hal, weights: 8 << 20, activations: 8 << 20, kv: 0, gdnStates: 0)
+        let wReg = arena.weightsRegion(), act = arena.activationsRegion()
+        let hc = 4, hidden = 128, width = hc * hidden, lowrank = 256, maxRows = 4
+
+        func makeWeight(rows: Int, k: Int, kind: QWWeightView.ContainerKind, seed0: UInt32) throws -> QWWeightView {
+            let groups = k / kind.groupSize
+            let gBytes = kind.rowBytes(k: k) / groups
+            var data = Data(capacity: rows * groups * gBytes)
+            var seed = seed0
+            for r in 0..<rows {
+                for g in 0..<groups {
+                    var blk = [UInt8](repeating: 0, count: gBytes)
+                    let sc = Float16(0.015625 * (1.0 + 0.1 * Float((r + g) % 7)))
+                    let scB = sc.bitPattern
+                    blk[0] = UInt8(scB & 0xFF); blk[1] = UInt8(scB >> 8)
+                    let mn = Float16(kind == .incumbentHQ4G32 ? -1031.0 * Float(sc) : -0.02 * Float((r + g) % 5))
+                    let mnB = mn.bitPattern
+                    blk[2] = UInt8(mnB & 0xFF); blk[3] = UInt8(mnB >> 8)
+                    for i in 4..<gBytes {
+                        seed = seed &* 1664525 &+ 1013904223
+                        blk[i] = UInt8((seed >> 16) & 0xFF)
+                    }
+                    data.append(contentsOf: blk)
+                }
+            }
+            let buf = try wReg.allocate(QWTensorShape([data.count / 2], .f16))
+            let dst = arena.cpuPointer(of: buf)
+            data.withUnsafeBytes { dst.copyMemory(from: $0.baseAddress!, byteCount: data.count) }
+            return try XCTUnwrap(QWWeightView(blocks: buf, n: rows, k: k, containerKind: kind))
+        }
+
+        func randF32(_ n: Int, seed0: UInt64, scale: Float = 0.25) -> [Float] {
+            var s = seed0
+            return (0..<n).map { _ in
+                s = s &* 6364136223846793005 &+ 1442695040888963407
+                return Float(Int64(bitPattern: s >> 33) % 2001 - 1000) / 1000.0 * scale
+            }
+        }
+
+        let downW = try makeWeight(rows: lowrank, k: width, kind: .rotatedHQ(bits: 8, group: 32), seed0: 0xA11)
+        let upAQ8 = try makeWeight(rows: width, k: lowrank, kind: .rotatedHQ(bits: 8, group: 32), seed0: 0xB22)
+        let upHQ4 = try makeWeight(rows: width, k: lowrank, kind: .incumbentHQ4G32, seed0: 0xC33)
+        let normVals = randF32(width, seed0: 0xD44, scale: 0.1)
+        let injWVals = randF32(hc * width, seed0: 0xE55, scale: 0.05).map { Float16($0).bitPattern }
+        let normW = try act.allocate(QWTensorShape([width], .f32))
+        let injW = try act.allocate(QWTensorShape([hc * width], .f16))
+        arena.write(normW, from: normVals)
+        arena.write(injW, from: injWVals)
+
+        let xData = randF32(maxRows * width, seed0: 0x101)
+        let srcData = randF32(maxRows * hidden, seed0: 0x202)
+        let injData = randF32(maxRows * hc, seed0: 0x303)
+        let xT = try act.allocate(QWTensorShape([maxRows * width], .f32))
+        let srcT = try act.allocate(QWTensorShape([maxRows * hidden], .f32))
+        let injT = try act.allocate(QWTensorShape([maxRows * hc], .f32))
+        let xOutB = try act.allocate(QWTensorShape([maxRows * width], .f32))
+        let xnB = try act.allocate(QWTensorShape([maxRows * width], .f32))
+        let yLowB = try act.allocate(QWTensorShape([maxRows * lowrank], .f32))
+        let yInjB = try act.allocate(QWTensorShape([maxRows * hc], .f32))
+        let mixB = try act.allocate(QWTensorShape([maxRows * hidden], .f32))
+        let rotB = try act.allocate(QWTensorShape([maxRows * hidden], .f32))
+
+        let x1 = try act.allocate(QWTensorShape([width], .f32))
+        let src1 = try act.allocate(QWTensorShape([hidden], .f32))
+        let inj1 = try act.allocate(QWTensorShape([hc], .f32))
+        let xOut1 = try act.allocate(QWTensorShape([width], .f32))
+        let xn1 = try act.allocate(QWTensorShape([width], .f32))
+        let yLow1 = try act.allocate(QWTensorShape([lowrank], .f32))
+        let yInj1 = try act.allocate(QWTensorShape([hc], .f32))
+        let mix1 = try act.allocate(QWTensorShape([hidden], .f32))
+        let rot1 = try act.allocate(QWTensorShape([hidden], .f32))
+
+        for hasInj in [false, true] {
+            var refXN = [Float](repeating: 0, count: maxRows * width)
+            var refOut = [Float](repeating: 0, count: maxRows * width)
+            var refLow = [Float](repeating: 0, count: maxRows * lowrank)
+            var refInj = [Float](repeating: 0, count: maxRows * hc)
+            for r in 0..<maxRows {
+                arena.write(x1, from: Array(xData[(r * width)..<((r + 1) * width)]))
+                arena.write(src1, from: Array(srcData[(r * hidden)..<((r + 1) * hidden)]))
+                arena.write(inj1, from: Array(injData[(r * hc)..<((r + 1) * hc)]))
+                let p = try XCTUnwrap(hal.begin(.concurrent))
+                let ok = try QWGemm.encodeFnHCNormDownInjectDecode(
+                    p.1, hal: hal, downWeight: downW, x: x1,
+                    src: hasInj ? src1 : nil, inj: hasInj ? inj1 : nil, xOut: hasInj ? xOut1 : nil,
+                    normWeight: normW, xn: xn1, yLow: yLow1, injWeight: injW, yInj: yInj1,
+                    width: width, hidden: hidden, eps: 1e-6, hc: hc, scale: 16.0, rows: 1)
+                XCTAssertTrue(ok)
+                hal.end(p.0, p.1); p.0.waitUntilCompleted(); XCTAssertNil(p.0.error)
+                refXN.replaceSubrange((r * width)..<((r + 1) * width), with: arena.read(xn1, as: Float.self, count: width))
+                if hasInj {
+                    refOut.replaceSubrange((r * width)..<((r + 1) * width), with: arena.read(xOut1, as: Float.self, count: width))
+                }
+                refLow.replaceSubrange((r * lowrank)..<((r + 1) * lowrank), with: arena.read(yLow1, as: Float.self, count: lowrank))
+                refInj.replaceSubrange((r * hc)..<((r + 1) * hc), with: arena.read(yInj1, as: Float.self, count: hc))
+            }
+            for rows in [2, 3, 4] {
+                arena.write(xT, from: Array(xData.prefix(rows * width)))
+                arena.write(srcT, from: Array(srcData.prefix(rows * hidden)))
+                arena.write(injT, from: Array(injData.prefix(rows * hc)))
+                let p = try XCTUnwrap(hal.begin(.concurrent))
+                let ok = try QWGemm.encodeFnHCNormDownInjectDecode(
+                    p.1, hal: hal, downWeight: downW, x: xT,
+                    src: hasInj ? srcT : nil, inj: hasInj ? injT : nil, xOut: hasInj ? xOutB : nil,
+                    normWeight: normW, xn: xnB, yLow: yLowB, injWeight: injW, yInj: yInjB,
+                    width: width, hidden: hidden, eps: 1e-6, hc: hc, scale: 16.0, rows: rows)
+                XCTAssertTrue(ok)
+                hal.end(p.0, p.1); p.0.waitUntilCompleted(); XCTAssertNil(p.0.error)
+                XCTAssertLessThan(zip(arena.read(xnB, as: Float.self, count: rows * width), refXN.prefix(rows * width)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+                if hasInj {
+                    XCTAssertLessThan(zip(arena.read(xOutB, as: Float.self, count: rows * width), refOut.prefix(rows * width)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+                }
+                XCTAssertLessThan(zip(arena.read(yLowB, as: Float.self, count: rows * lowrank), refLow.prefix(rows * lowrank)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+                XCTAssertLessThan(zip(arena.read(yInjB, as: Float.self, count: rows * hc), refInj.prefix(rows * hc)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+            }
+        }
+
+        for upW in [upAQ8, upHQ4] {
+            var refMix = [Float](repeating: 0, count: maxRows * hidden)
+            var refRot = [Float](repeating: 0, count: maxRows * hidden)
+            for r in 0..<maxRows {
+                arena.write(yLow1, from: Array(xData[(r * lowrank)..<((r + 1) * lowrank)]))
+                arena.write(x1, from: Array(xData[(r * width)..<((r + 1) * width)]))
+                let p = try XCTUnwrap(hal.begin(.concurrent))
+                try QWGemm.encodeFnHCUpMixRot(p.1, hal: hal, upWeight: upW, hcLow: yLow1, xn: x1,
+                                               mixed: mix1, rotMixed: rot1, rows: 1, hidden: hidden, hc: hc)
+                hal.end(p.0, p.1); p.0.waitUntilCompleted(); XCTAssertNil(p.0.error)
+                refMix.replaceSubrange((r * hidden)..<((r + 1) * hidden), with: arena.read(mix1, as: Float.self, count: hidden))
+                refRot.replaceSubrange((r * hidden)..<((r + 1) * hidden), with: arena.read(rot1, as: Float.self, count: hidden))
+            }
+            for rows in [2, 3, 4] {
+                arena.write(yLowB, from: Array(xData.prefix(rows * lowrank)))
+                arena.write(xT, from: Array(xData.prefix(rows * width)))
+                let p = try XCTUnwrap(hal.begin(.concurrent))
+                try QWGemm.encodeFnHCUpMixRot(p.1, hal: hal, upWeight: upW, hcLow: yLowB, xn: xT,
+                                               mixed: mixB, rotMixed: rotB, rows: rows, hidden: hidden, hc: hc)
+                hal.end(p.0, p.1); p.0.waitUntilCompleted(); XCTAssertNil(p.0.error)
+                XCTAssertLessThan(zip(arena.read(mixB, as: Float.self, count: rows * hidden), refMix.prefix(rows * hidden)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+                XCTAssertLessThan(zip(arena.read(rotB, as: Float.self, count: rows * hidden), refRot.prefix(rows * hidden)).map { abs($0 - $1) }.max() ?? 0, 1e-5)
+            }
+        }
+    }
 }
 
 private extension QWNgramFormat {

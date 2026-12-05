@@ -68,13 +68,37 @@ extension QWGemm {
             }
             name = aqName
         }
-        let pso = try hal.pipeline(name)
-        enc.setComputePipelineState(pso)
-        enc.bindTensors(upWeight.blocks, hcLow, xn, mixed, rotMixed, startIndex: 0)
-        enc.setUInt32s(hidden, hc, upWeight.k, startIndex: 5)
-        enc.dispatchCheckedThreadgroups(MTLSize(width: hidden / 32, height: rows, depth: 1),
-                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                                        pipeline: pso)
+        let useBucket = !upWeight.isIncumbentContainer && !upWeight.isSHVQ
+        if useBucket && hal.caps.registerBudgetTier != .gpr96Pro {
+            let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
+            enc.setComputePipelineState(pso)
+            enc.bindTensors(upWeight.blocks, hcLow, xn, mixed, rotMixed, startIndex: 0)
+            enc.setUInt32s(hidden, hc, upWeight.k, startIndex: 5)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: hidden / 32, height: rows, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: pso)
+            return
+        }
+        var r0 = 0
+        while r0 < rows {
+            let c = min(4, rows - r0)
+            let packedHC = hc | (c << 8)
+            let bucket: UInt8 = c == 2 ? 2 : ((c == 3 || c == 4) ? 4 : 0)
+            let pso = useBucket
+                ? try hal.pipeline(name, aqSingleRow: c == 1, aqRowBucket: bucket)
+                : try hal.pipeline(name)
+            enc.setComputePipelineState(pso)
+            let lowSlice = r0 == 0 ? hcLow : hcLow.slice(byteOffset: r0 * upWeight.k * 4, count: c * upWeight.k, dtype: .f32)
+            let xnSlice = r0 == 0 ? xn : xn.slice(byteOffset: r0 * hc * hidden * 4, count: c * hc * hidden, dtype: .f32)
+            let mixSlice = r0 == 0 ? mixed : mixed.slice(byteOffset: r0 * hidden * 4, count: c * hidden, dtype: .f32)
+            let rotSlice = r0 == 0 ? rotMixed : rotMixed.slice(byteOffset: r0 * hidden * 4, count: c * hidden, dtype: .f32)
+            enc.bindTensors(upWeight.blocks, lowSlice, xnSlice, mixSlice, rotSlice, startIndex: 0)
+            enc.setUInt32s(hidden, packedHC, upWeight.k, startIndex: 5)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: hidden / 32, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: pso)
+            r0 += c
+        }
     }
 }
 
@@ -209,15 +233,49 @@ extension QWGemm {
             let len = rows * width * 4
             if a0 < b0 + len && b0 < a0 + len { return false }
         }
-        enc.setComputePipelineState(try hal.pipeline(name))
-        enc.bindTensors(downWeight.blocks, x, src ?? x, inj ?? x, xOut ?? xn, normWeight, xn, yLow, injWeight, yInj,
-                        startIndex: 0)
-        enc.setUInt32s(downWeight.n, width, hidden, startIndex: 10)
-        enc.setPod(eps, index: 13)
-        enc.setPod(scale, index: 14)
-        enc.setUInt32s(hc, injecting ? 1 : 0, startIndex: 15)
-        enc.dispatchThreadgroups(MTLSize(width: (downWeight.n + 3) / 4 + hc, height: rows, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        let useBucket = !downWeight.isSHVQ
+        if useBucket && hal.caps.registerBudgetTier != .gpr96Pro {
+            let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
+            enc.setComputePipelineState(pso)
+            enc.bindTensors(downWeight.blocks, x, src ?? x, inj ?? x, xOut ?? xn, normWeight, xn, yLow, injWeight, yInj,
+                            startIndex: 0)
+            enc.setUInt32s(downWeight.n, width, hidden, startIndex: 10)
+            enc.setPod(eps, index: 13)
+            enc.setPod(scale, index: 14)
+            enc.setUInt32s(hc, injecting ? 1 : 0, startIndex: 15)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: (downWeight.n + 3) / 4 + hc, height: rows, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                            pipeline: pso)
+            return true
+        }
+        let groups = width / hidden
+        var r0 = 0
+        while r0 < rows {
+            let c = min(4, rows - r0)
+            let packedCH = hc | (c << 8)
+            let bucket: UInt8 = c == 2 ? 2 : ((c == 3 || c == 4) ? 4 : 0)
+            let pso = useBucket
+                ? try hal.pipeline(name, aqSingleRow: c == 1, aqRowBucket: bucket)
+                : try hal.pipeline(name)
+            enc.setComputePipelineState(pso)
+            let xSlice = r0 == 0 ? x : x.slice(byteOffset: r0 * width * 4, count: c * width, dtype: .f32)
+            let srcSlice = src.map { r0 == 0 ? $0 : $0.slice(byteOffset: r0 * hidden * 4, count: c * hidden, dtype: .f32) } ?? xSlice
+            let injSlice = inj.map { r0 == 0 ? $0 : $0.slice(byteOffset: r0 * groups * 4, count: c * groups, dtype: .f32) } ?? xSlice
+            let xnSlice = r0 == 0 ? xn : xn.slice(byteOffset: r0 * width * 4, count: c * width, dtype: .f32)
+            let xOutSlice = xOut.map { r0 == 0 ? $0 : $0.slice(byteOffset: r0 * width * 4, count: c * width, dtype: .f32) } ?? xnSlice
+            let yLowSlice = r0 == 0 ? yLow : yLow.slice(byteOffset: r0 * downWeight.n * 4, count: c * downWeight.n, dtype: .f32)
+            let yInjSlice = (r0 == 0 || hc == 0) ? yInj : yInj.slice(byteOffset: r0 * hc * 4, count: c * hc, dtype: .f32)
+            enc.bindTensors(downWeight.blocks, xSlice, srcSlice, injSlice, xOutSlice, normWeight, xnSlice, yLowSlice, injWeight, yInjSlice,
+                            startIndex: 0)
+            enc.setUInt32s(downWeight.n, width, hidden, startIndex: 10)
+            enc.setPod(eps, index: 13)
+            enc.setPod(scale, index: 14)
+            enc.setUInt32s(packedCH, injecting ? 1 : 0, startIndex: 15)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: (downWeight.n + 3) / 4 + hc, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                            pipeline: pso)
+            r0 += c
+        }
         return true
     }
 }

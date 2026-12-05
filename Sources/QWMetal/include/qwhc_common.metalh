@@ -42,3 +42,158 @@ static inline void qwg_hc_down_rows4_store(float4 acc, device float* yLow, uint 
         }
     }
 }
+
+// Multi-row (1..MAX_M) reduction for SG-collaborative rows4 decode (lane holds (halfSg, r, w)) writing silu(y / scale).
+template <uint MAX_M>
+static inline void qwg_hc_down_rows4_mr_store(thread float (&acc)[MAX_M], uint M, device float* yLow,
+                                              uint NDown, uint row0, uint rwBase, float scale,
+                                              uint sg, uint lane, threadgroup float4* part4) {
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            v += simd_shuffle_xor(v, 1u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 16u);
+            if (lane < 16u && (lane & 3u) == 0u) {
+                ((threadgroup float*)(part4 + m * 4u + sg))[lane >> 2u] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = row0 + lane;
+    if (sg == 0u && lane < 4u && row < NDown) {
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m < M) {
+                const float4 s = (part4[m * 4u + 0u] + part4[m * 4u + 1u])
+                               + (part4[m * 4u + 2u] + part4[m * 4u + 3u]);
+                const float z = s[lane] / scale;
+                yLow[(size_t)(rwBase + m) * NDown + row] = z / (1.0f + exp(-z));
+            }
+        }
+    }
+}
+
+// Multi-row per-group RMS inverse std into sInv[m * 4 + g] across 1..MAX_M tokens.
+template <uint MAX_M>
+static inline void qwg_hc_norm_rms_mr(device const float* x, device const float* src, device const float* inj,
+                                      uint M, uint rwBase, uint K, uint hidden, uint groups, float eps,
+                                      bool injecting, uint tid, uint sg, uint lane,
+                                      threadgroup float4* part4, threadgroup float* sInv) {
+    const uint hidden4 = hidden >> 2u;
+    #pragma clang loop unroll(disable)
+    for (uint m = 0u; m < MAX_M; ++m) {
+        if (m >= M) break;
+        const uint rw = rwBase + m;
+        device const float4* xr4 = (device const float4*)(x + (size_t)rw * K);
+        device const float4* sr4 = (device const float4*)(src + (size_t)rw * hidden);
+        device const float* ir = inj + (size_t)rw * groups;
+        float4 ss4 = float4(0.0f);
+        #pragma clang loop unroll(disable)
+        for (uint g = 0u; g < groups; ++g) {
+            device const float4* xg4 = xr4 + g * hidden4;
+            const float sc = injecting ? ir[g] : 0.0f;
+            float ss = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint j = tid; j < hidden4; j += 128u) {
+                float4 v = xg4[j];
+                if (injecting) v += sr4[j] * sc;
+                ss += dot(v, v);
+            }
+            ss4[g] = ss;
+        }
+        ss4 = simd_sum(ss4);
+        if (lane == 0u) part4[m * 4u + sg] = ss4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        const uint m = tid >> 2u, g = tid & 3u;
+        if (m < M && g < groups) {
+            const float4 t = (part4[m * 4u + 0u] + part4[m * 4u + 1u])
+                           + (part4[m * 4u + 2u] + part4[m * 4u + 3u]);
+            sInv[m * 4u + g] = 1.0f / sqrt(t[g] / float(hidden) + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Disjoint multi-row xn (and optional xOut) write sharing normW loads across M tokens.
+template <uint MAX_M>
+static inline void qwg_hc_norm_write_xn_mr(device const float* x, device const float* src, device const float* inj,
+                                           device float* xOut, device const float* normW, device float* xn,
+                                           uint M, uint rwBase, uint K, uint hidden, uint groups,
+                                           bool injecting, bool pow2H, uint hShift, uint hMask,
+                                           uint tg, uint nTG, uint tid, threadgroup float* sInv) {
+    const uint K4 = K >> 2u;
+    const uint chunk = (K4 + nTG - 1u) / nTG;
+    const uint b0 = tg * chunk, b1 = min(b0 + chunk, K4);
+    #pragma clang loop unroll(disable)
+    for (uint k4 = b0 + tid; k4 < b1; k4 += 128u) {
+        const uint k = k4 << 2u;
+        const uint g = pow2H ? (k >> hShift) : (k / hidden);
+        const uint sk = (pow2H ? (k & hMask) : (k - g * hidden)) >> 2u;
+        const float4 wScale = 1.0f + ((device const float4*)normW)[k4];
+        #pragma clang loop unroll(disable)
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m >= M) break;
+            const uint rw = rwBase + m;
+            float4 v = ((device const float4*)(x + (size_t)rw * K))[k4];
+            if (injecting) {
+                v += ((device const float4*)(src + (size_t)rw * hidden))[sk] * inj[(size_t)rw * groups + g];
+                ((device float4*)(xOut + (size_t)rw * K))[k4] = v;
+            }
+            ((device float4*)(xn + (size_t)rw * K))[k4] = (v * sInv[m * 4u + g]) * wScale;
+        }
+    }
+}
+
+// Multi-row BF16 hc.inject inside fused norm+down+inject reading injW and normW once per M tokens.
+template <uint MAX_M>
+static inline void qwg_hc_norm_inject_bf16_mr(device const float* x, device const float* src, device const float* inj,
+                                              device const float* normW, device const ushort* injW, device float* yInj,
+                                              uint M, uint rwBase, uint K, uint hidden, uint groups,
+                                              float scale, uint realCH, bool injecting,
+                                              bool pow2H, uint hShift, uint hMask,
+                                              uint n, uint tid, uint sg, uint lane,
+                                              threadgroup float4* part4, threadgroup float* sInv) {
+    device const ushort4* wRow4 = (device const ushort4*)(injW + (size_t)n * K);
+    float acc[MAX_M];
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) acc[m] = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (uint k4 = tid; k4 < (K >> 2u); k4 += 128u) {
+        const uint k = k4 << 2u;
+        const uint g = pow2H ? (k >> hShift) : (k / hidden);
+        const uint sk = (pow2H ? (k & hMask) : (k - g * hidden)) >> 2u;
+        const ushort4 u = wRow4[k4];
+        const float4 wv = float4(as_type<float>(uint(u.x) << 16u), as_type<float>(uint(u.y) << 16u),
+                                 as_type<float>(uint(u.z) << 16u), as_type<float>(uint(u.w) << 16u));
+        const float4 wScale = 1.0f + ((device const float4*)normW)[k4];
+        #pragma clang loop unroll(disable)
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m < M) {
+                const uint rw = rwBase + m;
+                float4 v = ((device const float4*)(x + (size_t)rw * K))[k4];
+                if (injecting) v += ((device const float4*)(src + (size_t)rw * hidden))[sk] * inj[(size_t)rw * groups + g];
+                v = (v * sInv[m * 4u + g]) * wScale;
+                acc[m] += dot(wv, v);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* partial = (threadgroup float*)part4;
+    #pragma unroll
+    for (uint m = 0u; m < MAX_M; ++m) {
+        if (m < M) {
+            const float s = simd_sum(acc[m]);
+            if (lane == 0u) partial[m * 4u + sg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < MAX_M && tid < M) {
+        const float y = (partial[tid * 4u + 0u] + partial[tid * 4u + 1u])
+                      + (partial[tid * 4u + 2u] + partial[tid * 4u + 3u]);
+        yInj[(size_t)(rwBase + tid) * realCH + n] = 2.0f / (1.0f + exp(-(y / scale)));
+    }
+}

@@ -45,7 +45,7 @@ cp -R skills/qwegn-* ./.agents/skills/
 | [`qwegn-guard`](./qwegn-guard/SKILL.md) | Model | **Safety & Injection Rails:** Classify mutating, destructive, or network shell commands (`allow`/`confirm`/`deny`) before execution and filter untrusted web/RAG chunks before context injection. | `qwg_guard`, `qwg_rerank_screen` |
 | [`qwegn-compaction-and-episodic`](./qwegn-compaction-and-episodic/SKILL.md) | Model | **Zero-Amnesia Compaction:** Shrink long transcripts via calibrated `keep`/`summarize`/`drop` turn selection while recovering exact commit SHAs, paths, and errors from a `0o600` local BM25 store. | `qwg_compact_select`, `qwg_episodic_recover` |
 | [`qwegn-orchestrate`](./qwegn-orchestrate/SKILL.md) | Model | **System-1 Orchestration (`< 15 ms`):** Supervise async workers without blind polling, shortlist 30+ skill catalogs, route model tiers with a sticky `>= 32K` KV guard, and evaluate closed-set rubrics. | `qwg_supervise`, `qwg_skill_select`, `qwg_route_turn`, `qwg_decide`, `qwg_ask` |
-| [`qwegn-bug-report`](./qwegn-bug-report/SKILL.md) | Model | **Diagnostics & GitHub Bug Reporting:** Capture `QW_DUMP_PSOS=1` + `QW_TRACE_ACTIVATIONS=1` + `MTL_DEBUG_LAYER=1` bundles, run the isolation matrix, sanitize logs, and draft confirmed `qwegnai/qwegn` bug reports. | *(CLI `qwg` + `gh`)* |
+| [`qwegn-bug-report`](./qwegn-bug-report/SKILL.md) | Model | **Diagnostics & GitHub Bug Reporting:** Capture `QW_DUMP_PSOS=1` + `QW_TRACE_ACTIVATIONS=1` + `QW_CMD_BUFFER_DIAG=1` + `MTL_DEBUG_LAYER=1` bundles, run the isolation matrix, sanitize logs, and draft confirmed `qwegnai/qwegn` bug reports. | *(CLI `qwg` + `gh`)* |
 
 ## 3. Minimal `AGENTS.md` / `CLAUDE.md` Pointer Snippet
 

@@ -20,7 +20,7 @@ struct Qwg: AsyncParsableCommand {
         commandName: "qwg",
         abstract: "QWEngine — native Swift+Metal inference for Apple Silicon.",
         version: QWVersion.current,
-        subcommands: [Init.self, Inspect.self, Plan.self, Quantize.self, LsaConvert.self, Index.self, Pull.self, Run.self, Repl.self, Bench.self, Decide.self, Calibrate.self, Mcp.self, Serve.self, Telemetry.self, FanHelper.self, Update.self])
+        subcommands: [Init.self, Inspect.self, Plan.self, Quantize.self, LsaConvert.self, ExportTaps.self, Index.self, Pull.self, Run.self, Repl.self, Bench.self, Decide.self, Calibrate.self, Mcp.self, Serve.self, Telemetry.self, FanHelper.self, Update.self])
 }
 
 

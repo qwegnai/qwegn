@@ -150,6 +150,22 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
         batchScheduler.unmountSharedBasePrefixes()
     }
 
+    public func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        try underlying.exportPrefillTaps(
+            sequences: sequences,
+            targetLayerIds: targetLayerIds,
+            virtualLayerCapture: virtualLayerCapture,
+            topK: topK,
+            onChunk: onChunk
+        )
+    }
+
     /// Engine-neutral context-memory prediction for sizing UIs and admission
     /// preflight. Delegates to the residency planner; consumers must never name
     /// a concrete engine (the protocol guard enforces this).

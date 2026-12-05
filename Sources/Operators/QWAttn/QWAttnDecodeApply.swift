@@ -235,46 +235,11 @@ public final class QWAttnDecode {
         gpuCores: Int = 40,
         tokensPerSplit: Int = 256
     ) -> Int {
-        guard keys > 0 else { return 8 }
-        let tps = max(1, tokensPerSplit)
-        let heads = max(1, kvHeads)
-        let cores = max(1, gpuCores)
-        let cap = keys > 262_144 ? maxLongContextSplits : maxSplits
-        let raw = keys > 262_144
-            ? min(cap, max(64, (keys + 4095) / 4096))
-            : max(8, min(cap, (keys + tps - 1) / tps))
-        let tgs = heads * raw
-        let wFloor = tgs / cores
-        let rem = tgs % cores
-        if rem == 0 { return raw }
-
-        func waveEfficiency(_ s: Int) -> Double {
-            let totalTGs = heads * s
-            let waves = (totalTGs + cores - 1) / cores
-            return Double(totalTGs) / Double(waves * cores)
-        }
-
-        if wFloor == 0 {
-            let sWave = min(cap, cores / heads)
-            if sWave > raw && keys >= sWave * 64 && waveEfficiency(sWave) > waveEfficiency(raw) {
-                return sWave
-            }
-            return raw
-        }
-
-        let sDown = max(1, (wFloor * cores) / heads)
-        let sUp = min(cap, ((wFloor + 1) * cores) / heads)
-        let minDown = max(1, (raw * 3 + 3) / 4)
-        if rem * 2 <= cores && sDown >= minDown && waveEfficiency(sDown) > waveEfficiency(raw) {
-            return sDown
-        }
-        if sUp > raw && waveEfficiency(sUp) > waveEfficiency(raw) {
-            return sUp
-        }
-        if sDown >= minDown && waveEfficiency(sDown) > waveEfficiency(raw) {
-            return sDown
-        }
-        return raw
+        QWAttnSplitPolicy.denseDecodeSplits(
+            keys: keys, kvHeads: kvHeads, gpuCores: gpuCores,
+            tokensPerSplit: tokensPerSplit, maxSplits: maxSplits,
+            maxLongContextSplits: maxLongContextSplits
+        )
     }
 
     /// Encode one decode step: qgate [12288] f16 (q̂‖gate interleaved,

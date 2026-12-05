@@ -57,6 +57,13 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
         requeueDelayed: ([QWBatchScheduledJob]) -> Void
     )
     func setRelaxedMinProb(_ value: Double)
+    func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws
 }
 
 extension QWTrunkExecutor {

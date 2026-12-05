@@ -252,14 +252,8 @@ public final class QWBatchScheduler: @unchecked Sendable {
     }
 
     private func coalescePreparingBurst(maxSlots: Int) {
-        guard QWBatchAdmissionCounter.preparingCount > 0 else { return }
-        var waitedUs = 0
-        while waitedUs < 10_000 {
-            let queued = lock.withLock { pendingQueue.count }
-            if queued >= maxSlots { break }
-            if QWBatchAdmissionCounter.preparingCount == 0 && waitedUs >= 1_000 { break }
-            usleep(250)
-            waitedUs += 250
+        QWBatchAdmissionCounter.coalescePreparingBurst(maxSlots: maxSlots) {
+            self.lock.withLock { self.pendingQueue.count }
         }
     }
 

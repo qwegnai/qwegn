@@ -43,6 +43,7 @@ extension QWHyperStreamRuntime {
     ) throws {
         let N = history.count
         guard N > 0 else { return }
+        materializeDeferredGDNStates()
         if customOutputFileURL == nil {
             guard prefixCacheSSDByteLimit > 0 || prefixCacheWarmStore != nil else { return }
             guard N >= 128 else { return }
@@ -363,9 +364,7 @@ extension QWHyperStreamRuntime {
             throw NSError(domain: "QWEngine", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "cannot build empty standalone prefix cache"])
         }
-        if !(prefixCacheWarmStore?.isEnabled ?? false) {
-            prefixCacheWarmStore = FNPrefixWarmStore(byteLimit: 64 << 20, maxSlots: maxConcurrentSessions)
-        }
+        ensureWarmPrefixStore(minimumByteLimit: QWResidencyAdmission.minViableWarmCacheBytes)
         try preparePrefill(forTokenCount: tokens.count + 16)
         var session = FNGPUSessionData(
             history: tokens.map(Int64.init),
@@ -461,11 +460,7 @@ extension QWHyperStreamRuntime {
         let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
                                       dflashMarker: fileHasDFlash ? dflashPrefixMarker : nil)
         let filename = String(format: "fn_entry_%016llx_%d.qwcache", hash, n)
-        if let warm = prefixCacheWarmStore {
-            warm.ensureByteLimit(atLeast: data.count + (256 << 20))
-        } else {
-            prefixCacheWarmStore = FNPrefixWarmStore(byteLimit: data.count + (256 << 20), maxSlots: maxConcurrentSessions)
-        }
+        ensureWarmPrefixStore(minimumByteLimit: data.count + (256 << 20))
         prefixCacheWarmStore?.store(name: filename, blob: data, slot: nil, rootHash: nil, history: history, isSharedBase: true)
         return (history.map(Int.init), data.count)
     }

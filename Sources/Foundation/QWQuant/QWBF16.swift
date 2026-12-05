@@ -16,6 +16,28 @@ public enum QWBF16 {
         return UInt16(truncatingIfNeeded: rounded >> 16)
     }
 
+    /// Converts IEEE-754 float16 bits to bfloat16 bits using round-to-nearest-even.
+    @inline(__always)
+    public static func fromF16BitsRNE(_ bits: UInt16) -> UInt16 {
+        fromFloatRNE(Float(Float16(bitPattern: bits)))
+    }
+
+    /// Converts `count` IEEE-754 float16 values to bfloat16, returning the first non-finite index if any.
+    public static func convertF16BufferToBF16CheckingFinite(
+        src: UnsafePointer<UInt16>,
+        dst: UnsafeMutablePointer<UInt16>,
+        count: Int
+    ) -> Int? {
+        for i in 0..<count {
+            let h = src[i]
+            if (h & 0x7C00) == 0x7C00 {
+                return i
+            }
+            dst[i] = fromF16BitsRNE(h)
+        }
+        return nil
+    }
+
     /// True when `bits` is a supported MLX affine quantization bit-width (2, 3, 4, 5, 6, or 8).
     @inline(__always)
     public static func isSupportedMLXAffineBits(_ bits: Int) -> Bool {

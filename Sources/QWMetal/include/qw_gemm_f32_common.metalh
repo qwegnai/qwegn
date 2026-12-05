@@ -168,10 +168,10 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             if (row0 < p.N) {
                 if constexpr (MAX_M == 1u) {
                     acc[0] = Traits::template rows4_f32<32u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, lane, tgLut);
-                } else if constexpr (MAX_M == 4u) {
-                    qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
+                } else if constexpr (MAX_M == 2u) {
+                    Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
                 } else {
-                    Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+                    qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
                 }
             }
             if (lane == 0u) {
@@ -206,10 +206,10 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
         for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
         if constexpr (MAX_M == 1u) {
             acc[0] = Traits::template rows4_f32<16u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, hl, tgLut);
-        } else if constexpr (MAX_M == 4u) {
-            qwg_gemv_v4_rows4_dispatch<Traits, 16u>(w, x, M, row0, p.N, p.K, tg.y, hl, acc, tgLut);
+        } else if constexpr (MAX_M == 2u) {
+            Traits::template rows4_m2_f32<16u>(w, x, x + p.K, row0, p.N, p.K, hl, acc[0], acc[1], tgLut);
         } else {
-            Traits::template rows4_m8_f32<16u>(w, x, M, row0, p.N, p.K, hl, acc, tgLut);
+            qwg_gemv_v4_rows4_dispatch<Traits, 16u>(w, x, M, row0, p.N, p.K, tg.y, hl, acc, tgLut);
         }
         if (hl != 0u) return;
         #pragma unroll
@@ -226,8 +226,8 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             float4 acc[MAX_M];
             #pragma unroll
             for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
-            if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
-            else                       Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+            if constexpr (MAX_M == 2u) Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
+            else                       qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
             if (lane == 0u) {
                 #pragma unroll
                 for (uint m = 0u; m < MAX_M; ++m) {
@@ -262,10 +262,25 @@ METAL_FUNC void qwg_gemv_f32_v4_body(typename Traits::WeightPtr w,
         qwg_gemv_f32_v4_multi_body<Traits, 1u>(w, x, y, p, ep, 1u, false, 1u, halves, tg, sg, lane, tgC, tgLut);
         return;
     }
+    if (QW_ROW_BUCKET == 2u) {
+        qwg_gemv_f32_v4_multi_body<Traits, 2u>(w, x, y, p, ep, 2u, true, 2u, halves, tg, sg, lane, tgC, tgLut);
+        return;
+    }
+    if (QW_ROW_BUCKET == 4u) {
+        qwg_gemv_f32_v4_multi_body<Traits, 4u>(w, x, y, p, ep, M, true, M, halves, tg, sg, lane, tgC, tgLut);
+        return;
+    }
     const bool multi = M > 1u && M <= 8u;
     const uint mN = multi ? M : 1u;
     if (multi && M > 4u) {
-        qwg_gemv_f32_v4_multi_body<Traits, 8u>(w, x, y, p, ep, M, true, mN, halves, tg, sg, lane, tgC, tgLut);
+        #pragma clang loop unroll(disable)
+        for (uint mOff = 0u; mOff < M; mOff += 4u) {
+            const uint mSub = min(4u, M - mOff);
+            qwg_gemv_f32_v4_multi_body<Traits, 4u>(
+                w, x + (size_t)mOff * p.K, y + (size_t)mOff * p.N,
+                p, ep, mSub, true, mSub, halves, tg, sg, lane, tgC, tgLut);
+            if (ep == 3u && mOff + 4u < M) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     } else {
         qwg_gemv_f32_v4_multi_body<Traits, 4u>(w, x, y, p, ep, M, multi, mN, halves, tg, sg, lane, tgC, tgLut);
     }
@@ -283,8 +298,8 @@ METAL_FUNC void qwg_gemv_f32_v4_am_multi_impl(typename Traits::WeightPtr w, devi
     #pragma unroll
     for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
     if (row0 < p.N) {
-        if constexpr (MAX_M == 4u) qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, 0u, lane, acc, tgLut);
-        else                       Traits::template rows4_m8_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+        if constexpr (MAX_M == 2u) Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
+        else                       qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, 0u, lane, acc, tgLut);
     }
     if (lane == 0u) {
         #pragma unroll
@@ -327,12 +342,24 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
     const uint row0 = (tg.x * 4u + sg) * 4u;
     const uint slots = (p.N + 15u) >> 4u;
     if (!QW_AQ_SINGLE_ROW) {
+        if (QW_ROW_BUCKET == 4u) {
+            qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            return;
+        }
         if (M > 1u && M <= 4u) {
             qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
             return;
         }
         if (M > 4u && M <= 8u) {
-            qwg_gemv_f32_v4_am_multi_impl<Traits, 8u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            #pragma clang loop unroll(disable)
+            for (uint mOff = 0u; mOff < M; mOff += 4u) {
+                const uint mSub = min(4u, M - mOff);
+                qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(
+                    w, x + (size_t)mOff * p.K, y + (size_t)mOff * p.N,
+                    keysHi + (size_t)mOff * slots, keysLo + (size_t)mOff * slots,
+                    p, ep, mSub, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+                if (mOff + 4u < M) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             return;
         }
     }

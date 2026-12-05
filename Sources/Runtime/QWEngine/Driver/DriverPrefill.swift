@@ -44,7 +44,8 @@ extension QWEngineDriver {
                               start: Int, count: Int,
                               runsHead: Bool = true, mode: GDNPrefillMode,
                               permit: QWGenerationPermit?,
-                              dflashWindowEnd: Int? = nil) throws -> Int {
+                              dflashWindowEnd: Int? = nil,
+                              exportTapSink: QWTapCaptureSink? = nil) throws -> Int {
         let arb = gpuTurnArbitrator
         arb?.acquirePrimaryStepSync()
         defer { arb?.releasePrimaryStep() }
@@ -117,24 +118,34 @@ extension QWEngineDriver {
                 row: T - 1, cols: H, flushGPU: false
             )
         }
-        if let mtpPromptEmbeddings, dflashDrafter == nil, dsparkDrafter == nil {
+        if exportTapSink == nil, let mtpPromptEmbeddings, dflashDrafter == nil, dsparkDrafter == nil {
             let src = psc.x.region.buffer.contents().advanced(by: psc.x.region.base + psc.x.offset)
             let dst = mtpPromptEmbeddings.region.buffer.contents().advanced(by: mtpPromptEmbeddings.region.base + mtpPromptEmbeddings.offset)
             memcpy(dst, src, T * H * 2)
         }
 
-        let dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = dflashDrafter.flatMap { drafter in
-            QWDFlashConfig.prefillCaptureSlice(
-                startPos: pos, rows: T,
-                windowEnd: dflashWindowEnd ?? (pos + T),
-                maxCacheSize: drafter.config.maxCacheSize)
-        }
-        let dsparkCapture: QWDSparkDrafter.PrefillCaptureSlice? = dsparkDrafter.flatMap { drafter in
-            QWDSparkDrafter.prefillCaptureSlice(
-                startPos: pos, rows: T,
-                windowEnd: dflashWindowEnd ?? (pos + T),
-                slidingWindow: drafter.config.slidingWindow)
-        }
+        let dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = (exportTapSink == nil)
+            ? dflashDrafter.flatMap { drafter in
+                QWDFlashConfig.prefillCaptureSlice(
+                    startPos: pos, rows: T,
+                    windowEnd: dflashWindowEnd ?? (pos + T),
+                    maxCacheSize: drafter.config.maxCacheSize)
+            }
+            : nil
+        let tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)? =
+            exportTapSink.map {
+                ($0, QWDFlashConfig.PrefillCaptureSlice(localStart: 0, captureRows: T, ctxStartPos: pos))
+            } ?? dflashDrafter.flatMap { drafter in
+                dflashCapture.map { (drafter.tapCaptureSink, $0) }
+            }
+        let dsparkCapture: QWDSparkDrafter.PrefillCaptureSlice? = (exportTapSink == nil)
+            ? dsparkDrafter.flatMap { drafter in
+                QWDSparkDrafter.prefillCaptureSlice(
+                    startPos: pos, rows: T,
+                    windowEnd: dflashWindowEnd ?? (pos + T),
+                    slidingWindow: drafter.config.slidingWindow)
+            }
+            : nil
 
         for (v, p) in geometry.executionPlan.enumerated() {
             let lw = layersW[p]
@@ -154,7 +165,7 @@ extension QWEngineDriver {
             // looks the kernel up instead of switching on the kind.
             try layerKernels[p].encodePrefillChunk(QWLayerPrefillContext(
                 driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v,
-                weights: lw, rows: T, mode: mode, dflashCapture: dflashCapture, traceStep: traceStep))
+                weights: lw, rows: T, mode: mode, tapCapture: tapCapture, traceStep: traceStep))
             if let dCap = dsparkCapture {
                 let nextP = (v + 1 < geometry.executionPlan.count) ? geometry.executionPlan[v + 1] : nil
                 let tapEnc = activeEnc ?? enc
@@ -169,6 +180,17 @@ extension QWEngineDriver {
         cb = activeCB ?? cb
         enc = activeEnc ?? enc
 
+        if let cap = tapCapture {
+            let finalSlot = cap.sink.slot(
+                forVirtualLayer: geometry.executionPlan.count, physicalLayer: geometry.numLayers)
+            if finalSlot >= 0 {
+                let finalSrc = prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
+                cap.sink.encodeCaptureTargetHidden(
+                    enc, source: finalSrc, srcRowOffset: cap.slice.localStart, dstRowOffset: 0,
+                    rows: cap.slice.captureRows, slot: finalSlot)
+            }
+        }
+
         var nextId = 0
         if runsHead {
             profileStage("head")
@@ -180,9 +202,9 @@ extension QWEngineDriver {
             // left the count honest.
         }
 
-        let needsSeedingPass = mtpPromptEmbeddings != nil
+        let needsSeedingPass = (exportTapSink == nil) && (mtpPromptEmbeddings != nil
             || (dflashDrafter != nil && dflashCapture != nil)
-            || (dsparkDrafter != nil && dsparkCapture != nil)
+            || (dsparkDrafter != nil && dsparkCapture != nil))
         if needsSeedingPass {
             if T >= 1024 {
                 activeEnc = nil

@@ -58,17 +58,30 @@ public enum FNGPUDFlash {
     }
 
     static func encodeLayerCapture(
-        _ enc: any MTLComputeCommandEncoder, dflash: QWDFlashDrafter, layerIndex: Int, deferOut: Bool,
+        _ enc: any MTLComputeCommandEncoder, tapSink: QWTapCaptureSink, layerIndex: Int, deferOut: Bool,
         base: QWTensorValue, src: QWTensorValue, inj: QWTensorValue, cur: QWTensorValue,
-        srcRowOffset: Int, dstRowOffset: Int, rows: Int, hc: Int
+        srcRowOffset: Int, dstRowOffset: Int, rows: Int, hc: Int,
+        postBarrier: Bool = false
     ) {
-        guard rows > 0, (0..<dflash.targetLayerSlotMap.count).contains(layerIndex),
-              case let slot = dflash.targetLayerSlotMap[layerIndex], slot >= 0 else { return }
-        enc.memoryBarrier(scope: .buffers)
-        dflash.encodeCaptureHCTargetHidden(
+        let slot = tapSink.slot(forVirtualLayer: layerIndex, physicalLayer: layerIndex)
+        guard rows > 0, slot >= 0 else { return }
+        tapSink.encodeCaptureHCTargetHidden(
             enc, base: deferOut ? base : cur, srcRowOffset: srcRowOffset, dstRowOffset: dstRowOffset,
             rows: rows, slot: slot, hc: hc, deferredInject: deferOut ? (src: src, inj: inj, isMHC: false) : nil)
-        enc.memoryBarrier(scope: .buffers)
+        if postBarrier { enc.memoryBarrier(scope: .buffers) }
+    }
+
+    static func encodeLayerCapture(
+        _ enc: any MTLComputeCommandEncoder, dflash: QWDFlashDrafter, layerIndex: Int, deferOut: Bool,
+        base: QWTensorValue, src: QWTensorValue, inj: QWTensorValue, cur: QWTensorValue,
+        srcRowOffset: Int, dstRowOffset: Int, rows: Int, hc: Int,
+        postBarrier: Bool = false
+    ) {
+        encodeLayerCapture(
+            enc, tapSink: dflash.tapCaptureSink, layerIndex: layerIndex, deferOut: deferOut,
+            base: base, src: src, inj: inj, cur: cur,
+            srcRowOffset: srcRowOffset, dstRowOffset: dstRowOffset, rows: rows, hc: hc,
+            postBarrier: postBarrier)
     }
 
     static func dflashGeometryMarker(config: QWDFlashConfig) -> String { QWDFlashDrafter.prefixGeometryMarker(config: config) }
@@ -179,21 +192,31 @@ public enum FNGPUDFlash {
         let runNeuralPropose = !usedPLD && session.draftMode != .ngram
         let stream: QWMTPRandomStream? = !isGreedy
             ? QWMTPRandomStream(cloning: try session.ensureDFlashStreamState()) : nil
-        if runNeuralPropose {
+        let margin: Float = (usedPLD || !isGreedy || !isUnconstrained) ? 0 : session.relaxedMargin
+        let skipLogits = isGreedy && session.constraint == nil && !trackRep && margin == 0
+        let canFuseSingleCB = runNeuralPropose && skipLogits && !dflash.config.isDSpine && vStack.supportsOnDeviceVerify
+        let prevBefore = prevCount > 0 ? Int(session.history[prevCount - 1]) : nil
+
+        if canFuseSingleCB {
             let draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
-            let draftStream: QWMTPRandomStream? = try stream.map { s in
-                let ds = QWMTPRandomStream(seed: s.seed, drawIndex: try s.reserveDraws(UInt64(draftCount + 1) * UInt64(engine.vocab)))
-                try ds.beginGumbelRound(drafts: draftCount, vocabulary: engine.vocab, maxDrafts: dflashCap)
-                return ds
-            }
+            let draftVocab = resolveDraftVocab(fullVocab: engine.vocab)
+            let scoreVocab = QWDFlashDrafter.resolveProposalVocabs(
+                codebookVocab: dflash.config.vocabSize, draftVocab: draftVocab, targetVocab: engine.vocab
+            ).scoreVocab
             let proposePreCtx = pendingPreCtx
             pendingPreCtx = nil
-            do {
-                let proposed = try dflash.propose(
-                    hal: engine.ctx.hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
+            try vStack.forwardRowsFusedWithDFlash(
+                historyPrefix: session.history,
+                pendingToken: token,
+                draftCount: draftCount,
+                embedTable: engine.embedTable,
+                head: engine.head,
+                dflash: dflash
+            ) { enc in
+                try dflash.encodePropose(
+                    enc, slot: dSlot, cacheOffset: session.dflashCacheOffset,
                     pendingToken: token, draftCount: draftCount,
-                    draftVocab: resolveDraftVocab(fullVocab: engine.vocab),
-                    targetVocab: engine.vocab,
+                    draftVocab: draftVocab, targetVocab: engine.vocab,
                     headStorage: engine.dflashHeadStorage,
                     encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                         try encodeHeadLogits(enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
@@ -203,26 +226,60 @@ public enum FNGPUDFlash {
                         try dflash.encodeStageProp(enc, embedTable: engine.embedTable, propX: propX32,
                                                    anchorToken: anchorToken, maskToken: maskToken, rows: rows)
                     },
-                    stochastic: draftStream.map { (Float(max(session.sampler.config.temperature, 1e-6)), $0) },
-                    preContextUpdate: proposePreCtx,
-                    completed: { cb in draftGPUMs = max(0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0) })
-                drafts = proposed.drafts; proposals = proposed.proposals
-            } catch { draftStream?.cancelActiveRound(); throw error }
+                    preContextUpdate: proposePreCtx
+                )
+            }
+            drafts = dflash.readGreedyDraftTokens(count: draftCount, scoreVocab: scoreVocab)
+            session.history.append(Int64(token)); drafts.forEach { session.history.append(Int64($0)) }
+            if engine.residentKVHistory.count == prevCount {
+                engine.residentKVHistory.append(Int64(token)); drafts.forEach { engine.residentKVHistory.append(Int64($0)) }
+            }
+            engine.highWaterPos = max(engine.highWaterPos, session.history.count)
+        } else {
+            if runNeuralPropose {
+                let draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
+                let draftStream: QWMTPRandomStream? = try stream.map { s in
+                    let ds = QWMTPRandomStream(seed: s.seed, drawIndex: try s.reserveDraws(UInt64(draftCount + 1) * UInt64(engine.vocab)))
+                    try ds.beginGumbelRound(drafts: draftCount, vocabulary: engine.vocab, maxDrafts: dflashCap)
+                    return ds
+                }
+                let proposePreCtx = pendingPreCtx
+                pendingPreCtx = nil
+                do {
+                    let proposed = try dflash.propose(
+                        hal: engine.ctx.hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
+                        pendingToken: token, draftCount: draftCount,
+                        draftVocab: resolveDraftVocab(fullVocab: engine.vocab),
+                        targetVocab: engine.vocab,
+                        headStorage: engine.dflashHeadStorage,
+                        encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
+                            try encodeHeadLogits(enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
+                                                 xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+                        },
+                        encodeAnchorMaskEmbed: { enc, propX32, anchorToken, maskToken, rows in
+                            try dflash.encodeStageProp(enc, embedTable: engine.embedTable, propX: propX32,
+                                                       anchorToken: anchorToken, maskToken: maskToken, rows: rows)
+                        },
+                        stochastic: draftStream.map { (Float(max(session.sampler.config.temperature, 1e-6)), $0) },
+                        preContextUpdate: proposePreCtx,
+                        completed: { cb in draftGPUMs = max(0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0) })
+                    drafts = proposed.drafts; proposals = proposed.proposals
+                } catch { draftStream?.cancelActiveRound(); throw error }
+            }
+            let activeRows = 1 + drafts.count
+            session.history.append(Int64(token)); drafts.forEach { session.history.append(Int64($0)) }
+            if engine.residentKVHistory.count == prevCount {
+                engine.residentKVHistory.append(Int64(token)); drafts.forEach { engine.residentKVHistory.append(Int64($0)) }
+            }
+            engine.highWaterPos = max(engine.highWaterPos, session.history.count)
+            _ = try vStack.forwardRows(
+                history: session.history, embedTable: engine.embedTable, head: engine.head,
+                readStream: false, verifyAllRows: true, mtp: nil, activeRows: activeRows,
+                relaxedMargin: margin, relaxedRows: margin > 0 ? activeRows : 0,
+                relaxedMinProb: session.relaxedMinProb, dflash: dflash, preContextUpdate: pendingPreCtx,
+                skipGreedyLogits: skipLogits)
         }
         let dCount = drafts.count, activeRows = 1 + dCount
-        let prevBefore = prevCount > 0 ? Int(session.history[prevCount - 1]) : nil
-        session.history.append(Int64(token)); drafts.forEach { session.history.append(Int64($0)) }
-        if engine.residentKVHistory.count == prevCount {
-            engine.residentKVHistory.append(Int64(token)); drafts.forEach { engine.residentKVHistory.append(Int64($0)) }
-        }
-        engine.highWaterPos = max(engine.highWaterPos, session.history.count)
-
-        let margin: Float = (usedPLD || !isGreedy || !isUnconstrained) ? 0 : session.relaxedMargin
-        _ = try vStack.forwardRows(
-            history: session.history, embedTable: engine.embedTable, head: engine.head,
-            readStream: false, verifyAllRows: true, mtp: nil, activeRows: activeRows,
-            relaxedMargin: margin, relaxedRows: margin > 0 ? activeRows : 0,
-            relaxedMinProb: session.relaxedMinProb, dflash: dflash, preContextUpdate: pendingPreCtx)
         session.specProposals += dCount
         let (tok0, accepted, keptDraftRows) = try resolveVerifiedTokens(
             engine, session: &session, drafts: drafts, proposals: proposals, stream: stream,

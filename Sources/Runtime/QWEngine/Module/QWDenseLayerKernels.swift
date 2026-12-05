@@ -375,10 +375,8 @@ class DenseLayerKernel: @unchecked Sendable {
                 enc = driver.activeEnc ?? context.enc
             }
         }
-        if let dflashDrafter = driver.dflashDrafter, let cap = context.dflashCapture {
-            let captureIdx = dflashDrafter.usesVirtualLayerCapture ? l : p
-            guard captureIdx < dflashDrafter.targetLayerSlotMap.count else { return }
-            let slot = dflashDrafter.targetLayerSlotMap[captureIdx]
+        if let cap = context.tapCapture {
+            let slot = cap.sink.slot(forVirtualLayer: l, physicalLayer: p)
             if slot >= 0 {
                 if let _ = lw.mhc, let mhcCfg = geometry.mhcConfig,
                    let mhcStream = psc.mhcStream, let mhcControls = psc.mhcControls {
@@ -386,14 +384,14 @@ class DenseLayerKernel: @unchecked Sendable {
                     let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
                     let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
                     let activeDn16 = driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
-                    dflashDrafter.encodeCaptureHCTargetHidden(
-                        enc, base: mhcStream, srcRowOffset: cap.localStart, dstRowOffset: 0,
-                        rows: cap.captureRows, slot: slot, hc: mhcCfg.streams,
+                    cap.sink.encodeCaptureHCTargetHidden(
+                        enc, base: mhcStream, srcRowOffset: cap.slice.localStart, dstRowOffset: 0,
+                        rows: cap.slice.captureRows, slot: slot, hc: mhcCfg.streams,
                         deferredInject: deferPostFFN ? (src: activeDn16, inj: mhcControls, isMHC: true) : nil)
                 } else {
-                    dflashDrafter.encodeCaptureTargetHidden(
-                        enc, source: psc.x, srcRowOffset: cap.localStart, dstRowOffset: 0,
-                        rows: cap.captureRows, slot: slot)
+                    cap.sink.encodeCaptureTargetHidden(
+                        enc, source: psc.x, srcRowOffset: cap.slice.localStart, dstRowOffset: 0,
+                        rows: cap.slice.captureRows, slot: slot)
                 }
             }
         }

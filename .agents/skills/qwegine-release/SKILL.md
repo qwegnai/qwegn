@@ -32,10 +32,11 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
      ```bash
      gh run watch <run-id> --repo qwegnai/qwegn --exit-status
      ```
+   - Confirm `gh release view vX.Y.Z --repo qwegnai/qwegn --json assets` `updatedAt` timestamps are strictly after local `publish_release.sh` completion before downloading (avoiding pre-`--clobber` local assets).
    - Because `release.yml` overwrites assets with `--clobber`, download `qwegn-vX.Y.Z-macos-arm64.tar.gz`, `Qwegn-X.Y.Z-macos-arm64.pkg`, and `SHA256SUMS.txt` into `/tmp/relcheck` after `release.yml` completes and verify:
      1. `shasum -a 256 -c SHA256SUMS.txt` passes.
-     2. `xcrun -sdk macosx metal-readobj --headers` confirms `PlatformMajor: 26`, `PlatformMinor: 2`+ on `kernel.metallib`, `kernel_std.metallib`, and `Qwegn.app/Contents/Resources/kernel.metallib`, matching GitHub's `metalfe-` string.
-     3. `pkgutil --expand-full` (`find pkg_expanded -name "kernel*.metallib"`) matches `.tar.gz` SHA-256 byte-for-byte.
+     2. `xcrun -sdk macosx metal-readobj --headers` confirms `PlatformMajor: 26`, `PlatformMinor: 2`+ on `kernel.metallib`, `kernel_std.metallib`, and `Qwegn.app/Contents/Resources/kernel.metallib`, AND `PlatformMajor: 15`, `PlatformMinor: 0`+ on `kernel_m3.metallib` and `kernel_m3_std.metallib`, matching GitHub's `metalfe-` string.
+     3. `pkgutil --expand-full` (`find pkg_expanded -name "kernel*.metallib"`) matches all 4 `.tar.gz` metallibs byte-for-byte, and `shvq_tables.bin` + `shvq_sub2_tables.bin` exist under `pkg_expanded/usr/local/share/qwegn/Scripts/quantize/`.
      4. Re-confirm `Qwegn.app` / `qwg serve` is parked (it may auto-relaunch and hold the single-engine PID lock), then verify extracted `qwg --version` == `X.Y.Z`, `qwg inspect`, and a quiet-GPU NAX probe + `serve` smoke via `QW_METALLIB=<extracted>/kernel.metallib`.
 6. **Reply to Linked Issues & Clean Up (Never Delete `out/llmprobe/*.json`):**
    - After `release.yml` and post-`--clobber` checks pass, reply to resolved GitHub issues with concise root-cause + fix details and `https://github.com/qwegnai/qwegn/releases/tag/vX.Y.Z`, with **no** AI-generated disclaimer/banner; leave the issue open for reporter confirmation unless asked to close.

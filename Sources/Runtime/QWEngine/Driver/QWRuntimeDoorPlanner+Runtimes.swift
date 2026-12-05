@@ -1,10 +1,13 @@
 // QWRuntimeDoorPlanner+Runtimes.swift — HyperStream, Inkling2, and Decision PSO prewarm plans.
 import Foundation
 import QWAlloc
+import QWAttn
 import QWCore
 import QWDecision
+import QWGDN
 import QWGEMM
 import QWHAL
+import QWHead
 import QWKV
 import QWMTP
 import QWQuant
@@ -18,6 +21,7 @@ extension QWRuntimeDoorPlanner {
         containerKinds: Set<QWWeightView.ContainerKind>? = nil,
         hasDFlash: Bool,
         hasMTP: Bool,
+        isVariationalMTP: Bool = true,
         hasQSACluster: Bool,
         dflashSpecs: [QWHalPipelineSpec]
     ) -> [QWHalPipelineSpec] {
@@ -28,6 +32,10 @@ extension QWRuntimeDoorPlanner {
 
         for name in QWKernelInventory.hyper_only {
             if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
+            if (halCaps.isMetal4TensorCapable || !halCaps.supportsSimdgroupMMA)
+                && Self.hasKernelPrefix(name, "attn_sparse_gated_mma_") {
+                continue
+            }
             if (Self.hasKernelPrefix(name, "attn_prep_") || Self.hasKernelPrefix(name, "attn_sparse_gated_"))
                 && !name.hasSuffix(kvModeSuffix) && !name.hasSuffix("_combine") && !name.hasSuffix("_f32") {
                 continue
@@ -38,6 +46,11 @@ extension QWRuntimeDoorPlanner {
             if name.contains("aq4_g64") && !hasAQ4G64 { continue }
             if name.contains("aq8_g32") && !hasAQ8G32 { continue }
             specs.append(QWHalPipelineSpec(name: name))
+            if Self.hasKernelPrefix(name, "hc_up_mix_h32_aq") || Self.hasKernelPrefix(name, "hc_norm_down_inject_aq") {
+                specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 2))
+                specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 4))
+            }
         }
 
         for name in [
@@ -49,7 +62,7 @@ extension QWRuntimeDoorPlanner {
             "qwg_gdn_conv", "qwg_gdn_conv_headnorm_t1", "qwg_gdn_conv_headnorm_rows",
             "qwg_gdn_conv_headnorm", "qwg_gdn_conv_rotate",
             "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4", "qwg_gdn_recurrent_rows", "qwg_gdn_recurrent_rows_k4", "qwg_gdn_rollback_rows",
-            "qwg_head_argmax_fin", "qwg_head_argmax_fin_variational", "qwg_mtp_argmax_target_checked", "qwg_verify_copy",
+            "qwg_head_argmax_fin", "qwg_mtp_argmax_target_checked", "qwg_verify_copy",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc", "qwg_spec_stats",
             "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve",
             "qwg_gemm_q4g_f32_bm", "qwg_gemm_q4g_f32_bm32", "qwg_gemm_q4g_nax_f32", "qwg_gemm_q4g_sg_f32",
@@ -67,6 +80,12 @@ extension QWRuntimeDoorPlanner {
                 || name == "qwg_gemv_q4g_f32_v4" || name == "qwg_gemv_q4g_f32_v4_am" {
                 specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
             }
+            if name == "qwg_gemv_q4g_f32_v4" {
+                specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 2))
+                specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 4))
+            } else if name == "qwg_gemv_q4g_f32_v4_am" {
+                specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 4))
+            }
         }
         let swigluClamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
         for clamp in swigluClamps {
@@ -81,18 +100,27 @@ extension QWRuntimeDoorPlanner {
         }
         if hasMTP {
             specs.append(QWHalPipelineSpec(name: "qwg_gdn_replay_state"))
+            if isVariationalMTP {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_fin_variational"))
+            }
         }
         if !containers.isEmpty {
-            appendQuantContainerSpecs(
-                into: &specs,
+            specs.append(contentsOf: QWGemm.requiredQuantContainerSpecs(
                 halCaps: halCaps,
                 containers: containers,
-                headKind: nil,
                 hasGDN: true,
                 hasMoE: true,
                 hasHyperConnections: true,
                 swigluClamps: swigluClamps
-            )
+            ))
+            for kind in containers where !kind.isIncumbentContainer {
+                let b = kind.bits; let g = kind.groupSize; let shvq = kind.isSHVQ
+                if let name = QWGemmAQ.f32V4ArgmaxKernelName(bits: b, group: g, isSHVQ: shvq) {
+                    specs.append(QWHalPipelineSpec(name: name))
+                    specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                    specs.append(QWHalPipelineSpec(name: name, aqRowBucket: 4))
+                }
+            }
         }
         if hasDFlash { specs.append(contentsOf: dflashSpecs) }
         return dedupSpecs(specs)
@@ -123,79 +151,50 @@ extension QWRuntimeDoorPlanner {
             if Self.hasKernelPrefix(name, "ink2_dspark_") && !hasDSpark { continue }
             specs.append(QWHalPipelineSpec(name: name))
         }
-        let modeSuffix = kvMode.rawSuffix
-        let kvSuffix = "_\(modeSuffix)"
+        specs.append(contentsOf: QWAttnSinkRel.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
         let useNAX = halCaps.isMetal4TensorCapable
         for name in [
-            "qwg_attn_decode_sink_rel_combine",
-            "qwg_attn_decode_sink_rel_gqa_f16", "qwg_attn_decode_sink_rel_gqa_q8", "qwg_attn_decode_sink_rel_gqa_q4",
-            "qwg_attn_decode_sink_rel_gqa_batch_f16", "qwg_attn_decode_sink_rel_gqa_batch_q8", "qwg_attn_decode_sink_rel_gqa_batch_q4",
-            "qwg_attn_decode_sink_rel_gqa_batch4_f16", "qwg_attn_decode_sink_rel_gqa_batch4_q8", "qwg_attn_decode_sink_rel_gqa_batch4_q4",
-            "qwg_attn_decode_sink_rel_gqa_batch8_f16", "qwg_attn_decode_sink_rel_gqa_batch8_q8", "qwg_attn_decode_sink_rel_gqa_batch8_q4",
-            "qwg_attn_decode_sink_rel_sparse_gqa_f16", "qwg_attn_decode_sink_rel_sparse_gqa_q8", "qwg_attn_decode_sink_rel_sparse_gqa_q4",
             "qwg_bf16_to_f16", "qwg_cast_f16_to_f32", "qwg_cast_f32_to_f16", "qwg_fwht32_f16",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc", "qwg_spec_stats",
             "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve", "qwg_verify_copy",
             "qwg_head_argmax_fin", "qwg_multimax_f32", "qwg_head_softcap_f32",
             "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_mtp_argmax_target_checked",
-            "qwg_head_argmax_batched_fin", "qwg_head_argmax_batched_fin_softcap",
-            "qwg_rmsnorm", "qwg_silu_mul_f16", "qwg_add_bias_f16",
-            "qwg_moe_router_bf16_f32",
-        ] {
-            if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
-            if Self.hasKernelPrefix(name, "attn_decode_sink_rel_") && name != "qwg_attn_decode_sink_rel_combine"
-                && !name.hasSuffix(kvSuffix) {
-                continue
-            }
-            specs.append(QWHalPipelineSpec(name: name))
-        }
-        if halCaps.supportsSimdgroupMMA || useNAX {
-            specs.append(QWHalPipelineSpec(name: "qwg_attn_prefill_sink_rel_\(useNAX ? "nax" : "mma")_\(modeSuffix)"))
-            specs.append(QWHalPipelineSpec(name: "qwg_attn_prefill_sink_rel_sparse_\(useNAX ? "nax" : "mma")_\(modeSuffix)"))
-        }
-        for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)")) }
-        specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m16"))
-        for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m\(m)")) }
-        specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m16"))
-        for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m\(m)")) }
-        specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16"))
-        for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_m\(m)")) }
-
-        for name in [
+            "qwg_rmsnorm", "qwg_silu_mul_f16", "qwg_add_bias_f16", "qwg_moe_router_bf16_f32",
             "qwg_moe_group_build_buckets_f32", "qwg_moe_build_active_buckets",
-            "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
-            "qwg_moe_compact_nvfp4_down", "qwg_moe_compact_nvfp4_down_t1",
-            "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
-            "qwg_moe_compact_mxfp8_down", "qwg_moe_compact_mxfp8_down_t1",
             "qwg_swiglu_softcap_f16", "qwg_moe_down_reduce_combine_bf16",
-            "qwg_moe_gather_x", "qwg_moe_down_reduce_combine_f32", "qwg_moe_down_reduce_combine_f32_nofma",
-            "qwg_moe_group_pairs_f32",
+            "qwg_moe_gather_x", "qwg_moe_down_reduce_combine_f32",
+            "qwg_moe_down_reduce_combine_f32_nofma", "qwg_moe_group_pairs_f32",
         ] {
             specs.append(QWHalPipelineSpec(name: name))
         }
-        for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_gemv_bf16_rows2_m\(m)")) }
-        for m in 1...4 { specs.append(QWHalPipelineSpec(name: "qwg_gemv_bf16_rows4_m\(m)")) }
-        if halCaps.supportsSimdgroupMMA {
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_nvfp4_g16" : "qwg_moe_sg_gemm_nvfp4_g16"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_nvfp4_g16_swiglu" : "qwg_moe_sg_gemm_nvfp4_g16_swiglu"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp8_g32" : "qwg_moe_sg_gemm_mxfp8_g32"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp8_g32_swiglu" : "qwg_moe_sg_gemm_mxfp8_g32_swiglu"))
-        }
+        specs.append(contentsOf: QWHead.requiredBatchedSpecs(
+            kind: .bf16(includeF16Fallback: true),
+            geometry: geometry,
+            includeM16: true
+        ))
+        specs.append(contentsOf: QWGemm.requiredBF16DenseSpecs(halCaps: halCaps))
+        specs.append(contentsOf: QWGemm.requiredFPQuantMoESpecs(halCaps: halCaps))
+
         if isQuantizedQWP {
             for aq4 in [false, true] {
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_dx_bf16_t4", isAQ4: aq4))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_v4", isAQ4: aq4))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_v4_h16", isAQ4: aq4))
+                specs.append(contentsOf: QWHead.requiredBatchedSpecs(
+                    kind: .q4g(isIncumbent: !aq4, isAQ4: aq4, bits: 4, group: 32, isSHVQ: false),
+                    geometry: geometry,
+                    includeM16: true
+                ))
             }
-            for name in [
-                "qwg_gemv_q4g_f32_v4",
-                "qwg_moe_gateup_q4g_f32_r1", "qwg_moe_gateup_q4g_f32_r1_sc",
-                "qwg_moe_down_shared_combine_q4g_f32",
-            ] {
+            for name in ["qwg_gemv_q4g_f32_v4", "qwg_moe_down_shared_combine_q4g_f32"] {
                 specs.append(QWHalPipelineSpec(name: name))
                 specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+            }
+            specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4", aqRowBucket: 2))
+            specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4", aqRowBucket: 4))
+            for sc in [false, true] {
+                specs.append(QWHalPipelineSpec(name: "qwg_moe_gateup_q4g_f32_r1", hasSoftcap: sc))
+                specs.append(QWHalPipelineSpec(name: "qwg_moe_gateup_q4g_f32_r1", aqSingleRow: true, hasSoftcap: sc))
             }
             if halCaps.supportsSimdgroupMMA {
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
@@ -204,18 +203,18 @@ extension QWRuntimeDoorPlanner {
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm" : "qwg_moe_sg_gemm"))
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_split_f32" : "qwg_moe_sg_split_f32"))
             }
-            for aq4 in [false, true] {
-                for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: aq4)) }
-                specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: aq4))
-                for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: aq4)) }
-                for m in 4...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_rp_m\(m)", isAQ4: aq4)) }
-            }
+            let hasMoESoftcap = geometry.descriptor.inkling2Config.map {
+                $0.mlpGateSoftcap > 0 || $0.mlpUpSoftcap > 0
+            } ?? true
             if let pack {
                 let probed = ActiveQuantProfile.probeContainers(in: pack)
-                appendQuantContainerSpecs(
-                    into: &specs, halCaps: halCaps, containers: probed.containers,
-                    headKind: nil, hasGDN: false, hasMoE: true, swigluClamps: []
-                )
+                specs.append(contentsOf: QWGemm.requiredQuantContainerSpecs(
+                    halCaps: halCaps,
+                    containers: probed.containers,
+                    hasGDN: false,
+                    hasMoE: true,
+                    hasMoESoftcap: hasMoESoftcap
+                ))
                 for kind in probed.containers where kind.isSHVQ {
                     if let name = QWGemmAQ.headArgmaxKernelName(bits: kind.bits, group: kind.groupSize, isSHVQ: true) {
                         specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
@@ -224,13 +223,9 @@ extension QWRuntimeDoorPlanner {
             } else {
                 for g in [32, 64] {
                     let k: QWWeightView.ContainerKind = .nativeAffine(bits: 4, group: g)
-                    if let gu = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: false) {
-                        specs.append(QWHalPipelineSpec(name: gu))
-                        specs.append(QWHalPipelineSpec(name: gu, aqSingleRow: true))
-                    }
-                    if let guSc = QWGemm.compactGateUpKernelName(for: k, hasSoftcap: true) {
-                        specs.append(QWHalPipelineSpec(name: guSc))
-                        specs.append(QWHalPipelineSpec(name: guSc, aqSingleRow: true))
+                    if let gu = QWGemm.compactGateUpKernelName(for: k) {
+                        specs.append(QWHalPipelineSpec(name: gu, hasSoftcap: hasMoESoftcap))
+                        specs.append(QWHalPipelineSpec(name: gu, aqSingleRow: true, hasSoftcap: hasMoESoftcap))
                     }
                     if let dn = QWGemm.compactDownKernelName(for: k) {
                         specs.append(QWHalPipelineSpec(name: dn))
@@ -239,13 +234,8 @@ extension QWRuntimeDoorPlanner {
                 }
             }
         }
-        if hasLSA {
-            for name in QWKernelInventory.dense where Self.hasKernelPrefix(name, "lsa_") || Self.hasKernelPrefix(name, "emeans_") {
-                specs.append(QWHalPipelineSpec(name: name))
-            }
-        }
+        if hasLSA { specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs()) }
         if hasDFlash { specs.append(contentsOf: dflashSpecs) }
-        _ = geometry
         return dedupSpecs(specs)
     }
 
@@ -277,36 +267,24 @@ extension QWRuntimeDoorPlanner {
         } else if activationKind == .gelu {
             specs.append(QWHalPipelineSpec(name: "qwg_vis_gelu_erf_f16"))
         }
-        if hasShortConv {
-            specs.append(QWHalPipelineSpec(name: "qwg_shortconv_causal_f16"))
-            specs.append(QWHalPipelineSpec(name: "qwg_shortconv_centered_f16"))
-            specs.append(QWHalPipelineSpec(name: "qwg_shortconv_gated_causal_f16"))
-        }
-        if hasAttn {
-            specs.append(QWHalPipelineSpec(name: "qwg_attn_topology_prefill_f16"))
-            specs.append(QWHalPipelineSpec(name: "qwg_attn_headwise_sigmoid_gate_f16"))
-            if halCaps.isMetal4TensorCapable {
-                specs.append(QWHalPipelineSpec(name: "qwg_attn_topology_prefill_nax_d64"))
-                specs.append(QWHalPipelineSpec(name: "qwg_attn_topology_prefill_nax_d128"))
-            }
-        }
+        if hasShortConv { specs.append(contentsOf: QWShortConv.requiredPipelineSpecs()) }
+        if hasAttn { specs.append(contentsOf: QWDecisionTopologyAttn.requiredPipelineSpecs(halCaps: halCaps)) }
         let useNAX = halCaps.isMetal4TensorCapable
         if halCaps.supportsSimdgroupMMA {
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64"))
             specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
             specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu"))
             specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_nax_f32" : "qwg_gemm_q4g_sg_f32"))
         }
-        for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_gemv_bf16_rows2_m\(m)")) }
-        for m in 1...4 { specs.append(QWHalPipelineSpec(name: "qwg_gemv_bf16_rows4_m\(m)")) }
+        specs.append(contentsOf: QWGemm.requiredBF16DenseSpecs(halCaps: halCaps))
         specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_dx_h16_t4", isAQ4: !isRotated))
         specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_silu_pair_dx_h16", isAQ4: !isRotated))
         if !containerKinds.isEmpty {
-            appendQuantContainerSpecs(
-                into: &specs, halCaps: halCaps, containers: containerKinds,
-                headKind: nil, hasGDN: false, hasMoE: false, swigluClamps: []
-            )
+            specs.append(contentsOf: QWGemm.requiredQuantContainerSpecs(
+                halCaps: halCaps,
+                containers: containerKinds,
+                hasGDN: false,
+                hasMoE: false
+            ))
             specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_v4", isAQ4: !isRotated))
         }
         return dedupSpecs(specs)

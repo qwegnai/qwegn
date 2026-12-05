@@ -42,6 +42,7 @@ public extension QWHal {
         let capStr = QWHalSimulation.maxThreadsPerThreadgroup.map(String.init)
             ?? QWHalSimulation.envMaxThreadsPerThreadgroup.map(String.init)
             ?? "none"
+        let archStr = caps.architectureName.isEmpty ? "unknown" : caps.architectureName
         return "[qwg-pso] device=\"\(caps.name)\" family=\(caps.gpuFamilyLabel) "
             + "metal4=\(caps.supportsMetal4Library ? 1 : 0) "
             + "nax=\(caps.isMetal4TensorCapable ? 1 : 0) "
@@ -49,7 +50,9 @@ public extension QWHal {
             + "simulated=\(caps.isSimulated ? 1 : 0) "
             + "maxTPTGCap=\(capStr) "
             + "basis=\(weightBasis) "
-            + "metallib=\"\(metallibName)\" path=\"\(metallibPath)\""
+            + "metallib=\"\(metallibName)\" path=\"\(metallibPath)\" "
+            + "arch=\(archStr) regTier=\(caps.registerBudgetTier.rawValue) "
+            + "slcMiB=\(caps.slcBudgetBytes >> 20)"
     }
 
     /// Formats one compiled PSO row as a single diff-friendly line.

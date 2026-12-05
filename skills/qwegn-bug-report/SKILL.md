@@ -29,7 +29,7 @@ Use this skill when evaluating Qwegn (`qwg` / `qwg serve`) on a user's Mac and e
    - Test `--kv-mode f16` (isolates quantized KV cache).
    - Test `--mtp-drafts 0` (isolates speculative decoding).
    - On hybrid/GDN models, compare `--gdn-prefill chunked` vs `--gdn-prefill naive` (isolates prefill vs recurrent decode kernels).
-   - On prompts `> 2564` tokens, test `--lsa-mode off` (isolates sparse attention).
+   - On LSA-equipped dense/hybrid packs with prompts `> 2564` tokens, test `--lsa-mode off` (isolates sparse attention; note `--lsa-mode` is a no-op on HyperStream QSA packs such as `Qwen3.8-Flash-Next` and `Edge0-145B`).
 
 4. **Capture the Compact Diagnostic Bundle (`stderr`):**
    ```bash
@@ -38,6 +38,12 @@ Use this skill when evaluating Qwegn (`qwg` / `qwg serve`) on a user's Mac and e
      2> /tmp/qwg_trace.log
    ```
    - For later steps or specific layers, narrow with `QW_TRACE_ACTIVATIONS_STEPS=<N>` and `QW_TRACE_ACTIVATIONS_LAYERS=<lo-hi>`.
+   - On `IOGPUCommandQueueErrorDomain` or `MTLCommandBufferErrorDomain` runtime faults, capture encoder-level fault attribution without `MTL_DEBUG_LAYER=1` abort overhead using `QW_CMD_BUFFER_DIAG=1`:
+     ```bash
+     QW_CMD_BUFFER_DIAG=1 QW_DUMP_PSOS=1 qwg run <model-pack> \
+       --no-profile --temperature 0 --max-tokens 16 --prompt "What is 2+2?" \
+       2> /tmp/qwg_cmd_diag.log
+     ```
    - On suspected Metal compiler errors, silent GPU drops, or invalid bindings, also capture:
      ```bash
      MTL_DEBUG_LAYER=1 QW_DUMP_PSOS=1 qwg run <model-pack> \
@@ -67,3 +73,4 @@ Use this skill when evaluating Qwegn (`qwg` / `qwg serve`) on a user's Mac and e
 | `gh issue create` returns authentication or permission error | Run `gh auth status` to verify login, or hand the sanitized Markdown body directly to the user to paste in the browser. |
 | Issue only reproduces under `qwg serve` (not `qwg run`) | Start `QW_DUMP_PSOS=1 QW_TRACE_ACTIVATIONS=1 qwg serve <pack> --no-profile`, send one `temperature: 0` request via `curl`, and attach server `stderr`. |
 | `MTL_DEBUG_LAYER=1` aborts before trace lines flush | Capture the Metal validation error message verbatim alongside `QW_DUMP_PSOS=1` output and include both in the report. |
+| `IOGPUCommandQueueErrorDomain` / `MTLCommandBufferErrorDomain` fails with opaque GPU code | Re-run with `QW_CMD_BUFFER_DIAG=1 QW_DUMP_PSOS=1` to enable `.encoderExecutionStatus` and pinpoint the exact failing Metal encoder. |

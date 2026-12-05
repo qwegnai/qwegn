@@ -309,18 +309,14 @@ extension QWEngineDriver {
             + onDisk.pleBytes
 
         let alignedCap = QWCapacityPlan.steppedCapacity(clampedContext)
-        let gdnStatePerSlot = gdnCount * (descriptor.gdnVHeads * descriptor.gdnHeadDim * descriptor.gdnHeadDim * 4 * 8
-            + max(0, descriptor.gdnConvKernel - 1) * descriptor.gdnQKVChannels * 2 * 8)
-        let pleHistoryPerSlot = max(0, descriptor.pleLayerIds?.count ?? 0) * descriptor.hidden * 2 * 8
+        let hasNativeMTP = !isDFlash && descriptor.mtpLayers > 0
+        let fixedScratch = QWHyperStreamRuntime.fixedRuntimeScratchBytes(
+            descriptor: descriptor, hasMTP: hasNativeMTP, hasDFlash: isDFlash,
+            dflashScratchBytes: dflashDelta.dflashScratchBytes, capacity: alignedCap)
         let prefillScratch = QWHyperStreamRuntime.prefillActivationBytes(
-            maxRows: min(max(256, prefillChunkSize), 1024), capacity: alignedCap)
-        let decodeScratch = max(32 << 20, descriptor.vocab * 4 * 8 + hcCount * descriptor.hidden * 4 * 64
-            + max(moeInter, denseInter) * 4 * 32)
+            descriptor: descriptor, maxRows: min(max(256, prefillChunkSize), 1024), capacity: alignedCap)
         let lsaClusterBytes = idxDim > 0 ? (qsaLayers * max(1, (alignedCap + 2047) / 2048) * 64 * idxDim * 2) : 0
-        let hyperStreamBatchSlots = 4
-        let scratchBytes = hyperStreamBatchSlots * (gdnStatePerSlot + pleHistoryPerSlot)
-            + prefillScratch + decodeScratch + lsaClusterBytes
-            + (isDFlash ? max(0, dflashDelta.dflashScratchBytes - (112 << 20)) : 0)
+        let scratchBytes = fixedScratch + prefillScratch + lsaClusterBytes
 
         let fixedBytes = weightsBytes + scratchBytes
         let reserveGiB = tuning.osReserveGiB ?? (Double(QWCapacityBudget.defaultOSReserveBytes(

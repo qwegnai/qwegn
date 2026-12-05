@@ -423,7 +423,9 @@ enum QWDecisionWeightLoader {
                 }
                 return .bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: 0, bytes: totalBytes), n: 2 * nEach, k: k))
             }
-            guard let k1 = containerKind(from: e1), let k3 = containerKind(from: e3), k1 == k3, b1 == b3 else { return nil }
+            guard let k1 = QWCheckpointTensorLoader.containerKind(from: e1),
+                  let k3 = QWCheckpointTensorLoader.containerKind(from: e3),
+                  k1 == k3, b1 == b3 else { return nil }
             let totalBytes = b1 + b3
             let buf = try allocSharedBuffer(bytes: totalBytes, hal: hal, buffers: &buffers)
             let dst = buf.contents()
@@ -443,7 +445,7 @@ enum QWDecisionWeightLoader {
         if case .qwp(let pack) = source {
             let e = try pack.entry(name)
             if let layout = PlaneLayout.resolve(e), layout == .hq4,
-               let kind = containerKind(from: e),
+               let kind = QWCheckpointTensorLoader.containerKind(from: e),
                let off = layout.offset(e), let bytes = layout.byteCount(e) {
                 let buf = try allocSharedBuffer(bytes: bytes, hal: hal, buffers: &buffers)
                 let dst = buf.contents()
@@ -527,14 +529,6 @@ enum QWDecisionWeightLoader {
             }
         }
         return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: QWTensorShape([count], .f16))
-    }
-
-    private static func containerKind(from e: QWQTensorEntry) -> QWWeightView.ContainerKind? {
-        guard PlaneLayout.resolve(e) == .hq4 else { return nil }
-        let rotated = e.hq?.vq != "aq"
-        if e.isSHVQ { return rotated ? .shvq(bits: e.hqBits, group: e.hqGroup) : nil }
-        if e.isIncumbentHQ4 { return .incumbentHQ4G32 }
-        return rotated ? .rotatedHQ(bits: e.hqBits, group: e.hqGroup) : .nativeAffine(bits: e.hqBits, group: e.hqGroup)
     }
 
     static func allocSharedBuffer(bytes: Int, hal: QWHal, buffers: inout [any MTLBuffer]) throws -> any MTLBuffer {

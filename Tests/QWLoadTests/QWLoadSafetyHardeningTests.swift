@@ -2,6 +2,7 @@
 import Foundation
 import XCTest
 @testable import QWLoad
+import QWAlloc
 import QWQuant
 import QWCore
 
@@ -192,5 +193,25 @@ final class QWLoadSafetyHardeningTests: XCTestCase {
         XCTAssertThrowsError(try QWCheckpointTensorLoader.span(pack, "planar_hq8")) { error in
             XCTAssertEqual(error as? QWCheckpointLoaderError, .unsupportedLegacyPlanarHQ8("planar_hq8"))
         }
+    }
+
+    func testContainerKindMappingCoversAllFormats() {
+        let inc = QWQTensorEntry(shape: [64, 64], hq4Off: 0, hq: nil)
+        XCTAssertEqual(QWCheckpointTensorLoader.containerKind(from: inc), .incumbentHQ4G32)
+
+        let shvq = QWQTensorEntry(shape: [64, 64], hq4Off: 0, hq: QWHQFormat(bits: 4, group: 32, vq: "shvq1"))
+        XCTAssertEqual(QWCheckpointTensorLoader.containerKind(from: shvq), .shvq(bits: 4, group: 32))
+
+        let rotHQ8 = QWQTensorEntry(shape: [64, 64], hq4Off: 0, hq: QWHQFormat(bits: 8, group: 32))
+        XCTAssertEqual(QWCheckpointTensorLoader.containerKind(from: rotHQ8), .rotatedHQ(bits: 8, group: 32))
+
+        let aq4 = QWQTensorEntry(shape: [64, 64], hq4Off: 0, hq: QWHQFormat(bits: 4, group: 64, vq: "aq"))
+        XCTAssertEqual(QWCheckpointTensorLoader.containerKind(from: aq4), .nativeAffine(bits: 4, group: 64))
+
+        let raw = QWQTensorEntry(shape: [64, 64], rawOff: 0, kind: "bf16")
+        XCTAssertNil(QWCheckpointTensorLoader.containerKind(from: raw))
+
+        let legacyPlanar = QWQTensorEntry(shape: [64, 64], hq8Off: 0, hq8SOff: 128)
+        XCTAssertNil(QWCheckpointTensorLoader.containerKind(from: legacyPlanar))
     }
 }

@@ -87,6 +87,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
 
     let pack: QWQuant.Pack?
     let gpuPLETable: FNGPUPLETable?
+    let pleResidencyNote: String?
     let embedTable: FNGPUEmbedTable
     let decodeStack: FNGPUDecodeStack
     let verifyStack: FNGPUDecodeStack?
@@ -260,10 +261,12 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let packDiskBytes = (useDFlash && rawPackDiskBytes > 0)
             ? max(512 << 20, rawPackDiskBytes - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
             : rawPackDiskBytes
-        let fnFixedScratchEstimate = (1408 << 20) + (836 << 20)
-            + (useDFlash ? max(0, dflashFootprint.dflashScratchBytes - (112 << 20)) : 0)
-        let maxPrefillCapBytes = (resolvedChunk > 1024)
-            ? Self.prefillActivationBytes(maxRows: resolvedChunk, capacity: min(maxTokens, desc.maxPositionEmbeddings)) : 0
+        let hasNativeMTP = !useDFlash && FNGPUMTP.isAvailable(in: loader)
+        let estCap = min(maxTokens, desc.maxPositionEmbeddings)
+        let fnFixedScratchEstimate = Self.fixedRuntimeScratchBytes(
+            descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash,
+            dflashScratchBytes: dflashFootprint.dflashScratchBytes, capacity: estCap)
+        let maxPrefillCapBytes = Self.prefillActivationBytes(descriptor: desc, maxRows: resolvedChunk, capacity: estCap)
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
         let minKVBytes = min(maxTokens, desc.maxPositionEmbeddings) * perTokBytes
         let resolvedPLE = try FNGPUPLETable.resolveBacking(
@@ -273,11 +276,12 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             minKVBytes: minKVBytes, availableBytes: availBytes, osReserveGiB: osReserveGiB)
         let gpuPLE = resolvedPLE.gpuTable
         self.gpuPLETable = gpuPLE
+        self.pleResidencyNote = resolvedPLE.residencyNote
         let plannedWiredBytes = max(fnWeightsEstimate, packDiskBytes) + resolvedPLE.residentBytes
             + fnFixedScratchEstimate + minKVBytes
         let resolvedEvictPrefill = prefillScratchEviction.shouldEvict(wiredEngineBytes: plannedWiredBytes)
         self.evictPrefillScratch = resolvedEvictPrefill
-        let retainedPrefillBytes = (!resolvedEvictPrefill && resolvedChunk > 1024) ? maxPrefillCapBytes : 0
+        let retainedPrefillBytes = !resolvedEvictPrefill ? maxPrefillCapBytes : 0
         let ngramCacheBytes = (desc.pleModuleIndices.isEmpty || resolvedPLE.residentBytes > 0) ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
         let rows = FNNgramCachedRows(backing: resolvedPLE.rows, capacityBytes: ngramCacheBytes)
         let admission = QWResidencyAdmission.planHyperStream(
@@ -316,6 +320,11 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             geometry: modelGeometry, packPath: expanded,
             prefillChunkRows: resolvedChunk, kvStorageMode: resolvedKVMode.rawValue)
         try Self.validateLayerKinds(plan: self.plan)
+        try FNGPULayerStageGraph.validate(
+            descriptor: desc,
+            rotatesActivations: hal.weightBasis.rotatesActivations,
+            supportsNaxPrecast: hal.caps.supportsSimdgroupMMA
+        )
         self.layerKernels = []
         self.hasVisionWeights = desc.capabilities.contains(.vision)
             && desc.visDepth > 0
@@ -349,6 +358,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             pack: self.pack,
             hasDFlash: useDFlash,
             hasMTP: !useDFlash && FNGPUMTP.isAvailable(in: loader),
+            isVariationalMTP: (mtpBackend.flatMap { try? QWMTPBackend.resolve(name: $0) } ?? .variational) == .variational,
             hasQSACluster: useQSAClusterEarly,
             dflashSpecs: preparedDFlash.specs
         )
@@ -375,7 +385,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let weightsArenaBytes = (self.pack != nil)
             ? ((useDFlash ? (hasHiBitDense ? 3328 : 2304) : (hasHiBitDense ? 3584 : 2560)) << 20)
             : (6 << 30)
-        let baseScratchBytes = 1344 << 20
+        let baseScratchBytes = FNGPUScratch.MemoryBudget.arenaBaseScratchBytes(
+            descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash, capacity: kvCap)
         let combinedActBytes = kvCap * perTokBytes + baseScratchBytes
         let maxBuf = Int(hal.device.maxBufferLength)
         let arena: QWArena
@@ -574,8 +585,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             highWaterPos = 2
             wipeSessionState()
         }
-        if !evictPrefillScratch && dynamicMaxPrefillRows > 1024 {
-            let bytes = Self.prefillActivationBytes(maxRows: dynamicMaxPrefillRows, capacity: capacity)
+        if !evictPrefillScratch {
+            let bytes = Self.prefillActivationBytes(descriptor: descriptor, maxRows: dynamicMaxPrefillRows, capacity: capacity)
             if let pre = try? QWArena(hal: hal, weights: 0, activations: bytes, kv: 0, gdnStates: 0, keepAlive: false) {
                 pre.prefault(); prefillArena = pre
             }

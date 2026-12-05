@@ -427,26 +427,16 @@ extension QWEngineDriver {
         hal: QWHal, geometry: QWModelGeometry, layersW: [LayerW],
         headStorage: QWHeadStorage, headAQ4: Bool, hasMLA: Bool
     ) throws {
-        var specs: [QWHalPipelineSpec] = []
-        QWRuntimeDoorPlanner.appendBatchedHeadSpecs(
-            into: &specs,
+        var specs = QWHead.requiredBatchedSpecs(
+            kind: .from(headStorage: headStorage, headAQ4: headAQ4),
             geometry: geometry,
-            headKind: .from(headStorage: headStorage, headAQ4: headAQ4),
             includeM16: false
         )
         guard geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil else {
             try hal.prewarm(specs: specs)
             return
         }
-        for m in 2...8 {
-            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_m\(m)"))
-            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)"))
-            specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)"))
-            if m >= 4 {
-                specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_rp_m\(m)"))
-                specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)"))
-            }
-        }
+        specs.append(contentsOf: QWMTPBatchedMLP.requiredMLPSpecs(includeAQ4: false))
         var mlpAQ4Prewarmed = false
         var seenGemms = Set<String>()
         var seenAqDecode = Set<String>()
@@ -468,15 +458,7 @@ extension QWEngineDriver {
         func addBatchedProj(_ w: QWWeightView) {
             if QWMTPBatchedMLP.usesQ4GMKernel(w) {
                 if w.containerKind != .incumbentHQ4G32 && !mlpAQ4Prewarmed {
-                    for m in 2...8 {
-                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_m\(m)", isAQ4: true))
-                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true))
-                        specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)", isAQ4: true))
-                        if m >= 4 {
-                            specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_rp_m\(m)", isAQ4: true))
-                            specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)", isAQ4: true))
-                        }
-                    }
+                    specs.append(contentsOf: QWMTPBatchedMLP.requiredMLPSpecs(includeAQ4: true).filter(\.isAQ4))
                     mlpAQ4Prewarmed = true
                 }
             } else if let name = QWGemmAQ.decodeKernelName(bits: w.containerKind.bits,
@@ -531,10 +513,7 @@ extension QWEngineDriver {
                     case .incumbentHQ4G32, .rotatedHQ(4, 32), .nativeAffine(4, 32):
                         let isAQ4 = v.containerKind != .incumbentHQ4G32
                         if (isAQ4 && !gdnAQ4Prewarmed) || (!isAQ4 && !gdnHQ4Prewarmed) {
-                            for m in 2...8 {
-                                specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_m\(m)", isAQ4: isAQ4))
-                                if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_rp_m\(m)", isAQ4: isAQ4)) }
-                            }
+                            specs.append(contentsOf: QWMTPBatchedMLP.requiredGDNProjectionSpecs(isAQ4: isAQ4))
                             if isAQ4 { gdnAQ4Prewarmed = true } else { gdnHQ4Prewarmed = true }
                         }
                     case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
@@ -580,10 +559,8 @@ extension QWEngineDriver {
         _ = try hal.pipeline("qwg_gdn_replay_state")
         _ = try hal.pipeline("qwg_verify_copy")
         if mtpDrafts + 1 > 8 {
-            var m16Specs: [QWHalPipelineSpec] = []
-            QWRuntimeDoorPlanner.appendBatchedHeadM16Specs(
-                into: &m16Specs,
-                headKind: .from(headStorage: headStorage, headAQ4: headAQ4)
+            let m16Specs = QWHead.requiredBatchedM16Specs(
+                kind: .from(headStorage: headStorage, headAQ4: headAQ4)
             )
             for spec in m16Specs {
                 _ = try hal.pipeline(spec.name, isAQ4: spec.isAQ4)

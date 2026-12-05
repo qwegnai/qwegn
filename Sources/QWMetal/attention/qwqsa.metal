@@ -94,10 +94,10 @@ kernel void qwg_qsa_scores(device const float* idxQ        [[buffer(0)]],
                            constant uint&      topK        [[buffer(4)]],
                            constant uint&      pos0        [[buffer(5)]],
                            constant uint&      scoreStride [[buffer(6)]],
+                           threadgroup float*  qs          [[threadgroup(0)]],
                            uint2 tg  [[threadgroup_position_in_grid]],
                            uint  tid [[thread_index_in_threadgroup]]) {
     const uint DI = QW_INDEX_HEAD_DIM, NI = QW_INDEX_HEADS;
-    threadgroup float qs[4096];
     const uint s = tg.x;
     const uint t = tg.y;
     if (t >= T) return;
@@ -222,6 +222,79 @@ static inline void qwg_qsa_scan128(threadgroup uint* cnt, threadgroup uint* base
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Shared register-resident 4-pass radix + highest-index tie-break over m <= 4096 elements (mChunks <= 16).
+// Leaves `rankBase` synced for caller to stream surviving slots `s` (bit `s` in returned `selMask`) in ascending order.
+static inline uint qwg_qsa_radix16_select(thread const uint (&myS)[16], uint m, uint mChunks, uint kEff,
+                                          uint tid, uint sg, uint lane,
+                                          threadgroup uint* hist, threadgroup uint* scanSum,
+                                          threadgroup uint* rankCnt, threadgroup uint* rankBase,
+                                          threadgroup uint& greaterAccum, threadgroup uint& chosenBin,
+                                          threadgroup uint& sgTotal) {
+    uint threshU = 0u, mask = 0u;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        const uint shift = 24u - (pass << 3u);
+        hist[tid] = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint b = (s << 8u) + tid;
+            const uint u = myS[s];
+            const bool active = (b < m) && ((u & mask) == threshU);
+            const uint bin = (u >> shift) & 0xFFu;
+            const uint refBin = simd_max(active ? bin : 0u);
+            const uint isRef = (active && bin == refBin) ? 1u : 0u;
+            const uint refCnt = simd_sum(isRef);
+            if (lane == 0u && refCnt != 0u) {
+                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[refBin], refCnt, memory_order_relaxed);
+            }
+            if (active && bin != refBin) {
+                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qwg_qsa_pick_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, kEff, pass == 3u, tid, sg, lane);
+        threshU |= (chosenBin << shift);
+        mask |= (0xFFu << shift);
+    }
+    const uint skipTiesR = sgTotal - kEff;
+    uint tieMask = 0u;
+    if (skipTiesR != 0u) {
+        uint isTieMask = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint b = (s << 8u) + tid;
+            const uint f = (b < m && myS[s] == threshU) ? 1u : 0u;
+            isTieMask |= f << s;
+            const uint c = simd_sum(f);
+            if (lane == 0u) rankCnt[s * 8u + sg] = c;
+        }
+        qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint f = (isTieMask >> s) & 1u;
+            const uint r = rankBase[s * 8u + sg] + simd_prefix_exclusive_sum(f);
+            if (f != 0u && r >= skipTiesR) tieMask |= 1u << s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint selMask = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint b = (s << 8u) + tid;
+        const uint u = myS[s];
+        const uint f = (b < m && (u > threshU || (skipTiesR == 0u ? u == threshU : ((tieMask >> s) & 1u) != 0u))) ? 1u : 0u;
+        selMask |= f << s;
+        const uint c = simd_sum(f);
+        if (lane == 0u) rankCnt[s * 8u + sg] = c;
+    }
+    qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
+    return selMask;
+}
+
 // Stage 2 — qwg_qsa_topk_radix: One TG (256 threads) per query t. Unbounded O(1)-register 4-pass byte radix
 // histogram + ascending compact pass over scores[t, 0..<n] in device memory (L2-resident). Zero MAX_CHUNKS limit.
 // buffers: 0 scores u32 [T,scoreStride] | 1 list i32 [T,512] | 2 T | 3 topK (512) | 4 pos0 | 5 scoreStride
@@ -268,69 +341,9 @@ kernel void qwg_qsa_topk_radix(device const uint* scores      [[buffer(0)]],
             const uint b = (s << 8u) + tid;
             myS[s] = (b < n) ? rowScores[b] : 0u;
         }
-        for (uint pass = 0u; pass < 4u; pass++) {
-            const uint shift = 24u - (pass << 3u);
-            hist[tid] = 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint s = 0u; s < 16u; s++) {
-                if (s >= numChunks) break;
-                const uint b = (s << 8u) + tid;
-                const uint u = myS[s];
-                const bool active = (b < n) && ((u & mask) == threshU);
-                const uint bin = (u >> shift) & 0xFFu;
-                const uint refBin = simd_max(active ? bin : 0u);
-                const uint isRef = (active && bin == refBin) ? 1u : 0u;
-                const uint refCnt = simd_sum(isRef);
-                if (lane == 0u && refCnt != 0u) {
-                    atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[refBin], refCnt, memory_order_relaxed);
-                }
-                if (active && bin != refBin) {
-                    atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[bin], 1u, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qwg_qsa_pick_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, kEff, pass == 3u, tid, sg, lane);
-            threshU |= (chosenBin << shift);
-            mask |= (0xFFu << shift);
-        }
-        // Register-resident compaction: rank flagged elements in chunk-major (ascending index) order with
-        // one scan over the [chunk][simdgroup] counts instead of two barriers per chunk.
-        const uint skipTiesR = sgTotal - kEff;
-        uint tieMask = 0u;
-        if (skipTiesR != 0u) {
-            uint isTieMask = 0u;
-            #pragma unroll
-            for (uint s = 0u; s < 16u; s++) {
-                if (s >= numChunks) break;
-                const uint b = (s << 8u) + tid;
-                const uint f = (b < n && myS[s] == threshU) ? 1u : 0u;
-                isTieMask |= f << s;
-                const uint c = simd_sum(f);
-                if (lane == 0u) rankCnt[s * 8u + sg] = c;
-            }
-            qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
-            #pragma unroll
-            for (uint s = 0u; s < 16u; s++) {
-                if (s >= numChunks) break;
-                const uint f = (isTieMask >> s) & 1u;
-                const uint r = rankBase[s * 8u + sg] + simd_prefix_exclusive_sum(f);
-                if (f != 0u && r >= skipTiesR) tieMask |= 1u << s;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        uint selMask = 0u;
-        #pragma unroll
-        for (uint s = 0u; s < 16u; s++) {
-            if (s >= numChunks) break;
-            const uint b = (s << 8u) + tid;
-            const uint u = myS[s];
-            const uint f = (b < n && (u > threshU || (skipTiesR == 0u ? u == threshU : ((tieMask >> s) & 1u) != 0u))) ? 1u : 0u;
-            selMask |= f << s;
-            const uint c = simd_sum(f);
-            if (lane == 0u) rankCnt[s * 8u + sg] = c;
-        }
-        qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
+        const uint selMask = qwg_qsa_radix16_select(
+            myS, n, numChunks, kEff, tid, sg, lane,
+            hist, scanSum, rankCnt, rankBase, greaterAccum, chosenBin, sgTotal);
         #pragma unroll
         for (uint s = 0u; s < 16u; s++) {
             if (s >= numChunks) break;
@@ -557,5 +570,91 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
                 scores[uint64_t(gt) * scoreStride + gb] = as_type<uint>((myScore[u] * invSqrtD) + 0.0f);
             }
         }
+    }
+}
+
+// Stage 2A — qwg_qsa_topk_part_radix: 8 TGs/query partition scores[t, 0..<n] by index range into local top-K.
+// Requires n > 8 * topK and n <= 32768 so every partition has topK <= m <= 4096 (100% register-resident).
+kernel void qwg_qsa_topk_part_radix(device const uint* scores      [[buffer(0)]],
+                                    device uint*       partScores  [[buffer(1)]],
+                                    device uint*       partIdx     [[buffer(2)]],
+                                    constant uint&     T           [[buffer(3)]],
+                                    constant uint&     topK        [[buffer(4)]],
+                                    constant uint&     pos0        [[buffer(5)]],
+                                    constant uint&     scoreStride [[buffer(6)]],
+                                    uint2 tg  [[threadgroup_position_in_grid]],
+                                    uint  tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint hist[256], scanSum[8], rankCnt[128], rankBase[128];
+    threadgroup uint sgTotal, chosenBin, greaterAccum;
+    const uint p = tg.x, t = tg.y;
+    if (t >= T || p >= 8u) return;
+    const uint n = (t + pos0 + 1u) / 4u;
+    const uint bStart = (p * n) >> 3u, bEnd = ((p + 1u) * n) >> 3u;
+    const uint m = bEnd - bStart;
+    if (m < topK || m > 4096u) return;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint mChunks = (m + 255u) >> 8u;
+    if (tid == 0u) greaterAccum = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uint* rowScores = scores + (size_t)t * scoreStride;
+    uint myS[16];
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint b = (s << 8u) + tid;
+        myS[s] = (b < m) ? rowScores[bStart + b] : 0u;
+    }
+    const uint selMask = qwg_qsa_radix16_select(
+        myS, m, mChunks, topK, tid, sg, lane,
+        hist, scanSum, rankCnt, rankBase, greaterAccum, chosenBin, sgTotal);
+    const size_t partBase = ((size_t)t * 8u + p) * topK;
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint f = (selMask >> s) & 1u;
+        const uint r = rankBase[s * 8u + sg] + simd_prefix_exclusive_sum(f);
+        if (f != 0u) {
+            const uint localB = (s << 8u) + tid;
+            partScores[partBase + r] = myS[s];
+            partIdx[partBase + r] = bStart + localB;
+        }
+    }
+}
+
+// Stage 2B — qwg_qsa_topk_merge_radix: Merges 8 * topK (4096) partition survivors/query preserving origIdx order.
+kernel void qwg_qsa_topk_merge_radix(device const uint* partScores [[buffer(0)]],
+                                     device const uint* partIdx    [[buffer(1)]],
+                                     device int*        list       [[buffer(2)]],
+                                     constant uint&     T          [[buffer(3)]],
+                                     constant uint&     topK       [[buffer(4)]],
+                                     uint t   [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint hist[256], scanSum[8], rankCnt[128], rankBase[128];
+    threadgroup uint sgTotal, chosenBin, greaterAccum;
+    if (t >= T) return;
+    const uint m = 8u * topK;
+    if (m > 4096u) return;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint mChunks = (m + 255u) >> 8u;
+    if (tid == 0u) greaterAccum = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const size_t inBase = (size_t)t * m;
+    uint myS[16];
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint b = (s << 8u) + tid;
+        myS[s] = (b < m) ? partScores[inBase + b] : 0u;
+    }
+    const uint selMask = qwg_qsa_radix16_select(
+        myS, m, mChunks, topK, tid, sg, lane,
+        hist, scanSum, rankCnt, rankBase, greaterAccum, chosenBin, sgTotal);
+    const size_t outBase = (size_t)t * topK;
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint f = (selMask >> s) & 1u;
+        const uint r = rankBase[s * 8u + sg] + simd_prefix_exclusive_sum(f);
+        if (f != 0u) list[outBase + r] = int(partIdx[inBase + (s << 8u) + tid]);
     }
 }

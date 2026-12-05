@@ -12,7 +12,10 @@ extension QWHal {
         fcHeadRotated: Bool? = nil,
         gdnNormSigmoid: Bool? = nil,
         gdnGateScale: Float? = nil,
-        aqSingleRow: Bool = false
+        aqSingleRow: Bool = false,
+        aqRowBucket: UInt8 = 0,
+        lowGPR: Bool = false,
+        hasSoftcap: Bool = false
     ) -> MTLFunctionConstantValues {
         let fc = MTLFunctionConstantValues()
         func setU32(_ v: Int, at idx: Int) {
@@ -111,6 +114,11 @@ extension QWHal {
         fc.setConstantValue(&singleRow, type: .bool, index: 238)
         setU32(geometry.indexerHeads > 0 ? geometry.indexerHeads : 4, at: 239)
         setU32(geometry.indexerHeadDim > 0 ? geometry.indexerHeadDim : 128, at: 240)
+        var lowGprVal = lowGPR
+        fc.setConstantValue(&lowGprVal, type: .bool, index: 241)
+        var softcapVal = hasSoftcap
+        fc.setConstantValue(&softcapVal, type: .bool, index: 242)
+        setU32(Int(aqRowBucket), at: 243)
         return fc
     }
 

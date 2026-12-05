@@ -110,6 +110,24 @@ public enum QWQSAKVStorageMode: String, Sendable {
         }
     }
 
+    public var sparseGatedMMAKernelName: String {
+        switch self {
+        case .f32: return "qwg_attn_sparse_gated_mma_f32"
+        case .f16: return "qwg_attn_sparse_gated_mma_f16"
+        case .q8:  return "qwg_attn_sparse_gated_mma_q8"
+        case .q4:  return "qwg_attn_sparse_gated_mma_q4"
+        }
+    }
+
+    public var sparseGatedMMASplitKernelName: String {
+        switch self {
+        case .f32: return "qwg_attn_sparse_gated_mma_split_f32"
+        case .f16: return "qwg_attn_sparse_gated_mma_split_f16"
+        case .q8:  return "qwg_attn_sparse_gated_mma_split_q8"
+        case .q4:  return "qwg_attn_sparse_gated_mma_split_q4"
+        }
+    }
+
     public static let sparseGatedNAXCombineKernelName = "qwg_attn_sparse_gated_nax_combine"
 
     /// Bytes per token across 12 trunk + 1 MTP QSA layers (K + V + meta + indexK + pooled/4) plus shared RoPE.
@@ -192,6 +210,8 @@ public final class QWQSACacheState: @unchecked Sendable {
     public let idxQ: QWTensorValue
     public let list: QWTensorValue
     public let qsaScores: QWTensorValue
+    public let qsaTopKPartScores: QWTensorValue
+    public let qsaTopKPartIdx: QWTensorValue
     public let attnOut: QWTensorValue
     public let splitPartO: QWTensorValue
     public let splitPartML: QWTensorValue
@@ -279,6 +299,8 @@ public final class QWQSACacheState: @unchecked Sendable {
         } else {
             qsaScores = try act.allocate(QWTensorShape([max(1, blocks)], .i32))
         }
+        qsaTopKPartScores = try act.allocate(QWTensorShape([4096], .i32))
+        qsaTopKPartIdx = try act.allocate(QWTensorShape([4096], .i32))
         attnOut = try f32(a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([1, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([1, a.heads, maxSplits, 2], .f32))
@@ -316,8 +338,10 @@ public final class QWQSACacheState: @unchecked Sendable {
         } else {
             qsaScores = try act.allocate(QWTensorShape([max(1, rows * blocks)], .i32))
         }
-        attnOut = try f32(rows * a.heads * a.headDim)
         let splitRows = min(rows, 8)
+        qsaTopKPartScores = try act.allocate(QWTensorShape([splitRows * 4096], .i32))
+        qsaTopKPartIdx = try act.allocate(QWTensorShape([splitRows * 4096], .i32))
+        attnOut = try f32(rows * a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, 2], .f32))
     }

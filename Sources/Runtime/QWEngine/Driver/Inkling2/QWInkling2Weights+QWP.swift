@@ -8,21 +8,6 @@ import QWHead
 import QWLoad
 import QWQuant
 
-private extension QWQTensorEntry {
-    var qwpContainerKind: QWWeightView.ContainerKind? {
-        guard PlaneLayout.resolve(self) == .hq4 else { return nil }
-        let rotated = hq?.vq != "aq"
-        if isSHVQ {
-            guard rotated else { return nil }
-            return .shvq(bits: hqBits, group: hqGroup)
-        }
-        if isIncumbentHQ4 {
-            return .incumbentHQ4G32
-        }
-        return rotated ? .rotatedHQ(bits: hqBits, group: hqGroup) : .nativeAffine(bits: hqBits, group: hqGroup)
-    }
-}
-
 private extension QWSubAllocator {
     func copyQWP(_ name: String, from pack: QWQuant.Pack) throws -> (slice: Ink2Slice, entry: QWQTensorEntry) {
         let entry = try pack.entry(name)
@@ -44,7 +29,7 @@ private extension QWSubAllocator {
     }
 
     func makeWeightView(slice: Ink2Slice, n: Int, k: Int, entry: QWQTensorEntry, name: String) throws -> QWWeightView {
-        guard let kind = entry.qwpContainerKind else {
+        guard let kind = QWCheckpointTensorLoader.containerKind(from: entry) else {
             throw QWInkling2Error.badState("unsupported QWP1 container for \(name)")
         }
         guard (slice.length % 2) == 0 else {
@@ -221,11 +206,10 @@ private func buildQWPAttnProj(
     let entries = try specs.map { try pack.entry($0.name) }
     let qgrsAllRawBF16 = entries[0..<4].allSatisfy { $0.rawOff != nil && $0.kind != "f32" } && ((hidden * 2) % 16) == 0
     let kvAllRawBF16 = entries[4..<6].allSatisfy { $0.rawOff != nil && $0.kind != "f32" }
-    let qgrsKinds = entries[0..<4].compactMap { $0.qwpContainerKind }
+    let qgrsKinds = entries[0..<4].compactMap(QWCheckpointTensorLoader.containerKind(from:))
     let qgrsSameQuant = qgrsKinds.count == 4 && qgrsKinds.allSatisfy { $0 == qgrsKinds[0] }
-    let kvSameQuant = entries[4].qwpContainerKind != nil
-        && entries[4].qwpContainerKind == entries[0].qwpContainerKind
-        && entries[5].qwpContainerKind == entries[0].qwpContainerKind
+    let kvKinds = entries[4..<6].compactMap(QWCheckpointTensorLoader.containerKind(from:))
+    let kvSameQuant = qgrsSameQuant && kvKinds.count == 2 && kvKinds.allSatisfy { $0 == qgrsKinds[0] }
 
     func copyConcatSlab(_ parts: [(name: String, rows: Int)], totalBytes: Int, label: String) throws -> (Ink2Slice, [Ink2Slice]) {
         let slab = try bump.allocateBytes(totalBytes, label: label)

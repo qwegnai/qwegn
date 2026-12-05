@@ -330,14 +330,45 @@ extension QWDFlashDrafter {
                 validVocab: vocabs.scoreVocab, distributionVocab: vocabs.distributionVocab
             )
         } else {
-            let outBuf = draftTokensOut.region.buffer
-            let ptr = outBuf.contents()
-                .advanced(by: draftTokensOut.region.base + draftTokensOut.offset)
-                .assumingMemoryBound(to: Int32.self)
-            let drafts = withExtendedLifetime(outBuf) {
-                (0..<D).map { Self.clampToken(Int(ptr[$0]), vocab: vocabs.scoreVocab) }
-            }
-            return (drafts, [])
+            return (readGreedyDraftTokens(count: D, scoreVocab: vocabs.scoreVocab), [])
+        }
+    }
+
+    /// Reads `count` greedy draft tokens from `draftTokensOut` after its command buffer completes.
+    public func readGreedyDraftTokens(count: Int, scoreVocab: Int) -> [Int] {
+        let outBuf = draftTokensOut.region.buffer
+        let ptr = outBuf.contents()
+            .advanced(by: draftTokensOut.region.base + draftTokensOut.offset)
+            .assumingMemoryBound(to: Int32.self)
+        return withExtendedLifetime(outBuf) {
+            (0..<count).map { Self.clampToken(Int(ptr[$0]), vocab: scoreVocab) }
+        }
+    }
+
+    /// Encodes a complete greedy DFlash proposal into a caller-owned `.serial` compute encoder.
+    public func encodePropose(
+        _ enc: any MTLComputeCommandEncoder,
+        slot: QWDFlashSessionSlot,
+        cacheOffset: Int,
+        pendingToken: Int,
+        draftCount: Int,
+        draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
+        headStorage: QWHeadStorage? = nil,
+        encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
+                           _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
+        encodeAnchorMaskEmbed: (_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
+                                _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void,
+        preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil
+    ) throws {
+        try withoutActuallyEscaping(encodeAnchorMaskEmbed) { anchorEmbed in
+            try encodeProposeBody(
+                enc, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
+                draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab,
+                headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
+                encodeAnchorMaskEmbed: anchorEmbed, stochastic: nil,
+                preEncode: nil, preContextUpdate: preContextUpdate
+            )
         }
     }
 
@@ -371,11 +402,6 @@ extension QWDFlashDrafter {
             codebookVocab: config.vocabSize, draftVocab: draftVocab, targetVocab: targetVocab
         )
         let V = vocabs.codebookVocab
-        let vocabRows = vocabs.scoreVocab
-        let R = config.selectorRank
-        let topK = config.selectorTopK
-        let hasConv = config.convKernelSize > 0
-        let convProjDim = hasConv ? (2 * config.convKernelSize * (H / max(1, config.convGroupSize))) : 0
         let safeAnchor = Self.clampToken(pendingToken, vocab: V)
         let safeMask = Self.clampToken(config.maskTokenId, vocab: V)
 
@@ -416,6 +442,68 @@ extension QWDFlashDrafter {
                 enc.endEncoding()
             }
         }
+
+        try encodeProposeBody(
+            enc, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
+            draftCount: D, draftVocab: draftVocab, targetVocab: targetVocab,
+            headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
+            encodeAnchorMaskEmbed: encodeAnchorMaskEmbed, stochastic: stochastic,
+            preEncode: preEncode, preContextUpdate: preContextUpdate
+        )
+
+        encoderEnded = true
+        enc.endEncoding()
+        if let journalCopy {
+            guard let blit = cb.makeBlitCommandEncoder() else {
+                throw QWDFlashError.state("QWDFlashDrafter: journal copy encoder failed")
+            }
+            blit.copy(
+                from: draftTokensOut.region.buffer,
+                sourceOffset: draftTokensOut.region.base + draftTokensOut.offset,
+                to: journalCopy.buffer,
+                destinationOffset: journalCopy.byteOffset,
+                size: D * 4
+            )
+            blit.endEncoding()
+        }
+        cb.commit()
+        return cb
+    }
+
+    private func encodeProposeBody(
+        _ enc: any MTLComputeCommandEncoder,
+        slot: QWDFlashSessionSlot,
+        cacheOffset: Int,
+        pendingToken: Int,
+        draftCount D: Int,
+        draftVocab: Int?,
+        targetVocab: Int?,
+        headStorage: QWHeadStorage?,
+        encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
+                           _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
+        encodeAnchorMaskEmbed: ((_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
+                                 _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void)?,
+        stochastic: (temperature: Float, stream: QWMTPRandomStream)?,
+        preEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)?,
+        preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)?
+    ) throws {
+        let M = D + 1
+        let maxDrafts = max(7, config.blockSize - 1)
+        guard (1...maxDrafts).contains(D) else {
+            throw QWDFlashError.state("QWDFlashDrafter: invalid draftCount \(D) (expected 1...\(maxDrafts))")
+        }
+        let H = config.hiddenSize
+        let vocabs = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize, draftVocab: draftVocab, targetVocab: targetVocab
+        )
+        let V = vocabs.codebookVocab
+        let vocabRows = vocabs.scoreVocab
+        let R = config.selectorRank
+        let topK = config.selectorTopK
+        let hasConv = config.convKernelSize > 0
+        let convProjDim = hasConv ? (2 * config.convKernelSize * (H / max(1, config.convGroupSize))) : 0
+        let safeAnchor = Self.clampToken(pendingToken, vocab: V)
+        let safeMask = Self.clampToken(config.maskTokenId, vocab: V)
 
         if let preEncode {
             try preEncode(enc)
@@ -541,6 +629,7 @@ extension QWDFlashDrafter {
                                            shape: QWTensorShape([D * H], .f32))
         let logitsSlice = QWTensorValue(region: draftLogits.region, offset: draftLogits.offset,
                                         shape: QWTensorShape([D * vocabRows], .f32))
+
         if !config.isDSpine, let selProj = selectorHiddenProj, let hProjOut = hiddenProjOut {
             encodeF16GemvBatched(enc, w: selProj, x: propNormSlice, y: hProjOut, n: R, k: H, m: D)
         }
@@ -601,24 +690,6 @@ extension QWDFlashDrafter {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
-
-        encoderEnded = true
-        enc.endEncoding()
-        if let journalCopy {
-            guard let blit = cb.makeBlitCommandEncoder() else {
-                throw QWDFlashError.state("QWDFlashDrafter: journal copy encoder failed")
-            }
-            blit.copy(
-                from: draftTokensOut.region.buffer,
-                sourceOffset: draftTokensOut.region.base + draftTokensOut.offset,
-                to: journalCopy.buffer,
-                destinationOffset: journalCopy.byteOffset,
-                size: D * 4
-            )
-            blit.endEncoding()
-        }
-        cb.commit()
-        return cb
     }
 
     static func clampToken(_ token: Int, vocab: Int) -> Int {
