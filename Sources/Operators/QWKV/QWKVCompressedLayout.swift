@@ -62,7 +62,9 @@ public struct QWKVCompressedLayout: Sendable {
             let offset = h * headDim
             var maxAbs: Float = 0.0
             for d in 0..<headDim {
-                let v = abs(input[offset + d])
+                let raw = input[offset + d]
+                guard raw.isFinite else { continue }
+                let v = abs(raw)
                 if v > maxAbs { maxAbs = v }
             }
             let scale = max(maxAbs / 127.0, 6.103515625e-5)
@@ -70,7 +72,12 @@ public struct QWKVCompressedLayout: Sendable {
             scalesOut[h] = s16
             let invScale: Float = Float(s16) > 0.0 ? 1.0 / Float(s16) : 0.0
             for d in 0..<headDim {
-                let scaled = round(input[offset + d] * invScale)
+                let raw = input[offset + d]
+                guard raw.isFinite else {
+                    qOut[offset + d] = 0
+                    continue
+                }
+                let scaled = round(raw * invScale)
                 let clamped = max(-127.0, min(127.0, scaled))
                 qOut[offset + d] = Int8(clamped)
             }
@@ -102,12 +109,24 @@ public struct QWKVCompressedLayout: Sendable {
                 let groupLen = min(128, headDim - groupStart)
                 let inOffset = h * headDim + groupStart
                 let outByteOffset = inOffset / 2
-                var minVal = input[inOffset]
-                var maxVal = input[inOffset]
-                for i in 1..<groupLen {
+                var minVal = Float.greatestFiniteMagnitude
+                var maxVal = -Float.greatestFiniteMagnitude
+                var hasFinite = false
+                for i in 0..<groupLen {
                     let v = input[inOffset + i]
-                    if v < minVal { minVal = v }
-                    if v > maxVal { maxVal = v }
+                    guard v.isFinite else { continue }
+                    if !hasFinite {
+                        minVal = v
+                        maxVal = v
+                        hasFinite = true
+                    } else {
+                        if v < minVal { minVal = v }
+                        if v > maxVal { maxVal = v }
+                    }
+                }
+                if !hasFinite {
+                    minVal = 0.0
+                    maxVal = 0.0
                 }
                 let scale = max((maxVal - minVal) / 15.0, 6.103515625e-5)
                 let s16 = Float16(scale)
@@ -121,8 +140,8 @@ public struct QWKVCompressedLayout: Sendable {
                 for i in 0..<(groupLen / 2) {
                     let val0 = input[inOffset + 2 * i]
                     let val1 = input[inOffset + 2 * i + 1]
-                    let q0 = UInt8(max(0.0, min(15.0, round((val0 - baseMin) * invScale))))
-                    let q1 = UInt8(max(0.0, min(15.0, round((val1 - baseMin) * invScale))))
+                    let q0: UInt8 = val0.isFinite ? UInt8(max(0.0, min(15.0, round((val0 - baseMin) * invScale)))) : 0
+                    let q1: UInt8 = val1.isFinite ? UInt8(max(0.0, min(15.0, round((val1 - baseMin) * invScale)))) : 0
                     qOut[outByteOffset + i] = q0 | (q1 << 4)
                 }
             }

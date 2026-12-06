@@ -73,7 +73,7 @@ METAL_FUNC void qw_mla_dsa_load_k16_to_tg(
     }
 }
 
-template <uint KV_MODE, uint NG>
+template <uint NG>
 METAL_FUNC void qw_mla_dsa_nax_shared_attend(
     device const half* qAbs, device const half* kPool, device const half* vPool,
     device const int* kTable, device const int* vTable, device const int* blockList,
@@ -207,11 +207,27 @@ METAL_FUNC void qw_mla_dsa_nax_shared_attend(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        STEEL_PRAGMA_UNROLL
-        for (uint pass = 0u; pass < nPasses; ++pass) {
-            const uint kRow = pass * kRowsPerPass + rowOff;
-            qw_mla_dsa_load_k16_to_tg<KV_MODE>(
-                kBytes, vBytes, kTable, vTable, cLane, kRow, validSlot[pass], tokJ[pass], tgMem.shK);
+        if (p.kvMode == 0u) {
+            STEEL_PRAGMA_UNROLL
+            for (uint pass = 0u; pass < nPasses; ++pass) {
+                const uint kRow = pass * kRowsPerPass + rowOff;
+                qw_mla_dsa_load_k16_to_tg<0u>(
+                    kBytes, vBytes, kTable, vTable, cLane, kRow, validSlot[pass], tokJ[pass], tgMem.shK);
+            }
+        } else if (p.kvMode == 1u) {
+            STEEL_PRAGMA_UNROLL
+            for (uint pass = 0u; pass < nPasses; ++pass) {
+                const uint kRow = pass * kRowsPerPass + rowOff;
+                qw_mla_dsa_load_k16_to_tg<1u>(
+                    kBytes, vBytes, kTable, vTable, cLane, kRow, validSlot[pass], tokJ[pass], tgMem.shK);
+            }
+        } else {
+            STEEL_PRAGMA_UNROLL
+            for (uint pass = 0u; pass < nPasses; ++pass) {
+                const uint kRow = pass * kRowsPerPass + rowOff;
+                qw_mla_dsa_load_k16_to_tg<2u>(
+                    kBytes, vBytes, kTable, vTable, cLane, kRow, validSlot[pass], tokJ[pass], tgMem.shK);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

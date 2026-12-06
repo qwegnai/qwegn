@@ -1,0 +1,32 @@
+// qw_vec_pack.metalh — Address-free uint4 <-> half[8] / QWH8 register pack/unpack helpers.
+// Replaces `*(thread H8*)&w` / `*(thread uint4*)&v` pointer-punning that forces AGX stack spills.
+#pragma once
+#include <metal_stdlib>
+using namespace metal;
+
+struct QWH8 { half v[8]; };
+
+static inline QWH8 qwg_u4_to_h8(uint4 raw) {
+    const half4 lo = as_type<half4>(raw.xy);
+    const half4 hi = as_type<half4>(raw.zw);
+    return QWH8{{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}};
+}
+
+static inline uint4 qwg_h8_to_u4(QWH8 h) {
+    const half4 lo = half4(h.v[0], h.v[1], h.v[2], h.v[3]);
+    const half4 hi = half4(h.v[4], h.v[5], h.v[6], h.v[7]);
+    return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+}
+
+static inline void qwg_unpack_u4_h8(uint4 raw, thread half (&dst)[8]) {
+    const half4 lo = as_type<half4>(raw.xy);
+    const half4 hi = as_type<half4>(raw.zw);
+    dst[0] = lo.x; dst[1] = lo.y; dst[2] = lo.z; dst[3] = lo.w;
+    dst[4] = hi.x; dst[5] = hi.y; dst[6] = hi.z; dst[7] = hi.w;
+}
+
+static inline uint4 qwg_pack_h8_u4(thread const half (&src)[8]) {
+    const half4 lo = half4(src[0], src[1], src[2], src[3]);
+    const half4 hi = half4(src[4], src[5], src[6], src[7]);
+    return uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+}

@@ -5,10 +5,11 @@
 // rotary dims, and the partner exchange reads the partner from memory.
 #include <metal_stdlib>
 #include "include/qw_geometry_constants.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
-struct H8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline H8 asH8(uint4 w) { return *(thread H8*)&w; }
+typedef QWH8 H8;
+static inline H8 asH8(uint4 w) { return qwg_u4_to_h8(w); }
 
 kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
                                 device const uint4* kIn      [[buffer(1)]],
@@ -70,7 +71,7 @@ kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
         const size_t kRowU4 = (size_t)QW_KV_HEADS * headU4;
         const size_t nBase = isQ ? ((size_t)s * qRowU4 + (size_t)head * headU4)
                                  : ((size_t)flags.z + (size_t)s * kRowU4 + (size_t)row * headU4);
-        normOut[nBase + ti] = *(thread uint4*)&n16;
+        normOut[nBase + ti] = qwg_h8_to_u4(n16);
     }
 
     // The roped dims pair k with k + ropeDims/2, which is ropeDims/16 uint4s
@@ -114,11 +115,11 @@ kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
             float rotv = firstHalf ? -pf[i] : pf[i];
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     } else {                                               // passthrough dims
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     }
     if (active) dst[ti] = o;
     // The gate half of an interleaved [Q‖gate] row is never roped.
@@ -128,7 +129,7 @@ kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
             H8 gb = asH8(qkvBias[(size_t)(head + 1u) * headU4 + ti]);
             H8 go;
             for (int i = 0; i < 8; i++) go.v[i] = half(float(gx.v[i]) + float(gb.v[i]));
-            dst[headU4 + ti] = *(thread uint4*)&go;
+            dst[headU4 + ti] = qwg_h8_to_u4(go);
         } else {
             dst[headU4 + ti] = src[headU4 + ti];
         }
@@ -231,11 +232,11 @@ kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]
             float rotv = firstHalf ? -pf[i] : pf[i];
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     } else {
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     }
     if (active) dst[ti] = o;
     if (isQ) {
@@ -245,7 +246,7 @@ kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]
                 H8 gb = asH8(qkvBias[(size_t)(head + 1u) * headU4 + ti]);
                 H8 go;
                 for (int i = 0; i < 8; i++) go.v[i] = half(float(gx.v[i]) + float(gb.v[i]));
-                dst[headU4 + ti] = *(thread uint4*)&go;
+                dst[headU4 + ti] = qwg_h8_to_u4(go);
             } else {
                 dst[headU4 + ti] = src[headU4 + ti];
             }
@@ -260,7 +261,7 @@ kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]
                 H8 vb = asH8(qkvBias[(size_t)(QW_QPROJ_OUT + QW_KV_HEADS * QW_HEAD_DIM) / 8u + vOff]);
                 H8 vo;
                 for (int i = 0; i < 8; i++) vo.v[i] = half(float(vx.v[i]) + float(vb.v[i]));
-                vOut[vDstOff] = *(thread uint4*)&vo;
+                vOut[vDstOff] = qwg_h8_to_u4(vo);
             } else {
                 vOut[vDstOff] = attnY[vSrcOff];
             }

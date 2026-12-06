@@ -89,6 +89,7 @@ class KernelCodegenStats:
     shared_regs: int
     spill_bytes: int
     tgmem_bytes: int
+    text_bytes: int = 0
 
 
 def find_metal_tool(name: str, check_version: bool = True) -> list[str]:
@@ -162,21 +163,28 @@ def check_negative_compile_guard(metal_cc: list[str]) -> None:
             raise RuntimeError(f"unexpected NAX guard error under 26.0:\n{r.stderr[:1000]}")
 
 
-def check_mpp_source_guards() -> int:
-    metal_dir = ROOT / "Sources" / "QWMetal"
+def check_mpp_source_guards(metal_dir: Path | None = None) -> int:
+    metal_dir = metal_dir or (ROOT / "Sources" / "QWMetal")
     checked = 0
     missing: list[str] = []
-    for ext in ("*.metal", "*.metalh"):
+    plural_scope: list[str] = []
+    for ext in ("*.metal", "*.metalh", "*.h"):
         for path in sorted(metal_dir.rglob(ext)):
             text = path.read_text(encoding="utf-8", errors="ignore")
+            if "execution_simdgroups<" in strip_metal_comments(text):
+                plural_scope.append(str(path))
             if "MetalPerformancePrimitives.h" not in text:
                 continue
             checked += 1
             if "__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__" not in text or "260200" not in text:
-                missing.append(str(path.relative_to(ROOT)))
+                missing.append(str(path))
     if missing:
         raise RuntimeError(
             "NAX/MPP files missing macOS 26.2 (#error < 260200) guard: " + ", ".join(missing))
+    if plural_scope:
+        raise RuntimeError(
+            "NAX/MPP files using execution_simdgroups<N> (silent-zero underlaunch hazard): "
+            + ", ".join(plural_scope))
     return checked
 
 
@@ -315,6 +323,7 @@ def parse_metal_tt_binary(blob: bytes) -> list[KernelCodegenStats]:
         p = idx + 32
         gpu_md = b""
         ld_md = b""
+        text_bytes = 0
         for _ in range(ncmds):
             if p + 8 > len(blob):
                 break
@@ -327,12 +336,15 @@ def parse_metal_tt_binary(blob: bytes) -> list[KernelCodegenStats]:
                 for _ in range(nsects):
                     if sp + 80 > p + cmdsize:
                         break
+                    sect = blob[sp : sp + 16].split(b"\0", 1)[0]
                     sseg = blob[sp + 16 : sp + 32].split(b"\0", 1)[0]
                     _, ssize, soff = struct.unpack_from("<QQI", blob, sp + 32)
                     if sseg == b"__GPU_METADATA" and ssize > 0 and idx + soff + ssize <= len(blob):
                         gpu_md = blob[idx + soff : idx + soff + ssize]
                     elif sseg == b"__GPU_LD_MD" and ssize > 0 and idx + soff + ssize <= len(blob):
                         ld_md = blob[idx + soff : idx + soff + ssize]
+                    elif sseg == b"__TEXT" and sect == b"__text":
+                        text_bytes += int(ssize)
                     sp += 80
             p += cmdsize
         if not gpu_md or not ld_md:
@@ -361,6 +373,7 @@ def parse_metal_tt_binary(blob: bytes) -> list[KernelCodegenStats]:
             shared_regs=read_u32(1),
             spill_bytes=read_u32(14),
             tgmem_bytes=read_u32(28),
+            text_bytes=text_bytes,
         ))
     return stats
 

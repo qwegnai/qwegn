@@ -56,8 +56,8 @@ kernel void qwg_kv_paged_write_general(device half*       kpool    [[buffer(0)]]
         for (uint i = 0; i < 8u; i++) {
             kv8[i] = kn[i];
             vv8[i] = vn[i];
-            kMax = fmax(kMax, fabs(float(kv8[i])));
-            vMax = fmax(vMax, fabs(float(vv8[i])));
+            kMax = fmax(kMax, qw_finite_abs(float(kv8[i])));
+            vMax = fmax(vMax, qw_finite_abs(float(vv8[i])));
         }
     }
     if (q8mode == 1u) {
@@ -71,9 +71,8 @@ kernel void qwg_kv_paged_write_general(device half*       kpool    [[buffer(0)]]
     float mnk = 1e30f, mxk = -1e30f, mnv4 = 1e30f, mxv4 = -1e30f;
     if (live) {
         for (uint i = 0; i < 8u; i++) {
-            const float a = float(kv8[i]), b = float(vv8[i]);
-            mnk = fmin(mnk, a); mxk = fmax(mxk, a);
-            mnv4 = fmin(mnv4, b); mxv4 = fmax(mxv4, b);
+            qw_finite_minmax(float(kv8[i]), mnk, mxk);
+            qw_finite_minmax(float(vv8[i]), mnv4, mxv4);
         }
     }
     #pragma unroll

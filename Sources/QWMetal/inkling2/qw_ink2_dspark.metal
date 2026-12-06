@@ -531,25 +531,32 @@ static inline void qw_ink2_dspark_attn_gqa_step(
         uint headDim, uint chunks, uint gCnt, float scale, uint lane) {
     float kVec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float vVec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint c = 0u; c < chunks; ++c) {
-        const uint d = lane + c * 32u;
-        if (d < headDim) {
-            kVec[c] = float(kRow[d]);
-            vVec[c] = float(vRow[d]);
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        if (c < chunks) {
+            const uint d = lane + c * 32u;
+            if (d < headDim) {
+                kVec[c] = float(kRow[d]);
+                vVec[c] = float(vRow[d]);
+            }
         }
     }
-    for (uint g = 0u; g < gCnt; ++g) {
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        if (g >= gCnt) break;
         float dot = 0.0f;
-        for (uint c = 0u; c < chunks; ++c) {
-            dot += qVec[g][c] * kVec[c];
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (c < chunks) dot += qVec[g][c] * kVec[c];
         }
         const float s = simd_sum(dot) * scale;
         const float mNew = max(m[g], s);
         const float expPrev = (lSum[g] > 0.0f) ? metal::exp(m[g] - mNew) : 0.0f;
         const float w = metal::exp(s - mNew);
         lSum[g] = lSum[g] * expPrev + w;
-        for (uint c = 0u; c < chunks; ++c) {
-            oVec[g][c] = oVec[g][c] * expPrev + w * vVec[c];
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (c < chunks) oVec[g][c] = oVec[g][c] * expPrev + w * vVec[c];
         }
         m[g] = mNew;
     }
@@ -580,14 +587,19 @@ kernel void qwg_ink2_dspark_attn_gqa(device const bfloat* qProp [[buffer(0)]],
     float oVec[4][4];
     float m[4];
     float lSum[4];
-    for (uint g = 0u; g < gCnt; ++g) {
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        if (g >= gCnt) break;
         device const bfloat* qRow = qProp + size_t(t) * qDim + size_t(hBase + g) * p.headDim;
         m[g] = -INFINITY;
         lSum[g] = 0.0f;
-        for (uint c = 0u; c < chunks; ++c) {
-            const uint d = lane + c * 32u;
-            qVec[g][c] = (d < p.headDim) ? float(qRow[d]) : 0.0f;
-            oVec[g][c] = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (c < chunks) {
+                const uint d = lane + c * 32u;
+                qVec[g][c] = (d < p.headDim) ? float(qRow[d]) : 0.0f;
+                oVec[g][c] = 0.0f;
+            }
         }
     }
 
@@ -606,13 +618,18 @@ kernel void qwg_ink2_dspark_attn_gqa(device const bfloat* qProp [[buffer(0)]],
                                      p.headDim, chunks, gCnt, p.scale, lane);
     }
 
-    for (uint g = 0u; g < gCnt; ++g) {
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        if (g >= gCnt) break;
         device bfloat* oRow = out + size_t(t) * qDim + size_t(hBase + g) * p.headDim;
         const float invL = (lSum[g] > 0.0f) ? (1.0f / lSum[g]) : 0.0f;
-        for (uint c = 0u; c < chunks; ++c) {
-            const uint d = lane + c * 32u;
-            if (d < p.headDim) {
-                oRow[d] = qw_ink2_bf16(oVec[g][c] * invL);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (c < chunks) {
+                const uint d = lane + c * 32u;
+                if (d < p.headDim) {
+                    oRow[d] = qw_ink2_bf16(oVec[g][c] * invL);
+                }
             }
         }
     }

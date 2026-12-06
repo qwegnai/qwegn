@@ -9,9 +9,7 @@
 #include <metal_simdgroup>
 using namespace metal;
 #include "qw_dequant.metalh"
-
-// uint4 == 8 halves; H8 reinterprets it for element access in registers.
-struct H8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
+#include "qw_vec_pack.metalh"
 
 kernel void qwg_moe_bridge_f16_to_f32(device const half* xRot    [[buffer(0)]],
                                        device float*      xRot32  [[buffer(1)]],
@@ -53,7 +51,7 @@ kernel void qwg_moe_bridge_f16_to_f32(device const half* xRot    [[buffer(0)]],
     // norm kernel's butterfly uses, so the 4-lane groups line up.
     for (uint u = tg2.x * 32u + ti; u < hiddenU4; u += 32u * ng2.x) {
         uint4 w = xr[u];
-        H8 v = *(thread H8*)&w;
+        QWH8 v = qwg_u4_to_h8(w);
         float f[8];
         for (int i = 0; i < 8; i++) {
             f[i] = float(v.v[i]);
@@ -63,7 +61,7 @@ kernel void qwg_moe_bridge_f16_to_f32(device const half* xRot    [[buffer(0)]],
         if (QW_FWHT_ROTATED) {
             fwht32_f32_to_split_h8(f, hi, lo, ti);    // the WHT is its own inverse
             if (plainF16) {
-                ((device uint4*)plain16)[u] = *(thread uint4*)hi;
+                ((device uint4*)plain16)[u] = qwg_pack_h8_u4(hi);
             } else {
                 for (int i = 0; i < 8; i++) {
                     plain32[u * 8u + i] = float(hi[i]) + float(lo[i]);

@@ -178,6 +178,26 @@ public enum QWMoEOperator {
         }
     }
 
+    /// Independent indirect-dispatch plan buffers for one MoE group-pairs stage.
+    public struct GroupPlanBuffers {
+        public let expOff: QWTensorValue
+        public let sortedPair: QWTensorValue
+        public let sortedTok: QWTensorValue
+        public let invPerm: QWTensorValue
+        public let tileE: QWTensorValue
+        public let tileR: QWTensorValue
+        public let tileCount: QWTensorValue
+
+        public init(expOff: QWTensorValue, sortedPair: QWTensorValue,
+                    sortedTok: QWTensorValue, invPerm: QWTensorValue,
+                    tileE: QWTensorValue, tileR: QWTensorValue,
+                    tileCount: QWTensorValue) {
+            self.expOff = expOff; self.sortedPair = sortedPair
+            self.sortedTok = sortedTok; self.invPerm = invPerm
+            self.tileE = tileE; self.tileR = tileR; self.tileCount = tileCount
+        }
+    }
+
     /// Unified Sparse-MoE scratch tensors for decode (`rows = 1`), verify (`rows <= 8`), and prefill (`rows > 8`).
     public struct Scratch {
         public let xRot32: QWTensorValue
@@ -209,6 +229,8 @@ public enum QWMoEOperator {
         public let xLatent32: QWTensorValue?
         public let xLatent16: QWTensorValue?
         public let zLatent32: QWTensorValue?
+        public let latentStage1Plan: GroupPlanBuffers?
+        public let latentStage4Plan: GroupPlanBuffers?
         public let maxTileWidth: Int
         public let activeExperts: QWTensorValue?
         public let activeIndirect: QWTensorValue?
@@ -226,7 +248,10 @@ public enum QWMoEOperator {
                     latent: LatentScratch? = nil,
                     groupIds: QWTensorValue? = nil, onesRoute: QWTensorValue? = nil,
                     xLatent32: QWTensorValue? = nil, xLatent16: QWTensorValue? = nil,
-                    zLatent32: QWTensorValue? = nil, maxTileWidth: Int,
+                    zLatent32: QWTensorValue? = nil,
+                    latentStage1Plan: GroupPlanBuffers? = nil,
+                    latentStage4Plan: GroupPlanBuffers? = nil,
+                    maxTileWidth: Int,
                     activeExperts: QWTensorValue? = nil,
                     activeIndirect: QWTensorValue? = nil) {
             self.xRot32 = xRot32; self.xPlain32 = xPlain32
@@ -242,6 +267,7 @@ public enum QWMoEOperator {
             self.latent = latent
             self.groupIds = groupIds; self.onesRoute = onesRoute
             self.xLatent32 = xLatent32; self.xLatent16 = xLatent16; self.zLatent32 = zLatent32
+            self.latentStage1Plan = latentStage1Plan; self.latentStage4Plan = latentStage4Plan
             self.maxTileWidth = maxTileWidth
             self.activeExperts = activeExperts
             self.activeIndirect = activeIndirect

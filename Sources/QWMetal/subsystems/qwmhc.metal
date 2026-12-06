@@ -7,6 +7,7 @@
 #include "qw_dequant_f32.metalh"
 #include "qw_dequant_multi.metalh"
 #include "qw_mhc_common.metalh"
+#include "qw_vec_pack.metalh"
 using namespace metal;
 
 template <uint C>
@@ -419,7 +420,7 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
             if (u < hiddenU4) {
                 const uint4 w = shOutU4[tid];
                 half hv[8];
-                *(thread uint4*)hv = w;
+                qwg_unpack_u4_h8(w, hv);
                 float f[8];
                 device float* rRow = xRot32 + (size_t)t * hidden + u * 8u;
                 device float* pRow = xPlain32 + (size_t)t * hidden + u * 8u;

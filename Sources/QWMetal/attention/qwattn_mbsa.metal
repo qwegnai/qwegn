@@ -17,8 +17,8 @@ using namespace metal;
 using namespace mlx::steel;
 #endif // !defined(QW_DISABLE_NAX)
 
-struct MBSAH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline MBSAH8 mbsa_asH8(uint4 w) { return *(thread MBSAH8*)&w; }
+typedef QWH8 MBSAH8;
+static inline MBSAH8 mbsa_asH8(uint4 w) { return qwg_u4_to_h8(w); }
 
 // Fused per-head RMSNorm (1+w law) + NeoX RoPE on indexer QKV [rows, (kvHeads+1)*headDim].
 // Writes rotated idxQOut [rows, kvHeads*headDim] and appends idxKCache[pos0.., headDim].
@@ -88,7 +88,7 @@ kernel void qwg_mbsa_index_prep_f16(const device uint4* qkvRaw [[buffer(0)]],
         } else {
             for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
         }
-        dst[ti] = *(thread uint4*)&out8;
+        dst[ti] = qwg_h8_to_u4(out8);
     }
 }
 
@@ -363,10 +363,17 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
     const uint kDim = min(headDim, 128u);
     const float idxScale = rsqrt(float(headDim));
 
-    threadgroup half sK[32][136];
-    threadgroup float sHalfMax[2][32];
-    threadgroup int sRowBlks[32 * 32];
-    threadgroup atomic_uint maskWin[256];
+    threadgroup union {
+        struct {
+            half sK[32][136];
+            float sHalfMax[2][32];
+        } score;
+        struct {
+            int sRowBlks[32 * 32];
+            uint maskWinRaw[256];
+        } emit;
+    } stage;
+    threadgroup atomic_uint* maskWin = (threadgroup atomic_uint*)stage.emit.maskWinRaw;
     threadgroup uchar sIsDense[32];
     threadgroup uint sCurBlk[32];
     threadgroup uint sLocalStart[32];
@@ -436,7 +443,7 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                     const uint kr = tid >> 2u;
                     const uint d32 = (tid & 3u) << 5u;
                     const device uint4* src = (const device uint4*)(idxKCache + (size_t)(tStart + off + kr) * 128u + d32);
-                    threadgroup uint4* dst = (threadgroup uint4*)(&sK[kr][d32]);
+                    threadgroup uint4* dst = (threadgroup uint4*)(&stage.score.sK[kr][d32]);
                     dst[0] = src[0];
                     dst[1] = src[1];
                     dst[2] = src[2];
@@ -445,7 +452,7 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                     for (uint e = tid; e < 32u * kFillCols; e += 128u) {
                         const uint kr = e / kFillCols;
                         const uint k = e % kFillCols;
-                        sK[kr][k] = (kr < subLen && k < kDim)
+                        stage.score.sK[kr][k] = (kr < subLen && k < kDim)
                             ? idxKCache[(size_t)(tStart + off + kr) * headDim + k]
                             : half(0.0h);
                     }
@@ -460,8 +467,8 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                         const short id0 = ik32 * 2;
                         const short id1 = id0 + 1;
                         NAXTile<half, 1, 1> Kt0, Kt1;
-                        Kt0.template load<half, 136, 1>(&sK[sgCol][id0 * 16]);
-                        Kt1.template load<half, 136, 1>(&sK[sgCol][id1 * 16]);
+                        Kt0.template load<half, 136, 1>(&stage.score.sK[sgCol][id0 * 16]);
+                        Kt1.template load<half, 136, 1>(&stage.score.sK[sgCol][id1 * 16]);
                         BaseNAXFrag::mma_k32(Stile.frag_at(0, 0),
                                              Qf[id0].frag_at(0, 0), Qf[id1].frag_at(0, 0),
                                              metal::false_type{},
@@ -485,13 +492,13 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                     rowMax[i] = m0;
                 }
                 if (sc.x == 0) {
-                    sHalfMax[sg & 1u][sgRow + uint(sc.y)] = rowMax[0];
-                    sHalfMax[sg & 1u][sgRow + uint(sc.y) + 8u] = rowMax[1];
+                    stage.score.sHalfMax[sg & 1u][sgRow + uint(sc.y)] = rowMax[0];
+                    stage.score.sHalfMax[sg & 1u][sgRow + uint(sc.y) + 8u] = rowMax[1];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 if (tid < R) {
-                    const float subMax = max(sHalfMax[0][tid], sHalfMax[1][tid]);
+                    const float subMax = max(stage.score.sHalfMax[0][tid], stage.score.sHalfMax[1][tid]);
                     bScore = (off == 0u) ? subMax : max(bScore, subMax);
                     if (off + 32u >= blockSize && !qDenseSelf && b >= prefixBlks && b < qLocalStartSelf) {
                         if (topIds[worstSlot] < 0 || bScore > worstScore) {
@@ -512,9 +519,10 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
             }
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < R) {
         for (uint r = 0u; r < rKeep; ++r) {
-            sRowBlks[tid * 32u + r] = qDenseSelf ? -1 : topIds[r];
+            stage.emit.sRowBlks[r * 32u + tid] = qDenseSelf ? -1 : topIds[r];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -545,7 +553,7 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                 const uint q = e / rKeep;
                 const uint j = e % rKeep;
                 if (sIsDense[q] == 0) {
-                    const int rb = sRowBlks[q * 32u + j];
+                    const int rb = stage.emit.sRowBlks[j * 32u + q];
                     if (rb >= int(winBase) && rb < int(winBase + winLen)) {
                         atomic_fetch_or_explicit(&maskWin[uint(rb) - winBase], 1u << q, memory_order_relaxed);
                     }

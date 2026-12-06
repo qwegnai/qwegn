@@ -25,18 +25,18 @@ static inline void qwb_load_new_kv8(const device half* knew, const device half* 
         float km = 0.0f, vm = 0.0f;
         #pragma unroll
         for (uint i = 0; i < 8u; i++) {
-            km = fmax(km, fabs(float(kb[i])));
-            vm = fmax(vm, fabs(float(vb[i])));
+            km = fmax(km, qw_finite_abs(float(kb[i])));
+            vm = fmax(vm, qw_finite_abs(float(vb[i])));
         }
         km = simd_max(km); vm = simd_max(vm);
-        const float ks = float(half(fmax(km / 127.0f, 6.103515625e-5f)));
-        const float vs = float(half(fmax(vm / 127.0f, 6.103515625e-5f)));
+        const float ks = float(half(fmax(qw_q8_sanitize_max(km) / 127.0f, 6.103515625e-5f)));
+        const float vs = float(half(fmax(qw_q8_sanitize_max(vm) / 127.0f, 6.103515625e-5f)));
         const float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         const float vinv = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
         #pragma unroll
         for (uint i = 0; i < 8u; i++) {
-            kk[i] = half(clamp(round(float(kb[i]) * kinv), -127.0f, 127.0f) * ks);
-            vv[i] = half(clamp(round(float(vb[i]) * vinv), -127.0f, 127.0f) * vs);
+            kk[i] = half(qw_q8_quant_f(float(kb[i]), kinv) * ks);
+            vv[i] = half(qw_q8_quant_f(float(vb[i]), vinv) * vs);
         }
     } else {
         uint knib[8], vnib[8]; float ksc, kmn, vsc, vmn;
@@ -237,8 +237,8 @@ static inline void qwg_decode_batched_body(const device half* qgate [[buffer(0)]
             float kMax = 0.0f, vMax = 0.0f;
             #pragma unroll
             for (uint i = 0; i < 8u; i++) {
-                kMax = fmax(kMax, fabs(float(ks[i])));
-                vMax = fmax(vMax, fabs(float(vs[i])));
+                kMax = fmax(kMax, qw_finite_abs(float(ks[i])));
+                vMax = fmax(vMax, qw_finite_abs(float(vs[i])));
             }
             kMax = simd_max(kMax); vMax = simd_max(vMax);
             qwg_q8_store_seg((device char*)kpool,

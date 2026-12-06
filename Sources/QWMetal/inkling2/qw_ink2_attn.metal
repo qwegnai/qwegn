@@ -1,6 +1,7 @@
 // qw_ink2_attn.metal — Inkling-2 QKVR prep, KV f16/q8/q4 write, banded rel-bias GQA, split combine.
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "include/qw_fastmath_safe.metalh"
 #include "inkling2/qw_ink2_common.metalh"
 
 using namespace metal;
@@ -12,34 +13,38 @@ inline void qw_ink2_write_kv_head(half4 vals, uint lane, uint slot, uint kvh, ui
         device half* dst = ((device half*)cacheBuf) + rowHead * D + lane * 4u;
         *(device half4*)dst = vals;
     } else if (kvMode == 1u) {
-        float ma = max(max(abs(float(vals.x)), abs(float(vals.y))),
-                       max(abs(float(vals.z)), abs(float(vals.w))));
+        float ma = max(max(qw_finite_abs(float(vals.x)), qw_finite_abs(float(vals.y))),
+                       max(qw_finite_abs(float(vals.z)), qw_finite_abs(float(vals.w))));
         float headMax = simd_max(ma);
-        float scF = max(headMax / 127.0f, 6.103515625e-5f);
+        float scF = max(qw_q8_sanitize_max(headMax) / 127.0f, 6.103515625e-5f);
         half sc16 = half(scF);
         float invSc = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
         char4 qv;
-        qv.x = char(clamp(int(rint(float(vals.x) * invSc)), -127, 127));
-        qv.y = char(clamp(int(rint(float(vals.y) * invSc)), -127, 127));
-        qv.z = char(clamp(int(rint(float(vals.z) * invSc)), -127, 127));
-        qv.w = char(clamp(int(rint(float(vals.w) * invSc)), -127, 127));
+        qv.x = qw_q8_quant_rint_i8(float(vals.x), invSc);
+        qv.y = qw_q8_quant_rint_i8(float(vals.y), invSc);
+        qv.z = qw_q8_quant_rint_i8(float(vals.z), invSc);
+        qv.w = qw_q8_quant_rint_i8(float(vals.w), invSc);
         device char* dst = ((device char*)cacheBuf) + rowHead * D + lane * 4u;
         *(device char4*)dst = qv;
         if (lane == 0u) {
             ((device half*)metaBuf)[rowHead] = sc16;
         }
     } else {
-        float mn = min(min(float(vals.x), float(vals.y)), min(float(vals.z), float(vals.w)));
-        float mx = max(max(float(vals.x), float(vals.y)), max(float(vals.z), float(vals.w)));
+        float mn = 1e30f, mx = -1e30f;
+        qw_finite_minmax(float(vals.x), mn, mx);
+        qw_finite_minmax(float(vals.y), mn, mx);
+        qw_finite_minmax(float(vals.z), mn, mx);
+        qw_finite_minmax(float(vals.w), mn, mx);
         float headMin = simd_min(mn);
         float headMax = simd_max(mx);
+        qw_q4_sanitize_bounds(headMin, headMax);
         half mn16 = half(headMin);
         half sc16 = half(max((headMax - float(mn16)) / 15.0f, 6.103515625e-5f));
         float invSc = 1.0f / max(float(sc16), 1e-7f);
-        uint n0 = clamp(uint(rint((float(vals.x) - float(mn16)) * invSc)), 0u, 15u);
-        uint n1 = clamp(uint(rint((float(vals.y) - float(mn16)) * invSc)), 0u, 15u);
-        uint n2 = clamp(uint(rint((float(vals.z) - float(mn16)) * invSc)), 0u, 15u);
-        uint n3 = clamp(uint(rint((float(vals.w) - float(mn16)) * invSc)), 0u, 15u);
+        uint n0 = qw_q4_quant_rint_u4(float(vals.x), float(mn16), invSc);
+        uint n1 = qw_q4_quant_rint_u4(float(vals.y), float(mn16), invSc);
+        uint n2 = qw_q4_quant_rint_u4(float(vals.z), float(mn16), invSc);
+        uint n3 = qw_q4_quant_rint_u4(float(vals.w), float(mn16), invSc);
         uchar2 pb = uchar2(uchar(n0 | (n1 << 4u)), uchar(n2 | (n3 << 4u)));
         device uchar* dst = cacheBuf + rowHead * (D >> 1u) + lane * 2u;
         *(device uchar2*)dst = pb;

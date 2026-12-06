@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "include/qw_fastmath_safe.metalh"
 using namespace metal;
 
 // The pair-cache layout follows the engine KV mode (4c): the MTP draft cache
@@ -33,24 +34,24 @@ kernel void qwg_mtp_seed_kv(
 
     if (q8mode == 1u) {
         threadgroup float sK[4][8], sV[4][8];
-        float km = simd_max(fabs(float(kx)));
-        float vm = simd_max(fabs(float(vx)));
+        float km = simd_max(qw_finite_abs(float(kx)));
+        float vm = simd_max(qw_finite_abs(float(vx)));
         const uint sub = dim >> 5;
         if ((e & 31u) == 0u) { sK[head][sub] = km; sV[head][sub] = vm; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         km = sK[head][0]; vm = sV[head][0];
         #pragma unroll
         for (uint i = 1u; i < 8u; i++) { km = fmax(km, sK[head][i]); vm = fmax(vm, sV[head][i]); }
-        const float ks = float(half(fmax(km / 127.0f, 1e-8f)));
-        const float vs = float(half(fmax(vm / 127.0f, 1e-8f)));
+        const float ks = float(half(fmax(qw_q8_sanitize_max(km) / 127.0f, 6.103515625e-5f)));
+        const float vs = float(half(fmax(qw_q8_sanitize_max(vm) / 127.0f, 6.103515625e-5f)));
         const float invKs = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         const float invVs = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
         device char* kd = (device char*)kPool + (uint64_t)kTable[page] * Q8_PAGE
                           + (uint64_t)slot * 1024u + (uint64_t)head * 256u + dim;
         device char* vd = (device char*)vPool + (uint64_t)vTable[page] * Q8_PAGE
                           + (uint64_t)slot * 1024u + (uint64_t)head * 256u + dim;
-        *kd = (char)(int)clamp(round(float(kx) * invKs), -127.0f, 127.0f);
-        *vd = (char)(int)clamp(round(float(vx) * invVs), -127.0f, 127.0f);
+        *kd = (char)(int)qw_q8_quant_f(float(kx), invKs);
+        *vd = (char)(int)qw_q8_quant_f(float(vx), invVs);
         if (dim == 0u) {   // one scale word per (slot, head)
             *(device half*)((device char*)kPool + (uint64_t)kTable[page] * Q8_PAGE
                             + 262144ull + (uint64_t)slot * 8u + (uint64_t)head * 2u) = half(ks);
@@ -65,8 +66,10 @@ kernel void qwg_mtp_seed_kv(
     threadgroup float mnK[8][4], mxK[8][4], mnV[8][4], mxV[8][4];
     const uint grp = head * 2u + (dim >> 7);     // 0..7 global group
     const uint sub = (dim >> 5) & 3u;            // subgroup within the group
-    float kmin = simd_min(float(kx)), kmax = simd_max(float(kx));
-    float vmin = simd_min(float(vx)), vmax = simd_max(float(vx));
+    const float kxf = float(kx), vxf = float(vx);
+    const bool kFin = qw_is_finite_bits(kxf), vFin = qw_is_finite_bits(vxf);
+    float kmin = simd_min(kFin ? kxf : 1e30f), kmax = simd_max(kFin ? kxf : -1e30f);
+    float vmin = simd_min(vFin ? vxf : 1e30f), vmax = simd_max(vFin ? vxf : -1e30f);
     if ((e & 31u) == 0u) {
         mnK[grp][sub] = kmin; mxK[grp][sub] = kmax;
         mnV[grp][sub] = vmin; mxV[grp][sub] = vmax;
@@ -78,26 +81,28 @@ kernel void qwg_mtp_seed_kv(
         kmin = fmin(kmin, mnK[grp][i]); kmax = fmax(kmax, mxK[grp][i]);
         vmin = fmin(vmin, mnV[grp][i]); vmax = fmax(vmax, mxV[grp][i]);
     }
-    const float ksc = float(half(fmax((kmax - kmin) / 15.0f, 1e-8f)));
+    qw_q4_sanitize_bounds(kmin, kmax);
+    qw_q4_sanitize_bounds(vmin, vmax);
+    const float ksc = float(half(fmax((kmax - kmin) / 15.0f, 6.103515625e-5f)));
     const float kmn = float(half(kmin));
-    const float vsc = float(half(fmax((vmax - vmin) / 15.0f, 1e-8f)));
+    const float vsc = float(half(fmax((vmax - vmin) / 15.0f, 6.103515625e-5f)));
     const float vmn = float(half(vmin));
     const float invKsc = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
     const float invVsc = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
-    const float knib = clamp(round((float(kx) - kmn) * invKsc), 0.0f, 15.0f);
-    const float vnib = clamp(round((float(vx) - vmn) * invVsc), 0.0f, 15.0f);
+    const uint knib = qw_q4_quant_u4(kxf, kmn, invKsc);
+    const uint vnib = qw_q4_quant_u4(vxf, vmn, invVsc);
     // Odd dim borrows the EVEN neighbour's nibble (same aligned simdgroup:
     // dim parity == lane parity within the head). Even lanes write the byte.
     const uint dInGrp = dim & 127u;
-    const float kNbHi = simd_shuffle_xor(knib, 1);
-    const float vNbHi = simd_shuffle_xor(vnib, 1);
+    const uint kNbHi = simd_shuffle_xor(knib, 1);
+    const uint vNbHi = simd_shuffle_xor(vnib, 1);
     device uchar* kd = (device uchar*)kPool + (uint64_t)kTable[page] * Q4_PAGE
                        + (uint64_t)slot * 512u + (uint64_t)grp * 64u + (dInGrp >> 1);
     device uchar* vd = (device uchar*)vPool + (uint64_t)vTable[page] * Q4_PAGE
                        + (uint64_t)slot * 512u + (uint64_t)grp * 64u + (dInGrp >> 1);
     if ((dInGrp & 1u) == 0u) {
-        *kd = (uchar)((uint)knib | ((uint)kNbHi << 4));
-        *vd = (uchar)((uint)vnib | ((uint)vNbHi << 4));
+        *kd = (uchar)(knib | (kNbHi << 4));
+        *vd = (uchar)(vnib | (vNbHi << 4));
     }
     if (dInGrp == 0u) {   // group's dim-0 lane writes {sc, mn}
         device half* kh = (device half*)((device char*)kPool + (uint64_t)kTable[page] * Q4_PAGE

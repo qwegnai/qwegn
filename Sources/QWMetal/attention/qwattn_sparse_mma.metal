@@ -326,11 +326,11 @@ kernel void NAME(device const float* q        [[buffer(0)]], \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float4 qBuf[16 * 33], kvBuf[16 * 17]; \
     threadgroup half pBuf[16 * 16]; \
-    threadgroup float sBuf[16 * 16], mH[16], lH[16], corrH[16]; \
+    threadgroup float mH[16], lH[16], corrH[16]; \
     threadgroup uint tgSeg[16]; \
     qwg_attn_sparse_gated_mma_impl<MODE, false>(q, k, v, gate, list, out, T, nh, nkv, pos0, kMeta, vMeta, \
         out16, hasOut16, nullptr, nullptr, 1u, (threadgroup half*)qBuf, (threadgroup half*)kvBuf, \
-        sBuf, pBuf, mH, lH, corrH, tgSeg, uint3(tg.x, tg.y, 0u), tid, sg, lane); \
+        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgSeg, uint3(tg.x, tg.y, 0u), tid, sg, lane); \
 }
 
 #define DEFINE_ATTN_SPARSE_GATED_MMA_SPLIT_KERNEL(NAME, MODE) \
@@ -351,11 +351,11 @@ kernel void NAME(device const float* q      [[buffer(0)]], \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float4 qBuf[16 * 33], kvBuf[16 * 17]; \
     threadgroup half pBuf[16 * 16]; \
-    threadgroup float sBuf[16 * 16], mH[16], lH[16], corrH[16]; \
+    threadgroup float mH[16], lH[16], corrH[16]; \
     threadgroup uint tgSeg[16]; \
     qwg_attn_sparse_gated_mma_impl<MODE, true>(q, k, v, nullptr, list, nullptr, T, nh, nkv, pos0, kMeta, vMeta, \
         nullptr, 0u, partO, partML, splits, (threadgroup half*)qBuf, (threadgroup half*)kvBuf, \
-        sBuf, pBuf, mH, lH, corrH, tgSeg, tg, tid, sg, lane); \
+        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgSeg, tg, tid, sg, lane); \
 }
 
 DEFINE_ATTN_SPARSE_GATED_MMA_KERNEL(qwg_attn_sparse_gated_mma_f32, 0u)

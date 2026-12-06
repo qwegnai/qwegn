@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit_agx_codegen  # noqa: E402
 import check_basis  # noqa: E402
 import check_metallib_target  # noqa: E402
 import lint_dead_code  # noqa: E402
@@ -435,6 +436,42 @@ class MetalGateTests(unittest.TestCase):
         self.assertEqual(check_metallib_target.effective_ceiling(26, 48, 6164, True), (26, 48, 6164))
         self.assertEqual(check_metallib_target.effective_ceiling(26, 48, 6164, False), (42, 1024, 6164))
         self.assertEqual(check_metallib_target.effective_ceiling(120, 600, 9344, False), (128, 1200, 9344))
+
+    def test_mpp_guard_rejects_plural_execution_simdgroups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok_src = (
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                "#if __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ < 260200\n#error guard\n#endif\n"
+                "// execution_simdgroups<4> inside comment is ignored\n"
+                "mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;\n"
+            )
+            (root / "ok.metal").write_text(ok_src, encoding="utf-8")
+            self.assertEqual(check_metallib_target.check_mpp_source_guards(root), 1)
+            (root / "bad.metal").write_text(
+                ok_src + "mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> bad;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                check_metallib_target.check_mpp_source_guards(root)
+            self.assertIn("execution_simdgroups<N>", str(ctx.exception))
+            (root / "bad.metal").unlink()
+            (root / "indirect.h").write_text(
+                "using BadOp = mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<2>>;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError) as ctx2:
+                check_metallib_target.check_mpp_source_guards(root)
+            self.assertIn("indirect.h", str(ctx2.exception))
+
+    def test_audit_agx_codegen_detects_56kib_tg_cliffs(self) -> None:
+        stats = [
+            check_metallib_target.KernelCodegenStats("k_ok", 64, 8, 0, 14336, 4096),
+            check_metallib_target.KernelCodegenStats("k_over", 64, 8, 0, 14400, 4096),
+            check_metallib_target.KernelCodegenStats("k_over2", 64, 8, 0, 19392, 4096),
+        ]
+        cliffs = audit_agx_codegen.find_near_tg_cliffs(stats)
+        self.assertEqual([(c[0].name, c[1], c[2]) for c in cliffs], [("k_over", 14336, 64), ("k_over2", 19114, 278)])
 
 
 class DeadCodeLinterTests(unittest.TestCase):

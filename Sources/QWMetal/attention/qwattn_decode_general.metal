@@ -235,8 +235,8 @@ static inline void qwg_decode_general_body(
                 for (uint i = 0; i < 8u; i++) {
                     kn8[i] = knew[kvh * QW_HEAD_DIM + d0 + i];
                     vn8[i] = vnew[kvh * QW_HEAD_DIM + d0 + i];
-                    kMax = fmax(kMax, fabs(float(kn8[i])));
-                    vMax = fmax(vMax, fabs(float(vn8[i])));
+                    kMax = fmax(kMax, qw_finite_abs(float(kn8[i])));
+                    vMax = fmax(vMax, qw_finite_abs(float(vn8[i])));
                 }
             }
             const float kSegMax = simd_max(kMax);
@@ -253,9 +253,8 @@ static inline void qwg_decode_general_body(
                 for (uint i = 0; i < 8u; i++) {
                     kn8[i] = knew[kvh * QW_HEAD_DIM + d0 + i];
                     vn8[i] = vnew[kvh * QW_HEAD_DIM + d0 + i];
-                    const float a = float(kn8[i]), b = float(vn8[i]);
-                    mnk = fmin(mnk, a); mxk = fmax(mxk, a);
-                    mnv4 = fmin(mnv4, b); mxv4 = fmax(mxv4, b);
+                    qw_finite_minmax(float(kn8[i]), mnk, mxk);
+                    qw_finite_minmax(float(vn8[i]), mnv4, mxv4);
                 }
             }
             #pragma unroll

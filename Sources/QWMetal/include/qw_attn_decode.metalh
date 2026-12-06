@@ -19,8 +19,9 @@ static inline void qwg_q4_quant8(XP x, thread half* out8,
                                  thread uint* nib, thread float* scp, thread float* mnp) {
     float mnv = 1e30f, mxv = -1e30f;
     #pragma unroll
-    for (uint i = 0; i < 8u; i++) { const float v = float(x[i]);
-        mnv = fmin(mnv, v); mxv = fmax(mxv, v); }
+    for (uint i = 0; i < 8u; i++) {
+        qw_finite_minmax(float(x[i]), mnv, mxv);
+    }
     // Aligned-16 reduce: xor butterflies 1,2,4,8 never flip lane bit 4, so
     // each 16-lane group (lanes 16g..16g+15) reduces independently — the
     // exact lane set of the 128-element quantisation group (8 dims/lane).
@@ -30,12 +31,13 @@ static inline void qwg_q4_quant8(XP x, thread half* out8,
         lmn = fmin(lmn, simd_shuffle_xor(lmn, k));
         lmx = fmax(lmx, simd_shuffle_xor(lmx, k));
     }
+    qw_q4_sanitize_bounds(lmn, lmx);
     const float sc = float(half(fmax((lmx - lmn) / 15.0f, 6.103515625e-5f)));
     const float mn = float(half(lmn));
     const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
     #pragma unroll
     for (uint i = 0; i < 8u; i++) {
-        nib[i] = (uint)clamp(round((float(x[i]) - mn) * inv), 0.0f, 15.0f);
+        nib[i] = qw_q4_quant_u4(float(x[i]), mn, inv);
         out8[i] = half(float(nib[i]) * sc + mn);
     }
     *scp = sc; *mnp = mn;

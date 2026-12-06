@@ -123,7 +123,6 @@ kernel void qwg_mla_indexer_select(
     qwg_mla_select_pools(scoreScratch + (size_t)t * p.scoreStride, midPools, p.topKPools,
                          dstList, blockCount + t, tid, hist, tgState);
     if (winBlocks > 0u) {
-        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         threadgroup_barrier(mem_flags::mem_device);
         for (uint w = tid; w < winBlocks; w += 256u) dstList[p.topKPools + w] = int(midPools + w);
         if (tid == 0u) blockCount[t] = int(p.topKPools + winBlocks);

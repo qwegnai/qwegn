@@ -546,9 +546,10 @@ static inline void mbsa_decode_sparse_impl(
             alignas(16) half kk[ELEMS];
             if (live) {
                 if constexpr (ELEMS == 4u) {
-                    *(thread half4*)kk = *(threadgroup const half4*)&stageK[j * stageStride + d0];
+                    const half4 kh = *(threadgroup const half4*)&stageK[j * stageStride + d0];
+                    kk[0] = kh.x; kk[1] = kh.y; kk[2] = kh.z; kk[3] = kh.w;
                 } else {
-                    *(thread uint4*)kk = *(threadgroup const uint4*)&stageK[j * stageStride + d0];
+                    qwg_unpack_u4_h8(*(threadgroup const uint4*)&stageK[j * stageStride + d0], kk);
                 }
             } else {
                 for (uint i = 0u; i < ELEMS; i++) kk[i] = half(0.0h);
@@ -568,9 +569,10 @@ static inline void mbsa_decode_sparse_impl(
                 if (pj > 0.0f && live) {
                     alignas(16) half vv[ELEMS];
                     if constexpr (ELEMS == 4u) {
-                        *(thread half4*)vv = *(threadgroup const half4*)&stageV[j * stageStride + d0];
+                        const half4 vh = *(threadgroup const half4*)&stageV[j * stageStride + d0];
+                        vv[0] = vh.x; vv[1] = vh.y; vv[2] = vh.z; vv[3] = vh.w;
                     } else {
-                        *(thread uint4*)vv = *(threadgroup const uint4*)&stageV[j * stageStride + d0];
+                        qwg_unpack_u4_h8(*(threadgroup const uint4*)&stageV[j * stageStride + d0], vv);
                     }
                     for (uint i = 0u; i < ELEMS; i++) op[i] += pj * float(vv[i]);
                 }
@@ -595,11 +597,13 @@ static inline void mbsa_decode_sparse_impl(
             if (MODE == 0u) {
                 const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + d0;
                 if constexpr (ELEMS == 4u) {
-                    *(thread half4*)kk = *(const device half4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff);
-                    *(thread half4*)vv = *(const device half4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff);
+                    const half4 kh = *(const device half4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff);
+                    const half4 vh = *(const device half4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff);
+                    kk[0] = kh.x; kk[1] = kh.y; kk[2] = kh.z; kk[3] = kh.w;
+                    vv[0] = vh.x; vv[1] = vh.y; vv[2] = vh.z; vv[3] = vh.w;
                 } else {
-                    *(thread uint4*)kk = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff);
-                    *(thread uint4*)vv = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff);
+                    qwg_unpack_u4_h8(*(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff), kk);
+                    qwg_unpack_u4_h8(*(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff), vv);
                 }
             } else if constexpr (ELEMS == 4u) {
                 half k8[8], v8[8];

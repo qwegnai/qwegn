@@ -250,11 +250,6 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_nax_body(
                               && (tileMinDist < p.relExtent);
         const int tileDStart = int(tileMinDist);
         const int tileDEnd = min(int(p.relExtent) - 1, int(p.posOffset + min(tile0 + QW_SR_BM, p.T)) - 1 - int(n0));
-        if (tileHasRel) {
-            qwg_sink_rel_stage_proj(
-                relProj, relStage, tid, kThreads, 0u, p.dRel, p.relExtent, tileDStart, tileDEnd
-            );
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         NAXTile<float, 1, 2> stile;
@@ -274,6 +269,11 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_nax_body(
         }
 
         if (tileHasRel) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qwg_sink_rel_stage_proj(
+                relProj, relStage, tid, kThreads, 0u, p.dRel, p.relExtent, tileDStart, tileDEnd
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             const int stripMinQ = int(p.posOffset + rowBase);
             const int stripMaxQ = int(p.posOffset + min(rowBase + QW_SR_KU, p.T)) - 1;
             const int stripDStart = (stripMinQ > int(n0 + 31u)) ? (stripMinQ - int(n0 + 31u)) : 0;
@@ -436,10 +436,9 @@ kernel void qwg_attn_prefill_sink_rel_nax##SFX( \
     uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) { \
     threadgroup half kvblk[QW_SR_BK * QW_SR_KV_STRIDE]; \
     threadgroup half vblk[QW_SR_BK * QW_SR_KV_STRIDE]; \
-    threadgroup bfloat relStage[16u * QW_SR_REL_STRIDE]; \
     qwg_attn_prefill_sink_rel_nax_body<MODE>( \
         qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta, outBF16, \
-        p, tid, sgi, lane, tg, &kvblk[0], &vblk[0], &relStage[0]); \
+        p, tid, sgi, lane, tg, &kvblk[0], &vblk[0], (threadgroup bfloat*)&kvblk[0]); \
 }
 QW_SINK_REL_PREFILL_ENTRY(_f16, 0u)
 QW_SINK_REL_PREFILL_ENTRY(_q8, 1u)

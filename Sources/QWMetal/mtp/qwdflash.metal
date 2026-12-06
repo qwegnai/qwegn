@@ -5,13 +5,14 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
 constant bool FC_DRAFTER_ROTATED [[function_constant(236)]];
 constant bool FC_HEAD_ROTATED    [[function_constant(237)]];
 
-struct DFlashH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline DFlashH8 asDFlashH8(uint4 w) { return *(thread DFlashH8*)&w; }
+typedef QWH8 DFlashH8;
+static inline DFlashH8 asDFlashH8(uint4 w) { return qwg_u4_to_h8(w); }
 
 // Unconditional 32-point normalized WHT in FP32 matching fwht32_f32_to_h8 butterflies and scaling.
 static inline void dflash_fwht32_always(thread float (&f)[8], uint lane_id) {
@@ -237,7 +238,7 @@ kernel void qwg_dflash_conv_apply(
             device uint4* dst16 = (device uint4*)outOrResidual + (size_t)t * hiddenU4;
             DFlashH8 rot;
             dflash_cond_fwht32_to_h8(f, rot.v, ti, (mode == 0u) && FC_DRAFTER_ROTATED);
-            dst16[u] = *(thread uint4*)&rot;
+            dst16[u] = qwg_h8_to_u4(rot);
         } else {
             device float4* dst32 = (device float4*)outOrResidual + (size_t)t * hiddenF4;
             dst32[u * 2u + 0u] += float4(f[0], f[1], f[2], f[3]);
@@ -474,7 +475,7 @@ kernel void qwg_dflash_pack_bf16_taps(
         for (int i = 0; i < 8; ++i) f[i] = as_type<float>(uint(b[i]) << 16u);
         DFlashH8 hv;
         dflash_cond_fwht32_to_h8(f, hv.v, ti, FC_DRAFTER_ROTATED);
-        yr[u] = *(thread uint4*)&hv;
+        yr[u] = qwg_h8_to_u4(hv);
     }
 }
 

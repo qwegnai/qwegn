@@ -3,11 +3,8 @@
 // law), while every downstream door (norm, rope, attn decode, MLP) takes
 // Design note: docs/KERNEL_NOTES.md#qwg_cast.
 #include <metal_stdlib>
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
-
-// uint4 == 8 halves; H8 reinterprets it for element access in registers
-// (same 16-byte pattern as qwnorm.metal — files stay self-contained).
-struct H8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
 
 kernel void qwg_cast_f32_to_f16(device const float* x [[buffer(0)]],
                                 device uint4* y       [[buffer(1)]],
@@ -17,9 +14,9 @@ kernel void qwg_cast_f32_to_f16(device const float* x [[buffer(0)]],
     uint u = tg * 256u + ti;
     if (u >= nF8) return;
     device const float* xr = x + (size_t)u * 8u;
-    H8 o;
+    QWH8 o;
     for (uint i = 0; i < 8; i++) o.v[i] = half(xr[i]);
-    y[u] = *(thread uint4*)&o;
+    y[u] = qwg_h8_to_u4(o);
 }
 
 kernel void qwg_cast_f16_to_f32(device const uint4* x [[buffer(0)]],
@@ -29,8 +26,7 @@ kernel void qwg_cast_f16_to_f32(device const uint4* x [[buffer(0)]],
                                 uint ti [[thread_index_in_threadgroup]]) {
     uint u = tg * 256u + ti;
     if (u >= nF8) return;
-    const uint4 packed = x[u];
-    const H8 h = *(thread const H8*)&packed;
+    const QWH8 h = qwg_u4_to_h8(x[u]);
     device float* yr = y + (size_t)u * 8u;
     for (uint i = 0; i < 8; i++) yr[i] = float(h.v[i]);
 }

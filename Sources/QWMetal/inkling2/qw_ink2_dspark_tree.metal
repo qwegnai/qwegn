@@ -249,17 +249,18 @@ kernel void qwg_ink2_dspark_attn_gqa_batch(device const bfloat* qProp [[buffer(0
     const uint kvPStride = (p.kvPropStride > 0u) ? p.kvPropStride : kvDim;
 
     float qVec[4][2][4];
-    #pragma unroll
+    #pragma clang loop unroll(full)
     for (uint bb = 0u; bb < 4u; ++bb) {
-        if (bb >= bCnt) break;
-        const size_t qTok = size_t(bStart + bb) * qStride;
-        #pragma unroll
+        #pragma clang loop unroll(full)
         for (uint g = 0u; g < 2u; ++g) {
-            if (g >= gCnt) break;
-            device const bfloat* qRow = qProp + qTok + size_t(hBase + g) * p.headDim;
-            for (uint c = 0u; c < chunks; ++c) {
+            const bool activeQ = (bb < bCnt && g < gCnt);
+            device const bfloat* qRow = activeQ
+                ? (qProp + size_t(bStart + bb) * qStride + size_t(hBase + g) * p.headDim)
+                : qProp;
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
                 const uint d = lane + c * 32u;
-                qVec[bb][g][c] = (d < p.headDim) ? float(qRow[d]) : 0.0f;
+                qVec[bb][g][c] = (activeQ && c < chunks && d < p.headDim) ? float(qRow[d]) : 0.0f;
             }
         }
     }
@@ -295,26 +296,32 @@ kernel void qwg_ink2_dspark_attn_gqa_batch(device const bfloat* qProp [[buffer(0
                 vRow = vProp + pOff;
             }
             float kVec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint c = 0u; c < chunks; ++c) {
-                const uint d = lane + c * 32u;
-                float kv = 0.0f, vv = 0.0f;
-                if (d < p.headDim) {
-                    kv = float(kRow[d]);
-                    vv = float(vRow[d]);
-                }
-                kVec[c] = kv;
-                vSh[simd_id][lane + c * 32u] = vv;
-            }
             #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                if (c < chunks) {
+                    const uint d = lane + c * 32u;
+                    float kv = 0.0f, vv = 0.0f;
+                    if (d < p.headDim) {
+                        kv = float(kRow[d]);
+                        vv = float(vRow[d]);
+                    }
+                    kVec[c] = kv;
+                    vSh[simd_id][lane + c * 32u] = vv;
+                }
+            }
+            #pragma clang loop unroll(full)
             for (uint qb = 0u; qb < 4u; ++qb) {
-                if (qb >= bCnt) break;
-                #pragma unroll
+                #pragma clang loop unroll(full)
                 for (uint qg = 0u; qg < 2u; ++qg) {
-                    if (qg >= gCnt) break;
-                    float dotAcc = 0.0f;
-                    for (uint c = 0u; c < chunks; ++c) dotAcc += qVec[qb][qg][c] * kVec[c];
-                    const float s = simd_sum(dotAcc) * p.scale;
-                    if (lane == 0u) scoreSh[simd_id][qb * 2u + qg] = s;
+                    if (qb < bCnt && qg < gCnt) {
+                        float dotAcc = 0.0f;
+                        #pragma clang loop unroll(full)
+                        for (uint c = 0u; c < 4u; ++c) {
+                            if (c < chunks) dotAcc += qVec[qb][qg][c] * kVec[c];
+                        }
+                        const float s = simd_sum(dotAcc) * p.scale;
+                        if (lane == 0u) scoreSh[simd_id][qb * 2u + qg] = s;
+                    }
                 }
             }
         }
@@ -326,7 +333,10 @@ kernel void qwg_ink2_dspark_attn_gqa_batch(device const bfloat* qProp [[buffer(0
                 const float expPrev = (lReg > 0.0f) ? metal::exp(mReg - mNew) : 0.0f;
                 const float w = metal::exp(sVal - mNew);
                 lReg = lReg * expPrev + w;
-                for (uint c = 0u; c < chunks; ++c) oReg[c] = oReg[c] * expPrev + w * vSh[s][lane + c * 32u];
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    if (c < chunks) oReg[c] = oReg[c] * expPrev + w * vSh[s][lane + c * 32u];
+                }
                 mReg = mNew;
             }
         }
@@ -337,9 +347,12 @@ kernel void qwg_ink2_dspark_attn_gqa_batch(device const bfloat* qProp [[buffer(0
         const size_t oTok = size_t(bStart + qB) * qDim;
         device bfloat* oRow = out + oTok + size_t(hBase + qG) * p.headDim;
         const float invL = (lReg > 0.0f) ? (1.0f / lReg) : 0.0f;
-        for (uint c = 0u; c < chunks; ++c) {
-            const uint d = lane + c * 32u;
-            if (d < p.headDim) oRow[d] = qw_ink2_bf16(oReg[c] * invL);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (c < chunks) {
+                const uint d = lane + c * 32u;
+                if (d < p.headDim) oRow[d] = qw_ink2_bf16(oReg[c] * invL);
+            }
         }
     }
 }

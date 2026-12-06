@@ -87,8 +87,8 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
         sCurBlk[tid] = qCurBlkSelf;
         sLocalStart[tid] = qLocalStartSelf;
         for (uint r = 0u; r < rKeep; ++r) {
-            scratch.topScores[tid * 32u + r] = -1e30f;
-            sRowBlks[tid * 32u + r] = -1;
+            scratch.topScores[r * 32u + tid] = -1e30f;
+            sRowBlks[r * 32u + tid] = -1;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -172,21 +172,21 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
                     const float subMax = sSubMax[tid];
                     bScore = (off == 0u) ? subMax : max(bScore, subMax);
                     if (off + 32u >= blockSize && !qDenseSelf && b >= prefixBlks && b < qLocalStartSelf) {
-                        if (sRowBlks[tid * 32u + worstSlot] < 0 || bScore > worstScore) {
-                            scratch.topScores[tid * 32u + worstSlot] = bScore;
-                            sRowBlks[tid * 32u + worstSlot] = int(b);
+                        if (sRowBlks[worstSlot * 32u + tid] < 0 || bScore > worstScore) {
+                            scratch.topScores[worstSlot * 32u + tid] = bScore;
+                            sRowBlks[worstSlot * 32u + tid] = int(b);
                             uint ws = 0u;
                             for (uint i = 1u; i < rKeep; ++i) {
-                                const int idW = sRowBlks[tid * 32u + ws];
-                                const int idI = sRowBlks[tid * 32u + i];
-                                const float scW = scratch.topScores[tid * 32u + ws];
-                                const float scI = scratch.topScores[tid * 32u + i];
+                                const int idW = sRowBlks[ws * 32u + tid];
+                                const int idI = sRowBlks[i * 32u + tid];
+                                const float scW = scratch.topScores[ws * 32u + tid];
+                                const float scI = scratch.topScores[i * 32u + tid];
                                 if (idW >= 0 && (idI < 0 || scI < scW || (scI == scW && idI > idW))) {
                                     ws = i;
                                 }
                             }
                             worstSlot = ws;
-                            worstScore = scratch.topScores[tid * 32u + ws];
+                            worstScore = scratch.topScores[ws * 32u + tid];
                         }
                     }
                 }
@@ -222,7 +222,7 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
                 const uint q = e / rKeep;
                 const uint j = e % rKeep;
                 if (sIsDense[q] == 0) {
-                    const int rb = sRowBlks[q * 32u + j];
+                    const int rb = sRowBlks[j * 32u + q];
                     if (rb >= int(winBase) && rb < int(winBase + winLen)) {
                         atomic_fetch_or_explicit(&scratch.maskWin[uint(rb) - winBase], 1u << q, memory_order_relaxed);
                     }

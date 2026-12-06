@@ -7,10 +7,11 @@
 #include "include/qw_dequant.metalh"
 #include "include/qw_dequant_shvq4.metalh"
 #include "include/qw_fastmath_safe.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
-struct DSpineH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline DSpineH8 asDSpineH8(uint4 w) { return *(thread DSpineH8*)&w; }
+typedef QWH8 DSpineH8;
+static inline DSpineH8 asDSpineH8(uint4 w) { return qwg_u4_to_h8(w); }
 static inline float dspine_bf16_to_f32(ushort b) { return as_type<float>(uint(b) << 16u); }
 
 // Kernel 1: Code bridge state transform (32 threads/TG).
@@ -377,7 +378,7 @@ kernel void qwg_dspine_refine_chain(
                 bestK = otherK;
             }
         }
-        sender = simd_broadcast_first(bestK);
+        sender = simd_broadcast(bestK, 0);
         if (lane == 0u) {
             int rawTok = candidates[d * 16u + sender];
             draftTokensOut[d] = (rawTok >= 0 && rawTok != 0x7fffffff) ? rawTok : 0;

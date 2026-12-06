@@ -5,10 +5,11 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_geometry_constants.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
-struct H8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline H8 asH8(uint4 w) { return *(thread H8*)&w; }
+typedef QWH8 H8;
+static inline H8 asH8(uint4 w) { return qwg_u4_to_h8(w); }
 
 kernel void qwg_rope_norm_qk(device const uint4* qIn      [[buffer(0)]],
                              device const uint4* kIn      [[buffer(1)]],
@@ -53,7 +54,7 @@ kernel void qwg_rope_norm_qk(device const uint4* qIn      [[buffer(0)]],
         const size_t kRowU4 = (size_t)QW_KV_HEADS * flags.x;
         const size_t nBase = isQ ? ((size_t)s * qRowU4 + (size_t)head * flags.x)
                                  : ((size_t)flags.z + (size_t)s * kRowU4 + (size_t)row * flags.x);
-        normOut[nBase + ti] = *(thread uint4*)&n16;
+        normOut[nBase + ti] = qwg_h8_to_u4(n16);
     }
 
     // Gate halves of each interleaved [Q‖gate] slot are NEVER touched by
@@ -74,11 +75,11 @@ kernel void qwg_rope_norm_qk(device const uint4* qIn      [[buffer(0)]],
             float rotv = firstHalf ? -pf[i] : pf[i];
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     } else {                                       // passthrough dims: single round
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     }
     dst[ti] = o;
 }
@@ -147,11 +148,11 @@ kernel void qwg_extract_rope_norm_qk(device const uint4* attnY    [[buffer(0)]],
             float rotv = firstHalf ? -pf[i] : pf[i];
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     } else {                                       // passthrough dims: single round
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
-        o = *(thread uint4*)&out8;
+        o = qwg_h8_to_u4(out8);
     }
     dst[ti] = o;
 }

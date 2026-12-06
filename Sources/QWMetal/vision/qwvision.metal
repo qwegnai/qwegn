@@ -289,9 +289,13 @@ kernel void qwg_vis_flash_attn_f16(
     device half* oBase = out + hOff;
 
     threadgroup half  q_tg[32u * 64u];
-    threadgroup half  kv_tg[32u * 64u];
+    threadgroup union {
+        half  kv[32u * 64u];
+        float work[32u * 36u];
+    } stage;
+    threadgroup half*  kv_tg = stage.kv;
+    threadgroup float* work_tg = stage.work;
     threadgroup half  p_tg[32u * 32u];
-    threadgroup float work_tg[32u * 36u];
     threadgroup float row_tg[32u];
 
     const uint rowInSg = lane >> 2u;

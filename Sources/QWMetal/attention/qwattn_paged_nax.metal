@@ -456,8 +456,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
                     device const half* sk = kpool + (uint64_t)pk * QW_PGEL + rowOff;
                     device const half* sv = vpool + (uint64_t)pv * QW_PGEL + rowOff;
-                    *(thread half4*)(kh)                   = *(device const half4*)sk;
-                    *(thread half4*)(kh + 4u)              = *(device const half4*)(sk + 4u);
+                    qwg_unpack_u4_h8(*(const device uint4*)sk, kh);
                     *(threadgroup half4*)(vblk + obV)      = *(device const half4*)sv;
                     *(threadgroup half4*)(vblk + obV + 4u) = *(device const half4*)(sv + 4u);
                 } else if (MODE == 1u) {

@@ -125,88 +125,124 @@ inline void qw_router_nax_tile_f32(const device void*  W,
                                    short2              sc) {
     constexpr short TM = 2, TN = 2;
     using WT = typename metal::conditional<W_F32, float, ushort>::type;
-    const device float* xr[TM * 2];
-    bool xok[TM * 2];
-    (void)xok;
-    STEEL_PRAGMA_UNROLL
-    for (short m = 0; m < TM; ++m) {
-        STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < 2; ++i) {
-            const int r = tileRow + int(m) * 16 + int(sc.y) + int(i) * 8;
-            if constexpr (ALIGNED) {
-                xok[m * 2 + i] = true;
-                xr[m * 2 + i] = X + size_t(r) * Ki + int(sc.x);
-            } else {
-                xok[m * 2 + i] = r < Mi;
-                xr[m * 2 + i] = X + size_t(min(r, Mi - 1)) * Ki + int(sc.x);
-            }
-        }
-    }
-    const device WT* wr[TN * 2];
-    bool wok[TN * 2];
-    (void)wok;
-    STEEL_PRAGMA_UNROLL
-    for (short n = 0; n < TN; ++n) {
-        STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < 2; ++i) {
-            const int c = tileCol + int(n) * 16 + int(sc.y) + int(i) * 8;
-            if constexpr (ALIGNED) {
-                wok[n * 2 + i] = true;
-                wr[n * 2 + i] = (const device WT*)W + size_t(c) * Ki + int(sc.x);
-            } else {
-                wok[n * 2 + i] = c < Ni;
-                wr[n * 2 + i] = (const device WT*)W + size_t(min(c, Ni - 1)) * Ki + int(sc.x);
-            }
-        }
-    }
-
     NAXTile<float, TM, TN> D;
-    D.clear();
-    STEEL_PRAGMA_NO_UNROLL
-    for (int k = 0; k < Ki; k += 32) {
-        NAXTile<bfloat, TM, 2> Ah, Am, Al;
-        NAXTile<bfloat, TN, 2> Bh, Bl;
-        const_for_loop<0, TM, 1>([&](auto mi) {
-            constexpr short m = mi.value;
+    if constexpr (!W_F32) {
+        const device float* xr[TM * 2];
+        bool xok[TM * 2];
+        (void)xok;
+        STEEL_PRAGMA_UNROLL
+        for (short m = 0; m < TM; ++m) {
             STEEL_PRAGMA_UNROLL
-            for (short kk = 0; kk < 2; ++kk) {
+            for (short i = 0; i < 2; ++i) {
+                const int r = tileRow + int(m) * 16 + int(sc.y) + int(i) * 8;
+                if constexpr (ALIGNED) {
+                    xok[m * 2 + i] = true;
+                    xr[m * 2 + i] = X + size_t(r) * Ki + int(sc.x);
+                } else {
+                    xok[m * 2 + i] = r < Mi;
+                    xr[m * 2 + i] = X + size_t(min(r, Mi - 1)) * Ki + int(sc.x);
+                }
+            }
+        }
+        const device ushort* wr[TN * 2];
+        bool wok[TN * 2];
+        (void)wok;
+        STEEL_PRAGMA_UNROLL
+        for (short n = 0; n < TN; ++n) {
+            STEEL_PRAGMA_UNROLL
+            for (short i = 0; i < 2; ++i) {
+                const int c = tileCol + int(n) * 16 + int(sc.y) + int(i) * 8;
+                if constexpr (ALIGNED) {
+                    wok[n * 2 + i] = true;
+                    wr[n * 2 + i] = (const device ushort*)W + size_t(c) * Ki + int(sc.x);
+                } else {
+                    wok[n * 2 + i] = c < Ni;
+                    wr[n * 2 + i] = (const device ushort*)W + size_t(min(c, Ni - 1)) * Ki + int(sc.x);
+                }
+            }
+        }
+        D.clear();
+        STEEL_PRAGMA_NO_UNROLL
+        for (int k = 0; k < Ki; k += 32) {
+            NAXTile<bfloat, TM, 2> Ah, Am, Al;
+            NAXTile<bfloat, TN, 2> Bh;
+            const_for_loop<0, TM, 1>([&](auto mi) {
+                constexpr short m = mi.value;
                 thread auto& fh = Ah.template frag_at<m, 0>();
-                thread auto& fm = Am.template frag_at<m, 0>();
-                thread auto& fl = Al.template frag_at<m, 0>();
                 thread auto& gh = Ah.template frag_at<m, 1>();
+                thread auto& fm = Am.template frag_at<m, 0>();
                 thread auto& gm = Am.template frag_at<m, 1>();
+                thread auto& fl = Al.template frag_at<m, 0>();
                 thread auto& gl = Al.template frag_at<m, 1>();
                 STEEL_PRAGMA_UNROLL
                 for (short i = 0; i < 2; ++i) {
                     bool xValid = true;
                     if constexpr (!ALIGNED) xValid = xok[m * 2 + i];
-                    const float4 v = xValid ? *(const device float4*)(xr[m * 2 + i] + k + kk * 16) : float4(0.0f);
-                    const bfloat4 h = bfloat4(v);
-                    const float4 r1 = v - float4(h);
-                    const bfloat4 md = bfloat4(r1);
-                    const bfloat4 lo = bfloat4(r1 - float4(md));
                     STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < 4; ++j) {
-                        if (kk == 0) {
-                            fh[i * 4 + j] = h[j]; fm[i * 4 + j] = md[j]; fl[i * 4 + j] = lo[j];
-                        } else {
-                            gh[i * 4 + j] = h[j]; gm[i * 4 + j] = md[j]; gl[i * 4 + j] = lo[j];
+                    for (short kk = 0; kk < 2; ++kk) {
+                        const float4 v = xValid ? *(const device float4*)(xr[m * 2 + i] + k + kk * 16) : float4(0.0f);
+                        const bfloat4 h = bfloat4(v);
+                        const float4 r1 = v - float4(h);
+                        const bfloat4 md = bfloat4(r1);
+                        const bfloat4 lo = bfloat4(r1 - float4(md));
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < 4; ++j) {
+                            if (kk == 0) {
+                                fh[i * 4 + j] = h[j]; fm[i * 4 + j] = md[j]; fl[i * 4 + j] = lo[j];
+                            } else {
+                                gh[i * 4 + j] = h[j]; gm[i * 4 + j] = md[j]; gl[i * 4 + j] = lo[j];
+                            }
                         }
                     }
                 }
-            }
-        });
-        const_for_loop<0, TN, 1>([&](auto ni) {
-            constexpr short n = ni.value;
-            thread auto& fh0 = Bh.template frag_at<n, 0>();
-            thread auto& fh1 = Bh.template frag_at<n, 1>();
-            thread auto& fl0 = Bl.template frag_at<n, 0>();
-            thread auto& fl1 = Bl.template frag_at<n, 1>();
+            });
+            const_for_loop<0, TN, 1>([&](auto ni) {
+                constexpr short n = ni.value;
+                thread auto& fh0 = Bh.template frag_at<n, 0>();
+                thread auto& fh1 = Bh.template frag_at<n, 1>();
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < 2; ++i) {
+                    bool wValid = true;
+                    if constexpr (!ALIGNED) wValid = wok[n * 2 + i];
+                    const bfloat4 w0 = wValid ? as_type<bfloat4>(*(const device ushort4*)(wr[n * 2 + i] + k)) : bfloat4(0.0bf);
+                    const bfloat4 w1 = wValid ? as_type<bfloat4>(*(const device ushort4*)(wr[n * 2 + i] + k + 16)) : bfloat4(0.0bf);
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < 4; ++j) { fh0[i * 4 + j] = w0[j]; fh1[i * 4 + j] = w1[j]; }
+                }
+            });
+            tile_matmad_nax(D, Al, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
+            tile_matmad_nax(D, Am, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
+            tile_matmad_nax(D, Ah, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
+        }
+    } else {
+        const device WT* wr[TN * 2];
+        uint wokMask = 0u;
+        STEEL_PRAGMA_UNROLL
+        for (short n = 0; n < TN; ++n) {
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < 2; ++i) {
-                bool wValid = true;
-                if constexpr (!ALIGNED) wValid = wok[n * 2 + i];
-                if constexpr (W_F32) {
+                const int c = tileCol + int(n) * 16 + int(sc.y) + int(i) * 8;
+                if constexpr (ALIGNED) {
+                    wr[n * 2 + i] = (const device WT*)W + size_t(c) * Ki + int(sc.x);
+                } else {
+                    if (c < Ni) wokMask |= (1u << uint(n * 2 + i));
+                    wr[n * 2 + i] = (const device WT*)W + size_t(min(c, Ni - 1)) * Ki + int(sc.x);
+                }
+            }
+        }
+        D.clear();
+        STEEL_PRAGMA_NO_UNROLL
+        for (int k = 0; k < Ki; k += 32) {
+            NAXTile<bfloat, TN, 2> Bh, Bl;
+            const_for_loop<0, TN, 1>([&](auto ni) {
+                constexpr short n = ni.value;
+                thread auto& fh0 = Bh.template frag_at<n, 0>();
+                thread auto& fh1 = Bh.template frag_at<n, 1>();
+                thread auto& fl0 = Bl.template frag_at<n, 0>();
+                thread auto& fl1 = Bl.template frag_at<n, 1>();
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < 2; ++i) {
+                    const bool wValid = ALIGNED || ((wokMask & (1u << uint(n * 2 + i))) != 0u);
                     const float4 w0 = wValid ? *(const device float4*)(wr[n * 2 + i] + k) : float4(0.0f);
                     const float4 w1 = wValid ? *(const device float4*)(wr[n * 2 + i] + k + 16) : float4(0.0f);
                     const bfloat4 wh0 = bfloat4(w0);
@@ -218,20 +254,56 @@ inline void qw_router_nax_tile_f32(const device void*  W,
                         fh0[i * 4 + j] = wh0[j]; fl0[i * 4 + j] = wl0[j];
                         fh1[i * 4 + j] = wh1[j]; fl1[i * 4 + j] = wl1[j];
                     }
-                } else {
-                    const bfloat4 w0 = wValid ? as_type<bfloat4>(*(const device ushort4*)(wr[n * 2 + i] + k)) : bfloat4(0.0bf);
-                    const bfloat4 w1 = wValid ? as_type<bfloat4>(*(const device ushort4*)(wr[n * 2 + i] + k + 16)) : bfloat4(0.0bf);
-                    STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < 4; ++j) { fh0[i * 4 + j] = w0[j]; fh1[i * 4 + j] = w1[j]; }
                 }
-            }
-        });
-        tile_matmad_nax(D, Al, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
-        tile_matmad_nax(D, Am, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
-        if constexpr (W_F32) {
-            tile_matmad_nax(D, Ah, metal::bool_constant<false>{}, Bl, metal::bool_constant<true>{});
+            });
+            const_for_loop<0, TM, 1>([&](auto mi) {
+                constexpr short m = mi.value;
+                NAXTile<bfloat, 1, 2> Ah_m, Am_m, Al_m;
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < 2; ++i) {
+                    const int r = tileRow + int(m) * 16 + int(sc.y) + int(i) * 8;
+                    const bool xValid = ALIGNED || (r < Mi);
+                    const device float* xRow = X + size_t(ALIGNED ? r : min(r, Mi - 1)) * Ki + int(sc.x) + k;
+                    STEEL_PRAGMA_UNROLL
+                    for (short kk = 0; kk < 2; ++kk) {
+                        const float4 v = xValid ? *(const device float4*)(xRow + kk * 16) : float4(0.0f);
+                        const bfloat4 h = bfloat4(v);
+                        const float4 r1 = v - float4(h);
+                        const bfloat4 md = bfloat4(r1);
+                        const bfloat4 lo = bfloat4(r1 - float4(md));
+                        thread auto& fh = Ah_m.frag_at(0, kk);
+                        thread auto& fm = Am_m.frag_at(0, kk);
+                        thread auto& fl = Al_m.frag_at(0, kk);
+                        STEEL_PRAGMA_UNROLL
+                        for (short j = 0; j < 4; ++j) {
+                            fh[i * 4 + j] = h[j]; fm[i * 4 + j] = md[j]; fl[i * 4 + j] = lo[j];
+                        }
+                    }
+                }
+                thread auto& d0 = D.template frag_at<m, 0>();
+                thread auto& d1 = D.template frag_at<m, 1>();
+                STEEL_PRAGMA_UNROLL
+                for (short kk = 0; kk < 2; ++kk) {
+                    BaseNAXFrag::mma(d0, d1, Al_m.frag_at(0, kk), metal::false_type{},
+                                     Bh.frag_at(0, kk), Bh.frag_at(1, kk), metal::true_type{});
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short kk = 0; kk < 2; ++kk) {
+                    BaseNAXFrag::mma(d0, d1, Am_m.frag_at(0, kk), metal::false_type{},
+                                     Bh.frag_at(0, kk), Bh.frag_at(1, kk), metal::true_type{});
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short kk = 0; kk < 2; ++kk) {
+                    BaseNAXFrag::mma(d0, d1, Ah_m.frag_at(0, kk), metal::false_type{},
+                                     Bl.frag_at(0, kk), Bl.frag_at(1, kk), metal::true_type{});
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short kk = 0; kk < 2; ++kk) {
+                    BaseNAXFrag::mma(d0, d1, Ah_m.frag_at(0, kk), metal::false_type{},
+                                     Bh.frag_at(0, kk), Bh.frag_at(1, kk), metal::true_type{});
+                }
+            });
         }
-        tile_matmad_nax(D, Ah, metal::bool_constant<false>{}, Bh, metal::bool_constant<true>{});
     }
     device float* yp = Y + size_t(tileRow) * Ni + tileCol;
     if constexpr (ALIGNED) {

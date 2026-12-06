@@ -651,7 +651,10 @@ public enum FNGPULayerPasses {
             naxX16: s.naxX16, naxY16: s.naxY16,
             groupIds: s.groupIds, onesRoute: s.onesRoute,
             xLatent32: s.xLatent32, xLatent16: s.xLatent16,
-            zLatent32: s.zLatent32, maxTileWidth: s.width
+            zLatent32: s.zLatent32,
+            latentStage1Plan: s.latentStage1Plan,
+            latentStage4Plan: s.latentStage4Plan,
+            maxTileWidth: s.width
         )
         let rotateFn: ((inout any MTLComputeCommandEncoder) throws -> Void)? =
             cb.map { buf in { try ctx.hal.rotateEncoder(buf, &$0) } }

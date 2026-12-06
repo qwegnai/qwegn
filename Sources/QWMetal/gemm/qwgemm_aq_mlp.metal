@@ -73,8 +73,9 @@ static inline void qwg_aq_silu_pair_rows4_m(device const char* blocks,
         const uint st1 = (r0 + 1u < I) ? rowBytes : 0u;
         const uint st2 = (r0 + 2u < I) ? 2u * rowBytes : 0u;
         const uint st3 = (r0 + 3u < I) ? 3u * rowBytes : 0u;
-        for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
-            const uint chunkM = min(2u, mRows - mBase);
+        const uint mStep = QW_LOW_GPR ? 1u : 2u;
+        for (uint mBase = 0u; mBase < mRows; mBase += mStep) {
+            const uint chunkM = QW_LOW_GPR ? 1u : min(2u, mRows - mBase);
             float4 gate0 = float4(0.0f), gate1 = float4(0.0f);
             float4 up0 = float4(0.0f), up1 = float4(0.0f);
             for (uint g = lane; g < nBlocks; g += 32u) {
@@ -83,7 +84,7 @@ static inline void qwg_aq_silu_pair_rows4_m(device const char* blocks,
                 const uint byteInGroup = (col % GROUP) * BITS / 8u;
                 device const char* gp = g0 + groupOff;
                 device const char* up_p = u0 + groupOff;
-                if (chunkM == 2u) {
+                if (!QW_LOW_GPR && chunkM == 2u) {
                     half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
                     const float2 sumX = float2(
                         qwg_aq_load_prescaled32<BITS>(x + (size_t)mBase * K + col, xlo0, xhi0),
@@ -114,7 +115,7 @@ static inline void qwg_aq_silu_pair_rows4_m(device const char* blocks,
             gate0 += simd_shuffle_down(gate0, 4);  up0 += simd_shuffle_down(up0, 4);
             gate0 += simd_shuffle_down(gate0, 2);  up0 += simd_shuffle_down(up0, 2);
             gate0 += simd_shuffle_down(gate0, 1);  up0 += simd_shuffle_down(up0, 1);
-            if (chunkM == 2u) {
+            if (!QW_LOW_GPR && chunkM == 2u) {
                 gate1 += simd_shuffle_down(gate1, 16); up1 += simd_shuffle_down(up1, 16);
                 gate1 += simd_shuffle_down(gate1, 8);  up1 += simd_shuffle_down(up1, 8);
                 gate1 += simd_shuffle_down(gate1, 4);  up1 += simd_shuffle_down(up1, 4);
@@ -127,7 +128,7 @@ static inline void qwg_aq_silu_pair_rows4_m(device const char* blocks,
                 for (uint r = 0u; r < 4u; ++r) {
                     tgAct[mBase * 32u + c + r] = half(qwg_swiglu_mul(gate0[r], up0[r]));
                 }
-                if (chunkM == 2u) {
+                if (!QW_LOW_GPR && chunkM == 2u) {
                     #pragma unroll
                     for (uint r = 0u; r < 4u; ++r) {
                         tgAct[(mBase + 1u) * 32u + c + r] = half(qwg_swiglu_mul(gate1[r], up1[r]));

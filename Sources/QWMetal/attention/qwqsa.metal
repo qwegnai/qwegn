@@ -469,8 +469,9 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
     if (bBase >= nMax) return;
 
     threadgroup half  shK[8704];
-    threadgroup half  shQ[4224];
-    threadgroup float shScore[1024];
+    threadgroup float shQScore[2112];
+    threadgroup half* shQ = (threadgroup half*)shQScore;
+    threadgroup float* shScore = shQScore;
 
     for (uint i = tid; i < BN * D4; i += 256u) {
         const uint blk = i / D4;
@@ -524,6 +525,7 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
                 simdgroup_multiply_accumulate(acc0, a0, b, acc0);
                 simdgroup_multiply_accumulate(acc1, a1, b, acc1);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_store(acc0, shScore + 0u * BN + nOff, BN, ulong2(0, 0), false);
             simdgroup_store(acc1, shScore + 8u * BN + nOff, BN, ulong2(0, 0), false);
         } else {
@@ -548,6 +550,7 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
                 simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc0, a0, b, acc0);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_store(acc0, shScore + rOff * BN + nOff, BN, ulong2(0, 0), false);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -555,6 +558,7 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
         for (uint u = 0u; u < C_PASS; u++) {
             myScore[u] += max(shScore[tid + u * 256u], 0.0f);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const float invSqrtD = rsqrt(float(DI));

@@ -100,8 +100,8 @@ METAL_FUNC void qwg_moe_nax_fp_swiglu_tile_impl(
     Dgate.clear();
     Dup.clear();
 
+    const device ActT* x_rows[TM * 2];
     if (hasGather) {
-        const device ActT* x_rows[TM * 2];
         if (sgActive) {
             STEEL_PRAGMA_UNROLL
             for (short m = 0; m < TM; ++m) {
@@ -113,64 +113,34 @@ METAL_FUNC void qwg_moe_nax_fp_swiglu_tile_impl(
                 }
             }
         }
-        STEEL_PRAGMA_NO_UNROLL
-        for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-            qwg_moe_stage_b_k32<IS_MXFP8, WT, true>(
-                bShU4, tgLut, wExp, scExp, gateRowBase, upRowBase,
-                k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
-            NAXTile<ActT, TM, TK> Atile;
-            if (sgActive) qwg_moe_nax_load_a_tile<ActT, TM, TK, true>(Atile, x_rows, xBase, k0, p.k, sgp_sm, alignedM);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sgActive) {
-                NAXTile<WT, TN, TK> Bgate, Bup;
-                Bgate.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(tn) * 9u));
-                tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
-                Bup.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(32 + tn) * 9u));
-                tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
     } else {
-        const device ActT* xPtr = xBase + size_t(min(rowCount - 1, y_row + int(tm))) * p.k;
-        const device ActT* dummyRows[TM * 2] = { nullptr };
-        const bool fastA = alignedM && ((p.k & 31u) == 0u);
-        if (fastA) {
-            STEEL_PRAGMA_NO_UNROLL
-            for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-                qwg_moe_stage_b_k32<IS_MXFP8, WT, true>(
-                    bShU4, tgLut, wExp, scExp, gateRowBase, upRowBase,
-                    k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
-                NAXTile<ActT, TM, TK> Atile;
-                if (sgActive) Atile.load(xPtr + k0, int(p.k));
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sgActive) {
-                    NAXTile<WT, TN, TK> Bgate, Bup;
-                    Bgate.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(tn) * 9u));
-                    tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
-                    Bup.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(32 + tn) * 9u));
-                    tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        } else {
-            STEEL_PRAGMA_NO_UNROLL
-            for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-                qwg_moe_stage_b_k32<IS_MXFP8, WT, true>(
-                    bShU4, tgLut, wExp, scExp, gateRowBase, upRowBase,
-                    k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
-                NAXTile<ActT, TM, TK> Atile;
-                if (sgActive) qwg_moe_nax_load_a_tile<ActT, TM, TK, false>(Atile, dummyRows, xPtr, k0, p.k, sgp_sm, alignedM);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sgActive) {
-                    NAXTile<WT, TN, TK> Bgate, Bup;
-                    Bgate.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(tn) * 9u));
-                    tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
-                    Bup.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(32 + tn) * 9u));
-                    tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+        x_rows[0] = xBase + size_t(min(rowCount - 1, y_row + int(tm))) * p.k;
+    }
+    const bool fastA = !hasGather && alignedM && ((p.k & 31u) == 0u);
+    STEEL_PRAGMA_NO_UNROLL
+    for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
+        qwg_moe_stage_b_k32<IS_MXFP8, WT, true>(
+            bShU4, tgLut, wExp, scExp, gateRowBase, upRowBase,
+            k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
+        NAXTile<ActT, TM, TK> Atile;
+        if (sgActive) {
+            if (hasGather) {
+                qwg_moe_nax_load_a_tile<ActT, TM, TK, true>(Atile, x_rows, xBase, k0, p.k, sgp_sm, alignedM);
+            } else if (fastA) {
+                Atile.load(x_rows[0] + k0, int(p.k));
+            } else {
+                Atile.load_safe(x_rows[0] + k0, int(p.k), short2(min(32, int(p.k - k0)), sgp_sm));
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgActive) {
+            NAXTile<WT, TN, TK> Bgate, Bup;
+            Bgate.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(tn) * 9u));
+            tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
+            Bup.template load<WT, 36, 1>((threadgroup const WT*)(bShU4 + size_t(32 + tn) * 9u));
+            tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (!sgActive) return;

@@ -47,6 +47,8 @@ public final class FNGPUScratch {
     public let guSh32: QWTensorValue, actSh32: QWTensorValue
     public let groupIds: QWTensorValue?, onesRoute: QWTensorValue?
     public let xLatent32: QWTensorValue?, xLatent16: QWTensorValue?, zLatent32: QWTensorValue?
+    public let latentStage1Plan: QWMoEOperator.GroupPlanBuffers?
+    public let latentStage4Plan: QWMoEOperator.GroupPlanBuffers?
 
     /// Allocate for T tokens. `gdn`/`attn` dims come from the first layers of each kind (nil when the model has none).
     public init(arena: QWArena, T: Int, hidden H: Int, hc C: Int, lowrank R: Int, moe: FNGPUMoE, ple: FNGPUPLE?,
@@ -111,7 +113,7 @@ public final class FNGPUScratch {
             experts: NE, pairs: T * TK, gateUpRows: 2 * I, downRows: L > 0 ? L : H).scratchInts : 1
         let plan1 = (isPrefill && NG > 0 && L > 0) ? QWGemm.MoETilePlan(
             experts: NG, pairs: T * NG, gateUpRows: L, downRows: 64).scratchInts : 1
-        let plan4 = (isPrefill && NG > 0) ? QWGemm.MoETilePlan(
+        let plan4 = (isPrefill && NG > 0 && L > 0) ? QWGemm.MoETilePlan(
             experts: NG, pairs: T * NG, gateUpRows: H, downRows: 64).scratchInts : 1
         let tcInts = max(plan23, max(plan1, plan4))
         xe16 = try f16(1); tileE = try i32(pairP); tileR = try i32(pairP); tileCount = try i32(tcInts)
@@ -135,8 +137,24 @@ public final class FNGPUScratch {
             xLatent32 = try f32(T * NG * L)
             xLatent16 = try f16(isPrefill ? T * NG * L : 1)
             zLatent32 = try f32((isPrefill ? T * TK : max(T, 8) * NG) * L)
+            if isPrefill {
+                let groupPairs = T * NG
+                latentStage1Plan = QWMoEOperator.GroupPlanBuffers(
+                    expOff: try i32(NG + 1), sortedPair: try i32(groupPairs),
+                    sortedTok: try i32(groupPairs), invPerm: try i32(groupPairs),
+                    tileE: try i32(groupPairs), tileR: try i32(groupPairs),
+                    tileCount: try i32(plan1))
+                latentStage4Plan = QWMoEOperator.GroupPlanBuffers(
+                    expOff: try i32(NG + 1), sortedPair: try i32(groupPairs),
+                    sortedTok: try i32(groupPairs), invPerm: try i32(groupPairs),
+                    tileE: try i32(groupPairs), tileR: try i32(groupPairs),
+                    tileCount: try i32(plan4))
+            } else {
+                latentStage1Plan = nil; latentStage4Plan = nil
+            }
         } else {
             groupIds = nil; onesRoute = nil; xLatent32 = nil; xLatent16 = nil; zLatent32 = nil
+            latentStage1Plan = nil; latentStage4Plan = nil
         }
     }
 }

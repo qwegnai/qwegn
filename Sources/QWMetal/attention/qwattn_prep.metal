@@ -4,6 +4,7 @@
 // Supports KV cache modes: f32 (0), f16 (1), q8 (2), q4 (3); optional raw indexK f16 [T, 128] copy when ikOff > 0.
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "include/qw_fastmath_safe.metalh"
 #include "include/qw_geometry_constants.metalh"
 using namespace metal;
 
@@ -51,17 +52,18 @@ inline void qwg_attn_prep_impl(device const float* src,
         } else if constexpr (KV_MODE == 1u) {
             ((device half*)vOut)[seg * D + d] = half(v);
         } else if constexpr (KV_MODE == 2u) {
-            const float sm = simd_max(fabs(v));
+            const float sm = simd_max(qw_finite_abs(v));
             if (lane == 0u) partial[sg] = sm;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float mx = 0.0f;
             for (uint i = 0u; i < (D >> 5u); i++) mx = fmax(mx, partial[i]);
-            const half sc16 = half(fmax(mx / 127.0f, 6.103515625e-5f));
+            const half sc16 = half(fmax(qw_q8_sanitize_max(mx) / 127.0f, 6.103515625e-5f));
             const float inv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
-            ((device char*)vOut)[seg * D + d] = (char)(int)clamp(round(v * inv), -127.0f, 127.0f);
+            ((device char*)vOut)[seg * D + d] = (char)(int)qw_q8_quant_f(v, inv);
             if (d == 0u) vMeta[seg] = sc16;
         } else if constexpr (KV_MODE == 3u) {
-            const float smin = simd_min(v), smax = simd_max(v);
+            const bool vFin = qw_is_finite_bits(v);
+            const float smin = simd_min(vFin ? v : 1e30f), smax = simd_max(vFin ? v : -1e30f);
             if (lane == 0u) { partial[sg] = smin; sMax[sg] = smax; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint grpBase = (d >> 7u) * 4u;
@@ -70,10 +72,11 @@ inline void qwg_attn_prep_impl(device const float* src,
                 mn = fmin(mn, partial[grpBase + i]);
                 mx = fmax(mx, sMax[grpBase + i]);
             }
+            qw_q4_sanitize_bounds(mn, mx);
             const half sc16 = half(fmax((mx - mn) / 15.0f, 6.103515625e-5f));
             const half mn16 = half(mn);
             const float inv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
-            const uint q = (uint)clamp(round((v - float(mn16)) * inv), 0.0f, 15.0f);
+            const uint q = qw_q4_quant_u4(v, float(mn16), inv);
             const uint qOdd = simd_shuffle_down(q, 1u);
             if ((d & 1u) == 0u) {
                 vOut[seg * (D / 2u) + (d >> 1u)] = (uchar)(q | (qOdd << 4u));
@@ -115,17 +118,18 @@ inline void qwg_attn_prep_impl(device const float* src,
     } else if constexpr (KV_MODE == 1u) {
         ((device half*)kOut)[seg * D + d] = half(o);
     } else if constexpr (KV_MODE == 2u) {
-        const float sm = simd_max(fabs(o));
+        const float sm = simd_max(qw_finite_abs(o));
         if (lane == 0u) partial[sg] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float mx = 0.0f;
         for (uint i = 0u; i < (D >> 5u); i++) mx = fmax(mx, partial[i]);
-        const half sc16 = half(fmax(mx / 127.0f, 6.103515625e-5f));
+        const half sc16 = half(fmax(qw_q8_sanitize_max(mx) / 127.0f, 6.103515625e-5f));
         const float qinv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
-        ((device char*)kOut)[seg * D + d] = (char)(int)clamp(round(o * qinv), -127.0f, 127.0f);
+        ((device char*)kOut)[seg * D + d] = (char)(int)qw_q8_quant_f(o, qinv);
         if (d == 0u) kMeta[seg] = sc16;
     } else if constexpr (KV_MODE == 3u) {
-        const float smin = simd_min(o), smax = simd_max(o);
+        const bool oFin = qw_is_finite_bits(o);
+        const float smin = simd_min(oFin ? o : 1e30f), smax = simd_max(oFin ? o : -1e30f);
         if (lane == 0u) { partial[sg] = smin; sMax[sg] = smax; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint grpBase = (d >> 7u) * 4u;
@@ -134,10 +138,11 @@ inline void qwg_attn_prep_impl(device const float* src,
             mn = fmin(mn, partial[grpBase + i]);
             mx = fmax(mx, sMax[grpBase + i]);
         }
+        qw_q4_sanitize_bounds(mn, mx);
         const half sc16 = half(fmax((mx - mn) / 15.0f, 6.103515625e-5f));
         const half mn16 = half(mn);
         const float qinv = (float(sc16) > 0.0f) ? (1.0f / float(sc16)) : 0.0f;
-        const uint q = (uint)clamp(round((o - float(mn16)) * qinv), 0.0f, 15.0f);
+        const uint q = qw_q4_quant_u4(o, float(mn16), qinv);
         const uint qOdd = simd_shuffle_down(q, 1u);
         if ((d & 1u) == 0u) {
             kOut[seg * (D / 2u) + (d >> 1u)] = (uchar)(q | (qOdd << 4u));

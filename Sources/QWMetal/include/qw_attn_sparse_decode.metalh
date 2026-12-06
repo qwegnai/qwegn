@@ -23,8 +23,8 @@ static inline void lsa_load_window_kv8(
     const device half* vb = vRow + kvh * QW_HEAD_DIM + col;
     if (MODE == 0u) {
         if (liveCol) {
-            *(thread uint4*)kk = *(const device uint4*)kb;
-            *(thread uint4*)vv = *(const device uint4*)vb;
+            qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
+            qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
         } else {
             for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
         }
@@ -34,22 +34,22 @@ static inline void lsa_load_window_kv8(
         if (liveCol) {
             for (uint i = 0u; i < 8u; i++) {
                 kRaw[i] = kb[i]; vRaw[i] = vb[i];
-                km = fmax(km, fabs(float(kRaw[i])));
-                vm = fmax(vm, fabs(float(vRaw[i])));
+                km = fmax(km, qw_finite_abs(float(kRaw[i])));
+                vm = fmax(vm, qw_finite_abs(float(vRaw[i])));
             }
         }
         for (uint sh = 1u; sh <= q8MaxXor; sh <<= 1u) {
             km = fmax(km, simd_shuffle_xor(km, sh));
             vm = fmax(vm, simd_shuffle_xor(vm, sh));
         }
-        const float ks = float(half(fmax(km / 127.0f, 6.103515625e-5f)));
-        const float vs = float(half(fmax(vm / 127.0f, 6.103515625e-5f)));
+        const float ks = float(half(fmax(qw_q8_sanitize_max(km) / 127.0f, 6.103515625e-5f)));
+        const float vs = float(half(fmax(qw_q8_sanitize_max(vm) / 127.0f, 6.103515625e-5f)));
         const float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         const float vinv = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
         if (liveCol) {
             for (uint i = 0u; i < 8u; i++) {
-                kk[i] = half(clamp(round(float(kRaw[i]) * kinv), -127.0f, 127.0f) * ks);
-                vv[i] = half(clamp(round(float(vRaw[i]) * vinv), -127.0f, 127.0f) * vs);
+                kk[i] = half(qw_q8_quant_f(float(kRaw[i]), kinv) * ks);
+                vv[i] = half(qw_q8_quant_f(float(vRaw[i]), vinv) * vs);
             }
         } else {
             for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
@@ -60,9 +60,8 @@ static inline void lsa_load_window_kv8(
         if (liveCol) {
             for (uint i = 0u; i < 8u; i++) {
                 kRaw[i] = kb[i]; vRaw[i] = vb[i];
-                const float kv = float(kRaw[i]), vv0 = float(vRaw[i]);
-                kmn = fmin(kmn, kv); kmx = fmax(kmx, kv);
-                vmn = fmin(vmn, vv0); vmx = fmax(vmx, vv0);
+                qw_finite_minmax(float(kRaw[i]), kmn, kmx);
+                qw_finite_minmax(float(vRaw[i]), vmn, vmx);
             }
         }
         #pragma unroll
@@ -70,12 +69,14 @@ static inline void lsa_load_window_kv8(
             kmn = fmin(kmn, simd_shuffle_xor(kmn, sh)); kmx = fmax(kmx, simd_shuffle_xor(kmx, sh));
             vmn = fmin(vmn, simd_shuffle_xor(vmn, sh)); vmx = fmax(vmx, simd_shuffle_xor(vmx, sh));
         }
+        qw_q4_sanitize_bounds(kmn, kmx);
+        qw_q4_sanitize_bounds(vmn, vmx);
         if (liveCol) {
             const float ksc = float(half(fmax((kmx - kmn) / 15.0f, 6.103515625e-5f))), km0 = float(half(kmn)), kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
             const float vsc = float(half(fmax((vmx - vmn) / 15.0f, 6.103515625e-5f))), vm0 = float(half(vmn)), vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
             for (uint i = 0u; i < 8u; i++) {
-                const uint kq = (uint)clamp(round((float(kRaw[i]) - km0) * kinv), 0.0f, 15.0f);
-                const uint vq = (uint)clamp(round((float(vRaw[i]) - vm0) * vinv), 0.0f, 15.0f);
+                const uint kq = qw_q4_quant_u4(float(kRaw[i]), km0, kinv);
+                const uint vq = qw_q4_quant_u4(float(vRaw[i]), vm0, vinv);
                 kk[i] = half(float(kq) * ksc + km0);
                 vv[i] = half(float(vq) * vsc + vm0);
             }
@@ -212,7 +213,7 @@ METAL_FUNC void lsa_decode_sparse_core(
         for (uint j = 0u; j < keysPerPhase; j++) {
             threadgroup const half* ks = &stageK[j * QW_LSA_HEAD_DIM_MAX + d0];
             half kk[8];
-            if (live) *(thread uint4*)kk = *(threadgroup const uint4*)ks;
+            if (live) qwg_unpack_u4_h8(*(threadgroup const uint4*)ks, kk);
             else for (uint i = 0u; i < 8u; i++) kk[i] = half(0.0h);
             s16[j] = LSA_CORE_DOT(kk);
         }
@@ -226,7 +227,7 @@ METAL_FUNC void lsa_decode_sparse_core(
             lp += pj;
             threadgroup const half* vs = &stageV[j * QW_LSA_HEAD_DIM_MAX + d0];
             half vv[8];
-            if (live) *(thread uint4*)vv = *(threadgroup const uint4*)vs;
+            if (live) qwg_unpack_u4_h8(*(threadgroup const uint4*)vs, vv);
             else for (uint i = 0u; i < 8u; i++) vv[i] = half(0.0h);
             for (uint i = 0u; i < 8u; i++) op[i] += pj * float(vv[i]);
         }
@@ -252,8 +253,8 @@ METAL_FUNC void lsa_decode_sparse_core(
                                       + (uint64_t)(r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
                 const device half* vb = vpool + (uint64_t)vtab[r >> 8u] * QW_PGEL
                                       + (uint64_t)(r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
-                *(thread uint4*)kk = *(const device uint4*)kb;
-                *(thread uint4*)vv = *(const device uint4*)vb;
+                qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
+                qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
             } else {
                 QW_KV_LOAD8(kk, kpool, ktab[r >> 8u], r & 255u, kvh, d0, MODE)
                 QW_KV_LOAD8(vv, vpool, vtab[r >> 8u], r & 255u, kvh, d0, MODE)
@@ -301,7 +302,7 @@ METAL_FUNC void lsa_decode_sparse_core(
         fwht32_inplace(hv, lane);
         device half* ov = outp + (BATCHED ? (uint64_t(qi) * (QW_Q_HEADS * QW_HEAD_DIM)) : 0ul)
                         + head * QW_HEAD_DIM + d0;
-        *(device uint4*)ov = *(thread uint4*)hv;
+        *(device uint4*)ov = qwg_pack_h8_u4(hv);
     }
 
     if (writeKV && tg.y == 0u && sg == 0u) {
@@ -321,8 +322,8 @@ METAL_FUNC void lsa_decode_sparse_core(
                 for (uint i = 0u; i < 8u; i++) {
                     kn8[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
                     vn8[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    kMax = fmax(kMax, fabs(float(kn8[i])));
-                    vMax = fmax(vMax, fabs(float(vn8[i])));
+                    kMax = fmax(kMax, qw_finite_abs(float(kn8[i])));
+                    vMax = fmax(vMax, qw_finite_abs(float(vn8[i])));
                 }
             }
             const float kSegMax = simd_max(kMax), vSegMax = simd_max(vMax);
@@ -337,9 +338,8 @@ METAL_FUNC void lsa_decode_sparse_core(
                 for (uint i = 0u; i < 8u; i++) {
                     kn8[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
                     vn8[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    const float a = float(kn8[i]), b = float(vn8[i]);
-                    mnk = fmin(mnk, a); mxk = fmax(mxk, a);
-                    mnv4 = fmin(mnv4, b); mxv4 = fmax(mxv4, b);
+                    qw_finite_minmax(float(kn8[i]), mnk, mxk);
+                    qw_finite_minmax(float(vn8[i]), mnv4, mxv4);
                 }
             }
             #pragma unroll

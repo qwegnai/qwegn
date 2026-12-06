@@ -211,91 +211,175 @@ METAL_FUNC void qmm_t_nax_tgp_dual_impl(
         }
     }
 
-    dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
-        dispatch_bool(aligned_N || !is_unaligned_bn, [&](auto kAlignedN) {
-            STEEL_PRAGMA_NO_UNROLL
-            for (int k = 0; k < K; k += SK) {
-                NAXTile<T, TM, TK> Atile;
-                NAXTile<T, TN, TK> Btile;
-                if constexpr (gatherA) {
-                    const_for_loop<0, TM, 1>([&](auto idx_row) {
-                        constexpr short m = idx_row.value;
-                        thread auto& a0 = Atile.template frag_at<m, 0>();
-                        thread auto& a1 = Atile.template frag_at<m, 1>();
-                        STEEL_PRAGMA_UNROLL
-                        for (short i = 0; i < 2; ++i) {
-                            const device T* xr = x_rows[m * 2 + i];
-                            if (xr != nullptr) {
-                                const vec<T, 4> v0 = *(const device vec<T, 4>*)(xr + k);
-                                const vec<T, 4> v1 = *(const device vec<T, 4>*)(xr + k + 16);
-                                a0[i * 4 + 0] = v0.x; a0[i * 4 + 1] = v0.y; a0[i * 4 + 2] = v0.z; a0[i * 4 + 3] = v0.w;
-                                a1[i * 4 + 0] = v1.x; a1[i * 4 + 1] = v1.y; a1[i * 4 + 2] = v1.z; a1[i * 4 + 3] = v1.w;
-                            } else {
-                                a0[i * 4 + 0] = T(0); a0[i * 4 + 1] = T(0); a0[i * 4 + 2] = T(0); a0[i * 4 + 3] = T(0);
-                                a1[i * 4 + 0] = T(0); a1[i * 4 + 1] = T(0); a1[i * 4 + 2] = T(0); a1[i * 4 + 3] = T(0);
-                            }
+    auto run_dual_kloop = [&](auto kAlignedM, auto kCheckN) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int k = 0; k < K; k += SK) {
+            NAXTile<T, TM, TK> Atile;
+            NAXTile<T, TN, TK> Btile;
+            if constexpr (gatherA) {
+                const_for_loop<0, TM, 1>([&](auto idx_row) {
+                    constexpr short m = idx_row.value;
+                    thread auto& a0 = Atile.template frag_at<m, 0>();
+                    thread auto& a1 = Atile.template frag_at<m, 1>();
+                    STEEL_PRAGMA_UNROLL
+                    for (short i = 0; i < 2; ++i) {
+                        const device T* xr = x_rows[m * 2 + i];
+                        if (xr != nullptr) {
+                            const vec<T, 4> v0 = *(const device vec<T, 4>*)(xr + k);
+                            const vec<T, 4> v1 = *(const device vec<T, 4>*)(xr + k + 16);
+                            a0[i * 4 + 0] = v0.x; a0[i * 4 + 1] = v0.y; a0[i * 4 + 2] = v0.z; a0[i * 4 + 3] = v0.w;
+                            a1[i * 4 + 0] = v1.x; a1[i * 4 + 1] = v1.y; a1[i * 4 + 2] = v1.z; a1[i * 4 + 3] = v1.w;
+                        } else {
+                            a0[i * 4 + 0] = T(0); a0[i * 4 + 1] = T(0); a0[i * 4 + 2] = T(0); a0[i * 4 + 3] = T(0);
+                            a1[i * 4 + 0] = T(0); a1[i * 4 + 1] = T(0); a1[i * 4 + 2] = T(0); a1[i * 4 + 3] = T(0);
                         }
-                    });
-                } else if constexpr (kAlignedM.value) {
-                    Atile.load(x, K);
-                } else {
-                    Atile.load_safe(x, K, short2(SK, sgp_sm));
-                }
-
-                const uint aqGroupIndex = AQ_BITS > 0 ? (uint(k) / uint(AQ_GROUP)) : 0u;
-                const uint aqColInGroup = AQ_BITS > 0 ? ((uint(k) & uint(AQ_GROUP - 1)) + uint(sc.x)) : 0u;
-                const uint aqBitInGroup = aqColInGroup * uint(AQ_BITS);
-                const device char* aqGroupBase = AQ_BITS > 0
-                    ? (w_aq_tile + static_cast<int64_t>(aqGroupIndex) * aqGroupBytes)
-                    : nullptr;
-                qwg_nax_load_btile<TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_SHVQ_TG_LUT, !kAlignedN.value>(
-                    Btile, w_tile, K_g, w_sub, shift, aqGroupBase, aqColInGroup, aqBitInGroup,
-                    aqRowBytes, int(tn), int(tgp_bn), sc, shvqLut16);
-
-                tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
-                if constexpr (!gatherA) x += SK;
-                if constexpr (AQ_BITS == 0) w_tile += 1;
-            }
-
-            if constexpr (splitGdn) {
-                if (y_col < gdnQKV) {
-                    device U* qkv_dst = y + (y_row + tm) * static_cast<int64_t>(gdnQKV) + (y_col + tn);
-                    if constexpr (kAlignedM.value) Dtile.store(qkv_dst, gdnQKV);
-                    else Dtile.store_safe(qkv_dst, gdnQKV, short2(sgp_sn, sgp_sm));
-                } else if (y_col < gdnQKVZ) {
-                    device U* z_dst = z16 + (y_row + tm) * static_cast<int64_t>(gdnZ) + (y_col - gdnQKV + tn);
-                    if constexpr (kAlignedM.value) Dtile.store(z_dst, gdnZ);
-                    else Dtile.store_safe(z_dst, gdnZ, short2(sgp_sn, sgp_sm));
-                } else if (need_store32 && y32 != nullptr) {
-                    device float* y32_dst = y32 + static_cast<int64_t>(tm) * y32Stride + tn;
-                    if constexpr (kAlignedM.value && kAlignedN.value) Dtile.store(y32_dst, y32Stride);
-                    else Dtile.store_safe(y32_dst, y32Stride, short2(sgp_sn, sgp_sm));
-                }
+                    }
+                });
+            } else if constexpr (kAlignedM.value) {
+                Atile.load(x, K);
             } else {
-                device U* y_dst = y + static_cast<int64_t>(tm) * N + tn;
-                device float* y32_dst = y32 + static_cast<int64_t>(tm) * y32Stride + tn;
-                if constexpr (kAlignedM.value && kAlignedN.value) {
-                    Dtile.store(y_dst, N);
-                    if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store(y32_dst, y32Stride);
-                } else if (kAlignedM.value && sgp_sn == SN) {
-                    Dtile.store(y_dst, N);
-                    if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store(y32_dst, y32Stride);
-                } else {
-                    Dtile.store_safe(y_dst, N, short2(sgp_sn, sgp_sm));
-                    if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store_safe(y32_dst, y32Stride, short2(sgp_sn, sgp_sm));
-                }
+                Atile.load_safe(x, K, short2(SK, sgp_sm));
             }
-        });
-    });
+            const uint aqGroupIndex = AQ_BITS > 0 ? (uint(k) / uint(AQ_GROUP)) : 0u;
+            const uint aqColInGroup = AQ_BITS > 0 ? ((uint(k) & uint(AQ_GROUP - 1)) + uint(sc.x)) : 0u;
+            const uint aqBitInGroup = aqColInGroup * uint(AQ_BITS);
+            const device char* aqGroupBase = AQ_BITS > 0
+                ? (w_aq_tile + static_cast<int64_t>(aqGroupIndex) * aqGroupBytes)
+                : nullptr;
+            qwg_nax_load_btile<TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_SHVQ_TG_LUT, kCheckN.value>(
+                Btile, w_tile, K_g, w_sub, shift, aqGroupBase, aqColInGroup, aqBitInGroup,
+                aqRowBytes, int(tn), int(tgp_bn), sc, shvqLut16);
+            tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+            if constexpr (!gatherA) x += SK;
+            if constexpr (AQ_BITS == 0) w_tile += 1;
+        }
+    };
+    auto store_dual_tile = [&](auto kAlignedM, auto kAlignedN) {
+        if constexpr (splitGdn) {
+            if (y_col < gdnQKV) {
+                device U* qkv_dst = y + (y_row + tm) * static_cast<int64_t>(gdnQKV) + (y_col + tn);
+                if constexpr (kAlignedM.value) Dtile.store(qkv_dst, gdnQKV);
+                else Dtile.store_safe(qkv_dst, gdnQKV, short2(sgp_sn, sgp_sm));
+            } else if (y_col < gdnQKVZ) {
+                device U* z_dst = z16 + (y_row + tm) * static_cast<int64_t>(gdnZ) + (y_col - gdnQKV + tn);
+                if constexpr (kAlignedM.value) Dtile.store(z_dst, gdnZ);
+                else Dtile.store_safe(z_dst, gdnZ, short2(sgp_sn, sgp_sm));
+            } else if (need_store32 && y32 != nullptr) {
+                device float* y32_dst = y32 + static_cast<int64_t>(tm) * y32Stride + tn;
+                if constexpr (kAlignedM.value && kAlignedN.value) Dtile.store(y32_dst, y32Stride);
+                else Dtile.store_safe(y32_dst, y32Stride, short2(sgp_sn, sgp_sm));
+            }
+        } else {
+            device U* y_dst = y + static_cast<int64_t>(tm) * N + tn;
+            device float* y32_dst = y32 + static_cast<int64_t>(tm) * y32Stride + tn;
+            if constexpr (kAlignedM.value && kAlignedN.value) {
+                Dtile.store(y_dst, N);
+                if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store(y32_dst, y32Stride);
+            } else if (kAlignedM.value && sgp_sn == SN) {
+                Dtile.store(y_dst, N);
+                if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store(y32_dst, y32Stride);
+            } else {
+                Dtile.store_safe(y_dst, N, short2(sgp_sn, sgp_sm));
+                if constexpr (store32) if (need_store32 && y32 != nullptr) Dtile.store_safe(y32_dst, y32Stride, short2(sgp_sn, sgp_sm));
+            }
+        }
+    };
+
+    if constexpr (gatherA && aligned_N) {
+        run_dual_kloop(metal::bool_constant<true>{}, metal::bool_constant<false>{});
+        if (!is_unaligned_sm) store_dual_tile(metal::bool_constant<true>{}, metal::bool_constant<true>{});
+        else store_dual_tile(metal::bool_constant<false>{}, metal::bool_constant<true>{});
+    } else if constexpr (aligned_N) {
+        if (!is_unaligned_sm) {
+            run_dual_kloop(metal::bool_constant<true>{}, metal::bool_constant<false>{});
+            store_dual_tile(metal::bool_constant<true>{}, metal::bool_constant<true>{});
+        } else {
+            run_dual_kloop(metal::bool_constant<false>{}, metal::bool_constant<false>{});
+            store_dual_tile(metal::bool_constant<false>{}, metal::bool_constant<true>{});
+        }
+    } else if (!is_unaligned_bn) {
+        if (!is_unaligned_sm) {
+            run_dual_kloop(metal::bool_constant<true>{}, metal::bool_constant<false>{});
+            store_dual_tile(metal::bool_constant<true>{}, metal::bool_constant<true>{});
+        } else {
+            run_dual_kloop(metal::bool_constant<false>{}, metal::bool_constant<false>{});
+            store_dual_tile(metal::bool_constant<false>{}, metal::bool_constant<true>{});
+        }
+    } else {
+        run_dual_kloop(metal::bool_constant<false>{}, metal::bool_constant<true>{});
+        store_dual_tile(metal::bool_constant<false>{}, metal::bool_constant<false>{});
+    }
+}
+
+template <short TM, short TN, bool ALLOW_BF16>
+METAL_FUNC void qwg_nax_store_dtile_typed(thread NAXTile<float, TM, TN>& Dtile,
+                                          device char* yTile, int N,
+                                          short sgp_sn, short sgp_sm, bool aligned,
+                                          uint outDtype) {
+    if (outDtype == 1u) {
+        device half* dst = (device half*)yTile;
+        if (aligned) Dtile.store(dst, N);
+        else Dtile.store_safe(dst, N, short2(sgp_sn, sgp_sm));
+    } else if (ALLOW_BF16 && outDtype == 2u) {
+        device bfloat* dst = (device bfloat*)yTile;
+        if (aligned) Dtile.store(dst, N);
+        else Dtile.store_safe(dst, N, short2(sgp_sn, sgp_sm));
+    } else {
+        device float* dst = (device float*)yTile;
+        if (aligned) Dtile.store(dst, N);
+        else Dtile.store_safe(dst, N, short2(sgp_sn, sgp_sm));
+    }
+}
+
+template <short TM, short TN, short TK, int AQ_BITS, int AQ_GROUP,
+          bool IS_SHVQ, bool HAS_TG_LUT, bool splitLo, bool ALIGNED_M, bool CHECK_N>
+METAL_FUNC void qmm_t_nax_split_kloop(
+    thread NAXTile<float, TM, TN>& Dtile,
+    const device half* xh, const device half* xl, const device Block_HQ4_G32* wt,
+    const device char* w_aq_tile, int K, int K_g, short sgp_sm, short tgp_bn, short tn,
+    ushort w_sub, ushort shift, uint aqGroupBytes, uint slicesPerGroup, uint aqRowBytes,
+    short2 sc, threadgroup const ushort4* shvqLut16) {
+    auto step_body = [&](int g) {
+        NAXTile<half, TM, TK> Ah, Al;
+        NAXTile<half, TN, TK> Btile;
+        if constexpr (ALIGNED_M) {
+            Ah.load(xh, K);
+            if constexpr (splitLo) Al.load(xl, K);
+        } else {
+            Ah.load_safe(xh, K, short2(32, sgp_sm));
+            if constexpr (splitLo) Al.load_safe(xl, K, short2(32, sgp_sm));
+        }
+        const uint groupIdx = AQ_BITS > 0 ? (uint(g) / slicesPerGroup) : 0u;
+        const uint colInGroup = AQ_BITS > 0 ? (((uint(g) & (slicesPerGroup - 1u)) << 5u) + uint(sc.x)) : 0u;
+        const uint bitInGroup = colInGroup * uint(AQ_BITS);
+        const device char* aqGroupBase = AQ_BITS > 0
+            ? (w_aq_tile + static_cast<int64_t>(groupIdx) * aqGroupBytes)
+            : nullptr;
+        qwg_nax_load_btile<TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG_LUT, CHECK_N>(
+            Btile, wt, K_g, w_sub, shift, aqGroupBase, colInGroup, bitInGroup,
+            aqRowBytes, int(tn), int(tgp_bn), sc, shvqLut16);
+        tile_matmad_nax(Dtile, Ah, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        if constexpr (splitLo) tile_matmad_nax(Dtile, Al, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        xh += 32;
+        if constexpr (splitLo) xl += 32;
+        if constexpr (AQ_BITS == 0) wt += 1;
+    };
+    if constexpr (!CHECK_N) {
+        #pragma unroll 4
+        for (int g = 0; g < K_g; ++g) step_body(g);
+    } else {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int g = 0; g < K_g; ++g) step_body(g);
+    }
 }
 
 template <const int BM, const int WM, const int WN,
           const int AQ_BITS = 0, const int AQ_GROUP = 0,
           const bool IS_SHVQ = false, const bool HAS_TG_LUT = false,
-          const bool splitLo = true, typename OutT = float>
+          const bool splitLo = true, const bool ALLOW_BF16 = true>
 METAL_FUNC void qmm_t_nax_split_impl(
-    const device char* w, const device half* xh, const device half* xl, device OutT* y,
-    int K, int N, int M, uint3 tid, uint simd_gid,
+    const device char* w, const device half* xh, const device half* xl, device char* yRaw,
+    int K, int N, int M, uint outDtype, uint3 tid, uint simd_gid,
     threadgroup const ushort4* shvqLut16 = nullptr) {
     constexpr int BN = 64;
     constexpr short SM = BM / WM, SN = BN / WN;
@@ -307,9 +391,10 @@ METAL_FUNC void qmm_t_nax_split_impl(
     const short tgp_bn = short(min(BN, N - y_col));
     if (sgp_sm <= 0 || sgp_sn <= 0) return;
 
+    const int64_t outElemOff = int64_t(y_row + int(tm)) * int64_t(N) + int64_t(y_col + int(tn));
+    device char* yTile = yRaw + outElemOff * ((outDtype == 0u) ? 4 : 2);
     xh += y_row * static_cast<int64_t>(K);
     if constexpr (splitLo) xl += y_row * static_cast<int64_t>(K);
-    y += y_row * static_cast<int64_t>(N) + y_col;
     const device Block_HQ4_G32* wt =
         (AQ_BITS == 0) ? ((const device Block_HQ4_G32*)w + static_cast<int64_t>(y_col) * K_g) : nullptr;
     constexpr uint aqGroupBytes = AQ_BITS > 0
@@ -326,38 +411,23 @@ METAL_FUNC void qmm_t_nax_split_impl(
     xh += tm * K;
     if constexpr (splitLo) xl += tm * K;
 
-    dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
-        dispatch_bool(tgp_bn == BN, [&](auto kAlignedN) {
-            #pragma unroll 4
-            for (int g = 0; g < K_g; ++g) {
-                NAXTile<half, TM, TK> Ah, Al;
-                NAXTile<half, TN, TK> Btile;
-                if constexpr (kAlignedM.value) {
-                    Ah.load(xh, K);
-                    if constexpr (splitLo) Al.load(xl, K);
-                } else {
-                    Ah.load_safe(xh, K, short2(32, sgp_sm));
-                    if constexpr (splitLo) Al.load_safe(xl, K, short2(32, sgp_sm));
-                }
-                const uint groupIdx = AQ_BITS > 0 ? (uint(g) / slicesPerGroup) : 0u;
-                const uint colInGroup = AQ_BITS > 0 ? (((uint(g) & (slicesPerGroup - 1u)) << 5u) + uint(sc.x)) : 0u;
-                const uint bitInGroup = colInGroup * uint(AQ_BITS);
-                const device char* aqGroupBase = AQ_BITS > 0
-                    ? (w_aq_tile + static_cast<int64_t>(groupIdx) * aqGroupBytes)
-                    : nullptr;
-                qwg_nax_load_btile<TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG_LUT, !kAlignedN.value>(
-                    Btile, wt, K_g, w_sub, shift, aqGroupBase, colInGroup, bitInGroup,
-                    aqRowBytes, int(tn), int(tgp_bn), sc, shvqLut16);
-                tile_matmad_nax(Dtile, Ah, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
-                if constexpr (splitLo) tile_matmad_nax(Dtile, Al, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
-                xh += 32;
-                if constexpr (splitLo) xl += 32;
-                if constexpr (AQ_BITS == 0) wt += 1;
-            }
-            if constexpr (kAlignedM.value && kAlignedN.value) Dtile.store(y + tm * N + tn, N);
-            else Dtile.store_safe(y + tm * N + tn, N, short2(sgp_sn, sgp_sm));
-        });
-    });
+    if (tgp_bn == BN) {
+        if (sgp_sm == SM) {
+            qmm_t_nax_split_kloop<TM, TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG_LUT, splitLo, true, false>(
+                Dtile, xh, xl, wt, w_aq_tile, K, K_g, sgp_sm, tgp_bn, tn,
+                w_sub, shift, aqGroupBytes, slicesPerGroup, aqRowBytes, sc, shvqLut16);
+        } else {
+            qmm_t_nax_split_kloop<TM, TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG_LUT, splitLo, false, false>(
+                Dtile, xh, xl, wt, w_aq_tile, K, K_g, sgp_sm, tgp_bn, tn,
+                w_sub, shift, aqGroupBytes, slicesPerGroup, aqRowBytes, sc, shvqLut16);
+        }
+    } else {
+        qmm_t_nax_split_kloop<TM, TN, TK, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG_LUT, splitLo, false, true>(
+            Dtile, xh, xl, wt, w_aq_tile, K, K_g, sgp_sm, tgp_bn, tn,
+            w_sub, shift, aqGroupBytes, slicesPerGroup, aqRowBytes, sc, shvqLut16);
+    }
+    qwg_nax_store_dtile_typed<TM, TN, ALLOW_BF16>(
+        Dtile, yTile, N, sgp_sn, sgp_sm, (sgp_sm == SM) && (sgp_sn == SN), outDtype);
 }
 
 template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG = false>
@@ -386,21 +456,21 @@ METAL_FUNC void qwg_gemm_h16_mode_dispatch(const device char* w, const device ha
     }
 }
 
-template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG = false, typename OutT>
+template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG = false, bool ALLOW_BF16 = true>
 METAL_FUNC void qwg_gemm_nax_split_mode_dispatch(const device char* w, const device half* xh,
-                                                 const device half* xl, device OutT* y,
-                                                 int K, int N, int M, uint mode,
+                                                 const device half* xl, device char* yRaw,
+                                                 int K, int N, int M, uint mode, uint outDtype,
                                                  uint3 tid, uint simd_gid,
                                                  threadgroup const ushort4* shvqLut16 = nullptr) {
     if (mode == 1u) {
-        qmm_t_nax_split_impl<16, 1, 4, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, OutT>(
-            w, xh, xl, y, K, N, M, tid, simd_gid, shvqLut16);
+        qmm_t_nax_split_impl<16, 1, 4, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, ALLOW_BF16>(
+            w, xh, xl, yRaw, K, N, M, outDtype, tid, simd_gid, shvqLut16);
     } else if (mode == 2u) {
-        qmm_t_nax_split_impl<32, 2, 2, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, OutT>(
-            w, xh, xl, y, K, N, M, tid, simd_gid, shvqLut16);
+        qmm_t_nax_split_impl<32, 2, 2, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, ALLOW_BF16>(
+            w, xh, xl, yRaw, K, N, M, outDtype, tid, simd_gid, shvqLut16);
     } else {
-        qmm_t_nax_split_impl<64, 2, 2, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, OutT>(
-            w, xh, xl, y, K, N, M, tid, simd_gid, shvqLut16);
+        qmm_t_nax_split_impl<64, 2, 2, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, ALLOW_BF16>(
+            w, xh, xl, yRaw, K, N, M, outDtype, tid, simd_gid, shvqLut16);
     }
 }
 
@@ -411,16 +481,9 @@ METAL_FUNC void qwg_gemm_nax_f32_dispatch(const device char* w, const device hal
                                           threadgroup const ushort4* shvqLut16 = nullptr) {
     const uint mode = (M >> 29u) & 3u;
     const int realM = int(M & 0x0FFFFFFFu);
-    if ((M & 0x80000000u) != 0u) {
-        qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half>(
-            w, xh, xl, (device half*)y32, int(K), int(N), realM, mode, tg, simd_gid, shvqLut16);
-    } else if ((M & 0x10000000u) != 0u) {
-        qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, bfloat>(
-            w, xh, xl, (device bfloat*)y32, int(K), int(N), realM, mode, tg, simd_gid, shvqLut16);
-    } else {
-        qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float>(
-            w, xh, xl, y32, int(K), int(N), realM, mode, tg, simd_gid, shvqLut16);
-    }
+    const uint outDtype = ((M & 0x80000000u) != 0u) ? 1u : (((M & 0x10000000u) != 0u) ? 2u : 0u);
+    qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, true>(
+        w, xh, xl, (device char*)y32, int(K), int(N), realM, mode, outDtype, tg, simd_gid, shvqLut16);
 }
 
 template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false>
@@ -493,13 +556,9 @@ METAL_FUNC void qwg_moe_nax_split_f32_body(device const char* w, device const ha
     device const half* xle = xl + size_t(rowBase) * size_t(p.k);
     const uint3 tid = uint3(tg.x, tidY, 0);
     const uint mode = (bm == 16) ? 1u : ((bm == 32) ? 2u : 0u);
-    if ((tileBlock & 0x80000000u) != 0u) {
-        device half* ye16 = ((device half*)y32) + size_t(rowBase) * size_t(p.n);
-        qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half>(
-            we, xhe, xle, ye16, int(p.k), int(p.n), rowCount, mode, tid, simd_gid, tgLut);
-    } else {
-        device float* ye = y32 + size_t(rowBase) * size_t(p.n);
-        qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float>(
-            we, xhe, xle, ye, int(p.k), int(p.n), rowCount, mode, tid, simd_gid, tgLut);
-    }
+    const uint outDtype = ((tileBlock & 0x80000000u) != 0u) ? 1u : 0u;
+    const size_t outElemBytes = (outDtype == 1u) ? 2u : 4u;
+    device char* yeRaw = ((device char*)y32) + size_t(rowBase) * size_t(p.n) * outElemBytes;
+    qwg_gemm_nax_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false>(
+        we, xhe, xle, yeRaw, int(p.k), int(p.n), rowCount, mode, outDtype, tid, simd_gid, tgLut);
 }

@@ -237,7 +237,7 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                     *(device ushort4*)(((device half*)yBF16) + size_t(gr) * p.strideY + gc0) = as_type<ushort4>(half4(
                         half(df[i * 4 + 0]), half(df[i * 4 + 1]), half(df[i * 4 + 2]), half(df[i * 4 + 3])));
                 } else {
-                    STEEL_PRAGMA_UNROLL
+                    STEEL_PRAGMA_NO_UNROLL
                     for (short j = 0; j < 4; ++j) {
                         const uint gc = gc0 + uint(j);
                         if (gc >= p.N) continue;

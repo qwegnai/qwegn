@@ -20,6 +20,10 @@ static inline float dflash_bf16_round_f32(float v) {
     return as_type<float>(u & 0xFFFF0000u);
 }
 
+static inline ushort dflash_f32_to_bf16_bits(float v) {
+    return ushort(as_type<uint>(dflash_bf16_round_f32(v)) >> 16u);
+}
+
 static inline float dflash_mla_simd_fwht32_f32(float x, uint lane) {
     #pragma unroll
     for (ushort s = 1; s < 32; s <<= 1) {
@@ -57,9 +61,10 @@ struct DFlashGatedNormParams {
     uint hasNextPreNorm;
 };
 
+template <typename SrcT>
 static inline void dflash_eval_gated_norm_stage12(
-        threadgroup float* shPart, threadgroup float* shH, threadgroup float* shG1,
-        device const ushort* normW, device const ushort* gateUp,
+        device const SrcT* src, threadgroup float* shPart, threadgroup ushort* shH,
+        threadgroup float* shG1, device const ushort* normW, device const ushort* gateUp,
         float eps, uint hidden, uint rank, uint zeroCentered,
         float localSq, uint tid, uint tptg) {
     const uint sg = tid >> 5u, lane = tid & 31u, nSg = tptg >> 5u;
@@ -72,16 +77,16 @@ static inline void dflash_eval_gated_norm_stage12(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float rstd = shPart[0];
+    const float zAdd = (zeroCentered != 0u) ? 1.0f : 0.0f;
     for (uint i = tid; i < hidden; i += tptg) {
-        float w = dflash_bf16_to_f32(normW[i]) + ((zeroCentered != 0u) ? 1.0f : 0.0f);
-        shH[i] = dflash_bf16_round_f32(shH[i] * rstd * w);
+        shH[i] = dflash_f32_to_bf16_bits(float(src[i]) * rstd * (dflash_bf16_to_f32(normW[i]) + zAdd));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = sg; r < rank; r += nSg) {
         device const ushort* guRow = gateUp + (size_t)r * hidden;
         float acc = 0.0f;
         for (uint c = lane; c < hidden; c += 32u) {
-            acc += dflash_bf16_to_f32(guRow[c]) * shH[c];
+            acc += dflash_bf16_to_f32(guRow[c]) * dflash_bf16_to_f32(shH[c]);
         }
         const float s = simd_sum(acc);
         if (lane == 0u) shG1[r] = dflash_bf16_round_f32(s / (1.0f + exp(-s)));
@@ -90,7 +95,7 @@ static inline void dflash_eval_gated_norm_stage12(
 }
 
 static inline float dflash_eval_gated_norm_elem(
-        uint i, threadgroup const float* shH, threadgroup const float* shG1,
+        uint i, threadgroup const ushort* shH, threadgroup const float* shG1,
         device const ushort* gateDown, uint rank, float gatingWeight, float scale) {
     device const ushort* gdRow = gateDown + (size_t)i * rank;
     float gdAcc = 0.0f;
@@ -117,7 +122,7 @@ static inline float dflash_eval_gated_norm_elem(
         for (uint r = 0u; r < rank; ++r) gdAcc += dflash_bf16_to_f32(gdRow[r]) * shG1[r];
     }
     const float g2 = dflash_bf16_round_f32(1.0f / (1.0f + exp(-gdAcc)));
-    float yi = dflash_bf16_round_f32(shH[i] * gatingWeight * g2);
+    float yi = dflash_bf16_round_f32(dflash_bf16_to_f32(shH[i]) * gatingWeight * g2);
     if (scale != 1.0f) yi = dflash_bf16_round_f32(yi * scale);
     return yi;
 }
@@ -130,22 +135,24 @@ kernel void qwg_dflash_gated_rmsnorm(
         device float* yRot32 [[buffer(6)]], constant DFlashGatedNormParams& p [[buffer(7)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
-    threadgroup float shPart[16], shH[5120], shG1[32];
+    threadgroup float shPart[16], shG1[32];
+    threadgroup ushort shH[5120];
     const uint sg = tid >> 5u, lane = tid & 31u, nSg = max(1u, tptg >> 5u);
     float sq = 0.0f;
     if (p.mode == 1u) {
         device const half* xr = (device const half*)x + (size_t)row * p.hidden;
-        for (uint i = tid; i < p.hidden; i += tptg) { float v = float(xr[i]); shH[i] = v; sq += v * v; }
+        for (uint i = tid; i < p.hidden; i += tptg) { float v = float(xr[i]); sq += v * v; }
+        dflash_eval_gated_norm_stage12(xr, shPart, shH, shG1, normW, gateUp, p.eps, p.hidden, p.rank, p.zeroCentered, sq, tid, tptg);
     } else if (p.mode == 3u) {
         device float* xr = (device float*)x + (size_t)row * p.hidden;
         device const half* dr = y + (size_t)row * p.hidden;
-        for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i] + float(dr[i]); xr[i] = v; shH[i] = v; sq += v * v; }
+        for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i] + float(dr[i]); xr[i] = v; sq += v * v; }
+        dflash_eval_gated_norm_stage12((device const float*)xr, shPart, shH, shG1, normW, gateUp, p.eps, p.hidden, p.rank, p.zeroCentered, sq, tid, tptg);
     } else {
         device const float* xr = (device const float*)x + (size_t)row * p.hidden;
-        for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i]; shH[i] = v; sq += v * v; }
+        for (uint i = tid; i < p.hidden; i += tptg) { float v = xr[i]; sq += v * v; }
+        dflash_eval_gated_norm_stage12(xr, shPart, shH, shG1, normW, gateUp, p.eps, p.hidden, p.rank, p.zeroCentered, sq, tid, tptg);
     }
-    dflash_eval_gated_norm_stage12(
-        shPart, shH, shG1, normW, gateUp, p.eps, p.hidden, p.rank, p.zeroCentered, sq, tid, tptg);
 
     const uint nBlk = p.hidden >> 5u;
     device half* yRow = y + (size_t)row * p.hidden;
@@ -171,42 +178,32 @@ kernel void qwg_dflash_gated_rmsnorm(
 
 // Fused sandwich residual: propX += GatedNorm_post(branch16), plus optional out16 = GatedNorm_pre(propX).
 kernel void qwg_dflash_gated_rmsnorm_sandwich(
-        device float* propX               [[buffer(0)]],
-        device const half* branch16       [[buffer(1)]],
-        device const ushort* postW        [[buffer(2)]],
-        device const ushort* postGU       [[buffer(3)]],
-        device const ushort* postGD       [[buffer(4)]],
-        device const ushort* preW         [[buffer(5)]],
-        device const ushort* preGU        [[buffer(6)]],
-        device const ushort* preGD        [[buffer(7)]],
-        device half* outPre16             [[buffer(8)]],
-        constant DFlashGatedNormParams& p [[buffer(9)]],
-        uint row  [[threadgroup_position_in_grid]],
-        uint tid  [[thread_index_in_threadgroup]],
+        device float* propX [[buffer(0)]], device const half* branch16 [[buffer(1)]],
+        device const ushort* postW [[buffer(2)]], device const ushort* postGU [[buffer(3)]],
+        device const ushort* postGD [[buffer(4)]], device const ushort* preW [[buffer(5)]],
+        device const ushort* preGU [[buffer(6)]], device const ushort* preGD [[buffer(7)]],
+        device half* outPre16 [[buffer(8)]], constant DFlashGatedNormParams& p [[buffer(9)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
-    threadgroup float shPart[16];
-    threadgroup float shH[5120];
-    threadgroup float shG1[32];
+    threadgroup float shPart[16], shG1[32];
+    threadgroup ushort shH[5120];
 
     device float* xRow = propX + (size_t)row * p.hidden;
     device const half* bRow = branch16 + (size_t)row * p.hidden;
     float sqPost = 0.0f;
-    for (uint i = tid; i < p.hidden; i += tptg) { float v = float(bRow[i]); shH[i] = v; sqPost += v * v; }
-    dflash_eval_gated_norm_stage12(
-        shPart, shH, shG1, postW, postGU, p.eps, p.hidden, p.rank, p.zeroCentered, sqPost, tid, tptg);
+    for (uint i = tid; i < p.hidden; i += tptg) { float v = float(bRow[i]); sqPost += v * v; }
+    dflash_eval_gated_norm_stage12(bRow, shPart, shH, shG1, postW, postGU, p.eps, p.hidden, p.rank, p.zeroCentered, sqPost, tid, tptg);
 
     float sqPre = 0.0f;
     for (uint i = tid; i < p.hidden; i += tptg) {
         const float postY = dflash_eval_gated_norm_elem(i, shH, shG1, postGD, p.rank, p.gatingWeight, 1.0f);
         const float nx = xRow[i] + postY;
         xRow[i] = nx;
-        if (p.hasNextPreNorm != 0u) { shH[i] = nx; sqPre += nx * nx; }
+        if (p.hasNextPreNorm != 0u) { sqPre += nx * nx; }
     }
     if (p.hasNextPreNorm == 0u) return;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    dflash_eval_gated_norm_stage12(
-        shPart, shH, shG1, preW, preGU, p.eps, p.hidden, p.rank, p.zeroCentered, sqPre, tid, tptg);
+    dflash_eval_gated_norm_stage12((device const float*)xRow, shPart, shH, shG1, preW, preGU, p.eps, p.hidden, p.rank, p.zeroCentered, sqPre, tid, tptg);
     device half* outRow = outPre16 + (size_t)row * p.hidden;
     const uint sg = tid >> 5u, lane = tid & 31u, nSg = max(1u, tptg >> 5u), nBlk = p.hidden >> 5u;
     for (uint blk = sg; blk < nBlk; blk += nSg) {
@@ -225,19 +222,13 @@ struct DFlashMLALatentParams {
 
 // Context c_KV (kv_a_layernorm * alphaKV + fwht32) + k_pe (YaRN RoPE) -> ring slot.
 kernel void qwg_dflash_mla_kv_ctx_prep(
-        device const half* kvCtxIn        [[buffer(0)]],
-        device const ushort* kvNormW      [[buffer(1)]],
-        device const ushort* kvGateUp     [[buffer(2)]],
-        device const ushort* kvGateDown   [[buffer(3)]],
-        device const float* invFreq       [[buffer(4)]],
-        device half* kCache               [[buffer(5)]],
-        device half* vCache               [[buffer(6)]],
-        constant DFlashMLALatentParams& p [[buffer(7)]],
-        uint s   [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float shPart[4];
-    threadgroup float shH[1024];
-    threadgroup float shG1[32];
+        device const half* kvCtxIn [[buffer(0)]], device const ushort* kvNormW [[buffer(1)]],
+        device const ushort* kvGateUp [[buffer(2)]], device const ushort* kvGateDown [[buffer(3)]],
+        device const float* invFreq [[buffer(4)]], device half* kCache [[buffer(5)]],
+        device half* vCache [[buffer(6)]], constant DFlashMLALatentParams& p [[buffer(7)]],
+        uint s [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float shPart[4], shG1[32];
+    threadgroup ushort shH[1024];
 
     const uint pos = p.posOffset + s, slot = pos % p.maxCacheSize;
     device const half* cIn = kvCtxIn + (size_t)s * (p.kvLoraRank + p.ropeDim);
@@ -246,9 +237,9 @@ kernel void qwg_dflash_mla_kv_ctx_prep(
     device half* peDst = vCache + (size_t)slot * p.ropeDim;
 
     float sq = 0.0f;
-    for (uint i = tid; i < p.kvLoraRank; i += 128u) { float v = float(cIn[i]); shH[i] = v; sq += v * v; }
+    for (uint i = tid; i < p.kvLoraRank; i += 128u) { float v = float(cIn[i]); sq += v * v; }
     dflash_eval_gated_norm_stage12(
-        shPart, shH, shG1, kvNormW, kvGateUp, p.eps, p.kvLoraRank, p.normRank, p.zeroCentered, sq, tid, 128u);
+        cIn, shPart, shH, shG1, kvNormW, kvGateUp, p.eps, p.kvLoraRank, p.normRank, p.zeroCentered, sq, tid, 128u);
 
     const uint sg = tid >> 5u, lane = tid & 31u, nBlk = p.kvLoraRank >> 5u;
     for (uint blk = sg; blk < nBlk; blk += 4u) {
@@ -279,7 +270,7 @@ kernel void qwg_dflash_mla_latent_prep(
         uint2 tg [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float shPart[8];
-    threadgroup float shH[2048];
+    threadgroup ushort shH[2048];
     threadgroup float shG1[32];
 
     const uint m = tg.x, sg = tid >> 5u, lane = tid & 31u;
@@ -288,9 +279,9 @@ kernel void qwg_dflash_mla_latent_prep(
 
     if (tg.y == 0u) {
         float sq = 0.0f;
-        for (uint i = tid; i < p.qLoraRank; i += 256u) { float v = float(rowIn[i]); shH[i] = v; sq += v * v; }
+        for (uint i = tid; i < p.qLoraRank; i += 256u) { float v = float(rowIn[i]); sq += v * v; }
         dflash_eval_gated_norm_stage12(
-            shPart, shH, shG1, qNormW, qGateUp, p.eps, p.qLoraRank, p.normRank, p.zeroCentered, sq, tid, 256u);
+            rowIn, shPart, shH, shG1, qNormW, qGateUp, p.eps, p.qLoraRank, p.normRank, p.zeroCentered, sq, tid, 256u);
         device half* qOut = mlaQLat + (size_t)m * p.qLoraRank;
         for (uint blk = sg; blk < (p.qLoraRank >> 5u); blk += 8u) {
             const uint i = (blk << 5u) + lane;
@@ -302,9 +293,9 @@ kernel void qwg_dflash_mla_latent_prep(
         device const half* kvIn = rowIn + p.qLoraRank;
         device const half* peIn = kvIn + p.kvLoraRank;
         float sq = 0.0f;
-        for (uint i = tid; i < p.kvLoraRank; i += 256u) { float v = float(kvIn[i]); shH[i] = v; sq += v * v; }
+        for (uint i = tid; i < p.kvLoraRank; i += 256u) { float v = float(kvIn[i]); sq += v * v; }
         dflash_eval_gated_norm_stage12(
-            shPart, shH, shG1, kvNormW, kvGateUp, p.eps, p.kvLoraRank, p.normRank, p.zeroCentered, sq, tid, 256u);
+            kvIn, shPart, shH, shG1, kvNormW, kvGateUp, p.eps, p.kvLoraRank, p.normRank, p.zeroCentered, sq, tid, 256u);
         device half* cOut = propCKV + (size_t)m * p.kvLoraRank;
         for (uint blk = sg; blk < (p.kvLoraRank >> 5u); blk += 8u) {
             const uint i = (blk << 5u) + lane;
@@ -464,9 +455,10 @@ kernel void qwg_dflash_mla_attn(
         uint  sg    [[simdgroup_index_in_threadgroup]],
         uint  lane  [[thread_index_in_simdgroup]],
         uint2 tptg2 [[threads_per_threadgroup]]) {
-    threadgroup float shMax[8];
-    threadgroup float shL[8];
-    threadgroup float4 shO[7][128];
+    threadgroup union {
+        struct { float maxV[8]; float lV[8]; } ml;
+        float4 o[7][128];
+    } sh;
 
     const uint nSG = min(8u, max(1u, tptg2.x >> 5u));
     if (sg >= nSG) return;
@@ -608,33 +600,44 @@ kernel void qwg_dflash_mla_attn(
         return;
     }
 
-    if (lane == 0u) { shMax[sg] = hasLogit ? maxLogit : -3.4e38f; shL[sg] = hasLogit ? lsum : 0.0f; }
+    if (lane == 0u) { sh.ml.maxV[sg] = hasLogit ? maxLogit : -3.4e38f; sh.ml.lV[sg] = hasLogit ? lsum : 0.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sW = 0.0f, invL = 0.0f;
+    if (sg == 0u) {
+        const float sMax = (lane < nSG) ? sh.ml.maxV[lane] : -3.4e38f;
+        const float sL = (lane < nSG) ? sh.ml.lV[lane] : 0.0f;
+        const float gMax = simd_max((sL > 0.0f) ? sMax : -3.4e38f);
+        sW = (sL > 0.0f) ? exp(sMax - gMax) : 0.0f;
+        float gL = 0.0f;
+        for (uint s = 0u; s < nSG; ++s) {
+            const float ls = simd_broadcast(sL, ushort(s));
+            if (ls > 0.0f) gL += ls * simd_broadcast(sW, ushort(s));
+        }
+        invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (sg > 0u) {
         #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) shO[sg - 1u][c * 32u + lane] = oAcc[c];
+        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) sh.o[sg - 1u][c * 32u + lane] = oAcc[c];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
-        float gMax = -3.4e38f;
-        for (uint s = 0u; s < nSG; ++s) if (shL[s] > 0.0f) gMax = max(gMax, shMax[s]);
-        float gL = 0.0f;
         float4 gO[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (uint s = 0u; s < nSG; ++s) {
-            const float ls = shL[s];
-            if (ls > 0.0f) {
-                const float w = exp(shMax[s] - gMax);
-                gL += ls * w;
+            const float w = simd_broadcast(sW, ushort(s));
+            if (w > 0.0f) {
                 if (s == 0u) {
                     #pragma unroll
                     for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) gO[c] += oAcc[c] * w;
                 } else {
                     #pragma unroll
-                    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) gO[c] += shO[s - 1u][c * 32u + lane] * w;
+                    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) gO[c] += sh.o[s - 1u][c * 32u + lane] * w;
                 }
             }
         }
-        const float invL = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
         #pragma unroll
         for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) *(device half4*)(uOut + c * 128u + lane * 4u) = half4(gO[c] * invL);
     }

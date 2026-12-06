@@ -178,12 +178,19 @@ kernel void qwg_lsa_pool_keys(device const half* kPending   [[buffer(0)]],
 
 // 3. qwg_lsa_ward_cluster_512: dynamic greedy Ward clustering over 128 pooled
 // 4-token blocks (512 tokens) into 64 buckets with hard cap <= 4 blocks (16 tokens).
-static inline float lsa_tg_dot64(threadgroup const half* aPtr,
-                                 threadgroup const half* bPtr) {
+static inline uint lsa_tg_idx(uint row, uint d) {
+    return row * 64u + (d ^ ((row & 15u) << 2u));
+}
+
+static inline float lsa_tg_dot64(threadgroup const half* tgSum, uint rowA, uint rowB) {
+    const uint offA = (rowA & 15u) << 2u;
+    const uint offB = (rowB & 15u) << 2u;
+    threadgroup const half* aBase = tgSum + rowA * 64u;
+    threadgroup const half* bBase = tgSum + rowB * 64u;
     float dot = 0.0f;
     for (uint d = 0u; d < 64u; d += 4u) {
-        const float4 a = float4(*(threadgroup const half4*)(aPtr + d));
-        const float4 b = float4(*(threadgroup const half4*)(bPtr + d));
+        const float4 a = float4(*(threadgroup const half4*)(aBase + (d ^ offA)));
+        const float4 b = float4(*(threadgroup const half4*)(bBase + (d ^ offB)));
         dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
     }
     return dot;
@@ -220,16 +227,15 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
     const uint stride = max(1u, indexDim / 64u);
     device const half* myPool = pooledKeys + uint64_t(baseBlock + tid) * indexDim;
     float normSq = 0.0f;
-    float vLocal[64];
     for (uint d = 0u; d < 64u; d++) {
         const uint srcD = min(d * stride, indexDim - 1u);
         const float val = float(myPool[srcD]);
-        vLocal[d] = val;
         normSq = fma(val, val, normSq);
     }
     const float invN = rsqrt(max(normSq, 1e-12f));
     for (uint d = 0u; d < 64u; d++) {
-        tgSum[tid * 64u + d] = half(vLocal[d] * invN);
+        const uint srcD = min(d * stride, indexDim - 1u);
+        tgSum[lsa_tg_idx(tid, d)] = half(float(myPool[srcD]) * invN);
     }
     tgNormSq[tid] = 1.0f;
     tgMembers[tid] = uchar4(uchar(tid), 255u, 255u, 255u);
@@ -243,7 +249,7 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
         uchar bestJ = 255u;
         const float nSqI = tgNormSq[tid];
         for (uint j = tid + 1u; j < 128u; j++) {
-            const float dot = lsa_tg_dot64(tgSum + tid * 64u, tgSum + j * 64u);
+            const float dot = lsa_tg_dot64(tgSum, tid, j);
             const float distSq = max(0.0f, nSqI + tgNormSq[j] - 2.0f * dot);
             const float wardCost = 0.5f * distSq;
             if (wardCost < bestC) {
@@ -279,7 +285,7 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
                 tgBestPartner[tid] = 255u;
             } else if (!needFullRescan && tid < prevA && tgCount[prevA] > 0u && (myCnt + tgCount[prevA]) <= 4u) {
                 const uchar cntA = tgCount[prevA];
-                const float dot = lsa_tg_dot64(tgSum + tid * 64u, tgSum + prevA * 64u);
+                const float dot = lsa_tg_dot64(tgSum, tid, prevA);
                 const float invSi = 1.0f / float(myCnt);
                 const float invSa = 1.0f / float(cntA);
                 const float distSq = max(0.0f,
@@ -300,7 +306,7 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
                 if (tid > i && cntJ > 0u && (cntI + cntJ) <= 4u) {
                     const float invSi = 1.0f / float(cntI);
                     const float invSj = 1.0f / float(cntJ);
-                    const float dot = lsa_tg_dot64(tgSum + i * 64u, tgSum + tid * 64u);
+                    const float dot = lsa_tg_dot64(tgSum, i, tid);
                     const float distSq = max(0.0f,
                         tgNormSq[i] * (invSi * invSi) + tgNormSq[tid] * (invSj * invSj) - 2.0f * dot * (invSi * invSj));
                     myCost = (float(cntI * cntJ) / float(cntI + cntJ)) * distSq;
@@ -384,13 +390,14 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
         const uint wa = tgWinnerA;
         const uint wb = tgWinnerB;
         if (wa < 128u && wb < 128u && tid < 64u) {
-            const float sumD = float(tgSum[wa * 64u + tid]) + float(tgSum[wb * 64u + tid]);
-            tgSum[wa * 64u + tid] = half(sumD);
+            const uint idxA = lsa_tg_idx(wa, tid);
+            const float sumD = float(tgSum[idxA]) + float(tgSum[lsa_tg_idx(wb, tid)]);
+            tgSum[idxA] = half(sumD);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (wa < 128u && wb < 128u) {
-            const float v = (tid < 64u) ? float(tgSum[wa * 64u + tid]) : 0.0f;
+            const float v = (tid < 64u) ? float(tgSum[lsa_tg_idx(wa, tid)]) : 0.0f;
             const float ss = simd_sum(v * v);
             if (lane == 0u) sgMinCost[sg] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -399,12 +406,20 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
                 tgNormSq[wa] = sgMinCost[0] + sgMinCost[1];
                 const uchar ca = tgCount[wa];
                 const uchar cb = tgCount[wb];
-                uchar mA[4] = { tgMembers[wa].x, tgMembers[wa].y, tgMembers[wa].z, tgMembers[wa].w };
-                const uchar mB[4] = { tgMembers[wb].x, tgMembers[wb].y, tgMembers[wb].z, tgMembers[wb].w };
-                for (uchar k = 0u; k < cb && (ca + k) < 4u; k++) {
-                    mA[ca + k] = mB[k];
+                uchar4 mA = tgMembers[wa];
+                const uchar4 mB = tgMembers[wb];
+                const uchar b0 = mB.x, b1 = mB.y, b2 = mB.z, b3 = mB.w;
+                if (cb > 0u) {
+                    if (ca == 0u) mA.x = b0; else if (ca == 1u) mA.y = b0; else if (ca == 2u) mA.z = b0; else if (ca == 3u) mA.w = b0;
                 }
-                tgMembers[wa] = uchar4(mA[0], mA[1], mA[2], mA[3]);
+                if (cb > 1u) {
+                    if (ca == 0u) mA.y = b1; else if (ca == 1u) mA.z = b1; else if (ca == 2u) mA.w = b1;
+                }
+                if (cb > 2u) {
+                    if (ca == 0u) mA.z = b2; else if (ca == 1u) mA.w = b2;
+                }
+                if (cb > 3u && ca == 0u) mA.w = b3;
+                tgMembers[wa] = mA;
                 tgCount[wa] = ca + cb;
                 tgCount[wb] = 0u;
             }
@@ -428,22 +443,25 @@ kernel void qwg_lsa_ward_cluster_512(device const half* pooledKeys    [[buffer(0
         bucketMembers[outBucket] = mem;
         bucketSizes[outBucket] = uchar(cnt * 4u);
 
-        const uchar mArr[4] = { mem.x, mem.y, mem.z, mem.w };
         float normAcc = 0.0f;
-        float centroidVec[128];
         const uint dLim = min(indexDim, 128u);
         for (uint d = 0u; d < dLim; d++) {
             float s = 0.0f;
-            for (uchar k = 0u; k < cnt; k++) {
-                s += float(pooledKeys[uint64_t(baseBlock + uint(mArr[k])) * indexDim + d]);
-            }
-            centroidVec[d] = s;
+            if (cnt > 0u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.x)) * indexDim + d]);
+            if (cnt > 1u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.y)) * indexDim + d]);
+            if (cnt > 2u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.z)) * indexDim + d]);
+            if (cnt > 3u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.w)) * indexDim + d]);
             normAcc = fma(s, s, normAcc);
         }
         const float invNorm = rsqrt(max(normAcc, 1e-12f));
         device half* dstC = centroids + uint64_t(outBucket) * indexDim;
         for (uint d = 0u; d < dLim; d++) {
-            dstC[d] = half(centroidVec[d] * invNorm);
+            float s = 0.0f;
+            if (cnt > 0u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.x)) * indexDim + d]);
+            if (cnt > 1u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.y)) * indexDim + d]);
+            if (cnt > 2u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.z)) * indexDim + d]);
+            if (cnt > 3u) s += float(pooledKeys[uint64_t(baseBlock + uint(mem.w)) * indexDim + d]);
+            dstC[d] = half(s * invNorm);
         }
     }
 }
@@ -525,7 +543,6 @@ kernel void qwg_lsa_qsa_select(device const float*  idxQ          [[buffer(0)]],
         for (uint b = tid; b < numClusters * 128u; b += 256u) {
             atomic_store_explicit(&rowScores[b], 0u, memory_order_relaxed);
         }
-        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         threadgroup_barrier(mem_flags::mem_device);
 
         for (uint b = tid; b < numBuckets; b += 256u) {
@@ -595,7 +612,6 @@ kernel void qwg_lsa_qsa_select(device const float*  idxQ          [[buffer(0)]],
             atomic_store_explicit(&rowScores[m], as_type<uint>((score * invSqrtD) + 0.0f), memory_order_relaxed);
         }
     }
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_device);
 
     if (tid == 0u) { greaterAccum = 0u; chosenBin = 0u; sgTotal = 0u; }

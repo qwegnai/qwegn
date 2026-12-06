@@ -3,17 +3,15 @@
 #include <metal_simdgroup>
 #include "qw_geometry_constants.metalh" // runtime-specialized geometry
 #include "qw_dequant.metalh"            // fwht32_inplace register butterfly
+#include "qw_vec_pack.metalh"           // address-free uint4 <-> QWH8 register pack/unpack
 using namespace metal;
 
-// Register-tile size for the fused residual kernel: 5120/8 uint4 ÷ 32 lanes.
-// When hidden == 5120 → 640/32 = 20 uint4/lane, fully unrolled, register-resident.
-// The Swift encode() refuses any geometry where (hidden/8) % 32 != 0.
+// Wide threadgroup-staged residual tile capacity: 5120/8 = 640 uint4s.
 #define QW_RES2_U4_PER_LANE 20u
 #define QW_RES2_U4_TOTAL (QW_RES2_U4_PER_LANE * 32u)
 
-// uint4 == 8 halves; H8 reinterprets it for element access in registers.
-struct H8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline H8 asH8(uint4 w) { return *(thread H8*)&w; }
+typedef QWH8 H8;
+static inline H8 asH8(uint4 w) { return qwg_u4_to_h8(w); }
 
 // PLUS-ONE law (official Qwen3_5RMSNorm): gamma is stored raw (w≈0);
 // every TEXT norm multiplies by (1+w) in f32 and rotates into H_32 in f32
@@ -33,32 +31,6 @@ kernel void qwg_rmsnorm(device const uint4* x            [[buffer(0)]],
                         uint ti [[thread_index_in_threadgroup]]) {
     device const uint4* xr = x + (size_t)tg * hiddenU4;
     device uint4* yr = y + (size_t)tg * hiddenU4;
-    if (hiddenU4 <= QW_RES2_U4_TOTAL) {
-        float acc = 0.0f;
-        uint4 reg[QW_RES2_U4_PER_LANE];
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            uint4 xv = xr[u];
-            reg[k] = xv;
-            H8 hv = asH8(xv);
-            for (int i = 0; i < 8; i++) { float v = float(hv.v[i]); acc += v * v; }
-        }
-        float total = simd_sum(acc);
-        float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            H8 hv = asH8(reg[k]), gv = asH8(gamma[u]), ov;
-            float f[8];
-            for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
-            fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
-        }
-        return;
-    }
     float acc = 0.0f;
     for (uint u = ti; u < hiddenU4; u += 32) {
         H8 hv = asH8(xr[u]);
@@ -71,7 +43,7 @@ kernel void qwg_rmsnorm(device const uint4* x            [[buffer(0)]],
         float f[8];
         for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
         fwht32_f32_to_h8(f, ov.v, ti);
-        yr[u] = *(thread uint4*)&ov;
+        yr[u] = qwg_h8_to_u4(ov);
     }
 }
 
@@ -101,7 +73,7 @@ kernel void qwg_rmsnorm_from_rot(device const uint4* x            [[buffer(0)]],
         float f[8];
         for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
         fwht32_f32_to_h8(f, ov.v, ti);
-        yr[u] = *(thread uint4*)&ov;
+        yr[u] = qwg_h8_to_u4(ov);
     }
 }
 
@@ -145,50 +117,22 @@ static inline void qwg_rmsnorm_residual_impl(device const uint4* x,
     device float* rotRow = EMIT_MOE ? (xRot32 + (size_t)tg * realH) : nullptr;
     device float* plainRow = EMIT_MOE ? (xPlain32 + (size_t)tg * realH) : nullptr;
 
-    if (hiddenU4 <= QW_RES2_U4_TOTAL) {
-        float acc = 0.0f;
-        uint4 reg[QW_RES2_U4_PER_LANE];
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            uint4 xv = xr[u], rv0 = rr[u];
-            H8 av = asH8(xv), bv = asH8(rv0), sv;
-            for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
-            rr[u] = *(thread uint4*)&sv;
-            reg[k] = *(thread uint4*)&sv;
-        }
-        float total = simd_sum(acc);
-        float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            H8 bv = asH8(reg[k]), gv = asH8(gamma[u]), ov;
-            float f[8];
-            for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
-            fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
-            if (EMIT_MOE) qwg_norm_emit_moe_bridge(ov.v, rotRow, plainRow, u, ti, skipRot32);
-        }
-    } else {
-        float acc = 0.0f;
-        for (uint u = ti; u < hiddenU4; u += 32) {
-            uint4 xv = xr[u], rv0 = rr[u];
-            H8 av = asH8(xv), bv = asH8(rv0), sv;
-            for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
-            rr[u] = *(thread uint4*)&sv;
-        }
-        float total = simd_sum(acc);
-        float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-        for (uint u = ti; u < hiddenU4; u += 32) {
-            H8 bv = asH8(rr[u]), gv = asH8(gamma[u]), ov;
-            float f[8];
-            for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
-            fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
-            if (EMIT_MOE) qwg_norm_emit_moe_bridge(ov.v, rotRow, plainRow, u, ti, skipRot32);
-        }
+    float acc = 0.0f;
+    for (uint u = ti; u < hiddenU4; u += 32) {
+        uint4 xv = xr[u], rv0 = rr[u];
+        H8 av = asH8(xv), bv = asH8(rv0), sv;
+        for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
+        rr[u] = qwg_h8_to_u4(sv);
+    }
+    float total = simd_sum(acc);
+    float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
+    for (uint u = ti; u < hiddenU4; u += 32) {
+        H8 bv = asH8(rr[u]), gv = asH8(gamma[u]), ov;
+        float f[8];
+        for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
+        fwht32_f32_to_h8(f, ov.v, ti);
+        yr[u] = qwg_h8_to_u4(ov);
+        if (EMIT_MOE) qwg_norm_emit_moe_bridge(ov.v, rotRow, plainRow, u, ti, skipRot32);
     }
 }
 
@@ -216,7 +160,7 @@ static inline void qwg_rmsnorm_residual_wide_impl(device const uint4* x,
     const uint4 gw = gamma[u];
     H8 av = asH8(x[u]), bv = asH8(residual[u]), sv;
     for (int i = 0; i < 8; i++) sv.v[i] = half(float(av.v[i]) + float(bv.v[i]));
-    const uint4 sw = *(thread uint4*)&sv;
+    const uint4 sw = qwg_h8_to_u4(sv);
     residual[u] = sw;
     sx[u] = sw;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -238,7 +182,7 @@ static inline void qwg_rmsnorm_residual_wide_impl(device const uint4* x,
     float f[8];
     for (int i = 0; i < 8; i++) f[i] = float(sv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
     fwht32_f32_to_h8(f, ov.v, ti);
-    y[u] = *(thread uint4*)&ov;
+    y[u] = qwg_h8_to_u4(ov);
     if (EMIT_MOE) {
         qwg_norm_emit_moe_bridge(ov.v, xRot32 + (size_t)tg * realH, xPlain32 + (size_t)tg * realH,
                                  u, ti & 31u, skipRot32);
@@ -327,7 +271,7 @@ kernel void qwg_rmsnorm_prologue_scale(device const uint4* x    [[buffer(0)]],
         float f[8];
         for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * (float(gv.v[i]) + 1.0f);
         fwht32_f32_to_h8(f, ov.v, ti);
-        yr[u] = *(thread uint4*)&ov;
+        yr[u] = qwg_h8_to_u4(ov);
     }
 }
 
@@ -345,51 +289,22 @@ kernel void qwg_rmsnorm_residual_pscale(device const uint4* x   [[buffer(0)]],
     device uint4* rr = residual + (size_t)tg * hiddenU4;
     device uint4* yr = y + (size_t)tg * hiddenU4;
 
-    if (hiddenU4 <= QW_RES2_U4_TOTAL) {
-        float acc = 0.0f;
-        uint4 reg[QW_RES2_U4_PER_LANE];
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            uint4 xv = xr[u], rv0 = rr[u];
-            H8 av = asH8(xv), bv = asH8(rv0), sv;
-            for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
-            rr[u] = *(thread uint4*)&sv;
-            reg[k] = *(thread uint4*)&sv;
-        }
-        float total = simd_sum(acc);
-        float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-        if (ti == 0) rowScales[tg] = rstd;
-        // Pass 2: y = fwht32(res·(1+γ)) — NO rstd multiply (deferred to GEMV).
-        #pragma unroll
-        for (uint k = 0; k < QW_RES2_U4_PER_LANE; k++) {
-            uint u = ti + 32u * k;
-            if (u >= hiddenU4) break;
-            H8 bv = asH8(reg[k]), gv = asH8(gamma[u]), ov;
-            float f[8];
-            for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * (float(gv.v[i]) + 1.0f);
-            fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
-        }
-    } else {
-        float acc = 0.0f;
-        for (uint u = ti; u < hiddenU4; u += 32) {
-            uint4 xv = xr[u], rv0 = rr[u];
-            H8 av = asH8(xv), bv = asH8(rv0), sv;
-            for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
-            rr[u] = *(thread uint4*)&sv;
-        }
-        float total = simd_sum(acc);
-        float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-        if (ti == 0) rowScales[tg] = rstd;
-        for (uint u = ti; u < hiddenU4; u += 32) {
-            H8 bv = asH8(rr[u]), gv = asH8(gamma[u]), ov;
-            float f[8];
-            for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * (float(gv.v[i]) + 1.0f);
-            fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
-        }
+    float acc = 0.0f;
+    for (uint u = ti; u < hiddenU4; u += 32) {
+        uint4 xv = xr[u], rv0 = rr[u];
+        H8 av = asH8(xv), bv = asH8(rv0), sv;
+        for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
+        rr[u] = qwg_h8_to_u4(sv);
+    }
+    float total = simd_sum(acc);
+    float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
+    if (ti == 0) rowScales[tg] = rstd;
+    for (uint u = ti; u < hiddenU4; u += 32) {
+        H8 bv = asH8(rr[u]), gv = asH8(gamma[u]), ov;
+        float f[8];
+        for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * (float(gv.v[i]) + 1.0f);
+        fwht32_f32_to_h8(f, ov.v, ti);
+        yr[u] = qwg_h8_to_u4(ov);
     }
 }
 
@@ -424,7 +339,7 @@ kernel void qwg_mtp_pre_fc_norm(device const uint4* embeddings [[buffer(0)]],
             float f[8];
             for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
             fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
+            yr[u] = qwg_h8_to_u4(ov);
         }
     } else {
         device const uint4* xr = (t == 0u) ? previous : (hidden + (size_t)(t - 1u) * hiddenU4);
@@ -443,7 +358,7 @@ kernel void qwg_mtp_pre_fc_norm(device const uint4* embeddings [[buffer(0)]],
             float f[8];
             for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * rstd * (float(gv.v[i]) + 1.0f);
             fwht32_f32_to_h8(f, ov.v, ti);
-            yr[u] = *(thread uint4*)&ov;
+            yr[u] = qwg_h8_to_u4(ov);
         }
     }
 }
@@ -459,7 +374,7 @@ kernel void qwg_add_bias_f16(device uint4* x           [[buffer(0)]],
     device uint4* xr = x + (size_t)tg.y * rowU4;
     H8 xv = asH8(xr[u]), bv = asH8(bias[u]), ov;
     for (int i = 0; i < 8; i++) ov.v[i] = half(float(xv.v[i]) + float(bv.v[i]));
-    xr[u] = *(thread uint4*)&ov;
+    xr[u] = qwg_h8_to_u4(ov);
 }
 
 // Arbitrary-width LayerNorm in FP32 accumulation (no %256 requirement, unrotated).

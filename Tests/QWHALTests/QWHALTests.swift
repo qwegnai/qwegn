@@ -147,6 +147,32 @@ final class QWHALTests: XCTestCase {
         XCTAssertEqual(QWDeviceCaps.slcBudgetBytes(forGPUCores: 80), 48 << 20)
     }
 
+    func testReferenceBandwidthDistinguishesM5ProAndM5MaxOnG17s() throws {
+        let max40 = QWDeviceCaps.referenceBandwidth(
+            architectureName: "applegpu_g17s", deviceName: "Apple M5 Max", gpuCores: 40,
+            apple10: true, apple11: false, simulated: false
+        )
+        XCTAssertEqual(try XCTUnwrap(max40).readBps, 585e9, accuracy: 1e9)
+        XCTAssertEqual(try XCTUnwrap(max40).l2Bps, 950e9, accuracy: 1e9)
+
+        XCTAssertNil(QWDeviceCaps.referenceBandwidth(
+            architectureName: "applegpu_g17s", deviceName: "Apple M5 Pro", gpuCores: 20,
+            apple10: true, apple11: false, simulated: false
+        ), "M5 Pro shares applegpu_g17s but must not inherit M5 Max bandwidth")
+        XCTAssertNil(QWDeviceCaps.referenceBandwidth(
+            architectureName: "applegpu_g17s", deviceName: "Apple M5 Max", gpuCores: 20,
+            apple10: true, apple11: false, simulated: false
+        ))
+        XCTAssertNil(QWDeviceCaps.referenceBandwidth(
+            architectureName: "applegpu_g17s", deviceName: "Apple M5 Max", gpuCores: 40,
+            apple10: true, apple11: false, simulated: true
+        ))
+        XCTAssertNil(QWDeviceCaps.referenceBandwidth(
+            architectureName: "applegpu_g17p", deviceName: "Apple A19 Pro", gpuCores: 6,
+            apple10: true, apple11: false, simulated: false
+        ))
+    }
+
     func testNaxKernelRegistryAndPoisonGuard() throws {
         XCTAssertTrue(QWNaxKernelRegistry.names.contains("qwg_gemm_q4g_h16"))
         XCTAssertTrue(QWNaxKernelRegistry.names.contains("qwg_gemm_q4g_h16_swiglu"))

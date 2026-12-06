@@ -230,16 +230,8 @@ METAL_FUNC void qw_mla_dsa_shared_dispatch(
     uint                            sg,
     uint                            lane
 ) {
-    if (p.kvMode == 0u) {
-        qw_mla_dsa_nax_shared_attend<0u, NG>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, p,
-                                             mlaQFull, kPeCache, attnSink, tgMem, tg, tid, sg, lane);
-    } else if (p.kvMode == 1u) {
-        qw_mla_dsa_nax_shared_attend<1u, NG>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, p,
-                                             mlaQFull, kPeCache, attnSink, tgMem, tg, tid, sg, lane);
-    } else {
-        qw_mla_dsa_nax_shared_attend<2u, NG>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, p,
-                                             mlaQFull, kPeCache, attnSink, tgMem, tg, tid, sg, lane);
-    }
+    qw_mla_dsa_nax_shared_attend<NG>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, p,
+                                     mlaQFull, kPeCache, attnSink, tgMem, tg, tid, sg, lane);
 }
 
 kernel void qwg_mla_dsa_sparse_attn_nax_h32(

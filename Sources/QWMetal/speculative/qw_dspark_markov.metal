@@ -4,10 +4,11 @@
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
 #include "include/qw_fastmath_safe.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
-struct DSparkTapH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline DSparkTapH8 dspark_as_h8(uint4 w) { return *(thread DSparkTapH8*)&w; }
+typedef QWH8 DSparkTapH8;
+static inline DSparkTapH8 dspark_as_h8(uint4 w) { return qwg_u4_to_h8(w); }
 static inline float dspark_bf16_to_f32(ushort b) { return as_type<float>(uint(b) << 16u); }
 
 static inline void dspark_fwht32_f32_inplace(thread float (&f)[8], uint laneId) {
@@ -86,7 +87,7 @@ kernel void qwg_dspark_mhc_tap_mean(
                 dspark_fwht32_f32_inplace(f, ti);
                 for (int h = 0; h < 8; ++h) hv.v[h] = half(f[h]);
             }
-            yr[u] = *(thread uint4*)&hv;
+            yr[u] = qwg_h8_to_u4(hv);
         }
         return;
     }
@@ -140,7 +141,7 @@ kernel void qwg_dspark_mhc_tap_mean(
         }
         DSparkTapH8 rv;
         for (int h = 0; h < 8; ++h) rv.v[h] = half(f[h]);
-        yr[u] = *(thread uint4*)&rv;
+        yr[u] = qwg_h8_to_u4(rv);
     }
 }
 

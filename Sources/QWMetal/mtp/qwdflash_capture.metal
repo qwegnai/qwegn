@@ -3,12 +3,13 @@
 // slots and stages BF16 token embeddings onto GPU proposal inputs.
 #include <metal_stdlib>
 #include "include/qw_dequant.metalh"
+#include "include/qw_vec_pack.metalh"
 using namespace metal;
 
 constant bool FC_DRAFTER_ROTATED [[function_constant(236)]];
 
-struct DFlashCapH8 { half v[8]; } __attribute__((__packed__, __aligned__(16)));
-static inline DFlashCapH8 asDFlashCapH8(uint4 w) { return *(thread DFlashCapH8*)&w; }
+typedef QWH8 DFlashCapH8;
+static inline DFlashCapH8 asDFlashCapH8(uint4 w) { return qwg_u4_to_h8(w); }
 static inline float dflash_cap_bf16_to_f32(ushort b) { return as_type<float>(uint(b) << 16u); }
 
 // Capture unrotated target residual [rows, H], rotate via fwht32,
@@ -31,7 +32,7 @@ kernel void qwg_dflash_capture_target_hidden(
     for (uint u = ti; u < hiddenU4; u += tptg) {
         DFlashCapH8 hv = asDFlashCapH8(xr[u]);
         if (FC_DRAFTER_ROTATED) { fwht32_inplace(hv.v, lane); }
-        yr[u] = *(thread uint4*)&hv;
+        yr[u] = qwg_h8_to_u4(hv);
     }
 }
 
@@ -108,7 +109,7 @@ kernel void qwg_dflash_capture_hc_hidden(
         } else {
             for (int h = 0; h < 8; ++h) rv.v[h] = half(f[h]);
         }
-        yr[u] = *(thread uint4*)&rv;
+        yr[u] = qwg_h8_to_u4(rv);
     }
 }
 

@@ -5,6 +5,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "../include/qw_dequant_multi.metalh"
+#include "../include/qw_fastmath_safe.metalh"
 #include "../include/qw_geometry_constants.metalh"
 #include "../include/qw_mla_indexer.metalh"
 using namespace metal;
@@ -124,14 +125,14 @@ kernel void qwg_mla_latent_prep(
             device half* dst = ((device half*)poolBytes) + ((size_t)pageID * 256u + pageOff) * halfRank;
             dst[col] = half(v);
         } else if (p.kvMode == 1u) {
-            float maxAbs = simd_max(fabs(v));
+            float maxAbs = simd_max(qw_finite_abs(v));
             if (lane == 0u) sgScratch[sg] = maxAbs;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0u) {
                 float mVal = (lane < 8u) ? sgScratch[lane] : 0.0f;
                 mVal = simd_max(mVal);
                 if (lane == 0u) {
-                    const half scH = half(max(mVal / 127.0f, 6.103515625e-5f));
+                    const half scH = half(max(qw_q8_sanitize_max(mVal) / 127.0f, 6.103515625e-5f));
                     sgScratch[0] = float(scH);
                 }
             }
@@ -142,15 +143,16 @@ kernel void qwg_mla_latent_prep(
             const size_t pageBytes = dataBytes + 256ul * 2ul;
             device uchar* pageBase = poolBytes + (size_t)pageID * pageBytes;
             device char* qRow = (device char*)(pageBase + (size_t)pageOff * halfRank);
-            qRow[col] = char(clamp(round(v * invSc), -127.0f, 127.0f));
+            qRow[col] = (char)(int)qw_q8_quant_f(v, invSc);
             if (col == 0u) {
                 *((device half*)(pageBase + dataBytes + (size_t)pageOff * 2ul)) = scH;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             const uint grp = sg >> 2u;
-            float minV = simd_min(v);
-            float maxV = simd_max(v);
+            const bool vFin = qw_is_finite_bits(v);
+            float minV = simd_min(vFin ? v : 1e30f);
+            float maxV = simd_max(vFin ? v : -1e30f);
             if (lane == 0u) {
                 sgMinScratch[sg] = minV;
                 sgScratch[sg] = maxV;
@@ -164,6 +166,7 @@ kernel void qwg_mla_latent_prep(
                     gMax = max(gMax, simd_shuffle_xor(gMax, ushort(off)));
                 }
                 if ((lane & 3u) == 0u) {
+                    qw_q4_sanitize_bounds(gMin, gMax);
                     const half scH = half(max((gMax - gMin) / 15.0f, 6.103515625e-5f));
                     const half mnH = half(gMin);
                     q4Sm[lane >> 2u] = half2(scH, mnH);
@@ -174,7 +177,7 @@ kernel void qwg_mla_latent_prep(
             const half scH = smH.x;
             const half mnH = smH.y;
             const float invSc4 = (float(scH) > 0.0f) ? (1.0f / float(scH)) : 0.0f;
-            const uint qNib = uint(clamp(round((v - float(mnH)) * invSc4), 0.0f, 15.0f));
+            const uint qNib = qw_q4_quant_u4(v, float(mnH), invSc4);
             shX[col] = half(qNib);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -384,7 +387,6 @@ kernel void qwg_mla_indexer_score_select(
             atomic_store_explicit(&rowScores[poolIdx], as_type<uint>(totalScore), memory_order_relaxed);
         }
     }
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_device);
 
     qwg_mla_select_pools(rowScores, midPools, p.topKPools, dstList, blockCount + t, tid, hist, tgState);

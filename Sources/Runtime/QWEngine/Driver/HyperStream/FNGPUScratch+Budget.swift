@@ -58,7 +58,13 @@ extension FNGPUScratch {
             let f16Elems = isPrefill
                 ? (t * h + t * tk * 2 * inter + t * tk * inter + t * maxRoutes * h + t * w + t * ngEst * 256) : 4
             let tcInts = isPrefill ? max(4096, t * maxRoutes) : 1
-            let i32Elems = t * tk + (isPrefill ? (ne + 1 + 5 * pairP + t * a.topK) : 8) + scoreElems + tcInts + t * ngEst
+            let latentPlanInts = (isPrefill && ngEst > 0)
+                ? (2 * (ngEst + 1 + 5 * t * ngEst)
+                   + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: 256, downRows: 64).scratchInts
+                   + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: h, downRows: 64).scratchInts)
+                : 0
+            let i32Elems = t * tk + (isPrefill ? (ne + 1 + 5 * pairP + t * a.topK) : 8)
+                + scoreElems + tcInts + t * ngEst + latentPlanInts
             let rawBytes = (pleStreamF32 + gdnF32 + qsaF32 + moeF32 + latentF32 + i32Elems) * 4 + f16Elems * 2
             return roundUpMiB((rawBytes * 115) / 100 + mib)
         }

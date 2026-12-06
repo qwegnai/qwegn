@@ -154,28 +154,21 @@ kernel void qwg_ink2_loop_bank_attend(device const float* bankF32 [[buffer(0)]],
     const uint M = min(p.nStates, 8u);
     device const float* qRow = msgQueries + size_t(q) * p.H;
     device const float* tBank = bankF32 + size_t(t) * p.nStates * p.H;
-    const uint nSteps = min(9u, (p.H + 255u) >> 8u);
     threadgroup float sgDot[64], alphaSh[8];
-    float bReg[8][9];
     float qd[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint k = 0u; k < nSteps; ++k) {
-        const uint d = tid + (k << 8u);
-        if (d < p.H) {
-            const float qv = qRow[d];
-            for (uint m = 0u; m < M; ++m) {
-                const float bv = tBank[size_t(m) * p.H + d];
-                bReg[m][k] = bv;
-                qd[m] += qv * bv;
-            }
+    for (uint d = tid; d < p.H; d += 256u) {
+        const float qv = qRow[d];
+        #pragma unroll
+        for (uint m = 0u; m < 8u; ++m) {
+            if (m < M) qd[m] += qv * tBank[size_t(m) * p.H + d];
         }
     }
-    for (uint d = tid + 2304u; d < p.H; d += 256u) {
-        const float qv = qRow[d];
-        for (uint m = 0u; m < M; ++m) qd[m] += qv * tBank[size_t(m) * p.H + d];
-    }
-    for (uint m = 0u; m < M; ++m) {
-        const float s = simd_sum(qd[m]);
-        if (lane == 0u) sgDot[m * 8u + simd_id] = s;
+    #pragma unroll
+    for (uint m = 0u; m < 8u; ++m) {
+        if (m < M) {
+            const float s = simd_sum(qd[m]);
+            if (lane == 0u) sgDot[m * 8u + simd_id] = s;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_id < M) {
@@ -192,15 +185,7 @@ kernel void qwg_ink2_loop_bank_attend(device const float* bankF32 [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device float* dst = msgOutF32 + (size_t(q) * p.T + t) * p.H;
-    for (uint k = 0u; k < nSteps; ++k) {
-        const uint d = tid + (k << 8u);
-        if (d < p.H) {
-            float acc = 0.0f;
-            for (uint m = 0u; m < M; ++m) acc += alphaSh[m] * bReg[m][k];
-            dst[d] = acc;
-        }
-    }
-    for (uint d = tid + 2304u; d < p.H; d += 256u) {
+    for (uint d = tid; d < p.H; d += 256u) {
         float acc = 0.0f;
         for (uint m = 0u; m < M; ++m) acc += alphaSh[m] * tBank[size_t(m) * p.H + d];
         dst[d] = acc;

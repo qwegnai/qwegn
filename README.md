@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.48.2-green.svg" alt="Release v0.48.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.48.3-green.svg" alt="Release v0.48.3"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.48.2:** Delivers a major HyperStream & speculative-decoding performance leap across Apple Silicon `M1`–`M6` via `0`-ULP deferred GDN state replay (`503 -> 63 MB` state traffic on `Qwen4-35B-A3B` at `r=8`, verify GPU `~30.1 -> 17.3–17.6 ms`), `128`-GPR HC/AQ/MoE specialization unlocked across both `.gpr128Max` (`M5+`) and `.staticM1M2` (`M1`/`M2`), `0 B`-spill `HQ4_G32` GEMV across `M1`–`M6`, `Apple9` (`M3`/`M4`) 96-GPR tier + Metal 3.2 QSA `simdgroup_half8x8` MMA + `65K` two-stage radix top-K, pipelined greedy `DFlash-2` + on-device GPU PLE hashing, offline `qwg export-taps` with canonical `tap == numLayers` capture, `FC 242` MoE softcap deduplication, `.pkg` SHVQ table bundling, and Wave P1–P2 host/loader/door-planner convergence — lifting paired decode **`+60.8%`** on `Qwen4-35B-A3B` `d=3 hybrid` (`206.99 -> 324.43 tok/s`), **`+56.4%`** on `w=8 ngram` (`206.79 -> 318.13 tok/s`), **`+53.3%`** on `Qwen3.8-Flash-Next` `DFlash-2` (`62.08 -> 94.98 tok/s`), and **`+70.1%`** on simulated `M1` (`g13g`) `Qwen4 w=8` with `0` steady-state allocations and `100%` SHA-256 bit-exactness. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.48.3:** Delivers an Apple Silicon AGX microarchitectural optimization & correctness sweep across `M1`–`M6`: bare-metal Apple10 NAX codegen audit tooling (`dump_nax_archive.swift`, `audit_agx_codegen.py`), `0 B`-spill core kernels locked across `87+20m1` critical kernels (`qw_vec_pack.metalh` FC-free packing), TG bank-conflict & `56 KiB / K` residency cliff fixes, `1.64×` smaller Apple10 NAX `__TEXT,__text` (`14.76 -> 9.03 MiB`; `kernel.metallib` `61 -> 55 MiB`), `-9.9%` `qwg_router_nax_f32` spill/latency cut, removal of the last `3` redundant intra-TG `thread_scope_device` L2 fences (`+2.7%` to `+3.6%` `Qwen3.8-Flash-Next` decode), `3 -> 1` coalesced Grouped-Latent MoE indirect rotations (`-13.3%` GPU time, `+14.9 µs/layer` at `T=512`), `-ffast-math`-safe KV Q8/Q4 NaN/Inf guards across every live GPU writer and CPU `QWKVCompressedLayout`, FP MoE NAX divergent-barrier fix, KV scale underflow fix (`2^-14`), and M5 Pro vs M5 Max bandwidth disambiguation — all with `100%` SHA-256 bit-exact parity and `0` steady-state allocations. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -247,7 +247,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.48.2},
+  version = {0.48.3},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

@@ -187,5 +187,70 @@ final class FNLatentMoETests: XCTestCase {
             XCTAssertLessThan(rel, rows >= 64 ? 0.01 : 0.002,
                               "Mismatch at T=\(rows): maxAbs=\(worst), wantMax=\(wantMax), rel=\(rel)")
         }
+
+        // Verify coalesced plans use 1 rotateEncoder (vs 3 without) and match bit-for-bit.
+        let rows = 64
+        let xPlain = (0..<(rows * H)).map { Float(($0 * 11 + 5) % 23 - 11) * 0.1 }
+        let xRot = Self.fwhtCols32(xPlain, rows: rows, cols: H)
+        let scr = try FNGPUScratch(arena: arena, T: rows, hidden: H, hc: 1, lowrank: 8,
+                                   moe: gpuMoe, ple: nil, gdn: nil, attn: nil)
+        XCTAssertNotNil(scr.latentStage1Plan)
+        XCTAssertNotNil(scr.latentStage4Plan)
+        let act = arena.activationsRegion()
+        let mixedT = try act.allocate(QWTensorShape([rows * H], .f32))
+        let outCoalesced = try act.allocate(QWTensorShape([rows * H], .f32))
+        let outFallback = try act.allocate(QWTensorShape([rows * H], .f32))
+        arena.write(mixedT, from: xPlain)
+        arena.write(scr.rot32, from: xRot)
+        arena.write(scr.naxX16, from: xRot.map(Float16.init))
+        let weights = QWMoEOperator.Weights(
+            router: gpuMoe.gateAndSharedBF16,
+            decodeRouterOverride: QWGemm.encodeFnRouterBF16Decode,
+            gateUp: gpuMoe.gateUp, down: gpuMoe.down,
+            sharedGateUp: gpuMoe.sharedGateUp, sharedDown: gpuMoe.sharedDown,
+            sharedGateScalar: gpuMoe.sharedGateScalar,
+            latentD: gpuMoe.latentD, latentU: gpuMoe.latentU, latentLabels: gpuMoe.latentLabels,
+            numLatentGroups: gpuMoe.numLatentGroups, latentDim: gpuMoe.latentDim,
+            hidden: H, experts: E, topK: K, intermediate: I, sharedIntermediate: IS,
+            normTopK: true, reuseExpertsAcrossTokens: false)
+        func runOperator(coalesced: Bool, out: QWTensorValue) throws -> (rotations: Int, bits: [UInt32]) {
+            let opScratch = QWMoEOperator.Scratch(
+                xRot32: scr.rot32, xPlain32: mixedT,
+                logits: scr.logits, idx: scr.idx, wts: scr.wRoute,
+                gu32: scr.gu32, act32: scr.act32,
+                guSh32: scr.guSh32, actSh32: scr.actSh32,
+                shared: scr.sh, gate: scr.sg,
+                expOff: scr.expOff, sortedPair: scr.sortedPair,
+                sortedTok: scr.sortedTok, invPerm: scr.invPerm,
+                tileE: scr.tileE, tileR: scr.tileR, tileCount: scr.tileCount,
+                gu16: scr.gu, dnHi: scr.dnHi, dnAcc: scr.dnAcc,
+                naxX16: scr.naxX16, naxY16: scr.naxY16,
+                groupIds: scr.groupIds, onesRoute: scr.onesRoute,
+                xLatent32: scr.xLatent32, xLatent16: scr.xLatent16, zLatent32: scr.zLatent32,
+                latentStage1Plan: coalesced ? scr.latentStage1Plan : nil,
+                latentStage4Plan: coalesced ? scr.latentStage4Plan : nil,
+                maxTileWidth: scr.width)
+            let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+            var enc = try XCTUnwrap(cb.makeComputeCommandEncoder(dispatchType: .concurrent))
+            var rotations = 0
+            try QWMoEOperator.encodeResident(
+                &enc, hal: hal, weights: weights, scratch: opScratch,
+                input: .f32PreRotated(plain: mixedT, rotated: scr.rot32, prefillPrecast16: scr.naxX16),
+                out32: out, rows: rows, supportsGroupedNaxPrefill: true, concurrentBarriers: true,
+                rotateEncoder: { e in
+                    rotations += 1
+                    try hal.rotateEncoder(cb, &e)
+                })
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let err = cb.error { XCTFail("GPU error (coalesced=\(coalesced)): \(err)") }
+            return (rotations, arena.read(out, as: UInt32.self, count: rows * H))
+        }
+        let coalescedRun = try runOperator(coalesced: true, out: outCoalesced)
+        let fallbackRun = try runOperator(coalesced: false, out: outFallback)
+        XCTAssertEqual(coalescedRun.rotations, 1, "Coalesced grouped-latent prefill should rotate once")
+        XCTAssertEqual(fallbackRun.rotations, 3, "Fallback grouped-latent prefill should rotate 3 times")
+        XCTAssertEqual(coalescedRun.bits, fallbackRun.bits, "Coalesced path must match 3-rotation output bit-for-bit")
     }
 }

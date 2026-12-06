@@ -140,13 +140,34 @@ extension QWMoEOperator {
             guard let rotateEncoder else {
                 throw QWGemmError.badShape("moe grouped nax requires rotateEncoder for indirect dispatch")
             }
+            let basePlan = GroupPlanBuffers(
+                expOff: expOff, sortedPair: sortedPair, sortedTok: sortedTok,
+                invPerm: invPerm, tileE: tileE, tileR: tileR, tileCount: tileCount)
+            let coalescePlans = s.latentStage1Plan != nil && s.latentStage4Plan != nil
+            let p1 = coalescePlans ? s.latentStage1Plan! : basePlan
+            let p4 = coalescePlans ? s.latentStage4Plan! : basePlan
             let stage1Plan = QWGemm.MoETilePlan(experts: NG, pairs: T * NG, gateUpRows: L, downRows: 64)
-            try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: groupIds, expertOff: expOff,
-                                              sortedPairIdx: sortedPair, sortedTok: sortedTok,
+            let tilePlan = QWGemm.MoETilePlan(experts: E, pairs: T * K, gateUpRows: 2 * I, downRows: L)
+            let stage4Plan = QWGemm.MoETilePlan(experts: NG, pairs: T * NG, gateUpRows: H, downRows: 64)
+            try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: groupIds, expertOff: p1.expOff,
+                                              sortedPairIdx: p1.sortedPair, sortedTok: p1.sortedTok,
                                               experts: NG, totalPairs: T * NG, routes: NG,
-                                              invPerm: invPerm, tileE: tileE, tileR: tileR,
-                                              tileCount: tileCount, tilePlan: stage1Plan,
+                                              invPerm: p1.invPerm, tileE: p1.tileE, tileR: p1.tileR,
+                                              tileCount: p1.tileCount, tilePlan: stage1Plan,
                                               directSlotTok: false)
+            if coalescePlans {
+                try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: s.idx, expertOff: basePlan.expOff,
+                                                  sortedPairIdx: basePlan.sortedPair, sortedTok: basePlan.sortedTok,
+                                                  experts: E, totalPairs: T * K, routes: K,
+                                                  invPerm: basePlan.invPerm, tileE: basePlan.tileE, tileR: basePlan.tileR,
+                                                  tileCount: basePlan.tileCount, tilePlan: tilePlan)
+                try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: groupIds, expertOff: p4.expOff,
+                                                  sortedPairIdx: p4.sortedPair, sortedTok: p4.sortedTok,
+                                                  experts: NG, totalPairs: T * NG, routes: NG,
+                                                  invPerm: p4.invPerm, tileE: p4.tileE, tileR: p4.tileR,
+                                                  tileCount: p4.tileCount, tilePlan: stage4Plan,
+                                                  directSlotTok: true)
+            }
             if concurrentBarriers, let shDown = w.sharedDown, ISh > 0,
                let actSh = useFusedSh ? (s.actSh32 ?? s.shared) : s.actSh32 {
                 let naxY = s.naxY16 ?? naxX16
@@ -156,54 +177,56 @@ extension QWMoEOperator {
                                               rows: T, x16Precast: shAct16)
             }
             try rotateEncoder(&enc)
-            try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: xe16, bank: latentD, expertOff: expOff,
-                                          tileE: tileE, tileR: tileR, tileCount: tileCount,
+            try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: xe16, bank: latentD, expertOff: p1.expOff,
+                                          tileE: p1.tileE, tileR: p1.tileR, tileCount: p1.tileCount,
                                           gu16: dnAcc16, rowsPerExpert: L, tilePlan: stage1Plan,
-                                          sortedTok: sortedTok)
+                                          sortedTok: p1.sortedTok)
             barrier()
-            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: dnAcc16, invPerm: invPerm,
+            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: dnAcc16, invPerm: p1.invPerm,
                                                      weights: onesRoute, shared: s.shared, gate: s.gate,
                                                      out: xLatent32, hidden: L, routes: NG, tokens: T,
                                                      out16: xLatent16, ids: groupIds,
                                                      scatterPerRoute: true, skipOut32: true)
             barrier()
-            let tilePlan = QWGemm.MoETilePlan(experts: E, pairs: T * K, gateUpRows: 2 * I, downRows: L)
-            try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: s.idx, expertOff: expOff,
-                                              sortedPairIdx: sortedPair, sortedTok: sortedTok,
-                                              experts: E, totalPairs: T * K, routes: K,
-                                              invPerm: invPerm, tileE: tileE, tileR: tileR,
-                                              tileCount: tileCount, tilePlan: tilePlan)
-            try rotateEncoder(&enc)
+            if !coalescePlans {
+                try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: s.idx, expertOff: basePlan.expOff,
+                                                  sortedPairIdx: basePlan.sortedPair, sortedTok: basePlan.sortedTok,
+                                                  experts: E, totalPairs: T * K, routes: K,
+                                                  invPerm: basePlan.invPerm, tileE: basePlan.tileE, tileR: basePlan.tileR,
+                                                  tileCount: basePlan.tileCount, tilePlan: tilePlan)
+                try rotateEncoder(&enc)
+            }
             try Self.encodeRoutedNaxGateUpAndAct(
-                enc, hal: hal, weights: w, xe: xLatent16, expOff: expOff,
-                tileE: tileE, tileR: tileR, tileCount: tileCount,
+                enc, hal: hal, weights: w, xe: xLatent16, expOff: basePlan.expOff,
+                tileE: basePlan.tileE, tileR: basePlan.tileR, tileCount: basePlan.tileCount,
                 gu16: s.gu16, dnHi: dnHi, intermediate: I, pairs: T * K,
-                tilePlan: tilePlan, sortedTok: sortedTok, barrier: barrier)
+                tilePlan: tilePlan, sortedTok: basePlan.sortedTok, barrier: barrier)
             barrier()
             try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: dnHi, xLo: dnHi, bank: w.down,
-                                            expertOff: expOff, tileE: tileE, tileR: tileR,
-                                            tileCount: tileCount, y32: zLatent32, rowsPerExpert: L,
+                                            expertOff: basePlan.expOff, tileE: basePlan.tileE, tileR: basePlan.tileR,
+                                            tileCount: basePlan.tileCount, y32: zLatent32, rowsPerExpert: L,
                                             tilePlan: tilePlan, coldBank: w.coldDown)
             barrier()
-            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: zLatent32, invPerm: invPerm,
+            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: zLatent32, invPerm: basePlan.invPerm,
                                                      weights: s.wts, shared: s.shared, gate: s.gate,
                                                      out: xLatent32, hidden: L, routes: K, tokens: T,
                                                      out16: xLatent16, ids: s.idx, numGroups: NG)
             barrier()
-            let stage4Plan = QWGemm.MoETilePlan(experts: NG, pairs: T * NG, gateUpRows: H, downRows: 64)
-            try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: groupIds, expertOff: expOff,
-                                              sortedPairIdx: sortedPair, sortedTok: sortedTok,
-                                              experts: NG, totalPairs: T * NG, routes: NG,
-                                              invPerm: invPerm, tileE: tileE, tileR: tileR,
-                                              tileCount: tileCount, tilePlan: stage4Plan,
-                                              directSlotTok: true)
-            try rotateEncoder(&enc)
-            try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: xLatent16, bank: latentU, expertOff: expOff,
-                                          tileE: tileE, tileR: tileR, tileCount: tileCount,
+            if !coalescePlans {
+                try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: groupIds, expertOff: p4.expOff,
+                                                  sortedPairIdx: p4.sortedPair, sortedTok: p4.sortedTok,
+                                                  experts: NG, totalPairs: T * NG, routes: NG,
+                                                  invPerm: p4.invPerm, tileE: p4.tileE, tileR: p4.tileR,
+                                                  tileCount: p4.tileCount, tilePlan: stage4Plan,
+                                                  directSlotTok: true)
+                try rotateEncoder(&enc)
+            }
+            try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: xLatent16, bank: latentU, expertOff: p4.expOff,
+                                          tileE: p4.tileE, tileR: p4.tileR, tileCount: p4.tileCount,
                                           gu16: dnAcc16, rowsPerExpert: H, tilePlan: stage4Plan,
-                                          sortedTok: sortedTok)
+                                          sortedTok: p4.sortedTok)
             barrier()
-            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: dnAcc16, invPerm: invPerm,
+            try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: dnAcc16, invPerm: p4.invPerm,
                                                      weights: onesRoute, shared: s.shared, gate: s.gate,
                                                      out: out32, hidden: H, routes: NG, tokens: T,
                                                      out16: out16, skipShared: ISh == 0,

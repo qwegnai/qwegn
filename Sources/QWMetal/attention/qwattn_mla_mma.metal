@@ -190,8 +190,10 @@ kernel void qwg_mla_sparse_attn_mma(
     if (t >= p.T) return;
 
     threadgroup half  ks[MLA_MMA_TK * MLA_MMA_KS];
-    threadgroup float sbuf[2u * MLA_MMA_HG * MLA_MMA_TK];
-    threadgroup half  pbuf[MLA_MMA_HG * MLA_MMA_TK];
+    threadgroup union {
+        float s[2u * MLA_MMA_HG * MLA_MMA_TK];
+        half  p[MLA_MMA_HG * MLA_MMA_TK];
+    } spBuf;
     threadgroup float corrH[MLA_MMA_HG];
     threadgroup float mH[MLA_MMA_HG];
     threadgroup float lH[MLA_MMA_HG];
@@ -256,17 +258,19 @@ kernel void qwg_mla_sparse_attn_mma(
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                sbuf[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
+                spBuf.s[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        half paH = half(0.0h), pbH = half(0.0h);
+        uint hr = 0u, c0 = 0u;
         if (tid < 128u) {
-            const uint hr = tid >> 3u, c0 = (tid & 7u) * 2u;
+            hr = tid >> 3u; c0 = (tid & 7u) * 2u;
             const float a = (s0 + c0 < slots)
-                ? (sbuf[hr * MLA_MMA_TK + c0] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
+                ? (spBuf.s[hr * MLA_MMA_TK + c0] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
             const float b = (s0 + c0 + 1u < slots)
-                ? (sbuf[hr * MLA_MMA_TK + c0 + 1u] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
+                ? (spBuf.s[hr * MLA_MMA_TK + c0 + 1u] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));
@@ -275,8 +279,8 @@ kernel void qwg_mla_sparse_attn_mma(
             const float mNew = max(mOld, mx);
             const float pa = (mNew <= -1e29f) ? 0.0f : exp(a - mNew);
             const float pb = (mNew <= -1e29f) ? 0.0f : exp(b - mNew);
-            pbuf[hr * MLA_MMA_TK + c0] = half(pa);
-            pbuf[hr * MLA_MMA_TK + c0 + 1u] = half(pb);
+            paH = half(pa);
+            pbH = half(pb);
             float sm = pa + pb;
             sm += simd_shuffle_xor(sm, 1u);
             sm += simd_shuffle_xor(sm, 2u);
@@ -290,14 +294,19 @@ kernel void qwg_mla_sparse_attn_mma(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            spBuf.p[hr * MLA_MMA_TK + c0] = paH;
+            spBuf.p[hr * MLA_MMA_TK + c0 + 1u] = pbH;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
             simdgroup_half8x8 pf00, pf01, pf10, pf11;
-            simdgroup_load(pf00, pbuf, MLA_MMA_TK);
-            simdgroup_load(pf01, pbuf + 8u, MLA_MMA_TK);
-            simdgroup_load(pf10, pbuf + 8u * MLA_MMA_TK, MLA_MMA_TK);
-            simdgroup_load(pf11, pbuf + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
+            simdgroup_load(pf00, spBuf.p, MLA_MMA_TK);
+            simdgroup_load(pf01, spBuf.p + 8u, MLA_MMA_TK);
+            simdgroup_load(pf10, spBuf.p + 8u * MLA_MMA_TK, MLA_MMA_TK);
+            simdgroup_load(pf11, spBuf.p + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
             qw_mla_mma_pv_row8(oacc0, pf00, pf01, ks, MLA_MMA_KS, sg, c0);
             qw_mla_mma_pv_row8(oacc1, pf10, pf11, ks, MLA_MMA_KS, sg, c1);
         }
@@ -475,8 +484,10 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
 
     threadgroup half  ks[MLA_MMA_TK * MLA_MMA_KS];
     threadgroup half  kps[MLA_MMA_TK * MLA_MMA_KPS];
-    threadgroup float sbuf[2u * MLA_MMA_HG * MLA_MMA_TK];
-    threadgroup half  pbuf[MLA_MMA_HG * MLA_MMA_TK];
+    threadgroup union {
+        float s[2u * MLA_MMA_HG * MLA_MMA_TK];
+        half  p[MLA_MMA_HG * MLA_MMA_TK];
+    } spBuf;
     threadgroup float corrH[MLA_MMA_HG];
     threadgroup float mH[MLA_MMA_HG];
     threadgroup float lH[MLA_MMA_HG];
@@ -570,17 +581,19 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                sbuf[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
+                spBuf.s[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        half paH = half(0.0h), pbH = half(0.0h);
+        uint hr = 0u, c0 = 0u;
         if (tid < 128u) {
-            const uint hr = tid >> 3u, c0 = (tid & 7u) * 2u;
+            hr = tid >> 3u; c0 = (tid & 7u) * 2u;
             const float a = (s0 + c0 < slots)
-                ? (sbuf[hr * MLA_MMA_TK + c0] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
+                ? (spBuf.s[hr * MLA_MMA_TK + c0] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
             const float b = (s0 + c0 + 1u < slots)
-                ? (sbuf[hr * MLA_MMA_TK + c0 + 1u] + sbuf[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
+                ? (spBuf.s[hr * MLA_MMA_TK + c0 + 1u] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));
@@ -589,8 +602,8 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             const float mNew = max(mOld, mx);
             const float pa = (mNew <= -1e29f) ? 0.0f : exp(a - mNew);
             const float pb = (mNew <= -1e29f) ? 0.0f : exp(b - mNew);
-            pbuf[hr * MLA_MMA_TK + c0] = half(pa);
-            pbuf[hr * MLA_MMA_TK + c0 + 1u] = half(pb);
+            paH = half(pa);
+            pbH = half(pb);
             float sm = pa + pb;
             sm += simd_shuffle_xor(sm, 1u);
             sm += simd_shuffle_xor(sm, 2u);
@@ -604,14 +617,19 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) {
+            spBuf.p[hr * MLA_MMA_TK + c0] = paH;
+            spBuf.p[hr * MLA_MMA_TK + c0 + 1u] = pbH;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
             simdgroup_half8x8 pf00, pf01, pf10, pf11;
-            simdgroup_load(pf00, pbuf, MLA_MMA_TK);
-            simdgroup_load(pf01, pbuf + 8u, MLA_MMA_TK);
-            simdgroup_load(pf10, pbuf + 8u * MLA_MMA_TK, MLA_MMA_TK);
-            simdgroup_load(pf11, pbuf + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
+            simdgroup_load(pf00, spBuf.p, MLA_MMA_TK);
+            simdgroup_load(pf01, spBuf.p + 8u, MLA_MMA_TK);
+            simdgroup_load(pf10, spBuf.p + 8u * MLA_MMA_TK, MLA_MMA_TK);
+            simdgroup_load(pf11, spBuf.p + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
             qw_mla_mma_pv_row8(oacc0, pf00, pf01, ks, MLA_MMA_KS, sg, c0);
             qw_mla_mma_pv_row8(oacc1, pf10, pf11, ks, MLA_MMA_KS, sg, c1);
         }

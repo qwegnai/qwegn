@@ -1,16 +1,10 @@
 #pragma once
 #include <metal_stdlib>
+#include "qw_fastmath_safe.metalh"
 #include "qw_geometry_constants.metalh"
+#include "qw_vec_pack.metalh"
 
 using namespace metal;
-
-/// Unpacks a loaded `uint4` (8 packed FP16 values) into register array `dst[8]` without taking `&dst`.
-static inline void qwg_unpack_u4_h8(uint4 raw, thread half (&dst)[8]) {
-    const half4 lo = as_type<half4>(raw.xy);
-    const half4 hi = as_type<half4>(raw.zw);
-    dst[0] = lo.x; dst[1] = lo.y; dst[2] = lo.z; dst[3] = lo.w;
-    dst[4] = hi.x; dst[5] = hi.y; dst[6] = hi.z; dst[7] = hi.w;
-}
 
 // C10 page geometry in HALF units (f16 pool): one pool row = one token =
 // kvHeads(4)·headDim(256)·2 B = 2048 B = 1024 halves; page = 256 rows =
@@ -49,7 +43,7 @@ static inline void qwg_q8_load8(const device char* p, uint64_t page,
 static inline void qwg_q8_store_seg(device char* p, uint64_t page, uint rowInPage,
                                     uint kvh, uint dim0, const half x[8],
                                     float segMax) {
-    float s = fmax(segMax / 127.0f, 6.103515625e-5f);
+    float s = fmax(qw_q8_sanitize_max(segMax) / 127.0f, 6.103515625e-5f);
     half s16 = half(s);
     float inv = (float(s16) > 0.0f) ? (1.0f / float(s16)) : 0.0f;
     device char* d = p + page + (uint64_t)rowInPage * QW_ROW8
@@ -57,10 +51,8 @@ static inline void qwg_q8_store_seg(device char* p, uint64_t page, uint rowInPag
     char4 v0, v1;
     #pragma unroll
     for (uint i = 0; i < 4u; i++) {
-        float q0 = round(float(x[i]) * inv);
-        float q1 = round(float(x[i + 4u]) * inv);
-        v0[i] = (char)(int)fmax(-127.0f, fmin(127.0f, q0));
-        v1[i] = (char)(int)fmax(-127.0f, fmin(127.0f, q1));
+        v0[i] = (char)(int)qw_q8_quant_f(float(x[i]), inv);
+        v1[i] = (char)(int)qw_q8_quant_f(float(x[i + 4u]), inv);
     }
     *(device char4*)d = v0;
     *(device char4*)(d + 4u) = v1;
@@ -103,6 +95,7 @@ static inline void qwg_q4_load8(const device uchar* p, uint64_t page,
 static inline void qwg_q4_store_seg(device uchar* p, uint64_t page, uint rowInPage,
                                     uint kvh, uint dim0, const half x[8],
                                     float grpMin, float grpMax) {
+    qw_q4_sanitize_bounds(grpMin, grpMax);
     const half sc16 = half(fmax((grpMax - grpMin) / 15.0f, 6.103515625e-5f));
     const half mn16 = half(grpMin);
     const float sc = float(sc16), mn = float(mn16);
@@ -112,8 +105,8 @@ static inline void qwg_q4_store_seg(device uchar* p, uint64_t page, uint rowInPa
     uchar4 b4;
     #pragma unroll
     for (uint i = 0; i < 4u; i++) {
-        const uint q0 = (uint)clamp(round((float(x[2u * i])     - mn) * inv), 0.0f, 15.0f);
-        const uint q1 = (uint)clamp(round((float(x[2u * i + 1]) - mn) * inv), 0.0f, 15.0f);
+        const uint q0 = qw_q4_quant_u4(float(x[2u * i]),     mn, inv);
+        const uint q1 = qw_q4_quant_u4(float(x[2u * i + 1]), mn, inv);
         b4[i] = (uchar)(q0 | (q1 << 4));
     }
     *(device uchar4*)d = b4;

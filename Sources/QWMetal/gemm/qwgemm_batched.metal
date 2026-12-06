@@ -8,6 +8,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
+#include "include/qw_fastmath_safe.metalh"
 #include "include/qw_moe_tile.metalh"
 #include "include/qw_geometry_constants.metalh"
 
@@ -149,19 +150,20 @@ kernel void qwg_kv_paged_write(device half*       kpool    [[buffer(0)]],
         // 256-dim segment → one simd_max, then quantise. Identical maths to
         // qwg_q8_store_seg in qwattn_decode.metal (same f16 scale value, same
         float km = 0.0f, vm = 0.0f;
-        for (uint i = 0; i < 8u; i++) { km = fmax(km, fabs(float(ks[i])));
-                                       vm = fmax(vm, fabs(float(vs[i]))); }
+        for (uint i = 0; i < 8u; i++) { km = fmax(km, qw_finite_abs(float(ks[i])));
+                                       vm = fmax(vm, qw_finite_abs(float(vs[i]))); }
         km = simd_max(km); vm = simd_max(vm);
-        const half k16 = half(fmax(km / 127.0f, 1e-8f));
-        const half v16 = half(fmax(vm / 127.0f, 1e-8f));
-        const float kinv = 1.0f / float(k16), vinv = 1.0f / float(v16);
+        const half k16 = half(fmax(qw_q8_sanitize_max(km) / 127.0f, 6.103515625e-5f));
+        const half v16 = half(fmax(qw_q8_sanitize_max(vm) / 127.0f, 6.103515625e-5f));
+        const float kinv = (float(k16) > 0.0f) ? (1.0f / float(k16)) : 0.0f;
+        const float vinv = (float(v16) > 0.0f) ? (1.0f / float(v16)) : 0.0f;
         device char* kw = (device char*)kpool + (uint64_t)ktab[page] * QW_KV_PGE8
                           + (uint64_t)slot * QW_KV_ROW + kvh * QW_HEAD_DIM + d0;
         device char* vw = (device char*)vpool + (uint64_t)vtab[page] * QW_KV_PGE8
                           + (uint64_t)slot * QW_KV_ROW + kvh * QW_HEAD_DIM + d0;
         for (uint i = 0; i < 8u; i++) {
-            kw[i] = (char)(int)clamp(round(float(ks[i]) * kinv), -127.0f, 127.0f);
-            vw[i] = (char)(int)clamp(round(float(vs[i]) * vinv), -127.0f, 127.0f);
+            kw[i] = (char)(int)qw_q8_quant_f(float(ks[i]), kinv);
+            vw[i] = (char)(int)qw_q8_quant_f(float(vs[i]), vinv);
         }
         if (d0 == 0u) {   // scale array inside the page, after the payload
             *(device half*)((device char*)kpool + (uint64_t)ktab[page] * QW_KV_PGE8
@@ -186,22 +188,24 @@ kernel void qwg_kv_paged_write(device half*       kpool    [[buffer(0)]],
     constexpr uint64_t QW_KV_PGE4 = 131072ull + 8192ull;
     float mnk = 1e30f, mxk = -1e30f, mnv4 = 1e30f, mxv4 = -1e30f;
     for (uint i = 0; i < 8u; i++) {
-        const float a = float(ks[i]), b = float(vs[i]);
-        mnk = fmin(mnk, a); mxk = fmax(mxk, a);
-        mnv4 = fmin(mnv4, b); mxv4 = fmax(mxv4, b);
+        qw_finite_minmax(float(ks[i]), mnk, mxk);
+        qw_finite_minmax(float(vs[i]), mnv4, mxv4);
     }
     #pragma unroll
     for (uint k = 1u; k <= 8u; k <<= 1) {
         mnk = fmin(mnk, simd_shuffle_xor(mnk, k)); mxk = fmax(mxk, simd_shuffle_xor(mxk, k));
         mnv4 = fmin(mnv4, simd_shuffle_xor(mnv4, k)); mxv4 = fmax(mxv4, simd_shuffle_xor(mxv4, k));
     }
-    const half ksc16 = half(fmax((mxk - mnk) / 15.0f, 1e-8f));
+    qw_q4_sanitize_bounds(mnk, mxk);
+    qw_q4_sanitize_bounds(mnv4, mxv4);
+    const half ksc16 = half(fmax((mxk - mnk) / 15.0f, 6.103515625e-5f));
     const half kmn16 = half(mnk);
-    const half vsc16 = half(fmax((mxv4 - mnv4) / 15.0f, 1e-8f));
+    const half vsc16 = half(fmax((mxv4 - mnv4) / 15.0f, 6.103515625e-5f));
     const half vmn16 = half(mnv4);
     const float ksc = float(ksc16), kmn = float(kmn16);
     const float vsc = float(vsc16), vmn = float(vmn16);
-    const float kinv = 1.0f / ksc, vinv = 1.0f / vsc;
+    const float kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
+    const float vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
     // 8 dims = 4 payload bytes at byte (head*128 + d0/2) of the row.
     device uchar* kd = (device uchar*)kpool + (uint64_t)ktab[page] * QW_KV_PGE4
                        + (uint64_t)slot * (QW_KV_ROW / 2u)
@@ -211,10 +215,10 @@ kernel void qwg_kv_paged_write(device half*       kpool    [[buffer(0)]],
                        + (uint64_t)kvh * (QW_HEAD_DIM / 2u) + (d0 >> 1);
     #pragma unroll
     for (uint i = 0; i < 4u; i++) {
-        const uint kq0 = (uint)clamp(round((float(ks[2u*i])   - kmn) * kinv), 0.0f, 15.0f);
-        const uint kq1 = (uint)clamp(round((float(ks[2u*i+1]) - kmn) * kinv), 0.0f, 15.0f);
-        const uint vq0 = (uint)clamp(round((float(vs[2u*i])   - vmn) * vinv), 0.0f, 15.0f);
-        const uint vq1 = (uint)clamp(round((float(vs[2u*i+1]) - vmn) * vinv), 0.0f, 15.0f);
+        const uint kq0 = qw_q4_quant_u4(float(ks[2u*i]),   kmn, kinv);
+        const uint kq1 = qw_q4_quant_u4(float(ks[2u*i+1]), kmn, kinv);
+        const uint vq0 = qw_q4_quant_u4(float(vs[2u*i]),   vmn, vinv);
+        const uint vq1 = qw_q4_quant_u4(float(vs[2u*i+1]), vmn, vinv);
         kd[i] = (uchar)(kq0 | (kq1 << 4));
         vd[i] = (uchar)(vq0 | (vq1 << 4));
     }

@@ -158,7 +158,7 @@ extension QWDeviceCaps {
             simulated = true
         }
         let bw = referenceBandwidth(
-            architectureName: archName, deviceName: dev.name,
+            architectureName: archName, deviceName: dev.name, gpuCores: cores,
             apple10: apple10, apple11: apple11, simulated: simulated
         )
         let osFloor = ProcessInfo.processInfo.isOperatingSystemAtLeast(
@@ -184,16 +184,20 @@ extension QWDeviceCaps {
         )
     }
 
-    private static func referenceBandwidth(
+    internal static func referenceBandwidth(
         architectureName: String,
         deviceName: String,
+        gpuCores: Int,
         apple10: Bool,
         apple11: Bool,
         simulated: Bool
     ) -> (readBps: Double, l2Bps: Double)? {
         guard apple10 && !apple11 && !simulated else { return nil }
         let arch = architectureName.lowercased()
-        if arch == "applegpu_g17s" || (arch.isEmpty && deviceName == "Apple M5 Max") {
+        // Both M5 Pro (20c) and M5 Max (32-40c) report `applegpu_g17s`; only M5 Max is reference-measured.
+        if (arch == "applegpu_g17s" || arch.isEmpty),
+           deviceName == "Apple M5 Max",
+           gpuCores >= 32 {
             return (585e9, 950e9)
         }
         return nil

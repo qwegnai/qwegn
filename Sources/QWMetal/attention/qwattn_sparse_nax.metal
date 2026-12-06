@@ -387,14 +387,14 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
             const threadgroup float* peer = xchg[1u - dh];
             #pragma unroll
             for (short j = 0; j < 4; ++j) {
-                mine[lane * 8u + ushort(j)]     = s[0][j];
-                mine[lane * 8u + ushort(4 + j)] = s[1][j];
+                mine[ushort(j) * 32u + lane]     = s[0][j];
+                mine[ushort(4 + j) * 32u + lane] = s[1][j];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (short j = 0; j < 4; ++j) {
-                s[0][j] += peer[lane * 8u + ushort(j)];
-                s[1][j] += peer[lane * 8u + ushort(4 + j)];
+                s[0][j] += peer[ushort(j) * 32u + lane];
+                s[1][j] += peer[ushort(4 + j) * 32u + lane];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -457,12 +457,12 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
                 const threadgroup float* peer = xchg[1u - dh];
                 #pragma unroll
                 for (short i = 0; i < 8; ++i) {
-                    mine[lane * 8u + ushort(i)] = s[f][i];
+                    mine[ushort(i) * 32u + lane] = s[f][i];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 #pragma unroll
                 for (short i = 0; i < 8; ++i) {
-                    s[f][i] += peer[lane * 8u + ushort(i)];
+                    s[f][i] += peer[ushort(i) * 32u + lane];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }

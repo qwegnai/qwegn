@@ -24,4 +24,42 @@ inline uint qw_sortable_f32_u32(float x) {
     return (u & 0x80000000u) != 0u ? ~u : (u ^ 0x80000000u);
 }
 
+inline float qw_finite_abs(float v) {
+    const uint u = as_type<uint>(v) & 0x7fffffffu;
+    return (u < 0x7f800000u) ? as_type<float>(u) : 0.0f;
+}
+
+inline void qw_finite_minmax(float v, thread float& mn, thread float& mx) {
+    const bool fin = qw_is_finite_bits(v);
+    mn = fmin(mn, fin ? v : 1e30f);
+    mx = fmax(mx, fin ? v : -1e30f);
+}
+
+inline float qw_q8_sanitize_max(float segMax) {
+    return qw_is_finite_bits(segMax) ? segMax : 0.0f;
+}
+
+inline void qw_q4_sanitize_bounds(thread float& grpMin, thread float& grpMax) {
+    if (!qw_is_finite_bits(grpMin) || !qw_is_finite_bits(grpMax) || grpMin > grpMax) {
+        grpMin = 0.0f;
+        grpMax = 0.0f;
+    }
+}
+
+inline float qw_q8_quant_f(float v, float inv) {
+    return qw_is_finite_bits(v) ? clamp(round(v * inv), -127.0f, 127.0f) : 0.0f;
+}
+
+inline uint qw_q4_quant_u4(float v, float mn, float inv) {
+    return qw_is_finite_bits(v) ? (uint)clamp(round((v - mn) * inv), 0.0f, 15.0f) : 0u;
+}
+
+inline char qw_q8_quant_rint_i8(float v, float inv) {
+    return qw_is_finite_bits(v) ? char(clamp(int(rint(v * inv)), -127, 127)) : char(0);
+}
+
+inline uint qw_q4_quant_rint_u4(float v, float mn, float inv) {
+    return qw_is_finite_bits(v) ? clamp(uint(rint((v - mn) * inv)), 0u, 15u) : 0u;
+}
+
 #endif
