@@ -14,33 +14,36 @@ release-preparation commit, which renames `[Unreleased]` to the new
 
 ## [0.48.3] - 2026-12-06
 
-**Patch release: faster Apple Silicon Metal kernels, smaller code size, and stricter safety guards.**
-All changes keep `100%` SHA-256 bit-exact output and `0` steady-state allocations.
+This patch release cuts Metal stack spills, shrinks Apple10 NAX code size, and removes extra GPU syncs across M1–M6. It also adds strict Q8/Q4 KV cache NaN guards and keeps `100%` SHA-256 exact output with `0` steady allocations.
 
-### Key Gains
-| Area | Result |
-|---|---|
-| `Qwen3.8-Flash-Next` decode | **`+2.7%` to `+3.6%`** faster (removed redundant L2 fences) |
-| Grouped-Latent MoE prefill | **`-13.3%` GPU time** (`3 -> 1` encoder rotations, `+14.9 us/layer`) |
-| Apple10 NAX code size | **`1.64x` smaller** (`14.76 -> 9.03 MiB`; `kernel.metallib` `61 -> 55 MiB`) |
-| `qwg_router_nax_f32` kernel | **`-9.9%` faster** (`432 -> 336 B` stack spill) |
-| Core kernel stack spills | **`0 B` spill** across `87+20m1` critical kernels (`M1`–`M6`) |
+### Speed Gains (`--kv-mode q4 --no-profile`, `0` Steady Allocs)
+
+| Area | Result | SHA-256 |
+|---|---|---:|
+| `Qwen3.8-Flash-Next` decode | **`+2.7%` to `+3.6%`** faster (no extra L2 fences) | Exact |
+| Grouped-Latent MoE prefill | **`-13.3%` GPU time** (`3 -> 1` encoder rotations, `+14.9 us/layer`) | Exact |
+| Apple10 NAX code size | **`1.64x` smaller** (`14.76 -> 9.03 MiB`; `kernel.metallib` `61 -> 55 MiB`) | Exact |
+| `qwg_router_nax_f32` kernel | **`-9.9%` faster** (`432 -> 336 B` stack spill) | Exact |
+| Core kernel stack spills | **`0 B` spill** across `87+20m1` critical kernels (`M1`–`M6`) | Exact |
 
 ### Added
-- **AGX Codegen Audit Tools:** Add bare-metal Apple10 NAX extractor (`Scripts/dump_nax_archive.swift`) and unified M1–M6 audit tool (`Scripts/audit_agx_codegen.py`).
-- **Register-Safe Packing Header:** Add `qw_vec_pack.metalh` (`half8`/`uint4` value packing) to stop compiler stack spills across `14` Metal files.
+
+- **AGX codegen audit tools:** Added `Scripts/dump_nax_archive.swift` to extract Apple10 NAX stats and `Scripts/audit_agx_codegen.py` to audit M1–M6 kernels.
+- **Value-pack vector header:** Added `qw_vec_pack.metalh` (`half8`/`uint4` value helpers) to remove stack spills across `14` Metal files.
 
 ### Changed
-- **Zero-Spill Core Kernels:** Remove stack spills in RMSNorm, RoPE, cast, MoE bridge, DFlash, DSpine, Inkling-2, LSA Ward clustering, and Apple9 AQ MLP.
-- **Better Threadgroup SRAM Residency:** Remove bank conflicts in sparse attention, MBSA, and LSA. Trim SRAM below AGX `56 KiB / K` cliffs to run more threadgroups per core.
-- **Smaller NAX I-Cache Footprint:** Deduplicate NAX GEMM and shared-KV DSA attention paths (`1.96x`–`3.16x` smaller per kernel) and shrink `qwg_router_nax_f32` spill.
-- **Fewer GPU Syncs:** Remove the last `3` redundant intra-threadgroup `thread_scope_device` L2 fences in LSA and MLA. Coalesce Grouped-Latent MoE indirect-dispatch rotations (`3 -> 1` per layer).
+
+- **Zero-spill core kernels:** Removed stack spills in RMSNorm, RoPE, cast, MoE bridge, DFlash, DSpine, `Inkling-2`, LSA Ward cluster, and Apple9 AQ MLP kernels.
+- **Threadgroup SRAM layout:** Removed bank conflicts in sparse attention, MBSA, and LSA. Trimmed SRAM below AGX `56 KiB / K` cliffs to fit more threadgroups per core.
+- **Smaller NAX I-cache footprint:** Merged duplicate NAX GEMM and shared-KV DSA attention paths (`1.96x`–`3.16x` smaller per kernel) and cut `qwg_router_nax_f32` spill.
+- **Fewer GPU syncs:** Removed the last `3` intra-threadgroup `thread_scope_device` L2 fences in LSA and MLA. Combined Grouped-Latent MoE indirect-dispatch rotations (`3 -> 1` per layer).
 
 ### Fixed
-- **KV Cache NaN & Inf Safety:** Add `-ffast-math`-safe bit checks across all GPU Q8/Q4 KV writers and CPU `QWKVCompressedLayout`. Stop `NaN` and `Inf` inputs from creating `+Inf` Q4 headers or corrupt lanes.
-- **KV Scale Underflow:** Replace `1e-8f` floor with `6.103515625e-5f` (`2^-14`) in `qwgemm_batched.metal` and `qwmtp_seed.metal` to prevent divide-by-zero on constant rows.
-- **Divergent-Barrier UB:** Merge three K-loops into one threadgroup-uniform loop in FP MoE NAX kernels (`qwgemm_fp_batched.metal`, `qwgemm_fp_moe_nax_swiglu.metal`).
-- **M5 Pro Bandwidth Reporting:** Require `>= 32` GPU cores and `"Apple M5 Max"` in `QWHal` so M5 Pro reports `"not measured"` instead of M5 Max numbers.
+
+- **KV cache NaN and Inf safety:** Added `-ffast-math`-safe bit checks across all GPU Q8/Q4 KV writers and CPU `QWKVCompressedLayout`. These checks prevent `+Inf` Q4 headers and corrupt lanes on `NaN` or `Inf` inputs.
+- **KV scale underflow:** Replaced the `1e-8f` floor with `6.103515625e-5f` (`2^-14`) in `qwgemm_batched.metal` and `qwmtp_seed.metal`. This change prevents divide-by-zero on constant rows.
+- **Divergent-barrier bug:** Merged three K-loops into one uniform loop in FP MoE NAX kernels (`qwgemm_fp_batched.metal`, `qwgemm_fp_moe_nax_swiglu.metal`).
+- **M5 Pro bandwidth report:** `QWHal` now requires `>= 32` GPU cores and `"Apple M5 Max"` before it reports M5 Max bandwidth. M5 Pro now reports `"not measured"`.
 
 ## [0.48.2] - 2026-12-06
 
