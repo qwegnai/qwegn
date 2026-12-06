@@ -84,6 +84,15 @@ final class FNLatentMoETests: XCTestCase {
         return PackedMatrix(rotData: rotData, cpuUnrotated: cpu)
     }
 
+    private static func makePattern(count: Int, mul: Int, add: Int, mod: Int, shift: Int, scale: Float) -> [Float] {
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let v = (i * mul + add) % mod - shift
+            out[i] = Float(v) * scale
+        }
+        return out
+    }
+
     private static func makeView(_ arena: QWArena, bytes: Data, rows: Int, cols: Int,
                                  bits: Int, group: Int) throws -> QWWeightView {
         let t = try arena.weightsRegion().allocate(QWTensorShape([bytes.count / 2], .f16))
@@ -106,8 +115,8 @@ final class FNLatentMoETests: XCTestCase {
         let shDn = try Self.makeAQMatrix(rows: H, cols: IS, bits: 8, group: 32, seed: 103)
 
         let labels = (0..<E).map { Int32($0 % NG) }
-        let gateW = (0..<(E * H)).map { Float(($0 * 17) % 19 - 9) * 0.0625 }
-        let shGateScalarW = (0..<H).map { Float(($0 * 11) % 13 - 6) * 0.0625 }
+        let gateW = Self.makePattern(count: E * H, mul: 17, add: 0, mod: 19, shift: 9, scale: 0.0625)
+        let shGateScalarW = Self.makePattern(count: H, mul: 11, add: 0, mod: 13, shift: 6, scale: 0.0625)
 
         let dData = dMats.reduce(into: Data()) { $0.append($1.rotData) }
         let uData = uMats.reduce(into: Data()) { $0.append($1.rotData) }
@@ -159,7 +168,7 @@ final class FNLatentMoETests: XCTestCase {
         let ctx = try FNGPUContext(hal: hal, doors: doors, geometry: .qwen38_27b)
 
         for rows in [1, 2, 4, 16, 64] {
-            let xPlain = (0..<(rows * H)).map { Float(($0 * 7 + rows) % 23 - 11) * 0.1 }
+            let xPlain = Self.makePattern(count: rows * H, mul: 7, add: rows, mod: 23, shift: 11, scale: 0.1)
             let xRot = Self.fwhtCols32(xPlain, rows: rows, cols: H)
             let scr = try FNGPUScratch(arena: arena, T: rows, hidden: H, hc: 1, lowrank: 8,
                                        moe: gpuMoe, ple: nil, gdn: nil, attn: nil)
@@ -188,10 +197,17 @@ final class FNLatentMoETests: XCTestCase {
                               "Mismatch at T=\(rows): maxAbs=\(worst), wantMax=\(wantMax), rel=\(rel)")
         }
 
+        try verifyCoalescedRotations(hal: hal, arena: arena, gpuMoe: gpuMoe, H: H, E: E, K: K, I: I, IS: IS)
+    }
+
+    private func verifyCoalescedRotations(
+        hal: QWHal, arena: QWArena, gpuMoe: FNGPUMoE, H: Int, E: Int, K: Int, I: Int, IS: Int
+    ) throws {
         // Verify coalesced plans use 1 rotateEncoder (vs 3 without) and match bit-for-bit.
         let rows = 64
-        let xPlain = (0..<(rows * H)).map { Float(($0 * 11 + 5) % 23 - 11) * 0.1 }
-        let xRot = Self.fwhtCols32(xPlain, rows: rows, cols: H)
+        let xPlain: [Float] = Self.makePattern(count: rows * H, mul: 11, add: 5, mod: 23, shift: 11, scale: 0.1)
+        let xRot: [Float] = Self.fwhtCols32(xPlain, rows: rows, cols: H)
+        let xRot16: [Float16] = xRot.map { Float16($0) }
         let scr = try FNGPUScratch(arena: arena, T: rows, hidden: H, hc: 1, lowrank: 8,
                                    moe: gpuMoe, ple: nil, gdn: nil, attn: nil)
         XCTAssertNotNil(scr.latentStage1Plan)
@@ -202,7 +218,7 @@ final class FNLatentMoETests: XCTestCase {
         let outFallback = try act.allocate(QWTensorShape([rows * H], .f32))
         arena.write(mixedT, from: xPlain)
         arena.write(scr.rot32, from: xRot)
-        arena.write(scr.naxX16, from: xRot.map(Float16.init))
+        arena.write(scr.naxX16, from: xRot16)
         let weights = QWMoEOperator.Weights(
             router: gpuMoe.gateAndSharedBF16,
             decodeRouterOverride: QWGemm.encodeFnRouterBF16Decode,
