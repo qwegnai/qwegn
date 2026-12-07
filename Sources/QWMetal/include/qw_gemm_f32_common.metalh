@@ -170,6 +170,9 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
                     acc[0] = Traits::template rows4_f32<32u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, lane, tgLut);
                 } else if constexpr (MAX_M == 2u) {
                     Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
+                } else if (QW_ROW_BUCKET == 4u) {
+                    // QWGemmF32.v4RowBucket maps M in {3, 4} to bucket 4 (never M <= 2).
+                    Traits::template rows4_m4_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
                 } else {
                     qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
                 }
@@ -208,6 +211,8 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             acc[0] = Traits::template rows4_f32<16u>(w, x + (size_t)tg.y * p.K, row0, p.N, p.K, hl, tgLut);
         } else if constexpr (MAX_M == 2u) {
             Traits::template rows4_m2_f32<16u>(w, x, x + p.K, row0, p.N, p.K, hl, acc[0], acc[1], tgLut);
+        } else if (QW_ROW_BUCKET == 4u) {
+            Traits::template rows4_m4_f32<16u>(w, x, M, row0, p.N, p.K, hl, acc, tgLut);
         } else {
             qwg_gemv_v4_rows4_dispatch<Traits, 16u>(w, x, M, row0, p.N, p.K, tg.y, hl, acc, tgLut);
         }
@@ -227,7 +232,8 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             #pragma unroll
             for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
             if constexpr (MAX_M == 2u) Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
-            else                       qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
+            else if (QW_ROW_BUCKET == 4u) Traits::template rows4_m4_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+            else qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
             if (lane == 0u) {
                 #pragma unroll
                 for (uint m = 0u; m < MAX_M; ++m) {

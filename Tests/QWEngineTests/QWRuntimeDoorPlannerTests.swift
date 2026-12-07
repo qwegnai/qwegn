@@ -700,6 +700,7 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
                 || QWRuntimeDoorPlanner.hasKernelPrefix(name, "attn_topology_prefill_nax")
                 || [
                     "qwg_layernorm_f16", "qwg_post_rmsnorm_residual_add_f16", "qwg_head_sparse_vocab_rows_bf16",
+                    "qwg_hf_f32_to_bf16_tap",
                     "qwg_attn_topology_prefill_f16", "qwg_attn_headwise_sigmoid_gate_f16",
                     "qwg_embed_aq_f32", "qwg_embed_bf16_f32", "qwg_f32_gemv", "qwg_f32_gemv_bm",
                     "qwg_h32_f32", "qwg_latent_norm_h32_f32", "qwg_add_f32",

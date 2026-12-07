@@ -26,6 +26,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     public let oLoraRank: Int
     public let groupIn: Int
     public let compressRatio: Int
+    public let layerCompressRatios: [Int]
     public let poolShift: Int
     public let slidingWindow: Int
     public let indexDim: Int
@@ -202,6 +203,13 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         var isIncumbent: UInt32
     }
 
+    /// Resolves per-layer HCA compression ratio via physical layer (`hcaConfig.compressRatio(forLayer:)`) or HCA slot.
+    public func compressRatio(forHcaLayer hcaLayer: Int, physicalLayer: Int? = nil) -> Int {
+        if let physicalLayer { return max(1, hcaConfig.compressRatio(forLayer: physicalLayer)) }
+        if hcaLayer >= 0, hcaLayer < layerCompressRatios.count { return layerCompressRatios[hcaLayer] }
+        return compressRatio
+    }
+
     public static func makeIfEnabled(hal: QWHal,
                                      geometry: QWModelGeometry,
                                      hcaLayers: [Int],
@@ -218,7 +226,8 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             maxContext: maxContext,
             maxPrefillChunk: maxPrefillChunk,
             lsaConfig: lsaConfig,
-            indexDim: indexDim
+            indexDim: indexDim,
+            hcaLayers: hcaLayers
         )
     }
 
@@ -229,7 +238,8 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
                 maxPrefillChunk: Int = 512,
                 lsaConfig: QWLSAConfig = QWLSAConfig(),
                 indexDim: Int = QWLSAConfig.defaultIndexDim,
-                lsaBudgetBlocksOverride: Int? = nil) throws {
+                lsaBudgetBlocksOverride: Int? = nil,
+                hcaLayers: [Int]? = nil) throws {
         guard let hca = geometry.hcaConfig else {
             throw QWAllocError.outOfSpace(region: "hca-cache", asked: 0, free: 0)
         }
@@ -247,6 +257,21 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         self.oGroups = max(1, hca.oGroups)
         self.oLoraRank = hca.oLoraRank
         self.groupIn = (self.qHeads / self.oGroups) * self.headDim
+        let inferredLayers: [Int] = hcaLayers
+            ?? (0..<geometry.numLayers).filter { geometry.isCompressedAttention($0) }
+        var perLayerRatios: [Int] = []
+        perLayerRatios.reserveCapacity(numHcaLayers)
+        for i in 0..<numHcaLayers {
+            let phys = (i < inferredLayers.count) ? inferredLayers[i] : i
+            perLayerRatios.append(max(1, hca.compressRatio(forLayer: phys)))
+        }
+        self.layerCompressRatios = perLayerRatios
+        let allPhysicalRatios = (0..<geometry.numLayers)
+            .filter { geometry.isCompressedAttention($0) }
+            .map { max(1, hca.compressRatio(forLayer: $0)) }
+        let sizingRatios = allPhysicalRatios.isEmpty ? perLayerRatios : allPhysicalRatios
+        let minRatio = max(1, sizingRatios.min() ?? hca.defaultCompressRatio)
+        let maxRatio = max(1, sizingRatios.max() ?? hca.defaultCompressRatio)
         self.compressRatio = max(1, hca.defaultCompressRatio)
         self.poolShift = self.compressRatio > 1 ? self.compressRatio.trailingZeroBitCount : 0
         self.slidingWindow = max(1, hca.slidingWindow)
@@ -260,11 +285,11 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         self.compBudget = 1 + blkBudget
         self.listStride = max(64, ((self.compBudget + 63) & ~63))
 
-        let minRing = max(self.slidingWindow, self.compressRatio) + max(32, self.maxPrefillChunk)
+        let minRing = max(self.slidingWindow, maxRatio) + max(32, self.maxPrefillChunk)
         var rc = 256
         while rc < minRing { rc <<= 1 }
         self.ringCap = rc
-        self.maxCompBlocks = max(16, (self.maxContext + self.compressRatio - 1) / self.compressRatio)
+        self.maxCompBlocks = max(16, (self.maxContext + minRatio - 1) / minRatio)
         self.selectBatchRows = min(self.maxPrefillChunk, Self.maxSelectBatchRows)
         self.inStride = self.qLoraRank + 3 * self.headDim
         self.oGateOffset = self.qHeads * self.headDim

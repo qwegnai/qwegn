@@ -107,11 +107,13 @@ extension QWGemm {
     public static func encodeFnRouterGemm(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWTensorValue,
                                           x: QWTensorValue, y: QWTensorValue, rows: Int, n: Int, k: Int,
                                           shGateWeight: QWTensorValue? = nil,
-                                          shGateOut: QWTensorValue? = nil) throws {
+                                          shGateOut: QWTensorValue? = nil,
+                                          exactFP32: Bool = false) throws {
         precondition(k % 32 == 0, "router GEMM needs K % 32 == 0")
         let hasShGate = (shGateWeight != nil && shGateOut != nil) ? 1 : 0
         // NAX path: bf16 or f32 W (split into bf16 hi+lo), f32 or f16 X; ~3x the simdgroup kernel at prefill sizes.
-        if hal.caps.isMetal4TensorCapable,
+        if !exactFP32,
+           hal.caps.isMetal4TensorCapable,
            weight.shape.dtype == .bf16 || weight.shape.dtype == .f32,
            x.shape.dtype == .f32 || x.shape.dtype == .f16,
            n % 64 == 0 && rows >= 64 {

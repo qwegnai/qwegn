@@ -148,6 +148,7 @@ extension QWEngineDriver {
                 return raw.isEmpty ? nil : raw
             }), !cand.isEmpty {
             session.dflashRoundStartNs = nil
+            session.moeDraftProbs.removeAll(keepingCapacity: true)
             return .pld(cand)
         }
         let canAdapt = resolvedStrategy != .mtp
@@ -191,12 +192,22 @@ extension QWEngineDriver {
                        session: session, pending: pending, count: count, resolvedStrategy: resolvedStrategy) : nil
                }), !cand.isEmpty {
             lastRoundUsedPLD = true; mtpDraftProposals += cand.count; session.dflashRoundStartNs = nil
+            session.moeDraftProbs.removeAll(keepingCapacity: true)
             return MTPRoundProposal(drafts: cand, proposals: [], draftedPairs: cand.count)
         }
-        let activeCount = canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count
-        session.dflashRoundStartNs = canAdapt ? DispatchTime.now().uptimeNanoseconds : nil
+        let useMoECost = !dflashDrafter.config.isDSpine && canAdapt && session.ensureMoECostPolicy(geometry: geometry)
+        let activeCount = useMoECost
+            ? count
+            : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count)
+        session.dflashRoundStartNs = (!useMoECost && canAdapt) ? DispatchTime.now().uptimeNanoseconds : nil
+        session.moeDraftProbs.removeAll(keepingCapacity: true)
         let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
-        if let owner { try owner.stream.beginGumbelRound(drafts: activeCount, vocabulary: geometry.vocab, maxDrafts: 15) }
+        let draftStream: QWMTPRandomStream? = try owner.map { o in
+            let draftBase = try o.stream.reserveDraws(UInt64(activeCount + 1) * UInt64(geometry.vocab))
+            let ds = QWMTPRandomStream(seed: o.stream.seed, drawIndex: draftBase)
+            try ds.beginGumbelRound(drafts: activeCount, vocabulary: geometry.vocab, maxDrafts: 15)
+            return ds
+        }
         let proposed: (drafts: [Int], proposals: [QWMTPGumbelProposal])
         do {
             proposed = try dflashDrafter.propose(
@@ -210,13 +221,33 @@ extension QWEngineDriver {
                 },
                 encodeAnchorMaskEmbed: mtpDeviceEmbedding.map { dflashAnchorEmbed(dflashDrafter, table: $0) },
                 embedding: { try self.copyEmbedRow($0, to: $1) },
-                stochastic: owner.map { ($0.config.isGreedy ? Float(1e-6) : Float($0.config.temperature), $0.stream) },
+                stochastic: draftStream.map { ds in
+                    let temp = owner?.config.isGreedy == true ? Float(1e-6) : Float(owner?.config.temperature ?? 1.0)
+                    return (temp, ds)
+                },
                 completed: draftCompleted)
         } catch {
+            draftStream?.cancelActiveRound()
             admission.commandBufferErrors += 1; throw error
         }
-        mtpDraftProposals += proposed.drafts.count
-        return MTPRoundProposal(drafts: proposed.drafts, proposals: proposed.proposals, draftedPairs: proposed.drafts.count)
+        var drafts = proposed.drafts
+        var draftProposals: [QWSpeculativeRoundResolver.DraftProposal] = !proposed.proposals.isEmpty
+            ? proposed.proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
+            : []
+        if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
+            dflashDrafter.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
+            let kOpt = policy.optimalDraftCount(draftProbs: session.moeDraftProbs, minDrafts: 1)
+            if kOpt < drafts.count {
+                drafts.removeLast(drafts.count - kOpt)
+                if draftProposals.count > kOpt {
+                    draftProposals.removeLast(draftProposals.count - kOpt)
+                }
+            }
+        }
+        mtpDraftProposals += drafts.count
+        return MTPRoundProposal(
+            drafts: drafts, proposals: [], draftProposals: draftProposals, draftedPairs: drafts.count
+        )
     }
 
     var isWeightFreeSpeculation: Bool {

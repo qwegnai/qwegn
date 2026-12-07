@@ -106,12 +106,16 @@ final class QWInkling2Weights: @unchecked Sendable {
     enum ExpertsW: @unchecked Sendable {
         case nvfp4(gateUp: QWGemmFP.NVFP4Bank, down: QWGemmFP.NVFP4Bank)
         case mxfp8(gateUp: QWGemmFP.MXFP8Bank, down: QWGemmFP.MXFP8Bank)
+        case mxfp4(gateUp: QWGemmFP.MXFP4Bank, down: QWGemmFP.MXFP4Bank)
+        case bf16(gateUp: QWGemmFP.BF16MoEBank, down: QWGemmFP.BF16MoEBank)
         case qwp(gateUp: QWWeightView, down: QWWeightView)
 
         var gateUpBank: QWMoEExpertBank {
             switch self {
             case .nvfp4(let gateUp, _): return .nvfp4(gateUp)
             case .mxfp8(let gateUp, _): return .mxfp8(gateUp)
+            case .mxfp4(let gateUp, _): return .mxfp4(gateUp)
+            case .bf16(let gateUp, _): return .bf16(gateUp)
             case .qwp(let gateUp, _): return .weightView(gateUp)
             }
         }
@@ -122,6 +126,8 @@ final class QWInkling2Weights: @unchecked Sendable {
             switch self {
             case .nvfp4(_, let down): return .nvfp4(down)
             case .mxfp8(_, let down): return .mxfp8(down)
+            case .mxfp4(_, let down): return .mxfp4(down)
+            case .bf16(_, let down): return .bf16(down)
             case .qwp(_, let down): return .weightView(down)
             }
         }
@@ -350,7 +356,9 @@ final class QWInkling2Weights: @unchecked Sendable {
                     sw: sw, experts: nExp, moeI: moeI, hidden: H, from: st
                 )
             case .bf16:
-                throw QWInkling2Error.badState("BF16 switch_mlp not supported in nativeMixedFP loader")
+                experts = try lBump.buildBF16Experts(
+                    sw: sw, experts: nExp, moeI: moeI, hidden: H, from: st
+                )
             }
 
             buffers.append(lBump.slabBuffer)

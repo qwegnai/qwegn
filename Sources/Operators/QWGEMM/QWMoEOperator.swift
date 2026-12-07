@@ -11,9 +11,10 @@ public enum QWMoEOperator {
     static func resolveF16NormedBridgeInputs(
         _ enc: any MTLComputeCommandEncoder, hal: QWHal, x16: QWTensorValue,
         scratch s: Scratch, router: QWTensorValue, rows T: Int, hidden H: Int,
-        routerCols: Int, isGroupedNax: Bool, skipRot32: Bool
+        routerCols: Int, isGroupedNax: Bool, skipRot32: Bool,
+        exactFP32Router: Bool = false
     ) throws -> (xPlain: QWTensorValue, xRot: QWTensorValue) {
-        let useRouterPlainF16 = skipRot32 && isGroupedNax && T >= 64
+        let useRouterPlainF16 = !exactFP32Router && skipRot32 && isGroupedNax && T >= 64
             && hal.caps.isMetal4TensorCapable
             && (router.shape.dtype == .bf16 || router.shape.dtype == .f32)
             && routerCols % 64 == 0 && H % 32 == 0
@@ -113,6 +114,7 @@ public enum QWMoEOperator {
         public let groupTopM: Int
         public let routedSwigluClamp: QWSwiGLUClampSpec?
         public let sharedSwigluClamp: QWSwiGLUClampSpec?
+        public let exactFP32Router: Bool
 
         public init(router: QWTensorValue, routerBias: QWTensorValue? = nil,
                     routedScaleParam: QWTensorValue? = nil,
@@ -137,7 +139,8 @@ public enum QWMoEOperator {
                     useSigmoidScore: Bool = false,
                     nGroup: Int = 1, topkGroup: Int = 1, groupTopM: Int = 1,
                     routedSwigluClamp: QWSwiGLUClampSpec? = nil,
-                    sharedSwigluClamp: QWSwiGLUClampSpec? = nil) {
+                    sharedSwigluClamp: QWSwiGLUClampSpec? = nil,
+                    exactFP32Router: Bool = false) {
             self.router = router
             self.routerBias = routerBias
             self.routedScaleParam = routedScaleParam
@@ -175,6 +178,7 @@ public enum QWMoEOperator {
             self.groupTopM = groupTopM
             self.routedSwigluClamp = routedSwigluClamp
             self.sharedSwigluClamp = sharedSwigluClamp
+            self.exactFP32Router = exactFP32Router
         }
     }
 
@@ -426,7 +430,8 @@ public enum QWMoEOperator {
             (xPlain, xRot) = try Self.resolveF16NormedBridgeInputs(
                 enc, hal: hal, x16: x16, scratch: s, router: w.router,
                 rows: T, hidden: H, routerCols: routerCols,
-                isGroupedNax: isGroupedNax, skipRot32: skipRot32)
+                isGroupedNax: isGroupedNax, skipRot32: skipRot32,
+                exactFP32Router: w.exactFP32Router)
             xe16ForNax = x16
             shPrecast16 = T >= 64 ? x16 : nil
             needsCastXe16 = false
@@ -459,7 +464,8 @@ public enum QWMoEOperator {
             try QWGemm.encodeFnRouterGemm(enc, hal: hal, weight: w.router, x: xPlain, y: s.logits,
                                           rows: T, n: routerCols, k: H,
                                           shGateWeight: ISh > 0 ? w.sharedGateScalar : nil,
-                                          shGateOut: ISh > 0 ? s.gate : nil)
+                                          shGateOut: ISh > 0 ? s.gate : nil,
+                                          exactFP32: w.exactFP32Router)
             if concurrentBarriers, let shGU = w.sharedGateUp, ISh > 0 {
                 if useFusedSh, let x16Sh = shPrecast16, let out16Sh = shAct16 {
                     try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
@@ -549,7 +555,8 @@ public enum QWMoEOperator {
             try QWGemm.encodeFnRouterGemm(enc, hal: hal, weight: w.router, x: xPlain, y: s.logits,
                                           rows: T, n: routerCols, k: H,
                                           shGateWeight: ISh > 0 ? w.sharedGateScalar : nil,
-                                          shGateOut: ISh > 0 ? s.gate : nil)
+                                          shGateOut: ISh > 0 ? s.gate : nil,
+                                          exactFP32: w.exactFP32Router)
         }
         let smallShNaxAct16: QWTensorValue? = {
             let useNAX = hal.caps.isMetal4TensorCapable

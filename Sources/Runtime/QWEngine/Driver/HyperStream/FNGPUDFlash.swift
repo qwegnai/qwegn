@@ -194,8 +194,11 @@ public enum FNGPUDFlash {
             ? QWMTPRandomStream(cloning: try session.ensureDFlashStreamState()) : nil
         let margin: Float = (usedPLD || !isGreedy || !isUnconstrained) ? 0 : session.relaxedMargin
         let skipLogits = isGreedy && session.constraint == nil && !trackRep && margin == 0
-        let canFuseSingleCB = runNeuralPropose && skipLogits && !dflash.config.isDSpine && vStack.supportsOnDeviceVerify
+        let useMoECost = !dflash.config.isDSpine && session.ensureMoECostPolicy(geometry: engine.geometry)
+        let canFuseSingleCB = runNeuralPropose && skipLogits && !dflash.config.isDSpine
+            && vStack.supportsOnDeviceVerify && !(useMoECost && maxCap > 1)
         let prevBefore = prevCount > 0 ? Int(session.history[prevCount - 1]) : nil
+        session.moeDraftProbs.removeAll(keepingCapacity: true)
 
         if canFuseSingleCB {
             let draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
@@ -237,7 +240,7 @@ public enum FNGPUDFlash {
             engine.highWaterPos = max(engine.highWaterPos, session.history.count)
         } else {
             if runNeuralPropose {
-                let draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
+                let draftCount = useMoECost ? maxCap : session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
                 let draftStream: QWMTPRandomStream? = try stream.map { s in
                     let ds = QWMTPRandomStream(seed: s.seed, drawIndex: try s.reserveDraws(UInt64(draftCount + 1) * UInt64(engine.vocab)))
                     try ds.beginGumbelRound(drafts: draftCount, vocabulary: engine.vocab, maxDrafts: dflashCap)
@@ -265,6 +268,16 @@ public enum FNGPUDFlash {
                         completed: { cb in draftGPUMs = max(0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0) })
                     drafts = proposed.drafts; proposals = proposed.proposals
                 } catch { draftStream?.cancelActiveRound(); throw error }
+                if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
+                    dflash.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
+                    let kOpt = policy.optimalDraftCount(draftProbs: session.moeDraftProbs, minDrafts: 1)
+                    if kOpt < drafts.count {
+                        drafts.removeLast(drafts.count - kOpt)
+                        if proposals.count > kOpt {
+                            proposals.removeLast(proposals.count - kOpt)
+                        }
+                    }
+                }
             }
             let activeRows = 1 + drafts.count
             session.history.append(Int64(token)); drafts.forEach { session.history.append(Int64($0)) }
@@ -295,9 +308,19 @@ public enum FNGPUDFlash {
         let retainedAccepted = min(accepted, keptDraftRows)
         session.specAccepted += retainedAccepted
         if !usedPLD && dCount > 0 {
-            session.dflashPolicy.observeRound(
-                draftCount: dCount, accepted: retainedAccepted, roundMs: roundMs,
-                isGreedy: isGreedy, hasExplicitSeed: session.sampler.config.hasExplicitSeed)
+            if !session.moeDraftProbs.isEmpty {
+                session.moeCostPolicy?.observe(
+                    draftProbs: session.moeDraftProbs,
+                    verifiedDrafts: dCount,
+                    accepted: retainedAccepted)
+                session.moeDraftProbs.removeAll(keepingCapacity: true)
+            } else {
+                session.dflashPolicy.observeRound(
+                    draftCount: dCount, accepted: retainedAccepted, roundMs: roundMs,
+                    isGreedy: isGreedy, hasExplicitSeed: session.sampler.config.hasExplicitSeed)
+            }
+        } else {
+            session.moeDraftProbs.removeAll(keepingCapacity: true)
         }
         session.dflashPendingCtxPos = prevCount; session.dflashPendingCtxCount = 1 + keptDraftRows
         session.dflashCacheOffset = prevCount + 1 + keptDraftRows; session.headToken = -1

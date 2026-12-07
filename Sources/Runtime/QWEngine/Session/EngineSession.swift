@@ -37,6 +37,8 @@ public final class QWEngineSession: @unchecked Sendable {
     public internal(set) var dflashCacheOffset: Int = 0
     var dflashPolicy: QWAdaptiveDraftPolicy
     var dflashRoundStartNs: UInt64?
+    var moeCostPolicy: QWMoECostDraftPolicy?
+    var moeDraftProbs: [Float] = []
     var neuralDraftBackoff: QWSpeculationBackoff? = nil
     let dsparkSlot: QWDSparkDrafter.SessionSlot?
     public internal(set) var dsparkCacheOffset: Int = 0
@@ -115,14 +117,30 @@ public final class QWEngineSession: @unchecked Sendable {
          ring: [QWTensorValue], recSlab: QWTensorValue, ringSlab: QWTensorValue,
          trunkHidden: QWTensorValue? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
          dsparkSlot: QWDSparkDrafter.SessionSlot? = nil,
-         isSparseMoE: Bool = false) {
+         isSparseMoE: Bool = false,
+         geometry: QWModelGeometry? = nil) {
         self.kv = kv; self.mtpKV = mtpKV; self.rec = rec; self.ring = ring
         self.recSlab = recSlab; self.ringSlab = ringSlab
         self.trunkHidden = trunkHidden
         self.dflashSlot = dflashSlot
         self.dsparkSlot = dsparkSlot
         self.dflashPolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE))
+        self.moeCostPolicy = geometry.map { QWMoECostDraftPolicy(geometry: $0) }
+        self.moeDraftProbs.reserveCapacity(16)
         self.roundRecord = QWRoundRecord()
+    }
+
+    @discardableResult
+    func ensureMoECostPolicy(geometry: QWModelGeometry) -> Bool {
+        if moeCostPolicy == nil {
+            moeCostPolicy = QWMoECostDraftPolicy(geometry: geometry)
+        }
+        return moeCostPolicy?.isApplicable ?? false
+    }
+
+    func resetMoECostState() {
+        moeCostPolicy?.reset()
+        moeDraftProbs.removeAll(keepingCapacity: true)
     }
 
     public func snapshot(using driver: QWEngineDriver) throws -> QWEngineSessionSnapshot {

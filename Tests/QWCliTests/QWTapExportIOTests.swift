@@ -64,8 +64,9 @@ func defaultTargetLayerSelectionParity() throws {
     #expect(throws: QWTapExportIOError.self) {
         _ = try QWCli.selectDefaultTargetLayerIds(numVirtualLayers: 0, numTaps: 5)
     }
+    #expect(try QWCli.selectDefaultTargetLayerIds(numVirtualLayers: 16, numTaps: 0) == [])
     #expect(throws: QWTapExportIOError.self) {
-        _ = try QWCli.selectDefaultTargetLayerIds(numVirtualLayers: 16, numTaps: 0)
+        _ = try QWCli.selectDefaultTargetLayerIds(numVirtualLayers: 16, numTaps: -1)
     }
 }
 

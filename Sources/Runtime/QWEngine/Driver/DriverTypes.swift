@@ -90,6 +90,10 @@ extension QWEngineDriver {
         let groupTopM: Int
         let routedSwigluClamp: QWSwiGLUClampSpec?
         let sharedSwigluClamp: QWSwiGLUClampSpec?
+        let fpGateUp: QWMoEExpertBank?
+        let fpUp: QWMoEExpertBank?
+        let fpDown: QWMoEExpertBank?
+        let exactFP32Router: Bool
 
         init(router: QWTensorValue, gateUp: QWWeightView, down: QWWeightView,
              numExperts: Int, expertsPerTok: Int,
@@ -105,7 +109,11 @@ extension QWEngineDriver {
              useSigmoidScore: Bool = false,
              nGroup: Int = 1, topkGroup: Int = 1, groupTopM: Int = 1,
              routedSwigluClamp: QWSwiGLUClampSpec? = nil,
-             sharedSwigluClamp: QWSwiGLUClampSpec? = nil) {
+             sharedSwigluClamp: QWSwiGLUClampSpec? = nil,
+             fpGateUp: QWMoEExpertBank? = nil,
+             fpUp: QWMoEExpertBank? = nil,
+             fpDown: QWMoEExpertBank? = nil,
+             exactFP32Router: Bool = false) {
             self.router = router
             self.routerBias = routerBias
             self.routedScaleParam = routedScaleParam
@@ -129,6 +137,10 @@ extension QWEngineDriver {
             self.groupTopM = groupTopM
             self.routedSwigluClamp = routedSwigluClamp
             self.sharedSwigluClamp = sharedSwigluClamp
+            self.fpGateUp = fpGateUp
+            self.fpUp = fpUp
+            self.fpDown = fpDown
+            self.exactFP32Router = exactFP32Router
         }
     }
     struct MHCLayerWeights {
@@ -339,6 +351,8 @@ extension QWEngineDriver {
         let mhcStream: QWTensorValue?
         let mhcControls: QWTensorValue?
         let fgb16: QWTensorValue?
+        let x32: QWTensorValue?
+        let o32: QWTensorValue?
 
         init(maxChunk: Int, x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
              gdnY: QWTensorValue, attnY16: QWTensorValue,
@@ -351,7 +365,8 @@ extension QWEngineDriver {
              dn32: QWTensorValue, dn16: QWTensorValue,
              moe: MoEScratch?,
              mhcStream: QWTensorValue? = nil, mhcControls: QWTensorValue? = nil,
-             fgb16: QWTensorValue? = nil) {
+             fgb16: QWTensorValue? = nil,
+             x32: QWTensorValue? = nil, o32: QWTensorValue? = nil) {
             self.maxChunk = maxChunk; self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gdnY = gdnY; self.attnY16 = attnY16
             self.qkv16 = qkv16; self.z16 = z16
@@ -364,6 +379,7 @@ extension QWEngineDriver {
             self.moe = moe
             self.mhcStream = mhcStream; self.mhcControls = mhcControls
             self.fgb16 = fgb16
+            self.x32 = x32; self.o32 = o32
         }
     }
     struct GdnSlot {

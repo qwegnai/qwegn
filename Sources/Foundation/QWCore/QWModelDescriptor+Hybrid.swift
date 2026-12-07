@@ -114,6 +114,14 @@ extension QWModelDescriptor {
             self.hasAttnSinkBias = hasAttnSinkBias
             self.gatedAttnUseQLora = gatedAttnUseQLora
         }
+
+        /// Per-layer compression ratio (`compressRatios[layer]` when positive, else `defaultCompressRatio`).
+        public func compressRatio(forLayer layer: Int) -> Int {
+            if layer >= 0, layer < compressRatios.count, compressRatios[layer] > 0 {
+                return compressRatios[layer]
+            }
+            return defaultCompressRatio
+        }
     }
 
     /// Hybrid / decoupled-RoPE Multi-head Latent Attention (MLA-DSA) geometry (`hybrid_mla_*`).
@@ -592,7 +600,7 @@ extension QWModelDescriptor {
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
             finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
-            ngramSeed: ngramSeed
+            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
         )
     }
 }

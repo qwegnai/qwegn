@@ -124,10 +124,10 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
                 T: T)
         } else {
             if context.weights.mhc == nil { mark("gdn.in_proj") }
-            driver.gemmBatchedH16GdnInProj(enc, m: T, n: geometry.gdnTotalN, k: H,
-                                    x: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
-                                    wQ4: w.inProj,
-                                    qkv16: psc.qkv16, z16: psc.z16, y32: psc.gdnY)
+            try driver.gemmBatchedH16GdnInProj(enc, m: T, n: geometry.gdnTotalN, k: H,
+                                     x: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                                     wQ4: w.inProj,
+                                     qkv16: psc.qkv16, z16: psc.z16, y32: psc.gdnY)
             if context.weights.mhc == nil { mark("gdn.conv") }
             try driver.gdnConv.encodePrefillWithHeadnorm(enc,
                                                           x: driver.prefixRows(psc.qkv16, rows: T, cols: qkvC, dt: .f16),
@@ -198,10 +198,13 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
                                                T: T)
         }
         mark("gdn.out_proj")
+        let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil)
+            ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil
         try driver.gemmBatchedH16(enc, m: T, n: H, k: zC,
                        x: driver.prefixRows(psc.oOut, rows: T, cols: zC, dt: .f16),
                        wQ4: w.out,
-                       y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16))
+                       y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
+                       y32Out: o32Out)
     }
 
     static func encodeAttentionBatch(
@@ -532,10 +535,13 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 stage: QWEngineDriver.prefillProfileEnabled ? mark : nil)
             _ = mark("mla.o_proj")
             enc = driver.activeEnc ?? enc
+            let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil)
+                ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil
             try driver.gemmBatchedH16(enc, m: T, n: H, k: vCols,
                            x: attOutRows,
                            wQ4: w.o,
-                           y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16))
+                           y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
+                           y32Out: o32Out)
             return
         }
         if context.weights.mhc == nil {
@@ -683,15 +689,25 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                                out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
                                                pos: pos, T: T, slidingWindow: layerSW)
         }
+        let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil && w.oBias == nil)
+            ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil
         try driver.gemmBatchedH16(enc, m: T, n: H, k: qC,
                        x: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
                        wQ4: w.o,
-                       y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16))
+                       y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
+                       y32Out: o32Out)
         if let oBias = w.oBias {
+            let activeO16 = driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
             try QWNorm.encodeAddBiasF16(
                 enc, hal: driver.hal,
-                x: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
+                x: activeO16,
                 bias: oBias, rows: T, cols: H)
+            if context.isIsolatedLayerVisit, let o32 = psc.o32 {
+                try QWGemm.encodeCastF16ToF32(
+                    enc, hal: driver.hal, x16: activeO16,
+                    y32: driver.prefixRows(o32, rows: T, cols: H, dt: .f32),
+                    count: T * H)
+            }
         }
     }
 }

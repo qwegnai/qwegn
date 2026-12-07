@@ -28,11 +28,25 @@ struct QWGFPTgLut {
     }
 };
 
-/// Cooperatively dequantizes a 64x32 B tile into padded `[64][36]` SRAM (stride 36) across 128 threads.
-template <bool IS_MXFP8, typename WT, bool IS_DUAL32>
+/// 1.0 KiB threadgroup E2M1 LUT cache for MXFP4_G32 NAX kernels (no FP8 scale LUT needed).
+struct QWGFPTgFP4Lut {
+    half2 fp4Pair[256];
+
+    METAL_FUNC void load(uint lid) threadgroup {
+        if (lid < 128u) {
+            fp4Pair[lid] = kQWGFP4Pair_H2[lid];
+            fp4Pair[lid + 128u] = kQWGFP4Pair_H2[lid + 128u];
+        }
+    }
+};
+
+/// Cooperatively stages a 64x32 B tile into padded `[64][36]` SRAM across 128 threads.
+/// FP_KIND: 0 = NVFP4_G16, 1 = MXFP8_G32, 2 = MXFP4_G32, 3 = BF16.
+template <int FP_KIND, typename WT, bool IS_DUAL32>
 METAL_FUNC void qwg_moe_stage_b_k32(
     threadgroup ushort4* bShU4,
-    threadgroup const QWGFPTgLut& tgLut,
+    threadgroup const half2* fp4Lut,
+    threadgroup const half* fp8Lut,
     device const uint32_t* wExp,
     device const uchar* scExp,
     size_t rowBaseA,
@@ -55,9 +69,36 @@ METAL_FUNC void qwg_moe_stage_b_k32(
         return;
     }
     const size_t rowIdx = (IS_DUAL32 && row >= 32u) ? (rowBaseB + localRow) : (rowBaseA + localRow);
+    if constexpr (FP_KIND == 3) {
+        const device ushort* wRow = ((device const ushort*)wExp) + rowIdx * size_t(k) + k0 + c0;
+        if (k0 + c0 + 16u <= k) {
+            if (alignedW) {
+                const uint4 u0 = *(device const uint4*)(wRow);
+                const uint4 u1 = *(device const uint4*)(wRow + 8u);
+                dst[0] = ushort4(ushort(u0.x), ushort(u0.x >> 16u), ushort(u0.y), ushort(u0.y >> 16u));
+                dst[1] = ushort4(ushort(u0.z), ushort(u0.z >> 16u), ushort(u0.w), ushort(u0.w >> 16u));
+                dst[2] = ushort4(ushort(u1.x), ushort(u1.x >> 16u), ushort(u1.y), ushort(u1.y >> 16u));
+                dst[3] = ushort4(ushort(u1.z), ushort(u1.z >> 16u), ushort(u1.w), ushort(u1.w >> 16u));
+            } else {
+                dst[0] = ushort4(wRow[0], wRow[1], wRow[2], wRow[3]);
+                dst[1] = ushort4(wRow[4], wRow[5], wRow[6], wRow[7]);
+                dst[2] = ushort4(wRow[8], wRow[9], wRow[10], wRow[11]);
+                dst[3] = ushort4(wRow[12], wRow[13], wRow[14], wRow[15]);
+            }
+        } else {
+            const uint rem = k - (k0 + c0);
+            STEEL_PRAGMA_NO_UNROLL
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                const uint o = wi * 4u;
+                dst[wi] = ushort4(o < rem ? wRow[o] : 0u, o + 1u < rem ? wRow[o + 1u] : 0u,
+                                  o + 2u < rem ? wRow[o + 2u] : 0u, o + 3u < rem ? wRow[o + 3u] : 0u);
+            }
+        }
+        return;
+    }
     const size_t rowWordBase = rowIdx * wWordsPerRow;
     const size_t rowScBase = rowIdx * kGroups;
-    if constexpr (IS_MXFP8) {
+    if constexpr (FP_KIND == 1) {
         const uint g = k0 >> 5u;
         const float scF = qwg_ue8m0_to_float(scExp[rowScBase + g]);
         const size_t wOff = rowWordBase + g * 8u + colHalf * 4u;
@@ -67,23 +108,40 @@ METAL_FUNC void qwg_moe_stage_b_k32(
         STEEL_PRAGMA_UNROLL
         for (uint wi = 0u; wi < 4u; ++wi) {
             const uchar4 u = as_type<uchar4>(w4[wi]);
-            const half4 h4 = half4(tgLut.fp8H[u.x], tgLut.fp8H[u.y], tgLut.fp8H[u.z], tgLut.fp8H[u.w]);
+            const half4 h4 = half4(fp8Lut[u.x], fp8Lut[u.y], fp8Lut[u.z], fp8Lut[u.w]);
             const float4 f4 = float4(h4) * scF;
             dst[wi] = as_type<ushort4>(vec<WT, 4>(WT(f4.x), WT(f4.y), WT(f4.z), WT(f4.w)));
         }
+    } else if constexpr (FP_KIND == 2) {
+        const uint g = k0 >> 5u;
+        const float scF = qwg_ue8m0_to_float(scExp[rowScBase + g]);
+        const size_t wOff = rowWordBase + g * 4u + colHalf * 2u;
+        const uint2 ww = alignedW
+            ? *(device const uint2*)(wExp + wOff)
+            : uint2(wExp[wOff], wExp[wOff + 1u]);
+        const uchar4 b0 = as_type<uchar4>(ww.x);
+        const uchar4 b1 = as_type<uchar4>(ww.y);
+        const float4 f0 = float4(half4(fp4Lut[b0.x], fp4Lut[b0.y])) * scF;
+        const float4 f1 = float4(half4(fp4Lut[b0.z], fp4Lut[b0.w])) * scF;
+        const float4 f2 = float4(half4(fp4Lut[b1.x], fp4Lut[b1.y])) * scF;
+        const float4 f3 = float4(half4(fp4Lut[b1.z], fp4Lut[b1.w])) * scF;
+        dst[0] = as_type<ushort4>(vec<WT, 4>(WT(f0.x), WT(f0.y), WT(f0.z), WT(f0.w)));
+        dst[1] = as_type<ushort4>(vec<WT, 4>(WT(f1.x), WT(f1.y), WT(f1.z), WT(f1.w)));
+        dst[2] = as_type<ushort4>(vec<WT, 4>(WT(f2.x), WT(f2.y), WT(f2.z), WT(f2.w)));
+        dst[3] = as_type<ushort4>(vec<WT, 4>(WT(f3.x), WT(f3.y), WT(f3.z), WT(f3.w)));
     } else {
         const uint g = (k0 >> 4u) + colHalf;
-        const half4 sc4 = half4(tgLut.fp8H[scExp[rowScBase + g]]);
+        const half4 sc4 = half4(fp8Lut[scExp[rowScBase + g]]);
         const size_t wOff = rowWordBase + g * 2u;
         const uint2 ww = alignedW
             ? *(device const uint2*)(wExp + wOff)
             : uint2(wExp[wOff], wExp[wOff + 1u]);
         const uchar4 b0 = as_type<uchar4>(ww.x);
         const uchar4 b1 = as_type<uchar4>(ww.y);
-        const half4 h0 = half4(tgLut.fp4Pair[b0.x], tgLut.fp4Pair[b0.y]) * sc4;
-        const half4 h1 = half4(tgLut.fp4Pair[b0.z], tgLut.fp4Pair[b0.w]) * sc4;
-        const half4 h2 = half4(tgLut.fp4Pair[b1.x], tgLut.fp4Pair[b1.y]) * sc4;
-        const half4 h3 = half4(tgLut.fp4Pair[b1.z], tgLut.fp4Pair[b1.w]) * sc4;
+        const half4 h0 = half4(fp4Lut[b0.x], fp4Lut[b0.y]) * sc4;
+        const half4 h1 = half4(fp4Lut[b0.z], fp4Lut[b0.w]) * sc4;
+        const half4 h2 = half4(fp4Lut[b1.x], fp4Lut[b1.y]) * sc4;
+        const half4 h3 = half4(fp4Lut[b1.z], fp4Lut[b1.w]) * sc4;
         dst[0] = as_type<ushort4>(vec<WT, 4>(WT(h0.x), WT(h0.y), WT(h0.z), WT(h0.w)));
         dst[1] = as_type<ushort4>(vec<WT, 4>(WT(h1.x), WT(h1.y), WT(h1.z), WT(h1.w)));
         dst[2] = as_type<ushort4>(vec<WT, 4>(WT(h2.x), WT(h2.y), WT(h2.z), WT(h2.w)));

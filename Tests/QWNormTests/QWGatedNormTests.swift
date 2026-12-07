@@ -431,4 +431,60 @@ final class QWGatedNormTests: XCTestCase {
             }
         }
     }
+
+    func testGatedNormF32InputAndBF16ShHNoOverflow() throws {
+        try skipUnlessMetal()
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let hidden = 64, rank = 16, eps: Float = 1e-6, rows = 6
+        let makeF32: ([Float]) -> QWTensorValue = { vals in
+            let len = max(16, vals.count * 4)
+            let buf = hal.device.makeBuffer(length: len, options: .storageModeShared)!
+            let dst = buf.contents()
+            withExtendedLifetime(buf) {
+                vals.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    if let base = raw.baseAddress, !raw.isEmpty { dst.copyMemory(from: base, byteCount: raw.count) }
+                }
+            }
+            return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: len),
+                                 offset: 0, shape: QWTensorShape([vals.count], .f32))
+        }
+        let postW = (0..<hidden).map { i in Self.bf16RoundBits(0.8 + sin(Float(i + 1) * 0.17) * 0.2) }
+        let postU = (0..<(rank * hidden)).map { i in Self.bf16RoundBits(cos(Float(i + 3) * 0.07) * 0.1) }
+        let postD = (0..<(hidden * rank)).map { i in Self.bf16RoundBits(sin(Float(i + 5) * 0.11) * 0.1) }
+        let preW = (0..<hidden).map { i in Self.bf16RoundBits(0.9 + cos(Float(i + 2) * 0.13) * 0.2) }
+        let preU = (0..<(rank * hidden)).map { i in Self.bf16RoundBits(sin(Float(i + 7) * 0.09) * 0.1) }
+        let preD = (0..<(hidden * rank)).map { i in Self.bf16RoundBits(cos(Float(i + 11) * 0.05) * 0.1) }
+        let postGW = QWGatedNormWeights(
+            weight: allocU16(hal, postW, dtype: .bf16), gateUp: allocU16(hal, postU, dtype: .bf16),
+            gateDown: allocU16(hal, postD, dtype: .bf16), rank: rank, gatingWeight: 2.0, zeroCentered: false
+        )
+        let preGW = QWGatedNormWeights(
+            weight: allocU16(hal, preW, dtype: .bf16), gateUp: allocU16(hal, preU, dtype: .bf16),
+            gateDown: allocU16(hal, preD, dtype: .bf16), rank: rank, gatingWeight: 2.0, zeroCentered: false
+        )
+        // Values > 65504 in F32 residual & branchOut prove BF16 shH staging never saturates to FP16 Inf/NaN.
+        let branchVals: [Float] = (0..<(rows * hidden)).map { i in (i % 17 == 0) ? 80_000.0 : sin(Float(i) * 0.19) * 5000.0 }
+        let resVals: [Float] = (0..<(rows * hidden)).map { i in (i % 13 == 0) ? -90_000.0 : cos(Float(i) * 0.23) * 4000.0 }
+        let branchTV = makeF32(branchVals), resTV = makeF32(resVals)
+        let outTV = allocEmpty(hal, count: rows * hidden, dtype: .f16)
+        try runGPU(hal) { enc in
+            try QWNorm.encodeGatedSandwichResidual(
+                enc, hal: hal, branchOut: branchTV, residual: resTV,
+                postWeights: postGW, nextPreWeights: preGW, out: outTV,
+                postEps: eps, preEps: eps, hidden: hidden
+            )
+        }
+        let resPtr = resTV.region.pointer.assumingMemoryBound(to: Float.self)
+        let outPtr = outTV.region.pointer.assumingMemoryBound(to: Float16.self)
+        for i in 0..<(rows * hidden) {
+            XCTAssertTrue(resPtr[i].isFinite, "F32 residual must stay finite at \(i)")
+            XCTAssertTrue(Float(outPtr[i]).isFinite, "F32->BF16 shH pre-norm out must stay finite at \(i)")
+        }
+        let singleOut = allocEmpty(hal, count: rows * hidden, dtype: .f16)
+        try runGPU(hal) { enc in
+            try QWNorm.encodeGatedRMSNorm(enc, hal: hal, x: branchTV, weights: postGW, out: singleOut, eps: eps, hidden: hidden)
+        }
+        let sPtr = singleOut.region.pointer.assumingMemoryBound(to: Float16.self)
+        for i in 0..<(rows * hidden) { XCTAssertTrue(Float(sPtr[i]).isFinite, "F32 encodeGatedRMSNorm must stay finite at \(i)") }
+    }
 }

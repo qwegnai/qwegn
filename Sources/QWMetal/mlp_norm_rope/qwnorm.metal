@@ -451,4 +451,147 @@ kernel void qwg_rmsnorm_f16(device const half*  x          [[buffer(0)]],
     }
 }
 
+// 2-pass 0-spill standalone RMSNorm consuming FP32 residual stream (avoids FP16 >65504 overflow).
+kernel void qwg_rmsnorm_f32_in(device const float* x       [[buffer(0)]],
+                               device const uint4* gamma   [[buffer(1)]],
+                               device uint4* y             [[buffer(2)]],
+                               constant uint& hiddenU4     [[buffer(3)]],
+                               constant float& eps         [[buffer(4)]],
+                               uint tg [[threadgroup_position_in_grid]],
+                               uint ti [[thread_index_in_threadgroup]]) {
+    const size_t rowF4 = (size_t)tg * (size_t(hiddenU4) * 2u);
+    device const float4* xr4 = (device const float4*)x + rowF4;
+    device uint4* yr = y + (size_t)tg * hiddenU4;
+    float acc = 0.0f;
+    for (uint u = ti; u < hiddenU4; u += 32u) {
+        const float4 v0 = xr4[u * 2u];
+        const float4 v1 = xr4[u * 2u + 1u];
+        acc += dot(v0, v0) + dot(v1, v1);
+    }
+    const float rstd = rsqrt(simd_sum(acc) / float(hiddenU4 * 8u) + eps);
+    for (uint u = ti; u < hiddenU4; u += 32u) {
+        const float4 v0 = xr4[u * 2u];
+        const float4 v1 = xr4[u * 2u + 1u];
+        const H8 gv = asH8(gamma[u]);
+        H8 ov;
+        float f[8];
+        f[0] = v0.x * rstd * (float(gv.v[0]) + 1.0f);
+        f[1] = v0.y * rstd * (float(gv.v[1]) + 1.0f);
+        f[2] = v0.z * rstd * (float(gv.v[2]) + 1.0f);
+        f[3] = v0.w * rstd * (float(gv.v[3]) + 1.0f);
+        f[4] = v1.x * rstd * (float(gv.v[4]) + 1.0f);
+        f[5] = v1.y * rstd * (float(gv.v[5]) + 1.0f);
+        f[6] = v1.z * rstd * (float(gv.v[6]) + 1.0f);
+        f[7] = v1.w * rstd * (float(gv.v[7]) + 1.0f);
+        fwht32_f32_to_h8(f, ov.v, ti);
+        yr[u] = qwg_h8_to_u4(ov);
+    }
+}
+
+// 2-pass 0-spill FP32 residual += x (F32 or bit29 F16) + RMSNorm + optional MoE bridge (bit30/31).
+kernel void qwg_rmsnorm_residual_f32(device const char* x          [[buffer(0)]],
+                                     device const uint4* gamma     [[buffer(1)]],
+                                     device uint4* y               [[buffer(2)]],
+                                     constant uint& hiddenU4Packed [[buffer(3)]],
+                                     constant float& eps           [[buffer(4)]],
+                                     device float* residual        [[buffer(5)]],
+                                     device float* xRot32          [[buffer(6)]],
+                                     device float* xPlain32        [[buffer(7)]],
+                                     uint tg [[threadgroup_position_in_grid]],
+                                     uint ti [[thread_index_in_threadgroup]]) {
+    const bool xIsF16 = (hiddenU4Packed & 0x20000000u) != 0u;
+    const bool emitMoE = (hiddenU4Packed & 0x40000000u) != 0u;
+    const bool skipRot32 = emitMoE && ((hiddenU4Packed & 0x80000000u) != 0u);
+    const uint hiddenU4 = hiddenU4Packed & 0x1FFFFFFFu;
+    const size_t realH = (size_t)hiddenU4 * 8u;
+    const size_t rowF4 = (size_t)tg * (size_t(hiddenU4) * 2u);
+    device float4* rr4 = (device float4*)residual + rowF4;
+    device uint4* yr = y + (size_t)tg * hiddenU4;
+    device float* rotRow = emitMoE ? (xRot32 + (size_t)tg * realH) : nullptr;
+    device float* plainRow = emitMoE ? (xPlain32 + (size_t)tg * realH) : nullptr;
+
+    float acc = 0.0f;
+    if (xIsF16) {
+        device const uint4* xr16 = (device const uint4*)x + (size_t)tg * hiddenU4;
+        for (uint u = ti; u < hiddenU4; u += 32u) {
+            const H8 av = asH8(xr16[u]);
+            const float4 s0 = rr4[u * 2u] + float4(float(av.v[0]), float(av.v[1]), float(av.v[2]), float(av.v[3]));
+            const float4 s1 = rr4[u * 2u + 1u] + float4(float(av.v[4]), float(av.v[5]), float(av.v[6]), float(av.v[7]));
+            rr4[u * 2u] = s0;
+            rr4[u * 2u + 1u] = s1;
+            acc += dot(s0, s0) + dot(s1, s1);
+        }
+    } else {
+        device const float4* xr4 = (device const float4*)x + rowF4;
+        for (uint u = ti; u < hiddenU4; u += 32u) {
+            const float4 s0 = rr4[u * 2u] + xr4[u * 2u];
+            const float4 s1 = rr4[u * 2u + 1u] + xr4[u * 2u + 1u];
+            rr4[u * 2u] = s0;
+            rr4[u * 2u + 1u] = s1;
+            acc += dot(s0, s0) + dot(s1, s1);
+        }
+    }
+    const float rstd = rsqrt(simd_sum(acc) / float(hiddenU4 * 8u) + eps);
+    for (uint u = ti; u < hiddenU4; u += 32u) {
+        const float4 s0 = rr4[u * 2u];
+        const float4 s1 = rr4[u * 2u + 1u];
+        const H8 gv = asH8(gamma[u]);
+        H8 ov;
+        float f[8];
+        f[0] = s0.x * rstd * (float(gv.v[0]) + 1.0f);
+        f[1] = s0.y * rstd * (float(gv.v[1]) + 1.0f);
+        f[2] = s0.z * rstd * (float(gv.v[2]) + 1.0f);
+        f[3] = s0.w * rstd * (float(gv.v[3]) + 1.0f);
+        f[4] = s1.x * rstd * (float(gv.v[4]) + 1.0f);
+        f[5] = s1.y * rstd * (float(gv.v[5]) + 1.0f);
+        f[6] = s1.z * rstd * (float(gv.v[6]) + 1.0f);
+        f[7] = s1.w * rstd * (float(gv.v[7]) + 1.0f);
+        fwht32_f32_to_h8(f, ov.v, ti);
+        yr[u] = qwg_h8_to_u4(ov);
+        if (emitMoE) {
+            qwg_norm_emit_moe_bridge(ov.v, rotRow, plainRow, u, ti, skipRot32);
+        }
+    }
+}
+
+// Elementwise FP32 residual add: residual[i] += branch[i].
+kernel void qwg_add_residual_f32(device float* residual     [[buffer(0)]],
+                                 device const float* branch [[buffer(1)]],
+                                 constant uint& count       [[buffer(2)]],
+                                 uint tg [[threadgroup_position_in_grid]],
+                                 uint ti [[thread_index_in_threadgroup]]) {
+    const uint i0 = (tg * 256u + ti) * 4u;
+    if (i0 >= count) return;
+    if (i0 + 4u <= count && ((size_t(residual) & 15u) == 0u) && ((size_t(branch) & 15u) == 0u)) {
+        *(device float4*)(residual + i0) += *(device const float4*)(branch + i0);
+    } else {
+        for (uint j = 0u; j < 4u && i0 + j < count; ++j) {
+            residual[i0 + j] += branch[i0 + j];
+        }
+    }
+}
+
+// Elementwise FP16 residual add in FP32 accumulation: residual[i] = half(residual[i] + branch[i]).
+kernel void qwg_add_residual_f16(device half* residual     [[buffer(0)]],
+                                 device const half* branch [[buffer(1)]],
+                                 constant uint& count      [[buffer(2)]],
+                                 uint tg [[threadgroup_position_in_grid]],
+                                 uint ti [[thread_index_in_threadgroup]]) {
+    const uint i0 = (tg * 256u + ti) * 8u;
+    if (i0 >= count) return;
+    if (i0 + 8u <= count && ((size_t(residual) & 15u) == 0u) && ((size_t(branch) & 15u) == 0u)) {
+        const uint u = i0 >> 3u;
+        const H8 rv = asH8(((device const uint4*)residual)[u]);
+        const H8 bv = asH8(((device const uint4*)branch)[u]);
+        H8 ov;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) ov.v[j] = half(float(rv.v[j]) + float(bv.v[j]));
+        ((device uint4*)residual)[u] = qwg_h8_to_u4(ov);
+    } else {
+        for (uint j = 0u; j < 8u && i0 + j < count; ++j) {
+            residual[i0 + j] = half(float(residual[i0 + j]) + float(branch[i0 + j]));
+        }
+    }
+}
+
 

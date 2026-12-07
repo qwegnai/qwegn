@@ -140,7 +140,14 @@ extension QWHCAAttnOperator {
         let bits: UInt32
         let group: UInt32
         if let w = hcaW.woA {
-            baseInc = w.isIncumbentContainer ? 1 : (w.isSHVQ ? 2 : 0)
+            switch w.containerKind {
+            case .incumbentHQ4G32: baseInc = 1
+            case .shvq: baseInc = 2
+            case .f16: baseInc = 3
+            case .bf16: baseInc = 4
+            case .rotatedHQ, .nativeAffine: baseInc = 0
+            }
+            precondition(baseInc != 4, "QWHCAAttnOperator: woA must be .f16 or quantized (not .bf16)")
             bits = UInt32(w.bits)
             group = UInt32(w.groupSize)
         } else if hcaW.woARawF16 != nil {

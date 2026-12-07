@@ -1,0 +1,125 @@
+// qw_radix16_select.metalh — Shared 256-thread register-resident 4-pass byte radix selector.
+// Extracted from qwqsa.metal (0-ULP identical for KEEP_LOWEST_TIE=false) and generalized with
+// KEEP_LOWEST_TIE=true for lowest-ID tie-breaking in GPU Epilogue logsumexp + top-K.
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+// Parallel descending scan of hist[255..0]: finds first bin where greaterAccum + sum >= kEff.
+static inline void qwg_qsa_pick_bin(threadgroup uint* hist, threadgroup uint* scanSum, threadgroup uint& greaterAccum,
+                                    threadgroup uint& chosenBin, threadgroup uint& sgTotal, uint kEff, bool lastPass,
+                                    uint tid, uint sg, uint lane) {
+    const uint bin = 255u - tid;
+    const uint c = hist[bin];
+    const uint p = simd_prefix_inclusive_sum(c);
+    if (lane == 31u) scanSum[sg] = p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = greaterAccum;
+    for (uint j = 0u; j < sg; j++) base += scanSum[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint incl = base + p;
+    const uint excl = incl - c;
+    if (excl < kEff && incl >= kEff) {
+        greaterAccum = excl;
+        chosenBin = bin;
+        if (lastPass) sgTotal = incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Exclusive scan of cnt[0..<128] into base (all 256 threads must call; ends with a barrier).
+static inline void qwg_qsa_scan128(threadgroup uint* cnt, threadgroup uint* base, threadgroup uint* scanSum,
+                                   uint tid, uint sg) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint v = (tid < 128u) ? cnt[tid] : 0u;
+    const uint p = simd_prefix_exclusive_sum(v);
+    const uint tot = simd_sum(v);
+    if ((tid & 31u) == 0u) scanSum[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128u) {
+        uint off = 0u;
+        for (uint j = 0u; j < sg; j++) off += scanSum[j];
+        base[tid] = off + p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Register-resident 4-pass radix + deterministic tie-break over m <= 4096 elements (mChunks <= 16).
+// Leaves `rankBase` synced for caller to stream surviving slots `s` (bit `s` in `selMask`) in ascending order.
+template <bool KEEP_LOWEST_TIE = false>
+static inline uint qwg_qsa_radix16_select(thread const uint (&myS)[16], uint m, uint mChunks, uint kEff,
+                                          uint tid, uint sg, uint lane,
+                                          threadgroup uint* hist, threadgroup uint* scanSum,
+                                          threadgroup uint* rankCnt, threadgroup uint* rankBase,
+                                          threadgroup uint& greaterAccum, threadgroup uint& chosenBin,
+                                          threadgroup uint& sgTotal) {
+    uint threshU = 0u, mask = 0u;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        const uint shift = 24u - (pass << 3u);
+        hist[tid] = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint b = (s << 8u) + tid;
+            const uint u = myS[s];
+            const bool active = (b < m) && ((u & mask) == threshU);
+            const uint bin = (u >> shift) & 0xFFu;
+            const uint refBin = simd_max(active ? bin : 0u);
+            const uint isRef = (active && bin == refBin) ? 1u : 0u;
+            const uint refCnt = simd_sum(isRef);
+            if (lane == 0u && refCnt != 0u) {
+                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[refBin], refCnt, memory_order_relaxed);
+            }
+            if (active && bin != refBin) {
+                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[bin], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qwg_qsa_pick_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, kEff, pass == 3u, tid, sg, lane);
+        threshU |= (chosenBin << shift);
+        mask |= (0xFFu << shift);
+    }
+    const uint skipTiesR = sgTotal - kEff;
+    const uint keepTiesR = kEff - greaterAccum;
+    uint tieMask = 0u;
+    if (skipTiesR != 0u) {
+        uint isTieMask = 0u;
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint b = (s << 8u) + tid;
+            const uint f = (b < m && myS[s] == threshU) ? 1u : 0u;
+            isTieMask |= f << s;
+            const uint c = simd_sum(f);
+            if (lane == 0u) rankCnt[s * 8u + sg] = c;
+        }
+        qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
+        #pragma unroll
+        for (uint s = 0u; s < 16u; s++) {
+            if (s >= mChunks) break;
+            const uint f = (isTieMask >> s) & 1u;
+            const uint r = rankBase[s * 8u + sg] + simd_prefix_exclusive_sum(f);
+            if constexpr (KEEP_LOWEST_TIE) {
+                if (f != 0u && r < keepTiesR) tieMask |= 1u << s;
+            } else {
+                if (f != 0u && r >= skipTiesR) tieMask |= 1u << s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint selMask = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 16u; s++) {
+        if (s >= mChunks) break;
+        const uint b = (s << 8u) + tid;
+        const uint u = myS[s];
+        const uint f = (b < m && (u > threshU || (skipTiesR == 0u ? u == threshU : ((tieMask >> s) & 1u) != 0u))) ? 1u : 0u;
+        selMask |= f << s;
+        const uint c = simd_sum(f);
+        if (lane == 0u) rankCnt[s * 8u + sg] = c;
+    }
+    qwg_qsa_scan128(rankCnt, rankBase, scanSum, tid, sg);
+    return selMask;
+}

@@ -33,6 +33,14 @@ extension QWModelDescriptor {
             self.downProj = downProj
         }
 
+        public static func defaultProjSpec(for mode: Mode) -> ProjSpec {
+            switch mode {
+            case .nvfp4: return ProjSpec(mode: .nvfp4, bits: 4, groupSize: 16)
+            case .mxfp8: return ProjSpec(mode: .mxfp8, bits: 8, groupSize: 32)
+            case .bf16: return ProjSpec(mode: .bf16, bits: 16, groupSize: 1)
+            }
+        }
+
         public func spec(for projection: String) -> ProjSpec {
             switch projection {
             case "up_proj": return upProj
@@ -238,6 +246,98 @@ extension QWModelDescriptor {
             }
             return (nv, mx, bf)
         }
+
+        /// Parses sibling `hf_quant_config.json` (`model.parameter_groups[].{compute_dtype, tensors}`).
+        public static func parseHFQuantConfig(
+            data: Data,
+            defaultMode: Inkling2ExpertQuantSpec.Mode = .bf16
+        ) throws -> [Int: Inkling2ExpertQuantSpec] {
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw DescriptorError.invariant("hf_quant_config.json root is not a JSON object")
+            }
+            let modelObj = root["model"] as? [String: Any]
+            let groups = (modelObj?["parameter_groups"] as? [[String: Any]])
+                ?? (root["parameter_groups"] as? [[String: Any]])
+                ?? []
+            var layerProjs: [Int: [String: Inkling2ExpertQuantSpec.ProjSpec]] = [:]
+            for grp in groups {
+                guard let rawDtype = (grp["compute_dtype"] as? String)?.lowercased() else { continue }
+                let mode: Inkling2ExpertQuantSpec.Mode
+                switch rawDtype {
+                case "nvfp4": mode = .nvfp4
+                case "mxfp8": mode = .mxfp8
+                case "bf16", "bfloat16": mode = .bf16
+                default: continue
+                }
+                let projSpec = Inkling2ExpertQuantSpec.defaultProjSpec(for: mode)
+                for tname in (grp["tensors"] as? [String]) ?? [] {
+                    guard let range = tname.range(of: "layers.") else { continue }
+                    let afterLayers = tname[range.upperBound...]
+                    guard let dot = afterLayers.firstIndex(of: "."),
+                          let layerIdx = Int(afterLayers[..<dot]) else { continue }
+                    if tname.contains("w13_") || tname.contains("gate_up_proj") {
+                        layerProjs[layerIdx, default: [:]]["gate_proj"] = projSpec
+                        layerProjs[layerIdx, default: [:]]["up_proj"] = projSpec
+                    } else if tname.contains("w2_") || tname.contains("down_proj") {
+                        layerProjs[layerIdx, default: [:]]["down_proj"] = projSpec
+                    } else if tname.contains("gate_proj") {
+                        layerProjs[layerIdx, default: [:]]["gate_proj"] = projSpec
+                    } else if tname.contains("up_proj") {
+                        layerProjs[layerIdx, default: [:]]["up_proj"] = projSpec
+                    }
+                }
+            }
+            let defProj = Inkling2ExpertQuantSpec.defaultProjSpec(for: defaultMode)
+            var out: [Int: Inkling2ExpertQuantSpec] = [:]
+            for (layerIdx, map) in layerProjs {
+                out[layerIdx] = Inkling2ExpertQuantSpec(
+                    gateProj: map["gate_proj"] ?? defProj,
+                    upProj: map["up_proj"] ?? defProj,
+                    downProj: map["down_proj"] ?? defProj
+                )
+            }
+            return out
+        }
+
+        /// Loads sibling `hf_quant_config.json` from `directory`, returning `nil` when absent.
+        public static func loadHFQuantConfig(
+            fromDirectory directory: URL,
+            defaultMode: Inkling2ExpertQuantSpec.Mode = .bf16
+        ) throws -> [Int: Inkling2ExpertQuantSpec]? {
+            let url = directory.appendingPathComponent("hf_quant_config.json")
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return try parseHFQuantConfig(data: Data(contentsOf: url), defaultMode: defaultMode)
+        }
+
+        /// Returns a copy merging per-layer expert specs (e.g. from `hf_quant_config.json`).
+        public func mergingPerLayerExpertQuant(_ overrides: [Int: Inkling2ExpertQuantSpec]) -> Inkling2Config {
+            guard !overrides.isEmpty else { return self }
+            var merged = perLayerExpertQuant
+            for (layer, spec) in overrides { merged[layer] = spec }
+            return Inkling2Config(
+                unpaddedVocabSize: unpaddedVocabSize, dRel: dRel, relExtent: relExtent,
+                qBias: qBias, oBias: oBias, logScalingNFloor: logScalingNFloor, logScalingAlpha: logScalingAlpha,
+                useValueNormNoGamma: useValueNormNoGamma, qkL2ClipThreshold: qkL2ClipThreshold,
+                relL2ClipThreshold: relL2ClipThreshold, localLayerIds: localLayerIds,
+                sconvKernelSize: sconvKernelSize, finalLogitSoftcapping: finalLogitSoftcapping,
+                swaHeadDim: swaHeadDim, swaQHeads: swaQHeads, swaKVHeads: swaKVHeads,
+                slidingWindowSize: slidingWindowSize, layersPerAttnResBlock: layersPerAttnResBlock,
+                attnResNormalizeValues: attnResNormalizeValues, mlpGateSoftcap: mlpGateSoftcap,
+                mlpUpSoftcap: mlpUpSoftcap, routeScale: routeScale, useGateBias: useGateBias,
+                loopCoreStart: loopCoreStart, loopCoreEnd: loopCoreEnd, loopNumPasses: loopNumPasses,
+                loopGateRank: loopGateRank, isVarloop: isVarloop, defaultQuantMode: defaultQuantMode,
+                defaultQuantBits: defaultQuantBits, defaultQuantGroupSize: defaultQuantGroupSize,
+                perLayerExpertQuant: merged, dspark: dspark, vision: vision, padTokenId: padTokenId
+            )
+        }
+
+        /// Loads sibling `hf_quant_config.json` from `directory` when present and merges it.
+        public func resolvingHFQuantConfig(in directory: URL) throws -> Inkling2Config {
+            guard let parsed = try Self.loadHFQuantConfig(fromDirectory: directory, defaultMode: defaultQuantMode) else {
+                return self
+            }
+            return mergingPerLayerExpertQuant(parsed)
+        }
     }
 
     internal static func dictInt(_ d: [String: Any]?, _ k: String) -> Int? {
@@ -289,6 +389,7 @@ extension QWModelDescriptor {
 
         let qRoot = (rawRoot?["quantization"] as? [String: Any])
             ?? (rawRoot?["quantization_config"] as? [String: Any])
+            ?? (rawText["quantization"] as? [String: Any])
         let defModeStr = (qRoot?["mode"] as? String ?? "bf16").lowercased()
         let defMode = Inkling2ExpertQuantSpec.Mode(rawValue: defModeStr) ?? .bf16
         let defBits = dictInt(qRoot, "bits") ?? (defMode == .nvfp4 ? 4 : (defMode == .mxfp8 ? 8 : 16))
@@ -488,6 +589,71 @@ extension QWModelDescriptor {
                 vc.intermediate_size ?? 0,
                 patch, vc.temporal_patch_size ?? temporalDefault, merge, pos,
                 vc.out_dim ?? vc.out_hidden_size ?? hidden)
+    }
+
+    /// Resolves sibling `hf_quant_config.json` from `directory` when `inkling2Config` is present.
+    public func withInkling2HFQuantConfig(in directory: URL) throws -> QWModelDescriptor {
+        guard let ink = inkling2Config else { return self }
+        let updated = try ink.resolvingHFQuantConfig(in: directory)
+        if updated == ink { return self }
+        return QWModelDescriptor(
+            family: family, modelType: modelType, capabilities: capabilities,
+            hidden: hidden, vocab: vocab, denseIntermediate: denseIntermediate,
+            numLayers: numLayers, layerTypes: layerTypes, fullAttentionInterval: fullAttentionInterval,
+            rmsEps: rmsEps, maxPositionEmbeddings: maxPositionEmbeddings,
+            qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            attnOutputGate: attnOutputGate, partialRotaryFactor: partialRotaryFactor, ropeTheta: ropeTheta,
+            indexerHeads: indexerHeads, indexerKvHeads: indexerKvHeads, indexerHeadDim: indexerHeadDim,
+            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio,
+            numExperts: numExperts, expertsPerTok: expertsPerTok, moeIntermediate: moeIntermediate,
+            sharedExpertIntermediate: sharedExpertIntermediate, expertGateType: expertGateType,
+            hcCount: hcCount, hcLowrank: hcLowrank,
+            gdnQKHeads: gdnQKHeads, gdnVHeads: gdnVHeads, gdnHeadDim: gdnHeadDim,
+            gdnQKVChannels: gdnQKVChannels, gdnZChannels: gdnZChannels, gdnConvKernel: gdnConvKernel,
+            pleLayerIds: pleLayerIds, pleEmbedDim: pleEmbedDim, pleConvKernel: pleConvKernel,
+            ngramSize: ngramSize, headsPerNgram: headsPerNgram, ngramVocabSizeBase: ngramVocabSizeBase,
+            makeNgramVocabDivisibleBy: makeNgramVocabDivisibleBy, splitNgramParts: splitNgramParts,
+            mtpLayers: mtpLayers, mtpUseDedicatedEmbeddings: mtpUseDedicatedEmbeddings, eosTokenId: eosTokenId,
+            mropeSection: mropeSection,
+            visDepth: visDepth, visHidden: visHidden, visHeads: visHeads,
+            visIntermediate: visIntermediate, visPatch: visPatch, visTemporal: visTemporal,
+            visMerge: visMerge, visPosEmbeds: visPosEmbeds, visOut: visOut,
+            imageTokenId: imageTokenId, videoTokenId: videoTokenId,
+            visionStartTokenId: visionStartTokenId, visionEndTokenId: visionEndTokenId,
+            hasQKNorm: hasQKNorm, hasQKVBias: hasQKVBias, hasAttnOutputBias: hasAttnOutputBias,
+            usesPlusOneRMSNorm: usesPlusOneRMSNorm, quantization: quantization,
+            hasMropeSection: hasMropeSection, tieWordEmbeddings: tieWordEmbeddings,
+            normTopKProb: normTopKProb, eosTokenIds: eosTokenIds, envelopeModelType: envelopeModelType,
+            loopSettings: loopSettings, mhcConfig: mhcConfig, firstKDenseReplace: firstKDenseReplace,
+            mlpOnlyLayers: mlpOnlyLayers, decoderSparseStep: decoderSparseStep, moeLayerFreq: moeLayerFreq,
+            routedScalingFactor: routedScalingFactor, swigluLimit: swigluLimit, topkMethod: topkMethod,
+            residentExpertsPerLayer: residentExpertsPerLayer, sharedExpertHasGate: sharedExpertHasGate,
+            mlaUseNoPE: mlaUseNoPE, kvLoraRank: kvLoraRank, qLoraRank: qLoraRank,
+            qkNopeHeadDim: qkNopeHeadDim, qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim,
+            indexKPoolCompress: indexKPoolCompress, indexKPoolAlwaysSelectTail: indexKPoolAlwaysSelectTail,
+            indexShareForMTP: indexShareForMTP, indexerRopeInterleave: indexerRopeInterleave,
+            gdnVectorDecay: gdnVectorDecay, gdnLowRankDim: gdnLowRankDim,
+            gdnGateLowerBound: gdnGateLowerBound, gdnSeparateConv: gdnSeparateConv,
+            hcaConfig: hcaConfig, hybridMLAConfig: hybridMLAConfig, blockSparseGQAConfig: blockSparseGQAConfig,
+            yarnRopeConfig: yarnRopeConfig, ropeScaling: ropeScaling, slidingWindow: slidingWindow,
+            layerSlidingWindows: layerSlidingWindows, activationKind: activationKind,
+            moeLatentSize: moeLatentSize, latentMoeUseNorm: latentMoeUseNorm,
+            moeSplitFeatureRouting: moeSplitFeatureRouting,
+            moeRouterEnableExpertBias: moeRouterEnableExpertBias,
+            routedScalingFactorLearnable: routedScalingFactorLearnable,
+            multimaxHead: multimaxHead, mtpSharedLastLayer: mtpSharedLastLayer,
+            inkling2Config: updated, dsparkConfig: dsparkConfig,
+            mlaConfig: mlaConfig, kdaConfig: kdaConfig,
+            attentionSinkRelConfig: attentionSinkRelConfig, moeRoutingConfig: moeRoutingConfig,
+            swigluClampConfig: swigluClampConfig, mtpConfig: mtpConfig,
+            visionTowerConfig: visionTowerConfig, ropeInterleave: ropeInterleave, role: role,
+            shortConvConfig: shortConvConfig, normKind: normKind,
+            useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
+            attnGateMode: attnGateMode, decisionConfig: decisionConfig,
+            gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
+            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
+            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
+        )
     }
 
     internal static func appendInkling2DigestFields(_ d: QWModelDescriptor, into f: inout [String]) {

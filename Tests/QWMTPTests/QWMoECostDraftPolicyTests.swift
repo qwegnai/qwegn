@@ -1,0 +1,448 @@
+// QWMoECostDraftPolicyTests.swift — Unit tests for QWMoECostDraftPolicy
+// and QWDFlashDrafter.readDraftTop1Probabilities.
+import Darwin
+import Foundation
+import Metal
+import XCTest
+@testable import QWMTP
+import QWCore
+import QWHAL
+
+final class QWMoECostDraftPolicyTests: XCTestCase {
+    private func decodeGeometry(_ obj: [String: Any]) throws -> QWModelGeometry {
+        let data = try JSONSerialization.data(withJSONObject: obj)
+        return QWModelGeometry(descriptor: try QWModelDescriptor.decode(configJSON: data))
+    }
+
+    private func makeDenseGeometry(numLayers: Int = 16) throws -> QWModelGeometry {
+        try decodeGeometry([
+            "model_type": "qwen3",
+            "hidden_size": 2048,
+            "vocab_size": 151_936,
+            "intermediate_size": 6144,
+            "num_hidden_layers": numLayers,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "max_position_embeddings": 32_768,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10_000.0,
+            "eos_token_id": 2,
+        ])
+    }
+
+    private func makeFlashNextGeometry(numLayers: Int = 48) throws -> QWModelGeometry {
+        var text: [String: Any] = [
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 2560,
+            "vocab_size": 248_320,
+            "num_hidden_layers": numLayers,
+            "full_attention_interval": 4,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 262_144,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10_000_000.0,
+            "output_gate_type": "sigmoid",
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_intermediate_size": 640,
+            "shared_expert_intermediate_size": 640,
+            "eos_token_id": 248_044,
+        ]
+        text["layer_types"] = (0..<numLayers).map { ($0 + 1) % 4 == 0 ? "full_attention" : "linear_attention" }
+        return try decodeGeometry(["model_type": "qwen4_exp", "text_config": text])
+    }
+
+    private func makeGigaChat4MoEGeometry(
+        numExperts: Int = 128,
+        expertsPerTok: Int? = 8,
+        moeIntermediate: Int = 1024
+    ) throws -> QWModelGeometry {
+        var cfg: [String: Any] = [
+            "architectures": ["GigaChat4ForCausalLM"],
+            "model_type": "gigachat4",
+            "hidden_size": 2560,
+            "intermediate_size": 8192,
+            "vocab_size": 128_256,
+            "num_hidden_layers": 16,
+            "full_attention_layers": [3, 7, 11, 15],
+            "linear_attention_type": "gated_deltanet",
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 32,
+            "head_dim": 64,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "n_routed_experts": numExperts,
+            "moe_intermediate_size": moeIntermediate,
+            "first_k_dense_replace": 1,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 100_000.0,
+            "max_position_embeddings": 131_072,
+            "eos_token_id": 2,
+        ]
+        if let expertsPerTok {
+            cfg["num_experts_per_tok"] = expertsPerTok
+        }
+        return try decodeGeometry(cfg)
+    }
+
+    private func makeInkling2Geometry() throws -> QWModelGeometry {
+        try decodeGeometry([
+            "model_type": "inkling2_loop",
+            "eos_token_id": 2,
+            "text_config": [
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 1024,
+                "vocab_size": 65_536,
+                "intermediate_size": 3072,
+                "moe_intermediate_size": 768,
+                "num_hidden_layers": 8,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "model_max_length": 32_768,
+                "rms_norm_eps": 1e-6,
+                "local_layer_ids": [0, 1, 4, 5],
+                "sliding_window_size": 256,
+                "sconv_kernel_size": 4,
+                "n_layers_per_attn_res_block": 2,
+                "n_routed_experts": 64,
+                "num_experts_per_tok": 6,
+                "loop_config": [
+                    "core_start": 2,
+                    "core_end": 6,
+                    "num_passes": 3,
+                    "gate_rank": 16,
+                ],
+            ] as [String: Any],
+        ])
+    }
+
+    func testDenseAndInvalidSparsityGuardsAreExactNoOps() throws {
+        let dense = QWMoECostDraftPolicy(geometry: try makeDenseGeometry(), fixedWindow: false)
+        XCTAssertFalse(dense.isApplicable)
+        XCTAssertEqual(dense.expertBytesPerUnique, 0.0)
+        XCTAssertEqual(dense.expectedUniqueExperts(verifyRows: 8), 0.0)
+        let lowProbs: [Float] = [0.90, 0.10, 0.05, 0.05, 0.05]
+        XCTAssertEqual(dense.optimalDraftCount(draftProbs: lowProbs), lowProbs.count)
+
+        let zeroKGeo = try makeGigaChat4MoEGeometry(numExperts: 64, expertsPerTok: nil, moeIntermediate: 512)
+        XCTAssertEqual(zeroKGeo.numExperts, 64)
+        XCTAssertEqual(zeroKGeo.expertsPerTok, 0)
+        let zeroKPolicy = QWMoECostDraftPolicy(geometry: zeroKGeo, fixedWindow: false)
+        XCTAssertFalse(zeroKPolicy.isApplicable)
+        XCTAssertEqual(zeroKPolicy.expectedUniqueExperts(verifyRows: 4), 0.0)
+        XCTAssertEqual(zeroKPolicy.optimalDraftCount(draftProbs: lowProbs), lowProbs.count)
+
+        let equalKEGeo = try makeGigaChat4MoEGeometry(numExperts: 8, expertsPerTok: 8, moeIntermediate: 512)
+        let equalKEPolicy = QWMoECostDraftPolicy(geometry: equalKEGeo, fixedWindow: false)
+        XCTAssertFalse(equalKEPolicy.isApplicable)
+        XCTAssertEqual(equalKEPolicy.optimalDraftCount(draftProbs: lowProbs), lowProbs.count)
+    }
+
+    func testFixedWindowAndEnvKillSwitchDisablePolicy() throws {
+        let prev = getenv("QWG_MOE_COST_TRUNC").map { String(cString: $0) }
+        defer {
+            if let prev { setenv("QWG_MOE_COST_TRUNC", prev, 1) } else { unsetenv("QWG_MOE_COST_TRUNC") }
+        }
+        unsetenv("QWG_MOE_COST_TRUNC")
+
+        let flash = try makeFlashNextGeometry()
+        let fixedOff = QWMoECostDraftPolicy(geometry: flash, fixedWindow: true)
+        XCTAssertFalse(fixedOff.isApplicable)
+        let lowProbs: [Float] = [0.92, 0.90, 0.10, 0.05, 0.05, 0.05, 0.05]
+        XCTAssertEqual(fixedOff.optimalDraftCount(draftProbs: lowProbs), lowProbs.count)
+
+        setenv("QWG_MOE_COST_TRUNC", "0", 1)
+        XCTAssertTrue(QWMoECostDraftPolicy.isEnvDisabled)
+        let envOff = QWMoECostDraftPolicy(geometry: flash, fixedWindow: false)
+        XCTAssertFalse(envOff.isApplicable)
+        XCTAssertEqual(envOff.optimalDraftCount(draftProbs: lowProbs), lowProbs.count)
+    }
+
+    func testSparseMoEArchitecturesAndEffectiveLayerVisits() throws {
+        let flash = QWMoECostDraftPolicy(geometry: try makeFlashNextGeometry(), fixedWindow: false)
+        XCTAssertTrue(flash.isApplicable)
+        XCTAssertGreaterThan(flash.denseBytesPerStep, 0.0)
+        XCTAssertGreaterThan(flash.expertBytesPerUnique, 0.0)
+
+        let giga = QWMoECostDraftPolicy(geometry: try makeGigaChat4MoEGeometry(), fixedWindow: false)
+        XCTAssertTrue(giga.isApplicable)
+        XCTAssertGreaterThan(giga.denseBytesPerStep, 0.0)
+        XCTAssertGreaterThan(giga.expertBytesPerUnique, 0.0)
+
+        let inkGeo = try makeInkling2Geometry()
+        let fullInk = QWMoECostDraftPolicy(geometry: inkGeo, fixedWindow: false)
+        let halfInk = QWMoECostDraftPolicy(
+            geometry: inkGeo,
+            effectiveLayerVisits: inkGeo.executionPlan.count / 2,
+            fixedWindow: false
+        )
+        XCTAssertTrue(fullInk.isApplicable)
+        XCTAssertTrue(halfInk.isApplicable)
+        XCTAssertLessThan(halfInk.expertBytesPerUnique, fullInk.expertBytesPerUnique)
+        XCTAssertLessThan(halfInk.denseBytesPerStep, fullInk.denseBytesPerStep)
+    }
+
+    func testRoutingCorrelationDampingAndEnvOverride() throws {
+        let prev = getenv("QWG_MOE_COST_RHO").map { String(cString: $0) }
+        defer {
+            if let prev { setenv("QWG_MOE_COST_RHO", prev, 1) } else { unsetenv("QWG_MOE_COST_RHO") }
+        }
+        unsetenv("QWG_MOE_COST_RHO")
+        XCTAssertEqual(QWMoECostDraftPolicy.defaultRoutingCorrelation, 0.55, accuracy: 1e-9)
+
+        setenv("QWG_MOE_COST_RHO", "0.85", 1)
+        XCTAssertEqual(QWMoECostDraftPolicy.defaultRoutingCorrelation, 0.85, accuracy: 1e-9)
+
+        setenv("QWG_MOE_COST_RHO", "0.0", 1)
+        XCTAssertEqual(QWMoECostDraftPolicy.defaultRoutingCorrelation, 0.55, accuracy: 1e-9)
+
+        setenv("QWG_MOE_COST_RHO", "1.5", 1)
+        XCTAssertEqual(QWMoECostDraftPolicy.defaultRoutingCorrelation, 0.55, accuracy: 1e-9)
+
+        let flashGeo = try makeFlashNextGeometry()
+        let damped = QWMoECostDraftPolicy(geometry: flashGeo, routingCorrelation: 0.5, fixedWindow: false)
+        let iid = QWMoECostDraftPolicy(geometry: flashGeo, routingCorrelation: 1.0, fixedWindow: false)
+        XCTAssertEqual(damped.expectedUniqueExperts(verifyRows: 1), Double(flashGeo.expertsPerTok), accuracy: 1e-9)
+        XCTAssertEqual(iid.expectedUniqueExperts(verifyRows: 1), Double(flashGeo.expertsPerTok), accuracy: 1e-9)
+        XCTAssertLessThan(damped.expectedUniqueExperts(verifyRows: 8), iid.expectedUniqueExperts(verifyRows: 8))
+        XCTAssertLessThan(damped.verifyCostBytes(verifyRows: 8), iid.verifyCostBytes(verifyRows: 8))
+    }
+
+    func testTruncationVsFullRetentionOnSparseMoE() throws {
+        let policy = QWMoECostDraftPolicy(
+            geometry: try makeFlashNextGeometry(),
+            routingCorrelation: 0.55,
+            envDisabled: false,
+            fixedWindow: false
+        )
+        XCTAssertEqual(policy.optimalDraftCount(draftProbs: []), 0)
+
+        let lowTail: [Float] = [0.95, 0.92, 0.90, 0.12, 0.05, 0.05, 0.05]
+        let trunc = policy.optimalDraftCount(draftProbs: lowTail)
+        XCTAssertGreaterThanOrEqual(trunc, 1)
+        XCTAssertLessThan(trunc, lowTail.count)
+
+        let highAll: [Float] = [0.97, 0.97, 0.96, 0.96, 0.95, 0.95, 0.95]
+        XCTAssertEqual(policy.optimalDraftCount(draftProbs: highAll), highAll.count)
+
+        let terrible: [Float] = [0.02, 0.01]
+        XCTAssertEqual(policy.optimalDraftCount(draftProbs: terrible, minDrafts: 0), 0)
+    }
+
+    func testTop1ProbabilityFromTopKLogits() {
+        let empty: [Float] = [1.0]
+        empty.withUnsafeBufferPointer { buf in
+            XCTAssertEqual(QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(buf.baseAddress!, count: 0), 0.5)
+        }
+
+        let allBad: [Float] = [.nan, .infinity, -.infinity]
+        allBad.withUnsafeBufferPointer { buf in
+            XCTAssertEqual(QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(buf.baseAddress!, count: allBad.count), 0.5)
+        }
+
+        let peaked: [Float] = [10.0, 0.0, 0.0, 0.0]
+        let flat: [Float] = [1.0, 1.0, 1.0, 1.0]
+        let pPeaked = peaked.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: peaked.count)
+        }
+        let pFlat = flat.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: flat.count)
+        }
+        XCTAssertGreaterThan(pPeaked, pFlat)
+        XCTAssertGreaterThanOrEqual(pFlat, 0.01)
+        XCTAssertLessThanOrEqual(pPeaked, 0.99)
+
+        let huge: [Float] = [100.0, 0.0, 0.0, 0.0]
+        let capped = huge.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: huge.count, softcap: 1.5)
+        }
+        let uncapped = huge.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: huge.count, softcap: 0.0)
+        }
+        XCTAssertLessThan(capped, uncapped)
+
+        let mixedNonFinite: [Float] = [.nan, 5.0, .infinity, 1.0]
+        let pMixed = mixedNonFinite.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: mixedNonFinite.count)
+        }
+        XCTAssertGreaterThan(pMixed, 0.85)
+    }
+
+    func testObserveAndResetCalibration() throws {
+        var policy = QWMoECostDraftPolicy(geometry: try makeFlashNextGeometry(), fixedWindow: false)
+        XCTAssertEqual(policy.confidenceCalibration, 1.0, accuracy: 1e-9)
+
+        policy.observe(draftProbs: [0.90, 0.85], verifiedDrafts: 2, accepted: 0)
+        XCTAssertLessThan(policy.confidenceCalibration, 1.0)
+
+        policy.reset()
+        XCTAssertEqual(policy.confidenceCalibration, 1.0, accuracy: 1e-9)
+
+        policy.observe(draftProbs: [0.40, 0.40], verifiedDrafts: 2, accepted: 2)
+        XCTAssertGreaterThan(policy.confidenceCalibration, 1.0)
+    }
+
+    func testReadDraftTop1ProbabilitiesReusesCapacityAndMatchesSoftmax() throws {
+        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+            throw XCTSkip("Metal drafter allocation skipped on CI virtual GPU")
+        }
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal device available")
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwm-cost-trunc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let targetCfg: [String: Any] = [
+            "model_type": "qwen3",
+            "hidden_size": 128,
+            "vocab_size": 300,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "max_position_embeddings": 1024,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10_000.0,
+            "eos_token_id": 2,
+        ]
+        let targetDesc = try QWModelDescriptor.decode(configJSON: JSONSerialization.data(withJSONObject: targetCfg))
+        let hal = try QWHal(geometry: QWModelGeometry(descriptor: targetDesc), weightBasis: .rotated)
+        let drafter = try makeSyntheticDrafter(at: dir, target: targetDesc, hal: hal)
+
+        let buf = drafter.unaryOut.region.buffer
+        let ptr = buf.contents().advanced(by: drafter.unaryOut.region.base + drafter.unaryOut.offset)
+            .assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(buf) {
+            for r in 0..<7 {
+                for k in 0..<16 {
+                    ptr[r * 16 + k] = (k == 0) ? Float(8 - r) : 0.0
+                }
+            }
+        }
+
+        var probs: [Float] = []
+        probs.reserveCapacity(16)
+        drafter.readDraftTop1Probabilities(count: 4, into: &probs)
+        XCTAssertEqual(probs.count, 4)
+        XCTAssertGreaterThanOrEqual(probs.capacity, 16)
+        let capAfterFirst = probs.capacity
+        drafter.readDraftTop1Probabilities(count: 100, into: &probs)
+        XCTAssertEqual(probs.count, 7)
+        XCTAssertEqual(probs.capacity, capAfterFirst)
+        XCTAssertGreaterThan(probs[0], probs[6])
+        XCTAssertEqual(drafter.readDraftTop1Probabilities(count: 7), probs)
+    }
+
+    private func makeSyntheticDrafter(
+        at dir: URL,
+        target: QWModelDescriptor,
+        hal: QWHal
+    ) throws -> QWDFlashDrafter {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let h = target.hidden, inter = 256, vocab = target.vocab, rank = 64
+        let convProj = 2 * 2 * (h / 16)
+        let cfgJSON: [String: Any] = [
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 128,
+            "vocab_size": vocab,
+            "sliding_window": 17,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": ["rope_theta": 10_000],
+            "dflash_config": [
+                "block_size": 8,
+                "mask_token_id": 270,
+                "target_layer_ids": [0, 1],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": rank,
+                "selector_top_k": 8,
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: cfgJSON).write(to: dir.appendingPathComponent("config.json"))
+        let ones = [UInt16](repeating: UInt16((Float(1.0).bitPattern &+ 0x8000) >> 16), count: h)
+        let fill: (Int) -> [UInt16] = { n in
+            [UInt16](repeating: UInt16((Float(0.02).bitPattern &+ 0x8000) >> 16), count: n)
+        }
+        try writeBF16SafeTensors(
+            to: dir.appendingPathComponent("model.safetensors"),
+            tensors: [
+                ("fc.weight", [h, 2 * h], fill(2 * h * h)),
+                ("hidden_norm.weight", [h], ones),
+                ("norm.weight", [h], ones),
+                ("candidate_selector.hidden_projection.weight", [rank, h], fill(rank * h)),
+                ("candidate_selector.predecessor_codebook", [vocab, rank], fill(vocab * rank)),
+                ("candidate_selector.successor_codebook", [vocab, rank], fill(vocab * rank)),
+                ("layers.0.input_layernorm.weight", [h], ones),
+                ("layers.0.post_attention_layernorm.weight", [h], ones),
+                ("layers.0.self_attn.q_norm.weight", [128], ones),
+                ("layers.0.self_attn.k_norm.weight", [128], ones),
+                ("layers.0.attention_conv.base_kernel", [2, 2, h], fill(2 * 2 * h)),
+                ("layers.0.attention_conv.kernel_projection.weight", [convProj, h], fill(convProj * h)),
+                ("layers.0.mlp_conv.base_kernel", [2, 2, h], fill(2 * 2 * h)),
+                ("layers.0.mlp_conv.kernel_projection.weight", [convProj, h], fill(convProj * h)),
+                ("layers.0.self_attn.q_proj.weight", [128, h], fill(128 * h)),
+                ("layers.0.self_attn.k_proj.weight", [128, h], fill(128 * h)),
+                ("layers.0.self_attn.v_proj.weight", [128, h], fill(128 * h)),
+                ("layers.0.self_attn.o_proj.weight", [h, 128], fill(h * 128)),
+                ("layers.0.mlp.gate_proj.weight", [inter, h], fill(inter * h)),
+                ("layers.0.mlp.up_proj.weight", [inter, h], fill(inter * h)),
+                ("layers.0.mlp.down_proj.weight", [h, inter], fill(h * inter)),
+            ]
+        )
+        return try QWDFlashDrafter(
+            geometry: QWModelGeometry(descriptor: target),
+            hal: hal,
+            packPath: dir.path,
+            drafts: 7,
+            sessionSlotCount: 1,
+            headRotated: false
+        )
+    }
+
+    private func writeBF16SafeTensors(
+        to url: URL,
+        tensors: [(name: String, shape: [Int], data: [UInt16])]
+    ) throws {
+        var header: [String: Any] = [:]
+        var body = Data()
+        for t in tensors {
+            let start = body.count
+            t.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in body.append(contentsOf: raw) }
+            header[t.name] = ["dtype": "BF16", "shape": t.shape, "data_offsets": [start, body.count]]
+        }
+        var headerBytes = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        while (8 + headerBytes.count) % 8 != 0 { headerBytes.append(0x20) }
+        var out = Data()
+        var hdrLen = UInt64(headerBytes.count).littleEndian
+        withUnsafeBytes(of: &hdrLen) { (raw: UnsafeRawBufferPointer) in out.append(contentsOf: raw) }
+        out.append(headerBytes)
+        out.append(body)
+        try out.write(to: url)
+    }
+}

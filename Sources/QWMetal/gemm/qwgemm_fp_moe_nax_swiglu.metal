@@ -119,8 +119,8 @@ METAL_FUNC void qwg_moe_nax_fp_swiglu_tile_impl(
     const bool fastA = !hasGather && alignedM && ((p.k & 31u) == 0u);
     STEEL_PRAGMA_NO_UNROLL
     for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-        qwg_moe_stage_b_k32<IS_MXFP8, WT, true>(
-            bShU4, tgLut, wExp, scExp, gateRowBase, upRowBase,
+        qwg_moe_stage_b_k32<IS_MXFP8 ? 1 : 0, WT, true>(
+            bShU4, tgLut.fp4Pair, tgLut.fp8H, wExp, scExp, gateRowBase, upRowBase,
             k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
         NAXTile<ActT, TM, TK> Atile;
         if (sgActive) {

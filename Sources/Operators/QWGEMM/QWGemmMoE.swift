@@ -460,6 +460,40 @@ extension QWGemm {
                 tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
                 nOverride: intermediate, yStride: 2 * intermediate, yColOff: intermediate,
                 sortedTok: sortedTok)
+        case (.mxfp4(let g), nil):
+            try QWGemmFP.encodeMoENaxMXFP4(
+                enc, hal: hal, bank: g, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: 2 * intermediate, yStride: 2 * intermediate, yColOff: 0, sortedTok: sortedTok)
+        case (.mxfp4(let g), .mxfp4(let u)):
+            try QWGemmFP.encodeMoENaxMXFP4(
+                enc, hal: hal, bank: g, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: intermediate, yStride: 2 * intermediate, yColOff: 0, sortedTok: sortedTok)
+            try QWGemmFP.encodeMoENaxMXFP4(
+                enc, hal: hal, bank: u, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: intermediate, yStride: 2 * intermediate, yColOff: intermediate, sortedTok: sortedTok)
+        case (.bf16(let g), nil):
+            try QWGemmFP.encodeMoENaxBF16(
+                enc, hal: hal, bank: g, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: 2 * intermediate, yStride: 2 * intermediate, yColOff: 0, sortedTok: sortedTok)
+        case (.bf16(let g), .bf16(let u)):
+            try QWGemmFP.encodeMoENaxBF16(
+                enc, hal: hal, bank: g, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: intermediate, yStride: 2 * intermediate, yColOff: 0, sortedTok: sortedTok)
+            try QWGemmFP.encodeMoENaxBF16(
+                enc, hal: hal, bank: u, x: xe, y: guOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: intermediate, yStride: 2 * intermediate, yColOff: intermediate, sortedTok: sortedTok)
         default:
             throw QWGemmError.badWeights("mismatched MoE gate/up expert bank container types")
         }
@@ -499,98 +533,18 @@ extension QWGemm {
                 tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
                 nOverride: hidden, yStride: hidden, yColOff: 0,
                 sortedTok: nil, isDownIndirect: true)
-        }
-    }
-
-    /// Dispatches active-bucket compact gate+up+SwiGLU for FP MoE expert banks.
-    public static func encodeMoEBankCompactGateUpSwiGLU(
-        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
-        x: QWFPBufferSlice, gate: QWMoEExpertBank, up: QWMoEExpertBank? = nil,
-        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
-        activeArgs: QWFPBufferSlice, sortedTok: QWFPBufferSlice,
-        sortedPairIdx: QWFPBufferSlice, actOut: QWFPBufferSlice,
-        intermediate: Int, topK: Int,
-        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
-        gateCap: Float = 0, upCap: Float = 0,
-        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
-        maxActiveExperts: Int? = nil, directT1: Bool = false
-    ) throws {
-        switch (gate, up) {
-        case (.nvfp4(let g), nil):
-            try QWGemmFP.encodeMoECompactNVFP4GateUpSwiGLU(
-                enc, hal: hal, x: x, gate: g, up: nil, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
-                intermediate: intermediate, topK: topK,
-                inDtype: inDtype, outDtype: outDtype,
-                gateCap: gateCap, upCap: upCap, sortedOrder: sortedOrder,
-                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
-                directT1: directT1)
-        case (.nvfp4(let g), .nvfp4(let u)):
-            try QWGemmFP.encodeMoECompactNVFP4GateUpSwiGLU(
-                enc, hal: hal, x: x, gate: g, up: u, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
-                intermediate: intermediate, topK: topK,
-                inDtype: inDtype, outDtype: outDtype,
-                gateCap: gateCap, upCap: upCap, sortedOrder: sortedOrder,
-                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
-                directT1: directT1)
-        case (.mxfp8(let g), nil):
-            try QWGemmFP.encodeMoECompactMXFP8GateUpSwiGLU(
-                enc, hal: hal, x: x, gate: g, up: nil, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
-                intermediate: intermediate, topK: topK,
-                inDtype: inDtype, outDtype: outDtype,
-                gateCap: gateCap, upCap: upCap, sortedOrder: sortedOrder,
-                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
-                directT1: directT1)
-        case (.mxfp8(let g), .mxfp8(let u)):
-            try QWGemmFP.encodeMoECompactMXFP8GateUpSwiGLU(
-                enc, hal: hal, x: x, gate: g, up: u, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
-                intermediate: intermediate, topK: topK,
-                inDtype: inDtype, outDtype: outDtype,
-                gateCap: gateCap, upCap: upCap, sortedOrder: sortedOrder,
-                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
-                directT1: directT1)
-        default:
-            throw QWGemmError.badWeights("compact FP gate_up requires matching NVFP4 or MXFP8 banks")
-        }
-    }
-
-    /// Dispatches active-bucket compact down projection for FP MoE expert banks.
-    public static func encodeMoEBankCompactDown(
-        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
-        actIn: QWFPBufferSlice, down: QWMoEExpertBank,
-        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
-        activeArgs: QWFPBufferSlice, sortedPairIdx: QWFPBufferSlice,
-        slotOut: QWFPBufferSlice, topK: Int,
-        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
-        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
-        maxActiveExperts: Int? = nil, directT1: Bool = false
-    ) throws {
-        switch down {
-        case .nvfp4(let d):
-            try QWGemmFP.encodeMoECompactNVFP4Down(
-                enc, hal: hal, actIn: actIn, down: d, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedPairIdx: sortedPairIdx, slotOut: slotOut,
-                topK: topK, inDtype: inDtype, outDtype: outDtype,
-                sortedOrder: sortedOrder, useIndirectDispatch: useIndirectDispatch,
-                maxActiveExperts: maxActiveExperts, directT1: directT1)
-        case .mxfp8(let d):
-            try QWGemmFP.encodeMoECompactMXFP8Down(
-                enc, hal: hal, actIn: actIn, down: d, expertOff: expertOff,
-                activeExperts: activeExperts, activeArgs: activeArgs,
-                sortedPairIdx: sortedPairIdx, slotOut: slotOut,
-                topK: topK, inDtype: inDtype, outDtype: outDtype,
-                sortedOrder: sortedOrder, useIndirectDispatch: useIndirectDispatch,
-                maxActiveExperts: maxActiveExperts, directT1: directT1)
-        case .weightView:
-            throw QWGemmError.badWeights("compact FP down requires NVFP4 or MXFP8 bank")
+        case .mxfp4(let b):
+            try QWGemmFP.encodeMoENaxMXFP4(
+                enc, hal: hal, bank: b, x: act, y: yOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: hidden, yStride: hidden, yColOff: 0, sortedTok: nil, isDownIndirect: true)
+        case .bf16(let b):
+            try QWGemmFP.encodeMoENaxBF16(
+                enc, hal: hal, bank: b, x: act, y: yOut,
+                expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount,
+                tilePlan: tilePlan, inDtype: inDtype, outDtype: outDtype,
+                nOverride: hidden, yStride: hidden, yColOff: 0, sortedTok: nil, isDownIndirect: true)
         }
     }
 
@@ -609,6 +563,7 @@ extension QWGemm {
         guBuf: QWTensorValue, actBuf: QWTensorValue, dnAccBuf: QWTensorValue,
         hidden H: Int, experts E: Int, topK K: Int, intermediate I: Int, rows T: Int,
         gateSoftcap: Float, upSoftcap: Float,
+        swigluClamp: QWSwiGLUClampSpec? = nil,
         supportsGroupedNaxPrefill: Bool, concurrentBarriers: Bool,
         rotateEncoder: ((inout any MTLComputeCommandEncoder) throws -> Void)?,
         minNaxRows: Int = 9
@@ -616,8 +571,16 @@ extension QWGemm {
         @inline(__always) func barrier() {
             if concurrentBarriers { enc.memoryBarrier(scope: .buffers) }
         }
-        let useNax = T >= minNaxRows && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
-            && (xDtype == .f16 || xDtype == .bf16) && tileE != nil && tileR != nil && tileCount != nil
+        let isBlockFP: Bool = {
+            switch (gateUp, down) {
+            case (.mxfp4, _), (.bf16, _), (_, .mxfp4), (_, .bf16): return true
+            default: return false
+            }
+        }()
+        let effectiveMinNax = isBlockFP ? 1 : minNaxRows
+        let useNax = T >= effectiveMinNax && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
+            && (xDtype == .f16 || xDtype == .bf16)
+            && tileE != nil && tileR != nil && tileCount != nil
         if useNax, let te = tileE, let tr = tileR, let tc = tileCount {
             guard let rotateEncoder else {
                 throw QWGemmError.badShape("FP grouped NAX prefill requires rotateEncoder for indirect slices")
@@ -626,16 +589,11 @@ extension QWGemm {
                 if case .weightView(let d) = down { return d.isRotated }
                 return false
             }()
-            let isNVFP4GU: Bool = {
-                if case .nvfp4 = gateUp { return true }
-                return false
-            }()
+            let isNVFP4GU: Bool = { if case .nvfp4 = gateUp { return true }; return false }()
             let useFusedFPGateUpSwiGLU: Bool = {
                 guard up == nil, I % 32 == 0, !downIsRotated else { return false }
-                switch gateUp {
-                case .nvfp4, .mxfp8: return true
-                case .weightView: return false
-                }
+                if case .weightView = gateUp { return false }
+                return true
             }()
             let guProjRows = useFusedFPGateUpSwiGLU ? (2 * I) : ((up != nil) ? I : (2 * I))
             let tilePlan = MoETilePlan(experts: E, pairs: T * K, gateUpRows: guProjRows, downRows: H)
@@ -646,8 +604,8 @@ extension QWGemm {
                 invPerm: invPerm, tileE: te, tileR: tr, tileCount: tc, tilePlan: tilePlan)
             let guSlice = QWFPBufferSlice(guBuf), actSlice = QWFPBufferSlice(actBuf)
             let canPreGather = useFusedFPGateUpSwiGLU && guBuf.bytes >= T * K * H * 2
-            let gatherDtype: QWFPElemDtype = isNVFP4GU ? .f16 : xDtype
-            let naxInterDtype: QWFPElemDtype = (canPreGather && isNVFP4GU) ? .f16 : interDtype
+            let gatherDtype: QWFPElemDtype = isNVFP4GU ? .f16 : (isBlockFP ? .bf16 : xDtype)
+            let naxInterDtype: QWFPElemDtype = isBlockFP ? .bf16 : ((canPreGather && isNVFP4GU) ? .f16 : interDtype)
             if canPreGather {
                 barrier()
                 try QWGemmFP.encodeMoEGatherX(
@@ -664,24 +622,37 @@ extension QWGemm {
                     enc, hal: hal, bank: g, x: naxX, actOut: actSlice,
                     expertOff: expOff, tileE: te, tileR: tr, tileCount: tc,
                     tilePlan: tilePlan, intermediate: I, inDtype: naxXDtype, outDtype: naxInterDtype,
-                    gateCap: gateSoftcap, upCap: upSoftcap, sortedTok: naxSortedTok)
+                    gateCap: gateSoftcap, upCap: upSoftcap, swigluClamp: swigluClamp, sortedTok: naxSortedTok)
             case .mxfp8(let g) where useFusedFPGateUpSwiGLU:
                 try QWGemmFP.encodeMoENaxMXFP8SwiGLU(
                     enc, hal: hal, bank: g, x: naxX, actOut: actSlice,
                     expertOff: expOff, tileE: te, tileR: tr, tileCount: tc,
                     tilePlan: tilePlan, intermediate: I, inDtype: naxXDtype, outDtype: naxInterDtype,
-                    gateCap: gateSoftcap, upCap: upSoftcap, sortedTok: naxSortedTok)
+                    gateCap: gateSoftcap, upCap: upSoftcap, swigluClamp: swigluClamp, sortedTok: naxSortedTok)
+            case .mxfp4(let g) where useFusedFPGateUpSwiGLU:
+                try QWGemmFP.encodeMoENaxMXFP4SwiGLU(
+                    enc, hal: hal, bank: g, x: naxX, actOut: actSlice,
+                    expertOff: expOff, tileE: te, tileR: tr, tileCount: tc,
+                    tilePlan: tilePlan, intermediate: I, inDtype: naxXDtype, outDtype: naxInterDtype,
+                    gateCap: gateSoftcap, upCap: upSoftcap, swigluClamp: swigluClamp, sortedTok: naxSortedTok)
+            case .bf16(let g) where useFusedFPGateUpSwiGLU:
+                try QWGemmFP.encodeMoENaxBF16SwiGLU(
+                    enc, hal: hal, bank: g, x: naxX, actOut: actSlice,
+                    expertOff: expOff, tileE: te, tileR: tr, tileCount: tc,
+                    tilePlan: tilePlan, intermediate: I, inDtype: naxXDtype, outDtype: naxInterDtype,
+                    gateCap: gateSoftcap, upCap: upSoftcap, swigluClamp: swigluClamp, sortedTok: naxSortedTok)
             default:
                 try encodeMoEBankGateUpNax(
                     enc, hal: hal, xe: x, bank: gateUp, upBank: up,
                     expertOff: expOff, tileE: te, tileR: tr, tileCount: tc,
                     guOut: guSlice, intermediate: I, tilePlan: tilePlan,
-                    sortedTok: sortedTok, inDtype: xDtype, outDtype: interDtype)
+                    sortedTok: sortedTok, inDtype: xDtype, outDtype: naxInterDtype)
                 barrier()
                 try QWGemmFP.encodeSwiGLUSoftcap(
                     enc, hal: hal, gu: guSlice, act: actSlice,
                     rows: T * K, intermediate: I, gateCap: gateSoftcap, upCap: upSoftcap,
-                    inDtype: interDtype, outDtype: interDtype, rotateFwht32: downIsRotated)
+                    inDtype: naxInterDtype, outDtype: naxInterDtype, rotateFwht32: downIsRotated,
+                    swigluClamp: swigluClamp)
             }
             barrier()
             try encodeMoEBankDownNax(
@@ -705,6 +676,7 @@ extension QWGemm {
                 sortedTok: QWFPBufferSlice(sortedTok), sortedPairIdx: QWFPBufferSlice(sortedPair),
                 actOut: QWFPBufferSlice(actBuf), intermediate: I, topK: K,
                 inDtype: xDtype, outDtype: interDtype, gateCap: gateSoftcap, upCap: upSoftcap,
+                swigluClamp: swigluClamp,
                 sortedOrder: false, useIndirectDispatch: false, maxActiveExperts: K, directT1: true)
             barrier()
             try encodeMoEBankCompactDown(
@@ -746,6 +718,7 @@ extension QWGemm {
                 sortedTok: QWFPBufferSlice(sortedTok), sortedPairIdx: QWFPBufferSlice(sortedPair),
                 actOut: QWFPBufferSlice(actBuf), intermediate: I, topK: K,
                 inDtype: xDtype, outDtype: interDtype, gateCap: gateSoftcap, upCap: upSoftcap,
+                swigluClamp: swigluClamp,
                 sortedOrder: true, useIndirectDispatch: indirectDispatch, maxActiveExperts: maxAct)
             barrier()
             try encodeMoEBankCompactDown(

@@ -618,7 +618,7 @@ extension QWModelDescriptor {
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
             finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
-            ngramSeed: ngramSeed
+            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
         )
     }
 

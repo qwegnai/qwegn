@@ -573,9 +573,7 @@ extension QWMLAAttnOperator {
         }
 
         // 2. Absorb W_{UK, h} into q_nope -> qAbs [rows, qHeads, kvLoraRank]
-        let baseInc: UInt32 = mlaW.kvBProj.bits == 16
-            ? 3
-            : (mlaW.kvBProj.isIncumbentContainer ? 1 : (mlaW.kvBProj.isSHVQ ? 2 : 0))
+        let baseInc = Self.kvBIncumbentCode(for: mlaW.kvBProj.containerKind)
         let hasInlineOrFlagGate = mlaW.hasOGate
             || outputGateMode == .elementWiseFromQLora
             || (geometry.mlaConfig == nil && geometry.attnOutputGate)

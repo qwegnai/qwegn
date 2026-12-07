@@ -112,6 +112,7 @@ extension QWHead {
         var specs: [QWHalPipelineSpec] = [
             "qwg_head_gemv_split", "qwg_head_combine",
             "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_head_argmax_fin",
+            "qwg_head_lse_part_topk", "qwg_head_lse_merge_topk",
             "qwg_multimax_f32", "qwg_head_softcap_f32",
             "qwg_head_argmax_batched_fin", "qwg_head_argmax_batched_fin_softcap",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc",

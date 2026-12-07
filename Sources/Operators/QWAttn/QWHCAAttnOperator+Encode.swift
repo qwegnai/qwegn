@@ -11,9 +11,11 @@ extension QWHCAAttnOperator {
                                         hcaW: LayerWeights,
                                         hcaLayer: Int,
                                         pos0: Int,
-                                        rows: Int) {
+                                        rows: Int,
+                                        physicalLayer: Int? = nil) {
         guard hcaLayer >= 0, hcaLayer < layers.count, rows > 0 else { return }
         let ls = layers[hcaLayer]
+        let ratio = compressRatio(forHcaLayer: hcaLayer, physicalLayer: physicalLayer)
         var inP = InPrepParams(
             T: UInt32(rows),
             pos0: UInt32(pos0),
@@ -21,7 +23,7 @@ extension QWHCAAttnOperator {
             headDim: UInt32(headDim),
             nopeDim: UInt32(nopeDim),
             ropeDim: UInt32(ropeDim),
-            compressRatio: UInt32(compressRatio),
+            compressRatio: UInt32(ratio),
             ringMask: UInt32(ringCap - 1),
             rmsEps: geometry.rmsEps,
             mscale: ropeMscale
@@ -40,16 +42,16 @@ extension QWHCAAttnOperator {
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        let startBlock = pos0 / compressRatio
-        let endBlock = (pos0 + rows) / compressRatio
+        let startBlock = pos0 / ratio
+        let endBlock = (pos0 + rows) / ratio
         let numBlocks = endBlock - startBlock
-        let hasLsa = (lsaAllocated && hcaW.lsaWKIdx != nil && ls.pooledKeys != nil)
+        let hasLsa = (lsaAllocated && hcaW.lsaWKIdx != nil && ls.pooledKeys != nil && ratio == compressRatio)
         if numBlocks > 0 {
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
             var cP = CompressParams(
                 startBlock: UInt32(startBlock),
                 numBlocks: UInt32(numBlocks),
-                compressRatio: UInt32(compressRatio),
+                compressRatio: UInt32(ratio),
                 headDim: UInt32(headDim),
                 nopeDim: UInt32(nopeDim),
                 ropeDim: UInt32(ropeDim),
@@ -83,11 +85,13 @@ extension QWHCAAttnOperator {
                                            pos0: Int,
                                            rows: Int,
                                            skipExitRotation: Bool = false,
+                                           physicalLayer: Int? = nil,
                                            stage: ((String) -> (any MTLComputeCommandEncoder)?)? = nil) {
         guard hcaLayer >= 0, hcaLayer < layers.count, rows > 0 else { return }
         var enc = enc
         func mark(_ name: String) { if let e = stage?(name) { enc = e } }
         let ls = layers[hcaLayer]
+        let ratio = compressRatio(forHcaLayer: hcaLayer, physicalLayer: physicalLayer)
 
         mark("hca.q_prep")
         var qP = QPrepParams(
@@ -109,8 +113,9 @@ extension QWHCAAttnOperator {
         enc.dispatchThreadgroups(MTLSize(width: (qHeads + 7) / 8, height: rows, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        let maxTotalComp = (pos0 + rows) / compressRatio
+        let maxTotalComp = (pos0 + rows) / ratio
         let useSparseLsa = lsaAllocated
+            && ratio == compressRatio
             && maxTotalComp > compBudget
             && hcaW.lsaWQIdx != nil
             && hcaW.lsaWKIdx != nil
@@ -130,7 +135,7 @@ extension QWHCAAttnOperator {
             qHeads: UInt32(qHeads),
             headDim: UInt32(headDim),
             qUpStride: UInt32(qUpStride),
-            compressRatio: UInt32(compressRatio),
+            compressRatio: UInt32(ratio),
             slidingWindow: UInt32(slidingWindow),
             ringMask: UInt32(ringCap - 1),
             compBudget: UInt32(compBudget),
@@ -138,7 +143,7 @@ extension QWHCAAttnOperator {
             useBlockList: useSparseLsa ? 1 : 0,
             hasSink: hcaW.attnSink != nil ? 1 : 0
         )
-        let minTotalComp = (pos0 + 1) / compressRatio
+        let minTotalComp = (pos0 + 1) / ratio
         let approxSlots = min(useSparseLsa ? compBudget : minTotalComp, minTotalComp)
             + min(pos0 + 1, slidingWindow)
         let useSplit = attnSplits > 1 && rows <= Self.splitMaxRows && approxSlots >= 64

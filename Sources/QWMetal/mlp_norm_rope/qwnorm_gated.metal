@@ -34,11 +34,12 @@ struct QWGatedSandwichParams {
 };
 
 // Flag bit layout shared across QWGatedNormParams and QWGatedSandwichParams:
-// bit 0: post/main weight is BF16   | bit 1: post/main gateUp is BF16 | bit 2: post/main gateDown is BF16
-// bit 3: post/main zeroCentered     | bit 4: applyFwht32 on output    | bit 5: emit MoE F32 bridge
-// bit 6: skipRot32 in MoE bridge    | bit 7: hasNextPreNorm
-// bit 8: pre weight is BF16         | bit 9: pre gateUp is BF16       | bit 10: pre gateDown is BF16
-// bit 11: pre zeroCentered
+// bit 0..3: post w/up/down BF16 & zeroCentered | bit 4..7: fwht32, emitMoE, skipRot32, hasNextPre
+// bit 8..11: pre w/up/down BF16 & zeroCentered | bit 12: inIsF32 (4096) | bit 13: resIsF32 (8192)
+
+METAL_FUNC float qw_gated_load_x(device const char* xBase, size_t idx, bool inIsF32) {
+    return inIsF32 ? ((device const float*)xBase)[idx] : float(((device const half*)xBase)[idx]);
+}
 
 METAL_FUNC float qw_gated_bf16_f32(float v) {
     if (!qw_is_finite_bits(v)) return v;
@@ -130,7 +131,7 @@ METAL_FUNC void qw_gated_emit_output(
 }
 
 METAL_FUNC void qw_gated_stage_h_and_g1(
-        device const half* xBase,
+        device const char* xBase,
         device const ushort* w,
         device const ushort* gateUp,
         uint row0,
@@ -141,6 +142,7 @@ METAL_FUNC void qw_gated_stage_h_and_g1(
         bool wBF16,
         bool upBF16,
         bool zeroCentered,
+        bool inIsF32,
         uint tid,
         uint sg,
         uint lane,
@@ -151,10 +153,10 @@ METAL_FUNC void qw_gated_stage_h_and_g1(
     const uint nSg = max(1u, tptg >> 5u);
     if (tid < 256u) {
         for (uint m = 0u; m < mRows; ++m) {
-            device const half* xRow = xBase + (size_t)(row0 + m) * hidden;
+            const size_t rowBase = (size_t)(row0 + m) * hidden;
             float sq = 0.0f;
             for (uint c = tid; c < hidden; c += 256u) {
-                const float xv = float(xRow[c]);
+                const float xv = qw_gated_load_x(xBase, rowBase + c, inIsF32);
                 sq += xv * xv;
             }
             sq = qwg_simd_reduce_down<32u>(sq);
@@ -169,12 +171,12 @@ METAL_FUNC void qw_gated_stage_h_and_g1(
         threadgroup const float* rs = sgRed + m * 8u;
         const float sumSq = ((rs[0] + rs[1]) + (rs[2] + rs[3])) + ((rs[4] + rs[5]) + (rs[6] + rs[7]));
         const float rstd = precise::divide(1.0f, precise::sqrt(precise::divide(sumSq, float(hidden)) + eps));
-        device const half* xRow = xBase + (size_t)(row0 + m) * hidden;
+        const size_t rowBase = (size_t)(row0 + m) * hidden;
         threadgroup ushort* hRow = shH + m * hidden;
         for (uint c = tid; c < hidden; c += tptg) {
             const float wv = qw_gated_load_w(w, c, wBF16);
             const float scale = zeroCentered ? (1.0f + wv) : wv;
-            const float hVal = (float(xRow[c]) * rstd) * scale;
+            const float hVal = (qw_gated_load_x(xBase, rowBase + c, inIsF32) * rstd) * scale;
             hRow[c] = qw_gated_f32_to_bf16_bits(hVal);
         }
     }
@@ -206,7 +208,7 @@ METAL_FUNC void qw_gated_stage_h_and_g1(
 
 // Standalone single-TG / multi-row cooperative GatedNorm (`rows >= 1`, `D <= 8192`).
 kernel void qwg_gated_rmsnorm_f16(
-        device const half*          x         [[buffer(0)]],
+        device const char*          x         [[buffer(0)]],
         device const ushort*        w         [[buffer(1)]],
         device const ushort*        gateUp    [[buffer(2)]],
         device const ushort*        gateDown  [[buffer(3)]],
@@ -236,10 +238,11 @@ kernel void qwg_gated_rmsnorm_f16(
     const bool applyFwht32 = (p.flags & 16u) != 0u;
     const bool emitMoE = (p.flags & 32u) != 0u;
     const bool skipRot32 = (p.flags & 64u) != 0u;
+    const bool inIsF32 = (p.flags & 4096u) != 0u;
 
     qw_gated_stage_h_and_g1(
         x, w, gateUp, row0, mRows, hidden, rank, p.eps,
-        wBF16, upBF16, zeroCentered, tid, sg, lane, tptg, shH, shG1, sgRed);
+        wBF16, upBF16, zeroCentered, inIsF32, tid, sg, lane, tptg, shH, shG1, sgRed);
 
     const uint nBlocks = (hidden + 31u) >> 5u;
     const bool vecDown16 = (rank == 16u) && (((size_t)gateDown & 15u) == 0u);
@@ -281,11 +284,11 @@ kernel void qwg_gated_rmsnorm_f16(
     }
 }
 
-// Fused sandwich residual: `x_new = half(float(residual) + GatedNorm_post(branchOut))` -> `residual`,
+// Fused sandwich residual: `x_new = residual + GatedNorm_post(branchOut)` (F16 or F32),
 // plus optional immediate `out = optional_fwht32(GatedNorm_pre(x_new))` + MoE `(xRot32, xPlain32)`.
 kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
-        device const half*              branchOut    [[buffer(0)]],
-        device half*                    residual     [[buffer(1)]],
+        device const char*              branchOut    [[buffer(0)]],
+        device char*                    residual     [[buffer(1)]],
         device const ushort*            postW        [[buffer(2)]],
         device const ushort*            postGateUp   [[buffer(3)]],
         device const ushort*            postGateDown [[buffer(4)]],
@@ -319,10 +322,12 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
     const bool emitMoE = (p.flags & 32u) != 0u;
     const bool skipRot32 = (p.flags & 64u) != 0u;
     const bool hasNextPre = (p.flags & 128u) != 0u;
+    const bool inIsF32 = (p.flags & 4096u) != 0u;
+    const bool resIsF32 = (p.flags & 8192u) != 0u;
 
     qw_gated_stage_h_and_g1(
         branchOut, postW, postGateUp, row0, mRows, hidden, postRank, p.postEps,
-        postWBF16, postUpBF16, postZeroCentered, tid, sg, lane, tptg, shH, shG1, sgRed);
+        postWBF16, postUpBF16, postZeroCentered, inIsF32, tid, sg, lane, tptg, shH, shG1, sgRed);
 
     const bool vecPostDown16 = (postRank == 16u) && (((size_t)postGateDown & 15u) == 0u);
     for (uint c = tid; c < hidden; c += tptg) {
@@ -333,7 +338,7 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
             pd1 = dp4[1];
         }
         for (uint m = 0u; m < mRows; ++m) {
-            device half* resRow = residual + (size_t)(row0 + m) * hidden;
+            const size_t resOff = (size_t)(row0 + m) * hidden + c;
             threadgroup const float* g1Row = shG1 + m * 32u;
             float dotD = 0.0f;
             if (vecPostDown16) {
@@ -347,10 +352,18 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
             const float g2 = qw_gated_bf16_f32(precise::divide(1.0f, 1.0f + precise::exp(-dotD)));
             const float hVal = as_type<float>(uint(shH[m * hidden + c]) << 16u);
             const float yPost = qw_gated_bf16_f32((hVal * p.postGatingWeight) * g2);
-            const half xNew = half(float(resRow[c]) + yPost);
-            resRow[c] = xNew;
-            if (hasNextPre) {
-                shH[m * hidden + c] = as_type<ushort>(xNew);
+            if (resIsF32) {
+                const float xNewF = ((device float*)residual)[resOff] + yPost;
+                ((device float*)residual)[resOff] = xNewF;
+                if (hasNextPre) {
+                    shH[m * hidden + c] = qw_gated_f32_to_bf16_bits(xNewF);
+                }
+            } else {
+                const half xNewH = half(float(((device half*)residual)[resOff]) + yPost);
+                ((device half*)residual)[resOff] = xNewH;
+                if (hasNextPre) {
+                    shH[m * hidden + c] = as_type<ushort>(xNewH);
+                }
             }
         }
     }
@@ -362,7 +375,9 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
             threadgroup const ushort* resBits = shH + m * hidden;
             float sq = 0.0f;
             for (uint c = tid; c < hidden; c += 256u) {
-                const float xf = float(as_type<half>(resBits[c]));
+                const float xf = resIsF32
+                    ? as_type<float>(uint(resBits[c]) << 16u)
+                    : float(as_type<half>(resBits[c]));
                 sq += xf * xf;
             }
             sq = qwg_simd_reduce_down<32u>(sq);
@@ -387,7 +402,10 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
         for (uint c = tid; c < hidden; c += tptg) {
             const float wv = qw_gated_load_w(preW, c, preWBF16);
             const float scale = preZeroCentered ? (1.0f + wv) : wv;
-            const float hVal = (float(as_type<half>(hRow[c])) * rstd) * scale;
+            const float xf = resIsF32
+                ? as_type<float>(uint(hRow[c]) << 16u)
+                : float(as_type<half>(hRow[c]));
+            const float hVal = (xf * rstd) * scale;
             hRow[c] = qw_gated_f32_to_bf16_bits(hVal);
         }
     }
@@ -458,7 +476,7 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
 
 // Fused Multi-TG Stage 1+2 (`hidden <= 4096`): `grid = (rank, rows, 1)`, `256` threads/TG.
 kernel void qwg_gated_stage_h_g1_f16(
-        device const half*          x         [[buffer(0)]],
+        device const char*          x         [[buffer(0)]],
         device const ushort*        w         [[buffer(1)]],
         device const ushort*        gateUp    [[buffer(2)]],
         device ushort*              hScratch  [[buffer(3)]],
@@ -476,10 +494,11 @@ kernel void qwg_gated_stage_h_g1_f16(
     const bool wBF16 = (p.flags & 1u) != 0u;
     const bool upBF16 = (p.flags & 2u) != 0u;
     const bool zeroCentered = (p.flags & 8u) != 0u;
-    device const half* xRow = x + (size_t)row * hidden;
+    const bool inIsF32 = (p.flags & 4096u) != 0u;
+    const size_t rowBase = (size_t)row * hidden;
     float sq = 0.0f;
     for (uint c = tid; c < hidden; c += 256u) {
-        const float xv = float(xRow[c]);
+        const float xv = qw_gated_load_x(x, rowBase + c, inIsF32);
         sq += xv * xv;
     }
     sq = qwg_simd_reduce_down<32u>(sq);
@@ -494,7 +513,7 @@ kernel void qwg_gated_stage_h_g1_f16(
     for (uint c = tid; c < hidden; c += 256u) {
         const float wv = qw_gated_load_w(w, c, wBF16);
         const float scale = zeroCentered ? (1.0f + wv) : wv;
-        const ushort hb = qw_gated_f32_to_bf16_bits((float(xRow[c]) * rstd) * scale);
+        const ushort hb = qw_gated_f32_to_bf16_bits((qw_gated_load_x(x, rowBase + c, inIsF32) * rstd) * scale);
         if (r == 0u) hRow[c] = hb;
         shProd[c] = qw_gated_load_w(gateUp, upRowOff + c, upBF16) * as_type<float>(uint(hb) << 16u);
     }
@@ -514,7 +533,7 @@ kernel void qwg_gated_stage_h_g1_f16(
 
 // Multi-TG Stage 1 (`rows <= 16`): exact 256-thread 8-SIMDgroup RMSNorm -> BF16 `hScratch[rows, hidden]`.
 kernel void qwg_gated_stage_h_f16(
-        device const half*          x         [[buffer(0)]],
+        device const char*          x         [[buffer(0)]],
         device const ushort*        w         [[buffer(1)]],
         device ushort*              hScratch  [[buffer(2)]],
         constant QWGatedNormParams& p         [[buffer(3)]],
@@ -527,10 +546,11 @@ kernel void qwg_gated_stage_h_f16(
     const uint hidden = p.hidden;
     const bool wBF16 = (p.flags & 1u) != 0u;
     const bool zeroCentered = (p.flags & 8u) != 0u;
-    device const half* xRow = x + (size_t)row * hidden;
+    const bool inIsF32 = (p.flags & 4096u) != 0u;
+    const size_t rowBase = (size_t)row * hidden;
     float sq = 0.0f;
     for (uint c = tid; c < hidden; c += 256u) {
-        const float xv = float(xRow[c]);
+        const float xv = qw_gated_load_x(x, rowBase + c, inIsF32);
         sq += xv * xv;
     }
     sq = qwg_simd_reduce_down<32u>(sq);
@@ -543,7 +563,7 @@ kernel void qwg_gated_stage_h_f16(
     for (uint c = tid; c < hidden; c += 256u) {
         const float wv = qw_gated_load_w(w, c, wBF16);
         const float scale = zeroCentered ? (1.0f + wv) : wv;
-        hRow[c] = qw_gated_f32_to_bf16_bits((float(xRow[c]) * rstd) * scale);
+        hRow[c] = qw_gated_f32_to_bf16_bits((qw_gated_load_x(x, rowBase + c, inIsF32) * rstd) * scale);
     }
 }
 
@@ -648,7 +668,7 @@ kernel void qwg_gated_apply_down_f16(
         device const ushort*        hScratch  [[buffer(0)]],
         device const float*         g1Scratch [[buffer(1)]],
         device const ushort*        gateDown  [[buffer(2)]],
-        device half*                outOrRes  [[buffer(3)]],
+        device char*                outOrRes  [[buffer(3)]],
         constant QWGatedNormParams& p         [[buffer(4)]],
         device float*               xRot32    [[buffer(5)]],
         device float*               xPlain32  [[buffer(6)]],
@@ -666,6 +686,7 @@ kernel void qwg_gated_apply_down_f16(
     const bool emitMoE = (p.flags & 32u) != 0u;
     const bool skipRot32 = (p.flags & 64u) != 0u;
     const bool addResidual = (p.flags & 128u) != 0u;
+    const bool resIsF32 = (p.flags & 8192u) != 0u;
     const bool vecDown16 = (rank == 16u) && (((size_t)gateDown & 15u) == 0u);
     uint4 d0 = uint4(0u), d1 = uint4(0u);
     if (vecDown16 && col < hidden) {
@@ -724,16 +745,20 @@ kernel void qwg_gated_apply_down_f16(
         if (addResidual) {
             if (col < hidden) {
                 const size_t off = (size_t)rowIdx * hidden + col;
-                outOrRes[off] = half(float(outOrRes[off]) + yUnrot);
+                if (resIsF32) {
+                    ((device float*)outOrRes)[off] = ((device float*)outOrRes)[off] + yUnrot;
+                } else {
+                    ((device half*)outOrRes)[off] = half(float(((device half*)outOrRes)[off]) + yUnrot);
+                }
             }
         } else if (applyFwht32) {
             qw_gated_emit_output(
                 yUnrot, rowIdx, col, hidden, lane, true,
-                emitMoE, skipRot32, outOrRes, xRot32, xPlain32);
+                emitMoE, skipRot32, (device half*)outOrRes, xRot32, xPlain32);
         } else if (col < hidden) {
             qw_gated_emit_output(
                 yUnrot, rowIdx, col, hidden, lane, false,
-                emitMoE, skipRot32, outOrRes, xRot32, xPlain32);
+                emitMoE, skipRot32, (device half*)outOrRes, xRot32, xPlain32);
         }
     }
 }

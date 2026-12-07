@@ -3,7 +3,7 @@
 > Normative specification for pack containers (`QWQuant`, `QWLoad`), `PlaneLayout`, `QWPOSIX`, and runtime residency flags.
 
 ## 1. Supported Weight Containers & Codebook Isolation
-- **Containers:** `HQ*` (group-quantized Hadamard), `AQ*` (additive vector quantization), `SHVQ{1,15,2,3,4}_G{32,64,128,256}` (Signed Hadamard e-means Vector Quantization, including 1.5-bit `SHVQ15` sub-2-bit with 0-ULP CPU/Metal parity via `QWSHVQBlock`), `VQ*` (e.g., `VQ2` PLE tables), and `QNGRAM` / HyperPLE streams (`FNNgramMLXRows`, `FNNgramShards`, `FNNgramBinRows`).
+- **Containers:** `HQ*` (group-quantized Hadamard), `AQ*` (additive vector quantization), `SHVQ{1,15,2,3,4}_G{32,64,128,256}` (Signed Hadamard e-means Vector Quantization, including 1.5-bit `SHVQ15` sub-2-bit with 0-ULP CPU/Metal parity via `QWSHVQBlock`), `VQ*` (e.g., `VQ2` PLE tables), `QNGRAM` / HyperPLE streams (`FNNgramMLXRows`, `FNNgramShards`, `FNNgramBinRows`, `QWHFPLENgramRows`), and raw/block-FP streaming containers (`BF16`, `F16`, `FP8_E4M3` `[128,128]`, `MXFP4_G32`, `MXFP8_G32`, `NVFP4_G16`, and `mlx8_dir` `AQ8_G64` via `QWStreamingCheckpointSource`).
 - **Basis marker verification (`QWHal`):** Every compiled `.metallib` carries an explicit basis marker (`qwg_basis_marker` for `.rotated`, `qwg_basis_marker_standard` for `.standard`). `QWHal.init` throws `QWHalError.metallibBasisMismatch` if pack weight basis and metallib basis disagree.
 
 ## 2. `PlaneLayout` Mixed-Plane Byte Resolution
@@ -16,7 +16,7 @@ Mixed raw BF16/FP16 and quantized weight tensors (including `DFlash` / `DSpine` 
 
 ## 3. Zero-Copy Buffer Lifetimes & Checked POSIX I/O
 - **Zero-copy retention (`PlaneIO.mapZeroCopyRange` & `DispatchData`):** Both `MTLBuffer(bytesNoCopy:)` and `DispatchData` mappings retain the backing `QWQuant.Pack` via `nonisolated(unsafe)` lifetime extension across deallocation (`withExtendedLifetime(...) {}`) without `@Sendable` capture warnings, preventing premature `munmap` under async consumers.
-- **Checked `pread` loops (`Sources/Foundation/QWCore/QWPOSIX.swift`):** Direct `Darwin.pread` reads across `QWDispatchIO`, `FNNgramMLXRows`, `FNNgramShards`, and `FNNgramBinRows` route through `QWPOSIX.preadUpTo` and `QWPOSIX.preadExact`:
+- **Checked `pread` loops (`Sources/Foundation/QWCore/QWPOSIX.swift`):** Direct `Darwin.pread` reads across `QWDispatchIO`, `QWCoalescedShardReader` (`F_NOCACHE` `4`-lane host ring, bounded `32`-fd LRU, zero `mmap`), `FNNgramMLXRows`, `FNNgramShards`, `FNNgramBinRows`, and `QWHFPLENgramRows` route through `QWPOSIX.preadUpTo` and `QWPOSIX.preadExact`:
   - Reject negative `fd`, `count`, or `offset` with `QWPOSIXError.invalidArgument`.
   - Check `offset + Int64(totalRead)` with `addingReportingOverflow`.
   - Retry `EINTR` and partial short reads until `count` or EOF; `preadExact` throws `QWPOSIXError.shortRead` on premature EOF.

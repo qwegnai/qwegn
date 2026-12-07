@@ -23,7 +23,9 @@ public struct QWModelGeometry: Sendable, Equatable {
             throw QWModelRootError.missingConfig(
                 root.directory.appendingPathComponent("config.json").path)
         }
-        return QWModelGeometry(descriptor: try QWModelDescriptor.decode(configJSON: Data(contentsOf: configURL)))
+        let decoded = try QWModelDescriptor.decode(configJSON: Data(contentsOf: configURL))
+        let desc = try decoded.withInkling2HFQuantConfig(in: configURL.deletingLastPathComponent())
+        return QWModelGeometry(descriptor: desc)
     }
 
     public var hidden: Int { descriptor.hidden }

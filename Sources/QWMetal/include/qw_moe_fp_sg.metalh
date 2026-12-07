@@ -27,6 +27,13 @@ struct QWGemmFPSgMoESwigluParams {
     float gateCap, upCap;
 };
 
+struct QWGFPSgMoETileMem {
+    struct {
+        half a[64 * QW_FPSG_LD];
+        half b[64 * QW_FPSG_LD];
+    } ab;
+};
+
 union QWGFPSgTileMem {
     struct {
         half a[64 * QW_FPSG_LD];
@@ -49,7 +56,7 @@ union QWGFPSgSwigluMem {
         half bGate[32 * QW_FPSG_LD];
         half bUp[32 * QW_FPSG_LD];
     } ab;
-    float c[2 * 64 * 32];
+    float c[2 * 32 * 32];
 };
 
 METAL_FUNC half qw_fp_to_h16(float v) {
@@ -91,10 +98,11 @@ METAL_FUNC void qwg_fpsg_stage_a(
     }
 }
 
-template <int BN, bool IS_MXFP8>
+// FP_KIND: 0 = NVFP4_G16, 1 = MXFP8_G32, 2 = MXFP4_G32, 3 = BF16.
+template <int BN, int FP_KIND>
 METAL_FUNC void qwg_fpsg_stage_b(
     threadgroup half* Bs, device const uint32_t* wExp, device const uchar* scExp,
-    threadgroup const QWGFPSgTgLut& tgLut, size_t rowBase, uint k0,
+    threadgroup const QWGFPSgTgLut* tgLut, size_t rowBase, uint k0, uint K,
     uint kGroups, uint wWordsPerRow, int tgp_bn, uint lid) {
     const uint wHalf = lid & 1u;
     const uint r0 = lid >> 1u;
@@ -104,28 +112,62 @@ METAL_FUNC void qwg_fpsg_stage_b(
         const int lr = int(r0) + pass * 64;
         if (lr >= BN) continue;
         threadgroup half* dst = Bs + lr * QW_FPSG_LD + cOff;
-        if (lr < tgp_bn) {
+        if (lr < tgp_bn && (k0 + cOff) < K) {
             const size_t absR = rowBase + size_t(lr);
-            device const uint32_t* wr = wExp + absR * size_t(wWordsPerRow);
-            device const uchar* sr = scExp + absR * size_t(kGroups);
-            if constexpr (IS_MXFP8) {
-                const uint g = k0 >> 5u;
-                const float sc = qwg_ue8m0_to_float(sr[g]);
-                const uint4 u4 = *(device const uint4*)(wr + g * 8u + wHalf * 4u);
-                #pragma unroll
-                for (uint wi = 0u; wi < 4u; ++wi) {
-                    const float4 fw = float4(qwg_fp8_e4m3_to_half4(u4[wi])) * sc;
-                    *(threadgroup half4*)(dst + wi * 4u) = half4(clamp(fw, -65504.0f, 65504.0f));
+            if constexpr (FP_KIND == 3) {
+                device const char* wp = (device const char*)(((device const bfloat*)wExp) + absR * size_t(K));
+                if (k0 + cOff + 16u <= K) {
+                    #pragma unroll
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        const float4 vf = qwg_fp_read4(wp, k0 + cOff + wi * 4u, 1u);
+                        *(threadgroup half4*)(dst + wi * 4u) = half4(clamp(vf, -65504.0f, 65504.0f));
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        half4 v = half4(0);
+                        for (uint i = 0u; i < 4u; ++i) {
+                            const uint col = k0 + cOff + wi * 4u + i;
+                            if (col < K) v[i] = qw_fp_to_h16(qwg_fp_read(wp, col, 1u));
+                        }
+                        *(threadgroup half4*)(dst + wi * 4u) = v;
+                    }
                 }
             } else {
-                const uint g = (k0 + cOff) >> 4u;
-                const half sc = kQWGFP8E4M3FN_H[sr[g]];
-                const uint2 w2 = *(device const uint2*)(wr + g * 2u);
-                const uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
-                *(threadgroup half4*)(dst + 0u) = half4(tgLut.fp4Pair[b0.x], tgLut.fp4Pair[b0.y]) * sc;
-                *(threadgroup half4*)(dst + 4u) = half4(tgLut.fp4Pair[b0.z], tgLut.fp4Pair[b0.w]) * sc;
-                *(threadgroup half4*)(dst + 8u) = half4(tgLut.fp4Pair[b1.x], tgLut.fp4Pair[b1.y]) * sc;
-                *(threadgroup half4*)(dst + 12u) = half4(tgLut.fp4Pair[b1.z], tgLut.fp4Pair[b1.w]) * sc;
+                device const uint32_t* wr = wExp + absR * size_t(wWordsPerRow);
+                device const uchar* sr = scExp + absR * size_t(kGroups);
+                if constexpr (FP_KIND == 1) {
+                    const uint g = k0 >> 5u;
+                    const float sc = qwg_ue8m0_to_float(sr[g]);
+                    const uint4 u4 = *(device const uint4*)(wr + g * 8u + wHalf * 4u);
+                    #pragma unroll
+                    for (uint wi = 0u; wi < 4u; ++wi) {
+                        const float4 fw = float4(qwg_fp8_e4m3_to_half4(u4[wi])) * sc;
+                        *(threadgroup half4*)(dst + wi * 4u) = half4(clamp(fw, -65504.0f, 65504.0f));
+                    }
+                } else if constexpr (FP_KIND == 2) {
+                    const uint g = k0 >> 5u;
+                    const float sc = qwg_ue8m0_to_float(sr[g]);
+                    const uint2 w2 = *(device const uint2*)(wr + g * 4u + wHalf * 2u);
+                    const uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
+                    const float4 f0 = float4(half4(tgLut->fp4Pair[b0.x], tgLut->fp4Pair[b0.y])) * sc;
+                    const float4 f1 = float4(half4(tgLut->fp4Pair[b0.z], tgLut->fp4Pair[b0.w])) * sc;
+                    const float4 f2 = float4(half4(tgLut->fp4Pair[b1.x], tgLut->fp4Pair[b1.y])) * sc;
+                    const float4 f3 = float4(half4(tgLut->fp4Pair[b1.z], tgLut->fp4Pair[b1.w])) * sc;
+                    *(threadgroup half4*)(dst + 0u) = half4(clamp(f0, -65504.0f, 65504.0f));
+                    *(threadgroup half4*)(dst + 4u) = half4(clamp(f1, -65504.0f, 65504.0f));
+                    *(threadgroup half4*)(dst + 8u) = half4(clamp(f2, -65504.0f, 65504.0f));
+                    *(threadgroup half4*)(dst + 12u) = half4(clamp(f3, -65504.0f, 65504.0f));
+                } else {
+                    const uint g = (k0 + cOff) >> 4u;
+                    const half sc = kQWGFP8E4M3FN_H[sr[g]];
+                    const uint2 w2 = *(device const uint2*)(wr + g * 2u);
+                    const uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
+                    *(threadgroup half4*)(dst + 0u) = half4(tgLut->fp4Pair[b0.x], tgLut->fp4Pair[b0.y]) * sc;
+                    *(threadgroup half4*)(dst + 4u) = half4(tgLut->fp4Pair[b0.z], tgLut->fp4Pair[b0.w]) * sc;
+                    *(threadgroup half4*)(dst + 8u) = half4(tgLut->fp4Pair[b1.x], tgLut->fp4Pair[b1.y]) * sc;
+                    *(threadgroup half4*)(dst + 12u) = half4(tgLut->fp4Pair[b1.z], tgLut->fp4Pair[b1.w]) * sc;
+                }
             }
         } else {
             #pragma unroll
@@ -230,12 +272,12 @@ METAL_FUNC void qwg_gemm_bf16_sg_body(
     }
 }
 
-template <bool IS_MXFP8, int BM, int WM, int WN>
+template <int FP_KIND, int BM, int WM, int WN>
 METAL_FUNC void qwg_moe_sg_fp_tile(
     device const uint32_t* wExp, device const uchar* scExp, float s2Gate, float s2Up,
     bool splitS2, device const char* xBase, device char* yBase, int rowCount, uint yCol,
     constant QWGemmFPSgMoEParams& p, device const int32_t* sortedTok,
-    threadgroup const QWGFPSgTgLut& tgLut, threadgroup QWGFPSgTileMem& tg,
+    threadgroup const QWGFPSgTgLut* tgLut, threadgroup QWGFPSgMoETileMem& tg,
     uint tidY, uint lid, uint simd_gid) {
     constexpr int BN = 64, SM = BM / WM, SN = BN / WN, TM = SM / 8, TN = SN / 8;
     const int y_row = int(tidY) * BM;
@@ -246,8 +288,9 @@ METAL_FUNC void qwg_moe_sg_fp_tile(
     const int tm = SM * int(simd_gid / WN), tn = SN * int(simd_gid % WN);
     const bool sgActive = (tm < actualM) && (tn < tgp_bn);
     const bool hasGather = (p.flags & 2u) != 0u;
-    const uint kGroups = IS_MXFP8 ? (p.k >> 5u) : (p.k >> 4u);
-    const uint wWordsPerRow = IS_MXFP8 ? (kGroups * 8u) : (kGroups * 2u);
+    const uint kGroups = (FP_KIND == 0) ? (p.k >> 4u) : ((FP_KIND == 3) ? 0u : (p.k >> 5u));
+    const uint wWordsPerRow = (FP_KIND == 0) ? (kGroups * 2u)
+        : ((FP_KIND == 1) ? (kGroups * 8u) : ((FP_KIND == 2) ? (kGroups * 4u) : 0u));
 
     simdgroup_float8x8 D[TM][TN];
     #pragma unroll
@@ -259,7 +302,7 @@ METAL_FUNC void qwg_moe_sg_fp_tile(
     for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
         if (hasGather) qwg_fpsg_stage_a<BM, true>(tg.ab.a, xBase, p.inDtype, y_row, rowCount, p.k, p.k, k0, sortedTok, lid);
         else qwg_fpsg_stage_a<BM, false>(tg.ab.a, xBase, p.inDtype, y_row, rowCount, p.k, p.k, k0, nullptr, lid);
-        qwg_fpsg_stage_b<BN, IS_MXFP8>(tg.ab.b, wExp, scExp, tgLut, size_t(yCol), k0, kGroups, wWordsPerRow, tgp_bn, lid);
+        qwg_fpsg_stage_b<BN, FP_KIND>(tg.ab.b, wExp, scExp, tgLut, size_t(yCol), k0, p.k, kGroups, wWordsPerRow, tgp_bn, lid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgActive) {
             #pragma unroll
@@ -276,54 +319,70 @@ METAL_FUNC void qwg_moe_sg_fp_tile(
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 32u < p.k) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (sgActive) {
+        const uint lane = lid & 31u;
+        const int rl = int(((lane >> 4) & 1u) * 4u + ((lane >> 2) & 1u) * 2u + ((lane >> 1) & 1u));
+        const int cl = int(((lane >> 3) & 1u) * 4u + (lane & 1u) * 2u);
+        const uint yStr = (p.yStride > 0u) ? p.yStride : p.n;
+        const uint halfN = p.n >> 1u;
         #pragma unroll
         for (int m = 0; m < TM; ++m) {
+            const int rr = tm + m * 8 + rl;
+            if (rr >= actualM) continue;
+            const size_t rowBaseY = size_t(y_row + rr) * size_t(yStr) + size_t(p.yColOff);
             #pragma unroll
-            for (int n = 0; n < TN; ++n) simdgroup_store(D[m][n], tg.c + (tm + m * 8) * BN + (tn + n * 8), BN, ulong2(0, 0), false);
+            for (int n = 0; n < TN; ++n) {
+                const int cc = tn + n * 8 + cl;
+                if (cc >= tgp_bn) continue;
+                const auto e = D[m][n].thread_elements();
+                const uint gc0 = yCol + uint(cc);
+                const float s2_0 = (splitS2 && gc0 >= halfN) ? s2Up : s2Gate;
+                qwg_fp_write(yBase, rowBaseY + size_t(gc0), float(e[0]) * s2_0, p.outDtype);
+                if (cc + 1 < tgp_bn) {
+                    const uint gc1 = gc0 + 1u;
+                    const float s2_1 = (splitS2 && gc1 >= halfN) ? s2Up : s2Gate;
+                    qwg_fp_write(yBase, rowBaseY + size_t(gc1), float(e[1]) * s2_1, p.outDtype);
+                }
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint yStr = (p.yStride > 0u) ? p.yStride : p.n;
-    const uint halfN = p.n >> 1u;
-    for (int idx = int(lid); idx < actualM * tgp_bn; idx += 128) {
-        const int rr = idx / tgp_bn, cc = idx % tgp_bn;
-        const uint gc = yCol + uint(cc);
-        const float s2 = (splitS2 && gc >= halfN) ? s2Up : s2Gate;
-        const size_t yIdx = size_t(y_row + rr) * size_t(yStr) + size_t(p.yColOff + gc);
-        qwg_fp_write(yBase, yIdx, tg.c[rr * BN + cc] * s2, p.outDtype);
     }
 }
 
-template <bool IS_MXFP8>
+template <int FP_KIND>
 METAL_FUNC void qwg_moe_sg_fp_dispatch(
     device const uint32_t* w, device const uchar* sc, device const float* s2,
     device const char* x, device char* y,
     device const int32_t* expertOff, device const int32_t* tileE,
     device const int32_t* tileR, device const int32_t* tileCount,
     constant QWGemmFPSgMoEParams& p, uint tileBlock,
-    device const int32_t* sortedTok, threadgroup QWGFPSgTgLut& tgLut,
-    threadgroup QWGFPSgTileMem& tg, uint3 tgPos, uint lid, uint simd_gid) {
+    device const int32_t* sortedTok, threadgroup QWGFPSgTgLut* tgLut,
+    threadgroup QWGFPSgMoETileMem& tg, uint3 tgPos, uint lid, uint simd_gid) {
     const uint t = tgPos.y + ((tileBlock >> 8) & 0x7FFFFFu);
     if (int(t) >= tileCount[0]) return;
     const uint e = uint(tileE[t]);
     if (e >= p.experts) return;
     const int rowBase = int(expertOff[e]), rowCount = int(expertOff[e + 1]) - rowBase;
     if (rowCount <= 0) return;
-    tgLut.load(lid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (FP_KIND == 0 || FP_KIND == 2) {
+        tgLut->load(lid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
-    const uint kGroups = IS_MXFP8 ? (p.k >> 5u) : (p.k >> 4u);
-    const uint wWordsPerRow = IS_MXFP8 ? (kGroups * 8u) : (kGroups * 2u);
+    const uint kGroups = (FP_KIND == 0) ? (p.k >> 4u) : ((FP_KIND == 3) ? 0u : (p.k >> 5u));
+    const uint wWordsPerRow = (FP_KIND == 0) ? (kGroups * 2u)
+        : ((FP_KIND == 1) ? (kGroups * 8u) : ((FP_KIND == 2) ? (kGroups * 4u) : 0u));
     const size_t expRows = size_t(e) * size_t(p.n);
-    device const uint32_t* wExp = w + expRows * wWordsPerRow;
-    device const uchar* scExp = sc + expRows * kGroups;
-    const bool useSplitS2 = !IS_MXFP8 && ((p.flags & 9u) == 9u);
-    const float s2Gate = (!IS_MXFP8 && (p.flags & 1u) != 0u) ? s2[e] : 1.0f;
+    device const uint32_t* wExp = (FP_KIND == 3)
+        ? (device const uint32_t*)(((device const bfloat*)w) + expRows * size_t(p.k))
+        : (w + expRows * wWordsPerRow);
+    device const uchar* scExp = (FP_KIND == 3) ? nullptr : (sc + expRows * kGroups);
+    const bool useSplitS2 = (FP_KIND == 0) && ((p.flags & 9u) == 9u);
+    const float s2Gate = ((FP_KIND == 0) && (p.flags & 1u) != 0u) ? s2[e] : 1.0f;
     const float s2Up = useSplitS2 ? s2[p.experts + e] : s2Gate;
     const bool hasGather = (p.flags & 2u) != 0u;
     const size_t inElemSz = (p.inDtype == 2u) ? 4u : 2u;
@@ -335,17 +394,17 @@ METAL_FUNC void qwg_moe_sg_fp_dispatch(
     int bm; uint tidY;
     qw_moe_decode_tile(tileR[t], rowCount, int(tileBlock & 0x3Fu), bm, tidY);
     const uint yCol = tgPos.x * 64u;
-    if (bm == 16) qwg_moe_sg_fp_tile<IS_MXFP8, 16, 1, 4>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else if (bm == 32) qwg_moe_sg_fp_tile<IS_MXFP8, 32, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else qwg_moe_sg_fp_tile<IS_MXFP8, 64, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    if (bm == 16) qwg_moe_sg_fp_tile<FP_KIND, 16, 1, 4>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else if (bm == 32) qwg_moe_sg_fp_tile<FP_KIND, 32, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else qwg_moe_sg_fp_tile<FP_KIND, 64, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
 }
 
-template <bool IS_MXFP8, int BM, int WM, int WN>
+template <int FP_KIND, int BM, int WM, int WN>
 METAL_FUNC void qwg_moe_sg_fp_swiglu_tile(
     device const uint32_t* wExp, device const uchar* scExp, float s2Gate, float s2Up,
     device const char* xBase, device char* yBase, int rowCount, uint yCol,
     constant QWGemmFPSgMoESwigluParams& p, device const int32_t* sortedTok,
-    threadgroup const QWGFPSgTgLut& tgLut, threadgroup QWGFPSgSwigluMem& tg,
+    threadgroup const QWGFPSgTgLut* tgLut, threadgroup QWGFPSgSwigluMem& tg,
     uint tidY, uint lid, uint simd_gid) {
     constexpr int BN_OUT = 32;
     constexpr int SM = BM / WM;
@@ -362,8 +421,9 @@ METAL_FUNC void qwg_moe_sg_fp_swiglu_tile(
     const int tm = SM * wm;
     const bool sgActive = (tm < actualM) && (sub < tgp_bn);
     const bool hasGather = (p.flags & 2u) != 0u;
-    const uint kGroups = IS_MXFP8 ? (p.k >> 5u) : (p.k >> 4u);
-    const uint wWordsPerRow = IS_MXFP8 ? (kGroups * 8u) : (kGroups * 2u);
+    const uint kGroups = (FP_KIND == 0) ? (p.k >> 4u) : ((FP_KIND == 3) ? 0u : (p.k >> 5u));
+    const uint wWordsPerRow = (FP_KIND == 0) ? (kGroups * 2u)
+        : ((FP_KIND == 1) ? (kGroups * 8u) : ((FP_KIND == 2) ? (kGroups * 4u) : 0u));
 
     simdgroup_float8x8 D[TM][TN];
     #pragma unroll
@@ -375,8 +435,8 @@ METAL_FUNC void qwg_moe_sg_fp_swiglu_tile(
     for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
         if (hasGather) qwg_fpsg_stage_a<BM, true>(tg.ab.a, xBase, p.inDtype, y_row, rowCount, p.k, p.k, k0, sortedTok, lid);
         else qwg_fpsg_stage_a<BM, false>(tg.ab.a, xBase, p.inDtype, y_row, rowCount, p.k, p.k, k0, nullptr, lid);
-        qwg_fpsg_stage_b<BN_OUT, IS_MXFP8>(tg.ab.bGate, wExp, scExp, tgLut, size_t(yCol), k0, kGroups, wWordsPerRow, tgp_bn, lid);
-        qwg_fpsg_stage_b<BN_OUT, IS_MXFP8>(tg.ab.bUp, wExp, scExp, tgLut, size_t(p.n + yCol), k0, kGroups, wWordsPerRow, tgp_bn, lid);
+        qwg_fpsg_stage_b<BN_OUT, FP_KIND>(tg.ab.bGate, wExp, scExp, tgLut, size_t(yCol), k0, p.k, kGroups, wWordsPerRow, tgp_bn, lid);
+        qwg_fpsg_stage_b<BN_OUT, FP_KIND>(tg.ab.bUp, wExp, scExp, tgLut, size_t(p.n + yCol), k0, p.k, kGroups, wWordsPerRow, tgp_bn, lid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgActive) {
             threadgroup const half* bPtr = (isUp != 0) ? tg.ab.bUp : tg.ab.bGate;
@@ -397,33 +457,61 @@ METAL_FUNC void qwg_moe_sg_fp_swiglu_tile(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (sgActive) {
-        threadgroup float* cDst = tg.c + (isUp * BM + tm) * BN_OUT + sub;
-        #pragma unroll
-        for (int m = 0; m < TM; ++m) {
+    if constexpr (BM <= 32) {
+        if (sgActive) {
+            threadgroup float* cDst = tg.c + (isUp * BM + tm) * BN_OUT + sub;
             #pragma unroll
-            for (int n = 0; n < TN; ++n) simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+            for (int m = 0; m < TM; ++m) {
+                #pragma unroll
+                for (int n = 0; n < TN; ++n) simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int idx = int(lid); idx < actualM * tgp_bn; idx += 128) {
-        const int rr = idx / tgp_bn, cc = idx % tgp_bn;
-        const float gf = tg.c[rr * BN_OUT + cc] * s2Gate;
-        const float uf = tg.c[(BM + rr) * BN_OUT + cc] * s2Up;
-        const float v = qwg_fp_softcap_swiglu(gf, uf, p.gateCap, p.upCap);
-        qwg_fp_write(yBase, size_t(y_row + rr) * size_t(p.n) + size_t(yCol + uint(cc)), v, p.outDtype);
+        for (int idx = int(lid); idx < actualM * tgp_bn; idx += 128) {
+            const int rr = idx / tgp_bn, cc = idx % tgp_bn;
+            const float gf = tg.c[rr * BN_OUT + cc] * s2Gate;
+            const float uf = tg.c[(BM + rr) * BN_OUT + cc] * s2Up;
+            const float v = qwg_fp_softcap_swiglu(gf, uf, p.gateCap, p.upCap);
+            qwg_fp_write(yBase, size_t(y_row + rr) * size_t(p.n) + size_t(yCol + uint(cc)), v, p.outDtype);
+        }
+    } else {
+        for (int phase = 0; phase < 2; ++phase) {
+            const int phaseRow0 = phase * 32;
+            const int phaseRows = min(32, max(0, actualM - phaseRow0));
+            if (phaseRows <= 0) break;
+            if (sgActive && wm == phase) {
+                threadgroup float* cDst = tg.c + isUp * 32 * BN_OUT + sub;
+                #pragma unroll
+                for (int m = 0; m < TM; ++m) {
+                    #pragma unroll
+                    for (int n = 0; n < TN; ++n) simdgroup_store(D[m][n], cDst + m * 8 * BN_OUT + n * 8, BN_OUT, ulong2(0, 0), false);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int idx = int(lid); idx < phaseRows * tgp_bn; idx += 128) {
+                const int rr = idx / tgp_bn, cc = idx % tgp_bn;
+                const float gf = tg.c[rr * BN_OUT + cc] * s2Gate;
+                const float uf = tg.c[(32 + rr) * BN_OUT + cc] * s2Up;
+                const float v = qwg_fp_softcap_swiglu(gf, uf, p.gateCap, p.upCap);
+                qwg_fp_write(yBase, size_t(y_row + phaseRow0 + rr) * size_t(p.n) + size_t(yCol + uint(cc)), v, p.outDtype);
+            }
+            if (phase == 0 && actualM > 32) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
     }
 }
 
-template <bool IS_MXFP8>
+template <int FP_KIND>
 METAL_FUNC void qwg_moe_sg_fp_swiglu_dispatch(
     device const uint32_t* w, device const uchar* sc, device const float* s2,
     device const char* x, device char* y,
     device const int32_t* expertOff, device const int32_t* tileE,
     device const int32_t* tileR, device const int32_t* tileCount,
     constant QWGemmFPSgMoESwigluParams& p, uint tileBlock,
-    device const int32_t* sortedTok, threadgroup QWGFPSgTgLut& tgLut,
+    device const int32_t* sortedTok, threadgroup QWGFPSgTgLut* tgLut,
     threadgroup QWGFPSgSwigluMem& tg, uint3 tgPos, uint lid, uint simd_gid) {
     const uint t = tgPos.y + ((tileBlock >> 8) & 0x7FFFFFu);
     if (int(t) >= tileCount[0]) return;
@@ -431,16 +519,21 @@ METAL_FUNC void qwg_moe_sg_fp_swiglu_dispatch(
     if (e >= p.experts) return;
     const int rowBase = int(expertOff[e]), rowCount = int(expertOff[e + 1]) - rowBase;
     if (rowCount <= 0) return;
-    tgLut.load(lid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (FP_KIND == 0 || FP_KIND == 2) {
+        tgLut->load(lid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
-    const uint kGroups = IS_MXFP8 ? (p.k >> 5u) : (p.k >> 4u);
-    const uint wWordsPerRow = IS_MXFP8 ? (kGroups * 8u) : (kGroups * 2u);
+    const uint kGroups = (FP_KIND == 0) ? (p.k >> 4u) : ((FP_KIND == 3) ? 0u : (p.k >> 5u));
+    const uint wWordsPerRow = (FP_KIND == 0) ? (kGroups * 2u)
+        : ((FP_KIND == 1) ? (kGroups * 8u) : ((FP_KIND == 2) ? (kGroups * 4u) : 0u));
     const size_t expRows = size_t(e) * size_t(p.wRows);
-    device const uint32_t* wExp = w + expRows * wWordsPerRow;
-    device const uchar* scExp = sc + expRows * kGroups;
-    const bool useSplitS2 = !IS_MXFP8 && ((p.flags & 9u) == 9u);
-    const float s2Gate = (!IS_MXFP8 && (p.flags & 1u) != 0u) ? s2[e] : 1.0f;
+    device const uint32_t* wExp = (FP_KIND == 3)
+        ? (device const uint32_t*)(((device const bfloat*)w) + expRows * size_t(p.k))
+        : (w + expRows * wWordsPerRow);
+    device const uchar* scExp = (FP_KIND == 3) ? nullptr : (sc + expRows * kGroups);
+    const bool useSplitS2 = (FP_KIND == 0) && ((p.flags & 9u) == 9u);
+    const float s2Gate = ((FP_KIND == 0) && (p.flags & 1u) != 0u) ? s2[e] : 1.0f;
     const float s2Up = useSplitS2 ? s2[p.experts + e] : s2Gate;
     const bool hasGather = (p.flags & 2u) != 0u;
     const size_t inElemSz = (p.inDtype == 2u) ? 4u : 2u;
@@ -451,7 +544,7 @@ METAL_FUNC void qwg_moe_sg_fp_swiglu_dispatch(
     int bm; uint tidY;
     qw_moe_decode_tile(tileR[t], rowCount, int(tileBlock & 0x3Fu), bm, tidY);
     const uint yCol = tgPos.x * 32u;
-    if (bm == 16) qwg_moe_sg_fp_swiglu_tile<IS_MXFP8, 16, 1, 4>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else if (bm == 32) qwg_moe_sg_fp_swiglu_tile<IS_MXFP8, 32, 2, 2>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else qwg_moe_sg_fp_swiglu_tile<IS_MXFP8, 64, 2, 2>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    if (bm == 16) qwg_moe_sg_fp_swiglu_tile<FP_KIND, 16, 1, 4>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else if (bm == 32) qwg_moe_sg_fp_swiglu_tile<FP_KIND, 32, 2, 2>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else qwg_moe_sg_fp_swiglu_tile<FP_KIND, 64, 2, 2>(wExp, scExp, s2Gate, s2Up, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
 }

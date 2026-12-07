@@ -252,6 +252,28 @@ extension QWSubAllocator {
         return .mxfp8(gateUp: gateUpBank, down: downBank)
     }
 
+    func buildBF16Experts(
+        sw: String,
+        experts: Int,
+        moeI: Int,
+        hidden: Int,
+        from st: QWSafeTensorsContainer
+    ) throws -> QWInkling2Weights.ExpertsW {
+        let expWBytes = moeI * hidden * 2
+        let guW = try interleaveExpertPair(
+            gateName: "\(sw)gate_proj.weight", upName: "\(sw)up_proj.weight",
+            experts: experts, bytesPerExpert: expWBytes, label: "\(sw)gate_up.weight", from: st
+        )
+        let dw = try copy("\(sw)down_proj.weight", from: st)
+        let gateUpBank = QWGemmFP.BF16MoEBank(
+            weights: guW.fpSlice, experts: experts, rowsPerExpert: 2 * moeI, k: hidden
+        )
+        let downBank = QWGemmFP.BF16MoEBank(
+            weights: dw.fpSlice, experts: experts, rowsPerExpert: hidden, k: moeI
+        )
+        return .bf16(gateUp: gateUpBank, down: downBank)
+    }
+
     func buildControllerWeights(
         cp: String,
         hidden: Int,

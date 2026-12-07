@@ -11,15 +11,18 @@
 using namespace metal;
 
 template <uint C>
-inline void qwg_mhc_enter_f16_impl(device const half* x,
+inline void qwg_mhc_enter_f16_impl(device const char* x,
                                    device float*      mhcStream,
-                                   uint               hidden,
+                                   uint               hiddenPacked,
                                    uint2              tg,
                                    uint               tid) {
+    const bool inIsF32 = (hiddenPacked & 0x80000000u) != 0u;
+    const uint hidden = hiddenPacked & 0x7FFFFFFFu;
     const uint h = tg.x * 256u + tid;
     const uint t = tg.y;
     if (h >= hidden) return;
-    const float v = float(x[(size_t)t * hidden + h]);
+    const size_t idx = (size_t)t * hidden + h;
+    const float v = inIsF32 ? ((device const float*)x)[idx] : float(((device const half*)x)[idx]);
     const size_t base = (size_t)t * (C * hidden);
     #pragma unroll
     for (uint c = 0u; c < C; ++c) {
@@ -27,7 +30,7 @@ inline void qwg_mhc_enter_f16_impl(device const half* x,
     }
 }
 
-kernel void qwg_mhc_enter_f16(device const half* x         [[buffer(0)]],
+kernel void qwg_mhc_enter_f16(device const char* x         [[buffer(0)]],
                               device float*      mhcStream [[buffer(1)]],
                               constant uint&     hidden    [[buffer(2)]],
                               uint2 tg  [[threadgroup_position_in_grid]],
@@ -45,13 +48,13 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
                                          device const float* routerW,
                                          device const float* routerB,
                                          device const half*  normGamma,
-                                         device half*        outNorm,
+                                         device char*        outNorm,
                                          device float*       mhcControls,
                                          uint                hidden,
                                          float               eps,
                                          float               preScale,
                                          uint                iterations,
-                                         device const half*  mergeBranchOut,
+                                         device const char*  mergeBranchOut,
                                          uint                tg,
                                          uint                sg,
                                          uint                lane,
@@ -66,12 +69,14 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
     const uint width = C * hidden;
     const uint width4 = width >> 2u;
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
-    const uint realIterations = iterations & 0x7FFFFFFFu;
+    const bool inIsF32 = (iterations & 0x40000000u) != 0u;
+    const bool outIsF32 = (iterations & 0x20000000u) != 0u;
+    const uint realIterations = iterations & 0x1FFFFFFFu;
 
     device float* sBase = mhcStream + (size_t)t * width;
 
     if (hasMerge) {
-        device const half* bo = mergeBranchOut + (size_t)t * hidden;
+        const size_t boOff = (size_t)t * hidden;
         device const float* prevCtrl = mhcControls + (size_t)t * NUM_CTRL;
         float post[C];
         float mix[C * C];
@@ -84,7 +89,9 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
             float v[C];
             #pragma unroll
             for (uint c = 0u; c < C; ++c) v[c] = sBase[(size_t)c * hidden + h];
-            const float b = float(bo[h]);
+            const float b = inIsF32
+                ? ((device const float*)mergeBranchOut)[boOff + h]
+                : float(((device const half*)mergeBranchOut)[boOff + h]);
             #pragma unroll
             for (uint i = 0u; i < C; ++i) {
                 float ns = post[i] * b;
@@ -162,21 +169,22 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    qwg_mhc_branch_norm<C>(sBase, normGamma, outNorm + (size_t)t * hidden, hidden, eps,
-                           sPre, tid, sg, lane, partSS);
+    device char* outRow = outNorm + (size_t)t * hidden * (outIsF32 ? 4u : 2u);
+    qwg_mhc_branch_norm<C>(sBase, normGamma, outRow, hidden, eps,
+                           sPre, tid, sg, lane, partSS, outIsF32);
 }
 
 kernel void qwg_mhc_router_norm_f16(device float*       mhcStream      [[buffer(0)]],
                                     device const float* routerW        [[buffer(1)]],
                                     device const float* routerB        [[buffer(2)]],
                                     device const half*  normGamma      [[buffer(3)]],
-                                    device half*        outNorm        [[buffer(4)]],
+                                    device char*        outNorm        [[buffer(4)]],
                                     device float*       mhcControls    [[buffer(5)]],
                                     constant uint&      hidden         [[buffer(6)]],
                                     constant float&     eps            [[buffer(7)]],
                                     constant float&     preScale       [[buffer(8)]],
                                     constant uint&      iterations     [[buffer(9)]],
-                                    device const half*  mergeBranchOut [[buffer(10)]],
+                                    device const char*  mergeBranchOut [[buffer(10)]],
                                     uint tg   [[threadgroup_position_in_grid]],
                                     uint sg   [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
@@ -206,7 +214,7 @@ template <uint C>
 inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
                                         device const float* routerW,
                                         device const float* mhcControls,
-                                        device const half*  mergeBranchOut,
+                                        device const char*  mergeBranchOut,
                                         device float*       partials,
                                         uint                hidden,
                                         uint                iterations,
@@ -228,6 +236,7 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
     const uint width = C * hidden;
     const uint h = p * QW_MHC_PART_THREADS + (tid % QW_MHC_PART_THREADS);
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
+    const bool inIsF32 = (iterations & 0x40000000u) != 0u;
     device float* sBase = mhcStream + (size_t)t * width;
 
     float v[C];
@@ -238,7 +247,10 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
         for (uint c = 0u; c < C; ++c) v[c] = sBase[(size_t)c * hidden + h];
         if (hasMerge) {
             device const float* prevCtrl = mhcControls + (size_t)t * NUM_CTRL;
-            const float b = float(mergeBranchOut[(size_t)t * hidden + h]);
+            const size_t boIdx = (size_t)t * hidden + h;
+            const float b = inIsF32
+                ? ((device const float*)mergeBranchOut)[boIdx]
+                : float(((device const half*)mergeBranchOut)[boIdx]);
             float nv[C];
             #pragma unroll
             for (uint i = 0u; i < C; ++i) {
@@ -305,7 +317,7 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
 kernel void qwg_mhc_router_partial_f32(device float*       mhcStream      [[buffer(0)]],
                                        device const float* routerW        [[buffer(1)]],
                                        device const float* mhcControls    [[buffer(2)]],
-                                       device const half*  mergeBranchOut [[buffer(3)]],
+                                       device const char*  mergeBranchOut [[buffer(3)]],
                                        device float*       partials       [[buffer(4)]],
                                        constant uint&      hidden         [[buffer(5)]],
                                        constant uint&      iterations     [[buffer(6)]],
@@ -327,7 +339,7 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
                                          device const float* partials,
                                          device const float* routerB,
                                          device const half*  normGamma,
-                                         device half*        outNorm,
+                                         device char*        outNorm,
                                          device float*       mhcControls,
                                          uint                hiddenPacked,
                                          float               eps,
@@ -347,6 +359,8 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
     constexpr uint NUM_OUT = NUM_ROWS + 1u + NUM_GRAM;
     const bool skipRot32 = EMIT_MOE && ((hiddenPacked & 0x80000000u) != 0u);
     const uint hidden = hiddenPacked & 0x7FFFFFFFu;
+    const bool outIsF32 = (iterations & 0x20000000u) != 0u;
+    const uint realIterations = iterations & 0x1FFFFFFFu;
     const uint tid = sg * 32u + lane;
     const uint slice = tg.x;
     const uint t = tg.y;
@@ -365,19 +379,19 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
     // Every slice threadgroup recomputes the (cheap) controls; only slice 0 stores them.
     if constexpr (C == 4u) {
         if (sg == 0u) {
-            qwg_mhc_controls4_simd(tots, width, eps, preScale, iterations & 0x7FFFFFFFu, routerB,
+            qwg_mhc_controls4_simd(tots, width, eps, preScale, realIterations, routerB,
                                    mhcControls + (size_t)t * NUM_CTRL, sPre, lane, writeCtrl);
         }
     } else if constexpr (C == 2u) {
         if (sg == 0u) {
-            qwg_mhc_controls2_simd(tots, width, eps, preScale, iterations & 0x7FFFFFFFu, routerB,
+            qwg_mhc_controls2_simd(tots, width, eps, preScale, realIterations, routerB,
                                    mhcControls + (size_t)t * NUM_CTRL, sPre, lane, writeCtrl);
         }
     } else if (tid == 0u) {
         float tot[NUM_ROWS];
         #pragma unroll
         for (uint r = 0u; r < NUM_ROWS; ++r) tot[r] = tots[1u + r];
-        qwg_mhc_controls<C>(tot, tots[0], width, eps, preScale, iterations & 0x7FFFFFFFu, routerB,
+        qwg_mhc_controls<C>(tot, tots[0], width, eps, preScale, realIterations, routerB,
                             mhcControls + (size_t)t * NUM_CTRL, sPre, writeCtrl);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -400,7 +414,7 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
     const float rstdBranch = rsqrt(max(ssBranch, 0.0f) / float(hidden) + eps);
 
     device const float* sBase = mhcStream + (size_t)t * width;
-    device half* dst = outNorm + (size_t)t * hidden;
+    const size_t dstRowOff = (size_t)t * hidden;
     const uint h = slice * QW_MHC_FIN_SLICE + tid;
     float bv = 0.0f;
     if (h < hidden) {
@@ -410,7 +424,10 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
     float v = bv * rstdBranch * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f));
     v = qwg_fwht32_lane_f32(v, lane);
     const half yH = half(v);
-    if (h < hidden) dst[h] = yH;
+    if (h < hidden) {
+        if (outIsF32) ((device float*)outNorm)[dstRowOff + h] = v;
+        else ((device half*)outNorm)[dstRowOff + h] = yH;
+    }
     if (EMIT_MOE) {
         ((threadgroup half*)shOutU4)[tid] = (h < hidden) ? yH : half(0.0h);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -444,7 +461,7 @@ kernel void qwg_mhc_router_finalize_f16(device const float* mhcStream   [[buffer
                                         device const float* partials    [[buffer(1)]],
                                         device const float* routerB     [[buffer(2)]],
                                         device const half*  normGamma   [[buffer(3)]],
-                                        device half*        outNorm     [[buffer(4)]],
+                                        device char*        outNorm     [[buffer(4)]],
                                         device float*       mhcControls [[buffer(5)]],
                                         constant uint&      hidden      [[buffer(6)]],
                                         constant float&     eps         [[buffer(7)]],
@@ -470,7 +487,7 @@ kernel void qwg_mhc_router_finalize_moe_f16(device const float* mhcStream   [[bu
                                             device const float* partials    [[buffer(1)]],
                                             device const float* routerB     [[buffer(2)]],
                                             device const half*  normGamma   [[buffer(3)]],
-                                            device half*        outNorm     [[buffer(4)]],
+                                            device char*        outNorm     [[buffer(4)]],
                                             device float*       mhcControls [[buffer(5)]],
                                             constant uint&      hidden      [[buffer(6)]],
                                             constant float&     eps         [[buffer(7)]],
@@ -497,11 +514,11 @@ kernel void qwg_mhc_router_finalize_moe_f16(device const float* mhcStream   [[bu
 
 template <uint C>
 inline void qwg_mhc_merge_f16_impl(device float*       mhcStream,
-                                   device const half*  branchOut,
+                                   device const char*  branchOut,
                                    device const float* mhcControls,
-                                   device half*        xOut,
+                                   device char*        xOut,
                                    device const half*  nextGamma,
-                                   device half*        nextNormOut,
+                                   device char*        nextNormOut,
                                    uint                hidden,
                                    float               eps,
                                    uint                flags,
@@ -515,7 +532,7 @@ inline void qwg_mhc_merge_f16_impl(device float*       mhcStream,
     const uint t = tg;
     const uint width = C * hidden;
     device float* sBase = mhcStream + (size_t)t * width;
-    device const half* bo = branchOut + (size_t)t * hidden;
+    const size_t rowOff = (size_t)t * hidden;
     device const float* ctrl = mhcControls + (size_t)t * NUM_CTRL;
 
     float post[C];
@@ -527,13 +544,18 @@ inline void qwg_mhc_merge_f16_impl(device float*       mhcStream,
 
     const bool isLeave = (flags & 1u) != 0u;
     const bool hasNextNorm = (flags & 2u) != 0u;
+    const bool inIsF32 = (flags & 4u) != 0u;
+    const bool outIsF32 = (flags & 8u) != 0u;
+    const bool nextNormIsF32 = (flags & 16u) != 0u;
 
     float ss = 0.0f;
     for (uint h = tid; h < hidden; h += 256u) {
         float v[C];
         #pragma unroll
         for (uint c = 0u; c < C; ++c) v[c] = sBase[(size_t)c * hidden + h];
-        const float b = float(bo[h]);
+        const float b = inIsF32
+            ? ((device const float*)branchOut)[rowOff + h]
+            : float(((device const half*)branchOut)[rowOff + h]);
         float sumS = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < C; ++i) {
@@ -546,10 +568,16 @@ inline void qwg_mhc_merge_f16_impl(device float*       mhcStream,
             sumS += ns;
         }
         if (isLeave) {
-            const half xh = half(INV_C * sumS);
-            xOut[(size_t)t * hidden + h] = xh;
-            const float xf = float(xh);
-            ss += xf * xf;
+            if (outIsF32) {
+                const float xf = INV_C * sumS;
+                ((device float*)xOut)[rowOff + h] = xf;
+                ss += xf * xf;
+            } else {
+                const half xh = half(INV_C * sumS);
+                ((device half*)xOut)[rowOff + h] = xh;
+                const float xf = float(xh);
+                ss += xf * xf;
+            }
         }
     }
 
@@ -560,24 +588,28 @@ inline void qwg_mhc_merge_f16_impl(device float*       mhcStream,
         float totSS = 0.0f;
         for (uint i = 0u; i < 8u; ++i) totSS += partSS[i];
         const float rstd = rsqrt(totSS / float(hidden) + eps);
-        device half* dst = nextNormOut + (size_t)t * hidden;
         const uint lim = (hidden + 255u) & ~255u;
         for (uint b0 = 0u; b0 < lim; b0 += 256u) {
             const uint h = b0 + tid;
-            const float xf = (h < hidden) ? float(xOut[(size_t)t * hidden + h]) : 0.0f;
+            const float xf = (h < hidden)
+                ? (outIsF32 ? ((device const float*)xOut)[rowOff + h] : float(((device const half*)xOut)[rowOff + h]))
+                : 0.0f;
             float v = (h < hidden) ? (xf * rstd * (1.0f + float(nextGamma[h]))) : 0.0f;
             v = qwg_fwht32_lane_f32(v, lane);
-            if (h < hidden) dst[h] = half(v);
+            if (h < hidden) {
+                if (nextNormIsF32) ((device float*)nextNormOut)[rowOff + h] = v;
+                else ((device half*)nextNormOut)[rowOff + h] = half(v);
+            }
         }
     }
 }
 
 kernel void qwg_mhc_merge_f16(device float*       mhcStream   [[buffer(0)]],
-                              device const half*  branchOut   [[buffer(1)]],
+                              device const char*  branchOut   [[buffer(1)]],
                               device const float* mhcControls [[buffer(2)]],
-                              device half*        xOut        [[buffer(3)]],
+                              device char*        xOut        [[buffer(3)]],
                               device const half*  nextGamma   [[buffer(4)]],
-                              device half*        nextNormOut [[buffer(5)]],
+                              device char*        nextNormOut [[buffer(5)]],
                               constant uint&      hidden      [[buffer(6)]],
                               constant float&     eps         [[buffer(7)]],
                               constant uint&      flags       [[buffer(8)]],

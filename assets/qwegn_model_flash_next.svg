@@ -41,7 +41,7 @@
   <g transform="translate(28, 24)">
     <rect x="0.0" y="0.0" width="266" height="28" rx="14.0" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#c084fc"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#e9d5ff" letter-spacing="0.25">QWEGN v0.42.0 · MODEL PROFILE</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#e9d5ff" letter-spacing="0.25">QWEGN v0.49.0 · MODEL PROFILE</text>
     <rect x="276.0" y="0.0" width="420" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
     <text x="486.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">3,035 TOK/S PREFILL · 3/3 NEEDLE (64K–1M)</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="27">Qwen3.8-Flash-Next (HQ8+HQ4 + VQ2 PLE)</text>
@@ -75,7 +75,7 @@
 <text x="100.5" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">DECODE &amp; LATENCY</text>
     <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">113.7</text>
     <text x="164.5" y="88" fill="#c084fc" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">111.8 Srv · 86.2 CLI · 63.7 @1M</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">111.8 Srv · 111.9 CLI · 63.7 @1M</text>
     <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">113 ms cold TTFT (1.5K prompt)</text>
     <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">144.1 tok/s 4-stream (+64.9%)</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
@@ -88,12 +88,12 @@
 <text x="93.5" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#fde68a" letter-spacing="0.2">SPECULATIVE MTP</text>
     <text x="18" y="90" fill="url(#amberGrad)" class="title mono" font-size="44">177.2</text>
     <text x="164.5" y="88" fill="#fbbf24" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">7.38 tok/step · DFlash 2 (DF2)</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">89.4 CLI DF2 · 86.2 CLI MTP-3</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">w/ resident 27.1 GiB VQ2 PLE</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">7.68 tok/step · DFlash 2 (DF2)</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">111.9 CLI DF2 · 146.2 Stream Pred</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">MoE-Cost Draft Policy (rho=0.55)</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">8-Slot Spec Ring</text>
-    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">+ Long-Context Backoff</text>
+    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">8-Slot Spec Ring · 0 Allocs</text>
+    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">100% SHA-256 Exact Parity</text>
   </g>
   <g transform="translate(28, 446)">
     <rect width="904" height="214" rx="16" fill="url(#cardGrad)" stroke="#322954" stroke-width="1.4"/>
@@ -113,7 +113,7 @@
     <text x="22" y="68" fill="#f8fafc" class="title" font-size="18">291/291 Conformance · 100% Cap &amp; Fid · 93.9% EvalPlus HE</text>
     <text x="22" y="98" fill="#34d399" class="mono" font-size="13.8">• API &amp; Agent: 291/291 (100%) Conf · 100% Cap &amp; Fid · 76/88 Agentic (86.4%) · 8/8 Promptfoo</text>
     <text x="22" y="122" fill="#34d399" class="mono" font-size="13.8">• Reasoning: 75/92 Core-92 (82% · 19/25 AIME25, 22/25 SuperGPQA) · 44/50 Hard-50 (88%)</text>
-    <text x="22" y="146" fill="#38bdf8" class="mono" font-size="13.8">• Code &amp; Evals: 93.9%/92.1%+ EvalPlus HE · 91.5%/77.8%+ MBPP · 83/100 Code-100 · 93.3% GSM8K</text>
+    <text x="22" y="146" fill="#38bdf8" class="mono" font-size="13.8">• Code &amp; Evals: 10/10 Code-10 · 93.9% EvalPlus HE · 91.5% MBPP · 83/100 Code-100</text>
     <text x="22" y="170" fill="#c084fc" class="mono" font-size="13.8">• VQ2 PLE &amp; HQ8+HQ4: 27.13 GiB PLE (-46.7% · GPU/NVMe) · 71.29 GiB QWP · 87.8% IFEval</text>
     <text x="22" y="194" fill="#fbbf24" class="mono" font-size="13.8">• Residency Toggles: -28.48 GiB saved (--no-load-vision --stream-ngrams) · 3/3 needle 1M</text>
   </g>
@@ -124,6 +124,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.42.0 · q4 KV + VQ2 PLE · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.49.0 · q4 KV + VQ2 PLE · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

@@ -51,7 +51,7 @@ extension QWGemm {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
-        for kind in containers where !kind.isIncumbentContainer {
+        for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
             let b = kind.bits
             let g = kind.groupSize
             let shvq = kind.isSHVQ
@@ -140,7 +140,10 @@ extension QWGemm {
         return specs
     }
 
-    public static func requiredFPQuantMoESpecs(halCaps: QWDeviceCaps) -> [QWHalPipelineSpec] {
+    public static func requiredFPQuantMoESpecs(
+        halCaps: QWDeviceCaps,
+        swigluClamps: [QWSwiGLUClampSpec] = []
+    ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
         for name in [
@@ -148,14 +151,23 @@ extension QWGemm {
             "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
             "qwg_moe_compact_nvfp4_down", "qwg_moe_compact_nvfp4_down_t1",
             "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
+            "qwg_hf_cast_f32_to_bf16", "qwg_hf_cast_f16_to_bf16",
         ] {
             specs.append(QWHalPipelineSpec(name: name))
         }
         if halCaps.supportsSimdgroupMMA {
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_nvfp4_g16" : "qwg_moe_sg_gemm_nvfp4_g16"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_nvfp4_g16_swiglu" : "qwg_moe_sg_gemm_nvfp4_g16_swiglu"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp8_g32" : "qwg_moe_sg_gemm_mxfp8_g32"))
-            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp8_g32_swiglu" : "qwg_moe_sg_gemm_mxfp8_g32_swiglu"))
+            let plainNames = useNAX
+                ? ["qwg_moe_nax_gemm_nvfp4_g16", "qwg_moe_nax_gemm_mxfp8_g32",
+                   "qwg_moe_nax_gemm_mxfp4_g32", "qwg_moe_nax_gemm_bf16"]
+                : ["qwg_moe_sg_gemm_nvfp4_g16", "qwg_moe_sg_gemm_mxfp8_g32",
+                   "qwg_moe_sg_gemm_mxfp4_g32", "qwg_moe_sg_gemm_bf16"]
+            let swigluNames = useNAX
+                ? ["qwg_moe_nax_gemm_nvfp4_g16_swiglu", "qwg_moe_nax_gemm_mxfp8_g32_swiglu",
+                   "qwg_moe_nax_gemm_mxfp4_g32_swiglu", "qwg_moe_nax_gemm_bf16_swiglu"]
+                : ["qwg_moe_sg_gemm_nvfp4_g16_swiglu", "qwg_moe_sg_gemm_mxfp8_g32_swiglu",
+                   "qwg_moe_sg_gemm_mxfp4_g32_swiglu", "qwg_moe_sg_gemm_bf16_swiglu"]
+            for name in plainNames { appendSpec(into: &specs, name, useNAX: useNAX) }
+            for name in swigluNames { appendSpec(into: &specs, name, useNAX: useNAX, clamps: swigluClamps) }
         }
         return specs
     }
@@ -253,7 +265,7 @@ extension QWGemm {
                 }
             }
             if hasFPQuant {
-                specs.append(contentsOf: requiredFPQuantMoESpecs(halCaps: halCaps))
+                specs.append(contentsOf: requiredFPQuantMoESpecs(halCaps: halCaps, swigluClamps: swigluClamps))
             }
             if hasIncumbentHQ4 {
                 appendSpec(into: &specs, "qwg_moe_compact_q4g_down_f32", useNAX: useNAX)

@@ -360,7 +360,7 @@ extension QWEngineDriver {
                                             headFormat: cfg.headFormat, geometry: geometry)
         if case .q4g(let hw) = headStorage {
             switch hw.containerKind {
-            case .incumbentHQ4G32:
+            case .incumbentHQ4G32, .bf16, .f16:
                 break
             case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
                 let isSHVQ = hw.containerKind.isSHVQ
@@ -445,7 +445,7 @@ extension QWEngineDriver {
             let useNAX = hal.caps.isMetal4TensorCapable
             guard hal.caps.supportsSimdgroupMMA else { return }
             switch w.containerKind {
-            case .incumbentHQ4G32:
+            case .incumbentHQ4G32, .bf16, .f16:
                 return
             case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
                 guard let name = QWGemmAQ.gemmKernelName(bits: bits, group: group,
@@ -522,6 +522,8 @@ extension QWEngineDriver {
                            seenGdnInProj.insert(name).inserted {
                             specs.append(QWHalPipelineSpec(name: name))
                         }
+                    case .bf16, .f16:
+                        break
                     }
                 }
             }
@@ -614,5 +616,67 @@ extension QWEngineDriver {
             mtpSharedAttentionPartials: mtpSharedAttentionPartials, mtpScratch: mtpScratch,
             mtpPromptEmbeddings: mtpPromptEmbeddings, mtpDraftEncoder: mtpDraftEncoder,
             echoDrafter: echoDrafter)
+    }
+
+    typealias SpecializedTrunk = (
+        executor: any QWTrunkExecutor, geometry: QWModelGeometry, plan: QWEnginePlan,
+        weightFormat: QWWeightFormat, declineReason: String?, hal: QWHal,
+        hasVisionWeights: Bool, layerKernels: [any QWLayerKernel], mtpDrafts: Int,
+        capacityPlan: QWCapacityPlan, capacityLogMessage: String,
+        prefillChunkSize: Int, lsaConfig: QWLSAConfig
+    )
+
+    static func makeSpecializedTrunk(
+        packPath: String, maxTokens: Int, kvMode: QWKVMode, resolvedRawKV: String,
+        cfg: StartupConfig, resolvedTuning: QWEngineTuning, osReserveGiB: Double?,
+        prefillChunkSize: Int, warmLimit: Int, sessions: Int, lsaConfig: QWLSAConfig,
+        ropeYarnFactor: Double?, mtpDrafts: Int, mtpBackend: QWMTPBackend?,
+        dflashDraftPackPath: String?, dflashSelectorTopK: Int?,
+        prefixCacheDirectory: URL?, prefixCacheSSDByteLimit: Int, mtpRelaxedMinProb: Double
+    ) throws -> SpecializedTrunk {
+        if cfg.isHyperStream {
+            let runtime = try autoreleasepool {
+                try QWHyperStreamRuntime(
+                    packPath: packPath, maxTokens: maxTokens, kvMode: resolvedRawKV,
+                    osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
+                    prefillChunkSize: prefillChunkSize,
+                    prefixCacheDirectory: prefixCacheDirectory,
+                    prefixCacheWarmByteLimit: warmLimit, prefixCacheSSDByteLimit: prefixCacheSSDByteLimit,
+                    maxConcurrentSessions: sessions, prefillScratchEviction: cfg.prefillScratchEviction,
+                    prewarmDoors: QWKernelInventory.flash, lsaConfig: lsaConfig,
+                    streamNgrams: resolvedTuning.streamNgrams, ropeYarnFactor: ropeYarnFactor,
+                    mtpBackend: mtpBackend?.rawValue, mtpDrafts: mtpDrafts,
+                    dflashDraftPackPath: dflashDraftPackPath ?? cfg.dflashDraftPackPath,
+                    dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
+                    mtpDraftStrategy: cfg.mtpDraftStrategy,
+                    mtpRelaxedMinProb: mtpRelaxedMinProb
+                )
+            }
+            let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
+            let choice = try weightFormatChoice(
+                for: root, quantization: runtime.descriptor.quantization,
+                geometry: runtime.geometry, mtpDrafts: 0, pack: runtime.pack)
+            return (runtime, runtime.geometry, runtime.plan, choice.format, choice.declineReason,
+                    runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, mtpDrafts,
+                    runtime.capacityPlan, runtime.capacityLogMessage, runtime.maxPrefillRows, lsaConfig)
+        }
+        let runtime = try autoreleasepool {
+            try QWInkling2Runtime(
+                packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
+                osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
+                prewarmDoors: QWKernelInventory.inkling2, prefixCacheWarmByteLimit: warmLimit,
+                maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts, mtpBackend: cfg.mtpBackend,
+                dflashDraftPackPath: cfg.dflashDraftPackPath, dflashSelectorTopK: cfg.dflashSelectorTopK,
+                prefillChunkSize: prefillChunkSize, lsaConfig: lsaConfig,
+                mtpRelaxedMargin: cfg.mtpBackend == .variational ? cfg.mtpRelaxedMargin : 0.0,
+                mtpRelaxedMinProb: mtpRelaxedMinProb, moeSpecBudget: resolvedTuning.moeSpecBudget
+            )
+        }
+        let inkDrafts = (runtime.dspark != nil || runtime.dflash != nil)
+            ? runtime.requestedMtpDrafts : max(0, min(15, mtpDrafts))
+        let inkLSA = runtime.lsaOperator?.config ?? lsaConfig.resolvingAdaptiveBudget(forMaxContext: runtime.capacity)
+        return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
+                runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, inkDrafts,
+                runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, inkLSA)
     }
 }

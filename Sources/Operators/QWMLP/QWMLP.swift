@@ -9,6 +9,9 @@ import QWGEMM
 /// `n` rows × `k` inner — layout-validated at init by QWWeightView rules.
 public struct QWMLPWeight: Sendable {
     public let view: QWWeightView
+    public init(view: QWWeightView) {
+        self.view = view
+    }
     public init?(blocks: QWTensorValue, n: Int, k: Int, bits: Int = 4, groupSize: Int = 32,
                  isRotated: Bool, isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false) {
         guard let v = QWWeightView(blocks: blocks, n: n, k: k, bits: bits,

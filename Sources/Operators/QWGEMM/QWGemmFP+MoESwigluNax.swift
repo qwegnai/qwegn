@@ -54,6 +54,7 @@ extension QWGemmFP {
         tileCount: QWTensorValue, tilePlan: QWGemm.MoETilePlan,
         intermediate: Int, inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
         gateCap: Float = 0, upCap: Float = 0,
+        swigluClamp: QWSwiGLUClampSpec? = nil,
         sortedTok: QWTensorValue? = nil
     ) throws {
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -86,7 +87,10 @@ extension QWGemmFP {
             wRows: UInt32(bank.rowsPerExpert),
             inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
             flags: flags, gateCap: gateCap, upCap: upCap)
-        enc.setComputePipelineState(try hal.pipeline(useNAX ? "qwg_moe_nax_gemm_nvfp4_g16_swiglu" : "qwg_moe_sg_gemm_nvfp4_g16_swiglu"))
+        let clamp = (gateCap > 0 || upCap > 0) ? nil : swigluClamp
+        enc.setComputePipelineState(try hal.pipeline(
+            useNAX ? "qwg_moe_nax_gemm_nvfp4_g16_swiglu" : "qwg_moe_sg_gemm_nvfp4_g16_swiglu",
+            swigluClamp: clamp))
         bank.weights.bind(enc, index: 0)
         bank.scales.bind(enc, index: 1)
         (bank.scales2 ?? bank.scales).bind(enc, index: 2)
@@ -109,6 +113,7 @@ extension QWGemmFP {
         tileCount: QWTensorValue, tilePlan: QWGemm.MoETilePlan,
         intermediate: Int, inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
         gateCap: Float = 0, upCap: Float = 0,
+        swigluClamp: QWSwiGLUClampSpec? = nil,
         sortedTok: QWTensorValue? = nil
     ) throws {
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -134,7 +139,10 @@ extension QWGemmFP {
             wRows: UInt32(bank.rowsPerExpert),
             inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
             flags: flags, gateCap: gateCap, upCap: upCap)
-        enc.setComputePipelineState(try hal.pipeline(useNAX ? "qwg_moe_nax_gemm_mxfp8_g32_swiglu" : "qwg_moe_sg_gemm_mxfp8_g32_swiglu"))
+        let clamp = (gateCap > 0 || upCap > 0) ? nil : swigluClamp
+        enc.setComputePipelineState(try hal.pipeline(
+            useNAX ? "qwg_moe_nax_gemm_mxfp8_g32_swiglu" : "qwg_moe_sg_gemm_mxfp8_g32_swiglu",
+            swigluClamp: clamp))
         bank.weights.bind(enc, index: 0)
         bank.scales.bind(enc, index: 1)
         x.bind(enc, index: 2)

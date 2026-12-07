@@ -24,11 +24,12 @@ public final class FNNgramBinRows: FNNgramRows, @unchecked Sendable {
     private let mappedBytes: Int
 
     public init(url: URL, mapped: Bool = false) throws {
-        let opened = open(url.path, O_RDONLY)
+        let opened = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
         guard opened >= 0 else {
             throw NSError(domain: "FNNgramBinRows", code: Int(errno),
                           userInfo: [NSLocalizedDescriptionKey: "Failed to open ngram.bin at \(url.path)"])
         }
+        _ = Darwin.fcntl(opened, F_NOCACHE, 1)
         var header = [UInt8](repeating: 0, count: QWNgramFormat.headerBytes)
         let got = header.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
             guard let base = raw.baseAddress else { return -1 }

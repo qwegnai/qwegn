@@ -58,7 +58,12 @@ public final class QWSafeTensorsWriter {
     private var fd: Int32
     private var finished: Bool = false
 
-    public init(url: URL, tensors: [TensorSpec], metadata: [String: String] = [:]) throws {
+    public init(
+        url: URL,
+        tensors: [TensorSpec],
+        metadata: [String: String] = [:],
+        noCache: Bool = false
+    ) throws {
         self.finalURL = url.standardizedFileURL
         let dirURL = self.finalURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
@@ -135,6 +140,9 @@ public final class QWSafeTensorsWriter {
         )
         guard opened >= 0 else {
             throw WriterError.posixFailed(op: "open", path: tmp.path, errno: errno)
+        }
+        if noCache {
+            _ = Darwin.fcntl(opened, F_NOCACHE, 1)
         }
 
         self.tempURL = tmp

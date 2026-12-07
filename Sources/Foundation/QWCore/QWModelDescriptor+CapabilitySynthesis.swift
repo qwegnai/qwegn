@@ -218,12 +218,13 @@ extension QWModelDescriptor {
                 guard let orig, orig > 0 else {
                     throw DescriptorError.invariant("rope_scaling 'yarn' missing original_max_position_embeddings")
                 }
+                let resolvedMscale = c.mscale ?? ((c.mscaleAllDim ?? 0.0) > 0.0 ? 1.0 : c.defaultMscale)
                 let yarn = YarnRopeConfig(
                     factor: factor,
                     originalMaxPositionEmbeddings: orig,
                     betaFast: c.betaFast ?? 32.0,
                     betaSlow: c.betaSlow ?? 1.0,
-                    mscale: c.mscale ?? c.defaultMscale,
+                    mscale: resolvedMscale,
                     mscaleAllDim: c.mscaleAllDim ?? 0.0
                 )
                 return (.yarn(yarn), yarn)

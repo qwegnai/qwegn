@@ -251,4 +251,47 @@ final class QWAllocTests: XCTestCase {
         XCTAssertNil(QWWeightView(blocks: big, n: 4, k: 128, bits: 4, groupSize: 32,
                                   isRotated: false, isSHVQ: true))
     }
+
+    func testBF16AndF16WeightViewSubviewAndFPExpertBanks() throws {
+        let a = Self.arena(16)
+        let sub: QWSubArena = a.weightsRegion()
+        let slab = try sub.allocate(QWTensorShape([1024], .bf16))
+
+        let bf = try XCTUnwrap(QWWeightView(blocks: slab, n: 8, k: 37, containerKind: .bf16))
+        XCTAssertEqual(bf.bits, 16)
+        XCTAssertEqual(bf.groupSize, 1)
+        XCTAssertFalse(bf.isRotated)
+        XCTAssertFalse(bf.isIncumbentContainer)
+        XCTAssertFalse(bf.isSHVQ)
+        XCTAssertEqual(bf.rowBytes, 74)
+        XCTAssertEqual(bf.requiredBytes, 592)
+        XCTAssertEqual(bf.formatName, "BF16")
+
+        let bfSub = try XCTUnwrap(bf.subview(blocks: slab.slice(byteOffset: 2 * 74, count: 4 * 37, dtype: .bf16), n: 4, k: 37))
+        XCTAssertEqual(bfSub.containerKind, .bf16)
+        XCTAssertEqual(bfSub.n, 4)
+        XCTAssertEqual(bfSub.k, 37)
+        XCTAssertNil(bf.subview(blocks: slab.slice(byteOffset: 0, count: 10, dtype: .bf16), n: 4, k: 37))
+
+        let f16 = try XCTUnwrap(QWWeightView(blocks: slab, n: 4, k: 64, containerKind: .f16))
+        XCTAssertEqual(f16.bits, 16)
+        XCTAssertEqual(f16.groupSize, 1)
+        XCTAssertFalse(f16.isRotated)
+        XCTAssertEqual(f16.rowBytes, 128)
+        XCTAssertEqual(f16.formatName, "F16")
+        let f16Sub = try XCTUnwrap(f16.subview(blocks: slab.slice(byteOffset: 128, count: 2 * 64, dtype: .f16), n: 2, k: 64))
+        XCTAssertEqual(f16Sub.containerKind, .f16)
+
+        let slice = QWFPBufferSlice(slab)
+        let mx4 = QWMoEExpertBank.mxfp4(QWMXFP4Bank(weights: slice, scales: slice, experts: 4, rowsPerExpert: 16, k: 64))
+        let bfMoE = QWMoEExpertBank.bf16(QWBF16MoEBank(weights: slab, experts: 4, rowsPerExpert: 16, k: 64))
+        let wvBank = QWMoEExpertBank.weightView(bf)
+        XCTAssertEqual(mx4.k, 64)
+        XCTAssertTrue(mx4.isFPContainer)
+        XCTAssertNil(mx4.weightView)
+        XCTAssertEqual(bfMoE.k, 64)
+        XCTAssertTrue(bfMoE.isFPContainer)
+        XCTAssertFalse(wvBank.isFPContainer)
+        XCTAssertEqual(wvBank.weightView, bf)
+    }
 }

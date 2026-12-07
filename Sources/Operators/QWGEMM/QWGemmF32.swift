@@ -199,6 +199,19 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4 kernel for \(bits)-bit group \(group)")
             }
             name = aqName
+        case .bf16:
+            guard epi == 0, scale == 1,
+                  let inDt = QWFPElemDtype(qwdType: x.shape.dtype),
+                  let outDt = QWFPElemDtype(qwdType: y.shape.dtype) else {
+                throw QWGemmError.badWeights("encodeHQ4F32V4 does not support \(weight.formatName) with epi=\(epi)")
+            }
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                                    x: QWFPBufferSlice(x), y: QWFPBufferSlice(y),
+                                    m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        case .f16:
+            throw QWGemmError.badWeights("no f32 v4 kernel for \(weight.formatName)")
         }
         // The v4 body runs 16-lane halves (32 rows per threadgroup) when K / 32 is an odd multiple of 16.
         let halves = (weight.k / 32) % 32 == 16
@@ -233,6 +246,8 @@ extension QWGemm {
                     throw QWGemmError.badWeights("no affine-quantised f32 v4_am2 kernel for \(bits)-bit group \(group)")
                 }
                 name = aqName
+            case .bf16, .f16:
+                throw QWGemmError.badWeights("no f32 v4_am2 kernel for \(weight.formatName)")
             }
             enc.setComputePipelineState(try hal.pipeline(name))
             enc.bindTensors(weight.blocks, x, keysHi, keysLo, startIndex: 0)
@@ -253,6 +268,8 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4_am kernel for \(bits)-bit group \(group)")
             }
             name = aqName
+        case .bf16, .f16:
+            throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
         }
         let logitSkipBit = writeLogits ? 0 : 0x10000
         if rows > 4 {
@@ -333,6 +350,15 @@ extension QWGemm {
     public static func encodeHQ4F32BM(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                       x: QWTensorValue, y: QWTensorValue, rows: Int,
                                       epi: UInt32 = 0, scale: Float = 1) throws {
+        if weight.containerKind == .bf16 && epi == 0 && scale == 1 {
+            let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f32
+            let outDt = QWFPElemDtype(qwdType: y.shape.dtype) ?? .f32
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                                    x: QWFPBufferSlice(x), y: QWFPBufferSlice(y),
+                                    m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        }
         let smallRows = rows == 32 || (rows > 32 && rows < 64 && weight.k / 2 >= weight.n)
         let smallEligible = smallRows && epi <= 3 && hal.caps.supportsSimdgroupMMA
         let bm32Name: String? = switch weight.containerKind {
@@ -387,6 +413,15 @@ extension QWGemm {
     /// Dense HQ4/AQ/SHVQ GEMM on the NAX/MPP units with single-pass f16 activations: y32[rows, N] = x16 . W^T.
     public static func encodeNaxF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                     x16: QWTensorValue, y16: QWTensorValue, y32: QWTensorValue, rows: Int) throws {
+        if weight.containerKind == .bf16 {
+            let inDt = QWFPElemDtype(qwdType: x16.shape.dtype) ?? .f16
+            let outDt = QWFPElemDtype(qwdType: y32.shape.dtype) ?? .f32
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                                    x: QWFPBufferSlice(x16), y: QWFPBufferSlice(y32),
+                                    m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        }
         precondition(weight.k % 64 == 0, "dense NAX needs K multiple of 64")
         // BM64 measures faster than BM128 at every M for both containers (M5 Max: 60-64 vs 26-56 TFLOPS).
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -406,6 +441,16 @@ extension QWGemm {
                 }
                 name = aqName
             }
+        case .bf16:
+            let inDt = QWFPElemDtype(qwdType: x16.shape.dtype) ?? .f16
+            let outDt = QWFPElemDtype(qwdType: y32.shape.dtype) ?? .f32
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                                    x: QWFPBufferSlice(x16), y: QWFPBufferSlice(y32),
+                                    m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        case .f16:
+            throw QWGemmError.badWeights("no nax f32 kernel for \(weight.formatName)")
         }
         enc.setComputePipelineState(try hal.pipeline(name))
         enc.bindTensors(weight.blocks, x16, y16, y32, startIndex: 0)
@@ -490,6 +535,16 @@ extension QWGemm {
                                           rows: Int, epi: UInt32 = 0, scale: Float = 1,
                                           x16Precast: QWTensorValue? = nil,
                                           minNaxRows: Int = 64) throws {
+        if weight.containerKind == .bf16 && epi == 0 && scale == 1 {
+            let src = x16Precast ?? x
+            let inDt = QWFPElemDtype(qwdType: src.shape.dtype) ?? .f32
+            let outDt = QWFPElemDtype(qwdType: y.shape.dtype) ?? .f32
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                                    x: QWFPBufferSlice(src), y: QWFPBufferSlice(y),
+                                    m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        }
         if hal.caps.supportsSimdgroupMMA && rows >= minNaxRows && epi == 0 && scale == 1 &&
            weight.k % 64 == 0 && weight.k <= maxTileWidth {
             let count = rows * weight.k

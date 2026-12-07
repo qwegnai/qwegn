@@ -49,6 +49,12 @@ public final class FNGPUGDNMixer: @unchecked Sendable {
         lastVerifyRows = 0
     }
 
+    public func resetParities() {
+        convParity = 0
+        stateParity = 0
+        clearDeferredReplay()
+    }
+
     init(qkv: QWWeightView, z: QWWeightView, qkvZ: QWWeightView?, out: QWWeightView, inProjBA: QWWeightView,
          conv: QWTensorValue, normWeight: QWTensorValue, aLog: QWTensorValue, dtBias: QWTensorValue,
          inProjB: QWTensorValue, inProjA: QWTensorValue, inProjBA32: QWTensorValue? = nil,
@@ -119,12 +125,16 @@ public struct FNGPUMoE: Sendable {
     public let latentD: QWWeightView?, latentU: QWWeightView?, latentLabels: QWTensorValue?
     public let experts: Int, topK: Int, intermediate: Int, sharedIntermediate: Int
     public let numLatentGroups: Int, latentDim: Int
+    public let fpGateUp: QWMoEExpertBank?, fpUp: QWMoEExpertBank?, fpDown: QWMoEExpertBank?
+    public let exactFP32Router: Bool
 
     public init(gateAndSharedBF16: QWTensorValue, gateUp: QWWeightView, down: QWWeightView,
                 sharedGateUp: QWWeightView, sharedDown: QWWeightView, sharedGateScalar: QWTensorValue,
                 latentD: QWWeightView? = nil, latentU: QWWeightView? = nil, latentLabels: QWTensorValue? = nil,
                 experts: Int, topK: Int, intermediate: Int, sharedIntermediate: Int,
-                numLatentGroups: Int = 0, latentDim: Int = 0) {
+                numLatentGroups: Int = 0, latentDim: Int = 0,
+                fpGateUp: QWMoEExpertBank? = nil, fpUp: QWMoEExpertBank? = nil, fpDown: QWMoEExpertBank? = nil,
+                exactFP32Router: Bool = false) {
         self.gateAndSharedBF16 = gateAndSharedBF16
         self.gateUp = gateUp; self.down = down
         self.sharedGateUp = sharedGateUp; self.sharedDown = sharedDown
@@ -133,6 +143,8 @@ public struct FNGPUMoE: Sendable {
         self.experts = experts; self.topK = topK
         self.intermediate = intermediate; self.sharedIntermediate = sharedIntermediate
         self.numLatentGroups = numLatentGroups; self.latentDim = latentDim
+        self.fpGateUp = fpGateUp; self.fpUp = fpUp; self.fpDown = fpDown
+        self.exactFP32Router = exactFP32Router
     }
 }
 

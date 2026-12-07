@@ -362,7 +362,8 @@ extension QWEngineDriver {
         asub: QWSubAllocator, gsub: QWSubAllocator,
         geometry: QWModelGeometry, maxPrefillChunk: Int,
         pOff: Int, pCarveBytes: Int,
-        useGroupedNAX: Bool = true
+        useGroupedNAX: Bool = true,
+        allocateF32Residuals: Bool = false
     ) throws -> (sc: Scratch, psc: PrefillScratch, gsOff: Int) {
         func tv(_ n: Int, _ dt: QWDType) throws -> QWTensorValue {
             try asub.allocate(QWTensorShape([max(1, n)], dt))
@@ -431,6 +432,8 @@ extension QWEngineDriver {
         let pscStartOff = asub.usedBytes
         let usesMLA = geometry.usesLatentOrCompressedAttention
         let pX = try tv(maxT * H, .f16)
+        let pX32: QWTensorValue? = allocateF32Residuals ? try tv(maxT * H, .f32) : nil
+        let pO32: QWTensorValue? = allocateF32Residuals ? try tv(maxT * H, .f32) : nil
         let pLn1 = try tv(maxT * H, .f16)
         let pLn2 = try tv(maxT * H, .f16)
         let pO16 = try tv(maxT * H, .f16)
@@ -502,7 +505,7 @@ extension QWEngineDriver {
         let pB = try attnTv(wyElems, .f32)
         let pFgb16 = geometry.gdnVectorDecay ? try attnTv(maxT * fgbC, .f16) : nil
 
-        let usesFusedSwiGLU = (I & 31) == 0 && useGroupedNAX
+        let usesFusedSwiGLU = !allocateF32Residuals && (I & 31) == 0 && useGroupedNAX
         let pGuRaw16 = try mlpTv(maxT * (usesFusedSwiGLU ? (2 * H) : max(2 * I, 2 * H)), .f16)
         let pGu16 = try mlpTv(maxT * I, .f16)
         let pMoe: MoEScratch? = geometry.numExperts > 0
@@ -523,7 +526,8 @@ extension QWEngineDriver {
             attV16: pAttV16, attQR16: pAttQR16, attKR16: pAttKR16,
             U: pU, W: pW, A: pA, B: pB,
             o16: pO16, guRaw16: pGuRaw16, gu16: pGu16, dn32: pDn32, dn16: pDn16,
-            moe: pMoe, mhcStream: pMhcStream, mhcControls: pMhcControls, fgb16: pFgb16
+            moe: pMoe, mhcStream: pMhcStream, mhcControls: pMhcControls, fgb16: pFgb16,
+            x32: pX32, o32: pO32
         )
         return (sc, psc, pscStartOff)
     }

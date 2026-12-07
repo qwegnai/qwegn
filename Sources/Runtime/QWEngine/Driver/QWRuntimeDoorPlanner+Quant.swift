@@ -51,7 +51,7 @@ extension QWRuntimeDoorPlanner {
                 switch kind {
                 case .nativeAffine(4, 32), .rotatedHQ(4, 32):
                     return true
-                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq:
+                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq, .bf16, .f16:
                     return false
                 }
             }

@@ -122,6 +122,37 @@ public final class FNGPUHead {
     ) throws {
         precondition(rows >= 1 && rows <= maxRows)
         let scale = Float(hc)
+        if mixerDown.containerKind == .bf16 || mixerUp.containerKind == .bf16 {
+            if let inj = inInject {
+                try QWGemm.encodeFnHCInjectNorm(enc, hal: hal, base: inj.base, src: inj.src, inj: inj.scale,
+                                                xOut: stream, weight: normWeight, xn: xn,
+                                                rows: rows, width: width, hidden: hidden, eps: eps)
+            } else {
+                try QWGemm.encodeFnHCNorm(enc, hal: hal, x: stream, weight: normWeight, xn: xn,
+                                          rows: rows, width: width, hidden: hidden, eps: eps)
+            }
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: mixerDown.blocks, n: mixerDown.n, k: mixerDown.k),
+                x: QWFPBufferSlice(xn), y: QWFPBufferSlice(low),
+                m: rows, inDtype: .f32, outDtype: .f32)
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemm.encodeFnHCLowEpilogue(enc, hal: hal, yLow: low, rows: rows,
+                                             lowrank: mixerDown.n, scale: scale, out16: nil)
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: mixerUp.blocks, n: mixerUp.n, k: mixerUp.k),
+                x: QWFPBufferSlice(low), y: QWFPBufferSlice(rotW),
+                m: rows, inDtype: .f32, outDtype: .f32)
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemm.encodeFnHCMixRot(enc, hal: hal, gate: rotW, xn: xn, mixed: mixed, rotMixed: rotM,
+                                        rows: rows, hidden: hidden, hc: hc,
+                                        applySigmoid: true, skipRot32: false)
+            enc.memoryBarrier(scope: .buffers)
+            return
+        }
         let fusedDown = (selectRowFrom == nil && rows <= 8)
             ? try QWGemm.encodeFnHCNormDownInjectDecode(
                 enc, hal: hal, downWeight: mixerDown,

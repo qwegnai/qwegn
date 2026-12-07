@@ -330,7 +330,8 @@ extension QWEngineDriver {
                     let proposed = try proposeDFlashOrPLDRound(
                         session: session, dflashDrafter: dflashDrafter, dSlot: dSlot,
                         pending: pending, count: count, owner: owner, draftCompleted: draftCompleted)
-                    drafts = proposed.drafts; proposals = proposed.proposals; draftedPairs = proposed.draftedPairs
+                    drafts = proposed.drafts; proposals = proposed.proposals
+                    draftProposals = proposed.draftProposals; draftedPairs = proposed.draftedPairs
                 } else if let echoDrafter {
                     guard let views else {
                         try? drainPendingCommitIfNeeded()
@@ -684,11 +685,19 @@ extension QWEngineDriver {
         }
         if dflashDrafter != nil {
             if !mtpStageProfiling && !usedPLDThisRound {
-                let roundMs = session.dflashRoundStartNs.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
-                session.dflashPolicy.observeRound(
-                    draftCount: drafts.count, accepted: decision.acceptedDrafts, roundMs: roundMs,
-                    isGreedy: !stochastic, hasExplicitSeed: session.stochastic?.config.hasExplicitSeed ?? false)
+                if !session.moeDraftProbs.isEmpty {
+                    session.moeCostPolicy?.observe(
+                        draftProbs: session.moeDraftProbs,
+                        verifiedDrafts: drafts.count,
+                        accepted: decision.acceptedDrafts)
+                } else {
+                    let roundMs = session.dflashRoundStartNs.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
+                    session.dflashPolicy.observeRound(
+                        draftCount: drafts.count, accepted: decision.acceptedDrafts, roundMs: roundMs,
+                        isGreedy: !stochastic, hasExplicitSeed: session.stochastic?.config.hasExplicitSeed ?? false)
+                }
             }
+            session.moeDraftProbs.removeAll(keepingCapacity: true)
             session.dflashRoundStartNs = nil
         }
         if stochastic, (activeConstraint?.constraint.isUnconstrainedNow ?? true) {

@@ -716,73 +716,59 @@ public final class QWEngineDriver: @unchecked Sendable {
         admission.syncCommitFailure(for: session, cb: cb)
     }
 
+    struct StreamingHostBox {
+        let geometry: QWModelGeometry
+        let weightFormat: QWWeightFormat
+        let hal: QWHal
+        let ropeRows: Int
+        let plan: QWEnginePlan
+        let layerKernels: [any QWLayerKernel]
+        let kvMode: QWKVMode
+        let capacityPlan: QWCapacityPlan
+        let prefillChunkSize: Int
+        let standardState: QWDriverStandardState
+        let gdnSlot: GdnSlot
+    }
+
+    init(streamingBox box: StreamingHostBox) {
+        self.geometry = box.geometry
+        self.weightFormat = box.weightFormat
+        self.weightFormatDeclineReason = nil
+        self.hal = box.hal
+        self.hasVisionWeights = false
+        self.ropeRows = box.ropeRows
+        self.standardState = box.standardState
+        self.layerKernels = box.layerKernels
+        self.mtpAdaptiveDepth = false
+        self.mtpAdaptiveEntropyThreshold = 0
+        self.mtpRelaxedMargin = 0
+        self.mtpDraftStrategy = "hybrid"
+        self.mtpQuadraticSeeding = false
+        self.mtpVerifyHeadQ4 = false
+        self.mtpStageProfiling = false
+        self.mtpVerificationProfiling = false
+        self.mtpDrafts = 0
+        self.tuning = .default
+        self.kvMode = box.kvMode
+        self.rawKVMode = String(describing: box.kvMode)
+        self.capacityPlan = box.capacityPlan
+        self.capacityLogMessage = "layer-major streaming host"
+        self.mtpBackend = .standard
+        self.prefillScratchEviction = .auto
+        self.prefillChunkSize = box.prefillChunkSize
+        self.lsaConfig = QWLSAConfig(mode: .off)
+        self.plan = box.plan
+        self.admission.totalSlots = 1
+        self.admission.freeSlots = [box.gdnSlot]
+        self._trunkExecutor = nil
+        self._trunkExecutor = QWStandardTrunkExecutor(driver: self)
+    }
+
     deinit {
         guard let std = standardState else { return }
         std.coldWriteController.closeAndDrain()
         if std.cacheDiskManager?.config.wipeOnStart == true {
             std.cacheDiskManager?.purgeAll()
         }
-    }
-
-    private typealias SpecializedTrunk = (
-        executor: any QWTrunkExecutor, geometry: QWModelGeometry, plan: QWEnginePlan,
-        weightFormat: QWWeightFormat, declineReason: String?, hal: QWHal,
-        hasVisionWeights: Bool, layerKernels: [any QWLayerKernel], mtpDrafts: Int,
-        capacityPlan: QWCapacityPlan, capacityLogMessage: String,
-        prefillChunkSize: Int, lsaConfig: QWLSAConfig
-    )
-
-    private static func makeSpecializedTrunk(
-        packPath: String, maxTokens: Int, kvMode: QWKVMode, resolvedRawKV: String,
-        cfg: StartupConfig, resolvedTuning: QWEngineTuning, osReserveGiB: Double?,
-        prefillChunkSize: Int, warmLimit: Int, sessions: Int, lsaConfig: QWLSAConfig,
-        ropeYarnFactor: Double?, mtpDrafts: Int, mtpBackend: QWMTPBackend?,
-        dflashDraftPackPath: String?, dflashSelectorTopK: Int?,
-        prefixCacheDirectory: URL?, prefixCacheSSDByteLimit: Int, mtpRelaxedMinProb: Double
-    ) throws -> SpecializedTrunk {
-        if cfg.isHyperStream {
-            let runtime = try autoreleasepool {
-                try QWHyperStreamRuntime(
-                    packPath: packPath, maxTokens: maxTokens, kvMode: resolvedRawKV,
-                    osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
-                    prefillChunkSize: prefillChunkSize,
-                    prefixCacheDirectory: prefixCacheDirectory,
-                    prefixCacheWarmByteLimit: warmLimit, prefixCacheSSDByteLimit: prefixCacheSSDByteLimit,
-                    maxConcurrentSessions: sessions, prefillScratchEviction: cfg.prefillScratchEviction,
-                    prewarmDoors: QWKernelInventory.flash, lsaConfig: lsaConfig,
-                    streamNgrams: resolvedTuning.streamNgrams, ropeYarnFactor: ropeYarnFactor,
-                    mtpBackend: mtpBackend?.rawValue, mtpDrafts: mtpDrafts,
-                    dflashDraftPackPath: dflashDraftPackPath ?? cfg.dflashDraftPackPath,
-                    dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
-                    mtpDraftStrategy: cfg.mtpDraftStrategy,
-                    mtpRelaxedMinProb: mtpRelaxedMinProb
-                )
-            }
-            let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
-            let choice = try weightFormatChoice(
-                for: root, quantization: runtime.descriptor.quantization,
-                geometry: runtime.geometry, mtpDrafts: 0, pack: runtime.pack)
-            return (runtime, runtime.geometry, runtime.plan, choice.format, choice.declineReason,
-                    runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, mtpDrafts,
-                    runtime.capacityPlan, runtime.capacityLogMessage, runtime.maxPrefillRows, lsaConfig)
-        }
-        let runtime = try autoreleasepool {
-            try QWInkling2Runtime(
-                packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
-                osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
-                prewarmDoors: QWKernelInventory.inkling2, prefixCacheWarmByteLimit: warmLimit,
-                maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts, mtpBackend: cfg.mtpBackend,
-                dflashDraftPackPath: cfg.dflashDraftPackPath, dflashSelectorTopK: cfg.dflashSelectorTopK,
-                prefillChunkSize: prefillChunkSize, lsaConfig: lsaConfig,
-                mtpRelaxedMargin: cfg.mtpBackend == .variational ? cfg.mtpRelaxedMargin : 0.0,
-                mtpRelaxedMinProb: mtpRelaxedMinProb, moeSpecBudget: resolvedTuning.moeSpecBudget
-            )
-        }
-        let inkDrafts = (runtime.dspark != nil || runtime.dflash != nil)
-            ? runtime.requestedMtpDrafts : max(0, min(15, mtpDrafts))
-        let inkLSA = runtime.lsaOperator?.config ?? lsaConfig.resolvingAdaptiveBudget(forMaxContext: runtime.capacity)
-        return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
-                runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, inkDrafts,
-                runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, inkLSA)
     }
 }

@@ -85,6 +85,13 @@ extension QWNorm {
         return bits << bitShift
     }
 
+    private static func optimalRowTile(rows: Int, hidden D: Int) -> Int {
+        guard rows >= 64 else { return 1 }
+        // Keep TG SRAM (rowTile * D * 2 + 640 B static) <= 11,468 B (5 TGs/core on 56 KiB AGX).
+        let maxTile = max(1, (11_468 - 640) / max(1, D * 2))
+        return min(4, maxTile)
+    }
+
     private static func encodeMultiTGGatedPass(
         _ enc: any MTLComputeCommandEncoder,
         hal: QWHal,
@@ -108,6 +115,10 @@ extension QWNorm {
         let psoH = useFusedHG1 ? nil : try hal.pipeline("qwg_gated_stage_h_f16")
         let psoG1 = useFusedHG1 ? nil : try hal.pipeline("qwg_gated_stage_g1_f16")
         let psoDown = try hal.pipeline("qwg_gated_apply_down_f16")
+        let xIsF32 = (x.shape.dtype == .f32)
+        let outIsF32 = (outOrRes.shape.dtype == .f32)
+        let xElemBytes = xIsF32 ? 4 : 2
+        let outElemBytes = outIsF32 ? 4 : 2
 
         var r0 = 0
         while r0 < rows {
@@ -116,10 +127,12 @@ extension QWNorm {
             let useWideG1 = !useFusedHG1 && (D <= 4096) && (chunkRows <= 32)
             var chunkFlags = flags
             if useWideG1 { chunkFlags |= 512 }
+            if xIsF32 { chunkFlags |= 4096 }
+            if outIsF32 { chunkFlags |= 8192 }
             let xSlice = (r0 == 0 && chunkRows == rows)
-                ? x : x.slice(byteOffset: r0 * D * 2, count: chunkRows * D, dtype: .f16)
+                ? x : x.slice(byteOffset: r0 * D * xElemBytes, count: chunkRows * D, dtype: x.shape.dtype)
             let outSlice = (r0 == 0 && chunkRows == rows)
-                ? outOrRes : outOrRes.slice(byteOffset: r0 * D * 2, count: chunkRows * D, dtype: .f16)
+                ? outOrRes : outOrRes.slice(byteOffset: r0 * D * outElemBytes, count: chunkRows * D, dtype: outOrRes.shape.dtype)
             let rotSlice = xRot32.map {
                 (r0 == 0 && chunkRows == rows) ? $0 : $0.slice(byteOffset: r0 * D * 4, count: chunkRows * D, dtype: .f32)
             }
@@ -218,13 +231,14 @@ extension QWNorm {
             throw QWNormError.geometryTooWide("GatedNorm applyFwht32 requires hidden (\(D)) % 32 == 0")
         }
         let elems = x.shape.elementCount
-        guard x.shape.dtype == .f16, out.shape.dtype == .f16,
+        guard (x.shape.dtype == .f16 || x.shape.dtype == .f32), out.shape.dtype == .f16,
               elems > 0, elems % D == 0, out.shape.elementCount >= elems else {
-            throw QWNormError.badShape("GatedNorm x/out must be f16 multiples of hidden \(D)")
+            throw QWNormError.badShape("GatedNorm requires f16|f32 x and f16 out multiples of hidden \(D)")
         }
         let rows = elems / D
         var flags = try validateGatedWeights(weights, hidden: D, bitShift: 0)
         if applyFwht32 { flags |= 16 }
+        if x.shape.dtype == .f32 { flags |= 4096 }
         let emitMoE = (xPlain32 != nil || xRot32 != nil)
         if emitMoE {
             guard let plain = xPlain32, plain.shape.dtype == .f32, plain.shape.elementCount >= elems else {
@@ -249,7 +263,7 @@ extension QWNorm {
             return
         }
 
-        let rowTile = (rows >= 64 && D <= 3072) ? 4 : 1
+        let rowTile = optimalRowTile(rows: rows, hidden: D)
         let tgHBytes = ((max(256, rowTile * D * 2) + 15) & ~15)
         var params = GatedNormParams(
             rows: UInt32(rows),
@@ -306,12 +320,15 @@ extension QWNorm {
             throw QWNormError.geometryTooWide("GatedNorm sandwich hidden \(D) must be in 1...8192")
         }
         let elems = branchOut.shape.elementCount
-        guard branchOut.shape.dtype == .f16, residual.shape.dtype == .f16,
+        guard (branchOut.shape.dtype == .f16 || branchOut.shape.dtype == .f32),
+              (residual.shape.dtype == .f16 || residual.shape.dtype == .f32),
               elems > 0, elems % D == 0, residual.shape.elementCount >= elems else {
-            throw QWNormError.badShape("GatedNorm sandwich branchOut/residual must be f16 multiples of hidden \(D)")
+            throw QWNormError.badShape("GatedNorm sandwich branchOut/residual must be f16|f32 multiples of hidden \(D)")
         }
         let rows = elems / D
         var flags = try validateGatedWeights(postWeights, hidden: D, bitShift: 0)
+        if branchOut.shape.dtype == .f32 { flags |= 4096 }
+        if residual.shape.dtype == .f32 { flags |= 8192 }
         let preW: QWGatedNormWeights
         if let nextPre = nextPreWeights {
             if applyFwht32 && D % 32 != 0 {
@@ -362,7 +379,7 @@ extension QWNorm {
             return
         }
 
-        let rowTile = (rows >= 64 && D <= 3072) ? 4 : 1
+        let rowTile = optimalRowTile(rows: rows, hidden: D)
         let tgHBytes = ((max(256, rowTile * D * 2) + 15) & ~15)
         var params = GatedSandwichParams(
             rows: UInt32(rows),

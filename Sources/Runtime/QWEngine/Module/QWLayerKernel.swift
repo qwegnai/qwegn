@@ -160,12 +160,15 @@ public struct QWLayerPrefillContext {
     let tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)?
     /// Optional activation trace step index when `QW_TRACE_ACTIVATIONS=1`.
     let traceStep: Int?
+    /// True during layer-major streaming visits where only one layer is loaded at a time.
+    let isIsolatedLayerVisit: Bool
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
          session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
          rows: Int, mode: GDNPrefillMode,
          tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)? = nil,
-         traceStep: Int? = nil) {
+         traceStep: Int? = nil,
+         isIsolatedLayerVisit: Bool = false) {
         self.driver = driver
         self._enc = enc
         self.session = session
@@ -176,5 +179,6 @@ public struct QWLayerPrefillContext {
         self.mode = mode
         self.tapCapture = tapCapture
         self.traceStep = traceStep
+        self.isIsolatedLayerVisit = isIsolatedLayerVisit
     }
 }

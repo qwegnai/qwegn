@@ -218,6 +218,173 @@ final class QWInkling2Forward: @unchecked Sendable {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
+    func encodeEmbedChunk(
+        _ enc: any MTLComputeCommandEncoder,
+        t: Int,
+        tokIdsBuf: any MTLBuffer,
+        tokIdsOff: Int = 0,
+        outBuf: any MTLBuffer,
+        outOff: Int = 0,
+        embedTokens: Ink2Slice? = nil,
+        embedNorm: Ink2Slice? = nil
+    ) {
+        let d = session.descriptor
+        let embW = embedTokens ?? weights.embedTokens
+        let embN = embedNorm ?? weights.embedNorm
+        var ep = EmbedP(T: UInt32(t), H: UInt32(d.hidden), V: UInt32(d.vocab), eps: d.rmsEps)
+        enc.setComputePipelineState(pEmbed)
+        enc.setBuffer(tokIdsBuf, offset: tokIdsOff, index: 0)
+        enc.setBuffer(embW.buffer, offset: embW.offset, index: 1)
+        enc.setBuffer(embN.buffer, offset: embN.offset, index: 2)
+        enc.setBuffer(outBuf, offset: outOff, index: 3)
+        enc.setBytes(&ep, length: MemoryLayout<EmbedP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: t, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    func encodeVisitChunk(
+        visit: Int,
+        lIdx: Int,
+        lw: QWInkling2Weights.LayerWeights,
+        kv: Ink2VisitKV,
+        convSlotBase cBase: Int,
+        convSlab: any MTLBuffer,
+        t: Int,
+        posOffset: Int,
+        curXBuf: inout any MTLBuffer,
+        curXOff: inout Int,
+        blocksSlots: inout [Int],
+        preludeBlocksCount: inout Int,
+        lastBankStateCount: inout Int,
+        bankValid: inout Bool,
+        updateState: Bool,
+        useSlotLSA: Bool,
+        forceDenseAttention: Bool,
+        recordVerifyConv: Bool = false,
+        treePlan: Ink2TreeVerifyPlan? = nil,
+        captureTapBuf: (any MTLBuffer)? = nil,
+        tapSlot: Int? = nil,
+        profiler: QWInkling2Profiler? = nil,
+        cb: any MTLCommandBuffer,
+        moeSpecBudget: Int = 0,
+        beginEncoder: (Ink2Stage?) throws -> any MTLComputeCommandEncoder,
+        setEncoder: ((any MTLComputeCommandEncoder)?) -> Void
+    ) throws {
+        let d = session.descriptor
+        let ink = session.ink2
+        let H = d.hidden
+        let moeI = d.moeIntermediate ?? 1152
+        let nExp = d.numExperts ?? 128
+        let topK = d.expertsPerTok ?? 8
+        let eps = d.rmsEps
+        let xBytes = t * H * 2
+        let thStride = t * H
+
+        try encodeLoopCoreTransition(
+            visit: visit, lIdx: lIdx, t: t, H: H, thStride: thStride, eps: eps, ink: ink,
+            curXBuf: &curXBuf, curXOff: &curXOff, blocksSlots: &blocksSlots,
+            preludeBlocksCount: &preludeBlocksCount, lastBankStateCount: &lastBankStateCount,
+            bankValid: &bankValid, beginEncoder: beginEncoder
+        )
+
+        let useBank = bankValid && lIdx >= ink.loopCoreStart && lIdx < ink.loopCoreEnd
+        if let tapBuf = captureTapBuf, let tapSlot {
+            let tEnc = try beginEncoder(.loopResCtrlNorm)
+            encodeCopyBF16(tEnc, src: curXBuf, srcOff: curXOff,
+                           dst: tapBuf, dstOff: tapSlot * xBytes, count: thStride)
+        }
+        if useBank {
+            let bEnc = try beginEncoder(.loopResCtrlNorm)
+            encodeLoopBankAttend(
+                bEnc, lIdx: lIdx, t: t, H: H, thStride: thStride,
+                lastBankStateCount: lastBankStateCount, eps: eps, ink: ink
+            )
+        }
+
+        let enc = try beginEncoder(.loopResCtrlNorm)
+        let (kNormOff, vNormOff) = try encodePreAttnCtrlNorm(
+            enc, lIdx: lIdx, lw: lw, useBank: useBank, t: t, H: H, thStride: thStride,
+            eps: eps, ink: ink, blocksSlots: blocksSlots, curXBuf: curXBuf, curXOff: curXOff
+        )
+
+        let attnProjEnc = try beginEncoder(.denseAttnProj)
+        let proj = try encodeAttnProjections(
+            attnProjEnc, lw: lw, t: t, kNormOff: kNormOff, vNormOff: vNormOff
+        )
+
+        let updConv = updateState && !recordVerifyConv && treePlan == nil
+        let writeLSAKConv = !lw.isSliding && useSlotLSA && (lsaOperator.map {
+            !$0.isSelectionFollower(fullAttnLayer: globalVisitToAttnIndex[visit] ?? -1)
+        } ?? false)
+        try encodeKVSConvAndQKVR(
+            lw: lw, kv: kv, proj: proj, convSlotBase: cBase,
+            convSlab: convSlab,
+            kNormOff: kNormOff, vNormOff: vNormOff,
+            t: t, posOffset: posOffset,
+            updateState: updConv, recordVerifyConv: recordVerifyConv,
+            writeKConv: writeLSAKConv, treePlan: treePlan,
+            beginEncoder: beginEncoder
+        )
+
+        let faEnc = try beginEncoder(.flashAttn)
+        try encodeAttentionBlock(
+            faEnc, visit: visit, lw: lw, kv: kv, proj: proj, t: t, posOffset: posOffset,
+            useLSA: useSlotLSA, forceDenseAttention: forceDenseAttention, treePlan: treePlan
+        )
+
+        let oEnc = try beginEncoder(.denseAttnProj)
+        try encodeLinear(oEnc, weight: lw.oProjW, xBuf: session.attnOutBuf, yBuf: session.oOutBuf, m: t)
+
+        let isBoundary = ink.isAttnResBlockBoundary(lIdx)
+        if isBoundary {
+            let nextSlot = blocksSlots.count
+            if !(curXBuf === session.blocksRingBuf && curXOff == nextSlot * xBytes) {
+                let bEnc = try beginEncoder(.loopResCtrlNorm)
+                encodeCopyBF16(bEnc, src: curXBuf, srcOff: curXOff,
+                               dst: session.blocksRingBuf, dstOff: nextSlot * xBytes, count: thStride)
+            }
+            blocksSlots.append(nextSlot)
+        }
+
+        let enc2 = try beginEncoder(.sconv)
+        encodeSConvStaticTap(
+            enc2, xBF16: session.oOutBuf, weight: lw.attnSConv, convSlot: cBase + 2,
+            convSlab: convSlab,
+            resBF16: curXBuf, resBF16Off: curXOff, resF32: session.dummyF,
+            outBF16: session.dummyB, outF32: session.resF32Buf,
+            t: t, c: H, resMode: isBoundary ? 1 : 2, denom: 5.0, updateState: updConv,
+            recordVerifyConv: recordVerifyConv, treePlan: treePlan
+        )
+
+        let resEnc = try beginEncoder(.loopResCtrlNorm)
+        try encodePostAttnCtrlNorm(
+            resEnc, lw: lw, useBank: useBank, t: t, H: H, thStride: thStride,
+            eps: eps, ink: ink, blocksSlots: blocksSlots
+        )
+
+        let postMoEEnc = try encodeMoEBlock(
+            lw: lw, t: t, H: H, nExp: nExp, topK: topK, moeI: moeI, ink: ink,
+            profiler: profiler, cb: cb, beginEncoder: beginEncoder, moeSpecBudget: moeSpecBudget
+        )
+        setEncoder(postMoEEnc)
+
+        let (nextBuf, nextOff) = nextXTarget(
+            nextVisit: visit + 1, blocksSlots: blocksSlots, ink: ink, xBytes: xBytes
+        )
+
+        let enc3 = try beginEncoder(.sconv)
+        encodeSConvStaticTap(
+            enc3, xBF16: session.moeOutBuf, weight: lw.mlpSConv, convSlot: cBase + 3,
+            convSlab: convSlab,
+            resBF16: session.dummyB, resF32: session.resF32Buf,
+            outBF16: nextBuf, outBF16Off: nextOff, outF32: session.dummyF,
+            t: t, c: H, resMode: 3, denom: 5.0, updateState: updConv,
+            recordVerifyConv: recordVerifyConv, treePlan: treePlan
+        )
+        curXBuf = nextBuf
+        curXOff = nextOff
+    }
+
     func forward(
         tokens: [Int],
         posOffset: Int,
@@ -251,9 +418,6 @@ final class QWInkling2Forward: @unchecked Sendable {
         let d = session.descriptor
         let ink = session.ink2
         let H = d.hidden
-        let moeI = d.moeIntermediate ?? 1152
-        let nExp = d.numExperts ?? 128
-        let topK = d.expertsPerTok ?? 8
         let eps = d.rmsEps
         let xBytes = t * H * 2
         let thStride = t * H
@@ -333,15 +497,7 @@ final class QWInkling2Forward: @unchecked Sendable {
         var (curXBuf, curXOff) = initialXTarget(ink: ink, xBytes: xBytes)
         do {
             let e0 = try encoder(.embed)
-            var ep = EmbedP(T: UInt32(t), H: UInt32(H), V: UInt32(d.vocab), eps: eps)
-            e0.setComputePipelineState(pEmbed)
-            e0.setBuffer(session.tokIdsBuf, offset: 0, index: 0)
-            e0.setBuffer(weights.embedTokens.buffer, offset: weights.embedTokens.offset, index: 1)
-            e0.setBuffer(weights.embedNorm.buffer, offset: weights.embedNorm.offset, index: 2)
-            e0.setBuffer(curXBuf, offset: curXOff, index: 3)
-            e0.setBytes(&ep, length: MemoryLayout<EmbedP>.stride, index: 4)
-            e0.dispatchThreadgroups(MTLSize(width: t, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            encodeEmbedChunk(e0, t: t, tokIdsBuf: session.tokIdsBuf, outBuf: curXBuf, outOff: curXOff)
             if !visRanges.isEmpty {
                 for vr in visRanges {
                     encodeCopyBF16(
@@ -380,112 +536,30 @@ final class QWInkling2Forward: @unchecked Sendable {
             }
             let lIdx = session.executionPlan[visit]
             let lw = weights.layers[lIdx]
-            let kv = activeSlot.visitKVs[visit]
-            let cBase = visit * 4
-
-            try encodeLoopCoreTransition(
-                visit: visit, lIdx: lIdx, t: t, H: H, thStride: thStride, eps: eps, ink: ink,
-                curXBuf: &curXBuf, curXOff: &curXOff, blocksSlots: &blocksSlots,
-                preludeBlocksCount: &preludeBlocksCount, lastBankStateCount: &lastBankStateCount,
-                bankValid: &bankValid, beginEncoder: encoder
-            )
-
-            let useBank = bankValid && lIdx >= ink.loopCoreStart && lIdx < ink.loopCoreEnd
-            if let tapBuf = captureTapBuf, let tapSlot = tapMap[visit] {
-                let tEnc = try encoder(.loopResCtrlNorm)
-                encodeCopyBF16(tEnc, src: curXBuf, srcOff: curXOff,
-                               dst: tapBuf, dstOff: tapSlot * xBytes, count: thStride)
-            }
-            if useBank {
-                let bEnc = try encoder(.loopResCtrlNorm)
-                encodeLoopBankAttend(
-                    bEnc, lIdx: lIdx, t: t, H: H, thStride: thStride,
-                    lastBankStateCount: lastBankStateCount, eps: eps, ink: ink
-                )
-            }
-
-            let enc = try encoder(.loopResCtrlNorm)
-            let (kNormOff, vNormOff) = try encodePreAttnCtrlNorm(
-                enc, lIdx: lIdx, lw: lw, useBank: useBank, t: t, H: H, thStride: thStride,
-                eps: eps, ink: ink, blocksSlots: blocksSlots, curXBuf: curXBuf, curXOff: curXOff
-            )
-
-            // Attention projections
-            let attnProjEnc = try encoder(.denseAttnProj)
-            let proj = try encodeAttnProjections(
-                attnProjEnc, lw: lw, t: t, kNormOff: kNormOff, vNormOff: vNormOff
-            )
-
-            let updConv = updateState && !recordVerifyConv && treePlan == nil
-            let writeLSAKConv = !lw.isSliding && useSlotLSA && (lsaOperator.map {
-                !$0.isSelectionFollower(fullAttnLayer: globalVisitToAttnIndex[visit] ?? -1)
-            } ?? false)
-            try encodeKVSConvAndQKVR(
-                lw: lw, kv: kv, proj: proj, convSlotBase: cBase,
-                convSlab: activeSlot.convStatesSlab,
-                kNormOff: kNormOff, vNormOff: vNormOff,
+            let kv = session.visitKV(for: visit, slot: activeSlot)
+            let cBase = session.convSlotBase(for: visit)
+            try encodeVisitChunk(
+                visit: visit, lIdx: lIdx, lw: lw, kv: kv,
+                convSlotBase: cBase, convSlab: activeSlot.convStatesSlab,
                 t: t, posOffset: posOffset,
-                updateState: updConv, recordVerifyConv: recordVerifyConv,
-                writeKConv: writeLSAKConv, treePlan: treePlan,
-                beginEncoder: encoder
+                curXBuf: &curXBuf, curXOff: &curXOff,
+                blocksSlots: &blocksSlots,
+                preludeBlocksCount: &preludeBlocksCount,
+                lastBankStateCount: &lastBankStateCount,
+                bankValid: &bankValid,
+                updateState: updateState,
+                useSlotLSA: useSlotLSA,
+                forceDenseAttention: forceDenseAttention,
+                recordVerifyConv: recordVerifyConv,
+                treePlan: treePlan,
+                captureTapBuf: captureTapBuf,
+                tapSlot: tapMap[visit],
+                profiler: profiler,
+                cb: cb,
+                moeSpecBudget: moeSpecBudget,
+                beginEncoder: encoder,
+                setEncoder: { encOpt = $0 }
             )
-
-            let faEnc = try encoder(.flashAttn)
-            try encodeAttentionBlock(
-                faEnc, visit: visit, lw: lw, kv: kv, proj: proj, t: t, posOffset: posOffset,
-                useLSA: useSlotLSA, forceDenseAttention: forceDenseAttention, treePlan: treePlan
-            )
-
-            let oEnc = try encoder(.denseAttnProj)
-            try encodeLinear(oEnc, weight: lw.oProjW, xBuf: session.attnOutBuf, yBuf: session.oOutBuf, m: t)
-
-            let isBoundary = ink.isAttnResBlockBoundary(lIdx)
-            if isBoundary {
-                let nextSlot = blocksSlots.count
-                if !(curXBuf === session.blocksRingBuf && curXOff == nextSlot * xBytes) {
-                    let bEnc = try encoder(.loopResCtrlNorm)
-                    encodeCopyBF16(bEnc, src: curXBuf, srcOff: curXOff,
-                                   dst: session.blocksRingBuf, dstOff: nextSlot * xBytes, count: thStride)
-                }
-                blocksSlots.append(nextSlot)
-            }
-
-            let enc2 = try encoder(.sconv)
-            encodeSConvStaticTap(
-                enc2, xBF16: session.oOutBuf, weight: lw.attnSConv, convSlot: cBase + 2,
-                convSlab: activeSlot.convStatesSlab,
-                resBF16: curXBuf, resBF16Off: curXOff, resF32: session.dummyF,
-                outBF16: session.dummyB, outF32: session.resF32Buf,
-                t: t, c: H, resMode: isBoundary ? 1 : 2, denom: 5.0, updateState: updConv,
-                recordVerifyConv: recordVerifyConv, treePlan: treePlan
-            )
-
-            let resEnc = try encoder(.loopResCtrlNorm)
-            try encodePostAttnCtrlNorm(
-                resEnc, lw: lw, useBank: useBank, t: t, H: H, thStride: thStride,
-                eps: eps, ink: ink, blocksSlots: blocksSlots
-            )
-
-            encOpt = try encodeMoEBlock(
-                lw: lw, t: t, H: H, nExp: nExp, topK: topK, moeI: moeI, ink: ink,
-                profiler: profiler, cb: cb, beginEncoder: encoder, moeSpecBudget: moeSpecBudget
-            )
-
-            let (nextBuf, nextOff) = nextXTarget(
-                nextVisit: visit + 1, blocksSlots: blocksSlots, ink: ink, xBytes: xBytes
-            )
-
-            let enc3 = try encoder(.sconv)
-            encodeSConvStaticTap(
-                enc3, xBF16: session.moeOutBuf, weight: lw.mlpSConv, convSlot: cBase + 3,
-                convSlab: activeSlot.convStatesSlab,
-                resBF16: session.dummyB, resF32: session.resF32Buf,
-                outBF16: nextBuf, outBF16Off: nextOff, outF32: session.dummyF,
-                t: t, c: H, resMode: 3, denom: 5.0, updateState: updConv,
-                recordVerifyConv: recordVerifyConv, treePlan: treePlan
-            )
-            curXBuf = nextBuf
-            curXOff = nextOff
             if let step = inkTraceStep, tracer.config.isActive(step: step, layer: visit) {
                 try flushCommandBufferSlice()
                 if let doneCB = pendingCBs.last {

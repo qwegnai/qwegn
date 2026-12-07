@@ -2,6 +2,7 @@
 #pragma once
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "qw_weight_basis.metalh"
 using namespace metal;
 
 struct QWGemmFPBF16Params {
@@ -214,8 +215,11 @@ inline float qwg_nvfp4_dot16_f32(uint2 w2, uchar scByte, thread const float4 (&x
     return qwg_nvfp4_dm16_f32(w2, xv) * kQWGFP8E4M3FN[scByte];
 }
 
-/// Generalized SwiGLU supporting standard (cap == 0) and tanh-softcapped (cap > 0) gates/ups.
+/// Generalized SwiGLU supporting SiTU / clamped SwiGLU (cap <= 0) and tanh-softcapped (cap > 0) gates/ups.
 inline float qwg_fp_softcap_swiglu(float gate, float up, float gateCap, float upCap) {
+    if (gateCap <= 0.0f && upCap <= 0.0f) {
+        return qwg_swiglu_mul(gate, up);
+    }
     const float sig = 1.0f / (1.0f + exp(-gate));
     const float g = (gateCap > 0.0f)
         ? (precise::tanh(clamp(gate / gateCap, -15.0f, 15.0f)) * gateCap * sig)

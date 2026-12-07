@@ -39,9 +39,9 @@ kernel void qwg_moe_sg_gemm_nvfp4_g16(
     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
     threadgroup QWGFPSgTgLut tgLut;
-    threadgroup QWGFPSgTileMem tgMem;
-    qwg_moe_sg_fp_dispatch<false>(w, sc, s2, x, y, expertOff, tileE, tileR, tileCount, p,
-        tileBlock, sortedTok, tgLut, tgMem, tg, lid, simd_gid);
+    threadgroup QWGFPSgMoETileMem tgMem;
+    qwg_moe_sg_fp_dispatch<0>(w, sc, s2, x, y, expertOff, tileE, tileR, tileCount, p,
+        tileBlock, sortedTok, &tgLut, tgMem, tg, lid, simd_gid);
 }
 
 kernel void qwg_moe_sg_gemm_mxfp8_g32(
@@ -53,10 +53,9 @@ kernel void qwg_moe_sg_gemm_mxfp8_g32(
     device const int32_t* sortedTok [[buffer(10)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup QWGFPSgTgLut tgLut;
-    threadgroup QWGFPSgTileMem tgMem;
-    qwg_moe_sg_fp_dispatch<true>(w, sc, nullptr, x, y, expertOff, tileE, tileR, tileCount, p,
-        tileBlock, sortedTok, tgLut, tgMem, tg, lid, simd_gid);
+    threadgroup QWGFPSgMoETileMem tgMem;
+    qwg_moe_sg_fp_dispatch<1>(w, sc, nullptr, x, y, expertOff, tileE, tileR, tileCount, p,
+        tileBlock, sortedTok, nullptr, tgMem, tg, lid, simd_gid);
 }
 
 kernel void qwg_moe_sg_gemm_nvfp4_g16_swiglu(
@@ -70,8 +69,8 @@ kernel void qwg_moe_sg_gemm_nvfp4_g16_swiglu(
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
     threadgroup QWGFPSgTgLut tgLut;
     threadgroup QWGFPSgSwigluMem tgMem;
-    qwg_moe_sg_fp_swiglu_dispatch<false>(w, sc, s2, x, y, expertOff, tileE, tileR, tileCount, p,
-        tileBlock, sortedTok, tgLut, tgMem, tg, lid, simd_gid);
+    qwg_moe_sg_fp_swiglu_dispatch<0>(w, sc, s2, x, y, expertOff, tileE, tileR, tileCount, p,
+        tileBlock, sortedTok, &tgLut, tgMem, tg, lid, simd_gid);
 }
 
 kernel void qwg_moe_sg_gemm_mxfp8_g32_swiglu(
@@ -83,8 +82,7 @@ kernel void qwg_moe_sg_gemm_mxfp8_g32_swiglu(
     device const int32_t* sortedTok [[buffer(10)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup QWGFPSgTgLut tgLut;
     threadgroup QWGFPSgSwigluMem tgMem;
-    qwg_moe_sg_fp_swiglu_dispatch<true>(w, sc, nullptr, x, y, expertOff, tileE, tileR, tileCount, p,
-        tileBlock, sortedTok, tgLut, tgMem, tg, lid, simd_gid);
+    qwg_moe_sg_fp_swiglu_dispatch<1>(w, sc, nullptr, x, y, expertOff, tileE, tileR, tileCount, p,
+        tileBlock, sortedTok, nullptr, tgMem, tg, lid, simd_gid);
 }

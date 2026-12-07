@@ -21,11 +21,19 @@ public enum FNGPULayerPasses {
 
     static func barrier(_ enc: any MTLComputeCommandEncoder) { enc.memoryBarrier(scope: .buffers) }
 
-    /// Dense HQ4 projection over T rows using the shared QWGemm.encodeDenseProjF32 dispatcher.
+    /// Dense HQ4/AQ/BF16 projection over T rows using the shared QWGemm.encodeDenseProjF32 dispatcher.
     static func denseProj(_ enc: any MTLComputeCommandEncoder, hal: QWHal, s: FNGPUScratch, weight: QWWeightView,
                            x: QWTensorValue, y: QWTensorValue, rows: Int,
                            epi: UInt32 = 0, scale: Float = 1,
                            x16Precast: QWTensorValue? = nil) throws {
+        if weight.containerKind == .bf16 && epi == 0 && scale == 1 {
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                x: QWFPBufferSlice(x), y: QWFPBufferSlice(y),
+                m: rows, inDtype: .f32, outDtype: .f32)
+            return
+        }
         try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: weight, x: x, y: y,
                                       naxX16: s.naxX16, naxY16: s.naxY16, maxTileWidth: s.width,
                                       rows: rows, epi: epi, scale: scale, x16Precast: x16Precast)
@@ -140,6 +148,30 @@ public enum FNGPULayerPasses {
                              rows: Int? = nil) throws {
         let T = rows ?? s.T, W = s.width, H = s.hidden, C = s.hc
         let rotOut = rotMixed ?? s.rot32
+        if hc.down.containerKind == .bf16 || hc.up.containerKind == .bf16 {
+            if let base = injectBase, let src = injectSrc, let scale = injectScale {
+                try QWGemm.encodeFnHCInjectNorm(enc, hal: hal, base: base, src: src, inj: scale,
+                                                xOut: stream, weight: hc.norm, xn: s.hcXN,
+                                                rows: T, width: W, hidden: H, eps: hc.eps)
+            } else {
+                try QWGemm.encodeFnHCNorm(enc, hal: hal, x: stream, weight: hc.norm, xn: s.hcXN,
+                                          rows: T, width: W, hidden: H, eps: hc.eps)
+            }
+            barrier(enc)
+            try denseProj(enc, hal: hal, s: s, weight: hc.down, x: s.hcXN, y: s.hcLow, rows: T)
+            barrier(enc)
+            try QWGemm.encodeFnHCLowEpilogue(enc, hal: hal, yLow: s.hcLow, rows: T,
+                                             lowrank: hc.down.n, scale: Float(C), out16: nil)
+            barrier(enc)
+            try denseProj(enc, hal: hal, s: s, weight: hc.up, x: s.hcLow, y: s.hcGate, rows: T)
+            barrier(enc)
+            try QWGemm.encodeFnHCMixRot(enc, hal: hal, gate: s.hcGate, xn: s.hcXN, mixed: mixed, rotMixed: rotOut,
+                                        rows: T, hidden: H, hc: C, rotMixed16: nil,
+                                        applySigmoid: true, skipRot32: false,
+                                        injWeight: hc.injectBF16, injOut: inj, xnRecompute: nil)
+            barrier(enc)
+            return
+        }
         let canNax = hal.caps.supportsSimdgroupMMA
         let useNaxDown = canNax && T >= 64 && hc.down.n % 64 == 0 && hc.down.k % 64 == 0 && hc.down.k <= s.width
         let rot16Pre: QWTensorValue? = useNaxDown ? s.naxX16 : nil
@@ -205,7 +237,11 @@ public enum FNGPULayerPasses {
         // kernel family (rows-parameterized V4 GEMVs — bit-identical per-row reduction order).
         let useFusedBA = gdnBAFusedEnabled && g.inProjBA32 != nil
         if T <= 8, let qkvZ = g.qkvZ {
-            try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: g.inProjBA, x: s.rot32, y: s.gdnBA, rows: T)
+            if g.inProjBA.containerKind == .bf16 {
+                try denseProj(enc, hal: hal, s: s, weight: g.inProjBA, x: mixed, y: s.gdnBA, rows: T)
+            } else {
+                try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: g.inProjBA, x: s.rot32, y: s.gdnBA, rows: T)
+            }
             try denseProj(enc, hal: hal, s: s, weight: qkvZ, x: s.rot32, y: s.qkvZ32, rows: T)
         } else if let qkvZ = g.qkvZ {
             try denseProj(enc, hal: hal, s: s, weight: qkvZ, x: s.rot32, y: s.qkvZ32, rows: T,
@@ -636,7 +672,11 @@ public enum FNGPULayerPasses {
             intermediate: m.intermediate,
             sharedIntermediate: m.sharedIntermediate,
             normTopK: true,
-            reuseExpertsAcrossTokens: false
+            reuseExpertsAcrossTokens: false,
+            fpGateUp: m.fpGateUp,
+            fpUp: m.fpUp,
+            fpDown: m.fpDown,
+            exactFP32Router: m.exactFP32Router
         )
         let scratch = QWMoEOperator.Scratch(
             xRot32: s.rot32, xPlain32: mixed,
@@ -658,9 +698,10 @@ public enum FNGPULayerPasses {
         )
         let rotateFn: ((inout any MTLComputeCommandEncoder) throws -> Void)? =
             cb.map { buf in { try ctx.hal.rotateEncoder(buf, &$0) } }
+        let usePrecast16 = (m.fpGateUp == nil && m.gateUp.containerKind != .bf16 && T >= 64)
         try QWMoEOperator.encodeResident(
             &enc, hal: ctx.hal, weights: weights, scratch: scratch,
-            input: .f32PreRotated(plain: mixed, rotated: s.rot32, prefillPrecast16: T >= 64 ? s.naxX16 : nil),
+            input: .f32PreRotated(plain: mixed, rotated: s.rot32, prefillPrecast16: usePrecast16 ? s.naxX16 : nil),
             out32: out, rows: T, supportsGroupedNaxPrefill: true, concurrentBarriers: true,
             rotateEncoder: rotateFn
         )

@@ -38,10 +38,12 @@ extension QWModelDescriptor {
             throw DescriptorError.drafterModel("DFlash2 drafter model (cannot be loaded as a primary model)")
         }
         let rawRoot = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let rawText = (rawRoot?["text_config"] as? [String: Any]) ?? rawRoot ?? [:]
+        let rawText = (rawRoot?["text_config"] as? [String: Any])
+            ?? (rawRoot?["llm_config"] as? [String: Any]) ?? rawRoot ?? [:]
         let env = try JSONDecoder().decode(ConfigEnvelope.self, from: data)
+        let nestedText = env.text_config ?? env.llm_config
         let t: ConfigEnvelope.Text
-        if let tc = env.text_config {
+        if let tc = nestedText {
             t = tc
         } else {
             do {
@@ -56,7 +58,7 @@ extension QWModelDescriptor {
         func inv(_ cond: Bool, _ msg: String) throws {
             if !cond { throw DescriptorError.invariant(msg) }
         }
-        guard let resolvedModelType = env.text_config != nil ? (t.model_type ?? env.model_type) : t.model_type else {
+        guard let resolvedModelType = nestedText != nil ? (t.model_type ?? env.model_type) : t.model_type else {
             throw DescriptorError.invariant("flat config missing 'model_type'")
         }
         guard let textFamilySpec = QWModelFamilyRegistry.shared.spec(forModelType: resolvedModelType) else {
@@ -96,8 +98,9 @@ extension QWModelDescriptor {
                 ratios[l] > 0 ? "compressed_attention" : "full_attention"
             }
         } else if let gs = t.layer_group_size, gs > 0 {
+            let tailStart = (t.num_hidden_layers / gs) * gs
             rawLayerTypes = (0..<t.num_hidden_layers).map { l in
-                (l + 1) % gs == 0 ? "full_attention" : "linear_attention"
+                ((l + 1) % gs == 0 || l >= tailStart) ? "full_attention" : "linear_attention"
             }
         } else if let explicitFA = try resolveExplicitFullAttentionLayers(text: t, inv: inv) {
             rawLayerTypes = explicitFA
@@ -127,7 +130,8 @@ extension QWModelDescriptor {
         let hasNonGQALayers = normalizedLayerTypes.contains("linear_attention")
             || normalizedLayerTypes.contains("compressed_attention")
         let resolvedFAInterval: Int
-        if let explicitInterval = t.full_attention_interval ?? t.layer_group_size ?? dictInt(rawText, "n_layers_per_attn_res_block") {
+        let uniformGroupSize = t.layer_group_size.flatMap { ($0 > 0 && t.num_hidden_layers % $0 == 0) ? $0 : nil }
+        if let explicitInterval = t.full_attention_interval ?? uniformGroupSize ?? dictInt(rawText, "n_layers_per_attn_res_block") {
             resolvedFAInterval = explicitInterval
         } else if let firstFA = normalizedLayerTypes.firstIndex(where: isGQAKind) {
             let candidate = firstFA + 1
@@ -785,13 +789,11 @@ extension QWModelDescriptor {
             decisionConfig: lfmTraits.decisionConfig,
             gatedNormConfig: parsedGatedNorm,
             gdnGatingConfig: parsedGDNGating,
-            finalLogitSoftcapping: parsedSoftcap,
-            v2DigestHeadDim: resolvedV2DigestHeadDim,
-            ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil)
+            finalLogitSoftcapping: parsedSoftcap, v2DigestHeadDim: resolvedV2DigestHeadDim,
+            ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil,
+            qwegnCompanionQWP: env.qwegn_companion_qwp, qwegnPLESourceDir: env.qwegn_ple_source_dir)
         let issues = descriptor.verifyInternalConsistency()
-        if !issues.isEmpty {
-            throw DescriptorError.invariant(issues.joined(separator: "; "))
-        }
+        if !issues.isEmpty { throw DescriptorError.invariant(issues.joined(separator: "; ")) }
         return descriptor
     }
 }

@@ -183,6 +183,18 @@ public enum QWGemm {
                                             isSHVQ: wQ4.containerKind.isSHVQ)
                 return
             }
+        case .bf16:
+            guard plan.epilogue == .none, y32 == nil,
+                  let inDt = QWFPElemDtype(qwdType: x.shape.dtype) else {
+                throw QWGemmError.badWeights("encodeH16 does not support \(wQ4.formatName) with \(plan.epilogue.rawValue)")
+            }
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: wQ4.blocks, n: wQ4.n, k: wQ4.k),
+                                    x: QWFPBufferSlice(x), y: QWFPBufferSlice(y16),
+                                    m: 1, inDtype: inDt, outDtype: .f16)
+            return
+        case .f16:
+            throw QWGemmError.badWeights("encodeH16 does not support \(wQ4.formatName)")
         }
         let kernelName: String
         if plan.backend == .handQ4gV4H16 {
@@ -276,6 +288,22 @@ public enum QWGemm {
                 return
             }
             throw QWGemmError.badWeights("non-incumbent silu_pair requires f16 output, got \(y.shape.dtype)")
+        case .bf16:
+            guard plan.epilogue == .none,
+                  let inDt = QWFPElemDtype(qwdType: x.shape.dtype),
+                  let outDt = QWFPElemDtype(qwdType: y.shape.dtype) else {
+                throw QWGemmError.badWeights("encode does not support \(wQ4.formatName) with \(plan.epilogue.rawValue)")
+            }
+            let mRows = (plan.backend == .handQ4gSkinny) ? (plan.kernel == "qwg_skinny_m3" ? 3 : 2) : 1
+            try QWGemmFP.encodeBF16(enc, hal: hal,
+                                    weight: QWGemmFP.BF16Bank(weights: wQ4.blocks, n: wQ4.n, k: wQ4.k),
+                                    x: QWFPBufferSlice(x), y: QWFPBufferSlice(y),
+                                    m: mRows, inDtype: inDt, outDtype: outDt)
+            return
+        case .f16:
+            guard plan.backend == .handF16V4 else {
+                throw QWGemmError.badWeights("encode does not support \(wQ4.formatName) on backend \(plan.backend.rawValue)")
+            }
         }
         let pso = try hal.pipeline(plan.kernel)
         enc.setComputePipelineState(pso)

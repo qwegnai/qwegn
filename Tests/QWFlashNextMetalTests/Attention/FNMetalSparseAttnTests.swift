@@ -13,9 +13,22 @@ import QWRope
 final class FNMetalSparseAttnTests: XCTestCase {
     static let hal: QWHal = { try! QWHal(geometry: .qwen38_27b) }()
 
-    func testSparseGatedAttnDecodeDepth() throws { try check(1, 300) }
-    func testSparseGatedAttnPrefillRows() throws { try check(4, 0) }
-    func testSparseGatedAttnPrefillDeep() throws { try check(8, 300) }
+    /// Default `1e-4` applies to FP32 scalar `qwg_attn_sparse_gated`; when `!isMetal4TensorCapable` routes `T <= 8`
+    /// to FP16 `simdgroup_half8x8` MMA (`qwg_attn_sparse_gated_mma_f32`, `2^-11 ≈ 4.88e-4` input precision), use `1e-3`
+    /// and additionally verify the underlying FP32 scalar kernel at `1e-4`.
+    private static var defaultF32RouteTol: Double {
+        (!hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA) ? 1e-3 : 1e-4
+    }
+
+    func testSparseGatedAttnDecodeDepth() throws {
+        try check(1, 300, maxRelErr: Self.defaultF32RouteTol, alsoVerifyScalarF32: !Self.hal.caps.isMetal4TensorCapable)
+    }
+    func testSparseGatedAttnPrefillRows() throws {
+        try check(4, 0, maxRelErr: Self.defaultF32RouteTol, alsoVerifyScalarF32: !Self.hal.caps.isMetal4TensorCapable)
+    }
+    func testSparseGatedAttnPrefillDeep() throws {
+        try check(8, 300, maxRelErr: Self.defaultF32RouteTol, alsoVerifyScalarF32: !Self.hal.caps.isMetal4TensorCapable)
+    }
     func testSparseGatedAttnKVModesParity() throws {
         try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA, "Sparse attention KV modes parity requires Apple Silicon GPU")
         try checkKVMode(.f16, rows: 8, maxRelErr: 2e-3)
@@ -189,7 +202,29 @@ final class FNMetalSparseAttnTests: XCTestCase {
         }
     }
 
-    private func check(_ T: Int, _ pos0: Int, nkv: Int = 4, maxRelErr: Double = 1e-4) throws {
+    private func verifyScalarF32(_ arena: QWArena, _ q: QWTensorValue, _ k: QWTensorValue, _ v: QWTensorValue,
+                                 _ g: QWTensorValue, _ list: QWTensorValue, _ out: QWTensorValue,
+                                 rows T: Int, heads nh: Int, kvHeads nkv: Int, pos0: Int, ref: [Float]) throws {
+        guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+        let pso = try Self.hal.pipeline(FNKVStorageMode.f32.sparseGatedKernelName)
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(q, k, v, g, list, out, startIndex: 0)
+        enc.setUInt32s(T, nh, nkv, pos0, startIndex: 6)
+        k.bind(enc, index: 10); v.bind(enc, index: 11); out.bind(enc, index: 12)
+        enc.setUInt32s(0, startIndex: 13)
+        enc.dispatchCheckedThreadgroups(MTLSize(width: T * nh, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                        pipeline: pso)
+        Self.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let got = arena.read(out, as: Float.self, count: ref.count)
+        var sumSq = 0.0, refSq = 0.0
+        for i in 0..<ref.count { let e = Double(got[i]) - Double(ref[i]); sumSq += e * e; refSq += Double(ref[i]) * Double(ref[i]) }
+        XCTAssertLessThan((sumSq / max(refSq, 1e-30)).squareRoot(), 1e-4, "FP32 scalar sparse gated attention exceeded 1e-4")
+    }
+
+    private func check(_ T: Int, _ pos0: Int, nkv: Int = 4, maxRelErr: Double = 1e-4, alsoVerifyScalarF32: Bool = false) throws {
         let nh = 16, D = 256
         let cache = pos0 + T
         let arena = try QWArena(hal: Self.hal, weights: 8 << 20, activations: (64 << 20), kv: 0, gdnStates: 0)
@@ -280,6 +315,9 @@ final class FNMetalSparseAttnTests: XCTestCase {
         let rel = (sumSq / max(refSq, 1e-30)).squareRoot()
         print(String(format: "FN-SPARSE T=%d pos0=%d: rel err %.2e", T, pos0, rel))
         XCTAssertLessThan(rel, maxRelErr, "sparse gated attention must match the CPU reference (T=\(T), pos0=\(pos0))")
+        if alsoVerifyScalarF32 {
+            try verifyScalarF32(arena, q, k, v, g, list, out, rows: T, heads: nh, kvHeads: nkv, pos0: pos0, ref: ref)
+        }
     }
 
     func testAttnDecodeStateSlotPartitionIsolation() throws {

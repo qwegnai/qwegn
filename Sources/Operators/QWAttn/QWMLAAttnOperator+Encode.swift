@@ -8,10 +8,20 @@ import QWGEMM
 import QWKV
 
 extension QWMLAAttnOperator {
+    internal static func kvBIncumbentCode(for containerKind: QWWeightView.ContainerKind) -> UInt32 {
+        switch containerKind {
+        case .incumbentHQ4G32: return 1
+        case .shvq: return 2
+        case .f16: return 3
+        case .bf16: return 4
+        case .rotatedHQ, .nativeAffine: return 0
+        }
+    }
+
     private func supportsKVBLQuant(_ absP: AbsorbParams) -> (supported: Bool, isSub2SHVQ: Bool, isF16: Bool) {
         let inc = absP.isIncumbent & 0xFF
         let isSub2SHVQ = inc == 2 && (absP.bits == 1 || absP.bits == 15)
-        let isF16 = (inc == 3 || absP.bits == 16)
+        let isF16 = (inc == 3)
         let pow2Group = absP.group >= 32 && (absP.group & (absP.group - 1)) == 0 && (kvLoraRank % Int(absP.group) == 0)
         let quantOK = pow2Group && (
             inc == 1
@@ -27,6 +37,7 @@ extension QWMLAAttnOperator {
                                 absP: inout AbsorbParams,
                                 rows: Int,
                                 mTiles: Int) -> Bool {
+        precondition((absP.isIncumbent & 0xFF) != 4, "QWMLAAttnOperator: kvBProj must be .f16 or quantized (not .bf16)")
         let (quantOK, isSub2SHVQ, isF16) = supportsKVBLQuant(absP)
         let naxProjAvail = hal.caps.isMetal4TensorCapable && sparseAttnMMAEnabled && projNAXEnabled && rows >= 16
         let naxPSO = isSub2SHVQ ? psoAbsorbQNAXSub2 : psoAbsorbQNAX
@@ -79,6 +90,7 @@ extension QWMLAAttnOperator {
                                absP: inout AbsorbParams,
                                rows: Int,
                                mTiles: Int) {
+        precondition((absP.isIncumbent & 0xFF) != 4, "QWMLAAttnOperator: kvBProj must be .f16 or quantized (not .bf16)")
         let (quantOK, isSub2SHVQ, isF16) = supportsKVBLQuant(absP)
         let skipFwht = (absP.isIncumbent & 0x10000) != 0
         let naxProjAvail = hal.caps.isMetal4TensorCapable && sparseAttnMMAEnabled && projNAXEnabled && rows >= 16
@@ -392,16 +404,7 @@ extension QWMLAAttnOperator {
         encodeIndexerSelection(enc, ls: ls, pos0: pos0, rows: rows,
                                probeClusters: Self.emeansProbeClusters, windowBlocks: 0)
 
-        let isIncumbent: UInt32
-        if mlaW.kvBProj.bits == 16 {
-            isIncumbent = 3
-        } else {
-            switch mlaW.kvBProj.containerKind {
-            case .incumbentHQ4G32: isIncumbent = 1
-            case .shvq: isIncumbent = 2
-            case .rotatedHQ, .nativeAffine: isIncumbent = 0
-            }
-        }
+        let isIncumbent = Self.kvBIncumbentCode(for: mlaW.kvBProj.containerKind)
         var absP = AbsorbParams(
             T: UInt32(rows),
             qHeads: UInt32(qHeads),

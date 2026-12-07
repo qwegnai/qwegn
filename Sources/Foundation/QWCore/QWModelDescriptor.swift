@@ -129,6 +129,8 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let gatedNormConfig: GatedNormConfig?
     public let gdnGatingConfig: GDNGatingConfig?
     public let finalLogitSoftcapping: Float?
+    public let qwegnCompanionQWP: String?
+    public let qwegnPLESourceDir: String?
     internal let v2DigestHeadDim: Int
 
     public let hidden: Int
@@ -338,8 +340,12 @@ public struct QWModelDescriptor: Sendable, Hashable {
                 gdnGatingConfig: GDNGatingConfig? = nil,
                 finalLogitSoftcapping: Float? = nil,
                 v2DigestHeadDim: Int? = nil,
-                ngramSeed: Int? = nil) {
+                ngramSeed: Int? = nil,
+                qwegnCompanionQWP: String? = nil,
+                qwegnPLESourceDir: String? = nil) {
         self.ngramSeed = ngramSeed
+        self.qwegnCompanionQWP = qwegnCompanionQWP.flatMap { $0.isEmpty ? nil : $0 }
+        self.qwegnPLESourceDir = qwegnPLESourceDir.flatMap { $0.isEmpty ? nil : $0 }
         self.family = family; self.modelType = modelType
         self.role = role ?? (capabilities.contains(.vision) ? .multimodalConditionalLM : .causalLM)
         self.shortConvConfig = shortConvConfig
@@ -583,7 +589,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
             attnGateMode: attnGateMode, decisionConfig: decisionConfig,
             gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
             finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
-            ngramSeed: ngramSeed
+            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
         )
     }
 

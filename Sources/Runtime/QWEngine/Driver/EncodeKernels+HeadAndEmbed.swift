@@ -24,9 +24,11 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("qwg_mhc_enter_f16 pipeline is absent")
         }
         let hidden = geometry.hidden
+        var packedHidden = UInt32(hidden)
+        if x.shape.dtype == .f32 { packedHidden |= 0x8000_0000 }
         enc.setComputePipelineState(pso)
         enc.bindTensors(x, stream, startIndex: 0)
-        enc.setUInt32s(hidden, startIndex: 2)
+        enc.setBytes(&packedHidden, length: 4, index: 2)
         enc.dispatchThreadgroups(MTLSize(width: (hidden + 255) / 256, height: rows, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
@@ -49,8 +51,12 @@ extension QWEngineDriver {
         let hidden = geometry.hidden
         let preScale = geometry.mhcConfig?.preScale ?? 1.0
         var iterations = UInt32(geometry.mhcConfig?.iterations ?? 20)
-        if mergeBranchOut != nil {
+        if let mergeBranchOut {
             iterations |= 0x8000_0000
+            if mergeBranchOut.shape.dtype == .f32 { iterations |= 0x4000_0000 }
+        }
+        if out.shape.dtype == .f32 {
+            iterations |= 0x2000_0000
         }
         enc.setComputePipelineState(pso)
         if let split = mhcSplit, rows <= QWMHCSplitRouter.maxRows {
@@ -118,6 +124,9 @@ extension QWEngineDriver {
         var flags: UInt32 = UInt32(sinkhornIters & 0xFF) << 8
         if isLeave { flags |= 1 }
         if hasNextNorm { flags |= 2 }
+        if branchOut.shape.dtype == .f32 { flags |= 4 }
+        if xOut.shape.dtype == .f32 { flags |= 8 }
+        if nextNormOut.shape.dtype == .f32 { flags |= 16 }
         enc.setComputePipelineState(pso)
         enc.bindTensors(stream, branchOut, controls, xOut, nextGamma, nextNormOut, startIndex: 0)
         enc.setUInt32s(hidden, startIndex: 6)

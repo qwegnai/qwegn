@@ -158,6 +158,12 @@ extension QWInkling2Runtime {
             : QWMTPRandomStream(seed: dflashSeed, drawIndex: sampler.drawsConsumed)
 
         var stats = SpeculativeStats(label: "dflash")
+        var moeCostPolicy = QWMoECostDraftPolicy(
+            geometry: geometry,
+            effectiveLayerVisits: session.executionPlan.count
+        )
+        var moeDraftProbs: [Float] = []
+        moeDraftProbs.reserveCapacity(16)
         session.tokenRecycler.reset()
         session.tokenRecycler.ingestSequence(promptTokens)
         if let lastPrompt = promptTokens.last {
@@ -282,9 +288,20 @@ extension QWInkling2Runtime {
 
         while !nextProposal.drafts.isEmpty && generated.count < effectiveMaxNew {
             let roundStart = clock.now
-            let drafts = nextProposal.drafts
-            let proposals = nextProposal.proposals
+            var drafts = nextProposal.drafts
+            var proposals = nextProposal.proposals
             let usedPLD = nextProposal.usedPLD
+            moeDraftProbs.removeAll(keepingCapacity: true)
+            if !dflash.config.isDSpine && moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
+                dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
+                let kOpt = moeCostPolicy.optimalDraftCount(draftProbs: moeDraftProbs, minDrafts: 1)
+                if kOpt < drafts.count {
+                    drafts.removeLast(drafts.count - kOpt)
+                    if proposals.count > kOpt {
+                        proposals.removeLast(proposals.count - kOpt)
+                    }
+                }
+            }
             let anchor = generated[generated.count - 1]
             verifyTokens.removeAll(keepingCapacity: true)
             verifyTokens.append(anchor)
@@ -363,6 +380,10 @@ extension QWInkling2Runtime {
             stepMs.append(elapsedMs)
             stepCounts.append(emitted)
             stats.recordRound(emitted: emitted, proposals: drafts.count, accepted: accepted)
+            if !usedPLD && !moeDraftProbs.isEmpty {
+                moeCostPolicy.observe(draftProbs: moeDraftProbs, verifiedDrafts: drafts.count, accepted: accepted)
+            }
+            moeDraftProbs.removeAll(keepingCapacity: true)
 
             if stopped || cancelled || generated.count >= effectiveMaxNew {
                 try flushPendingIngest()

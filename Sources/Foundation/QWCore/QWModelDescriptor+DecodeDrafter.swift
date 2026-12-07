@@ -10,7 +10,7 @@ extension QWModelDescriptor {
         guard isDrafterJSON(root) else {
             throw DescriptorError.invariant("config JSON is not a speculative drafter model")
         }
-        let tc = (root["text_config"] as? [String: Any]) ?? root
+        let tc = (root["text_config"] as? [String: Any]) ?? (root["llm_config"] as? [String: Any]) ?? root
         let modelType = (tc["model_type"] as? String) ?? (root["model_type"] as? String) ?? ""
         guard let spec = QWModelFamilyRegistry.shared.spec(forModelType: modelType) else {
             throw QWModelDescriptorError.unsupportedModelType(modelType)

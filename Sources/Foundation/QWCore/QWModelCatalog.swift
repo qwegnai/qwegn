@@ -160,7 +160,9 @@ public enum QWModelCatalog {
         }
         let modelType = readModelType(data)
         do {
-            let desc = try QWModelDescriptor.decode(configJSON: data)
+            let cfgDir = QWModelRoot(url: URL(fileURLWithPath: path)).configURL?.deletingLastPathComponent()
+                ?? URL(fileURLWithPath: path)
+            let desc = try QWModelDescriptor.decode(configJSON: data).withInkling2HFQuantConfig(in: cfgDir)
             let sidecarURL = QWLSAConfig.resolveSidecarURL(packPath: path)
             let isDecision = (desc.decisionConfig != nil) || desc.capabilities.contains(.decision) || isCoreAI
             let archetype = describeDecisionArchetype(desc.decisionConfig, isCoreAI: isCoreAI)
@@ -198,7 +200,9 @@ public enum QWModelCatalog {
     /// Decodes a primary model's `QWModelDescriptor` from its `config.json` without reading tokenizer assets.
     public static func loadPrimaryDescriptor(at packPath: String) -> QWModelDescriptor? {
         guard let data = readConfigData(at: packPath) else { return nil }
-        return try? QWModelDescriptor.decode(configJSON: data)
+        let cfgDir = QWModelRoot(url: URL(fileURLWithPath: packPath)).configURL?.deletingLastPathComponent()
+            ?? URL(fileURLWithPath: packPath)
+        return try? QWModelDescriptor.decode(configJSON: data).withInkling2HFQuantConfig(in: cfgDir)
     }
 
     /// Returns true when `packPath` holds a DFlash 2 or DSpine drafter `config.json`.
@@ -255,7 +259,7 @@ public enum QWModelCatalog {
 
     private static func isDrafterConfigJSON(_ root: [String: Any]) -> Bool {
         if QWModelDescriptor.isDrafterJSON(root) { return true }
-        let tc = (root["text_config"] as? [String: Any]) ?? root
+        let tc = (root["text_config"] as? [String: Any]) ?? (root["llm_config"] as? [String: Any]) ?? root
         if tc["dflash_config"] != nil || tc["selected_prefix_code_bridge"] != nil { return true }
         if let mt = (tc["model_type"] as? String)?.lowercased(),
            mt.contains("dflash") || mt.contains("dspine") {
@@ -265,7 +269,7 @@ public enum QWModelCatalog {
     }
 
     private static func parseDrafterMetadata(from root: [String: Any]) -> QWDrafterMetadata? {
-        let tc = (root["text_config"] as? [String: Any]) ?? root
+        let tc = (root["text_config"] as? [String: Any]) ?? (root["llm_config"] as? [String: Any]) ?? root
         let dflash = (root["dflash_config"] as? [String: Any])
             ?? (tc["dflash_config"] as? [String: Any])
             ?? [:]
@@ -306,6 +310,7 @@ public enum QWModelCatalog {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if let top = obj["model_type"] as? String { return top }
         return (obj["text_config"] as? [String: Any])?["model_type"] as? String
+            ?? (obj["llm_config"] as? [String: Any])?["model_type"] as? String
     }
 
     private static func readCoreAIWindow(at path: String) -> Int? {

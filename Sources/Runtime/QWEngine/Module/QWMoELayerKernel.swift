@@ -55,12 +55,16 @@ enum QWMoEChain {
                 normTopK: geometry.normTopKProb,
                 reuseExpertsAcrossTokens: true,
                 moeSpecExpertBudget: isVerifyWindow ? (driver?.activeMoESpecExpertBudget(rows: rows) ?? 0) : 0,
+                fpGateUp: moe.fpGateUp,
+                fpUp: moe.fpUp,
+                fpDown: moe.fpDown,
                 useSigmoidScore: moe.useSigmoidScore,
                 nGroup: moe.nGroup,
                 topkGroup: moe.topkGroup,
                 groupTopM: moe.groupTopM,
                 routedSwigluClamp: moe.routedSwigluClamp,
-                sharedSwigluClamp: moe.sharedSwigluClamp
+                sharedSwigluClamp: moe.sharedSwigluClamp,
+                exactFP32Router: moe.exactFP32Router
             )
             let scratch = QWMoEOperator.Scratch(
                 xRot32: s.xRot32, xPlain32: s.xPlain32,
@@ -131,7 +135,8 @@ enum QWMoEChain {
         try QWGemm.encodeFnRouterGemm(enc, hal: hal, weight: moe.router,
                                      x: s.xPlain32, y: s.logits, rows: rows, n: E, k: H,
                                      shGateWeight: ISh > 0 ? moe.sharedGateScalar : nil,
-                                     shGateOut: ISh > 0 ? s.gate : nil)
+                                     shGateOut: ISh > 0 ? s.gate : nil,
+                                     exactFP32: moe.exactFP32Router)
 
         if isGroupedNax,
            let expOff = s.expOff, let sortedPair = s.sortedPair,
@@ -616,14 +621,15 @@ final class GDNMoELayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Senda
             throw QWEngineDriverError.state("the prefill scratch has no MoE tensors")
         }
         var active = driver.activeEnc ?? context.enc
-        let preBridged = driver.canFusePreMoENorm(weights: context.weights, rows: T)
+        let preBridged = driver.canFusePreMoENorm(weights: context.weights, rows: T, isolated: context.isIsolatedLayerVisit)
             ? (plain: driver.prefixRows(s.xPlain32, rows: T, cols: H, dt: .f32),
                rotated: driver.prefixRows(s.xRot32, rows: T, cols: H, dt: .f32))
             : nil
+        let skipOut32 = !(context.isIsolatedLayerVisit && psc.x32 != nil)
         try QWMoEChain.encode(enc: &active, hal: driver.hal, moe: moe, s: s,
                               x16: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
                               dn32: psc.dn32, dn16: psc.dn16,
-                              rows: T, geometry: geometry, driver: driver, skipOut32: true,
+                              rows: T, geometry: geometry, driver: driver, skipOut32: skipOut32,
                               preBridgedF32: preBridged)
     }
 }
@@ -676,14 +682,15 @@ final class MoELayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
             throw QWEngineDriverError.state("the prefill scratch has no MoE tensors")
         }
         var active = driver.activeEnc ?? context.enc
-        let preBridged = driver.canFusePreMoENorm(weights: context.weights, rows: T)
+        let preBridged = driver.canFusePreMoENorm(weights: context.weights, rows: T, isolated: context.isIsolatedLayerVisit)
             ? (plain: driver.prefixRows(s.xPlain32, rows: T, cols: H, dt: .f32),
                rotated: driver.prefixRows(s.xRot32, rows: T, cols: H, dt: .f32))
             : nil
+        let skipOut32 = !(context.isIsolatedLayerVisit && psc.x32 != nil)
         try QWMoEChain.encode(enc: &active, hal: driver.hal, moe: moe, s: s,
                               x16: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
                               dn32: psc.dn32, dn16: psc.dn16,
-                              rows: T, geometry: geometry, driver: driver, skipOut32: true,
+                              rows: T, geometry: geometry, driver: driver, skipOut32: skipOut32,
                               preBridgedF32: preBridged)
     }
 }

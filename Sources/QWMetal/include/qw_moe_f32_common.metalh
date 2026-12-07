@@ -22,6 +22,19 @@ METAL_FUNC bfloat qwg_moe_f32_to_bf16(float v) {
     return bfloat(as_type<float>(u & 0xFFFF0000u));
 }
 
+METAL_FUNC void qwg_moe_acc4_fma(uint idx, float scale, float4 vx,
+                                 thread float4& a0, thread float4& a1,
+                                 thread float4& a2, thread float4& a3) {
+    if (idx == 0u) a0 += scale * vx;
+    else if (idx == 1u) a1 += scale * vx;
+    else if (idx == 2u) a2 += scale * vx;
+    else a3 += scale * vx;
+}
+
+METAL_FUNC float4 qwg_moe_acc4_get(uint idx, float4 a0, float4 a1, float4 a2, float4 a3) {
+    return (idx == 0u) ? a0 : ((idx == 1u) ? a1 : ((idx == 2u) ? a2 : a3));
+}
+
 METAL_FUNC void qwg_moe_combine_store4(device float* out, device half* out16, size_t base,
                                        uint rowsLeft, bool effSkip, bool writeOut16, bool writeOutBF16,
                                        uint filterMode, float g, device const float* shared,
@@ -96,11 +109,9 @@ METAL_FUNC void qwg_moe_rows4_f32_2_t(typename Traits::WeightPtr blocks,
         const uint col = g << 5u;
         const uint byteInGroup = Traits::byte_in_group(g);
         if constexpr (Traits::has_streamed_down()) {
-            if (QW_LOW_GPR) {
-                Traits::slice_dot_rows4_m2_acc(Traits::group_ptr(r0, g), st1, st2, st3, rowsLeft, byteInGroup,
-                                               x0 + col, x1 + col, tgLut, acc0, acc1);
-                continue;
-            }
+            Traits::slice_dot_rows4_m2_acc(Traits::group_ptr(r0, g), st1, st2, st3, rowsLeft, byteInGroup,
+                                           x0 + col, x1 + col, tgLut, acc0, acc1);
+            continue;
         }
         typename Traits::ActSlice a0, a1;
         Traits::load_act_f32(x0 + col, a0);
@@ -217,10 +228,8 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(s);
             typename Traits::WeightPtr gp = Traits::group_ptr(rSub, s);
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
-                    v += Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
-                    continue;
-                }
+                v += Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
+                continue;
             }
             typename Traits::ActSlice a0, a1;
             Traits::load_act_f32(xA + (s << 5u), a0);
@@ -247,15 +256,10 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(lane);
             typename Traits::WeightPtr rp = Traits::group_ptr(
                 Traits::row_ptr(wSrc, (size_t)wExp * N + r0, rowStride), lane);
-            bool streamed = false;
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
-                    Traits::slice_dot_rows4_m2_acc(rp, rowStride, 2u * rowStride, 3u * rowStride, 4u, byteInGroup,
-                                                   xA + (lane << 5u), xB + (lane << 5u), tgLut, vx0, vx1);
-                    streamed = true;
-                }
-            }
-            if (!streamed) {
+                Traits::slice_dot_rows4_m2_acc(rp, rowStride, 2u * rowStride, 3u * rowStride, 4u, byteInGroup,
+                                               xA + (lane << 5u), xB + (lane << 5u), tgLut, vx0, vx1);
+            } else {
                 typename Traits::ActSlice a0, a1;
                 Traits::load_act_f32(xA + (lane << 5u), a0);
                 Traits::load_act_f32(xB + (lane << 5u), a1);
@@ -280,13 +284,11 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(s);
             typename Traits::WeightPtr gp = Traits::group_ptr(r0p, s);
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
-                    const float2 d0 = Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
-                    const float2 d1 = Traits::slice_dot_1row_m2_stream(gp + rowStride, byteInGroup, xA + (s << 5u), xB + (s << 5u));
-                    v0 += float2(d0.x, d1.x);
-                    v1 += float2(d0.y, d1.y);
-                    continue;
-                }
+                const float2 d0 = Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
+                const float2 d1 = Traits::slice_dot_1row_m2_stream(gp + rowStride, byteInGroup, xA + (s << 5u), xB + (s << 5u));
+                v0 += float2(d0.x, d1.x);
+                v1 += float2(d0.y, d1.y);
+                continue;
             }
             typename Traits::ActSlice a0, a1;
             Traits::load_act_f32(xA + (s << 5u), a0);
@@ -690,7 +692,7 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
     const bool tokenIndexedX = (p.hasOut16 & 8u) != 0u;
     const uint nSlices = p.K >> 5u;
     if (!QW_AQ_SINGLE_ROW && numToks >= 2u) {
-        float4 accM[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
+        float4 acc0 = float4(0.0f), acc1 = float4(0.0f), acc2 = float4(0.0f), acc3 = float4(0.0f);
         for (uint t0 = 0u; t0 < numToks; ++t0) {
             for (uint k0 = 0u; k0 < realE; ++k0) {
                 const uint slot0 = t0 * realE + k0;
@@ -708,12 +710,15 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
                 }
                 if (seen) continue;
                 uint mCount = 1u;
-                uint4 mTok = uint4(t0, 0u, 0u, 0u), mSlot = uint4(slot0, 0u, 0u, 0u);
+                uint mTok0 = t0, mTok1 = 0u, mTok2 = 0u, mTok3 = 0u;
+                uint mSlot0 = slot0, mSlot1 = 0u, mSlot2 = 0u, mSlot3 = 0u;
                 for (uint tn = t0 + 1u; tn < numToks && mCount < 4u; ++tn) {
                     for (uint kn = 0u; kn < realE; ++kn) {
                         if (ids[tn * realE + kn] == rawExpSigned) {
-                            mTok[mCount] = tn;
-                            mSlot[mCount] = tn * realE + kn;
+                            const uint sN = tn * realE + kn;
+                            if (mCount == 1u) { mTok1 = tn; mSlot1 = sN; }
+                            else if (mCount == 2u) { mTok2 = tn; mSlot2 = sN; }
+                            else { mTok3 = tn; mSlot3 = sN; }
                             ++mCount;
                             break;
                         }
@@ -722,10 +727,10 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
                 const uint wExp = isCold ? (rawExp - residentE) : rawExp;
                 typename Traits::WeightPtr wSrc = isCold ? coldWBytes : wBytes;
                 for (uint pair = 0u; pair < mCount; pair += 2u) {
-                    const uint sA = mSlot[pair], tA = mTok[pair];
+                    const uint sA = (pair == 0u) ? mSlot0 : mSlot2, tA = (pair == 0u) ? mTok0 : mTok2;
                     const uint xRowA = tokenIndexedX ? tA : sA;
                     if (pair + 1u < mCount) {
-                        const uint sB = mSlot[pair + 1u], tB = mTok[pair + 1u];
+                        const uint sB = (pair == 0u) ? mSlot1 : mSlot3, tB = (pair == 0u) ? mTok1 : mTok3;
                         const uint xRowB = tokenIndexedX ? tB : sB;
                         float4 vx0, vx1;
                         qwg_moe_down_rows4_2x<Traits>(
@@ -737,8 +742,8 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
                                 qwg_moe_write_route4(out, sB, p.N, r0, rowsLeft, vx1);
                             }
                         } else {
-                            accM[tA] += w[sA] * vx0;
-                            accM[tB] += w[sB] * vx1;
+                            qwg_moe_acc4_fma(tA, w[sA], vx0, acc0, acc1, acc2, acc3);
+                            qwg_moe_acc4_fma(tB, w[sB], vx1, acc0, acc1, acc2, acc3);
                         }
                     } else {
                         const float4 vx0 = qwg_moe_down_rows4_1x<Traits>(
@@ -747,7 +752,7 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
                         if (routeOutput) {
                             if (lane == 0u) qwg_moe_write_route4(out, sA, p.N, r0, rowsLeft, vx0);
                         } else {
-                            accM[tA] += w[sA] * vx0;
+                            qwg_moe_acc4_fma(tA, w[sA], vx0, acc0, acc1, acc2, acc3);
                         }
                     }
                 }
@@ -756,7 +761,8 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
         if (routeOutput || lane != 0u) return;
         for (uint tm = 0u; tm < numToks; ++tm) {
             qwg_moe_combine_store4(out, out16, (size_t)tm * p.N + r0, rowsLeft, skipShared,
-                                   writeOut16, writeOutBF16, filterMode, skipShared ? 0.0f : gate[tm], shared, accM[tm]);
+                                   writeOut16, writeOutBF16, filterMode, skipShared ? 0.0f : gate[tm], shared,
+                                   qwg_moe_acc4_get(tm, acc0, acc1, acc2, acc3));
         }
         return;
     }

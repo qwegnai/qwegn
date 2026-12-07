@@ -64,12 +64,20 @@ extension DenseLayerKernel {
         let T = context.rows
         let l = context.layer
         let lw = context.weights
-        let activeX = driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
+        let isolated = context.isIsolatedLayerVisit
+        let useF32 = isolated && psc.x32 != nil
+        let activeX = useF32
+            ? driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32)
+            : driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
         let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
         let activeLn2 = driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16)
-        let activeO16 = driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
-        let activeDn16 = driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
-        if l == 0 {
+        let activeO = (useF32 && psc.o32 != nil)
+            ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32)
+            : driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
+        let activeDn = useF32
+            ? driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32)
+            : driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
+        if l == 0 || isolated {
             driver.profileStage("norm.sandwich")
             enc = driver.activeEnc ?? context.enc
             try QWNorm.encodeGatedRMSNorm(
@@ -78,14 +86,14 @@ extension DenseLayerKernel {
         try encodeAttentionPrefill(context)
         driver.profileStage("norm.sandwich")
         enc = driver.activeEnc ?? context.enc
-        let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T) ? psc.moe.map {
+        let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T, isolated: isolated) ? psc.moe.map {
             (xRot32: driver.prefixRows($0.xRot32, rows: T, cols: H, dt: .f32),
              xPlain32: driver.prefixRows($0.xPlain32, rows: T, cols: H, dt: .f32),
              skipRot32: driver.canSkipPreMoERot32(weights: lw, scratch: $0, rows: T))
         } : nil
         try QWNorm.encodeGatedSandwichResidual(
             enc, hal: driver.hal,
-            branchOut: activeO16, residual: activeX,
+            branchOut: activeO, residual: activeX,
             postWeights: gn.postSelfAttn, nextPreWeights: gn.postAttn, out: activeLn2,
             xRot32: moeBridge?.xRot32, xPlain32: moeBridge?.xPlain32,
             skipRot32: moeBridge?.skipRot32 ?? false)
@@ -94,8 +102,9 @@ extension DenseLayerKernel {
         enc = driver.activeEnc ?? context.enc
         try QWNorm.encodeGatedSandwichResidual(
             enc, hal: driver.hal,
-            branchOut: activeDn16, residual: activeX,
-            postWeights: gn.postFFN, nextPreWeights: nextGatedNorm, out: activeLn1)
+            branchOut: activeDn, residual: activeX,
+            postWeights: gn.postFFN, nextPreWeights: nextGatedNorm,
+            out: nextGatedNorm != nil ? activeLn1 : nil)
     }
 
     func encodeBatchDecodeSandwichGated(

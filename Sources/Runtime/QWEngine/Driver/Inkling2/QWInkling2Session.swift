@@ -45,6 +45,7 @@ final class QWInkling2Session: @unchecked Sendable {
     let maxChunk: Int
     let kvModeRaw: UInt32
     let kvMode: QWKVMode
+    let singleVisitState: Bool
     let descriptor: QWModelDescriptor
     let geometry: QWModelGeometry
     let ink2: QWModelDescriptor.Inkling2Config
@@ -180,7 +181,8 @@ final class QWInkling2Session: @unchecked Sendable {
         kvModeRaw: UInt32,
         enableSpeculative: Bool = false,
         enableQWPScratch: Bool = false,
-        prefillChunkSize: Int = QWInkling2Session.maxPrefillChunk
+        prefillChunkSize: Int = QWInkling2Session.maxPrefillChunk,
+        singleVisitState: Bool = false
     ) throws {
         self.descriptor = descriptor
         self.geometry = QWModelGeometry(descriptor: descriptor)
@@ -188,6 +190,7 @@ final class QWInkling2Session: @unchecked Sendable {
         self.capacity = capacity
         self.maxChunk = Self.resolveMaxChunk(prefillChunkSize: prefillChunkSize, capacity: capacity)
         self.kvModeRaw = kvModeRaw
+        self.singleVisitState = singleVisitState
         let resolvedKVMode: QWKVMode = switch kvModeRaw {
         case 0: .f16
         case 1: .q8
@@ -230,7 +233,8 @@ final class QWInkling2Session: @unchecked Sendable {
         let slot0 = try Self.allocateSlotStorage(
             device: device, descriptor: descriptor, ink2: ink2, executionPlan: executionPlan,
             slotIndex: 0, capacity: capacity, maxChunk: maxT,
-            kvModeRaw: kvModeRaw, kvMode: resolvedKVMode
+            kvModeRaw: kvModeRaw, kvMode: resolvedKVMode,
+            singleVisitState: singleVisitState
         )
         self.convStateKvStrideElems = slot0.kvStrideElems
         self.convStateHStrideElems = slot0.hStrideElems
@@ -429,13 +433,14 @@ final class QWInkling2Session: @unchecked Sendable {
         capacity: Int,
         maxChunk: Int,
         kvModeRaw: UInt32,
-        kvMode: QWKVMode
+        kvMode: QWKVMode,
+        singleVisitState: Bool = false
     ) throws -> (state: Ink2SlotState, convOffsets: [Int], kvStrideElems: Int, hStrideElems: Int) {
         let H = descriptor.hidden
         let kvDim = descriptor.kvHeads * descriptor.headDim
         let nKV = descriptor.kvHeads
         let convSlots = max(1, ink2.sconvKernelSize - 1)
-        let numVisits = executionPlan.count
+        let numVisits = singleVisitState ? 1 : executionPlan.count
         let payRowBytes: Int = switch kvModeRaw {
         case 0: kvDim * 2
         case 1: kvDim
@@ -462,8 +467,7 @@ final class QWInkling2Session: @unchecked Sendable {
         var kvMem = convSlab.length
 
         for v in 0..<numVisits {
-            let l = executionPlan[v]
-            let isSliding = ink2.isSlidingLayer(l)
+            let isSliding = singleVisitState ? false : ink2.isSlidingLayer(executionPlan[v])
             let ringCap = isSliding ? min(capacity, ink2.slidingWindowSize + maxChunk) : capacity
             let kc = try allocAlignedBuffer(device: device, bytes: ringCap * payRowBytes, label: "s\(slotIndex).kvK[\(v)]")
             let vc = try allocAlignedBuffer(device: device, bytes: ringCap * payRowBytes, label: "s\(slotIndex).kvV[\(v)]")
@@ -517,6 +521,15 @@ final class QWInkling2Session: @unchecked Sendable {
             slotIndex: slotIndex, capacity: capacity, maxChunk: maxChunk,
             kvModeRaw: kvModeRaw, kvMode: kvMode
         ).state
+    }
+
+    func visitKV(for visit: Int, slot: Ink2SlotState? = nil) -> Ink2VisitKV {
+        let s = slot ?? primarySlotState
+        return s.visitKVs[singleVisitState ? 0 : visit]
+    }
+
+    func convSlotBase(for visit: Int) -> Int {
+        singleVisitState ? 0 : (visit * 4)
     }
 
     func resetConvStates() {

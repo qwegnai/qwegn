@@ -13,12 +13,15 @@ public struct QWWeightView: Sendable {
         case shvq(bits: Int, group: Int)
         case rotatedHQ(bits: Int, group: Int)
         case nativeAffine(bits: Int, group: Int)
+        case bf16
+        case f16
 
         public var bits: Int {
             switch self {
             case .incumbentHQ4G32: return 4
             case .shvq(let bits, _), .rotatedHQ(let bits, _), .nativeAffine(let bits, _):
                 return bits
+            case .bf16, .f16: return 16
             }
         }
 
@@ -27,13 +30,14 @@ public struct QWWeightView: Sendable {
             case .incumbentHQ4G32: return 32
             case .shvq(_, let group), .rotatedHQ(_, let group), .nativeAffine(_, let group):
                 return group
+            case .bf16, .f16: return 1
             }
         }
 
         public var isRotated: Bool {
             switch self {
             case .incumbentHQ4G32, .shvq, .rotatedHQ: return true
-            case .nativeAffine: return false
+            case .nativeAffine, .bf16, .f16: return false
             }
         }
 
@@ -54,6 +58,10 @@ public struct QWWeightView: Sendable {
                 return "HQ\(bits)_G\(group)"
             case .nativeAffine(let bits, let group):
                 return QWAQBlock.formatName(bits: bits, group: group)
+            case .bf16:
+                return "BF16"
+            case .f16:
+                return "F16"
             }
         }
 
@@ -63,6 +71,8 @@ public struct QWWeightView: Sendable {
                 return QWSHVQBlock.rowBytes(bits: bits, group: group, k: k)
             case .incumbentHQ4G32, .rotatedHQ, .nativeAffine:
                 return QWAQBlock.rowBytes(bits: bits, group: groupSize, k: k)
+            case .bf16, .f16:
+                return k * 2
             }
         }
 
@@ -79,6 +89,8 @@ public struct QWWeightView: Sendable {
             case .nativeAffine(let bits, let group):
                 guard QWAQBlock.isSupported(bits: bits, group: group) else { return nil }
                 return QWAQBlock.bytesIfBlockSupported(bits: bits, group: group)
+            case .bf16, .f16:
+                return 2
             }
         }
     }

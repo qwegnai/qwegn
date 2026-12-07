@@ -109,4 +109,28 @@ final class QWSafeTensorsWriterTests: XCTestCase {
         }
         XCTAssertEqual(badInf, 1)
     }
+
+    func testNoCacheOptionProducesByteIdenticalSafeTensors() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwst-nocache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cachedURL = dir.appendingPathComponent("cached.safetensors")
+        let directURL = dir.appendingPathComponent("direct.safetensors")
+
+        let specs: [QWSafeTensorsWriter.TensorSpec] = [
+            .init(name: "hidden_in", dtype: .bf16, shape: [4, 3]),
+            .init(name: "position_ids", dtype: .i32, shape: [4]),
+        ]
+        let meta = ["dtype": "BF16", "layer_index": "0"]
+        let hidden: [UInt16] = (0..<12).map { UInt16(0x3F80 + $0) }
+        let pos: [Int32] = [0, 1, 2, 3]
+
+        for (url, noCache) in [(cachedURL, false), (directURL, true)] {
+            let w = try QWSafeTensorsWriter(url: url, tensors: specs, metadata: meta, noCache: noCache)
+            try w.append(tensor: "hidden_in", elements: hidden)
+            try w.append(tensor: "position_ids", elements: pos)
+            try w.finish()
+        }
+        XCTAssertEqual(try Data(contentsOf: cachedURL), try Data(contentsOf: directURL))
+    }
 }

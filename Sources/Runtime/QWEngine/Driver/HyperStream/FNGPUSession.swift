@@ -142,6 +142,10 @@ public struct FNGPUSessionData {
     public var prefillProgressBasePos: Int = 0
     /// Online DFlash adaptive window selector (MoE-calibrated priors).
     var dflashPolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: true))
+    /// Lossless MoE expert-union cost-aware draft truncation policy.
+    var moeCostPolicy: QWMoECostDraftPolicy? = nil
+    /// Reusable top-1 draft probability scratch for MoE cost-aware truncation.
+    var moeDraftProbs: [Float] = []
     /// Committed token position cached in the DFlash drafter's sliding-window KV.
     public var dflashCacheOffset: Int = 0
     /// Deferred verify-row context update position (`vStack` captured into `targetHidden`).
@@ -172,6 +176,20 @@ public struct FNGPUSessionData {
         self.useSpec = useSpec && !collectLogprobs && (constraint?.allowsSpeculation ?? true)
         self.collectLogprobs = collectLogprobs
         self.topLogprobsCount = topLogprobsCount
+        self.moeDraftProbs.reserveCapacity(16)
+    }
+
+    @discardableResult
+    mutating func ensureMoECostPolicy(geometry: QWModelGeometry) -> Bool {
+        if moeCostPolicy == nil {
+            moeCostPolicy = QWMoECostDraftPolicy(geometry: geometry)
+        }
+        return moeCostPolicy?.isApplicable ?? false
+    }
+
+    mutating func resetMoECostState() {
+        moeCostPolicy?.reset()
+        moeDraftProbs.removeAll(keepingCapacity: true)
     }
 
     mutating func ensureDFlashStreamState() throws -> QWMTPRandomStream.State {
@@ -334,6 +352,8 @@ extension QWHyperStreamRuntime {
     /// chunked, and the token must not be drawn twice.
     func drawFirstToken(_ session: inout FNGPUSessionData) throws -> Int {
         session.hasFirstToken = true
+        session.ensureMoECostPolicy(geometry: geometry)
+        session.resetMoECostState()
         session.tokenRecycler.reset()
         if dflash != nil, !session.history.isEmpty {
             session.tokenRecycler.ingestSequence(session.history)

@@ -625,4 +625,36 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.quantPSOs = qPSOs
         hal.makeResident(self.residentBuffers)
     }
+
+    /// Reads per-row top-1 draft probabilities from `unaryOut` into `out` with zero steady-state allocations.
+    public func readDraftTop1Probabilities(count: Int, into out: inout [Float]) {
+        out.removeAll(keepingCapacity: true)
+        let n = min(max(0, count), unaryOut.shape.elementCount / 16)
+        guard n > 0 else { return }
+        if out.capacity < n { out.reserveCapacity(n) }
+        let topK = max(1, min(16, config.selectorTopK))
+        let softcap = config.finalLogitSoftcapping
+        let buf = unaryOut.region.buffer
+        let base = buf.contents()
+            .advanced(by: unaryOut.region.base + unaryOut.offset)
+            .assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(buf) {
+            for r in 0..<n {
+                out.append(
+                    QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(
+                        base.advanced(by: r * 16),
+                        count: topK,
+                        softcap: softcap
+                    )
+                )
+            }
+        }
+    }
+
+    /// Convenience wrapper returning top-1 draft probabilities for unit tests.
+    public func readDraftTop1Probabilities(count: Int) -> [Float] {
+        var out: [Float] = []
+        readDraftTop1Probabilities(count: count, into: &out)
+        return out
+    }
 }

@@ -12,6 +12,43 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.49.0] - 2026-12-07
+
+This minor release adds lossless MoE-cost DFlash-2 draft tail truncation and layer-major HF tap export in 24 GiB Metal RAM. It also cuts M1–M6 decode GEMV and MoE stack spills to zero bytes with 100% SHA-256 exact output.
+
+### Speed Gains (`--kv-mode q4 --no-profile`, `0` Steady Allocs)
+
+| Area | Result | SHA-256 |
+|---|---|---:|
+| `Inkling-2-Mini` + `DFlash 2` server decode (`192` tok) | **`2.51x` faster** (`36.0 -> 90.2 tok/s`, `154.9 tok/s` peak) | Exact |
+| `Inkling-2-Mini` + `DFlash 2` CLI code decode | **`+11.8%` faster** (`75.9 -> 84.8 tok/s` vs `v0.48.3`) | Exact |
+| `Qwen3.8-Flash-Next` + `DFlash 2` CLI math decode | **`+15.8%` to `+17.2%` faster** (`111.9` `QWP-Mixed` / `138.9 tok/s` `QAT`) | Exact |
+| `GigaChat4-37B-A4B` + `DFlash 2` predictable spec | **`+38.1%` faster** (`211.0 -> 291.3 tok/s`, `--reasoning off`) | Exact |
+| `M1`–`M6` `#m4` `SHVQ4` GEMV & compact `AQ4` MoE | **`2.9x`–`3.9x` smaller code** and **`0 B` stack spill** | Exact |
+
+### Added
+
+- **MoE-cost DFlash-2 draft truncation:** Added `QWMoECostDraftPolicy` and `QWDFlashDrafter.readDraftTop1Probabilities(count:into:)`. The policy trims low-confidence Sparse MoE draft tails before target verify (`+11.8%` `Inkling-2-Mini` code, `+15.8%`–`+17.2%` `Qwen3.8-Flash-Next` math, `0` steady allocs).
+- **Layer-major HF tap export:** Added `QWStreamingCheckpointSource` (`QWHFSafeTensorsLayerStreamer`, `QWP1LayerWeightSource`) and `QWLayerStreamTapRunner` to `qwg export-taps` (`--source-hf`, `--stream-layers`, `--layer-tap-dir`, `--tap-layers`, `--companion-ngram`, `--topk-supervised-next`). Peak wired Metal memory stays `<= 24 GiB` across `26B`–`321B+` models (`BF16`, `FP8_E4M3`, `MXFP4_G32`, `MXFP8_G32`, `NVFP4_G16`, `mlx8_dir`, and `.qwp`).
+- **Zero-spill HF dequant and FP MoE kernels:** Added `qw_hf_dequant.metal` (`11` `0 B`-spill kernels), `qwgemm_fp_moe_block.metal` (`8` `0 B`-spill `MXFP4_G32`/`BF16` MoE PSOs), F32 residual norms, and `qwhead_topk_lse.metal`.
+- **Sparse CSR and layer-tap outputs:** Added `QWCSRTeacherStreamWriter` (`--num-taps 0 --topk-supervised-next`), `QWLayerTapDirWriter` (`layer_{l:03d}_in.safetensors` + `manifest.json`), and `QWHFPLENgramRows` for companion PLE shard or `ngram.bin` streams.
+
+### Changed
+
+- **Stochastic DFlash-2 round resolution:** Updated `proposeDFlashOrPLDRound` to reserve child `draftStream` draws and resolve rounds through `QWSpeculativeRoundResolver` with truncated draft tails.
+- **M1–M6 `#m4` GEMV I-cache shrink:** Specialized `QW_ROW_BUCKET == 4` in `qwg_gemv_f32_v4_multi_body` to drop dead `m2`/`m1` paths (`2.9x`–`3.9x` smaller code). `qwg_gemv_shvq4_g{32,64}_f32_v4#m4` now keeps `0 B` spill across `M1`–`M6`.
+- **MoE down spill cuts:** Replaced indexed `accM[4]`/`mTok`/`mSlot` arrays in `qwg_moe_down_shared_combine_f32_body` with scalar FMA helpers and removed the `QW_LOW_GPR` gate on streamed down paths. `qwg_moe_compact_aq4_g64_down_f32` drops from `160–192 B` to `0 B` spill, and shared-combine drops from `320–336 B` to `112–128 B`.
+- **AQ GDN and low-GPR decode trim:** Updated `qwg_gemv_aq_rows4_m` and `qwg_gemv_aq_gdn_inproj_rows4_m_body` to use `uint` offsets and one row per step under `QW_LOW_GPR`. `g17p` spill drops to `0 B` on `aq{3,4}_dx_h16*_t4`, and `M1`/`M5` spill drops to `0 B` on `aq{4,8}_gdn_inproj_t4`.
+- **M1–M6 decode parity and codegen limits:** Verified `100%` SHA-256 exact output and `0` steady allocations across `6` paired A/B legs (`Flash-Next` `+2.27%`, `GigaChat4` `d=3` `+1.44%`). Tightened `M4_CODEGEN_CEILINGS` and `M5_CODEGEN_CEILINGS` in `Scripts/agx_codegen_ceilings.json`.
+- **AGX rules and skills:** Added Xcode 26 type-check guards, `Qwen4-35B-A3B-QAT-QWP_4` QA defaults, AGX codegen rules, and NAX archive tools to `AGENTS.md` and workspace skills.
+
+### Fixed
+
+- **Live-checkpoint layer-stream fixes:** Sliced padded `lm_head.weight` rows to `unpadded_vocab_size`, aligned HyperStream QSA KV capacity, and dequanted `.hq4` planes in `loadTensor`. Fixed `Inkling-2` epilogue FWHT32 dispatch and `encodeVisitChunk` encoder handoff.
+- **Compact FP MoE SwiGLU clamp:** Passed `swigluClamp` through `encodeMoECompactNVFP4GateUpSwiGLU`, `encodeMoECompactMXFP8GateUpSwiGLU`, and `encodeMoEBankRoutedCombine` so `preSilu` limits apply on `T <= 8` compact paths.
+- **Xcode 26 CI type-check:** Split the `FNLatentMoETests` rotation check into a typed helper so Xcode 26 CI compiles without timeout.
+- **Apple7–Apple9 QSA MMA test bound:** Separated the `1e-3` FP16 `simdgroup_half8x8` MMA check from the `1e-4` FP32 scalar check in `FNMetalSparseAttnTests`.
+
 ## [0.48.3] - 2026-12-06
 
 This patch release cuts Metal stack spills, shrinks Apple10 NAX code size, and removes extra GPU syncs across M1–M6. It also adds strict Q8/Q4 KV cache NaN guards and keeps `100%` SHA-256 exact output with `0` steady allocations.

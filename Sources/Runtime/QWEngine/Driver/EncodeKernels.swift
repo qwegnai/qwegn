@@ -117,7 +117,26 @@ extension QWEngineDriver {
                         m: Int, n: Int, k: Int,
                         x: QWTensorValue, wQ4: QWWeightView,
                         y16: QWTensorValue,
-                        xStride: Int? = nil, yStride: Int? = nil) throws {
+                        xStride: Int? = nil, yStride: Int? = nil,
+                        y32Out: QWTensorValue? = nil) throws {
+        if wQ4.containerKind == .bf16 {
+            let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16
+            let target = y32Out ?? y16
+            let outDt: QWFPElemDtype = (y32Out != nil) ? .f32 : (QWFPElemDtype(qwdType: y16.shape.dtype) ?? .f16)
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: wQ4.blocks, n: n, k: k),
+                x: QWFPBufferSlice(x), y: QWFPBufferSlice(target),
+                m: m, inDtype: inDt, outDtype: outDt,
+                strideX: xStride, strideY: yStride)
+            return
+        }
+        if let y32Out, xStride == nil, yStride == nil,
+           wQ4.containerKind != .f16, wQ4.n == n, wQ4.k == k, wQ4.k % 64 == 0,
+           hal.caps.supportsSimdgroupMMA {
+            try QWGemm.encodeNaxF32(enc, hal: hal, weight: wQ4, x16: x, y16: x, y32: y32Out, rows: m)
+            return
+        }
         let useNAX = hal.caps.isMetal4TensorCapable
         guard hal.caps.supportsSimdgroupMMA else {
             throw QWEngineDriverError.unsupportedModel("prefill H16 GEMM requires Apple7+ simdgroup or Apple10+ NAX hardware")
@@ -131,6 +150,9 @@ extension QWEngineDriver {
         QWGemm.encodeBatchedH16(
             enc, hal: hal, pso: pso, m: m, n: n, k: k,
             x: x, wQ4: wQ4, y16: y16, xStride: xStride, yStride: yStride)
+        if let y32Out {
+            try QWGemm.encodeCastF16ToF32(enc, hal: hal, x16: y16, y32: y32Out, count: m * n)
+        }
     }
 
     func gemmBatchedH16SwiGLU(_ enc: any MTLComputeCommandEncoder,
@@ -158,7 +180,32 @@ extension QWEngineDriver {
     func gemmBatchedH16GdnInProj(_ enc: any MTLComputeCommandEncoder,
                                  m: Int, n: Int, k: Int,
                                  x: QWTensorValue, wQ4: QWWeightView,
-                                 qkv16: QWTensorValue, z16: QWTensorValue, y32: QWTensorValue) {
+                                 qkv16: QWTensorValue, z16: QWTensorValue, y32: QWTensorValue) throws {
+        if wQ4.containerKind == .bf16 {
+            let qkvC = geometry.gdnQKVChannels
+            let zC = geometry.gdnZChannels
+            let abCols = n - qkvC - zC
+            let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16
+            let wSlice = QWFPBufferSlice(wQ4.blocks)
+            let xSlice = QWFPBufferSlice(x)
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: wSlice.slice(byteOffset: 0, bytes: qkvC * k * 2), n: qkvC, k: k),
+                x: xSlice, y: QWFPBufferSlice(qkv16), m: m, inDtype: inDt, outDtype: .f16)
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: wSlice.slice(byteOffset: qkvC * k * 2, bytes: zC * k * 2), n: zC, k: k),
+                x: xSlice, y: QWFPBufferSlice(z16), m: m, inDtype: inDt, outDtype: .f16)
+            if abCols > 0 {
+                try QWGemmFP.encodeBF16(
+                    enc, hal: hal,
+                    weight: QWGemmFP.BF16Bank(
+                        weights: wSlice.slice(byteOffset: (qkvC + zC) * k * 2, bytes: abCols * k * 2),
+                        n: abCols, k: k),
+                    x: xSlice, y: QWFPBufferSlice(y32), m: m, inDtype: inDt, outDtype: .f32)
+            }
+            return
+        }
         guard let pso = psoGemmBatchedH16GdnInProj else {
             preconditionFailure("GDN in-proj batched GEMM requires Apple7+ simdgroup or Apple10+ NAX hardware")
         }
@@ -301,8 +348,9 @@ extension QWEngineDriver {
         }
     }
 
-    func canFusePreMoENorm(weights: LayerW, rows: Int) -> Bool {
+    func canFusePreMoENorm(weights: LayerW, rows: Int, isolated: Bool = false) -> Bool {
         guard weights.moe != nil, weights.moe?.coldStreamer == nil, !QWMoEChain.coldTimingProxy else { return false }
+        if isolated && (weights.gatedNorms != nil || weights.moe?.fpGateUp != nil) { return false }
         if weights.mhc != nil {
             return mhcSplit != nil && rows <= QWMHCSplitRouter.maxRows
         }

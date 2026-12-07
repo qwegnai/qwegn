@@ -309,6 +309,7 @@ extension QWModelDescriptor {
             var mhc: MHCValue? = nil
         }
         let text_config: Text?
+        let llm_config: Text?
         let vision_config: VisionConfig?
         let generation_config: GenerationConfig?
         let eos_token_id: JSONIntOrList?
@@ -346,6 +347,8 @@ extension QWModelDescriptor {
         let id2label: [String: String]?
         let classifier_pooling: String?
         let num_labels: Int?
+        let qwegn_companion_qwp: String?
+        let qwegn_ple_source_dir: String?
     }
 
 }

@@ -41,7 +41,7 @@ final class QWDriverStandardState: @unchecked Sendable {
     let gdnIndexMap: [Int]
     let attnIndexMap: [Int]
     let hcaIndexMap: [Int]
-    let layersW: [QWEngineDriver.LayerW]
+    var layersW: [QWEngineDriver.LayerW]
     let mtpWeights: QWEngineDriver.MTPWeights?
     let echoWeights: QWEngineDriver.EchoDraftWeights?
     let mhcExitHead: QWEngineDriver.MHCExitHeadWeights?
@@ -256,7 +256,10 @@ extension QWEngineDriver {
     var gdnIndexMap: [Int] { requireStandard().gdnIndexMap }
     var attnIndexMap: [Int] { requireStandard().attnIndexMap }
     var hcaIndexMap: [Int] { requireStandard().hcaIndexMap }
-    var layersW: [LayerW] { requireStandard().layersW }
+    var layersW: [LayerW] {
+        get { requireStandard().layersW }
+        set { requireStandard().layersW = newValue }
+    }
     var mtpWeights: MTPWeights? { standardState?.mtpWeights }
     var echoWeights: EchoDraftWeights? { standardState?.echoWeights }
     var mhcExitHead: MHCExitHeadWeights? { standardState?.mhcExitHead }

@@ -74,6 +74,28 @@ class DenseLayerKernel: @unchecked Sendable {
         let plan = geometry.executionPlan
         let p = plan.indices.contains(context.layer) ? plan[context.layer] : context.layer
         let clamp = geometry.routedSwiGLUClamp(layer: p)
+        let dn32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.x32 != nil)
+            ? driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32) : nil
+        if lw.gu.view.containerKind == .bf16 {
+            let guRaw = driver.prefixRows(psc.guRaw16, rows: T, cols: 2 * I, dt: .bf16)
+            let actBF16 = driver.prefixRows(psc.gu16, rows: T, cols: I, dt: .bf16)
+            try driver.gemmBatchedH16(
+                enc, m: T, n: 2 * I, k: H,
+                x: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
+                wQ4: lw.gu.view, y16: guRaw)
+            try QWGemmFP.encodeSwiGLUSoftcap(
+                enc, hal: driver.hal,
+                gu: QWFPBufferSlice(guRaw), act: QWFPBufferSlice(actBF16),
+                rows: T, intermediate: I, gateCap: 0, upCap: 0,
+                inDtype: .bf16, outDtype: .bf16, rotateFwht32: false,
+                swigluClamp: clamp)
+            try driver.gemmBatchedH16(
+                enc, m: T, n: H, k: I,
+                x: actBF16, wQ4: lw.down,
+                y16: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
+                y32Out: dn32Out)
+            return
+        }
         if (I & 31) == 0 && driver.hal.caps.supportsSimdgroupMMA {
             try driver.gemmBatchedH16SwiGLU(
                 enc, m: T, i: I, k: H,
@@ -95,7 +117,8 @@ class DenseLayerKernel: @unchecked Sendable {
         try driver.gemmBatchedH16(enc, m: T, n: H, k: I,
                        x: driver.prefixRows(psc.gu16, rows: T, cols: I, dt: .f16),
                        wQ4: lw.down,
-                       y16: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16))
+                       y16: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
+                       y32Out: dn32Out)
     }
 
     /// Stage label for QW_DECODE_PROFILE (the concrete layer-kernel type).
@@ -259,20 +282,30 @@ class DenseLayerKernel: @unchecked Sendable {
         let lw = context.weights
         let H = geometry.hidden
         let T = context.rows
+        let isolated = context.isIsolatedLayerVisit
+        let useF32 = isolated && psc.x32 != nil
         let plan = geometry.executionPlan
         let p = plan.indices.contains(l) ? plan[l] : l
         let nextP = (l + 1 < plan.count) ? plan[l + 1] : nil
-        let nextGamma = nextP.map { driver.layersW[$0].ln1 } ?? driver.finalNorm
+        let nextGamma = isolated ? lw.ln1 : (nextP.map { driver.layersW[$0].ln1 } ?? driver.finalNorm)
 
         if let mhc = lw.mhc, let mhcCfg = geometry.mhcConfig,
            let mhcStream = psc.mhcStream, let mhcControls = psc.mhcControls {
-            let activeX = driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
+            let activeX = useF32
+                ? driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32)
+                : driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
             let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
             let activeLn2 = driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16)
-            let activeO16 = driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
-            let activeDn16 = driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
+            let activeO = (useF32 && psc.o32 != nil)
+                ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32)
+                : driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
+            let activeDn = useF32
+                ? driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32)
+                : driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
             let prevP = l > 0 ? (plan.indices.contains(l - 1) ? plan[l - 1] : (l - 1)) : -1
-            let hasDeferredPrevFFN = (p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1)
+            let hasDeferredPrevFFN = isolated
+                ? false
+                : ((p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1))
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
             if p == mhcCfg.start {
@@ -280,55 +313,68 @@ class DenseLayerKernel: @unchecked Sendable {
             }
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                            gamma: lw.ln1, controls: mhcControls, out: activeLn1,
-                                           rows: T, mergeBranchOut: hasDeferredPrevFFN ? activeDn16 : nil)
+                                           rows: T, mergeBranchOut: hasDeferredPrevFFN ? activeDn : nil)
             driver.profileStage("attn." + Self.profileKind)
             try encodeAttentionPrefill(context)
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
-            let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T) ? psc.moe.map {
+            let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T, isolated: isolated) ? psc.moe.map {
                 (xRot32: driver.prefixRows($0.xRot32, rows: T, cols: H, dt: .f32),
                  xPlain32: driver.prefixRows($0.xPlain32, rows: T, cols: H, dt: .f32),
                  skipRot32: driver.canSkipPreMoERot32(weights: lw, scratch: $0, rows: T))
             } : nil
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
                                            gamma: lw.ln2, controls: mhcControls, out: activeLn2,
-                                           rows: T, mergeBranchOut: activeO16, moeBridge: moeBridge)
+                                           rows: T, mergeBranchOut: activeO, moeBridge: moeBridge)
             driver.profileStage("mlp." + Self.profileKind)
             try encodeMLPPrefill(context)
             driver.profileStage("mhc.merge")
             enc = driver.activeEnc ?? context.enc
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+            let deferPostFFN = isolated ? false : (!isLeave && nextIsMHC && (nextP != mhcCfg.start))
             if !deferPostFFN {
-                if isLeave, mhcCfg.hasExitHead, let exitH = driver.mhcExitHead {
-                    try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: activeDn16,
+                if isLeave, mhcCfg.hasExitHead {
+                    try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: activeDn,
                                               controls: mhcControls, xOut: activeX,
                                               nextGamma: nextGamma, nextNormOut: activeLn1,
                                               rows: T, isLeave: false, sinkhornIters: mhcCfg.iterations,
                                               hasNextNorm: false)
-                    try driver.encodeMHCExitHead(enc, stream: mhcStream, headW: exitH.headW, headB: exitH.headB,
-                                                 normGamma: driver.finalNorm, outNorm: activeLn1,
-                                                 rows: T, applyNorm: true)
+                    if !isolated, let exitH = driver.mhcExitHead {
+                        try driver.encodeMHCExitHead(enc, stream: mhcStream, headW: exitH.headW, headB: exitH.headB,
+                                                     normGamma: driver.finalNorm, outNorm: activeLn1,
+                                                     rows: T, applyNorm: true)
+                    }
                 } else {
-                    try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: activeDn16,
+                    try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: activeDn,
                                               controls: mhcControls, xOut: activeX,
                                               nextGamma: nextGamma, nextNormOut: activeLn1,
                                               rows: T, isLeave: isLeave, sinkhornIters: mhcCfg.iterations,
-                                              hasNextNorm: isLeave)
+                                              hasNextNorm: isolated ? false : isLeave)
                 }
             }
         } else if let gn = lw.gatedNorms, geometry.useSandwichNorm {
-            let nextGated = nextP.flatMap { driver.layersW[$0].gatedNorms?.input } ?? driver.finalGatedNorm
+            let nextGated: QWGatedNormWeights? = isolated
+                ? nil : (nextP.flatMap { driver.layersW[$0].gatedNorms?.input } ?? driver.finalGatedNorm)
             try encodePrefillSandwichGated(context, gatedNorms: gn, nextGatedNorm: nextGated)
             enc = driver.activeEnc ?? context.enc
         } else {
-            if l == 0 {
-                try driver.encodeRMSNormFast(enc,
-                                  x: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
-                                  gamma: lw.ln1,
-                                  out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
-                                  rows: T)
+            if l == 0 || isolated {
+                if useF32 {
+                    try QWNorm.encodeRMSNormF32In(
+                        enc, hal: driver.hal,
+                        x32: driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32),
+                        gamma: lw.ln1,
+                        out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                        rows: T, geometry: geometry)
+                } else {
+                    try driver.encodeRMSNormFast(
+                        enc,
+                        x: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                        gamma: lw.ln1,
+                        out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                        rows: T)
+                }
                 if let ts = context.traceStep {
                     try driver.traceActivationStage(psc.ln1, step: ts, phase: "prefill", pos: context.position + T - 1,
                                                     layer: l, physicalLayer: p, stage: "ln1", row: T - 1, cols: H)
@@ -341,17 +387,28 @@ class DenseLayerKernel: @unchecked Sendable {
                                                 layer: l, physicalLayer: p, stage: "attn", row: T - 1, cols: H)
             }
             enc = driver.activeEnc ?? context.enc
-            let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T) ? psc.moe.map {
+            let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T, isolated: isolated) ? psc.moe.map {
                 (xRot32: driver.prefixRows($0.xRot32, rows: T, cols: H, dt: .f32),
                  xPlain32: driver.prefixRows($0.xPlain32, rows: T, cols: H, dt: .f32),
                  skipRot32: driver.canSkipPreMoERot32(weights: lw, scratch: $0, rows: T))
             } : nil
-            try driver.encodeRMSNormResidualFast(enc,
-                                      x: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
-                                      gamma: lw.ln2,
-                                      out: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
-                                      residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
-                                      rows: T, rowParallel: false, moeBridge: moeBridge)
+            if useF32 {
+                let attnBranch = psc.o32.map { driver.prefixRows($0, rows: T, cols: H, dt: .f32) }
+                    ?? driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
+                try QWNorm.encodeRMSNormResidualF32(
+                    enc, hal: driver.hal, x: attnBranch, gamma: lw.ln2,
+                    out: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
+                    residual32: driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32),
+                    rows: T, geometry: geometry, moeBridge: moeBridge)
+            } else {
+                try driver.encodeRMSNormResidualFast(
+                    enc,
+                    x: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
+                    gamma: lw.ln2,
+                    out: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
+                    residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                    rows: T, rowParallel: false, moeBridge: moeBridge)
+            }
             if let ts = context.traceStep {
                 try driver.traceActivationStage(psc.ln2, step: ts, phase: "prefill", pos: context.position + T - 1,
                                                 layer: l, physicalLayer: p, stage: "ln2", row: T - 1, cols: H)
@@ -363,12 +420,29 @@ class DenseLayerKernel: @unchecked Sendable {
                                                 layer: l, physicalLayer: p, stage: "mlp", row: T - 1, cols: H)
             }
             enc = driver.activeEnc ?? context.enc
-            try driver.encodeRMSNormResidualFast(enc,
-                                      x: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
-                                      gamma: nextGamma,
-                                      out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
-                                      residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
-                                      rows: T, rowParallel: false)
+            if isolated {
+                if useF32 {
+                    try QWNorm.encodeAddResidualF32(
+                        enc, hal: driver.hal,
+                        residual: driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32),
+                        branch: driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32),
+                        count: T * H)
+                } else {
+                    try QWNorm.encodeAddResidualF16(
+                        enc, hal: driver.hal,
+                        residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                        branch: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
+                        count: T * H)
+                }
+            } else {
+                try driver.encodeRMSNormResidualFast(
+                    enc,
+                    x: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
+                    gamma: nextGamma,
+                    out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                    residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                    rows: T, rowParallel: false)
+            }
             if let ts = context.traceStep {
                 try driver.traceActivationStage(psc.x, step: ts, phase: "prefill", pos: context.position + T - 1,
                                                 layer: l, physicalLayer: p, stage: "post_layer", row: T - 1, cols: H)

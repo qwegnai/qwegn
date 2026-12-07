@@ -59,11 +59,12 @@ public final class FNNgramShardRows: FNNgramRows, @unchecked Sendable {
                 fd = existing
             } else {
                 let path = snapshot.appendingPathComponent(file).path
-                let opened = open(path, O_RDONLY)
+                let opened = Darwin.open(path, O_RDONLY | O_CLOEXEC)
                 guard opened >= 0 else {
                     throw NSError(domain: "FNNgramShardRows", code: Int(errno),
                                   userInfo: [NSLocalizedDescriptionKey: "Failed to open PLE shard \(path)"])
                 }
+                _ = Darwin.fcntl(opened, F_NOCACHE, 1)
                 fileToFd[file] = opened
                 openedFds.append(opened)
                 fd = opened

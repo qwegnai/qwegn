@@ -198,9 +198,9 @@ inline void qwg_mhc_controls4_simd(threadgroup const float* tots, uint width, fl
 // 256 threads (8 simdgroups); sPre must be visible to every thread.
 template <uint C>
 inline void qwg_mhc_branch_norm(device const float* sBase, device const half* normGamma,
-                                device half* dst, uint hidden, float eps,
+                                device char* dst, uint hidden, float eps,
                                 threadgroup float* sPre, uint tid, uint sg, uint lane,
-                                threadgroup float* partSS) {
+                                threadgroup float* partSS, bool outIsF32 = false) {
     float pre[C];
     #pragma unroll
     for (uint c = 0u; c < C; ++c) pre[c] = sPre[c];
@@ -248,7 +248,10 @@ inline void qwg_mhc_branch_norm(device const float* sBase, device const half* no
             const uint h = b0 + tid;
             float v = (h < hidden) ? (regB[i] * rstdBranch * (1.0f + float(normGamma[h]))) : 0.0f;
             v = qwg_fwht32_lane_f32(v, lane);
-            if (h < hidden) dst[h] = half(v);
+            if (h < hidden) {
+                if (outIsF32) ((device float*)dst)[h] = v;
+                else ((device half*)dst)[h] = half(v);
+            }
         }
     } else {
         const uint lim = (hidden + 255u) & ~255u;
@@ -263,7 +266,10 @@ inline void qwg_mhc_branch_norm(device const float* sBase, device const half* no
             }
             float v = (h < hidden) ? (bv * rstdBranch * (1.0f + float(normGamma[h]))) : 0.0f;
             v = qwg_fwht32_lane_f32(v, lane);
-            if (h < hidden) dst[h] = half(v);
+            if (h < hidden) {
+                if (outIsF32) ((device float*)dst)[h] = v;
+                else ((device half*)dst)[h] = half(v);
+            }
         }
     }
 }

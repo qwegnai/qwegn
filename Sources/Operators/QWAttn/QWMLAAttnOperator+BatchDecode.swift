@@ -251,7 +251,8 @@ extension QWMLAAttnOperator {
         rows: Int
     ) throws {
         guard rows > 0 else { return }
-        if weight.bits == 16 && weight.blocks.shape.dtype == .f16 {
+        switch weight.containerKind {
+        case .f16:
             var hgP = HeadGateProjParams(
                 T: UInt32(rows),
                 hidden: UInt32(weight.k),
@@ -264,9 +265,13 @@ extension QWMLAAttnOperator {
             enc.setBytes(&hgP, length: MemoryLayout<HeadGateProjParams>.stride, index: 3)
             enc.dispatchThreadgroups(MTLSize(width: weight.n, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            return
-        }
-        switch weight.containerKind {
+        case .bf16:
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                x: QWFPBufferSlice(x), y: QWFPBufferSlice(y16),
+                m: rows, inDtype: QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16, outDtype: .f16
+            )
         case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
             try QWGemmAQ.encodeDecodeT4(
                 enc, hal: hal, blocks: weight.blocks, x: x, y16: y16,
@@ -431,9 +436,7 @@ extension QWMLAAttnOperator {
         }
         enc.memoryBarrier(scope: .buffers)
 
-        let baseInc: UInt32 = mlaW.kvBProj.bits == 16
-            ? 3
-            : (mlaW.kvBProj.isIncumbentContainer ? 1 : (mlaW.kvBProj.isSHVQ ? 2 : 0))
+        let baseInc = Self.kvBIncumbentCode(for: mlaW.kvBProj.containerKind)
         let hasInlineOrFlagGate = mlaW.hasOGate
             || outputGateMode == .elementWiseFromQLora
             || (geometry.mlaConfig == nil && geometry.attnOutputGate)
@@ -708,8 +711,7 @@ extension QWMLAAttnOperator {
             enc.memoryBarrier(scope: .buffers)
         }
 
-        let isInc: UInt32 = mlaW.kvBProj.bits == 16 ? 3
-            : (mlaW.kvBProj.isIncumbentContainer ? 1 : (mlaW.kvBProj.isSHVQ ? 2 : 0))
+        let isInc = Self.kvBIncumbentCode(for: mlaW.kvBProj.containerKind)
         var absP = AbsorbParams(
             T: UInt32(B), qHeads: UInt32(qHeads), nopeDim: UInt32(nopeDim), vHeadDim: UInt32(vHeadDim),
             kvLoraRank: UInt32(kvLoraRank), qFullStride: UInt32(callQFullStride),
