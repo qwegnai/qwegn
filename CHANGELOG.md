@@ -12,6 +12,12 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [Unreleased]
+
+### Fixed
+
+- **Xcode 26 CI test type-check:** Split chained `ArraySlice` `+=` and `+` appends in `QWHFSafeTensorsLayerStreamerTests` and `QWLayerStreamFixtureBuilder` so Xcode 26 CI compiles without timeout.
+
 ## [0.49.0] - 2026-12-07
 
 This minor release adds lossless MoE-cost DFlash-2 draft tail truncation and layer-major HF tap export in 24 GiB Metal RAM. It also cuts M1–M6 decode GEMV and MoE stack spills to zero bytes with 100% SHA-256 exact output.

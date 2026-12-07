@@ -465,16 +465,27 @@ final class QWHFSafeTensorsLayerStreamerTests: XCTestCase {
         let gotQKVZ = readBF16(slabBuf, byteOffset: qkvzView.blocks.offset, count: qkvzRows * hidden)
 
         // CPU reference (hf_fp8_utils.py:69-106): per qkHead [Q(hd), K(hd), V(vRatio*hd), Z(vRatio*hd)] -> [Q, K, V, Z]
-        let perHead = 2 * hd + 2 * vRatio * hd
+        let vSpan = vRatio * hd
+        let perHead = 2 * hd + 2 * vSpan
         var refQ: [Float] = [], refK: [Float] = [], refV: [Float] = [], refZ: [Float] = []
         for h in 0..<qkH {
             let base = h * perHead
-            refQ += qkvzSrc[(base * hidden)..<((base + hd) * hidden)]
-            refK += qkvzSrc[((base + hd) * hidden)..<((base + 2 * hd) * hidden)]
-            refV += qkvzSrc[((base + 2 * hd) * hidden)..<((base + 2 * hd + vRatio * hd) * hidden)]
-            refZ += qkvzSrc[((base + 2 * hd + vRatio * hd) * hidden)..<((base + perHead) * hidden)]
+            let q0 = base * hidden
+            let k0 = (base + hd) * hidden
+            let v0 = (base + 2 * hd) * hidden
+            let z0 = (base + 2 * hd + vSpan) * hidden
+            let end0 = (base + perHead) * hidden
+            refQ.append(contentsOf: qkvzSrc[q0..<k0])
+            refK.append(contentsOf: qkvzSrc[k0..<v0])
+            refV.append(contentsOf: qkvzSrc[v0..<z0])
+            refZ.append(contentsOf: qkvzSrc[z0..<end0])
         }
-        let refQKV = refQ + refK + refV + refZ
+        var refQKV: [Float] = []
+        refQKV.reserveCapacity(qkvzRows * hidden)
+        refQKV.append(contentsOf: refQ)
+        refQKV.append(contentsOf: refK)
+        refQKV.append(contentsOf: refV)
+        refQKV.append(contentsOf: refZ)
         XCTAssertEqual(gotQKVZ, refQKV)
         let abView = try src.loadLinearView(
             names: ["model.layers.0.linear_attn.in_proj_a.weight", "model.layers.0.linear_attn.in_proj_b.weight"],
@@ -483,17 +494,26 @@ final class QWHFSafeTensorsLayerStreamerTests: XCTestCase {
         var refA: [Float] = [], refB: [Float] = []
         for h in 0..<qkH {
             let base = h * 2 * vRatio
-            refB += baSrc[(base * hidden)..<((base + vRatio) * hidden)]
-            refA += baSrc[((base + vRatio) * hidden)..<((base + 2 * vRatio) * hidden)]
+            let b0 = base * hidden
+            let a0 = (base + vRatio) * hidden
+            let end0 = (base + 2 * vRatio) * hidden
+            refB.append(contentsOf: baSrc[b0..<a0])
+            refA.append(contentsOf: baSrc[a0..<end0])
         }
-        XCTAssertEqual(gotAB, refA + refB)
+        var refAB: [Float] = []
+        refAB.append(contentsOf: refA)
+        refAB.append(contentsOf: refB)
+        XCTAssertEqual(gotAB, refAB)
 
         let mlaV = try src.loadLinearView(
             names: ["model.layers.1.self_attn.q_b_proj.weight"], n: 16, k: hidden, dtype: .bf16,
             transform: .deinterleaveMLAQ(qHeads: 2, nopeDim: 4, ropeDim: 4), into: arena, hal: hal)
         let gotMLA = readBF16(slabBuf, byteOffset: mlaV.blocks.offset, count: 16 * hidden)
-        let refMLA = Array(mlaSrc[0..<(4 * hidden)]) + Array(mlaSrc[(8 * hidden)..<(12 * hidden)])
-            + Array(mlaSrc[(4 * hidden)..<(8 * hidden)]) + Array(mlaSrc[(12 * hidden)..<(16 * hidden)])
+        var refMLA: [Float] = []
+        refMLA.append(contentsOf: mlaSrc[0..<(4 * hidden)])
+        refMLA.append(contentsOf: mlaSrc[(8 * hidden)..<(12 * hidden)])
+        refMLA.append(contentsOf: mlaSrc[(4 * hidden)..<(8 * hidden)])
+        refMLA.append(contentsOf: mlaSrc[(12 * hidden)..<(16 * hidden)])
         XCTAssertEqual(gotMLA, refMLA)
 
         let biasT = try src.loadTensor(

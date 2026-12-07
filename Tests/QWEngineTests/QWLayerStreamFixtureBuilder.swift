@@ -368,7 +368,10 @@ enum QWLayerStreamFixture {
             let k = encodeLinear(name: "\(pfx)self_attn.k_proj.weight", n: kvHeads * headDim, k: hidden, mode: linearMode, seed: sb + 21, scale: 0.04)
             let v = encodeLinear(name: "\(pfx)self_attn.v_proj.weight", n: kvHeads * headDim, k: hidden, mode: linearMode, seed: sb + 22, scale: 0.04)
             let o = encodeLinear(name: "\(pfx)self_attn.o_proj.weight", n: hidden, k: qHeads * headDim, mode: linearMode, seed: sb + 23, scale: 0.04)
-            layerSpecs.append(contentsOf: q.specs + k.specs + v.specs + o.specs)
+            layerSpecs.append(contentsOf: q.specs)
+            layerSpecs.append(contentsOf: k.specs)
+            layerSpecs.append(contentsOf: v.specs)
+            layerSpecs.append(contentsOf: o.specs)
 
             let router = detFloats(numExperts * hidden, seed: sb + 30, scale: 0.15).map(bf16Round)
             layerSpecs.append(TensorSpec(name: "\(pfx)mlp.gate.weight", dtype: .bf16, shape: [numExperts, hidden], bytes: bf16Data(router)))
@@ -379,7 +382,9 @@ enum QWLayerStreamFixture {
                 let eg = encodeLinear(name: "\(pfx)mlp.experts.\(e).gate_proj.weight", n: moeInter, k: hidden, mode: linearMode, seed: sb + UInt64(40 + e * 3), scale: expertScale)
                 let eu = encodeLinear(name: "\(pfx)mlp.experts.\(e).up_proj.weight", n: moeInter, k: hidden, mode: linearMode, seed: sb + UInt64(41 + e * 3), scale: expertScale)
                 let ed = encodeLinear(name: "\(pfx)mlp.experts.\(e).down_proj.weight", n: hidden, k: moeInter, mode: linearMode, seed: sb + UInt64(42 + e * 3), scale: 0.04)
-                layerSpecs.append(contentsOf: eg.specs + eu.specs + ed.specs)
+                layerSpecs.append(contentsOf: eg.specs)
+                layerSpecs.append(contentsOf: eu.specs)
+                layerSpecs.append(contentsOf: ed.specs)
                 gW.append(eg.exactFloats); uW.append(eu.exactFloats); dW.append(ed.exactFloats)
             }
             refLayers.append(StandardLayerWeights(
