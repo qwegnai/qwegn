@@ -17,6 +17,28 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
     private struct F32TapParams { var rows, hidden, streams, meanStreams, dstRowStride, dstColOffset, srcRowOffset, dstRowOffset: UInt32 }
     private struct MoEParams { var experts, n, k, yStride, yColOff, inDtype, outDtype, flags: UInt32 }
     private struct MoESwigluParams { var experts, n, k, wRows, inDtype, outDtype, flags: UInt32; var gateCap, upCap: Float }
+    private struct MoEBlockFixture {
+        var experts: Int
+        var n: Int
+        var k: Int
+        var totalRows: Int
+        var expertOff: [Int32]
+        var tileE: [Int32]
+        var tileR: [Int32]
+        var sortedTok: [Int32]
+        var xBF16: [UInt16]
+        var xF32: [Float]
+        var mxW: [UInt32]
+        var mxSc: [UInt8]
+        var mxRef: [Float]
+        var mxWPlain: [UInt32]
+        var mxScPlain: [UInt8]
+        var mxRefPlain: [Float]
+        var bfW: [UInt16]
+        var bfRef: [Float]
+        var bfWPlain: [UInt16]
+        var bfRefPlain: [Float]
+    }
 
     private func makeHal(standardBasis: Bool = false) throws -> QWHal {
         try XCTSkipIf(
@@ -73,11 +95,23 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
 
     func testHFDequantAndCastErrorFlagsParity() throws {
         let hal = try makeHal()
+        try verifyFP8B128Parity(hal)
+        try verifyMXAndNVBlockDequantParity(hal)
+        try verifyCastKernelsParity(hal)
+    }
+
+    private func verifyFP8B128Parity(_ hal: QWHal) throws {
         // 1. FP8_B128 (F32 & BF16 scale_inv -> BF16 & FP16 + NaN / overflow flags)
         let n = 130, k = 132, bN = 128, bK = 128, sR = 2, sC = 2
-        let srcBytes: [UInt8] = (0..<(n * k)).map { i in UInt8((i * 37 + 13) % 120) | ((i & 1) == 0 ? 0 : 0x80) }
+        var srcBytes: [UInt8] = []
+        srcBytes.reserveCapacity(n * k)
+        for i in 0..<(n * k) {
+            let mag = UInt8((i * 37 + 13) % 120)
+            let sign: UInt8 = (i & 1) == 0 ? 0 : 0x80
+            srcBytes.append(mag | sign)
+        }
         let scF32: [Float] = [0.25, 0.5, 1.5, 0.75]
-        let scBF16: [UInt16] = scF32.map { bf16($0) }
+        let scBF16: [UInt16] = scF32.map { (v: Float) -> UInt16 in bf16(v) }
         for (scDtype, outF16) in [(UInt32(0), UInt32(0)), (UInt32(1), UInt32(1))] {
             let bSrc = buf(hal, srcBytes)
             let bSc = scDtype == 0 ? buf(hal, scF32) : buf(hal, scBF16)
@@ -98,7 +132,8 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             let got = read(bDst, count: n * k, as: UInt16.self)
             for r in 0..<n {
                 for c in 0..<k {
-                    let sc = scDtype == 0 ? scF32[(r / bN) * sC + (c / bK)] : f32(scBF16[(r / bN) * sC + (c / bK)])
+                    let scIdx = (r / bN) * sC + (c / bK)
+                    let sc = scDtype == 0 ? scF32[scIdx] : f32(scBF16[scIdx])
                     let ref = fp8(srcBytes[r * k + c]) * sc
                     let expBits = outF16 == 0 ? bf16(ref) : Float16(ref).bitPattern
                     XCTAssertEqual(got[r * k + c], expBits, "fp8_b128 mismatch at (\(r),\(c))")
@@ -108,7 +143,7 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
         // NaN (0x7F) + FP16 overflow (>65504) detection
         var badBytes = [UInt8](repeating: 0x38, count: 16)
         badBytes[5] = 0x7F
-        badBytes[7] = 0x7E // 448.0 * 200 = 89600 > 65504
+        badBytes[7] = 0x7E
         let bBad = buf(hal, badBytes), bBigSc = buf(hal, [Float(200.0)])
         let bDstBad = zeroBuf(hal, bytes: 32), bErrBad = zeroBuf(hal, bytes: 4)
         var pBad = FP8B128Params(slices: 1, n: 1, k: 16, blockN: 128, blockK: 128, scaleRows: 1, scaleCols: 1, scaleDtype: 0, outIsF16: 1)
@@ -122,10 +157,12 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                                             threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1), pipeline: psoFP8)
         }
         XCTAssertEqual(read(bErrBad, count: 1, as: UInt32.self)[0], 3, "must catch both NaN (bit 0) and FP16 overflow (bit 1)")
+    }
 
+    private func verifyMXAndNVBlockDequantParity(_ hal: QWHal) throws {
         // 2. MXFP4_G32 + MXFP8_G32 + NVFP4_G16
         let rows = 4, kk = 64
-        let mx4W: [UInt8] = (0..<(rows * kk / 2)).map { UInt8(($0 * 29 + 7) & 0xFF) }
+        let mx4W: [UInt8] = (0..<(rows * kk / 2)).map { (i: Int) -> UInt8 in UInt8((i * 29 + 7) & 0xFF) }
         let mx4Sc: [UInt8] = [126, 127, 128, 129, 125, 130, 127, 126]
         let bMx4Out = zeroBuf(hal, bytes: rows * kk * 2), bMx4Err = zeroBuf(hal, bytes: 4)
         var pMx4 = BlockDequantParams(rows: UInt32(rows), k: UInt32(kk), outIsF16: 0, flags: 0, rowsPerExpert: 0, experts: 1)
@@ -149,7 +186,7 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             }
         }
         // MXFP8_G32 + 0xFF scale sentinel check
-        let mx8W: [UInt8] = (0..<(rows * kk)).map { UInt8(($0 * 19 + 3) % 120) }
+        let mx8W: [UInt8] = (0..<(rows * kk)).map { (i: Int) -> UInt8 in UInt8((i * 19 + 3) % 120) }
         var mx8Sc = mx4Sc; mx8Sc[3] = 0xFF
         let bMx8Out = zeroBuf(hal, bytes: rows * kk * 2), bMx8Err = zeroBuf(hal, bytes: 4)
         let psoMx8 = try hal.pipeline("qwg_hf_dequant_mxfp8_g32")
@@ -164,9 +201,10 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
         XCTAssertEqual(read(bMx8Err, count: 1, as: UInt32.self)[0], 1, "UE8M0 0xFF must trigger bit 0")
 
         // NVFP4_G16 with splitGateUpS2 (2 experts * 4 rows each = 8 rows)
-        let nvRows = 8, nvW: [UInt8] = (0..<(nvRows * kk / 2)).map { UInt8(($0 * 41 + 5) & 0xFF) }
-        let nvSc: [UInt8] = (0..<(nvRows * (kk / 16))).map { UInt8(0x30 + (($0 * 4) % 0x18)) }
-        let nvS2: [Float] = [0.25, 0.5, 0.75, 1.25] // [e0_gate, e1_gate, e0_up, e1_up]
+        let nvRows = 8
+        let nvW: [UInt8] = (0..<(nvRows * kk / 2)).map { (i: Int) -> UInt8 in UInt8((i * 41 + 5) & 0xFF) }
+        let nvSc: [UInt8] = (0..<(nvRows * (kk / 16))).map { (i: Int) -> UInt8 in UInt8(0x30 + ((i * 4) % 0x18)) }
+        let nvS2: [Float] = [0.25, 0.5, 0.75, 1.25]
         let bNvOut = zeroBuf(hal, bytes: nvRows * kk * 2), bNvErr = zeroBuf(hal, bytes: 4)
         var pNv = BlockDequantParams(rows: UInt32(nvRows), k: UInt32(kk), outIsF16: 0, flags: 3, rowsPerExpert: 4, experts: 2)
         let psoNv = try hal.pipeline("qwg_hf_dequant_nvfp4_g16")
@@ -190,7 +228,9 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                 XCTAssertEqual(gotNv[r * kk + c], bf16(ref))
             }
         }
+    }
 
+    private func verifyCastKernelsParity(_ hal: QWHal) throws {
         // 3. Cast kernels (F32->BF16, F16->BF16, BF16->F16 + overflow)
         let f32In: [Float] = [-3.5, 0.0, 1.25, 70000.0, -70000.0, 42.75, 0.001953125, 128.5]
         var cnt = UInt32(f32In.count)
@@ -204,7 +244,8 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                                             threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1), pipeline: psoC1)
         }
         XCTAssertEqual(read(bC1, count: 1, as: UInt32.self)[0], 0)
-        XCTAssertEqual(read(bBF, count: f32In.count, as: UInt16.self), f32In.map { bf16($0) })
+        let expBF16: [UInt16] = f32In.map { (v: Float) -> UInt16 in bf16(v) }
+        XCTAssertEqual(read(bBF, count: f32In.count, as: UInt16.self), expBF16)
 
         let bF16Out = zeroBuf(hal, bytes: f32In.count * 2), bC3 = zeroBuf(hal, bytes: 4)
         let psoC3 = try hal.pipeline("qwg_hf_cast_bf16_to_f16")
@@ -229,14 +270,20 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                                             threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1), pipeline: psoC2)
         }
         XCTAssertEqual(read(bC2, count: 1, as: UInt32.self)[0], 0)
-        XCTAssertEqual(read(bBF2, count: 4, as: UInt16.self), f16In.map { bf16(Float(Float16(bitPattern: $0))) })
+        let expBF2: [UInt16] = f16In.map { (u: UInt16) -> UInt16 in bf16(Float(Float16(bitPattern: u))) }
+        XCTAssertEqual(read(bBF2, count: 4, as: UInt16.self), expBF2)
     }
 
     func testHFDeinterleaveAndF32TapParity() throws {
         let hal = try makeHal()
+        try verifyMlaAndGdnDeinterleaveParity(hal)
+        try verifySplitW13AndF32TapParity(hal)
+    }
+
+    private func verifyMlaAndGdnDeinterleaveParity(_ hal: QWHal) throws {
         // 1. MLA q de-interleave
         let qH = 4, nope = 6, rope = 2, inD = 10
-        let srcMla: [UInt16] = (0..<(qH * (nope + rope) * inD)).map { UInt16($0 + 1) }
+        let srcMla: [UInt16] = (0..<(qH * (nope + rope) * inD)).map { (i: Int) -> UInt16 in UInt16(i + 1) }
         let bNope = zeroBuf(hal, bytes: qH * nope * inD * 2), bRope = zeroBuf(hal, bytes: qH * rope * inD * 2)
         var pMla = MlaQParams(qHeads: UInt32(qH), nopeDim: UInt32(nope), ropeDim: UInt32(rope), inDim: UInt32(inD))
         let psoMla = try hal.pipeline("qwg_hf_deinterleave_mla_q_bf16")
@@ -262,8 +309,8 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
         // 2. GDN per-qk_head [Q,K,V,Z] + [b,a] -> [Q;K;V], [Z], [A], [B]
         let qkH = 2, vH = 6, kD = 4, vD = 3, hid = 8, vPerK = vH / qkH, vBlk = vPerK * vD
         let grpQkvz = 2 * kD + 2 * vBlk
-        let srcQkvz: [UInt16] = (0..<(qkH * grpQkvz * hid)).map { UInt16(100 + $0) }
-        let srcBA: [UInt16] = (0..<(qkH * 2 * vPerK * hid)).map { UInt16(5000 + $0) }
+        let srcQkvz: [UInt16] = (0..<(qkH * grpQkvz * hid)).map { (i: Int) -> UInt16 in UInt16(100 + i) }
+        let srcBA: [UInt16] = (0..<(qkH * 2 * vPerK * hid)).map { (i: Int) -> UInt16 in UInt16(5000 + i) }
         let bQkv = zeroBuf(hal, bytes: (2 * qkH * kD + vH * vD) * hid * 2)
         let bZ = zeroBuf(hal, bytes: vH * vD * hid * 2)
         let bA = zeroBuf(hal, bytes: vH * hid * 2), bB = zeroBuf(hal, bytes: vH * hid * 2)
@@ -298,11 +345,13 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                 }
             }
         }
+    }
 
+    private func verifySplitW13AndF32TapParity(_ hal: QWHal) throws {
         // 3. Split Inkling-2 w13 NVFP4 (0::2 gate, 1::2 up)
         let exps = 2, inter = 6, wRB = 16, scRB = 2
-        let srcW: [UInt8] = (0..<(exps * 2 * inter * wRB)).map { UInt8(($0 * 7 + 1) & 0xFF) }
-        let srcSc: [UInt8] = (0..<(exps * 2 * inter * scRB)).map { UInt8(($0 * 11 + 3) & 0xFF) }
+        let srcW: [UInt8] = (0..<(exps * 2 * inter * wRB)).map { (i: Int) -> UInt8 in UInt8((i * 7 + 1) & 0xFF) }
+        let srcSc: [UInt8] = (0..<(exps * 2 * inter * scRB)).map { (i: Int) -> UInt8 in UInt8((i * 11 + 3) & 0xFF) }
         let bGW = zeroBuf(hal, bytes: exps * inter * wRB), bUW = zeroBuf(hal, bytes: exps * inter * wRB)
         let bGS = zeroBuf(hal, bytes: exps * inter * scRB), bUS = zeroBuf(hal, bytes: exps * inter * scRB)
         var pSp = SplitW13Params(experts: UInt32(exps), intermediate: UInt32(inter), wRowBytes: UInt32(wRB),
@@ -332,9 +381,9 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             }
         }
 
-        // 4. Direct F32 -> BF16 multi-stream mean tap (4 streams, values > 65504 proving no FP16 saturation!)
+        // 4. Direct F32 -> BF16 multi-stream mean tap (4 streams, values > 65504 proving no FP16 saturation)
         let tapRows = 3, tapH = 8, streams = 4
-        let tapSrc: [Float] = (0..<(tapRows * streams * tapH)).map { Float($0) * 1000.0 - 40000.0 }
+        let tapSrc: [Float] = (0..<(tapRows * streams * tapH)).map { (i: Int) -> Float in Float(i) * 1000.0 - 40000.0 }
         let bTapOut = zeroBuf(hal, bytes: tapRows * tapH * 2), bTapErr = zeroBuf(hal, bytes: 4)
         var pTap = F32TapParams(rows: UInt32(tapRows), hidden: UInt32(tapH), streams: UInt32(streams), meanStreams: 1,
                                 dstRowStride: UInt32(tapH), dstColOffset: 0, srcRowOffset: 0, dstRowOffset: 0)
@@ -361,7 +410,12 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
     func testEightPSOMXFP4AndBF16MoEBlockParity() throws {
         let hal = try makeHal()
         let hasNAX = QWDeviceCaps.current?.isMetal4TensorCapable == true
-        let experts = 3, n = 64, k = 64
+        let fx = buildMoEBlockFixture(experts: 3, n: 64, k: 64)
+        try verifyPlainMoECases(hal, fx, hasNAX: hasNAX)
+        try verifySwigluMoECases(hal, fx, hasNAX: hasNAX)
+    }
+
+    private func buildMoEBlockFixture(experts: Int, n: Int, k: Int) -> MoEBlockFixture {
         // Heterogeneous row counts per expert: 10 (BM=16), 24 (BM=32), 70 (BM=64+16)
         let rowCounts = [10, 24, 70]
         var expertOff: [Int32] = [0]
@@ -376,11 +430,15 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             }
         }
         let totalRows = Int(expertOff.last!)
-        let sortedTok: [Int32] = (0..<totalRows).map { Int32((totalRows - 1 - $0)) }
-        let xBF16: [UInt16] = (0..<(totalRows * k)).map { i in bf16(Float((i * 17) % 23 - 11) * 0.125) }
-        let xF32 = xBF16.map { f32($0) }
+        let sortedTok: [Int32] = (0..<totalRows).map { (i: Int) -> Int32 in Int32(totalRows - 1 - i) }
+        var xBF16: [UInt16] = []
+        xBF16.reserveCapacity(totalRows * k)
+        for i in 0..<(totalRows * k) {
+            let step = (i * 17) % 23 - 11
+            xBF16.append(bf16(Float(step) * 0.125))
+        }
+        let xF32: [Float] = xBF16.map { (u: UInt16) -> Float in f32(u) }
 
-        // Pack plain MXFP4_G32 & BF16 weights [E, n, k] and fused gate+up weights [E, 2*n, k]
         let groups = k / 32
         var mxW = [UInt32](repeating: 0, count: experts * 2 * n * groups * 4)
         var mxSc = [UInt8](repeating: 0, count: experts * 2 * n * groups)
@@ -413,27 +471,36 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                 }
             }
         }
-        let bfW: [UInt16] = mxRef.map { bf16($0) }, bfRef = bfW.map { f32($0) }
-        let bfWPlain: [UInt16] = mxRefPlain.map { bf16($0) }, bfRefPlain = bfWPlain.map { f32($0) }
+        let bfW: [UInt16] = mxRef.map { (v: Float) -> UInt16 in bf16(v) }
+        let bfRef: [Float] = bfW.map { (u: UInt16) -> Float in f32(u) }
+        let bfWPlain: [UInt16] = mxRefPlain.map { (v: Float) -> UInt16 in bf16(v) }
+        let bfRefPlain: [Float] = bfWPlain.map { (u: UInt16) -> Float in f32(u) }
+        return MoEBlockFixture(
+            experts: experts, n: n, k: k, totalRows: totalRows,
+            expertOff: expertOff, tileE: tileE, tileR: tileR, sortedTok: sortedTok,
+            xBF16: xBF16, xF32: xF32, mxW: mxW, mxSc: mxSc, mxRef: mxRef,
+            mxWPlain: mxWPlain, mxScPlain: mxScPlain, mxRefPlain: mxRefPlain,
+            bfW: bfW, bfRef: bfRef, bfWPlain: bfWPlain, bfRefPlain: bfRefPlain
+        )
+    }
 
-        let bOff = buf(hal, expertOff), bTE = buf(hal, tileE), bTR = buf(hal, tileR)
-        let bTC = buf(hal, [Int32(tileE.count)]), bST = buf(hal, sortedTok), bX = buf(hal, xBF16)
-        let bMxW = buf(hal, mxW), bMxSc = buf(hal, mxSc), bBfW = buf(hal, bfW)
-        let bMxWP = buf(hal, mxWPlain), bMxScP = buf(hal, mxScPlain), bBfWP = buf(hal, bfWPlain)
-        var tileBlock: UInt32 = 0 // adaptive tile encoding in tileR
-
-        // Test plain GEMM (gather=true, inDtype=1 BF16, outDtype=2 F32) across SG and NAX for MXFP4_G32 & BF16
-        let plainCases: [(String, Bool, Bool)] = [
-            ("qwg_moe_sg_gemm_mxfp4_g32", true, false),
-            ("qwg_moe_sg_gemm_bf16", false, false),
-        ] + (hasNAX ? [
-            ("qwg_moe_nax_gemm_mxfp4_g32", true, true),
-            ("qwg_moe_nax_gemm_bf16", false, true),
-        ] : [])
-        for (name, isMx4, _) in plainCases {
+    private func verifyPlainMoECases(_ hal: QWHal, _ fx: MoEBlockFixture, hasNAX: Bool) throws {
+        let bOff = buf(hal, fx.expertOff), bTE = buf(hal, fx.tileE), bTR = buf(hal, fx.tileR)
+        let bTC = buf(hal, [Int32(fx.tileE.count)]), bST = buf(hal, fx.sortedTok), bX = buf(hal, fx.xBF16)
+        let bMxWP = buf(hal, fx.mxWPlain), bMxScP = buf(hal, fx.mxScPlain), bBfWP = buf(hal, fx.bfWPlain)
+        var tileBlock: UInt32 = 0
+        var plainCases: [(String, Bool)] = [
+            ("qwg_moe_sg_gemm_mxfp4_g32", true),
+            ("qwg_moe_sg_gemm_bf16", false),
+        ]
+        if hasNAX {
+            plainCases.append(("qwg_moe_nax_gemm_mxfp4_g32", true))
+            plainCases.append(("qwg_moe_nax_gemm_bf16", false))
+        }
+        for (name, isMx4) in plainCases {
             let pso = try hal.pipeline(name)
-            let bY = zeroBuf(hal, bytes: totalRows * n * 4)
-            var p = MoEParams(experts: UInt32(experts), n: UInt32(n), k: UInt32(k), yStride: UInt32(n), yColOff: 0,
+            let bY = zeroBuf(hal, bytes: fx.totalRows * fx.n * 4)
+            var p = MoEParams(experts: UInt32(fx.experts), n: UInt32(fx.n), k: UInt32(fx.k), yStride: UInt32(fx.n), yColOff: 0,
                               inDtype: 1, outDtype: 2, flags: 2)
             try runCmd(hal) { enc in
                 enc.setComputePipelineState(pso)
@@ -452,40 +519,46 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                     enc.setBytes(&p, length: MemoryLayout<MoEParams>.stride, index: 7)
                     enc.setBytes(&tileBlock, length: 4, index: 8); enc.setBuffer(bST, offset: 0, index: 9)
                 }
-                enc.dispatchCheckedThreadgroups(MTLSize(width: (n + 63) / 64, height: tileE.count, depth: 1),
+                enc.dispatchCheckedThreadgroups(MTLSize(width: (fx.n + 63) / 64, height: fx.tileE.count, depth: 1),
                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1), pipeline: pso)
             }
-            let got = read(bY, count: totalRows * n, as: Float.self)
-            let wRef = isMx4 ? mxRefPlain : bfRefPlain
+            let got = read(bY, count: fx.totalRows * fx.n, as: Float.self)
+            let wRef = isMx4 ? fx.mxRefPlain : fx.bfRefPlain
             var maxErr: Float = 0
-            for e in 0..<experts {
-                let r0 = Int(expertOff[e]), r1 = Int(expertOff[e + 1])
+            for e in 0..<fx.experts {
+                let r0 = Int(fx.expertOff[e]), r1 = Int(fx.expertOff[e + 1])
                 for r in r0..<r1 {
-                    let tok = Int(sortedTok[r])
-                    for c in 0..<n {
+                    let tok = Int(fx.sortedTok[r])
+                    for c in 0..<fx.n {
                         var acc: Float = 0
-                        for kkIdx in 0..<k {
-                            acc += xF32[tok * k + kkIdx] * wRef[(e * n + c) * k + kkIdx]
+                        for kkIdx in 0..<fx.k {
+                            acc += fx.xF32[tok * fx.k + kkIdx] * wRef[(e * fx.n + c) * fx.k + kkIdx]
                         }
-                        maxErr = max(maxErr, abs(got[r * n + c] - acc))
+                        maxErr = max(maxErr, abs(got[r * fx.n + c] - acc))
                     }
                 }
             }
             XCTAssertLessThan(maxErr, 0.25, "\(name) maxErr=\(maxErr)")
         }
+    }
 
-        // Test fused SwiGLU (gather=false, inDtype=1 BF16, gateCap=0/upCap=0 delegating to qwg_swiglu_mul, outDtype=2 F32)
-        let swigluCases: [(String, Bool)] = [
+    private func verifySwigluMoECases(_ hal: QWHal, _ fx: MoEBlockFixture, hasNAX: Bool) throws {
+        let bOff = buf(hal, fx.expertOff), bTE = buf(hal, fx.tileE), bTR = buf(hal, fx.tileR)
+        let bTC = buf(hal, [Int32(fx.tileE.count)]), bST = buf(hal, fx.sortedTok), bX = buf(hal, fx.xBF16)
+        let bMxW = buf(hal, fx.mxW), bMxSc = buf(hal, fx.mxSc), bBfW = buf(hal, fx.bfW)
+        var tileBlock: UInt32 = 0
+        var swigluCases: [(String, Bool)] = [
             ("qwg_moe_sg_gemm_mxfp4_g32_swiglu", true),
             ("qwg_moe_sg_gemm_bf16_swiglu", false),
-        ] + (hasNAX ? [
-            ("qwg_moe_nax_gemm_mxfp4_g32_swiglu", true),
-            ("qwg_moe_nax_gemm_bf16_swiglu", false),
-        ] : [])
+        ]
+        if hasNAX {
+            swigluCases.append(("qwg_moe_nax_gemm_mxfp4_g32_swiglu", true))
+            swigluCases.append(("qwg_moe_nax_gemm_bf16_swiglu", false))
+        }
         for (name, isMx4) in swigluCases {
             let pso = try hal.pipeline(name)
-            let bY = zeroBuf(hal, bytes: totalRows * n * 4)
-            var p = MoESwigluParams(experts: UInt32(experts), n: UInt32(n), k: UInt32(k), wRows: UInt32(2 * n),
+            let bY = zeroBuf(hal, bytes: fx.totalRows * fx.n * 4)
+            var p = MoESwigluParams(experts: UInt32(fx.experts), n: UInt32(fx.n), k: UInt32(fx.k), wRows: UInt32(2 * fx.n),
                                     inDtype: 1, outDtype: 2, flags: 0, gateCap: 0, upCap: 0)
             try runCmd(hal) { enc in
                 enc.setComputePipelineState(pso)
@@ -504,24 +577,24 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
                     enc.setBytes(&p, length: MemoryLayout<MoESwigluParams>.stride, index: 7)
                     enc.setBytes(&tileBlock, length: 4, index: 8); enc.setBuffer(bST, offset: 0, index: 9)
                 }
-                enc.dispatchCheckedThreadgroups(MTLSize(width: (n + 31) / 32, height: tileE.count, depth: 1),
+                enc.dispatchCheckedThreadgroups(MTLSize(width: (fx.n + 31) / 32, height: fx.tileE.count, depth: 1),
                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1), pipeline: pso)
             }
-            let got = read(bY, count: totalRows * n, as: Float.self)
-            let wRef = isMx4 ? mxRef : bfRef
+            let got = read(bY, count: fx.totalRows * fx.n, as: Float.self)
+            let wRef = isMx4 ? fx.mxRef : fx.bfRef
             var maxErr: Float = 0
-            for e in 0..<experts {
-                let r0 = Int(expertOff[e]), r1 = Int(expertOff[e + 1])
+            for e in 0..<fx.experts {
+                let r0 = Int(fx.expertOff[e]), r1 = Int(fx.expertOff[e + 1])
                 for r in r0..<r1 {
-                    for c in 0..<n {
+                    for c in 0..<fx.n {
                         var gAcc: Float = 0, uAcc: Float = 0
-                        for kkIdx in 0..<k {
-                            let xv = xF32[r * k + kkIdx]
-                            gAcc += xv * wRef[(e * 2 * n + c) * k + kkIdx]
-                            uAcc += xv * wRef[(e * 2 * n + n + c) * k + kkIdx]
+                        for kkIdx in 0..<fx.k {
+                            let xv = fx.xF32[r * fx.k + kkIdx]
+                            gAcc += xv * wRef[(e * 2 * fx.n + c) * fx.k + kkIdx]
+                            uAcc += xv * wRef[(e * 2 * fx.n + fx.n + c) * fx.k + kkIdx]
                         }
                         let ref = (gAcc / (1.0 + expf(-gAcc))) * uAcc
-                        maxErr = max(maxErr, abs(got[r * n + c] - ref))
+                        maxErr = max(maxErr, abs(got[r * fx.n + c] - ref))
                     }
                 }
             }
@@ -532,12 +605,20 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
     func testFP32NormsAndAddResidualParity() throws {
         let hal = try makeHal(standardBasis: true)
         let rows = 3, h = 64, eps: Float = 1e-6
-        let x: [Float] = (0..<(rows * h)).map { Float(($0 * 13) % 41 - 20) * 5000.0 } // > 65504!
-        let resIn: [Float] = (0..<(rows * h)).map { Float(($0 * 7) % 19 - 9) * 1000.0 }
-        let gamma: [Float16] = (0..<h).map { Float16(Float($0 % 7 - 3) * 0.125) }
+        let x: [Float] = (0..<(rows * h)).map { (i: Int) -> Float in
+            let step = (i * 13) % 41 - 20
+            return Float(step) * 5000.0
+        }
+        let resIn: [Float] = (0..<(rows * h)).map { (i: Int) -> Float in
+            let step = (i * 7) % 19 - 9
+            return Float(step) * 1000.0
+        }
+        let gamma: [Float16] = (0..<h).map { (i: Int) -> Float16 in
+            let step = i % 7 - 3
+            return Float16(Float(step) * 0.125)
+        }
         var hiddenU4 = UInt32(h / 8), epsVal = eps
 
-        // qwg_rmsnorm_f32_in
         let bY = zeroBuf(hal, bytes: rows * h * 2)
         let psoIn = try hal.pipeline("qwg_rmsnorm_f32_in")
         try runCmd(hal) { enc in
@@ -559,7 +640,6 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             }
         }
 
-        // qwg_rmsnorm_residual_f32 (with emitMoE bit 30)
         let bRes = buf(hal, resIn), bY2 = zeroBuf(hal, bytes: rows * h * 2)
         let bRot = zeroBuf(hal, bytes: rows * h * 4), bPlain = zeroBuf(hal, bytes: rows * h * 4)
         var packed = UInt32(h / 8) | 0x4000_0000
@@ -581,7 +661,6 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             XCTAssertEqual(gotPlain[i], Float(gotY2[i]), accuracy: 1e-5)
         }
 
-        // qwg_add_residual_f32 & qwg_add_residual_f16
         var cnt = UInt32(rows * h)
         let bR32 = buf(hal, resIn), bB32 = buf(hal, x)
         let psoAdd32 = try hal.pipeline("qwg_add_residual_f32")
@@ -592,10 +671,11 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             enc.dispatchCheckedThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1), pipeline: psoAdd32)
         }
-        XCTAssertEqual(read(bR32, count: rows * h, as: Float.self), zip(resIn, x).map(+))
+        let got32 = read(bR32, count: rows * h, as: Float.self)
+        for i in 0..<(rows * h) { XCTAssertEqual(got32[i], resIn[i] + x[i]) }
 
-        let r16: [Float16] = (0..<(rows * h)).map { Float16(Float($0 % 11) * 0.25) }
-        let b16: [Float16] = (0..<(rows * h)).map { Float16(Float($0 % 7) * 0.5 - 1.5) }
+        let r16: [Float16] = (0..<(rows * h)).map { (i: Int) -> Float16 in Float16(Float(i % 11) * 0.25) }
+        let b16: [Float16] = (0..<(rows * h)).map { (i: Int) -> Float16 in Float16(Float(i % 7) * 0.5 - 1.5) }
         let bR16 = buf(hal, r16), bB16 = buf(hal, b16)
         let psoAdd16 = try hal.pipeline("qwg_add_residual_f16")
         try runCmd(hal) { enc in
@@ -610,9 +690,9 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
     }
 
     func testMHCF32FlagsParity() throws {
-        let hal = try makeHal(standardBasis: true) // QW_MHC_STREAMS defaults to 2 on qwen38_27b
+        let hal = try makeHal(standardBasis: true)
         let rows = 2, h = 64, cStreams = 2
-        let xF32: [Float] = (0..<(rows * h)).map { Float($0) * 1000.0 - 50000.0 } // > 65504!
+        let xF32: [Float] = (0..<(rows * h)).map { (i: Int) -> Float in Float(i) * 1000.0 - 50000.0 }
         let bStream = zeroBuf(hal, bytes: rows * cStreams * h * 4)
         var hidPacked = UInt32(h) | 0x8000_0000
         let psoEnter = try hal.pipeline("qwg_mhc_enter_f16")
@@ -630,8 +710,7 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             }
         }
         // Merge with flags = 1 (exit) | 2 (norm) | 4 (inIsF32) | 8 (outIsF32) | 16 (nextNormIsF32)
-        let branch: [Float] = (0..<(rows * h)).map { Float($0 % 11) * 500.0 }
-        // controls per row: post[2], mix[4]
+        let branch: [Float] = (0..<(rows * h)).map { (i: Int) -> Float in Float(i % 11) * 500.0 }
         let ctrl: [Float] = [0.5, 0.25, 0.8, 0.2, 0.3, 0.7, 0.5, 0.25, 0.8, 0.2, 0.3, 0.7]
         let gamma: [Float16] = [Float16](repeating: 0, count: h)
         let bXOut = zeroBuf(hal, bytes: rows * h * 4), bNormOut = zeroBuf(hal, bytes: rows * h * 4)
@@ -653,9 +732,11 @@ final class QWHFDequantAndFPMoEBlockTests: XCTestCase {
             var ss: Double = 0
             var rowExp = [Float](repeating: 0, count: h)
             for j in 0..<h {
-                let s0 = 0.5 * branch[r * h + j] + 0.8 * xF32[r * h + j] + 0.2 * xF32[r * h + j]
-                let s1 = 0.25 * branch[r * h + j] + 0.3 * xF32[r * h + j] + 0.7 * xF32[r * h + j]
-                let ex = (s0 + s1) * 0.5
+                let xVal = xF32[r * h + j]
+                let bVal = branch[r * h + j]
+                let s0: Float = 0.5 * bVal + 0.8 * xVal + 0.2 * xVal
+                let s1: Float = 0.25 * bVal + 0.3 * xVal + 0.7 * xVal
+                let ex: Float = (s0 + s1) * 0.5
                 rowExp[j] = ex
                 XCTAssertEqual(gotXOut[r * h + j], ex, accuracy: 1e-1)
                 ss += Double(ex) * Double(ex)

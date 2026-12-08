@@ -16,7 +16,7 @@ release-preparation commit, which renames `[Unreleased]` to the new
 
 ### Fixed
 
-- **Xcode 26 CI test type-check:** Split chained `ArraySlice` `+=` and `+` appends in `QWHFSafeTensorsLayerStreamerTests` and `QWLayerStreamFixtureBuilder` so Xcode 26 CI compiles without timeout.
+- **Xcode 26 CI test type-check:** Split chained `ArraySlice` appends and untyped `.map` closures in `QWHFSafeTensorsLayerStreamerTests`, `QWLayerStreamFixtureBuilder`, and `QWHFDequantAndFPMoEBlockTests` so Xcode 26 CI compiles without timeout.
 
 ## [0.49.0] - 2026-12-07
 
