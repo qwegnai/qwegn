@@ -111,6 +111,7 @@ def quantize_dflash_model(
     destination: Path,
     quant: str = "hq4_g32_m5",
     mlp_quant: str | None = None,
+    flat_root: bool = True,
 ) -> dict:
     """Pack a DFlash 2 or DSpine safetensors checkpoint into a QWP1 directory."""
     import torch
@@ -252,8 +253,8 @@ def quantize_dflash_model(
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as temp:
         staging = Path(temp) / "model"
-        assets = staging / "assets"
-        assets.mkdir(parents=True)
+        assets = staging if flat_root else staging / "assets"
+        assets.mkdir(parents=True, exist_ok=True)
         manifest = {}
         for src in sorted(source.iterdir()):
             if (
@@ -276,7 +277,7 @@ def quantize_dflash_model(
                 "source": str(source),
                 "sha256_source": sha256_source_hex,
                 "quant_recorded": quant_recorded,
-                "assets_dir": "assets",
+                "assets_dir": "." if flat_root else "assets",
                 "assets_manifest_sha256": sha256(manifest_path),
             },
         )
@@ -294,9 +295,15 @@ if __name__ == "__main__":
     ap.add_argument("--out", required=True, metavar="DIR")
     ap.add_argument("--quant", default="hq4_g32_m5", metavar="SPEC")
     ap.add_argument("--mlp-quant", default=None, metavar="SPEC")
+    ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
+    ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     args = ap.parse_args()
     res = quantize_dflash_model(
-        Path(args.model), Path(args.out), quant=args.quant, mlp_quant=args.mlp_quant
+        Path(args.model),
+        Path(args.out),
+        quant=args.quant,
+        mlp_quant=args.mlp_quant,
+        flat_root=args.flat_root,
     )
     q_parts = [f"{v} {k.upper()}" for k, v in res.items() if k != "bf16"]
     print(f"packed {' + '.join(q_parts)} + {res['bf16']} BF16 tensors -> {args.out}")

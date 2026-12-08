@@ -465,6 +465,7 @@ public final class QWTapExportStreamWriter {
             "target_layer_ids": layerJSON,
             "virtual_layer_capture": virtualLayerCapture ? "true" : "false",
             "num_virtual_layers": String(numVirtualLayers),
+            "post_norm_tap_id": String(numVirtualLayers),
             "hidden_size": String(hiddenSize),
             "vocab_size": String(vocabSize),
             "num_rows": String(dataset.numRows),

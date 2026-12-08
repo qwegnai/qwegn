@@ -26,6 +26,8 @@ public struct SettingsView: View {
     @State var fanHelperStatus: QWSMCHelperStatus = .notInstalled
     @State var isUpdatingFanHelper: Bool = false
     @State var fanHelperMessage: String?
+    @State var cliInstallStatus: QWCLIInstallStatus = .unavailable
+    @State var cliInstallMessage: String?
     public var onClose: () -> Void
     public var onOpenUpdates: (Bool) -> Void
 
@@ -260,6 +262,7 @@ public struct SettingsView: View {
             draftSettings = telemetry.settings
         }
         refreshDiscoveredModels()
+        refreshCLIInstallStatus()
         if wasClean {
             baselineSettings = draftSettings
         }
@@ -271,6 +274,8 @@ public struct SettingsView: View {
             settingsGroup(title: "System Integration", icon: "macwindow") {
                 settingsToggleRow("Run at startup", isOn: $draftSettings.runAtStartup)
                 settingsToggleRow("Auto-start inference server on launch", isOn: $draftSettings.autoStartServer)
+                Divider()
+                cliToolLinkRow
             }
 
             SettingsMenuBarAppearanceView(telemetry: telemetry)
@@ -303,6 +308,77 @@ public struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var cliToolLinkRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CLI Tool (qwg)")
+                        .font(TelemetryTheme.ui(12, .medium))
+                        .foregroundStyle(TelemetryTheme.primary(increasedContrast: increasedContrast))
+                    Text(cliStatusSubtitle)
+                        .font(TelemetryTheme.ui(11))
+                        .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
+                }
+                Spacer(minLength: 8)
+                Button(cliActionButtonTitle) {
+                    installCLISymlink()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(cliInstallStatus.isLinkedToCurrentApp || cliInstallStatus == .unavailable)
+            }
+            if let cliInstallMessage, !cliInstallMessage.isEmpty {
+                Text(cliInstallMessage)
+                    .font(TelemetryTheme.ui(11))
+                    .foregroundStyle(TelemetryTheme.secondary(increasedContrast: increasedContrast))
+            }
+        }
+    }
+
+    private var cliStatusSubtitle: String {
+        switch cliInstallStatus {
+        case .linkedToCurrentApp(let linkPath, _):
+            return "Linked (\(linkPath) → Qwegn.app)"
+        case .linkedElsewhere(let linkPath, let target):
+            return "Points elsewhere (\(linkPath) → \(target))"
+        case .regularFileExists(let linkPath):
+            return "Standalone binary at \(linkPath)"
+        case .notInstalled(let linkPath):
+            return "Not linked at \(linkPath)"
+        case .unavailable:
+            return "Bundled qwg executable not present"
+        }
+    }
+
+    private var cliActionButtonTitle: String {
+        switch cliInstallStatus {
+        case .linkedToCurrentApp: return "Linked"
+        case .linkedElsewhere, .regularFileExists: return "Relink CLI"
+        case .notInstalled, .unavailable: return "Install CLI"
+        }
+    }
+
+    private func refreshCLIInstallStatus() {
+        let bundled = QWCLIInstaller.bundledCLIPath()
+        cliInstallStatus = QWCLIInstaller.status(bundledCLIPath: bundled)
+    }
+
+    private func installCLISymlink() {
+        guard let bundled = QWCLIInstaller.bundledCLIPath() else {
+            cliInstallMessage = "Bundled qwg CLI was not found inside Qwegn.app."
+            return
+        }
+        do {
+            try QWCLIInstaller.installSymlink(bundledCLIPath: bundled)
+            cliInstallMessage = "Linked \(QWCLIInstaller.defaultLinkPath) → Qwegn.app"
+        } catch QWCLIInstallerError.userCancelled {
+            cliInstallMessage = nil
+        } catch {
+            cliInstallMessage = error.localizedDescription
+        }
+        refreshCLIInstallStatus()
     }
 
     // MARK: - 2. Model & Weights Section

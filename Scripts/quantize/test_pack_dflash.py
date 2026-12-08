@@ -107,12 +107,12 @@ def _assert_pack_integrity(test: unittest.TestCase, pack_dir: Path) -> tuple[dic
     test.assertEqual(len(sha_line), 2)
     test.assertEqual(sha_line[1], "model.qwp")
     test.assertEqual(sha_line[0], _sha256_file(qwp))
-    manifest_path = pack_dir / "assets" / "manifest.json"
+    manifest_path = pack_dir / "manifest.json"
     test.assertEqual(hdr["provenance"]["assets_manifest_sha256"], _sha256_file(manifest_path))
     manifest = json.loads(manifest_path.read_text())
     test.assertIn("config.json", manifest)
     for fname, meta in manifest.items():
-        fpath = pack_dir / "assets" / fname
+        fpath = pack_dir / fname
         test.assertTrue(fpath.is_file())
         test.assertFalse(fpath.is_symlink())
         test.assertEqual(fpath.stat().st_size, meta["bytes"])

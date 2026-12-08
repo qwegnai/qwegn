@@ -39,7 +39,11 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 
 ### 1. Install Qwegn
 
-Download the signed **`Qwegn-<version>-macos-arm64.pkg`** from [GitHub Releases](https://github.com/qwegnai/qwegn/releases) (installs `/usr/local/bin/qwg` and `/Applications/Qwegn.app`), or build from source:
+Download **`Qwegn-<version>-macos-arm64.dmg`** from [GitHub Releases](https://github.com/qwegnai/qwegn/releases), drag **`Qwegn.app`** to **`/Applications`**, and launch it:
+
+- **`Qwegn.app` is self-contained:** it runs the local inference engine, `/ui` workbench, Metal 4 kernels, and quantizer scripts directly from the app bundle, and prompts on first launch to link `/usr/local/bin/qwg → /Applications/Qwegn.app/Contents/MacOS/qwg` (also available anytime under **Settings → General → CLI Tool**).
+- **Unsigned-build note:** until Developer ID notarization is enabled, run `xattr -dr com.apple.quarantine /Applications/Qwegn.app` once after copying to `/Applications`.
+- **Alternative installs:** `.pkg` installer and portable `.tar.gz` archives are also attached on [GitHub Releases](https://github.com/qwegnai/qwegn/releases), or build from source:
 
 ```bash
 git clone https://github.com/qwegnai/qwegn.git && cd qwegn
@@ -47,17 +51,41 @@ make init     # verify toolchain, set up quantizer venv, generate test goldens
 make build    # build release .build/release/qwg and Qwegn.app
 ```
 
-### 2. Pull and Run Your First Model
+### 2. Pull and Run Your First Model (16 GB+ Macs)
 
-Browse pre-quantized packs on [`huggingface.co/qwegnai`](https://huggingface.co/qwegnai), pull one, and run a prompt or interactive chat:
+Start with a compact pack from [`huggingface.co/qwegnai`](https://huggingface.co/qwegnai) (`SenseNova-Loop-9B-QWP_4` is **`7.4 GiB`** and fits easily on **16 GB** M1–M5 Macs):
 
 ```bash
-qwg pull qwegnai/GigaChat4-37B-A4B-QWP_4
-qwg run GigaChat4-37B-A4B-QWP_4 --prompt "Explain unified memory in three bullet points." --max-tokens 160
-qwg repl GigaChat4-37B-A4B-QWP_4    # interactive terminal chat (or open /Applications/Qwegn.app)
+qwg pull qwegnai/SenseNova-Loop-9B-QWP_4
+qwg run SenseNova-Loop-9B-QWP_4 --prompt "Explain unified memory in three bullet points." --max-tokens 160
+qwg repl SenseNova-Loop-9B-QWP_4    # interactive terminal chat (or open /Applications/Qwegn.app)
 ```
 
-### 3. Start the Local Server and Query It
+Already have **MLX** or Hugging Face `safetensors` checkpoints on disk? Point `qwg` directly at their directory — no `.qwp` re-download required:
+
+```bash
+qwg serve ~/.cache/huggingface/hub/models--mlx-community--Qwen3-8B-4bit --kv-mode q4
+```
+
+### 3. Run Large MoE & PLE Models on 16–32 GB Macs (Expert & N-gram Streaming)
+
+On 16–32 GB Macs, Qwegn runs large MoE and Per-Layer-Embedding (PLE) models without OOMs by keeping only hot experts in unified memory and streaming cold experts and `ngram.bin` tables lock-free from NVMe SSD:
+
+```bash
+# Stream cold MoE experts + PLE n-gram table (~27.3 GiB saved) on 16–32 GB unified memory
+qwg serve Qwen4-35B-A3B-QWP_4 \
+  --stream-ngrams \
+  --resident-experts-per-layer 32 \
+  --memory-policy safe \
+  --kv-mode q4 \
+  --no-load-vision
+```
+
+- `--resident-experts-per-layer <N>`: pins `N` hot experts per MoE layer in GPU memory and streams cold experts on demand (`0` = auto-sized to free RAM).
+- `--stream-ngrams`: streams `ngram.bin` from NVMe through a `64 MiB` L1 cache instead of mapping the full PLE table into GPU RAM.
+- `--memory-policy safe --kv-mode q4 --no-load-vision`: reserves OS headroom, shrinks KV cache `4×`, and keeps vision weights at `0 B` until enabled.
+
+### 4. Start the Local Server and Query It
 
 ```bash
 qwg serve GigaChat4-37B-A4B-QWP_4 --context-tokens 131072 --kv-mode q4 --mtp-backend dflash2 --mtp-drafts 5
@@ -171,7 +199,7 @@ Standard `llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5*`, `qwen4*`, `mistral`
 ```bash
 qwg pull Qwen/Qwen3.8-27B --folder ~/.qwg/hf
 qwg quantize ~/.qwg/hf/Qwen3.8-27B --out ~/.qwg/models/Qwen3.8-27B-QWP_4 --quant hq4_g32
-qwg plan --config ~/.qwg/models/Qwen3.8-27B-QWP_4/assets/config.json --context-tokens 262144 --kv-mode q4
+qwg plan --config ~/.qwg/models/Qwen3.8-27B-QWP_4/config.json --context-tokens 262144 --kv-mode q4
 ```
 
 ## Benchmarks

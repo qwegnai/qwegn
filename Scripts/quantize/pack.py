@@ -376,7 +376,7 @@ def resolve_snapshot_dir(root: Path) -> Path:
 def quantize_model(source: Path, destination: Path,
                    reuse_ngram_from: Path | None = None,
                    hybrid_hq8_from: Path | None = None,
-                   flat_root: bool = False,
+                   flat_root: bool = True,
                    ngram_quant: str = "bf16",
                    l1_hot: int = 0,
                    quant: str = "hq4_g32_m5",
@@ -702,14 +702,12 @@ if __name__ == "__main__":
     ap.add_argument("--expert-down-quant", default=None,
                     help="override quantization format for MoE expert down_proj (e.g. hq3_g128)")
     ap.add_argument("--ngram-quant", default="bf16", choices=["bf16", "q8", "q4", "vq2", "vq2_g32", "vq4", "vq4_g32"],
-                    help="the QNGRAM row format of the PLE n-gram table: bf16 "
-                         "(v1), q8 or q4 (v2), or vq2_g32/vq4_g32 (v3 e-means)")
-    ap.add_argument("--l1-hot", type=int, default=0,
-                    help="the QNGRAM header's l1Hot field: how many hot rows "
-                         "the writer recorded")
-    ap.add_argument("--flat-root", action="store_true",
-                    help="write a FLAT model root: config.json, model.qwp and "
-                         "ngram.bin side by side instead of under assets/")
+                    help="QNGRAM PLE table format: bf16, q8, q4, or vq2_g32/vq4_g32")
+    ap.add_argument("--l1-hot", type=int, default=0, help="QNGRAM header l1Hot row count")
+    ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True,
+                    help="write a FLAT model root (default): config.json beside model.qwp")
+    ap.add_argument("--legacy-assets", dest="flat_root", action="store_false",
+                    help="write config.json and support files under legacy assets/")
     ap.add_argument("--source-id", default=None, help="override public provenance source ID")
     a = ap.parse_args()
     if a.audit_ngram:

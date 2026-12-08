@@ -107,6 +107,7 @@ final class QWUpdateEngineTests: XCTestCase {
             "published_at": "2026-11-23T12:00:00Z",
             "html_url": "https://github.com/qwegnai/qwegn/releases/tag/\(tag)",
             "assets": [
+                ["name": "Qwegn-0.33.0-macos-arm64.dmg", "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-0.33.0-macos-arm64.dmg", "size": 43_000_000],
                 ["name": "Qwegn-0.33.0-macos-arm64.pkg", "browser_download_url": pkgURL, "size": 42_800_000],
                 ["name": "qwegn-\(tag)-macos-arm64.tar.gz", "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/qwegn-\(tag)-macos-arm64.tar.gz", "size": 40_000_000],
                 ["name": "SHA256SUMS.txt", "browser_download_url": sumsURL, "size": 256],
@@ -215,6 +216,7 @@ final class QWUpdateEngineTests: XCTestCase {
         transport.redirectLocation = URL(string: "https://github.com/qwegnai/qwegn/releases/tag/v0.34.0")
         let (state3, rel3) = try await checker.check(currentVersion: "0.32.2", stateURL: stateURL, force: true)
         XCTAssertEqual(rel3?.version.description, "0.34.0")
+        XCTAssertEqual(rel3?.dmgAsset?.name, "Qwegn-0.34.0-macos-arm64.dmg")
         XCTAssertEqual(rel3?.pkgAsset?.name, "Qwegn-0.34.0-macos-arm64.pkg")
         XCTAssertEqual(state3.cachedRelease?.version.description, "0.34.0")
     }
@@ -312,7 +314,7 @@ final class QWUpdateEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             QWInstallOrigin.detect(executablePath: "/Applications/Qwegn.app/Contents/MacOS/qwg-menu", receiptChecker: { false }),
-            .portableBundle
+            .appBundle
         )
         XCTAssertEqual(
             QWInstallOrigin.detect(executablePath: "/Users/me/Downloads/qwegn/qwg", receiptChecker: { true }),

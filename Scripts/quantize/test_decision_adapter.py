@@ -215,7 +215,7 @@ class DecisionAdapterTests(unittest.TestCase):
             h_bf16, _ = read_header(out_bf16 / "model.qwp")
             self.assertEqual(h_bf16["provenance"]["model_id"], "lfm3")
             self.assertEqual(h_bf16["provenance"]["quant_recorded"], "bf16")
-            self.assertTrue((out_bf16 / "assets" / "calibration.json").is_file())
+            self.assertTrue((out_bf16 / "calibration.json").is_file())
             self.assertEqual(h_bf16["tensors"]["model.language_model.layers.0.conv.conv.weight"]["shape"], [64, 7])
             quantize_model(src, out_hq4, dense_quant="hq4_g32_m5")
             h_hq4, _ = read_header(out_hq4 / "model.qwp")

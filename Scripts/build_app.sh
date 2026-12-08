@@ -104,6 +104,19 @@ cp "Sources/QWMetal/kernel.metallib" "Sources/QWMetal/kernel_std.metallib" \
   "Sources/QWMetal/kernel_m3.metallib" "Sources/QWMetal/kernel_m3_std.metallib" \
   "$APP/Contents/Resources/"
 
+mkdir -p "$APP/Contents/Resources/Scripts/quantize" "$APP/Contents/Resources/Scripts/oracle"
+cp "$ROOT/Scripts/uninstall.sh" "$APP/Contents/Resources/Scripts/uninstall.sh"
+chmod 755 "$APP/Contents/Resources/Scripts/uninstall.sh"
+cp "$ROOT/requirements.txt" "$ROOT/LICENSE" "$ROOT/README.md" "$APP/Contents/Resources/"
+cp "$ROOT/Scripts/convert_lsa_sidecar.py" "$APP/Contents/Resources/Scripts/"
+cp "$ROOT/Scripts/oracle/emit_pack_identity.py" "$APP/Contents/Resources/Scripts/oracle/"
+for py in "$ROOT"/Scripts/quantize/*.py "$ROOT"/Scripts/quantize/*.bin; do
+  [ -e "$py" ] || continue
+  base="$(basename "$py")"
+  [[ "$base" == test_* ]] && continue
+  cp "$py" "$APP/Contents/Resources/Scripts/quantize/$base"
+done
+
 cat > "$APP/Contents/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" <<DPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

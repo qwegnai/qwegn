@@ -78,7 +78,7 @@ class TestErnie55DSparkPack(unittest.TestCase):
             self.assertFalse((out_ds / "model.qwp").exists())
             self.assertTrue((out_ds / "dspark.qwp").is_file())
             self.assertTrue((out_ds / "flashindexer.qwp").is_file())
-            self.assertFalse((out_ds / "assets" / "flashindexer.safetensors").exists())
+            self.assertFalse((out_ds / "flashindexer.safetensors").exists())
             self.assertEqual((out_ds / "dspark.qwp.sha256").read_text().split()[0], sha256(out_ds / "dspark.qwp"))
             self.assertEqual((out_ds / "flashindexer.qwp.sha256").read_text().split()[0], sha256(out_ds / "flashindexer.qwp"))
 
@@ -107,7 +107,7 @@ class TestErnie55DSparkPack(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(sha256(existing / "model.qwp"), orig_model_sha)
             hdr_ds2, _ = audit_pack(existing / "dspark.qwp")
-            self.assertEqual(hdr_ds2["provenance"]["assets_manifest_sha256"], sha256(existing / "assets" / "manifest.json"))
+            self.assertEqual(hdr_ds2["provenance"]["assets_manifest_sha256"], sha256(existing / "manifest.json"))
 
     def test_repack_dense_qwp_keep_head_and_bf16_routers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,7 +139,7 @@ class TestErnie55DSparkPack(unittest.TestCase):
             self.assertEqual(hdr_a["provenance"]["dense_head_quant"], "hq8_g32")
             for sib in ("dspark.qwp", "dspark.qwp.sha256", "flashindexer.qwp", "flashindexer.qwp.sha256"):
                 self.assertEqual(sha256(rep_a / sib), sha256(src_pack / sib))
-            self.assertEqual(sha256(rep_a / "assets" / "manifest.json"), sha256(src_pack / "assets" / "manifest.json"))
+            self.assertEqual(sha256(rep_a / "manifest.json"), sha256(src_pack / "manifest.json"))
             self.assertEqual((rep_a / "model.qwp.sha256").read_text().split()[0], sha256(rep_a / "model.qwp"))
 
             # Verify router cast values stay BF16-close to source F32 router.

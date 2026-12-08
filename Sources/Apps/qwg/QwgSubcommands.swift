@@ -59,7 +59,7 @@ struct Quantize: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Shell out to the proven Python packer (Scripts/quantize/pack.py) — Swift never reimplements the quantizer.")
     @Argument(help: "Source model directory (holds *.safetensors).") var model: String
-    @Option(name: .customLong("out"), help: "New output model directory (model.qwp and assets/).") var outPack: String
+    @Option(name: .customLong("out"), help: "New output model directory (flat model.qwp and config.json).") var outPack: String
     @Option(name: .customLong("quant"), help: "Quantization format (q4g, hq{2,3,4,6,8}_g{32,64,128,256}, shvq{1,15,2,3,4}_g{32,64,128,256}).") var quant: String = "q4g"
     @Option(name: .customLong("dense-quant"), help: "Optional override for 2D dense/shared tensors.") var denseQuant: String?
     @Option(name: .customLong("expert-quant"), help: "Optional override for routed MoE gate/up tensors.") var expertQuant: String?

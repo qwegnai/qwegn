@@ -589,10 +589,12 @@ public struct QWUpdateChecker: Sendable {
         } else {
             downloadBase = "https://github.com/\(Self.defaultRepo)/releases/download/\(tag)"
         }
+        let dmgName = "Qwegn-\(version.description)-macos-arm64.dmg"
         let pkgName = "Qwegn-\(version.description)-macos-arm64.pkg"
         let tarName = "qwegn-\(tag)-macos-arm64.tar.gz"
         let sumsName = "SHA256SUMS.txt"
-        guard let pkgURL = URL(string: "\(downloadBase)/\(pkgName)"),
+        guard let dmgURL = URL(string: "\(downloadBase)/\(dmgName)"),
+              let pkgURL = URL(string: "\(downloadBase)/\(pkgName)"),
               let tarURL = URL(string: "\(downloadBase)/\(tarName)"),
               let sumsURL = URL(string: "\(downloadBase)/\(sumsName)") else {
             throw QWUpdateError.rateLimitedWithoutFallback
@@ -604,6 +606,7 @@ public struct QWUpdateChecker: Sendable {
             notes: "Release notes unavailable while GitHub API is rate-limited. Open the GitHub Release page for details.",
             publishedAt: nil,
             htmlURL: redirected,
+            dmgAsset: QWReleaseAsset(name: dmgName, downloadURL: dmgURL),
             pkgAsset: QWReleaseAsset(name: pkgName, downloadURL: pkgURL),
             tarballAsset: QWReleaseAsset(name: tarName, downloadURL: tarURL),
             checksumsAsset: QWReleaseAsset(name: sumsName, downloadURL: sumsURL)
@@ -644,6 +647,8 @@ public struct QWUpdateChecker: Sendable {
             return QWReleaseAsset(name: asset.name, downloadURL: url, sizeBytes: asset.size)
         }
 
+        let dmgAsset = assets.first { $0.name.hasSuffix("-macos-arm64.dmg") }
+            ?? assets.first { $0.name.hasSuffix(".dmg") }
         let pkgAsset = assets.first { $0.name.hasSuffix("-macos-arm64.pkg") }
             ?? assets.first { $0.name.hasSuffix(".pkg") }
         let tarAsset = assets.first { $0.name.hasSuffix("-macos-arm64.tar.gz") }
@@ -660,6 +665,7 @@ public struct QWUpdateChecker: Sendable {
             notes: dto.body ?? "",
             publishedAt: published,
             htmlURL: htmlURL,
+            dmgAsset: dmgAsset,
             pkgAsset: pkgAsset,
             tarballAsset: tarAsset,
             checksumsAsset: sumsAsset

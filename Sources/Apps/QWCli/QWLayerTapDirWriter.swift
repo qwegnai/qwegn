@@ -37,6 +37,7 @@ public final class QWLayerMajorTapStaging {
     private var ramPtr: UnsafeMutablePointer<UInt16>?
     private var slotFDs: [Int32] = [], slotPaths: [String] = []
     private var slotBufs: [UnsafeMutableRawPointer] = [], slotBufOffset: [Int64] = [], slotBufValid: [Int] = []
+    private var slotWrittenEnd: [Int64] = []
     private var activeStageDir: String?, finished: Bool = false
 
     public init(
@@ -89,6 +90,7 @@ public final class QWLayerMajorTapStaging {
             throw QWLayerTapIOError.posixFailed(op: "mkdir", path: dirPath, errno: errno)
         }
         self.stageDirectoryPath = dirPath; self.activeStageDir = dirPath
+        self.slotWrittenEnd = [Int64](repeating: 0, count: kTaps)
         self.slotFDs.reserveCapacity(kTaps); self.slotPaths.reserveCapacity(kTaps)
         for s in 0..<kTaps {
             let slotPath = "\(dirPath)/slot_\(String(format: "%03d", s)).bin"
@@ -127,6 +129,8 @@ public final class QWLayerMajorTapStaging {
         case .nvme:
             let offset = Int64(tokenStart) * Int64(rowBytes)
             try QWPOSIX.pwriteExact(fd: slotFDs[slot], from: UnsafeRawPointer(srcBase), count: tokenCount * rowBytes, offset: offset)
+            let writeEnd = offset + Int64(tokenCount) * Int64(rowBytes)
+            if writeEnd > slotWrittenEnd[slot] { slotWrittenEnd[slot] = writeEnd }
             if slot < slotBufValid.count { slotBufValid[slot] = 0 }
         }
     }
@@ -159,7 +163,8 @@ public final class QWLayerMajorTapStaging {
                     let tokEnd = tokOff + Int64(rowBytes)
                     if tokOff < slotBufOffset[s] || tokEnd > slotBufOffset[s] + Int64(slotBufValid[s]) {
                         let alignedOff = (tokOff / align64) * align64
-                        let readLen = Int(min(Int64(slotReadBufBytes), totalSlotBytes - alignedOff))
+                        let readableEnd = min(totalSlotBytes, slotWrittenEnd[s])
+                        let readLen = Int(min(Int64(slotReadBufBytes), readableEnd - alignedOff))
                         guard readLen >= Int(tokEnd - alignedOff) else {
                             throw QWLayerTapIOError.stagingError("NVMe slot \(s) short window at token \(tokenStart + tokIdx)")
                         }

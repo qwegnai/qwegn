@@ -56,7 +56,7 @@ class ModelDirectoryTests(unittest.TestCase):
             root = Path(temp)
             source = self.source(root)
             destination = root / "release"
-            quantize_model(source, destination)
+            quantize_model(source, destination, flat_root=False)
             header, counts = audit_pack(destination / "model.qwp")
             self.assertEqual(counts, {"hq4_g32_m5": 2, "bf16": 5})
             self.assertTrue(header["tensors"]["lm_head.weight"].get("hq4_off"))
@@ -282,13 +282,13 @@ class PleOutOfCoreTests(unittest.TestCase):
             for i in (0, 1):
                 self.assertNotIn(NG.format(i), header["tensors"])
             self.assertEqual(counts, {"hq4_g32_m5": 1, "bf16": 1})
-            loc_path = out / "assets" / PLE_LOCATION_NAME
+            loc_path = out / PLE_LOCATION_NAME
             loc = json.loads(loc_path.read_text())
             self.assertEqual(loc["version"], 1)
             self.assertEqual(loc["row_bytes"], 320)
             self.assertEqual(loc["total_rows"], 5)
             self.assertEqual([s["first_row"] for s in loc["shards"]], [0, 3])
-            manifest = json.loads((out / "assets" / "manifest.json").read_text())
+            manifest = json.loads((out / "manifest.json").read_text())
             entry = manifest[PLE_LOCATION_NAME]
             self.assertEqual(entry["sha256"], sha256(loc_path))
 
@@ -299,8 +299,8 @@ class PleOutOfCoreTests(unittest.TestCase):
             rel2 = Path(temp) / "rel2"
             quantize_model(src, rel1)
             quantize_model(src, rel2, reuse_ngram_from=rel1)
-            nb1 = rel1 / "assets" / NGRAM_BIN_NAME
-            nb2 = rel2 / "assets" / NGRAM_BIN_NAME
+            nb1 = rel1 / NGRAM_BIN_NAME
+            nb2 = rel2 / NGRAM_BIN_NAME
             self.assertEqual(nb1.stat().st_ino, nb2.stat().st_ino)
             self.assertEqual(nb1.read_bytes(), nb2.read_bytes())
 
@@ -313,16 +313,16 @@ class PleOutOfCoreTests(unittest.TestCase):
             rel1 = Path(temp) / "rel1"
             rel2 = Path(temp) / "rel2"
             quantize_model(src, rel1)
-            mf = rel1 / "assets" / "manifest.json"
+            mf = rel1 / "manifest.json"
             manifest = json.loads(mf.read_text())
             for key in ("version", "dtype", "row_bytes"):
                 manifest[NGRAM_BIN_NAME].pop(key, None)
             mf.write_text(json.dumps(manifest, indent=1, sort_keys=True))
             quantize_model(src, rel2, reuse_ngram_from=rel1)
-            out = json.loads((rel2 / "assets" / "manifest.json").read_text())
+            out = json.loads((rel2 / "manifest.json").read_text())
             self.assertNotIn("version", out[NGRAM_BIN_NAME])
             self.assertEqual(out[NGRAM_BIN_NAME]["bytes"],
-                             (rel1 / "assets" / NGRAM_BIN_NAME).stat().st_size)
+                             (rel1 / NGRAM_BIN_NAME).stat().st_size)
 
     def test_bad_ngram_facts_raise_before_any_write(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -461,11 +461,11 @@ class ReleaseAuditTests(unittest.TestCase):
     def test_location_first_row_shift_fails(self):
         with tempfile.TemporaryDirectory() as temp:
             src, rel = self._build(Path(temp))
-            lp = rel / "assets/ple_ngram_locations.json"
+            lp = rel / PLE_LOCATION_NAME
             loc = json.loads(lp.read_text())
             loc["shards"][0]["first_row"] += 1
             lp.write_text(json.dumps(loc, indent=1, sort_keys=True))
-            mp = rel / "assets/manifest.json"
+            mp = rel / "manifest.json"
             man = json.loads(mp.read_text())
             man["ple_ngram_locations.json"] = {"sha256": sha256(lp),
                                                "bytes": lp.stat().st_size}

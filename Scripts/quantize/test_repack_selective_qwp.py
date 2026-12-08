@@ -40,7 +40,7 @@ class TestRepackSelectiveQWP(unittest.TestCase):
             self.assertEqual((out_dir / "model.qwp.sha256").read_text().split()[0], sha256(out_qwp))
             for sib in ("dspark.qwp", "dspark.qwp.sha256", "flashindexer.qwp", "flashindexer.qwp.sha256"):
                 self.assertEqual(sha256(out_dir / sib), sha256(src_dir / sib), sib)
-            self.assertEqual(sha256(out_dir / "assets" / "manifest.json"), sha256(src_dir / "assets" / "manifest.json"))
+            self.assertEqual(sha256(out_dir / "manifest.json"), sha256(src_dir / "manifest.json"))
 
             src_hdr, _ = read_header(src_qwp)
             out_hdr, _ = audit_pack(out_qwp)

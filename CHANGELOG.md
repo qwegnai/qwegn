@@ -12,6 +12,25 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [Unreleased]
+
+### Added
+
+- `QWTapExportStreamWriter`: Export `post_norm_tap_id` metadata in `safetensors` headers so training tools identify the post-final-norm tap index.
+- `Scripts/build_dmg.sh`: Build drag-and-drop `Qwegn-<version>-macos-arm64.dmg` with self-contained `Qwegn.app` resources (`make dmg`, `release.yml`, `QWInstallOrigin.appBundle`, `QWReleaseInfo.dmgAsset`).
+- `QWCLIInstaller`: Prompt on first launch of `Qwegn.app` to symlink `/usr/local/bin/qwg` to the bundled `qwg` executable, with status control in `Settings -> General`.
+- `QWFanHelperPromptPolicy`: Prompt to enable the opt-in `qwg-smc-helper` Fan Helper when users select `Pre-Spin` or `Max Blast` in `Settings -> Performance`.
+
+### Changed
+
+- `Scripts/quantize/pack.py`: Write flat model roots by default (`config.json` and `ngram.bin` beside `model.qwp`; pass `--legacy-assets` for the legacy `assets/` subfolder).
+- `README.md`: Lead Quick Start with `.dmg` drag-and-drop install, a `16 GB`-friendly starter model, MLX local-folder execution, and low-spec Mac expert/n-gram streaming recipes.
+
+### Fixed
+
+- `QWLayerMajorTapStaging`: Bound NVMe `pread` window length against `slotWrittenEnd` so interleaved post-norm tap chunks never read past written bytes.
+- `QWResidencyAdmission`: Check flat root `ngram.bin` before legacy `assets/ngram.bin` when sizing HyperStream memory.
+
 ## [0.50.0] - 2026-12-08
 
 This minor release adds utility-per-byte `ES-Tree` speculative decode for `Inkling-2-Mini` with `DFlash 2`. It also verifies `1M`-context LSA prefill and decode stability across three flagship packs and passes Xcode 26 CI type checks.

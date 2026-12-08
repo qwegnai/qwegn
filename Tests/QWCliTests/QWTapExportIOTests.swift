@@ -241,6 +241,7 @@ func tapExportStreamWriterRoundTrip() throws {
     #expect(meta["target_layer_ids"] == "[1,3]")
     #expect(meta["virtual_layer_capture"] == "true")
     #expect(meta["num_virtual_layers"] == "4")
+    #expect(meta["post_norm_tap_id"] == "4")
     #expect(meta["hidden_size"] == "2")
     #expect(meta["vocab_size"] == "16")
     #expect(meta["num_rows"] == "2")

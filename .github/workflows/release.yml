@@ -66,9 +66,10 @@ jobs:
           BIN_DIR="$(swift build -c release --show-bin-path)"
           python3 Scripts/check_swifterror_abi.py "$BIN_DIR/qwg" "$BIN_DIR/qwg-menu" "$BIN_DIR/qwg-smc-helper"
 
-      - name: Build macOS .pkg installer and portable .tar.gz
+      - name: Build macOS .dmg, .pkg installer, and portable .tar.gz
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          ./Scripts/build_dmg.sh --skip-build --version "$VERSION" --output .
           ./Scripts/build_pkg.sh --skip-build --version "$VERSION" --output .
 
           STAGE="qwegn-${GITHUB_REF_NAME}-macos-arm64"
@@ -82,13 +83,13 @@ jobs:
           fi
           cp LICENSE README.md "$STAGE/"
           cat > "$STAGE/INSTALL.txt" <<'TXT'
-          Qwegn — portable archive (for standard install, use the .pkg installer)
+          Qwegn — portable archive (for standard install, use the .dmg)
           1) xattr -dr com.apple.quarantine qwg Qwegn.app   # if unsigned
           2) ./qwg --help
           The CLI finds kernel*.metallib next to itself or inside Qwegn.app.
           TXT
           tar -czf "$STAGE.tar.gz" "$STAGE"
-          shasum -a 256 "Qwegn-${VERSION}-macos-arm64.pkg" "$STAGE.tar.gz" > SHA256SUMS.txt
+          shasum -a 256 "Qwegn-${VERSION}-macos-arm64.dmg" "Qwegn-${VERSION}-macos-arm64.pkg" "$STAGE.tar.gz" > SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -106,11 +107,12 @@ jobs:
           PY
           echo "notes_file=$NOTES" >> "$GITHUB_OUTPUT"
 
-      - name: Create or update GitHub Release with .pkg, .tar.gz, and checksums
+      - name: Create or update GitHub Release with .dmg, .pkg, .tar.gz, and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          DMG="Qwegn-${VERSION}-macos-arm64.dmg"
           PKG="Qwegn-${VERSION}-macos-arm64.pkg"
           TAR="qwegn-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
           NOTES="${{ steps.notes.outputs.notes_file }}"
@@ -120,18 +122,18 @@ jobs:
             else
               gh release edit "$GITHUB_REF_NAME" --title "Qwegn $GITHUB_REF_NAME"
             fi
-            gh release upload "$GITHUB_REF_NAME" --clobber "$PKG" "$TAR" SHA256SUMS.txt
+            gh release upload "$GITHUB_REF_NAME" --clobber "$DMG" "$PKG" "$TAR" SHA256SUMS.txt
           else
             if [ -s "$NOTES" ]; then
               gh release create "$GITHUB_REF_NAME" \
                 --title "Qwegn $GITHUB_REF_NAME" \
                 --notes-file "$NOTES" \
-                "$PKG" "$TAR" SHA256SUMS.txt
+                "$DMG" "$PKG" "$TAR" SHA256SUMS.txt
             else
               gh release create "$GITHUB_REF_NAME" \
                 --title "Qwegn $GITHUB_REF_NAME" \
                 --generate-notes \
-                "$PKG" "$TAR" SHA256SUMS.txt
+                "$DMG" "$PKG" "$TAR" SHA256SUMS.txt
             fi
           fi
 

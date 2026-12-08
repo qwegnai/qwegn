@@ -606,7 +606,7 @@ def _dspark_geometry_hash(cfg: dict) -> str:
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-def pack_dspark_qwp(mtp_path: Path, out_qwp: Path, cfg: dict, *, quant_dspark: str = "bf16", assets_manifest_sha256: str, flat_root: bool = False) -> dict[str, int]:
+def pack_dspark_qwp(mtp_path: Path, out_qwp: Path, cfg: dict, *, quant_dspark: str = "bf16", assets_manifest_sha256: str, flat_root: bool = True) -> dict[str, int]:
     """Pack Inkling-2 DSpark (mtp.safetensors) into QWP1 dspark.qwp."""
     if quant_dspark not in DSPARK_QUANT_CHOICES:
         raise ValueError(f"Unsupported --quant-dspark {quant_dspark!r}; expected {DSPARK_QUANT_CHOICES}")
@@ -655,7 +655,7 @@ def _hash_files(files: Iterable[Path]) -> str:
 
 def pack_inkling2_model(
     source: Path, destination: Path, *, recipe_name: str = "cand1_hq8_shvq4", quant_dspark: str = "bf16",
-    include_vision: bool = True, flat_root: bool = False, device: str = "auto", cand5_trunk: str | None = None, cand5_coda: str | None = None,
+    include_vision: bool = True, flat_root: bool = True, device: str = "auto", cand5_trunk: str | None = None, cand5_coda: str | None = None,
 ) -> dict:
     """Pack Inkling-2-Mini (HF/MLX safetensors + mtp.safetensors) into QWP1."""
     import torch
@@ -778,7 +778,8 @@ def main(argv=None) -> int:
     ap.add_argument("--recipe", default="cand1_hq8_shvq4", help="quant recipe (cand1..cand8)")
     ap.add_argument("--quant-dspark", default="bf16", choices=DSPARK_QUANT_CHOICES)
     ap.add_argument("--no-vision", action="store_true", help="exclude vision tensors")
-    ap.add_argument("--flat-root", action="store_true")
+    ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
+    ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "mps"])
     ap.add_argument("--cand5-trunk", default=None, choices=["shvq4_g32", "hq8_g32"])
     ap.add_argument("--cand5-coda", default=None, choices=["shvq4_g32", "hq8_g32"])

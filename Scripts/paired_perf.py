@@ -38,12 +38,19 @@ def model_identity(path, *, hash_files=False):
     else:
         root = path
         files = [path / "model.qwp"]
-        assets = root / "assets"
-        if not files[0].is_file() or not (assets / "config.json").is_file():
-            raise ValueError("model directory must contain model.qwp and assets/config.json")
+        if not files[0].is_file():
+            raise ValueError("model directory must contain model.qwp and config.json (or assets/config.json)")
+        flat_cfg = root / "config.json"
+        legacy_cfg = root / "assets" / "config.json"
+        if not flat_cfg.is_file() and not legacy_cfg.is_file():
+            raise ValueError("model directory must contain model.qwp and config.json (or assets/config.json)")
     assets = root / "assets"
     if assets.is_dir():
         files.extend(sorted(p for p in assets.rglob("*") if p.is_file()))
+    elif (root / "config.json").is_file():
+        seen = {p.resolve() for p in files}
+        for extra in sorted(p for p in root.iterdir() if p.is_file() and p.resolve() not in seen):
+            files.append(extra)
     return {
         "root": str(root.resolve()),
         "files": {

@@ -275,7 +275,7 @@ public enum QWResidencyAdmission {
         )
     }
 
-    /// Inspects on-disk `model.qwp` and `assets/ngram.bin` sizes when estimating HyperStream context memory.
+    /// Inspects on-disk `model.qwp` and `ngram.bin` (flat or `assets/ngram.bin`) sizes when estimating HyperStream context memory.
     public static func hyperStreamOnDiskFootprint(packPath: String?, minWeightsBytes: Int) -> (weightsBytes: Int, pleBytes: Int) {
         guard let rawPath = packPath, !rawPath.isEmpty else { return (minWeightsBytes, 0) }
         let fm = FileManager.default
@@ -284,11 +284,14 @@ public enum QWResidencyAdmission {
         guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir) else {
             return (minWeightsBytes, 0)
         }
+        let modelRoot = QWModelRoot(url: rootURL)
         let weightsURL = isDir.boolValue ? rootURL.appendingPathComponent("model.qwp") : rootURL
-        let assetsURL = (isDir.boolValue ? rootURL : rootURL.deletingLastPathComponent())
-            .appendingPathComponent("assets/ngram.bin")
+        let baseDir = isDir.boolValue ? rootURL : rootURL.deletingLastPathComponent()
+        let flatNgram = baseDir.appendingPathComponent("ngram.bin")
+        let assetsNgram = modelRoot.assets.appendingPathComponent("ngram.bin")
+        let ngramURL = fm.fileExists(atPath: flatNgram.path) ? flatNgram : assetsNgram
         let qwpBytes = (try? fm.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0
-        let ngramBytes = (try? fm.attributesOfItem(atPath: assetsURL.path)[.size] as? Int) ?? 0
+        let ngramBytes = (try? fm.attributesOfItem(atPath: ngramURL.path)[.size] as? Int) ?? 0
         // VQ2 ngram.bin (~27.1 GiB) maps resident on GPU when QWG_PLE_GPU_GATHER != 0; raw fp16 (>40 GiB) streams via 64 MiB row cache.
         let pleResident: Int
         if ProcessInfo.processInfo.environment["QWG_PLE_GPU_GATHER"] == "0" {

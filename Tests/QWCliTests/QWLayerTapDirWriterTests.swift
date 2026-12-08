@@ -527,3 +527,40 @@ func layerTapDirWriterSchemaErrorPropagationAndCleanup() throws {
     let abandonFiles = try FileManager.default.contentsOfDirectory(atPath: abandonDir.path)
     #expect(abandonFiles.isEmpty)
 }
+
+@Test("QWLayerMajorTapStaging NVMe tier supports interleaved post-norm chunk writes and reads")
+func tapStagingNVMeInterleavedSlotReads() throws {
+    let dir = try makeTempDir("qwstage_interleaved")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let totalTokens = 256
+    let hidden = 128
+    let staging = try QWLayerMajorTapStaging(
+        totalTokens: totalTokens, kTaps: 2, hiddenSize: hidden,
+        scratchDir: dir, memoryThresholdBytes: 0, slotReadBufferBytes: 65_536
+    )
+    defer { staging.finish() }
+    #expect(staging.tier == .nvme)
+
+    let slot0 = (0..<(totalTokens * hidden)).map { UInt16(($0 + 7) & 0xFFFF) }
+    try slot0.withUnsafeBufferPointer { buf in
+        try staging.appendSlotSlice(slot: 0, tokenStart: 0, tokenCount: totalTokens, bf16U16: buf)
+    }
+    var out = [UInt16](repeating: 0, count: 64 * 2 * hidden)
+    for tokStart in stride(from: 0, to: totalTokens, by: 64) {
+        let slot1Chunk = (0..<(64 * hidden)).map { UInt16((tokStart * hidden + $0 + 50_000) & 0xFFFF) }
+        try slot1Chunk.withUnsafeBufferPointer { buf in
+            try staging.appendSlotSlice(slot: 1, tokenStart: tokStart, tokenCount: 64, bf16U16: buf)
+        }
+        try out.withUnsafeMutableBufferPointer { dst in
+            try staging.readTokenSlice(tokenStart: tokStart, tokenCount: 64, into: dst)
+        }
+        for r in 0..<64 {
+            let gTok = tokStart + r
+            let s0Off = gTok * hidden
+            let s1Off = r * hidden
+            #expect(Array(out[(r * 2 * hidden)..<((r * 2 + 1) * hidden)]) == Array(slot0[s0Off..<(s0Off + hidden)]))
+            #expect(Array(out[((r * 2 + 1) * hidden)..<((r * 2 + 2) * hidden)]) == Array(slot1Chunk[s1Off..<(s1Off + hidden)]))
+        }
+    }
+}

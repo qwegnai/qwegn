@@ -167,9 +167,11 @@ function renderUpdateModalContent() {
   }
 
   if (metaRow) {
-    const originLabel = s.installOrigin === "pkgReceipt"
-      ? "macOS Installer (.pkg)"
-      : s.installOrigin === "sourceCheckout" ? "Source checkout" : "Portable bundle";
+    const originLabel = s.installOrigin === "appBundle"
+      ? "Qwegn.app (.dmg)"
+      : s.installOrigin === "pkgReceipt"
+        ? "macOS Installer (.pkg)"
+        : s.installOrigin === "sourceCheckout" ? "Source checkout" : "Portable bundle";
     metaRow.textContent = `Install: ${originLabel} · Schedule: ${s.schedule}`;
     metaRow.hidden = false;
   }

@@ -206,7 +206,7 @@ def build_gigachat4_expected_shapes(
 def quantize_gigachat4_model(
     source: Path,
     destination: Path,
-    flat_root: bool = False,
+    flat_root: bool = True,
     quant: str = "hq4_g32_m5",
     group_size: int | None = None,
     dense_quant: str | None = None,
@@ -550,7 +550,8 @@ if __name__ == "__main__":
     ap.add_argument("--dense-quant", default=None)
     ap.add_argument("--expert-quant", default=None)
     ap.add_argument("--expert-down-quant", default=None)
-    ap.add_argument("--flat-root", action="store_true")
+    ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
+    ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     ap.add_argument("--raw-gdn-ab", action="store_true")
     args = ap.parse_args()
     quantize_gigachat4_model(

@@ -115,6 +115,9 @@ extension SettingsView {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(maxWidth: .infinity)
+                    .onChange(of: draftSettings.coolingPolicy) { _, newPolicy in
+                        promptEnableFanHelperIfNeeded(for: newPolicy)
+                    }
                 }
                 if let fanStatus = telemetry.dashboard?.facts?.fanControlStatus, !fanStatus.isEmpty {
                     HStack(spacing: 6) {

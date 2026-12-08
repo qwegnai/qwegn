@@ -119,6 +119,9 @@ def audit_release(release: Path, checkpoint: Path | None = None,
             raise ValueError(f"L3: manifest missing required entry {req!r}")
     for name, meta in sorted(manifest.items()):
         p = assets / name
+        if assets == release and (name.upper().startswith("README") or name.upper().startswith("LICENSE")):
+            # Flattened model roots may overwrite upstream README/LICENSE with Qwegn's model card/license.
+            continue
         if not p.is_file():
             raise ValueError(f"L3: manifest asset {name!r} missing on disk")
         sz = p.stat().st_size
@@ -130,9 +133,18 @@ def audit_release(release: Path, checkpoint: Path | None = None,
             raise ValueError(
                 f"L3: {name}: sha256 {digest} != manifest {meta.get('sha256')}")
     on_disk = {p.name for p in assets.iterdir() if p.is_file()} - {"manifest.json"}
+    if assets == release:
+        on_disk = {
+            name for name in on_disk
+            if not (
+                name.endswith((".qwp", ".qwp.sha256", ".qlsa"))
+                or name.upper().startswith(("README", "LICENSE"))
+                or name == ".DS_Store"
+            )
+        }
     extra = sorted(on_disk - set(manifest))
     if extra:
-        raise ValueError(f"L3: unlisted file(s) in assets/: {extra}")
+        raise ValueError(f"L3: unlisted file(s) in {assets.name}/: {extra}")
 
     manifest_sha = _sha256(manifest_p)
     if prov.get("assets_manifest_sha256") != manifest_sha:

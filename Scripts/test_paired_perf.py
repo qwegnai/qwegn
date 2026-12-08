@@ -75,6 +75,16 @@ class PairedPerfTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "config.json"):
                 paired_perf.model_identity(model)
 
+    def test_model_identity_supports_flat_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory)
+            (model / "config.json").write_text("{}")
+            (model / "model.qwp").write_bytes(b"pack")
+            (model / "ngram.bin").write_bytes(b"ple")
+            ident = paired_perf.model_identity(model, hash_files=True)
+            self.assertEqual(len(ident["files"]), 3)
+            self.assertIn("sha256", ident["files"]["ngram.bin"])
+
     def test_strict_pair_refuses_effective_kv_context_and_parity_mismatch(self):
         expected = paired_perf.strict_options(STRICT_OPTIONS)
 

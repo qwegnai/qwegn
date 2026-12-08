@@ -115,9 +115,11 @@ public enum QWPaths {
             d = d.deletingLastPathComponent()
         }
         let candidates = [
+            execDir.deletingLastPathComponent().appendingPathComponent("Resources", isDirectory: true),
             execDir.deletingLastPathComponent().appendingPathComponent("share/qwegn", isDirectory: true),
             URL(fileURLWithPath: "/usr/local/share/qwegn", isDirectory: true),
             URL(fileURLWithPath: "/Applications/Qwegn.app/Contents/Resources", isDirectory: true),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Qwegn.app/Contents/Resources", isDirectory: true),
         ]
         for cand in candidates where fm.fileExists(atPath: cand.appendingPathComponent("Scripts/quantize/pack.py").path) {
             return cand

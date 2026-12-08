@@ -199,12 +199,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
         if ProcessInfo.processInfo.environment["QWG_OPEN_POPOVER"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self, let button = self.statusItem?.button else { return }
-                self.popover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-                self.popover?.contentViewController?.view.window?.makeKey()
-                NSApp.activate(ignoringOtherApps: true)
-                self.telemetry.setPopoverVisible(true)
+                self?.showPopoverNow()
             }
+        } else {
+            scheduleFirstLaunchPromptIfNeeded()
         }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -453,14 +451,57 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     }
 
     @objc private func togglePopover() {
-        guard let button = statusItem?.button else { return }
         if popover?.isShown == true {
             popover?.performClose(nil)
         } else {
-            popover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover?.contentViewController?.view.window?.makeKey()
-            NSApp.activate(ignoringOtherApps: true)
-            telemetry.setPopoverVisible(true)
+            showPopoverNow()
+        }
+    }
+
+    private func showPopoverNow() {
+        guard let button = statusItem?.button else { return }
+        popover?.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover?.contentViewController?.view.window?.makeKey()
+        NSApp.activate(ignoringOtherApps: true)
+        telemetry.setPopoverVisible(true)
+    }
+
+    private func scheduleFirstLaunchPromptIfNeeded() {
+        let bundledCLI = QWCLIInstaller.bundledCLIPath()
+        let status = QWCLIInstaller.status(bundledCLIPath: bundledCLI)
+        let shouldPrompt = QWCLIInstaller.shouldPromptOnFirstLaunch(
+            defaults: .standard,
+            bundlePath: Bundle.main.bundleURL.path,
+            cliStatus: status,
+            environment: ProcessInfo.processInfo.environment
+        )
+        guard shouldPrompt, let bundledCLI else { return }
+        UserDefaults.standard.set(true, forKey: QWCLIInstaller.firstLaunchDefaultsKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.presentFirstLaunchCLIDialog(bundledCLIPath: bundledCLI)
+        }
+    }
+
+    private func presentFirstLaunchCLIDialog(bundledCLIPath: String) {
+        showPopoverNow()
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Welcome to Qwegn"
+        alert.informativeText = "Qwegn runs in your menu bar and starts the local engine directly from Qwegn.app.\n\nLink the 'qwg' CLI tool (/usr/local/bin/qwg → Qwegn.app/Contents/MacOS/qwg)?"
+        alert.addButton(withTitle: "Install 'qwg' CLI")
+        alert.addButton(withTitle: "Not Now")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try QWCLIInstaller.installSymlink(bundledCLIPath: bundledCLIPath)
+        } catch QWCLIInstallerError.userCancelled {
+            return
+        } catch {
+            let errAlert = NSAlert()
+            errAlert.alertStyle = .warning
+            errAlert.messageText = "Could not link 'qwg' CLI"
+            errAlert.informativeText = error.localizedDescription
+            errAlert.addButton(withTitle: "OK")
+            errAlert.runModal()
         }
     }
 

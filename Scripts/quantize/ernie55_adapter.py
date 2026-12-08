@@ -569,7 +569,7 @@ def _pack_dspark_and_fi(
 
 
 def quantize_ernie55_dspark_only(
-    source: Path, destination: Path, *, flat_root: bool = False, device: str = "auto",
+    source: Path, destination: Path, *, flat_root: bool = True, device: str = "auto",
     dspark_dense_quant: str = "shvq4_g32", dspark_expert_quant: str = "shvq15_g64",
     dspark_expert_down_quant: str = "shvq15_g64", dspark_markov_w2_quant: str = "hq8_g32",
 ) -> dict:
@@ -612,7 +612,7 @@ def quantize_ernie55_dspark_only(
 
 
 def quantize_ernie55_model(
-    source: Path, destination: Path, flat_root: bool = False, quant: str = "hq4_g32_m5", group_size: int | None = None,
+    source: Path, destination: Path, flat_root: bool = True, quant: str = "hq4_g32_m5", group_size: int | None = None,
     dense_quant: str | None = None, expert_quant: str | None = None, expert_down_quant: str | None = None,
     reuse_source_sha_from: Path | None = None, expert_batch_size: int = 64, device: str = "auto",
     dspark_dense_quant: str = "shvq4_g32", dspark_expert_quant: str = "shvq15_g64",
@@ -770,7 +770,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--dspark-only", action="store_true")
-    ap.add_argument("--flat-root", action="store_true")
+    ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
+    ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     ap.add_argument("--quant", default="hq4_g32_m5")
     ap.add_argument("--group-size", type=int, default=None, choices=list(VALID_GROUPS))
     for k in ("--dense-quant", "--expert-quant", "--expert-down-quant"):

@@ -180,6 +180,29 @@ final class QWResidencyAdmissionTests: XCTestCase {
             snapshot: tight128.capture()
         ))
     }
+
+    func testHyperStreamOnDiskFootprintSupportsFlatAndLegacyNgram() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("qw-footprint-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let flatDir = base.appendingPathComponent("flat-pack", isDirectory: true)
+        try fm.createDirectory(at: flatDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 4096).write(to: flatDir.appendingPathComponent("model.qwp"))
+        try Data(repeating: 0xBB, count: 2048).write(to: flatDir.appendingPathComponent("ngram.bin"))
+        let flatFootprint = QWResidencyAdmission.hyperStreamOnDiskFootprint(packPath: flatDir.path, minWeightsBytes: 1024)
+        XCTAssertEqual(flatFootprint.weightsBytes, 4096)
+        XCTAssertEqual(flatFootprint.pleBytes, 2048)
+
+        let legacyDir = base.appendingPathComponent("legacy-pack", isDirectory: true)
+        let legacyAssets = legacyDir.appendingPathComponent("assets", isDirectory: true)
+        try fm.createDirectory(at: legacyAssets, withIntermediateDirectories: true)
+        try Data(repeating: 0xCC, count: 4096).write(to: legacyDir.appendingPathComponent("model.qwp"))
+        try Data(repeating: 0xDD, count: 3072).write(to: legacyAssets.appendingPathComponent("ngram.bin"))
+        let legacyFootprint = QWResidencyAdmission.hyperStreamOnDiskFootprint(packPath: legacyDir.path, minWeightsBytes: 1024)
+        XCTAssertEqual(legacyFootprint.weightsBytes, 4096)
+        XCTAssertEqual(legacyFootprint.pleBytes, 3072)
+    }
 }
 
 private struct QWSyntheticDeviceMemorySnapshot: QWDeviceMemorySnapshotSource, Equatable {

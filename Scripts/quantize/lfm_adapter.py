@@ -10,7 +10,7 @@ from decision_adapter import pack_decision_or_lfm_model
 def quantize_lfm_model(
     source: Path,
     destination: Path,
-    flat_root: bool = False,
+    flat_root: bool = True,
     quant: str = "hq4_g32_m5",
     group_size: int | None = None,
     dense_quant: str | None = None,

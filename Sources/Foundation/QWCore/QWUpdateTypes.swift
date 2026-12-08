@@ -36,6 +36,7 @@ public enum QWUpdateCheckTrigger: String, Sendable {
 
 /// How the running Qwegn binary was installed on this Mac.
 public enum QWInstallOrigin: String, Codable, Sendable {
+    case appBundle
     case pkgReceipt
     case portableBundle
     case sourceCheckout
@@ -44,6 +45,7 @@ public enum QWInstallOrigin: String, Codable, Sendable {
 
     public var displayTitle: String {
         switch self {
+        case .appBundle: return "Qwegn.app (.dmg)"
         case .pkgReceipt: return "macOS Installer (.pkg receipt)"
         case .portableBundle: return "Portable archive (.tar.gz)"
         case .sourceCheckout: return "Local build / source checkout"
@@ -59,9 +61,10 @@ public enum QWInstallOrigin: String, Codable, Sendable {
         if resolved.contains("/.build/") {
             return .sourceCheckout
         }
-        let standardPkgLocation = resolved.hasPrefix("/Applications/Qwegn.app/")
-            || resolved == "/usr/local/bin/qwg"
-        if standardPkgLocation && receiptChecker() {
+        if resolved.hasPrefix("/Applications/Qwegn.app/") {
+            return receiptChecker() ? .pkgReceipt : .appBundle
+        }
+        if resolved == "/usr/local/bin/qwg" && receiptChecker() {
             return .pkgReceipt
         }
         return .portableBundle
@@ -104,6 +107,7 @@ public struct QWReleaseInfo: Codable, Sendable, Equatable {
     public let notes: String
     public let publishedAt: Date?
     public let htmlURL: URL
+    public let dmgAsset: QWReleaseAsset?
     public let pkgAsset: QWReleaseAsset?
     public let tarballAsset: QWReleaseAsset?
     public let checksumsAsset: QWReleaseAsset?
@@ -115,6 +119,7 @@ public struct QWReleaseInfo: Codable, Sendable, Equatable {
         notes: String,
         publishedAt: Date? = nil,
         htmlURL: URL,
+        dmgAsset: QWReleaseAsset? = nil,
         pkgAsset: QWReleaseAsset? = nil,
         tarballAsset: QWReleaseAsset? = nil,
         checksumsAsset: QWReleaseAsset? = nil
@@ -125,6 +130,7 @@ public struct QWReleaseInfo: Codable, Sendable, Equatable {
         self.notes = notes
         self.publishedAt = publishedAt
         self.htmlURL = htmlURL
+        self.dmgAsset = dmgAsset
         self.pkgAsset = pkgAsset
         self.tarballAsset = tarballAsset
         self.checksumsAsset = checksumsAsset

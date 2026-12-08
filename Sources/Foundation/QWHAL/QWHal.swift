@@ -518,6 +518,7 @@ public final class QWHal: @unchecked Sendable {
             bundleDirs.append(URL(fileURLWithPath: envApp.expandingTildePath).appendingPathComponent("Contents/Resources", isDirectory: true))
         }
         bundleDirs.append(contentsOf: [
+            execDir.deletingLastPathComponent().appendingPathComponent("Resources", isDirectory: true),
             URL(fileURLWithPath: "/Applications/Qwegn.app/Contents/Resources", isDirectory: true),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Qwegn.app/Contents/Resources", isDirectory: true),
             execDir.deletingLastPathComponent().appendingPathComponent("share/qwegn", isDirectory: true),

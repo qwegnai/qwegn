@@ -65,6 +65,9 @@ build: metallib ## Build the qwg CLI, fan helper, and Qwegn.app menu bar bundle 
 pkg: build ## Build the macOS .pkg installer in dist/
 	@./Scripts/build_pkg.sh --skip-build
 
+dmg: build ## Build the macOS .dmg drag-and-drop installer in dist/
+	@./Scripts/build_dmg.sh --skip-build
+
 metallib: ## Compile Sources/QWMetal/*.metal into kernel.metallib
 	@./Scripts/build_metallib.sh
 

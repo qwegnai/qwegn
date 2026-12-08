@@ -241,7 +241,7 @@ class TestErnie55Adapter(unittest.TestCase):
             self.assertEqual(vals[0], np.float32(1.0 + 2.0**-19))
             self.assertEqual(vals[4 * 128], np.float32(-0.5 + 2.0**-20))
 
-            qlsa = out / "assets" / "model.qlsa"
+            qlsa = out / "model.qlsa"
             self.assertTrue(qlsa.is_file())
             raw_qlsa = qlsa.read_bytes()
             self.assertEqual(raw_qlsa[:8], b"QLSA0001")
@@ -274,7 +274,7 @@ class TestErnie55Adapter(unittest.TestCase):
             quantize_model(src, out)
             info = audit_release(out)
             self.assertTrue(info["ok"])
-            tmpl_path = out / "assets" / "chat_template.jinja"
+            tmpl_path = out / "chat_template.jinja"
             self.assertTrue(tmpl_path.is_file())
             from jinja2 import Template
             tmpl = Template(tmpl_path.read_text())
@@ -363,7 +363,7 @@ class TestErnie55Adapter(unittest.TestCase):
             self.assertNotIn("model.mtp.0.enorm.weight", hdr["tensors"])
             self.assertNotIn("model.mtp.feature_norm.weight", hdr["tensors"])
 
-            tmpl_txt = (out / "assets" / "chat_template.jinja").read_text()
+            tmpl_txt = (out / "chat_template.jinja").read_text()
             for marker in ("<|ernie:im_start|>", "<ernie:global_setting>", "<ernie:think>", "<ernie:tool_call>"):
                 self.assertIn(marker, tmpl_txt)
             from jinja2 import Template
