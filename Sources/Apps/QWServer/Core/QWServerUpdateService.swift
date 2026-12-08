@@ -38,6 +38,7 @@ public actor QWServerUpdateService {
     private let cacheDirectory: URL
     private let installOrigin: QWInstallOrigin
     private let installerLauncher: @Sendable (URL) async throws -> Int32
+    private let usesCustomInstallerLauncher: Bool
 
     private var schedule: QWUpdateCheckSchedule
     private var phase: QWUpdatePhase
@@ -70,6 +71,7 @@ public actor QWServerUpdateService {
         self.cacheDirectory = cacheDirectory
         self.installOrigin = installOrigin
         self.schedule = schedule
+        self.usesCustomInstallerLauncher = installerLauncher != nil
         self.installerLauncher = installerLauncher ?? Self.defaultInstallerLauncher
 
         let initialState = QWUpdateStateStore.load(from: stateURL)
@@ -154,8 +156,11 @@ public actor QWServerUpdateService {
               QWUpdateChecker.isUpdateAvailable(currentVersion: currentVersion, latest: release) else {
             throw QWUpdateError.missingAsset("No newer release available")
         }
-        guard release.pkgAsset != nil else {
-            throw QWUpdateError.missingAsset("Qwegn-\(release.version.description)-macos-arm64.pkg")
+        guard let asset = release.preferredInstallerAsset(for: installOrigin) else {
+            let fallback = installOrigin == .appBundle
+                ? "Qwegn-\(release.version.description)-macos-arm64.dmg"
+                : "Qwegn-\(release.version.description)-macos-arm64.pkg"
+            throw QWUpdateError.missingAsset(fallback)
         }
         guard release.checksumsAsset != nil else {
             throw QWUpdateError.missingAsset("SHA256SUMS.txt")
@@ -163,7 +168,7 @@ public actor QWServerUpdateService {
 
         phase = .downloading
         downloadedBytes = 0
-        totalBytes = release.pkgAsset?.sizeBytes
+        totalBytes = asset.sizeBytes
         lastError = nil
 
         activeDownloadTask = Task { [weak self] in
@@ -194,6 +199,16 @@ public actor QWServerUpdateService {
         let pkgURL = URL(fileURLWithPath: path)
         guard try QWUpdateDownloader.verifyCachedPackage(at: pkgURL, expectedSHA256: expectedHash) else {
             throw QWUpdateError.missingVerifiedPackage
+        }
+        if !usesCustomInstallerLauncher && pkgURL.pathExtension.lowercased() == "dmg" && installOrigin == .appBundle {
+            let targetApp = QWAppBundleUpdater.resolveTargetAppURL()
+            let staged = try QWAppBundleUpdater.stageAppBundleFromVerifiedDmg(
+                dmgURL: pkgURL,
+                expectedSHA256: expectedHash,
+                targetAppURL: targetApp
+            )
+            try QWAppBundleUpdater.performAtomicSwapInPlace(staged: staged, targetAppURL: targetApp)
+            return currentSnapshot()
         }
         let exitCode = try await installerLauncher(pkgURL)
         guard exitCode == 0 else {
@@ -248,6 +263,7 @@ public actor QWServerUpdateService {
             let pkg = try await downloader.downloadAndVerify(
                 release: release,
                 currentVersion: currentVersion,
+                installOrigin: installOrigin,
                 cacheDirectory: cacheDirectory,
                 stateURL: stateURL
             ) { [weak self] written, expected in

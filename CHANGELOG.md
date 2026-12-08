@@ -20,6 +20,7 @@ release-preparation commit, which renames `[Unreleased]` to the new
 - `Scripts/build_dmg.sh`: Build drag-and-drop `Qwegn-<version>-macos-arm64.dmg` with self-contained `Qwegn.app` resources (`make dmg`, `release.yml`, `QWInstallOrigin.appBundle`, `QWReleaseInfo.dmgAsset`).
 - `QWCLIInstaller`: Prompt on first launch of `Qwegn.app` to symlink `/usr/local/bin/qwg` to the bundled `qwg` executable, with status control in `Settings -> General`.
 - `QWFanHelperPromptPolicy`: Prompt to enable the opt-in `qwg-smc-helper` Fan Helper when users select `Pre-Spin` or `Max Blast` in `Settings -> Performance`.
+- `QWAppBundleUpdater`: Support one-click verified `.dmg` download, atomic `Qwegn.app` replacement, and automatic relaunch for `.dmg` installs across `Qwegn.app`, `/ui`, and `qwg update`.
 
 ### Changed
 

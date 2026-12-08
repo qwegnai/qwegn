@@ -8,6 +8,7 @@ open .build/release/Qwegn.app         # built from source via make build
 ```
 
 - **First-Launch CLI Setup**: On first launch from `.app`, `Qwegn.app` opens the menu-bar popover and offers to symlink `/usr/local/bin/qwg → Qwegn.app/Contents/MacOS/qwg` (also accessible anytime under **Settings → General → CLI Tool (`qwg`)**).
+- **One-Click `.dmg` Self-Update**: When installed from `.dmg` (`Qwegn.app`), checking for updates downloads the verified `.dmg`, checks its SHA-256 against `SHA256SUMS.txt`, atomically swaps `/Applications/Qwegn.app` (updating both the app and symlinked `qwg`), and relaunches.
 - **Status Indicator**: Gray (`offline`), Amber (`idle / unloaded`), Cyan (`loading weights`), Green (`ready`), Blue (`prefilling`), Purple (`decoding`), Red (`error`).
 - **Live Telemetry**: Displays customizable status item metrics (`Decode speed`, `Prefill speed`, `Engine memory`, `Context size`, optionally hiding speeds when idle) in the menu bar and opens a compact Control-Center popover showing **both** the primary LLM (`Engine RAM`, `Warm RAM`, `Reused`, `THROUGHPUT TRACE`) and an optional co-resident **Decision Sidecar** (`d1-2B-hq8`, backend, latency, resident UMA bytes, call/token counters, Vision/Verbalizer badges) running simultaneously in unified memory.
 - **Settings (`⌘,`) — 7 Organized Tabs**:

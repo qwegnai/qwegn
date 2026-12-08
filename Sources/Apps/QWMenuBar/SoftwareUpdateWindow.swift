@@ -40,7 +40,7 @@ public struct SoftwareUpdateView: View {
                     activeInferenceWarning
                 }
 
-                if snap.installOrigin != .pkgReceipt && snap.updateAvailable {
+                if !snap.installOrigin.canSelfInstall && snap.updateAvailable {
                     portableOriginNotice
                 }
 
@@ -116,7 +116,9 @@ public struct SoftwareUpdateView: View {
             return snap.errorMessage ?? "Network error while checking releases."
         }
         if snap.updateAvailable, let rel = snap.latestRelease {
-            let sizePart = rel.pkgAsset?.sizeBytes.map { " · \(formatBytes($0)) .pkg" } ?? ""
+            let asset = rel.preferredInstallerAsset(for: snap.installOrigin)
+            let extLabel = snap.preferredAssetExtension
+            let sizePart = asset?.sizeBytes.map { " · \(formatBytes($0)) .\(extLabel)" } ?? ""
             return "Installed: v\(snap.currentVersion) → Latest: v\(rel.version.description)\(sizePart) (\(snap.installOrigin.displayTitle))."
         }
         let checked = snap.lastCheckedAt.map { "Last checked \(relativeTimeString(from: $0))." } ?? "Automatic checks: \(snap.schedule.displayTitle)."
@@ -175,7 +177,7 @@ public struct SoftwareUpdateView: View {
             Image(systemName: "shippingbox")
                 .font(.system(size: 12))
                 .foregroundStyle(TelemetryTheme.cool)
-            Text("Detected \(snap.installOrigin.displayTitle). Open the GitHub Release to update manually, or download the verified .pkg.")
+            Text("Detected \(snap.installOrigin.displayTitle). Open the GitHub Release to update manually, or download the verified .\(snap.preferredAssetExtension).")
                 .font(TelemetryTheme.ui(11))
                 .foregroundStyle(TelemetryTheme.secondary(increasedContrast: increasedContrast))
                 .fixedSize(horizontal: false, vertical: true)
@@ -231,7 +233,7 @@ public struct SoftwareUpdateView: View {
     private var downloadProgressSection: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(snap.phase == .verifying ? "Verifying CryptoKit SHA-256…" : "Downloading verified .pkg…")
+                Text(snap.phase == .verifying ? "Verifying CryptoKit SHA-256…" : "Downloading verified .\(snap.preferredAssetExtension)…")
                     .font(TelemetryTheme.ui(11, .medium))
                     .foregroundStyle(TelemetryTheme.secondary(increasedContrast: increasedContrast))
                 Spacer()
@@ -278,18 +280,19 @@ public struct SoftwareUpdateView: View {
                     .fixedSize(horizontal: true, vertical: false)
 
                 if snap.phase == .readyToInstall {
-                    Button("Reveal .pkg") { updater.revealDownloadedPkg() }
+                    let isDmg = snap.preferredAssetExtension == "dmg"
+                    Button(isDmg ? "Reveal .dmg" : "Reveal .pkg") { updater.revealDownloadedPkg() }
                         .buttonStyle(.bordered)
                         .fixedSize(horizontal: true, vertical: false)
-                    Button("Open Installer…") { updater.openInstaller() }
+                    Button(isDmg ? "Install & Relaunch" : "Open Installer…") { updater.openInstaller() }
                         .buttonStyle(.borderedProminent)
                         .fixedSize(horizontal: true, vertical: false)
-                } else if snap.installOrigin == .pkgReceipt {
+                } else if snap.installOrigin.canSelfInstall {
                     Button("Download & Install…") { updater.startDownload() }
                         .buttonStyle(.borderedProminent)
                         .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    Button("Download .pkg") { updater.startDownload() }
+                    Button("Download .\(snap.preferredAssetExtension)") { updater.startDownload() }
                         .buttonStyle(.bordered)
                         .fixedSize(horizontal: true, vertical: false)
                     Button("Open Release ↗") { updater.openReleasePage() }

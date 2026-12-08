@@ -49,8 +49,11 @@ public final class QWUpdateController {
     @ObservationIgnored private let checker: QWUpdateChecker
     @ObservationIgnored private let downloader: QWUpdateDownloader
     @ObservationIgnored private let openInstallerHandler: @Sendable (URL) async throws -> Bool
+    @ObservationIgnored private let appBundleUpdater: @Sendable (URL, String) async throws -> Bool
+    @ObservationIgnored private let terminateAppHandler: @MainActor () -> Void
     @ObservationIgnored private let revealFileHandler: @MainActor (URL) -> Void
     @ObservationIgnored private let openURLHandler: @MainActor (URL) -> Void
+    @ObservationIgnored public var onBeforeAppRelaunch: (@MainActor () async -> Void)?
     @ObservationIgnored private var launchTask: Task<Void, Never>?
     @ObservationIgnored private var dailyTimer: Timer?
     @ObservationIgnored private var checkTask: Task<Void, Never>?
@@ -66,6 +69,8 @@ public final class QWUpdateController {
         checker: QWUpdateChecker = QWUpdateChecker(),
         downloader: QWUpdateDownloader? = nil,
         openInstallerHandler: (@Sendable (URL) async throws -> Bool)? = nil,
+        appBundleUpdater: (@Sendable (URL, String) async throws -> Bool)? = nil,
+        terminateAppHandler: (@MainActor () -> Void)? = nil,
         revealFileHandler: (@MainActor (URL) -> Void)? = nil,
         openURLHandler: (@MainActor (URL) -> Void)? = nil
     ) {
@@ -81,6 +86,8 @@ public final class QWUpdateController {
             allowLoopbackHTTP: checker.allowLoopbackHTTP
         )
         self.openInstallerHandler = openInstallerHandler ?? Self.defaultOpenInstaller
+        self.appBundleUpdater = appBundleUpdater ?? Self.defaultUpdateAppBundle
+        self.terminateAppHandler = terminateAppHandler ?? { NSApp.terminate(nil) }
         self.revealFileHandler = revealFileHandler ?? { url in
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
@@ -210,6 +217,17 @@ public final class QWUpdateController {
                     self.refreshSnapshot(from: state, phase: .error, error: self.errorMessage)
                     return
                 }
+                if pkgURL.pathExtension.lowercased() == "dmg" && self.installOrigin == .appBundle {
+                    await self.onBeforeAppRelaunch?()
+                    let ok = try await self.appBundleUpdater(pkgURL, sha)
+                    guard ok else {
+                        self.errorMessage = QWUpdateError.installerLaunchFailed("Failed to stage Qwegn.app update").localizedDescription
+                        self.refreshSnapshot(from: state, phase: .error, error: self.errorMessage)
+                        return
+                    }
+                    self.terminateAppHandler()
+                    return
+                }
                 let ok = try await self.openInstallerHandler(pkgURL)
                 if !ok {
                     self.errorMessage = QWUpdateError.installerLaunchFailed("Installer.app did not open").localizedDescription
@@ -295,7 +313,7 @@ public final class QWUpdateController {
         isDownloading = true
         errorMessage = nil
         downloadedBytes = 0
-        totalBytes = release.pkgAsset?.sizeBytes
+        totalBytes = release.preferredInstallerAsset(for: installOrigin)?.sizeBytes
         downloadFraction = 0
         refreshSnapshot(from: state, phase: .downloading, error: nil)
 
@@ -303,6 +321,7 @@ public final class QWUpdateController {
             let pkg = try await downloader.downloadAndVerify(
                 release: release,
                 currentVersion: currentVersion,
+                installOrigin: installOrigin,
                 cacheDirectory: cacheDirectory,
                 stateURL: stateURL
             ) { [weak self] written, expected in
@@ -409,6 +428,23 @@ public final class QWUpdateController {
             try proc.run()
             proc.waitUntilExit()
             return proc.terminationStatus == 0
+        }.value
+    }
+
+    private static func defaultUpdateAppBundle(_ dmgURL: URL, expectedSHA256: String) async throws -> Bool {
+        try await Task.detached(priority: .userInitiated) {
+            let targetApp = QWAppBundleUpdater.resolveTargetAppURL()
+            let staged = try QWAppBundleUpdater.stageAppBundleFromVerifiedDmg(
+                dmgURL: dmgURL,
+                expectedSHA256: expectedSHA256,
+                targetAppURL: targetApp
+            )
+            try QWAppBundleUpdater.launchDetachedSwapAndRelaunch(
+                staged: staged,
+                targetAppURL: targetApp,
+                relaunchApp: true
+            )
+            return true
         }.value
     }
 }

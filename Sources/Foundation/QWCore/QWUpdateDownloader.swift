@@ -90,12 +90,16 @@ public struct QWUpdateDownloader: Sendable {
     public func downloadAndVerify(
         release: QWReleaseInfo,
         currentVersion: String = QWVersion.current,
+        installOrigin: QWInstallOrigin = .pkgReceipt,
         cacheDirectory: URL = QWPaths.updatesCacheDirectoryURL,
         stateURL: URL = QWPaths.updateStateFileURL,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void = { _, _ in }
     ) async throws -> QWVerifiedUpdatePackage {
-        guard let pkgAsset = release.pkgAsset else {
-            throw QWUpdateError.missingAsset("Qwegn-\(release.version.description)-macos-arm64.pkg")
+        let missingDefaultName = installOrigin == .appBundle
+            ? "Qwegn-\(release.version.description)-macos-arm64.dmg"
+            : "Qwegn-\(release.version.description)-macos-arm64.pkg"
+        guard let pkgAsset = release.preferredInstallerAsset(for: installOrigin) else {
+            throw QWUpdateError.missingAsset(missingDefaultName)
         }
         guard let checksumsAsset = release.checksumsAsset else {
             throw QWUpdateError.missingAsset("SHA256SUMS.txt")
@@ -150,7 +154,7 @@ public struct QWUpdateDownloader: Sendable {
             let size = (try? FileManager.default.attributesOfItem(atPath: finalPkgURL.path)[.size] as? NSNumber)?.int64Value ?? 0
             onProgress(size, size)
             try recordVerifiedState(pkgURL: finalPkgURL, version: release.version, sha256: existingHash, stateURL: stateURL)
-            let sig = Self.inspectPkgSignatureSummary(at: finalPkgURL)
+            let sig = Self.inspectInstallerSignatureSummary(at: finalPkgURL)
             return QWVerifiedUpdatePackage(pkgURL: finalPkgURL, version: release.version, sha256Hex: existingHash, sizeBytes: size, signatureSummary: sig)
         }
 
@@ -191,8 +195,40 @@ public struct QWUpdateDownloader: Sendable {
         try FileManager.default.moveItem(at: partURL, to: finalPkgURL)
         pruneOldInstallers(in: cacheDirectory, keeping: finalPkgURL.lastPathComponent)
         try recordVerifiedState(pkgURL: finalPkgURL, version: release.version, sha256: actualHash, stateURL: stateURL)
-        let sig = Self.inspectPkgSignatureSummary(at: finalPkgURL)
+        let sig = Self.inspectInstallerSignatureSummary(at: finalPkgURL)
         return QWVerifiedUpdatePackage(pkgURL: finalPkgURL, version: release.version, sha256Hex: actualHash, sizeBytes: writtenBytes, signatureSummary: sig)
+    }
+
+    public static func inspectInstallerSignatureSummary(at url: URL) -> String? {
+        if url.pathExtension.lowercased() == "dmg" {
+            return inspectDmgSignatureSummary(at: url)
+        }
+        return inspectPkgSignatureSummary(at: url)
+    }
+
+    public static func inspectDmgSignatureSummary(at dmgURL: URL) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        proc.arguments = ["-dvv", dmgURL.path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            if proc.terminationStatus == 0,
+               let auth = text.components(separatedBy: .newlines).first(where: { $0.hasPrefix("Authority=") }) {
+                let value = String(auth.dropFirst("Authority=".count)).trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty {
+                    return "Signed: \(value)"
+                }
+            }
+            return "Ad-hoc / unsigned disk image (verify SHA-256 above)"
+        } catch {
+            return nil
+        }
     }
 
     public static func inspectPkgSignatureSummary(at pkgURL: URL) -> String? {
@@ -238,7 +274,7 @@ public struct QWUpdateDownloader: Sendable {
         guard let items = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) else { return }
         for item in items {
             let name = item.lastPathComponent
-            if name != fileName && (name.hasSuffix(".pkg") || name.hasSuffix(".part")) {
+            if name != fileName && (name.hasSuffix(".pkg") || name.hasSuffix(".dmg") || name.hasSuffix(".part")) {
                 try? fm.removeItem(at: item)
             }
         }

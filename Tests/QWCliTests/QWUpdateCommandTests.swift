@@ -14,7 +14,7 @@ private final class StubCliUpdateTransport: QWUpdateHTTPTransport, @unchecked Se
 
     init(tag: String = "v99.0.0") {
         let sum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
-        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n"
+        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n\(sum)  Qwegn-99.0.0-macos-arm64.dmg\n"
         let obj: [String: Any] = [
             "tag_name": tag,
             "name": "Qwegn \(tag)",
@@ -24,6 +24,11 @@ private final class StubCliUpdateTransport: QWUpdateHTTPTransport, @unchecked Se
             "published_at": "2026-11-23T12:00:00Z",
             "html_url": "https://github.com/qwegnai/qwegn/releases/tag/\(tag)",
             "assets": [
+                [
+                    "name": "Qwegn-99.0.0-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.dmg",
+                    "size": payload.count,
+                ],
                 [
                     "name": "Qwegn-99.0.0-macos-arm64.pkg",
                     "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.pkg",
@@ -119,7 +124,7 @@ func updateRunnerEndToEnd() async throws {
         runningEnginePIDProvider: { nil },
         stdoutWriter: { portableOut.append($0) }
     )
-    #expect(portableOut.joined().contains("no ai.qwegn.pkg receipt"))
+    #expect(portableOut.joined().contains("no Qwegn.app or ai.qwegn.pkg receipt"))
 
     // Active server blocks launch without --yes
     let errOut = OutputCollector()
@@ -154,4 +159,18 @@ func updateRunnerEndToEnd() async throws {
         }
     )
     #expect(launchedPkg.joined() == "Qwegn-99.0.0-macos-arm64.pkg")
+
+    let launchedDmg = OutputCollector()
+    try await QwgUpdateRunner.run(
+        options: UpdateOptions(yes: true),
+        checker: checker, stateURL: stateURL, cacheDir: cacheDir,
+        installOrigin: .appBundle, currentVersion: "0.32.2",
+        runningEnginePIDProvider: { nil },
+        stdoutWriter: { _ in },
+        installerLauncher: { url in
+            launchedDmg.append(url.lastPathComponent)
+            return 0
+        }
+    )
+    #expect(launchedDmg.joined() == "Qwegn-99.0.0-macos-arm64.dmg")
 }

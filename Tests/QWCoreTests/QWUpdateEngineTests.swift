@@ -298,9 +298,20 @@ final class QWUpdateEngineTests: XCTestCase {
                 XCTFail("Unexpected error: \(err)")
                 return
             }
-            let partURL = cacheDir.appendingPathComponent("Qwegn-0.33.0-macos-arm64.pkg.part")
+        let partURL = cacheDir.appendingPathComponent("Qwegn-0.33.0-macos-arm64.pkg.part")
             XCTAssertFalse(FileManager.default.fileExists(atPath: partURL.path))
         }
+
+        // App bundle origin (.dmg) downloads and verifies the .dmg asset instead of .pkg.
+        let dmgPayload = Data("valid-dmg-disk-image-for-qwegn".utf8)
+        let dmgHash = sha256Hex(dmgPayload)
+        transport.downloadPayload = dmgPayload
+        transport.checksumsText = "\(dmgHash)  Qwegn-0.33.0-macos-arm64.dmg\n\(validHash)  Qwegn-0.33.0-macos-arm64.pkg\n"
+        let verifiedDmg = try await downloader.downloadAndVerify(
+            release: release, installOrigin: .appBundle, cacheDirectory: cacheDir, stateURL: stateURL
+        )
+        XCTAssertEqual(verifiedDmg.pkgURL.lastPathComponent, "Qwegn-0.33.0-macos-arm64.dmg")
+        XCTAssertEqual(verifiedDmg.sha256Hex, dmgHash)
     }
 
     func testInstallOriginDetection() {

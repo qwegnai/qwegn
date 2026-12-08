@@ -146,6 +146,9 @@ public final class TelemetryObservable {
         self.hideMenuBarSpeedsWhenIdle = Self.loadHideMenuBarSpeedsWhenIdle()
         self.updater = updateController
             ?? QWUpdateController(schedule: QWUpdateCheckSchedule.resolve(resolvedSettings.updateCheckSchedule))
+        self.updater.onBeforeAppRelaunch = { [weak self] in
+            await self?.stopEngineAsync()
+        }
 
         guard startServices else { return }
         setupLocalLoggerSubscription()

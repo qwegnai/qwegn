@@ -69,8 +69,10 @@ enum QwgUpdateRunner {
         stderrWriter: @escaping @Sendable (String) -> Void = {
             FileHandle.standardError.write(Data($0.utf8))
         },
-        installerLauncher: @escaping @Sendable (URL) async throws -> Int32 = defaultLaunchInstaller
+        installerLauncher: (@Sendable (URL) async throws -> Int32)? = nil
     ) async throws {
+        let usesCustomLauncher = installerLauncher != nil
+        let launcher = installerLauncher ?? defaultLaunchInstaller
         let settings = QWSettingsManager.shared.loadSettings()
         let schedule = QWUpdateCheckSchedule.resolve(settings.updateCheckSchedule)
 
@@ -165,15 +167,15 @@ enum QwgUpdateRunner {
             return
         }
 
-        if !installOrigin.canInstallPkg && !options.downloadOnly {
+        if !installOrigin.canSelfInstall && !options.downloadOnly {
             if options.json {
                 try emitJSON(checkSnap, writer: stdoutWriter)
             } else {
                 stdoutWriter(formatStatusReport(snapshot: checkSnap, showNotes: false))
                 stdoutWriter("")
-                stdoutWriter("Notice: Installed via \(installOrigin.displayTitle) (no ai.qwegn.pkg receipt found).")
-                stdoutWriter("Download .pkg or .tar.gz from: \(release.htmlURL.absoluteString)")
-                stdoutWriter("Or run 'qwg update --download-only' to fetch the SHA-256 verified .pkg.")
+                stdoutWriter("Notice: Installed via \(installOrigin.displayTitle) (no Qwegn.app or ai.qwegn.pkg receipt found).")
+                stdoutWriter("Download .dmg, .pkg, or .tar.gz from: \(release.htmlURL.absoluteString)")
+                stdoutWriter("Or run 'qwg update --download-only' to fetch the SHA-256 verified installer.")
             }
             return
         }
@@ -190,6 +192,7 @@ enum QwgUpdateRunner {
         let pkg = try await downloader.downloadAndVerify(
             release: release,
             currentVersion: currentVersion,
+            installOrigin: installOrigin,
             cacheDirectory: cacheDir,
             stateURL: stateURL
         ) { written, expected in
@@ -197,9 +200,10 @@ enum QwgUpdateRunner {
             let pct = Int((Double(written) / Double(expected) * 100.0).rounded())
             let doneMB = Double(written) / (1024 * 1024)
             let totMB = Double(expected) / (1024 * 1024)
+            let assetName = release.preferredInstallerAsset(for: installOrigin)?.name ?? "package"
             let line = String(
                 format: "\rDownloading %@: %3d%% (%.1f / %.1f MiB)",
-                release.pkgAsset?.name ?? "package", pct, doneMB, totMB
+                assetName, pct, doneMB, totMB
             )
             FileHandle.standardOutput.write(Data(line.utf8))
         }
@@ -248,7 +252,24 @@ enum QwgUpdateRunner {
             }
         }
 
-        let openExit = try await installerLauncher(pkg.pkgURL)
+        if !usesCustomLauncher && pkg.pkgURL.pathExtension.lowercased() == "dmg" && installOrigin == .appBundle {
+            let targetApp = QWAppBundleUpdater.resolveTargetAppURL()
+            let staged = try QWAppBundleUpdater.stageAppBundleFromVerifiedDmg(
+                dmgURL: pkg.pkgURL,
+                expectedSHA256: pkg.sha256Hex,
+                targetAppURL: targetApp
+            )
+            try QWAppBundleUpdater.performAtomicSwapInPlace(staged: staged, targetAppURL: targetApp)
+            if options.json {
+                try emitJSON(verifiedSnap, writer: stdoutWriter)
+            } else {
+                stdoutWriter("Verified SHA-256: \(pkg.sha256Hex)")
+                stdoutWriter("Updated \(targetApp.path) (both Qwegn.app and symlinked qwg CLI updated).")
+            }
+            return
+        }
+
+        let openExit = try await launcher(pkg.pkgURL)
         guard openExit == 0 else {
             stderrWriter("qwg update: failed to launch Installer.app (exit \(openExit)).\n")
             throw ExitCode(1)
@@ -271,7 +292,7 @@ enum QwgUpdateRunner {
                 ? (snapshot.isSkipped ? "UPDATE AVAILABLE (SKIPPED)" : "UPDATE AVAILABLE")
                 : "UP TO DATE"
             lines.append("Status          : \(statusStr)")
-            if let asset = rel.pkgAsset {
+            if let asset = rel.preferredInstallerAsset(for: snapshot.installOrigin) {
                 let mb = asset.sizeBytes.map { String(format: " (%.1f MiB)", Double($0) / (1024 * 1024)) } ?? ""
                 lines.append("Package asset   : \(asset.name)\(mb)")
             }
@@ -280,8 +301,11 @@ enum QwgUpdateRunner {
                 lines.append("Release notes (\(rel.tagName)):")
                 lines.append(rel.notes)
             } else if snapshot.updateAvailable {
+                let action = snapshot.installOrigin == .appBundle
+                    ? "update Qwegn.app"
+                    : "open Installer.app"
                 lines.append("")
-                lines.append("Run 'qwg update' to download, verify SHA-256, and open Installer.app.")
+                lines.append("Run 'qwg update' to download, verify SHA-256, and \(action).")
             }
         } else {
             lines.append("Status          : NO RELEASE METADATA")

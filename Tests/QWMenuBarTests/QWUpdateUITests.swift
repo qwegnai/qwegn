@@ -16,7 +16,7 @@ private final class MockUIUpdateTransport: QWUpdateHTTPTransport, @unchecked Sen
 
     init(tag: String = "v99.0.0", body: String = "## What's New\n- Cupertino Software Update window") {
         let sum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
-        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n"
+        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n\(sum)  Qwegn-99.0.0-macos-arm64.dmg\n"
         let obj: [String: Any] = [
             "tag_name": tag,
             "name": "Qwegn \(tag)",
@@ -26,6 +26,11 @@ private final class MockUIUpdateTransport: QWUpdateHTTPTransport, @unchecked Sen
             "published_at": "2026-11-23T12:00:00Z",
             "html_url": "https://github.com/qwegnai/qwegn/releases/tag/\(tag)",
             "assets": [
+                [
+                    "name": "Qwegn-99.0.0-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.dmg",
+                    "size": payload.count,
+                ],
                 [
                     "name": "Qwegn-99.0.0-macos-arm64.pkg",
                     "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.pkg",
@@ -122,6 +127,45 @@ final class QWUpdateUITests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(openedPkg?.lastPathComponent, "Qwegn-99.0.0-macos-arm64.pkg")
+    }
+
+    @MainActor
+    func testAppBundleOriginDownloadsDmgStopsEngineAndRelaunches() async throws {
+        let dir = try makeTempDir()
+        let stateURL = dir.appendingPathComponent("update-state.json")
+        let cacheDir = dir.appendingPathComponent("cache", isDirectory: true)
+        var stoppedEngine = false
+        var swappedDmgName: String?
+        var terminated = false
+
+        let controller = QWUpdateController(
+            schedule: .onLaunchAndDaily,
+            currentVersion: "0.32.2",
+            installOrigin: .appBundle,
+            stateURL: stateURL,
+            cacheDirectory: cacheDir,
+            checker: QWUpdateChecker(transport: MockUIUpdateTransport()),
+            appBundleUpdater: { url, _ in
+                await MainActor.run { swappedDmgName = url.lastPathComponent }
+                return true
+            },
+            terminateAppHandler: { terminated = true }
+        )
+        controller.onBeforeAppRelaunch = { stoppedEngine = true }
+
+        await controller.checkNowAndAwait(force: true)
+        controller.startDownload()
+        await controller.downloadTask?.value
+        XCTAssertEqual(controller.status.phase, .readyToInstall)
+        XCTAssertEqual(controller.status.preferredAssetExtension, "dmg")
+
+        controller.openInstaller()
+        for _ in 0..<25 where !terminated {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(stoppedEngine)
+        XCTAssertEqual(swappedDmgName, "Qwegn-99.0.0-macos-arm64.dmg")
+        XCTAssertTrue(terminated)
     }
 
     @MainActor

@@ -42,6 +42,7 @@ public enum QWInstallOrigin: String, Codable, Sendable {
     case sourceCheckout
 
     public var canInstallPkg: Bool { self == .pkgReceipt }
+    public var canSelfInstall: Bool { self == .pkgReceipt || self == .appBundle }
 
     public var displayTitle: String {
         switch self {
@@ -134,6 +135,13 @@ public struct QWReleaseInfo: Codable, Sendable, Equatable {
         self.pkgAsset = pkgAsset
         self.tarballAsset = tarballAsset
         self.checksumsAsset = checksumsAsset
+    }
+
+    public func preferredInstallerAsset(for origin: QWInstallOrigin) -> QWReleaseAsset? {
+        if origin == .appBundle, let dmgAsset {
+            return dmgAsset
+        }
+        return pkgAsset ?? dmgAsset
     }
 }
 
@@ -259,6 +267,20 @@ public struct QWUpdateStatusSnapshot: Codable, Sendable, Equatable {
         self.errorMessage = errorMessage
         self.canAutoCheck = canAutoCheck
         self.canInstallPkg = canInstallPkg
+    }
+
+    public var canSelfInstall: Bool {
+        installOrigin.canSelfInstall
+    }
+
+    public var preferredAssetExtension: String {
+        if downloadedPkgPath?.hasSuffix(".dmg") == true {
+            return "dmg"
+        }
+        if installOrigin == .appBundle && latestRelease?.dmgAsset != nil {
+            return "dmg"
+        }
+        return "pkg"
     }
 }
 

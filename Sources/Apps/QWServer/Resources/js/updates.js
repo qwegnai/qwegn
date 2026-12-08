@@ -156,7 +156,10 @@ function renderUpdateModalContent() {
     if (summary) summary.textContent = `Current installed version: v${s.currentVersion}.`;
   } else if (s.updateAvailable && rel) {
     if (headline) headline.textContent = `Qwegn ${rel.version} is available!`;
-    const pkgSize = rel.pkgAsset && rel.pkgAsset.sizeBytes ? ` · ${formatUpdateBytes(rel.pkgAsset.sizeBytes)} .pkg` : "";
+    const isDmg = s.installOrigin === "appBundle" && !!rel.dmgAsset;
+    const prefAsset = isDmg ? rel.dmgAsset : (rel.pkgAsset || rel.dmgAsset);
+    const ext = isDmg ? "dmg" : "pkg";
+    const pkgSize = prefAsset && prefAsset.sizeBytes ? ` · ${formatUpdateBytes(prefAsset.sizeBytes)} .${ext}` : "";
     if (summary) summary.textContent = `Installed: v${s.currentVersion} → Latest: v${rel.version}${pkgSize}`;
   } else if (s.phase === "error") {
     if (headline) headline.textContent = "Update check failed";
@@ -187,11 +190,13 @@ function renderUpdateModalContent() {
   }
 
   if (busyBox) {
+    const isDmgReady = (s.downloadedPkgPath && s.downloadedPkgPath.endsWith(".dmg")) || (s.installOrigin === "appBundle" && rel && !!rel.dmgAsset);
+    const extLabel = isDmgReady ? "dmg" : "pkg";
     if (payload.inferenceActive && s.updateAvailable) {
-      busyBox.textContent = "Active inference or model load in progress — finish current generation before launching Installer.app.";
+      busyBox.textContent = `Active inference or model load in progress — finish current generation before installing .${extLabel}.`;
       busyBox.hidden = false;
     } else if (!payload.loopbackDesktopActionsAllowed && s.updateAvailable) {
-      busyBox.textContent = "Remote browser session: desktop .pkg download and Installer launch are restricted to loopback host.";
+      busyBox.textContent = `Remote browser session: desktop .${extLabel} download and install are restricted to loopback host.`;
       busyBox.hidden = false;
     } else {
       busyBox.hidden = true;
@@ -211,10 +216,12 @@ function renderUpdateModalContent() {
 
   if (progBox) {
     if (s.phase === "downloading" || s.phase === "verifying") {
-      const total = s.totalBytes || (rel && rel.pkgAsset ? rel.pkgAsset.sizeBytes : null) || 0;
+      const isDmg = s.installOrigin === "appBundle" && rel && !!rel.dmgAsset;
+      const prefAsset = isDmg ? rel.dmgAsset : (rel && (rel.pkgAsset || rel.dmgAsset));
+      const total = s.totalBytes || (prefAsset ? prefAsset.sizeBytes : null) || 0;
       const done = s.downloadedBytes || 0;
       const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done / total) * 100))) : 0;
-      if (progPhase) progPhase.textContent = s.phase === "verifying" ? "Verifying CryptoKit SHA-256…" : "Downloading verified .pkg…";
+      if (progPhase) progPhase.textContent = s.phase === "verifying" ? "Verifying CryptoKit SHA-256…" : `Downloading verified .${isDmg ? "dmg" : "pkg"}…`;
       if (progPct) progPct.textContent = `${pct}%`;
       if (progFill) progFill.style.width = `${pct}%`;
       if (progBytes) progBytes.textContent = total > 0 ? `${formatUpdateBytes(done)} / ${formatUpdateBytes(total)}` : formatUpdateBytes(done);
@@ -239,12 +246,15 @@ function renderUpdateModalContent() {
         btns.push(`<a class="btn btn-sm" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">Release Page ↗</a>`);
       }
       if (payload.loopbackDesktopActionsAllowed) {
+        const isDmg = (s.downloadedPkgPath && s.downloadedPkgPath.endsWith(".dmg")) || (s.installOrigin === "appBundle" && !!rel.dmgAsset);
+        const canSelf = s.canInstallPkg || s.installOrigin === "appBundle";
         if (s.phase === "readyToInstall") {
           const forceArg = payload.inferenceActive ? "true" : "false";
-          const label = payload.inferenceActive ? "Force Open Installer…" : "Open Installer…";
+          const readyVerb = isDmg ? "Update Qwegn.app" : "Open Installer…";
+          const label = payload.inferenceActive ? `Force ${readyVerb}` : readyVerb;
           btns.push(`<button type="button" class="btn btn-primary btn-sm" onclick="installUpdateFromWeb(${forceArg})">${label}</button>`);
         } else {
-          btns.push(`<button type="button" class="btn btn-primary btn-sm" onclick="downloadUpdateFromWeb()">${s.canInstallPkg ? "Download & Verify .pkg" : "Download .pkg…"}</button>`);
+          btns.push(`<button type="button" class="btn btn-primary btn-sm" onclick="downloadUpdateFromWeb()">${canSelf ? `Download & Verify .${isDmg ? "dmg" : "pkg"}` : `Download .${isDmg ? "dmg" : "pkg"}…`}</button>`);
         }
       }
     } else {

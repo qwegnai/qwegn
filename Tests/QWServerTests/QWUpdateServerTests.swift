@@ -20,7 +20,7 @@ private final class StubServerUpdateTransport: QWUpdateHTTPTransport, @unchecked
 
     init(tag: String = "v99.0.0") {
         let sum = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
-        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n"
+        self.checksumsText = "\(sum)  Qwegn-99.0.0-macos-arm64.pkg\n\(sum)  Qwegn-99.0.0-macos-arm64.dmg\n"
         let obj: [String: Any] = [
             "tag_name": tag,
             "name": "Qwegn \(tag)",
@@ -30,6 +30,11 @@ private final class StubServerUpdateTransport: QWUpdateHTTPTransport, @unchecked
             "published_at": "2026-11-23T12:00:00Z",
             "html_url": "https://github.com/qwegnai/qwegn/releases/tag/\(tag)",
             "assets": [
+                [
+                    "name": "Qwegn-99.0.0-macos-arm64.dmg",
+                    "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.dmg",
+                    "size": payload.count,
+                ],
                 [
                     "name": "Qwegn-99.0.0-macos-arm64.pkg",
                     "browser_download_url": "https://github.com/qwegnai/qwegn/releases/download/\(tag)/Qwegn-99.0.0-macos-arm64.pkg",
@@ -182,6 +187,33 @@ final class QWUpdateServerTests: XCTestCase {
         XCTAssertEqual((forcedResp as? HTTPURLResponse)?.statusCode, 200)
         let count = launchedURLs.withLock { launched.count }
         XCTAssertEqual(count, 1)
+
+        // Verify .appBundle origin selects and verifies .dmg on server download.
+        let dmgDir = try makeTempDir()
+        let dmgService = QWServerUpdateService(
+            checker: QWUpdateChecker(transport: transport),
+            currentVersion: "0.32.2",
+            stateURL: dmgDir.appendingPathComponent("state.json"),
+            cacheDirectory: dmgDir.appendingPathComponent("cache", isDirectory: true),
+            installOrigin: .appBundle,
+            installerLauncher: { url in
+                launchedURLs.withLock { launched.append(url) }
+                return 0
+            }
+        )
+        _ = await dmgService.checkNow(force: true)
+        _ = try await dmgService.startDownload()
+        for _ in 0..<40 {
+            let snap = await dmgService.currentSnapshot()
+            if snap.phase == .readyToInstall {
+                XCTAssertEqual(snap.preferredAssetExtension, "dmg")
+                XCTAssertTrue(snap.downloadedPkgPath?.hasSuffix(".dmg") == true)
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        _ = try await dmgService.installVerifiedPackage(inferenceActive: false, force: false)
+        XCTAssertEqual(launchedURLs.withLock { launched.last?.lastPathComponent }, "Qwegn-99.0.0-macos-arm64.dmg")
     }
 
     func testNonLoopbackBindRejectsDownloadAndInstall() async throws {
