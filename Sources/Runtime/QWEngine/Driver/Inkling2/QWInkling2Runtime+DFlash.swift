@@ -97,20 +97,23 @@ extension QWInkling2Runtime {
         tapBuf: any MTLBuffer,
         rowStride: Int,
         oldPos: Int,
-        kept: Int
+        keptNodes: [Int]
     ) throws {
-        guard kept > 0 else { return }
+        guard !keptNodes.isEmpty else { return }
+        let isContiguous = keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
         try withGPUTurn {
             guard let (cb, enc) = hal.beginUnretained(.serial) else {
                 throw QWInkling2Error.badState("DFlash post-verify ingest command buffer failed")
             }
-            try session.encodeCommitVerifyConv(enc, hal: hal, kept: kept)
+            try session.encodeCommitVerifyConvTree(enc, hal: hal, keptNodes: keptNodes)
+            try session.encodeTreeKVCompact(enc, hal: hal, oldPos: oldPos, keptNodes: keptNodes)
             df.encodePackBF16Taps(
                 enc, source: tapBuf, srcPlaneStrideElems: rowStride * descriptor.hidden,
-                srcRowOffset: 0, dstRowOffset: 0, rows: kept
+                srcRowOffset: 0, dstRowOffset: 0, rows: keptNodes.count,
+                rowMap: isContiguous ? nil : keptNodes
             )
             enc.memoryBarrier(scope: .buffers)
-            try df.encodeContextUpdate(enc, slot: df.sessionSlots[0], startPosition: oldPos, totalCount: kept)
+            try df.encodeContextUpdate(enc, slot: df.sessionSlots[0], startPosition: oldPos, totalCount: keptNodes.count)
             enc.endEncoding()
             cb.commit()
             cb.waitUntilCompleted()
@@ -164,6 +167,15 @@ extension QWInkling2Runtime {
         )
         var moeDraftProbs: [Float] = []
         moeDraftProbs.reserveCapacity(16)
+        let esTreeEnabled = ProcessInfo.processInfo.environment["QW_ES_TREE"] != "0"
+        let esTreeMaxNodes = 8
+        let esTreeMargin = 0.98
+        var esCandScratch: [(token: Int, prob: Float)] = []
+        esCandScratch.reserveCapacity(16)
+        var esRankScratch: [Float] = []
+        esRankScratch.reserveCapacity(max(16, dflash.config.selectorRank))
+        var esScoreScratch: [(id: Int, score: Double)] = []
+        esScoreScratch.reserveCapacity(16)
         session.tokenRecycler.reset()
         session.tokenRecycler.ingestSequence(promptTokens)
         if let lastPrompt = promptTokens.last {
@@ -199,7 +211,7 @@ extension QWInkling2Runtime {
         func proposeNextDrafts(
             anchor: Int,
             stream: QWMTPRandomStream?,
-            pendingIngest: (rowStride: Int, oldPos: Int, kept: Int)? = nil
+            pendingIngest: (rowStride: Int, oldPos: Int, keptNodes: [Int])? = nil
         ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal], usedPLD: Bool) {
             if pendingIngest == nil {
                 let fast = proposeCanonicalOrPLD()
@@ -208,7 +220,7 @@ extension QWInkling2Runtime {
             let cnt = maxVerifyDrafts(cap: linCap)
             guard cnt > 0 else {
                 if let pi = pendingIngest {
-                    try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, kept: pi.kept)
+                    try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
                 }
                 return ([], [], false)
             }
@@ -220,15 +232,18 @@ extension QWInkling2Runtime {
             }
             do {
                 let preEncodeHook: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = pendingIngest.map { pi in
-                    { enc in
-                        try self.session.encodeCommitVerifyConv(enc, hal: self.hal, kept: pi.kept)
+                    let isContiguous = pi.keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
+                    return { enc in
+                        try self.session.encodeCommitVerifyConvTree(enc, hal: self.hal, keptNodes: pi.keptNodes)
+                        try self.session.encodeTreeKVCompact(enc, hal: self.hal, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
                         dflash.encodePackBF16Taps(
                             enc, source: tapBuf, srcPlaneStrideElems: pi.rowStride * H,
-                            srcRowOffset: 0, dstRowOffset: 0, rows: pi.kept
+                            srcRowOffset: 0, dstRowOffset: 0, rows: pi.keptNodes.count,
+                            rowMap: isContiguous ? nil : pi.keptNodes
                         )
                     }
                 }
-                let preCtx = pendingIngest.map { (slot: dSlot, startPosition: $0.oldPos, totalCount: $0.kept) }
+                let preCtx = pendingIngest.map { (slot: dSlot, startPosition: $0.oldPos, totalCount: $0.keptNodes.count) }
                 let res = try withGPUTurn {
                     try dflash.propose(
                         hal: hal, slot: dSlot, cacheOffset: pos, pendingToken: anchor,
@@ -292,20 +307,69 @@ extension QWInkling2Runtime {
             var proposals = nextProposal.proposals
             let usedPLD = nextProposal.usedPLD
             moeDraftProbs.removeAll(keepingCapacity: true)
-            if !dflash.config.isDSpine && moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
-                dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
-                let kOpt = moeCostPolicy.optimalDraftCount(draftProbs: moeDraftProbs, minDrafts: 1)
-                if kOpt < drafts.count {
-                    drafts.removeLast(drafts.count - kOpt)
-                    if proposals.count > kOpt {
-                        proposals.removeLast(proposals.count - kOpt)
+            let anchor = generated[generated.count - 1]
+            var activeTreePlan: Ink2TreeVerifyPlan? = nil
+            var proposalDepths = drafts.count
+            verifyTokens.removeAll(keepingCapacity: true)
+            if esTreeEnabled,
+               isGreedy, constraint == nil, (!usePenalty || penaltyHistory.isEmpty),
+               !dflash.config.isDSpine, moeCostPolicy.isApplicable, !usedPLD, !drafts.isEmpty {
+                let remB = effectiveMaxNew - generated.count
+                let remC = (capacity - pos) - 2
+                let maxNodesBudget = min(esTreeMaxNodes, 16, remC)
+                let maxDepthBudget = min(drafts.count, max(1, remB - 1))
+                if maxNodesBudget >= 3 && maxDepthBudget >= 1 {
+                    let cappedDrafts = (maxDepthBudget < drafts.count) ? Array(drafts.prefix(maxDepthBudget)) : drafts
+                    let built = QWMoETreeDraftBuilder.build(
+                        anchorToken: anchor,
+                        linearDrafts: cappedDrafts,
+                        policy: moeCostPolicy,
+                        maxNodes: maxNodesBudget,
+                        maxChildrenPerNode: 4,
+                        treeOverheadMultiplier: esTreeMargin
+                    ) { depthIdx, parentTok in
+                        dflash.readConditionalCandidates(
+                            position: depthIdx,
+                            predecessorToken: parentTok,
+                            maxCandidates: 4,
+                            validVocab: V,
+                            into: &esCandScratch,
+                            rankScratch: &esRankScratch,
+                            scoreScratch: &esScoreScratch
+                        )
+                        return esCandScratch
+                    }
+                    if built.isBranching {
+                        let plan = Ink2TreeVerifyPlan(parents: built.parents)
+                        activeTreePlan = plan
+                        verifyTokens.append(contentsOf: built.tokens)
+                        moeDraftProbs.append(built.rootBranchProbSum)
+                        proposalDepths = Int(plan.depths.max() ?? 1)
+                    } else {
+                        let kOpt = max(1, min(drafts.count, built.optimalLinearCount))
+                        if kOpt < drafts.count { drafts.removeLast(drafts.count - kOpt) }
+                        verifyTokens.append(anchor)
+                        verifyTokens.append(contentsOf: drafts)
+                        moeDraftProbs.append(built.rootBranchProbSum)
+                        proposalDepths = drafts.count
                     }
                 }
             }
-            let anchor = generated[generated.count - 1]
-            verifyTokens.removeAll(keepingCapacity: true)
-            verifyTokens.append(anchor)
-            verifyTokens.append(contentsOf: drafts)
+            if verifyTokens.isEmpty {
+                if !dflash.config.isDSpine && moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
+                    dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
+                    let kOpt = moeCostPolicy.optimalDraftCount(draftProbs: moeDraftProbs, minDrafts: 1)
+                    if kOpt < drafts.count {
+                        drafts.removeLast(drafts.count - kOpt)
+                        if proposals.count > kOpt {
+                            proposals.removeLast(proposals.count - kOpt)
+                        }
+                    }
+                }
+                verifyTokens.append(anchor)
+                verifyTokens.append(contentsOf: drafts)
+                proposalDepths = drafts.count
+            }
             let B = verifyTokens.count
 
             let runGreedyHead = isGreedy && constraint == nil && (!usePenalty || penaltyHistory.isEmpty)
@@ -313,65 +377,101 @@ extension QWInkling2Runtime {
                 try forwardPass.forward(
                     tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: runGreedyHead,
                     updateState: true, captureTapBuf: tapBuf, tapVisits: dflash.config.targetLayerIds,
-                    recordVerifyConv: true, profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B)
+                    recordVerifyConv: true, treePlan: activeTreePlan,
+                    profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B)
                 )
             }
 
-            let draftProposals: [QWSpeculativeRoundResolver.DraftProposal] = !proposals.isEmpty
-                ? proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
-                : drafts.map { .greedyToken($0) }
-            let roundRes = try QWSpeculativeRoundResolver.resolve(
-                draftProposals: draftProposals,
-                stream: stream,
-                isGreedy: isGreedy,
-                maxNew: effectiveMaxNew - generated.count,
-                stopIDs: stopIDs,
-                constraint: constraint
-            ) { row, draftPrefix, probe in
-                if runGreedyHead {
-                    return try QWSamplingDistribution.sparse(vocabulary: V, ids: [Int(headTokPtr[row])], weights: [1.0])
-                }
-                let rowPtr = UnsafeBufferPointer(start: logitsPtr.advanced(by: row * V), count: V)
-                let rep = usePenalty
-                    ? Self.loopPenaltyHistory(
-                        baseRecent: recentGeneratedForPenalty,
-                        baseActive: penaltyHistory,
-                        draftPrefix: draftPrefix,
-                        vocab: V
+            let accepted: Int
+            let emitted: Int
+            let stopped: Bool
+            let cancelled: Bool
+            var keptNodes: [Int] = []
+            keptNodes.reserveCapacity(B)
+            if let plan = activeTreePlan {
+                var acc = 0, em = 0, st = false, ca = false
+                var currNode = 0
+                while true {
+                    let tok = Int(headTokPtr[currNode])
+                    keptNodes.append(currNode)
+                    let outcome = try consumeSpeculativeToken(
+                        tok, vocab: V, stopIDs: stopIDs, constraint: constraint, usePenalty: usePenalty,
+                        recentGeneratedForPenalty: &recentGeneratedForPenalty, penaltyHistory: &penaltyHistory,
+                        history: &history, generated: &generated, stopTokenID: &stopTokenID,
+                        onStopToken: onStopToken, onToken: onToken
                     )
-                    : []
-                let hasMask = try probe?.writeAllowedTokens(into: &allowedScratch) ?? false
-                if isGreedy {
-                    let tok = hasMask
-                        ? try allowedScratch.withUnsafeBufferPointer {
-                            try sampler.constrainedToken(logits: rowPtr, allowed: $0, repetitionHistory: rep)
-                        }
-                        : try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
-                    return try QWSamplingDistribution.sparse(vocabulary: V, ids: [tok], weights: [1.0])
-                }
-                return hasMask
-                    ? try allowedScratch.withUnsafeBufferPointer {
-                        try sampler.constrainedDistribution(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                    if outcome == .stopped { st = true; break }
+                    em += 1
+                    if outcome == .cancelled { ca = true; break }
+                    if generated.count >= effectiveMaxNew { break }
+                    if let child = plan.children[currNode].first(where: { verifyTokens[$0] == tok }) {
+                        acc += 1
+                        currNode = child
+                    } else {
+                        break
                     }
-                    : try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
+                }
+                accepted = acc; emitted = em; stopped = st; cancelled = ca
+            } else {
+                let draftProposals: [QWSpeculativeRoundResolver.DraftProposal] = !proposals.isEmpty
+                    ? proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
+                    : drafts.map { .greedyToken($0) }
+                let roundRes = try QWSpeculativeRoundResolver.resolve(
+                    draftProposals: draftProposals,
+                    stream: stream,
+                    isGreedy: isGreedy,
+                    maxNew: effectiveMaxNew - generated.count,
+                    stopIDs: stopIDs,
+                    constraint: constraint
+                ) { row, draftPrefix, probe in
+                    if runGreedyHead {
+                        return try QWSamplingDistribution.sparse(vocabulary: V, ids: [Int(headTokPtr[row])], weights: [1.0])
+                    }
+                    let rowPtr = UnsafeBufferPointer(start: logitsPtr.advanced(by: row * V), count: V)
+                    let rep = usePenalty
+                        ? Self.loopPenaltyHistory(
+                            baseRecent: recentGeneratedForPenalty,
+                            baseActive: penaltyHistory,
+                            draftPrefix: draftPrefix,
+                            vocab: V
+                        )
+                        : []
+                    let hasMask = try probe?.writeAllowedTokens(into: &allowedScratch) ?? false
+                    if isGreedy {
+                        let tok = hasMask
+                            ? try allowedScratch.withUnsafeBufferPointer {
+                                try sampler.constrainedToken(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                            }
+                            : try sampler.penalisedGreedyToken(logits: rowPtr, repetitionHistory: rep)
+                        return try QWSamplingDistribution.sparse(vocabulary: V, ids: [tok], weights: [1.0])
+                    }
+                    return hasMask
+                        ? try allowedScratch.withUnsafeBufferPointer {
+                            try sampler.constrainedDistribution(logits: rowPtr, allowed: $0, repetitionHistory: rep)
+                        }
+                        : try sampler.distribution(logits: rowPtr, repetitionHistory: rep)
+                }
+                let consumed = try consumeResolvedRound(
+                    roundRes, vocab: V, effectiveMaxNew: effectiveMaxNew, stopIDs: stopIDs,
+                    constraint: constraint,
+                    usePenalty: usePenalty,
+                    recentGeneratedForPenalty: &recentGeneratedForPenalty,
+                    penaltyHistory: &penaltyHistory,
+                    history: &history, generated: &generated, stopTokenID: &stopTokenID,
+                    onStopToken: onStopToken, onToken: onToken
+                )
+                accepted = consumed.accepted; emitted = consumed.emitted
+                stopped = consumed.stopped; cancelled = consumed.cancelled
+                for k in 0..<(1 + accepted) { keptNodes.append(k) }
             }
-            let (accepted, emitted, stopped, cancelled) = try consumeResolvedRound(
-                roundRes, vocab: V, effectiveMaxNew: effectiveMaxNew, stopIDs: stopIDs,
-                constraint: constraint,
-                usePenalty: usePenalty,
-                recentGeneratedForPenalty: &recentGeneratedForPenalty,
-                penaltyHistory: &penaltyHistory,
-                history: &history, generated: &generated, stopTokenID: &stopTokenID,
-                onStopToken: onStopToken, onToken: onToken
-            )
 
             let oldPos = pos
-            let kept = 1 + accepted
-            pos += kept
-            var pendingIngest: (rowStride: Int, oldPos: Int, kept: Int)? = (B, oldPos, kept)
+            let safeKept = keptNodes.isEmpty ? [0] : keptNodes
+            pos += safeKept.count
+            var pendingIngest: (rowStride: Int, oldPos: Int, keptNodes: [Int])? = (B, oldPos, safeKept)
             func flushPendingIngest() throws {
                 if let pi = pendingIngest {
-                    try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, kept: pi.kept)
+                    try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
                     pendingIngest = nil
                 }
             }
@@ -379,9 +479,9 @@ extension QWInkling2Runtime {
             let elapsedMs = elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0
             stepMs.append(elapsedMs)
             stepCounts.append(emitted)
-            stats.recordRound(emitted: emitted, proposals: drafts.count, accepted: accepted)
+            stats.recordRound(emitted: emitted, proposals: proposalDepths, accepted: accepted)
             if !usedPLD && !moeDraftProbs.isEmpty {
-                moeCostPolicy.observe(draftProbs: moeDraftProbs, verifiedDrafts: drafts.count, accepted: accepted)
+                moeCostPolicy.observe(draftProbs: moeDraftProbs, verifiedDrafts: proposalDepths, accepted: accepted)
             }
             moeDraftProbs.removeAll(keepingCapacity: true)
 

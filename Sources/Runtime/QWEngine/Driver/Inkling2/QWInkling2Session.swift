@@ -540,6 +540,27 @@ final class QWInkling2Session: @unchecked Sendable {
         var numVisits, kvDim, H, kept, stateKvStride, stateHStride, verifyKvStride, verifyHStride: UInt32
     }
 
+    private struct SConvVerifyCommitTreeParams {
+        var numVisits, kvDim, H, kept, stateKvStride, stateHStride, verifyKvStride, verifyHStride: UInt32
+        var keptNodes: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+                        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
+    }
+
+    private struct TreeKVCompactParams {
+        var oldPos, kept, nKV, headDim, ringCap, kvMode, isSliding, pad: UInt32
+        var keptNodes: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+                        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
+    }
+
+    private static func packU32_16(_ arr: [Int]) -> (
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32
+    ) {
+        func g(_ i: Int) -> UInt32 { i < arr.count ? UInt32(arr[i]) : 0 }
+        return (g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7),
+                g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15))
+    }
+
     func commitVerifyConv(hal: QWHal, kept: Int, profiler: QWInkling2Profiler? = nil) throws {
         guard kept > 0, convVerifyInputsBuf != nil else { return }
         let cbOpt = hal.makeCommandBuffer(retained: profiler != nil)
@@ -575,6 +596,66 @@ final class QWInkling2Session: @unchecked Sendable {
         enc.setBytes(&p, length: MemoryLayout<SConvVerifyCommitParams>.stride, index: 2)
         enc.dispatchThreads(MTLSize(width: totalCh, height: numVisits, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: min(256, totalCh), height: 1, depth: 1))
+    }
+
+    func encodeCommitVerifyConvTree(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        keptNodes: [Int]
+    ) throws {
+        guard !keptNodes.isEmpty, keptNodes.count <= 16, let vInBuf = convVerifyInputsBuf else { return }
+        if keptNodes.enumerated().allSatisfy({ $0.offset == $0.element }) {
+            try encodeCommitVerifyConv(enc, hal: hal, kept: keptNodes.count)
+            return
+        }
+        let H = descriptor.hidden
+        let kvDim = descriptor.kvHeads * descriptor.headDim
+        let numVisits = executionPlan.count
+        var p = SConvVerifyCommitTreeParams(
+            numVisits: UInt32(numVisits), kvDim: UInt32(kvDim), H: UInt32(H), kept: UInt32(keptNodes.count),
+            stateKvStride: UInt32(convStateKvStrideElems),
+            stateHStride: UInt32(convStateHStrideElems),
+            verifyKvStride: UInt32(convVerifyKvStrideElems),
+            verifyHStride: UInt32(convVerifyHStrideElems),
+            keptNodes: Self.packU32_16(keptNodes)
+        )
+        let totalCh = 2 * kvDim + 2 * H
+        enc.setComputePipelineState(try hal.pipeline("qwg_ink2_sconv_verify_commit_tree"))
+        enc.setBuffer(convStatesSlab, offset: 0, index: 0)
+        enc.setBuffer(vInBuf, offset: 0, index: 1)
+        enc.setBytes(&p, length: MemoryLayout<SConvVerifyCommitTreeParams>.stride, index: 2)
+        enc.dispatchThreads(MTLSize(width: totalCh, height: numVisits, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: min(256, totalCh), height: 1, depth: 1))
+    }
+
+    func encodeTreeKVCompact(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        oldPos: Int,
+        keptNodes: [Int]
+    ) throws {
+        guard keptNodes.count > 1,
+              keptNodes.enumerated().contains(where: { $0.offset != $0.element }) else { return }
+        let nKV = descriptor.kvHeads
+        let headDim = descriptor.headDim
+        let packed = Self.packU32_16(keptNodes)
+        enc.setComputePipelineState(try hal.pipeline("qwg_ink2_tree_kv_compact"))
+        for kv in visitKVs {
+            var kp = TreeKVCompactParams(
+                oldPos: UInt32(oldPos), kept: UInt32(keptNodes.count),
+                nKV: UInt32(nKV), headDim: UInt32(headDim),
+                ringCap: UInt32(kv.ringCap), kvMode: kvModeRaw,
+                isSliding: kv.isSliding ? 1 : 0, pad: 0,
+                keptNodes: packed
+            )
+            enc.setBuffer(kv.kCache, offset: 0, index: 0)
+            enc.setBuffer(kv.vCache, offset: 0, index: 1)
+            enc.setBuffer(kv.kMeta, offset: 0, index: 2)
+            enc.setBuffer(kv.vMeta, offset: 0, index: 3)
+            enc.setBytes(&kp, length: MemoryLayout<TreeKVCompactParams>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: nKV, height: 2, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
     }
 
     var allStateBuffers: [any MTLBuffer] {

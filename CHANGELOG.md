@@ -12,11 +12,28 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
-## [Unreleased]
+## [0.50.0] - 2026-12-08
+
+This minor release adds utility-per-byte `ES-Tree` speculative decode for `Inkling-2-Mini` with `DFlash 2`. It also verifies `1M`-context LSA prefill and decode stability across three flagship packs and passes Xcode 26 CI type checks.
+
+### Speed Gains (`--kv-mode q4 --no-profile`, `0` Steady Allocs)
+
+| Area | Result | Verification |
+|---|---|---|
+| `Inkling-2-Mini` + `DFlash 2` `ES-Tree` CLI math (`2K`) | **`+12.25%` faster** (`107.1 -> 120.1 tok/s`, `35x` MAD) | `5/5` SHA-256 Exact |
+| `Inkling-2-Mini` + `DFlash 2` `ES-Tree` CLI code (`16K`) | **`+5.26%` faster** (`62.2 -> 65.3 tok/s`, `23x` MAD) | `3/3` Needles Exact |
+| `Inkling-2-Mini` + `DFlash 2` `ES-Tree` `llmprobe` | **`97.3 tok/s`** srv (`+7.9%`), **`62.3`** novel (`+10.9%`), **`187.4`** pred (`+21.0%`) | `291/291` API, `97.3%` Cap |
+| `1M` LSA Sweep (`Qwen4`, `Flash-Next`, `Inkling-2-Mini`) | **`154.0` / `83.4` / `36.6 tok/s`** decode at `1M` (`16.1`–`21.4 GiB` RAM) | `21/21` Runs, `3/3` Needles |
+
+### Added
+
+- `QWMoETreeDraftBuilder`: Submodular sparse tree speculative decode (`ES-Tree`, `ADR-026`) for `Inkling-2-Mini` with `DFlash 2` (`QW_ES_TREE=0` kill-switch). The builder shapes trees up to `maxNodes = 8` around MoE expert cost and orders primary-spine nodes first so primary hits skip KV compaction.
+- `QWInkling2Session`: Shared `encodeCommitVerifyConvTree` and `encodeTreeKVCompact` session helpers so `DSpark` and `DFlash 2` share one SConv and KV compaction path.
+- `QWDFlashDrafter+Stochastic`: Non-throwing CandidateSelector conditional row scorer (`readConditionalCandidates`) with BF16 predecessor edges.
 
 ### Fixed
 
-- **Xcode 26 CI test type-check:** Split chained `ArraySlice` appends and untyped `.map` closures in `QWHFSafeTensorsLayerStreamerTests`, `QWLayerStreamFixtureBuilder`, and `QWHFDequantAndFPMoEBlockTests` so Xcode 26 CI compiles without timeout.
+- **Xcode 26 CI test type-check:** Split chained `ArraySlice` appends and untyped `.map` closures in `QWHFSafeTensorsLayerStreamerTests`, `QWLayerStreamFixtureBuilder`, and `QWHFDequantAndFPMoEBlockTests` so Xcode 26 CI compiles cleanly.
 
 ## [0.49.0] - 2026-12-07
 

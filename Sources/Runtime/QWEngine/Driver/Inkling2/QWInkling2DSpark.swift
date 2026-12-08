@@ -84,16 +84,6 @@ final class QWInkling2DSpark: @unchecked Sendable {
     struct SConvVerifyCommitP {
         var numVisits, kvDim, H, kept, stateKvStride, stateHStride, verifyKvStride, verifyHStride: UInt32
     }
-    struct SConvVerifyCommitTreeP {
-        var numVisits, kvDim, H, kept, stateKvStride, stateHStride, verifyKvStride, verifyHStride: UInt32
-        var keptNodes: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
-                        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
-    }
-    struct TreeKVCompactP {
-        var oldPos, kept, nKV, headDim, ringCap, kvMode, isSliding, pad: UInt32
-        var keptNodes: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
-                        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
-    }
     struct KVSlice: Sendable { let isSliding: Bool; let startPos: Int; let count: Int; let kData: Data; let vData: Data }
 
     let hal: QWHal
@@ -167,8 +157,6 @@ final class QWInkling2DSpark: @unchecked Sendable {
     let pBF16ToF16FWHT32: any MTLComputePipelineState
     let pF32ToBF16: any MTLComputePipelineState
     let pSConvVerifyCommit: any MTLComputePipelineState
-    let pSConvVerifyCommitTree: any MTLComputePipelineState
-    let pTreeKVCompact: any MTLComputePipelineState
     let pMixNorm: any MTLComputePipelineState
     let pMixNormMap: any MTLComputePipelineState
     let pCtxKV: any MTLComputePipelineState
@@ -484,8 +472,6 @@ final class QWInkling2DSpark: @unchecked Sendable {
         self.pBF16ToF16FWHT32 = try hal.pipeline("qwg_ink2_bf16_to_f16_fwht32")
         self.pF32ToBF16 = try hal.pipeline("qwg_ink2_f32_to_bf16")
         self.pSConvVerifyCommit = try hal.pipeline("qwg_ink2_sconv_verify_commit")
-        self.pSConvVerifyCommitTree = try hal.pipeline("qwg_ink2_sconv_verify_commit_tree")
-        self.pTreeKVCompact = try hal.pipeline("qwg_ink2_tree_kv_compact")
         self.pMixNorm = try hal.pipeline("qwg_ink2_dspark_mix_norm")
         self.pMixNormMap = try hal.pipeline("qwg_ink2_dspark_mix_norm_map")
         self.pCtxKV = try hal.pipeline("qwg_ink2_dspark_ctx_kv_write")

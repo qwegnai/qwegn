@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.49.0-green.svg" alt="Release v0.49.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.50.0-green.svg" alt="Release v0.50.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.49.0:** Ships lossless MoE-cost `DFlash 2` draft tail truncation (`QWMoECostDraftPolicy`, `rho = 0.55`), trimming low-confidence Sparse MoE draft tails whose expected verify cost exceeds marginal acceptance gain (`2.51×` faster `Inkling-2-Mini + DFlash 2` forced-192 server decode `36.0 → 90.2 tok/s` & `154.9 tok/s` peak, `+11.8%` CLI code `84.8 tok/s`; `+15.8%–+17.2%` faster `Qwen3.8-Flash-Next + DFlash 2` CLI math/reasoning `111.9 tok/s` `QWP-Mixed` / `138.9 tok/s` `QAT` & `10/10` `Code-10`; `+38.1%` faster `GigaChat4-37B-A4B + DFlash 2` `--reasoning off` predictable spec `291.3 tok/s`; `211/211 (100%)` `llmprobe v0.6.18` API conformance & `36/36` fidelity across all three packs), layer-major HF/MLX8/QWP tap & top-K export (`qwg export-taps --source-hf --stream-layers`) holding peak wired Metal RAM `<= 24 GiB` across `26B`–`321B+` teachers, and `M1`–`M6` `#m4` `SHVQ4` GEMV & compact `AQ4` MoE `0 B`-spill / `2.9×–3.9×` code-size cuts — all with `100%` SHA-256 bit-exact parity and `0` steady-state allocations. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.50.0:** Ships utility-per-byte `ES-Tree` sparse tree speculative decode (`QWMoETreeDraftBuilder`, `ADR-026`) for `Inkling-2-Mini` with `DFlash 2` (**`+12.25%`** CLI math `107.1 → 120.1 tok/s` with `5/5` SHA-256 parity, **`+5.26%`** `16K` code `62.2 → 65.3 tok/s`, and `llmprobe --full` `97.3 tok/s` server decode / `62.3 tok/s` novel spec / `187.4 tok/s` predictable spec / `291/291` `100%` API conformance), verified `1M`-context LSA prefill/decode stability (`3/3` needles across all rungs `8K`–`1M` on `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `Inkling-2-Mini`), and Xcode 26 CI type-check hardening. Four speculative research tracks (`LSA-Graft`, `PLE-Spine`, `Loop-Cascade`, `ANE-Ahead`) were spike-tested on M5 Max and rejected cleanly pre-trunk without polluting `Sources/`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -247,7 +247,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.49.0},
+  version = {0.50.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

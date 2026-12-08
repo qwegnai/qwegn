@@ -307,76 +307,6 @@ struct DSparkTreeTemplate: Sendable {
 }
 
 extension QWInkling2DSpark {
-    private static func packU32_16(_ arr: [Int]) -> (
-        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
-        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32
-    ) {
-        func g(_ i: Int) -> UInt32 { i < arr.count ? UInt32(arr[i]) : 0 }
-        return (g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7),
-                g(8), g(9), g(10), g(11), g(12), g(13), g(14), g(15))
-    }
-
-    func encodeSConvVerifyCommitTree(
-        _ enc: any MTLComputeCommandEncoder,
-        session: QWInkling2Session,
-        keptNodes: [Int]
-    ) {
-        guard !keptNodes.isEmpty, keptNodes.count <= 16, let vInBuf = session.convVerifyInputsBuf else { return }
-        if keptNodes.enumerated().allSatisfy({ $0.offset == $0.element }) {
-            encodeSConvVerifyCommit(enc, session: session, kept: keptNodes.count)
-            return
-        }
-        let d = session.descriptor
-        let H = d.hidden
-        let kvDim = d.kvHeads * d.headDim
-        let numVisits = session.executionPlan.count
-        var p = SConvVerifyCommitTreeP(
-            numVisits: UInt32(numVisits), kvDim: UInt32(kvDim), H: UInt32(H), kept: UInt32(keptNodes.count),
-            stateKvStride: UInt32(session.convStateKvStrideElems),
-            stateHStride: UInt32(session.convStateHStrideElems),
-            verifyKvStride: UInt32(session.convVerifyKvStrideElems),
-            verifyHStride: UInt32(session.convVerifyHStrideElems),
-            keptNodes: Self.packU32_16(keptNodes)
-        )
-        let totalCh = 2 * kvDim + 2 * H
-        enc.setComputePipelineState(pSConvVerifyCommitTree)
-        enc.setBuffer(session.convStatesSlab, offset: 0, index: 0)
-        enc.setBuffer(vInBuf, offset: 0, index: 1)
-        enc.setBytes(&p, length: MemoryLayout<SConvVerifyCommitTreeP>.stride, index: 2)
-        enc.dispatchThreads(MTLSize(width: totalCh, height: numVisits, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: min(256, totalCh), height: 1, depth: 1))
-    }
-
-    func encodeTreeKVCompact(
-        _ enc: any MTLComputeCommandEncoder,
-        session: QWInkling2Session,
-        oldPos: Int,
-        keptNodes: [Int]
-    ) {
-        guard keptNodes.count > 1,
-              keptNodes.enumerated().contains(where: { $0.offset != $0.element }) else { return }
-        let nKV = session.descriptor.kvHeads
-        let headDim = session.descriptor.headDim
-        let packed = Self.packU32_16(keptNodes)
-        enc.setComputePipelineState(pTreeKVCompact)
-        for kv in session.visitKVs {
-            var kp = TreeKVCompactP(
-                oldPos: UInt32(oldPos), kept: UInt32(keptNodes.count),
-                nKV: UInt32(nKV), headDim: UInt32(headDim),
-                ringCap: UInt32(kv.ringCap), kvMode: session.kvModeRaw,
-                isSliding: kv.isSliding ? 1 : 0, pad: 0,
-                keptNodes: packed
-            )
-            enc.setBuffer(kv.kCache, offset: 0, index: 0)
-            enc.setBuffer(kv.vCache, offset: 0, index: 1)
-            enc.setBuffer(kv.kMeta, offset: 0, index: 2)
-            enc.setBuffer(kv.vMeta, offset: 0, index: 3)
-            enc.setBytes(&kp, length: MemoryLayout<TreeKVCompactP>.stride, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: nKV, height: 2, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        }
-    }
-
     func encodeDraftTree(
         anchor: Int,
         template: DSparkTreeTemplate,
@@ -543,8 +473,8 @@ extension QWInkling2DSpark {
         }
         var encOpt: (any MTLComputeCommandEncoder)? = nil
         let commitEnc = try beginStage(.sconv, on: cb, encoder: &encOpt, profiler: profiler)
-        encodeSConvVerifyCommitTree(commitEnc, session: session, keptNodes: keptNodes)
-        encodeTreeKVCompact(commitEnc, session: session, oldPos: oldPos, keptNodes: keptNodes)
+        try session.encodeCommitVerifyConvTree(commitEnc, hal: hal, keptNodes: keptNodes)
+        try session.encodeTreeKVCompact(commitEnc, hal: hal, oldPos: oldPos, keptNodes: keptNodes)
         if ingestTaps {
             let isContiguous = keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
             try encodeIngestContextTaps(
