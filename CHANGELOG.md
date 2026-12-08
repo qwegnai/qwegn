@@ -12,25 +12,28 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
-## [Unreleased]
+## [0.51.0] - 2026-12-08
+
+This minor release ships Developer ID notarized drag-and-drop `.dmg` distribution for self-contained `Qwegn.app` with one-click verified `.dmg` self-updates. It also defaults `pack.py` to flat model roots and adds opt-in CLI symlink and Fan Helper setup prompts.
 
 ### Added
 
-- `QWTapExportStreamWriter`: Export `post_norm_tap_id` metadata in `safetensors` headers so training tools identify the post-final-norm tap index.
-- `Scripts/build_dmg.sh`: Build drag-and-drop `Qwegn-<version>-macos-arm64.dmg` with self-contained `Qwegn.app` resources (`make dmg`, `release.yml`, `QWInstallOrigin.appBundle`, `QWReleaseInfo.dmgAsset`).
-- `QWCLIInstaller`: Prompt on first launch of `Qwegn.app` to symlink `/usr/local/bin/qwg` to the bundled `qwg` executable, with status control in `Settings -> General`.
+- `Scripts/build_dmg.sh`: Build signed and notarized `Qwegn-<version>-macos-arm64.dmg` with self-contained `Qwegn.app` resources (`make dmg`, `release.yml`, `QWInstallOrigin.appBundle`, `QWReleaseInfo.dmgAsset`).
+- `QWCLIInstaller`: Prompt on first launch of `Qwegn.app` to link `/usr/local/bin/qwg` to the bundled `qwg` binary, with status controls in `Settings -> General`.
 - `QWFanHelperPromptPolicy`: Prompt to enable the opt-in `qwg-smc-helper` Fan Helper when users select `Pre-Spin` or `Max Blast` in `Settings -> Performance`.
-- `QWAppBundleUpdater`: Support one-click verified `.dmg` download, atomic `Qwegn.app` replacement, and automatic relaunch for `.dmg` installs across `Qwegn.app`, `/ui`, and `qwg update`.
+- `QWAppBundleUpdater`: Run one-click verified `.dmg` download, atomic `Qwegn.app` swap, and automatic relaunch across `Qwegn.app`, `/ui`, and `qwg update`.
+- `QWTapExportStreamWriter`: Export `post_norm_tap_id` metadata in `safetensors` headers so external trainer tools identify the post-final-norm tap index.
 
 ### Changed
 
 - `Scripts/quantize/pack.py`: Write flat model roots by default (`config.json` and `ngram.bin` beside `model.qwp`; pass `--legacy-assets` for the legacy `assets/` subfolder).
-- `README.md`: Lead Quick Start with `.dmg` drag-and-drop install, a `16 GB`-friendly starter model, MLX local-folder execution, and low-spec Mac expert/n-gram streaming recipes.
+- `.github/workflows/release.yml`: Copy the Developer ID signed `Qwegn.app/Contents/MacOS/qwg` binary into the portable `.tar.gz` archive and verify imported Developer ID identities in CI.
+- `README.md`: Lead Quick Start with notarized `.dmg` install, a `16 GB`-friendly starter model, MLX local-folder execution, and low-spec Mac expert and n-gram stream recipes.
 
 ### Fixed
 
 - `QWLayerMajorTapStaging`: Bound NVMe `pread` window length against `slotWrittenEnd` so interleaved post-norm tap chunks never read past written bytes.
-- `QWResidencyAdmission`: Check flat root `ngram.bin` before legacy `assets/ngram.bin` when sizing HyperStream memory.
+- `QWResidencyAdmission`: Check flat root `ngram.bin` before legacy `assets/ngram.bin` when the planner computes HyperStream memory.
 
 ## [0.50.0] - 2026-12-08
 

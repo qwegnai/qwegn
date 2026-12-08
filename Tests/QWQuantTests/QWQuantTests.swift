@@ -173,8 +173,7 @@ final class QWQuantTests: XCTestCase {
         var validated = 0
         for dir in entries where (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("model.qwp").path) else { continue }
-            let cfgURL = dir.appendingPathComponent("assets/config.json")
-            guard FileManager.default.fileExists(atPath: cfgURL.path) else { continue }
+            guard let cfgURL = QWModelRoot(url: dir).configURL else { continue }
             let cfgData = try Data(contentsOf: cfgURL)
             let name = dir.lastPathComponent.lowercased()
             if name.contains("dflash") || name.contains("dspine") {

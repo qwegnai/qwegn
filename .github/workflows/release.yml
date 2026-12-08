@@ -1,7 +1,7 @@
 name: release
-# Tag push (vX.Y.Z) builds the macOS .pkg installer (main artifact) and the
-# portable .tar.gz archive (power users), optionally signing and notarizing
-# when Apple Developer ID secrets are configured, and attaches both to the
+# Tag push (vX.Y.Z) builds the macOS .dmg drag-and-drop installer (main artifact),
+# the .pkg installer, and the portable .tar.gz archive, signing and notarizing
+# when Apple Developer ID secrets are configured, and attaches all to the
 # GitHub Release.
 on:
   push:
@@ -54,6 +54,8 @@ jobs:
             -S apple-tool:,apple:,codesign:,productsign: \
             -s -k "$KEYCHAIN_PW" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN"
+          security find-identity -v "$KEYCHAIN"
           rm -f "$RUNNER_TEMP/cert.p12"
 
       - name: Build (metallib + release binaries)
@@ -74,9 +76,8 @@ jobs:
 
           STAGE="qwegn-${GITHUB_REF_NAME}-macos-arm64"
           mkdir -p "$STAGE"
-          BIN_DIR="$(swift build -c release --show-bin-path)"
-          cp "$BIN_DIR/qwg" "$STAGE/"
           ./Scripts/build_app.sh --skip-build --version "$VERSION" --output "$STAGE"
+          cp "$STAGE/Qwegn.app/Contents/MacOS/qwg" "$STAGE/qwg"
           cp Sources/QWMetal/kernel.metallib Sources/QWMetal/kernel_std.metallib Sources/QWMetal/kernel_m3.metallib Sources/QWMetal/kernel_m3_std.metallib "$STAGE/"
           if [ -d "$STAGE/Qwegn.app/Contents/Resources/qwegine_QWServer.bundle" ]; then
             ditto "$STAGE/Qwegn.app/Contents/Resources/qwegine_QWServer.bundle" "$STAGE/qwegine_QWServer.bundle"
@@ -84,8 +85,7 @@ jobs:
           cp LICENSE README.md "$STAGE/"
           cat > "$STAGE/INSTALL.txt" <<'TXT'
           Qwegn — portable archive (for standard install, use the .dmg)
-          1) xattr -dr com.apple.quarantine qwg Qwegn.app   # if unsigned
-          2) ./qwg --help
+          1) ./qwg --help
           The CLI finds kernel*.metallib next to itself or inside Qwegn.app.
           TXT
           tar -czf "$STAGE.tar.gz" "$STAGE"

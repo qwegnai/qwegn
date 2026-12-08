@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.50.0-green.svg" alt="Release v0.50.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.51.0-green.svg" alt="Release v0.51.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.50.0:** Ships utility-per-byte `ES-Tree` sparse tree speculative decode (`QWMoETreeDraftBuilder`, `ADR-026`) for `Inkling-2-Mini` with `DFlash 2` (**`+12.25%`** CLI math `107.1 → 120.1 tok/s` with `5/5` SHA-256 parity, **`+5.26%`** `16K` code `62.2 → 65.3 tok/s`, and `llmprobe --full` `97.3 tok/s` server decode / `62.3 tok/s` novel spec / `187.4 tok/s` predictable spec / `291/291` `100%` API conformance), verified `1M`-context LSA prefill/decode stability (`3/3` needles across all rungs `8K`–`1M` on `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `Inkling-2-Mini`), and Xcode 26 CI type-check hardening. Four speculative research tracks (`LSA-Graft`, `PLE-Spine`, `Loop-Cascade`, `ANE-Ahead`) were spike-tested on M5 Max and rejected cleanly pre-trunk without polluting `Sources/`. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.51.0:** Ships Developer ID signed and Apple-notarized drag-and-drop `.dmg` distribution for self-contained `Qwegn.app`, first-launch `/usr/local/bin/qwg` CLI symlink setup, opt-in Fan Helper prompt on `Pre-Spin` / `Max Blast`, one-click verified `.dmg` self-update & relaunch across `Qwegn.app` / `/ui` / `qwg update`, and flat model roots by default (`config.json` + `model.qwp` + `ngram.bin` side-by-side in `pack.py` and across `huggingface.co/qwegnai`), building on `v0.50.0`'s `+12.25%` `ES-Tree` speculative decode and `1M` LSA verification. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -42,7 +42,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 Download **`Qwegn-<version>-macos-arm64.dmg`** from [GitHub Releases](https://github.com/qwegnai/qwegn/releases), drag **`Qwegn.app`** to **`/Applications`**, and launch it:
 
 - **`Qwegn.app` is self-contained:** it runs the local inference engine, `/ui` workbench, Metal 4 kernels, and quantizer scripts directly from the app bundle, and prompts on first launch to link `/usr/local/bin/qwg → /Applications/Qwegn.app/Contents/MacOS/qwg` (also available anytime under **Settings → General → CLI Tool**).
-- **Unsigned-build note:** until Developer ID notarization is enabled, run `xattr -dr com.apple.quarantine /Applications/Qwegn.app` once after copying to `/Applications`.
+- **Signed & notarized:** official `.dmg` and `.pkg` releases are Developer ID signed and Apple-notarized (no Gatekeeper quarantine bypass required).
 - **Alternative installs:** `.pkg` installer and portable `.tar.gz` archives are also attached on [GitHub Releases](https://github.com/qwegnai/qwegn/releases), or build from source:
 
 ```bash
@@ -275,7 +275,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.50.0},
+  version = {0.51.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }
