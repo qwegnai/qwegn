@@ -469,7 +469,6 @@ final class DashboardRendererParityTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: logger)
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.boundPort)
         let session = URLSession.shared

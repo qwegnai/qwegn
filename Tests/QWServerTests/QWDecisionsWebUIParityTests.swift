@@ -262,7 +262,6 @@ final class QWDecisionsWebUIParityTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: port, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 100_000_000)
 
         let base = URL(string: "http://127.0.0.1:\(port)")!
         for (path, expectedSubstr) in [

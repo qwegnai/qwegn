@@ -52,6 +52,7 @@ launch_lint() {
 
 launch_lint style python3 Scripts/lint_style.py Sources Tests Scripts
 launch_lint skills python3 Scripts/lint_skills.py
+launch_lint test_determinism python3 Scripts/lint_test_determinism.py
 launch_lint sdlc python3 Scripts/test_sdlc_scripts.py
 launch_lint kernel_inv python3 Scripts/test_kernel_inventory.py
 launch_lint metallib_target python3 Scripts/check_metallib_target.py

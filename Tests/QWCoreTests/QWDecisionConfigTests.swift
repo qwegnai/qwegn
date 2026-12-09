@@ -344,7 +344,10 @@ final class QWDecisionConfigTests: XCTestCase {
                 await events.append("sidecar-run")
             }
         }
-        try? await Task.sleep(for: .milliseconds(15))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while arb.waiterCounts.sidecars < 1 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
         await events.append("primary-release")
         arb.releasePrimaryStep()
         await sidecarTask.value

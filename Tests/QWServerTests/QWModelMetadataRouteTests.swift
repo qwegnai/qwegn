@@ -228,7 +228,6 @@ final class QWModelMetadataRouteTests: XCTestCase {
 
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 100_000_000)
 
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
         let (listData, listResp) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("v1/models"))

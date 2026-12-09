@@ -26,6 +26,10 @@ public final class QWGPUTurnArbitrator: @unchecked Sendable {
         lock.withLock { $0.totalPreemptionsServed }
     }
 
+    public var waiterCounts: (sidecars: Int, primaries: Int) {
+        lock.withLock { ($0.waitingSidecars.count, $0.syncWaitingPrimaries) }
+    }
+
     /// Acquires permission to submit one primary prefill/decode chunk synchronously on a worker thread.
     /// Fast-paths immediately when no decision sidecar holds or awaits the GPU.
     public func acquirePrimaryStepSync() {

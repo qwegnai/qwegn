@@ -29,6 +29,7 @@ private final class MockBatchEngine: QWInferenceEngine, @unchecked Sendable {
 
     func generate(request: QWGenerationRequest, onToken: ((Int) -> Bool)?) throws -> QWGenerationResult {
         lock.withLock { calls += 1 }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         if delayUs > 0 { usleep(delayUs) }
         var out: [Int] = []
         let base = request.prompt.first ?? 1
@@ -275,6 +276,7 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
                 }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         QWBatchAdmissionCounter.endPreparing()
         burstGroup.wait()
@@ -328,6 +330,7 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
                 }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         QWBatchAdmissionCounter.endPreparing()
         mixedGroup.wait()
@@ -373,6 +376,7 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
             defer { oversizedGroup.leave() }
             validAfter.mutate { $0 = try? scheduler.generate(request: QWGenerationRequest(prompt: prompts[1], maxNew: 3, sampling: .greedy)) }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         QWBatchAdmissionCounter.endPreparing()
         oversizedGroup.wait()

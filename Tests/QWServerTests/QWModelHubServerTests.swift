@@ -101,7 +101,6 @@ final class QWModelHubServerTests: XCTestCase {
         )
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.boundPort)
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
@@ -191,7 +190,6 @@ final class QWModelHubServerTests: XCTestCase {
         )
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.boundPort)
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!

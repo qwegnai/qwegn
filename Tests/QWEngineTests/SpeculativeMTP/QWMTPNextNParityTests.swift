@@ -243,6 +243,7 @@ final class QWMTPNextNParityTests: XCTestCase {
                 }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         QWBatchAdmissionCounter.endPreparing()
         group.wait()

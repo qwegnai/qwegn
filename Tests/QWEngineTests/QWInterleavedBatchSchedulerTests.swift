@@ -100,6 +100,7 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
                 }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(3000)
         QWBatchAdmissionCounter.endPreparing()
         waveGroup.wait()
@@ -158,12 +159,14 @@ final class QWInterleavedBatchSchedulerTests: XCTestCase {
             if let res = try? scheduler.generate(request: req, onToken: { _ in
                 let now = Date().timeIntervalSince(tBase) * 1000.0
                 fgTokenTimes.mutate { $0.append(now) }
+                // lint:allow-sleep(synthetic token pacing in test stub)
                 usleep(1500)
                 return true
             }) {
                 fgOut.mutate { $0 = res.tokens }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         interleaveGroup.enter()
         DispatchQueue.global().async {

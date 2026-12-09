@@ -18,9 +18,6 @@ final class QWServerIntegrationTests: XCTestCase {
         try server.start()
         defer { server.stop() }
 
-        // Allow listener to bind
-        try await Task.sleep(nanoseconds: 100_000_000)
-
         let session = URLSession.shared
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
 

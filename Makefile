@@ -79,9 +79,10 @@ ifneq ($(GITHUB_ACTIONS),true)
 	@swift test --no-parallel --filter QWAllocTests --filter QWAttnTests --filter QWEngineTests --filter QWFlashNextMetalTests --filter QWFlashNextTests --filter QWGDNTests --filter QWGEMMTests --filter QWHALTests --filter QWHeadTests --filter QWKVTests --filter QWLoadTests --filter QWMLPTests --filter QWMMTests --filter QWMTPTests --filter QWNormTests --filter QWRopeTests --filter QWStateTests
 endif
 
-lint: ## Style, geometry, DAG, capability-seam, skill, and kernel-reachability gates
+lint: ## Style, geometry, DAG, capability-seam, skill, test-determinism, and kernel-reachability gates
 	@python3 Scripts/lint_style.py Sources Tests Scripts
 	@python3 Scripts/lint_skills.py
+	@python3 Scripts/lint_test_determinism.py
 	@python3 Scripts/test_sdlc_scripts.py
 	@python3 Scripts/lint_geometry_defaults.py Sources
 	@python3 Scripts/lint_package_dag.py

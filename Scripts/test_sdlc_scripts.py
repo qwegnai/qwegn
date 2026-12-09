@@ -17,6 +17,7 @@ import lint_metal_dispatches  # noqa: E402
 import lint_package_dag  # noqa: E402
 import lint_skills  # noqa: E402
 import lint_style  # noqa: E402
+import lint_test_determinism  # noqa: E402
 import log_papercut  # noqa: E402
 
 VALID_SKILL = """---
@@ -582,6 +583,49 @@ class PreflightScriptTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
             self.assertIn("engine_lock: held", proc.stdout)
             self.assertIn("gpu_idle:   NO", proc.stdout)
+
+
+class TestDeterminismLinterTests(unittest.TestCase):
+    def _run(self, source: str) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_file = root / "Tests" / "SampleTests.swift"
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text(source, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = lint_test_determinism.main(["--repo-root", str(root)])
+            return rc, buf.getvalue()
+
+    def test_allows_polling_loops_clock_helper_and_annotated_stub(self) -> None:
+        rc, out = self._run(
+            """
+            // Task.sleep(nanoseconds: 1) inside comment is ignored
+            func testOk() async throws {
+                await clock.sleep(10)
+                while pending {
+                    try await Task.sleep(nanoseconds: 1_000_000)
+                }
+                // lint:allow-sleep(test timeout helper)
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            """
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 violation(s)", out)
+
+    def test_rejects_d1_bare_sleep_d2_bad_allow_and_d3_post_start(self) -> None:
+        rc1, out1 = self._run("func t() async throws {\n  try await Task.sleep(nanoseconds: 10)\n}\n")
+        self.assertEqual(rc1, 1)
+        self.assertIn("D1", out1)
+
+        rc2, out2 = self._run("// lint:allow-sleep()\nfunc t() { usleep(10) }\n")
+        self.assertEqual(rc2, 1)
+        self.assertIn("D2", out2)
+
+        rc3, out3 = self._run("func t() async throws {\n  try server.start()\n  try await Task.sleep(nanoseconds: 50)\n}\n")
+        self.assertEqual(rc3, 1)
+        self.assertIn("D3", out3)
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ AUDITED_TEST_SEAM_ALLOWLIST: Set[Tuple[str, str]] = {
     ("Sources/Apps/QWServer/Core/QWHttpServer.swift", "activeConnectionCount"),
     ("Sources/Operators/QWKV/QWKVCache.swift", "allocatedPhysicalPages"),
     ("Sources/Foundation/QWCore/QWGPUTurnArbitrator.swift", "activePrimarySteps"),
+    ("Sources/Foundation/QWCore/QWGPUTurnArbitrator.swift", "waiterCounts"),
 }
 
 TYPE_DECL_RE = re.compile(

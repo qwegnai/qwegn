@@ -73,7 +73,6 @@ final class QWMenuBarStabilityTests: XCTestCase {
         )
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let boundPort = Int(try XCTUnwrap(server.testBoundPort))
         var badSettings = QWServerSettings()

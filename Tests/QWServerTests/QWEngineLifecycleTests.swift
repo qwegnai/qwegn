@@ -169,7 +169,7 @@ final class QWEngineLifecycleTests: XCTestCase {
         await gate.waitUntilLoading(actor)
 
         let unload = Task { try await actor.unloadExplicit() }
-        try await Task.sleep(nanoseconds: 20_000_000)
+        for _ in 0..<20 { await Task.yield() }
         gate.releaseLoad()
         let reclaimed = try await unload.value
         XCTAssertNil(reclaimed, "a failed load reclaimed nothing")

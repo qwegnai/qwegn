@@ -62,6 +62,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
                         onGenerateCancelled?()
                         break
                     }
+                    // lint:allow-sleep(synthetic token pacing in test stub)
                     if sleepMicrosPerToken > 0 { usleep(sleepMicrosPerToken) }
                 }
                 return QWModelCompletionMetrics(
@@ -109,6 +110,7 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await operation() }
             group.addTask {
+                // lint:allow-sleep(test timeout deadline)
                 try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
                 throw CancellationError()
             }
@@ -286,11 +288,13 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         XCTAssertNil(store.get("resp_a"), "oldest entry must evict to satisfy maxBytes cap")
         XCTAssertNotNil(store.get("resp_c"))
 
+        // lint:allow-sleep(cancellable dummy task stored in response map)
         let lateAfterComplete = Task<Void, Never> { try? await Task.sleep(nanoseconds: 5_000_000_000) }
         defer { lateAfterComplete.cancel() }
         store.attachTask(id: "resp_c", task: lateAfterComplete)
         XCTAssertNil(store.get("resp_c")?.task, "completed entry must not retain late task reference")
 
+        // lint:allow-sleep(cancellable dummy task stored in response map)
         let deletedTask = Task<Void, Never> { try? await Task.sleep(nanoseconds: 5_000_000_000) }
         XCTAssertTrue(store.delete("resp_c"))
         store.attachTask(id: "resp_c", task: deletedTask)
@@ -308,7 +312,6 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 40_000_000)
         let port = try XCTUnwrap(server.testBoundPort)
         var req = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/responses")))
         req.httpMethod = "POST"
@@ -376,7 +379,6 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 40_000_000)
         let port = try XCTUnwrap(server.testBoundPort)
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -435,7 +437,6 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 40_000_000)
         let port = try XCTUnwrap(server.testBoundPort)
         let base = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
 

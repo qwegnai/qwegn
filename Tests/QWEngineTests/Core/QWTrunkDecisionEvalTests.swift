@@ -522,6 +522,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
                 onStopToken _: ((Int) -> Void)?
             ) throws -> QWGenerationResult {
                 lock.withLock { soloCalls += 1 }
+                // lint:allow-sleep(synthetic solo stub delay)
                 usleep(1000)
                 let out = (0..<request.maxNew).map { (request.prompt.first ?? 0) + $0 }
                 for tok in out { _ = onToken?(tok) }
@@ -574,6 +575,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
                 }
             }
         }
+        // lint:allow-sleep(synthetic batch-window delay in test stub)
         usleep(2000)
         QWBatchAdmissionCounter.endPreparing()
         group.wait()

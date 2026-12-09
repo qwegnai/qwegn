@@ -172,7 +172,6 @@ final class QWDecisionServerTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: port, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 100_000_000)
 
         let baseURL = URL(string: "http://127.0.0.1:\(port)")!
         func post(_ path: String, json obj: Any) async throws -> (Int, [String: Any], Data) {
@@ -437,6 +436,7 @@ final class QWDecisionServerTests: XCTestCase {
 
     func testGPUTurnArbitratorSyncPrimaryPreemption() async throws {
         let arb = QWGPUTurnArbitrator()
+        let releaseFirstPrimary = DispatchSemaphore(value: 0)
         let (insideStream, insideCont) = AsyncStream<Void>.makeStream()
         let (firstDoneStream, firstDoneCont) = AsyncStream<Void>.makeStream()
         let (secondDoneStream, secondDoneCont) = AsyncStream<Void>.makeStream()
@@ -445,25 +445,35 @@ final class QWDecisionServerTests: XCTestCase {
             arb.withPrimaryStepSync {
                 insideCont.yield(())
                 insideCont.finish()
-                Thread.sleep(forTimeInterval: 0.03)
+                releaseFirstPrimary.wait()
             }
             firstDoneCont.yield(())
             firstDoneCont.finish()
         }
 
         for await _ in insideStream { break }
-        let sidecarRan = await arb.runHighPrioritySidecar {
-            // Queue a second sync primary while sidecar actively holds GPU to exercise syncCondition wake.
-            DispatchQueue.global(qos: .userInitiated).async {
-                arb.withPrimaryStepSync {
-                    Thread.sleep(forTimeInterval: 0.005)
+        let sidecarTask = Task {
+            await arb.runHighPrioritySidecar {
+                // Queue a second sync primary while sidecar actively holds GPU to exercise syncCondition wake.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    arb.withPrimaryStepSync {
+                    }
+                    secondDoneCont.yield(())
+                    secondDoneCont.finish()
                 }
-                secondDoneCont.yield(())
-                secondDoneCont.finish()
+                let primaryDeadline = ContinuousClock.now + .seconds(5)
+                while arb.waiterCounts.primaries < 1 && ContinuousClock.now < primaryDeadline {
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                }
+                return true
             }
-            try? await Task.sleep(nanoseconds: 15_000_000)
-            return true
         }
+        let sidecarDeadline = ContinuousClock.now + .seconds(5)
+        while arb.waiterCounts.sidecars < 1 && ContinuousClock.now < sidecarDeadline {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        releaseFirstPrimary.signal()
+        let sidecarRan = await sidecarTask.value
         XCTAssertTrue(sidecarRan)
         for await _ in firstDoneStream { break }
         for await _ in secondDoneStream { break }

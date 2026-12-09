@@ -12,8 +12,9 @@ import XCTest
 private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _isClosed = false
-    private(set) var sentFrames: [Data] = []
+    private var sentFrames: [Data] = []
     private(set) var finishCalls: [Data?] = []
+    private var outputWaiters: [(needle: String, cont: CheckedContinuation<Void, Never>)] = []
 
     var isClosed: Bool {
         get { lock.withLock { _isClosed } }
@@ -21,10 +22,26 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
     }
 
     var combinedOutput: String {
-        lock.withLock {
-            let chunks = sentFrames + finishCalls.compactMap { $0 }
-            return String(decoding: chunks.reduce(into: Data(), +=), as: UTF8.self)
+        lock.withLock { combinedOutputLocked() }
+    }
+
+    private func combinedOutputLocked() -> String {
+        let chunks = sentFrames + finishCalls.compactMap { $0 }
+        return String(decoding: chunks.reduce(into: Data(), +=), as: UTF8.self)
+    }
+
+    private func appendFrameLocked(_ frame: Data) -> [CheckedContinuation<Void, Never>] {
+        sentFrames.append(frame)
+        let current = combinedOutputLocked()
+        var ready: [CheckedContinuation<Void, Never>] = []
+        outputWaiters.removeAll { waiter in
+            if current.contains(waiter.needle) {
+                ready.append(waiter.cont)
+                return true
+            }
+            return false
         }
+        return ready
     }
 
     func sendSSEDataFrame<T: Encodable>(_ object: T) {
@@ -34,7 +51,8 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
         var frame = Data("data: ".utf8)
         frame.append(json)
         frame.append(Data("\n\n".utf8))
-        lock.withLock { sentFrames.append(frame) }
+        let ready = lock.withLock { appendFrameLocked(frame) }
+        ready.forEach { $0.resume() }
     }
 
     func sendSSENamedEvent<T: Encodable>(event: String, object: T) {
@@ -44,7 +62,8 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
         var frame = Data("event: \(event)\ndata: ".utf8)
         frame.append(json)
         frame.append(Data("\n\n".utf8))
-        lock.withLock { sentFrames.append(frame) }
+        let ready = lock.withLock { appendFrameLocked(frame) }
+        ready.forEach { $0.resume() }
     }
 
     func sendSSEJsonObject(event: String?, fields: [String: Any]) {
@@ -56,7 +75,8 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
         frame.append(Data("data: ".utf8))
         frame.append(json)
         frame.append(Data("\n\n".utf8))
-        lock.withLock { sentFrames.append(frame) }
+        let ready = lock.withLock { appendFrameLocked(frame) }
+        ready.forEach { $0.resume() }
     }
 
     func sendNDJSONLine<T: Encodable>(_ object: T) {
@@ -65,11 +85,13 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
         guard let json = try? encoder.encode(object) else { return }
         var frame = json
         frame.append(Data("\n".utf8))
-        lock.withLock { sentFrames.append(frame) }
+        let ready = lock.withLock { appendFrameLocked(frame) }
+        ready.forEach { $0.resume() }
     }
 
     func sendRaw(_ data: Data) {
-        lock.withLock { sentFrames.append(data) }
+        let ready = lock.withLock { appendFrameLocked(data) }
+        ready.forEach { $0.resume() }
     }
 
     func finish(with finalData: Data?) {
@@ -78,6 +100,106 @@ private final class MockSSETransport: QWSSEFrameTransport, @unchecked Sendable {
 
     func snapshotFrames() -> [Data] {
         lock.withLock { sentFrames }
+    }
+
+    func waitForOutput(containing needle: String) async {
+        await withCheckedContinuation { cont in
+            let satisfied = lock.withLock { () -> Bool in
+                if combinedOutputLocked().contains(needle) { return true }
+                outputWaiters.append((needle, cont))
+                return false
+            }
+            if satisfied { cont.resume() }
+        }
+    }
+}
+
+private final class ManualKeepaliveClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Void, any Error>)] = []
+    private var sleepSignalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelSignalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingTicks = 0
+    private var totalCancelled = 0
+
+    func sleep(_ nanoseconds: UInt64) async throws {
+        _ = nanoseconds
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                enum Action { case immediateSuccess, immediateCancel, parked }
+                let (action, sleepSignals, cancelSignals) = lock.withLock {
+                    () -> (Action, [CheckedContinuation<Void, Never>], [CheckedContinuation<Void, Never>]) in
+                    if Task.isCancelled {
+                        totalCancelled += 1
+                        let cs = cancelSignalWaiters
+                        cancelSignalWaiters.removeAll()
+                        return (.immediateCancel, [], cs)
+                    }
+                    if pendingTicks > 0 {
+                        pendingTicks -= 1
+                        return (.immediateSuccess, [], [])
+                    }
+                    waiters.append((id, cont))
+                    let ss = sleepSignalWaiters
+                    sleepSignalWaiters.removeAll()
+                    return (.parked, ss, [])
+                }
+                sleepSignals.forEach { $0.resume() }
+                cancelSignals.forEach { $0.resume() }
+                switch action {
+                case .immediateSuccess: cont.resume()
+                case .immediateCancel: cont.resume(throwing: CancellationError())
+                case .parked: break
+                }
+            }
+        } onCancel: {
+            let (removed, cancelSignals) = lock.withLock {
+                () -> (CheckedContinuation<Void, any Error>?, [CheckedContinuation<Void, Never>]) in
+                guard let idx = waiters.firstIndex(where: { $0.id == id }) else {
+                    return (nil, [])
+                }
+                let cont = waiters.remove(at: idx).cont
+                totalCancelled += 1
+                let cs = cancelSignalWaiters
+                cancelSignalWaiters.removeAll()
+                return (cont, cs)
+            }
+            removed?.resume(throwing: CancellationError())
+            cancelSignals.forEach { $0.resume() }
+        }
+    }
+
+    func waitUntilSleeping() async {
+        await withCheckedContinuation { cont in
+            let alreadySleeping = lock.withLock { () -> Bool in
+                if !waiters.isEmpty { return true }
+                sleepSignalWaiters.append(cont)
+                return false
+            }
+            if alreadySleeping { cont.resume() }
+        }
+    }
+
+    func releaseTick() {
+        let waiter = lock.withLock { () -> CheckedContinuation<Void, any Error>? in
+            if !waiters.isEmpty { return waiters.removeFirst().cont }
+            pendingTicks += 1
+            return nil
+        }
+        waiter?.resume()
+    }
+
+    func waitForCancellation(expectedTotal: Int = 1) async {
+        await withCheckedContinuation { cont in
+            let done = lock.withLock { () -> Bool in
+                if totalCancelled >= expectedTotal { return true }
+                cancelSignalWaiters.append(cont)
+                return false
+            }
+            if done { cont.resume() }
+        }
     }
 }
 
@@ -179,22 +301,30 @@ final class QWServerDeepeningTests: XCTestCase {
     func testSSESessionKeepaliveStopsOnFirstTokenAndHonorsCancel() async throws {
         let cancelFlag = QWGenerationCancelFlag()
         let transport = MockSSETransport()
+        let clock = ManualKeepaliveClock()
         let session = QWSSESession(
             format: .sse,
             keepaliveIntervalNs: 10_000_000,
+            keepaliveSleep: { try await clock.sleep($0) },
             transport: transport,
             stopChecker: { cancelFlag.isCancelled }
         )
         defer { session.stopAll() }
 
         session.begin()
-        try await Task.sleep(nanoseconds: 65_000_000)
+        await clock.waitUntilSleeping()
+        clock.releaseTick()
+        await transport.waitForOutput(containing: ": keepalive\n\n")
+        await clock.waitUntilSleeping()
+
         session.ensureStartedAndStopKeepalive()
+        await clock.waitForCancellation()
         let countAtStop = transport.snapshotFrames().count
         XCTAssertGreaterThan(countAtStop, 1, "Idle stream should emit at least one : keepalive comment")
         XCTAssertTrue(transport.combinedOutput.contains(": keepalive\n\n"))
 
-        try await Task.sleep(nanoseconds: 45_000_000)
+        clock.releaseTick()
+        await Task.yield()
         XCTAssertEqual(transport.snapshotFrames().count, countAtStop, "No keepalives allowed after first token stops gate")
 
         XCTAssertFalse(session.shouldStop)
@@ -242,9 +372,11 @@ final class QWServerDeepeningTests: XCTestCase {
 
     func testSSESessionDeferredBeginKeepsPreTokenFailuresUnstartedAndSerializesPreamble() async throws {
         let preErrorTransport = MockSSETransport()
+        let preClock = ManualKeepaliveClock()
         let preErrorSession = QWSSESession(
             format: .sse,
             keepaliveIntervalNs: 200_000_000,
+            keepaliveSleep: { try await preClock.sleep($0) },
             transport: preErrorTransport,
             stopChecker: { false }
         )
@@ -252,10 +384,12 @@ final class QWServerDeepeningTests: XCTestCase {
         preErrorSession.armDeferredBegin {
             preErrorSession.sendSSEDataFrame(["role": "assistant"])
         }
+        await preClock.waitUntilSleeping()
         XCTAssertTrue(preErrorTransport.snapshotFrames().isEmpty)
         XCTAssertTrue(preErrorSession.cancelPreStartIfUnstarted())
+        await preClock.waitForCancellation()
         preErrorSession.ensureStartedAndStopKeepalive()
-        try await Task.sleep(nanoseconds: 25_000_000)
+        await Task.yield()
         XCTAssertTrue(preErrorTransport.snapshotFrames().isEmpty, "Cancelled pre-start session must never flush late keepalive/headers")
 
         let tokenTransport = MockSSETransport()
@@ -280,9 +414,11 @@ final class QWServerDeepeningTests: XCTestCase {
         XCTAssertLessThan(roleRange.lowerBound, tokRange.lowerBound)
 
         let slowTransport = MockSSETransport()
+        let slowClock = ManualKeepaliveClock()
         let slowSession = QWSSESession(
             format: .sse,
             keepaliveIntervalNs: 10_000_000,
+            keepaliveSleep: { try await slowClock.sleep($0) },
             transport: slowTransport,
             stopChecker: { false }
         )
@@ -290,8 +426,12 @@ final class QWServerDeepeningTests: XCTestCase {
         slowSession.armDeferredBegin {
             slowSession.sendSSEDataFrame(["role": "assistant"])
         }
-        try await Task.sleep(nanoseconds: 55_000_000)
+        await slowClock.waitUntilSleeping()
+        slowClock.releaseTick()
+        await slowTransport.waitForOutput(containing: ": keepalive\n\n")
+        await slowClock.waitUntilSleeping()
         slowSession.ensureStartedAndStopKeepalive()
+        await slowClock.waitForCancellation()
         let slowWire = slowTransport.combinedOutput
         XCTAssertFalse(slowSession.cancelPreStartIfUnstarted())
         XCTAssertTrue(slowWire.contains(": keepalive\n\n"))

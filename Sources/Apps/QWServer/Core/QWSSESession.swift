@@ -74,6 +74,7 @@ final class QWSSESession: @unchecked Sendable {
     private let format: WireFormat
     private let headersPacket: Data
     private let keepaliveIntervalNs: UInt64?
+    private let keepaliveSleep: @Sendable (UInt64) async throws -> Void
     private let transport: any QWSSEFrameTransport
     private let stopChecker: @Sendable () -> Bool
     private let keepaliveGate = QWStreamKeepaliveGate()
@@ -87,6 +88,9 @@ final class QWSSESession: @unchecked Sendable {
         extraHeaders: [String] = [],
         corsHeaders: String = "",
         keepaliveIntervalNs: UInt64? = nil,
+        keepaliveSleep: @escaping @Sendable (UInt64) async throws -> Void = {
+            try await Task.sleep(nanoseconds: $0)
+        },
         transport: any QWSSEFrameTransport,
         stopChecker: @escaping @Sendable () -> Bool
     ) {
@@ -97,6 +101,7 @@ final class QWSSESession: @unchecked Sendable {
             corsHeaders: corsHeaders
         )
         self.keepaliveIntervalNs = keepaliveIntervalNs
+        self.keepaliveSleep = keepaliveSleep
         self.transport = transport
         self.stopChecker = stopChecker
     }
@@ -193,9 +198,10 @@ final class QWSSESession: @unchecked Sendable {
         guard wantKeepalive, let interval = keepaliveIntervalNs, interval > 0 else {
             return
         }
+        let sleep = self.keepaliveSleep
         let task = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: interval)
+                try? await sleep(interval)
                 guard let self, !Task.isCancelled else { break }
                 guard !self.keepaliveGate.isStopped(),
                       !self.stopChecker(), !self.transport.isClosed else { break }

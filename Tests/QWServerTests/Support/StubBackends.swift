@@ -255,6 +255,7 @@ final class StubVisionBackend: QWVisionBackend, @unchecked Sendable {
                 _isLoaded = false
             }
         }
+        // lint:allow-sleep(synthetic prepare delay in test stub)
         if prepareSleepMicros > 0 { usleep(prepareSleepMicros) }
         lock.withLock { _activeCount -= 1 }
     }

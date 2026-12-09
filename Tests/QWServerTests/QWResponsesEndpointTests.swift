@@ -147,7 +147,6 @@ final class QWResponsesEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -242,7 +241,6 @@ final class QWResponsesEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -370,7 +368,6 @@ final class QWResponsesEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -551,7 +548,6 @@ final class QWResponsesEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))

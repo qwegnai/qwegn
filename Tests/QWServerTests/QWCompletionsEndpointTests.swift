@@ -161,7 +161,6 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -234,7 +233,6 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -317,7 +315,6 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -407,7 +404,6 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.testBoundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
@@ -486,7 +482,6 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let nfServer = QWHttpServer(actor: nfActor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
         try nfServer.start()
         defer { nfServer.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
         let nfPort = try XCTUnwrap(nfServer.testBoundPort)
         var cmplReq = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(nfPort)/v1/completions")))
         cmplReq.httpMethod = "POST"

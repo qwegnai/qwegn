@@ -81,7 +81,6 @@ final class QWHttpSecurityTests: XCTestCase {
         )
         try server.start()
         defer { server.stop() }
-        try await Task.sleep(nanoseconds: 50_000_000)
 
         let port = try XCTUnwrap(server.boundPort)
         let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
