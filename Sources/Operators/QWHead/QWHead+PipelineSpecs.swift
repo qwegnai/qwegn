@@ -75,8 +75,9 @@ extension QWHead {
         case .q4g(_, let isAQ4, let bits, let group, let isSHVQ):
             if !isSHVQ && bits == 4 && group == 32 {
                 for m in 2...8 {
-                    specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: isAQ4))
-                    if m >= 4 {
+                    if m < 4 {
+                        specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: isAQ4))
+                    } else {
                         specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_rp_m\(m)", isAQ4: isAQ4))
                     }
                 }
@@ -110,7 +111,6 @@ extension QWHead {
         includeVariational: Bool
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = [
-            "qwg_head_gemv_split", "qwg_head_combine",
             "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_head_argmax_fin",
             "qwg_head_lse_part_topk", "qwg_head_lse_merge_topk",
             "qwg_multimax_f32", "qwg_head_softcap_f32",

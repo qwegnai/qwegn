@@ -3,6 +3,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_moe_fp_sg.metalh"
+#include "include/qw_moe_compact_block_fp.metalh"
 using namespace metal;
 
 #if !defined(QW_DISABLE_NAX)
@@ -314,3 +315,88 @@ QWG_MOE_SG_MXFP4_KERNEL(qwg_moe_sg_gemm_mxfp4_g32, QWGemmFPSgMoEParams, QWGFPSgM
 QWG_MOE_SG_MXFP4_KERNEL(qwg_moe_sg_gemm_mxfp4_g32_swiglu, QWGemmFPSgMoESwigluParams, QWGFPSgSwigluMem, qwg_moe_sg_fp_swiglu_dispatch)
 QWG_MOE_SG_BF16_KERNEL(qwg_moe_sg_gemm_bf16, QWGemmFPSgMoEParams, QWGFPSgMoETileMem, qwg_moe_sg_fp_dispatch)
 QWG_MOE_SG_BF16_KERNEL(qwg_moe_sg_gemm_bf16_swiglu, QWGemmFPSgMoESwigluParams, QWGFPSgSwigluMem, qwg_moe_sg_fp_swiglu_dispatch)
+
+kernel void qwg_moe_compact_mxfp4_gate_up_swiglu(
+    device const char* x [[buffer(0)]], device const uint32_t* gateW [[buffer(1)]],
+    device const uchar* gateSc [[buffer(2)]], device const uint32_t* upW [[buffer(3)]],
+    device const uchar* upSc [[buffer(4)]], device const int32_t* expertOff [[buffer(5)]],
+    device const int32_t* activeExperts [[buffer(6)]], device const uint* activeArgs [[buffer(7)]],
+    device const int32_t* sortedTok [[buffer(8)]], device const int32_t* sortedPairIdx [[buffer(9)]],
+    device char* actOut [[buffer(10)]], constant QWGemmFPCompactMoEParams& p [[buffer(11)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 tgFP4[256];
+    qwg_moe_cb_gu_entry<false, false>(x, gateW, gateSc, upW, upSc, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, tgFP4, tg, tid, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_mxfp4_gate_up_swiglu_t1(
+    device const char* x [[buffer(0)]], device const uint32_t* gateW [[buffer(1)]],
+    device const uchar* gateSc [[buffer(2)]], device const uint32_t* upW [[buffer(3)]],
+    device const uchar* upSc [[buffer(4)]], device const int32_t* activeExperts [[buffer(6)]],
+    device char* actOut [[buffer(10)]], constant QWGemmFPCompactMoEParams& p [[buffer(11)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 tgFP4[256];
+    qwg_moe_cb_gu_entry<false, true>(x, gateW, gateSc, upW, upSc, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, tgFP4, tg, tid, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_mxfp4_down(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const uchar* downSc [[buffer(2)]], device const int32_t* expertOff [[buffer(3)]],
+    device const int32_t* activeExperts [[buffer(4)]], device const uint* activeArgs [[buffer(5)]],
+    device const int32_t* sortedPairIdx [[buffer(6)]], device char* slotOut [[buffer(7)]],
+    constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 tgFP4[256];
+    qwg_moe_cb_dn_entry<false, false>(actIn, downW, downSc, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, tgFP4, tg, tid, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_mxfp4_down_t1(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const uchar* downSc [[buffer(2)]], device const int32_t* activeExperts [[buffer(4)]],
+    device char* slotOut [[buffer(7)]], constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half2 tgFP4[256];
+    qwg_moe_cb_dn_entry<false, true>(actIn, downW, downSc, nullptr, activeExperts, nullptr, nullptr, slotOut, p, tgFP4, tg, tid, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_bf16_gate_up_swiglu(
+    device const char* x [[buffer(0)]], device const uint32_t* gateW [[buffer(1)]],
+    device const uint32_t* upW [[buffer(2)]], device const int32_t* expertOff [[buffer(3)]],
+    device const int32_t* activeExperts [[buffer(4)]], device const uint* activeArgs [[buffer(5)]],
+    device const int32_t* sortedTok [[buffer(6)]], device const int32_t* sortedPairIdx [[buffer(7)]],
+    device char* actOut [[buffer(8)]], constant QWGemmFPCompactMoEParams& p [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_gu_entry<true, false>(x, gateW, nullptr, upW, nullptr, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, nullptr, tg, 0u, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_bf16_gate_up_swiglu_t1(
+    device const char* x [[buffer(0)]], device const uint32_t* gateW [[buffer(1)]],
+    device const uint32_t* upW [[buffer(2)]], device const int32_t* activeExperts [[buffer(4)]],
+    device char* actOut [[buffer(8)]], constant QWGemmFPCompactMoEParams& p [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_gu_entry<true, true>(x, gateW, nullptr, upW, nullptr, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, nullptr, tg, 0u, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_bf16_down(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const int32_t* expertOff [[buffer(2)]], device const int32_t* activeExperts [[buffer(3)]],
+    device const uint* activeArgs [[buffer(4)]], device const int32_t* sortedPairIdx [[buffer(5)]],
+    device char* slotOut [[buffer(6)]], constant QWGemmFPCompactMoEParams& p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<true, false>(actIn, downW, nullptr, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, nullptr, tg, 0u, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_bf16_down_t1(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const int32_t* activeExperts [[buffer(3)]], device char* slotOut [[buffer(6)]],
+    constant QWGemmFPCompactMoEParams& p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<true, true>(actIn, downW, nullptr, nullptr, activeExperts, nullptr, nullptr, slotOut, p, nullptr, tg, 0u, simd_id, lane);
+}

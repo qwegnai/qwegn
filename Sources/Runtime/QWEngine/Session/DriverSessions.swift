@@ -61,6 +61,11 @@ extension QWEngineDriver {
             memset(slot.ringSlab.region.buffer.contents()
                    .advanced(by: slot.ringSlab.region.base + slot.ringSlab.offset),
                0, slot.ringSlab.bytes)
+            if let scSlab = slot.shortConvRingSlab {
+                memset(scSlab.region.buffer.contents()
+                       .advanced(by: scSlab.region.base + scSlab.offset),
+                   0, scSlab.bytes)
+            }
             if let hidden = slot.trunkHidden {
                 memset(hidden.region.pointer.advanced(by: hidden.offset), 0, hidden.bytes)
             }
@@ -89,6 +94,8 @@ extension QWEngineDriver {
                                     recSlab: slot.recSlab, ringSlab: slot.ringSlab,
                                     trunkHidden: slot.trunkHidden, dflashSlot: slot.dflashSlot,
                                     dsparkSlot: slot.dsparkSlot,
+                                    shortConvRingSlab: slot.shortConvRingSlab,
+                                    shortConvRing: slot.shortConvRing,
                                     isSparseMoE: geometry.numExperts > 1)
             s.attnKVViews = try kvCache.layerViewsAll(h, layers: attnLayers)
             if let mtpCache, let mtpH {
@@ -159,6 +166,8 @@ extension QWEngineDriver {
                                     ringSlab: session.ringSlab,
                                     rec: session.rec, ring: session.ring,
                                     trunkHidden: session.trunkHidden,
+                                    shortConvRingSlab: session.shortConvRingSlab,
+                                    shortConvRing: session.shortConvRing,
                                     dflashSlot: session.dflashSlot,
                                     dsparkSlot: session.dsparkSlot))
     }

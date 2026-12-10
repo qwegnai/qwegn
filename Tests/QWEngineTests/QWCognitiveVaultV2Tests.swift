@@ -645,4 +645,70 @@ final class QWCognitiveVaultV2Tests: XCTestCase {
             XCTAssertLessThan(medianMs, 10.0, "Lazy Vault recall median latency must stay < 10 ms, got \(medianMs) ms")
         }
     }
+
+    func testDenseVectorStoreTiledQueryAndInvertedIndexPathMetaParity() throws {
+        let dim = 64
+        let count = 300 // Crosses the 256-row L1 tile boundary.
+        var paths: [String] = []
+        var anchors: [String?] = []
+        var vecs: [[Float]] = []
+        for i in 0..<count {
+            paths.append("Sources/Sub/File_\(i).swift")
+            anchors.append("#s\(i)")
+            var v = [Float](repeating: 0, count: dim)
+            for d in 0..<dim {
+                v[d] = Float(sin(Double(i * 13 + d * 7))) + 0.1 * Float(d % 5)
+            }
+            vecs.append(v)
+        }
+        let store = QWMemoryDenseVectorStore(dimension: dim, relativePaths: paths, anchors: anchors, vectors: vecs)
+        let tmpDir = try makeTempDir(prefix: "qvec-tiled")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let url = tmpDir.appendingPathComponent("tiled.qvec")
+        try store.save(to: url)
+        let reloaded = try XCTUnwrap(QWMemoryDenseVectorStore.load(from: url))
+        XCTAssertEqual(reloaded, store)
+
+        var qRaw = [Float](repeating: 0, count: dim)
+        for d in 0..<dim { qRaw[d] = Float(cos(Double(d * 3 + 1))) }
+        let qNorm = QWMemoryDenseVectorStore.normalizeAndTruncate(qRaw, dim: dim)
+
+        var referenceScores: [(path: String, cosine: Float)] = []
+        for i in 0..<count {
+            var acc: Float = 0
+            for d in 0..<dim {
+                let valF32 = Float(Float16(bitPattern: store.vectorsF16[i * dim + d]))
+                acc += valF32 * qNorm[d]
+            }
+            if acc >= 0.05 && paths[i] != "Sources/Sub/File_275.swift" {
+                referenceScores.append((paths[i], acc))
+            }
+        }
+        referenceScores.sort { a, b in
+            if abs(a.cosine - b.cosine) > 1e-6 { return a.cosine > b.cosine }
+            return a.path < b.path
+        }
+        let hits = reloaded.query(vector: qRaw, excludedPaths: ["Sources/Sub/File_275.swift"], topK: 16, minCosine: 0.05)
+        XCTAssertEqual(hits.count, min(16, referenceScores.count))
+        for (h, r) in zip(hits, referenceScores.prefix(16)) {
+            XCTAssertEqual(h.relativePath, r.path)
+            XCTAssertEqual(h.cosine, r.cosine, accuracy: 1e-5)
+        }
+
+        // Verify precomputed FilePathMeta & totalUnitsByFile preserve exact BM25 path-boost ranking.
+        let units: [QWMemoryInvertedIndex.IndexedUnit] = [
+            .init(relativePath: "Sources/Sub/TokenRouterCache.swift", anchor: "route", startLine: 1, endLine: 10, tokenLength: 8),
+            .init(relativePath: "Docs/Notes.md", anchor: "notes", startLine: 1, endLine: 10, tokenLength: 8),
+        ]
+        let idx = QWMemoryInvertedIndex(
+            units: units,
+            exactPostings: ["route": [.init(unitIndex: 0, tf: 1), .init(unitIndex: 1, tf: 1)]],
+            termPostings: ["route": [.init(unitIndex: 0, tf: 1), .init(unitIndex: 1, tf: 1)]],
+            subtokenPostings: ["router": [.init(unitIndex: 0, tf: 1)]],
+            avgUnitLength: 8.0
+        )
+        let bm25Hits = idx.searchBM25(query: "TokenRouterCache route", maxSpansPerFile: 2, topK: 4)
+        XCTAssertEqual(bm25Hits.first?.unit.relativePath, "Sources/Sub/TokenRouterCache.swift")
+        XCTAssertGreaterThan(bm25Hits.first?.score ?? 0, bm25Hits.last?.score ?? 999)
+    }
 }

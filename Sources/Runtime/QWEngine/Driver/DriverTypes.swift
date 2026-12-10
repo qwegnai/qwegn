@@ -49,19 +49,34 @@ extension QWEngineDriver {
         let mbsa: QWMBSAAttnOperator.LayerWeights?
         let qkvBias: QWTensorValue?
         let oBias: QWTensorValue?
+        let gateProj: QWWeightView?
+        let layerKind: String
 
         init(qkvProj: QWWeightView, q: QWWeightView, k: QWWeightView, v: QWWeightView, o: QWWeightView,
              wq: QWTensorValue?, wkTiled: QWTensorValue?,
              mla: QWMLAAttnOperator.LayerWeights? = nil,
              mbsa: QWMBSAAttnOperator.LayerWeights? = nil,
              qkvBias: QWTensorValue? = nil,
-             oBias: QWTensorValue? = nil) {
+             oBias: QWTensorValue? = nil,
+             gateProj: QWWeightView? = nil,
+             layerKind: String = "full_attention") {
             self.qkvProj = qkvProj; self.q = q; self.k = k; self.v = v; self.o = o
             self.wq = wq; self.wkTiled = wkTiled; self.mla = mla; self.mbsa = mbsa
             self.qkvBias = qkvBias; self.oBias = oBias
+            self.gateProj = gateProj; self.layerKind = layerKind
         }
     }
-    enum QWLayerPass: Equatable, Sendable { case fullAttention, gdn, hca, moe, gdnMoe, hcaMoe }
+    struct ShortConvW: @unchecked Sendable {
+        let inProj: QWWeightView
+        let convW: QWTensorValue
+        let convB: QWTensorValue?
+        let outProj: QWWeightView
+        let kernelSize: Int
+        let isGated: Bool
+    }
+    enum QWLayerPass: Equatable, Sendable {
+        case fullAttention, gdn, hca, shortConv, moe, gdnMoe, hcaMoe, shortConvMoe
+    }
     /// On-demand F_NOCACHE SSD streamer for cold routed experts (e >= residentExperts).
     /// Streams cold expert weights into staging slots inside `gateUp`/`down` and zeroes them after use.
 
@@ -169,17 +184,23 @@ extension QWEngineDriver {
         let gu: QWMLPWeight, down: QWWeightView
         let kind: QWLayerPass
         let gdn: GdnW?, attn: AttnW?, hca: QWHCAAttnOperator.LayerWeights?
+        let shortConv: ShortConvW?
         /// The sparse MoE weights — nil for a dense layer. A MoE layer's
         /// `gu`/`down` hold the FIRST expert's views, so they stay valid
         /// views; the banks live here.
         let moe: MoEW?
         let mhc: MHCLayerWeights?
         let gatedNorms: GatedLayerNorms?
+        let postSelfAttnNorm: QWTensorValue?
+        let postFFNNorm: QWTensorValue?
 
         init(ln1: QWTensorValue, ln2: QWTensorValue, gu: QWMLPWeight, down: QWWeightView,
              kind: QWLayerPass, gdn: GdnW?, attn: AttnW?, moe: MoEW?,
              mhc: MHCLayerWeights? = nil, hca: QWHCAAttnOperator.LayerWeights? = nil,
-             gatedNorms: GatedLayerNorms? = nil) {
+             shortConv: ShortConvW? = nil,
+             gatedNorms: GatedLayerNorms? = nil,
+             postSelfAttnNorm: QWTensorValue? = nil,
+             postFFNNorm: QWTensorValue? = nil) {
             self.ln1 = ln1
             self.ln2 = ln2
             self.gu = gu
@@ -188,9 +209,12 @@ extension QWEngineDriver {
             self.gdn = gdn
             self.attn = attn
             self.hca = hca
+            self.shortConv = shortConv
             self.moe = moe
             self.mhc = mhc
             self.gatedNorms = gatedNorms
+            self.postSelfAttnNorm = postSelfAttnNorm
+            self.postFFNNorm = postFFNNorm
         }
     }
     /// The sparse-MoE chain's scratch. One set of shapes serves a decode step
@@ -278,6 +302,9 @@ extension QWEngineDriver {
         let mhcStream: QWTensorValue?
         let mhcControls: QWTensorValue?
         let fgb16: QWTensorValue?
+        let shortConvIn16: QWTensorValue
+        let shortConvOut16: QWTensorValue
+        let attnGate16: QWTensorValue
 
         init(x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
              gs: QWTensorValue, gs48: QWTensorValue, gsI: QWTensorValue,
@@ -299,7 +326,9 @@ extension QWEngineDriver {
              keysHi: QWTensorValue, keysLo: QWTensorValue, token: QWTensorValue,
              partials: QWMRegion, moe: MoEScratch?,
              mhcStream: QWTensorValue? = nil, mhcControls: QWTensorValue? = nil,
-             fgb16: QWTensorValue? = nil) {
+             fgb16: QWTensorValue? = nil,
+             shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
+             attnGate16: QWTensorValue) {
             self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gs = gs; self.gs48 = gs48; self.gsI = gsI
             self.gdnY = gdnY; self.gdnY16 = gdnY16
@@ -321,6 +350,9 @@ extension QWEngineDriver {
             self.partials = partials; self.moe = moe
             self.mhcStream = mhcStream; self.mhcControls = mhcControls
             self.fgb16 = fgb16
+            self.shortConvIn16 = shortConvIn16
+            self.shortConvOut16 = shortConvOut16
+            self.attnGate16 = attnGate16
         }
     }
     struct PrefillScratch {
@@ -353,6 +385,9 @@ extension QWEngineDriver {
         let fgb16: QWTensorValue?
         let x32: QWTensorValue?
         let o32: QWTensorValue?
+        let shortConvIn16: QWTensorValue
+        let shortConvOut16: QWTensorValue
+        let attnGate16: QWTensorValue
 
         init(maxChunk: Int, x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
              gdnY: QWTensorValue, attnY16: QWTensorValue,
@@ -366,7 +401,9 @@ extension QWEngineDriver {
              moe: MoEScratch?,
              mhcStream: QWTensorValue? = nil, mhcControls: QWTensorValue? = nil,
              fgb16: QWTensorValue? = nil,
-             x32: QWTensorValue? = nil, o32: QWTensorValue? = nil) {
+             x32: QWTensorValue? = nil, o32: QWTensorValue? = nil,
+             shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
+             attnGate16: QWTensorValue) {
             self.maxChunk = maxChunk; self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gdnY = gdnY; self.attnY16 = attnY16
             self.qkv16 = qkv16; self.z16 = z16
@@ -380,6 +417,9 @@ extension QWEngineDriver {
             self.mhcStream = mhcStream; self.mhcControls = mhcControls
             self.fgb16 = fgb16
             self.x32 = x32; self.o32 = o32
+            self.shortConvIn16 = shortConvIn16
+            self.shortConvOut16 = shortConvOut16
+            self.attnGate16 = attnGate16
         }
     }
     struct GdnSlot {
@@ -388,6 +428,8 @@ extension QWEngineDriver {
         let rec: [QWTensorValue]      // per-GDN-layer views into recSlab
         let ring: [QWTensorValue]     // per-GDN-layer views into ringSlab
         let trunkHidden: QWTensorValue?
+        var shortConvRingSlab: QWTensorValue? = nil
+        var shortConvRing: [QWTensorValue] = []
         var dflashSlot: QWDFlashSessionSlot? = nil
         var dsparkSlot: QWDSparkDrafter.SessionSlot? = nil
     }

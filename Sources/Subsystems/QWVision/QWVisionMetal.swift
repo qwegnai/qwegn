@@ -1,5 +1,5 @@
-// QWVisionMetal.swift — Native Metal FP16 ViT backend with compact UMA weights
-// and lazy per-grid scratch (0 B when unloaded, single-CB execution).
+// QWVisionMetal.swift — Unified Metal FP16/NAX ViT backend across all 4
+// vision architectures with compact UMA weights and lazy per-grid scratch.
 import Accelerate
 import Foundation
 import Metal
@@ -34,38 +34,92 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         let fc2Out: Int
     }
 
+    enum PackedTower: @unchecked Sendable {
+        case qwen3VL(MetalWeights)
+        case siglip2(SigLIP2MetalWeights)
+        case inkling2(Inkling2MetalWeights)
+        case lfm3VL(LFM3MetalWeights)
+
+        var bufferLength: Int {
+            switch self {
+            case .qwen3VL(let w): return w.buffer.length
+            case .siglip2(let w): return w.buffer.length
+            case .inkling2(let w): return w.buffer.length
+            case .lfm3VL(let w): return w.buffer.length
+            }
+        }
+    }
+
+    public enum CPURef: @unchecked Sendable {
+        case qwen3VL(QWVisionRef)
+        case siglip2(QWSigLIP2VisionRef)
+        case inkling2(QWInkling2VisionRef)
+        case lfm3VL(QWLFM3VisionRef)
+
+        public var residentBytes: Int {
+            switch self {
+            case .qwen3VL(let r): return r.w.residentBytes
+            case .siglip2(let r): return r.w.residentBytes
+            case .inkling2(let r): return r.w.residentBytes
+            case .lfm3VL(let r): return r.w.residentBytes
+            }
+        }
+
+        public func encode(
+            patches: [Float],
+            grid: QWVisionGridPlan,
+            bins: QWVisionRef.InterpBins,
+            posIds: [Int32]
+        ) -> [Float] {
+            switch self {
+            case .qwen3VL(let r): return r.encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
+            case .siglip2(let r): return r.encode(patches: patches, plan: grid, bins: bins)
+            case .inkling2(let r): return r.encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
+            case .lfm3VL(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
+            }
+        }
+    }
+
     struct Pipelines: @unchecked Sendable {
         let gemm: any MTLComputePipelineState
+        let gemmNax: (any MTLComputePipelineState)?
         let posEmbed: any MTLComputePipelineState
         let layernorm: any MTLComputePipelineState
+        let rmsnorm: any MTLComputePipelineState
         let ropeQkv: any MTLComputePipelineState
+        let ropeQkvEx: any MTLComputePipelineState
         let flashAttn: any MTLComputePipelineState
+        let flashAttnGqa: any MTLComputePipelineState
+        let flashAttnNax: (any MTLComputePipelineState)?
         let geluTanh: any MTLComputePipelineState
         let geluErf: any MTLComputePipelineState
+        let prependCls: any MTLComputePipelineState
+        let layerScaleAdd: any MTLComputePipelineState
+        let swiglu: any MTLComputePipelineState
+        let conv2dScatter: any MTLComputePipelineState
+        let conv2dGather: any MTLComputePipelineState
     }
 
     private let lock = NSLock()
-    private let config: QWVisionConfig
+    let config: QWVisionConfig
     private let fc2Out: Int
     let hal: QWHal?
     let pipelines: Pipelines?
-    private var weights: MetalWeights?
+    private var tower: PackedTower?
     private var scratchBuffer: (any MTLBuffer)?
-    private var cpuRef: QWVisionRef?
+    private var cpuRef: CPURef?
     private var keepResidentFlag: Bool
 
     public var visionConfig: QWVisionConfig { config }
-    public var isLoaded: Bool { lock.withLock { weights != nil || cpuRef != nil } }
+    public var isLoaded: Bool { lock.withLock { tower != nil || cpuRef != nil } }
     public var keepResident: Bool { lock.withLock { keepResidentFlag } }
     public var allowOnDemand: Bool { false }
     public var isVisionEnabled: Bool { isLoaded }
 
     public var residentBytes: Int {
         lock.withLock {
-            if let w = weights {
-                return w.buffer.length + (scratchBuffer?.length ?? 0)
-            }
-            return cpuRef?.w.residentBytes ?? 0
+            if let tower { return tower.bufferLength + (scratchBuffer?.length ?? 0) }
+            return cpuRef?.residentBytes ?? 0
         }
     }
 
@@ -76,31 +130,109 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         if ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1" {
             self.hal = hal
             self.pipelines = nil
-            self.cpuRef = QWVisionRef(weights: w)
+            self.cpuRef = .qwen3VL(QWVisionRef(weights: w))
             return
         }
         let resolvedHal = try hal ?? Self.createHal(config: w.config, packDir: w.ck.dir)
         self.hal = resolvedHal
         self.pipelines = try Self.loadPipelines(hal: resolvedHal)
-        self.weights = try Self.packFromWeights(w, device: resolvedHal.device)
+        self.tower = .qwen3VL(try Self.packFromWeights(w, device: resolvedHal.device))
     }
 
-    public init(checkpoint ck: QWVisionCheckpoint, hal: QWHal? = nil, keepResident: Bool = true) throws {
-        let cfg = ck.config
-        let resolvedOut = QWVisionWeights.resolveFc2Out(in: ck, config: cfg)
-        self.config = cfg
-        self.fc2Out = resolvedOut
+    public init(weights w: QWSigLIP2VisionWeights, hal: QWHal? = nil, keepResident: Bool = true) throws {
+        self.config = w.config
+        self.fc2Out = w.outDim
         self.keepResidentFlag = keepResident
         if ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1" {
             self.hal = hal
             self.pipelines = nil
-            self.cpuRef = QWVisionRef(weights: try QWVisionWeights(checkpoint: ck))
+            self.cpuRef = .siglip2(QWSigLIP2VisionRef(weights: w))
             return
         }
-        let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+        let resolvedHal = try hal ?? Self.createHal(config: w.config, packDir: nil)
         self.hal = resolvedHal
         self.pipelines = try Self.loadPipelines(hal: resolvedHal)
-        self.weights = try Self.packFromCheckpoint(ck, fc2Out: resolvedOut, device: resolvedHal.device)
+        self.tower = .siglip2(try Self.packSigLIP2(w, device: resolvedHal.device))
+    }
+
+    public init(weights w: QWInkling2VisionWeights, hal: QWHal? = nil, keepResident: Bool = true) throws {
+        self.config = w.config
+        self.fc2Out = w.outDim
+        self.keepResidentFlag = keepResident
+        if ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1" {
+            self.hal = hal
+            self.pipelines = nil
+            self.cpuRef = .inkling2(QWInkling2VisionRef(weights: w))
+            return
+        }
+        let resolvedHal = try hal ?? Self.createHal(config: w.config, packDir: nil)
+        self.hal = resolvedHal
+        self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+        self.tower = .inkling2(try Self.packInkling2(w, device: resolvedHal.device))
+    }
+
+    public init(weights w: QWLFM3VisionWeights, hal: QWHal? = nil, keepResident: Bool = true) throws {
+        self.config = w.config
+        self.fc2Out = w.outDim
+        self.keepResidentFlag = keepResident
+        if ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1" {
+            self.hal = hal
+            self.pipelines = nil
+            self.cpuRef = .lfm3VL(QWLFM3VisionRef(weights: w))
+            return
+        }
+        let resolvedHal = try hal ?? Self.createHal(config: w.config, packDir: nil)
+        self.hal = resolvedHal
+        self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+        self.tower = .lfm3VL(try Self.packLFM3(w, device: resolvedHal.device))
+    }
+
+    public init(checkpoint ck: QWVisionCheckpoint, hal: QWHal? = nil, keepResident: Bool = true) throws {
+        let cfg = ck.config
+        self.config = cfg
+        self.keepResidentFlag = keepResident
+        let useCPU = ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1"
+        switch cfg.architecture {
+        case .qwen3VL:
+            let resolvedOut = QWVisionWeights.resolveFc2Out(in: ck, config: cfg)
+            self.fc2Out = resolvedOut
+            if useCPU {
+                self.hal = hal; self.pipelines = nil
+                self.cpuRef = .qwen3VL(QWVisionRef(weights: try QWVisionWeights(checkpoint: ck)))
+                return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal
+            self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .qwen3VL(try Self.packFromCheckpoint(ck, fc2Out: resolvedOut, device: resolvedHal.device))
+        case .siglip2:
+            let sw = try QWSigLIP2VisionWeights(checkpoint: ck)
+            self.fc2Out = sw.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .siglip2(QWSigLIP2VisionRef(weights: sw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .siglip2(try Self.packSigLIP2(sw, device: resolvedHal.device))
+        case .inkling2:
+            let iw = try QWInkling2VisionWeights(checkpoint: ck)
+            self.fc2Out = iw.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .inkling2(QWInkling2VisionRef(weights: iw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .inkling2(try Self.packInkling2(iw, device: resolvedHal.device))
+        case .lfm3VL:
+            let lw = try QWLFM3VisionWeights(checkpoint: ck)
+            self.fc2Out = lw.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .lfm3VL(QWLFM3VisionRef(weights: lw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .lfm3VL(try Self.packLFM3(lw, device: resolvedHal.device))
+        }
         ck.releaseBacking()
     }
 
@@ -109,7 +241,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             if !hasImages {
                 scratchBuffer = nil
                 if !keepResidentFlag {
-                    weights = nil
+                    tower = nil
                     cpuRef = nil
                 }
             }
@@ -121,7 +253,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             keepResidentFlag = loaded
             if !loaded {
                 scratchBuffer = nil
-                weights = nil
+                tower = nil
                 cpuRef = nil
             }
         }
@@ -147,54 +279,41 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         posIds: [Int32]
     ) throws -> [Float] {
         if let ref = lock.withLock({ cpuRef }) {
-            return ref.encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
-        }
-        var cu = [Int32](repeating: 0, count: grid.thw.t + 1)
-        for f in 0..<grid.thw.t {
-            cu[f + 1] = cu[f] + Int32(grid.frameLen)
-        }
-        return try encodeSegments(
-            patches: patches,
-            nPatch: grid.nPatch,
-            nToken: grid.nToken,
-            cuSeqlens: cu,
-            bins: bins,
-            posIds: posIds
-        )
-    }
-
-    func encodeSegments(
-        patches: [Float],
-        nPatch: Int,
-        nToken: Int,
-        cuSeqlens: [Int32],
-        bins: QWVisionRef.InterpBins,
-        posIds: [Int32]
-    ) throws -> [Float] {
-        let cfg = config
-        let d = cfg.dim
-        precondition(patches.count == nPatch * cfg.patchChannels
-                     && bins.nPatch == nPatch
-                     && posIds.count == 2 * nPatch)
-        guard nPatch > 0, nToken > 0, d > 0, cfg.heads > 0, cfg.headDim > 0, fc2Out > 0 else {
-            return []
-        }
-        guard cuSeqlens.count >= 2, cuSeqlens.first == 0, cuSeqlens.last == Int32(nPatch) else {
-            throw QWVisionError.badLayout("invalid cuSeqlens for nPatch=\(nPatch)")
+            return ref.encode(patches: patches, grid: grid, bins: bins, posIds: posIds)
         }
         return try lock.withLock {
-            guard let hal, let pipelines, let w = weights else {
+            guard let hal, let pipelines, let tower else {
                 throw QWVisionError.badLayout("QWVisionMetalBackend is unloaded")
             }
-            return try runMetalEncodeLocked(
-                hal: hal, pipelines: pipelines, w: w,
-                patches: patches, nPatch: nPatch, nToken: nToken,
-                cuSeqlens: cuSeqlens, bins: bins, posIds: posIds
-            )
+            switch tower {
+            case .qwen3VL(let w):
+                var cu = [Int32](repeating: 0, count: grid.thw.t + 1)
+                for f in 0..<grid.thw.t { cu[f + 1] = cu[f] + Int32(grid.frameLen) }
+                return try runMetalEncodeLocked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, nPatch: grid.nPatch, nToken: grid.nToken,
+                    cuSeqlens: cu, bins: bins, posIds: posIds
+                )
+            case .siglip2(let w):
+                return try runSigLIP2Locked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, bins: bins
+                )
+            case .inkling2(let w):
+                return try runInkling2Locked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, bins: bins, posIds: posIds
+                )
+            case .lfm3VL(let w):
+                return try runLFM3Locked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, posIds: posIds
+                )
+            }
         }
     }
 
-    private func ensureScratchLocked(device: any MTLDevice, totalBytes: Int) throws -> QWMRegion {
+    func ensureScratchLocked(device: any MTLDevice, totalBytes: Int) throws -> QWMRegion {
         if let existing = scratchBuffer, existing.length >= totalBytes {
             return QWMRegion(buffer: existing, base: 0, length: existing.length)
         }
@@ -217,15 +336,9 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         let workACount = max(nPatch * max(qkvD, mlp), nToken * fc1Mid)
         let outCount = nToken * outD
         let totalScratch =
-            qwAlignUp(nPatch * pc * 2) +
-            qwAlignUp(nPatch * 4 * 4) +
-            qwAlignUp(nPatch * 4 * 4) +
-            qwAlignUp(nPatch * 2 * 4) +
-            qwAlignUp(cuSeqlens.count * 4) +
-            qwAlignUp(nPatch * d * 2) +
-            qwAlignUp(nPatch * d * 2) +
-            qwAlignUp(workACount * 2) +
-            qwAlignUp(nPatch * d * 2) +
+            qwAlignUp(nPatch * pc * 2) + qwAlignUp(nPatch * 4 * 4) + qwAlignUp(nPatch * 4 * 4) +
+            qwAlignUp(nPatch * 2 * 4) + qwAlignUp(cuSeqlens.count * 4) + qwAlignUp(nPatch * d * 2) +
+            qwAlignUp(nPatch * d * 2) + qwAlignUp(workACount * 2) + qwAlignUp(nPatch * d * 2) +
             qwAlignUp(outCount * 2)
 
         let region = try ensureScratchLocked(device: hal.device, totalBytes: totalScratch)
@@ -251,44 +364,40 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         let attnScale = Float(1.0 / Double(cfg.headDim).squareRoot())
         guard let (cb, enc) = hal.begin() else { throw QWHalError.noDevice }
 
-        encodeGemm(enc, pso: pipelines.gemm, x: patchesT, w: w.patchW, bias: w.patchB,
-                   residual: nil, y: sT, m: nPatch, n: d, k: pc)
+        encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: patchesT, w: w.patchW,
+                   bias: w.patchB, residual: nil, y: sT, m: nPatch, n: d, k: pc)
         encodePosEmbed(enc, pso: pipelines.posEmbed, s: sT, posEmbed: w.posEmbed,
-                       binsIdx: binsIdxT, binsWgt: binsWgtT,
-                       nPatch: nPatch, dim: d, numPos: cfg.numPosEmbeds)
+                       binsIdx: binsIdxT, binsWgt: binsWgtT, nPatch: nPatch, dim: d, numPos: cfg.numPosEmbeds)
 
         for blk in w.blocks {
-            encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT,
-                            gamma: blk.norm1G, beta: blk.norm1B, out: normedT,
-                            rows: nPatch, dim: d, eps: cfg.eps)
-            encodeGemm(enc, pso: pipelines.gemm, x: normedT, w: blk.qkvW, bias: blk.qkvB,
-                       residual: nil, y: workAT, m: nPatch, n: qkvD, k: d)
+            encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT, gamma: blk.norm1G, beta: blk.norm1B,
+                            out: normedT, rows: nPatch, dim: d, eps: cfg.eps)
+            encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: normedT, w: blk.qkvW,
+                       bias: blk.qkvB, residual: nil, y: workAT, m: nPatch, n: qkvD, k: d)
             encodeRoPE(enc, pso: pipelines.ropeQkv, qkv: workAT, posIds: posIdsT, invFreq: w.invFreq,
                        nPatch: nPatch, heads: cfg.heads, headDim: cfg.headDim,
                        dim: d, invFreqCount: cfg.invFreqCount)
-            encodeFlashAttn(enc, pso: pipelines.flashAttn, qkv: workAT, out: attnOutT,
-                            cuSeqlens: cuT, numSegs: cuSeqlens.count - 1, maxSegLen: maxSegLen,
-                            heads: cfg.heads, headDim: cfg.headDim, dim: d, scale: attnScale)
-            encodeGemm(enc, pso: pipelines.gemm, x: attnOutT, w: blk.projW, bias: blk.projB,
-                       residual: sT, y: sT, m: nPatch, n: d, k: d)
-            encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT,
-                            gamma: blk.norm2G, beta: blk.norm2B, out: normedT,
-                            rows: nPatch, dim: d, eps: cfg.eps)
-            encodeGemm(enc, pso: pipelines.gemm, x: normedT, w: blk.l1W, bias: blk.l1B,
-                       residual: nil, y: workAT, m: nPatch, n: mlp, k: d)
+            encodeFlashAttn(enc, pso: pipelines.flashAttn, psoNax: pipelines.flashAttnNax,
+                            qkv: workAT, out: attnOutT, cuSeqlens: cuT, numSegs: cuSeqlens.count - 1,
+                            maxSegLen: maxSegLen, heads: cfg.heads, headDim: cfg.headDim, dim: d, scale: attnScale)
+            encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: attnOutT, w: blk.projW,
+                       bias: blk.projB, residual: sT, y: sT, m: nPatch, n: d, k: d)
+            encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT, gamma: blk.norm2G, beta: blk.norm2B,
+                            out: normedT, rows: nPatch, dim: d, eps: cfg.eps)
+            encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: normedT, w: blk.l1W,
+                       bias: blk.l1B, residual: nil, y: workAT, m: nPatch, n: mlp, k: d)
             encodeGelu(enc, pso: pipelines.geluTanh, x: workAT, count: nPatch * mlp)
-            encodeGemm(enc, pso: pipelines.gemm, x: workAT, w: blk.l2W, bias: blk.l2B,
-                       residual: sT, y: sT, m: nPatch, n: d, k: mlp)
+            encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: workAT, w: blk.l2W,
+                       bias: blk.l2B, residual: sT, y: sT, m: nPatch, n: d, k: mlp)
         }
 
-        encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT,
-                        gamma: w.mergerG, beta: w.mergerB, out: normedT,
-                        rows: nPatch, dim: d, eps: cfg.eps)
-        encodeGemm(enc, pso: pipelines.gemm, x: normedT, w: w.fc1W, bias: w.fc1B,
-                   residual: nil, y: workAT, m: nToken, n: fc1Mid, k: merged)
+        encodeLayerNorm(enc, pso: pipelines.layernorm, x: sT, gamma: w.mergerG, beta: w.mergerB,
+                        out: normedT, rows: nPatch, dim: d, eps: cfg.eps)
+        encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: normedT, w: w.fc1W,
+                   bias: w.fc1B, residual: nil, y: workAT, m: nToken, n: fc1Mid, k: merged)
         encodeGelu(enc, pso: pipelines.geluErf, x: workAT, count: nToken * fc1Mid)
-        encodeGemm(enc, pso: pipelines.gemm, x: workAT, w: w.fc2W, bias: w.fc2B,
-                   residual: nil, y: outT, m: nToken, n: outD, k: fc1Mid)
+        encodeGemm(enc, pso: pipelines.gemm, psoNax: pipelines.gemmNax, x: workAT, w: w.fc2W,
+                   bias: w.fc2B, residual: nil, y: outT, m: nToken, n: outD, k: fc1Mid)
 
         hal.end(cb, enc)
         cb.waitUntilCompleted()
@@ -306,7 +415,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
                 hidden: max(64, config.outDim), vocab: 256, denseIntermediate: max(64, config.mlpInner),
                 numLayers: 1, layerTypes: ["full_attention"], fullAttentionInterval: 1,
                 rmsEps: config.eps, maxPositionEmbeddings: 4096,
-                qHeads: max(1, config.heads), kvHeads: max(1, config.heads), headDim: max(8, config.headDim),
+                qHeads: max(1, config.heads), kvHeads: max(1, config.kvHeads), headDim: max(8, config.headDim),
                 attnOutputGate: false, partialRotaryFactor: 1.0, ropeTheta: config.ropeTheta,
                 indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
                 indexerBudget: nil, indexerCompressRatio: nil,
@@ -333,14 +442,25 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
     }
 
     private static func loadPipelines(hal: QWHal) throws -> Pipelines {
-        Pipelines(
+        let useNax = hal.caps.isMetal4TensorCapable
+        return Pipelines(
             gemm: try hal.pipeline("qwg_vis_gemm_f16"),
+            gemmNax: useNax ? (try? hal.pipeline("qwg_vis_gemm_nax_f16")) : nil,
             posEmbed: try hal.pipeline("qwg_vis_pos_embed_f16"),
             layernorm: try hal.pipeline("qwg_vis_layernorm_f16"),
+            rmsnorm: try hal.pipeline("qwg_vis_rmsnorm_f16"),
             ropeQkv: try hal.pipeline("qwg_vis_rope_qkv_f16"),
+            ropeQkvEx: try hal.pipeline("qwg_vis_rope_qkv_ex_f16"),
             flashAttn: try hal.pipeline("qwg_vis_flash_attn_f16"),
+            flashAttnGqa: try hal.pipeline("qwg_vis_flash_attn_gqa_f16"),
+            flashAttnNax: useNax ? (try? hal.pipeline("qwg_vis_flash_attn_nax_f16")) : nil,
             geluTanh: try hal.pipeline("qwg_vis_gelu_tanh_f16"),
-            geluErf: try hal.pipeline("qwg_vis_gelu_erf_f16")
+            geluErf: try hal.pipeline("qwg_vis_gelu_erf_f16"),
+            prependCls: try hal.pipeline("qwg_vis_prepend_cls_f16"),
+            layerScaleAdd: try hal.pipeline("qwg_vis_layerscale_add_f16"),
+            swiglu: try hal.pipeline("qwg_vis_swiglu_f16"),
+            conv2dScatter: try hal.pipeline("qwg_vis_conv2d_scatter_f16"),
+            conv2dGather: try hal.pipeline("qwg_vis_conv2d_gather_f16")
         )
     }
 }

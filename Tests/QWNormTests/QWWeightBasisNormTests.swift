@@ -37,7 +37,7 @@ final class QWWeightBasisNormTests: XCTestCase {
         guard let (cb, enc) = hal.begin() else { throw NSError(domain: "hal", code: 1) }
         do {
             try QWNorm.encode(enc, hal: hal, variant: .rmsnorm, x: x, gamma: gamma,
-                              out: out, residual: nil, rowScalesOut: nil,
+                              out: out, residual: nil,
                               geometry: .qwen38_27b)
         } catch {
             enc.endEncoding()

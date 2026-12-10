@@ -3,8 +3,6 @@
 
 public enum QWNaxKernelRegistry {
     public static let names: Set<String> = [
-        "qwg_attn_prefill_nax",
-        "qwg_attn_prefill_nax_quad",
         "qwg_attn_prefill_nax_x64",
         "qwg_attn_prefill_paged_nax_pair",
         "qwg_attn_prefill_paged_nax_pair_q4",
@@ -337,5 +335,7 @@ public enum QWNaxKernelRegistry {
         "qwg_moe_nax_swiglu_shvq4_g64",
         "qwg_router_nax",
         "qwg_router_nax_f32",
+        "qwg_vis_flash_attn_nax_f16",
+        "qwg_vis_gemm_nax_f16",
     ]
 }

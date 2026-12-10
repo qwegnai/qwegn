@@ -70,15 +70,19 @@ public struct QWPrefixCacheState: Sendable, Equatable {
     public var ssdEntries: Int?
     /// Admitted warm RAM byte cap after unified-memory admission clamping.
     public var warmLimitBytes: Int?
+    /// Admitted cold SSD byte cap (`0` or `nil` when cold SSD is inactive).
+    public var ssdLimitBytes: Int?
 
     public init(isConfigured: Bool, warmBytes: Int? = nil, ssdBytes: Int? = nil,
-                warmEntries: Int? = nil, ssdEntries: Int? = nil, warmLimitBytes: Int? = nil) {
+                warmEntries: Int? = nil, ssdEntries: Int? = nil,
+                warmLimitBytes: Int? = nil, ssdLimitBytes: Int? = nil) {
         self.isConfigured = isConfigured
         self.warmBytes = warmBytes
         self.ssdBytes = ssdBytes
         self.warmEntries = warmEntries
         self.ssdEntries = ssdEntries
         self.warmLimitBytes = warmLimitBytes
+        self.ssdLimitBytes = ssdLimitBytes
     }
 }
 

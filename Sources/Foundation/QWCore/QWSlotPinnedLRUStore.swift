@@ -16,10 +16,12 @@ public struct QWPrefixCacheTiers: Sendable {
 
     public init(warmByteLimit: Int, ssdByteLimit: Int) {
         self.warmByteLimit = warmByteLimit > 0 ? warmByteLimit : 0
-        self.ssdByteLimit = warmByteLimit > 0 ? max(0, ssdByteLimit) : 0
+        self.ssdByteLimit = ssdByteLimit > 0 ? ssdByteLimit : 0
     }
 
-    public var isEnabled: Bool { warmByteLimit > 0 }
+    public var hasWarmTier: Bool { warmByteLimit > 0 }
+    public var hasColdTier: Bool { ssdByteLimit > 0 }
+    public var isEnabled: Bool { warmByteLimit > 0 || ssdByteLimit > 0 }
 }
 
 /// Deterministic FNV-1a-64 prefix hashing shared across warm RAM and cold SSD cache tiers.
@@ -235,12 +237,25 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         }
     }
 
-    /// Updates byte/entry budgets, purging everything on zero byte limit or evicting excess entries.
-    public func reconfigure(byteLimit: Int, entryLimit: Int? = nil) {
+    /// Updates byte/entry/slot budgets, purging everything on zero byte limit or evicting excess entries.
+    public func reconfigure(byteLimit: Int, entryLimit: Int? = nil, maxSlots: Int? = nil) {
         let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
             _byteLimit = max(0, byteLimit)
             if let entryLimit {
                 _entryLimit = max(1, entryLimit)
+            }
+            if let maxSlots {
+                _maxSlots = max(1, min(16, maxSlots))
+                for s in Array(_slotLastKey.keys) where s >= _maxSlots {
+                    _slotLastKey.removeValue(forKey: s)
+                    _slotBaseKey.removeValue(forKey: s)
+                    _slotRootHash.removeValue(forKey: s)
+                    _slotLastTouch.removeValue(forKey: s)
+                    _slotLastTokens.removeValue(forKey: s)
+                }
+                for (k, s) in Array(_keySlot) where s >= _maxSlots {
+                    _keySlot.removeValue(forKey: k)
+                }
             }
             var evicted: [(Key, StoredEntry)] = []
             var removed: [Key] = []
@@ -417,7 +432,11 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         isPrefixEntry: (Key, Int) -> Bool
     ) {
         let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
-            guard _byteLimit > 0 else { return ([], [], nil, nil) }
+            guard _byteLimit > 0, incomingBytes <= _byteLimit else { return ([], [], nil, nil) }
+            let sharedBytes = _sharedBaseKeys.reduce(0) { $0 + (_entries[$1]?.charge ?? 0) }
+            guard sharedBytes + incomingBytes <= _byteLimit, _sharedBaseKeys.count < _entryLimit else {
+                return ([], [], nil, nil)
+            }
             let clampedSlot = max(0, min(_maxSlots - 1, slot))
             _slotLastTokens[clampedSlot] = history
             var keepBaseKey: Key? = nil
@@ -526,6 +545,15 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     ) -> Bool {
         let pending = lock.withLock { () -> (Bool, [(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
             guard _byteLimit > 0, charge <= _byteLimit else { return (false, [], [], nil, nil) }
+            if !isSharedBase {
+                let sharedBytes = _sharedBaseKeys.reduce(0) { $0 + (_entries[$1]?.charge ?? 0) }
+                let existingShared = isSharedBaseKeyLocked(key) ? (_entries[key]?.charge ?? 0) : 0
+                let effectiveSharedCount = _sharedBaseKeys.count - (isSharedBaseKeyLocked(key) ? 1 : 0)
+                guard (sharedBytes - existingShared) + charge <= _byteLimit,
+                      effectiveSharedCount < _entryLimit else {
+                    return (false, [], [], nil, nil)
+                }
+            }
             var removed: [Key] = []
             if let k = forgetLocked(key) { removed.append(k) }
             let evicted = makeRoomLocked(for: charge, activeSlot: slot, removed: &removed)

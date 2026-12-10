@@ -15,6 +15,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     private let vocabularySize: Int
     private let hasValidEndThink: Bool
     private let forwardEndThinkToInner: Bool
+    private let table: QWJSONTokenTable?
     private let tokenBytes: [[UInt8]?]?
     private let endThinkCloseBytesList: [[UInt8]]
     private let recentCap: Int
@@ -27,7 +28,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     private enum AcceptAction {
         case none
         case single(Int)
-        case multiple([Int])
+        case trailingAfterEndThink(emitEndThink: Bool, bytes: [UInt8])
     }
 
     public init(
@@ -47,6 +48,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         let validId = endThinkTokenId >= 0 && endThinkTokenId < vocabularySize
         self.hasValidEndThink = validId
         self.forwardEndThinkToInner = forwardEndThinkToInner
+        self.table = table
         let resolvedBytes = tokenBytes ?? table?.bytes
         self.tokenBytes = resolvedBytes
         var targets: [[UInt8]] = [Self.endThinkBytes]
@@ -78,6 +80,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.vocabularySize = other.vocabularySize
         self.hasValidEndThink = other.hasValidEndThink
         self.forwardEndThinkToInner = other.forwardEndThinkToInner
+        self.table = other.table
         self.tokenBytes = other.tokenBytes
         self.endThinkCloseBytesList = other.endThinkCloseBytesList
         self.recentCap = other.recentCap
@@ -228,16 +231,10 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
                     inThinking = false
                     let trailingBytes = Array(recentUTF8[matchEnd...])
                     recentUTF8.removeAll(keepingCapacity: false)
-                    var tokens: [Int] = []
-                    if hasValidEndThink && forwardEndThinkToInner {
-                        tokens.append(endThinkTokenId)
-                    }
-                    if !trailingBytes.isEmpty {
-                        tokens.append(contentsOf: decomposeBytes(trailingBytes, using: tokenBytes))
-                    }
-                    if tokens.isEmpty { return .none }
-                    if tokens.count == 1 { return .single(tokens[0]) }
-                    return .multiple(tokens)
+                    let emitEndThink = hasValidEndThink && forwardEndThinkToInner
+                    if !emitEndThink && trailingBytes.isEmpty { return .none }
+                    if emitEndThink && trailingBytes.isEmpty { return .single(endThinkTokenId) }
+                    return .trailingAfterEndThink(emitEndThink: emitEndThink, bytes: trailingBytes)
                 }
             }
             return .none
@@ -247,9 +244,29 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             break
         case .single(let tok):
             try inner?.accept(tok)
-        case .multiple(let toks):
-            for tok in toks {
-                try inner?.accept(tok)
+        case .trailingAfterEndThink(let emitEndThink, let trailingBytes):
+            if emitEndThink {
+                try inner?.accept(endThinkTokenId)
+            }
+            if !trailingBytes.isEmpty {
+                let toks: [Int]
+                if let table {
+                    let excluded: Set<Int> = hasValidEndThink ? [endThinkTokenId] : []
+                    let limit = vocabularySize
+                    toks = table.greedyTokenizePrefix(
+                        bytes: trailingBytes,
+                        maxTokens: trailingBytes.count,
+                        excludedTokens: excluded,
+                        acceptToken: { $0 < limit }
+                    ).tokens
+                } else if let tokenBytes {
+                    toks = decomposeBytes(trailingBytes, using: tokenBytes)
+                } else {
+                    toks = []
+                }
+                for tok in toks {
+                    try inner?.accept(tok)
+                }
             }
         }
     }

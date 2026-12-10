@@ -27,7 +27,7 @@ Follow these eight gates in order when introducing or optimizing a quantization 
 4. **Operator Fast-Path Sweep & High-UMA (`>= 75%`) Residency:**
    - Keep `HQ*`/`AQ*`/`SHVQ*` and `q8`/`q4` KV on MMA/NAX paths (`QWGemm`, `QWAttn`, `QWGDN`, `QWMTP`) and apply the residency/aliasing/verify invariants in [kernel-invariants-and-bench-flags.md](./references/kernel-invariants-and-bench-flags.md).
 5. **Kernel Inventory Source of Truth & Zero-Warning Closures:**
-   - Edit `Scripts/kernel_inventory.json` first, regenerate `QWKernelInventory.swift`, and pass both inventory and reachability gates:
+   - Edit `Scripts/kernel_inventory.json` (and `Scripts/nax_kernels.json` for `#if !defined(QW_DISABLE_NAX)` NAX-only kernels) first, regenerate `QWKernelInventory.swift` + `QWNaxKernelRegistry.swift`, and pass both inventory and reachability gates:
      ```bash
      python3 Scripts/gen_kernel_inventory.py && python3 Scripts/lint_kernels.py
      ```
@@ -66,3 +66,6 @@ Follow these eight gates in order when introducing or optimizing a quantization 
 | `QW_PREFILL_PROFILE=1` / `QW_TRACE_ACTIVATIONS=1` prints no layer timings or stats on HyperStream / `GigaChat4` | `QWHyperStreamRuntime` exposes only `QW_FLASH_TRACE=1` (12-layer CB slices) and step-0 `logits_top5`; `encodePrefillSandwichGated` has no layer tracer hooks. Use `QW_FLASH_TRACE=1 --verbose` + isolated spikes instead. |
 | `metal-tt` fails on Metal 4 NAX `.metallib` (`unsupported deferred-static-alloca-size`) | Restrict offline `metal-tt` to Metal 3.2 `kernel_m3.metallib` / non-NAX kernels; inspect bare-metal Apple10 NAX regs/spill/tgmem/`__TEXT,__text` via `Scripts/dump_nax_archive.swift` (`MTLBinaryArchive`) or `python3 Scripts/audit_agx_codegen.py`. |
 | Standalone GPU microbench shows inverted medians vs paired ratios (`< 100 us`/CB) | AGX DVFS drops below `Maximum` (`1.62 GHz`) between tiny CBs; batch `>= 8–16` dispatches inside one `MTLCommandBuffer` (`>= 200–300 us` GPU time) and warm up `>= 6` CBs before timing. |
+| `NAXTile::frag_at<0, nn>()` fails Metal template compilation on loop variable `nn` | Use `const_for_loop<0, N, 1>([&](auto idx) { ... frag_at<0, idx.value>() ... })` so fragment indices are compile-time constants. |
+| `audit_agx_codegen.py --nax` flags `> 16 KiB` `__TEXT,__text` I-cache bloat on NAX GEMM | Add `STEEL_PRAGMA_NO_UNROLL` to fallback scalar tail loops and inner epilogue `j`-loops, then re-verify `spills=0` and `>16KiB_text=0` via `python3 Scripts/audit_agx_codegen.py --nax --filter <name>`. |
+| Shared `static inline` Metal helper fails with `program scope variable must reside in constant address space` or `threadgroup` in non-kernel | Mark program-scope constants `constant` (or `#define`), declare `threadgroup` arrays in the `kernel` entry point, and pass `threadgroup` pointers into `static inline` helpers. |

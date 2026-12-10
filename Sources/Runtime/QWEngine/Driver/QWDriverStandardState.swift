@@ -41,6 +41,11 @@ final class QWDriverStandardState: @unchecked Sendable {
     let gdnIndexMap: [Int]
     let attnIndexMap: [Int]
     let hcaIndexMap: [Int]
+    let shortConvLayers: [Int]
+    let shortConvIndexMap: [Int]
+    let shortConvOp: QWShortConv?
+    let headwiseGatePSO: (any MTLComputePipelineState)?
+    let perKindRopeTables: [String: (table: QWTensorValue, rotaryDims: Int)]
     var layersW: [QWEngineDriver.LayerW]
     let mtpWeights: QWEngineDriver.MTPWeights?
     let echoWeights: QWEngineDriver.EchoDraftWeights?
@@ -67,6 +72,7 @@ final class QWDriverStandardState: @unchecked Sendable {
     let verifyWindow: QWVerifyWindow?
     var prefixStore: QWEnginePrefixStore<QWEngineCachedPrefix>?
     var cacheDiskManager: QWCacheDiskManager?
+    var configuredOSReserveGiB: Double?
     let coldWriteController = QWAsyncColdWriteController()
     let mtpCache: QWKVCache?
     let sc: QWEngineDriver.Scratch
@@ -139,7 +145,12 @@ final class QWDriverStandardState: @unchecked Sendable {
         hcaLsaBuffer: (any MTLBuffer)?,
         pscBuffer: any MTLBuffer,
         pscByteOffset: Int,
-        pscByteLength: Int
+        pscByteLength: Int,
+        shortConvLayers: [Int] = [],
+        shortConvIndexMap: [Int] = [],
+        shortConvOp: QWShortConv? = nil,
+        headwiseGatePSO: (any MTLComputePipelineState)? = nil,
+        perKindRopeTables: [String: (table: QWTensorValue, rotaryDims: Int)] = [:]
     ) {
         self.pack = pack
         self.embedReader = embedReader
@@ -199,6 +210,11 @@ final class QWDriverStandardState: @unchecked Sendable {
         self.pscBuffer = pscBuffer
         self.pscByteOffset = pscByteOffset
         self.pscByteLength = pscByteLength
+        self.shortConvLayers = shortConvLayers
+        self.shortConvIndexMap = shortConvIndexMap
+        self.shortConvOp = shortConvOp
+        self.headwiseGatePSO = headwiseGatePSO
+        self.perKindRopeTables = perKindRopeTables
     }
 }
 
@@ -303,4 +319,9 @@ extension QWEngineDriver {
     var pscBuffer: any MTLBuffer { requireStandard().pscBuffer }
     var pscByteOffset: Int { requireStandard().pscByteOffset }
     var pscByteLength: Int { requireStandard().pscByteLength }
+    var shortConvLayers: [Int] { standardState?.shortConvLayers ?? [] }
+    var shortConvIndexMap: [Int] { standardState?.shortConvIndexMap ?? [] }
+    var shortConvOp: QWShortConv? { standardState?.shortConvOp }
+    var headwiseGatePSO: (any MTLComputePipelineState)? { standardState?.headwiseGatePSO }
+    var perKindRopeTables: [String: (table: QWTensorValue, rotaryDims: Int)] { standardState?.perKindRopeTables ?? [:] }
 }

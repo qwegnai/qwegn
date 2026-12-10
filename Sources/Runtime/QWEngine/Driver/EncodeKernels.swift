@@ -255,7 +255,7 @@ extension QWEngineDriver {
 
     /// Whether the attention zero-pad serves the specialized non-paged prefill kernel.
     public static func zeroPadServes(geometry: QWModelGeometry) -> Bool {
-        geometry.matchesHead256GQA6Kernel && geometry.attnOutputGate
+        geometry.matchesHead256GQA6Kernel && geometry.hasPackedAttnOutputGate
             && (geometry.descriptor.slidingWindow ?? 0) == 0
     }
 
@@ -349,7 +349,8 @@ extension QWEngineDriver {
     }
 
     func canFusePreMoENorm(weights: LayerW, rows: Int, isolated: Bool = false) -> Bool {
-        guard weights.moe != nil, weights.moe?.coldStreamer == nil, !QWMoEChain.coldTimingProxy else { return false }
+        guard weights.moe != nil, weights.postSelfAttnNorm == nil,
+              weights.moe?.coldStreamer == nil, !QWMoEChain.coldTimingProxy else { return false }
         if isolated && (weights.gatedNorms != nil || weights.moe?.fpGateUp != nil) { return false }
         if weights.mhc != nil {
             return mhcSplit != nil && rows <= QWMHCSplitRouter.maxRows
@@ -415,6 +416,43 @@ extension QWEngineDriver {
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
             pipeline: pso
         )
+    }
+
+    /// Post-MLP layer boundary: fuses residual + next-layer norm except at inter-loop
+    /// final-norm boundaries, where unrotated `finalNorm` runs on the residual before `ln1`.
+    func encodePostMLPLayerBoundary(
+        _ enc: any MTLComputeCommandEncoder,
+        virtualLayer: Int,
+        hasNextLayer: Bool,
+        branch: QWTensorValue,
+        residual: QWTensorValue,
+        nextGamma: QWTensorValue,
+        outNorm: QWTensorValue,
+        rows: Int = 1,
+        rowParallel: Bool = true,
+        insertBarriers: Bool = false
+    ) throws {
+        if hasNextLayer,
+           let loop = geometry.loopSettings,
+           loop.isInterLoopFinalNormBoundary(afterVirtualLayer: virtualLayer) {
+            let H = geometry.hidden
+            try QWNorm.encodeAddResidualF16(
+                enc, hal: hal,
+                residual: residual, branch: branch, count: rows * H)
+            if insertBarriers { enc.memoryBarrier(scope: .buffers) }
+            try QWNorm.encodeArbitraryRMSNorm(
+                enc, hal: hal,
+                x: residual, gamma: finalNorm, out: residual,
+                rows: rows, hidden: H, eps: geometry.rmsEps, hasUnitOffset: true)
+            if insertBarriers { enc.memoryBarrier(scope: .buffers) }
+            try encodeRMSNormFast(enc, x: residual, gamma: nextGamma, out: outNorm, rows: rows)
+            if insertBarriers { enc.memoryBarrier(scope: .buffers) }
+            return
+        }
+        try encodeRMSNormResidualFast(
+            enc, x: branch, gamma: nextGamma, out: outNorm, residual: residual,
+            rows: rows, rowParallel: rowParallel)
+        if insertBarriers { enc.memoryBarrier(scope: .buffers) }
     }
 
 }

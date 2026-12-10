@@ -76,11 +76,9 @@ final class QWNormTests: XCTestCase {
     func run(_ io: IO, _ v: QWNormVariant) throws {
         guard let (cb, enc) = Self.hal.begin() else { throw NSError(domain: "hal", code: 1) }
         do {
-            let needsRes = (v == .rmsnormResidual || v == .rmsnormResidualPrologueScale)
-            let needsScales = (v == .rmsnormPrologueScale || v == .rmsnormResidualPrologueScale)
+            let needsRes = (v == .rmsnormResidual)
             try QWNorm.encode(enc, hal: Self.hal, variant: v, x: io.x, gamma: io.g, out: io.y,
-                              residual: needsRes ? io.res : nil,
-                              rowScalesOut: needsScales ? io.scales : nil, geometry: .qwen38_27b)
+                              residual: needsRes ? io.res : nil, geometry: .qwen38_27b)
         } catch {
             // encoder MUST end even on the throw path (headNorm's variantNotHere)
             // or Metal aborts on live dealloc; don't commit — nothing was encoded.
@@ -203,88 +201,6 @@ final class QWNormTests: XCTestCase {
         let residual = readResF16(io, Self.H)
         let expected = Self.f16Vals(Self.fixture("rms_N1_res_out.bin"))
         XCTAssertEqual(residual, expected, "residual update must be bit-exact f16 add")
-    }
-
-    func testPrologueScaleParity() throws {
-        let R = 4096
-        let io = try makeIO(R, residual: false, scales: true)
-        try run(io, .rmsnormPrologueScale)
-        let scGot = readScales(io, R)
-        let scRef = Self.floats(Self.fixture("rms_N\(R)_rs.bin"))
-        var rel = 0.0
-        for i in 0..<R {
-            rel = max(rel, abs(Double(scGot[i]) - Double(scRef[i])) / abs(Double(scRef[i])))
-        }
-        XCTAssertLessThanOrEqual(rel, 5e-4, "row-scale side vector relative parity")
-    }
-
-    func testResidualPrologueScaleParity() throws {
-        let R = 512
-        let io = try makeIO(R, residual: true, scales: true)
-        try run(io, .rmsnormResidualPrologueScale)
-
-        // 1. Fused residual update is bit-exact
-        let resGot = readResF16(io, R * Self.H)
-        let resRef = Self.f16Vals(Self.fixture("rms_N\(R)_res_out.bin"))
-        let mR = resGot.withUnsafeBufferPointer { gB in
-            resRef.withUnsafeBufferPointer { rB -> Double in
-                guard let gp = gB.baseAddress, let rp = rB.baseAddress else { return 0 }
-                var mx = 0.0, i = 0
-                while i < gB.count {
-                    let d = abs(Double(gp[i]) - Double(rp[i]))
-                    if d > mx { mx = d }
-                    i += 1
-                }
-                return mx
-            }
-        }
-        XCTAssertEqual(mR, 0, "residual update in variant 4 must be BIT-exact f16 add")
-
-        // 2. Row scales match rstd of the updated residual
-        let scGot = readScales(io, R)
-        let maxRelScale = resRef.withUnsafeBufferPointer { rB -> Double in
-            guard let rp = rB.baseAddress else { return 0 }
-            var mx = 0.0, r = 0
-            while r < R {
-                var sumSq: Float = 0
-                let rowBase = rp + (r * Self.H)
-                var c = 0
-                while c < Self.H {
-                    let v = rowBase[c]
-                    sumSq += v * v
-                    c += 1
-                }
-                let rstdRef = 1.0 / sqrt(sumSq / Float(Self.H) + 1e-6)
-                let rel = abs(Double(scGot[r]) - Double(rstdRef)) / Double(rstdRef)
-                if rel > mx { mx = rel }
-                r += 1
-            }
-            return mx
-        }
-        XCTAssertLessThanOrEqual(maxRelScale, 5e-4, "variant 4 row-scale relative error vs residual rstd")
-
-        // 3. y is fwht32(res · (1 + γ)) unscaled by rstd
-        let yGot = readF16(io, R * Self.H)
-        let gRef = Self.f16Vals(Self.fixture("rms_N\(R)_g.bin"))
-        var yRefUnscaled = [Float](repeating: 0, count: R * Self.H)
-        for r in 0..<R {
-            for c in 0..<Self.H {
-                let idx = r * Self.H + c
-                let g1 = gRef[c] + 1.0
-                yRefUnscaled[idx] = resRef[idx] * g1
-            }
-        }
-        yRefUnscaled.withUnsafeMutableBufferPointer { buf in
-            for b in stride(from: 0, to: buf.count, by: 32) {
-                QWQuant.fwht32OrthoBlock(buf.baseAddress! + b)
-            }
-        }
-        for i in 0..<yRefUnscaled.count {
-            yRefUnscaled[i] = Float(Float16(yRefUnscaled[i]))
-        }
-        let v = Self.parityViolations(yGot, yRefUnscaled, absTol: 1e-3)
-        XCTAssertEqual(v.violations, 0,
-            "variant 4 unscaled y parity: \(v.violations) beyond tol (worst \(v.worstAbs) @\(v.worstIdx) ratio \(v.worstRatio))")
     }
 
     func testHeadNormNotHere() throws {

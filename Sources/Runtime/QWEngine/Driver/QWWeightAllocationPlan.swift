@@ -1,11 +1,6 @@
 import QWAlloc
 import QWCore
 
-public enum QWWeightArenaSizing: String, Sendable {
-    case planned
-    case legacyFixed = "legacy-fixed"
-}
-
 /// Mirrors loader allocation order, not pack storage: concatenations share
 /// subviews, embeddings stay mapped, and RoPE occupies the weight region.
 struct QWWeightAllocationPlan {
@@ -114,6 +109,9 @@ struct QWWeightAllocationPlan {
                 tensor(geometry.mbsaIndexerHeadDim, .f16)
                 tensor(geometry.mbsaIndexerHeadDim, .f16)
             }
+            if geometry.hasSeparateHeadWiseAttnGate {
+                q4(geometry.qHeads, h)
+            }
         }
         func appendDecoupledMLAWeights(denseOnly: Bool = false) {
             let mla = geometry.mlaConfig
@@ -178,6 +176,10 @@ struct QWWeightAllocationPlan {
             } else {
                 tensor(h, .f16)
                 tensor(h, .f16)
+                if geometry.useSandwichNorm {
+                    tensor(h, .f16)
+                    tensor(h, .f16)
+                }
             }
             if geometry.isMoELayer(layer) {
                 // A sparse MoE layer: the router (the pack's raw plane,
@@ -188,7 +190,17 @@ struct QWWeightAllocationPlan {
                 q4(2 * i, h)
                 q4(h, i)
             }
-            if geometry.isCompressedAttention(layer), let hca = geometry.hcaConfig {
+            if geometry.isShortConv(layer) {
+                let scCfg = geometry.shortConvConfig
+                let k = max(1, scCfg?.kernelSize ?? geometry.shortConvKernelSize)
+                let inRows = (scCfg?.isGated ?? true) ? (3 * h) : h
+                q4(inRows, h)
+                tensor(h * k, .f16)
+                if scCfg?.hasBias == true {
+                    tensor(h, .f16)
+                }
+                q4(h, h)
+            } else if geometry.isCompressedAttention(layer), let hca = geometry.hcaConfig {
                 let qHeads = hca.qHeads
                 let headDim = hca.headDim
                 let qRank = hca.qLoraRank
@@ -281,6 +293,19 @@ struct QWWeightAllocationPlan {
         }
         let tableRopeRows = geometry.usesLatentOrCompressedAttention ? 1 : ropeRows
         requests.append(QWTensorShape([tableRopeRows, geometry.rotaryDims], .f32))
+        if let pk = geometry.perKindRoPEConfig {
+            for kind in pk.byLayerKind.keys.sorted() {
+                let entry = pk.byLayerKind[kind]!
+                let rot: Int
+                if pk.zeroTailPartialRotation {
+                    rot = geometry.headDim
+                } else {
+                    let raw = Int((Double(geometry.headDim) * entry.partialRotaryFactor).rounded())
+                    rot = max(2, min(geometry.headDim, raw - (raw % 2)))
+                }
+                requests.append(QWTensorShape([tableRopeRows, rot], .f32))
+            }
+        }
         if mtpDrafts > 0 && geometry.mtpSharedLastLayer {
             let c = geometry.mhcConfig?.streams ?? 4
             tensor(h, .f16)

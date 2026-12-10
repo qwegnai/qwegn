@@ -133,10 +133,10 @@ kernel void qwg_dflash_gated_rmsnorm(
         device const ushort* gateUp [[buffer(2)]], device const ushort* gateDown [[buffer(3)]],
         device half* y [[buffer(4)]], device half* yRot [[buffer(5)]],
         device float* yRot32 [[buffer(6)]], constant DFlashGatedNormParams& p [[buffer(7)]],
+        threadgroup ushort* shH [[threadgroup(0)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
     threadgroup float shPart[16], shG1[32];
-    threadgroup ushort shH[5120];
     const uint sg = tid >> 5u, lane = tid & 31u, nSg = max(1u, tptg >> 5u);
     float sq = 0.0f;
     if (p.mode == 1u) {
@@ -183,10 +183,10 @@ kernel void qwg_dflash_gated_rmsnorm_sandwich(
         device const ushort* postGD [[buffer(4)]], device const ushort* preW [[buffer(5)]],
         device const ushort* preGU [[buffer(6)]], device const ushort* preGD [[buffer(7)]],
         device half* outPre16 [[buffer(8)]], constant DFlashGatedNormParams& p [[buffer(9)]],
+        threadgroup ushort* shH [[threadgroup(0)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
     threadgroup float shPart[16], shG1[32];
-    threadgroup ushort shH[5120];
 
     device float* xRow = propX + (size_t)row * p.hidden;
     device const half* bRow = branch16 + (size_t)row * p.hidden;

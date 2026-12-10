@@ -346,6 +346,8 @@ public struct QWEngineInfoResponse: Codable, Sendable {
     public var capabilities: [String] = []
     /// Active codebase/knowledge memory pack mounted as a shared base prefix.
     public var mountedMemoryPack: MountedMemoryPackInfo? = nil
+    /// Live active HTTP connections tracked by the listener.
+    public var activeConnections: Int? = nil
     public let endpoints: [String: String]
 
     public init(
@@ -360,6 +362,7 @@ public struct QWEngineInfoResponse: Codable, Sendable {
         sources: [String: String] = [:],
         capabilities: [String] = [],
         mountedMemoryPack: MountedMemoryPackInfo? = nil,
+        activeConnections: Int? = nil,
         endpoints: [String: String]
     ) {
         self.status = status
@@ -373,6 +376,7 @@ public struct QWEngineInfoResponse: Codable, Sendable {
         self.sources = sources
         self.capabilities = capabilities
         self.mountedMemoryPack = mountedMemoryPack
+        self.activeConnections = activeConnections
         self.endpoints = endpoints
     }
 }

@@ -130,11 +130,16 @@ public final class QWKVCache: @unchecked Sendable {
         return max(0, (tokenCount - w) / Self.pageTokens)
     }
 
-    public func allocatedPhysicalPages(_ h: QWKVHandle, layer: Int) -> Int {
+    public func allocatedPhysicalPages(_ h: QWKVHandle, layer: Int? = nil) -> Int {
         lock.withLock {
-            guard h.cache === self, !h.finished,
-                  let st = seqs[h.seq], let li = layerIndex(layer) else { return 0 }
-            return st.layerPairs[li].k.ids.filter { $0 >= 0 }.count
+            guard h.cache === self, !h.finished, let st = seqs[h.seq] else { return 0 }
+            if let layer {
+                guard let li = layerIndex(layer) else { return 0 }
+                return st.layerPairs[li].k.ids.filter { $0 >= 0 }.count
+            }
+            return st.layerPairs.reduce(0) { acc, pair in
+                acc + pair.k.ids.filter { $0 >= 0 }.count
+            }
         }
     }
     func slotBase(_ seq: QWKVSeqID, _ li: Int, _ kind: QWKVKind) -> Int {
@@ -457,6 +462,7 @@ public final class QWKVCache: @unchecked Sendable {
         let lastPage = (positions.upperBound - 1) / Self.pageTokens
         var copies: [(li: Int, kind: QWKVKind, index: Int, old: Int32, new: Int32)] = []
         var freshAllocs: [(li: Int, kind: QWKVKind, index: Int, new: Int32)] = []
+        var reclaimed: [(li: Int, kind: QWKVKind, index: Int, page: Int32)] = []
         var grabbed: [(Int, QWKVKind, Int32)] = []
         do {
             for li in layers.indices {
@@ -477,12 +483,17 @@ public final class QWKVCache: @unchecked Sendable {
                             grabbed.append((li, kind, allocated))
                             freshAllocs.append((li, kind, index, allocated))
                         } else if stream.shared[index] {
-                            guard let page = pool(at: li, kind).pages.allocPage() else {
-                                throw QWKVError.outOfPages(asked: 1, free: pool(at: li, kind).pages.freePages)
+                            let refKey = SharedPage(li: li, kind: kind, page: cur)
+                            if sharedPageRefs[refKey, default: 0] <= 1 && !isPagePinned(li: li, kind: kind, page: cur) {
+                                reclaimed.append((li, kind, index, cur))
+                            } else {
+                                guard let page = pool(at: li, kind).pages.allocPage() else {
+                                    throw QWKVError.outOfPages(asked: 1, free: pool(at: li, kind).pages.freePages)
+                                }
+                                let replacement = Int32(page)
+                                grabbed.append((li, kind, replacement))
+                                copies.append((li, kind, index, cur, replacement))
                             }
-                            let replacement = Int32(page)
-                            grabbed.append((li, kind, replacement))
-                            copies.append((li, kind, index, cur, replacement))
                         }
                     }
                 }
@@ -490,6 +501,10 @@ public final class QWKVCache: @unchecked Sendable {
         } catch {
             for (li, kind, page) in grabbed { pool(at: li, kind).pages.freePage(Int(page)) }
             throw error
+        }
+        for item in reclaimed {
+            sharedPageRefs[SharedPage(li: item.li, kind: item.kind, page: item.page)] = nil
+            st.layerPairs[item.li][item.kind].shared[item.index] = false
         }
         for copy in copies {
             let pa = pool(at: copy.li, copy.kind).pages

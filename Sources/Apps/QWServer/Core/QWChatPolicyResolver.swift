@@ -476,17 +476,23 @@ public enum QWChatPolicyResolver {
     public static func resolveCacheAndSpeculation(
         for request: ChatCompletionRequest,
         systemPrefixTokenCount: Int?,
+        penultimateTurnTokenCount: Int? = nil,
+        totalPromptTokens: Int? = nil,
         firstVisualTokenOffset: Int,
         isConstrainedJson: Bool,
         hasExplicitSeed: Bool
     ) -> QWChatCachePolicy {
         let usePrefixCache = request.effectiveCachePrompt
         let cacheSalt = request.effectiveCacheSalt
-        let retainPrefixLength: Int? = (usePrefixCache
-            && (systemPrefixTokenCount ?? 0) >= 128
-            && (systemPrefixTokenCount ?? 0) < firstVisualTokenOffset)
-            ? systemPrefixTokenCount
-            : nil
+        let ceiling = min(firstVisualTokenOffset, totalPromptTokens.map { max(0, $0 - 4) } ?? Int.max)
+        let retainPrefixLength: Int?
+        if usePrefixCache, let pen = penultimateTurnTokenCount, pen >= 128, pen < ceiling {
+            retainPrefixLength = pen
+        } else if usePrefixCache, let sys = systemPrefixTokenCount, sys >= 128, sys < firstVisualTokenOffset {
+            retainPrefixLength = sys
+        } else {
+            retainPrefixLength = nil
+        }
         let exactSpeculation = isConstrainedJson || hasExplicitSeed || request.effectiveExactSpeculation
         return QWChatCachePolicy(
             usePrefixCache: usePrefixCache,

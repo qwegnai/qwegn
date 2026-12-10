@@ -577,8 +577,15 @@ extension QWGemm {
             default: return false
             }
         }()
-        let effectiveMinNax = isBlockFP ? 1 : minNaxRows
-        let useNax = T >= effectiveMinNax && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
+        let isFPBank: Bool = {
+            switch (gateUp, down) {
+            case (.weightView, _), (_, .weightView): return false
+            default: return true
+            }
+        }()
+        let hasActiveBuckets = (activeExperts != nil && activeIndirect != nil)
+        let preferCompact = isFPBank && ((T == 1) || (T < minNaxRows && hasActiveBuckets))
+        let useNax = !preferCompact && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
             && (xDtype == .f16 || xDtype == .bf16)
             && tileE != nil && tileR != nil && tileCount != nil
         if useNax, let te = tileE, let tr = tileR, let tc = tileCount {

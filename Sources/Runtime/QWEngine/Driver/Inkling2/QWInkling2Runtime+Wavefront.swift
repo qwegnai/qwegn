@@ -91,28 +91,15 @@ extension QWInkling2Runtime {
         state.job.complete(.success(result))
     }
 
-    private func admitWaveJob(
-        _ job: QWBatchScheduledJob,
+    private func prefillWaveSlot(
+        _ req: QWGenerationRequest,
         slot: Ink2SlotState,
-        clock: ContinuousClock
-    ) throws -> WaveSlotState? {
-        let req = job.request
-        let prefillStart = clock.now
-        let prefix = preparePrefixState(for: req, slot: slot, allowAuxOperators: false)
+        prefix: PrefixSetupResult,
+        canUseGreedyHead: Bool
+    ) throws -> Int {
         var pos = prefix.pos
-        let retainTarget = prefix.retainTarget
-
-        let V = ink2.unpaddedVocabSize
-        let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
-        let headTokPtr = session.headTokensBuf.contents().assumingMemoryBound(to: Int32.self)
-        let sampler = QWSampler(config: req.sampling)
-        let lpSampler = req.collectLogprobs ? QWSampler(config: req.sampling) : nil
-        let topKCount = max(0, min(20, req.topLogprobsCount))
-        let usePenalty = sampler.config.repetitionPenalty != 1.0
-        let canUseGreedyHead = sampler.config.isGreedy && !usePenalty
-            && req.constraint == nil && lpSampler == nil
-
-        if let retainLen = retainTarget, retainLen > pos, retainLen < req.prompt.count {
+        let retainTargets = prefix.retainTargets
+        for retainLen in retainTargets where retainLen > pos && retainLen < req.prompt.count {
             let startPos = pos
             let seg = Array(req.prompt[pos..<retainLen])
             try forwardPass.forwardOnSlot(
@@ -121,9 +108,9 @@ extension QWInkling2Runtime {
                 onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
             )
             pos = retainLen
-            storePrefixSnapshot(slot: slot, tokens: Array(req.prompt.prefix(retainLen)), salt: req.cacheSalt)
+            storePrefixSnapshot(slot: slot, tokens: Array(req.prompt.prefix(retainLen)),
+                                salt: req.cacheSalt, isBranchCheckpoint: true)
         }
-
         if let normRow = prefix.restoredExactFinalNorm {
             try forwardPass.runHeadFromFinalNorm(
                 finalNormRow: normRow, greedyHead: canUseGreedyHead, profiler: prefillProfiler
@@ -138,14 +125,35 @@ extension QWInkling2Runtime {
                 onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
             )
             pos = req.prompt.count
-            if let retainLen = retainTarget, pos == retainLen {
+            if retainTargets.contains(pos) {
                 storePrefixSnapshot(
-                    slot: slot, tokens: Array(req.prompt.prefix(retainLen)),
-                    salt: req.cacheSalt, lastChunkRowsForFinalNorm: lastChunkRows
+                    slot: slot, tokens: Array(req.prompt.prefix(pos)),
+                    salt: req.cacheSalt, lastChunkRowsForFinalNorm: lastChunkRows,
+                    isBranchCheckpoint: true
                 )
             }
         }
+        return pos
+    }
 
+    private func admitWaveJob(
+        _ job: QWBatchScheduledJob,
+        slot: Ink2SlotState,
+        clock: ContinuousClock
+    ) throws -> WaveSlotState? {
+        let req = job.request
+        let prefillStart = clock.now
+        let prefix = preparePrefixState(for: req, slot: slot, allowAuxOperators: false)
+        let V = ink2.unpaddedVocabSize
+        let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
+        let headTokPtr = session.headTokensBuf.contents().assumingMemoryBound(to: Int32.self)
+        let sampler = QWSampler(config: req.sampling)
+        let lpSampler = req.collectLogprobs ? QWSampler(config: req.sampling) : nil
+        let topKCount = max(0, min(20, req.topLogprobsCount))
+        let usePenalty = sampler.config.repetitionPenalty != 1.0
+        let canUseGreedyHead = sampler.config.isGreedy && !usePenalty
+            && req.constraint == nil && lpSampler == nil
+        let pos = try prefillWaveSlot(req, slot: slot, prefix: prefix, canUseGreedyHead: canUseGreedyHead)
         let prefillSec = elapsedSeconds(prefillStart.duration(to: clock.now))
         let effectiveMaxNew = min(max(0, req.maxNew), max(0, slot.capacity - pos))
         let decodeStart = clock.now
@@ -155,13 +163,11 @@ extension QWInkling2Runtime {
             decodeStart: decodeStart, prefillSec: prefillSec, firstTokenSec: prefillSec,
             cacheAnswer: prefix.cacheAnswer, pos: pos, pendingToken: 0
         )
-
         guard effectiveMaxNew > 0 else {
             state.finished = true
             completeWaveSlot(state, clock: clock)
             return nil
         }
-
         let tok0 = try sampleRowToken(
             row: 0, vocab: V, useGreedyHead: canUseGreedyHead,
             logitsPtr: logitsPtr, headTokPtr: headTokPtr,

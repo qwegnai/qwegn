@@ -459,7 +459,7 @@ kernel void qwg_mla_proj_uv_mma_sub2(
     qwg_mla_proj_uv_mma_impl<true>(uLat, kvBBlocks, attOut, p, tg, tid, sg, lane, st);
 }
 
-#define MLA_MMA_KPS 72u
+#define MLA_MMA_KPS 68u
 
 kernel void qwg_mla_dsa_sparse_attn_mma(
     device const half*              qAbs      [[buffer(0)]],
@@ -483,11 +483,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
     if (t >= p.T) return;
 
     threadgroup half  ks[MLA_MMA_TK * MLA_MMA_KS];
-    threadgroup half  kps[MLA_MMA_TK * MLA_MMA_KPS];
     threadgroup union {
+        half  kps[MLA_MMA_TK * MLA_MMA_KPS];
         float s[2u * MLA_MMA_HG * MLA_MMA_TK];
         half  p[MLA_MMA_HG * MLA_MMA_TK];
-    } spBuf;
+    } kpsSp;
     threadgroup float corrH[MLA_MMA_HG];
     threadgroup float mH[MLA_MMA_HG];
     threadgroup float lH[MLA_MMA_HG];
@@ -543,20 +543,6 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             }
             *(threadgroup half4*)(ks + r * MLA_MMA_KS + c4) = v;
         }
-        if (p.ropeDim == 32u || p.ropeDim == 64u) {
-            const uint ropeVecs = p.ropeDim >> 2u;
-            for (uint i = tid; i < MLA_MMA_TK * ropeVecs; i += 256u) {
-                const uint r = i / ropeVecs, c4 = (i - r * ropeVecs) * 4u;
-                const uint slot = s0 + r;
-                const uint j = (slot < slots)
-                    ? (isDenseStream ? (startTok + slot) : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u)))
-                    : 0u;
-                const half4 rv = (slot < slots)
-                    ? *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + c4)
-                    : half4(0.0h);
-                *(threadgroup half4*)(kps + r * MLA_MMA_KPS + c4) = rv;
-            }
-        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
@@ -567,21 +553,37 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
                 simdgroup_load(kf, ks + sTb * 8u * MLA_MMA_KS + d * 8u, MLA_MMA_KS, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
             }
-            if (p.ropeDim == 32u || p.ropeDim == 64u) {
-                const uint ropeTiles = p.ropeDim >> 3u;
+            for (uint ropeOff = 0u; ropeOff < p.ropeDim; ropeOff += 64u) {
+                const uint chunkCols = min(64u, p.ropeDim - ropeOff);
+                const uint ropeVecs = chunkCols >> 2u;
+                for (uint i = tid; i < MLA_MMA_TK * ropeVecs; i += 256u) {
+                    const uint r = i / ropeVecs, c4 = (i - r * ropeVecs) * 4u;
+                    const uint slot = s0 + r;
+                    half4 rv = half4(0.0h);
+                    if (slot < slots) {
+                        const uint j = isDenseStream
+                            ? (startTok + slot)
+                            : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
+                        rv = *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + ropeOff + c4);
+                    }
+                    *(threadgroup half4*)(kpsSp.kps + r * MLA_MMA_KPS + c4) = rv;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint ropeTiles = chunkCols >> 3u;
                 for (uint d = kHalf; d < ropeTiles; d += 2u) {
                     simdgroup_half8x8 qf, kf;
-                    simdgroup_load(qf, qRopeBase + d * 8u, p.ropeDim);
-                    simdgroup_load(kf, kps + sTb * 8u * MLA_MMA_KPS + d * 8u, MLA_MMA_KPS, ulong2(0, 0), true);
+                    simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, p.ropeDim);
+                    simdgroup_load(kf, kpsSp.kps + sTb * 8u * MLA_MMA_KPS + d * 8u, MLA_MMA_KPS, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             auto e = sacc.thread_elements();
             const uint hr = sHb * 8u + rl;
             #pragma unroll
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                spBuf.s[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
+                kpsSp.s[(kHalf * MLA_MMA_HG + hr) * MLA_MMA_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -591,9 +593,9 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         if (tid < 128u) {
             hr = tid >> 3u; c0 = (tid & 7u) * 2u;
             const float a = (s0 + c0 < slots)
-                ? (spBuf.s[hr * MLA_MMA_TK + c0] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
+                ? (kpsSp.s[hr * MLA_MMA_TK + c0] + kpsSp.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
             const float b = (s0 + c0 + 1u < slots)
-                ? (spBuf.s[hr * MLA_MMA_TK + c0 + 1u] + spBuf.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
+                ? (kpsSp.s[hr * MLA_MMA_TK + c0 + 1u] + kpsSp.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));
@@ -618,18 +620,18 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 128u) {
-            spBuf.p[hr * MLA_MMA_TK + c0] = paH;
-            spBuf.p[hr * MLA_MMA_TK + c0 + 1u] = pbH;
+            kpsSp.p[hr * MLA_MMA_TK + c0] = paH;
+            kpsSp.p[hr * MLA_MMA_TK + c0 + 1u] = pbH;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
             simdgroup_half8x8 pf00, pf01, pf10, pf11;
-            simdgroup_load(pf00, spBuf.p, MLA_MMA_TK);
-            simdgroup_load(pf01, spBuf.p + 8u, MLA_MMA_TK);
-            simdgroup_load(pf10, spBuf.p + 8u * MLA_MMA_TK, MLA_MMA_TK);
-            simdgroup_load(pf11, spBuf.p + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
+            simdgroup_load(pf00, kpsSp.p, MLA_MMA_TK);
+            simdgroup_load(pf01, kpsSp.p + 8u, MLA_MMA_TK);
+            simdgroup_load(pf10, kpsSp.p + 8u * MLA_MMA_TK, MLA_MMA_TK);
+            simdgroup_load(pf11, kpsSp.p + 8u * MLA_MMA_TK + 8u, MLA_MMA_TK);
             qw_mla_mma_pv_row8(oacc0, pf00, pf01, ks, MLA_MMA_KS, sg, c0);
             qw_mla_mma_pv_row8(oacc1, pf10, pf11, ks, MLA_MMA_KS, sg, c1);
         }

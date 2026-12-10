@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// `qwg bench m1 --check` — the CI merge-gate entry point (spec-22: "qwg
@@ -279,18 +280,30 @@ public extension QWCli {
             enc.dateEncodingStrategy = .iso8601
             var line = String(data: try enc.encode(self), encoding: .utf8) ?? "{}"
             line += "\n"
-            if FileManager.default.fileExists(atPath: url.path) {
-                // An existing file is appended to. It is never replaced:
-                // dropping the windows already measured would be a quiet
-                // loss of evidence.
-                guard let handle = try? FileHandle(forWritingTo: url) else {
-                    throw SoakLogError.unwritable(url.path)
+            let payload = Array(line.utf8)
+            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+            guard fd >= 0 else {
+                throw SoakLogError.unwritable(url.path)
+            }
+            var written = 0
+            var writeErr: Int32 = 0
+            while written < payload.count {
+                let n = payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.write(fd, base.advanced(by: written), payload.count - written)
                 }
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: Data(line.utf8))
-            } else {
-                try Data(line.utf8).write(to: url)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeErr = errno
+                    break
+                }
+            }
+            _ = Darwin.close(fd)
+            if writeErr != 0 || written != payload.count {
+                throw SoakLogError.unwritable(url.path)
             }
         }
     }

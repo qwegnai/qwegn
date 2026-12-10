@@ -681,8 +681,10 @@ final class QWDFlashKernelParityTests: XCTestCase {
         enc.setBytes(&isCausalU, length: 4, index: 7)
         enc.setBytes(&qHeadsU, length: 4, index: 8)
         enc.setBytes(&kvHeadsU, length: 4, index: 9)
-        enc.dispatchThreadgroups(MTLSize(width: qHeads, height: M, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        let gqaRatio = max(1, qHeads / max(1, kvHeads))
+        let qGroups = max(1, (gqaRatio * M + 3) / 4)
+        enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: qGroups, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()

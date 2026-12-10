@@ -6,13 +6,25 @@ public struct ShortConvConfig: Sendable, Hashable, Codable, Equatable {
     public let kernelSize: Int
     public let hasBias: Bool
     public let isCentered: Bool
+    public let isGated: Bool
     public let stateKey: String?
 
-    public init(kernelSize: Int, hasBias: Bool = false, isCentered: Bool = false, stateKey: String? = nil) {
+    public init(kernelSize: Int, hasBias: Bool = false, isCentered: Bool = false,
+                isGated: Bool? = nil, stateKey: String? = nil) {
         self.kernelSize = kernelSize
         self.hasBias = hasBias
         self.isCentered = isCentered
+        self.isGated = isGated ?? !isCentered
         self.stateKey = stateKey
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kernelSize = try c.decode(Int.self, forKey: .kernelSize)
+        hasBias = try c.decode(Bool.self, forKey: .hasBias)
+        isCentered = try c.decode(Bool.self, forKey: .isCentered)
+        isGated = try c.decodeIfPresent(Bool.self, forKey: .isGated) ?? !isCentered
+        stateKey = try c.decodeIfPresent(String.self, forKey: .stateKey)
     }
 }
 

@@ -455,8 +455,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
                 )
             }
         } else {
-            guard cfg.headDim == 128 else {
-                throw QWDFlashError.state("DFlash2 drafter headDim must be 128 (got \(cfg.headDim))")
+            guard cfg.headDim == 128 || cfg.headDim == 256 else {
+                throw QWDFlashError.state("DFlash2 drafter headDim must be 128 or 256 (got \(cfg.headDim))")
             }
         }
         guard cfg.convKernelSize == 0 || cfg.convKernelSize == 2 else {

@@ -66,16 +66,15 @@ extension QWHyperStreamRuntime {
         batchScheduler.onCacheEvaluated = { [weak self] sessionData in
             self?.recordCacheEvaluation(sessionData)
         }
-        batchScheduler.onSlot0CacheEvaluated = nil
         batchScheduler.onStepTiming = { gpuMs, wallMs in
             QWTrunkRuntimeSupport.recordGPUBusy(gpuSeconds: gpuMs, wallSeconds: wallMs)
         }
-        onCacheRetained = { [weak self] tokens, chargedBytes, storeTotalBytes, warmLimitBytes in
+        onCacheRetained = { [weak self] tokens, chargedBytes, storeTotalBytes, limitBytes, tier in
             self?.onCacheEvent?(.retained(tokens: tokens, chargedBytes: chargedBytes,
-                                          storeTotalBytes: storeTotalBytes, warmLimitBytes: warmLimitBytes))
+                                          storeTotalBytes: storeTotalBytes, warmLimitBytes: limitBytes, tier: tier))
         }
-        onCacheSkippedOversize = { [weak self] tokens, charge, warmLimitBytes in
-            self?.onCacheEvent?(.skippedOversize(tokens: tokens, charge: charge, warmLimitBytes: warmLimitBytes))
+        onCacheSkippedOversize = { [weak self] tokens, charge, limitBytes, tier in
+            self?.onCacheEvent?(.skippedOversize(tokens: tokens, charge: charge, warmLimitBytes: limitBytes, tier: tier))
         }
         onCacheEvicted = { [weak self] tokens, freedBytes in
             self?.onCacheEvent?(.evicted(tokens: tokens, freedBytes: freedBytes))
@@ -131,12 +130,17 @@ extension QWHyperStreamRuntime {
     }
 
     var prefixCacheState: QWPrefixCacheState {
-        guard hasPrefixCacheTier else { return QWPrefixCacheState(isConfigured: false) }
+        guard hasPrefixCacheTier else {
+            return QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: 0)
+        }
         let disk = prefixCacheDiskState
         let warm = prefixCacheWarmState
         return QWPrefixCacheState(
-            isConfigured: true, warmBytes: warm?.bytes, ssdBytes: disk?.bytes,
-            warmEntries: warm?.entries, ssdEntries: disk?.entries, warmLimitBytes: prefixCacheWarmLimitBytes)
+            isConfigured: true, warmBytes: warm?.bytes ?? 0, ssdBytes: disk?.bytes ?? 0,
+            warmEntries: warm?.entries ?? 0, ssdEntries: disk?.entries ?? 0,
+            warmLimitBytes: prefixCacheWarmLimitBytes ?? 0,
+            ssdLimitBytes: prefixCacheDirectory != nil ? prefixCacheSSDByteLimit : 0
+        )
     }
 
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
@@ -157,20 +161,25 @@ extension QWHyperStreamRuntime {
                 let hash = Self.fnPrefixHash(
                     tokens: cacheHistory[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
                 let name = String(format: "fn_entry_%016llx_%d.qwcache", hash, cacheHistory.count)
-                if prefixCacheWarmStore?.contains(name: name) == true {
+                if let warm = prefixCacheWarmStore, warm.contains(name: name), !warm.isNoLogits(name: name) {
                     return true
                 }
                 if cacheHistory != rawHist, let warm = prefixCacheWarmStore {
                     let rawHash = Self.fnPrefixHash(
                         tokens: rawHist[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
                     let rawName = String(format: "fn_entry_%016llx_%d.qwcache", rawHash, rawHist.count)
-                    if warm.isSharedBaseEntry(rawName) && warm.contains(name: rawName) {
+                    if warm.isSharedBaseEntry(rawName) && warm.contains(name: rawName) && !warm.isNoLogits(name: rawName) {
                         return true
                     }
                 }
-                if hasColdSSD, let cacheDir = prefixCacheDirectory,
-                   FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(name).path) {
-                    return true
+                if hasColdSSD, let cacheDir = prefixCacheDirectory {
+                    let fileURL = cacheDir.appendingPathComponent(name)
+                    if FileManager.default.fileExists(atPath: fileURL.path) {
+                        let hdr = FNPrefixHeader.readFromFile(at: fileURL)
+                        if hdr == nil || ((hdr!.hasMTP & FNPrefixHeader.noLogitsBit) == 0) {
+                            return true
+                        }
+                    }
                 }
             }
         }
@@ -189,7 +198,10 @@ extension QWHyperStreamRuntime {
             detailLines: naxLogMessage + prefillStackNote + dflashReportLine,
             contextCapacity: capacity,
             weightFormat: headWeightFormatLabel,
-            pleResidencyNote: pleResidencyNote
+            pleResidencyNote: pleResidencyNote,
+            freeKVPages: activeCapacity,
+            activePrimarySteps: gpuTurnArbitrator?.activePrimarySteps,
+            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries }
         )
     }
 
@@ -199,11 +211,11 @@ extension QWHyperStreamRuntime {
         try batchScheduler.runExclusive {
             let warmBytes = max(0, config.warmByteLimit)
             let ssdBytes = max(0, config.ssdByteLimit)
-            let entryLimit = max(1, config.entryLimit)
             let warmAdmission = QWResidencyAdmission.clampWarmCache(
                 requestedWarmBytes: warmBytes,
-                requestedSessions: entryLimit,
+                requestedSessions: config.maxConcurrentSessions,
                 wiredEngineBytes: arenaBytes,
+                osReserveGiB: configuredOSReserveGiB,
                 measuredAfterWire: true,
                 snapshot: QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
             )

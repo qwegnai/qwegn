@@ -123,6 +123,15 @@ public enum FNGPUDFlash {
             expectedMarker: expectedMarker, expectedTokens: expectedTokens)
     }
 
+    static func validatePrefixPayload(
+        from base: UnsafeRawPointer, dataCount: Int, offset: Int,
+        dflash: QWDFlashDrafter, expectedMarker: String, expectedTokens: Int
+    ) -> Bool {
+        QWDFlashDrafter.validatePrefixPayload(
+            from: base, dataCount: dataCount, offset: offset, slot: dflash.sessionSlots.first,
+            config: dflash.config, expectedMarker: expectedMarker, expectedTokens: expectedTokens)
+    }
+
     static func validatePrefixBlob(data: Data, expectedMarker: String, expectedTokens: Int, config: QWDFlashConfig) -> Bool {
         QWDFlashDrafter.validatePrefixBlob(data: data, expectedMarker: expectedMarker, expectedTokens: expectedTokens, config: config)
     }

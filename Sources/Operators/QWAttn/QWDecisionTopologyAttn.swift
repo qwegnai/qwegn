@@ -30,6 +30,8 @@ public final class QWDecisionTopologyAttn: @unchecked Sendable {
     private let psoPrefill: any MTLComputePipelineState
     private let psoPrefillNAX64: (any MTLComputePipelineState)?
     private let psoPrefillNAX128: (any MTLComputePipelineState)?
+    private let psoPrefillMMA64: (any MTLComputePipelineState)?
+    private let psoPrefillMMA128: (any MTLComputePipelineState)?
     private let psoSigmoidGate: any MTLComputePipelineState
 
     public init(hal: QWHal) throws {
@@ -39,9 +41,18 @@ public final class QWDecisionTopologyAttn: @unchecked Sendable {
         if hal.caps.isMetal4TensorCapable {
             self.psoPrefillNAX64 = try hal.pipeline("qwg_attn_topology_prefill_nax_d64")
             self.psoPrefillNAX128 = try hal.pipeline("qwg_attn_topology_prefill_nax_d128")
+            self.psoPrefillMMA64 = nil
+            self.psoPrefillMMA128 = nil
+        } else if hal.caps.supportsSimdgroupMMA {
+            self.psoPrefillNAX64 = nil
+            self.psoPrefillNAX128 = nil
+            self.psoPrefillMMA64 = try hal.pipeline("qwg_attn_topology_prefill_mma_d64")
+            self.psoPrefillMMA128 = try hal.pipeline("qwg_attn_topology_prefill_mma_d128")
         } else {
             self.psoPrefillNAX64 = nil
             self.psoPrefillNAX128 = nil
+            self.psoPrefillMMA64 = nil
+            self.psoPrefillMMA128 = nil
         }
     }
 
@@ -71,7 +82,8 @@ public final class QWDecisionTopologyAttn: @unchecked Sendable {
         mediaPrefixLen: Int = 0,
         slidingWindow: Int = 0,
         scale: Float? = nil,
-        forceScalar: Bool = false
+        forceScalar: Bool = false,
+        forceMMA: Bool = false
     ) throws {
         guard seqLen > 0, qHeads > 0, kvHeads > 0, headDim > 0, headDim <= 256,
               qHeads % kvHeads == 0, slidingWindow >= 0,
@@ -101,18 +113,21 @@ public final class QWDecisionTopologyAttn: @unchecked Sendable {
             slidingWindow: UInt32(max(0, slidingWindow)),
             scale: scale ?? (1.0 / sqrtf(Float(headDim)))
         )
-        let naxPSO: (any MTLComputePipelineState)?
+        let tiledPSO: (any MTLComputePipelineState)?
         if forceScalar {
-            naxPSO = nil
+            tiledPSO = nil
+        } else if forceMMA && (headDim == 64 || headDim == 128) && hal.caps.supportsSimdgroupMMA {
+            let cached = (headDim == 64) ? psoPrefillMMA64 : psoPrefillMMA128
+            tiledPSO = try cached ?? hal.pipeline("qwg_attn_topology_prefill_mma_d\(headDim)")
         } else {
             switch headDim {
-            case 64: naxPSO = psoPrefillNAX64
-            case 128: naxPSO = psoPrefillNAX128
-            default: naxPSO = nil
+            case 64: tiledPSO = psoPrefillNAX64 ?? psoPrefillMMA64
+            case 128: tiledPSO = psoPrefillNAX128 ?? psoPrefillMMA128
+            default: tiledPSO = nil
             }
         }
-        if let naxPSO {
-            enc.setComputePipelineState(naxPSO)
+        if let tiledPSO {
+            enc.setComputePipelineState(tiledPSO)
             q.bind(enc, index: 0)
             k.bind(enc, index: 1)
             v.bind(enc, index: 2)

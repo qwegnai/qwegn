@@ -36,6 +36,7 @@ extension QWEngineDriver {
             requestedWarmBytes: config.warmByteLimit,
             requestedSessions: config.maxConcurrentSessions,
             wiredEngineBytes: wiredEngineBytes,
+            osReserveGiB: standardState?.configuredOSReserveGiB,
             measuredAfterWire: true,
             snapshot: QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
         )
@@ -43,32 +44,36 @@ extension QWEngineDriver {
         var effectiveConfig = config
         effectiveConfig.warmByteLimit = warmAdmission.admittedWarmBytes
         effectiveConfig.maxConcurrentSessions = warmAdmission.maxConcurrentSessions
-        if effectiveConfig.warmByteLimit == 0 {
+        if effectiveConfig.warmByteLimit == 0 && effectiveConfig.ssdByteLimit <= 0 {
             prefixStore = nil
             cacheDiskManager = nil
             kvCache.onPagePressure = nil
             mtpCache?.onPagePressure = nil
         } else {
             let coordinator = try QWPrefixCacheCoordinator(config: effectiveConfig, vocab: geometry.vocab)
-            let store = coordinator.warmStore!
-            store.onEvict = { [weak self, weak store] key, value, allowsSuffix in
-                guard let self else { return }
-                QWPrefixCacheCoordinator.scheduleColdSpill(
-                    key: key, value: value, allowsSuffix: allowsSuffix,
-                    warmHasSharedBase: store?.hasSharedBase == true,
-                    diskManager: self.cacheDiskManager,
-                    coldWriteController: self.coldWriteController,
-                    kvCache: self.kvCache, mtpCache: self.mtpCache,
-                    onEvent: self.onCacheEvent
-                )
-            }
-            self.prefixStore = store
+            self.prefixStore = coordinator.warmStore
             self.cacheDiskManager = coordinator.diskManager
-            let pressureHandler: @Sendable () -> Bool = { [weak self] in
-                self?.prefixStore?.evictOldest() ?? false
+            if let store = coordinator.warmStore {
+                store.onEvict = { [weak self, weak store] key, value, allowsSuffix in
+                    guard let self else { return }
+                    QWPrefixCacheCoordinator.scheduleColdSpill(
+                        key: key, value: value, allowsSuffix: allowsSuffix,
+                        warmHasSharedBase: store?.hasSharedBase == true,
+                        diskManager: self.cacheDiskManager,
+                        coldWriteController: self.coldWriteController,
+                        kvCache: self.kvCache, mtpCache: self.mtpCache,
+                        onEvent: self.onCacheEvent
+                    )
+                }
+                let pressureHandler: @Sendable () -> Bool = { [weak self] in
+                    self?.prefixStore?.evictOldest() ?? false
+                }
+                kvCache.onPagePressure = pressureHandler
+                mtpCache?.onPagePressure = pressureHandler
+            } else {
+                kvCache.onPagePressure = nil
+                mtpCache?.onPagePressure = nil
             }
-            kvCache.onPagePressure = pressureHandler
-            mtpCache?.onPagePressure = pressureHandler
         }
         lastPrefixCacheStats = nil
     }
@@ -78,14 +83,16 @@ extension QWEngineDriver {
     }
 
     func restorePrefixFromDisk(_ hit: QWCacheDiskManager.DiskHit,
-                                       store: QWEnginePrefixStore<QWEngineCachedPrefix>) throws -> QWEngineCachedPrefix? {
+                                       store: QWEnginePrefixStore<QWEngineCachedPrefix>?) throws -> QWEngineCachedPrefix? {
         guard let diskManager = cacheDiskManager else { return nil }
         let restored = try diskManager.readDirectIntoCache(hit: hit, kvCache: kvCache, mtpCache: mtpCache)
         try validateMLAIndexerState(restored.state.mlaIndexerData, position: restored.state.position)
         let sharedPrefix = QWEngineSharedPrefix(state: restored.state, trunk: restored.trunk, mtp: restored.mtp)
         let cached = QWEngineCachedPrefix(prefix: sharedPrefix, nextToken: restored.nextToken, logits: restored.logits)
-        _ = try? store.insert(tokens: hit.metadata.tokens, mode: hit.metadata.mode, value: cached,
-                          payloadBytes: cached.memoryBytes, allowsSuffix: hit.metadata.allowsSuffix)
+        if let store {
+            _ = try? store.insert(tokens: hit.metadata.tokens, mode: hit.metadata.mode, value: cached,
+                                  payloadBytes: cached.memoryBytes, allowsSuffix: hit.metadata.allowsSuffix)
+        }
         return cached
     }
 
@@ -141,8 +148,8 @@ extension QWEngineDriver {
         let computedTotal = max(0, promptCount - matched)
         activePrefillTotalTokens = computedTotal
         onProgress?(0, computedTotal)
-        if matched > 0, let store = prefixStore {
-            try prepareSuffixKVCacheWrites(session, store: store, from: matched, to: promptCount, permit: permit)
+        if matched > 0 {
+            try prepareSuffixKVCacheWrites(session, store: prefixStore, from: matched, to: promptCount, permit: permit)
         }
     }
 
@@ -191,7 +198,7 @@ extension QWEngineDriver {
     }
 
     func cachedAdmission(prompt: [Int], mode: GDNPrefillMode,
-                                 store: QWEnginePrefixStore<QWEngineCachedPrefix>,
+                                 store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
                                  permit: QWGenerationPermit) throws
         -> (session: QWEngineSession, first: Int?, matched: Int, tier: String?) {
         try withFlightPermit(permit) {
@@ -204,7 +211,7 @@ extension QWEngineDriver {
                 diskManager: cacheDiskManager, onEvent: onCacheEvent,
                 restoreFromDisk: { try restorePrefixFromDisk($0, store: store) }
             )
-            if QWRadixKVGate.isEnabled, canSlicePureAttentionPages, mode != .naive,
+            if let store, QWRadixKVGate.isEnabled, canSlicePureAttentionPages, mode != .naive,
                let donorHit = try store.lookupDeepestSharedPageDonor(
                    tokens: lookupTokens,
                    mode: policyKey,
@@ -262,12 +269,14 @@ extension QWEngineDriver {
         admission.releaseSlot(GdnSlot(recSlab: session.recSlab, ringSlab: session.ringSlab,
                                     rec: session.rec, ring: session.ring,
                                     trunkHidden: session.trunkHidden,
+                                    shortConvRingSlab: session.shortConvRingSlab,
+                                    shortConvRing: session.shortConvRing,
                                     dflashSlot: session.dflashSlot,
                                     dsparkSlot: session.dsparkSlot))
     }
 
     func retainCachedPrompt(_ session: QWEngineSession, prompt: [Int], mode: GDNPrefillMode,
-                                    first: Int, store: QWEnginePrefixStore<QWEngineCachedPrefix>,
+                                    first: Int, store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
                                     permit: QWGenerationPermit, isSharedBase: Bool = false,
                                     pinToSlot: Bool = true) throws -> Bool {
         try withFlightPermit(permit) {
@@ -279,16 +288,23 @@ extension QWEngineDriver {
             let cacheTokens = QWVisualSpan.saltedCacheTokens(
                 prompt: prompt, visualSpans: activeVisualSpans, vocab: geometry.vocab
             )
-            let keyBytes = try store.keyBytes(tokens: cacheTokens, mode: policyKey)
-            let stateBytes = session.recSlab.bytes + session.ringSlab.bytes + (session.trunkHidden?.bytes ?? 0) +
+            let stateBytes = session.recSlab.bytes + session.ringSlab.bytes
+                + (session.shortConvRingSlab?.bytes ?? 0) + (session.trunkHidden?.bytes ?? 0) +
                 activeSparseIndexerStateBytes(position: session.position) +
                 (session.dflashSlot.map { $0.kSlab.bytes + $0.vSlab.bytes } ?? 0) +
                 (session.dsparkSlot?.ringBytes ?? 0)
-            let sharedBaseHit = isSharedBase ? nil : store.sharedBasePrefix(matching: cacheTokens, mode: policyKey)
             let trunkWritten = kvCache.written(session.kv)
             let mtpWritten = session.mtpKV.flatMap { mtpCache?.written($0) } ?? 0
             let trunkKVBytes = kvCache.sharedPrefixBytes(tokenCount: trunkWritten)
             let mtpKVBytes = mtpCache?.sharedPrefixBytes(tokenCount: mtpWritten) ?? 0
+            guard let store else {
+                return retainCachedPromptColdOnly(
+                    session, cacheTokens: cacheTokens, policyKey: policyKey, mode: mode,
+                    first: first, totalCharge: stateBytes + trunkKVBytes + mtpKVBytes + sc.logits.bytes
+                )
+            }
+            let keyBytes = try store.keyBytes(tokens: cacheTokens, mode: policyKey)
+            let sharedBaseHit = isSharedBase ? nil : store.sharedBasePrefix(matching: cacheTokens, mode: policyKey)
             let pinnedBaseKVBytes = (sharedBaseHit?.value.prefix.trunk.memoryBytes ?? 0)
                 + (sharedBaseHit?.value.prefix.mtp?.memoryBytes ?? 0)
             let sharedKVBytes = QWRadixKVGate.isEnabled ? (trunkKVBytes + mtpKVBytes) : pinnedBaseKVBytes
@@ -310,8 +326,10 @@ extension QWEngineDriver {
                 maxBytes: (store.byteLimit - keyBytes - sc.logits.bytes) + sharedKVBytes,
                 mlaIndexerData: captureMLAIndexerState(session)
             )
-            let value = QWEngineCachedPrefix(prefix: prefix, nextToken: first,
-                logits: Data(bytes: sc.logits.region.pointer.advanced(by: sc.logits.offset), count: sc.logits.bytes))
+            let logitsData = withExtendedLifetime(sc.logits.region.buffer) {
+                Data(bytes: sc.logits.region.pointer.advanced(by: sc.logits.offset), count: sc.logits.bytes)
+            }
+            let value = QWEngineCachedPrefix(prefix: prefix, nextToken: first, logits: logitsData)
             let actualPayloadCharge = QWRadixKVGate.isEnabled
                 ? value.memoryBytes
                 : QWTwoTierPrefixCache.incrementalCharge(fullBytes: value.memoryBytes, sharedBaseBytes: sharedKVBytes)
@@ -334,24 +352,73 @@ extension QWEngineDriver {
         }
     }
 
+    private func retainCachedPromptColdOnly(
+        _ session: QWEngineSession,
+        cacheTokens: [Int],
+        policyKey: String,
+        mode: GDNPrefillMode,
+        first: Int,
+        totalCharge: Int
+    ) -> Bool {
+        guard let dm = cacheDiskManager, dm.config.ssdByteLimit > 0 else { return false }
+        guard totalCharge <= dm.config.ssdByteLimit else {
+            onCacheEvent?(.skippedOversize(tokens: cacheTokens.count, charge: totalCharge,
+                                           warmLimitBytes: dm.config.ssdByteLimit, tier: .coldSSD))
+            return false
+        }
+        let result: URL?? = QWCacheIO.attempt(.write, onEvent: onCacheEvent) {
+            let prefix = try QWEngineSessionState.captureSharedPrefix(
+                session, cache: kvCache, mtpCache: mtpCache,
+                maxBytes: dm.config.ssdByteLimit, mlaIndexerData: captureMLAIndexerState(session)
+            )
+            defer {
+                kvCache.releaseSharedPrefix(prefix.trunk)
+                if let m = prefix.mtp { mtpCache?.releaseSharedPrefix(m) }
+            }
+            let logits = withExtendedLifetime(sc.logits.region.buffer) {
+                Data(bytes: sc.logits.region.pointer.advanced(by: sc.logits.offset), count: sc.logits.bytes)
+            }
+            return try dm.writeDirect(
+                tokens: cacheTokens, mode: policyKey, nextToken: first,
+                state: prefix.state, logits: logits, trunk: prefix.trunk, kvCache: kvCache,
+                mtp: prefix.mtp, mtpCache: mtpCache, allowsSuffix: mode != .naive
+            )
+        }
+        guard let urlOpt = result else { return false }
+        if urlOpt != nil {
+            onCacheEvent?(.retained(tokens: cacheTokens.count, chargedBytes: totalCharge,
+                                    storeTotalBytes: dm.chargedBytes,
+                                    warmLimitBytes: dm.config.ssdByteLimit, tier: .coldSSD))
+            return true
+        }
+        onCacheEvent?(.skippedOversize(tokens: cacheTokens.count, charge: totalCharge,
+                                       warmLimitBytes: dm.config.ssdByteLimit, tier: .coldSSD))
+        return false
+    }
+
     func prepareSuffixKVCacheWrites(
         _ session: QWEngineSession,
-        store: QWEnginePrefixStore<QWEngineCachedPrefix>,
+        store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
         from startPos: Int,
         to endPos: Int,
         permit: QWGenerationPermit
     ) throws {
         let count = endPos - startPos
         guard count > 0 else { return }
-        try prefixPagePressure(store, session: session) {
-            try flight.withLock {
-                try requestGate.validate(permit)
-                try kvCache.prepareWrites(session.kv, positions: session.position..<endPos)
-                if let mtpCache, let handle = session.mtpKV {
+        let prepareBlock = {
+            try self.flight.withLock {
+                try self.requestGate.validate(permit)
+                try self.kvCache.prepareWrites(session.kv, positions: session.position..<endPos)
+                if let mtpCache = self.mtpCache, let handle = session.mtpKV {
                     let rows = mtpCache.written(handle)
                     try mtpCache.prepareWrites(handle, positions: rows..<(rows + count))
                 }
             }
+        }
+        if let store {
+            try prefixPagePressure(store, session: session, prepareBlock)
+        } else {
+            try prepareBlock()
         }
     }
 
@@ -406,7 +473,8 @@ extension QWEngineDriver {
                                 inspectCompleted: ((QWEngineSession) throws -> Void)?,
                                 stochastic owner: QWStochasticSession?) throws -> [Int] {
         try requestGate.withRequest(flight: flight) { permit in
-            guard let store = prefixStore,
+            let store = prefixStore
+            guard (store != nil || cacheDiskManager != nil),
                   QWBatchPartitionSelection.validateRequestBounds(
                       prompt: prompt, maxNew: maxNew, stopIDs: stopIds, vocab: geometry.vocab
                   ),
@@ -422,7 +490,7 @@ extension QWEngineDriver {
             )
             if effectiveMaxNew == 0 { return [] }
             let mode = gdnPrefillMode, started = Date()
-            let loaded = try prefixPagePressure(store) {
+            let loaded = try maybePrefixPagePressure {
                 try cachedAdmission(prompt: prompt, mode: mode, store: store, permit: permit)
             }
             let session = loaded.session
@@ -448,16 +516,18 @@ extension QWEngineDriver {
                 let firstVis = activeVisualSpans.map(\.tokenOffset).min() ?? prompt.count
                 let policyKeyForRetain = prefixPolicyKey(mode: mode)
                 let periodicInterval = (QWRadixKVGate.isEnabled && !canSlicePureAttentionPages && mode != .naive)
-                    ? 4096 : 0
+                    ? QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: max(0, firstVis - loaded.matched))
+                    : 0
                 let retainPoints = QWTwoTierPrefixCache.computeRetainPoints(
                     explicitRetainLength: retainPrefixLength,
                     matchedTokens: loaded.matched,
                     firstVisualTokenOffset: firstVis,
                     promptCount: prompt.count,
-                    sharedBranchPrefixLength: store.sharedBranchPrefixLength(
+                    sharedBranchPrefixLength: store?.sharedBranchPrefixLength(
                         for: Array(prompt.prefix(firstVis)), mode: policyKeyForRetain
                     ),
-                    periodicCheckpointInterval: periodicInterval
+                    periodicCheckpointInterval: store != nil ? periodicInterval : 0,
+                    includeTrailingAutoRetain: store != nil
                 )
                 let prefillStart = Date()
                 if !retainPoints.isEmpty {
@@ -483,7 +553,7 @@ extension QWEngineDriver {
                             skippedOversize = try !retainCachedPrompt(
                                 session, prompt: Array(prompt.prefix(retainLen)),
                                 mode: mode, first: midFirst, store: store, permit: permit,
-                                isSharedBase: false
+                                isSharedBase: false, pinToSlot: false
                             )
                         }
                         // Reset intermediate head prediction counters and reserve COW for tail tokens.
@@ -504,8 +574,7 @@ extension QWEngineDriver {
                     .advanced(by: sc.token.region.base + sc.token.offset)
                     .assumingMemoryBound(to: Int32.self).pointee)
             }
-            let needsFullPromptRetain = loaded.first == nil &&
-                !(retainPrefixLength != nil && retainPrefixLength! > loaded.matched && retainPrefixLength! < prompt.count)
+            let needsFullPromptRetain = loaded.first == nil
             if owner != nil {
                 session.promptTokenCount = prompt.count
                 first = try sampleStochasticTarget(session, permit: permit)
@@ -556,7 +625,7 @@ extension QWEngineDriver {
             } : nil
             let output = try QWGreedyGenerationLoop.run(vocab: geometry.vocab, first: first, maxNew: effectiveMaxNew, stopIDs: stopIds,
                 onToken: loopOnToken, ordinary: { token in
-                    try self.prefixPagePressure(store, session: session) {
+                    try self.maybePrefixPagePressure(session: session) {
                         if owner != nil {
                             return try self.decodeStochastic(session, token: token, permit: permit)
                         }
@@ -574,7 +643,7 @@ extension QWEngineDriver {
                 promptCount: prompt.count, output: output, prefillSec: prefillSec,
                 decodeSec: Date().timeIntervalSince(decoding), firstTokenSec: firstTokenSec,
                 speculative: speculative, matchedTokens: loaded.matched, tier: loaded.tier,
-                skippedOversize: skippedOversize, store: store
+                skippedOversize: skippedOversize, store: store, diskManager: cacheDiskManager
             )
             (lastGeneration, lastExperimentalGeneration, lastPrefixCacheStats) = (snap.generation, snap.experimental, snap.cache)
             try inspectCompleted?(session)
@@ -656,7 +725,14 @@ extension QWEngineDriver {
     func mountStandardStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
         return try withFlightPermit {
             if prefixStore == nil {
-                try configurePrefixCacheLocked(config: QWCacheConfig(warmByteLimit: 512 << 20, ssdByteLimit: 0, entryLimit: 32))
+                let existingSSD = cacheDiskManager?.config
+                try configurePrefixCacheLocked(config: QWCacheConfig(
+                    warmByteLimit: 512 << 20,
+                    ssdByteLimit: existingSSD?.ssdByteLimit ?? 0,
+                    entryLimit: max(32, existingSSD?.entryLimit ?? 32),
+                    cacheDirectory: existingSSD?.cacheDirectory ?? QWCacheConfig.defaultCacheDirectory,
+                    wipeOnStart: false
+                ))
             }
             guard let store = prefixStore else {
                 throw QWEngineDriverError.state("prefix store unavailable for mounting memory pack")

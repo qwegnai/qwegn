@@ -169,6 +169,15 @@ public enum QWRuntimeDoorPlanner {
                 gdnGateScale: gdnGateScale
             ))
         }
+        if geometry.shortConvLayerCount > 0 {
+            specs.append(contentsOf: QWShortConv.requiredPipelineSpecs())
+        }
+        if geometry.hasSeparateHeadWiseAttnGate {
+            specs.append(QWHalPipelineSpec(name: "qwg_attn_headwise_sigmoid_gate_f16"))
+        }
+        if geometry.useSandwichNorm && !hasGatedNorm {
+            specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_residual_add_f16"))
+        }
         if hasMHC {
             specs.append(contentsOf: QWMHCSplitRouter.requiredPipelineSpecs())
         }

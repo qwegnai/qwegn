@@ -164,8 +164,6 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     /// Optional callback invoked on any slot's prefix cache hit/miss evaluation.
     public var onCacheEvaluated: ((FNGPUSessionData) -> Void)?
-    /// Optional callback invoked on Slot 0 prefix cache hit/miss.
-    public var onSlot0CacheEvaluated: ((FNGPUSessionData) -> Void)?
     /// Optional callback invoked after each decode step with `(gpuMs, wallMs)`.
     public var onStepTiming: ((Double, Double) -> Void)?
 

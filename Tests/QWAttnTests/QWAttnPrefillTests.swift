@@ -73,16 +73,8 @@ final class QWAttnPrefillTests: XCTestCase {
         return (viol, worst, worstIdx)
     }
 
-    /// Full prefill: qgate/k/v [S][…] f16 → out [S][6144] f16.
-    /// grid.x = ⌈S/32⌉·24 workgroups × 128 threads (4 simdgroups × 8 rows).
-    static func runPrefill(qgate: Data, k: Data, v: Data, S: Int) throws -> [UInt16] {
-        try runPrefill(qgate: qgate, k: k, v: v, S: S, kernel: "qwg_attn_prefill")
-    }
-
-    /// Same dispatch, explicit kernel name (the NAX swap gate runs BOTH arms
-    /// through identical fixtures: the shipping v5.1 kernel and the NAX
-    /// tensor-ops rewrite must each hold the C06 parity law vs the CPU goldens).
-    static func runPrefill(qgate: Data, k: Data, v: Data, S: Int, kernel: String) throws -> [UInt16] {
+    /// Full prefill: qgate/k/v [S][…] f16 -> out [S][6144] f16.
+    static func runPrefill(qgate: Data, k: Data, v: Data, S: Int, kernel: String = "qwg_attn_prefill_nax_x64") throws -> [UInt16] {
         let outLen = S * 6144 * 2                    // o-proj input width 6144 f16
         let out = hal.device.makeBuffer(length: outLen, options: .storageModeShared)!
         var sU = UInt32(S)
@@ -113,46 +105,7 @@ final class QWAttnPrefillTests: XCTestCase {
     ]
 
     func testPrefillParity() throws {
-        for c in Self.cases {
-            let qg = try Self.load("attn_qgate_S\(c.S)\(c.tag).bin")
-            let k = try Self.load("attn_k_S\(c.S)\(c.tag).bin")
-            let v = try Self.load("attn_v_S\(c.S)\(c.tag).bin")
-            let refData = try Self.load("attn_o_S\(c.S)\(c.tag).bin")
-            let refBits = [UInt16](unsafeBytes: refData)
-            let ref = Self.readF(refBits)
-            let got = Self.readF(try Self.runPrefill(qgate: qg, k: k, v: v, S: c.S))
-
-            XCTAssertEqual(got.filter { !$0.isFinite }.count, 0, "S=\(c.S)\(c.tag): non-finite output")
-            let v2 = Self.parityViolations(got, ref)
-            XCTAssertEqual(v2.violations, 0,
-                "S=\(c.S)\(c.tag): parity (worst \(v2.worstAbs) @\(v2.worstIdx))")
-        }
-    }
-
-    /// The NAX tensor-ops arm (qwg_attn_prefill_nax) must hold the SAME
-    /// C06 parity vs the CPU goldens as v5.1 — the swap ships only when this
-    /// is 0 violations. (S≤512 fixtures; the engine's maxChunk is 4096 and
-    func testPrefillParityNax() throws {
         try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "NAX prefill requires Metal 4 tensor hardware")
-        for c in Self.cases {
-            let qg = try Self.load("attn_qgate_S\(c.S)\(c.tag).bin")
-            let k = try Self.load("attn_k_S\(c.S)\(c.tag).bin")
-            let v = try Self.load("attn_v_S\(c.S)\(c.tag).bin")
-            let ref = Self.readF([UInt16](unsafeBytes: try Self.load("attn_o_S\(c.S)\(c.tag).bin")))
-            let got = Self.readF(try Self.runPrefill(qgate: qg, k: k, v: v, S: c.S,
-                                                     kernel: "qwg_attn_prefill_nax"))
-            XCTAssertEqual(got.filter { !$0.isFinite }.count, 0, "NAX S=\(c.S)\(c.tag): non-finite")
-            let p = Self.parityViolations(got, ref)
-            XCTAssertEqual(p.violations, 0, "NAX S=\(c.S)\(c.tag): parity (worst \(p.worstAbs) @\(p.worstIdx))")
-        }
-    }
-
-    func testPrefillParityNaxX64() throws {
-        do {
-            _ = try Self.hal.pipeline("qwg_attn_prefill_nax_x64")
-        } catch {
-            throw XCTSkip("nax_x64 kernel entrypoint not landed yet")
-        }
         for c in Self.cases {
             let qg = try Self.load("attn_qgate_S\(c.S)\(c.tag).bin")
             let k = try Self.load("attn_k_S\(c.S)\(c.tag).bin")
@@ -167,6 +120,7 @@ final class QWAttnPrefillTests: XCTestCase {
     }
 
     func testCausalLaw() throws {
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "NAX prefill requires Metal 4 tensor hardware")
         // THE causal property, tested directly: future keys must not affect
         // past outputs. Corrupt k̂/v̂ rows 16..31 (scale ×1000 — nothing
         // subtle) and require the S=32 output rows 0..15 to be BIT-IDENTICAL

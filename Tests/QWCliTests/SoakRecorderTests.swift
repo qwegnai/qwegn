@@ -9,7 +9,6 @@
 import Foundation
 import Testing
 @testable import QWCli
-@testable import m1
 
 /// A throwaway directory for the artifacts a test writes.
 private func scratchDir() throws -> URL {
@@ -35,16 +34,16 @@ private final class HarnessAnchor: NSObject {}
 /// blocks, and only a process that does nothing else can attribute it.
 private func harnessWindows(steps: Int = 1_000, window: Int = 250) throws -> [QWCli.SoakSample] {
     let built = Bundle(for: HarnessAnchor.self).bundleURL.deletingLastPathComponent()
-    let binary = built.appendingPathComponent("m1")
+    let binary = built.appendingPathComponent("qwg")
     guard FileManager.default.isExecutableFile(atPath: binary.path) else {
-        throw HarnessError("the m1 harness was not built next to the test bundle (\(binary.path))")
+        throw HarnessError("the qwg binary was not built next to the test bundle (\(binary.path))")
     }
     let dir = try scratchDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let export = dir.appendingPathComponent("m1_export.jsonl")
     let process = Process()
     process.executableURL = binary
-    process.arguments = ["--harness", "--steps", "\(steps)", "--window", "\(window)",
+    process.arguments = ["bench", "m1", "--record", "--harness", "--steps", "\(steps)", "--window", "\(window)",
                          "--rows", "128", "--export", export.path]
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
@@ -117,10 +116,10 @@ func seededRegressionFails() throws {
 func recorderRoundTrip() throws {
     let dir = try scratchDir()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let url = SoakRecorder.exportURL(in: dir)
+    let url = QWCli.SoakRecorder.exportURL(in: dir)
     #expect(url.lastPathComponent.hasPrefix("m1_export_"))
-    var recorder = SoakRecorder(url: url)
-    let samples = LocalSoak.run(.init(steps: 500, window: 250, rows: 64))
+    var recorder = QWCli.SoakRecorder(url: url)
+    let samples = QWCli.LocalSoak.run(.init(steps: 500, window: 250, rows: 64))
     try recorder.record(samples)
     #expect(recorder.written == samples.count)
     let loaded = try QWCli.SoakSample.load(url)

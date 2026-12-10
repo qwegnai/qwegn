@@ -507,9 +507,8 @@ public enum FNGPULayerPasses {
     /// caches are absolute-indexed by `pos`; the new K/V goes at `pos`, QSA + sparse attention read `pos0`.
     /// Every scratch buffer is sliced to this row; output is the o_proj row f32 [hidden].
     static func attentionDecode(_ enc: any MTLComputeCommandEncoder, ctx: FNGPUContext, a: FNGPUAttnMixer,
-                                c: FNGPUAttnDecodeState, mixed: QWTensorValue, pos: Int, out: QWTensorValue,
+                                c: FNGPUAttnDecodeState, pos: Int, out: QWTensorValue,
                                 row: Int = 0) throws {
-        _ = mixed
         let hal = ctx.hal
         let NH = a.heads, NKV = a.kvHeads, D = a.headDim, ROT = a.rotaryDim, ID = a.indexHeadDim
         let NI = a.indexHeads, BK = a.blockTopK, BN = a.bankRows, H = c.hidden
@@ -589,7 +588,7 @@ public enum FNGPULayerPasses {
         let needFirst = (pos + 1) / a.compress > a.blockTopK, needLast = (pos + T) / a.compress > a.blockTopK
         if T == 1 || (needFirst != needLast) {
             for t in 0..<T {
-                try attentionDecode(enc, ctx: ctx, a: a, c: c, mixed: out, pos: pos + t, out: out, row: t)
+                try attentionDecode(enc, ctx: ctx, a: a, c: c, pos: pos + t, out: out, row: t)
             }
             return
         }

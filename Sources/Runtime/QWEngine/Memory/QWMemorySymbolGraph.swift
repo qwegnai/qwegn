@@ -323,7 +323,6 @@ public struct QWMemorySymbolGraph: Codable, Sendable, Equatable {
     }
 
     private static func extractDeclarations(from content: String, relativePath: String) -> [DeclarationSlice] {
-        _ = relativePath
         let lines = content.components(separatedBy: .newlines)
         guard !lines.isEmpty else { return [] }
         var out: [DeclarationSlice] = []

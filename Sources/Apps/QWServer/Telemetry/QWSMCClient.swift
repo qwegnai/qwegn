@@ -63,7 +63,6 @@ public struct QWSMCSnapshot: Sendable, Equatable {
 /// Manages AppleSMC thermal/fan sampling and cooling policy enforcement.
 public final class QWFanController: @unchecked Sendable {
     public static let shared = QWFanController()
-    public static let helperSocketPath = QWSMCHelperConstants.socketPath
 
     private static let gpuTempKeys = ["Tg08", "Tg0C", "Tg0O", "Tg0R", "Tg0U", "Tg0X", "Tg04", "Tg0D", "Tg0P"]
     private static let cpuTempKeys = ["Tp00", "Tp04", "Tp08", "Tp0C", "Tp0G", "Tp0K"]

@@ -57,7 +57,8 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
         topK: Int = 8,
         supervisedFlatPositions: [Int]? = nil,
         pleRows: (any FNNgramRows)? = nil,
-        budgetOverride: ((QWLayerStreamBudgetPlan) -> QWLayerStreamBudgetPlan)? = nil
+        osReserveGiB: Double? = nil,
+        forceTierB: Bool = false
     ) throws -> CapturedRun {
         let geometry = QWModelGeometry(descriptor: descriptor)
         let gdnSig = geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
@@ -77,7 +78,8 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
         let cfg = QWLayerStreamTapConfig(
             sequences: sequences, targetLayerIds: targetLayers, layerTapDirLayers: dirLayers,
             topK: topK, supervisedFlatPositions: supervisedFlatPositions,
-            maxChunkRows: 64, scratchDirectory: rootDir, pleRows: pleRows)
+            maxChunkRows: 64, scratchDirectory: rootDir, osReserveGiB: osReserveGiB,
+            forceTierB: forceTierB, pleRows: pleRows)
         let cbs = QWLayerStreamTapCallbacks(
             onTargetTapSlice: { slot, tokStart, tokCount, ptr in
                 var arr = tapsBySlot[slot]!
@@ -90,7 +92,7 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
             onTopKChunk: { _, _, idx, lp in topKIdx.append(contentsOf: idx); topKLPBits.append(contentsOf: lp) }
         )
         let summary = try QWLayerStreamTapRunner.run(
-            source: source, hal: hal, config: cfg, callbacks: cbs, budgetOverride: budgetOverride)
+            source: source, hal: hal, config: cfg, callbacks: cbs)
         return CapturedRun(
             summary: summary, tapsBySlot: tapsBySlot, dirBytesByLayer: dirBytesByLayer,
             topKIdx: topKIdx, topKLPBits: topKLPBits)
@@ -146,23 +148,9 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
         let targets = [0, 1, 2], dirLayers = [0, 1], k = 8
 
         let cpu = QWLayerStreamFixture.runCPUReference(model: ref, sequences: seqs, targetLayers: targets, topK: k)
-        let runA2 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: true, useAsyncPrefetch: true,
-                usePinnedLoopArena: b.usePinnedLoopArena, tapStagingMemoryThresholdBytes: b.tapStagingMemoryThresholdBytes,
-                pingPongLayout: b.pingPongLayout)
-        }
-        let runB1 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: false, useAsyncPrefetch: false,
-                usePinnedLoopArena: false, tapStagingMemoryThresholdBytes: 0, pingPongLayout: b.pingPongLayout)
-        }
-        let runA1 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: true, useAsyncPrefetch: false,
-                usePinnedLoopArena: false, tapStagingMemoryThresholdBytes: b.tapStagingMemoryThresholdBytes,
-                pingPongLayout: b.pingPongLayout)
-        }
+        let runA2 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k)
+        let runB1 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k, osReserveGiB: 100_000, forceTierB: true)
+        let runA1 = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: targets, dirLayers: dirLayers, topK: k, osReserveGiB: 100_000)
 
         XCTAssertEqual(runA2.summary.activationTier, .tierA_UMA)
         XCTAssertEqual(runB1.summary.activationTier, .tierB_Disk)
@@ -218,11 +206,7 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
         let desc = try buildSyntheticMHCHCAMXFP4Checkpoint(at: dir)
         let seqs = [[1, 2, 3, 4, 5]]
         let runA = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 1], dirLayers: [0], topK: 4)
-        let runB = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 1], dirLayers: [0], topK: 4) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: false, useAsyncPrefetch: false,
-                usePinnedLoopArena: false, tapStagingMemoryThresholdBytes: 0, pingPongLayout: b.pingPongLayout)
-        }
+        let runB = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 1], dirLayers: [0], topK: 4, osReserveGiB: 100_000, forceTierB: true)
         XCTAssertEqual(runA.digestHex(), runB.digestHex(), "mHC+HCA+MXFP4 Tier A must match Tier B SHA-256")
         XCTAssertEqual(runA.dirBytesByLayer[0]?.count, 5 * 4 * desc.hidden * 2, "4-stream layer-tap-dir must store 4*H BF16")
         XCTAssertEqual(runA.tapsBySlot[0]?.count, 5 * desc.hidden, "mean-pooled tap must store H BF16")
@@ -267,23 +251,9 @@ final class QWLayerStreamTapRunnerParityTests: XCTestCase {
         let numV = desc.executionPlan.count
         XCTAssertEqual(numV, 10)
 
-        let pinned = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: true, useAsyncPrefetch: true,
-                usePinnedLoopArena: true, tapStagingMemoryThresholdBytes: b.tapStagingMemoryThresholdBytes,
-                pingPongLayout: b.pingPongLayout)
-        }
-        let unpinnedA = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: true, useAsyncPrefetch: false,
-                usePinnedLoopArena: false, tapStagingMemoryThresholdBytes: b.tapStagingMemoryThresholdBytes,
-                pingPongLayout: b.pingPongLayout)
-        }
-        let unpinnedB = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6) { b in
-            QWLayerStreamBudgetPlan(
-                liveBudgetBytes: b.liveBudgetBytes, useTierA: false, useAsyncPrefetch: false,
-                usePinnedLoopArena: false, tapStagingMemoryThresholdBytes: 0, pingPongLayout: b.pingPongLayout)
-        }
+        let pinned = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6)
+        let unpinnedA = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6, osReserveGiB: 100_000)
+        let unpinnedB = try runCaptured(packURL: dir, descriptor: desc, sequences: seqs, targetLayers: [0, 5, numV], dirLayers: [0, 4], topK: 6, osReserveGiB: 100_000, forceTierB: true)
         XCTAssertEqual(pinned.digestHex(), unpinnedA.digestHex(), "Inkling-2 pinned Tier A must match unpinned Tier A SHA-256")
         XCTAssertEqual(unpinnedA.digestHex(), unpinnedB.digestHex(), "Inkling-2 unpinned Tier A must match unpinned Tier B SHA-256")
         XCTAssertTrue(pinned.topKIdx.allSatisfy { $0 >= 0 && $0 < 96 }, "Inkling-2 topK must respect unpaddedVocabSize=96")

@@ -348,6 +348,17 @@ public enum QWTwoTierPrefixCache {
         max(0, fullBytes - max(0, sharedBaseBytes))
     }
 
+    /// Computes a `minStride`-aligned periodic checkpoint stride bounded to at most `maxCheckpoints` per prompt.
+    public static func boundedPeriodicInterval(
+        uncachedTokens: Int,
+        maxCheckpoints: Int = 4,
+        minStride: Int = 4096
+    ) -> Int {
+        guard uncachedTokens > 0, maxCheckpoints > 0, minStride > 0 else { return minStride }
+        let raw = max(minStride, uncachedTokens / maxCheckpoints)
+        return ((raw + minStride - 1) / minStride) * minStride
+    }
+
     /// Computes intermediate prompt prefix checkpoints before visual spans, periodic intervals, and branch forks.
     public static func computeRetainPoints(
         explicitRetainLength: Int?,

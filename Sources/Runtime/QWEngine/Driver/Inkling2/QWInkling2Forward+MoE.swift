@@ -628,13 +628,8 @@ extension QWInkling2Forward {
             return moeEnc
         }
 
-        let isBlockFP: Bool
-        switch lw.experts {
-        case .bf16, .mxfp4: isBlockFP = true
-        case .nvfp4, .mxfp8, .qwp: isBlockFP = false
-        }
         let canGrouped = hal.caps.supportsSimdgroupMMA
-        let useGroupedNax = canGrouped && (isBlockFP || t > 16)
+        let useGroupedNax = canGrouped && (t > 16)
         try QWGemm.encodeMoEBankRoutedCombine(
             &moeEnc, hal: hal,
             x: session.normSlice, xDtype: .bf16, interDtype: .bf16,
@@ -654,7 +649,7 @@ extension QWInkling2Forward {
             gateSoftcap: ink.mlpGateSoftcap, upSoftcap: ink.mlpUpSoftcap,
             supportsGroupedNaxPrefill: canGrouped, concurrentBarriers: false,
             rotateEncoder: (useGroupedNax || t > 1) ? rotateForMoE : nil,
-            minNaxRows: isBlockFP ? 1 : 17
+            minNaxRows: 17
         )
         return moeEnc
     }

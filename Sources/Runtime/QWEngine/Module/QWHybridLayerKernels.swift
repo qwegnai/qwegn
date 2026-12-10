@@ -398,24 +398,44 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
         let qkvCols = w.qkvProj.n
         let attnYSlice = driver.prefixRows(sc.attnY16, rows: 1, cols: qkvCols, dt: .f16)
         try driver.gemvH16T4(enc, n: qkvCols, k: H, x: sc.ln1, gs: sc.gs, wQ4: w.qkvProj, y16: attnYSlice)
+        if let gateProj = w.gateProj {
+            let gateSlice = driver.prefixRows(sc.attnGate16, rows: 1, cols: geometry.qHeads, dt: .f16)
+            try driver.gemvH16T4(enc, n: geometry.qHeads, k: H, x: sc.ln1, gs: sc.gs, wQ4: gateProj, y16: gateSlice)
+        }
         let ropePos = max(0, pos + context.session.roundRecord.mropeDelta)
+        let pkRope = driver.perKindRopeTables[w.layerKind]
         let turnTable = context.session.mropeTurnTableSlice(pos: pos, count: 1, rotaryDims: geometry.rotaryDims)
         // C07 fused per-head norm + partial rope (position [pos]).
-        if let qkvBias = w.qkvBias {
-            try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal,
-                                                  attnY: attnYSlice,
-                                                  qOut: sc.qR, kOut: sc.kR, vOut: sc.v16,
-                                                  wq: w.wq, wk: w.wkTiled,
-                                                  qkvBias: qkvBias,
-                                                  positionStart: ropePos, count: 1,
-                                                  inRowCols: qkvCols,
-                                                  customTable: turnTable)
+        if turnTable == nil, let pk = pkRope, pk.rotaryDims != geometry.rotaryDims {
+            try Self.encodePerKindQKNorm(enc, driver: driver, w: w, qIn: sc.q16, kIn: sc.k16, vIn: sc.v16, rows: 1)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: driver.hal, x: sc.q16, out: sc.qR, table: pk.table,
+                seqLen: 1, numHeads: geometry.qHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: driver.hal, x: sc.k16, out: sc.kR, table: pk.table,
+                seqLen: 1, numHeads: geometry.kvHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
         } else {
-            try driver.ropeApply.encodeQK(enc, hal: driver.hal, q: sc.q16, k: sc.k16,
-                                          wq: w.wq, wk: w.wkTiled,
-                                          qOut: sc.qR, kOut: sc.kR,
-                                          positionStart: ropePos, count: 1,
-                                          customTable: turnTable)
+            let activeTable = turnTable ?? pkRope.map {
+                $0.table.slice(byteOffset: ropePos * $0.rotaryDims * 4, count: $0.rotaryDims, dtype: .f32)
+            }
+            if let qkvBias = w.qkvBias {
+                try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal,
+                                                      attnY: attnYSlice,
+                                                      qOut: sc.qR, kOut: sc.kR, vOut: sc.v16,
+                                                      wq: w.wq, wk: w.wkTiled,
+                                                      qkvBias: qkvBias,
+                                                      positionStart: ropePos, count: 1,
+                                                      inRowCols: qkvCols,
+                                                      customTable: activeTable)
+            } else {
+                try driver.ropeApply.encodeQK(enc, hal: driver.hal, q: sc.q16, k: sc.k16,
+                                              wq: w.wq, wk: w.wkTiled,
+                                              qOut: sc.qR, kOut: sc.kR,
+                                              positionStart: ropePos, count: 1,
+                                              customTable: activeTable)
+            }
         }
         if let mbsa = driver.mbsaOperator, let mbsaW = w.mbsa, pos + 1 <= mbsa.maxContext {
             let idxCols = geometry.mbsaIdxCols
@@ -478,6 +498,13 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                   partials: sc.partials, out: sc.attOut,
                                   C: pos, splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
                                   slidingWindow: layerSW)
+        }
+        if w.gateProj != nil, let gatePSO = driver.headwiseGatePSO {
+            try Self.encodeHeadwiseGate(
+                enc, hal: driver.hal, pso: gatePSO,
+                attOut: sc.attOut,
+                gate: driver.prefixRows(sc.attnGate16, rows: 1, cols: geometry.qHeads, dt: .f16),
+                seqLen: 1, qHeads: geometry.qHeads, headDim: geometry.headDim)
         }
         // o_proj (K = qHeads·headDim = 6144 — the C08 law, NOT 5120)
         try driver.gemvH16T4(enc, n: H, k: geometry.qHeads * geometry.headDim,
@@ -549,23 +576,51 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
             enc = driver.activeEnc ?? enc
         }
         let qkvCols = w.qkvProj.n
-        let attnYSlice = driver.prefixRows(psc.attnY16, rows: T, cols: qkvCols, dt: .f16)
-        try driver.gemmBatchedH16(enc, m: T, n: qkvCols, k: H,
-                       x: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
-                       wQ4: w.qkvProj,
-                       y16: attnYSlice)
+        let ln1Slice = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
+        if let gateProj = w.gateProj {
+            let gateSlice = driver.prefixRows(psc.attnGate16, rows: T, cols: geometry.qHeads, dt: .f16)
+            try driver.gemmBatchedH16(enc, m: T, n: geometry.qHeads, k: H, x: ln1Slice, wQ4: gateProj, y16: gateSlice)
+        }
         let prefillRopePos = max(0, pos + context.session.roundRecord.mropeDelta)
+        let pkRope = driver.perKindRopeTables[w.layerKind]
         let prefillTurnTable = context.session.mropeTurnTableSlice(pos: pos, count: T, rotaryDims: geometry.rotaryDims)
-        try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal,
-                                              attnY: attnYSlice,
-                                              qOut: driver.prefixRows(psc.attQR16, rows: T, cols: qOut, dt: .f16),
-                                              kOut: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                                              vOut: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                                              wq: w.wq, wk: w.wkTiled,
-                                              qkvBias: w.qkvBias,
-                                              positionStart: prefillRopePos, count: T,
-                                              inRowCols: qkvCols,
-                                              customTable: prefillTurnTable)
+        let qOutRows = driver.prefixRows(psc.attQR16, rows: T, cols: qOut, dt: .f16)
+        let kOutRows = driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16)
+        let vOutRows = driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16)
+        if prefillTurnTable == nil, let pk = pkRope, pk.rotaryDims != geometry.rotaryDims {
+            let qTmp = driver.prefixRows(psc.attnY16, rows: T, cols: qOut, dt: .f16)
+            let kOff = ((T * qOut * 2 + 15) & ~15)
+            let kTmp = QWTensorValue(region: psc.attnY16.region, offset: psc.attnY16.offset + kOff,
+                                     shape: QWTensorShape([T * kvC], .f16))
+            try driver.gemmBatchedH16(enc, m: T, n: qOut, k: H, x: ln1Slice, wQ4: w.q, y16: qTmp)
+            try driver.gemmBatchedH16(enc, m: T, n: kvC, k: H, x: ln1Slice, wQ4: w.k, y16: kTmp)
+            try driver.gemmBatchedH16(enc, m: T, n: kvC, k: H, x: ln1Slice, wQ4: w.v, y16: vOutRows)
+            try Self.encodePerKindQKNorm(enc, driver: driver, w: w, qIn: qTmp, kIn: kTmp, vIn: vOutRows, rows: T)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: driver.hal, x: qTmp, out: qOutRows, table: pk.table,
+                seqLen: T, numHeads: geometry.qHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: prefillRopePos, zeroTail: false)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: driver.hal, x: kTmp, out: kOutRows, table: pk.table,
+                seqLen: T, numHeads: geometry.kvHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: prefillRopePos, zeroTail: false)
+        } else {
+            let attnYSlice = driver.prefixRows(psc.attnY16, rows: T, cols: qkvCols, dt: .f16)
+            try driver.gemmBatchedH16(enc, m: T, n: qkvCols, k: H, x: ln1Slice, wQ4: w.qkvProj, y16: attnYSlice)
+            let activeTable = prefillTurnTable ?? pkRope.map {
+                $0.table.slice(byteOffset: prefillRopePos * $0.rotaryDims * 4, count: T * $0.rotaryDims, dtype: .f32)
+            }
+            try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal,
+                                                  attnY: attnYSlice,
+                                                  qOut: qOutRows,
+                                                  kOut: kOutRows,
+                                                  vOut: vOutRows,
+                                                  wq: w.wq, wk: w.wkTiled,
+                                                  qkvBias: w.qkvBias,
+                                                  positionStart: prefillRopePos, count: T,
+                                                  inRowCols: qkvCols,
+                                                  customTable: activeTable)
+        }
         if let mbsa = driver.mbsaOperator, let mbsaW = w.mbsa, pos + T <= mbsa.maxContext {
             let idxCols = geometry.mbsaIdxCols
             if let idxProj = mbsaW.qkvIdxProj {
@@ -666,7 +721,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                                pos: pos, T: T, slidingWindow: layerSW)
         } else if driver.hal.caps.isMetal4TensorCapable && pos == 0 && T < 128
                     && driver.geometry.matchesHead256GQA6Kernel
-                    && driver.geometry.attnOutputGate && layerSW == 0 {
+                    && driver.geometry.hasPackedAttnOutputGate && layerSW == 0 {
             try driver.attnPrefill.encode(enc,
                                           qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
                                           k: driver.prefixRows(psc.attKR16, rows: sp, cols: kvC, dt: .f16),
@@ -688,6 +743,13 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                                kv: views,
                                                out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
                                                pos: pos, T: T, slidingWindow: layerSW)
+        }
+        if w.gateProj != nil, let gatePSO = driver.headwiseGatePSO {
+            try Self.encodeHeadwiseGate(
+                enc, hal: driver.hal, pso: gatePSO,
+                attOut: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
+                gate: driver.prefixRows(psc.attnGate16, rows: T, cols: geometry.qHeads, dt: .f16),
+                seqLen: T, qHeads: geometry.qHeads, headDim: geometry.headDim)
         }
         let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil && w.oBias == nil)
             ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil

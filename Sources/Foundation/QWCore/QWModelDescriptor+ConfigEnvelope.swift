@@ -306,6 +306,9 @@ extension QWModelDescriptor {
             var quantization: QWQuantizationSpec? = nil
             var quantization_config: QWQuantizationSpec? = nil
             var loop_settings: RawLoopSettings? = nil
+            var num_loops: Int? = nil
+            var loop_loss_weights: [Double]? = nil
+            var skip_loop_final_norm: Bool? = nil
             var mhc: MHCValue? = nil
         }
         let text_config: Text?
@@ -327,6 +330,9 @@ extension QWModelDescriptor {
         let original_max_position_embeddings: Int?
         let mrope_section: [Int]?
         let loop_settings: RawLoopSettings?
+        let num_loops: Int?
+        let loop_loss_weights: [Double]?
+        let skip_loop_final_norm: Bool?
         let mhc: MHCValue?
         let max_length: Int?
         let image_text_length: Int?

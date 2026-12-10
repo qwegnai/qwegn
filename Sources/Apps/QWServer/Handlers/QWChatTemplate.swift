@@ -41,7 +41,7 @@ public struct QWChatTemplate: Sendable {
 
     public init(source: String, tokenizerContext: [String: QWJson] = [:]) throws {
         let normalizedSource = Self.normalizePythonJinjaSyntax(source)
-        self.template = try Template(normalizedSource)
+        self.template = try Template(normalizedSource, with: Template.Options(lstripBlocks: true, trimBlocks: true))
         self.tokenizerContext = tokenizerContext
         self.rawSource = source
         self.isInkling2Template = source.contains("<|content_thinking|>") && source.contains("<|message_model|>")
@@ -142,6 +142,10 @@ public struct QWChatTemplate: Sendable {
     /// Normalizes Python Jinja2 syntax (`m.content.0`, `call` variables, and `namespace(items=...)`
     /// attributes shadowed by `swift-jinja` dictionary methods) outside string literals.
     private static func normalizePythonJinjaSyntax(_ source: String) -> String {
+        var source = source
+        if let leadingRange = source.range(of: #"^[ \t\r\n]+(?=\{[{%#]-)"#, options: .regularExpression) {
+            source.removeSubrange(leadingRange)
+        }
         let shadowedNSPairs = Self.detectShadowedNamespaceAttributes(in: source)
         guard let intAttrRegex = try? NSRegularExpression(pattern: #"(\b[A-Za-z_][A-Za-z0-9_]*|\])\.([0-9]+)\b"#),
               let callIdentRegex = try? NSRegularExpression(pattern: #"\bcall\b"#),

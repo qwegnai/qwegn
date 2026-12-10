@@ -29,7 +29,7 @@ final class QWMoEReuseTests: XCTestCase {
             for start in stride(from: 0, to: columns, by: format.group) {
                 let values = (0..<format.group).map { code(row: row, column: start + $0) }
                 if format == .incumbent {
-                    data.append(QWAQProducer.hq4G32Block(codes: values, scale: 1.0 / 16))
+                    data.append(HQ4BlockTestHelper.hq4G32Block(codes: values, scale: 1.0 / 16))
                 } else {
                     data.append(try QWAQBlock.pack(bits: 4, group: format.group,
                                                    values: values, scale: 1.0 / 16, bias: -0.5))

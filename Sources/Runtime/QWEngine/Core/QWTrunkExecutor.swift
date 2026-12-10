@@ -66,40 +66,10 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
     ) throws
 }
 
-extension QWTrunkExecutor {
-    var maxBatchSlots: Int { 1 }
-    var supportsInterleavedSolo: Bool { false }
-
-    func evaluateDecisionLogits(
-        tokens _: [Int],
-        positions _: [Int],
-        candidateTokenIds _: [Int],
-        visualSpans _: [QWVisualSpan]
-    ) throws -> [QWDecisionSlotOutput] {
-        throw QWDecisionError.backendFailed(
-            "decision logit extraction is not supported by this trunk executor"
-        )
-    }
-
-    func runScheduledBatch(
-        initialJobs: [QWBatchScheduledJob],
-        pollPending _: (_ freeSlots: Int) -> [QWBatchScheduledJob],
-        requeueDelayed _: ([QWBatchScheduledJob]) -> Void
-    ) {
-        for job in initialJobs {
-            do {
-                let res = try runGeneration(request: job.request, onToken: job.onToken, onStopToken: nil)
-                job.complete(.success(res))
-            } catch {
-                job.complete(.failure(error))
-            }
-        }
-    }
-}
-
 extension QWHyperStreamRuntime: QWTrunkExecutor {
     var dflashDrafter: QWDFlashDrafter? { dflash }
     var maxBatchSlots: Int { batchMaxSlots }
+    var supportsInterleavedSolo: Bool { false }
     func setRelaxedMinProb(_ value: Double) {
         configuredRelaxedMinProb = value
     }
@@ -107,6 +77,7 @@ extension QWHyperStreamRuntime: QWTrunkExecutor {
 
 extension QWInkling2Runtime: QWTrunkExecutor {
     var dflashDrafter: QWDFlashDrafter? { dflash }
+    var supportsInterleavedSolo: Bool { false }
     func setRelaxedMinProb(_ value: Double) {
         configuredRelaxedMinProb = value
     }

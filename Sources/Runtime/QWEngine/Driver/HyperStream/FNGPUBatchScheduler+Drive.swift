@@ -335,9 +335,6 @@ extension FNGPUBatchScheduler {
                                                      runsHead: end == job.prompt.count)
             if isFirst {
                 onCacheEvaluated?(job.session)
-                if s == 0 {
-                    onSlot0CacheEvaluated?(job.session)
-                }
             }
             chunkStart = end
         }
@@ -398,7 +395,6 @@ extension FNGPUBatchScheduler {
         job.prefillWallAcc += Date().timeIntervalSince(t0)
         if isFirst {
             onCacheEvaluated?(job.session)
-            if s == 0 { onSlot0CacheEvaluated?(job.session) }
         }
         syncSlotFromEngine(s)
         slotStates[s].highWaterPos = engine.highWaterPos

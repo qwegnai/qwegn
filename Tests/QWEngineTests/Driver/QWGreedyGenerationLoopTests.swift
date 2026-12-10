@@ -209,6 +209,7 @@ final class QWGreedyGenerationLoopTests: XCTestCase {
 
     func testAdaptiveOSReserveAndResidencyBudgetScalesFor16To32GiBHosts() {
         let gib = 1 << 30
+        XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 8 * gib), 7 << 29)
         XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 16 * gib), 4 * gib)
         XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 24 * gib), 5 * gib)
         XCTAssertEqual(QWCapacityBudget.defaultOSReserveBytes(physicalBytes: 32 * gib), 6 * gib)

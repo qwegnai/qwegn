@@ -1,6 +1,7 @@
 // QWUpdateDownloader.swift — Streaming .pkg downloader with CryptoKit SHA-256 verification.
 
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Verified installer artifact cached locally after bit-exact SHA-256 verification.
@@ -70,13 +71,27 @@ public struct QWUpdateDownloader: Sendable {
     }
 
     public static func sha256Hex(ofFileAt url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        let fd = Darwin.open(url.path, O_RDONLY)
+        if fd < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = Darwin.close(fd) }
         var hasher = SHA256()
-        while true {
-            let chunk = try handle.read(upToCount: 65_536) ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        try buffer.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            while true {
+                let n = Darwin.read(fd, base, 65_536)
+                if n > 0 {
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: n))
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+            }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }

@@ -36,8 +36,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
              dsparkSlices: [QWInkling2DSpark.KVSlice]? = nil, dsparkLastTap: Data? = nil,
              dflashState: Data? = nil,
              lsaIndexerData: Data? = nil, finalNormRow: Data? = nil,
-             byteCount: Int, tick: UInt64 = 0) {
-            _ = tick
+             byteCount: Int) {
             self.key = key
             self.convData = convData
             self.visitSlices = visitSlices
@@ -69,11 +68,11 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         set { callbackLock.withLock { _onSkipOversize = newValue } }
     }
 
-    init(warmByteLimit: Int = 0, maxEntries: Int = 32) {
+    init(warmByteLimit: Int = 0, maxEntries: Int = 32, maxSlots: Int? = nil) {
         let store = QWSlotPinnedLRUStore<Key, Entry>(
             byteLimit: warmByteLimit,
             entryLimit: maxEntries,
-            maxSlots: max(1, min(16, maxEntries))
+            maxSlots: max(1, min(16, maxSlots ?? maxEntries))
         )
         self.core = store
         store.onEvict = { [weak self] _, storedEntry in
@@ -90,20 +89,34 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         return (st.entries, st.bytes, limit)
     }
 
-    func reconfigure(warmByteLimit: Int, maxEntries: Int) {
-        core.reconfigure(byteLimit: warmByteLimit, entryLimit: maxEntries)
+    func reconfigure(warmByteLimit: Int, maxEntries: Int, maxSlots: Int? = nil) {
+        core.reconfigure(byteLimit: warmByteLimit, entryLimit: maxEntries, maxSlots: maxSlots)
     }
 
     func clear() {
         core.removeAll()
     }
 
-    func matchLongestPrefix(tokens: [Int], salt: String?, limit: Int, allowExact: Bool = false) -> Entry? {
+    private static func satisfiesRequirements(
+        _ entry: Entry, requireLSA: Bool, requireDSpark: Bool, requireDFlash: Bool
+    ) -> Bool {
+        if requireLSA && !entry.key.tokens.isEmpty && entry.lsaIndexerData == nil { return false }
+        if requireDSpark && (entry.dsparkSlices == nil || entry.dsparkLastTap == nil) { return false }
+        if requireDFlash && entry.dflashState == nil { return false }
+        return true
+    }
+
+    func matchLongestPrefix(
+        tokens: [Int], salt: String?, limit: Int, allowExact: Bool = false,
+        requireLSA: Bool = false, requireDSpark: Bool = false, requireDFlash: Bool = false
+    ) -> Entry? {
         guard limit > 0, core.isEnabled else { return nil }
         if allowExact, limit >= tokens.count {
             let exactKey = Key(salt: salt, tokens: tokens)
             if let exactStored = core.value(for: exactKey, touchOnHit: false),
-               exactStored.value.finalNormRow != nil {
+               exactStored.value.finalNormRow != nil,
+               Self.satisfiesRequirements(exactStored.value, requireLSA: requireLSA,
+                                          requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
                 _ = core.value(for: exactKey, touchOnHit: true)
                 return exactStored.value
             }
@@ -111,7 +124,9 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                 let sharedKey = Key(salt: nil, tokens: tokens)
                 if core.isSharedBaseKey(sharedKey),
                    let sharedStored = core.value(for: sharedKey, touchOnHit: false),
-                   sharedStored.value.finalNormRow != nil {
+                   sharedStored.value.finalNormRow != nil,
+                   Self.satisfiesRequirements(sharedStored.value, requireLSA: requireLSA,
+                                              requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
                     _ = core.value(for: sharedKey, touchOnHit: true)
                     return sharedStored.value
                 }
@@ -126,6 +141,8 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         for (k, stored) in snapshot.entries where k.tokens.count <= prefixLimit {
             let matchesSalt = k.salt == salt || (salt != nil && k.salt == nil && snapshot.sharedBaseKeys.contains(k))
             guard matchesSalt else { continue }
+            guard Self.satisfiesRequirements(stored.value, requireLSA: requireLSA,
+                                             requireDSpark: requireDSpark, requireDFlash: requireDFlash) else { continue }
             let n = k.tokens.count
             guard n > bestLen else { continue }
             if tokens[0..<n].elementsEqual(k.tokens) {
@@ -153,12 +170,12 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                         dflash: QWDFlashDrafter? = nil,
                         lsaOperator: QWLSAOperator? = nil,
                         tokens: [Int], salt: String?,
-                        slidingWindow: Int, finalNormRow: Data? = nil, tick: UInt64 = 0) -> Entry {
+                        slidingWindow: Int, finalNormRow: Data? = nil) -> Entry {
         capture(
             slot: session.primarySlotState, kvModeRaw: session.kvModeRaw,
             dspark: dspark, dflash: dflash, lsaOperator: lsaOperator,
             tokens: tokens, salt: salt, slidingWindow: slidingWindow,
-            finalNormRow: finalNormRow, tick: tick
+            finalNormRow: finalNormRow
         )
     }
 
@@ -167,7 +184,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                         dflash: QWDFlashDrafter? = nil,
                         lsaOperator: QWLSAOperator? = nil,
                         tokens: [Int], salt: String?,
-                        slidingWindow: Int, finalNormRow: Data? = nil, tick: UInt64 = 0) -> Entry {
+                        slidingWindow: Int, finalNormRow: Data? = nil) -> Entry {
         let pos = tokens.count
         let slab = slot.convStatesSlab
         let convData = Data(bytes: slab.contents(), count: slab.length)
@@ -227,7 +244,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         return Entry(key: Key(salt: salt, tokens: tokens), convData: convData,
                      visitSlices: slices, dsparkSlices: dsparkSlices, dsparkLastTap: dsparkLastTap,
                      dflashState: dflashState,
-                     lsaIndexerData: lsaData, finalNormRow: finalNormRow, byteCount: bytes, tick: tick)
+                     lsaIndexerData: lsaData, finalNormRow: finalNormRow, byteCount: bytes)
     }
 
     @discardableResult
@@ -338,19 +355,71 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         return (true, dsparkOk, dflashOk)
     }
 
-    func store(entry: Entry) {
+    /// Computes the longest common prefix (`>= 128` tokens) shared with any cached entry
+    /// of the same salt so branching turns checkpoint the fork boundary.
+    func sharedBranchPrefixLength(for tokens: [Int], salt: String?, minPrefix: Int = 128) -> Int? {
+        guard core.isEnabled, tokens.count > minPrefix else { return nil }
+        let snap = core.snapshotOrderedEntries()
+        var best = 0
+        for (k, _) in snap.entries where k.salt == salt {
+            let lim = min(tokens.count, k.tokens.count)
+            guard lim > max(best, minPrefix) else { continue }
+            var common = 0
+            while common < lim && tokens[common] == k.tokens[common] { common += 1 }
+            if common >= minPrefix && common < tokens.count && common < k.tokens.count && common > best {
+                best = common
+            }
+        }
+        return best >= minPrefix ? best : nil
+    }
+
+    private static func isDowngrade(replacing existing: Entry, with incoming: Entry) -> Bool {
+        (existing.lsaIndexerData != nil && incoming.lsaIndexerData == nil)
+            || (existing.dsparkSlices != nil && incoming.dsparkSlices == nil)
+            || (existing.dflashState != nil && incoming.dflashState == nil)
+            || (existing.finalNormRow != nil && incoming.finalNormRow == nil)
+    }
+
+    func store(entry: Entry, isBranchCheckpoint: Bool = false) {
         let limit = core.byteLimit
         guard limit > 0 else { return }
+        if let existing = core.value(for: entry.key, touchOnHit: false)?.value,
+           Self.isDowngrade(replacing: existing, with: entry) {
+            return
+        }
         if entry.byteCount > limit {
             onSkipOversize?(entry.key.tokens.count, entry.byteCount, limit)
             return
         }
-        let stored = core.store(
-            key: entry.key,
-            value: entry,
-            charge: entry.byteCount,
-            tokenCount: entry.key.tokens.count
-        )
+        let stored: Bool
+        if isBranchCheckpoint || entry.finalNormRow == nil {
+            stored = core.store(
+                key: entry.key,
+                value: entry,
+                charge: entry.byteCount,
+                tokenCount: entry.key.tokens.count,
+                isBranchCheckpoint: true
+            )
+        } else {
+            let hist64 = entry.key.tokens.map(Int64.init)
+            let rootN = min(core.rootPrefixTokenCount, hist64.count)
+            let rHash = QWPrefixHash.fnv1a64(tokens: hist64.prefix(rootN), modeTag: entry.key.salt ?? "", hasMTP: false)
+            stored = QWTwoTierPrefixCache.storeWithSlotPinning(
+                in: core,
+                key: entry.key,
+                value: entry,
+                charge: entry.byteCount,
+                tokenCount: entry.key.tokens.count,
+                allowsSuffix: true,
+                rootHash: rHash,
+                history: hist64,
+                isSharedBase: false
+            ) { candKey, candCount in
+                candKey.salt == entry.key.salt
+                    && candCount <= entry.key.tokens.count
+                    && entry.key.tokens.prefix(candCount).elementsEqual(candKey.tokens.prefix(candCount))
+            }
+        }
         if stored {
             let st = core.state
             onRetain?(entry.key.tokens.count, entry.byteCount, st.bytes, limit)

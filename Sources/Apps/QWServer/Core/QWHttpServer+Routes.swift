@@ -90,6 +90,7 @@ extension QWHttpServer {
             sources: config.sourceSummary.mapValues { QWKnobSource.normalise($0).rawValue },
             capabilities: engineState.capabilities.map(\.rawValue).sorted(),
             mountedMemoryPack: self.actor.getMountedMemoryPackInfo(),
+            activeConnections: self.activeConnectionCount,
             endpoints: [
                 "chat": "POST /v1/chat/completions",
                 "responses": "POST /v1/responses",
@@ -608,6 +609,7 @@ extension QWHttpServer {
             }
             try newSettings.validateBeforeLaunch()
             try QWSettingsManager.shared.saveSettings(newSettings, to: settingsFileURL)
+            invalidateReplyModelCache()
             actor.configureSettingsWorkspaceRoots(newSettings.allowedWorkspaceRoots)
             QWFanController.shared.setPolicy(QWCoolingPolicy(rawValue: newSettings.coolingPolicy) ?? .auto)
             let updatedSchedule = QWUpdateCheckSchedule.resolve(newSettings.updateCheckSchedule)

@@ -362,4 +362,217 @@ final class QWMoEGroupBuildBucketsParityTests: XCTestCase {
         XCTAssertEqual(arena.read(outFus, as: UInt16.self, count: t * h), sepU16)
         XCTAssertEqual(arena.read(outCombined, as: UInt16.self, count: t * h), sepU16)
     }
+
+    func testCompactMXFP4AndBF16ParityAcrossT1AndT4() throws {
+        let e = 8, k = 2, h = 64, inter = 64
+        func mkSlice<T>(_ vals: [T]) throws -> (any MTLBuffer, QWFPBufferSlice) {
+            try GEMMTestFixtures.sharedSlice(Self.hal, values: vals)
+        }
+        func makeMXFP4(rows: Int, dim: Int, seed: UInt64) throws -> QWGemmFP.MXFP4Bank {
+            var rng = seed
+            let groups = dim / 32
+            let scPool: [UInt8] = [0x7C, 0x7D, 0x7E, 0x7F, 0x80]
+            var w = [UInt32](repeating: 0, count: e * rows * groups * 4)
+            var sc = [UInt8](repeating: 0, count: e * rows * groups)
+            for idx in 0..<(e * rows * groups) {
+                rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                sc[idx] = scPool[Int((rng >> 56) % UInt64(scPool.count))]
+                for q in 0..<4 {
+                    var word: UInt32 = 0
+                    for nibIdx in 0..<8 {
+                        rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                        word |= UInt32((rng >> 60) & 0xF) << (nibIdx * 4)
+                    }
+                    w[idx * 4 + q] = word
+                }
+            }
+            let (_, wb) = try mkSlice(w)
+            let (_, sb) = try mkSlice(sc)
+            return QWGemmFP.MXFP4Bank(weights: wb, scales: sb, experts: e, rowsPerExpert: rows, k: dim)
+        }
+        func makeBF16(rows: Int, dim: Int, seed: UInt64) throws -> QWGemmFP.BF16MoEBank {
+            var rng = seed
+            var w = [UInt16](repeating: 0, count: e * rows * dim)
+            for i in 0..<w.count {
+                rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                w[i] = GEMMTestFixtures.bf16Bits(Float(Int((rng >> 58) & 0xF) - 7) * 0.125)
+            }
+            let (_, wb) = try mkSlice(w)
+            return QWGemmFP.BF16MoEBank(weights: wb, experts: e, rowsPerExpert: rows, k: dim)
+        }
+
+        func makeSplitConcatMXFP4(g: (QWGemmFP.MXFP4Bank, [UInt32], [UInt8]), u: (QWGemmFP.MXFP4Bank, [UInt32], [UInt8])) throws -> QWGemmFP.MXFP4Bank {
+            let rowW = inter * (h / 32) * 4, rowS = inter * (h / 32)
+            var cw: [UInt32] = [], csc: [UInt8] = []
+            for expIdx in 0..<e {
+                cw.append(contentsOf: g.1[(expIdx * rowW)..<((expIdx + 1) * rowW)])
+                cw.append(contentsOf: u.1[(expIdx * rowW)..<((expIdx + 1) * rowW)])
+                csc.append(contentsOf: g.2[(expIdx * rowS)..<((expIdx + 1) * rowS)])
+                csc.append(contentsOf: u.2[(expIdx * rowS)..<((expIdx + 1) * rowS)])
+            }
+            let (_, wb) = try mkSlice(cw); let (_, sb) = try mkSlice(csc)
+            return QWGemmFP.MXFP4Bank(weights: wb, scales: sb, experts: e, rowsPerExpert: 2 * inter, k: h)
+        }
+        func makeBF16Raw(rows: Int, dim: Int, seed: UInt64) throws -> (QWGemmFP.BF16MoEBank, [UInt16]) {
+            var rng = seed
+            var w = [UInt16](repeating: 0, count: e * rows * dim)
+            for i in 0..<w.count {
+                rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                w[i] = GEMMTestFixtures.bf16Bits(Float(Int((rng >> 58) & 0xF) - 7) * 0.125)
+            }
+            let (_, wb) = try mkSlice(w)
+            return (QWGemmFP.BF16MoEBank(weights: wb, experts: e, rowsPerExpert: rows, k: dim), w)
+        }
+        func makeMXFP4Raw(rows: Int, dim: Int, seed: UInt64) throws -> (QWGemmFP.MXFP4Bank, [UInt32], [UInt8]) {
+            var rng = seed
+            let groups = dim / 32
+            let scPool: [UInt8] = [0x7C, 0x7D, 0x7E, 0x7F, 0x80]
+            var w = [UInt32](repeating: 0, count: e * rows * groups * 4)
+            var sc = [UInt8](repeating: 0, count: e * rows * groups)
+            for idx in 0..<(e * rows * groups) {
+                rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                sc[idx] = scPool[Int((rng >> 56) % UInt64(scPool.count))]
+                for q in 0..<4 {
+                    var word: UInt32 = 0
+                    for nibIdx in 0..<8 {
+                        rng = rng &* 6_364_136_223_846_793_005 &+ 1
+                        word |= UInt32((rng >> 60) & 0xF) << (nibIdx * 4)
+                    }
+                    w[idx * 4 + q] = word
+                }
+            }
+            let (_, wb) = try mkSlice(w); let (_, sb) = try mkSlice(sc)
+            return (QWGemmFP.MXFP4Bank(weights: wb, scales: sb, experts: e, rowsPerExpert: rows, k: dim), w, sc)
+        }
+        func makeSplitConcatBF16(g: (QWGemmFP.BF16MoEBank, [UInt16]), u: (QWGemmFP.BF16MoEBank, [UInt16])) throws -> QWGemmFP.BF16MoEBank {
+            let rowElems = inter * h
+            var cw: [UInt16] = []
+            for expIdx in 0..<e {
+                cw.append(contentsOf: g.1[(expIdx * rowElems)..<((expIdx + 1) * rowElems)])
+                cw.append(contentsOf: u.1[(expIdx * rowElems)..<((expIdx + 1) * rowElems)])
+            }
+            let (_, wb) = try mkSlice(cw)
+            return QWGemmFP.BF16MoEBank(weights: wb, experts: e, rowsPerExpert: 2 * inter, k: h)
+        }
+
+        let mxG = try makeMXFP4Raw(rows: inter, dim: h, seed: 0x1002)
+        let mxU = try makeMXFP4Raw(rows: inter, dim: h, seed: 0x1003)
+        let mxSplitGU = try makeSplitConcatMXFP4(g: mxG, u: mxU)
+        let mxDn = try makeMXFP4(rows: h, dim: inter, seed: 0x1004)
+        let bfG = try makeBF16Raw(rows: inter, dim: h, seed: 0x2002)
+        let bfU = try makeBF16Raw(rows: inter, dim: h, seed: 0x2003)
+        let bfSplitGU = try makeSplitConcatBF16(g: bfG, u: bfU)
+        let bfDn = try makeBF16(rows: h, dim: inter, seed: 0x2004)
+
+        let variants: [(String, QWMoEExpertBank, QWMoEExpertBank?, QWMoEExpertBank, QWMoEExpertBank?, Float, QWSwiGLUClampSpec?)] = [
+            ("mxfp4_concat_clamp", .mxfp4(mxSplitGU), nil, .mxfp4(mxDn), nil, 0, QWSwiGLUClampSpec(limit: 7.0)),
+            ("mxfp4_split_cap", .mxfp4(mxG.0), .mxfp4(mxU.0), .mxfp4(mxDn), .mxfp4(mxSplitGU), 8.0, nil),
+            ("bf16_concat_clamp", .bf16(bfSplitGU), nil, .bf16(bfDn), nil, 0, QWSwiGLUClampSpec(limit: 7.0, postSilu: true)),
+            ("bf16_split_cap", .bf16(bfG.0), .bf16(bfU.0), .bf16(bfDn), .bf16(bfSplitGU), 8.0, nil),
+        ]
+
+        let maxT = 4, maxPairs = maxT * k
+        let arena = try QWArena(hal: Self.hal, weights: 4096, activations: 8 << 20, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+        let xT = try act.allocate(QWTensorShape([maxT, h], .bf16))
+        let idsT = try act.allocate(QWTensorShape([maxPairs], .i32))
+        let wtsT = try act.allocate(QWTensorShape([maxPairs], .f32))
+        let expOff = try act.allocate(QWTensorShape([e + 1], .i32))
+        let actExp = try act.allocate(QWTensorShape([e], .i32))
+        let actInd = try act.allocate(QWTensorShape([QWGemmFP.MoEActiveBucketPlan.indirectBufferBytes / 4], .i32))
+        let sPair = try act.allocate(QWTensorShape([maxPairs], .i32))
+        let sTok = try act.allocate(QWTensorShape([maxPairs], .i32))
+        let invP = try act.allocate(QWTensorShape([maxPairs], .i32))
+        let tilePlan = QWGemm.MoETilePlan(experts: e, pairs: maxPairs, gateUpRows: 2 * inter, downRows: h)
+        let tileE = try act.allocate(QWTensorShape([max(1, tilePlan.maxTiles)], .i32))
+        let tileR = try act.allocate(QWTensorShape([max(1, tilePlan.maxTiles)], .i32))
+        let tileCnt = try act.allocate(QWTensorShape([tilePlan.scratchInts], .i32))
+        let guBuf = try act.allocate(QWTensorShape([maxPairs, 2 * inter], .bf16))
+        let actBuf = try act.allocate(QWTensorShape([maxPairs, inter], .bf16))
+        let dnAcc = try act.allocate(QWTensorShape([maxPairs, h], .bf16))
+        let outCompact = try act.allocate(QWTensorShape([maxT, h], .f32))
+        let outRef = try act.allocate(QWTensorShape([maxT, h], .f32))
+
+        arena.write(xT, from: (0..<(maxT * h)).map { GEMMTestFixtures.bf16Bits(Float(($0 % 13) - 6) * 0.125) })
+        arena.write(idsT, from: [Int32](arrayLiteral: 1, 3, 1, 5, 2, 3, 1, 7))
+        arena.write(wtsT, from: (0..<maxPairs).map { ($0 % 2 == 0) ? Float(0.6) : Float(0.4) })
+
+        for (label, gB, uB, dB, splitConcatRefBank, cap, clamp) in variants {
+            var wantT4: [Float]? = nil
+            if uB == nil && Self.hal.caps.supportsSimdgroupMMA {
+                guard let (cbR, initR) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+                var encR = initR
+                let rotR: (inout any MTLComputeCommandEncoder) throws -> Void = { cur in
+                    try Self.hal.rotateEncoder(cbR, &cur)
+                }
+                try QWGemm.encodeMoEBankRoutedCombine(
+                    &encR, hal: Self.hal, x: QWFPBufferSlice(xT), xDtype: .bf16, interDtype: .bf16,
+                    gateUp: gB, up: nil, down: dB, idx: idsT, wts: wtsT,
+                    shared: nil, sharedDtype: .bf16, gate: nil, out: QWFPBufferSlice(outRef), outDtype: .f32,
+                    expOff: expOff, sortedPair: sPair, sortedTok: sTok, invPerm: invP,
+                    tileE: tileE, tileR: tileR, tileCount: tileCnt,
+                    activeExperts: actExp, activeIndirect: actInd,
+                    guBuf: guBuf, actBuf: actBuf, dnAccBuf: dnAcc,
+                    hidden: h, experts: e, topK: k, intermediate: inter, rows: 4,
+                    gateSoftcap: cap, upSoftcap: cap, swigluClamp: clamp,
+                    supportsGroupedNaxPrefill: true, concurrentBarriers: true, rotateEncoder: rotR, minNaxRows: 1)
+                Self.hal.end(cbR, encR)
+                cbR.waitUntilCompleted()
+                XCTAssertNil(cbR.error)
+                wantT4 = arena.read(outRef, as: Float.self, count: 4 * h)
+            }
+            for t in [1, 4] {
+                guard let (cb, initEnc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+                var enc = initEnc
+                var rotCompact = 0
+                let rotC: (inout any MTLComputeCommandEncoder) throws -> Void = { cur in
+                    rotCompact += 1; try Self.hal.rotateEncoder(cb, &cur)
+                }
+                try QWGemm.encodeMoEBankRoutedCombine(
+                    &enc, hal: Self.hal, x: QWFPBufferSlice(xT), xDtype: .bf16, interDtype: .bf16,
+                    gateUp: gB, up: uB, down: dB, idx: idsT, wts: wtsT,
+                    shared: nil, sharedDtype: .bf16, gate: nil, out: QWFPBufferSlice(outCompact), outDtype: .f32,
+                    expOff: expOff, sortedPair: sPair, sortedTok: sTok, invPerm: invP,
+                    tileE: tileE, tileR: tileR, tileCount: tileCnt,
+                    activeExperts: actExp, activeIndirect: actInd,
+                    guBuf: guBuf, actBuf: actBuf, dnAccBuf: dnAcc,
+                    hidden: h, experts: e, topK: k, intermediate: inter, rows: t,
+                    gateSoftcap: cap, upSoftcap: cap, swigluClamp: clamp,
+                    supportsGroupedNaxPrefill: true, concurrentBarriers: true, rotateEncoder: rotC, minNaxRows: 9)
+                Self.hal.end(cb, enc)
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                XCTAssertEqual(rotCompact, 0, "\(label) T=\(t) must run compact path with 0 rotations")
+
+                let got = arena.read(outCompact, as: Float.self, count: t * h)
+                XCTAssertTrue(got.allSatisfy(\.isFinite))
+                if let concatRef = splitConcatRefBank {
+                    guard let (cbC, initC) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+                    var encC = initC
+                    try QWGemm.encodeMoEBankRoutedCombine(
+                        &encC, hal: Self.hal, x: QWFPBufferSlice(xT), xDtype: .bf16, interDtype: .bf16,
+                        gateUp: concatRef, up: nil, down: dB, idx: idsT, wts: wtsT,
+                        shared: nil, sharedDtype: .bf16, gate: nil, out: QWFPBufferSlice(outRef), outDtype: .f32,
+                        expOff: expOff, sortedPair: sPair, sortedTok: sTok, invPerm: invP,
+                        tileE: nil, tileR: nil, tileCount: nil,
+                        activeExperts: actExp, activeIndirect: actInd,
+                        guBuf: guBuf, actBuf: actBuf, dnAccBuf: dnAcc,
+                        hidden: h, experts: e, topK: k, intermediate: inter, rows: t,
+                        gateSoftcap: cap, upSoftcap: cap, swigluClamp: clamp,
+                        supportsGroupedNaxPrefill: false, concurrentBarriers: true, rotateEncoder: nil, minNaxRows: 9)
+                    Self.hal.end(cbC, encC)
+                    cbC.waitUntilCompleted()
+                    XCTAssertNil(cbC.error)
+                    let want = arena.read(outRef, as: Float.self, count: t * h)
+                    for idx in 0..<(t * h) {
+                        XCTAssertEqual(got[idx], want[idx], accuracy: 1e-5, "\(label) split-vs-concat T=\(t) idx=\(idx)")
+                    }
+                } else if let want = wantT4 {
+                    for idx in 0..<(t * h) {
+                        XCTAssertEqual(got[idx], want[idx], accuracy: max(0.05, abs(want[idx]) * 3e-2), "\(label) T=\(t) idx=\(idx)")
+                    }
+                }
+            }
+        }
+    }
 }

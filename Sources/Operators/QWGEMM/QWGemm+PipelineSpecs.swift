@@ -149,11 +149,19 @@ extension QWGemm {
         for name in [
             "qwg_moe_compact_mxfp8_down", "qwg_moe_compact_mxfp8_down_t1",
             "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
+            "qwg_moe_compact_mxfp4_down", "qwg_moe_compact_mxfp4_down_t1",
+            "qwg_moe_compact_bf16_down", "qwg_moe_compact_bf16_down_t1",
             "qwg_moe_compact_nvfp4_down", "qwg_moe_compact_nvfp4_down_t1",
             "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
             "qwg_hf_cast_f32_to_bf16", "qwg_hf_cast_f16_to_bf16",
         ] {
             specs.append(QWHalPipelineSpec(name: name))
+        }
+        for name in [
+            "qwg_moe_compact_mxfp4_gate_up_swiglu", "qwg_moe_compact_mxfp4_gate_up_swiglu_t1",
+            "qwg_moe_compact_bf16_gate_up_swiglu", "qwg_moe_compact_bf16_gate_up_swiglu_t1",
+        ] {
+            appendSpec(into: &specs, name, useNAX: useNAX, clamps: swigluClamps)
         }
         if halCaps.supportsSimdgroupMMA {
             let plainNames = useNAX
@@ -246,7 +254,7 @@ extension QWGemm {
                 "qwg_moe_down_reduce_combine_bf16", "qwg_moe_down_reduce_combine_f32",
                 "qwg_moe_down_reduce_combine_f32_nofma", "qwg_moe_gather_x",
                 "qwg_moe_group_build_buckets_f32", "qwg_moe_group_pairs_f32",
-                "qwg_moe_route", "qwg_moe_span_ids", "qwg_router_gemm",
+                "qwg_moe_route", "qwg_moe_span_ids", "qwg_router_gemm", "qwg_router_gemv",
             ] {
                 appendSpec(into: &specs, name, useNAX: useNAX)
             }

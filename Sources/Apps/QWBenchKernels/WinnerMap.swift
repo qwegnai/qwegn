@@ -9,6 +9,12 @@ import Foundation
 import QWCore
 
 enum WinnerMap {
+    static let knownOps = [
+        "gemv",
+        "gdn_inproj_decode", "mlp_swiglu", "attn_qkv", "lm_head",
+        "moe_gateup_decode", "moe_gateup_prefill",
+    ]
+
     /// The shape a measurement belongs to.
     private struct ShapeKey: Hashable {
         let nBucket: Int

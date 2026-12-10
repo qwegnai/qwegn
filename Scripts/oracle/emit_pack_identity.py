@@ -278,6 +278,7 @@ MODEL_ID = {
     "modernbert": "modernbert",
     "deberta_v2": "deberta_v2",
     "gigachat4": "gigachat4",
+    "nanbeige": "nanbeige",
 }
 
 def main() -> int:

@@ -106,4 +106,45 @@ final class QWTokenizerOffsetsTests: XCTestCase {
         XCTAssertNotNil(tok.singleTokenId(forText: "hello"))
         XCTAssertNil(tok.singleTokenId(forText: "hello world"))
     }
+
+    func testLongWordMinHeapMergeMatchesRepeatedEncodeAndASCIISpanFastPath() throws {
+        let extraMerges: [[String]] = [
+            ["a", "a"], ["aa", "aa"], ["aaaa", "aaaa"],
+            ["h", "e"], ["he", "l"], ["hel", "l"], ["hell", "o"],
+            ["b", "c"], ["bc", "d"], ["a", "bcd"],
+        ]
+        let tok = try makeByteLevelTokenizer(
+            addedTokens: [["id": 5000, "content": "<|sys|>", "special": true, "normalized": false]],
+            extraMerges: extraMerges
+        )
+        // > 32 bytes word triggering min-heap rank-batched BPE merge path
+        let repeatedA = String(repeating: "a", count: 77)
+        let mixedIdent = String(repeating: "abcd", count: 14) + "hello"
+        for text in [repeatedA, mixedIdent, "hello world \(repeatedA) \(mixedIdent)"] {
+            let first = try tok.encode(text, addSpecialTokens: false)
+            let second = try tok.encode(text, addSpecialTokens: false)
+            XCTAssertEqual(first, second)
+            XCTAssertFalse(first.isEmpty)
+            let offsets = try tok.encodeWithOffsets(text, addSpecialTokens: false)
+            XCTAssertEqual(offsets.ids, first)
+            XCTAssertEqual(offsets.substring(forTokenRange: 0..<offsets.spans.count), text)
+        }
+        // Verify persistent striped cache works across repeated calls & repeated substrings.
+        let decoded = try tok.decode(try tok.encode(repeatedA))
+        XCTAssertEqual(decoded, repeatedA)
+    }
+}
+
+extension QWTokenizedSpanList {
+    func substring(forTokenRange range: Range<Int>) -> String {
+        let clampedLo = max(0, range.lowerBound)
+        let clampedHi = min(spans.count, range.upperBound)
+        guard clampedLo < clampedHi else { return "" }
+        let bLo = spans[clampedLo].utf8Range.lowerBound
+        let bHi = spans[clampedHi - 1].utf8Range.upperBound
+        let raw = Array(text.utf8)
+        let sLo = max(0, min(bLo, raw.count))
+        let sHi = max(sLo, min(bHi, raw.count))
+        return String(decoding: raw[sLo..<sHi], as: UTF8.self)
+    }
 }

@@ -247,6 +247,29 @@ extension QWDFlashDrafter {
         }
     }
 
+    public static func validatePrefixPayload(
+        from base: UnsafeRawPointer,
+        dataCount: Int,
+        offset: Int,
+        slot: QWDFlashSessionSlot?,
+        config: QWDFlashConfig,
+        expectedMarker: String,
+        expectedTokens: Int
+    ) -> Bool {
+        guard slot != nil, expectedTokens >= 0, config.numLayers > 0, offset >= 0 else { return false }
+        let totalBytes = prefixPayloadBytes(config: config, tokenCount: expectedTokens)
+        guard offset + totalBytes <= dataCount else { return false }
+        let active = min(expectedTokens, config.maxCacheSize)
+        let rb = slotRowBytes(config: config)
+        let hdr = readPrefixHeader(from: base.advanced(by: offset))
+        return hdr.magic == QWDFlashPrefixState.magic
+            && hdr.geometryHash == prefixGeometryHash(expectedMarker)
+            && Int(hdr.numLayers) == config.numLayers
+            && Int(hdr.cacheOffset) == expectedTokens
+            && Int(hdr.activeRows) == active
+            && Int(hdr.rowBytes) == rb.headerRowBytes
+    }
+
     public static func validatePrefixBlob(
         data: Data,
         expectedMarker: String,

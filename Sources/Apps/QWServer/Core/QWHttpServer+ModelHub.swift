@@ -46,6 +46,9 @@ extension QWHttpServer {
     func handleModelHubRoute(connection: NWConnection, path: String) async {
         let forceRefresh = URLComponents(string: path)?.queryItems?
             .first(where: { $0.name == "refresh" })?.value == "1"
+        if forceRefresh {
+            invalidateReplyModelCache()
+        }
         let settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
         let resolvedDir = settings.resolvedModelsDirectoryURL
         let freeDisk = QWModelPullService.availableDiskBytes(at: resolvedDir)
@@ -56,6 +59,9 @@ extension QWHttpServer {
         let localDrafters = QWServerSettings.scanDrafterModelsDirectory(in: resolvedDir.path)
         let catalog = await modelPullService.catalog(forceRefresh: forceRefresh)
         let pulls = await modelPullService.allPullSnapshots()
+        if pulls.values.contains(where: { $0.phase == "completed" || $0.phase == "done" }) {
+            invalidateReplyModelCache()
+        }
 
         let items = Self.mergeHubCatalog(
             localPrimary: localPrimary,
@@ -99,6 +105,7 @@ extension QWHttpServer {
         do {
             _ = try QWHttpSecurity.validateSafeModelsDirectory(destRoot.path)
             let snap = try await modelPullService.enqueuePull(repo: req.repo, destinationRoot: destRoot)
+            invalidateReplyModelCache()
             sendJsonResponse(connection, status: 202, object: snap)
         } catch let pullErr as QWModelPullError {
             let status: Int = switch pullErr {

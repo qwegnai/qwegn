@@ -102,8 +102,8 @@ perf: ## Performance gates (needs the model packs in ~/.qwg/models; prints why i
 	@python3 Scripts/perf_gate.py
 
 m1: ## Soak gate: writes the measured soak artifact bench-m1 verifies (CPU reference soak without a pack)
-	@swift build -c release --target m1
-	@./.build/release/m1 --harness --steps $${STEPS:-10000} --window $${WINDOW:-1000} --export .build/m1_export.jsonl
+	@swift build -c release --product qwg
+	@./.build/release/qwg bench m1 --record --harness --steps $${STEPS:-10000} --window $${WINDOW:-1000} --export .build/m1_export.jsonl
 	@python3 Scripts/gen_soak_sample.py .build/m1_export.jsonl --out-dir $${SOAK_DIR:-.}
 
 bench-m1: ## Merge gate: re-verify the newest soak artifact and the ratchet (no GPU)

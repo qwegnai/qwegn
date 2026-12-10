@@ -2,16 +2,6 @@
 #pragma once
 #include "qw_dequant_fp.metalh"
 
-inline void qwg_nvfp4_unpack16_tg(
-    uint2 w2, threadgroup const half2* tgFP4, thread float4 (&a)[4]) {
-    const uchar4 b0 = as_type<uchar4>(w2.x);
-    const uchar4 b1 = as_type<uchar4>(w2.y);
-    a[0] = float4(half4(tgFP4[b0.x], tgFP4[b0.y]));
-    a[1] = float4(half4(tgFP4[b0.z], tgFP4[b0.w]));
-    a[2] = float4(half4(tgFP4[b1.x], tgFP4[b1.y]));
-    a[3] = float4(half4(tgFP4[b1.z], tgFP4[b1.w]));
-}
-
 template <bool IS_MXFP8>
 inline void qwg_moe_compact_load_gu_rows(
     device const uint32_t* gateW, device const uchar* gateSc,

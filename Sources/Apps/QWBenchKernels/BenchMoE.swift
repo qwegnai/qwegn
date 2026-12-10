@@ -83,7 +83,7 @@ enum MoEWeights {
                     writeF16(&bank, base, s)
                     writeF16(&bank, base + 2, engineBiasFactor * s)
                     for j in 0..<32 {
-                        let bit = UInt32(QWAQProducer.hq4NibbleBitOffset(j % 8))
+                        let bit = UInt32(BenchHQ4Support.hq4NibbleBitOffset(j % 8))
                         let at = base + 4 + (j / 8) * 4 + Int(bit / 8)
                         let shift = Int(bit % 8)
                         let mask = UInt8(0xF << shift)
@@ -102,7 +102,7 @@ enum MoEWeights {
                 let half = b % 2
                 var packed = [UInt32](repeating: 0, count: 32)
                 for j in 0..<32 { packed[j] = values[half * 32 + j] }
-                let expected = QWAQProducer.hq4G32Block(codes: packed, scale: s)
+                let expected = BenchHQ4Support.hq4G32Block(codes: packed, scale: s)
                 let base = (r * blocks + b) * blockBytes
                 for i in 0..<expected.count {
                     precondition(bank[base + i] == expected[i],
@@ -131,7 +131,7 @@ enum MoEWeights {
                 packed |= UInt32(bank[at + 2]) << 16
                 packed |= UInt32(bank[at + 3]) << 24
                 for j in 0..<8 {
-                    let nib = (packed >> UInt32(QWAQProducer.hq4NibbleBitOffset(j))) & 0xF
+                    let nib = (packed >> UInt32(BenchHQ4Support.hq4NibbleBitOffset(j))) & 0xF
                     let w = (magic + Float(nib)) * s + bias
                     let term = w * x[b * 32 + word * 8 + j]
                     value += term

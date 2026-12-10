@@ -78,9 +78,11 @@ struct QWMTPBatchedMLP {
         var gateUpFwht32Pipelines: [Int: any MTLComputePipelineState] = [:]
         var downPipelines: [Int: any MTLComputePipelineState] = [:]
         for count in 2...maxKernelRows {
-            gateUpPipelines[count] = try hal.pipeline("qwm_mlp_gate_up_m\(count)")
             gateUpFwht32Pipelines[count] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(count)")
-            downPipelines[count] = try hal.pipeline("qwm_mlp_down_m\(count)")
+            if count < Self.rowPairedMinimumRows {
+                gateUpPipelines[count] = try hal.pipeline("qwm_mlp_gate_up_m\(count)")
+                downPipelines[count] = try hal.pipeline("qwm_mlp_down_m\(count)")
+            }
         }
         var gateUpRowPairedPipelines: [Int: any MTLComputePipelineState] = [:]
         var downRowPairedPipelines: [Int: any MTLComputePipelineState] = [:]
@@ -115,8 +117,7 @@ struct QWMTPBatchedMLP {
     }
 
     func encodeProjection(_ enc: any MTLComputeCommandEncoder, input: QWTensorValue,
-                          weight: QWWeightView, output: QWTensorValue, activeRows: Int? = nil,
-                          preparedSums: Bool = false) throws {
+                          weight: QWWeightView, output: QWTensorValue, activeRows: Int? = nil) throws {
         let count = activeRows ?? rows
         let attnOutCols = geometry.qHeads * geometry.headDim
         let vOutCols = geometry.qHeads * geometry.vHeadDim
@@ -177,6 +178,11 @@ struct QWMTPBatchedMLP {
             || validNoPEKVB
             || (weight.n == hcaInCols && weight.k == geometry.hidden)
             || (weight.n == hcaQUpCols && weight.k == (geometry.hcaConfig?.qLoraRank ?? -1))
+            || (geometry.shortConvLayerCount > 0 && weight.k == geometry.hidden
+                && (weight.n == geometry.hidden || weight.n == 3 * geometry.hidden))
+            || (geometry.hasSeparateHeadWiseAttnGate && weight.n == geometry.qHeads && weight.k == geometry.hidden)
+            || (geometry.perKindRoPEConfig != nil && weight.k == geometry.hidden
+                && (weight.n == geometry.qProjOut || weight.n == geometry.kvChannels))
         guard validProj else {
             throw QWEngineDriverError.state("unsupported batched trunk projection")
         }
@@ -195,8 +201,8 @@ struct QWMTPBatchedMLP {
             let out0 = output.slice(byteOffset: 0, count: c0 * weight.n)
             let in1 = input.slice(byteOffset: c0 * weight.k * 2, count: c1 * weight.k)
             let out1 = output.slice(byteOffset: c0 * weight.n * 2, count: c1 * weight.n)
-            try encodeProjection(enc, input: in0, weight: weight, output: out0, activeRows: c0, preparedSums: preparedSums)
-            try encodeProjection(enc, input: in1, weight: weight, output: out1, activeRows: c1, preparedSums: preparedSums)
+            try encodeProjection(enc, input: in0, weight: weight, output: out0, activeRows: c0)
+            try encodeProjection(enc, input: in1, weight: weight, output: out1, activeRows: c1)
             return
         }
         let isAQ4 = !weight.isIncumbentContainer
@@ -204,7 +210,7 @@ struct QWMTPBatchedMLP {
         let pipeline = try pipelineDown(count: count, rowPaired: rowPaired, isAQ4: isAQ4)
         try encode(enc, input: input, weight: weight, output: output, pipeline: pipeline,
                    n: weight.n, k: weight.k, paired: false, activeRows: count,
-                   preparedSums: preparedSums, rowPaired: rowPaired)
+                   rowPaired: rowPaired)
     }
 
     struct GDNControls {
@@ -565,7 +571,7 @@ struct QWMTPBatchedMLP {
     private func encode(_ enc: any MTLComputeCommandEncoder, input: QWTensorValue,
                         weight: QWWeightView, output: QWTensorValue,
                         pipeline: any MTLComputePipelineState, n: Int, k: Int, paired: Bool,
-                        fwht32: Bool = false, activeRows: Int, preparedSums: Bool = false,
+                        fwht32: Bool = false, activeRows: Int,
                         controls: GDNControls? = nil, rowPaired: Bool = false) throws {
         guard (2...rows).contains(activeRows) else {
             throw QWEngineDriverError.state("batched MLP active row count is invalid")
@@ -581,7 +587,6 @@ struct QWMTPBatchedMLP {
               !overlaps(sums, weight.blocks) else {
             throw QWEngineDriverError.state("batched MLP geometry mismatch")
         }
-        _ = preparedSums
         enc.memoryBarrier(scope: .buffers)
         enc.setComputePipelineState(pipeline)
         weight.blocks.bind(enc, index: 0)

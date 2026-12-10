@@ -35,7 +35,7 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
 
     init(config: QWCacheConfig, vocab: Int) throws {
         self.tiers = QWPrefixCacheTiers(warmByteLimit: config.warmByteLimit, ssdByteLimit: config.ssdByteLimit)
-        if tiers.isEnabled {
+        if tiers.hasWarmTier {
             self.warmStore = try QWEnginePrefixStore<QWEngineCachedPrefix>(
                 byteLimit: tiers.warmByteLimit,
                 entryLimit: max(config.entryLimit, config.maxConcurrentSessions * 4, 32),
@@ -43,11 +43,10 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
                 maxSlots: config.maxConcurrentSessions,
                 extractPhysicalPages: { QWPrefixPageLedger<QWEnginePrefixStore<QWEngineCachedPrefix>.Key>.extractUniquePages(from: $0) }
             )
-            self.diskManager = tiers.ssdByteLimit > 0 ? QWCacheDiskManager(config: config) : nil
         } else {
             self.warmStore = nil
-            self.diskManager = nil
         }
+        self.diskManager = tiers.hasColdTier ? QWCacheDiskManager(config: config) : nil
     }
 
     public var isEnabled: Bool { tiers.isEnabled }
@@ -103,18 +102,18 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
     static func lookupTwoTier(
         lookupTokens: [Int],
         policyKey: String,
-        store: QWEnginePrefixStore<QWEngineCachedPrefix>,
+        store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
         diskManager: QWCacheDiskManager?,
         onEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?,
         restoreFromDisk: (QWCacheDiskManager.DiskHit) throws -> QWEngineCachedPrefix?
     ) throws -> (hit: QWEnginePrefixStore<QWEngineCachedPrefix>.Hit, tier: String)? {
         guard !lookupTokens.isEmpty else { return nil }
-        if let warmHit = try store.lookup(tokens: lookupTokens, mode: policyKey) {
+        if let store, let warmHit = try store.lookup(tokens: lookupTokens, mode: policyKey) {
             return (warmHit, QWPrefixCacheTier.warmRAM.rawValue)
         }
         if let diskManager,
            let diskHit = diskManager.lookup(tokens: lookupTokens, mode: policyKey),
-           diskHit.matchedTokens >= 256 || (!diskManager.config.wipeOnStart && lookupTokens.count <= 16) {
+           store == nil || diskHit.matchedTokens >= 256 || (!diskManager.config.wipeOnStart && lookupTokens.count <= 16) {
             if let result = QWCacheIO.attempt(.restore, onEvent: onEvent, { try restoreFromDisk(diskHit) }),
                let restored = result {
                 return (
@@ -185,7 +184,8 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
         matchedTokens: Int,
         tier: String?,
         skippedOversize: Bool,
-        store: QWEnginePrefixStore<QWEngineCachedPrefix>
+        store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
+        diskManager: QWCacheDiskManager? = nil
     ) -> (generation: QWGenerationStats, experimental: QWExperimentalGenerationStats?, cache: QWPrefixCacheStats) {
         let generation = QWGenerationStats(
             promptTokens: promptCount, generatedTokens: output.tokens.count,
@@ -199,7 +199,8 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
         ) : nil
         let cache = QWPrefixCacheStats(
             hit: matchedTokens > 0, matchedTokens: matchedTokens,
-            chargedBytes: store.chargedBytes, evictions: store.evictions,
+            chargedBytes: store?.chargedBytes ?? diskManager?.chargedBytes ?? 0,
+            evictions: store?.evictions ?? 0,
             skippedOversize: skippedOversize, tier: matchedTokens > 0 ? tier : nil
         )
         return (generation, experimental, cache)

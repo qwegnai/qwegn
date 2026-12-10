@@ -46,6 +46,10 @@ public enum QWLayerKernelRegistry {
             return HCALayerKernel.self
         case QWEnginePlan.LayerKernelKey(attention: .hcaCompressed, mlp: .moe, ple: false):
             return HCAMoELayerKernel.self
+        case QWEnginePlan.LayerKernelKey(attention: .shortConv, mlp: .dense, ple: false):
+            return ShortConvLayerKernel.self
+        case QWEnginePlan.LayerKernelKey(attention: .shortConv, mlp: .moe, ple: false):
+            return ShortConvMoELayerKernel.self
         default:
             return nil
         }
@@ -91,6 +95,8 @@ public enum QWLayerKernelRegistry {
             case .moe: (fullAttnKey, "moe")
             case .hca: ("hcaCompressed", "dense")
             case .hcaMoe: ("hcaCompressed", "moe")
+            case .shortConv: ("shortConv", "dense")
+            case .shortConvMoe: ("shortConv", "moe")
             }
             guard runtime.attention == key.attention.rawValue,
                   runtime.mlp == key.mlp.rawValue else {

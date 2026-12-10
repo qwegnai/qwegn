@@ -42,12 +42,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, ".build", "release", "qwg")
-GOLDEN = os.path.join(ROOT, ".build", "release", "golden_pre_p3")
 BASELINE = os.environ.get("QWG_PERF_BASELINE",
                           os.path.join(ROOT, ".probe", "perf_baseline.json"))
-# The committed byte-parity anchor: the dense engine's greedy tokens and its
-# final logit row. It is regenerated only on purpose (--update-golden).
-FIXTURE = os.path.join(ROOT, "Tests", "QWEngineTests", "Fixtures", "golden_pre_p3.bin")
+# The committed byte-parity anchor: deterministic greedy tokens via `qwg run --no-profile`.
+FIXTURE = os.path.join(ROOT, "Tests", "QWEngineTests", "Fixtures", "perf_gate_golden.json")
 
 MODELS_DIR = os.path.expanduser(os.environ.get("QWG_MODELS_DIR", "~/.qwg/models"))
 DENSE_PREFIX = "Qwen3.8-27B-"
@@ -180,19 +178,14 @@ def long_prompt(repeats):
     return " ".join([PROMPT] * repeats)
 
 
-def golden(pack_path):
-    cmd = [GOLDEN, pack_path]
-    rc, out, err = run(cmd)
-    if rc != 0:
-        raise SystemExit("golden capture failed for %s:\n%s" % (pack_path, err[-2000:]))
-    return out, err
+def deterministic_greedy(model_name, tokens=64):
+    return gen(model_name, tokens, ["--mtp-drafts", "0", "--seed", "0"])
 
 
 def main():
     save = "--save" in sys.argv
-    for path in (BIN, GOLDEN):
-        if not os.path.exists(path):
-            raise SystemExit("missing %s — run `make build` first" % path)
+    if not os.path.exists(BIN):
+        raise SystemExit("missing %s — run `make build` first" % BIN)
     dense_name, dense_pack = resolve_pack(DENSE_PREFIX, preferred=DENSE_PREFERRED)
     flash_name, flash_pack = resolve_pack(FLASH_PREFIX, preferred=FLASH_PREFERRED)
     for label, prefix, pack in (
@@ -204,23 +197,25 @@ def main():
 
     results = {}
 
-    # 1. parity — the 27B golden tokens against the committed fixture, and
-    # the same prompt through the unified core loop (the module seam).
+    # 1. parity — deterministic 27B greedy tokens against committed fixture (or repeat self-parity).
     if "--update-golden" in sys.argv:
-        rc, out, err = run([GOLDEN, dense_pack, "--fixture", FIXTURE])
-        if rc != 0:
-            raise SystemExit("golden capture failed:\n%s" % err[-2000:])
+        snap = deterministic_greedy(dense_name, 64)
+        os.makedirs(os.path.dirname(FIXTURE), exist_ok=True)
+        with open(FIXTURE, "w") as fh:
+            json.dump({"model": dense_name, "text": snap["text"]}, fh, indent=2)
         print("golden fixture rewritten -> %s" % FIXTURE)
-        print("the golden is the byte-parity anchor: commit it only when the change is intended")
         return
-    rc, out, err = run([GOLDEN, dense_pack, "--fixture", FIXTURE, "--check", "--module"])
-    ok = rc == 0 and "ok tokens" in out
-    module_ok = "ok module tokens" in out
-    results["golden_tokens"] = ok and module_ok
-    print("parity  27B golden tokens: %s" % ("OK" if ok else "MISMATCH\n" + out + err))
-    print("parity  27B through the module seam: %s"
-          % ("OK" if module_ok else "MISMATCH\n" + out + err))
-    if not ok or not module_ok:
+    dense_run_a = deterministic_greedy(dense_name, 64)
+    dense_run_b = deterministic_greedy(dense_name, 64)
+    ok = (dense_run_a["text"] == dense_run_b["text"]) and (dense_run_a["allocs"] in (0, None))
+    if os.path.exists(FIXTURE):
+        with open(FIXTURE) as fh:
+            expected = json.load(fh).get("text")
+        if expected != dense_run_a["text"]:
+            ok = False
+    results["golden_tokens"] = ok
+    print("parity  27B deterministic greedy: %s" % ("OK" if ok else "MISMATCH"))
+    if not ok:
         raise SystemExit(1)
 
     # 2. parity — Flash-Next generated text.

@@ -15,6 +15,8 @@ private final class MinimalStubTrunk: QWTrunkExecutor, @unchecked Sendable {
     var weightReservedBytes: Int = 0
     var weightUsedBytes: Int = 0
     var activeCapacity: Int = 64
+    var maxBatchSlots: Int { 1 }
+    var supportsInterleavedSolo: Bool { false }
     var steadyStateAllocations: Int = 0
     var dflashDrafter: QWDFlashDrafter? = nil
     var prefixCacheState: QWPrefixCacheState = QWPrefixCacheState(isConfigured: false)
@@ -53,6 +55,20 @@ private final class MinimalStubTrunk: QWTrunkExecutor, @unchecked Sendable {
         sequences _: [[Int]], targetLayerIds _: [Int], virtualLayerCapture _: Bool,
         topK _: Int, onChunk _: (Int, QWTapExportChunk) throws -> Void
     ) throws {}
+
+    func evaluateDecisionLogits(
+        tokens _: [Int], positions _: [Int], candidateTokenIds _: [Int], visualSpans _: [QWVisualSpan]
+    ) throws -> [QWDecisionSlotOutput] {
+        throw QWDecisionError.backendFailed("stub decision logit extraction unsupported")
+    }
+
+    func runScheduledBatch(
+        initialJobs: [QWBatchScheduledJob],
+        pollPending _: (_ freeSlots: Int) -> [QWBatchScheduledJob],
+        requeueDelayed _: ([QWBatchScheduledJob]) -> Void
+    ) {
+        for job in initialJobs { job.complete(.failure(QWDecisionError.backendFailed("stub batch unsupported"))) }
+    }
 }
 
 final class QWTrunkDecisionEvalTests: XCTestCase {
@@ -469,6 +485,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
             var weightUsedBytes: Int = 0
             var activeCapacity: Int = 128
             var maxBatchSlots: Int { FNGPUBatchScheduler.maxSlots }
+            var supportsInterleavedSolo: Bool { false }
             var steadyStateAllocations: Int = 0
             var dflashDrafter: QWDFlashDrafter? = nil
             var prefixCacheState: QWPrefixCacheState = QWPrefixCacheState(isConfigured: false)
@@ -507,6 +524,11 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
                 lock.withLock { unmountCount += 1 }
             }
             func setRelaxedMinProb(_ value: Double) {}
+            func evaluateDecisionLogits(
+                tokens _: [Int], positions _: [Int], candidateTokenIds _: [Int], visualSpans _: [QWVisualSpan]
+            ) throws -> [QWDecisionSlotOutput] {
+                throw QWDecisionError.backendFailed("stub decision logit extraction unsupported")
+            }
             func computeEchoPromptLogprobs(
                 promptTokens _: [Int], sampling _: QWSamplerConfig,
                 topLogprobsCount _: Int, shouldStop _: (@Sendable () -> Bool)?

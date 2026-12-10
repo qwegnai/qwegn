@@ -220,6 +220,22 @@ public actor QWEngineLifecycleActor {
         let prefixWire: String
         let prefixTokens: [Int]
         let systemTokenCount: Int?
+        let penultimateTokenCount: Int?
+
+        init(packPath: String, cacheSalt: String, prefixWire: String, prefixTokens: [Int],
+             systemTokenCount: Int?, penultimateTokenCount: Int? = nil) {
+            self.packPath = packPath
+            self.cacheSalt = cacheSalt
+            self.prefixWire = prefixWire
+            self.prefixTokens = prefixTokens
+            self.systemTokenCount = systemTokenCount
+            self.penultimateTokenCount = penultimateTokenCount
+        }
+    }
+
+    enum TurnBoundaryMatchMode: Sendable {
+        case beforeStart([[UInt8]])
+        case afterEnd([UInt8])
     }
 
     final class TokenPrefixCacheBox: @unchecked Sendable {
@@ -230,7 +246,7 @@ public actor QWEngineLifecycleActor {
             newPrefixWire: String,
             packPath: String,
             saltKey: String,
-            markerUTF8: [UInt8]
+            matchMode: TurnBoundaryMatchMode
         ) -> CachedTokenPrefixEntry? {
             let newUTF8Count = newPrefixWire.utf8.count
             return lock.withLock {
@@ -243,11 +259,9 @@ public actor QWEngineLifecycleActor {
                           newPrefixWire.utf8.starts(with: entry.prefixWire.utf8) else { continue }
                     if count == newUTF8Count {
                         bestIdx = idx; bestLen = count
-                    } else {
-                        let deltaStart = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: count)
-                        if newPrefixWire.utf8[deltaStart...].starts(with: markerUTF8) {
-                            bestIdx = idx; bestLen = count
-                        }
+                    } else if Self.isSafeSplit(prefixWire: entry.prefixWire, fullWire: newPrefixWire,
+                                               splitUTF8Offset: count, matchMode: matchMode) {
+                        bestIdx = idx; bestLen = count
                     }
                 }
                 guard let idx = bestIdx else { return nil }
@@ -257,15 +271,46 @@ public actor QWEngineLifecycleActor {
             }
         }
 
-        func store(_ entry: CachedTokenPrefixEntry, maxEntries: Int) {
+        func exactTokenCount(for prefixWire: String, packPath: String, saltKey: String) -> Int? {
             lock.withLock {
-                entries.removeAll {
+                entries.first {
+                    $0.packPath == packPath && $0.cacheSalt == saltKey && $0.prefixWire == prefixWire
+                }?.prefixTokens.count
+            }
+        }
+
+        func store(_ entry: CachedTokenPrefixEntry, maxEntries: Int, preserveExisting: Bool = false) {
+            lock.withLock {
+                if let existingIdx = entries.firstIndex(where: {
                     $0.packPath == entry.packPath && $0.cacheSalt == entry.cacheSalt && $0.prefixWire == entry.prefixWire
+                }) {
+                    if preserveExisting {
+                        let existing = entries.remove(at: existingIdx)
+                        entries.append(existing)
+                        return
+                    }
+                    entries.remove(at: existingIdx)
                 }
                 entries.append(entry)
                 if entries.count > maxEntries {
                     entries.removeFirst(entries.count - maxEntries)
                 }
+            }
+        }
+
+        static func isSafeSplit(
+            prefixWire: String, fullWire: String, splitUTF8Offset: Int, matchMode: TurnBoundaryMatchMode
+        ) -> Bool {
+            switch matchMode {
+            case .beforeStart(let markers):
+                let deltaStart = fullWire.utf8.index(fullWire.utf8.startIndex, offsetBy: splitUTF8Offset)
+                let delta = fullWire.utf8[deltaStart...]
+                return markers.contains { delta.starts(with: $0) }
+            case .afterEnd(let endBytes):
+                let pUTF8 = prefixWire.utf8
+                guard pUTF8.count >= endBytes.count else { return false }
+                let tailStart = pUTF8.index(pUTF8.endIndex, offsetBy: -endBytes.count)
+                return pUTF8[tailStart...].elementsEqual(endBytes)
             }
         }
 

@@ -585,7 +585,125 @@ kernel void qwg_moe_router_bf16_f32(device const ushort* W      [[buffer(0)]],
     }
 }
 
-// Router logits for a batch of rows: Y[t, e] = sum_k X[t, k] * W[e, k] (f32, bf16, or f16 weights). Tiled 32 tokens x 32 experts per
+// Decode / MTP verify router (`M <= 8`): one expert per simdgroup, 0 B threadgroup SRAM for 16 TGs/core.
+kernel void qwg_router_gemv(device const float* W [[buffer(0)]],
+                            device const float* X [[buffer(1)]],
+                            device float*       Y [[buffer(2)]],
+                            constant uint&      M [[buffer(3)]],
+                            constant uint&      N [[buffer(4)]],
+                            constant uint&      K [[buffer(5)]],
+                            constant uint&      weightMode [[buffer(6)]],
+                            device const float* shGateW [[buffer(7)]],
+                            device float*       shGateOut [[buffer(8)]],
+                            constant uint&      hasShGate [[buffer(9)]],
+                            uint2 tg  [[threadgroup_position_in_grid]],
+                            uint  lid [[thread_index_in_threadgroup]],
+                            uint2 tpg [[threads_per_threadgroup]]) {
+    device const ushort* W16 = (device const ushort*)W;
+    const uint sgi = lid >> 5u;
+    const uint lane = lid & 31u;
+    const uint e = tg.x * (tpg.x >> 5u) + sgi;
+    const uint K4 = K >> 2u;
+    device const float4* X4 = (device const float4*)X;
+    const bool computeSh = (hasShGate != 0u && e == N);
+    device const float4* shW4 = (device const float4*)shGateW;
+    if (e < N) {
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        if (weightMode == 1u) {
+            device const ushort4* w4p = (device const ushort4*)(W16 + (size_t)e * K);
+            for (uint k4 = lane; k4 < K4; k4 += 32u) {
+                const float4 wv = as_type<float4>(uint4(w4p[k4]) << 16u);
+                acc0.x += dot(wv, X4[k4]);
+                if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
+                if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
+                if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
+                if (M > 4u) {
+                    acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
+                    if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
+                    if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
+                    if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
+                }
+            }
+        } else if (weightMode == 2u) {
+            device const ushort4* w4p = (device const ushort4*)(W16 + (size_t)e * K);
+            for (uint k4 = lane; k4 < K4; k4 += 32u) {
+                const float4 wv = float4(as_type<half4>(w4p[k4]));
+                acc0.x += dot(wv, X4[k4]);
+                if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
+                if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
+                if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
+                if (M > 4u) {
+                    acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
+                    if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
+                    if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
+                    if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
+                }
+            }
+        } else {
+            device const float4* w4p = (device const float4*)(W + (size_t)e * K);
+            for (uint k4 = lane; k4 < K4; k4 += 32u) {
+                const float4 wv = w4p[k4];
+                acc0.x += dot(wv, X4[k4]);
+                if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
+                if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
+                if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
+                if (M > 4u) {
+                    acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
+                    if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
+                    if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
+                    if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
+                }
+            }
+        }
+        acc0 = simd_sum(acc0);
+        if (M > 4u) acc1 = simd_sum(acc1);
+        if (lane == 0u) {
+            Y[e] = acc0.x;
+            if (M > 1u) Y[(size_t)N + e] = acc0.y;
+            if (M > 2u) Y[(size_t)2u * N + e] = acc0.z;
+            if (M > 3u) Y[(size_t)3u * N + e] = acc0.w;
+            if (M > 4u) {
+                Y[(size_t)4u * N + e] = acc1.x;
+                if (M > 5u) Y[(size_t)5u * N + e] = acc1.y;
+                if (M > 6u) Y[(size_t)6u * N + e] = acc1.z;
+                if (M > 7u) Y[(size_t)7u * N + e] = acc1.w;
+            }
+        }
+    } else if (computeSh) {
+        float4 sh0 = float4(0.0f);
+        float4 sh1 = float4(0.0f);
+        for (uint k4 = lane; k4 < K4; k4 += 32u) {
+            const float4 wv = shW4[k4];
+            sh0.x += dot(wv, X4[k4]);
+            if (M > 1u) sh0.y += dot(wv, X4[(size_t)K4 + k4]);
+            if (M > 2u) sh0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
+            if (M > 3u) sh0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
+            if (M > 4u) {
+                sh1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
+                if (M > 5u) sh1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
+                if (M > 6u) sh1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
+                if (M > 7u) sh1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
+            }
+        }
+        sh0 = simd_sum(sh0);
+        if (M > 4u) sh1 = simd_sum(sh1);
+        if (lane == 0u) {
+            shGateOut[0] = 1.0f / (1.0f + exp(-sh0.x));
+            if (M > 1u) shGateOut[1] = 1.0f / (1.0f + exp(-sh0.y));
+            if (M > 2u) shGateOut[2] = 1.0f / (1.0f + exp(-sh0.z));
+            if (M > 3u) shGateOut[3] = 1.0f / (1.0f + exp(-sh0.w));
+            if (M > 4u) {
+                shGateOut[4] = 1.0f / (1.0f + exp(-sh1.x));
+                if (M > 5u) shGateOut[5] = 1.0f / (1.0f + exp(-sh1.y));
+                if (M > 6u) shGateOut[6] = 1.0f / (1.0f + exp(-sh1.z));
+                if (M > 7u) shGateOut[7] = 1.0f / (1.0f + exp(-sh1.w));
+            }
+        }
+    }
+}
+
+// Router logits for a batch of rows (`M > 8`): Y[t, e] = sum_k X[t, k] * W[e, k] (f32, bf16, or f16 weights). Tiled 32 tokens x 32 experts per
 // threadgroup, so each router weight tile is read once per 32 tokens instead of once per token. K % 32 == 0.
 kernel void qwg_router_gemm(device const float* W [[buffer(0)]],
                             device const float* X [[buffer(1)]],
@@ -601,112 +719,6 @@ kernel void qwg_router_gemm(device const float* W [[buffer(0)]],
                             uint  lid [[thread_index_in_threadgroup]],
                             uint2 tpg [[threads_per_threadgroup]]) {
     device const ushort* W16 = (device const ushort*)W;
-    if (M <= 8u) {
-        // Decode / MTP verify (M = 1..8): one expert per simdgroup (same lane-strided sum, so bit-identical to M=1)
-        // reading W once across all M rows to fill every GPU core with zero threadgroup barriers.
-        const uint sgi = lid >> 5u;
-        const uint lane = lid & 31u;
-        const uint e = tg.x * (tpg.x >> 5u) + sgi;
-        const uint K4 = K >> 2u;
-        device const float4* X4 = (device const float4*)X;
-        const bool computeSh = (hasShGate != 0u && e == N);
-        device const float4* shW4 = (device const float4*)shGateW;
-        if (e < N) {
-            float4 acc0 = float4(0.0f);
-            float4 acc1 = float4(0.0f);
-            if (weightMode == 1u) {
-                device const ushort4* w4p = (device const ushort4*)(W16 + (size_t)e * K);
-                for (uint k4 = lane; k4 < K4; k4 += 32u) {
-                    const float4 wv = as_type<float4>(uint4(w4p[k4]) << 16u);
-                    acc0.x += dot(wv, X4[k4]);
-                    if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
-                    if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
-                    if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
-                    if (M > 4u) {
-                        acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
-                        if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
-                        if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
-                        if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
-                    }
-                }
-            } else if (weightMode == 2u) {
-                device const ushort4* w4p = (device const ushort4*)(W16 + (size_t)e * K);
-                for (uint k4 = lane; k4 < K4; k4 += 32u) {
-                    const float4 wv = float4(as_type<half4>(w4p[k4]));
-                    acc0.x += dot(wv, X4[k4]);
-                    if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
-                    if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
-                    if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
-                    if (M > 4u) {
-                        acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
-                        if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
-                        if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
-                        if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
-                    }
-                }
-            } else {
-                device const float4* w4p = (device const float4*)(W + (size_t)e * K);
-                for (uint k4 = lane; k4 < K4; k4 += 32u) {
-                    const float4 wv = w4p[k4];
-                    acc0.x += dot(wv, X4[k4]);
-                    if (M > 1u) acc0.y += dot(wv, X4[(size_t)K4 + k4]);
-                    if (M > 2u) acc0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
-                    if (M > 3u) acc0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
-                    if (M > 4u) {
-                        acc1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
-                        if (M > 5u) acc1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
-                        if (M > 6u) acc1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
-                        if (M > 7u) acc1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
-                    }
-                }
-            }
-            acc0 = simd_sum(acc0);
-            if (M > 4u) acc1 = simd_sum(acc1);
-            if (lane == 0u) {
-                Y[e] = acc0.x;
-                if (M > 1u) Y[(size_t)N + e] = acc0.y;
-                if (M > 2u) Y[(size_t)2u * N + e] = acc0.z;
-                if (M > 3u) Y[(size_t)3u * N + e] = acc0.w;
-                if (M > 4u) {
-                    Y[(size_t)4u * N + e] = acc1.x;
-                    if (M > 5u) Y[(size_t)5u * N + e] = acc1.y;
-                    if (M > 6u) Y[(size_t)6u * N + e] = acc1.z;
-                    if (M > 7u) Y[(size_t)7u * N + e] = acc1.w;
-                }
-            }
-        } else if (computeSh) {
-            float4 sh0 = float4(0.0f);
-            float4 sh1 = float4(0.0f);
-            for (uint k4 = lane; k4 < K4; k4 += 32u) {
-                const float4 wv = shW4[k4];
-                sh0.x += dot(wv, X4[k4]);
-                if (M > 1u) sh0.y += dot(wv, X4[(size_t)K4 + k4]);
-                if (M > 2u) sh0.z += dot(wv, X4[(size_t)2u * K4 + k4]);
-                if (M > 3u) sh0.w += dot(wv, X4[(size_t)3u * K4 + k4]);
-                if (M > 4u) {
-                    sh1.x += dot(wv, X4[(size_t)4u * K4 + k4]);
-                    if (M > 5u) sh1.y += dot(wv, X4[(size_t)5u * K4 + k4]);
-                    if (M > 6u) sh1.z += dot(wv, X4[(size_t)6u * K4 + k4]);
-                    if (M > 7u) sh1.w += dot(wv, X4[(size_t)7u * K4 + k4]);
-                }
-            }
-            sh0 = simd_sum(sh0);
-            if (M > 4u) sh1 = simd_sum(sh1);
-            if (lane == 0u) {
-                shGateOut[0] = 1.0f / (1.0f + exp(-sh0.x));
-                if (M > 1u) shGateOut[1] = 1.0f / (1.0f + exp(-sh0.y));
-                if (M > 2u) shGateOut[2] = 1.0f / (1.0f + exp(-sh0.z));
-                if (M > 3u) shGateOut[3] = 1.0f / (1.0f + exp(-sh0.w));
-                if (M > 4u) {
-                    shGateOut[4] = 1.0f / (1.0f + exp(-sh1.x));
-                    if (M > 5u) shGateOut[5] = 1.0f / (1.0f + exp(-sh1.y));
-                    if (M > 6u) shGateOut[6] = 1.0f / (1.0f + exp(-sh1.z));
-                    if (M > 7u) shGateOut[7] = 1.0f / (1.0f + exp(-sh1.w));
-                }
-            }
-        }
-        return;
-    }
     threadgroup float As[32][36];
     threadgroup float Bs[32][36];
     threadgroup float shWs[32];

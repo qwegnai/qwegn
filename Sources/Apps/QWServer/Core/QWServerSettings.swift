@@ -499,11 +499,11 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         guard let descriptor else { return QWPrefillLimits.chunkRows }
         let isMoE = (descriptor.numExperts ?? 0) > 0
             || descriptor.capabilities.contains(.moe)
-        let ramGB = Double(physicalMemory) / 1_000_000_000.0
-        if isMoE && ramGB > 36.5 {
+        let ramGiB = Double(physicalMemory) / Double(1 << 30)
+        if isMoE && ramGiB > 36.5 {
             return 4096
         }
-        if ramGB > 90.0 {
+        if ramGiB > 90.0 {
             return 2048
         }
         return QWPrefillLimits.chunkRows

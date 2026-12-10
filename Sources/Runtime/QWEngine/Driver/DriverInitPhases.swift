@@ -397,6 +397,10 @@ extension QWEngineDriver {
         let maxGsICols = max(I, max(geometry.qHeads * geometry.vHeadDim,
                                     geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0))
         let attOutCols = max(qC, geometry.qHeads * geometry.vHeadDim)
+        let scInCols = geometry.shortConvLayerCount > 0
+            ? ((geometry.shortConvConfig?.isGated ?? true) ? 3 * H : H) : 0
+        let scOutCols = geometry.shortConvLayerCount > 0 ? H : 0
+        let gateCols = geometry.hasSeparateHeadWiseAttnGate ? geometry.qHeads : 0
         let sc = Scratch(
             x: try tv(H, .f16),
             ln1: try tv(H, .f16), ln2: try tv(H, .f16),
@@ -425,7 +429,10 @@ extension QWEngineDriver {
             moe: geometry.numExperts > 0 ? try Self.makeMoEScratch(tv, rows: 1, geometry: geometry, useGroupedNAX: useGroupedNAX) : nil,
             mhcStream: try geometry.mhcConfig.map { try tv($0.streams * H, .f32) },
             mhcControls: try geometry.mhcConfig.map { try tv($0.streams + $0.streams * $0.streams, .f32) },
-            fgb16: geometry.gdnVectorDecay ? try tv(fgbC, .f16) : nil
+            fgb16: geometry.gdnVectorDecay ? try tv(fgbC, .f16) : nil,
+            shortConvIn16: try tv(scInCols, .f16),
+            shortConvOut16: try tv(scOutCols, .f16),
+            attnGate16: try tv(gateCols, .f16)
         )
 
         let maxT = maxPrefillChunk
@@ -504,6 +511,9 @@ extension QWEngineDriver {
         let pA = try attnTv(wyElems, .f32)
         let pB = try attnTv(wyElems, .f32)
         let pFgb16 = geometry.gdnVectorDecay ? try attnTv(maxT * fgbC, .f16) : nil
+        let pShortConvIn16 = try attnTv(scInCols > 0 ? maxT * scInCols : 0, .f16)
+        let pShortConvOut16 = try attnTv(scOutCols > 0 ? maxT * scOutCols : 0, .f16)
+        let pAttnGate16 = try attnTv(gateCols > 0 ? maxT * gateCols : 0, .f16)
 
         let usesFusedSwiGLU = !allocateF32Residuals && (I & 31) == 0 && useGroupedNAX
         let pGuRaw16 = try mlpTv(maxT * (usesFusedSwiGLU ? (2 * H) : max(2 * I, 2 * H)), .f16)
@@ -527,8 +537,39 @@ extension QWEngineDriver {
             U: pU, W: pW, A: pA, B: pB,
             o16: pO16, guRaw16: pGuRaw16, gu16: pGu16, dn32: pDn32, dn16: pDn16,
             moe: pMoe, mhcStream: pMhcStream, mhcControls: pMhcControls, fgb16: pFgb16,
-            x32: pX32, o32: pO32
+            x32: pX32, o32: pO32,
+            shortConvIn16: pShortConvIn16,
+            shortConvOut16: pShortConvOut16,
+            attnGate16: pAttnGate16
         )
         return (sc, psc, pscStartOff)
+    }
+
+    static func loadPerKindRopeTables(
+        _ L: inout WeightLoader,
+        geometry: QWModelGeometry,
+        tableRopeRows: Int,
+        wsub: QWSubAllocator,
+        budget: ArenaBudgetPlan
+    ) throws -> [String: (table: QWTensorValue, rotaryDims: Int)] {
+        var out: [String: (table: QWTensorValue, rotaryDims: Int)] = [:]
+        guard let pk = geometry.perKindRoPEConfig else { return out }
+        for kind in pk.byLayerKind.keys.sorted() {
+            guard let entry = pk.byLayerKind[kind] else { continue }
+            let (cosSin, rot) = try QWRopeTables.makePerKindTable(
+                rows: tableRopeRows,
+                headDim: geometry.headDim,
+                entry: entry,
+                zeroTailFreqs: pk.zeroTailPartialRotation)
+            let shape = QWTensorShape([tableRopeRows, rot], .f32)
+            try budget.weightPlan.check(shape, at: L.weightRequest)
+            let t = try wsub.allocate(shape)
+            cosSin.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                budget.arena.copyIn(t, from: Data(raw))
+            }
+            L.weightRequest += 1
+            out[kind] = (table: t, rotaryDims: rot)
+        }
+        return out
     }
 }

@@ -45,18 +45,19 @@ struct QWMTPBatchedTrunk {
         self.rows = rows
         let maxKernelRows = min(8, rows)
         var pipelines: [Int: any MTLComputePipelineState] = [:]
-        for count in 2...maxKernelRows {
+        for count in 2...min(maxKernelRows, QWMTPBatchedMLP.rowPairedMinimumRows - 1) {
             pipelines[count] = try hal.pipeline("qwm_gdn_projection_m\(count)")
         }
-        guard let maximumPipeline = pipelines[maxKernelRows] else {
-            throw QWEngineDriverError.state("batched trunk maximum-row pipeline is unavailable")
-        }
-        gdnPipeline = maximumPipeline
-        gdnPipelines = pipelines
         var rowPaired: [Int: any MTLComputePipelineState] = [:]
         for count in 2...maxKernelRows where count >= QWMTPBatchedMLP.rowPairedMinimumRows {
             rowPaired[count] = try hal.pipeline("qwm_gdn_projection_rp_m\(count)")
         }
+        guard let maximumPipeline = (maxKernelRows >= QWMTPBatchedMLP.rowPairedMinimumRows
+            ? rowPaired[maxKernelRows] : pipelines[maxKernelRows]) else {
+            throw QWEngineDriverError.state("batched trunk maximum-row pipeline is unavailable")
+        }
+        gdnPipeline = maximumPipeline
+        gdnPipelines = pipelines
         gdnRowPairedPipelines = rowPaired
         let gdnVH = max(1, geometry.gdnVHeads)
         let ctrlStride = 2 * gdnVH
@@ -170,6 +171,8 @@ extension QWEngineDriver {
             let fusedInOut = prefixRows(hca.fusedInScratch, rows: activeRows, cols: hca.inStride, dt: .f16)
             try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: wFusedIn,
                                                output: fusedInOut, activeRows: activeRows)
+        case .shortConv, .shortConvMoe:
+            throw QWEngineDriverError.state("batched MTP verification does not support shortConv layers")
         }
     }
 
@@ -200,6 +203,8 @@ extension QWEngineDriver {
             try encodeVerificationHCACore(
                 enc, session: session, layer: layer, weights: weights,
                 mtpBatchedTrunk: mtpBatchedTrunk, mtpBatchedMLP: mtpBatchedMLP, activeRows: activeRows)
+        case .shortConv, .shortConvMoe:
+            throw QWEngineDriverError.state("batched MTP verification does not support shortConv layers")
         }
     }
 
@@ -350,13 +355,13 @@ extension QWEngineDriver {
             while r0 < activeRows {
                 let runSplits = QWAttnDecode.splits(
                     forKeys: min(session.position + r0 + 1, budgetCap),
-                    kvHeads: geometry.kvHeads)
+                    kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores)
                 var r1 = r0 + 1
                 while r1 < activeRows,
                       r1 - r0 < 8,
                       QWAttnDecode.splits(
                           forKeys: min(session.position + r1 + 1, budgetCap),
-                          kvHeads: geometry.kvHeads) == runSplits {
+                          kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores) == runSplits {
                     r1 += 1
                 }
                 let chunk = r1 - r0

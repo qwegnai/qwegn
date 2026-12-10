@@ -225,26 +225,6 @@ kernel void qwm_mlp_gate_up_m3(QWM_MLP_ARGUMENTS) {
     threadgroup float paired[48];
     qwm_mlp_gate_up<3>(blocks, x, output, N, K, row, ti, paired, tptg);
 }
-kernel void qwm_mlp_gate_up_m4(QWM_MLP_ARGUMENTS) {
-    threadgroup float paired[64];
-    qwm_mlp_gate_up<4>(blocks, x, output, N, K, row, ti, paired, tptg);
-}
-kernel void qwm_mlp_gate_up_m5(QWM_MLP_ARGUMENTS) {
-    threadgroup float paired[80];
-    qwm_mlp_gate_up<5>(blocks, x, output, N, K, row, ti, paired, tptg);
-}
-kernel void qwm_mlp_gate_up_m6(QWM_MLP_ARGUMENTS) {
-    threadgroup float paired[96];
-    qwm_mlp_gate_up<6>(blocks, x, output, N, K, row, ti, paired, tptg);
-}
-kernel void qwm_mlp_gate_up_m7(QWM_MLP_ARGUMENTS) {
-    threadgroup float paired[112];
-    qwm_mlp_gate_up<7>(blocks, x, output, N, K, row, ti, paired, tptg);
-}
-kernel void qwm_mlp_gate_up_m8(QWM_MLP_ARGUMENTS) {
-    threadgroup float paired[128];
-    qwm_mlp_gate_up<8>(blocks, x, output, N, K, row, ti, paired, tptg);
-}
 kernel void qwm_mlp_gate_up_fwht32_m2(QWM_MLP_ARGUMENTS) {
     (void)tptg;
     threadgroup half s_h16[2 * 32];
@@ -286,21 +266,6 @@ kernel void qwm_mlp_down_m2(QWM_MLP_ARGUMENTS) {
 kernel void qwm_mlp_down_m3(QWM_MLP_ARGUMENTS) {
     qwm_mlp_down<3>(blocks, x, output, N, K, row, ti, tptg);
 }
-kernel void qwm_mlp_down_m4(QWM_MLP_ARGUMENTS) {
-    qwm_mlp_down<4>(blocks, x, output, N, K, row, ti, tptg);
-}
-kernel void qwm_mlp_down_m5(QWM_MLP_ARGUMENTS) {
-    qwm_mlp_down<5>(blocks, x, output, N, K, row, ti, tptg);
-}
-kernel void qwm_mlp_down_m6(QWM_MLP_ARGUMENTS) {
-    qwm_mlp_down<6>(blocks, x, output, N, K, row, ti, tptg);
-}
-kernel void qwm_mlp_down_m7(QWM_MLP_ARGUMENTS) {
-    qwm_mlp_down<7>(blocks, x, output, N, K, row, ti, tptg);
-}
-kernel void qwm_mlp_down_m8(QWM_MLP_ARGUMENTS) {
-    qwm_mlp_down<8>(blocks, x, output, N, K, row, ti, tptg);
-}
 kernel void qwm_gdn_projection_m2(QWM_MLP_ARGUMENTS,
     device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
     device float* controls [[buffer(11)]]) {
@@ -310,31 +275,6 @@ kernel void qwm_gdn_projection_m3(QWM_MLP_ARGUMENTS,
     device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
     device float* controls [[buffer(11)]]) {
     qwm_gdn_projection<3>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
-}
-kernel void qwm_gdn_projection_m4(QWM_MLP_ARGUMENTS,
-    device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
-    device float* controls [[buffer(11)]]) {
-    qwm_gdn_projection<4>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
-}
-kernel void qwm_gdn_projection_m5(QWM_MLP_ARGUMENTS,
-    device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
-    device float* controls [[buffer(11)]]) {
-    qwm_gdn_projection<5>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
-}
-kernel void qwm_gdn_projection_m6(QWM_MLP_ARGUMENTS,
-    device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
-    device float* controls [[buffer(11)]]) {
-    qwm_gdn_projection<6>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
-}
-kernel void qwm_gdn_projection_m7(QWM_MLP_ARGUMENTS,
-    device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
-    device float* controls [[buffer(11)]]) {
-    qwm_gdn_projection<7>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
-}
-kernel void qwm_gdn_projection_m8(QWM_MLP_ARGUMENTS,
-    device const float* aLog [[buffer(9)]], device const float* bias [[buffer(10)]],
-    device float* controls [[buffer(11)]]) {
-    qwm_gdn_projection<8>(blocks, x, output, N, K, row, ti, aLog, bias, controls, tptg);
 }
 
 #define QWM_RP_KERNELS(M) \

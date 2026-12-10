@@ -12,6 +12,21 @@ extension QWTokenizer {
         vocab[token] ?? added.first(where: { $0.s == token })?.id
     }
 
+    /// Returns true iff splitting a rendered wire string at `marker` preserves exact `encode(a) + encode(b) == encode(a + b)` parity.
+    public func isIncrementalBoundarySafe(marker: String, afterEnd: Bool) -> Bool {
+        let markerUTF8 = Array(marker.utf8)
+        guard !markerUTF8.isEmpty,
+              let pat = rawAddedPats.first(where: { $0.pat == markerUTF8 }),
+              !pat.lstrip, !pat.rstrip, !pat.singleWord else {
+            return false
+        }
+        if afterEnd, case .metaspaceByteFallback(let rep, let scheme, _) = mode,
+           !rep.isEmpty, scheme == "first" {
+            return false
+        }
+        return true
+    }
+
     private static func tokenString(_ raw: Any?) -> String? {
         if let s = raw as? String, !s.isEmpty { return s }
         if let d = raw as? [String: Any], let c = d["content"] as? String, !c.isEmpty { return c }

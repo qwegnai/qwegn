@@ -71,4 +71,35 @@ struct QWRadixPrefixTreeTests {
         // Must include 1024 (explicit), 2300 (branch), 4096 (periodic), 6000 (wave), 8192 (periodic), and 9996 (auto).
         #expect(pts == [1024, 2300, 4096, 6000, 8192, 9996])
     }
+
+    @Test("Multi-page zero-alloc lookup, page-aligned donor resolution, and bottom-up node pruning")
+    func testMultiPageZeroAllocLookupAndPrune() {
+        let tree = QWRadixPrefixTree<String>(pageTokens: 16)
+        let pageA = (0..<16).map { 100 + $0 }
+        let pageB1 = (0..<16).map { 200 + $0 }
+        let pageB2 = (0..<16).map { 300 + $0 }
+        let pageC = (0..<16).map { 400 + $0 }
+
+        let seq1 = pageA + pageB1 + pageC + [999, 1000]
+        let seq2 = pageA + pageB2 + pageC + [888]
+        tree.insert(key: "base_a", tokens: pageA, mode: "kv", allowsSuffix: true, isSharedBase: true)
+        tree.insert(key: "branch1", tokens: seq1, mode: "kv", allowsSuffix: true, isSharedBase: false)
+        tree.insert(key: "branch2", tokens: seq2, mode: "kv", allowsSuffix: true, isSharedBase: false)
+
+        let query1 = pageA + pageB1 + pageC + [777]
+        let cpHit = tree.lookupLongestCheckpoint(tokens: query1, mode: "kv", allowExact: true)
+        #expect(cpHit?.key == "base_a")
+        #expect(cpHit?.matchedTokens == 16)
+
+        let donor = tree.lookupDeepestSharedPage(tokens: query1, mode: "kv", minExclusiveTokens: 16)
+        #expect(donor?.donorKey == "branch1")
+        #expect(donor?.pageAlignedTokens == 48)
+
+        tree.remove(key: "branch1")
+        let missingBranch = tree.lookupDeepestSharedPage(tokens: query1, mode: "kv", minExclusiveTokens: 16)
+        #expect(missingBranch == nil)
+        let stillBranch2 = tree.lookupDeepestSharedPage(tokens: pageA + pageB2 + pageC + [1], mode: "kv", minExclusiveTokens: 16)
+        #expect(stillBranch2?.donorKey == "branch2")
+        #expect(stillBranch2?.pageAlignedTokens == 48)
+    }
 }

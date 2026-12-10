@@ -63,10 +63,16 @@ final class QWPrefixHealingConstraint: QWTokenConstraint, @unchecked Sendable {
     }
 
     func allowedTokens() throws -> [Int]? {
-        guard consumed < prefixBytes.count else { return nil }
+        var out: [Int] = []
+        guard try writeAllowedTokens(into: &out) else { return nil }
+        return out
+    }
+
+    func writeAllowedTokens(into scratch: inout [Int]) throws -> Bool {
+        guard consumed < prefixBytes.count else { return false }
         let trie = table.fullTrie
         let remCount = prefixBytes.count - consumed
-        var out: [Int] = []
+        scratch.removeAll(keepingCapacity: true)
         var node: Int32 = 0
         for step in 0..<remCount {
             guard let child = Self.childNode(in: trie, node: node, byte: prefixBytes[consumed + step]) else {
@@ -75,16 +81,16 @@ final class QWPrefixHealingConstraint: QWTokenConstraint, @unchecked Sendable {
             let len = step + 1
             if len < remCount {
                 if completable[consumed + len] {
-                    Self.appendNodeTokens(trie, node: child, into: &out)
+                    Self.appendNodeTokens(trie, node: child, into: &scratch)
                 }
             } else {
-                Self.collectSubtreeTokens(trie, root: child, into: &out)
+                Self.collectSubtreeTokens(trie, root: child, into: &scratch)
             }
             node = child
         }
-        out.sort()
-        guard !out.isEmpty else { throw QWTokenConstraintError.emptySupport }
-        return out
+        scratch.sort()
+        guard !scratch.isEmpty else { throw QWTokenConstraintError.emptySupport }
+        return true
     }
 
     func accept(_ token: Int) throws {

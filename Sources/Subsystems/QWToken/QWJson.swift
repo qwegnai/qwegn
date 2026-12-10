@@ -87,28 +87,50 @@ public indirect enum QWJson: Equatable, Sendable {
     }
 
     public static func parse(_ string: String) throws -> QWJson {
-        try Parser(string).parse()
+        var copy = string
+        return try copy.withUTF8 { buf in
+            try Parser(buf: buf, validateUTF8: false).parse()
+        }
     }
 
     public static func parse(_ data: Data) throws -> QWJson {
-        guard let s = String(data: data, encoding: .utf8) else {
-            throw QWJsonParseError("Invalid UTF-8 in JSON")
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) throws -> QWJson in
+            let buf = raw.bindMemory(to: UInt8.self)
+            return try Parser(buf: buf, validateUTF8: true).parse()
         }
-        return try parse(s)
+    }
+
+    /// Decodes raw JSON string content (without surrounding quotes) on UTF-8 bytes.
+    public static func unescapeJSONStringBytes(_ slice: ArraySlice<UInt8>) -> String? {
+        slice.withUnsafeBufferPointer { buf in
+            Parser.decodeStringContent(buf: buf, start: 0, end: buf.count, validateUTF8: true)
+        }
+    }
+
+    /// Decodes raw JSON string content (without surrounding quotes) from a Swift String.
+    public static func unescapeJSONString(_ string: String) -> String? {
+        var copy = string
+        return copy.withUTF8 { buf in
+            Parser.decodeStringContent(buf: buf, start: 0, end: buf.count, validateUTF8: false)
+        }
     }
 
     private final class Parser {
         private static let maxDepth = 128
-        let chars: [Unicode.Scalar]
+        let buf: UnsafeBufferPointer<UInt8>
+        let validateUTF8: Bool
         var pos = 0
 
-        init(_ s: String) {
-            self.chars = Array(s.unicodeScalars)
+        init(buf: UnsafeBufferPointer<UInt8>, validateUTF8: Bool) {
+            self.buf = buf
+            self.validateUTF8 = validateUTF8
         }
 
+        @inline(__always)
         func skipWhitespace() {
-            while pos < chars.count {
-                let c = chars[pos].value
+            let count = buf.count
+            while pos < count {
+                let c = buf[pos]
                 if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
                     pos += 1
                 } else {
@@ -121,7 +143,7 @@ public indirect enum QWJson: Equatable, Sendable {
             skipWhitespace()
             let val = try parseValue(depth: 0)
             skipWhitespace()
-            guard pos == chars.count else {
+            guard pos == buf.count else {
                 throw QWJsonParseError("Unexpected trailing data at \(pos)")
             }
             return val
@@ -129,10 +151,10 @@ public indirect enum QWJson: Equatable, Sendable {
 
         func parseValue(depth: Int) throws -> QWJson {
             skipWhitespace()
-            guard pos < chars.count else {
+            guard pos < buf.count else {
                 throw QWJsonParseError("Unexpected EOF in JSON")
             }
-            let c = chars[pos].value
+            let c = buf[pos]
             switch c {
             case 0x7B: // {
                 return try parseObject(depth: depth)
@@ -141,19 +163,19 @@ public indirect enum QWJson: Equatable, Sendable {
             case 0x22: // "
                 return .string(try parseString())
             case 0x74: // t (true)
-                if pos + 4 <= chars.count && chars[pos+1].value == 0x72 && chars[pos+2].value == 0x75 && chars[pos+3].value == 0x65 {
+                if pos + 4 <= buf.count && buf[pos + 1] == 0x72 && buf[pos + 2] == 0x75 && buf[pos + 3] == 0x65 {
                     pos += 4
                     return .bool(true)
                 }
                 throw QWJsonParseError("Invalid token in JSON at \(pos)")
             case 0x66: // f (false)
-                if pos + 5 <= chars.count && chars[pos+1].value == 0x61 && chars[pos+2].value == 0x6C && chars[pos+3].value == 0x73 && chars[pos+4].value == 0x65 {
+                if pos + 5 <= buf.count && buf[pos + 1] == 0x61 && buf[pos + 2] == 0x6C && buf[pos + 3] == 0x73 && buf[pos + 4] == 0x65 {
                     pos += 5
                     return .bool(false)
                 }
                 throw QWJsonParseError("Invalid token in JSON at \(pos)")
             case 0x6E: // n (null)
-                if pos + 4 <= chars.count && chars[pos+1].value == 0x75 && chars[pos+2].value == 0x6C && chars[pos+3].value == 0x6C {
+                if pos + 4 <= buf.count && buf[pos + 1] == 0x75 && buf[pos + 2] == 0x6C && buf[pos + 3] == 0x6C {
                     pos += 4
                     return .null
                 }
@@ -161,7 +183,7 @@ public indirect enum QWJson: Equatable, Sendable {
             case 0x2D, 0x30...0x39: // -, 0...9
                 return try parseNumber()
             default:
-                throw QWJsonParseError("Unexpected character '\(chars[pos])' at \(pos)")
+                throw QWJsonParseError("Unexpected byte 0x\(String(c, radix: 16)) at \(pos)")
             }
         }
 
@@ -172,32 +194,32 @@ public indirect enum QWJson: Equatable, Sendable {
             pos += 1 // skip '{'
             skipWhitespace()
             var pairs: [(String, QWJson)] = []
-            if pos < chars.count && chars[pos].value == 0x7D { // }
+            if pos < buf.count && buf[pos] == 0x7D { // }
                 pos += 1
                 return .object(pairs)
             }
-            while pos < chars.count {
+            while pos < buf.count {
                 skipWhitespace()
-                guard pos < chars.count && chars[pos].value == 0x22 else {
+                guard pos < buf.count && buf[pos] == 0x22 else {
                     throw QWJsonParseError("Expected string key in object at \(pos)")
                 }
                 let key = try parseString()
                 skipWhitespace()
-                guard pos < chars.count && chars[pos].value == 0x3A else { // :
+                guard pos < buf.count && buf[pos] == 0x3A else { // :
                     throw QWJsonParseError("Expected ':' after key in object at \(pos)")
                 }
                 pos += 1
                 let val = try parseValue(depth: depth + 1)
                 pairs.append((key, val))
                 skipWhitespace()
-                guard pos < chars.count else {
+                guard pos < buf.count else {
                     throw QWJsonParseError("Unterminated object at \(pos)")
                 }
-                if chars[pos].value == 0x7D { // }
+                if buf[pos] == 0x7D { // }
                     pos += 1
                     return .object(pairs)
                 }
-                if chars[pos].value == 0x2C { // ,
+                if buf[pos] == 0x2C { // ,
                     pos += 1
                     continue
                 }
@@ -213,22 +235,22 @@ public indirect enum QWJson: Equatable, Sendable {
             pos += 1 // skip '['
             skipWhitespace()
             var items: [QWJson] = []
-            if pos < chars.count && chars[pos].value == 0x5D { // ]
+            if pos < buf.count && buf[pos] == 0x5D { // ]
                 pos += 1
                 return .array(items)
             }
-            while pos < chars.count {
+            while pos < buf.count {
                 let val = try parseValue(depth: depth + 1)
                 items.append(val)
                 skipWhitespace()
-                guard pos < chars.count else {
+                guard pos < buf.count else {
                     throw QWJsonParseError("Unterminated array at \(pos)")
                 }
-                if chars[pos].value == 0x5D { // ]
+                if buf[pos] == 0x5D { // ]
                     pos += 1
                     return .array(items)
                 }
-                if chars[pos].value == 0x2C { // ,
+                if buf[pos] == 0x2C { // ,
                     pos += 1
                     continue
                 }
@@ -237,13 +259,13 @@ public indirect enum QWJson: Equatable, Sendable {
             throw QWJsonParseError("Unterminated array")
         }
 
-        private func parseHex4() throws -> Int {
-            guard pos + 4 <= chars.count else {
+        private static func parseHex4(buf: UnsafeBufferPointer<UInt8>, pos: inout Int, end: Int) throws -> Int {
+            guard pos + 4 <= end else {
                 throw QWJsonParseError("Short \\u escape")
             }
             var hex = 0
             for _ in 0..<4 {
-                let h = chars[pos].value
+                let h = buf[pos]
                 pos += 1
                 let digit: Int
                 switch h {
@@ -257,65 +279,186 @@ public indirect enum QWJson: Equatable, Sendable {
             return hex
         }
 
+        private static func appendScalarUTF8(_ u: Unicode.Scalar, to out: inout [UInt8]) {
+            let v = u.value
+            if v < 0x80 {
+                out.append(UInt8(v))
+            } else if v < 0x800 {
+                out.append(UInt8(0xC0 | (v >> 6)))
+                out.append(UInt8(0x80 | (v & 0x3F)))
+            } else if v < 0x10000 {
+                out.append(UInt8(0xE0 | (v >> 12)))
+                out.append(UInt8(0x80 | ((v >> 6) & 0x3F)))
+                out.append(UInt8(0x80 | (v & 0x3F)))
+            } else {
+                out.append(UInt8(0xF0 | (v >> 18)))
+                out.append(UInt8(0x80 | ((v >> 12) & 0x3F)))
+                out.append(UInt8(0x80 | ((v >> 6) & 0x3F)))
+                out.append(UInt8(0x80 | (v & 0x3F)))
+            }
+        }
+
+        private static func appendEscape(
+            buf: UnsafeBufferPointer<UInt8>,
+            pos: inout Int,
+            end: Int,
+            out: inout [UInt8]
+        ) throws {
+            guard pos < end else {
+                throw QWJsonParseError("Unterminated escape in string")
+            }
+            let esc = buf[pos]
+            pos += 1
+            switch esc {
+            case 0x22: out.append(0x22)
+            case 0x5C: out.append(0x5C)
+            case 0x2F: out.append(0x2F)
+            case 0x62: out.append(0x08)
+            case 0x66: out.append(0x0C)
+            case 0x6E: out.append(0x0A)
+            case 0x72: out.append(0x0D)
+            case 0x74: out.append(0x09)
+            case 0x75:
+                let hex = try parseHex4(buf: buf, pos: &pos, end: end)
+                if hex >= 0xD800 && hex <= 0xDBFF {
+                    guard pos + 6 <= end, buf[pos] == 0x5C, buf[pos + 1] == 0x75 else {
+                        throw QWJsonParseError("Unpaired high surrogate in \\u escape")
+                    }
+                    pos += 2
+                    let lowHex = try parseHex4(buf: buf, pos: &pos, end: end)
+                    guard lowHex >= 0xDC00 && lowHex <= 0xDFFF else {
+                        throw QWJsonParseError("Invalid low surrogate in \\u escape")
+                    }
+                    let cp = 0x10000 + ((hex - 0xD800) << 10) + (lowHex - 0xDC00)
+                    guard let u = Unicode.Scalar(cp) else {
+                        throw QWJsonParseError("Invalid UTF-16 surrogate pair in \\u escape")
+                    }
+                    appendScalarUTF8(u, to: &out)
+                } else if hex >= 0xDC00 && hex <= 0xDFFF {
+                    throw QWJsonParseError("Unpaired low surrogate in \\u escape")
+                } else {
+                    guard let u = Unicode.Scalar(hex) else {
+                        throw QWJsonParseError("Invalid Unicode scalar in \\u escape")
+                    }
+                    appendScalarUTF8(u, to: &out)
+                }
+            default:
+                throw QWJsonParseError("Invalid escape '\\(Unicode.Scalar(esc))' in string")
+            }
+        }
+
+        static func decodeStringContent(
+            buf: UnsafeBufferPointer<UInt8>,
+            start: Int,
+            end: Int,
+            validateUTF8: Bool
+        ) -> String? {
+            var out: [UInt8] = []
+            var cursor = start
+            var sawHighByte = false
+            while cursor < end {
+                let b = buf[cursor]
+                if b == 0x5C {
+                    if out.isEmpty { out.reserveCapacity(end - start) }
+                    if cursor > start && out.isEmpty {
+                        out.append(contentsOf: buf[start..<cursor])
+                    }
+                    let chunkStart = cursor
+                    cursor += 1
+                    do {
+                        try appendEscape(buf: buf, pos: &cursor, end: end, out: &out)
+                    } catch {
+                        return nil
+                    }
+                    var plainStart = cursor
+                    while cursor < end {
+                        let nb = buf[cursor]
+                        if nb == 0x5C {
+                            if cursor > plainStart { out.append(contentsOf: buf[plainStart..<cursor]) }
+                            cursor += 1
+                            do {
+                                try appendEscape(buf: buf, pos: &cursor, end: end, out: &out)
+                            } catch {
+                                return nil
+                            }
+                            plainStart = cursor
+                        } else {
+                            guard nb >= 0x20 else { return nil }
+                            if nb >= 0x80 { sawHighByte = true }
+                            cursor += 1
+                        }
+                    }
+                    if plainStart < end { out.append(contentsOf: buf[plainStart..<end]) }
+                    _ = chunkStart
+                    return finalizeString(bytes: out, sawHighByte: sawHighByte || !out.isEmpty, validateUTF8: validateUTF8)
+                }
+                guard b >= 0x20 else { return nil }
+                if b >= 0x80 { sawHighByte = true }
+                cursor += 1
+            }
+            let rawSlice = UnsafeBufferPointer(rebasing: buf[start..<end])
+            if sawHighByte && validateUTF8 {
+                return String(bytes: rawSlice, encoding: .utf8)
+            }
+            return String(decoding: rawSlice, as: UTF8.self)
+        }
+
+        private static func finalizeString(bytes: [UInt8], sawHighByte: Bool, validateUTF8: Bool) -> String? {
+            if sawHighByte && validateUTF8 {
+                return String(bytes: bytes, encoding: .utf8)
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
         func parseString() throws -> String {
             pos += 1 // skip opening '"'
-            var out = ""
-            while pos < chars.count {
-                let sc = chars[pos]
-                if sc.value == 0x22 { // "
+            let strStart = pos
+            var chunkStart = strStart
+            var out: [UInt8] = []
+            var sawEscape = false
+            var sawHighByte = false
+            while pos < buf.count {
+                let b = buf[pos]
+                if b == 0x22 { // "
+                    let endPos = pos
                     pos += 1
-                    return out
-                }
-                if sc.value == 0x5C { // \
-                    pos += 1
-                    guard pos < chars.count else {
-                        throw QWJsonParseError("Unterminated escape in string")
-                    }
-                    let esc = chars[pos]
-                    pos += 1
-                    switch esc.value {
-                    case 0x22: out.append("\"")
-                    case 0x5C: out.append("\\")
-                    case 0x2F: out.append("/")
-                    case 0x62: out.append("\u{0008}")
-                    case 0x66: out.append("\u{000C}")
-                    case 0x6E: out.append("\n")
-                    case 0x72: out.append("\r")
-                    case 0x74: out.append("\t")
-                    case 0x75: // uXXXX
-                        let hex = try parseHex4()
-                        if hex >= 0xD800 && hex <= 0xDBFF {
-                            guard pos + 6 <= chars.count,
-                                  chars[pos].value == 0x5C,
-                                  chars[pos + 1].value == 0x75 else {
-                                throw QWJsonParseError("Unpaired high surrogate in \\u escape")
+                    if !sawEscape {
+                        let raw = UnsafeBufferPointer(rebasing: buf[strStart..<endPos])
+                        if sawHighByte && validateUTF8 {
+                            guard let s = String(bytes: raw, encoding: .utf8) else {
+                                throw QWJsonParseError("Invalid UTF-8 in JSON string")
                             }
-                            pos += 2
-                            let lowHex = try parseHex4()
-                            guard lowHex >= 0xDC00 && lowHex <= 0xDFFF else {
-                                throw QWJsonParseError("Invalid low surrogate in \\u escape")
-                            }
-                            let cp = 0x10000 + ((hex - 0xD800) << 10) + (lowHex - 0xDC00)
-                            guard let u = Unicode.Scalar(cp) else {
-                                throw QWJsonParseError("Invalid UTF-16 surrogate pair in \\u escape")
-                            }
-                            out.unicodeScalars.append(u)
-                        } else if hex >= 0xDC00 && hex <= 0xDFFF {
-                            throw QWJsonParseError("Unpaired low surrogate in \\u escape")
-                        } else {
-                            guard let u = Unicode.Scalar(hex) else {
-                                throw QWJsonParseError("Invalid Unicode scalar in \\u escape")
-                            }
-                            out.unicodeScalars.append(u)
+                            return s
                         }
-                    default:
-                        throw QWJsonParseError("Invalid escape '\\\(esc)' in string")
+                        return String(decoding: raw, as: UTF8.self)
                     }
+                    if chunkStart < endPos {
+                        out.append(contentsOf: buf[chunkStart..<endPos])
+                    }
+                    if sawHighByte && validateUTF8 {
+                        guard let s = String(bytes: out, encoding: .utf8) else {
+                            throw QWJsonParseError("Invalid UTF-8 in JSON string")
+                        }
+                        return s
+                    }
+                    return String(decoding: out, as: UTF8.self)
+                }
+                if b == 0x5C { // \
+                    if !sawEscape {
+                        out.reserveCapacity(64)
+                        sawEscape = true
+                    }
+                    if chunkStart < pos {
+                        out.append(contentsOf: buf[chunkStart..<pos])
+                    }
+                    pos += 1
+                    try Self.appendEscape(buf: buf, pos: &pos, end: buf.count, out: &out)
+                    chunkStart = pos
                 } else {
-                    guard sc.value >= 0x20 else {
+                    guard b >= 0x20 else {
                         throw QWJsonParseError("Unescaped control character in string at \(pos)")
                     }
-                    out.unicodeScalars.append(sc)
+                    if b >= 0x80 { sawHighByte = true }
                     pos += 1
                 }
             }
@@ -325,9 +468,9 @@ public indirect enum QWJson: Equatable, Sendable {
         func parseNumber() throws -> QWJson {
             let start = pos
             var isFloat = false
-            if chars[pos].value == 0x2D { pos += 1 } // '-'
-            while pos < chars.count {
-                let c = chars[pos].value
+            if buf[pos] == 0x2D { pos += 1 } // '-'
+            while pos < buf.count {
+                let c = buf[pos]
                 if c >= 0x30 && c <= 0x39 {
                     pos += 1
                 } else if c == 0x2E || c == 0x65 || c == 0x45 || c == 0x2B || c == 0x2D {
@@ -337,7 +480,7 @@ public indirect enum QWJson: Equatable, Sendable {
                     break
                 }
             }
-            let s = String(String.UnicodeScalarView(chars[start..<pos]))
+            let s = String(decoding: UnsafeBufferPointer(rebasing: buf[start..<pos]), as: UTF8.self)
             if isFloat {
                 if let d = Double(s) { return .double(d) }
             } else {

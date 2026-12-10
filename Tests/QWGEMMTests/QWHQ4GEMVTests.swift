@@ -65,7 +65,7 @@ final class QWHQ4GEMVTests: XCTestCase {
                 bank[off + 3] = UInt8(Float16(bias).bitPattern >> 8)
                 for i in 0..<32 {
                     let word = i / 8
-                    let shift = UInt32(QWAQProducer.hq4NibbleBitOffset(i % 8))
+                    let shift = UInt32(HQ4BlockTestHelper.hq4NibbleBitOffset(i % 8))
                     var current = UInt32(bank[off + 4 + word * 4])
                         | (UInt32(bank[off + 4 + word * 4 + 1]) << 8)
                         | (UInt32(bank[off + 4 + word * 4 + 2]) << 16)
@@ -118,7 +118,7 @@ final class QWHQ4GEMVTests: XCTestCase {
                         | (UInt32(bank[off + 4 + w * 4 + 2]) << 16)
                         | (UInt32(bank[off + 4 + w * 4 + 3]) << 24)
                     for j in 0..<8 {
-                        let nib = (word >> UInt32(QWAQProducer.hq4NibbleBitOffset(j))) & 0xF
+                        let nib = (word >> UInt32(HQ4BlockTestHelper.hq4NibbleBitOffset(j))) & 0xF
                         let v = Float(Float16((1024.0 + Float(nib)) * sc + bi))
                         let product = v * xs[w * 8 + j + g * 32]
                         value += product

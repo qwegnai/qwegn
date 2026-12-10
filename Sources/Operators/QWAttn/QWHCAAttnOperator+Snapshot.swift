@@ -192,11 +192,14 @@ extension QWHCAAttnOperator {
         var rowStart = 0
         var activeMode = -1
         while rowStart < rows {
-            let chunk = min(chunkRows, rows - rowStart)
+            var chunk = min(chunkRows, rows - rowStart)
             let useT16 = chunk <= 16 && naxT16PSO != nil
             let chosenNaxPSO = useT16 ? naxT16PSO : naxPSO
             let useNAX = allowNAX && chosenNaxPSO != nil && chunk >= Self.woANaxMinRows
             let useMMA = !useNAX && chunk >= 16 && (oLoraRank % 128 == 0) && (groupIn % 32 == 0)
+            if !useNAX && !useMMA && chunk > 8 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0) {
+                chunk = 8
+            }
             let useMR = !useNAX && !useMMA && chunk > 1 && chunk <= 8 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0)
             let mode = useNAX ? (useT16 ? 4 : 0) : (useMMA ? 1 : (useMR ? 2 : 3))
             if mode != activeMode {

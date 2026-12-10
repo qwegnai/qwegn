@@ -3,8 +3,8 @@
 // toolchain, measured; see qwg_head_argmax's law). The distribution path
 // (T>0) is QWSampler on the CPU-mapped logits (spec 15 race, DECISIONS).
 //
-// ENCODER NEVER ALLOCATES (C09 steady-state law): y and the S>1 partials
-// scratch are caller-owned QWTensorValues; sizes via yElems/partialElems.
+// ENCODER NEVER ALLOCATES (C09 steady-state law): y
+// scratch is a caller-owned QWTensorValue; size via yElems.
 import Foundation
 import Metal
 import QWCore
@@ -35,14 +35,11 @@ public enum QWHeadStorage: Sendable {
 }
 
 public final class QWHead {
-    public var splits: Int = 1
     public static let rowsPerTG = 8
 
     public let geometry: QWModelGeometry
     internal let hal: QWHal
-    private let psoGemv: any MTLComputePipelineState
     private let psoGemvArgmax: any MTLComputePipelineState
-    private let psoCombine: any MTLComputePipelineState
     private let psoArgmax: any MTLComputePipelineState
     private let psoArgmaxChecked: any MTLComputePipelineState
     private let psoArgmaxSoftcap: any MTLComputePipelineState
@@ -54,9 +51,7 @@ public final class QWHead {
     public init(hal: QWHal, geometry: QWModelGeometry) throws {
         self.geometry = geometry
         self.hal = hal
-        self.psoGemv = try hal.pipeline("qwg_head_gemv_split")
         self.psoGemvArgmax = try hal.pipeline("qwg_head_gemv_q4g_argmax")
-        self.psoCombine = try hal.pipeline("qwg_head_combine")
         self.psoArgmax = try hal.pipeline("qwg_head_argmax")
         self.psoArgmaxChecked = try hal.pipeline("qwg_mtp_argmax_target_checked")
         self.psoArgmaxSoftcap = try hal.pipeline("qwg_head_argmax_softcap")
@@ -68,7 +63,6 @@ public final class QWHead {
     }
 
     public static func yElems(_ N: Int) -> Int { N }                       // f32
-    public static func partialElems(_ N: Int, _ S: Int) -> Int { N &* S }  // f32 (S>1)
     public static func argmaxSlots(_ N: Int) -> Int { (N + 255) / 256 }
     public static func gemvArgmaxSlots(_ N: Int) -> Int { bandFor(N) }
     public static func bandFor(_ N: Int) -> Int { (N + rowsPerTG - 1) / rowsPerTG }
@@ -270,6 +264,7 @@ public final class QWHead {
                        x: QWTensorValue, gs: QWTensorValue? = nil, w: QWHeadWeight,
                        y: QWTensorValue, partials: QWTensorValue? = nil,
                        softcap: Float = 0.0) throws {
+        _ = partials
         let K = w.k, N = w.n
         guard K == geometry.hidden else { throw QWHeadError.badShape("head K=\(K) ≠ hidden") }
         guard x.shape.elementCount == K, x.shape.dtype == .f16,
@@ -286,44 +281,8 @@ public final class QWHead {
             }
             return
         }
-        let S = splits
-        let nBand = Self.bandFor(N)
-        if S == 1 {
-            try QWGemm.encode(enc, hal: hal, plan: f2plan, x: x,
-                              xGroupSum: gs, wQ4: w, y: y)
-            if softcap > 0 {
-                enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)
-            }
-            return
-        }
-        if S > 1 {
-            guard let pp = partials,
-                  pp.shape.elementCount >= Self.partialElems(N, S), pp.shape.dtype == .f32 else {
-                throw QWHeadError.badShape("partials required for S>1")
-            }
-        }
-        var nU = UInt32(N), kU = UInt32(K), sU = UInt32(S), nbU = UInt32(nBand)
-        enc.setComputePipelineState(psoGemv)
-        w.blocks.bind(enc, index: 0)
-        x.bind(enc, index: 1)
-        y.bind(enc, index: 3)
-        enc.setBytes(&nU, length: 4, index: 4)
-        enc.setBytes(&kU, length: 4, index: 5)
-        enc.setBytes(&sU, length: 4, index: 8)
-        enc.setBytes(&nbU, length: 4, index: 9)
-        partials?.bind(enc, index: 10)
-        enc.dispatchThreadgroups(MTLSize(width: nBand &* S, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        if S > 1 {
-            enc.setComputePipelineState(psoCombine)
-            partials!.bind(enc, index: 0)
-            y.bind(enc, index: 1)
-            enc.setBytes(&nU, length: 4, index: 2)
-            enc.setBytes(&sU, length: 4, index: 3)
-            enc.dispatchThreadgroups(MTLSize(width: (N + 255) / 256, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        }
+        try QWGemm.encode(enc, hal: hal, plan: f2plan, x: x,
+                          xGroupSum: gs, wQ4: w, y: y)
         if softcap > 0 {
             enc.memoryBarrier(scope: .buffers)
             try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)

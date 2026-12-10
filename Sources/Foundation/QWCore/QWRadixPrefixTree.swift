@@ -31,34 +31,6 @@ public enum QWInterleavedPrefillGate {
 
 /// Thread-safe 256-token page-chunked Radix tree indexing cached prompt prefixes by `(mode, tokens)`.
 public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Sendable {
-    public struct PageEdge: Hashable, Sendable {
-        public let tokens: [Int]
-        private let precomputedHash: Int
-
-        public init(tokens: ArraySlice<Int>) {
-            let copy = Array(tokens)
-            self.tokens = copy
-            var h: UInt64 = 0xcbf29ce484222325
-            let prime: UInt64 = 0x100000001b3
-            for tok in copy {
-                let v = UInt64(bitPattern: Int64(tok))
-                h = (h ^ (v & 0xFF)) &* prime
-                h = (h ^ ((v >> 8) & 0xFF)) &* prime
-                h = (h ^ ((v >> 16) & 0xFF)) &* prime
-                h = (h ^ ((v >> 24) & 0xFF)) &* prime
-            }
-            self.precomputedHash = Int(truncatingIfNeeded: h)
-        }
-
-        public func hash(into hasher: inout Hasher) {
-            hasher.combine(precomputedHash)
-        }
-
-        public static func == (lhs: PageEdge, rhs: PageEdge) -> Bool {
-            lhs.precomputedHash == rhs.precomputedHash && lhs.tokens == rhs.tokens
-        }
-    }
-
     public struct CheckpointMatch: Sendable {
         public let key: Key
         public let matchedTokens: Int
@@ -78,21 +50,70 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
         let isSharedBase: Bool
     }
 
+    private struct ChildEntry {
+        let tokens: [Int32]
+        let node: Node
+    }
+
     private final class Node {
-        var children: [PageEdge: Node] = [:]
+        var childrenByHash: [UInt64: [ChildEntry]] = [:]
         var checkpoints: [StoredCheckpoint] = []
         var suffixCapableKeys: Set<Key> = []
+
+        func child(matching buf: UnsafeBufferPointer<Int>, start: Int, count: Int, hash: UInt64) -> Node? {
+            guard let bucket = childrenByHash[hash] else { return nil }
+            for entry in bucket where entry.tokens.count == count {
+                var ok = true
+                for i in 0..<count where entry.tokens[i] != Int32(truncatingIfNeeded: buf[start + i]) {
+                    ok = false
+                    break
+                }
+                if ok { return entry.node }
+            }
+            return nil
+        }
+
+        func getOrCreateChild(matching buf: UnsafeBufferPointer<Int>, start: Int, count: Int, hash: UInt64) -> Node {
+            if let existing = child(matching: buf, start: start, count: count, hash: hash) {
+                return existing
+            }
+            var stored: [Int32] = []
+            stored.reserveCapacity(count)
+            for i in 0..<count {
+                stored.append(Int32(truncatingIfNeeded: buf[start + i]))
+            }
+            let created = Node()
+            childrenByHash[hash, default: []].append(ChildEntry(tokens: stored, node: created))
+            return created
+        }
     }
 
     public let pageTokens: Int
     private let lock = NSLock()
     private var rootsByMode: [String: Node] = [:]
-    private var keyPaths: [Key: (mode: String, edges: [PageEdge])] = [:]
+    private var keyPaths: [Key: (mode: String, edges: [(hash: UInt64, node: Node)])] = [:]
     private var recentPromptsByMode: [String: [[Int]]] = [:]
     private let maxRecentPromptsPerMode = 16
 
     public init(pageTokens: Int = 256) {
         self.pageTokens = max(1, pageTokens)
+    }
+
+    @inline(__always)
+    private static func hashPage(_ buf: UnsafeBufferPointer<Int>, start: Int, count: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        let end = start + count
+        var idx = start
+        while idx < end {
+            let v = UInt64(bitPattern: Int64(buf[idx]))
+            h = (h ^ (v & 0xFF)) &* prime
+            h = (h ^ ((v >> 8) & 0xFF)) &* prime
+            h = (h ^ ((v >> 16) & 0xFF)) &* prime
+            h = (h ^ ((v >> 24) & 0xFF)) &* prime
+            idx += 1
+        }
+        return h
     }
 
     public func insert(
@@ -112,21 +133,19 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
             }()
             let fullPages = tokens.count / pageTokens
             var current = root
-            var edges: [PageEdge] = []
+            var edges: [(hash: UInt64, node: Node)] = []
             edges.reserveCapacity(fullPages)
-            for p in 0..<fullPages {
-                let start = p * pageTokens
-                let edge = PageEdge(tokens: tokens[start..<(start + pageTokens)])
-                let next = current.children[edge] ?? {
-                    let created = Node()
-                    current.children[edge] = created
-                    return created
-                }()
-                if allowsSuffix {
-                    next.suffixCapableKeys.insert(key)
+            tokens.withUnsafeBufferPointer { buf in
+                for p in 0..<fullPages {
+                    let start = p * pageTokens
+                    let h = Self.hashPage(buf, start: start, count: pageTokens)
+                    let next = current.getOrCreateChild(matching: buf, start: start, count: pageTokens, hash: h)
+                    if allowsSuffix {
+                        next.suffixCapableKeys.insert(key)
+                    }
+                    edges.append((hash: h, node: next))
+                    current = next
                 }
-                edges.append(edge)
-                current = next
             }
             let tailStart = fullPages * pageTokens
             let tail = tailStart < tokens.count ? Array(tokens[tailStart..<tokens.count]) : []
@@ -245,13 +264,17 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
         pathNodes.reserveCapacity(queryPages + 1)
         var current = root
         var matchedFullPages = 0
-        for p in 0..<queryPages {
-            let start = p * pageTokens
-            let edge = PageEdge(tokens: tokens[start..<(start + pageTokens)])
-            guard let next = current.children[edge] else { break }
-            current = next
-            matchedFullPages = p + 1
-            pathNodes.append(next)
+        tokens.withUnsafeBufferPointer { buf in
+            for p in 0..<queryPages {
+                let start = p * pageTokens
+                let h = Self.hashPage(buf, start: start, count: pageTokens)
+                guard let next = current.child(matching: buf, start: start, count: pageTokens, hash: h) else {
+                    break
+                }
+                current = next
+                matchedFullPages = p + 1
+                pathNodes.append(next)
+            }
         }
         for depth in stride(from: matchedFullPages, through: 0, by: -1) {
             let node = pathNodes[depth]
@@ -291,14 +314,18 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
         guard let root = rootsByMode[mode] else { return nil }
         var current = root
         var best: SharedPageDonorMatch?
-        for p in 0..<maxPages {
-            let start = p * pageTokens
-            let edge = PageEdge(tokens: tokens[start..<(start + pageTokens)])
-            guard let next = current.children[edge] else { break }
-            current = next
-            let alignedTokens = (p + 1) * pageTokens
-            if alignedTokens > minExclusiveTokens, let donorKey = next.suffixCapableKeys.first {
-                best = SharedPageDonorMatch(donorKey: donorKey, pageAlignedTokens: alignedTokens)
+        tokens.withUnsafeBufferPointer { buf in
+            for p in 0..<maxPages {
+                let start = p * pageTokens
+                let h = Self.hashPage(buf, start: start, count: pageTokens)
+                guard let next = current.child(matching: buf, start: start, count: pageTokens, hash: h) else {
+                    break
+                }
+                current = next
+                let alignedTokens = (p + 1) * pageTokens
+                if alignedTokens > minExclusiveTokens, let donorKey = next.suffixCapableKeys.first {
+                    best = SharedPageDonorMatch(donorKey: donorKey, pageAlignedTokens: alignedTokens)
+                }
             }
         }
         return best
@@ -307,24 +334,30 @@ public final class QWRadixPrefixTree<Key: Hashable & Sendable>: @unchecked Senda
     private func removeLocked(key: Key) {
         guard let info = keyPaths.removeValue(forKey: key),
               let root = rootsByMode[info.mode] else { return }
-        var stack: [(parent: Node, edge: PageEdge, child: Node)] = []
-        stack.reserveCapacity(info.edges.count)
         var current = root
         for edge in info.edges {
-            guard let next = current.children[edge] else { return }
-            next.suffixCapableKeys.remove(key)
-            stack.append((current, edge, next))
-            current = next
+            edge.node.suffixCapableKeys.remove(key)
+            current = edge.node
         }
         current.checkpoints.removeAll { $0.key == key }
-        for (parent, edge, child) in stack.reversed() {
-            if child.children.isEmpty && child.checkpoints.isEmpty && child.suffixCapableKeys.isEmpty {
-                parent.children.removeValue(forKey: edge)
+        for i in stride(from: info.edges.count - 1, through: 0, by: -1) {
+            let child = info.edges[i].node
+            let hash = info.edges[i].hash
+            let parent = i == 0 ? root : info.edges[i - 1].node
+            if child.childrenByHash.isEmpty && child.checkpoints.isEmpty && child.suffixCapableKeys.isEmpty {
+                if var bucket = parent.childrenByHash[hash] {
+                    bucket.removeAll { $0.node === child }
+                    if bucket.isEmpty {
+                        parent.childrenByHash.removeValue(forKey: hash)
+                    } else {
+                        parent.childrenByHash[hash] = bucket
+                    }
+                }
             } else {
                 break
             }
         }
-        if root.children.isEmpty && root.checkpoints.isEmpty {
+        if root.childrenByHash.isEmpty && root.checkpoints.isEmpty {
             rootsByMode.removeValue(forKey: info.mode)
         }
     }

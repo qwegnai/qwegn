@@ -4,6 +4,7 @@ import Metal
 import XCTest
 import QWAlloc
 import QWCore
+import QWDecision
 import QWHAL
 import QWHead
 import QWMTP
@@ -16,6 +17,8 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
     var weightReservedBytes: Int = 0
     var weightUsedBytes: Int = 0
     var activeCapacity: Int = 1024
+    var maxBatchSlots: Int { 1 }
+    var supportsInterleavedSolo: Bool { false }
     var steadyStateAllocations: Int = 0
     var dflashDrafter: QWDFlashDrafter? = nil
     var prefixCacheState: QWPrefixCacheState = QWPrefixCacheState(isConfigured: false)
@@ -65,6 +68,20 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         sequences _: [[Int]], targetLayerIds _: [Int], virtualLayerCapture _: Bool,
         topK _: Int, onChunk _: (Int, QWTapExportChunk) throws -> Void
     ) throws {}
+
+    func evaluateDecisionLogits(
+        tokens _: [Int], positions _: [Int], candidateTokenIds _: [Int], visualSpans _: [QWVisualSpan]
+    ) throws -> [QWDecisionSlotOutput] {
+        throw QWDecisionError.backendFailed("stub decision logit extraction unsupported")
+    }
+
+    func runScheduledBatch(
+        initialJobs: [QWBatchScheduledJob],
+        pollPending _: (_ freeSlots: Int) -> [QWBatchScheduledJob],
+        requeueDelayed _: ([QWBatchScheduledJob]) -> Void
+    ) {
+        for job in initialJobs { job.complete(.failure(QWDecisionError.backendFailed("stub batch unsupported"))) }
+    }
 }
 
 final class QWEngineSeamsTests: XCTestCase {

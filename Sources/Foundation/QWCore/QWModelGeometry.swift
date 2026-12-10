@@ -135,10 +135,26 @@ public struct QWModelGeometry: Sendable, Equatable {
         return descriptor.isLinearAttention(plan[virtualLayer])
     }
 
+    public func isShortConv(_ layer: Int) -> Bool {
+        descriptor.isShortConv(layer)
+    }
+
+    public func isVirtualLayerShortConv(_ virtualLayer: Int) -> Bool {
+        let plan = descriptor.executionPlan
+        guard (0..<plan.count).contains(virtualLayer) else { return false }
+        return descriptor.isShortConv(plan[virtualLayer])
+    }
+
     public var qHeads: Int { descriptor.qHeads }
     public var kvHeads: Int { descriptor.kvHeads }
     public var headDim: Int { descriptor.headDim }
     public var attnOutputGate: Bool { descriptor.attnOutputGate }
+    public var attnGateMode: AttnGateMode { descriptor.attnGateMode }
+    public var hasPackedAttnOutputGate: Bool { descriptor.hasPackedAttnOutputGate }
+    public var hasSeparateHeadWiseAttnGate: Bool { descriptor.hasSeparateHeadWiseAttnGate }
+    public var shortConvConfig: ShortConvConfig? { descriptor.shortConvConfig }
+    public var shortConvKernelSize: Int { descriptor.shortConvConfig?.kernelSize ?? 3 }
+    public var perKindRoPEConfig: PerKindRoPEConfig? { descriptor.perKindRoPEConfig }
     public var usesNoPEMLA: Bool { descriptor.mlaUseNoPE && (descriptor.kvLoraRank ?? 0) > 0 }
     public var hcaConfig: QWModelDescriptor.HCAConfig? { descriptor.hcaConfig }
     public var hybridMLAConfig: QWModelDescriptor.HybridMLAConfig? { descriptor.hybridMLAConfig }
@@ -243,6 +259,7 @@ public struct QWModelGeometry: Sendable, Equatable {
     public var fullAttentionLayerCount: Int { executionPlan.filter { descriptor.isFullAttention($0) }.count }
     public var hcaLayerCount: Int { executionPlan.filter { descriptor.isCompressedAttention($0) }.count }
     public var gdnLayerCount: Int { executionPlan.filter { descriptor.isLinearAttention($0) }.count }
+    public var shortConvLayerCount: Int { executionPlan.filter { descriptor.isShortConv($0) }.count }
     public var mlaLayerCount: Int { usesAnyMLA ? fullAttentionLayerCount : 0 }
 
     public var mtpLayers: Int { descriptor.mtpLayers }

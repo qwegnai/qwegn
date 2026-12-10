@@ -1,5 +1,6 @@
 // QWTypedAnswerDecoder.swift — Pointer max_pool1d + RFC6901 JSON spans, quantiles, and 4D Halton box IoU.
 import Foundation
+import QWToken
 
 public struct QWJSONStringSpan: Sendable, Hashable, Equatable {
     public let utf8Start: Int
@@ -33,16 +34,22 @@ public enum QWJSONSpanFinder {
             cursor += 1
             let innerStart = cursor
             var escaped = false
+            var sawEscape = false
             while cursor < bytes.count {
                 let b = bytes[cursor]
                 if escaped { escaped = false; cursor += 1; continue }
-                if b == 0x5C { escaped = true; cursor += 1; continue }
+                if b == 0x5C { escaped = true; sawEscape = true; cursor += 1; continue }
                 if b == 0x22 {
                     let innerEnd = cursor
                     cursor += 1
-                    let rawLiteral = "\"" + String(decoding: bytes[innerStart..<innerEnd], as: UTF8.self) + "\""
-                    let decoded = (try? JSONDecoder().decode(String.self, from: Data(rawLiteral.utf8)))
-                        ?? String(decoding: bytes[innerStart..<innerEnd], as: UTF8.self)
+                    let slice = bytes[innerStart..<innerEnd]
+                    let decoded: String
+                    if !sawEscape {
+                        decoded = String(decoding: slice, as: UTF8.self)
+                    } else {
+                        decoded = QWJson.unescapeJSONStringBytes(slice)
+                            ?? String(decoding: slice, as: UTF8.self)
+                    }
                     return (decoded, innerStart, innerEnd)
                 }
                 cursor += 1
@@ -108,10 +115,8 @@ public enum QWJSONSpanFinder {
     }
 
     public static func unescapeJSONStringSlice(_ slice: String) -> String {
-        guard let decoded = try? JSONDecoder().decode(String.self, from: Data("\"\(slice)\"".utf8)) else {
-            return slice
-        }
-        return decoded
+        guard slice.utf8.contains(0x5C) else { return slice }
+        return QWJson.unescapeJSONString(slice) ?? slice
     }
 }
 

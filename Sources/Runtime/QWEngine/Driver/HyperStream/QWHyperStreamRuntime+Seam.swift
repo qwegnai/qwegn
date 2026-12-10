@@ -115,7 +115,9 @@ extension QWHyperStreamRuntime {
     /// Runs ONE prefill chunk and advances the session's cursor. The head
     /// runs on the last chunk, and its token is the first generated one.
     private func prefillChunk(_ session: inout FNGPUSessionData, history: [Int64], cacheHistory: [Int64],
-                              chunkSize: Int, targetEnd: Int? = nil, gpuSec: inout Double) throws {
+                              chunkSize: Int, targetEnd: Int? = nil, skipCheckpointHead: Bool = false,
+                              nextChunkLimitPos: Int? = nil, nextChunkSize: Int? = nil,
+                              gpuSec: inout Double) throws {
         let arb = gpuTurnArbitrator
         arb?.acquirePrimaryStepSync()
         defer { arb?.releasePrimaryStep() }
@@ -126,7 +128,7 @@ extension QWHyperStreamRuntime {
         let rows = subchunk.rows
         let isLast = (pos + rows == history.count)
         let isCheckpointEnd = (targetEnd != nil && pos + rows == limitPos && limitPos < history.count)
-        let runHeadNow = isLast || isCheckpointEnd
+        let runHeadNow = isLast || (isCheckpointEnd && !skipCheckpointHead)
         let runMTP = (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && mtp != nil
         let runDFlash = isSingleStreamDFlashSlot
             && (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && dflash != nil
@@ -165,6 +167,7 @@ extension QWHyperStreamRuntime {
             }
             session.prefillPos += 1
             session.plePrecomputed = false
+            session.plePrecomputedRows = 0
             if residentKVHistory.count == pos {
                 residentKVHistory.append(cacheHistory[pos])
             }
@@ -176,11 +179,15 @@ extension QWHyperStreamRuntime {
         let prefillStack = try ensurePrefillStack(rows: rows, allowShrink: pos == 0 && session.visualSpans.isEmpty)
         if rebuiltStack || prefillStack.maxRows != lastPrefillStackRows {
             session.plePrecomputed = false
+            session.plePrecomputedRows = 0
             session.pleParity = 0
         }
-        let nextRows = FNGPUPrefillStack.resolveSubchunk(pos: pos + rows, limitPos: limitPos, chunkSize: chunkSize,
+        let canUseStagedPLE = session.plePrecomputed && rows <= session.plePrecomputedRows
+        let lookaheadLimit = isCheckpointEnd ? (nextChunkLimitPos ?? limitPos) : limitPos
+        let lookaheadChunk = isCheckpointEnd ? (nextChunkSize ?? chunkSize) : chunkSize
+        let nextRows = FNGPUPrefillStack.resolveSubchunk(pos: pos + rows, limitPos: lookaheadLimit, chunkSize: lookaheadChunk,
                                                          hidden: hidden, hc: hc, visualSpans: session.visualSpans).rows
-        let nextChunkPos: Int? = (!isCheckpointEnd && nextRows > 1 && nextRows <= prefillStack.maxRows) ? (pos + rows) : nil
+        let nextChunkPos: Int? = (nextRows > 1 && nextRows <= prefillStack.maxRows) ? (pos + rows) : nil
         let fusedMTP = runMTP ? mtp : nil
         let fusedDFlash = runDFlash ? dflash : nil
         let fusedDFlashSlot = fusedDFlash?.sessionSlots.first
@@ -191,7 +198,7 @@ extension QWHyperStreamRuntime {
                                                           dflash: fusedDFlash, dflashSlot: fusedDFlashSlot,
                                                           dflashWindowEnd: limitPos,
                                                           pleParity: session.pleParity,
-                                                          plePrecomputed: session.plePrecomputed,
+                                                          plePrecomputed: canUseStagedPLE,
                                                           nextChunkStartPos: nextChunkPos,
                                                           nextChunkCount: nextRows).token
         } else {
@@ -201,7 +208,7 @@ extension QWHyperStreamRuntime {
                                                           dflash: fusedDFlash, dflashSlot: fusedDFlashSlot,
                                                           dflashWindowEnd: limitPos,
                                                           pleParity: session.pleParity,
-                                                          plePrecomputed: session.plePrecomputed,
+                                                          plePrecomputed: canUseStagedPLE,
                                                           nextChunkStartPos: nextChunkPos,
                                                           nextChunkCount: nextRows).token
         }
@@ -216,11 +223,14 @@ extension QWHyperStreamRuntime {
         if fusedMTP != nil && runHeadNow {
             session.mtpDraft = prefillStack.lastMTPDraft
         }
-        if nextChunkPos != nil {
+        if nextChunkPos != nil && gpuPLETable == nil {
             session.pleParity = 1 - session.pleParity
             session.plePrecomputed = true
+            session.plePrecomputedRows = nextRows
         } else {
+            session.pleParity = 0
             session.plePrecomputed = false
+            session.plePrecomputedRows = 0
         }
         session.prefillPos += rows
         if residentKVHistory.count == pos {
@@ -277,6 +287,97 @@ extension QWHyperStreamRuntime {
         evictPrefillScratchIfNeeded()
     }
 
+    private func restoreOrWipeSessionIfNeeded(
+        _ session: inout FNGPUSessionData, history: [Int64], cacheHistory: [Int64],
+        canUsePrefixCache: Bool, activeCap: Int, gpuSec: inout Double
+    ) throws {
+        session.restoreDone = true
+        let prevWater = highWaterPos
+        if canUsePrefixCache, !cacheHistory.isEmpty,
+           let restored = try lookupAndRestorePrefixCache(history: cacheHistory, rawHistory: history,
+                                                          useSpec: session.useSpec,
+                                                          cacheDir: prefixCacheDirectory, gpuSec: &gpuSec,
+                                                          allowExact: true) {
+            session.prefixCacheHit = true; session.prefixCacheMatchedTokens = restored.matched
+            session.prefixCacheTier = restored.tier; session.prefillPos = restored.matched
+            session.lastArgmax = restored.lastArgmax; session.headToken = restored.lastArgmax
+            session.mtpDraft = restored.mtpDraft
+            session.dflashCacheOffset = restored.dflashCacheOffset
+            session.dflashPendingCtxPos = 0
+            session.dflashPendingCtxCount = 0
+            if !cacheHistory.isEmpty, residentKVHistory.count == restored.matched,
+               residentKVHistory[0] != cacheHistory[0] {
+                residentKVHistory[0] = cacheHistory[0]
+            }
+        } else {
+            highWaterPos = max(highWaterPos, prevWater)
+            wipeSessionState(overwriteTokens: history.count)
+            session.dflashCacheOffset = 0
+            session.dflashPendingCtxPos = 0
+            session.dflashPendingCtxCount = 0
+            residentKVHasMTP = (session.useSpec || canUsePrefixCache)
+                && (mtp != nil || (isSingleStreamDFlashSlot && dflash != nil))
+        }
+        session.prefillProgressBasePos = session.prefillPos
+        let firstVis = session.visualSpans.map(\.tokenOffset).min() ?? history.count
+        if canUsePrefixCache {
+            let plan = computeHyperStreamRetainPlan(
+                explicitRetainLength: session.retainPrefixLength,
+                matchedTokens: session.prefillPos,
+                firstVisualTokenOffset: firstVis,
+                promptCount: history.count,
+                cacheHistory: cacheHistory,
+                useSpec: session.useSpec
+            )
+            session.plannedRetainPoints = plan.points
+            session.plannedPeriodicPoints = plan.periodicPoints
+            session.plannedHasFullDescendant = plan.canHoldFullDescendant
+        } else {
+            session.plannedRetainPoints = []
+            session.plannedPeriodicPoints = []
+            session.plannedHasFullDescendant = false
+        }
+        highWaterPos = max(highWaterPos, min(activeCap, history.count + 8))
+        session.reportPrefillProgress()
+    }
+
+    private func prefillPendingRetainPoints(
+        _ session: inout FNGPUSessionData, history: [Int64], cacheHistory: [Int64],
+        limit: Int, runsHead: Bool, stepChunk: Int, gpuSec: inout Double
+    ) throws {
+        let points = session.plannedRetainPoints
+        guard !points.isEmpty else { return }
+        let hasMTP = (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && mtp != nil
+        for (idx, retainLen) in points.enumerated() where session.prefillPos < retainLen {
+            let baseSlice = cacheHistory.prefix(retainLen)
+            let baseHash = Self.fnPrefixHash(tokens: baseSlice, kvMode: kvMode, hasMTP: hasMTP,
+                                              dflashMarker: activeDFlashPrefixMarker)
+            let baseName = String(format: "fn_entry_%016llx_%d.qwcache", baseHash, retainLen)
+            guard !hasPrefixCacheEntry(named: baseName, cacheDir: prefixCacheDirectory) else { continue }
+            let baseLimit = min(limit, retainLen)
+            let isPeriodic = session.plannedPeriodicPoints.contains(retainLen)
+            let nextPoint = (idx + 1 < points.count) ? points[idx + 1] : history.count
+            let nextLimit = runsHead ? nextPoint : min(limit, nextPoint)
+            while session.prefillPos < baseLimit {
+                let sliceChunk = runsHead ? stepChunk : min(stepChunk, max(1, baseLimit - session.prefillPos))
+                guard sliceChunk > 0 else { break }
+                try prefillChunk(&session, history: history, cacheHistory: cacheHistory,
+                                 chunkSize: sliceChunk, targetEnd: retainLen,
+                                 skipCheckpointHead: isPeriodic,
+                                 nextChunkLimitPos: nextLimit, nextChunkSize: stepChunk,
+                                 gpuSec: &gpuSec)
+            }
+            if session.prefillPos == retainLen {
+                savePrefixCache(history: Array(baseSlice), lastChunkRows: session.lastRows, useSpec: session.useSpec,
+                                lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft,
+                                cacheDir: prefixCacheDirectory, isSharedBase: false, isIntermediate: true,
+                                hasFullDescendantCapacity: session.plannedHasFullDescendant,
+                                skipLogits: isPeriodic)
+            }
+            if session.prefillPos >= limit { break }
+        }
+    }
+
     /// Runs the prefill up to the core's chunk and returns the first generated token.
     public func encodePrefillChunk(_ session: inout FNGPUSessionData,
                                     chunk: Range<Int>, runsHead: Bool) throws -> Int {
@@ -292,81 +393,22 @@ extension QWHyperStreamRuntime {
         var gpuSec = session.prefillGPUSec
         let canUsePrefixCache = hasPrefixCacheTier && session.usePrefixCache
         if !session.restoreDone {
-            session.restoreDone = true
-            let prevWater = highWaterPos
-            if canUsePrefixCache, !cacheHistory.isEmpty,
-               let restored = try lookupAndRestorePrefixCache(history: cacheHistory, rawHistory: history,
-                                                              useSpec: session.useSpec,
-                                                              cacheDir: prefixCacheDirectory, gpuSec: &gpuSec,
-                                                              allowExact: true) {
-                session.prefixCacheHit = true; session.prefixCacheMatchedTokens = restored.matched
-                session.prefixCacheTier = restored.tier; session.prefillPos = restored.matched
-                session.lastArgmax = restored.lastArgmax; session.headToken = restored.lastArgmax
-                session.mtpDraft = restored.mtpDraft
-                session.dflashCacheOffset = restored.dflashCacheOffset
-                session.dflashPendingCtxPos = 0
-                session.dflashPendingCtxCount = 0
-                if !cacheHistory.isEmpty, residentKVHistory.count == restored.matched,
-                   residentKVHistory[0] != cacheHistory[0] {
-                    residentKVHistory[0] = cacheHistory[0]
-                }
-            } else {
-                highWaterPos = max(highWaterPos, prevWater)
-                wipeSessionState(overwriteTokens: history.count)
-                session.dflashCacheOffset = 0
-                session.dflashPendingCtxPos = 0
-                session.dflashPendingCtxCount = 0
-                residentKVHasMTP = (session.useSpec || canUsePrefixCache)
-                    && (mtp != nil || (isSingleStreamDFlashSlot && dflash != nil))
-            }
-            session.prefillProgressBasePos = session.prefillPos
-            highWaterPos = max(highWaterPos, min(activeCap, history.count + 8))
-            session.reportPrefillProgress()
-        }
-        let limit = runsHead ? history.count : min(chunk.upperBound, history.count)
-        let autoSharedRetain = (prefixCacheWarmStore?.hasSharedBase == true && runsHead && history.count > session.prefillPos + 4)
-            ? (history.count - 4) : nil
-        var retainPoints: [Int] = []
-        if let baseRetain = session.retainPrefixLength ?? prefixCacheWarmStore?.sharedBranchPrefixLength(for: cacheHistory),
-           baseRetain >= 128, baseRetain < history.count, baseRetain > session.prefillPos {
-            retainPoints.append(baseRetain)
-        }
-        if let autoSharedRetain, autoSharedRetain >= 128, autoSharedRetain < history.count,
-           autoSharedRetain > max(session.prefillPos, retainPoints.last ?? 0) + 4 {
-            retainPoints.append(autoSharedRetain)
-        }
-        if canUsePrefixCache && !retainPoints.isEmpty {
-            let hasMTP = (session.useSpec || canUsePrefixCache) && mtp != nil
-            for retainLen in retainPoints where session.prefillPos < retainLen {
-                let baseSlice = cacheHistory.prefix(retainLen)
-                let baseHash = Self.fnPrefixHash(tokens: baseSlice, kvMode: kvMode, hasMTP: hasMTP,
-                                                  dflashMarker: activeDFlashPrefixMarker)
-                let baseName = String(format: "fn_entry_%016llx_%d.qwcache", baseHash, retainLen)
-                if prefixCacheWarmStore?.contains(name: baseName) != true {
-                    let baseLimit = min(limit, retainLen)
-                    let baseStepChunk = dynamicPrefillChunkRows(forTotalTokens: max(1, retainLen - session.prefillPos))
-                    while session.prefillPos < baseLimit {
-                        let nextRows = min(baseStepChunk, retainLen - session.prefillPos)
-                        if !runsHead && session.prefillPos + nextRows > baseLimit { break }
-                        try prefillChunk(&session, history: history, cacheHistory: cacheHistory,
-                                         chunkSize: baseStepChunk, targetEnd: retainLen, gpuSec: &gpuSec)
-                    }
-                    if session.prefillPos == retainLen {
-                        savePrefixCache(history: Array(baseSlice), lastChunkRows: session.lastRows, useSpec: session.useSpec,
-                                        lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft,
-                                        cacheDir: prefixCacheDirectory,
-                                        isSharedBase: false)
-                    }
-                }
-            }
+            try restoreOrWipeSessionIfNeeded(&session, history: history, cacheHistory: cacheHistory,
+                                             canUsePrefixCache: canUsePrefixCache, activeCap: activeCap, gpuSec: &gpuSec)
         }
         if session.prefillStepChunk <= 0 {
             let matched = session.prefixCacheHit ? session.prefixCacheMatchedTokens : 0
             let uncached = max(1, history.count - max(session.prefillPos, matched))
             let baseChunk = dynamicPrefillChunkRows(forTotalTokens: uncached)
-            session.prefillStepChunk = session.prefixCacheHit ? min(cachedPrefill?.stack.maxRows ?? dynamicMaxPrefillRows, baseChunk) : baseChunk
+            session.prefillStepChunk = session.prefixCacheHit
+                ? min(cachedPrefill?.stack.maxRows ?? dynamicMaxPrefillRows, baseChunk) : baseChunk
         }
+        let limit = runsHead ? history.count : min(chunk.upperBound, history.count)
         let stepChunk = session.prefillStepChunk
+        if canUsePrefixCache && !session.plannedRetainPoints.isEmpty {
+            try prefillPendingRetainPoints(&session, history: history, cacheHistory: cacheHistory,
+                                           limit: limit, runsHead: runsHead, stepChunk: stepChunk, gpuSec: &gpuSec)
+        }
         while session.prefillPos < limit {
             guard FNGPUPrefillStack.deferredSubchunkRows(
                 pos: session.prefillPos, limit: limit, runsHead: runsHead, totalCount: history.count,

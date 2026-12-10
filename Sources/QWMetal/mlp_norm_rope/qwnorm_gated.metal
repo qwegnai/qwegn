@@ -4,7 +4,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
-#include "include/qw_bf16_math.metalh"
+#include "include/qw_fastmath_safe.metalh"
 using namespace metal;
 
 #pragma clang fp contract(off) reassociate(off)
@@ -486,7 +486,7 @@ kernel void qwg_gated_stage_h_g1_f16(
         uint  tid [[thread_index_in_threadgroup]],
         uint  sg  [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float shProd[4096];
+    threadgroup float shProd[1024];
     const uint r = tg.x;
     const uint row = tg.y;
     if (r >= p.rank || row >= p.rows) return;
@@ -510,19 +510,26 @@ kernel void qwg_gated_stage_h_g1_f16(
     const float rstd = precise::divide(1.0f, precise::sqrt(precise::divide(sumSq, float(hidden)) + p.eps));
     device ushort* hRow = hScratch + (size_t)row * hidden;
     const size_t upRowOff = (size_t)r * hidden;
-    for (uint c = tid; c < hidden; c += 256u) {
-        const float wv = qw_gated_load_w(w, c, wBF16);
-        const float scale = zeroCentered ? (1.0f + wv) : wv;
-        const ushort hb = qw_gated_f32_to_bf16_bits((qw_gated_load_x(x, rowBase + c, inIsF32) * rstd) * scale);
-        if (r == 0u) hRow[c] = hb;
-        shProd[c] = qw_gated_load_w(gateUp, upRowOff + c, upBF16) * as_type<float>(uint(hb) << 16u);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float acc = 0.0f;
-        for (uint c = lane; c < hidden; c += 32u) {
-            acc += shProd[c];
+    float acc = 0.0f;
+    for (uint c0 = 0u; c0 < hidden; c0 += 1024u) {
+        const uint tileLen = min(1024u, hidden - c0);
+        for (uint off = tid; off < tileLen; off += 256u) {
+            const uint c = c0 + off;
+            const float wv = qw_gated_load_w(w, c, wBF16);
+            const float scale = zeroCentered ? (1.0f + wv) : wv;
+            const ushort hb = qw_gated_f32_to_bf16_bits((qw_gated_load_x(x, rowBase + c, inIsF32) * rstd) * scale);
+            if (r == 0u) hRow[c] = hb;
+            shProd[off] = qw_gated_load_w(gateUp, upRowOff + c, upBF16) * as_type<float>(uint(hb) << 16u);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            for (uint off = lane; off < tileLen; off += 32u) {
+                acc += shProd[off];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == 0u) {
         acc = qwg_simd_reduce_down<32u>(acc);
         if (lane == 0u) {
             g1Scratch[(size_t)row * 32u + r] =

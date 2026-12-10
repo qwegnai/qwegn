@@ -35,12 +35,18 @@ final class FNPrefixCacheWiringTests: XCTestCase {
     /// hit in the RAM costs no disk at all.
     func testTheRamTierIsAskedBeforeTheDisk() throws {
         let source = try Self.read(Self.cacheSources)
-        let warm = try XCTUnwrap(source.range(of: "prefixCacheWarmStore, let blob = warm.blob(name: exactName)"),
-                                  "the lookup no longer asks the RAM for the exact prefix")
-        let cold = try XCTUnwrap(source.range(of: "readPrefixFile(url: exactURL"),
-                                "the lookup no longer reads the disk for the exact prefix")
-        XCTAssertLessThan(warm.lowerBound, cold.lowerBound,
+        let warmDispatch = try XCTUnwrap(source.range(of: "lookupWarmPrefixTier("),
+                                          "the lookup no longer asks the warm RAM tier")
+        let coldDispatch = try XCTUnwrap(source.range(of: "lookupColdPrefixTier("),
+                                          "the lookup no longer falls back to the cold SSD tier")
+        XCTAssertLessThan(warmDispatch.lowerBound, coldDispatch.lowerBound,
                            "the RAM must answer before the disk does")
+        let warm = try XCTUnwrap(source.range(of: "warm.blob(name:"),
+                                  "the warm tier lookup no longer reads blobs from RAM")
+        let cold = try XCTUnwrap(source.range(of: "readPrefixFile(url:"),
+                                  "the cold tier lookup no longer reads blobs from disk")
+        XCTAssertLessThan(warm.lowerBound, cold.lowerBound,
+                           "the warm tier implementation must precede disk reads")
     }
 
     /// The disk tier is read only when it is on. With no room on the
@@ -63,7 +69,7 @@ final class FNPrefixCacheWiringTests: XCTestCase {
     /// tier stays inside the limit the settings gave it.
     func testTheColdTierNeverGrowsPastItsLimit() throws {
         let source = try Self.read(Self.cacheSources)
-        XCTAssertTrue(source.contains("if out.count <= prefixCacheSSDByteLimit {"),
+        XCTAssertTrue(source.contains("out.count <= prefixCacheSSDByteLimit"),
                       "a prefix bigger than the cold limit must not be written to it")
     }
 

@@ -615,7 +615,7 @@ extension QWMLAAttnOperator {
         )
         mark("mla.sparse_attn")
         let supportsNAXRopeDim = (ropeDim == 0 || ropeDim == 32 || ropeDim == 64 || ropeDim == 128)
-        let supportsMMARopeDim = (ropeDim == 32 || ropeDim == 64)
+        let supportsMMARopeDim = supportsNAXRopeDim
         let naxAvail = (psoDSASparseAttnNAX != nil) && supportsNAXRopeDim
         let useMMA = sparseAttnMMAEnabled && attnP.kvMode <= 2 && rows >= 16
             && kvLoraRank == 512 && qHeads % 16 == 0

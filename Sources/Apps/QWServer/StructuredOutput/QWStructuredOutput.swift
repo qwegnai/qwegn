@@ -29,18 +29,29 @@ enum QWStructuredOutput {
         return false
     }
 
+    private static let maxCachedTokenizers = 4
     private static let lock = NSLock()
     nonisolated(unsafe) private static var tables: [ObjectIdentifier: (QWTokenizer, QWJSONTokenTable)] = [:]
+    nonisolated(unsafe) private static var tableOrder: [ObjectIdentifier] = []
     nonisolated(unsafe) private static var byteTables: [ObjectIdentifier: (QWTokenizer, Int, [[UInt8]?])] = [:]
+    nonisolated(unsafe) private static var byteTableOrder: [ObjectIdentifier] = []
 
-    /// The token trie for a tokenizer, built on first use.
+    /// The token trie for a tokenizer, built on first use (bounded LRU of 4 tokenizers).
     static func tokenTable(for tokenizer: QWTokenizer, vocabulary: Int) -> QWJSONTokenTable {
         let key = ObjectIdentifier(tokenizer)
         return lock.withLock {
-            if let (_, table) = tables[key], table.vocabulary == vocabulary { return table }
+            if let (_, table) = tables[key], table.vocabulary == vocabulary {
+                touchLRU(key, in: &tableOrder)
+                return table
+            }
             let table = QWJSONTokenTable(tokenizer: tokenizer, vocabulary: vocabulary)
             // Holding the tokenizer keeps its identifier from being reused.
-            tables = [key: (tokenizer, table)]
+            tables[key] = (tokenizer, table)
+            touchLRU(key, in: &tableOrder)
+            while tableOrder.count > maxCachedTokenizers {
+                let evicted = tableOrder.removeFirst()
+                tables.removeValue(forKey: evicted)
+            }
             return table
         }
     }
@@ -50,9 +61,11 @@ enum QWStructuredOutput {
         let key = ObjectIdentifier(tokenizer)
         return lock.withLock {
             if let (_, table) = tables[key], table.vocabulary == vocabulary {
+                touchLRU(key, in: &tableOrder)
                 return table.bytes
             }
             if let (_, cachedVocab, bytes) = byteTables[key], cachedVocab == vocabulary {
+                touchLRU(key, in: &byteTableOrder)
                 return bytes
             }
             let raw = tokenizer.tokenByteTable()
@@ -60,8 +73,24 @@ enum QWStructuredOutput {
             if normalized.count < vocabulary {
                 normalized += [[UInt8]?](repeating: nil, count: vocabulary - normalized.count)
             }
-            byteTables = [key: (tokenizer, vocabulary, normalized)]
+            byteTables[key] = (tokenizer, vocabulary, normalized)
+            touchLRU(key, in: &byteTableOrder)
+            while byteTableOrder.count > maxCachedTokenizers {
+                let evicted = byteTableOrder.removeFirst()
+                byteTables.removeValue(forKey: evicted)
+            }
             return normalized
+        }
+    }
+
+    private static func touchLRU(_ key: ObjectIdentifier, in order: inout [ObjectIdentifier]) {
+        if let idx = order.firstIndex(of: key) {
+            if idx != order.count - 1 {
+                order.remove(at: idx)
+                order.append(key)
+            }
+        } else {
+            order.append(key)
         }
     }
 }

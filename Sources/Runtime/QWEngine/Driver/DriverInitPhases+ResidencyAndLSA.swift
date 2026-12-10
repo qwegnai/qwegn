@@ -101,189 +101,110 @@ extension QWEngineDriver {
         return (buf, indexDim, out)
     }
 
-    func allResidentBuffers() -> [any MTLBuffer] {
-        var resident: [any MTLBuffer] = []
+    private func forEachResidentBuffer(_ visit: (any MTLBuffer, MTLResourceUsage) -> Void) {
         var seen: Set<ObjectIdentifier> = []
-        func appendUnique(_ buf: any MTLBuffer) {
+        func visitUnique(_ buf: any MTLBuffer, usage: MTLResourceUsage) {
             if seen.insert(ObjectIdentifier(buf)).inserted {
-                resident.append(buf)
+                visit(buf, usage)
             }
         }
-        appendUnique(hal.gatedNormScratch)
-        for buf in arena.allBuffers { appendUnique(buf) }
-        if let lsa = lsaOperator { appendUnique(lsa.region.buffer) }
-        if let mla = mlaOperator { appendUnique(mla.region.buffer) }
-        if let mbsa = mbsaOperator { appendUnique(mbsa.region.buffer) }
-        if let hca = hcaOperator { appendUnique(hca.region.buffer) }
-        if let hcaLsa = hcaLsaBuffer { appendUnique(hcaLsa) }
-        if let mhc = mhcSplit { appendUnique(mhc.partials) }
+        visitUnique(hal.gatedNormScratch, usage: [.read, .write])
+        for buf in arena.allBuffers { visitUnique(buf, usage: [.read, .write]) }
+        if let lsa = lsaOperator { visitUnique(lsa.region.buffer, usage: [.read, .write]) }
+        if let mla = mlaOperator { visitUnique(mla.region.buffer, usage: [.read, .write]) }
+        if let mbsa = mbsaOperator { visitUnique(mbsa.region.buffer, usage: [.read, .write]) }
+        if let hca = hcaOperator { visitUnique(hca.region.buffer, usage: [.read, .write]) }
+        if let hcaLsa = hcaLsaBuffer { visitUnique(hcaLsa, usage: .read) }
+        if let mhc = mhcSplit { visitUnique(mhc.partials, usage: [.read, .write]) }
         if let ce = coldEvents {
-            appendUnique(ce.promoList)
-            appendUnique(ce.bridgeTick)
-            appendUnique(ce.residentIds)
+            visitUnique(ce.promoList, usage: [.read, .write])
+            visitUnique(ce.bridgeTick, usage: [.read, .write])
+            visitUnique(ce.residentIds, usage: [.read, .write])
         }
-        if let sm = spanMapIds { appendUnique(sm) }
+        if let sm = spanMapIds { visitUnique(sm, usage: [.read, .write]) }
         if geometry.hcaConfig == nil, geometry.blockSparseGQAConfig == nil,
            let bmlp = try? sharedBatchMLP() {
-            appendUnique(bmlp.sums.region.buffer)
-            appendUnique(bmlp.downRows.region.buffer)
+            visitUnique(bmlp.sums.region.buffer, usage: [.read, .write])
+            visitUnique(bmlp.downRows.region.buffer, usage: [.read, .write])
         }
         if let df = dflashDrafter {
-            for b in df.residentBuffers { appendUnique(b) }
-            appendUnique(df.targetHidden.region.buffer)
+            for b in df.residentBuffers { visitUnique(b, usage: [.read, .write]) }
+            visitUnique(df.targetHidden.region.buffer, usage: [.read, .write])
             for slot in df.sessionSlots {
-                appendUnique(slot.kSlab.region.buffer)
-                appendUnique(slot.vSlab.region.buffer)
+                visitUnique(slot.kSlab.region.buffer, usage: [.read, .write])
+                visitUnique(slot.vSlab.region.buffer, usage: [.read, .write])
             }
         }
         if let ds = dsparkDrafter {
-            for b in ds.activeBuffers { appendUnique(b) }
+            for b in ds.activeBuffers { visitUnique(b, usage: [.read, .write]) }
         }
-        if let echo = echoDrafter { appendUnique(echo.region.buffer) }
+        if let echo = echoDrafter { visitUnique(echo.region.buffer, usage: [.read, .write]) }
         if let ew = echoWeights {
-            for b in ew.residentBuffers { appendUnique(b) }
+            for b in ew.residentBuffers { visitUnique(b, usage: .read) }
         }
         switch headStorage {
-        case .f16(let t), .bf16(let t): appendUnique(t.region.buffer)
-        case .q4g(let w): appendUnique(w.blocks.region.buffer)
+        case .f16(let t), .bf16(let t): visitUnique(t.region.buffer, usage: .read)
+        case .q4g(let w): visitUnique(w.blocks.region.buffer, usage: .read)
         }
         if let emb = mtpDeviceEmbedding {
-            appendUnique(emb.buffer)
-            appendUnique(emb.tokens)
+            visitUnique(emb.buffer, usage: .read)
+            visitUnique(emb.tokens, usage: [.read, .write])
         }
         if let dh = mtpDraftHead {
-            for buf in dh.mappedBuffers { appendUnique(buf) }
+            for buf in dh.mappedBuffers { visitUnique(buf, usage: .read) }
         }
         for lw in layersW {
-            appendUnique(lw.gu.view.blocks.region.buffer)
-            appendUnique(lw.down.blocks.region.buffer)
+            visitUnique(lw.gu.view.blocks.region.buffer, usage: .read)
+            visitUnique(lw.down.blocks.region.buffer, usage: .read)
             if let g = lw.gdn {
-                appendUnique(g.inProj.blocks.region.buffer)
-                appendUnique(g.out.blocks.region.buffer)
+                visitUnique(g.inProj.blocks.region.buffer, usage: .read)
+                visitUnique(g.out.blocks.region.buffer, usage: .read)
+            }
+            if let sc = lw.shortConv {
+                visitUnique(sc.inProj.blocks.region.buffer, usage: .read)
+                visitUnique(sc.outProj.blocks.region.buffer, usage: .read)
             }
             if let a = lw.attn {
-                appendUnique(a.qkvProj.blocks.region.buffer)
-                appendUnique(a.o.blocks.region.buffer)
-                if let qb = a.qkvBias { appendUnique(qb.region.buffer) }
-                if let ob = a.oBias { appendUnique(ob.region.buffer) }
-                if let q = a.mbsa?.qkvIdxProj { appendUnique(q.blocks.region.buffer) }
-                if let fg = a.mla?.flashGateW { appendUnique(fg.region.buffer) }
-                if let fb = a.mla?.flashBias { appendUnique(fb.region.buffer) }
+                visitUnique(a.qkvProj.blocks.region.buffer, usage: .read)
+                visitUnique(a.o.blocks.region.buffer, usage: .read)
+                if let gp = a.gateProj { visitUnique(gp.blocks.region.buffer, usage: .read) }
+                if let qb = a.qkvBias { visitUnique(qb.region.buffer, usage: .read) }
+                if let ob = a.oBias { visitUnique(ob.region.buffer, usage: .read) }
+                if let q = a.mbsa?.qkvIdxProj { visitUnique(q.blocks.region.buffer, usage: .read) }
+                if let fg = a.mla?.flashGateW { visitUnique(fg.region.buffer, usage: .read) }
+                if let fb = a.mla?.flashBias { visitUnique(fb.region.buffer, usage: .read) }
             }
             if let hc = lw.hca {
-                if let f = hc.wFusedIn { appendUnique(f.blocks.region.buffer) }
-                if let q = hc.wQUpGate { appendUnique(q.blocks.region.buffer) }
-                if let oa = hc.woA { appendUnique(oa.blocks.region.buffer) }
-                if let ob = hc.woB { appendUnique(ob.blocks.region.buffer) }
+                if let f = hc.wFusedIn { visitUnique(f.blocks.region.buffer, usage: .read) }
+                if let q = hc.wQUpGate { visitUnique(q.blocks.region.buffer, usage: .read) }
+                if let oa = hc.woA { visitUnique(oa.blocks.region.buffer, usage: .read) }
+                if let ob = hc.woB { visitUnique(ob.blocks.region.buffer, usage: .read) }
             }
             if let m = lw.moe {
                 if let lat = m.latent {
-                    appendUnique(lat.fc1.blocks.region.buffer)
-                    appendUnique(lat.fc2.blocks.region.buffer)
+                    visitUnique(lat.fc1.blocks.region.buffer, usage: .read)
+                    visitUnique(lat.fc2.blocks.region.buffer, usage: .read)
                 }
-                if let gm = m.coldStreamer?.gpuSlotMap { appendUnique(gm) }
+                if let gm = m.coldStreamer?.gpuSlotMap { visitUnique(gm, usage: [.read, .write]) }
             }
         }
         if let mw = mtpWeights {
             for b in [mw.fc.blocks.region.buffer, mw.qkvProj.blocks.region.buffer, mw.o.blocks.region.buffer,
                       mw.gu.view.blocks.region.buffer, mw.down.blocks.region.buffer] {
-                appendUnique(b)
+                visitUnique(b, usage: .read)
             }
-            if let qb = mw.qkvBias { appendUnique(qb.region.buffer) }
-            if let ob = mw.oBias { appendUnique(ob.region.buffer) }
+            if let qb = mw.qkvBias { visitUnique(qb.region.buffer, usage: .read) }
+            if let ob = mw.oBias { visitUnique(ob.region.buffer, usage: .read) }
         }
+    }
+
+    func allResidentBuffers() -> [any MTLBuffer] {
+        var resident: [any MTLBuffer] = []
+        forEachResidentBuffer { buf, _ in resident.append(buf) }
         return resident
     }
 
     func bindResidentResources(_ enc: any MTLComputeCommandEncoder) {
-        var seen: Set<ObjectIdentifier> = []
-        func useUnique(_ buf: any MTLBuffer, usage: MTLResourceUsage) {
-            if seen.insert(ObjectIdentifier(buf)).inserted {
-                enc.useResource(buf, usage: usage)
-            }
-        }
-        useUnique(hal.gatedNormScratch, usage: [.read, .write])
-        for buf in arena.allBuffers { useUnique(buf, usage: [.read, .write]) }
-        if let lsa = lsaOperator { useUnique(lsa.region.buffer, usage: [.read, .write]) }
-        if let mla = mlaOperator { useUnique(mla.region.buffer, usage: [.read, .write]) }
-        if let mbsa = mbsaOperator { useUnique(mbsa.region.buffer, usage: [.read, .write]) }
-        if let hca = hcaOperator { useUnique(hca.region.buffer, usage: [.read, .write]) }
-        if let hcaLsa = hcaLsaBuffer { useUnique(hcaLsa, usage: .read) }
-        if let mhc = mhcSplit { useUnique(mhc.partials, usage: [.read, .write]) }
-        if let ce = coldEvents {
-            useUnique(ce.promoList, usage: [.read, .write])
-            useUnique(ce.bridgeTick, usage: [.read, .write])
-            useUnique(ce.residentIds, usage: [.read, .write])
-        }
-        if let sm = spanMapIds { useUnique(sm, usage: [.read, .write]) }
-        if geometry.hcaConfig == nil, geometry.blockSparseGQAConfig == nil,
-           let bmlp = try? sharedBatchMLP() {
-            useUnique(bmlp.sums.region.buffer, usage: [.read, .write])
-            useUnique(bmlp.downRows.region.buffer, usage: [.read, .write])
-        }
-        if let df = dflashDrafter {
-            for b in df.residentBuffers { useUnique(b, usage: [.read, .write]) }
-            useUnique(df.targetHidden.region.buffer, usage: [.read, .write])
-            for slot in df.sessionSlots {
-                useUnique(slot.kSlab.region.buffer, usage: [.read, .write])
-                useUnique(slot.vSlab.region.buffer, usage: [.read, .write])
-            }
-        }
-        if let ds = dsparkDrafter {
-            for b in ds.activeBuffers { useUnique(b, usage: [.read, .write]) }
-        }
-        if let echo = echoDrafter { useUnique(echo.region.buffer, usage: [.read, .write]) }
-        if let ew = echoWeights {
-            for b in ew.residentBuffers { useUnique(b, usage: .read) }
-        }
-        switch headStorage {
-        case .f16(let t), .bf16(let t): useUnique(t.region.buffer, usage: .read)
-        case .q4g(let w): useUnique(w.blocks.region.buffer, usage: .read)
-        }
-        if let emb = mtpDeviceEmbedding {
-            useUnique(emb.buffer, usage: .read)
-            useUnique(emb.tokens, usage: [.read, .write])
-        }
-        if let dh = mtpDraftHead {
-            for buf in dh.mappedBuffers { useUnique(buf, usage: .read) }
-        }
-        for lw in layersW {
-            useUnique(lw.gu.view.blocks.region.buffer, usage: .read)
-            useUnique(lw.down.blocks.region.buffer, usage: .read)
-            if let g = lw.gdn {
-                useUnique(g.inProj.blocks.region.buffer, usage: .read)
-                useUnique(g.out.blocks.region.buffer, usage: .read)
-            }
-            if let a = lw.attn {
-                useUnique(a.qkvProj.blocks.region.buffer, usage: .read)
-                useUnique(a.o.blocks.region.buffer, usage: .read)
-                if let qb = a.qkvBias { useUnique(qb.region.buffer, usage: .read) }
-                if let ob = a.oBias { useUnique(ob.region.buffer, usage: .read) }
-                if let q = a.mbsa?.qkvIdxProj { useUnique(q.blocks.region.buffer, usage: .read) }
-                if let fg = a.mla?.flashGateW { useUnique(fg.region.buffer, usage: .read) }
-                if let fb = a.mla?.flashBias { useUnique(fb.region.buffer, usage: .read) }
-            }
-            if let hc = lw.hca {
-                if let f = hc.wFusedIn { useUnique(f.blocks.region.buffer, usage: .read) }
-                if let q = hc.wQUpGate { useUnique(q.blocks.region.buffer, usage: .read) }
-                if let oa = hc.woA { useUnique(oa.blocks.region.buffer, usage: .read) }
-                if let ob = hc.woB { useUnique(ob.blocks.region.buffer, usage: .read) }
-            }
-            if let m = lw.moe {
-                if let lat = m.latent {
-                    useUnique(lat.fc1.blocks.region.buffer, usage: .read)
-                    useUnique(lat.fc2.blocks.region.buffer, usage: .read)
-                }
-                if let gm = m.coldStreamer?.gpuSlotMap { useUnique(gm, usage: [.read, .write]) }
-            }
-        }
-        if let mw = mtpWeights {
-            for b in [mw.fc.blocks.region.buffer, mw.qkvProj.blocks.region.buffer, mw.o.blocks.region.buffer,
-                      mw.gu.view.blocks.region.buffer, mw.down.blocks.region.buffer] {
-                useUnique(b, usage: .read)
-            }
-            if let qb = mw.qkvBias { useUnique(qb.region.buffer, usage: .read) }
-            if let ob = mw.oBias { useUnique(ob.region.buffer, usage: .read) }
-        }
+        forEachResidentBuffer { buf, usage in enc.useResource(buf, usage: usage) }
     }
 }

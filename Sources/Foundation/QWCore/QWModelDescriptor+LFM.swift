@@ -87,11 +87,12 @@ extension QWModelDescriptor {
         granularity: String
     ) -> DecodedLFMTraits {
         let family = familySpec.family
-        let hasConv = normalizedLayerTypes.contains("conv")
+        let hasConv = normalizedLayerTypes.contains { $0 == "conv" || $0 == "shortconv" || $0 == "centered_conv" }
         let shortConv: ShortConvConfig? = hasConv ? ShortConvConfig(
             kernelSize: max(1, t.conv_L_cache ?? 3),
             hasBias: t.conv_bias ?? false,
             isCentered: (family == .lfm2Encoder),
+            isGated: (family != .lfm2Encoder),
             stateKey: hasConv ? "conv" : nil
         ) : nil
 

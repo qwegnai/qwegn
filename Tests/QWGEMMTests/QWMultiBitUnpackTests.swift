@@ -89,7 +89,7 @@ final class QWMultiBitUnpackTests: XCTestCase {
         // bits and the odd ones in its high 16 bits. The family does not use
         // that layout — but the incumbent's packer does, so its table is
         // pinned here, where the packer can find it.
-        XCTAssertEqual((0..<8).map { QWAQProducer.hq4NibbleBitOffset($0) },
+        XCTAssertEqual((0..<8).map { HQ4BlockTestHelper.hq4NibbleBitOffset($0) },
                        [0, 16, 4, 20, 8, 24, 12, 28])
     }
 

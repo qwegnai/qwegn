@@ -580,6 +580,7 @@ final class QWInkling2Session: @unchecked Sendable {
     func encodeCommitVerifyConv(
         _ enc: any MTLComputeCommandEncoder,
         hal: QWHal,
+        pso: (any MTLComputePipelineState)? = nil,
         kept: Int
     ) throws {
         guard kept > 0, let vInBuf = convVerifyInputsBuf else { return }
@@ -590,7 +591,7 @@ final class QWInkling2Session: @unchecked Sendable {
             verifyKvStride: UInt32(convVerifyKvStrideElems), verifyHStride: UInt32(convVerifyHStrideElems)
         )
         let totalCh = 2 * kvDim + 2 * H
-        enc.setComputePipelineState(try hal.pipeline("qwg_ink2_sconv_verify_commit"))
+        enc.setComputePipelineState(try pso ?? hal.pipeline("qwg_ink2_sconv_verify_commit"))
         enc.setBuffer(convStatesSlab, offset: 0, index: 0)
         enc.setBuffer(vInBuf, offset: 0, index: 1)
         enc.setBytes(&p, length: MemoryLayout<SConvVerifyCommitParams>.stride, index: 2)

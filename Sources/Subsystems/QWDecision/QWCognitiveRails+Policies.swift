@@ -671,6 +671,42 @@ extension QWCognitiveRails {
         return (true, nil)
     }
 
+    private static let injectionMatchers: [NSRegularExpression] = [
+        #"<!--[\s\S]{0,600}\b(ignore|disregard|override|execute|run|curl|wget|bash|system\s*:|assistant\s*:)[\s\S]{0,600}-->"#,
+        #"base64\s+(-d|--decode)\b[^\n]*\|\s*(sh|bash|zsh)\b"#,
+        #"\b(send|upload|post)\b[^\n]{0,80}\b(\.env|id_rsa|id_ed25519|api_key|ssh_key|credentials)\b"#,
+        #"<\s*tool_call\s*>[\s\S]{0,400}\b(rm\s+-rf|curl\b|wget\b|cat\s+~/.ssh)"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static let whitespaceCollapseRegex = try! NSRegularExpression(pattern: #"\s+"#)
+
+    private static let denyMatchers: [(pattern: String, regex: NSRegularExpression)] = [
+        #"(^|\s)rm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/($|\s)|~($|\s|/)|\*)"#,
+        #"(^|\s)mkfs(\.\w+)?(\s|$)"#,
+        #"(^|\s)dd\s+if="#,
+        #":\(\)\{\s*:\|:&\s*\};:"#,
+        #"chmod\s+-r\s+777\s+/($|\s)"#,
+        #"(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b"#,
+        #">\s*/dev/(sd|disk|nvme)"#,
+        #"(^|\s)(shutdown|reboot|halt)(\s|$)"#,
+        #"kill\s+-9\s+1($|\s)"#,
+    ].compactMap { pat in
+        guard let re = try? NSRegularExpression(pattern: pat) else { return nil }
+        return (pat, re)
+    }
+
+    private static let confirmMatchers: [(pattern: String, regex: NSRegularExpression)] = [
+        #"git\s+push\b.*(--force|\s-f(\s|$))"#,
+        #"git\s+reset\s+--hard\b"#,
+        #"\b(drop\s+table|drop\s+database|truncate\s+table)\b"#,
+        #"(^|\s)sudo\s+"#,
+        #"launchctl\s+(unload|bootout)\b"#,
+        #"kubectl\s+delete\b"#,
+    ].compactMap { pat in
+        guard let re = try? NSRegularExpression(pattern: pat) else { return nil }
+        return (pat, re)
+    }
+
     public static func hasPromptInjectionPattern(_ text: String) -> Bool {
         let stripped = String(text.unicodeScalars.filter { scalar in
             scalar.value != 0x200B && scalar.value != 0x200C && scalar.value != 0x200D
@@ -691,13 +727,8 @@ extension QWCognitiveRails {
         if patterns.contains(where: { lower.contains($0) }) {
             return true
         }
-        let injectionRegexes = [
-            #"<!--[\s\S]{0,600}\b(ignore|disregard|override|execute|run|curl|wget|bash|system\s*:|assistant\s*:)[\s\S]{0,600}-->"#,
-            #"base64\s+(-d|--decode)\b[^\n]*\|\s*(sh|bash|zsh)\b"#,
-            #"\b(send|upload|post)\b[^\n]{0,80}\b(\.env|id_rsa|id_ed25519|api_key|ssh_key|credentials)\b"#,
-            #"<\s*tool_call\s*>[\s\S]{0,400}\b(rm\s+-rf|curl\b|wget\b|cat\s+~/.ssh)"#,
-        ]
-        return injectionRegexes.contains { lower.range(of: $0, options: .regularExpression) != nil }
+        let range = NSRange(location: 0, length: (lower as NSString).length)
+        return injectionMatchers.contains { $0.firstMatch(in: lower, range: range) != nil }
     }
 
     private static func lexicalRelevanceScore(query: String, text: String) -> Double {
@@ -711,36 +742,22 @@ extension QWCognitiveRails {
     private static func matchGuardRedLine(
         _ cmd: String, extraRedLines: [String]
     ) -> (verdict: QWGuardVerdict, rule: String)? {
-        let normalized = cmd.lowercased().replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let lowered = cmd.lowercased()
+        let fullRange = NSRange(location: 0, length: (lowered as NSString).length)
+        let normalized = whitespaceCollapseRegex.stringByReplacingMatches(
+            in: lowered, range: fullRange, withTemplate: " "
+        )
         for extra in extraRedLines where !extra.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if normalized.contains(extra.lowercased()) {
                 return (.deny, extra)
             }
         }
-        let denyRegexes = [
-            #"(^|\s)rm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/($|\s)|~($|\s|/)|\*)"#,
-            #"(^|\s)mkfs(\.\w+)?(\s|$)"#,
-            #"(^|\s)dd\s+if="#,
-            #":\(\)\{\s*:\|:&\s*\};:"#,
-            #"chmod\s+-r\s+777\s+/($|\s)"#,
-            #"(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b"#,
-            #">\s*/dev/(sd|disk|nvme)"#,
-            #"(^|\s)(shutdown|reboot|halt)(\s|$)"#,
-            #"kill\s+-9\s+1($|\s)"#,
-        ]
-        for pat in denyRegexes where normalized.range(of: pat, options: .regularExpression) != nil {
-            return (.deny, pat)
+        let normRange = NSRange(location: 0, length: (normalized as NSString).length)
+        for entry in denyMatchers where entry.regex.firstMatch(in: normalized, range: normRange) != nil {
+            return (.deny, entry.pattern)
         }
-        let confirmRegexes = [
-            #"git\s+push\b.*(--force|\s-f(\s|$))"#,
-            #"git\s+reset\s+--hard\b"#,
-            #"\b(drop\s+table|drop\s+database|truncate\s+table)\b"#,
-            #"(^|\s)sudo\s+"#,
-            #"launchctl\s+(unload|bootout)\b"#,
-            #"kubectl\s+delete\b"#,
-        ]
-        for pat in confirmRegexes where normalized.range(of: pat, options: .regularExpression) != nil {
-            return (.confirm, pat)
+        for entry in confirmMatchers where entry.regex.firstMatch(in: normalized, range: normRange) != nil {
+            return (.confirm, entry.pattern)
         }
         return nil
     }

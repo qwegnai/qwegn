@@ -41,12 +41,34 @@ extension QWHttpServer {
         }
     }
 
+    func invalidateReplyModelCache() {
+        replyModelCacheLock.withLock {
+            replyModelCache = nil
+        }
+    }
+
+    func cachedReplyModelSnapshot() -> (settings: QWServerSettings, discovered: [QWServerSettings.DiscoveredModel]) {
+        if let cached = replyModelCacheLock.withLock({ replyModelCache }) {
+            return (cached.settings, cached.discovered)
+        }
+        let settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
+        let discovered = modelCatalogScanner()
+        replyModelCacheLock.withLock {
+            if replyModelCache == nil {
+                replyModelCache = ReplyModelCatalogCache(settings: settings, discovered: discovered)
+            }
+        }
+        return (settings, discovered)
+    }
+
     func resolveReplyModelName(requested: String?, strictNotFound: Bool) -> String? {
-        Self.resolveReplyModelName(
+        let snap = cachedReplyModelSnapshot()
+        return Self.resolveReplyModelName(
             requested: requested,
             serverModel: actor.getModelName(),
-            settings: QWSettingsManager.shared.loadSettings(),
-            strictNotFound: strictNotFound
+            settings: snap.settings,
+            strictNotFound: strictNotFound,
+            discovered: snap.discovered
         )
     }
 

@@ -24,7 +24,7 @@ final class FNMetalMTPPrefillCacheTests: XCTestCase {
         let hidden = 32, rows = 16, capacity = 2064
         let heads = 16, kvHeads = 4, headDim = 256, indexHeads = 4, indexDim = 128
         let bankRows = heads * 2 * headDim + 2 * kvHeads * headDim + indexHeads * indexDim + indexDim
-        let block = QWAQProducer.hq4G32Block((0..<32).map { Float($0 - 16) / 128 })
+        let block = HQ4BlockTestHelper.hq4G32Block((0..<32).map { Float($0 - 16) / 128 })
         func weight(_ n: Int, _ k: Int) throws -> QWWeightView {
             let count = n * (k / 32)
             var data = Data(capacity: count * block.count)

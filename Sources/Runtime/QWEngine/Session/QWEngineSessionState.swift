@@ -16,6 +16,7 @@ public struct QWEngineSessionSnapshot: Sendable {
     public let mtpKVWritten: Int?
     public let recData: Data
     public let ringData: Data
+    public let shortConvRingData: Data?
     public let trunkHiddenData: Data?
     public let trunkHiddenValid: Bool
     let dflashKData: Data?
@@ -30,6 +31,7 @@ public struct QWEngineSessionSnapshot: Sendable {
     init(source: QWEngineSession, kvGeneration: UInt64, mtpKVGeneration: UInt64?,
          position: Int, promptTokenCount: Int = 0, generated: Int, roundRecord: QWRoundRecord,
          kvWritten: Int, mtpKVWritten: Int?, recData: Data, ringData: Data,
+         shortConvRingData: Data? = nil,
          trunkHiddenData: Data?, trunkHiddenValid: Bool,
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
@@ -47,6 +49,7 @@ public struct QWEngineSessionSnapshot: Sendable {
         self.mtpKVWritten = mtpKVWritten
         self.recData = recData
         self.ringData = ringData
+        self.shortConvRingData = shortConvRingData
         self.trunkHiddenData = trunkHiddenData
         self.trunkHiddenValid = trunkHiddenValid
         self.dflashKData = dflashKData
@@ -75,6 +78,9 @@ enum QWEngineSessionState {
                           count: session.recSlab.bytes),
             ringData: Data(bytes: session.ringSlab.region.pointer.advanced(by: session.ringSlab.offset),
                            count: session.ringSlab.bytes),
+            shortConvRingData: session.shortConvRingSlab.map {
+                Data(bytes: $0.region.pointer.advanced(by: $0.offset), count: $0.bytes)
+            },
             trunkHiddenData: session.trunkHidden.map {
                 Data(bytes: $0.region.pointer.advanced(by: $0.offset), count: $0.bytes)
             }, trunkHiddenValid: session.trunkHiddenValid,
@@ -111,6 +117,7 @@ enum QWEngineSessionState {
         guard snapshot.source === session,
               snapshot.recData.count == session.recSlab.bytes,
               snapshot.ringData.count == session.ringSlab.bytes,
+              snapshot.shortConvRingData?.count == session.shortConvRingSlab?.bytes,
               snapshot.trunkHiddenData?.count == session.trunkHidden?.bytes,
               !snapshot.trunkHiddenValid || snapshot.trunkHiddenData != nil,
               snapshot.position >= 0, snapshot.generated >= 0,
@@ -142,6 +149,14 @@ enum QWEngineSessionState {
         withExtendedLifetime(session.ringSlab.region.buffer) {
             snapshot.ringData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 ringDst.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+            }
+        }
+        if let scSlab = session.shortConvRingSlab, let scData = snapshot.shortConvRingData, !scData.isEmpty {
+            let scDst = scSlab.region.pointer.advanced(by: scSlab.offset)
+            withExtendedLifetime(scSlab.region.buffer) {
+                scData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    scDst.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
             }
         }
         session.position = snapshot.position

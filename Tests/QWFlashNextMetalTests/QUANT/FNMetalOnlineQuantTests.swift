@@ -105,7 +105,7 @@ final class FNMetalOnlineQuantTests: XCTestCase {
         for r in 0..<rows {
             for g in 0..<(cols / 32) {
                 let slice = Array(rounded[(r * cols + g * 32)..<(r * cols + g * 32 + 32)])
-                expected.append(contentsOf: QWAQProducer.hq4G32Block(slice))
+                expected.append(contentsOf: HQ4BlockTestHelper.hq4G32Block(slice))
             }
         }
         XCTAssertEqual(got, expected, "the GPU quantiser must write the host's bytes")

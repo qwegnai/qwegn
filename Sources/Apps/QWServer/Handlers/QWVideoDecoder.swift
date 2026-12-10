@@ -496,7 +496,7 @@ public enum QWVideoDecoder {
             for rgb in decoded.framesRGB {
                 let patches: [Float]
                 let frameGrid: QWVisionGrid
-                if spec.isInkling2 {
+                if spec.usesUnfoldedPatchEmbed {
                     let prep = try QWImageDecoder.normalizePadAndPatchifyInkling2(
                         rgb: rgb, height: decoded.height, width: decoded.width, spec: spec
                     )
@@ -565,7 +565,7 @@ public enum QWVideoDecoder {
             for rgb in decoded.framesRGB {
                 let patches: [Float]
                 let frameGrid: QWVisionGrid
-                if spec.isInkling2 {
+                if spec.usesUnfoldedPatchEmbed {
                     let prep = try QWImageDecoder.normalizePadAndPatchifyInkling2(
                         rgb: rgb, height: decoded.height, width: decoded.width, spec: spec
                     )

@@ -441,6 +441,9 @@ extension QWEngineLifecycleActor {
         let effectiveSystemPrefixTokenCount = (visualSpans.isEmpty && !memoryPrefixTokens.isEmpty)
             ? encodedWire.systemPrefixTokenCount.map { memoryPrefixTokens.count + $0 }
             : encodedWire.systemPrefixTokenCount
+        let effectivePenultimateTurnTokenCount = (visualSpans.isEmpty && !memoryPrefixTokens.isEmpty)
+            ? encodedWire.penultimateTurnTokenCount.map { memoryPrefixTokens.count + $0 }
+            : encodedWire.penultimateTurnTokenCount
 
         let reportedPromptTokenCount = effectivePromptTokens.count
         guard reportedPromptTokenCount < budget.effectiveMaxContext else {
@@ -519,6 +522,8 @@ extension QWEngineLifecycleActor {
         let cachePolicy = QWChatPolicyResolver.resolveCacheAndSpeculation(
             for: request,
             systemPrefixTokenCount: effectiveSystemPrefixTokenCount,
+            penultimateTurnTokenCount: effectivePenultimateTurnTokenCount,
+            totalPromptTokens: genPromptTokens.count,
             firstVisualTokenOffset: firstVisualOffset,
             isConstrainedJson: prepared.isConstrainedJson,
             hasExplicitSeed: samplingResolution.parameters.hasExplicitSeed
@@ -619,8 +624,8 @@ extension QWEngineLifecycleActor {
         if metrics.cacheActive {
             telemetry.recordCacheLookup(hitTier: metrics.cacheTier, matchedTokens: metrics.cacheHitTokens)
             telemetry.updateCacheUsage(
-                warmBytes: metrics.warmCacheBytes, warmLimit: config.cacheConfig.warmByteLimit,
-                ssdBytes: metrics.ssdCacheBytes, ssdLimit: config.cacheConfig.ssdByteLimit
+                warmBytes: metrics.warmCacheBytes, warmLimit: metrics.warmLimitBytes ?? config.cacheConfig.warmByteLimit,
+                ssdBytes: metrics.ssdCacheBytes, ssdLimit: metrics.ssdLimitBytes ?? config.cacheConfig.ssdByteLimit
             )
         }
         telemetry.endRequest(

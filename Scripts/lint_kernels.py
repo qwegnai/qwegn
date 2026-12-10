@@ -14,6 +14,7 @@ are judged on what actually ships.
 """
 from __future__ import annotations
 
+import collections
 import re
 import subprocess
 import sys
@@ -327,6 +328,44 @@ def nax_registry_problems(available: set[str]) -> list[str]:
     return problems
 
 
+def metalh_problems(root: Path = ROOT) -> list[str]:
+    """Verify every .metalh header is included and its inline helpers have callers."""
+    metal_dir = root / "Sources" / "QWMetal"
+    include_dir = metal_dir / "include"
+    if not include_dir.exists():
+        return []
+    files = sorted(metal_dir.rglob("*.metal")) + sorted(metal_dir.rglob("*.metalh"))
+    stripped: dict[Path, str] = {}
+    for p in files:
+        stripped[p] = strip_comments(p.read_text(encoding="utf-8", errors="ignore"))
+
+    inc_re = re.compile(r'#\s*include\s*"([^"]+)"')
+    included_names: set[str] = set()
+    token_counts: collections.Counter[str] = collections.Counter()
+    ident_re = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+    for text in stripped.values():
+        for m in inc_re.finditer(text):
+            included_names.add(Path(m.group(1)).name)
+        token_counts.update(ident_re.findall(text))
+
+    fn_re = re.compile(
+        r"(?m)^[ \t]*(?:static[ \t]+inline|inline|METAL_FUNC)[ \t]+"
+        r"[^\n=;{}]*\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\("
+    )
+    problems: list[str] = []
+    for h in sorted(include_dir.rglob("*.metalh")):
+        rel = str(h.relative_to(root))
+        if h.name not in included_names:
+            problems.append(f"UNUSED METALH HEADER: {rel} is never #included")
+        if "mlx" in h.parts:
+            continue
+        for m in fn_re.finditer(stripped[h]):
+            fn = m.group(1)
+            if token_counts[fn] <= 1:
+                problems.append(f"UNUSED METALH HELPER: {rel} defines {fn}() with no callers")
+    return problems
+
+
 def main() -> int:
     names = metallib_names() - declared_helpers()
     prod_refs, prod_dynamic = prod_swift_refs()
@@ -372,6 +411,7 @@ def main() -> int:
     except (OSError, ValueError):
         nax_set = set()
     problems.extend(m3_problems(names, nax_set))
+    problems.extend(metalh_problems())
 
     for line in problems:
         print(line)

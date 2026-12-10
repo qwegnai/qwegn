@@ -30,6 +30,8 @@ public struct QWEngineTuning: Sendable, Equatable {
     public var prefillSpanMap: Bool
     /// Whether PLE N-gram embeddings are streamed from SSD (true, ~64 MB L1 cache) or mapped in RAM (false).
     public var streamNgrams: Bool
+    /// True when `streamNgrams` was explicitly set by CLI, env, or profile (disables auto-streaming fallback).
+    public var streamNgramsExplicit: Bool
     /// Routed MoE expert budget per verify layer (`0` = lossless, `1...8` = MoE-Spec cap).
     public var moeSpecBudget: Int
 
@@ -89,16 +91,24 @@ public struct QWEngineTuning: Sendable, Equatable {
         coldEvents = value("coldEvents")?.boolValue ?? true
         coldEventOverlap = value("coldEventOverlap")?.boolValue ?? true
         prefillSpanMap = value("prefillSpanMap")?.boolValue ?? true
-        streamNgrams = value("streamNgrams")?.boolValue ?? false
+        if let explicitStream = value("streamNgrams")?.boolValue {
+            streamNgrams = explicitStream
+            streamNgramsExplicit = true
+        } else {
+            streamNgrams = false
+            streamNgramsExplicit = false
+        }
         moeSpecBudget = value("moeSpecBudget")?.intValue ?? 0
     }
 
     /// The same tunables with environment overrides applied on top.
     public func overlaid(environment: [String: String]) -> QWEngineTuning {
-        QWEngineTuning(values: knobValues, environment: environment)
+        var merged = QWEngineTuning(values: knobValues, environment: environment)
+        if streamNgramsExplicit { merged.streamNgramsExplicit = true }
+        return merged
     }
 
-    /// The tunables as knob values (an unset optional is omitted).
+    /// The tunables as knob values (unset optionals and implicit defaults are omitted).
     public var knobValues: [String: QWKnobValue] {
         var out: [String: QWKnobValue] = [
             "memoryPolicy": .string(memoryPolicy.rawValue),
@@ -106,9 +116,9 @@ public struct QWEngineTuning: Sendable, Equatable {
             "coldEvents": .bool(coldEvents),
             "coldEventOverlap": .bool(coldEventOverlap),
             "prefillSpanMap": .bool(prefillSpanMap),
-            "streamNgrams": .bool(streamNgrams),
             "moeSpecBudget": .int(moeSpecBudget),
         ]
+        if streamNgramsExplicit || streamNgrams { out["streamNgrams"] = .bool(streamNgrams) }
         if let osReserveGiB { out["osReserveGiB"] = .double(osReserveGiB) }
         if let residentExpertsPerLayer { out["residentExpertsPerLayer"] = .int(residentExpertsPerLayer) }
         return out

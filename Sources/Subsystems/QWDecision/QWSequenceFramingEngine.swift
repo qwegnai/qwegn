@@ -1,5 +1,6 @@
 // QWSequenceFramingEngine.swift — Unified framing for verbalizer, option-marker, and sequence-pair models.
 import Foundation
+import os
 import QWCore
 import QWToken
 
@@ -18,6 +19,7 @@ public struct QWPlainEscapedText: Sendable, Hashable, Equatable {
     }
 
     public func originalUTF8Range(forEscapedUTF8Range range: Range<Int>) -> Range<Int> {
+        guard !boundaryLo.isEmpty, !boundaryHi.isEmpty else { return range }
         let maxEsc = max(0, boundaryLo.count - 1)
         let eLo = max(0, min(range.lowerBound, maxEsc))
         let eHi = max(eLo, min(range.upperBound, maxEsc))
@@ -90,6 +92,67 @@ public struct QWBuiltDecisionBatch: Sendable, Equatable {
 public enum QWSequenceFramingEngine {
     private static let zeroWidthBreak = Unicode.Scalar(0x200B)!
 
+    private static let markerTagRegex = try? NSRegularExpression(pattern: "<\\|([A-Za-z0-9_]+)\\|>")
+
+    private struct GridCacheKey: Hashable {
+        let tokenizerId: ObjectIdentifier
+        let size: Int
+        let scaleFactor: Int
+    }
+
+    private struct GridGroupsLRU {
+        struct Entry {
+            weak var tokenizer: QWTokenizer?
+            let value: [[Int]]
+        }
+
+        var entries: [GridCacheKey: Entry] = [:]
+        var order: [GridCacheKey] = []
+
+        mutating func get(_ key: GridCacheKey, tokenizer: QWTokenizer) -> [[Int]]? {
+            guard let hit = entries[key] else { return nil }
+            guard hit.tokenizer === tokenizer else {
+                entries.removeValue(forKey: key)
+                if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
+                return nil
+            }
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            return hit.value
+        }
+
+        mutating func put(_ key: GridCacheKey, tokenizer: QWTokenizer, value: [[Int]]) {
+            if entries[key] != nil {
+                if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
+            } else {
+                pruneDead()
+                if entries.count >= 8, let oldest = order.first {
+                    order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+            }
+            entries[key] = Entry(tokenizer: tokenizer, value: value)
+            order.append(key)
+        }
+
+        private mutating func pruneDead() {
+            var aliveOrder: [GridCacheKey] = []
+            aliveOrder.reserveCapacity(order.count)
+            for k in order {
+                if entries[k]?.tokenizer != nil {
+                    aliveOrder.append(k)
+                } else {
+                    entries.removeValue(forKey: k)
+                }
+            }
+            order = aliveOrder
+        }
+    }
+
+    private static let gridCacheLock = OSAllocatedUnfairLock(initialState: GridGroupsLRU())
+
     private static let fallbackAliasPool: [String] = {
         var pool: [String] = []
         for c in 65...90 { pool.append(String(UnicodeScalar(c)!)) }
@@ -105,9 +168,17 @@ public enum QWSequenceFramingEngine {
     }()
 
     /// Neutralizes any registered special token string in caller text with `U+200B`, keeping bijective UTF-8 bounds.
-    public static func escapeSpecialTokens(_ text: String, specials: [String]) -> QWPlainEscapedText {
+    public static func escapeSpecialTokens(
+        _ text: String,
+        specials: [String],
+        includeOffsetMaps: Bool = true
+    ) -> QWPlainEscapedText {
         let patterns = specials.filter { $0.unicodeScalars.count > 1 && !$0.contains("\u{200B}") }
-        guard !patterns.isEmpty, !text.isEmpty else {
+        let hasPatternMatch = !patterns.isEmpty && !text.isEmpty && containsAnyPattern(patterns, in: text)
+        guard hasPatternMatch else {
+            if !includeOffsetMaps {
+                return QWPlainEscapedText(original: text, escaped: text, boundaryLo: [], boundaryHi: [])
+            }
             let n = text.utf8.count
             return QWPlainEscapedText(
                 original: text, escaped: text,
@@ -157,18 +228,20 @@ public enum QWSequenceFramingEngine {
         }
         var escapedStr = String.UnicodeScalarView()
         escapedStr.reserveCapacity(items.count)
-        var loMap: [Int] = [0]
-        var hiMap: [Int] = [0]
+        var loMap: [Int] = includeOffsetMaps ? [0] : []
+        var hiMap: [Int] = includeOffsetMaps ? [0] : []
         for item in items {
             escapedStr.append(item.scalar)
-            let w = item.scalar.utf8.count
-            for k in 1...w {
-                if k < w {
-                    loMap.append(item.origLo)
-                    hiMap.append(item.origHi)
-                } else {
-                    loMap.append(item.origHi)
-                    hiMap.append(item.origHi)
+            if includeOffsetMaps {
+                let w = item.scalar.utf8.count
+                for k in 1...w {
+                    if k < w {
+                        loMap.append(item.origLo)
+                        hiMap.append(item.origHi)
+                    } else {
+                        loMap.append(item.origHi)
+                        hiMap.append(item.origHi)
+                    }
                 }
             }
         }
@@ -178,9 +251,33 @@ public enum QWSequenceFramingEngine {
         )
     }
 
+    private static func containsAnyPattern(_ patterns: [String], in text: String) -> Bool {
+        var copy = text
+        return copy.withUTF8 { buf in
+            guard let base = buf.baseAddress, !buf.isEmpty else { return false }
+            var firstBytes = [Bool](repeating: false, count: 256)
+            var patBytes: [[UInt8]] = []
+            patBytes.reserveCapacity(patterns.count)
+            for p in patterns {
+                let pb = Array(p.utf8)
+                if let b0 = pb.first {
+                    firstBytes[Int(b0)] = true
+                    patBytes.append(pb)
+                }
+            }
+            let n = buf.count
+            for i in 0..<n where firstBytes[Int(base[i])] {
+                for pb in patBytes where i + pb.count <= n && memcmp(base.advanced(by: i), pb, pb.count) == 0 {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     /// Rewrites `<|name|>` to `<¦name¦>` so untrusted text cannot forge option markers or delimiters.
     public static func escapeMarkerTags(_ text: String) -> String {
-        guard text.contains("<|"), let regex = try? NSRegularExpression(pattern: "<\\|([A-Za-z0-9_]+)\\|>") else {
+        guard text.contains("<|"), let regex = markerTagRegex else {
             return text
         }
         let ns = text as NSString
@@ -315,6 +412,16 @@ public enum QWSequenceFramingEngine {
     }
 
     public static func gridTokenGroups(size: Int, scaleFactor: Int, tokenizer: QWTokenizer) throws -> [[Int]] {
+        let key = GridCacheKey(tokenizerId: ObjectIdentifier(tokenizer), size: size, scaleFactor: scaleFactor)
+        if let cached = gridCacheLock.withLock({ $0.get(key, tokenizer: tokenizer) }) {
+            return cached
+        }
+        let computed = computeGridTokenGroups(size: size, scaleFactor: scaleFactor, tokenizer: tokenizer)
+        gridCacheLock.withLock { $0.put(key, tokenizer: tokenizer, value: computed) }
+        return computed
+    }
+
+    private static func computeGridTokenGroups(size: Int, scaleFactor: Int, tokenizer: QWTokenizer) -> [[Int]] {
         if scaleFactor > 1 {
             var numericGroups: [[Int]] = []
             numericGroups.reserveCapacity(size)
@@ -395,8 +502,22 @@ public enum QWSequenceFramingEngine {
         separator: String,
         defaultReadout: QWScoreReadout
     ) throws -> QWBuiltDecisionBatch {
-        let escaped = escapeSpecialTokens(stateRaw, specials: tokenizer.allSpecialTokenStrings())
-        let stateEncoded = try tokenizer.encodeWithOffsets(escaped.escaped)
+        let needsReadOffsets = request.questions.contains(where: { $0.kind == .read })
+        let escaped = escapeSpecialTokens(
+            stateRaw,
+            specials: tokenizer.allSpecialTokenStrings(),
+            includeOffsetMaps: needsReadOffsets
+        )
+        let stateEncoded: QWTokenizedSpanList
+        if needsReadOffsets {
+            stateEncoded = try tokenizer.encodeWithOffsets(escaped.escaped)
+        } else {
+            stateEncoded = QWTokenizedSpanList(
+                text: escaped.escaped,
+                ids: try tokenizer.encode(escaped.escaped),
+                spans: []
+            )
+        }
         let bosIds = resolveBosIds(tokenizer: tokenizer)
 
         var renderedQuestions: [(ids: [Int], groups: [[[Int]]], pointerOffsets: [Int], labels: [String], kinds: [QWSlotBindingKind])] = []

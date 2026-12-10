@@ -214,6 +214,19 @@ public struct QWMountedVaultSet: Sendable {
         var lexCandidates: [(id: String, score: Double)] = []
         var emeansCandidates: [(id: String, sim: Float)] = []
         var denseCandidates: [(id: String, anchor: String?, sim: Float)] = []
+        var fileTextCache: [String: (text: String, lines: [String])?] = [:]
+
+        func loadCachedFile(pack: PackMount, entry: QWMemoryManifest.FileEntry) -> (text: String, lines: [String])? {
+            let key = "\(pack.rootURL.path)::\(entry.relativePath)"
+            if let existing = fileTextCache[key] { return existing }
+            guard let fullText = QWDocumentIngestor.readFormattedText(for: entry, rootURL: pack.rootURL) else {
+                fileTextCache[key] = .some(nil)
+                return nil
+            }
+            let cached = (text: fullText, lines: fullText.components(separatedBy: .newlines))
+            fileTextCache[key] = cached
+            return cached
+        }
 
         func registerUnit(_ unit: SpanCandidateUnit) -> String {
             if let existing = unitLookup[unit.cid], existing.startLine != unit.startLine {
@@ -257,9 +270,9 @@ public struct QWMountedVaultSet: Sendable {
                     ?? "\(p.packName)::\(entry.relativePath)"
                 var loadedSliceText: String? = nil
                 if hit.unit.startLine > 1 && splitSpanEvalCount < 8,
-                   let fullText = QWDocumentIngestor.readFormattedText(for: entry, rootURL: p.rootURL) {
+                   let cached = loadCachedFile(pack: p, entry: entry) {
                     splitSpanEvalCount += 1
-                    let allLines = fullText.components(separatedBy: .newlines)
+                    let allLines = cached.lines
                     let lo = max(0, min(allLines.count - 1, hit.unit.startLine - 1))
                     let hi = max(lo, min(allLines.count - 1, hit.unit.endLine - 1))
                     loadedSliceText = allLines[lo...hi].joined(separator: "\n")
@@ -350,8 +363,14 @@ public struct QWMountedVaultSet: Sendable {
         }
         var loadedCands: [LoadedCandidate] = []
         for hit in fused {
-            guard let unit = unitLookup[hit.id],
-                  let fitted = Self.fitWindowToBudget(query: trimmedQuery, unit: unit, maxWindowTokens: perSpanTokenCap) else {
+            guard let unit = unitLookup[hit.id] else { continue }
+            let preloaded = unit.windowText == nil ? loadCachedFile(pack: unit.pack, entry: unit.entry) : nil
+            guard let fitted = Self.fitWindowToBudget(
+                query: trimmedQuery,
+                unit: unit,
+                maxWindowTokens: perSpanTokenCap,
+                preloadedFile: preloaded
+            ) else {
                 continue
             }
             let rawAnchor = hit.anchor ?? unit.anchorLabel ?? Self.matchBestSpanAnchor(query: trimmedQuery, entry: unit.entry, content: fitted.text)

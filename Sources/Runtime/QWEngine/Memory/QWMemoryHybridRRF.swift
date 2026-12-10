@@ -20,7 +20,6 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
     public let relativePaths: [String]
     public let anchors: [String?]
     public let vectorsF16: [UInt16]
-    private let vectorsF32: [Float]
 
     public var count: Int { relativePaths.count }
 
@@ -45,19 +44,14 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         self.anchors = resolvedAnchors.count < n
             ? resolvedAnchors + Array(repeating: nil, count: n - resolvedAnchors.count)
             : resolvedAnchors
-        var flatF32 = [Float](repeating: 0, count: n * d)
         var flatF16 = [UInt16](repeating: 0, count: n * d)
         for i in 0..<n {
             let normed = Self.normalizeAndTruncate(vectors[i], dim: d)
             for j in 0..<d {
-                let v = normed[j]
-                let f16 = Float16(v)
-                flatF16[i * d + j] = f16.bitPattern
-                flatF32[i * d + j] = Float(f16)
+                flatF16[i * d + j] = Float16(normed[j]).bitPattern
             }
         }
         self.vectorsF16 = flatF16
-        self.vectorsF32 = flatF32
     }
 
     private init(dimension: Int, relativePaths: [String], anchors: [String?], vectorsF16: [UInt16]) {
@@ -65,7 +59,6 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         self.relativePaths = relativePaths
         self.anchors = anchors
         self.vectorsF16 = vectorsF16
-        self.vectorsF32 = vectorsF16.map { Float(Float16(bitPattern: $0)) }
     }
 
     /// Writes `16`-byte-aligned `"QWGQVEC1"` binary header + contiguous `Float16` matrix + metadata footer.
@@ -81,11 +74,17 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         Self.appendUInt32LE(UInt32(relativePaths.count), to: &out)
         Self.appendUInt32LE(UInt32(footerData.count), to: &out)
         out.append(contentsOf: [UInt8](repeating: 0, count: 8))
+        #if _endian(little)
+        vectorsF16.withUnsafeBytes { raw in
+            out.append(contentsOf: raw.bindMemory(to: UInt8.self))
+        }
+        #else
         for bits in vectorsF16 {
             let le = bits.littleEndian
             out.append(UInt8(truncatingIfNeeded: le))
             out.append(UInt8(truncatingIfNeeded: le >> 8))
         }
+        #endif
         out.append(footerData)
         try out.write(to: url, options: .atomic)
     }
@@ -96,37 +95,55 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
               data.count >= headerByteCount else {
             return nil
         }
-        let bytes = [UInt8](data)
-        guard Array(bytes[0..<8]) == magicBytes else { return nil }
-        let ver = readUInt32LE(bytes, offset: 8)
-        let dim = Int(readUInt32LE(bytes, offset: 12))
-        let count = Int(readUInt32LE(bytes, offset: 16))
-        let footerLen = Int(readUInt32LE(bytes, offset: 20))
-        guard ver == formatVersion, dim > 0, count >= 0, footerLen >= 2 else { return nil }
-        let matrixBytes = count * dim * 2
-        let footerStart = headerByteCount + matrixBytes
-        guard footerStart + footerLen <= bytes.count else { return nil }
+        let parsed: (dim: Int, count: Int, footerStart: Int, footerLen: Int, f16: [UInt16])? =
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (Int, Int, Int, Int, [UInt16])? in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                guard bytes.count >= headerByteCount else { return nil }
+                for i in 0..<8 where bytes[i] != magicBytes[i] { return nil }
+                let ver = readUInt32LE(bytes, offset: 8)
+                let dim = Int(readUInt32LE(bytes, offset: 12))
+                let count = Int(readUInt32LE(bytes, offset: 16))
+                let footerLen = Int(readUInt32LE(bytes, offset: 20))
+                guard ver == formatVersion, dim > 0, count >= 0, footerLen >= 2,
+                      count <= Int.max / dim, (count * dim) <= Int.max / 2 else {
+                    return nil
+                }
+                let matrixBytes = count * dim * 2
+                let footerStart = headerByteCount + matrixBytes
+                guard footerStart + footerLen <= bytes.count else { return nil }
 
-        var f16 = [UInt16](repeating: 0, count: count * dim)
-        for i in 0..<(count * dim) {
-            let lo = UInt16(bytes[headerByteCount + i * 2])
-            let hi = UInt16(bytes[headerByteCount + i * 2 + 1]) << 8
-            f16[i] = UInt16(littleEndian: lo | hi)
-        }
-        let footerData = Data(bytes[footerStart..<(footerStart + footerLen)])
+                var f16 = [UInt16](repeating: 0, count: count * dim)
+                #if _endian(little)
+                if matrixBytes > 0 {
+                    f16.withUnsafeMutableBytes { dst in
+                        guard let dstBase = dst.baseAddress, let srcBase = raw.baseAddress else { return }
+                        dstBase.copyMemory(from: srcBase.advanced(by: headerByteCount), byteCount: matrixBytes)
+                    }
+                }
+                #else
+                for i in 0..<(count * dim) {
+                    let lo = UInt16(bytes[headerByteCount + i * 2])
+                    let hi = UInt16(bytes[headerByteCount + i * 2 + 1]) << 8
+                    f16[i] = UInt16(littleEndian: lo | hi)
+                }
+                #endif
+                return (dim, count, footerStart, footerLen, f16)
+            }
+        guard let parsed else { return nil }
+        let footerData = data.subdata(in: parsed.footerStart..<(parsed.footerStart + parsed.footerLen))
         guard let meta = try? JSONDecoder().decode(FooterMeta.self, from: footerData),
-              meta.relativePaths.count == count else {
+              meta.relativePaths.count == parsed.count else {
             return nil
         }
         return QWMemoryDenseVectorStore(
-            dimension: dim,
+            dimension: parsed.dim,
             relativePaths: meta.relativePaths,
             anchors: meta.anchors,
-            vectorsF16: f16
+            vectorsF16: parsed.f16
         )
     }
 
-    /// Queries the `.qvec` store via `Accelerate` `vDSP_dotpr` (`< 0.35 ms` for `10K` chunks).
+    /// Queries the `.qvec` store via L1-tiled `vImageConvert_Planar16FtoPlanarF` + `vDSP_mmul` over `Float16`.
     public func query(
         vector: [Float],
         excludedPaths: Set<String> = [],
@@ -136,17 +153,47 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         let n = relativePaths.count
         guard n > 0, topK > 0, !vector.isEmpty else { return [] }
         let q = Self.normalizeAndTruncate(vector, dim: dimension)
+        let tileCapacity = min(256, n)
+        var f32Tile = [Float](repeating: 0, count: tileCapacity * dimension)
+        var scoresTile = [Float](repeating: 0, count: tileCapacity)
         var hits: [(relativePath: String, anchor: String?, cosine: Float)] = []
         q.withUnsafeBufferPointer { qBuf in
-            vectorsF32.withUnsafeBufferPointer { mBuf in
-                guard let qPtr = qBuf.baseAddress, let mPtr = mBuf.baseAddress else { return }
-                for idx in 0..<n {
-                    let path = relativePaths[idx]
-                    if !excludedPaths.isEmpty && excludedPaths.contains(path) { continue }
-                    var dot: Float = 0
-                    vDSP_dotpr(qPtr, 1, mPtr.advanced(by: idx * dimension), 1, &dot, vDSP_Length(dimension))
-                    if dot >= minCosine {
-                        hits.append((path, anchors[idx], dot))
+            vectorsF16.withUnsafeBufferPointer { f16Buf in
+                f32Tile.withUnsafeMutableBufferPointer { f32Buf in
+                    scoresTile.withUnsafeMutableBufferPointer { sBuf in
+                        guard let qPtr = qBuf.baseAddress,
+                              let f16Ptr = f16Buf.baseAddress,
+                              let f32Ptr = f32Buf.baseAddress,
+                              let sPtr = sBuf.baseAddress else { return }
+                        for rowStart in stride(from: 0, to: n, by: 256) {
+                            let tileRows = min(256, n - rowStart)
+                            let elems = tileRows * dimension
+                            var srcImg = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(mutating: f16Ptr.advanced(by: rowStart * dimension)),
+                                height: 1,
+                                width: vImagePixelCount(elems),
+                                rowBytes: elems * MemoryLayout<UInt16>.stride
+                            )
+                            var dstImg = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(f32Ptr),
+                                height: 1,
+                                width: vImagePixelCount(elems),
+                                rowBytes: elems * MemoryLayout<Float>.stride
+                            )
+                            vImageConvert_Planar16FtoPlanarF(&srcImg, &dstImg, vImage_Flags(kvImageNoFlags))
+                            vDSP_mmul(
+                                f32Ptr, 1, qPtr, 1, sPtr, 1,
+                                vDSP_Length(tileRows), 1, vDSP_Length(dimension)
+                            )
+                            for r in 0..<tileRows {
+                                let score = sPtr[r]
+                                guard score >= minCosine else { continue }
+                                let idx = rowStart + r
+                                let path = relativePaths[idx]
+                                if !excludedPaths.isEmpty && excludedPaths.contains(path) { continue }
+                                hits.append((path, anchors[idx], score))
+                            }
+                        }
                     }
                 }
             }
@@ -189,12 +236,12 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         data.append(UInt8(truncatingIfNeeded: le >> 24))
     }
 
-    private static func readUInt32LE(_ bytes: [UInt8], offset: Int) -> UInt32 {
+    private static func readUInt32LE(_ bytes: UnsafeBufferPointer<UInt8>, offset: Int) -> UInt32 {
         let b0 = UInt32(bytes[offset])
         let b1 = UInt32(bytes[offset + 1]) << 8
         let b2 = UInt32(bytes[offset + 2]) << 16
         let b3 = UInt32(bytes[offset + 3]) << 24
-        return UInt32(littleEndian: b0 | b1 | b2 | b3)
+        return b0 | b1 | b2 | b3
     }
 }
 

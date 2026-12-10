@@ -22,7 +22,6 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
     public let imageMean: [Float]
     public let imageStd: [Float]
 
-    public var isInkling2: Bool { usesUnfoldedPatchEmbed }
     public var factor: Int { patch * merge }
     public var patchArea: Int { patch * patch }
     public var temporalPatchArea: Int { temporal * patchArea }
@@ -38,7 +37,6 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
         minPixels: Int = 65_536,
         maxPixels: Int = 16_777_216,
         usesUnfoldedPatchEmbed: Bool = false,
-        isInkling2: Bool? = nil,
         mropeLayout: QWModelDescriptor.MRoPELayout = .qwenInterleaved,
         imageMean: [Float] = [0.5, 0.5, 0.5],
         imageStd: [Float] = [0.5, 0.5, 0.5]
@@ -51,7 +49,7 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
         self.videoToken = videoToken
         self.minPixels = minPixels
         self.maxPixels = maxPixels
-        self.usesUnfoldedPatchEmbed = isInkling2 ?? usesUnfoldedPatchEmbed
+        self.usesUnfoldedPatchEmbed = usesUnfoldedPatchEmbed
         self.mropeLayout = mropeLayout
         self.imageMean = imageMean.count == 3 ? imageMean : [0.5, 0.5, 0.5]
         self.imageStd = imageStd.count == 3 ? imageStd : [0.5, 0.5, 0.5]
@@ -230,7 +228,7 @@ func axisTaps(_ index: Int, size: Int, side: Int) -> (taps: [Int], weights: [Flo
 /// Golden-law interpolation table in merge-block order into `side x side` pos_embed.
 public func qwInterpTaps(grid: QWVisionGrid) -> (indices: [Int32], weights: [Float]) {
     if grid.spec.posSide <= 0 { return ([], []) }
-    if grid.spec.isInkling2 { return qwInkling2InterpTaps(grid: grid) }
+    if grid.spec.usesUnfoldedPatchEmbed { return qwInkling2InterpTaps(grid: grid) }
     let m = grid.spec.merge
     let side = grid.spec.posSide
     let blocksW = grid.w / m
@@ -259,7 +257,7 @@ public func qwInterpTaps(grid: QWVisionGrid) -> (indices: [Int32], weights: [Flo
 
 /// 2-axis (h,w) rope coords in merge-block patch order, repeated t times.
 public func qwVisionRopePositions(grid: QWVisionGrid) -> [Int32] {
-    if grid.spec.isInkling2 { return qwInkling2RopePositions(grid: grid) }
+    if grid.spec.usesUnfoldedPatchEmbed { return qwInkling2RopePositions(grid: grid) }
     let m = grid.spec.merge
     var hw = [Int32](); hw.reserveCapacity(grid.h * grid.w * 2)
     for hb in 0..<(grid.h / m) { for wb in 0..<(grid.w / m) {
@@ -444,7 +442,7 @@ private func scatterPlanarPatches(
 
 /// Construct the patch-slab layout from normalized Float RGB pixels [-1, 1].
 public func qwBuildPatchSlab(normalizedRGB: [Float], height: Int, width: Int, grid: QWVisionGrid) throws -> [Float] {
-    if grid.spec.isInkling2 {
+    if grid.spec.usesUnfoldedPatchEmbed {
         return try qwBuildInkling2PatchSlab(normalizedPaddedRGB: normalizedRGB, paddedH: height, paddedW: width, grid: grid)
     }
     try validatePatchSlabInputs(grid: grid, height: height, width: width, sampleCount: normalizedRGB.count)

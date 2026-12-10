@@ -121,16 +121,37 @@ struct Pull: ParsableCommand {
 
 struct Bench: ParsableCommand {
     static let configuration = CommandConfiguration(
-        abstract: "Ratchet gate: re-verify the m1 soak artifact + baselines (m1 --check); other names race Scripts/bench binaries.")
+        abstract: "Ratchet gate: record or verify the m1 soak artifact + baselines (m1 --record | m1 --check); other names race Scripts/bench binaries.")
     @Argument(help: "Bench name: 'm1' (the M1 soak/ratchet gate) or a Scripts/bench/* component name.") var component: String = "m1"
     @Flag(name: .customLong("check"), help: "m1: re-verify newest soak log + ratchet vs baselines (CI merge gate; exit 1 on FAIL). For components: 3%-regression check after the run.") var check: Bool = false
+    @Flag(name: .customLong("record"), help: "m1: record soak windows (--harness for CPU-only reference, or --pack PATH for engine soak).") var record: Bool = false
+    @Flag(name: .customLong("harness"), help: "m1 --record: run the CPU-only reference soak (no model, no GPU, no arena).") var harness: Bool = false
+    @Option(name: .customLong("pack"), help: "m1 --record: model directory, .qwp pack, or alias for engine soak.") var pack: String?
+    @Option(name: .customLong("assets"), help: "m1 --record: override assets directory.") var assets: String?
+    @Option(name: .customLong("steps"), help: "m1 --record: total soak steps.") var steps: Int = 10_000
+    @Option(name: .customLong("window"), help: "m1 --record: steps per window.") var window: Int = 1_000
+    @Option(name: .customLong("rows"), help: "m1 --record --harness: square matrix side.") var rows: Int = 2_048
+    @Option(name: .customLong("max-tokens"), help: "m1 --record: engine context max-tokens.") var maxTokens: Int = 8_192
+    @Option(name: .customLong("mode"), help: "m1 --record: GDN prefill mode (chunked|naive).") var prefillMode: String?
+    @Option(name: .customLong("export"), help: "m1 --record: JSONL export path.") var export: String?
+    @Flag(name: .customLong("ratchet-update"), help: "m1 --record: update baselines.json on passing engine soak.") var ratchetUpdate: Bool = false
+    @Flag(name: .customLong("force"), help: "m1 --record: bypass co-runner memory check (smoke only).") var force: Bool = false
     @Option(name: .customLong("soak-dir"), help: "Directory holding m1_soak_*.jsonl (default: cwd).") var soakDir: String?
     @Option(name: .customLong("baselines"), help: "Baseline JSON (default: Scripts/bench/baselines.json).") var baselines: String?
     @Flag(name: .customLong("run"), help: "Component benches: execute Scripts/bench/run_sweep.sh first (authoritative, GPU-quiet); default is re-verify only.") var runSweep: Bool = false
 
     func run() throws {
         guard component != "m1", component != "full" else {
-            try runM1Gate()
+            if record {
+                try QwgBenchRecorder.run(
+                    harness: harness, pack: pack, assetsOverride: assets,
+                    steps: steps, window: window, rows: rows, maxTokens: maxTokens,
+                    prefillModeRaw: prefillMode, exportPath: export,
+                    baselinesPath: baselines, ratchetUpdate: ratchetUpdate, force: force
+                )
+            } else {
+                try runM1Gate()
+            }
             return
         }
         let fm = FileManager.default

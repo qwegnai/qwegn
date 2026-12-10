@@ -20,10 +20,11 @@ extension QWMTPBatchedMLP {
         let variants = includeAQ4 ? [false, true] : [false]
         for m in 2...8 {
             for isAQ4 in variants {
-                appendMLP("qwm_mlp_gate_up_m\(m)", isAQ4: isAQ4, canClamp: true)
                 appendMLP("qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: isAQ4, canClamp: true)
-                appendMLP("qwm_mlp_down_m\(m)", isAQ4: isAQ4, canClamp: false)
-                if m >= 4 {
+                if m < 4 {
+                    appendMLP("qwm_mlp_gate_up_m\(m)", isAQ4: isAQ4, canClamp: true)
+                    appendMLP("qwm_mlp_down_m\(m)", isAQ4: isAQ4, canClamp: false)
+                } else {
                     appendMLP("qwm_mlp_gate_up_rp_m\(m)", isAQ4: isAQ4, canClamp: true)
                     appendMLP("qwm_mlp_down_rp_m\(m)", isAQ4: isAQ4, canClamp: false)
                 }
@@ -35,8 +36,9 @@ extension QWMTPBatchedMLP {
     static func requiredGDNProjectionSpecs(isAQ4: Bool) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         for m in 2...8 {
-            specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_m\(m)", isAQ4: isAQ4))
-            if m >= 4 {
+            if m < 4 {
+                specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_m\(m)", isAQ4: isAQ4))
+            } else {
                 specs.append(QWHalPipelineSpec(name: "qwm_gdn_projection_rp_m\(m)", isAQ4: isAQ4))
             }
         }

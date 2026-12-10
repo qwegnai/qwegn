@@ -134,6 +134,9 @@ extension DenseLayerKernel {
         if lw.kind == .gdn || lw.kind == .gdnMoe {
             try GDNLayerKernel.encodeAttentionBatch(
                 driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
+        } else if lw.kind == .shortConv || lw.kind == .shortConvMoe {
+            try ShortConvLayerKernel.encodeAttentionBatch(
+                driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
         } else {
             try FullAttentionLayerKernel.encodeAttentionBatch(
                 driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
@@ -183,6 +186,156 @@ extension DenseLayerKernel {
             branchOut: driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16),
             residual: activeX,
             postWeights: gn.postFFN, nextPreWeights: nextGatedNorm, out: activeLn1)
+        curEnc.memoryBarrier(scope: .buffers)
+    }
+
+    func encodeDecodeSandwichPlain(
+        _ context: QWLayerDecodeContext,
+        postSelfAttn: QWTensorValue,
+        postFFN: QWTensorValue,
+        nextGamma: QWTensorValue
+    ) throws {
+        let driver = context.driver
+        var enc = driver.activeEnc ?? context.enc
+        let sc = driver.sc
+        let H = driver.geometry.hidden
+        let eps = driver.geometry.rmsEps
+        if context.layer == 0 {
+            driver.profileStage("norm.sandwich")
+            enc = driver.activeEnc ?? context.enc
+            try driver.encodeRMSNormFast(enc, x: sc.x, gamma: context.weights.ln1, out: sc.ln1)
+        }
+        try encodeAttention(context)
+        driver.profileStage("norm.sandwich")
+        enc = driver.activeEnc ?? context.enc
+        try QWNorm.encodePostRMSNormResidualAdd(
+            enc, hal: driver.hal, residual: sc.x, branch: sc.o16,
+            gamma: postSelfAttn, rows: 1, hidden: H, eps: eps, hasUnitOffset: false)
+        try driver.encodeRMSNormFast(enc, x: sc.x, gamma: context.weights.ln2, out: sc.ln2)
+        try encodeMLP(context)
+        driver.profileStage("norm.sandwich")
+        enc = driver.activeEnc ?? context.enc
+        try QWNorm.encodePostRMSNormResidualAdd(
+            enc, hal: driver.hal, residual: sc.x, branch: sc.dn16,
+            gamma: postFFN, rows: 1, hidden: H, eps: eps, hasUnitOffset: false)
+        try driver.encodeRMSNormFast(enc, x: sc.x, gamma: nextGamma, out: sc.ln1)
+    }
+
+    func encodePrefillSandwichPlain(
+        _ context: QWLayerPrefillContext,
+        postSelfAttn: QWTensorValue,
+        postFFN: QWTensorValue,
+        nextGamma: QWTensorValue
+    ) throws {
+        let driver = context.driver
+        var enc = driver.activeEnc ?? context.enc
+        let psc = driver.psc
+        let H = driver.geometry.hidden
+        let T = context.rows
+        let eps = driver.geometry.rmsEps
+        let isolated = context.isIsolatedLayerVisit
+        let activeX = driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
+        let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
+        let activeLn2 = driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16)
+        let activeO = driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
+        let activeDn = driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
+        if context.layer == 0 || isolated {
+            driver.profileStage("norm.sandwich")
+            enc = driver.activeEnc ?? context.enc
+            try driver.encodeRMSNormFast(enc, x: activeX, gamma: context.weights.ln1, out: activeLn1, rows: T)
+        }
+        try encodeAttentionPrefill(context)
+        driver.profileStage("norm.sandwich")
+        enc = driver.activeEnc ?? context.enc
+        try QWNorm.encodePostRMSNormResidualAdd(
+            enc, hal: driver.hal, residual: activeX, branch: activeO,
+            gamma: postSelfAttn, rows: T, hidden: H, eps: eps, hasUnitOffset: false)
+        try driver.encodeRMSNormFast(enc, x: activeX, gamma: context.weights.ln2, out: activeLn2, rows: T)
+        try encodeMLPPrefill(context)
+        driver.profileStage("norm.sandwich")
+        enc = driver.activeEnc ?? context.enc
+        try QWNorm.encodePostRMSNormResidualAdd(
+            enc, hal: driver.hal, residual: activeX, branch: activeDn,
+            gamma: postFFN, rows: T, hidden: H, eps: eps, hasUnitOffset: false)
+        if !isolated {
+            try driver.encodeRMSNormFast(enc, x: activeX, gamma: nextGamma, out: activeLn1, rows: T)
+        }
+    }
+
+    func encodeBatchDecodeSandwichPlain(
+        _ enc: any MTLComputeCommandEncoder,
+        driver: QWEngineDriver,
+        sessions: [QWEngineSession],
+        layer l: Int,
+        physicalLayer p: Int,
+        weights lw: QWEngineDriver.LayerW,
+        postSelfAttn: QWTensorValue,
+        postFFN: QWTensorValue,
+        nextGamma: QWTensorValue
+    ) throws {
+        var curEnc = driver.activeEnc ?? enc
+        let psc = driver.psc
+        let geometry = driver.geometry
+        let H = geometry.hidden
+        let B = sessions.count
+        let eps = geometry.rmsEps
+        let activeX = driver.prefixRows(psc.x, rows: B, cols: H, dt: .f16)
+        let activeLn1 = driver.prefixRows(psc.ln1, rows: B, cols: H, dt: .f16)
+        let activeLn2 = driver.prefixRows(psc.ln2, rows: B, cols: H, dt: .f16)
+        let activeO16 = driver.prefixRows(psc.o16, rows: B, cols: H, dt: .f16)
+        if l == 0 {
+            try driver.encodeRMSNormFast(curEnc, x: activeX, gamma: lw.ln1, out: activeLn1, rows: B)
+            curEnc.memoryBarrier(scope: .buffers)
+        }
+        if lw.kind == .gdn || lw.kind == .gdnMoe {
+            try GDNLayerKernel.encodeAttentionBatch(
+                driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
+        } else if lw.kind == .shortConv || lw.kind == .shortConvMoe {
+            try ShortConvLayerKernel.encodeAttentionBatch(
+                driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
+        } else {
+            try FullAttentionLayerKernel.encodeAttentionBatch(
+                driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
+        }
+        curEnc = driver.activeEnc ?? curEnc
+        try QWNorm.encodePostRMSNormResidualAdd(
+            curEnc, hal: driver.hal, residual: activeX, branch: activeO16,
+            gamma: postSelfAttn, rows: B, hidden: H, eps: eps, hasUnitOffset: false)
+        curEnc.memoryBarrier(scope: .buffers)
+        try driver.encodeRMSNormFast(curEnc, x: activeX, gamma: lw.ln2, out: activeLn2, rows: B)
+        curEnc.memoryBarrier(scope: .buffers)
+        let dnSource: QWTensorValue
+        if lw.moe != nil {
+            let mlpContext = QWLayerPrefillContext(
+                driver: driver, enc: curEnc, session: sessions[0],
+                position: sessions[0].position, layer: l, weights: lw, rows: B, mode: .chunked)
+            try encodeMLPPrefill(mlpContext)
+            curEnc = driver.activeEnc ?? curEnc
+            dnSource = psc.dn16
+        } else {
+            let batchMLP = try driver.sharedBatchMLP()
+            curEnc.useResource(batchMLP.downRows.region.buffer, usage: [.read, .write])
+            curEnc.useResource(batchMLP.sums.region.buffer, usage: [.read, .write])
+            let activeMlpRows = driver.prefixRows(psc.gu16, rows: B, cols: geometry.intermediate, dt: .f16)
+            let fuseFwht = !lw.gu.view.isIncumbentContainer
+                && geometry.intermediate > 0 && (geometry.intermediate % 32 == 0)
+            try batchMLP.encodeGateUp(
+                curEnc, input: activeLn2, weight: lw.gu.view, output: activeMlpRows, activeRows: B,
+                fuseFwht32: fuseFwht, swigluClamp: geometry.routedSwiGLUClamp(layer: p))
+            if !fuseFwht {
+                driver.encodeFwht32Fast(curEnc, x: activeMlpRows)
+                curEnc.memoryBarrier(scope: .buffers)
+            }
+            try batchMLP.encodeDown(curEnc, input: activeMlpRows, weight: lw.down, activeRows: B)
+            dnSource = batchMLP.downRows
+        }
+        curEnc.memoryBarrier(scope: .buffers)
+        try QWNorm.encodePostRMSNormResidualAdd(
+            curEnc, hal: driver.hal, residual: activeX,
+            branch: driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16),
+            gamma: postFFN, rows: B, hidden: H, eps: eps, hasUnitOffset: false)
+        curEnc.memoryBarrier(scope: .buffers)
+        try driver.encodeRMSNormFast(curEnc, x: activeX, gamma: nextGamma, out: activeLn1, rows: B)
         curEnc.memoryBarrier(scope: .buffers)
     }
 }

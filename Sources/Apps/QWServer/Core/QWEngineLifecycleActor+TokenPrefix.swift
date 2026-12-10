@@ -163,122 +163,269 @@ extension QWEngineLifecycleActor {
         return nil
     }
 
+    private struct WireTurnSplit {
+        let matchMode: TurnBoundaryMatchMode
+        let systemWire: String?
+        let penultimateWire: String?
+        let newPrefixWire: String
+        let tailWire: String
+    }
+
+    /// Probes the tokenizer for BPE-safe template-native turn delimiters present in `wire` across
+    /// ChatML, Inkling-2, GigaChat, Gemma, Llama-3, GLM, DeepSeek, Kimi, Maxwell, and Ernie templates.
+    private nonisolated static func detectTurnBoundarySpec(
+        tokenizer tok: QWTokenizer,
+        wire: String
+    ) -> (matchMode: TurnBoundaryMatchMode, tokens: [String], isAfterEnd: Bool, roleBeforeMarker: Bool)? {
+        let singleStarts = ["<|im_start|>", "<|ernie:im_start|>", "<|maxwell_start|>",
+                            "<start_of_turn>", "<|start_header_id|>", "<role>"]
+        for m in singleStarts where tok.isIncrementalBoundarySafe(marker: m, afterEnd: false) && wire.contains(m) {
+            return (.beforeStart([Array(m.utf8)]), [m], false, false)
+        }
+        let multiStartFamilies: [[String]] = [
+            ["<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>"],
+            ["<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"],
+            ["<|im_system|>", "<|im_user|>", "<|im_assistant|>"],
+            ["<｜User｜>", "<｜Assistant｜>"],
+        ]
+        for family in multiStartFamilies {
+            let safe = family.filter { tok.isIncrementalBoundarySafe(marker: $0, afterEnd: false) }
+            if safe.count >= 2 && safe.contains(where: { wire.contains($0) }) {
+                return (.beforeStart(safe.map { Array($0.utf8) }), safe, false, false)
+            }
+        }
+        let endDelimiters = ["<|message_sep|>\n\n", "<|message_sep|>", "<|end_message|>", "<|eot_id|>", "<end_of_turn>"]
+        for e in endDelimiters where tok.isIncrementalBoundarySafe(marker: e, afterEnd: true) && wire.contains(e) {
+            return (.afterEnd(Array(e.utf8)), [e], true, false)
+        }
+        for roleSep in ["<|role_sep|>\n", "<|role_sep|>"]
+        where tok.isIncrementalBoundarySafe(marker: roleSep, afterEnd: false) && wire.contains(roleSep) {
+            return (.beforeStart([Array(roleSep.utf8)]), [roleSep], false, true)
+        }
+        return nil
+    }
+
+    private nonisolated static func leadingBOSOffset(in wire: String) -> String.Index {
+        let bosPrefixes = ["<|begin_of_text|>", "<｜begin▁of▁sentence｜>", "[gMASK]<sop>", "<bos>", "<|bos|>", "<s>"]
+        var idx = wire.startIndex
+        var advanced = true
+        while advanced {
+            advanced = false
+            for bos in bosPrefixes where wire[idx...].hasPrefix(bos) {
+                idx = wire.index(idx, offsetBy: bos.count)
+                advanced = true
+                break
+            }
+        }
+        return idx
+    }
+
+    private nonisolated static func splitWireAtTurnBoundaries(
+        wire: String, tokenizer tok: QWTokenizer
+    ) -> WireTurnSplit? {
+        guard let spec = detectTurnBoundarySpec(tokenizer: tok, wire: wire) else { return nil }
+        let contentStart = leadingBOSOffset(in: wire)
+        let minSplit = spec.isAfterEnd ? wire.startIndex : contentStart
+        var offsets: [String.Index] = []
+        for token in spec.tokens {
+            var searchStart = wire.startIndex
+            while searchStart < wire.endIndex,
+                  let r = wire.range(of: token, range: searchStart..<wire.endIndex) {
+                let splitIdx = spec.isAfterEnd ? r.upperBound : r.lowerBound
+                if splitIdx > minSplit && splitIdx < wire.endIndex {
+                    offsets.append(splitIdx)
+                }
+                searchStart = r.upperBound
+            }
+        }
+        offsets.sort()
+        var uniqueOffsets: [String.Index] = []
+        for idx in offsets where uniqueOffsets.last != idx { uniqueOffsets.append(idx) }
+        guard let lastSplit = uniqueOffsets.last else { return nil }
+
+        let systemWire: String? = {
+            let body = wire[contentStart...]
+            if spec.roleBeforeMarker {
+                let startsWithSys = spec.tokens.contains { m in
+                    body.hasPrefix("system\(m)") || body.hasPrefix("developer\(m)")
+                }
+                if startsWithSys, uniqueOffsets.count >= 2, uniqueOffsets[1] <= lastSplit {
+                    return String(wire[..<uniqueOffsets[1]])
+                }
+                return nil
+            }
+            let isSysFirst = body.hasPrefix("system") || body.hasPrefix("developer")
+                || body.hasPrefix("<|message_system|>") || body.hasPrefix("<|system|>")
+                || body.hasPrefix("<|im_system|>")
+                || spec.tokens.contains { m in
+                    body.hasPrefix("\(m)system") || body.hasPrefix("\(m)developer")
+                }
+            return isSysFirst ? String(wire[..<uniqueOffsets[0]]) : nil
+        }()
+
+        let penultimateWire: String? = {
+            guard uniqueOffsets.count >= 2 else { return nil }
+            let prevSplit = uniqueOffsets[uniqueOffsets.count - 2]
+            guard prevSplit < lastSplit else { return nil }
+            let candidate = String(wire[..<prevSplit])
+            return candidate == systemWire ? nil : candidate
+        }()
+        return WireTurnSplit(
+            matchMode: spec.matchMode, systemWire: systemWire, penultimateWire: penultimateWire,
+            newPrefixWire: String(wire[..<lastSplit]), tailWire: String(wire[lastSplit...])
+        )
+    }
+
+    private nonisolated func encodeWireFromMatchedPrefix(
+        matched: CachedTokenPrefixEntry,
+        split: WireTurnSplit,
+        tokenizer tok: QWTokenizer,
+        packPath: String,
+        saltKey: String,
+        maxEntries: Int
+    ) throws -> (tokens: [Int], systemPrefixTokenCount: Int?, penultimateTurnTokenCount: Int?)? {
+        let newPrefixWire = split.newPrefixWire
+        let newUTF8Count = newPrefixWire.utf8.count
+        let deltaStart = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: matched.prefixWire.utf8.count)
+        let deltaWire = String(newPrefixWire[deltaStart...])
+        if deltaWire.isEmpty {
+            let tailTokens = try tok.encode(split.tailWire)
+            let resolvedPen = matched.penultimateTokenCount
+                ?? split.penultimateWire.flatMap { tokenPrefixCache.exactTokenCount(for: $0, packPath: packPath, saltKey: saltKey) }
+            return (matched.prefixTokens + tailTokens, matched.systemTokenCount, resolvedPen)
+        }
+        guard TokenPrefixCacheBox.isSafeSplit(
+            prefixWire: matched.prefixWire, fullWire: newPrefixWire,
+            splitUTF8Offset: matched.prefixWire.utf8.count, matchMode: split.matchMode
+        ) else { return nil }
+        let sysCount = matched.systemTokenCount
+            ?? (split.systemWire != nil && matched.prefixWire == split.systemWire ? matched.prefixTokens.count : nil)
+        var penCount: Int? = nil
+        let updatedPrefixTokens: [Int]
+        if let penW = split.penultimateWire, penW == matched.prefixWire {
+            penCount = matched.prefixTokens.count
+            updatedPrefixTokens = matched.prefixTokens + (try tok.encode(deltaWire))
+        } else if let penW = split.penultimateWire,
+                  penW.utf8.count > matched.prefixWire.utf8.count,
+                  penW.utf8.count < newUTF8Count,
+                  newPrefixWire.utf8.starts(with: penW.utf8),
+                  TokenPrefixCacheBox.isSafeSplit(prefixWire: penW, fullWire: newPrefixWire,
+                                                  splitUTF8Offset: penW.utf8.count, matchMode: split.matchMode) {
+            let midLen = penW.utf8.count - matched.prefixWire.utf8.count
+            let midEnd = deltaWire.utf8.index(deltaWire.utf8.startIndex, offsetBy: midLen)
+            let penTokens = matched.prefixTokens + (try tok.encode(String(deltaWire[..<midEnd])))
+            penCount = penTokens.count
+            tokenPrefixCache.store(
+                CachedTokenPrefixEntry(
+                    packPath: packPath, cacheSalt: saltKey, prefixWire: penW,
+                    prefixTokens: penTokens, systemTokenCount: sysCount, penultimateTokenCount: nil
+                ),
+                maxEntries: maxEntries, preserveExisting: true
+            )
+            updatedPrefixTokens = penTokens + (try tok.encode(String(deltaWire[midEnd...])))
+        } else {
+            updatedPrefixTokens = matched.prefixTokens + (try tok.encode(deltaWire))
+        }
+        tokenPrefixCache.store(
+            CachedTokenPrefixEntry(
+                packPath: packPath, cacheSalt: saltKey, prefixWire: newPrefixWire,
+                prefixTokens: updatedPrefixTokens, systemTokenCount: sysCount, penultimateTokenCount: penCount
+            ),
+            maxEntries: maxEntries
+        )
+        return (updatedPrefixTokens + (try tok.encode(split.tailWire)), sysCount, penCount)
+    }
+
+    private nonisolated func encodeWireFromColdSplit(
+        split: WireTurnSplit,
+        tokenizer tok: QWTokenizer,
+        packPath: String,
+        saltKey: String,
+        maxEntries: Int
+    ) throws -> (tokens: [Int], systemPrefixTokenCount: Int?, penultimateTurnTokenCount: Int?) {
+        let newPrefixWire = split.newPrefixWire
+        let newUTF8Count = newPrefixWire.utf8.count
+        var resolvedSys: Int? = nil
+        var resolvedPen: Int? = nil
+        var cursorUTF8 = 0
+        var accTokens: [Int] = []
+        if let sysW = split.systemWire, sysW.utf8.count < newUTF8Count, newPrefixWire.utf8.starts(with: sysW.utf8),
+           TokenPrefixCacheBox.isSafeSplit(prefixWire: sysW, fullWire: newPrefixWire,
+                                           splitUTF8Offset: sysW.utf8.count, matchMode: split.matchMode) {
+            let sysTokens = try tok.encode(sysW)
+            resolvedSys = sysTokens.count
+            accTokens = sysTokens
+            cursorUTF8 = sysW.utf8.count
+            tokenPrefixCache.store(
+                CachedTokenPrefixEntry(
+                    packPath: packPath, cacheSalt: saltKey, prefixWire: sysW, prefixTokens: sysTokens,
+                    systemTokenCount: sysTokens.count, penultimateTokenCount: nil
+                ),
+                maxEntries: maxEntries, preserveExisting: true
+            )
+        }
+        if let penW = split.penultimateWire, penW.utf8.count > cursorUTF8, penW.utf8.count < newUTF8Count,
+           newPrefixWire.utf8.starts(with: penW.utf8),
+           TokenPrefixCacheBox.isSafeSplit(prefixWire: penW, fullWire: newPrefixWire,
+                                           splitUTF8Offset: penW.utf8.count, matchMode: split.matchMode) {
+            let startIdx = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: cursorUTF8)
+            let endIdx = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: penW.utf8.count)
+            accTokens.append(contentsOf: try tok.encode(String(newPrefixWire[startIdx..<endIdx])))
+            cursorUTF8 = penW.utf8.count
+            resolvedPen = accTokens.count
+            tokenPrefixCache.store(
+                CachedTokenPrefixEntry(
+                    packPath: packPath, cacheSalt: saltKey, prefixWire: penW, prefixTokens: accTokens,
+                    systemTokenCount: resolvedSys, penultimateTokenCount: nil
+                ),
+                maxEntries: maxEntries, preserveExisting: true
+            )
+        }
+        let prefixTokens: [Int]
+        if cursorUTF8 == 0 {
+            prefixTokens = try tok.encode(newPrefixWire)
+            if let sysW = split.systemWire, sysW.utf8.count == newUTF8Count {
+                resolvedSys = prefixTokens.count
+            }
+        } else {
+            let remStart = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: cursorUTF8)
+            prefixTokens = accTokens + (try tok.encode(String(newPrefixWire[remStart...])))
+        }
+        tokenPrefixCache.store(
+            CachedTokenPrefixEntry(
+                packPath: packPath, cacheSalt: saltKey, prefixWire: newPrefixWire,
+                prefixTokens: prefixTokens, systemTokenCount: resolvedSys, penultimateTokenCount: resolvedPen
+            ),
+            maxEntries: maxEntries
+        )
+        return (prefixTokens + (try tok.encode(split.tailWire)), resolvedSys, resolvedPen)
+    }
+
     /// Incrementally encodes a rendered chat wire string on caller executor using a lock-protected
-    /// token prefix cache up to `<|im_start|>` turn boundaries across concurrent sessions.
+    /// token prefix cache up to turn boundaries across concurrent sessions.
     nonisolated func encodeWireIncrementallyWithSystemPrefix(
         wire: String,
         tokenizer tok: QWTokenizer,
         packPath: String,
         cachePrompt: Bool = true,
         cacheSalt: String? = nil
-    ) throws -> (tokens: [Int], systemPrefixTokenCount: Int?) {
-        guard cachePrompt else {
-            return (try tok.encode(wire), nil)
+    ) throws -> (tokens: [Int], systemPrefixTokenCount: Int?, penultimateTurnTokenCount: Int?) {
+        guard cachePrompt, let split = Self.splitWireAtTurnBoundaries(wire: wire, tokenizer: tok) else {
+            return (try tok.encode(wire), nil, nil)
         }
         let saltKey = cacheSalt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let marker: String
-        let roleBeforeMarker: Bool
-        if tok.tokenId(for: "<|im_start|>") != nil {
-            marker = "<|im_start|>"
-            roleBeforeMarker = false
-        } else if tok.tokenId(for: "<|maxwell_start|>") != nil {
-            marker = "<|maxwell_start|>"
-            roleBeforeMarker = false
-        } else if tok.tokenId(for: "<|role_sep|>\n") != nil {
-            marker = "<|role_sep|>\n"
-            roleBeforeMarker = true
-        } else if tok.tokenId(for: "<|role_sep|>") != nil {
-            marker = "<|role_sep|>"
-            roleBeforeMarker = true
-        } else {
-            return (try tok.encode(wire), nil)
-        }
-        guard let lastRange = wire.range(of: marker, options: .backwards),
-              lastRange.lowerBound > wire.startIndex else {
-            return (try tok.encode(wire), nil)
-        }
         let maxEntries = max(12, getConfig().maxConcurrentSessions * 2 + 4)
-
-        var systemWire: String? = nil
-        if roleBeforeMarker {
-            if (wire.hasPrefix("<s>system\(marker)") || wire.hasPrefix("system\(marker)")
-                || wire.hasPrefix("<s>developer\(marker)") || wire.hasPrefix("developer\(marker)")),
-               let firstRange = wire.range(of: marker),
-               let secondRange = wire.range(of: marker, range: firstRange.upperBound..<wire.endIndex),
-               secondRange.lowerBound <= lastRange.lowerBound {
-                systemWire = String(wire[..<secondRange.lowerBound])
-            }
-        } else if wire.hasPrefix("\(marker)system") || wire.hasPrefix("\(marker)developer") {
-            let afterFirst = wire.index(wire.startIndex, offsetBy: marker.count)
-            if let secondRange = wire.range(of: marker, range: afterFirst..<wire.endIndex),
-               secondRange.lowerBound <= lastRange.lowerBound {
-                systemWire = String(wire[..<secondRange.lowerBound])
-            }
-        }
-
-        let newPrefixWire = String(wire[..<lastRange.lowerBound])
-        let tailWire = String(wire[lastRange.lowerBound...])
-        let newUTF8Count = newPrefixWire.utf8.count
-        let markerUTF8 = Array(marker.utf8)
-
         if let matched = tokenPrefixCache.lookupBestPrefix(
-            newPrefixWire: newPrefixWire,
-            packPath: packPath,
-            saltKey: saltKey,
-            markerUTF8: markerUTF8
+            newPrefixWire: split.newPrefixWire, packPath: packPath, saltKey: saltKey, matchMode: split.matchMode
+        ), let hit = try encodeWireFromMatchedPrefix(
+            matched: matched, split: split, tokenizer: tok,
+            packPath: packPath, saltKey: saltKey, maxEntries: maxEntries
         ) {
-            let deltaStart = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: matched.prefixWire.utf8.count)
-            let deltaWire = String(newPrefixWire[deltaStart...])
-            if deltaWire.isEmpty {
-                let tailTokens = try tok.encode(tailWire)
-                return (matched.prefixTokens + tailTokens, matched.systemTokenCount)
-            } else if deltaWire.utf8.starts(with: markerUTF8) {
-                let deltaTokens = try tok.encode(deltaWire)
-                let updatedPrefixTokens = matched.prefixTokens + deltaTokens
-                let sysCount = matched.systemTokenCount
-                    ?? (systemWire != nil && matched.prefixWire == systemWire ? matched.prefixTokens.count : nil)
-                tokenPrefixCache.store(
-                    CachedTokenPrefixEntry(
-                        packPath: packPath, cacheSalt: saltKey, prefixWire: newPrefixWire,
-                        prefixTokens: updatedPrefixTokens, systemTokenCount: sysCount
-                    ),
-                    maxEntries: maxEntries
-                )
-                let tailTokens = try tok.encode(tailWire)
-                return (updatedPrefixTokens + tailTokens, sysCount)
-            }
+            return hit
         }
-
-        var resolvedSystemTokenCount: Int? = nil
-        let prefixTokens: [Int]
-        if let sysW = systemWire, sysW.utf8.count < newUTF8Count, newPrefixWire.utf8.starts(with: sysW.utf8) {
-            let sysTokens = try tok.encode(sysW)
-            resolvedSystemTokenCount = sysTokens.count
-            tokenPrefixCache.store(
-                CachedTokenPrefixEntry(
-                    packPath: packPath, cacheSalt: saltKey, prefixWire: sysW, prefixTokens: sysTokens,
-                    systemTokenCount: sysTokens.count
-                ),
-                maxEntries: maxEntries
-            )
-            let remStart = newPrefixWire.utf8.index(newPrefixWire.utf8.startIndex, offsetBy: sysW.utf8.count)
-            let remTokens = try tok.encode(String(newPrefixWire[remStart...]))
-            prefixTokens = sysTokens + remTokens
-        } else {
-            prefixTokens = try tok.encode(newPrefixWire)
-            if let sysW = systemWire, sysW.utf8.count == newUTF8Count {
-                resolvedSystemTokenCount = prefixTokens.count
-            }
-        }
-        tokenPrefixCache.store(
-            CachedTokenPrefixEntry(
-                packPath: packPath, cacheSalt: saltKey, prefixWire: newPrefixWire,
-                prefixTokens: prefixTokens, systemTokenCount: resolvedSystemTokenCount
-            ),
-            maxEntries: maxEntries
+        return try encodeWireFromColdSplit(
+            split: split, tokenizer: tok, packPath: packPath, saltKey: saltKey, maxEntries: maxEntries
         )
-        let tailTokens = try tok.encode(tailWire)
-        return (prefixTokens + tailTokens, resolvedSystemTokenCount)
     }
 
     nonisolated public func validateRequestCapabilities(_ request: ChatCompletionRequest) throws {

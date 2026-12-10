@@ -117,7 +117,6 @@ public actor QWResidencyPool {
     ) -> QWResidencyAdmissionOutcome {
         _ = (modelName, packPath)
         let snapshot = memorySnapshotSource.capture()
-        let avail = QWResidencyAdmission.availableBytes(snapshot: snapshot, osReserveGiB: osReserveGiB)
         let bypassesGPU = computeUnit.lowercased().hasPrefix("ane") || computeUnit.lowercased().hasPrefix("coreai")
         let candidateBytes = max(0, estimatedBytes)
 
@@ -140,15 +139,13 @@ public actor QWResidencyPool {
 
         let candidateMetal = bypassesGPU ? 0 : candidateBytes
         let admission = QWResidencyAdmission.admitDecisionSidecar(
-            primaryWiredBytes: otherMetalBytes,
-            sidecarEstimateBytes: candidateMetal,
+            primaryWiredBytes: otherTotalBytes,
+            sidecarEstimateBytes: candidateBytes,
             requestedWarmCacheBytes: requestedWarmCacheBytes,
             requestedSessions: requestedSessions,
             osReserveGiB: osReserveGiB,
             snapshot: snapshot
         )
-        let totalCombined = otherTotalBytes + candidateBytes
-        let enforceCap = (osReserveGiB != nil) || (totalCombined >= (1 << 30)) || (avail > 0)
         if !admission.admitted {
             return QWResidencyAdmissionOutcome(
                 admitted: false,
@@ -156,21 +153,6 @@ public actor QWResidencyPool {
                 committedMetalBytes: UInt64(otherMetalBytes),
                 warmCache: admission.warmCache,
                 reason: admission.reason
-            )
-        }
-        if enforceCap && totalCombined > avail {
-            let zeroWarm = QWResidencyAdmission.WarmCacheAdmission(
-                requestedWarmBytes: max(0, requestedWarmCacheBytes),
-                admittedWarmBytes: 0,
-                maxConcurrentSessions: 1,
-                clamped: true
-            )
-            return QWResidencyAdmissionOutcome(
-                admitted: false,
-                availableBytes: avail,
-                committedMetalBytes: UInt64(otherMetalBytes),
-                warmCache: zeroWarm,
-                reason: "slot '\(slot.rawValue)' (\(candidateBytes) B) + resident (\(otherTotalBytes) B) exceeds available UMA (\(avail) B)"
             )
         }
         return QWResidencyAdmissionOutcome(

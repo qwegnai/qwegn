@@ -574,9 +574,8 @@ final class QWStandardConfigTests: XCTestCase {
                                 "partial_rotary_factor": 0.25,
                                 "mrope_section": [11, 11, 10]],
         ])
-        XCTAssertFalse(QWStandardConfigDecoder.isStandardSchema(hybrid))
         XCTAssertThrowsError(try QWModelDescriptor.decode(configJSON: hybrid)) { error in
-            // The hybrid decoder's own refusal — not the standard decoder's.
+            // The hybrid decoder's own refusal.
             XCTAssertTrue("\(error)".contains("layer_types"),
                           "expected the hybrid envelope, got \(error)")
         }
@@ -587,6 +586,7 @@ final class QWStandardConfigTests: XCTestCase {
         var withNull = obj
         withNull["text_config"] = NSNull()
         let data = try JSONSerialization.data(withJSONObject: withNull)
-        XCTAssertTrue(QWStandardConfigDecoder.isStandardSchema(data))
+        let desc = try QWModelDescriptor.decode(configJSON: data)
+        XCTAssertEqual(desc.family, .qwen3Dense)
     }
 }

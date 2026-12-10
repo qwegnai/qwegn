@@ -40,6 +40,7 @@ public struct QWLayerStreamTapConfig: @unchecked Sendable {
     public let maxChunkRows: Int
     public let scratchDirectory: URL?
     public let osReserveGiB: Double?
+    public let forceTierB: Bool
     public let pleRows: (any FNNgramRows)?
 
     public var totalTokens: Int { activeInputIds.count }
@@ -58,6 +59,7 @@ public struct QWLayerStreamTapConfig: @unchecked Sendable {
         maxChunkRows: Int = 512,
         scratchDirectory: URL? = nil,
         osReserveGiB: Double? = nil,
+        forceTierB: Bool = false,
         pleRows: (any FNNgramRows)? = nil
     ) {
         self.activeInputIds = activeInputIds
@@ -72,6 +74,7 @@ public struct QWLayerStreamTapConfig: @unchecked Sendable {
         self.maxChunkRows = max(1, maxChunkRows)
         self.scratchDirectory = scratchDirectory
         self.osReserveGiB = osReserveGiB
+        self.forceTierB = forceTierB
         self.pleRows = pleRows
     }
 
@@ -86,6 +89,7 @@ public struct QWLayerStreamTapConfig: @unchecked Sendable {
         maxChunkRows: Int = 512,
         scratchDirectory: URL? = nil,
         osReserveGiB: Double? = nil,
+        forceTierB: Bool = false,
         pleRows: (any FNNgramRows)? = nil
     ) {
         var ids: [Int32] = []
@@ -104,7 +108,8 @@ public struct QWLayerStreamTapConfig: @unchecked Sendable {
             targetLayerIds: targetLayerIds, layerTapDirLayers: layerTapDirLayers,
             topK: topK, supervisedFlatPositions: supervisedFlatPositions,
             kvMode: kvMode, kvModeRaw: kvModeRaw, maxChunkRows: maxChunkRows,
-            scratchDirectory: scratchDirectory, osReserveGiB: osReserveGiB, pleRows: pleRows)
+            scratchDirectory: scratchDirectory, osReserveGiB: osReserveGiB,
+            forceTierB: forceTierB, pleRows: pleRows)
     }
 }
 
@@ -251,7 +256,7 @@ public enum QWLayerStreamTapRunner {
                 topK: config.topK, supervisedFlatPositions: config.supervisedFlatPositions,
                 kvMode: config.kvMode, kvModeRaw: config.kvModeRaw, maxChunkRows: config.maxChunkRows,
                 scratchDirectory: config.scratchDirectory, osReserveGiB: config.osReserveGiB,
-                pleRows: resolvedPLE)
+                forceTierB: config.forceTierB, pleRows: resolvedPLE)
         }
         return try run(source: source, hal: hal, config: resolvedConfig, callbacks: callbacks)
     }
@@ -272,7 +277,6 @@ public enum QWLayerStreamTapRunner {
     /// Computes live budget and checks whether streaming should auto-enable for `packURL`.
     public static func shouldAutoStream(
         packURL: URL,
-        descriptor: QWModelDescriptor,
         layerTapDirRequested: Bool,
         osReserveGiB: Double?
     ) -> Bool {
@@ -285,14 +289,13 @@ public enum QWLayerStreamTapRunner {
         let reclaimCap = snap.reclaimableBytes.map { max(0, $0 - reclaimableSafetyBytes) } ?? avail
         let liveBudget = min(maxLiveBudgetBytes, min(avail, reclaimCap > 0 ? reclaimCap : avail))
         return shouldAutoStream(
-            packURL: packURL, descriptor: descriptor,
+            packURL: packURL,
             layerTapDirRequested: layerTapDirRequested, liveBudgetBytes: liveBudget)
     }
 
     /// Auto-enables layer streaming on non-`.qwp` directories, `--layer-tap-dir`, or budget overflow.
     public static func shouldAutoStream(
         packURL: URL,
-        descriptor: QWModelDescriptor,
         layerTapDirRequested: Bool,
         liveBudgetBytes: Int
     ) -> Bool {
@@ -302,7 +305,6 @@ public enum QWLayerStreamTapRunner {
         let attrs = try? FileManager.default.attributesOfItem(atPath: packURL.path)
         let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if fileSize > 0 && fileSize > liveBudgetBytes { return true }
-        _ = descriptor
         return false
     }
 
@@ -389,8 +391,7 @@ public enum QWLayerStreamTapRunner {
         source: any QWStreamingCheckpointSource,
         hal: QWHal,
         config: QWLayerStreamTapConfig,
-        callbacks: QWLayerStreamTapCallbacks,
-        budgetOverride: ((QWLayerStreamBudgetPlan) -> QWLayerStreamBudgetPlan)? = nil
+        callbacks: QWLayerStreamTapCallbacks
     ) throws -> QWLayerStreamTapSummary {
         let t0 = ContinuousClock.now
         let descriptor = source.descriptor
@@ -404,7 +405,6 @@ public enum QWLayerStreamTapRunner {
         let maxContext = max(maxRowLen, 32)
         let chunkSize = min(maxContext, max(32, min(config.maxChunkRows, maxRowLen)))
 
-        let isInk2 = descriptor.inkling2Config != nil
         let isHyper = (descriptor.hcCount ?? 1) > 1 && geometry.mhcConfig == nil
         var standardHost: QWStandardStreamingHost?
         var hyperHost: QWHyperStreamStreamingHost?
@@ -427,16 +427,15 @@ public enum QWLayerStreamTapRunner {
         }
 
         let hostBytes = ink2Host?.residentBytes ?? hyperHost?.residentBytes ?? standardHost?.residentBytes ?? 0
-        let plannedBudget = try planBudget(
+        let budget = try planBudget(
             hal: hal, descriptor: descriptor, source: source,
             totalTokens: config.totalTokens, hostResidentBytes: hostBytes,
             osReserveGiB: config.osReserveGiB)
-        let budget = budgetOverride?(plannedBudget) ?? plannedBudget
         try callbacks.onBudgetPlanned?(budget)
 
         let pingPong = try QWActivationPingPongStore(
             device: hal.device, layout: budget.pingPongLayout,
-            scratchDirectory: config.scratchDirectory, forceTierB: !budget.useTierA)
+            scratchDirectory: config.scratchDirectory, forceTierB: config.forceTierB || !budget.useTierA)
         defer { pingPong.close() }
 
         callbacks.onProgress?("layer-stream: tier=\(pingPong.tier.rawValue) budget=\(budget.liveBudgetBytes >> 20)MiB prefetch=\(budget.useAsyncPrefetch) pinnedLoop=\(budget.usePinnedLoopArena)")
@@ -459,7 +458,6 @@ public enum QWLayerStreamTapRunner {
         standardHost = nil
         hyperHost = nil
         ink2Host = nil
-        _ = (isInk2, isHyper)
 
         let (topKEmitted, epiExtraWired) = try runEpilogue(EpilogueInputs(
             hal: hal, geometry: geometry, source: source, pingPong: pingPong,

@@ -624,7 +624,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
         var enc = try makeProposeEncoder(cb)
         do {
             try encodeBlockAndBaseLogits(&enc, cb: cb, driver: driver, slot: slot, pos0: pos0,
-                                         anchorToken: anchorToken, headRows: headRows)
+                                         headRows: headRows)
             try encodeGreedyMarkovSteps(enc, count: draftLimit)
         } catch {
             enc.endEncoding()

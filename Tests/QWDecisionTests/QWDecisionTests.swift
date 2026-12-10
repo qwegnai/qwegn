@@ -691,4 +691,44 @@ final class QWDecisionTests: XCTestCase {
             }
         }
     }
+
+    func testFramingNoReadSkipsOffsetsWhilePreservingIdsAndSpanFinderUnescapeParity() throws {
+        let tok = try makeChatMLNumberTokenizer()
+        let cfg = QWDecisionModelConfig(
+            framing: .turnVerbalizer(
+                codesPerOption: 2, numbers: true, packSet: true,
+                maxSetSize: 16, colonSlots: true, stateSeparator: "\n\n",
+                assistantLead: "<think></think>", chatML: true
+            ),
+            topology: .packedSet(maxSetSize: 16),
+            head: .vocabVerbalizer(vocabSize: 128000, tieEmbeddings: true, sparseGatherThreshold: 256),
+            hasStatePointer: true,
+            hasGridReadout: true,
+            usesNumbersThousandthsGrid: true,
+            boxEdgesMode: "median",
+            defaultScoreReadout: "mean"
+        )
+        let built = try QWSequenceFramingEngine.buildBatch(
+            request: QWDecisionRequest(
+                state: .text("Order 42 total $19.99"),
+                questions: [
+                    QWDecisionQuestion(name: "ok", kind: .noul, instructions: "Approve?"),
+                    QWDecisionQuestion(name: "est", kind: .estimate, instructions: "Score?", estimateLow: 0, estimateHigh: 1, estimateStep: 0.25),
+                ]
+            ),
+            config: cfg, tokenizer: tok, maxContextLength: 512
+        )
+        XCTAssertEqual(built.request.sequences.count, 1)
+        XCTAssertTrue(built.request.sequences[0].pointerValidMask.isEmpty)
+        XCTAssertFalse(built.request.sequences[0].tokenIds.isEmpty)
+
+        // Verify JSON span finder + unescapeJSONStringSlice without JSONDecoder overhead.
+        let json = #"{"greeting":"hi \"there\"\n\uD83D\uDE80","plain":"world"}"#
+        let spans = QWJSONSpanFinder.stringPaths(in: json)
+        XCTAssertEqual(spans.count, 2)
+        let bytes = Array(json.utf8)
+        let slice0 = String(decoding: bytes[spans[0].utf8Start..<spans[0].utf8End], as: UTF8.self)
+        XCTAssertEqual(QWJSONSpanFinder.unescapeJSONStringSlice(slice0), "hi \"there\"\n🚀")
+        XCTAssertEqual(QWJSONSpanFinder.unescapeJSONStringSlice("plain_text"), "plain_text")
+    }
 }

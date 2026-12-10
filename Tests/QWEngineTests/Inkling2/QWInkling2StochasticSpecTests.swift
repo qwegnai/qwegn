@@ -206,4 +206,40 @@ final class QWInkling2StochasticSpecTests: XCTestCase {
         XCTAssertEqual(liveConstraint.acceptedHistory, [5, 7])
         XCTAssertFalse(liveConstraint.isUnconstrainedNow)
     }
+
+    func testResolveSpeculativeMarginHonorsExactZeroAndDsparkAcrossRuntimes() {
+        func makeReq(backend: String?, margin: Double, minProb: Double = 0.05, hasSeed: Bool = false) -> QWGenerationRequest {
+            QWGenerationRequest(
+                prompt: [1, 2, 3], maxNew: 8, stopIDs: [],
+                sampling: QWSamplerConfig(temperature: 0, topK: 1, topP: 1, seed: hasSeed ? 42 : 0, hasExplicitSeed: hasSeed),
+                speculative: QWSpeculativeParameters(
+                    mtpDrafts: 4, mtpBackend: backend, mtpRelaxedMargin: margin, mtpRelaxedMinProb: minProb
+                )
+            )
+        }
+        // exactSpeculation sets mtpRelaxedMargin=0 on a variational backend: Inkling-2 must NOT re-apply configuredRelaxedMargin.
+        let exactVar = QWInkling2Runtime.resolveSpeculativeMargin(
+            request: makeReq(backend: "variational", margin: 0.0),
+            configuredRelaxedMargin: 1.5, configuredRelaxedMinProb: 0.05
+        )
+        XCTAssertEqual(exactVar.margin, 0.0)
+        XCTAssertEqual(exactVar.minLogProb, -.infinity)
+
+        let activeVar = QWInkling2Runtime.resolveSpeculativeMargin(
+            request: makeReq(backend: "variational", margin: 1.2, minProb: 0.1),
+            configuredRelaxedMargin: 1.5, configuredRelaxedMinProb: 0.05
+        )
+        XCTAssertEqual(activeVar.margin, 1.2, accuracy: 1e-5)
+        XCTAssertTrue(activeVar.minLogProb.isFinite)
+
+        let dsparkInk = QWInkling2Runtime.resolveSpeculativeMargin(
+            request: makeReq(backend: "dspark", margin: 1.5),
+            configuredRelaxedMargin: 1.5, configuredRelaxedMinProb: 0.05
+        )
+        XCTAssertEqual(dsparkInk.margin, 0.0)
+
+        let dsparkDriver = QWEngineDriver.resolveSlotRelaxedOverrides(request: makeReq(backend: "dspark", margin: 1.5))
+        XCTAssertEqual(dsparkDriver.margin, 0.0)
+        XCTAssertNil(dsparkDriver.minProb)
+    }
 }

@@ -95,10 +95,6 @@ METAL_FUNC float qwg_shvq_read_elem_t(device const char* gp, uint bits, uint col
     }
     return float(v[sub]) * sc;
 }
-
-METAL_FUNC float qwg_shvq_read_elem(device const char* gp, uint bits, uint colInGroup) {
-    return qwg_shvq_read_elem_t<false>(gp, bits, colInGroup);
-}
 #endif
 
 template <int BITS, bool DIRECT4 = false, bool HAS_TG_LUT = false>
@@ -152,12 +148,6 @@ METAL_FUNC void qwg_shvq_frag8_tg(device const char* gp, uint colInGroup,
     }
     lo = qwg_shvq_unpack_quad4_tg<BITS, DIRECT4, HAS_TG_LUT>(p, q0, lut16) * sc;
     hi = qwg_shvq_unpack_quad4_tg<BITS, DIRECT4, HAS_TG_LUT>(p, q0 + 4u, lut16) * sc;
-}
-
-template <int BITS, bool DIRECT4 = false>
-METAL_FUNC void qwg_shvq_frag8(device const char* gp, uint colInGroup,
-                               thread half4 &lo, thread half4 &hi) {
-    qwg_shvq_frag8_tg<BITS, DIRECT4, false>(gp, colInGroup, nullptr, lo, hi);
 }
 
 METAL_FUNC void qwg_shvq_load_half32(device const half* xg,
@@ -270,13 +260,6 @@ template <int BITS, typename Vec4>
 METAL_FUNC float qwg_shvq_slice_dot(device const char* gp, uint byteInGroup,
                                     thread const Vec4 (&lo)[4], thread const Vec4 (&hi)[4]) {
     return qwg_shvq_slice_dot_impl<BITS, false>(gp, byteInGroup, lo, hi, nullptr);
-}
-
-template <int BITS, typename Vec4>
-METAL_FUNC float2 qwg_shvq_slice_dot2(device const char* gp, uint byteInGroup,
-                                      thread const Vec4 (&lo0)[4], thread const Vec4 (&hi0)[4],
-                                      thread const Vec4 (&lo1)[4], thread const Vec4 (&hi1)[4]) {
-    return qwg_shvq_slice_dot2_impl<BITS, false>(gp, byteInGroup, lo0, hi0, lo1, hi1, nullptr);
 }
 
 template <int BITS, int GROUP>

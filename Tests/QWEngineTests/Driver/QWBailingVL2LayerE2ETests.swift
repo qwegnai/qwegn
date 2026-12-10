@@ -424,7 +424,10 @@ final class QWBailingVL2LayerE2ETests: XCTestCase {
             let session = try driver.makeSession(promptTokens: prompt.count)
             defer { driver.finishSession(session) }
             _ = try driver.prefill(session, tokens: prompt, mode: nil)
-            let got = driver.logitVector()
+            let logitsPtr = driver.sc.logits.region.buffer.contents()
+                .advanced(by: driver.sc.logits.region.base + driver.sc.logits.offset)
+                .assumingMemoryBound(to: Float.self)
+            let got = Array(UnsafeBufferPointer(start: logitsPtr, count: driver.geometry.vocab))
             XCTAssertEqual(got.count, expected.count, "\(label) vocab mismatch")
             var maxDiff: Float = 0
             for (a, b) in zip(got, expected) { maxDiff = max(maxDiff, abs(a - b)) }

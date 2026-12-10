@@ -247,29 +247,6 @@ METAL_FUNC float4 qwg_gemv_hq4_rows4_part_f32(device const Block_HQ4_G32* blocks
     return acc;
 }
 
-METAL_FUNC float qwg_gemv_hq4_row_f32(device const Block_HQ4_G32* blocks, device const float* x, uint row, uint K, uint lane) {
-    const uint nBlocks = K >> 5u;
-    device const Block_HQ4_G32* rowBlocks = blocks + (size_t)row * nBlocks;
-    float acc = 0.0f;
-    for (uint g = lane; g < nBlocks; g += 32u) {
-        device const float* xg = x + (g << 5u);
-        float4 lo[4], hi[4];
-        #pragma unroll
-        for (uint w = 0; w < 4; ++w) {
-            device const float4* p4 = (device const float4*)(xg + w * 8u);
-            lo[w] = p4[0];
-            hi[w] = p4[1];
-        }
-        acc += qwg_dot_hq4_block_f32_reg(rowBlocks[g], lo, hi);
-    }
-    acc += simd_shuffle_down(acc, 16);
-    acc += simd_shuffle_down(acc, 8);
-    acc += simd_shuffle_down(acc, 4);
-    acc += simd_shuffle_down(acc, 2);
-    acc += simd_shuffle_down(acc, 1);
-    return acc;
-}
-
 METAL_FUNC float qwg_apply_epi_f32(float y, uint epi, float scale) {
     if (epi == 1u) { const float z = y / scale; return z / (1.0f + exp(-z)); }
     if (epi == 2u) { return 1.0f / (1.0f + exp(-y)); }

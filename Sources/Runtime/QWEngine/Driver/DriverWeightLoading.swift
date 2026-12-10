@@ -324,7 +324,13 @@ extension QWEngineDriver {
         /// The model's final RMSNorm gamma. It is a `1 + w` norm gamma like
         /// every other, so it is converted like every other.
         mutating func finalNorm(_ elems: Int) throws -> QWTensorValue {
-            try f16wNorm(QWEngineDriver.P + "norm.weight", elems)
+            let candidates = [
+                QWEngineDriver.P + "norm.weight",
+                QWEngineDriver.P + "embedding_norm.weight",
+                "norm.weight"
+            ]
+            let chosen = candidates.first(where: { hasTensor($0) }) ?? candidates[0]
+            return try f16wNorm(chosen, elems)
         }
         mutating func f32w(_ name: String, _ elems: Int) throws -> QWTensorValue {
             let src = try rawFloats(name, elems)
@@ -471,10 +477,18 @@ extension QWEngineDriver {
         }
         mutating func packedGU(_ blk: String, intermediate: Int? = nil) throws -> QWMLPWeight {
             let inter = intermediate ?? geometry.intermediate
-            let useBlockSparse = !hasTensor(blk + "mlp.gate_proj.weight")
-                && hasTensor(blk + "block_sparse_moe.w1.weight")
-            let gate = blk + (useBlockSparse ? "block_sparse_moe.w1.weight" : "mlp.gate_proj.weight")
-            let up = blk + (useBlockSparse ? "block_sparse_moe.w3.weight" : "mlp.up_proj.weight")
+            let gate: String
+            let up: String
+            if hasTensor(blk + "mlp.gate_proj.weight") {
+                gate = blk + "mlp.gate_proj.weight"
+                up = blk + "mlp.up_proj.weight"
+            } else if hasTensor(blk + "block_sparse_moe.w1.weight") {
+                gate = blk + "block_sparse_moe.w1.weight"
+                up = blk + "block_sparse_moe.w3.weight"
+            } else {
+                gate = blk + "feed_forward.w1.weight"
+                up = blk + "feed_forward.w3.weight"
+            }
             let (bigView, _) = try concatQ4([(gate, inter), (up, inter)], k: geometry.hidden)
             guard let v = QWMLPWeight(blocks: bigView.blocks, n: 2 * inter, k: geometry.hidden,
                                     bits: bigView.bits, groupSize: bigView.groupSize,

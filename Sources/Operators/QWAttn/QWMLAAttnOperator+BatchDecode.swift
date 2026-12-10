@@ -494,7 +494,6 @@ extension QWMLAAttnOperator {
             let listRow = blockListScratch.slice(byteOffset: b * listStride * 4, count: listStride, dtype: .i32)
             let countRow = blockCountScratch.slice(byteOffset: b * 4, count: 1, dtype: .i32)
             if !effDense, slot.position + 1 > effTopK + windowTokens {
-                let effSplit = (effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil
                 let packedIdxHeads: UInt32 = (poolShift == 2 && windowTokens == 0)
                     ? UInt32(effIdxHeads)
                     : (UInt32(effIdxHeads & 0xFF) | 0x1000 | (UInt32(poolShift & 0xF) << 8) | (UInt32(windowTokens) << 16))
@@ -503,27 +502,11 @@ extension QWMLAAttnOperator {
                     idxHeads: packedIdxHeads, idxDim: UInt32(effIdxDim),
                     topKPools: UInt32(effTopK), listStride: UInt32(listStride), scoreStride: UInt32(maxBlocks)
                 )
-                qFullRow.bind(enc, index: 0)
-                idxWRow.bind(enc, index: 1)
-                ls.pooledKeys.bind(enc, index: 2)
-                scoreScratch.bind(enc, index: 3)
-                listRow.bind(enc, index: 4)
-                countRow.bind(enc, index: 5)
-                enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
-                if let effSplit {
-                    let midPools = ((slot.position + 1) >> poolShift) - windowTokens
-                    enc.setComputePipelineState(effSplit.score)
-                    enc.dispatchThreadgroups(MTLSize(width: max(1, (midPools + 63) / 64), height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                    enc.memoryBarrier(scope: .buffers)
-                    enc.setComputePipelineState(effSplit.select)
-                } else {
-                    guard let psoIndexerScoreSelect else { return }
-                    enc.setComputePipelineState(psoIndexerScoreSelect)
-                }
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                enc.memoryBarrier(scope: .buffers)
+                encodeBatchSlotIndexerSelect(
+                    enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: ls.pooledKeys,
+                    listRow: listRow, countRow: countRow, pos: slot.position,
+                    effIdxHeads: effIdxHeads, idxP: &idxP
+                )
             }
 
             let qAbsRow = qAbsScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
@@ -617,6 +600,30 @@ extension QWMLAAttnOperator {
             enc.dispatchThreadgroups(MTLSize(width: vHeadDim / 32, height: B, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
+    }
+
+    private func encodeBatchSlotIndexerSelect(
+        _ enc: any MTLComputeCommandEncoder, qFullRow: QWTensorValue, idxWRow: QWTensorValue,
+        pooledKeys: QWTensorValue, listRow: QWTensorValue, countRow: QWTensorValue,
+        pos: Int, effIdxHeads: Int, idxP: inout IndexerParams
+    ) {
+        let tg256 = MTLSize(width: 256, height: 1, depth: 1)
+        qFullRow.bind(enc, index: 0); idxWRow.bind(enc, index: 1)
+        pooledKeys.bind(enc, index: 2); scoreScratch.bind(enc, index: 3)
+        listRow.bind(enc, index: 4); countRow.bind(enc, index: 5)
+        enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
+        if let effSplit = (effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil {
+            let midPools = ((pos + 1) >> poolShift) - windowTokens
+            enc.setComputePipelineState(effSplit.score)
+            enc.dispatchThreadgroups(MTLSize(width: max(1, (midPools + 63) / 64), height: 1, depth: 1), threadsPerThreadgroup: tg256)
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(effSplit.select)
+        } else {
+            guard let psoIndexerScoreSelect else { return }
+            enc.setComputePipelineState(psoIndexerScoreSelect)
+        }
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tg256)
+        enc.memoryBarrier(scope: .buffers)
     }
 
     private func encodeNoPEDecodeBatch(
@@ -734,39 +741,50 @@ extension QWMLAAttnOperator {
                     idxHeads: UInt32(idxHeads), idxDim: UInt32(idxDim),
                     topKPools: UInt32(topKPools), listStride: UInt32(listStride), scoreStride: UInt32(maxBlocks)
                 )
-                qFullRow.bind(enc, index: 0)
-                idxWRow.bind(enc, index: 1)
-                ls.pooledKeys.bind(enc, index: 2)
-                scoreScratch.bind(enc, index: 3)
-                listRow.bind(enc, index: 4)
-                countRow.bind(enc, index: 5)
-                enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
-                if let psoIndexerScoreSelect {
-                    enc.setComputePipelineState(psoIndexerScoreSelect)
-                    enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                    enc.memoryBarrier(scope: .buffers)
-                }
+                encodeBatchSlotIndexerSelect(
+                    enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: ls.pooledKeys,
+                    listRow: listRow, countRow: countRow, pos: slot.position,
+                    effIdxHeads: idxHeads, idxP: &idxP
+                )
             }
             let qAbsRow = qAbsScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
             let uLatRow = uLatScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
+            let kvCode = Self.kvModeCode(slot.kv.k.mode)
             var attnP = SparseAttnParams(
                 T: 1, pos0: UInt32(slot.position), qHeads: UInt32(qHeads), headDim: UInt32(nopeDim),
                 kvLoraRank: UInt32(kvLoraRank), topKPools: UInt32(topKPools), listStride: UInt32(listStride),
-                kvMode: Self.kvModeCode(slot.kv.k.mode)
+                kvMode: kvCode
             )
-            guard let psoSparseAttn else { return }
-            enc.setComputePipelineState(psoSparseAttn)
+            let split = (sparseAttnMMAEnabled && kvCode <= 2 && qHeads % 16 == 0) ? psoSparseAttnSplit : nil
+            guard let attendPSO = split?.attend ?? psoSparseAttn else { return }
+            enc.setComputePipelineState(attendPSO)
             qAbsRow.bind(enc, index: 0)
             slot.kv.k.pool.bindTo(enc, index: 1)
             slot.kv.v.pool.bindTo(enc, index: 2)
             slot.kv.k.table.bind(enc, index: 3)
             slot.kv.v.table.bind(enc, index: 4)
             listRow.bind(enc, index: 5)
-            uLatRow.bind(enc, index: 6)
+            (split != nil ? partOScratch : uLatRow).bind(enc, index: 6)
             enc.setBytes(&attnP, length: MemoryLayout<SparseAttnParams>.stride, index: 7)
-            enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            if let split {
+                partMLScratch.bind(enc, index: 8)
+                let tpg = split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: 1, height: qHeads / 16, depth: attnSplits),
+                    threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1), pipeline: split.attend)
+                var nSplitU = UInt32(attnSplits)
+                enc.memoryBarrier(scope: .buffers)
+                enc.setComputePipelineState(split.combine)
+                partOScratch.bind(enc, index: 0); partMLScratch.bind(enc, index: 1); uLatRow.bind(enc, index: 2)
+                enc.setBytes(&attnP, length: MemoryLayout<SparseAttnParams>.stride, index: 3)
+                enc.setBytes(&nSplitU, length: 4, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                if b + 1 < B { enc.memoryBarrier(scope: .buffers) }
+            } else {
+                enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            }
         }
         enc.memoryBarrier(scope: .buffers)
         encodeProjUV(enc, kvBProj: mlaW.kvBProj, dst: attOut, absP: &absP, rows: B, mTiles: mTiles)

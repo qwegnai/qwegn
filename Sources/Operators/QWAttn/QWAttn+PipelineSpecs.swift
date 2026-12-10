@@ -47,7 +47,7 @@ extension QWMLAAttnOperator {
                 "qwg_mla_indexer_score_select", "qwg_mla_flashindexer_select_heads",
                 "qwg_mla_indexer_score_mma", "qwg_mla_indexer_select",
                 "qwg_emeans_mla_flat_fallback", "qwg_emeans_mla_score_cands", "qwg_emeans_mla_score_coarse",
-                "qwg_emeans_cluster_1024", "qwg_emeans_collect", "qwg_emeans_finalize",
+                "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide", "qwg_emeans_collect", "qwg_emeans_finalize",
             ])
         }
         if isDSA {
@@ -137,7 +137,7 @@ extension QWAttnSinkRel {
 extension QWLSAOperator {
     public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
         [
-            "qwg_emeans_cluster_1024", "qwg_emeans_collect", "qwg_emeans_finalize",
+            "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide", "qwg_emeans_collect", "qwg_emeans_finalize",
             "qwg_emeans_lsa_flat_fallback", "qwg_emeans_lsa_score_cands", "qwg_emeans_lsa_score_coarse",
             "qwg_lsa_index_prep", "qwg_lsa_index_prep_bf16",
             "qwg_lsa_index_prep_bf16_mh", "qwg_lsa_index_prep_mh",
@@ -160,10 +160,10 @@ extension QWAttnDecode {
         var names = [
             "qwg_attn_decode_combine", "qwg_attn_decode_combine_batched",
             "qwg_attn_decode_combine_batched_general", "qwg_attn_decode_combine_general",
-            "qwg_attn_decode\(modeTail)", "qwg_attn_decode_batched\(modeTail)",
+            "qwg_attn_decode\(modeTail)",
             "qwg_attn_decode_general\(modeTail)", "qwg_attn_decode_general_hd128\(modeTail)",
             "qwg_attn_decode_sparse\(modeTail)", "qwg_attn_decode_sparse_batched\(modeTail)",
-            "qwg_attn_prefill", "qwg_attn_prefill_nax", "qwg_attn_prefill_nax_quad", "qwg_attn_prefill_nax_x64",
+            "qwg_attn_prefill_nax_x64",
             "qwg_attn_prefill_paged_general", "qwg_attn_prefill_paged_general_sparse",
         ]
         for m in 2...8 {
@@ -186,6 +186,9 @@ extension QWDecisionTopologyAttn {
         if halCaps.isMetal4TensorCapable {
             names.append("qwg_attn_topology_prefill_nax_d64")
             names.append("qwg_attn_topology_prefill_nax_d128")
+        } else if halCaps.supportsSimdgroupMMA {
+            names.append("qwg_attn_topology_prefill_mma_d64")
+            names.append("qwg_attn_topology_prefill_mma_d128")
         }
         return names.map { QWHalPipelineSpec(name: $0) }
     }

@@ -96,9 +96,7 @@ public struct QWWeightView: Sendable {
     }
 
     public let blocks: QWTensorValue
-    public var nibbles: QWTensorValue { blocks }
     public var scales: QWTensorValue { blocks }
-    public var mins: QWTensorValue { blocks }
     public let n: Int          // output rows
     public let k: Int          // inner dim (must be % groupSize)
     public let containerKind: ContainerKind
@@ -146,15 +144,6 @@ public struct QWWeightView: Sendable {
             kind = .nativeAffine(bits: bits, group: groupSize)
         }
         self.init(blocks: blocks, n: n, k: k, containerKind: kind)
-    }
-
-    public init?(nibbles: QWTensorValue, scales: QWTensorValue? = nil, mins: QWTensorValue? = nil,
-                 n: Int, k: Int,
-                 bits: Int = 4, groupSize: Int = 32, isRotated: Bool,
-                 isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false) {
-        self.init(blocks: nibbles, n: n, k: k,
-                  bits: bits, groupSize: groupSize, isRotated: isRotated,
-                  isIncumbentContainer: isIncumbentContainer, isSHVQ: isSHVQ)
     }
 
     /// A sub-view over other bytes of the same bank inheriting format and basis.

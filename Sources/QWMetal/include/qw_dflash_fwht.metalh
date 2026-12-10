@@ -1,0 +1,15 @@
+// qw_dflash_fwht.metalh — Shared single-simdgroup 32-point normalized WHT helper for DFlash.
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+static inline half dflash_simd_fwht32_always(half val, uint lane_id) {
+    float x = float(val);
+    #pragma unroll
+    for (ushort s = 1; s < 32; s <<= 1) {
+        float partner = simd_shuffle_xor(x, s);
+        x = ((lane_id & s) == 0) ? (x + partner) : (partner - x);
+    }
+    return half(x * 0.17677669529663689f);
+}

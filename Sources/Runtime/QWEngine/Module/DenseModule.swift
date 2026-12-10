@@ -254,7 +254,7 @@ extension DenseModule {
         case "regres": engine.gdnPrefillMode = GDNPrefillMode.regres
         default: break
         }
-        if engine.standardState != nil && cacheConfig.warmByteLimit > 0 {
+        if engine.standardState != nil && (cacheConfig.warmByteLimit > 0 || cacheConfig.ssdByteLimit > 0) {
             try engine.configurePrefixCache(config: cacheConfig)
         }
         return engine

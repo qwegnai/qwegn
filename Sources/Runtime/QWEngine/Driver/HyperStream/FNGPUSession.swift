@@ -32,6 +32,8 @@ public struct FNGPUSessionData {
     public var pleParity: Int = 0
     /// Whether the PLE for the next chunk is already computed.
     public var plePrecomputed: Bool = false
+    /// Number of rows staged in `pleParity` when `plePrecomputed` is true.
+    var plePrecomputedRows: Int = 0
     /// The MTP draft the last prefill chunk produced.
     public var mtpDraft: Int = 0
     /// Chained MTP drafts `[d1, d2, ...]` and the history length they are valid for.
@@ -140,6 +142,12 @@ public struct FNGPUSessionData {
     public var onPrefillProgress: (@Sendable (Int, Int) -> Void)?
     /// Starting prefill position after prefix-cache restoration so progress excludes reused tokens.
     public var prefillProgressBasePos: Int = 0
+    /// One-shot planned intermediate retain offsets anchored to the post-restore prefix position.
+    var plannedRetainPoints: [Int] = []
+    /// Subset of `plannedRetainPoints` that are suffix-only periodic checkpoints (skip LM-head/MTP projection).
+    var plannedPeriodicPoints: Set<Int> = []
+    /// Whether at least one active prefix-cache tier can hold the full prompt descendant for KV slicing.
+    var plannedHasFullDescendant: Bool = false
     /// Online DFlash adaptive window selector (MoE-calibrated priors).
     var dflashPolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: true))
     /// Lossless MoE expert-union cost-aware draft truncation policy.

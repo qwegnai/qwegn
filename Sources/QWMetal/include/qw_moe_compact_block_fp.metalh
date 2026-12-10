@@ -1,0 +1,323 @@
+// qw_moe_compact_block_fp.metalh — 32-row/TG active-bucket compact MXFP4_G32 & BF16 MoE helpers.
+#pragma once
+#include "qw_dequant_fp.metalh"
+
+inline float qwg_moe_cb_dot16(thread const float4 (&w)[4], thread const float4 (&x)[4], float acc) {
+    return qwg_fp_dot4_fma(w[3], x[3], qwg_fp_dot4_fma(w[2], x[2], qwg_fp_dot4_fma(w[1], x[1], qwg_fp_dot4_fma(w[0], x[0], acc))));
+}
+
+template <bool IS_BF16, uint MAX_M>
+inline void qwg_moe_cb_gu_loop(
+    device const char* x, device const uint32_t* gateBaseW, device const uchar* gateBaseSc,
+    device const uint32_t* upBaseW, device const uchar* upBaseSc,
+    size_t rowStrideW, size_t rowStrideSc,
+    int off, uint cnt, uint tok0Direct, uint slot0Direct, bool directSingle, bool sortedOut,
+    size_t elemSz, threadgroup const half2* tgFP4,
+    device const int32_t* sortedTok, device const int32_t* sortedPairIdx,
+    device char* actOut, uint row0, constant QWGemmFPCompactMoEParams& p, uint lane) {
+    const uint nTok = directSingle ? 1u : cnt;
+    const uint groups = p.K >> 5u;
+    const size_t xAlign = (p.inDtype == 2u) ? 15u : 7u;
+    const bool vecBF16 = ((p.K & 3u) == 0u) && ((size_t(x) & xAlign) == 0u)
+        && ((size_t(gateBaseW) & 7u) == 0u) && ((size_t(upBaseW) & 7u) == 0u);
+    for (uint base = 0u; base < nTok; base += MAX_M) {
+        const uint batch = min(MAX_M, nTok - base);
+        uint tokIds[MAX_M], outSlots[MAX_M];
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m >= batch) break;
+            if (directSingle) { tokIds[0] = tok0Direct; outSlots[0] = slot0Direct; }
+            else {
+                const uint sIdx = uint(off) + base + m;
+                tokIds[m] = uint(sortedTok[sIdx]);
+                outSlots[m] = sortedOut ? sIdx : uint(sortedPairIdx[sIdx]);
+            }
+        }
+        float4 gAcc[MAX_M], uAcc[MAX_M];
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) { gAcc[m] = float4(0.0f); uAcc[m] = float4(0.0f); }
+        float4 wv[4];
+        if constexpr (IS_BF16) {
+            const uint kVecEnd = vecBF16 ? (p.K & ~15u) : 0u;
+            for (uint k0 = lane * 16u; k0 < kVecEnd; k0 += 512u) {
+                if constexpr (MAX_M == 1u) {
+                    float4 xv[4];
+                    qwg_fp_load_x16(x + (size_t(tokIds[0]) * p.K + k0) * elemSz, p.inDtype, xv);
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)gateBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        gAcc[0][r] = qwg_moe_cb_dot16(wv, xv, gAcc[0][r]);
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)upBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        uAcc[0][r] = qwg_moe_cb_dot16(wv, xv, uAcc[0][r]);
+                    }
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)gateBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        for (uint m = 0u; m < batch; ++m) {
+                            float4 xv[4];
+                            qwg_fp_load_x16(x + (size_t(tokIds[m]) * p.K + k0) * elemSz, p.inDtype, xv);
+                            gAcc[m][r] = qwg_moe_cb_dot16(wv, xv, gAcc[m][r]);
+                        }
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)upBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        for (uint m = 0u; m < batch; ++m) {
+                            float4 xv[4];
+                            qwg_fp_load_x16(x + (size_t(tokIds[m]) * p.K + k0) * elemSz, p.inDtype, xv);
+                            uAcc[m][r] = qwg_moe_cb_dot16(wv, xv, uAcc[m][r]);
+                        }
+                    }
+                }
+            }
+            for (uint k = kVecEnd + lane; k < p.K; k += 32u) {
+                for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                    const float gv = float(((device const bfloat*)gateBaseW)[size_t(r) * rowStrideW + k]);
+                    const float uv = float(((device const bfloat*)upBaseW)[size_t(r) * rowStrideW + k]);
+                    for (uint m = 0u; m < batch; ++m) {
+                        const float xv = qwg_fp_read(x, size_t(tokIds[m]) * p.K + k, p.inDtype);
+                        gAcc[m][r] = fma(gv, xv, gAcc[m][r]);
+                        uAcc[m][r] = fma(uv, xv, uAcc[m][r]);
+                    }
+                }
+            }
+        } else {
+            for (uint g = lane; g < groups; g += 32u) {
+                if constexpr (MAX_M == 1u) {
+                    float gd[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ud[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint h = 0u; h < 2u; ++h) {
+                        float4 xv[4];
+                        qwg_fp_load_x16(x + (size_t(tokIds[0]) * p.K + g * 32u + h * 16u) * elemSz, p.inDtype, xv);
+                        for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(gateBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            gd[r] = qwg_moe_cb_dot16(wv, xv, gd[r]);
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(upBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            ud[r] = qwg_moe_cb_dot16(wv, xv, ud[r]);
+                        }
+                    }
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        gAcc[0][r] = fma(gd[r], qwg_ue8m0_to_float(gateBaseSc[size_t(r) * rowStrideSc + g]), gAcc[0][r]);
+                        uAcc[0][r] = fma(ud[r], qwg_ue8m0_to_float(upBaseSc[size_t(r) * rowStrideSc + g]), uAcc[0][r]);
+                    }
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        float gd[MAX_M], ud[MAX_M];
+                        for (uint m = 0u; m < MAX_M; ++m) { gd[m] = 0.0f; ud[m] = 0.0f; }
+                        for (uint h = 0u; h < 2u; ++h) {
+                            const size_t kByte = (size_t(g) * 32u + h * 16u) * elemSz;
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(gateBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            for (uint m = 0u; m < batch; ++m) {
+                                float4 xv[4];
+                                qwg_fp_load_x16(x + size_t(tokIds[m]) * p.K * elemSz + kByte, p.inDtype, xv);
+                                gd[m] = qwg_moe_cb_dot16(wv, xv, gd[m]);
+                            }
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(upBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            for (uint m = 0u; m < batch; ++m) {
+                                float4 xv[4];
+                                qwg_fp_load_x16(x + size_t(tokIds[m]) * p.K * elemSz + kByte, p.inDtype, xv);
+                                ud[m] = qwg_moe_cb_dot16(wv, xv, ud[m]);
+                            }
+                        }
+                        const float gsc = qwg_ue8m0_to_float(gateBaseSc[size_t(r) * rowStrideSc + g]);
+                        const float usc = qwg_ue8m0_to_float(upBaseSc[size_t(r) * rowStrideSc + g]);
+                        for (uint m = 0u; m < batch; ++m) {
+                            gAcc[m][r] = fma(gd[m], gsc, gAcc[m][r]);
+                            uAcc[m][r] = fma(ud[m], usc, uAcc[m][r]);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint m = 0u; m < batch; ++m) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const float gv = simd_sum(gAcc[m][r]), uv = simd_sum(uAcc[m][r]);
+                if (lane == 0u && row0 + r < p.N) {
+                    qwg_fp_write(actOut, size_t(outSlots[m]) * p.N + row0 + r,
+                                 qwg_fp_softcap_swiglu(gv, uv, p.gateCap, p.upCap), p.outDtype);
+                }
+            }
+        }
+    }
+}
+
+template <bool IS_BF16, uint MAX_M>
+inline void qwg_moe_cb_dn_loop(
+    device const char* actIn, device const uint32_t* downBaseW, device const uchar* downBaseSc,
+    size_t rowStrideW, size_t rowStrideSc,
+    int off, uint cnt, uint directSlot, bool directSingle, bool sortedOut,
+    size_t elemSz, threadgroup const half2* tgFP4, device const int32_t* sortedPairIdx,
+    device char* slotOut, uint row0, constant QWGemmFPCompactMoEParams& p, uint lane) {
+    const uint nTok = directSingle ? 1u : cnt;
+    const uint groups = p.K >> 5u;
+    const size_t aAlign = (p.inDtype == 2u) ? 15u : 7u;
+    const bool vecBF16 = ((p.K & 3u) == 0u) && ((size_t(actIn) & aAlign) == 0u) && ((size_t(downBaseW) & 7u) == 0u);
+    for (uint base = 0u; base < nTok; base += MAX_M) {
+        const uint batch = min(MAX_M, nTok - base);
+        uint ioSlots[MAX_M];
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m >= batch) break;
+            ioSlots[m] = directSingle ? directSlot : (sortedOut ? (uint(off) + base + m) : uint(sortedPairIdx[uint(off) + base + m]));
+        }
+        float4 acc[MAX_M];
+        #pragma unroll
+        for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
+        float4 wv[4];
+        if constexpr (IS_BF16) {
+            const uint kVecEnd = vecBF16 ? (p.K & ~15u) : 0u;
+            for (uint k0 = lane * 16u; k0 < kVecEnd; k0 += 512u) {
+                if constexpr (MAX_M == 1u) {
+                    float4 xv[4];
+                    qwg_fp_load_x16(actIn + (size_t(ioSlots[0]) * p.K + k0) * elemSz, p.inDtype, xv);
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)downBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        acc[0][r] = qwg_moe_cb_dot16(wv, xv, acc[0][r]);
+                    }
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        qwg_fp_load_x16((device const char*)((device const bfloat*)downBaseW + size_t(r) * rowStrideW + k0), 1u, wv);
+                        for (uint m = 0u; m < batch; ++m) {
+                            float4 xv[4];
+                            qwg_fp_load_x16(actIn + (size_t(ioSlots[m]) * p.K + k0) * elemSz, p.inDtype, xv);
+                            acc[m][r] = qwg_moe_cb_dot16(wv, xv, acc[m][r]);
+                        }
+                    }
+                }
+            }
+            for (uint k = kVecEnd + lane; k < p.K; k += 32u) {
+                for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                    const float dv = float(((device const bfloat*)downBaseW)[size_t(r) * rowStrideW + k]);
+                    for (uint m = 0u; m < batch; ++m) {
+                        acc[m][r] = fma(dv, qwg_fp_read(actIn, size_t(ioSlots[m]) * p.K + k, p.inDtype), acc[m][r]);
+                    }
+                }
+            }
+        } else {
+            for (uint g = lane; g < groups; g += 32u) {
+                if constexpr (MAX_M == 1u) {
+                    float dd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint h = 0u; h < 2u; ++h) {
+                        float4 xv[4];
+                        qwg_fp_load_x16(actIn + (size_t(ioSlots[0]) * p.K + g * 32u + h * 16u) * elemSz, p.inDtype, xv);
+                        for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(downBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            dd[r] = qwg_moe_cb_dot16(wv, xv, dd[r]);
+                        }
+                    }
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        acc[0][r] = fma(dd[r], qwg_ue8m0_to_float(downBaseSc[size_t(r) * rowStrideSc + g]), acc[0][r]);
+                    }
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (uint r = 0u; r < 4u && row0 + r < p.N; ++r) {
+                        float dd[MAX_M];
+                        for (uint m = 0u; m < MAX_M; ++m) dd[m] = 0.0f;
+                        for (uint h = 0u; h < 2u; ++h) {
+                            const size_t kByte = (size_t(g) * 32u + h * 16u) * elemSz;
+                            qwg_nvfp4_unpack16_tg(*(device const uint2*)(downBaseW + size_t(r) * rowStrideW + g * 4u + h * 2u), tgFP4, wv);
+                            for (uint m = 0u; m < batch; ++m) {
+                                float4 xv[4];
+                                qwg_fp_load_x16(actIn + size_t(ioSlots[m]) * p.K * elemSz + kByte, p.inDtype, xv);
+                                dd[m] = qwg_moe_cb_dot16(wv, xv, dd[m]);
+                            }
+                        }
+                        const float dsc = qwg_ue8m0_to_float(downBaseSc[size_t(r) * rowStrideSc + g]);
+                        for (uint m = 0u; m < batch; ++m) acc[m][r] = fma(dd[m], dsc, acc[m][r]);
+                    }
+                }
+            }
+        }
+        for (uint m = 0u; m < batch; ++m) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const float v = simd_sum(acc[m][r]);
+                if (lane == 0u && row0 + r < p.N) qwg_fp_write(slotOut, size_t(ioSlots[m]) * p.N + row0 + r, v, p.outDtype);
+            }
+        }
+    }
+}
+
+template <bool IS_BF16, bool DIRECT_T1>
+inline void qwg_moe_cb_gu_entry(
+    device const char* x, device const uint32_t* gateW, device const uchar* gateSc,
+    device const uint32_t* upW, device const uchar* upSc, device const int32_t* expertOff,
+    device const int32_t* activeExperts, device const uint* activeArgs,
+    device const int32_t* sortedTok, device const int32_t* sortedPairIdx,
+    device char* actOut, constant QWGemmFPCompactMoEParams& p,
+    threadgroup half2* tgFP4, uint2 tg, uint tid, uint simd_id, uint lane) {
+    uint e = 0u; int off = 0, cnt = 1;
+    if constexpr (DIRECT_T1) {
+        if (tg.y >= p.topK) return;
+        const int es = activeExperts[tg.y];
+        if (es < 0 || uint(es) >= p.numExperts) return;
+        e = uint(es);
+    } else {
+        if (tg.y >= activeArgs[0]) return;
+        e = uint(activeExperts[tg.y]);
+        if (e >= p.numExperts) return;
+        off = expertOff[e]; cnt = expertOff[e + 1] - off;
+        if (cnt <= 0) return;
+    }
+    if constexpr (!IS_BF16) { tgFP4[tid] = kQWGFP4Pair_H2[tid]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+    else { (void)tid; }
+    const uint row0 = tg.x * 32u + simd_id * 4u;
+    if (row0 >= p.N) return;
+    const uint groups = p.K >> 5u, eStride = (p.wExpertRows > 0u) ? p.wExpertRows : p.N;
+    const size_t gRow = size_t(e) * eStride + row0, uRow = size_t(e) * eStride + p.upRowBias + row0;
+    const size_t rStrideW = IS_BF16 ? size_t(p.K) : size_t(groups * 4u);
+    const size_t rStrideSc = IS_BF16 ? 0u : size_t(groups);
+    device const uint32_t* gBaseW = IS_BF16 ? (device const uint32_t*)(((device const bfloat*)gateW) + gRow * p.K) : (gateW + gRow * rStrideW);
+    device const uint32_t* uBaseW = IS_BF16 ? (device const uint32_t*)(((device const bfloat*)upW) + uRow * p.K) : (upW + uRow * rStrideW);
+    device const uchar* gBaseSc = IS_BF16 ? nullptr : (gateSc + gRow * rStrideSc);
+    device const uchar* uBaseSc = IS_BF16 ? nullptr : (upSc + uRow * rStrideSc);
+    const size_t elemSz = (p.inDtype == 2u) ? 4u : 2u;
+    if constexpr (DIRECT_T1) {
+        qwg_moe_cb_gu_loop<IS_BF16, 1u>(x, gBaseW, gBaseSc, uBaseW, uBaseSc, rStrideW, rStrideSc, 0, 1, 0u, tg.y, true, false, elemSz, tgFP4, sortedTok, sortedPairIdx, actOut, row0, p, lane);
+    } else if (cnt == 1) {
+        const uint slot = ((p.flags & 2u) != 0u) ? uint(off) : uint(sortedPairIdx[off]);
+        qwg_moe_cb_gu_loop<IS_BF16, 1u>(x, gBaseW, gBaseSc, uBaseW, uBaseSc, rStrideW, rStrideSc, 0, 1, uint(sortedTok[off]), slot, true, false, elemSz, tgFP4, sortedTok, sortedPairIdx, actOut, row0, p, lane);
+    } else {
+        qwg_moe_cb_gu_loop<IS_BF16, 4u>(x, gBaseW, gBaseSc, uBaseW, uBaseSc, rStrideW, rStrideSc, off, uint(cnt), 0u, 0u, false, (p.flags & 2u) != 0u, elemSz, tgFP4, sortedTok, sortedPairIdx, actOut, row0, p, lane);
+    }
+}
+
+template <bool IS_BF16, bool DIRECT_T1>
+inline void qwg_moe_cb_dn_entry(
+    device const char* actIn, device const uint32_t* downW, device const uchar* downSc,
+    device const int32_t* expertOff, device const int32_t* activeExperts,
+    device const uint* activeArgs, device const int32_t* sortedPairIdx, device char* slotOut,
+    constant QWGemmFPCompactMoEParams& p, threadgroup half2* tgFP4,
+    uint2 tg, uint tid, uint simd_id, uint lane) {
+    uint e = 0u; int off = 0, cnt = 1;
+    if constexpr (DIRECT_T1) {
+        if (tg.y >= p.topK) return;
+        const int es = activeExperts[tg.y];
+        if (es < 0 || uint(es) >= p.numExperts) return;
+        e = uint(es);
+    } else {
+        if (tg.y >= activeArgs[0]) return;
+        e = uint(activeExperts[tg.y]);
+        if (e >= p.numExperts) return;
+        off = expertOff[e]; cnt = expertOff[e + 1] - off;
+        if (cnt <= 0) return;
+    }
+    if constexpr (!IS_BF16) { tgFP4[tid] = kQWGFP4Pair_H2[tid]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+    else { (void)tid; }
+    const uint row0 = tg.x * 32u + simd_id * 4u;
+    if (row0 >= p.N) return;
+    const uint groups = p.K >> 5u;
+    const size_t dRow = size_t(e) * p.N + row0;
+    const size_t rStrideW = IS_BF16 ? size_t(p.K) : size_t(groups * 4u);
+    const size_t rStrideSc = IS_BF16 ? 0u : size_t(groups);
+    device const uint32_t* dBaseW = IS_BF16 ? (device const uint32_t*)(((device const bfloat*)downW) + dRow * p.K) : (downW + dRow * rStrideW);
+    device const uchar* dBaseSc = IS_BF16 ? nullptr : (downSc + dRow * rStrideSc);
+    const size_t elemSz = (p.inDtype == 2u) ? 4u : 2u;
+    if constexpr (DIRECT_T1) {
+        qwg_moe_cb_dn_loop<IS_BF16, 1u>(actIn, dBaseW, dBaseSc, rStrideW, rStrideSc, 0, 1, tg.y, true, false, elemSz, tgFP4, sortedPairIdx, slotOut, row0, p, lane);
+    } else if (cnt == 1) {
+        const uint slot = ((p.flags & 2u) != 0u) ? uint(off) : uint(sortedPairIdx[off]);
+        qwg_moe_cb_dn_loop<IS_BF16, 1u>(actIn, dBaseW, dBaseSc, rStrideW, rStrideSc, 0, 1, slot, true, false, elemSz, tgFP4, sortedPairIdx, slotOut, row0, p, lane);
+    } else {
+        qwg_moe_cb_dn_loop<IS_BF16, 4u>(actIn, dBaseW, dBaseSc, rStrideW, rStrideSc, off, uint(cnt), 0u, false, (p.flags & 2u) != 0u, elemSz, tgFP4, sortedPairIdx, slotOut, row0, p, lane);
+    }
+}

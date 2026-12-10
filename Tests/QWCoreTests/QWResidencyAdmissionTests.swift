@@ -202,6 +202,136 @@ final class QWResidencyAdmissionTests: XCTestCase {
         let legacyFootprint = QWResidencyAdmission.hyperStreamOnDiskFootprint(packPath: legacyDir.path, minWeightsBytes: 1024)
         XCTAssertEqual(legacyFootprint.weightsBytes, 4096)
         XCTAssertEqual(legacyFootprint.pleBytes, 3072)
+
+        let streamedFootprint = QWResidencyAdmission.hyperStreamOnDiskFootprint(
+            packPath: flatDir.path, minWeightsBytes: 1024, streamNgrams: true
+        )
+        XCTAssertEqual(streamedFootprint.pleBytes, 64 * MiB)
+    }
+
+    func testClampWarmCacheScalesReservesAcross16To128GiBHosts() {
+        let snap16 = QWDeviceMemorySnapshot(physicalBytes: 16 * GiB, reclaimableBytes: 5 * GiB)
+        let res16 = QWResidencyAdmission.clampWarmCache(
+            requestedWarmBytes: 4 * GiB, requestedSessions: 4,
+            wiredEngineBytes: 9 * GiB, measuredAfterWire: true, snapshot: snap16
+        )
+        XCTAssertEqual(res16.admittedWarmBytes, 3 * GiB)
+        XCTAssertTrue(res16.clamped)
+
+        let snap32 = QWDeviceMemorySnapshot(physicalBytes: 32 * GiB, reclaimableBytes: 7 * GiB)
+        let res32 = QWResidencyAdmission.clampWarmCache(
+            requestedWarmBytes: 4 * GiB, requestedSessions: 4,
+            wiredEngineBytes: 22 * GiB, measuredAfterWire: true, snapshot: snap32
+        )
+        XCTAssertEqual(res32.admittedWarmBytes, 3 * GiB)
+    }
+
+    func testShouldAutoStreamPLETriggersOn64GiBM1MaxAndPreserves128GiBIdle() {
+        let m1Max64 = QWDeviceMemorySnapshot(physicalBytes: 64 * GiB, reclaimableBytes: 46 * GiB, maxWorkingSetBytes: 48 * GiB)
+        XCTAssertTrue(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 3 * GiB,
+            retainedPrefillWithPLE: 2 * GiB, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 4 * GiB,
+            requestedWarmCacheBytes: 6 * GiB, requestedSessions: 4, snapshot: m1Max64
+        ))
+
+        XCTAssertFalse(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 3 * GiB,
+            retainedPrefillWithPLE: 2 * GiB, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 4 * GiB,
+            requestedWarmCacheBytes: 0, requestedSessions: 4, snapshot: m1Max64
+        ))
+
+        let m5Max128 = QWDeviceMemorySnapshot(physicalBytes: 128 * GiB, reclaimableBytes: 108 * GiB, maxWorkingSetBytes: 118 * GiB)
+        XCTAssertFalse(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 4 * GiB, packDiskBytes: 68 * GiB, baseScratchBytes: 2 * GiB,
+            retainedPrefillWithPLE: 0, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 27 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 1 * GiB,
+            requestedWarmCacheBytes: 8 * GiB, requestedSessions: 8, snapshot: m5Max128
+        ))
+    }
+
+    func testPostWireReclaimableFloorScalesAcrossAllHostTiers() {
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 0), 6 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 8 * GiB), 1 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 16 * GiB), 2 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 24 * GiB), 3 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 36 * GiB), 4 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 48 * GiB), 4 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 64 * GiB), 6 * GiB)
+        XCTAssertEqual(QWResidencyAdmission.postWireReclaimableFloorBytes(physicalBytes: 128 * GiB), 6 * GiB)
+    }
+
+    func testClampWarmCacheSmoothRampBetween48And64GiBWired() {
+        // 96 GiB host: reserve ramps smoothly between 48 GiB and 64 GiB wired instead of jumping by 6.4 GiB at 64 GiB.
+        let snap96 = QWDeviceMemorySnapshot(physicalBytes: 96 * GiB, reclaimableBytes: nil)
+        let at63 = QWResidencyAdmission.clampWarmCache(
+            requestedWarmBytes: 32 * GiB, requestedSessions: 4,
+            wiredEngineBytes: 63 * GiB, measuredAfterWire: false, snapshot: snap96
+        )
+        let at64 = QWResidencyAdmission.clampWarmCache(
+            requestedWarmBytes: 32 * GiB, requestedSessions: 4,
+            wiredEngineBytes: 64 * GiB, measuredAfterWire: false, snapshot: snap96
+        )
+        XCTAssertLessThan(abs(at63.admittedWarmBytes - at64.admittedWarmBytes), 2 * GiB)
+    }
+
+    func testShouldAutoStreamPLEEdgeCasesAndCrushFloor() {
+        // When even streaming PLE cannot restore >= minViableWarmCacheBytes, do not auto-stream.
+        let tight32 = QWDeviceMemorySnapshot(physicalBytes: 32 * GiB, reclaimableBytes: 24 * GiB)
+        XCTAssertFalse(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 2 * GiB,
+            retainedPrefillWithPLE: 0, retainedPrefillStreaming: 0,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 2 * GiB,
+            requestedWarmCacheBytes: 4 * GiB, requestedSessions: 4, snapshot: tight32
+        ))
+
+        // Explicit high osReserveGiB can push resident PLE over the warm-clamp cliff while streaming fits.
+        let host64 = QWDeviceMemorySnapshot(physicalBytes: 64 * GiB, reclaimableBytes: 56 * GiB)
+        XCTAssertFalse(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 3 * GiB,
+            retainedPrefillWithPLE: 2 * GiB, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 4 * GiB,
+            requestedWarmCacheBytes: 6 * GiB, requestedSessions: 4, osReserveGiB: 8.0, snapshot: host64
+        ))
+        XCTAssertTrue(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 3 * GiB,
+            retainedPrefillWithPLE: 2 * GiB, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 4 * GiB,
+            requestedWarmCacheBytes: 6 * GiB, requestedSessions: 4, osReserveGiB: 24.0, snapshot: host64
+        ))
+
+        // Severe warm crush (256 MiB out of 6 GiB requested while streaming gives 6 GiB) triggers auto-stream.
+        let crushed64 = QWDeviceMemorySnapshot(physicalBytes: 64 * GiB, reclaimableBytes: 47 * GiB + 256 * MiB)
+        XCTAssertTrue(QWResidencyAdmission.shouldAutoStreamPLE(
+            weightsEstimate: 20 * GiB, packDiskBytes: 21 * GiB, baseScratchBytes: 3 * GiB,
+            retainedPrefillWithPLE: 2 * GiB, retainedPrefillStreaming: 2 * GiB,
+            pleFileBytes: 11 * GiB, ngramRowCacheBytes: 64 * MiB, minKVBytes: 4 * GiB,
+            requestedWarmCacheBytes: 6 * GiB, requestedSessions: 4, snapshot: crushed64
+        ))
+    }
+
+    func testBoundedPeriodicIntervalAndSlotPinnedReconfigureMaxSlots() {
+        XCTAssertEqual(QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: 16_384), 4096)
+        XCTAssertEqual(QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: 97_511), 24_576)
+        XCTAssertEqual(QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: 512), 4096)
+
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 1024, entryLimit: 16, maxSlots: 8)
+        XCTAssertEqual(store.maxSlots, 8)
+        _ = store.store(key: "a", value: 1, charge: 100, tokenCount: 128, slot: 5, rootHash: 42)
+        store.reconfigure(byteLimit: 1024, entryLimit: 16, maxSlots: 2)
+        XCTAssertEqual(store.maxSlots, 2)
+        XCTAssertEqual(store.state.entries, 1)
+
+        // Pinned shared base leaving < incoming charge must NOT evict existing warm entries before failing.
+        let sharedStore = QWSlotPinnedLRUStore<String, Int>(byteLimit: 1000, entryLimit: 8, maxSlots: 2)
+        XCTAssertTrue(sharedStore.store(key: "base", value: 1, charge: 700, tokenCount: 512, isSharedBase: true))
+        XCTAssertTrue(sharedStore.store(key: "warm1", value: 2, charge: 200, tokenCount: 600, slot: 0, rootHash: 9))
+        var evictedCount = 0
+        sharedStore.onEvict = { _, _ in evictedCount += 1 }
+        XCTAssertFalse(sharedStore.store(key: "tooBig", value: 3, charge: 400, tokenCount: 700, slot: 1, rootHash: 11))
+        XCTAssertEqual(evictedCount, 0)
+        XCTAssertTrue(sharedStore.contains("warm1"))
     }
 }
 

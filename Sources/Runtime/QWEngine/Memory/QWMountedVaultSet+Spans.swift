@@ -118,31 +118,44 @@ extension QWMountedVaultSet {
     static func fitWindowToBudget(
         query: String,
         unit: SpanCandidateUnit,
-        maxWindowTokens: Int
+        maxWindowTokens: Int,
+        preloadedFile: (text: String, lines: [String])? = nil
     ) -> (text: String, startLine: Int, endLine: Int, truncated: Bool)? {
         let resolvedText: String
         let baseStartLine: Int
+        var cachedWholeLines: [String]? = nil
         if let text = unit.windowText {
             resolvedText = text
             baseStartLine = max(1, unit.startLine)
         } else {
-            guard let loaded = QWDocumentIngestor.readFormattedText(for: unit.entry, rootURL: unit.pack.rootURL),
-                  !loaded.isEmpty else {
-                return nil
+            let loadedText: String
+            let allLines: [String]?
+            if let preloadedFile {
+                guard !preloadedFile.text.isEmpty else { return nil }
+                loadedText = preloadedFile.text
+                allLines = preloadedFile.lines
+            } else {
+                guard let diskText = QWDocumentIngestor.readFormattedText(for: unit.entry, rootURL: unit.pack.rootURL),
+                      !diskText.isEmpty else {
+                    return nil
+                }
+                loadedText = diskText
+                allLines = nil
             }
             if unit.startLine > 1 || unit.endLine > 0 {
-                let allLines = loaded.components(separatedBy: .newlines)
-                let lo = max(0, min(allLines.count - 1, unit.startLine - 1))
-                let hi = unit.endLine > 0 ? max(lo, min(allLines.count - 1, unit.endLine - 1)) : (allLines.count - 1)
-                resolvedText = allLines[lo...hi].joined(separator: "\n")
+                let splitLines = allLines ?? loadedText.components(separatedBy: .newlines)
+                let lo = max(0, min(splitLines.count - 1, unit.startLine - 1))
+                let hi = unit.endLine > 0 ? max(lo, min(splitLines.count - 1, unit.endLine - 1)) : (splitLines.count - 1)
+                resolvedText = splitLines[lo...hi].joined(separator: "\n")
                 baseStartLine = lo + 1
             } else {
-                resolvedText = loaded
+                resolvedText = loadedText
                 baseStartLine = 1
+                cachedWholeLines = allLines
             }
         }
         let rawEst = max(1, (resolvedText.utf8.count + 3) / 4)
-        let lines = resolvedText.components(separatedBy: .newlines)
+        let lines = cachedWholeLines ?? resolvedText.components(separatedBy: .newlines)
         let totalEndLine = baseStartLine + max(1, lines.count) - 1
         guard rawEst > maxWindowTokens else {
             return (resolvedText, baseStartLine, totalEndLine, false)

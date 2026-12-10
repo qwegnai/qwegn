@@ -371,4 +371,86 @@ final class QWInkling2PrefixCacheStoreTests: XCTestCase {
             [1, 2, 3]
         )
     }
+
+    func testSharedBranchPrefixLengthRespectsSaltMinPrefixAndExcludesExact() {
+        let cache = QWInkling2PrefixCache(warmByteLimit: 16_384, maxEntries: 8, maxSlots: 2)
+        XCTAssertEqual(cache.core.maxSlots, 2)
+        let base200 = Array(1...200)
+        let turnA = base200 + Array(1000..<1060)
+        cache.store(entry: makeEntry(tokens: turnA, salt: "s1", finalNormRow: Data(repeating: 1, count: 8), bytes: 64))
+
+        // Diverging query finds exact 200-token fork boundary on matching salt.
+        let turnB = base200 + Array(2000..<2060)
+        XCTAssertEqual(cache.sharedBranchPrefixLength(for: turnB, salt: "s1"), 200)
+        // Different salt must not cross-leak.
+        XCTAssertNil(cache.sharedBranchPrefixLength(for: turnB, salt: "s2"))
+        // Exact match is excluded (not a fork).
+        XCTAssertNil(cache.sharedBranchPrefixLength(for: turnA, salt: "s1"))
+        // Short common prefix (< 128) is ignored.
+        let shortDiverge = Array(1...80) + Array(3000..<3100)
+        XCTAssertNil(cache.sharedBranchPrefixLength(for: shortDiverge, salt: "s1"))
+    }
+
+    func testWavefrontStrippedEntryNeverDowngradesSoloAndSoloSkipsIncompatibleEntries() {
+        let cache = QWInkling2PrefixCache(warmByteLimit: 4096, maxEntries: 8, maxSlots: 2)
+        let soloP2 = QWInkling2PrefixCache.Entry(
+            key: QWInkling2PrefixCache.Key(salt: nil, tokens: [1, 2]),
+            convData: Data(repeating: 1, count: 16), visitSlices: [],
+            dflashState: Data(repeating: 9, count: 16),
+            lsaIndexerData: Data(repeating: 7, count: 16),
+            finalNormRow: Data(repeating: 3, count: 8), byteCount: 96
+        )
+        cache.store(entry: soloP2)
+
+        // Stripped wavefront snapshot (no LSA/DFlash/finalNormRow) at the exact same key must NOT overwrite solo entry.
+        let strippedP2 = makeEntry(tokens: [1, 2], finalNormRow: nil, bytes: 64)
+        cache.store(entry: strippedP2, isBranchCheckpoint: true)
+        let kept = cache.matchLongestPrefix(tokens: [1, 2], salt: nil, limit: 2, allowExact: true,
+                                            requireLSA: true, requireDFlash: true)
+        XCTAssertEqual(kept?.lsaIndexerData, Data(repeating: 7, count: 16))
+        XCTAssertEqual(kept?.dflashState, Data(repeating: 9, count: 16))
+        XCTAssertEqual(kept?.finalNormRow, Data(repeating: 3, count: 8))
+
+        // Longer stripped wavefront snapshot at [1, 2, 3, 4] is usable by wavefront (requireLSA: false)
+        // while solo (requireLSA: true, requireDFlash: true) cleanly falls back to [1, 2].
+        let strippedP4 = makeEntry(tokens: [1, 2, 3, 4], finalNormRow: Data(repeating: 5, count: 8), bytes: 64)
+        cache.store(entry: strippedP4, isBranchCheckpoint: true)
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5], salt: nil, limit: 5)?.key.tokens,
+            [1, 2, 3, 4]
+        )
+        XCTAssertEqual(
+            cache.matchLongestPrefix(tokens: [1, 2, 3, 4, 5], salt: nil, limit: 5,
+                                     requireLSA: true, requireDFlash: true)?.key.tokens,
+            [1, 2]
+        )
+
+        cache.reconfigure(warmByteLimit: 4096, maxEntries: 8, maxSlots: 1)
+        XCTAssertEqual(cache.core.maxSlots, 1)
+    }
+
+    func testPlanCompanionWaveSlotsPreservesScaledWarmHeadroom() throws {
+        let giB = 1 << 30
+        let plan = try QWCapacityPlan.plan(
+            nativeWindow: 131_072, requested: 32_768, perTokenBytes: 65_536,
+            fixedBytes: 30 * giB, availableBytes: 52 * giB, yarnAllowed: false
+        )
+        let sizing = QWInkling2Runtime.AdmissionSizing(
+            payRowBytes: 256, metaRowBytes: 16, kvRowTotal: 544,
+            slidingVisits: 4, globalVisits: 4, slidingCap: 4096, convBytes: 16 << 20,
+            weightsEst: 28 * giB, fixedScratchEst: 2 * giB, perTokBytes: 65_536,
+            availableBytes: 52 * giB, capacityPlan: plan, alignedCap: 32_768, finalCap: 32_768,
+            totalPlannedBytes: 42 * giB
+        )
+        // With 10 GiB free and 12 GiB requested warm cache, companion wave slots must stay at 1.
+        let tight = QWInkling2Runtime.planCompanionWaveSlots(
+            sizing: sizing, maxConcurrentSessions: 4, requestedWarmCacheBytes: 12 * giB
+        )
+        XCTAssertEqual(tight.targetSlots, 1)
+        // With 2 GiB requested warm cache, companion wave slots fit cleanly within 10 GiB headroom.
+        let roomy = QWInkling2Runtime.planCompanionWaveSlots(
+            sizing: sizing, maxConcurrentSessions: 4, requestedWarmCacheBytes: 2 * giB
+        )
+        XCTAssertGreaterThan(roomy.targetSlots, 1)
+    }
 }

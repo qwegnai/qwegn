@@ -1,4 +1,6 @@
 import CryptoKit
+import os
+import QWEngine
 import XCTest
 @testable import QWServer
 import QWToken
@@ -422,6 +424,47 @@ final class QWServerSchemaTests: XCTestCase {
         XCTAssertTrue(gate.stopIfRunning())
         XCTAssertFalse(gate.stopIfRunning())
         XCTAssertTrue(gate.isStopped())
+    }
+
+    func testResolveReplyModelNameUsesCachedCatalogUntilInvalidated() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg-reply-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tmp) }
+        let settingsURL = tmp.appendingPathComponent("settings.json")
+        var settings = QWServerSettings()
+        settings.modelAliases = ["Qwen3.8-27B": "alias-qwen"]
+        try QWSettingsManager.shared.saveSettings(settings, to: settingsURL)
+
+        let scanCounter = OSAllocatedUnfairLock(initialState: 0)
+        let cfg = QWEngineLifecycleActor.Config(packPath: "/dummy/model.qwp", modelName: "Qwen3.8-27B")
+        let logger = QWServerLogger(level: .none)
+        let actor = QWEngineLifecycleActor(config: cfg, logger: logger)
+        let server = QWHttpServer(
+            actor: actor,
+            host: "127.0.0.1",
+            port: 0,
+            logger: logger,
+            finderRevealRunner: nil,
+            modelCatalogScanner: {
+                scanCounter.withLock { $0 += 1 }
+                return [
+                    QWServerSettings.DiscoveredModel(
+                        name: "Qwen3.8-27B",
+                        packPath: "/dummy/Qwen3.8-27B/model.qwp"
+                    )
+                ]
+            },
+            settingsFileURL: settingsURL
+        )
+
+        XCTAssertEqual(server.resolveReplyModelName(requested: nil, strictNotFound: true), "alias-qwen")
+        XCTAssertEqual(server.resolveReplyModelName(requested: "Qwen3.8-27B", strictNotFound: true), "alias-qwen")
+        XCTAssertEqual(scanCounter.withLock { $0 }, 1)
+
+        server.invalidateReplyModelCache()
+        XCTAssertEqual(server.resolveReplyModelName(requested: "Qwen3.8-27B", strictNotFound: true), "alias-qwen")
+        XCTAssertEqual(scanCounter.withLock { $0 }, 2)
     }
 
     private static func makeSyntheticTokenizer() throws -> QWTokenizer {

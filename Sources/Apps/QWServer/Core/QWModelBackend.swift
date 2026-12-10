@@ -82,6 +82,8 @@ public struct QWModelCompletionMetrics: Sendable {
     public let cacheActive: Bool
     public let warmCacheBytes: Int?
     public let ssdCacheBytes: Int?
+    public let warmLimitBytes: Int?
+    public let ssdLimitBytes: Int?
     public let speculativeSummary: String?
     /// The GPU milliseconds each stage spent, when the engine measured
     /// them. Absent for a stage nobody timed.
@@ -99,6 +101,8 @@ public struct QWModelCompletionMetrics: Sendable {
         cacheActive: Bool = false,
         warmCacheBytes: Int? = nil,
         ssdCacheBytes: Int? = nil,
+        warmLimitBytes: Int? = nil,
+        ssdLimitBytes: Int? = nil,
         speculativeSummary: String? = nil,
         stageGPU: [String: Double] = [:],
         tokenLogprobs: [QWTokenLogprob] = []
@@ -113,6 +117,8 @@ public struct QWModelCompletionMetrics: Sendable {
         self.cacheActive = cacheActive
         self.warmCacheBytes = warmCacheBytes
         self.ssdCacheBytes = ssdCacheBytes
+        self.warmLimitBytes = warmLimitBytes
+        self.ssdLimitBytes = ssdLimitBytes
         self.speculativeSummary = speculativeSummary
         self.stageGPU = stageGPU
         self.tokenLogprobs = tokenLogprobs
@@ -380,10 +386,13 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             moduleType: moduleType
         )
 
-        QWCacheReporting.reportCacheConfiguration(engine: engine, config: config, logger: logger)
         let visionBackend = (engine.capabilities.contains(.vision) && descriptor.visDepth > 0)
             ? try Self.loadVisionIfPresent(packPath: config.packPath, loadVision: config.loadVision, logger: logger)
             : nil
+        if visionBackend?.isLoaded == true, config.cacheConfig.warmByteLimit > 0 {
+            try? engine.configurePrefixCache(config.cacheConfig)
+        }
+        QWCacheReporting.reportCacheConfiguration(engine: engine, config: config, logger: logger)
         let halCaps = QWDeviceCaps.current
         let reportedDrafts = engine.capabilities.contains(.speculative) ? speculation.reportedDrafts : 0
         let backendName = speculation.reportedBackend
@@ -460,6 +469,7 @@ public struct QWUnifiedModelBackend: QWModelBackend {
         var speculation = resolvedSpeculation ?? config.speculativeParameters
         if request.exactSpeculation {
             speculation.mtpRelaxedMargin = 0
+            speculation.mtpBackend = "standard"
         }
         let engineRequest = QWGenerationRequest(
             prompt: request.promptTokens,
@@ -492,6 +502,8 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             cacheActive: cacheActive || (result.cache?.hit == true),
             warmCacheBytes: cache.warmBytes,
             ssdCacheBytes: cache.ssdBytes,
+            warmLimitBytes: cache.isConfigured ? (cache.warmLimitBytes ?? 0) : 0,
+            ssdLimitBytes: cache.isConfigured ? (cache.ssdLimitBytes ?? 0) : 0,
             speculativeSummary: result.speculativeSummary,
             stageGPU: stageGPU,
             tokenLogprobs: result.tokenLogprobs
@@ -538,63 +550,104 @@ public struct QWUnifiedModelBackend: QWModelBackend {
 }
 
 /// The cache configuration the server reports, whichever family serves it.
-private enum QWCacheReporting {
+enum QWCacheReporting {
+    static func configurationSummary(
+        state: QWPrefixCacheState,
+        pleResidencyNote: String?,
+        config: QWEngineLifecycleActor.Config
+    ) -> (level: QWLogLevel, message: String) {
+        let effectiveWarmLimit = state.isConfigured ? (state.warmLimitBytes ?? 0) : 0
+        let effectiveSSDLimit = state.isConfigured ? (state.ssdLimitBytes ?? 0) : 0
+        if effectiveWarmLimit > 0 {
+            return (.info, String(
+                format: "Prefix cache initialized (kvMode=%@): warmLimit=%.2f GB (requested=%.2f GB), ssdLimit=%.2f GB, entryLimit=%d, maxConcurrentSessions=%d",
+                String(describing: config.kvMode),
+                Double(effectiveWarmLimit) / 1_073_741_824.0,
+                Double(config.cacheConfig.warmByteLimit) / 1_073_741_824.0,
+                Double(effectiveSSDLimit) / 1_073_741_824.0,
+                config.cacheConfig.entryLimit,
+                config.maxConcurrentSessions))
+        }
+        if effectiveSSDLimit > 0 {
+            if config.cacheConfig.warmByteLimit > 0 {
+                return (.warn, String(
+                    format: "Prefix cache warm RAM clamped to 0.00 GB (requested=%.2f GB) to preserve unified-memory headroom; Cold SSD tier active (ssdLimit=%.2f GB).",
+                    Double(config.cacheConfig.warmByteLimit) / 1_073_741_824.0,
+                    Double(effectiveSSDLimit) / 1_073_741_824.0))
+            }
+            return (.info, String(
+                format: "Prefix cache initialized in Cold SSD-only mode (warmLimit=0.00 GB, ssdLimit=%.2f GB).",
+                Double(effectiveSSDLimit) / 1_073_741_824.0))
+        }
+        if config.cacheConfig.warmByteLimit > 0 {
+            let pleNote = pleResidencyNote ?? ""
+            let hasResidentPLE = pleNote.contains("GPU") || pleNote.contains("mmap")
+            let supportsSSD = state.ssdLimitBytes != nil
+            let hint: String
+            switch (hasResidentPLE, supportsSSD) {
+            case (true, true):
+                hint = " Pass --stream-ngrams or --ssd-cache-limit <GB> to keep prefix caching active."
+            case (true, false):
+                hint = " Pass --stream-ngrams to keep prefix caching active."
+            case (false, true):
+                hint = " Pass --ssd-cache-limit <GB> to keep prefix caching active."
+            case (false, false):
+                hint = " Lower --context-tokens or free host memory to keep warm prefix caching active."
+            }
+            return (.warn, String(
+                format: "Prefix cache DISABLED: warm RAM clamped to 0.00 GB (requested=%.2f GB, ssdLimit=0.00 GB) to preserve unified-memory headroom.%@",
+                Double(config.cacheConfig.warmByteLimit) / 1_073_741_824.0,
+                hint))
+        }
+        if config.cacheConfig.warmByteLimit == 0 && config.cacheConfig.ssdByteLimit > 0 && state.ssdLimitBytes == nil {
+            return (.info, "Prefix cache is disabled (warmByteLimit=0; Cold SSD unsupported by this runtime).")
+        }
+        return (.info, "Prefix cache is disabled (warmByteLimit=0, ssdByteLimit=0).")
+    }
+
+    static func formatEvent(_ event: QWPrefixCacheEvent) -> (level: QWLogLevel, message: String) {
+        switch event {
+        case .hit(let tier, let matched, let total):
+            let pct = total > 0 ? (Double(matched) / Double(total)) * 100.0 : 0.0
+            return (.info, String(
+                format: "[PrefixCache] HIT (%@): %d/%d tokens matched (%.1f%%) | Suffix to prefill: %d tokens",
+                tier.isEmpty ? "unknown tier" : tier, matched, total, pct, total - matched))
+        case .miss(let total):
+            return (.info, String(
+                format: "[PrefixCache] MISS: 0/%d tokens matched | Prefilling full prompt (%d tokens)",
+                total, total))
+        case .retained(let tokens, let chargedBytes, let storeTotalBytes, let limitBytes, let tier):
+            let tierLabel = tier == .coldSSD ? "cold SSD" : "warm RAM"
+            return (.info, String(
+                format: "[PrefixCache] RETAINED: %d tokens in %@ (entry: %.1f MB | store: %.1f / %.0f MB)",
+                tokens, tierLabel, Double(chargedBytes) / 1_048_576.0,
+                Double(storeTotalBytes) / 1_048_576.0, Double(limitBytes) / 1_048_576.0))
+        case .skippedOversize(let tokens, let charge, let limitBytes, let tier):
+            let tierLabel = tier == .coldSSD ? "cold SSD" : "warm RAM"
+            return (.warn, String(
+                format: "[PrefixCache] RETENTION SKIPPED: %d tokens (%.1f MB) exceeds %@ limit (%.0f MB)",
+                tokens, Double(charge) / 1_048_576.0, tierLabel, Double(limitBytes) / 1_048_576.0))
+        case .evicted(let tokens, let freedBytes):
+            return (.info, String(
+                format: "[PrefixCache] EVICTED: %d tokens to make room for newer prefixes (freed %.1f MB)",
+                tokens, Double(freedBytes) / 1_048_576.0))
+        case .ioFailure(let operation, let message):
+            return (.warn, "[PrefixCache] SSD \(operation.rawValue) failed: \(message)")
+        }
+    }
+
     static func reportCacheConfiguration(
         engine: any QWInferenceEngine,
         config: QWEngineLifecycleActor.Config,
         logger: QWServerLogger
     ) {
-        let state = engine.prefixCache
-        let effectiveWarmLimit = state.isConfigured
-            ? (state.warmLimitBytes ?? config.cacheConfig.warmByteLimit)
-            : 0
-        if effectiveWarmLimit > 0 {
-            // The module configured the cache when it built the engine;
-            // the server reports what that configuration was.
-            logger.log(.info, String(
-                format: "Prefix cache initialized (kvMode=%@): warmLimit=%.2f GB (requested=%.2f GB), ssdLimit=%.2f GB, entryLimit=%d, maxConcurrentSessions=%d",
-                String(describing: config.kvMode),
-                Double(effectiveWarmLimit) / 1_073_741_824.0,
-                Double(config.cacheConfig.warmByteLimit) / 1_073_741_824.0,
-                Double(config.cacheConfig.ssdByteLimit) / 1_073_741_824.0,
-                config.cacheConfig.entryLimit,
-                config.maxConcurrentSessions))
-        } else if config.cacheConfig.warmByteLimit > 0 {
-            logger.log(.warn, String(
-                format: "Prefix cache warm RAM clamped to 0.00 GB (requested=%.2f GB, ssdLimit=%.2f GB) to preserve unified-memory headroom.",
-                Double(config.cacheConfig.warmByteLimit) / 1_073_741_824.0,
-                Double(state.isConfigured ? config.cacheConfig.ssdByteLimit : 0) / 1_073_741_824.0))
-        } else {
-            logger.log(.info, "Prefix cache is disabled (warmByteLimit is 0).")
-        }
-
+        let summary = configurationSummary(
+            state: engine.prefixCache, pleResidencyNote: engine.report.pleResidencyNote, config: config
+        )
+        logger.log(summary.level, summary.message)
         engine.onCacheEvent = { [logger] event in
-            switch event {
-            case .hit(let tier, let matched, let total):
-                let pct = total > 0 ? (Double(matched) / Double(total)) * 100.0 : 0.0
-                logger.log(.info, String(
-                    format: "[PrefixCache] HIT (%@): %d/%d tokens matched (%.1f%%) | Suffix to prefill: %d tokens",
-                    tier.isEmpty ? "unknown tier" : tier, matched, total, pct, total - matched))
-            case .miss(let total):
-                logger.log(.info, String(
-                    format: "[PrefixCache] MISS: 0/%d tokens matched | Prefilling full prompt (%d tokens)",
-                    total, total))
-            case .retained(let tokens, let chargedBytes, let totalWarmBytes, let warmLimitBytes):
-                logger.log(.info, String(
-                    format: "[PrefixCache] RETAINED: %d tokens in warm RAM (entry: %.1f MB | store: %.1f / %.0f MB)",
-                    tokens, Double(chargedBytes) / 1_048_576.0,
-                    Double(totalWarmBytes) / 1_048_576.0, Double(warmLimitBytes) / 1_048_576.0))
-            case .skippedOversize(let tokens, let charge, let warmLimitBytes):
-                logger.log(.warn, String(
-                    format: "[PrefixCache] RETENTION SKIPPED: %d tokens (%.1f MB) exceeds warm RAM limit (%.0f MB)",
-                    tokens, Double(charge) / 1_048_576.0, Double(warmLimitBytes) / 1_048_576.0))
-            case .evicted(let tokens, let freedBytes):
-                logger.log(.info, String(
-                    format: "[PrefixCache] EVICTED: %d tokens to make room for newer prefixes (freed %.1f MB)",
-                    tokens, Double(freedBytes) / 1_048_576.0))
-            case .ioFailure(let operation, let message):
-                logger.log(.warn, "[PrefixCache] SSD \(operation.rawValue) failed: \(message)")
-            }
+            let formatted = formatEvent(event)
+            logger.log(formatted.level, formatted.message)
         }
     }
 }

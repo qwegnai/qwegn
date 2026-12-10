@@ -152,7 +152,7 @@ final class QWSmallPrefillTests: XCTestCase {
                         for g in 0..<(k / group) {
                             let codes = (0..<group).map { UInt32(($0 * 7 + row * 5 + g * 3) % 16) }
                             if isIncumbent {
-                                data.append(QWAQProducer.hq4G32Block(codes: codes, scale: 1.0 / 16))
+                                data.append(HQ4BlockTestHelper.hq4G32Block(codes: codes, scale: 1.0 / 16))
                             } else {
                                 data.append(try QWAQBlock.pack(bits: 4, group: group, values: codes, scale: 1.0 / 16, bias: -0.5))
                             }
@@ -212,7 +212,7 @@ final class QWSmallPrefillTests: XCTestCase {
             for row in 0..<n {
                 for g in 0..<(k / 32) {
                     let codes = (0..<32).map { UInt32(($0 * 7 + row * 5 + g * 3) % 16) }
-                    data.append(QWAQProducer.hq4G32Block(codes: codes, scale: 1.0 / 16))
+                    data.append(HQ4BlockTestHelper.hq4G32Block(codes: codes, scale: 1.0 / 16))
                 }
             }
             let arena = try QWArena(hal: hal, weights: data.count + 4096, activations: 8 << 20, kv: 0, gdnStates: 0)

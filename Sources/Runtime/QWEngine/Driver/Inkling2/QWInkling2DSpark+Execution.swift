@@ -150,32 +150,6 @@ extension QWInkling2DSpark {
                             threadsPerThreadgroup: MTLSize(width: min(256, total), height: 1, depth: 1))
     }
 
-    func encodeSConvVerifyCommit(
-        _ enc: any MTLComputeCommandEncoder,
-        session: QWInkling2Session,
-        kept: Int
-    ) {
-        guard kept > 0, let vInBuf = session.convVerifyInputsBuf else { return }
-        let d = session.descriptor
-        let H = d.hidden
-        let kvDim = d.kvHeads * d.headDim
-        let numVisits = session.executionPlan.count
-        var p = SConvVerifyCommitP(
-            numVisits: UInt32(numVisits), kvDim: UInt32(kvDim), H: UInt32(H), kept: UInt32(kept),
-            stateKvStride: UInt32(session.convStateKvStrideElems),
-            stateHStride: UInt32(session.convStateHStrideElems),
-            verifyKvStride: UInt32(session.convVerifyKvStrideElems),
-            verifyHStride: UInt32(session.convVerifyHStrideElems)
-        )
-        let totalCh = 2 * kvDim + 2 * H
-        enc.setComputePipelineState(pSConvVerifyCommit)
-        enc.setBuffer(session.convStatesSlab, offset: 0, index: 0)
-        enc.setBuffer(vInBuf, offset: 0, index: 1)
-        enc.setBytes(&p, length: MemoryLayout<SConvVerifyCommitP>.stride, index: 2)
-        enc.dispatchThreads(MTLSize(width: totalCh, height: numVisits, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: min(256, totalCh), height: 1, depth: 1))
-    }
-
     func encodeIngestContextTaps(
         count: Int,
         posOffset: Int,
@@ -659,7 +633,7 @@ extension QWInkling2DSpark {
         }
         var encOpt: (any MTLComputeCommandEncoder)? = nil
         let commitEnc = try beginStage(.sconv, on: cb, encoder: &encOpt, profiler: profiler)
-        encodeSConvVerifyCommit(commitEnc, session: session, kept: kept)
+        try session.encodeCommitVerifyConv(commitEnc, hal: hal, pso: pSConvVerifyCommit, kept: kept)
         if ingestTaps {
             try encodeIngestContextTaps(
                 count: kept, posOffset: oldPos, rowStride: rowStride,

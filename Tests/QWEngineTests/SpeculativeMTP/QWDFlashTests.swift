@@ -511,7 +511,7 @@ final class QWDFlashTests: XCTestCase {
         try data.write(to: qwpURL)
 
         let pack = try QWQuant.Pack(url: tmpDir, descriptor: .qwen38_27b, skipIdentityCheck: true)
-        let cap = QWDFlashDrafter.computeWeightCapacity(pack: pack, isDSpine: true)
+        let cap = QWDFlashDrafter.computeWeightCapacity(pack: pack)
         let rawCodebookBytes = 4096 * 1024 * 2
         let shvq15Bytes = 128 * (256 / 64) * 14
         XCTAssertGreaterThanOrEqual(cap, rawCodebookBytes + shvq15Bytes + 64 * 1024 * 1024)

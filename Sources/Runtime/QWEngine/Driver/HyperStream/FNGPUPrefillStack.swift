@@ -156,11 +156,17 @@ public final class FNGPUPrefillStack {
                               nextChunkCount: nextChunkCount)
     }
 
+    public static func resolvePLEBuffer(
+        pleEmbed: QWTensorValue?, pleEmbedAlt: QWTensorValue?, parity: Int
+    ) -> QWTensorValue? {
+        parity == 0 ? pleEmbed : (pleEmbedAlt ?? pleEmbed)
+    }
+
     /// Stages all 12 PLE n-gram embeddings for `startPos..<(startPos + count)` in a single flattened parallel dispatch.
     private func pleStageTargets(parity: Int) -> [(ple: FNNgramEmbedding, addr: Int)] {
         slots.compactMap { slot in
             guard let e = slot.ple,
-                  let buf = (parity == 0 ? slot.pleEmbed : slot.pleEmbedAlt) else {
+                  let buf = Self.resolvePLEBuffer(pleEmbed: slot.pleEmbed, pleEmbedAlt: slot.pleEmbedAlt, parity: parity) else {
                 return nil
             }
             let ptr = arena.cpuPointer(of: buf).assumingMemoryBound(to: Float.self)
@@ -289,7 +295,7 @@ public final class FNGPUPrefillStack {
                     ? (slots[i - 1].scratch.h2, slots[i - 1].scratch.moeOut, slots[i - 1].scratch.injB)
                     : nil
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil || fusePLEInj) : true
-                let pleBuf = (pleParity == 0) ? slot.pleEmbed : slot.pleEmbedAlt
+                let pleBuf = Self.resolvePLEBuffer(pleEmbed: slot.pleEmbed, pleEmbedAlt: slot.pleEmbedAlt, parity: pleParity)
                 try FNGPULayerPasses.layerPrefill(&enc, cb: cb, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
                                                   attnState: slot.attn, pos: startPos, pleEmbed: pleBuf,
                                                   inInject: inInj, deferOutInject: deferOut)

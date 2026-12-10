@@ -127,7 +127,7 @@ final class QWNormGeometryTests: XCTestCase {
     /// Runs a norm variant and returns the output and the updated
     /// residual, both as f32 values read back from the GPU.
     func runNorm(_ variant: QWNormVariant, _ c: Case, geometry: QWModelGeometry)
-        throws -> (y: [Float], residual: [Float], scales: [Float]) {
+        throws -> (y: [Float], residual: [Float]) {
         let arena = try QWArena(hal: Self.hal, weights: 0,
                                 activations: c.rows * c.hidden * 2 * 4 + c.hidden * 2 + 1024,
                                 kv: 0, gdnStates: 0)
@@ -136,7 +136,6 @@ final class QWNormGeometryTests: XCTestCase {
         let g = try a.allocate(QWTensorShape([c.hidden], .f16))
         let y = try a.allocate(QWTensorShape([c.rows * c.hidden], .f16))
         let res = try a.allocate(QWTensorShape([c.rows * c.hidden], .f16))
-        let scales = try a.allocate(QWTensorShape([c.rows], .f32))
         func pack(_ v: [Float]) -> Data {
             var bits = [UInt16](repeating: 0, count: v.count)
             for i in 0..<v.count { bits[i] = QWQuant.f32tof16Bits(v[i]) }
@@ -150,7 +149,7 @@ final class QWNormGeometryTests: XCTestCase {
         do {
             try QWNorm.encode(enc, hal: Self.hal, variant: variant,
                               x: x, gamma: g, out: y, residual: res,
-                              rowScalesOut: scales, geometry: geometry)
+                              geometry: geometry)
         } catch {
             enc.endEncoding()
             throw error
@@ -162,8 +161,7 @@ final class QWNormGeometryTests: XCTestCase {
             let p = arena.cpuPointer(of: t).assumingMemoryBound(to: UInt16.self)
             return (0..<(c.rows * c.hidden)).map { Self.f16(p[$0]) }
         }
-        let sp = arena.cpuPointer(of: scales).assumingMemoryBound(to: Float.self)
-        return (read(y), read(res), (0..<c.rows).map { sp[$0] })
+        return (read(y), read(res))
     }
 
     /// The fused residual norm must WRITE at a hidden the 27B does not
@@ -187,47 +185,6 @@ final class QWNormGeometryTests: XCTestCase {
             let p = Self.parityViolations(got.y, ref.y)
             XCTAssertEqual(p.violations, 0,
                 "hidden \(hidden): \(p.violations) norm outputs beyond tol (worst \(p.worstAbs), ratio \(p.worstRatio))")
-        }
-    }
-
-    /// The prologue-scale sibling carries the same general path, so it
-    /// must serve a non-27B hidden too: the residual is updated, the row
-    /// scale is written, and the output is the rotation WITHOUT the rstd.
-    func testThePrologueScaleResidualNormServesANon27BHidden() throws {
-        for hidden in [1024, 4096] {
-            let geometry = try Self.standard(hidden: hidden)
-            let c = Self.makeCase(rows: 2, hidden: hidden)
-            let got = try runNorm(.rmsnormResidualPrologueScale, c, geometry: geometry)
-            let ref = Self.reference(c, eps: geometry.rmsEps)
-
-            var worstRes = 0.0
-            for i in 0..<c.rows * hidden {
-                worstRes = max(worstRes, abs(Double(got.residual[i]) - Double(ref.residual[i])))
-            }
-            XCTAssertEqual(worstRes, 0, "hidden \(hidden): the residual update must be the bit-exact f16 add")
-
-            // The scale is the row's rstd: the normed row's L2 norm.
-            for row in 0..<c.rows {
-                let base = row * hidden
-                var sumSq: Float = 0
-                for j in 0..<hidden { sumSq += ref.residual[base + j] * ref.residual[base + j] }
-                let rstd = 1.0 / (sumSq / Float(hidden) + geometry.rmsEps).squareRoot()
-                XCTAssertEqual(Double(got.scales[row]), Double(rstd), accuracy: 1e-6,
-                    "hidden \(hidden): the row scale must be the row's rstd")
-            }
-
-            // The output is the rotation of the unscaled normed row.
-            var unscaled = [Float](repeating: 0, count: c.rows * hidden)
-            for row in 0..<c.rows {
-                let base = row * hidden
-                var f = [Float](repeating: 0, count: hidden)
-                for j in 0..<hidden { f[j] = ref.residual[base + j] * (c.gamma[j] + 1.0) }
-                Self.fwht32(&f)
-                for j in 0..<hidden { unscaled[base + j] = f[j] }
-            }
-            let p = Self.parityViolations(got.y, unscaled)
-            XCTAssertEqual(p.violations, 0,
-                "hidden \(hidden): \(p.violations) prologue-scale outputs beyond tol (worst \(p.worstAbs))")
         }
     }
 

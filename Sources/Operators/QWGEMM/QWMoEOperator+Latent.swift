@@ -494,7 +494,7 @@ extension QWMoEOperator {
             swigluClamp: w.routedSwigluClamp,
             supportsGroupedNaxPrefill: supportsGroupedNaxPrefill,
             concurrentBarriers: concurrentBarriers, rotateEncoder: rotateEncoder,
-            minNaxRows: 1)
+            minNaxRows: 9)
         barrier()
         try QWGemm.encodeLatentNormH32F32(enc, hal: hal, x: ls.bufA32, gamma: latent.normGamma,
                                           out32: ls.bufB32, out16: nil,

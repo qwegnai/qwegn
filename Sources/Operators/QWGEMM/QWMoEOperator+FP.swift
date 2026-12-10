@@ -6,13 +6,6 @@ import QWCore
 import QWHAL
 
 extension QWMoEOperator {
-    static func isBlockFPBank(_ bank: QWMoEExpertBank) -> Bool {
-        switch bank {
-        case .mxfp4, .bf16: return true
-        case .weightView, .nvfp4, .mxfp8: return false
-        }
-    }
-
     static func encodeResidentWithFPBanks(
         _ enc: inout any MTLComputeCommandEncoder,
         hal: QWHal, weights w: Weights, scratch s: Scratch, input: Input,
@@ -93,7 +86,7 @@ extension QWMoEOperator {
         let write16Only = skipOut32 && out16 != nil
         let targetOut = write16Only ? (out16 ?? out32) : out32
         let targetDtype: QWFPElemDtype = write16Only ? .f16 : .f32
-        let minRows = (isBlockFPBank(fpGateUp) || isBlockFPBank(fpDown)) ? 1 : 9
+        let minRows = 9
         try QWGemm.encodeMoEBankRoutedCombine(
             &enc, hal: hal, x: xFP, xDtype: .bf16, interDtype: .bf16,
             gateUp: fpGateUp, up: fpUp, down: fpDown, idx: s.idx, wts: s.wts,

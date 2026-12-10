@@ -149,15 +149,6 @@ var targets: [Target] = [
                       dependencies: ["QWCore", "QWHAL", "QWQuant"],
                       path: targetPaths["QWBenchKernels"],
                       swiftSettings: swiftWarningsAsErrors),
-    // P0-4 golden capture/checker (p1_p3_plan.md): fixed 32+64-token greedy
-    // run → Tests/QWEngineTests/Fixtures/golden_pre_p3.bin; every P3/P1
-    // step must reproduce it byte-exact.
-    .executableTarget(name: "golden_pre_p3", dependencies: ["QWCore", "QWEngine", "QWToken", "QWQuant"],
-                      path: "Scripts/golden", swiftSettings: swiftWarningsAsErrors),
-    // M1 gate harness (spec-21 "Gate"; spec 40 §4 T6): the operator engine
-    // soak and the CPU-only reference soak. One schema, one producer.
-    .executableTarget(name: "m1", dependencies: ["QWCore", "QWEngine", "QWToken", "QWQuant", "QWCli"],
-                      path: "Scripts/m1", swiftSettings: swiftWarningsAsErrors),
     .target(name: "QWMetalCounterSupport", path: targetPaths["QWMetalCounterSupport"],
             publicHeadersPath: "include"),
 ]
@@ -193,7 +184,6 @@ for (mod, test) in components {
     // attributable in a process that does nothing else.
     if mod == "QWCli" {
         deps.append(.byName(name: "qwg"))
-        deps.append(.byName(name: "m1"))
         deps.append(.byName(name: "QWEngine"))
         deps.append(.byName(name: "QWDecision"))
         deps.append(.byName(name: "QWServer"))

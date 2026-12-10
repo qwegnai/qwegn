@@ -8,6 +8,7 @@ struct QWEnginePrefixState: Sendable {
     let roundRecord: QWRoundRecord
     let recData: Data
     let ringData: Data
+    let shortConvRingData: Data?
     let trunkHiddenData: Data?
     let trunkHiddenValid: Bool
     let stochastic: QWStochasticState?
@@ -20,6 +21,7 @@ struct QWEnginePrefixState: Sendable {
     let mlaIndexerData: Data?
 
     init(position: Int, generated: Int, roundRecord: QWRoundRecord, recData: Data, ringData: Data,
+         shortConvRingData: Data? = nil,
          trunkHiddenData: Data?, trunkHiddenValid: Bool, stochastic: QWStochasticState? = nil,
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
@@ -29,6 +31,7 @@ struct QWEnginePrefixState: Sendable {
         self.roundRecord = roundRecord
         self.recData = recData
         self.ringData = ringData
+        self.shortConvRingData = shortConvRingData
         self.trunkHiddenData = trunkHiddenData
         self.trunkHiddenValid = trunkHiddenValid
         self.stochastic = stochastic
@@ -46,6 +49,7 @@ struct QWEnginePrefixState: Sendable {
         roundRecord = snapshot.roundRecord
         recData = snapshot.recData
         ringData = snapshot.ringData
+        shortConvRingData = snapshot.shortConvRingData
         trunkHiddenData = snapshot.trunkHiddenData
         trunkHiddenValid = snapshot.trunkHiddenValid
         stochastic = snapshot.stochastic
@@ -58,7 +62,7 @@ struct QWEnginePrefixState: Sendable {
     }
 
     var memoryBytes: Int {
-        recData.count + ringData.count + (trunkHiddenData?.count ?? 0) + (mlaIndexerData?.count ?? 0) +
+        recData.count + ringData.count + (shortConvRingData?.count ?? 0) + (trunkHiddenData?.count ?? 0) + (mlaIndexerData?.count ?? 0) +
             (dflashKData?.count ?? 0) + (dflashVData?.count ?? 0) + (dsparkRingData?.count ?? 0)
     }
 
@@ -66,6 +70,7 @@ struct QWEnginePrefixState: Sendable {
         guard session.position == 0, session.generated == 0, session.stochastic == nil,
               position >= 0, generated >= 0,
               recData.count == session.recSlab.bytes, ringData.count == session.ringSlab.bytes,
+              shortConvRingData?.count == session.shortConvRingSlab?.bytes,
               trunkHiddenData?.count == session.trunkHidden?.bytes,
               !trunkHiddenValid || trunkHiddenData != nil,
               !requiresRoundMetadata || (roundRecord.consumedCount == position &&
@@ -101,6 +106,16 @@ struct QWEnginePrefixState: Sendable {
                 ringData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                     if let base = raw.baseAddress {
                         ringDst.copyMemory(from: base, byteCount: raw.count)
+                    }
+                }
+            }
+        }
+        if let scSlab = session.shortConvRingSlab, let scData = shortConvRingData, !scData.isEmpty {
+            let scDst = scSlab.region.pointer.advanced(by: scSlab.offset)
+            withExtendedLifetime(scSlab.region.buffer) {
+                scData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    if let base = raw.baseAddress {
+                        scDst.copyMemory(from: base, byteCount: raw.count)
                     }
                 }
             }
@@ -178,7 +193,8 @@ extension QWEngineSessionState {
                                     mtpCache: QWKVCache?, maxBytes: Int,
                                     mlaIndexerData: Data? = nil) throws -> QWEngineSharedPrefix {
         try validate(session, cache: cache, mtpCache: mtpCache)
-        let stateBytes = session.recSlab.bytes + session.ringSlab.bytes + (session.trunkHidden?.bytes ?? 0) +
+        let stateBytes = session.recSlab.bytes + session.ringSlab.bytes
+            + (session.shortConvRingSlab?.bytes ?? 0) + (session.trunkHidden?.bytes ?? 0) +
             (mlaIndexerData?.count ?? 0) + (session.dflashSlot.map { $0.kSlab.bytes + $0.vSlab.bytes } ?? 0)
         guard maxBytes >= stateBytes, session.position == cache.written(session.kv),
               mtpCache == nil || (session.roundRecord.consumedCount == session.position &&

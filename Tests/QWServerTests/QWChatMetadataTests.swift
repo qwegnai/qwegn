@@ -315,6 +315,52 @@ final class QWChatMetadataTests: XCTestCase {
             wire: wireA + " stateless", tokenizer: tok, packPath: "/dummy/model.qwp", cachePrompt: false, cacheSalt: "tenant-c"
         )
         XCTAssertNil(bypassResult.systemPrefixTokenCount)
+        XCTAssertNil(bypassResult.penultimateTurnTokenCount)
+    }
+
+    func testMultiTurnPenultimateBoundaryExtractionAndPolicySelection() async throws {
+        let (tok, _) = try makeMinimalTokenizerAndTemplate()
+        let actor = QWEngineLifecycleActor(
+            config: QWEngineLifecycleActor.Config(packPath: "/dummy/model.qwp", modelName: "test", host: "127.0.0.1", port: 0),
+            logger: QWServerLogger(level: .none)
+        )
+        let baseHistory = "<|im_start|>system\nYou are helpful.<|im_end|>\n"
+            + "<|im_start|>user\nLarge shared context block.<|im_end|>\n"
+            + "<|im_start|>assistant\nAcknowledged.<|im_end|>\n"
+        let turn2A = baseHistory + "<|im_start|>user\nQuestion A<|im_end|>\n<|im_start|>assistant\n"
+        let turn2B = baseHistory + "<|im_start|>user\nQuestion B<|im_end|>\n<|im_start|>assistant\n"
+        let turn3 = baseHistory + "<|im_start|>user\nQuestion A<|im_end|>\n<|im_start|>assistant\nAnswer A<|im_end|>\n<|im_start|>user\nQuestion C<|im_end|>\n<|im_start|>assistant\n"
+
+        let enc2A = try actor.encodeWireIncrementallyWithSystemPrefix(wire: turn2A, tokenizer: tok, packPath: "/dummy/m.qwp")
+        XCTAssertEqual(enc2A.tokens, try tok.encode(turn2A))
+        XCTAssertEqual(enc2A.penultimateTurnTokenCount, try tok.encode(baseHistory).count)
+
+        let enc2AExact = try actor.encodeWireIncrementallyWithSystemPrefix(wire: turn2A, tokenizer: tok, packPath: "/dummy/m.qwp")
+        XCTAssertEqual(enc2AExact.penultimateTurnTokenCount, enc2A.penultimateTurnTokenCount)
+
+        let enc2B = try actor.encodeWireIncrementallyWithSystemPrefix(wire: turn2B, tokenizer: tok, packPath: "/dummy/m.qwp")
+        XCTAssertEqual(enc2B.tokens, try tok.encode(turn2B))
+        XCTAssertEqual(enc2B.penultimateTurnTokenCount, enc2A.penultimateTurnTokenCount)
+
+        let enc3 = try actor.encodeWireIncrementallyWithSystemPrefix(wire: turn3, tokenizer: tok, packPath: "/dummy/m.qwp")
+        XCTAssertEqual(enc3.tokens, try tok.encode(turn3))
+        let base3 = baseHistory + "<|im_start|>user\nQuestion A<|im_end|>\n<|im_start|>assistant\nAnswer A<|im_end|>\n"
+        XCTAssertEqual(enc3.penultimateTurnTokenCount, try tok.encode(base3).count)
+
+        let req = ChatCompletionRequest(model: "test", messages: [ChatMessage(role: "user", text: "hi")])
+        let penPolicy = QWChatPolicyResolver.resolveCacheAndSpeculation(
+            for: req, systemPrefixTokenCount: 200, penultimateTurnTokenCount: 97_473,
+            totalPromptTokens: 97_511, firstVisualTokenOffset: 97_511,
+            isConstrainedJson: false, hasExplicitSeed: false
+        )
+        XCTAssertEqual(penPolicy.retainPrefixLength, 97_473)
+
+        let visFallback = QWChatPolicyResolver.resolveCacheAndSpeculation(
+            for: req, systemPrefixTokenCount: 200, penultimateTurnTokenCount: 500,
+            totalPromptTokens: 600, firstVisualTokenOffset: 350,
+            isConstrainedJson: false, hasExplicitSeed: false
+        )
+        XCTAssertEqual(visFallback.retainPrefixLength, 200)
     }
 
     func testEnginePrefixStoreIsolatesSaltsAndPreservesSharedBase() throws {
@@ -421,5 +467,231 @@ final class QWChatMetadataTests: XCTestCase {
         XCTAssertEqual(meta["use_memory_pack"] as? String, "false")
         XCTAssertEqual(meta["exact_speculation"] as? String, "true")
         XCTAssertEqual(meta["env"] as? String, "dev")
+    }
+
+    private func makeCustomSpecialTokenizer(specials: [String]) throws -> QWTokenizer {
+        var vocab: [String: Int] = [:]
+        var nextId = 10
+        var n = 0
+        for b in 0..<256 {
+            let printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF)
+            let sc = printable ? Unicode.Scalar(UInt8(b)) : Unicode.Scalar(0x100 + n)!
+            if !printable { n += 1 }
+            if b == 0xC0 || b == 0xC1 || b >= 0xF5 { continue }
+            vocab[String(sc)] = nextId
+            nextId += 1
+        }
+        var added: [[String: Any]] = []
+        for (i, s) in specials.enumerated() {
+            added.append(["id": 1000 + i, "content": s, "special": true])
+        }
+        let obj: [String: Any] = [
+            "version": "1.0",
+            "model": ["type": "BPE", "vocab": vocab, "merges": [[String]]()],
+            "pre_tokenizer": [
+                "type": "Sequence",
+                "pretokenizers": [
+                    ["type": "Split", "pattern": ["Regex": #"[A-Za-z]+|\s+|."#], "behavior": "Isolated", "invert": false] as [String: Any],
+                    ["type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false] as [String: Any],
+                ],
+            ] as [String: Any],
+            "added_tokens": added,
+        ]
+        return try QWTokenizer(json: try JSONSerialization.data(withJSONObject: obj))
+    }
+
+    func testPenWExactReplayNeverReturnsSelfLengthAndPreservesPriorBoundary() throws {
+        let tok = try makeCustomSpecialTokenizer(specials: ["<|im_start|>", "<|im_end|>"])
+        let actor = QWEngineLifecycleActor(
+            config: QWEngineLifecycleActor.Config(packPath: "/dummy/m.qwp", modelName: "test", host: "127.0.0.1", port: 0),
+            logger: QWServerLogger(level: .none)
+        )
+        let sys = "<|im_start|>system\nSys<|im_end|>\n"
+        let pen = sys + "<|im_start|>user\nU1<|im_end|>\n"
+        let full = pen + "<|im_start|>assistant\nA1<|im_end|>\n<|im_start|>user\nU2<|im_end|>\n<|im_start|>assistant\n"
+        let encFull = try actor.encodeWireIncrementallyWithSystemPrefix(wire: full, tokenizer: tok, packPath: "/dummy/m.qwp")
+        let penWithA1 = pen + "<|im_start|>assistant\nA1<|im_end|>\n"
+        XCTAssertEqual(encFull.penultimateTurnTokenCount, try tok.encode(penWithA1).count)
+
+        // Exact replay ending right at `penWithA1` (stored as an intermediate `penW`) must NEVER return `penWithA1.count`.
+        let replayAtPen = penWithA1 + "<|im_start|>assistant\n<think>\n</think>\n"
+        let encReplay = try actor.encodeWireIncrementallyWithSystemPrefix(wire: replayAtPen, tokenizer: tok, packPath: "/dummy/m.qwp")
+        XCTAssertEqual(encReplay.tokens, try tok.encode(replayAtPen))
+        XCTAssertNotEqual(encReplay.penultimateTurnTokenCount, try tok.encode(penWithA1).count)
+
+        // Policy ceiling: penultimateTurnTokenCount >= totalPromptTokens - 4 falls back to systemPrefixTokenCount.
+        let req = ChatCompletionRequest(model: "test", messages: [ChatMessage(role: "user", text: "hi")])
+        let fallback = QWChatPolicyResolver.resolveCacheAndSpeculation(
+            for: req, systemPrefixTokenCount: 150, penultimateTurnTokenCount: 598,
+            totalPromptTokens: 600, firstVisualTokenOffset: 600,
+            isConstrainedJson: false, hasExplicitSeed: false
+        )
+        XCTAssertEqual(fallback.retainPrefixLength, 150)
+    }
+
+    func testGeneralizedTurnBoundariesAcrossInkling2GemmaLlama3AndGigaChat() throws {
+        let actor = QWEngineLifecycleActor(
+            config: QWEngineLifecycleActor.Config(packPath: "/dummy/m.qwp", modelName: "test", host: "127.0.0.1", port: 0),
+            logger: QWServerLogger(level: .none)
+        )
+        // Inkling-2 role-specific start tokens + <|end_message|>.
+        let inkTok = try makeCustomSpecialTokenizer(specials: [
+            "<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>", "<|end_message|>",
+        ])
+        let inkSys = "<|message_system|>Sys<|end_message|>\n"
+        let inkBase = inkSys + "<|message_user|>U1<|end_message|>\n<|message_model|>A1<|end_message|>\n"
+        let inkWire = inkBase + "<|message_user|>U2<|end_message|>\n<|message_model|>"
+        let inkEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: inkWire, tokenizer: inkTok, packPath: "/dummy/ink.qwp")
+        XCTAssertEqual(inkEnc.tokens, try inkTok.encode(inkWire))
+        XCTAssertEqual(inkEnc.systemPrefixTokenCount, try inkTok.encode(inkSys).count)
+        XCTAssertEqual(inkEnc.penultimateTurnTokenCount, try inkTok.encode(inkBase).count)
+
+        // Gemma <bos><start_of_turn> / <end_of_turn> (BOS-prefixed).
+        let gemTok = try makeCustomSpecialTokenizer(specials: ["<bos>", "<start_of_turn>", "<end_of_turn>"])
+        let gemSys = "<bos><start_of_turn>system\nSys<end_of_turn>\n"
+        let gemBase = gemSys + "<start_of_turn>user\nU1<end_of_turn>\n<start_of_turn>model\nA1<end_of_turn>\n"
+        let gemWire = gemBase + "<start_of_turn>user\nU2<end_of_turn>\n<start_of_turn>model\n"
+        let gemEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: gemWire, tokenizer: gemTok, packPath: "/dummy/gem.qwp")
+        XCTAssertEqual(gemEnc.tokens, try gemTok.encode(gemWire))
+        XCTAssertEqual(gemEnc.systemPrefixTokenCount, try gemTok.encode(gemSys).count)
+        XCTAssertEqual(gemEnc.penultimateTurnTokenCount, try gemTok.encode(gemBase).count)
+
+        // Llama-3 <|begin_of_text|><|start_header_id|> (BOS-prefixed + unused <|im_start|> must not shadow).
+        let llamaTok = try makeCustomSpecialTokenizer(specials: ["<|begin_of_text|>", "<|start_header_id|>", "<|eot_id|>", "<|im_start|>"])
+        let llamaSys = "<|begin_of_text|><|start_header_id|>system\nSys<|eot_id|>"
+        let llamaBase = llamaSys + "<|start_header_id|>user\nU1<|eot_id|><|start_header_id|>assistant\nA1<|eot_id|>"
+        let llamaWire = llamaBase + "<|start_header_id|>user\nU2<|eot_id|><|start_header_id|>assistant\n"
+        let llamaEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: llamaWire, tokenizer: llamaTok, packPath: "/dummy/llama.qwp")
+        XCTAssertEqual(llamaEnc.tokens, try llamaTok.encode(llamaWire))
+        XCTAssertEqual(llamaEnc.systemPrefixTokenCount, try llamaTok.encode(llamaSys).count)
+        XCTAssertEqual(llamaEnc.penultimateTurnTokenCount, try llamaTok.encode(llamaBase).count)
+
+        // Kimi K2 (<|im_system|>, <|im_user|>, <|im_assistant|>) must NOT split on <|im_middle|>.
+        let kimiTok = try makeCustomSpecialTokenizer(specials: ["<|im_system|>", "<|im_user|>", "<|im_assistant|>", "<|im_middle|>", "<|im_end|>"])
+        let kimiSys = "<|im_system|>system<|im_middle|>Sys<|im_end|>"
+        let kimiBase = kimiSys + "<|im_user|>user<|im_middle|>U1<|im_end|><|im_assistant|>assistant<|im_middle|>A1<|im_end|>"
+        let kimiWire = kimiBase + "<|im_user|>user<|im_middle|>U2<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        let kimiEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: kimiWire, tokenizer: kimiTok, packPath: "/dummy/kimi.qwp")
+        XCTAssertEqual(kimiEnc.tokens, try kimiTok.encode(kimiWire))
+        XCTAssertEqual(kimiEnc.systemPrefixTokenCount, try kimiTok.encode(kimiSys).count)
+        XCTAssertEqual(kimiEnc.penultimateTurnTokenCount, try kimiTok.encode(kimiBase).count)
+
+        // GigaChat <|message_sep|>\n\n splits AFTER message separator (before next turn's role word "user"/"tool").
+        let gcTok = try makeCustomSpecialTokenizer(specials: ["<s>", "<|role_sep|>\n", "<|message_sep|>\n\n"])
+        let gcSys = "<s>system<|role_sep|>\nSys<|message_sep|>\n\n"
+        let gcBase = gcSys + "user<|role_sep|>\nU1<|message_sep|>\n\nassistant<|role_sep|>\nA1<|message_sep|>\n\n"
+        let gcUser = gcBase + "user<|role_sep|>\nU2<|message_sep|>\n\nassistant<|role_sep|>\n"
+        let gcTool = gcBase + "tool<|role_sep|>\nT2<|message_sep|>\n\nassistant<|role_sep|>\n"
+        let encU = try actor.encodeWireIncrementallyWithSystemPrefix(wire: gcUser, tokenizer: gcTok, packPath: "/dummy/gc.qwp")
+        let encT = try actor.encodeWireIncrementallyWithSystemPrefix(wire: gcTool, tokenizer: gcTok, packPath: "/dummy/gc.qwp")
+        XCTAssertEqual(encU.tokens, try gcTok.encode(gcUser))
+        XCTAssertEqual(encT.tokens, try gcTok.encode(gcTool))
+        XCTAssertEqual(encU.penultimateTurnTokenCount, try gcTok.encode(gcBase).count)
+        XCTAssertEqual(encT.penultimateTurnTokenCount, encU.penultimateTurnTokenCount)
+
+        // Metaspace prepend_scheme="first" rejects .afterEnd splitting so zero phantom "▁" is prepended.
+        var msVocab: [String: Int] = ["<unk>": 0, "▁": 1]
+        var nextMsId = 2
+        for b in 0..<256 {
+            msVocab[String(format: "<0x%02X>", b)] = nextMsId; nextMsId += 1
+        }
+        for scalar in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n".unicodeScalars {
+            msVocab[String(scalar)] = nextMsId; nextMsId += 1
+        }
+        let msObj: [String: Any] = [
+            "version": "1.0",
+            "model": ["type": "BPE", "vocab": msVocab, "merges": [[String]](), "byte_fallback": true] as [String: Any],
+            "pre_tokenizer": ["type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": true] as [String: Any],
+            "added_tokens": [
+                ["id": 500, "content": "<|message_sep|>\n\n", "special": true, "normalized": false],
+                ["id": 501, "content": "<|role_sep|>\n", "special": true, "normalized": false],
+            ],
+        ]
+        let msTok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: msObj))
+        XCTAssertFalse(msTok.isIncrementalBoundarySafe(marker: "<|message_sep|>\n\n", afterEnd: true))
+        XCTAssertTrue(msTok.isIncrementalBoundarySafe(marker: "<|role_sep|>\n", afterEnd: false))
+        let msWire = "system<|role_sep|>\nSys<|message_sep|>\n\nuser<|role_sep|>\nHi<|message_sep|>\n\nassistant<|role_sep|>\n"
+        let msEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: msWire, tokenizer: msTok, packPath: "/dummy/ms.qwp")
+        XCTAssertEqual(msEnc.tokens, try msTok.encode(msWire))
+    }
+
+    func testCacheReportingAllBranchesColdSSDEventsAndExplicitNoStreamNgrams() {
+        let tmpDir = FileManager.default.temporaryDirectory
+        let baseCfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/m.qwp", modelName: "m",
+            cacheConfig: QWCacheConfig(warmByteLimit: 4 << 30, ssdByteLimit: 0, entryLimit: 16, cacheDirectory: tmpDir),
+            host: "127.0.0.1", port: 0
+        )
+        let warmOk = QWCacheReporting.configurationSummary(
+            state: QWPrefixCacheState(isConfigured: true, warmLimitBytes: 2 << 30, ssdLimitBytes: 0),
+            pleResidencyNote: nil, config: baseCfg
+        )
+        XCTAssertEqual(warmOk.level, QWLogLevel.info)
+        XCTAssertTrue(warmOk.message.contains("warmLimit=2.00 GB"))
+
+        // Clamped warm RAM with active Cold SSD emits .warn; intentional warm=0 SSD-only emits .info.
+        let clampedSSD = QWCacheReporting.configurationSummary(
+            state: QWPrefixCacheState(isConfigured: true, warmLimitBytes: 0, ssdLimitBytes: 8 << 30),
+            pleResidencyNote: nil, config: baseCfg
+        )
+        XCTAssertEqual(clampedSSD.level, QWLogLevel.warn)
+        XCTAssertTrue(clampedSSD.message.contains("Cold SSD tier active"))
+
+        let intentSSDCfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/m.qwp", modelName: "m",
+            cacheConfig: QWCacheConfig(warmByteLimit: 0, ssdByteLimit: 8 << 30, entryLimit: 16, cacheDirectory: tmpDir),
+            host: "127.0.0.1", port: 0
+        )
+        let intentSSD = QWCacheReporting.configurationSummary(
+            state: QWPrefixCacheState(isConfigured: true, warmLimitBytes: 0, ssdLimitBytes: 8 << 30),
+            pleResidencyNote: nil, config: intentSSDCfg
+        )
+        XCTAssertEqual(intentSSD.level, QWLogLevel.info)
+        XCTAssertTrue(intentSSD.message.contains("Cold SSD-only mode"))
+
+        // Clamped to 0 with PLE+SSD suggests both; warm-only Inkling-2 (ssdLimitBytes == nil) omits --ssd-cache-limit.
+        let clampedPLE = QWCacheReporting.configurationSummary(
+            state: QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: 0),
+            pleResidencyNote: "GPU resident 10.90 GiB", config: baseCfg
+        )
+        XCTAssertEqual(clampedPLE.level, QWLogLevel.warn)
+        XCTAssertTrue(clampedPLE.message.contains("--stream-ngrams"))
+        XCTAssertTrue(clampedPLE.message.contains("--ssd-cache-limit"))
+
+        let clampedInk2 = QWCacheReporting.configurationSummary(
+            state: QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: nil),
+            pleResidencyNote: nil, config: baseCfg
+        )
+        XCTAssertEqual(clampedInk2.level, QWLogLevel.warn)
+        XCTAssertFalse(clampedInk2.message.contains("--ssd-cache-limit"))
+
+        // Event formatting differentiates cold SSD vs warm RAM cleanly.
+        let coldRet = QWCacheReporting.formatEvent(.retained(
+            tokens: 512, chargedBytes: 10 << 20, storeTotalBytes: 20 << 20, warmLimitBytes: 64 << 20, tier: .coldSSD
+        ))
+        XCTAssertTrue(coldRet.message.contains("in cold SSD"))
+        let coldSkip = QWCacheReporting.formatEvent(.skippedOversize(
+            tokens: 512, charge: 100 << 20, warmLimitBytes: 64 << 20, tier: .coldSSD
+        ))
+        XCTAssertTrue(coldSkip.message.contains("cold SSD limit"))
+
+        // Server resolver sets streamNgramsExplicit when --no-stream-ngrams is passed explicitly.
+        var sources: [String: String] = [:]
+        let resolved = QWServerConfigurationResolver.resolveSpeculativeAndTuning(
+            fileSettings: QWServerSettings(), environment: [:], sources: &sources,
+            resolvedPack: "/dummy/m.qwp", resolvedMaxContext: 4096,
+            cliMTPBackend: nil, cliDFlashDraftPack: nil, cliDFlashBlockSize: nil, cliDFlashTopK: nil,
+            cliGDNPrefill: nil, cliEvictScratch: nil, cliPrefillChunkSize: nil, cliMaxConcurrentSessions: nil,
+            cliLSAMode: nil, cliLSABudget: nil, cliLSAClusterBlock: nil, cliLSASidecarPath: nil,
+            cliWarmRAMLimitGB: nil, cliSSDCacheLimitGB: nil, cliCacheDir: nil, cliLogDir: nil,
+            cliLogFileName: nil, cliLogLevel: nil, cliLazy: nil, cliMTPAdaptiveDepth: nil,
+            cliMTPEntropyThreshold: nil, cliMTPRelaxedMargin: nil, cliMTPRelaxedMinProb: nil,
+            cliMTPDraftStrategy: nil, cliMTPQuadraticSeeding: nil, cliLoadVision: nil,
+            cliMemoryPolicy: nil, cliOSReserveGiB: nil, cliResidentExpertsPerLayer: nil,
+            cliMoESpecBudget: nil, cliStreamNgrams: false, drafters: []
+        )
+        XCTAssertFalse(resolved.tuning.streamNgrams)
+        XCTAssertTrue(resolved.tuning.streamNgramsExplicit)
+        XCTAssertEqual(sources["streamNgrams"], "cli (--no-stream-ngrams)")
     }
 }

@@ -146,7 +146,7 @@ final class QWContextCeilingBoundaryTests: XCTestCase {
         _ = try driver.generateCachedGreedy(prompt: p1, maxNew: 1, speculative: false)
         _ = try driver.generateCachedGreedy(prompt: p2, maxNew: 1, speculative: false)
         XCTAssertEqual(driver.prefixCacheEntries, 2)
-        XCTAssertEqual(driver.freeKVPages, 0)
+        XCTAssertEqual(try XCTUnwrap(driver.report.freeKVPages), 0)
 
         // Uncached request (`usePrefixCache: false`, simulating `cache_prompt: false`) must evict without deadlock.
         let uncachedReq = QWGenerationRequest(
@@ -158,7 +158,7 @@ final class QWContextCeilingBoundaryTests: XCTestCase {
         let res = try driver.generate(request: uncachedReq, onToken: nil)
         XCTAssertEqual(res.tokens.count, 4)
         XCTAssertLessThan(driver.prefixCacheEntries, 2)
-        XCTAssertGreaterThan(driver.freeKVPages, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(driver.report.freeKVPages), 0)
 
         // Clearing prefix cache clears onPagePressure cleanly.
         try driver.configurePrefixCache(byteLimit: 0, entryLimit: 8)

@@ -279,7 +279,7 @@ do {
 
     // The bench and the engine share the vocabulary of operations, so the
     // bench checks itself against it before it writes anything.
-    for point in points where !QWKernelDispatchTable.knownOps.contains(point.op) {
+    for point in points where !WinnerMap.knownOps.contains(point.op) {
         die("the bench emitted the unknown operation \(point.op)", 1)
     }
 

@@ -18,8 +18,6 @@ public enum QWGDNPrefillError: Error, CustomStringConvertible {
 
 public final class QWGDNPrefill {
     public enum ScanBackend: Sendable {
-        case scalar
-        case nax
         case hybrid
     }
 
@@ -56,12 +54,6 @@ public final class QWGDNPrefill {
         self.hal = hal
         self.solveBackend = solveBackend
         switch scanBackend {
-        case .scalar:
-            self.kernelNameScan = "qwg_gdn_prefill_scan"
-            self.scanThreadsPerThreadgroup = 128
-        case .nax:
-            self.kernelNameScan = "qwg_gdn_prefill_scan_nax"
-            self.scanThreadsPerThreadgroup = 32
         case .hybrid:
             self.kernelNameScan = "qwg_gdn_prefill_scan_hybrid"
             self.scanThreadsPerThreadgroup = 128

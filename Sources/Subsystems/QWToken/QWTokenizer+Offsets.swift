@@ -27,37 +27,12 @@ public struct QWTokenizedSpanList: Sendable, Hashable, Equatable {
         self.ids = ids
         self.spans = spans
     }
-
-    /// Slices the exact source substring covered by a token index range.
-    public func substring(forTokenRange range: Range<Int>) -> String {
-        let clampedLo = max(0, range.lowerBound)
-        let clampedHi = min(spans.count, range.upperBound)
-        guard clampedLo < clampedHi else { return "" }
-        let bLo = spans[clampedLo].utf8Range.lowerBound
-        let bHi = spans[clampedHi - 1].utf8Range.upperBound
-        let raw = Array(text.utf8)
-        let sLo = max(0, min(bLo, raw.count))
-        let sHi = max(sLo, min(bHi, raw.count))
-        return String(decoding: raw[sLo..<sHi], as: UTF8.self)
-    }
 }
 
 extension QWTokenizer {
     /// Returns all registered special / added token strings sorted longest-first for escaping.
     public func allSpecialTokenStrings() -> [String] {
-        var set = Set<String>()
-        for entry in added where !entry.s.isEmpty {
-            if specialIds.contains(entry.id) || entry.s.hasPrefix("<") || entry.s.hasPrefix("[") {
-                set.insert(entry.s)
-            }
-        }
-        for sid in specialIds {
-            if let p = piece(sid), !p.isEmpty { set.insert(p) }
-        }
-        return set.sorted { lhs, rhs in
-            if lhs.utf8.count != rhs.utf8.count { return lhs.utf8.count > rhs.utf8.count }
-            return lhs < rhs
-        }
+        cachedSpecialTokenStrings
     }
 
     /// Looks up a single token ID for an exact special string or a standalone 1-token string.
@@ -77,17 +52,23 @@ extension QWTokenizer {
         guard !ids.isEmpty else {
             return QWTokenizedSpanList(text: text, ids: [], spans: [])
         }
-        let nfcText = usesNFC ? text.precomposedStringWithCanonicalMapping : text
-        let alignTarget = nfcText
-        let targetBytes = Array(alignTarget.utf8)
-        let nfcToOrigU8 = Self.buildNFCByteMap(original: text, normalized: alignTarget)
         let origBytes = Array(text.utf8)
-        let (u8To16, u8ToSc) = Self.buildUTF8IndexMaps(for: text, utf8Count: origBytes.count)
-
-        let addedById: [Int: [UInt8]] = Dictionary(
-            added.map { ($0.id, Array($0.s.utf8)) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let asciiFast = Self.isPureASCII(origBytes, 0, origBytes.count)
+        let targetBytes: [UInt8]
+        let nfcToOrigU8: [Int]
+        let u8To16: [Int]
+        let u8ToSc: [Int]
+        if asciiFast {
+            targetBytes = origBytes
+            nfcToOrigU8 = []
+            u8To16 = []
+            u8ToSc = []
+        } else {
+            let alignTarget = usesNFC ? text.precomposedStringWithCanonicalMapping : text
+            targetBytes = Array(alignTarget.utf8)
+            nfcToOrigU8 = Self.buildNFCByteMap(original: text, normalized: alignTarget)
+            (u8To16, u8ToSc) = Self.buildUTF8IndexMaps(for: text, utf8Count: origBytes.count)
+        }
         var cursor = 0
         var spans: [QWTokenSpan] = []
         spans.reserveCapacity(ids.count)
@@ -102,7 +83,7 @@ extension QWTokenizer {
         let bodyIds = ids[pfxCount..<(ids.count - sfxCount)]
 
         for tid in bodyIds {
-            let emitted = rawTokenBytes(for: tid, addedById: addedById)
+            let emitted = rawTokenBytes(for: tid)
             var tokBytes = emitted
             if case .metaspaceByteFallback = mode,
                !tokBytes.isEmpty, tokBytes[0] == 0x20,
@@ -129,22 +110,31 @@ extension QWTokenizer {
             }
             cursor = alignedHi
 
-            let origLo = nfcToOrigU8[min(alignedLo, nfcToOrigU8.count - 1)]
-            let origHi = max(origLo, nfcToOrigU8[min(alignedHi, nfcToOrigU8.count - 1)])
-            let u16Lo = u8To16[origLo]
-            let u16Hi = max(u16Lo, u8To16[origHi])
-            let scLo = u8ToSc[origLo]
-            let scHi = max(scLo, u8ToSc[origHi])
-            spans.append(QWTokenSpan(
-                tokenId: tid,
-                utf8Range: origLo..<origHi,
-                utf16Range: u16Lo..<u16Hi,
-                scalarRange: scLo..<scHi
-            ))
+            if asciiFast {
+                spans.append(QWTokenSpan(
+                    tokenId: tid,
+                    utf8Range: alignedLo..<alignedHi,
+                    utf16Range: alignedLo..<alignedHi,
+                    scalarRange: alignedLo..<alignedHi
+                ))
+            } else {
+                let origLo = nfcToOrigU8[min(alignedLo, nfcToOrigU8.count - 1)]
+                let origHi = max(origLo, nfcToOrigU8[min(alignedHi, nfcToOrigU8.count - 1)])
+                let u16Lo = u8To16[origLo]
+                let u16Hi = max(u16Lo, u8To16[origHi])
+                let scLo = u8ToSc[origLo]
+                let scHi = max(scLo, u8ToSc[origHi])
+                spans.append(QWTokenSpan(
+                    tokenId: tid,
+                    utf8Range: origLo..<origHi,
+                    utf16Range: u16Lo..<u16Hi,
+                    scalarRange: scLo..<scHi
+                ))
+            }
         }
         let endU8 = origBytes.count
-        let endU16 = text.utf16.count
-        let endSc = text.unicodeScalars.count
+        let endU16 = asciiFast ? endU8 : text.utf16.count
+        let endSc = asciiFast ? endU8 : text.unicodeScalars.count
         for tid in ids.suffix(sfxCount) {
             spans.append(QWTokenSpan(
                 tokenId: tid,
@@ -156,7 +146,7 @@ extension QWTokenizer {
         return QWTokenizedSpanList(text: text, ids: ids, spans: spans)
     }
 
-    private func rawTokenBytes(for tid: Int, addedById: [Int: [UInt8]]) -> [UInt8] {
+    private func rawTokenBytes(for tid: Int) -> [UInt8] {
         if let special = addedById[tid] { return special }
         if specialIds.contains(tid), let p = idToPiece[tid] { return Array(p.utf8) }
         guard let piece = idToPiece[tid] else { return [] }
@@ -165,7 +155,7 @@ extension QWTokenizer {
             var out: [UInt8] = []
             out.reserveCapacity(piece.utf8.count)
             for sc in piece.unicodeScalars {
-                if let b = byteUnmap[sc] {
+                if let b = byteUnmapByte(sc) {
                     out.append(b)
                 } else {
                     out.append(contentsOf: String(sc).utf8)

@@ -38,12 +38,7 @@ WITNESS_ALLOWLIST: Set[Tuple[str, str]] = {
     ("Sources/Foundation/QWCore/QWUpdateChecker.swift", "urlSession"),
 }
 
-AUDITED_TEST_SEAM_ALLOWLIST: Set[Tuple[str, str]] = {
-    ("Sources/Apps/QWServer/Core/QWHttpServer.swift", "activeConnectionCount"),
-    ("Sources/Operators/QWKV/QWKVCache.swift", "allocatedPhysicalPages"),
-    ("Sources/Foundation/QWCore/QWGPUTurnArbitrator.swift", "activePrimarySteps"),
-    ("Sources/Foundation/QWCore/QWGPUTurnArbitrator.swift", "waiterCounts"),
-}
+AUDITED_TEST_SEAM_ALLOWLIST: Set[Tuple[str, str]] = set()
 
 TYPE_DECL_RE = re.compile(
     r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
@@ -65,6 +60,12 @@ VAR_DECL_RE = re.compile(
     r"(?:(?:public|internal|private|fileprivate|open|final|static|class|override|nonisolated|lazy)\s+)*"
     r"var\s+(`?[A-Za-z_]\w*`?)\s*:(.*)$"
 )
+STATIC_DECL_RE = re.compile(
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
+    r"(?:(?:public|internal|private|fileprivate|open|final|nonisolated|lazy)\s+)*"
+    r"(?:static|class)\s+(let|var)\s+(`?[A-Za-z_]\w*`?)\s*(?::|=)"
+)
+CASE_ITERABLE_NAMES = {"allCases", "rawValue"}
 IDENT_RE = re.compile(r"\b([A-Za-z_]\w*)\b")
 DECL_STOP_PREFIXES = (
     "func ", "var ", "let ", "init", "deinit", "subscript", "struct ", "class ",
@@ -268,9 +269,10 @@ def parse_swift_file(rel_path: str, stripped_src: str) -> List[Decl]:
                 kind, name = m_type.group(1), m_type.group(2)
                 open_idx = next((k for k in range(i, min(len(lines), i + 6)) if "{" in lines[k]), None)
                 end_line = (find_matching_brace_line(lines, open_idx) + 1) if open_idx is not None else lineno
-                d = Decl(-1, kind, name, rel_path, lineno, lineno, end_line, container_name,
-                         container_kind == "protocol", bool(re.search(r"\boverride\b", line.split(kind, 1)[0])))
-                decls.append(d)
+                if not (kind == "enum" and name == "CodingKeys"):
+                    d = Decl(-1, kind, name, rel_path, lineno, lineno, end_line, container_name,
+                             container_kind == "protocol", bool(re.search(r"\boverride\b", line.split(kind, 1)[0])))
+                    decls.append(d)
                 pending_open = (kind, name, lineno)
                 matched_decl = True
             elif m_ext:
@@ -319,6 +321,32 @@ def parse_swift_file(rel_path: str, stripped_src: str) -> List[Decl]:
                     decls.append(d)
                     pending_open = ("var", raw_name, lineno)
                     matched_decl = True
+                elif container_name != "CodingKeys" and raw_name not in CASE_ITERABLE_NAMES:
+                    m_static = STATIC_DECL_RE.match(line)
+                    if m_static:
+                        open_brace = i if "{" in line.split("=", 1)[-1] else None
+                        end_line = (find_matching_brace_line(lines, open_brace) + 1) if open_brace is not None else lineno
+                        d = Decl(-1, "static var", raw_name, rel_path, lineno,
+                                 (open_brace + 1) if open_brace is not None else lineno,
+                                 end_line, container_name, False, is_override)
+                        decls.append(d)
+                        if open_brace is not None:
+                            pending_open = ("var", raw_name, lineno)
+                        matched_decl = True
+            elif container_kind not in ("protocol", "file") and container_name != "CodingKeys":
+                m_static = STATIC_DECL_RE.match(line)
+                if m_static:
+                    raw_name = m_static.group(2).strip("`")
+                    if raw_name not in CASE_ITERABLE_NAMES:
+                        open_brace = i if "{" in line.split("=", 1)[-1] else None
+                        end_line = (find_matching_brace_line(lines, open_brace) + 1) if open_brace is not None else lineno
+                        d = Decl(-1, f"static {m_static.group(1)}", raw_name, rel_path, lineno,
+                                 (open_brace + 1) if open_brace is not None else lineno,
+                                 end_line, container_name, False, False)
+                        decls.append(d)
+                        if open_brace is not None:
+                            pending_open = ("var", raw_name, lineno)
+                        matched_decl = True
 
         for ch in line:
             if ch == "{":
@@ -355,7 +383,7 @@ def gather_files(root: Path, base_dirs: List[str], exts: Tuple[str, ...]) -> Lis
 def scan_swift(root: Path, check_test_only: bool) -> Dict[str, list]:
     swift_sources = gather_files(root, ["Sources"], (".swift",))
     swift_tests = gather_files(root, ["Tests"], (".swift",))
-    extra_refs = gather_files(root, ["Package.swift", "Scripts"], (".swift", ".py", ".sh"))
+    extra_refs = gather_files(root, ["Package.swift"], (".swift",))
     stripped: Dict[str, str] = {}
     for p in swift_sources + swift_tests:
         rel = str(p.relative_to(root))
@@ -412,7 +440,10 @@ def scan_swift(root: Path, check_test_only: bool) -> Dict[str, list]:
 
     def count_refs(d: Decl, ignored_ids: Set[int]) -> Tuple[int, int, bool]:
         s_cnt = 0
+        is_bench_decl = d.file.startswith("Sources/Apps/QWBenchKernels/")
         for f, l in src_occ.get(d.name, []):
+            if not is_bench_decl and f.startswith("Sources/Apps/QWBenchKernels/"):
+                continue
             if is_self(d, f, l):
                 continue
             if ignored_ids and any(x.id in ignored_ids for x in decls_by_file[f] if x.line <= l <= x.body_end):
@@ -480,9 +511,11 @@ def scan_swift(root: Path, check_test_only: bool) -> Dict[str, list]:
             continue
         if name in script_occ:
             continue
+        any_bench_decl = any(d.file.startswith("Sources/Apps/QWBenchKernels/") for d in dlist)
         ext_src = [
             (f, l) for f, l in src_occ.get(name, [])
-            if not any(is_self(d, f, l) for d in dlist)
+            if (any_bench_decl or not f.startswith("Sources/Apps/QWBenchKernels/"))
+            and not any(is_self(d, f, l) for d in dlist)
             and not any(x.id in dead_or_test for x in decls_by_file[f] if x.line <= l <= x.body_end)
         ]
         if not ext_src:

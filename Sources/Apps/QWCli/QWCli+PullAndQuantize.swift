@@ -1,5 +1,6 @@
 // QWCli+PullAndQuantize.swift — Python bootstrap and HuggingFace ranged downloader.
 
+import Darwin
 import Foundation
 import QWCore
 import QWKV
@@ -499,7 +500,7 @@ extension QWCli {
     private final class RangedFileDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private struct Task { let start: Int; let expected: Int; var received: Int; let sessionTask: URLSessionDataTask }
         private let lock = NSLock()
-        private let handle: FileHandle
+        private let fd: Int32
         private var tasks: [Int: Task] = [:]
         private var totalReceived = 0
         private var firstError: Error?
@@ -507,8 +508,8 @@ extension QWCli {
         private let group = DispatchGroup()
         private let progress: (Int) -> Void
 
-        init(handle: FileHandle, progress: @escaping (Int) -> Void) {
-            self.handle = handle
+        init(fd: Int32, progress: @escaping (Int) -> Void) {
+            self.fd = fd
             self.progress = progress
         }
 
@@ -572,8 +573,22 @@ extension QWCli {
                 let n = min(room, data.count)
                 guard n > 0 else { return }
                 do {
-                    try handle.seek(toOffset: UInt64(t.start + t.received))
-                    try handle.write(contentsOf: n == data.count ? data : data.prefix(n))
+                    let slice = (n == data.count) ? data : data.prefix(n)
+                    let baseOffset = t.start + t.received
+                    try slice.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                        guard let base = raw.baseAddress else { return }
+                        var written = 0
+                        while written < n {
+                            let rc = Darwin.pwrite(fd, base.advanced(by: written), n - written, off_t(baseOffset + written))
+                            if rc > 0 {
+                                written += rc
+                            } else if rc < 0 && errno == EINTR {
+                                continue
+                            } else {
+                                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                            }
+                        }
+                    }
                 } catch {
                     fail(error)
                     dataTask.cancel()
@@ -623,14 +638,19 @@ extension QWCli {
             return
         }
         let tmpURL = dstURL.appendingPathExtension("part")
-        _ = fm.createFile(atPath: tmpURL.path, contents: nil)
-        let initHandle = try FileHandle(forWritingTo: tmpURL)
-        try initHandle.truncate(atOffset: UInt64(size))
-        try initHandle.close()
-
-        let writer = try FileHandle(forWritingTo: tmpURL)
-        defer { try? writer.close() }
-        let job = RangedFileDownload(handle: writer, progress: progress)
+        var fd = Darwin.open(tmpURL.path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
+        if fd < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer {
+            if fd >= 0 {
+                _ = Darwin.close(fd)
+            }
+        }
+        if Darwin.ftruncate(fd, off_t(size)) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let job = RangedFileDownload(fd: fd, progress: progress)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: cfg, delegate: job, delegateQueue: nil)
@@ -652,6 +672,8 @@ extension QWCli {
             try? fm.removeItem(at: tmpURL)
             throw error
         }
+        _ = Darwin.close(fd)
+        fd = -1
         if cancelToken?.isCancelled == true {
             try? fm.removeItem(at: tmpURL)
             throw CancellationError()

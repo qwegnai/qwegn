@@ -41,12 +41,23 @@ public struct QWLiveDeviceMemorySnapshotSource: QWDeviceMemorySnapshotSource {
 
 /// Unified residency and warm-cache admission calculations across all engine families.
 public enum QWResidencyAdmission {
-    /// Minimum free/reclaimable UMA cushion preserved after wiring model + KV + warm cache.
+    /// Minimum free/reclaimable UMA cushion preserved on >= 64 GiB hosts after wiring model + KV + warm cache.
     public static let postWireReclaimableFloorBytes = 6 << 30
     /// Minimum host/OS reserve enforced when wiring >= 64 GiB of GPU weight arenas.
     public static let largeModelOSReserveFloorBytes = 16 << 30
     /// Smallest worthwhile warm-RAM prefix cache tier (below 128 MiB, disable RAM retention).
     public static let minViableWarmCacheBytes = 128 << 20
+
+    /// Host-scaled post-wire reclaimable floor so 16-48 GiB Macs retain warm-cache headroom
+    /// while >= 64 GiB hosts keep the full 6 GiB cushion.
+    public static func postWireReclaimableFloorBytes(physicalBytes: Int) -> Int {
+        guard physicalBytes > 0 else { return postWireReclaimableFloorBytes }
+        if physicalBytes >= (64 << 30) { return postWireReclaimableFloorBytes }
+        if physicalBytes >= (32 << 30) { return 4 << 30 }
+        if physicalBytes >= (24 << 30) { return 3 << 30 }
+        if physicalBytes >= (12 << 30) { return 2 << 30 }
+        return 1 << 30
+    }
 
     public struct WarmCacheAdmission: Sendable, Equatable {
         public let requestedWarmBytes: Int
@@ -178,7 +189,10 @@ public enum QWResidencyAdmission {
         let avail = availableBytes(snapshot: snapshot, osReserveGiB: osReserveGiB)
         if avail > 0 && totalWired > avail { return false }
         if totalWired >= (1 << 30), let reclaimable = snapshot.reclaimableBytes {
-            let slack = totalWired >= (64 << 30) ? -(4 << 30) : (4 << 30)
+            let positiveSlack = snapshot.physicalBytes > 0
+                ? min(4 << 30, max(1 << 30, snapshot.physicalBytes / 16))
+                : (4 << 30)
+            let slack = totalWired >= (64 << 30) ? -(4 << 30) : positiveSlack
             if totalWired > reclaimable + slack { return false }
         }
         return true
@@ -207,9 +221,20 @@ public enum QWResidencyAdmission {
                                       clamped: false)
         }
         let explicitReserve = osReserveGiB.map { max(0, Int(($0 * Double(1 << 30)).rounded())) }
-        let defaultReserve = wiredEngineBytes >= (64 << 30)
-            ? largeModelOSReserveFloorBytes
-            : QWCapacityBudget.osReserveBytes
+        let baseReserve = QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: snapshot.physicalBytes > 0 ? snapshot.physicalBytes : nil
+        )
+        let largeTarget = max(baseReserve, largeModelOSReserveFloorBytes)
+        let defaultReserve: Int
+        if wiredEngineBytes >= (64 << 30) {
+            defaultReserve = largeTarget
+        } else if wiredEngineBytes > (48 << 30) {
+            let delta = Double(largeTarget - baseReserve)
+            let frac = Double(wiredEngineBytes - (48 << 30)) / Double(16 << 30)
+            defaultReserve = baseReserve + Int((delta * frac).rounded())
+        } else {
+            defaultReserve = baseReserve
+        }
         let reserveBytes = explicitReserve ?? defaultReserve
         let staticHeadroom = snapshot.physicalBytes > 0
             ? max(0, snapshot.physicalBytes - reserveBytes - wiredEngineBytes)
@@ -217,7 +242,8 @@ public enum QWResidencyAdmission {
         let liveHeadroom: Int
         if let reclaimable = snapshot.reclaimableBytes {
             let postWire = measuredAfterWire ? reclaimable : (reclaimable - wiredEngineBytes)
-            liveHeadroom = max(0, postWire - postWireReclaimableFloorBytes)
+            let floor = postWireReclaimableFloorBytes(physicalBytes: snapshot.physicalBytes)
+            liveHeadroom = max(0, postWire - floor)
         } else {
             liveHeadroom = staticHeadroom
         }
@@ -275,8 +301,59 @@ public enum QWResidencyAdmission {
         )
     }
 
+    /// Returns true when pinning a resident PLE table clamps warm cache to 0 or crushes it below
+    /// viable headroom while streaming PLE restores significantly larger warm RAM capacity.
+    public static func shouldAutoStreamPLE(
+        weightsEstimate: Int,
+        packDiskBytes: Int,
+        baseScratchBytes: Int,
+        retainedPrefillWithPLE: Int,
+        retainedPrefillStreaming: Int,
+        pleFileBytes: Int,
+        ngramRowCacheBytes: Int,
+        minKVBytes: Int,
+        requestedWarmCacheBytes: Int,
+        requestedSessions: Int,
+        osReserveGiB: Double? = nil,
+        snapshot: QWDeviceMemorySnapshot = QWLiveDeviceMemorySnapshotSource().capture()
+    ) -> Bool {
+        guard requestedWarmCacheBytes > 0, pleFileBytes > ngramRowCacheBytes else { return false }
+        let effectiveWeights = max(weightsEstimate, packDiskBytes)
+        let kv = max(0, minKVBytes)
+        let wiredWithPLE = effectiveWeights + pleFileBytes + baseScratchBytes + max(0, retainedPrefillWithPLE) + kv
+        let withPLE = clampWarmCache(
+            requestedWarmBytes: requestedWarmCacheBytes,
+            requestedSessions: requestedSessions,
+            wiredEngineBytes: wiredWithPLE,
+            osReserveGiB: osReserveGiB,
+            measuredAfterWire: false,
+            snapshot: snapshot
+        )
+        let severeCrushCeiling = min(requestedWarmCacheBytes / 4, 512 << 20)
+        let crushed = withPLE.admittedWarmBytes == 0 || withPLE.admittedWarmBytes < severeCrushCeiling
+        guard crushed else { return false }
+        let wiredStreaming = effectiveWeights + max(0, ngramRowCacheBytes) + baseScratchBytes
+            + max(0, retainedPrefillStreaming) + kv
+        let streaming = clampWarmCache(
+            requestedWarmBytes: requestedWarmCacheBytes,
+            requestedSessions: requestedSessions,
+            wiredEngineBytes: wiredStreaming,
+            osReserveGiB: osReserveGiB,
+            measuredAfterWire: false,
+            snapshot: snapshot
+        )
+        let minGainFloor = withPLE.admittedWarmBytes == 0
+            ? minViableWarmCacheBytes
+            : max(minViableWarmCacheBytes, withPLE.admittedWarmBytes * 4)
+        return streaming.admittedWarmBytes >= minGainFloor
+    }
+
     /// Inspects on-disk `model.qwp` and `ngram.bin` (flat or `assets/ngram.bin`) sizes when estimating HyperStream context memory.
-    public static func hyperStreamOnDiskFootprint(packPath: String?, minWeightsBytes: Int) -> (weightsBytes: Int, pleBytes: Int) {
+    public static func hyperStreamOnDiskFootprint(
+        packPath: String?,
+        minWeightsBytes: Int,
+        streamNgrams: Bool = false
+    ) -> (weightsBytes: Int, pleBytes: Int) {
         guard let rawPath = packPath, !rawPath.isEmpty else { return (minWeightsBytes, 0) }
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath)
@@ -292,9 +369,9 @@ public enum QWResidencyAdmission {
         let ngramURL = fm.fileExists(atPath: flatNgram.path) ? flatNgram : assetsNgram
         let qwpBytes = (try? fm.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0
         let ngramBytes = (try? fm.attributesOfItem(atPath: ngramURL.path)[.size] as? Int) ?? 0
-        // VQ2 ngram.bin (~27.1 GiB) maps resident on GPU when QWG_PLE_GPU_GATHER != 0; raw fp16 (>40 GiB) streams via 64 MiB row cache.
+        // VQ2 ngram.bin (~10.9-27.1 GiB) maps resident on GPU unless streaming; raw fp16 (>36 GiB) streams via 64 MiB cache.
         let pleResident: Int
-        if ProcessInfo.processInfo.environment["QWG_PLE_GPU_GATHER"] == "0" {
+        if streamNgrams || ProcessInfo.processInfo.environment["QWG_PLE_GPU_GATHER"] == "0" {
             pleResident = ngramBytes > 0 ? (64 << 20) : 0
         } else if ngramBytes > 0 && ngramBytes <= (36 << 30) {
             pleResident = ngramBytes

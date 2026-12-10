@@ -3,6 +3,7 @@
 // dense driver, so both families can raise the same events.
 
 import Foundation
+import QWCore
 
 public enum QWPrefixCacheIOOperation: String, Sendable {
     case write
@@ -15,10 +16,10 @@ public enum QWPrefixCacheEvent: Sendable {
     case hit(tier: String, matchedTokens: Int, totalTokens: Int)
     /// The cache had nothing for this prompt.
     case miss(totalTokens: Int)
-    /// The cache kept a prefix and charged it against its warm limit.
-    case retained(tokens: Int, chargedBytes: Int, storeTotalBytes: Int, warmLimitBytes: Int)
+    /// The cache kept a prefix and charged it against its tier limit.
+    case retained(tokens: Int, chargedBytes: Int, storeTotalBytes: Int, warmLimitBytes: Int, tier: QWPrefixCacheTier = .warmRAM)
     /// The prefix was too large to keep.
-    case skippedOversize(tokens: Int, charge: Int, warmLimitBytes: Int)
+    case skippedOversize(tokens: Int, charge: Int, warmLimitBytes: Int, tier: QWPrefixCacheTier = .warmRAM)
     /// The cache dropped an entry to make room.
     case evicted(tokens: Int, freedBytes: Int)
     /// An SSD operation failed; generation may continue without the entry.

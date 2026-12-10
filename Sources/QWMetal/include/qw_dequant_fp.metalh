@@ -35,6 +35,15 @@ inline float qwg_fp_dot8_fma(float4 w0, float4 w1, float4 x0, float4 x1, float a
     return qwg_fp_dot4_fma(w1, x1, qwg_fp_dot4_fma(w0, x0, acc));
 }
 
+inline void qwg_nvfp4_unpack16_tg(
+    uint2 w2, threadgroup const half2* tgFP4, thread float4 (&a)[4]) {
+    const uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
+    a[0] = float4(half4(tgFP4[b0.x], tgFP4[b0.y]));
+    a[1] = float4(half4(tgFP4[b0.z], tgFP4[b0.w]));
+    a[2] = float4(half4(tgFP4[b1.x], tgFP4[b1.y]));
+    a[3] = float4(half4(tgFP4[b1.z], tgFP4[b1.w]));
+}
+
 static constant float kQWGFP8E4M3FN[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
     0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
@@ -140,16 +149,6 @@ static constant half2 kQWGFP4Pair_H2[256] = {
     half2(-0.0h, -6.0h), half2(-0.5h, -6.0h), half2(-1.0h, -6.0h), half2(-1.5h, -6.0h), half2(-2.0h, -6.0h), half2(-3.0h, -6.0h), half2(-4.0h, -6.0h), half2(-6.0h, -6.0h)
 };
 
-/// Constant-cache scalar E4M3FN byte -> half.
-inline half qwg_fp8_e4m3_to_half(uchar b) {
-    return kQWGFP8E4M3FN_H[b];
-}
-
-/// Constant-cache scalar E4M3FN byte -> float.
-inline float qwg_fp8_e4m3_to_float(uchar b) {
-    return kQWGFP8E4M3FN[b];
-}
-
 /// Constant-cache SIMD E4M3FN (4 packed bytes in uint) -> half4.
 inline half4 qwg_fp8_e4m3_to_half4(uint packed4) {
     const uchar4 u = as_type<uchar4>(packed4);
@@ -163,56 +162,6 @@ inline float qwg_ue8m0_to_float(uchar e) {
     bits = (e == 0u) ? 0x00400000u : bits;
     bits = (e == 0xFFu) ? 0x7FC00000u : bits;
     return as_type<float>(bits);
-}
-
-/// Constant-cache SIMD FP4 E2M1 (4 nibbles in low 16 bits) -> half4.
-inline half4 qwg_fp4_e2m1_to_half4(ushort nibbles4) {
-    return half4(kQWGFP4Pair_H2[nibbles4 & 0xFFu], kQWGFP4Pair_H2[nibbles4 >> 8u]);
-}
-
-/// Unpacks 4 scaled FP4 E2M1 elements for NAX B-fragment construction.
-inline half4 qwg_nvfp4_frag4(ushort nibbles4, uchar scByte) {
-    return qwg_fp4_e2m1_to_half4(nibbles4) * half4(kQWGFP8E4M3FN_H[scByte]);
-}
-
-/// Unpacks 8 NVFP4 weights from w2.x scaled by E4M3FN scByte into lo (0..3) and hi (4..7).
-inline void qwg_nvfp4_frag8(uint2 w2, uchar scByte, thread half4 &lo, thread half4 &hi) {
-    const half4 sc4 = half4(kQWGFP8E4M3FN_H[scByte]);
-    lo = qwg_fp4_e2m1_to_half4(ushort(w2.x & 0xFFFFu)) * sc4;
-    hi = qwg_fp4_e2m1_to_half4(ushort(w2.x >> 16u)) * sc4;
-}
-
-/// Unpacks a full 16-weight NVFP4 group (w2, scByte) into four half4 vectors.
-inline void qwg_nvfp4_group16(uint2 w2, uchar scByte,
-                                thread half4 &q0, thread half4 &q1,
-                                thread half4 &q2, thread half4 &q3) {
-    const half4 sc4 = half4(kQWGFP8E4M3FN_H[scByte]);
-    q0 = qwg_fp4_e2m1_to_half4(ushort(w2.x & 0xFFFFu)) * sc4;
-    q1 = qwg_fp4_e2m1_to_half4(ushort(w2.x >> 16u)) * sc4;
-    q2 = qwg_fp4_e2m1_to_half4(ushort(w2.y & 0xFFFFu)) * sc4;
-    q3 = qwg_fp4_e2m1_to_half4(ushort(w2.y >> 16u)) * sc4;
-}
-
-/// Unpacks 16 NVFP4 E2M1 weights into FP32 float4 vectors via constant LUT (deferred group scale).
-inline void qwg_nvfp4_unpack16_f32(uint2 w2, thread float4 (&a)[4]) {
-    const uchar4 b0 = as_type<uchar4>(w2.x);
-    const uchar4 b1 = as_type<uchar4>(w2.y);
-    a[0] = float4(half4(kQWGFP4Pair_H2[b0.x], kQWGFP4Pair_H2[b0.y]));
-    a[1] = float4(half4(kQWGFP4Pair_H2[b0.z], kQWGFP4Pair_H2[b0.w]));
-    a[2] = float4(half4(kQWGFP4Pair_H2[b1.x], kQWGFP4Pair_H2[b1.y]));
-    a[3] = float4(half4(kQWGFP4Pair_H2[b1.z], kQWGFP4Pair_H2[b1.w]));
-}
-
-/// Unnormalized LUT-backed FP32 dot product over a 16-weight NVFP4 group.
-inline float qwg_nvfp4_dm16_f32(uint2 w2, thread const float4 (&xv)[4]) {
-    float4 a[4];
-    qwg_nvfp4_unpack16_f32(w2, a);
-    return dot(a[0], xv[0]) + dot(a[1], xv[1]) + dot(a[2], xv[2]) + dot(a[3], xv[3]);
-}
-
-/// Direct FP32 LUT dot product over a 16-weight NVFP4 group.
-inline float qwg_nvfp4_dot16_f32(uint2 w2, uchar scByte, thread const float4 (&xv)[4]) {
-    return qwg_nvfp4_dm16_f32(w2, xv) * kQWGFP8E4M3FN[scByte];
 }
 
 /// Generalized SwiGLU supporting SiTU / clamped SwiGLU (cap <= 0) and tanh-softcapped (cap > 0) gates/ups.

@@ -57,30 +57,25 @@ final class QWHeadTests: XCTestCase {
         enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
     }
 
-    // ── GEMV parity: S=1 (direct) and S=4 (split + combine) vs fp32 ref ──
+    // ── GEMV parity: S=1 direct vs fp32 ref ──
     func testGemvParityS1AndS4() throws {
         let head = try QWHead(hal: Self.hal, geometry: .qwen38_27b)
         let x = try Self.buf(Self.load("head_x.bin"))            // f16 [5120]
         let gs = try Self.buf(Self.load("head_x_gsum.bin"))      // f32 [40]
         let yref = try Self.f32s(Self.load("head_y.bin"))
-        for S in [1, 4] {
-            head.splits = S
-            let y = Self.zeros(Self.N, .f32)
-            let part = Self.zeros(QWHead.partialElems(Self.N, S), .f32)
-            guard let (cb, enc) = Self.hal.begin() else { XCTFail("no cmdbuffer"); return }
-            try head.encode(enc, x: Self.tv(x, Self.K, .f16), gs: Self.tv(gs, Self.K / 128, .f32),
-                            w: try Self.headWeight(), y: Self.tv(y, Self.N, .f32),
-                            partials: Self.tv(part, QWHead.partialElems(Self.N, S), .f32))
-            Self.run(cb, enc)
-            var v = 0, wi = -1; var worst = 0.0
-            let got = y.contents().bindMemory(to: Float.self, capacity: Self.N)
-            for i in 0..<Self.N {
-                let d = abs(Double(got[i]) - Double(yref[i]))
-                if d > worst { worst = d; wi = i }
-                if !got[i].isFinite || d > 2e-4 { v += 1 }
-            }
-            XCTAssertEqual(v, 0, "S=\(S): \(v) GEMV mismatches, worst \(worst) @\(wi)")
+        let y = Self.zeros(Self.N, .f32)
+        guard let (cb, enc) = Self.hal.begin() else { XCTFail("no cmdbuffer"); return }
+        try head.encode(enc, x: Self.tv(x, Self.K, .f16), gs: Self.tv(gs, Self.K / 128, .f32),
+                        w: try Self.headWeight(), y: Self.tv(y, Self.N, .f32))
+        Self.run(cb, enc)
+        var v = 0, wi = -1; var worst = 0.0
+        let got = y.contents().bindMemory(to: Float.self, capacity: Self.N)
+        for i in 0..<Self.N {
+            let d = abs(Double(got[i]) - Double(yref[i]))
+            if d > worst { worst = d; wi = i }
+            if !got[i].isFinite || d > 2e-4 { v += 1 }
         }
+        XCTAssertEqual(v, 0, "S=1: \(v) GEMV mismatches, worst \(worst) @\(wi)")
     }
 
     // ── greedy argmax: fixture greedy + adversarial ±80 (overflow safety) ──
@@ -225,7 +220,6 @@ final class QWHeadTests: XCTestCase {
     func testEncoderGuards() throws {
         let head = try QWHead(hal: Self.hal, geometry: .qwen38_27b)
         let w = try Self.headWeight()
-        let x = Self.buf(try Self.load("head_x.bin"))
         let gs = Self.buf(try Self.load("head_x_gsum.bin"))
         let y = Self.zeros(Self.N, .f32)
         let badX = Self.zeros(Self.K + 128, .f16)              // wrong element count
@@ -233,12 +227,6 @@ final class QWHeadTests: XCTestCase {
         XCTAssertThrowsError(try head.encode(enc, x: Self.tv(badX, Self.K + 128, .f16),
                                              gs: Self.tv(gs, Self.K / 128, .f32), w: w,
                                              y: Self.tv(y, Self.N, .f32)))
-        head.splits = 4
-        XCTAssertThrowsError(try head.encode(enc, x: Self.tv(x, Self.K, .f16),
-                                             gs: Self.tv(gs, Self.K / 128, .f32),
-                                             w: w, y: Self.tv(y, Self.N, .f32),
-                                             partials: nil), "S>1 without partials must throw")
-        head.splits = 1
         // argmax: token buffer missing capacity
         let nTG = QWHead.argmaxSlots(Self.N)
         let tok = Self.zeros(0, .i32)

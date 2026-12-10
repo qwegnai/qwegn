@@ -123,14 +123,14 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.usesPlusOneRMSNorm = usesPlusOneRMSNorm ?? [.qwen38Dense, .qwen38MoE, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
         self.usesQwenChatTemplateIds = usesQwenChatTemplateIds
             ?? [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
-        self.defaultHasQKNorm = defaultHasQKNorm ?? ![.qwen2Dense, .llamaDense, .mistralDense, .gigachat4].contains(family)
+        self.defaultHasQKNorm = defaultHasQKNorm ?? ![.qwen2Dense, .llamaDense, .mistralDense, .gigachat4, .nanbeige].contains(family)
         self.defaultAllFullAttention = defaultAllFullAttention
-            ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense].contains(family)
+            ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .nanbeige].contains(family)
         self.defaultNormTopKProb = defaultNormTopKProb
             ?? [.qwen38MoE, .qwen38FlashNext, .qwen4MoE, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4].contains(family)
         self.requiresSparseMoEConfig = requiresSparseMoEConfig ?? (family == .qwen3MoE)
         self.disallowsMoEConfig = disallowsMoEConfig
-            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .qwen38Dense, .qwen4Dense, .senseNovaLoop].contains(family)
+            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .qwen38Dense, .qwen4Dense, .senseNovaLoop, .nanbeige].contains(family)
         self.maxSpeculativeDrafts = maxSpeculativeDrafts ?? 15
         self.supportsExpertStreaming = supportsExpertStreaming ?? true
         self.isOfficialSupported = isOfficialSupported
@@ -425,7 +425,7 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
         QWModelFamilySpec(
             modelType: "mistral", family: .mistralDense, defaultAttnOutputGate: false,
             defaultHasQKNorm: false, defaultAllFullAttention: true, defaultNormTopKProb: false,
-            isOfficialSupported: false
+            isOfficialSupported: true
         ),
         // LFM2 / LFM3 / LFM2-Encoder / ModernBERT decision & hybrid encoder families.
         QWModelFamilySpec(
@@ -575,6 +575,32 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             defaultMTPIsDense: true,
             defaultMTPAttentionIsSparse: false,
             defaultIndexerKNormIsRMS: true
+        ),
+        QWModelFamilySpec(
+            modelType: "nanbeige",
+            family: .nanbeige,
+            defaultAttnOutputGate: false,
+            usesPlusOneRMSNorm: false,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: false,
+            defaultAllFullAttention: true,
+            defaultNormTopKProb: false,
+            disallowsMoEConfig: true,
+            maxSpeculativeDrafts: 15,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 166101,
+                imStartTokenId: 166100,
+                imEndTokenId: 166101,
+                thinkTokenId: 166103,
+                endThinkTokenId: 166104,
+                extraStopTokenIds: [166102],
+                usesChatTemplateIds: true
+            ),
+            defaultHeadDimFromHidden: true,
+            defaultPartialRotaryOne: true,
+            allowsAutoMap: true
         ),
     ]
 

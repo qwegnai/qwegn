@@ -67,9 +67,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     private var resolvedConfig: QWVisionConfig
     private var metalBackend: QWVisionMetalBackend?
     private var residentWeights: QWVisionWeights?
-    private var inkling2Weights: QWInkling2VisionWeights?
-    private var lfm3Weights: QWLFM3VisionWeights?
-    private var siglip2Weights: QWSigLIP2VisionWeights?
+    private var fallbackRef: QWVisionMetalBackend.CPURef?
     private var keepResidentFlag: Bool = false
     private var allowOnDemandFlag: Bool = true
 
@@ -79,8 +77,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
 
     public var isLoaded: Bool {
         lock.withLock {
-            metalBackend != nil || residentWeights != nil
-                || inkling2Weights != nil || lfm3Weights != nil || siglip2Weights != nil
+            metalBackend != nil || residentWeights != nil || fallbackRef != nil
         }
     }
 
@@ -94,8 +91,8 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
 
     public var isVisionEnabled: Bool {
         lock.withLock {
-            keepResidentFlag || allowOnDemandFlag || metalBackend != nil || residentWeights != nil
-                || inkling2Weights != nil || lfm3Weights != nil || siglip2Weights != nil
+            keepResidentFlag || allowOnDemandFlag || metalBackend != nil
+                || residentWeights != nil || fallbackRef != nil
         }
     }
 
@@ -103,9 +100,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         lock.withLock {
             (metalBackend?.residentBytes ?? 0)
                 + (residentWeights?.residentBytes ?? 0)
-                + (inkling2Weights?.residentBytes ?? 0)
-                + (lfm3Weights?.residentBytes ?? 0)
-                + (siglip2Weights?.residentBytes ?? 0)
+                + (fallbackRef?.residentBytes ?? 0)
         }
     }
 
@@ -244,99 +239,49 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         }
     }
 
-    private func makeInkling2WeightsLocked() throws -> QWInkling2VisionWeights {
-        try QWInkling2VisionWeights(checkpoint: try openCheckpointLocked())
-    }
-
-    private func makeLFM3WeightsLocked() throws -> QWLFM3VisionWeights {
-        try QWLFM3VisionWeights(checkpoint: try openCheckpointLocked())
-    }
-
-    private func makeSigLIP2WeightsLocked() throws -> QWSigLIP2VisionWeights {
-        try QWSigLIP2VisionWeights(checkpoint: try openCheckpointLocked())
-    }
-
-    private func loadCPUWeightsFromSource() throws -> QWVisionWeights {
-        switch source {
-        case .pack(let packPath):
-            return try QWVisionWeights(pack: packPath)
-        case .directory(let dir):
-            return try QWVisionWeights(dir: dir)
-        case .custom(let builder):
-            return try builder()
+    private func makeFallbackRefLocked(from ck: QWVisionCheckpoint) throws -> QWVisionMetalBackend.CPURef {
+        switch ck.config.architecture {
+        case .qwen3VL: return .qwen3VL(QWVisionRef(weights: try QWVisionWeights(checkpoint: ck)))
+        case .inkling2: return .inkling2(QWInkling2VisionRef(weights: try QWInkling2VisionWeights(checkpoint: ck)))
+        case .lfm3VL: return .lfm3VL(QWLFM3VisionRef(weights: try QWLFM3VisionWeights(checkpoint: ck)))
+        case .siglip2: return .siglip2(QWSigLIP2VisionRef(weights: try QWSigLIP2VisionWeights(checkpoint: ck)))
         }
     }
 
     private func loadResidentLocked() throws {
-        if metalBackend != nil || residentWeights != nil || inkling2Weights != nil
-            || lfm3Weights != nil || siglip2Weights != nil {
-            return
-        }
-        if resolvedConfig.architecture == .inkling2 {
-            let loaded = try makeInkling2WeightsLocked()
-            resolvedConfig = loaded.config
-            inkling2Weights = loaded
-            return
-        }
-        if resolvedConfig.architecture == .lfm3VL {
-            let loaded = try makeLFM3WeightsLocked()
-            resolvedConfig = loaded.config
-            lfm3Weights = loaded
-            return
-        }
-        if resolvedConfig.architecture == .siglip2 {
-            let loaded = try makeSigLIP2WeightsLocked()
-            resolvedConfig = loaded.config
-            siglip2Weights = loaded
+        if metalBackend != nil || residentWeights != nil || fallbackRef != nil {
             return
         }
         let forceCPU = ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1"
         let canTryMetal = !forceCPU && Self.shouldUseMetal(hal: preferredHal)
-        if canTryMetal {
-            switch source {
-            case .pack(let packPath):
-                let ck = try QWVisionCheckpoint(pack: packPath)
-                resolvedConfig = ck.config
+        switch source {
+        case .pack, .directory:
+            let ck = try openCheckpointLocked()
+            resolvedConfig = ck.config
+            if canTryMetal {
                 do {
                     metalBackend = try QWVisionMetalBackend(checkpoint: ck, hal: preferredHal)
                     return
-                } catch is QWHalError {
-                    residentWeights = try QWVisionWeights(checkpoint: ck)
-                    return
-                }
-            case .directory(let dir):
-                let ck = try QWVisionCheckpoint(dir: dir)
-                resolvedConfig = ck.config
-                do {
-                    metalBackend = try QWVisionMetalBackend(checkpoint: ck, hal: preferredHal)
-                    return
-                } catch is QWHalError {
-                    residentWeights = try QWVisionWeights(checkpoint: ck)
-                    return
-                }
-            case .custom(let builder):
-                let loaded = try builder()
-                resolvedConfig = loaded.config
+                } catch is QWHalError {}
+            }
+            fallbackRef = try makeFallbackRefLocked(from: ck)
+        case .custom(let builder):
+            let loaded = try builder()
+            resolvedConfig = loaded.config
+            if canTryMetal {
                 do {
                     metalBackend = try QWVisionMetalBackend(weights: loaded, hal: preferredHal)
                     return
-                } catch is QWHalError {
-                    residentWeights = loaded
-                    return
-                }
+                } catch is QWHalError {}
             }
+            residentWeights = loaded
         }
-        let loaded = try loadCPUWeightsFromSource()
-        resolvedConfig = loaded.config
-        residentWeights = loaded
     }
 
     private func unloadLocked() {
         metalBackend = nil
         residentWeights = nil
-        inkling2Weights = nil
-        lfm3Weights = nil
-        siglip2Weights = nil
+        fallbackRef = nil
     }
 
     public func setVisionLoaded(_ loaded: Bool) throws {
@@ -353,8 +298,8 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     public func prepareForPrompt(hasImages: Bool) throws {
         try lock.withLock {
             if hasImages {
-                guard keepResidentFlag || allowOnDemandFlag || metalBackend != nil || residentWeights != nil
-                        || inkling2Weights != nil || lfm3Weights != nil || siglip2Weights != nil else {
+                guard keepResidentFlag || allowOnDemandFlag || metalBackend != nil
+                        || residentWeights != nil || fallbackRef != nil else {
                     throw QWVisionError.badLayout(
                         "Vision tower is disabled in Model Settings (enable 'Load Vision Tower' in Settings → Model)"
                     )
@@ -381,67 +326,33 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         bins: QWVisionRef.InterpBins,
         posIds: [Int32]
     ) throws -> [Float] {
-        let forceCPU = ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1"
         enum EngineSelection {
             case metal(QWVisionMetalBackend)
             case cpu(QWVisionWeights)
-            case inkling2(QWInkling2VisionWeights)
-            case lfm3VL(QWLFM3VisionWeights)
-            case siglip2(QWSigLIP2VisionWeights)
+            case ref(QWVisionMetalBackend.CPURef)
         }
         let selection: EngineSelection = try lock.withLock {
-            guard keepResidentFlag || allowOnDemandFlag || metalBackend != nil || residentWeights != nil
-                    || inkling2Weights != nil || lfm3Weights != nil || siglip2Weights != nil else {
+            guard keepResidentFlag || allowOnDemandFlag || metalBackend != nil
+                    || residentWeights != nil || fallbackRef != nil else {
                 throw QWVisionError.badLayout(
                     "Vision tower is disabled in Model Settings (enable 'Load Vision Tower' in Settings → Model)"
                 )
             }
-            switch resolvedConfig.architecture {
-            case .inkling2:
-                if inkling2Weights == nil { inkling2Weights = try makeInkling2WeightsLocked() }
-                guard let iw = inkling2Weights else {
-                    throw QWVisionError.badLayout("Inkling-2 vision weights failed to load")
-                }
-                return .inkling2(iw)
-            case .lfm3VL:
-                if lfm3Weights == nil { lfm3Weights = try makeLFM3WeightsLocked() }
-                guard let lw = lfm3Weights else {
-                    throw QWVisionError.badLayout("LFM3-VL vision weights failed to load")
-                }
-                return .lfm3VL(lw)
-            case .siglip2:
-                if siglip2Weights == nil { siglip2Weights = try makeSigLIP2WeightsLocked() }
-                guard let sw = siglip2Weights else {
-                    throw QWVisionError.badLayout("SigLIP2 vision weights failed to load")
-                }
-                return .siglip2(sw)
-            case .qwen3VL:
-                if forceCPU {
-                    if let existing = residentWeights { return .cpu(existing) }
-                    let cpuW = try loadCPUWeightsFromSource()
-                    resolvedConfig = cpuW.config
-                    if metalBackend == nil { residentWeights = cpuW }
-                    return .cpu(cpuW)
-                }
-                try loadResidentLocked()
-                if let metal = metalBackend { return .metal(metal) }
-                guard let weights = residentWeights else {
-                    throw QWVisionError.badLayout("Vision weights failed to load")
-                }
-                return .cpu(weights)
+            try loadResidentLocked()
+            if let metal = metalBackend { return .metal(metal) }
+            if let ref = fallbackRef { return .ref(ref) }
+            guard let weights = residentWeights else {
+                throw QWVisionError.badLayout("Vision weights failed to load")
             }
+            return .cpu(weights)
         }
         switch selection {
         case .metal(let metal):
             return try metal.encodeSync(patches: patches, grid: grid, bins: bins, posIds: posIds)
         case .cpu(let weights):
             return QWVisionRef(weights: weights).encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
-        case .inkling2(let iw):
-            return QWInkling2VisionRef(weights: iw).encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
-        case .lfm3VL(let lw):
-            return QWLFM3VisionRef(weights: lw).encode(patches: patches, plan: grid, posIds: posIds)
-        case .siglip2(let sw):
-            return QWSigLIP2VisionRef(weights: sw).encode(patches: patches, plan: grid, bins: bins)
+        case .ref(let ref):
+            return ref.encode(patches: patches, grid: grid, bins: bins, posIds: posIds)
         }
     }
 

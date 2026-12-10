@@ -261,9 +261,14 @@ extension QWEngineDriver.WeightLoader {
                 return (v, down, moe)
             }
             let gu = try packedGU(blk)
-            let downName = hasTensor(blk + "mlp.down_proj.weight")
-                ? (blk + "mlp.down_proj.weight")
-                : (blk + "block_sparse_moe.w2.weight")
+            let downName: String
+            if hasTensor(blk + "mlp.down_proj.weight") {
+                downName = blk + "mlp.down_proj.weight"
+            } else if hasTensor(blk + "block_sparse_moe.w2.weight") {
+                downName = blk + "block_sparse_moe.w2.weight"
+            } else {
+                downName = blk + "feed_forward.w2.weight"
+            }
             let down = try q4(downName, n: geometry.hidden, k: geometry.intermediate)
             return (gu, down, nil)
         }
@@ -313,7 +318,8 @@ extension QWEngineDriver.WeightLoader {
         }
 
         mutating func loadGQAAttn(
-            _ blk: String, geometry: QWModelGeometry, includeMBSA: Bool
+            _ blk: String, geometry: QWModelGeometry, includeMBSA: Bool,
+            layerKind: String = "full_attention"
         ) throws -> AttnW {
             var attnSpecs = [
                 (blk + "self_attn.q_proj.weight", geometry.qProjOut),
@@ -366,8 +372,56 @@ extension QWEngineDriver.WeightLoader {
             } else {
                 mbsaW = nil
             }
+            let gateProj: QWWeightView? = geometry.hasSeparateHeadWiseAttnGate
+                ? try q4(blk + "self_attn.gate_proj.weight", n: geometry.qHeads, k: geometry.hidden)
+                : nil
             return AttnW(qkvProj: qkvProj, q: attnSub[0], k: attnSub[1], v: attnSub[2],
-                         o: o, wq: wq, wkTiled: wkT, mbsa: mbsaW, qkvBias: qkvBias, oBias: oBias)
+                         o: o, wq: wq, wkTiled: wkT, mbsa: mbsaW, qkvBias: qkvBias, oBias: oBias,
+                         gateProj: gateProj, layerKind: layerKind)
+        }
+
+        mutating func loadShortConvLayer(
+            blk: String, layer l: Int, ln1: QWTensorValue, ln2: QWTensorValue,
+            postSelfAttn: QWTensorValue?, postFFN: QWTensorValue?,
+            gu: QWMLPWeight, down: QWWeightView, moe: MoEW?,
+            gatedNorms: QWEngineDriver.GatedLayerNorms?, geometry: QWModelGeometry
+        ) throws -> LayerW {
+            let h = geometry.hidden
+            let scCfg = geometry.shortConvConfig
+            let kernel = max(1, scCfg?.kernelSize ?? geometry.shortConvKernelSize)
+            let isGated = scCfg?.isGated ?? true
+            let inRows = isGated ? 3 * h : h
+            let inName = [blk + "conv.in_proj.weight", blk + "short_conv.in_proj.weight"]
+                .first(where: { hasTensor($0) }) ?? (blk + "conv.in_proj.weight")
+            let inProj = try q4(inName, n: inRows, k: h)
+            let convWName = [blk + "conv.conv.weight", blk + "short_conv.conv.weight", blk + "conv.weight"]
+                .first(where: { hasTensor($0) }) ?? (blk + "conv.conv.weight")
+            let convW = try f16w(convWName, h * kernel)
+            let convB: QWTensorValue?
+            if scCfg?.hasBias == true {
+                let bName = [blk + "conv.conv.bias", blk + "conv.bias", blk + "short_conv.conv.bias"]
+                    .first(where: { hasTensor($0) }) ?? (blk + "conv.conv.bias")
+                convB = try f16w(bName, h)
+            } else {
+                convB = nil
+            }
+            let outName = [blk + "conv.out_proj.weight", blk + "short_conv.out_proj.weight"]
+                .first(where: { hasTensor($0) }) ?? (blk + "conv.out_proj.weight")
+            let outProj = try q4(outName, n: h, k: h)
+            let mhcW: MHCLayerWeights?
+            if let mhc = geometry.mhcConfig, l >= mhc.start, l < mhc.end {
+                mhcW = try loadMHC(blk, mhc: mhc)
+            } else {
+                mhcW = nil
+            }
+            let sc = QWEngineDriver.ShortConvW(
+                inProj: inProj, convW: convW, convB: convB,
+                outProj: outProj, kernelSize: kernel, isGated: isGated)
+            return LayerW(ln1: ln1, ln2: ln2, gu: gu, down: down,
+                          kind: moe == nil ? .shortConv : .shortConvMoe,
+                          gdn: nil, attn: nil, moe: moe, mhc: mhcW,
+                          shortConv: sc, gatedNorms: gatedNorms,
+                          postSelfAttnNorm: postSelfAttn, postFFNNorm: postFFN)
         }
 
         /// Every layer's weights, in the plan's order.
@@ -379,7 +433,16 @@ extension QWEngineDriver.WeightLoader {
                 let ln1 = norms.ln1
                 let ln2 = norms.ln2
                 let gatedNorms = norms.gated
+                let postSelfAttn = norms.postSelfAttn
+                let postFFN = norms.postFFN
                 let (gu, down, moe) = try loadLayerMLP(blk, isMoE: geometry.isMoELayer(l), geometry: geometry, layer: l)
+                if geometry.isShortConv(l) {
+                    ws.append(try loadShortConvLayer(
+                        blk: blk, layer: l, ln1: ln1, ln2: ln2,
+                        postSelfAttn: postSelfAttn, postFFN: postFFN,
+                        gu: gu, down: down, moe: moe, gatedNorms: gatedNorms, geometry: geometry))
+                    continue
+                }
                 if geometry.isCompressedAttention(l) {
                     ws.append(try loadHCAAttnLayer(
                         blk: blk, layer: l, ln1: ln1, ln2: ln2,
@@ -400,7 +463,9 @@ extension QWEngineDriver.WeightLoader {
                             gatedNorms: gatedNorms))
                         continue
                     }
-                    let attn = try loadGQAAttn(blk, geometry: geometry, includeMBSA: true)
+                    let lKind = geometry.descriptor.layerTypes.indices.contains(l)
+                        ? geometry.descriptor.layerTypes[l] : "full_attention"
+                    let attn = try loadGQAAttn(blk, geometry: geometry, includeMBSA: true, layerKind: lKind)
                     let mhcW: MHCLayerWeights?
                     if let mhc = geometry.mhcConfig, l >= mhc.start, l < mhc.end {
                         mhcW = try loadMHCOrContractedHC(blk, mhc: mhc)
@@ -410,7 +475,8 @@ extension QWEngineDriver.WeightLoader {
                     ws.append(LayerW(ln1: ln1, ln2: ln2, gu: gu, down: down,
                                      kind: moe == nil ? .fullAttention : .moe,
                                      gdn: nil, attn: attn, moe: moe, mhc: mhcW,
-                                     gatedNorms: gatedNorms))
+                                     gatedNorms: gatedNorms,
+                                     postSelfAttnNorm: postSelfAttn, postFFNNorm: postFFN))
                 } else {
                     if geometry.gdnVectorDecay {
                         ws.append(try loadKDALayer(

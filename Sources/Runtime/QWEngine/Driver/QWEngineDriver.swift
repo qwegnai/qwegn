@@ -225,7 +225,6 @@ public final class QWEngineDriver: @unchecked Sendable {
                 kvMode: QWKVMode = .f16,
                 rawKVMode: String? = nil,
                 gdnPrefillMode: GDNPrefillMode = .chunked,
-                weightArenaSizing: QWWeightArenaSizing = .planned,
                 mtpDrafts: Int = 0,
                 mtpBackend: QWMTPBackend? = nil,
                 prefillScratchEviction: QWPrefillScratchEvictionPolicy = .auto,
@@ -287,7 +286,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             self.hal = trunk.hal
             self.hasVisionWeights = trunk.hasVisionWeights
             self.ropeRows = trunk.geometry.descriptor.maxPositionEmbeddings
-            self.layerKernels = trunk.layerKernels
+            self.layerKernels = []
             self.mtpAdaptiveDepth = cfg.mtpAdaptiveDepth
             self.mtpAdaptiveEntropyThreshold = cfg.mtpAdaptiveEntropyThreshold
             self.mtpRelaxedMargin = cfg.mtpRelaxedMargin
@@ -349,6 +348,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         let attnL = (0..<numV).filter { geometry.isVirtualLayerFullAttention($0) }
         let hcaL = (0..<numV).filter { geometry.isVirtualLayerCompressedAttention($0) }
         let gdnL = (0..<numV).filter { geometry.isVirtualLayerGDN($0) }
+        let shortConvL = (0..<numV).filter { geometry.isVirtualLayerShortConv($0) }
         let tPack1 = ContinuousClock.now
         let earlyPlan = try Self.prewarmEarlyStandardPipelines(
             startup: startup, lsaConfig: lsaConfig, resolvedCfg: resolvedCfg,
@@ -362,7 +362,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         let mhcSplitVal = try QWMHCSplitRouter(hal: prelimHal, geometry: geometry)
         let attnPrefillVal = try QWAttnPrefill(
             hal: prelimHal,
-            backend: prelimHal.caps.isMetal4TensorCapable ? .naxX64 : .scalar,
+            backend: .naxX64,
             geometry: geometry, enabled: stdAttnEnabled)
         let pagedAttnPrefillVal = try QWAttnPagedPrefill(
             hal: prelimHal, geometry: geometry, kvMode: kvMode, enabled: stdAttnEnabled)
@@ -372,6 +372,11 @@ public final class QWEngineDriver: @unchecked Sendable {
         var gMap = [Int](repeating: -1, count: numV); for (i, gl) in gdnL.enumerated() { gMap[gl] = i }
         var aMap = [Int](repeating: -1, count: numV); for (i, al) in attnL.enumerated() { aMap[al] = i }
         var hMap = [Int](repeating: -1, count: numV); for (i, hl) in hcaL.enumerated() { hMap[hl] = i }
+        var scMap = [Int](repeating: -1, count: numV); for (i, scl) in shortConvL.enumerated() { scMap[scl] = i }
+        let shortConvOpVal = shortConvL.isEmpty ? nil : try QWShortConv(hal: prelimHal)
+        let headwiseGatePSOVal: (any MTLComputePipelineState)? = geometry.hasSeparateHeadWiseAttnGate
+            ? try prelimHal.pipeline("qwg_attn_headwise_sigmoid_gate_f16")
+            : nil
         let headVal = try QWHead(hal: prelimHal, geometry: geometry)
         let gdnNormSig = geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
         let gdnGateSc = geometry.gdnGatingConfig?.outputGateScale ?? 1.0
@@ -457,6 +462,8 @@ public final class QWEngineDriver: @unchecked Sendable {
         try budget.weightPlan.check(QWTensorShape([tableRopeRows, geometry.rotaryDims], .f32), at: L.weightRequest)
         let ropeApp = try QWRopeApply(tables: tables, hal: prelimHal, weights: wsub, arena: budget.arena, geometry: geometry)
         L.weightRequest += 1
+        let perKindRopeTablesVal = try Self.loadPerKindRopeTables(
+            &L, geometry: geometry, tableRopeRows: tableRopeRows, wsub: wsub, budget: budget)
         let eWeights = try L.loadEchoDraftWeightsIfNeeded(drafts: startup.mtpWeightDrafts)
         let mWeights = try Self.loadMTPWeights(&L, drafts: startup.mtpWeightDrafts, geometry: geometry)
         try budget.weightPlan.finish(requests: L.weightRequest, usedBytes: wsub.usedBytes)
@@ -614,8 +621,14 @@ public final class QWEngineDriver: @unchecked Sendable {
             hcaLsaBuffer: hcaLsaBufferVal,
             pscBuffer: asub.region.buffer,
             pscByteOffset: asub.region.base + builtScratch.gsOff,
-            pscByteLength: asub.usedBytes - builtScratch.gsOff
+            pscByteLength: asub.usedBytes - builtScratch.gsOff,
+            shortConvLayers: shortConvL,
+            shortConvIndexMap: scMap,
+            shortConvOp: shortConvOpVal,
+            headwiseGatePSO: headwiseGatePSOVal,
+            perKindRopeTables: perKindRopeTablesVal
         )
+        self.standardState?.configuredOSReserveGiB = osReserveGiB ?? tuning.overlaid(environment: cfg.environment).osReserveGiB
         self._trunkExecutor = QWStandardTrunkExecutor(driver: self)
         self.mtpDraftEncoder?.driver = self
 

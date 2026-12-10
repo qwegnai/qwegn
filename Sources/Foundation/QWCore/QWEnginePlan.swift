@@ -13,6 +13,8 @@ public struct QWEnginePlan: Sendable, Equatable, Codable {
         case gdn
         /// Linear attention with vector decay / separate conv (KDA).
         case kda
+        /// Depthwise causal ShortConv layer.
+        case shortConv
         /// Full attention without a sparse indexer.
         case fullAttention
         /// Full attention driven by a QSA sparse indexer.
@@ -207,6 +209,8 @@ public struct QWEnginePlan: Sendable, Equatable, Codable {
             let attention: LayerAttentionKind
             if geometry.isCompressedAttention(index) {
                 attention = .hcaCompressed
+            } else if geometry.isShortConv(index) {
+                attention = .shortConv
             } else if geometry.isFullAttention(index) {
                 attention = geometry.usesAnyMLA ? .mlaCompressed : (isQSA ? .qsaSparse : .fullAttention)
             } else {

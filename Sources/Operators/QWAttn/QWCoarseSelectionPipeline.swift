@@ -202,8 +202,9 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
         guard targetMacros > prevMacros else { return }
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
         QWCoarsePoolIndex.encodeClusterMacros(
-            enc, pso: pipelines.cluster1024, pooledKeys: pooledKeys,
-            csr: csr, startMacro: prevMacros, numMacros: targetMacros - prevMacros, indexDim: indexDim)
+            enc, pso: pipelines.cluster1024, widePso: pipelines.cluster1024Wide,
+            pooledKeys: pooledKeys, csr: csr, startMacro: prevMacros,
+            numMacros: targetMacros - prevMacros, indexDim: indexDim)
         if postBarrier {
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
         }

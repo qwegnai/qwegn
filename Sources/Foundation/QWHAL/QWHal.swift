@@ -46,9 +46,16 @@ public struct QWDeviceCaps: Sendable {
     }
     public var hasDynamicCaching: Bool { familyApple9 || familyApple10 || familyApple11 }
 
+    private static func isPro96GPRArchitecture(_ arch: String) -> Bool {
+        let lower = arch.lowercased()
+        guard let gIdx = lower.lastIndex(of: "g") else { return false }
+        let suffix = lower[lower.index(after: gIdx)...]
+        return suffix.count >= 2 && suffix.last == "p" && suffix.dropLast().allSatisfy(\.isASCII) && suffix.dropLast().allSatisfy(\.isNumber)
+    }
+
     public var registerBudgetTier: QWRegisterBudgetTier {
         if !hasDynamicCaching { return .staticM1M2 }
-        if (!familyApple10 && !familyApple11) || architectureName.lowercased().contains("g17p") {
+        if (!familyApple10 && !familyApple11) || Self.isPro96GPRArchitecture(architectureName) {
             return .gpr96Pro
         }
         return .gpr128Max
@@ -373,8 +380,8 @@ public final class QWHal: @unchecked Sendable {
     /// write-only, so this is the readable seam over the same numbers.
     public static func standardConstants(geometry: QWModelGeometry)
         -> (hasQGate: Bool, qStride: UInt32, attnScale: Float) {
-        (geometry.attnOutputGate,
-         geometry.attnOutputGate ? 2 : 1,
+        (geometry.hasPackedAttnOutputGate,
+         geometry.hasPackedAttnOutputGate ? 2 : 1,
          Float(1.0 / Double(geometry.headDim).squareRoot()))
     }
 

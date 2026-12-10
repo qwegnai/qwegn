@@ -22,11 +22,8 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertTrue(QWModelFamilyRegistry.shared.isSupported(modelType: "qwen4_exp"))
     }
 
-    func testMistralWaitsForTheSlidingWindow() {
-        // Every published Mistral config declares `sliding_window: 4096`,
-        // and the engine has no window — so the admission gate must not
-        // claim the family until the window lands (C116).
-        XCTAssertFalse(QWModelFamilyRegistry.shared.isSupported(modelType: "mistral"))
+    func testMistralIsOfficiallySupported() {
+        XCTAssertTrue(QWModelFamilyRegistry.shared.isSupported(modelType: "mistral"))
     }
 
     func testTheQwen3FamiliesAreOfficiallySupported() {
@@ -78,11 +75,12 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "lfm2_encoder")?.family, .lfm2Encoder)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "modernbert")?.family, .modernBert)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "gigachat4")?.family, .gigachat4)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "nanbeige")?.family, .nanbeige)
 
         let expected: Set<QWModelDescriptor.Family> = [
             .qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop, .glm5Next,
             .ernie55MoE, .maxwellMoE, .qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense,
-            .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4,
+            .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4, .nanbeige,
         ]
         XCTAssertEqual(Set(QWModelDescriptor.Family.allCases), expected)
     }

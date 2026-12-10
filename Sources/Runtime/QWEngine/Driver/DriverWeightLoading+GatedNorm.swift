@@ -114,12 +114,46 @@ extension QWEngineDriver.WeightLoader {
     mutating func loadLayerNorms(
         _ blk: String,
         geometry: QWModelGeometry
-    ) throws -> (ln1: QWTensorValue, ln2: QWTensorValue, gated: QWEngineDriver.GatedLayerNorms?) {
+    ) throws -> (
+        ln1: QWTensorValue,
+        ln2: QWTensorValue,
+        gated: QWEngineDriver.GatedLayerNorms?,
+        postSelfAttn: QWTensorValue?,
+        postFFN: QWTensorValue?
+    ) {
         let h = geometry.hidden
         guard let gn = geometry.gatedNormConfig else {
-            let ln1 = try f16wNorm(blk + "input_layernorm.weight", h)
-            let ln2 = try f16wNorm(blk + "post_attention_layernorm.weight", h)
-            return (ln1, ln2, nil)
+            let ln1Candidates = [
+                blk + "operator_norm.weight",
+                blk + "input_layernorm.weight",
+                blk + "attn_norm.weight"
+            ]
+            let ln2Candidates = [
+                blk + "ffn_norm.weight",
+                blk + "mlp_norm.weight",
+                blk + "post_attention_layernorm.weight"
+            ]
+            let ln1Name = ln1Candidates.first(where: { hasTensor($0) }) ?? (blk + "input_layernorm.weight")
+            let ln2Name = ln2Candidates.first(where: { hasTensor($0) }) ?? (blk + "post_attention_layernorm.weight")
+            let ln1 = try f16wNorm(ln1Name, h)
+            let ln2 = try f16wNorm(ln2Name, h)
+            guard geometry.useSandwichNorm else {
+                return (ln1, ln2, nil, nil, nil)
+            }
+            let postAttnCandidates = [
+                blk + "post_operator_norm.weight",
+                blk + "post_self_attn_layernorm.weight",
+                blk + "post_attention_layernorm.weight"
+            ]
+            let postFFNCandidates = [
+                blk + "post_ffn_norm.weight",
+                blk + "post_feedforward_layernorm.weight"
+            ]
+            let postAttnName = postAttnCandidates.first(where: { hasTensor($0) }) ?? postAttnCandidates[0]
+            let postFFNName = postFFNCandidates.first(where: { hasTensor($0) }) ?? postFFNCandidates[0]
+            let postSelfAttn = try f16wNorm(postAttnName, h)
+            let postFFN = try f16wNorm(postFFNName, h)
+            return (ln1, ln2, nil, postSelfAttn, postFFN)
         }
         let input = try loadGatedNorm(blk + "input_layernorm.", dim: h, config: gn)
         let postSelfAttn = geometry.useSandwichNorm
@@ -135,7 +169,7 @@ extension QWEngineDriver.WeightLoader {
             postAttn: postAttn,
             postFFN: postFFN
         )
-        return (input.weight, postAttn.weight, bundle)
+        return (input.weight, postAttn.weight, bundle, nil, nil)
     }
 
     mutating func loadFinalNormBundle(

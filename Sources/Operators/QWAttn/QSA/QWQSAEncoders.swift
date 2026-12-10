@@ -80,11 +80,12 @@ public enum QWQSAEncoders {
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
         if clusters.isEmeans {
             let pso = try hal.pipeline("qwg_emeans_cluster_1024")
+            let widePso = indexDim > 128 ? try hal.pipeline("qwg_emeans_cluster_1024_wide") : nil
             let csr = QWCoarsePoolIndex.LayerCSR(
                 centroids: clusters.centroids, memberPools: clusters.bucketMembers,
                 clusterSpans: clusters.bucketSizes, maxMacros: max(u1, clusters.maxUnits))
             QWCoarsePoolIndex.encodeClusterMacros(
-                enc, pso: pso, pooledKeys: pooled, csr: csr,
+                enc, pso: pso, widePso: widePso, pooledKeys: pooled, csr: csr,
                 startMacro: u0, numMacros: u1 - u0, indexDim: indexDim)
         } else {
             try encodeLSAWardCluster(enc, hal: hal, pooled: pooled, clusters: clusters,
@@ -105,8 +106,9 @@ public enum QWQSAEncoders {
         let idxH = hal.geometry.indexerHeads > 0 ? hal.geometry.indexerHeads : 4
         let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
         let idxRowElems = idxH * idxD
-        let canCluster = idxH == 4 && idxD == 128
-        if canCluster, let clusters = lsaClusters, let cScratch = clusters.emeansScratch {
+        let canEmeans = idxH > 0 && idxD > 0 && idxD <= 256 && (idxD % 4 == 0)
+        let canLegacyWard = idxH == 4 && idxD == 128
+        if canEmeans, let clusters = lsaClusters, let cScratch = clusters.emeansScratch {
             let probe = max(544, blockTopK + 32)
             let bg = QWCoarsePoolIndex.batchGeometry(
                 pos0: pos0, units: rows, budgetBlocks: blockTopK,
@@ -127,16 +129,16 @@ public enum QWQSAEncoders {
                     let subBg = QWCoarsePoolIndex.batchGeometry(
                         pos0: pos0 + r0, units: subRows, budgetBlocks: blockTopK,
                         windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
-                    let qSlice = idxQ.slice(byteOffset: r0 * 4 * 128 * 4, count: subRows * 4 * 128, dtype: .f32)
+                    let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
                     let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
                     var ePrm = QWCoarsePoolIndex.SelectParams(
-                        T: subRows, pos0: pos0 + r0, indexDim: 128, budgetBlocks: blockTopK,
+                        T: subRows, pos0: pos0 + r0, indexDim: idxD, budgetBlocks: blockTopK,
                         windowBlocks: 0, hasSink: false, writeCount: false, listStride: blockTopK,
                         rowStep: 1, maxRow: subRows, clusterStride: cScratch.clusterStride,
-                        probeClusters: probe, candCap: cScratch.candCap)
+                        probeClusters: probe, candCap: cScratch.candCap, idxHeads: idxH)
                     let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
                     if subBg.numClusters > 0 {
-                        let useCoarseTiled = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 4
+                        let useCoarseTiled = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 4 && (idxD % 128 == 0)
                         enc.setComputePipelineState(useCoarseTiled ? psoCoarseTiled : psoCoarse)
                         qSlice.bind(enc, index: 0)
                         csr.centroids.bind(enc, index: 1)
@@ -194,7 +196,7 @@ public enum QWQSAEncoders {
         guard tileRows >= 1 && maxBlocks <= totalScoreElems else {
             throw QWQSAError.selectionLimitExceeded(positions: pos0 + rows, limit: totalScoreElems * 4)
         }
-        if canCluster, let clusters = lsaClusters, !clusters.isEmeans, (pos0 + rows) / 512 > 0 {
+        if canLegacyWard, let clusters = lsaClusters, !clusters.isEmeans, (pos0 + rows) / 512 > 0 {
             let lsaPso = try hal.pipeline("qwg_lsa_qsa_select")
             var r0 = 0
             while r0 < rows {

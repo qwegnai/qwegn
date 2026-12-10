@@ -417,6 +417,7 @@ struct QWResolvedCliEngineConfig {
         }
         if let streamNgrams = knobs.streamNgrams {
             tuning.streamNgrams = streamNgrams
+            tuning.streamNgramsExplicit = true
         }
         return QWEngineBuildOptions(
             packPath: resolvedPack,

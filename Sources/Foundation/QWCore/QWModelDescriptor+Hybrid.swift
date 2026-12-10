@@ -233,6 +233,13 @@ extension QWModelDescriptor {
         (0..<numLayers).contains(l) && layerTypes[l] == "linear_attention"
     }
 
+    /// True when physical layer `l` uses a causal/centered ShortConv mixer.
+    public func isShortConv(_ l: Int) -> Bool {
+        guard (0..<numLayers).contains(l) else { return false }
+        let kind = layerTypes[l]
+        return kind == "conv" || kind == "shortconv" || kind == "centered_conv"
+    }
+
     /// 0-based module indices of compressed-attention (HCA) layers.
     public var compressedAttentionLayers: [Int] {
         layerTypes.indices.filter { layerTypes[$0] == "compressed_attention" }
@@ -241,6 +248,11 @@ extension QWModelDescriptor {
     /// 0-based module indices of linear-attention (GDN/KDA) layers.
     public var linearAttentionLayers: [Int] {
         layerTypes.indices.filter { layerTypes[$0] == "linear_attention" }
+    }
+
+    /// 0-based module indices of ShortConv layers.
+    public var shortConvLayers: [Int] {
+        layerTypes.indices.filter { isShortConv($0) }
     }
 
     /// True when the model executes MLA on its full-attention layers.
@@ -286,7 +298,7 @@ extension QWModelDescriptor {
         let gateBoundHex = d.gdnGateLowerBound.map { "0x" + String($0.bitPattern, radix: 16, uppercase: false) } ?? "-"
         f.append("kda=\(d.gdnVectorDecay ? 1 : 0),\(d.gdnLowRankDim ?? 0),\(d.gdnSeparateConv ? 1 : 0),\(gateBoundHex)")
         f.append("mla=\(d.mlaUseNoPE ? 1 : 0),\(d.kvLoraRank ?? 0),\(d.qLoraRank ?? 0),\(d.hybridMLAConfig != nil ? 1 : 0)")
-        f.append("loop=\(d.loopSettings.map { "\($0.start),\($0.end),\($0.evalCount)" } ?? "-")")
+        f.append("loop=\(d.loopSettings.map { "\($0.start),\($0.end),\($0.evalCount)\($0.applyFinalNormBetweenLoops ? ",fn=1" : "")" } ?? "-")")
         f.append("mhc=\(d.mhcConfig.map { "\($0.start),\($0.end),\($0.streams),\($0.iterations)" } ?? "-")")
         switch d.activationKind {
         case .silu:
@@ -433,6 +445,38 @@ extension QWModelDescriptor {
         try inv(t.output_router_logits != true, "unsupported 'output_router_logits'")
     }
 
+    internal static func decodeLoopSettings(
+        text t: ConfigEnvelope.Text,
+        env: ConfigEnvelope,
+        rawText: [String: Any],
+        hasLoopConfig: Bool,
+        inv: (Bool, String) throws -> Void
+    ) throws -> LoopSettings? {
+        let rawLoop = t.loop_settings ?? env.loop_settings
+        let loopLossWeights = t.loop_loss_weights ?? env.loop_loss_weights
+        let rawNumLoops: Int? = (loopLossWeights?.isEmpty == false)
+            ? (loopLossWeights!.count + 1)
+            : (t.num_loops ?? env.num_loops)
+        if let nl = rawNumLoops {
+            try inv(nl >= 1, "num_loops \(nl) < 1")
+        }
+        let skipLoopFinalNorm = t.skip_loop_final_norm ?? env.skip_loop_final_norm ?? false
+        return rawLoop.flatMap { rl in
+            guard let s = rl.start, let e = rl.end, s >= 0, e > s, e <= t.num_hidden_layers else { return nil }
+            return LoopSettings(start: s, end: e, evalCount: max(1, rl.eval_count ?? rl.counts?.first ?? 1), counts: rl.counts)
+        } ?? (hasLoopConfig ? inkling2LoopSettings(rawText: rawText, numLayers: t.num_hidden_layers) : nil)
+          ?? rawNumLoops.flatMap { nl -> LoopSettings? in
+              guard nl > 1 else { return nil }
+              return LoopSettings(
+                  start: 0,
+                  end: t.num_hidden_layers,
+                  evalCount: nl,
+                  counts: [nl],
+                  applyFinalNormBetweenLoops: !skipLoopFinalNorm
+              )
+          }
+    }
+
     internal static func validateAndResolveMoE(
         text t: ConfigEnvelope.Text,
         familySpec: QWModelFamilySpec,
@@ -535,72 +579,9 @@ extension QWModelDescriptor {
         let nextQKV = qkv ?? hasQKVBias
         let nextOutput = output ?? hasAttnOutputBias
         if nextQKV == hasQKVBias && nextOutput == hasAttnOutputBias { return self }
-        return QWModelDescriptor(
-            family: family, modelType: modelType, capabilities: capabilities,
-            hidden: hidden, vocab: vocab, denseIntermediate: denseIntermediate,
-            numLayers: numLayers, layerTypes: layerTypes, fullAttentionInterval: fullAttentionInterval,
-            rmsEps: rmsEps, maxPositionEmbeddings: maxPositionEmbeddings,
-            qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
-            attnOutputGate: attnOutputGate, partialRotaryFactor: partialRotaryFactor, ropeTheta: ropeTheta,
-            indexerHeads: indexerHeads, indexerKvHeads: indexerKvHeads, indexerHeadDim: indexerHeadDim,
-            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio,
-            numExperts: numExperts, expertsPerTok: expertsPerTok, moeIntermediate: moeIntermediate,
-            sharedExpertIntermediate: sharedExpertIntermediate, expertGateType: expertGateType,
-            hcCount: hcCount, hcLowrank: hcLowrank,
-            gdnQKHeads: gdnQKHeads, gdnVHeads: gdnVHeads, gdnHeadDim: gdnHeadDim,
-            gdnQKVChannels: gdnQKVChannels, gdnZChannels: gdnZChannels, gdnConvKernel: gdnConvKernel,
-            pleLayerIds: pleLayerIds, pleEmbedDim: pleEmbedDim, pleConvKernel: pleConvKernel,
-            ngramSize: ngramSize, headsPerNgram: headsPerNgram, ngramVocabSizeBase: ngramVocabSizeBase,
-            makeNgramVocabDivisibleBy: makeNgramVocabDivisibleBy, splitNgramParts: splitNgramParts,
-            mtpLayers: mtpLayers, mtpUseDedicatedEmbeddings: mtpUseDedicatedEmbeddings, eosTokenId: eosTokenId,
-            mropeSection: mropeSection,
-            visDepth: visDepth, visHidden: visHidden, visHeads: visHeads,
-            visIntermediate: visIntermediate, visPatch: visPatch, visTemporal: visTemporal,
-            visMerge: visMerge, visPosEmbeds: visPosEmbeds, visOut: visOut,
-            imageTokenId: imageTokenId, videoTokenId: videoTokenId,
-            visionStartTokenId: visionStartTokenId, visionEndTokenId: visionEndTokenId,
-            hasQKNorm: hasQKNorm, hasQKVBias: nextQKV, hasAttnOutputBias: nextOutput,
-            usesPlusOneRMSNorm: usesPlusOneRMSNorm,
-            quantization: quantization, hasMropeSection: hasMropeSection,
-            tieWordEmbeddings: tieWordEmbeddings, normTopKProb: normTopKProb,
-            eosTokenIds: eosTokenIds, envelopeModelType: envelopeModelType,
-            loopSettings: loopSettings, mhcConfig: mhcConfig,
-            firstKDenseReplace: firstKDenseReplace,
-            mlpOnlyLayers: mlpOnlyLayers,
-            decoderSparseStep: decoderSparseStep,
-            moeLayerFreq: moeLayerFreq,
-            routedScalingFactor: routedScalingFactor, swigluLimit: swigluLimit,
-            topkMethod: topkMethod, residentExpertsPerLayer: residentExpertsPerLayer,
-            sharedExpertHasGate: sharedExpertHasGate,
-            mlaUseNoPE: mlaUseNoPE, kvLoraRank: kvLoraRank, qLoraRank: qLoraRank,
-            qkNopeHeadDim: qkNopeHeadDim, qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim,
-            indexKPoolCompress: indexKPoolCompress, indexKPoolAlwaysSelectTail: indexKPoolAlwaysSelectTail,
-            indexShareForMTP: indexShareForMTP, indexerRopeInterleave: indexerRopeInterleave,
-            gdnVectorDecay: gdnVectorDecay, gdnLowRankDim: gdnLowRankDim,
-            gdnGateLowerBound: gdnGateLowerBound, gdnSeparateConv: gdnSeparateConv,
-            hcaConfig: hcaConfig, hybridMLAConfig: hybridMLAConfig,
-            blockSparseGQAConfig: blockSparseGQAConfig,
-            yarnRopeConfig: yarnRopeConfig,
-            ropeScaling: ropeScaling,
-            slidingWindow: slidingWindow,
-            layerSlidingWindows: layerSlidingWindows,
-            activationKind: activationKind, moeLatentSize: moeLatentSize,
-            latentMoeUseNorm: latentMoeUseNorm,
-            moeSplitFeatureRouting: moeSplitFeatureRouting,
-            moeRouterEnableExpertBias: moeRouterEnableExpertBias,
-            routedScalingFactorLearnable: routedScalingFactorLearnable,
-            multimaxHead: multimaxHead, mtpSharedLastLayer: mtpSharedLastLayer,
-            inkling2Config: inkling2Config, dsparkConfig: dsparkConfig,
-            mlaConfig: mlaConfig, kdaConfig: kdaConfig, attentionSinkRelConfig: attentionSinkRelConfig,
-            moeRoutingConfig: moeRoutingConfig, swigluClampConfig: swigluClampConfig,
-            mtpConfig: mtpConfig, visionTowerConfig: visionTowerConfig,
-            ropeInterleave: ropeInterleave, role: role,
-            shortConvConfig: shortConvConfig, normKind: normKind,
-            useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
-            attnGateMode: attnGateMode, decisionConfig: decisionConfig,
-            gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
-            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
-            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
-        )
+        var copy = self
+        copy.hasQKVBias = nextQKV
+        copy.hasAttnOutputBias = nextOutput
+        return copy
     }
 }

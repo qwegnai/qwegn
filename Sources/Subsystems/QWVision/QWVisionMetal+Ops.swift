@@ -72,6 +72,22 @@ extension QWVisionMetalBackend {
         }
     }
 
+    static func concatF32(_ arrays: [Float]...) -> [Float] {
+        var out: [Float] = []
+        out.reserveCapacity(arrays.reduce(0) { $0 + $1.count })
+        for arr in arrays { out.append(contentsOf: arr) }
+        return out
+    }
+
+    static func uploadF16(_ data: [Float], expectedCount: Int, sub: QWSubAllocator) throws -> QWTensorValue {
+        guard data.count == expectedCount else {
+            throw QWVisionError.shapeMismatch("expected \(expectedCount) elements, got \(data.count)")
+        }
+        let tv = try sub.allocate(QWTensorShape([expectedCount], .f16))
+        writeF16(data, into: tv)
+        return tv
+    }
+
     private static func weightBufferBytes(
         config cfg: QWVisionConfig, depth: Int, fc1Mid: Int, fc2Out: Int
     ) -> Int {
@@ -257,6 +273,7 @@ extension QWVisionMetalBackend {
     func encodeGemm(
         _ enc: any MTLComputeCommandEncoder,
         pso: any MTLComputePipelineState,
+        psoNax: (any MTLComputePipelineState)? = nil,
         x: QWTensorValue,
         w: QWTensorValue,
         bias: QWTensorValue?,
@@ -267,15 +284,17 @@ extension QWVisionMetalBackend {
         k: Int
     ) {
         guard m > 0, n > 0 else { return }
+        let useNax = psoNax != nil && m >= 16
         let flags: Int = (bias != nil ? 1 : 0) | (residual != nil ? 2 : 0)
-        enc.setComputePipelineState(pso)
+        enc.setComputePipelineState(useNax ? (psoNax ?? pso) : pso)
         x.bind(enc, index: 0)
         w.bind(enc, index: 1)
         (bias ?? y).bind(enc, index: 2)
         (residual ?? y).bind(enc, index: 3)
         y.bind(enc, index: 4)
         enc.setUInt32s(m, n, k, flags, startIndex: 5)
-        let grid = MTLSize(width: (n + 63) / 64, height: (m + 31) / 32, depth: 1)
+        let bm = useNax ? 64 : 32
+        let grid = MTLSize(width: (n + 63) / 64, height: (m + bm - 1) / bm, depth: 1)
         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
@@ -346,23 +365,173 @@ extension QWVisionMetalBackend {
     func encodeFlashAttn(
         _ enc: any MTLComputeCommandEncoder,
         pso: any MTLComputePipelineState,
+        psoNax: (any MTLComputePipelineState)? = nil,
         qkv: QWTensorValue,
         out: QWTensorValue,
         cuSeqlens: QWTensorValue,
         numSegs: Int,
         maxSegLen: Int,
         heads: Int,
+        kvHeads: Int? = nil,
         headDim: Int,
         dim: Int,
         scale: Float
     ) {
         guard numSegs > 0, maxSegLen > 0, heads > 0, headDim > 0 else { return }
+        let resolvedKvHeads = kvHeads ?? heads
+        if let nax = psoNax {
+            enc.setComputePipelineState(nax)
+            enc.bindTensors(qkv, out, cuSeqlens, startIndex: 0)
+            enc.setUInt32s(numSegs, heads, resolvedKvHeads, headDim, startIndex: 3)
+            enc.setPod(scale, index: 7)
+            let grid = MTLSize(width: (maxSegLen + 63) / 64, height: heads, depth: numSegs)
+            enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            return
+        }
         enc.setComputePipelineState(pso)
         enc.bindTensors(qkv, out, cuSeqlens, startIndex: 0)
-        enc.setUInt32s(numSegs, heads, headDim, dim, startIndex: 3)
+        if kvHeads != nil {
+            enc.setUInt32s(numSegs, heads, resolvedKvHeads, headDim, startIndex: 3)
+        } else {
+            enc.setUInt32s(numSegs, heads, headDim, dim, startIndex: 3)
+        }
         enc.setPod(scale, index: 7)
         let grid = MTLSize(width: (maxSegLen + 31) / 32, height: heads, depth: numSegs)
         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
+    func encodeRoPEEx(
+        _ enc: any MTLComputeCommandEncoder,
+        pso: any MTLComputePipelineState,
+        qkv: QWTensorValue,
+        posIds: QWTensorValue,
+        invFreq: QWTensorValue,
+        nPatch: Int,
+        heads: Int,
+        kvHeads: Int,
+        headDim: Int,
+        invFreqCount: Int,
+        rowOffset: Int,
+        mode: Int
+    ) {
+        guard nPatch > 0, heads > 0, kvHeads > 0, headDim > 1 else { return }
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(qkv, posIds, invFreq, startIndex: 0)
+        enc.setUInt32s(nPatch, heads, kvHeads, headDim, invFreqCount, rowOffset, mode, startIndex: 3)
+        let tptg = min(128, max(32, ((headDim / 2 + 31) / 32) * 32))
+        enc.dispatchThreadgroups(
+            MTLSize(width: nPatch, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1)
+        )
+    }
+
+    func encodeRMSNorm(
+        _ enc: any MTLComputeCommandEncoder,
+        pso: any MTLComputePipelineState,
+        x: QWTensorValue,
+        gamma: QWTensorValue,
+        out: QWTensorValue,
+        rows: Int,
+        heads: Int,
+        headDim: Int,
+        colOffset: Int,
+        rowStride: Int,
+        eps: Float
+    ) {
+        guard rows > 0, heads > 0, headDim > 0 else { return }
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(x, gamma, out, startIndex: 0)
+        enc.setUInt32s(rows, heads, headDim, colOffset, rowStride, startIndex: 3)
+        enc.setPod(eps, index: 8)
+        enc.dispatchThreadgroups(
+            MTLSize(width: rows, height: heads, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+    }
+
+    func encodePrependCls(
+        _ enc: any MTLComputeCommandEncoder,
+        pso: any MTLComputePipelineState,
+        patches: QWTensorValue,
+        classEmbed: QWTensorValue,
+        clsPosEmbed: QWTensorValue,
+        dst: QWTensorValue,
+        nPatch: Int,
+        dim: Int
+    ) {
+        guard dim > 0 else { return }
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(patches, classEmbed, clsPosEmbed, dst, startIndex: 0)
+        enc.setUInt32s(nPatch, dim, startIndex: 4)
+        let grid = MTLSize(width: (dim + 255) / 256, height: nPatch + 1, depth: 1)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    func encodeLayerScaleAdd(
+        _ enc: any MTLComputeCommandEncoder,
+        pso: any MTLComputePipelineState,
+        dst: QWTensorValue,
+        branch: QWTensorValue,
+        scale: QWTensorValue,
+        rows: Int,
+        dim: Int
+    ) {
+        guard rows > 0, dim > 0 else { return }
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(dst, branch, scale, startIndex: 0)
+        enc.setUInt32s(rows, dim, startIndex: 3)
+        let grid = MTLSize(width: (dim + 255) / 256, height: rows, depth: 1)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    func encodeSwiGLU(
+        _ enc: any MTLComputeCommandEncoder,
+        pso: any MTLComputePipelineState,
+        gate: QWTensorValue,
+        up: QWTensorValue,
+        count: Int
+    ) {
+        guard count > 0 else { return }
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(gate, up, startIndex: 0)
+        enc.setUInt32s(count, startIndex: 2)
+        let grid = MTLSize(width: (count + 255) / 256, height: 1, depth: 1)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    func encodeConv2d(
+        _ enc: any MTLComputeCommandEncoder,
+        scatterPso: any MTLComputePipelineState,
+        gatherPso: any MTLComputePipelineState,
+        x: QWTensorValue,
+        bcx: QWTensorValue?,
+        convW: QWTensorValue,
+        convB: QWTensorValue?,
+        posIds: QWTensorValue,
+        raster: QWTensorValue,
+        out: QWTensorValue,
+        nPatch: Int,
+        gh: Int,
+        gw: Int,
+        dim: Int,
+        kSize: Int
+    ) {
+        guard nPatch > 0, gh > 0, gw > 0, dim > 0 else { return }
+        let frameLen = gh * gw
+        let hasBCX = bcx != nil ? 1 : 0
+        let grid = MTLSize(width: (dim + 255) / 256, height: nPatch, depth: 1)
+        let tg = MTLSize(width: 256, height: 1, depth: 1)
+
+        enc.setComputePipelineState(scatterPso)
+        enc.bindTensors(x, bcx ?? x, posIds, raster, startIndex: 0)
+        enc.setUInt32s(nPatch, frameLen, gw, dim, hasBCX, startIndex: 4)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+
+        let gatherFlags = (convB != nil ? 1 : 0) | (bcx != nil ? 2 : 0)
+        enc.setComputePipelineState(gatherPso)
+        enc.bindTensors(raster, convW, convB ?? out, bcx ?? raster, posIds, out, startIndex: 0)
+        enc.setUInt32s(nPatch, gh, gw, dim, kSize, gatherFlags, startIndex: 6)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
     }
 
     func encodeGelu(

@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import audit_agx_codegen  # noqa: E402
 import check_basis  # noqa: E402
 import check_metallib_target  # noqa: E402
+import lint_capability_seams  # noqa: E402
 import lint_dead_code  # noqa: E402
+import lint_kernels  # noqa: E402
 import lint_metal_dispatches  # noqa: E402
 import lint_package_dag  # noqa: E402
 import lint_skills  # noqa: E402
@@ -626,6 +628,86 @@ class TestDeterminismLinterTests(unittest.TestCase):
         rc3, out3 = self._run("func t() async throws {\n  try server.start()\n  try await Task.sleep(nanoseconds: 50)\n}\n")
         self.assertEqual(rc3, 1)
         self.assertIn("D3", out3)
+
+
+class CapabilitySeamsLinterTests(unittest.TestCase):
+    def test_scans_foundation_flags_all_families_and_inkling2_while_allowing_qwpack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hal_file = root / "Sources" / "Foundation" / "QWHAL" / "Bad.swift"
+            hal_file.parent.mkdir(parents=True, exist_ok=True)
+            hal_file.write_text(
+                "func f(d: QWModelDescriptor) -> Bool {\n"
+                "  let a = d.family == .qwen38FlashNext\n"
+                "  let b = .lfm3 == d.family\n"
+                "  let c = descriptor.isInkling2\n"
+                '  let okStr = "d.family == .qwen3Dense"\n'
+                "  // d.isInkling2 in comment\n"
+                "  return a || b || c || okStr.isEmpty\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            pack_file = root / "Sources" / "Foundation" / "QWQuant" / "QWPack.swift"
+            pack_file.parent.mkdir(parents=True, exist_ok=True)
+            pack_file.write_text("let ok = desc.family == .gigachat4\n", encoding="utf-8")
+
+            hits = lint_capability_seams.scan(root)
+            self.assertEqual(len(hits), 3, hits)
+            self.assertFalse(any("QWPack.swift" in h for h in hits), hits)
+
+
+class DeadCodeHardeningTests(unittest.TestCase):
+    def test_catches_static_let_ignores_scripts_and_bench_and_has_empty_seam_allowlist(self) -> None:
+        self.assertEqual(lint_dead_code.AUDITED_TEST_SEAM_ALLOWLIST, set())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            core = root / "Sources" / "Foundation" / "QWCore" / "Sample.swift"
+            core.parent.mkdir(parents=True, exist_ok=True)
+            core.write_text(
+                "enum E: String, CaseIterable { case a }\n"
+                "struct S: Codable {\n"
+                "  static let deadConst = 42\n"
+                "  static func benchOnly() {}\n"
+                "  static func scriptOnly() {}\n"
+                "  enum CodingKeys: String, CodingKey { case x }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            bench = root / "Sources" / "Apps" / "QWBenchKernels" / "Bench.swift"
+            bench.parent.mkdir(parents=True, exist_ok=True)
+            bench.write_text("func runBench() { S.benchOnly() }\n", encoding="utf-8")
+            script = root / "Scripts" / "tool.py"
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text("print('scriptOnly')\n", encoding="utf-8")
+
+            res = lint_dead_code.scan_swift(root, check_test_only=True)
+            dead_names = {h["name"] for h in res["dead_swift"]}
+            self.assertIn("deadConst", dead_names)
+            self.assertIn("benchOnly", dead_names)
+            self.assertIn("scriptOnly", dead_names)
+            self.assertNotIn("CodingKeys", dead_names)
+
+
+class MetalHeaderLinterTests(unittest.TestCase):
+    def test_metalh_problems_catches_unincluded_header_and_unused_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = root / "Sources" / "QWMetal" / "include"
+            inc.mkdir(parents=True, exist_ok=True)
+            (inc / "used.metalh").write_text(
+                "inline float live_fn(float x) { return x; }\n"
+                "inline float orphan_fn(float x) { return x + 1.0f; }\n",
+                encoding="utf-8",
+            )
+            (inc / "orphan.metalh").write_text("inline int unused_hdr() { return 0; }\n", encoding="utf-8")
+            kfile = root / "Sources" / "QWMetal" / "k.metal"
+            kfile.write_text('#include "include/used.metalh"\nkernel void k() { float y = live_fn(1.0f); }\n', encoding="utf-8")
+
+            probs = lint_kernels.metalh_problems(root)
+            self.assertEqual(len(probs), 3, probs)
+            self.assertTrue(any("orphan.metalh" in p for p in probs))
+            self.assertTrue(any("orphan_fn" in p for p in probs))
+            self.assertTrue(any("unused_hdr" in p for p in probs))
 
 
 if __name__ == "__main__":

@@ -81,9 +81,6 @@ final class QWInkling2DSpark: @unchecked Sendable {
         var keepK: (UInt32, UInt32, UInt32, UInt32)
         var outNodeBase: (UInt32, UInt32, UInt32, UInt32)
     }
-    struct SConvVerifyCommitP {
-        var numVisits, kvDim, H, kept, stateKvStride, stateHStride, verifyKvStride, verifyHStride: UInt32
-    }
     struct KVSlice: Sendable { let isSliding: Bool; let startPos: Int; let count: Int; let kData: Data; let vData: Data }
 
     let hal: QWHal

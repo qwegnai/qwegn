@@ -126,7 +126,7 @@ final class QWDFlashMLATests: XCTestCase {
         let psoNormStd = try hal.pipeline("qwg_dflash_gated_rmsnorm", fcDrafterRotated: false, fcHeadRotated: false)
         let psoSandRot = try hal.pipeline("qwg_dflash_gated_rmsnorm_sandwich", fcDrafterRotated: true, fcHeadRotated: true)
 
-        let H = 2560, rank = 16, rows = 3
+        let H = 6144, rank = 16, rows = 2
         let eps: Float = 1e-6, gatingWeight: Float = 2.0
         var xF32 = [Float](repeating: 0, count: rows * H)
         var xF16 = [UInt16](repeating: 0, count: rows * H)
@@ -157,6 +157,7 @@ final class QWDFlashMLATests: XCTestCase {
             let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
             let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
             enc.setComputePipelineState(pso)
+            enc.setThreadgroupMemoryLength(max(16, ((H * 2 + 15) / 16) * 16), index: 0)
             enc.setBuffer(x32Buf, offset: 0, index: 0)
             enc.setBuffer(wBuf, offset: 0, index: 1)
             enc.setBuffer(guBuf, offset: 0, index: 2)
@@ -202,6 +203,7 @@ final class QWDFlashMLATests: XCTestCase {
         let cbS = try XCTUnwrap(hal.queue.makeCommandBuffer())
         let encS = try XCTUnwrap(cbS.makeComputeCommandEncoder())
         encS.setComputePipelineState(psoSandRot)
+        encS.setThreadgroupMemoryLength(max(16, ((H * 2 + 15) / 16) * 16), index: 0)
         encS.setBuffer(propXBuf, offset: 0, index: 0)
         encS.setBuffer(x16Buf, offset: 0, index: 1)
         encS.setBuffer(wBuf, offset: 0, index: 2)

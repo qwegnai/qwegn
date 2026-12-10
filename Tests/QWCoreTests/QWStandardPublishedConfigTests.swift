@@ -28,7 +28,7 @@ final class QWStandardPublishedConfigTests: XCTestCase {
             let family = try XCTUnwrap(obj["model_type"] as? String)
             let data = try JSONSerialization.data(withJSONObject: obj)
             do {
-                _ = try QWStandardConfigDecoder.decode(data)
+                _ = try QWModelDescriptor.decode(configJSON: data)
                 out.append(Verdict(id: id, family: family, accepted: true, reason: ""))
             } catch {
                 out.append(Verdict(id: id, family: family, accepted: false,

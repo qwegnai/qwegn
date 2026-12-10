@@ -32,8 +32,7 @@ struct DrafterQuantPipelines {
 }
 
 extension QWDFlashDrafter {
-    public static func computeWeightCapacity(pack: QWQuant.Pack, isDSpine: Bool) -> Int {
-        _ = isDSpine
+    public static func computeWeightCapacity(pack: QWQuant.Pack) -> Int {
         var total = 0
         for e in pack.tensors.values {
             let bytes: Int

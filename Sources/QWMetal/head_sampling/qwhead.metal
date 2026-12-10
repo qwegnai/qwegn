@@ -64,41 +64,6 @@ static inline float qw_head_apply_softcap(float v, float cap) {
     return (!qw_is_finite_bits(v) || !(cap > 0.0f)) ? v : (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap);
 }
 
-kernel void qwg_head_gemv_split(
-        device const Block_HQ4_G32* blocks   [[buffer(0)]],
-        constant const half*        x        [[buffer(1)]],
-        device float*               y        [[buffer(3)]],
-        constant uint&              N        [[buffer(4)]],
-        constant uint&              K        [[buffer(5)]],
-        constant uint&              S        [[buffer(8)]],   // splits (1 = direct write)
-        constant uint&              nBand    [[buffer(9)]],
-        device float*               partials [[buffer(10)]],  // [S][N] (S>1 only)
-        uint tg [[threadgroup_position_in_grid]],
-        uint ti [[thread_index_in_threadgroup]]) {
-    (void)nBand;
-    const uint s = tg % S, band = tg / S;
-    const uint row = band * QW_HEAD_C + (ti >> 5u);
-    if (row >= N) return;
-    const uint G = K >> 5u;
-    const uint gA = (G * s) / S, gB = (G * (s + 1u)) / S;   // group range
-    device const Block_HQ4_G32* rBlocks = blocks + (size_t)row * G;
-    const uint lane = ti & 31u;
-    float acc = 0.0f;
-    for (uint g = lane; g < gB; g += 32u) {
-        if (g >= gA) {
-            acc += qwg_dot_hq4_block(rBlocks[g], x + (g << 5u));
-        }
-    }
-    float4 v = float4(acc, 0.0f, 0.0f, 0.0f);
-    v += simd_shuffle_down(v, 16u); v += simd_shuffle_down(v, 8u);
-    v += simd_shuffle_down(v, 4u);  v += simd_shuffle_down(v, 2u);
-    v += simd_shuffle_down(v, 1u);
-    if (lane == 0u) {
-        if (S == 1u) y[row] = v.x;
-        else partials[(size_t)s * N + row] = v.x;
-    }
-}
-
 kernel void qwg_head_gemv_q4g_argmax(
         device const Block_HQ4_G32* blocks [[buffer(0)]],
         device const half*          x      [[buffer(1)]],
@@ -203,20 +168,6 @@ kernel void qwg_mtp_head_gemv_q4g_argmax(
         keysHi[tg] = bh;
         keysLo[tg] = bl;
     }
-}
-
-kernel void qwg_head_combine(
-        device const float* partials [[buffer(0)]],   // [S][N]
-        device float* y               [[buffer(1)]],
-        constant uint& N              [[buffer(2)]],
-        constant uint& S              [[buffer(3)]],
-        uint3 tg [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]]) {
-    const uint row = tg.x * 256u + tid;
-    if (row >= N) return;
-    float acc = 0.0f;
-    for (uint s = 0u; s < S; s++) acc += partials[(size_t)s * N + row];
-    y[row] = acc;
 }
 
 // ── greedy argmax (the T=0 path: ties → lowest id, the golden law) ───────

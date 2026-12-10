@@ -334,8 +334,7 @@ final class QWMTPDraftEncoder {
             try QWNorm.encodeGatedRMSNorm(
                 enc, hal: hal, x: hidden, weights: gn.hnorm,
                 out: s.hnorm, hidden: h, applyFwht32: w.fc.isRotated)
-            try project(enc, x: s.concat, gs: s.gsFc, w: w.fc,
-                        plan: fcPlan, y32: s.fcOut32, y16: s.fcOut16)
+            try project(enc, x: s.concat, w: w.fc, plan: fcPlan, y16: s.fcOut16)
             try QWNorm.encodeGatedRMSNorm(
                 enc, hal: hal, x: s.fcOut16, weights: gn.input,
                 out: s.ln1, hidden: h, applyFwht32: w.qkvProj.isRotated)
@@ -354,8 +353,7 @@ final class QWMTPDraftEncoder {
                               x: hidden, gamma: w.preFcNormHidden, out: s.hnorm,
                               geometry: geometry)
         }
-        try project(enc, x: s.concat, gs: s.gsFc, w: w.fc,
-                    plan: fcPlan, y32: s.fcOut32, y16: s.fcOut16)
+        try project(enc, x: s.concat, w: w.fc, plan: fcPlan, y16: s.fcOut16)
         try QWNorm.encode(enc, hal: hal, variant: .rmsnorm,
                           x: s.fcOut16, gamma: w.inputNorm, out: s.ln1,
                           geometry: geometry)
@@ -376,16 +374,14 @@ final class QWMTPDraftEncoder {
             let latent1 = QWTensorValue(region: mla.mlaLatentScratch.region,
                                         offset: mla.mlaLatentScratch.offset,
                                         shape: QWTensorShape([w.qkvProj.n], .f16))
-            try project(enc, x: s.ln1, gs: s.gsHidden, w: w.qkvProj,
-                        plan: qkvPlan, y32: s.qkv32, y16: latent1)
+            try project(enc, x: s.ln1, w: w.qkvProj, plan: qkvPlan, y16: latent1)
             mla.encodeLatentPrepAndPool(enc, ln1: s.ln1, mlaW: mlaW,
                                         kv: kv, fullAttnLayer: mlaLayerIndex,
                                         pos0: cacheRows, rows: 1,
                                         mropePositions: mropePositionsForRow(cacheRows: cacheRows, mropeDelta: mropeDelta))
             return
         }
-        try project(enc, x: s.ln1, gs: s.gsHidden, w: w.qkvProj,
-                    plan: qkvPlan, y32: s.qkv32, y16: s.qkv16)
+        try project(enc, x: s.ln1, w: w.qkvProj, plan: qkvPlan, y16: s.qkv16)
         let effectivePos = geometry.mropeLayout != .none1D ? max(0, absolutePosition + mropeDelta) : absolutePosition
         if let qkvBias = w.qkvBias {
             try rope.encodeExtractQK(enc, hal: hal, attnY: s.qkv16,
@@ -475,8 +471,7 @@ final class QWMTPDraftEncoder {
             let qFull1 = QWTensorValue(region: mla.mlaQFullScratch.region,
                                        offset: mla.mlaQFullScratch.offset,
                                        shape: QWTensorShape([mlaW.qBProj.n], .f16))
-            try project(enc, x: qIn1, gs: s.gsHidden, w: mlaW.qBProj,
-                        plan: qBPlan, y32: s.qkv32, y16: qFull1)
+            try project(enc, x: qIn1, w: mlaW.qBProj, plan: qBPlan, y16: qFull1)
             mla.encodeScoreSelectAbsorbAttendAndProjUV(
                 enc, mlaW: mlaW, kv: kv, attOut: s.attOut,
                 fullAttnLayer: mlaLayerIndex, pos0: cacheRows, rows: 1,
@@ -487,8 +482,7 @@ final class QWMTPDraftEncoder {
                                  partials: s.partials, out: s.attOut,
                                  C: cacheRows, splits: QWAttnDecode.splits(forKeys: cacheRows + 1, kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores))
         }
-        try project(enc, x: s.attOut, gs: s.gsAttn, w: w.o,
-                    plan: outPlan, y32: s.fcOut32, y16: s.oProjOut)
+        try project(enc, x: s.attOut, w: w.o, plan: outPlan, y16: s.oProjOut)
         if let oBias = w.oBias {
             try QWNorm.encodeAddBiasF16(enc, hal: hal, x: s.oProjOut, bias: oBias,
                                         rows: 1, cols: geometry.hidden)
@@ -537,8 +531,7 @@ final class QWMTPDraftEncoder {
             if w.down.isRotated && !fuseMtpFwht {
                 try QWGemm.encodeFwht32(enc, hal: hal, x: s.mlpIntermediate)
             }
-            try project(enc, x: s.mlpIntermediate, gs: s.gsMLP, w: w.down,
-                        plan: downPlan, y32: s.fcOut32, y16: s.downOut)
+            try project(enc, x: s.mlpIntermediate, w: w.down, plan: downPlan, y16: s.downOut)
         }
         if let gn = w.gatedNorms, geometry.useSandwichNorm {
             try QWNorm.encodeGatedSandwichResidual(
@@ -697,9 +690,7 @@ final class QWMTPDraftEncoder {
     }
 
     private func project(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue,
-                         gs: QWTensorValue, w: QWWeightView, plan: QWGemmPlan,
-                         y32: QWTensorValue, y16: QWTensorValue) throws {
-        _ = (gs, y32)
+                         w: QWWeightView, plan: QWGemmPlan, y16: QWTensorValue) throws {
         try QWGemm.encodeH16(enc, hal: hal, plan: plan, x: x, wQ4: w, y16: y16)
     }
 }

@@ -34,9 +34,18 @@ extension QWSequenceFramingEngine {
             return false
         }()
 
+        let needsReadOffsets = request.questions.contains(where: { $0.kind == .read })
         let stateBlockRaw = isEmptyState ? "" : (stateRaw + "\n\n")
-        let escapedStateOnly = escapeSpecialTokens(isEmptyState ? "" : stateRaw, specials: specials)
-        let escapedStateBlock = escapeSpecialTokens(stateBlockRaw, specials: specials)
+        let escapedStateOnly = escapeSpecialTokens(
+            isEmptyState ? "" : stateRaw,
+            specials: specials,
+            includeOffsetMaps: needsReadOffsets
+        )
+        let escapedStateBlock = escapeSpecialTokens(
+            stateBlockRaw,
+            specials: specials,
+            includeOffsetMaps: false
+        )
         let questionHeader = isEmptyState ? "" : "QUESTION:\n"
         let headPrefix = "\(bosStr)\(systemTurn)<|im_start|>user\n\(mediaPrefix)"
         let fullPrefix = isEmptyState
@@ -77,12 +86,19 @@ extension QWSequenceFramingEngine {
         while groupStart < rendered.count {
             let groupEnd = min(rendered.count, groupStart + step)
             let chunk = Array(rendered[groupStart..<groupEnd])
+            let chunkNeedsRead = chunk.contains(where: \.isRead)
 
             var workingStateRaw = stateRaw
             var workingPrefix = fullPrefix
             var workingEscapedState = escapedStateOnly
             let firstFull = workingPrefix + chunk[0].suffix
-            var firstEncoded = try tokenizer.encodeWithOffsets(firstFull, addSpecialTokens: false)
+            var firstEncoded = chunkNeedsRead
+                ? try tokenizer.encodeWithOffsets(firstFull, addSpecialTokens: false)
+                : QWTokenizedSpanList(
+                    text: firstFull,
+                    ids: try tokenizer.encode(firstFull, addSpecialTokens: false),
+                    spans: []
+                )
 
             var tailIdsByMember: [[Int]] = [firstEncoded.ids]
             for k in 1..<chunk.count {
@@ -98,29 +114,50 @@ extension QWSequenceFramingEngine {
                     - (try tokenizer.encode(escapedStateOnly.escaped, addSpecialTokens: false)).count
                     + tailIdsByMember.dropFirst().reduce(0) { $0 + $1.count }
                 let room = max(0, budgetLimit - nonStateCount)
-                let origEncoded = try tokenizer.encodeWithOffsets(escapedStateOnly.escaped, addSpecialTokens: false)
+                let origEncoded = QWTokenizedSpanList(
+                    text: escapedStateOnly.escaped,
+                    ids: try tokenizer.encode(escapedStateOnly.escaped, addSpecialTokens: false),
+                    spans: []
+                )
                 let (keptIds, _, trimmed) = try applyTruncation(
                     stateEncoded: origEncoded, room: room, policy: policy,
                     totalNeeded: totalNeeded, budgetLimit: budgetLimit
                 )
                 truncatedTotal = max(truncatedTotal, trimmed)
                 workingStateRaw = (try? tokenizer.decode(keptIds, skipSpecialTokens: false)) ?? ""
-                workingEscapedState = escapeSpecialTokens(workingStateRaw, specials: specials)
-                let rebuiltBlock = escapeSpecialTokens(workingStateRaw + "\n\n", specials: specials)
+                workingEscapedState = escapeSpecialTokens(
+                    workingStateRaw,
+                    specials: specials,
+                    includeOffsetMaps: chunkNeedsRead
+                )
+                let rebuiltBlock = escapeSpecialTokens(
+                    workingStateRaw + "\n\n",
+                    specials: specials,
+                    includeOffsetMaps: false
+                )
                 workingPrefix = "\(headPrefix)\(rebuiltBlock.escaped)\n\(questionHeader)"
-                firstEncoded = try tokenizer.encodeWithOffsets(workingPrefix + chunk[0].suffix, addSpecialTokens: false)
+                let rebuiltFull = workingPrefix + chunk[0].suffix
+                firstEncoded = chunkNeedsRead
+                    ? try tokenizer.encodeWithOffsets(rebuiltFull, addSpecialTokens: false)
+                    : QWTokenizedSpanList(
+                        text: rebuiltFull,
+                        ids: try tokenizer.encode(rebuiltFull, addSpecialTokens: false),
+                        spans: []
+                    )
                 tailIdsByMember[0] = firstEncoded.ids
             }
 
             let suffix0Ids = try tokenizer.encode(chunk[0].suffix, addSpecialTokens: false)
             let stateEndPos = max(0, firstEncoded.ids.count - suffix0Ids.count)
-            let ptrAlign = alignStatePositions(
-                isEmptyState: isEmptyState,
-                headPrefixUTF8Count: headPrefix.utf8.count,
-                escapedState: workingEscapedState,
-                firstFull: workingPrefix + chunk[0].suffix,
-                firstEncoded: firstEncoded
-            )
+            let ptrAlign: (validTokenSpans: [QWTokenSpan?], validMask: [Bool]) = chunkNeedsRead
+                ? alignStatePositions(
+                    isEmptyState: isEmptyState,
+                    headPrefixUTF8Count: headPrefix.utf8.count,
+                    escapedState: workingEscapedState,
+                    firstFull: workingPrefix + chunk[0].suffix,
+                    firstEncoded: firstEncoded
+                )
+                : ([], [])
 
             var allIds = firstEncoded.ids
             var qSpans: [Range<Int>] = [stateEndPos..<firstEncoded.ids.count]
@@ -471,7 +508,7 @@ extension QWSequenceFramingEngine {
            let afterIds = try? tokenizer.encode(text + after, addSpecialTokens: false),
            let lastId = afterIds.last,
            let decoded = try? tokenizer.decode([lastId], skipSpecialTokens: false),
-           decoded.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression).hasSuffix(":") {
+           trimmingTrailingWhitespace(decoded).hasSuffix(":") {
             text += after
         }
         let encoded = try tokenizer.encodeWithOffsets(text, addSpecialTokens: false)
@@ -480,25 +517,43 @@ extension QWSequenceFramingEngine {
         var offsets: [Int] = []
         offsets.reserveCapacity(endBytes.count)
         for chars in endBytes {
-            let matches = encoded.spans.enumerated().filter { _, span in
-                span.utf8Range.lowerBound <= chars - 1 && (chars - 1) < span.utf8Range.upperBound
+            var matchIdx: Int?
+            var matchSpan: QWTokenSpan?
+            for (idx, span) in encoded.spans.enumerated()
+            where span.utf8Range.lowerBound <= chars - 1 && (chars - 1) < span.utf8Range.upperBound {
+                if matchIdx != nil {
+                    throw QWDecisionError.invalidQuestion("slot marker must have an exact colon token position")
+                }
+                matchIdx = idx
+                matchSpan = span
             }
-            guard matches.count == 1 else {
+            guard let tokIdx = matchIdx, let span = matchSpan else {
                 throw QWDecisionError.invalidQuestion("slot marker must have an exact colon token position")
             }
-            let (tokIdx, span) = matches[0]
             let tail = chars < span.utf8Range.upperBound && span.utf8Range.upperBound <= textBytes.count
                 ? String(decoding: textBytes[chars..<span.utf8Range.upperBound], as: UTF8.self)
                 : ""
             let tokStr = (try? tokenizer.decode([encoded.ids[tokIdx]], skipSpecialTokens: false)) ?? ""
             let tailTrimmed = tail.trimmingCharacters(in: .whitespacesAndNewlines)
-            let tokTrimmed = tokStr.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
-            guard tailTrimmed.isEmpty && tokTrimmed.hasSuffix(":") else {
+            guard tailTrimmed.isEmpty && trimmingTrailingWhitespace(tokStr).hasSuffix(":") else {
                 throw QWDecisionError.invalidQuestion("slot marker token must end with colon and optional whitespace")
             }
             offsets.append(tokIdx - len + 1)
         }
         return (text, offsets)
+    }
+
+    private static func trimmingTrailingWhitespace(_ s: String) -> Substring {
+        var end = s.endIndex
+        while end > s.startIndex {
+            let prev = s.index(before: end)
+            if s[prev].isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return s[..<end]
     }
 
     private static func appendChatMLSlots(

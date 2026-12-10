@@ -431,7 +431,7 @@ public enum QWImageDecoder {
                 }
                 let patches: [Float]
                 let grid: QWVisionGrid
-                if spec.isInkling2 {
+                if spec.usesUnfoldedPatchEmbed {
                     let prep = try await prepareInkling2PatchesAsync(
                         urlOrDataUri: urlStr, maxPixels: maxPixels, policy: policy, spec: spec
                     )
@@ -592,7 +592,7 @@ public final class QWCLIVisionController: @unchecked Sendable {
             }
             let patches: [Float]
             let grid: QWVisionGrid
-            if spec.isInkling2 {
+            if spec.usesUnfoldedPatchEmbed {
                 let prep = try QWImageDecoder.prepareInkling2Patches(
                     urlOrDataUri: path, maxPixels: maxPixels, policy: .cliLocal, spec: spec
                 )

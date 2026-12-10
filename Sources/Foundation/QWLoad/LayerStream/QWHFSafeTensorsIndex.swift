@@ -409,7 +409,7 @@ public final class QWCoalescedShardReader: @unchecked Sendable {
     public init(slcBudgetBytes: Int = 24 << 20, gapThresholdBytes: Int = defaultGapThresholdBytes,
                 maxOpenFDs: Int = defaultMaxOpenFDs, laneCount: Int = defaultLaneCount) {
         let lanes = max(1, min(8, laneCount))
-        let budget = min(24 << 20, max(lanes * Self.pageAlignment, slcBudgetBytes))
+        let budget = min(48 << 20, max(lanes * Self.pageAlignment, slcBudgetBytes))
         let perLane = max(Self.pageAlignment, (budget / lanes) & ~(Self.pageAlignment - 1))
         self.laneCount = lanes; self.laneCapacity = perLane; self.ringBudgetBytes = perLane * lanes
         self.gapThresholdBytes = max(0, gapThresholdBytes); self.maxOpenFDs = max(1, min(32, maxOpenFDs))

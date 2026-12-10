@@ -40,11 +40,28 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         public let hasExactIdentHit: Bool
     }
 
+    private struct FilePathMeta: Sendable {
+        let lowerRel: String
+        let fileName: String
+        let stem: String
+        let parts: [(part: String, subs: [String])]
+    }
+
     public let units: [IndexedUnit]
     public let exactPostings: [String: [Posting]]
     public let termPostings: [String: [Posting]]
     public let subtokenPostings: [String: [Posting]]
     public let avgUnitLength: Double
+    private let totalUnitsByFile: [String: Int]
+    private let pathMetaByFile: [String: FilePathMeta]
+
+    public static func == (lhs: QWMemoryInvertedIndex, rhs: QWMemoryInvertedIndex) -> Bool {
+        lhs.units == rhs.units
+            && lhs.exactPostings == rhs.exactPostings
+            && lhs.termPostings == rhs.termPostings
+            && lhs.subtokenPostings == rhs.subtokenPostings
+            && lhs.avgUnitLength == rhs.avgUnitLength
+    }
 
     private static let glueStopwords: Set<String> = [
         "the", "and", "for", "with", "from", "that", "this", "what", "where", "when",
@@ -69,6 +86,32 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         self.termPostings = termPostings
         self.subtokenPostings = subtokenPostings
         self.avgUnitLength = max(1.0, avgUnitLength)
+        var countsByFile: [String: Int] = [:]
+        var metaByFile: [String: FilePathMeta] = [:]
+        for u in units {
+            let relPath = u.relativePath
+            countsByFile[relPath, default: 0] += 1
+            if metaByFile[relPath] == nil {
+                metaByFile[relPath] = Self.buildFilePathMeta(relPath)
+            }
+        }
+        self.totalUnitsByFile = countsByFile
+        self.pathMetaByFile = metaByFile
+    }
+
+    private static func buildFilePathMeta(_ relPath: String) -> FilePathMeta {
+        let lowerRel = relPath.lowercased()
+        let fileName = (lowerRel as NSString).lastPathComponent
+        let stem = (fileName as NSString).deletingPathExtension
+        var parts: [(part: String, subs: [String])] = []
+        for rawPart in lowerRel.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }) {
+            let part = String(rawPart)
+            let subs = decompoundASCII(part).filter { $0.count >= 3 }
+            if part.count >= 3 || !subs.isEmpty {
+                parts.append((part: part, subs: subs))
+            }
+        }
+        return FilePathMeta(lowerRel: lowerRel, fileName: fileName, stem: stem, parts: parts)
     }
 
     /// Resolves a persisted or lazily-built span index for `pack` (cached in-memory per manifest snapshot).
@@ -255,33 +298,21 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         guard !scores.isEmpty else { return [] }
         let lowerQuery = query.lowercased()
         let allQueryTermSet = Set(wholeTerms).union(subTerms)
-        var totalUnitsByFile: [String: Int] = [:]
-        for u in units { totalUnitsByFile[u.relativePath, default: 0] += 1 }
         var matchedUnitsByFile: [String: Int] = [:]
         for uIdx in scores.keys { matchedUnitsByFile[units[uIdx].relativePath, default: 0] += 1 }
 
         var filteredScores: [Int: Double] = [:]
         for (uIdx, cur) in scores {
             let relPath = units[uIdx].relativePath
-            let lowerRel = relPath.lowercased()
-            let fileName = (lowerRel as NSString).lastPathComponent
-            let stem = (fileName as NSString).deletingPathExtension
+            let meta = pathMetaByFile[relPath] ?? Self.buildFilePathMeta(relPath)
 
             var pathTokenHits = 0
-            for rawPart in lowerRel.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }) {
-                let part = String(rawPart)
-                var matchedPart = false
-                if part.count >= 3 && allQueryTermSet.contains(part) {
+            for entry in meta.parts {
+                if entry.part.count >= 3 && allQueryTermSet.contains(entry.part) {
                     pathTokenHits += 1
-                    matchedPart = true
                 }
-                for sub in Self.decompoundASCII(part) where sub.count >= 3 && allQueryTermSet.contains(sub) {
-                    if !matchedPart {
-                        pathTokenHits += 1
-                        matchedPart = true
-                    } else {
-                        pathTokenHits += 1
-                    }
+                for sub in entry.subs where allQueryTermSet.contains(sub) {
+                    pathTokenHits += 1
                 }
             }
 
@@ -293,11 +324,11 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
             }
 
             var pathBoost = 0.0
-            if lowerQuery.contains(lowerRel) {
+            if lowerQuery.contains(meta.lowerRel) {
                 pathBoost = 12.0
-            } else if fileName.count >= 4 && lowerQuery.contains(fileName) {
+            } else if meta.fileName.count >= 4 && lowerQuery.contains(meta.fileName) {
                 pathBoost = 9.0
-            } else if stem.count >= 4 && allQueryTermSet.contains(stem) {
+            } else if meta.stem.count >= 4 && allQueryTermSet.contains(meta.stem) {
                 pathBoost = 6.5
             } else if pathTokenHits >= 2 {
                 pathBoost = min(10.0, Double(pathTokenHits) * 3.0)

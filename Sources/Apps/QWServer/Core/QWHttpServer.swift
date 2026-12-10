@@ -30,6 +30,12 @@ public final class QWHttpServer: @unchecked Sendable {
     let connectionStateLock = NSLock()
     var cancellationHubs: [ObjectIdentifier: QWConnectionCancellationHub] = [:]
     var connectionOrigins: [ObjectIdentifier: String] = [:]
+    struct ReplyModelCatalogCache {
+        let settings: QWServerSettings
+        let discovered: [QWServerSettings.DiscoveredModel]
+    }
+    let replyModelCacheLock = NSLock()
+    var replyModelCache: ReplyModelCatalogCache?
     let responsesStore = QWResponsesStore()
     let episodicStore: QWEpisodicTranscriptStore
     let sessionTree: QWSessionTree

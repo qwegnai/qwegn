@@ -114,8 +114,8 @@ final class QWAQBoundaryTests: XCTestCase {
         let rounded = QWAQBlock.packRoundedHeader(
             bits: 4, group: 32, values: [UInt32](repeating: 3, count: 32), scale: 0.1, bias: 0.0)
         XCTAssertEqual(rounded.count, 20)
-        XCTAssertEqual(QWAQProducer.hq4G32Block([Float](repeating: 0.25, count: 32)).count, 20)
-        XCTAssertEqual(QWAQProducer.hq4G32Block(codes: [UInt32](repeating: 8, count: 32), scale: 0.5).count, 20)
+        XCTAssertEqual(HQ4BlockTestHelper.hq4G32Block([Float](repeating: 0.25, count: 32)).count, 20)
+        XCTAssertEqual(HQ4BlockTestHelper.hq4G32Block(codes: [UInt32](repeating: 8, count: 32), scale: 0.5).count, 20)
     }
 
     func testSafeTensors2DAnd3DMLXAffineAndBoundsValidation() throws {

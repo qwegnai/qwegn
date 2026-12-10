@@ -589,10 +589,13 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         m6_archs = tuple((a, v) for a, v, opt in M6_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
         m5_cfg = "agx_m3.mtlp-json" if len(m5_targets) == len(targets) and m5_targets == targets else "agx_m5.mtlp-json"
         all_m56 = m5_archs + m6_archs
-        m56_128 = tuple(a for a in all_m56 if a[0] != "applegpu_g17p")
+        def _is_96_gpr_arch(name: str) -> bool:
+            return re.search(r"g\d+p$", name) is not None
+        m56_128 = tuple(a for a in all_m56 if not _is_96_gpr_arch(a[0]))
+        m56_96 = tuple(a for a in all_m56 if _is_96_gpr_arch(a[0]))
         m5_passes = ([(m5_cfg, None, m56_128)] if m56_128 else []) + (
-            [("agx_m5_p96.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, (("applegpu_g17p", "26.2"),))]
-            if any(a[0] == "applegpu_g17p" for a in all_m56) else []
+            [("agx_m5_p96.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, m56_96)]
+            if m56_96 else []
         )
         for cfg_name, fcs, p_archs in m5_passes:
             for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, cfg_name, fcs, archs=p_archs):
@@ -601,7 +604,7 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
                         violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
                     if ks.name in M5_CODEGEN_CEILINGS:
                         base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
-                        base_s = sp96 if arch == "applegpu_g17p" else sp128
+                        base_s = sp96 if _is_96_gpr_arch(arch) else sp128
                         max_r, max_sp, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
                         if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
                             violations.append(
@@ -626,7 +629,7 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         if m5_srow:
             for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_srow, tmp,
                                                    "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs + m6_archs):
-                max_r = 96 if arch == "applegpu_g17p" else (126 if strict_regs else 128)
+                max_r = 96 if _is_96_gpr_arch(arch) else (126 if strict_regs else 128)
                 max_sp = 0 if strict_regs else 1024
                 for ks in kstats:
                     if ks.spill_bytes > max_sp or ks.temp_regs > max_r:

@@ -450,7 +450,8 @@ extension QWServerConfigurationResolver {
         }
         if let cliStream = cliStreamNgrams {
             resolvedTuning.streamNgrams = cliStream
-            sources["streamNgrams"] = "cli (--stream-ngrams)"
+            resolvedTuning.streamNgramsExplicit = true
+            sources["streamNgrams"] = cliStream ? "cli (--stream-ngrams)" : "cli (--no-stream-ngrams)"
         }
 
         for id in QWEngineTuning.knobIds where sources[id] == nil {

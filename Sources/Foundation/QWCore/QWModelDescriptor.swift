@@ -34,24 +34,53 @@ public struct QWModelDescriptor: Sendable, Hashable {
         case lfm2Encoder = "lfm2_encoder"
         case modernBert = "modernbert"
         case gigachat4 = "gigachat4"
+        case nanbeige = "nanbeige"
     }
 
     public enum Capability: String, Sendable, Hashable, CaseIterable, Codable {
         case vision, moe, ple, qsaIndexer, mtp, hyperConnections, decision
     }
 
-    /// Looped block execution configuration (e.g., `SenseNova-Loop-9B-Preview`).
+    /// Looped block execution configuration (e.g., `SenseNova-Loop-9B-Preview`, `Nanbeige4.3-3B`).
     public struct LoopSettings: Sendable, Hashable, Codable, Equatable {
         public let start: Int
         public let end: Int
         public let evalCount: Int
         public let counts: [Int]?
+        public let applyFinalNormBetweenLoops: Bool
 
-        public init(start: Int, end: Int, evalCount: Int, counts: [Int]? = nil) {
+        public init(start: Int, end: Int, evalCount: Int, counts: [Int]? = nil,
+                    applyFinalNormBetweenLoops: Bool = false) {
             self.start = start
             self.end = end
             self.evalCount = evalCount
             self.counts = counts
+            self.applyFinalNormBetweenLoops = applyFinalNormBetweenLoops
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case start, end, evalCount, counts, applyFinalNormBetweenLoops
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            start = try c.decode(Int.self, forKey: .start)
+            end = try c.decode(Int.self, forKey: .end)
+            evalCount = try c.decode(Int.self, forKey: .evalCount)
+            counts = try c.decodeIfPresent([Int].self, forKey: .counts)
+            applyFinalNormBetweenLoops = try c.decodeIfPresent(Bool.self, forKey: .applyFinalNormBetweenLoops) ?? false
+        }
+
+        /// True when an unrotated final RMSNorm applies to the residual stream
+        /// after virtual layer `v` and before the next loop pass begins.
+        public func isInterLoopFinalNormBoundary(afterVirtualLayer v: Int) -> Bool {
+            guard applyFinalNormBetweenLoops, evalCount > 1, end > start else { return false }
+            let span = end - start
+            let offset = v - start
+            guard offset >= 0 else { return false }
+            let passIdx = offset / span
+            let within = offset % span
+            return passIdx < evalCount - 1 && within == span - 1
         }
     }
 
@@ -109,7 +138,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let routedScalingFactorLearnable: Bool
     public let multimaxHead: Bool
     public let mtpSharedLastLayer: Bool
-    public let inkling2Config: Inkling2Config?
+    public internal(set) var inkling2Config: Inkling2Config?
     public let dsparkConfig: DSparkConfig?
 
     public let mlaConfig: MLAConfig?
@@ -118,7 +147,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let moeRoutingConfig: MoERoutingConfig?
     public let swigluClampConfig: SwiGLUClampConfig?
     public let mtpConfig: MTPConfig?
-    public let visionTowerConfig: VisionTowerConfig?
+    public internal(set) var visionTowerConfig: VisionTowerConfig?
     public let ropeInterleave: Bool
     public let shortConvConfig: ShortConvConfig?
     public let normKind: NormKind?
@@ -222,8 +251,8 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let mropeH: Int
     public let mropeT: Int
     public let hasQKNorm: Bool
-    public let hasQKVBias: Bool
-    public let hasAttnOutputBias: Bool
+    public internal(set) var hasQKVBias: Bool
+    public internal(set) var hasAttnOutputBias: Bool
     public let usesPlusOneRMSNorm: Bool
     public let quantization: QWQuantizationSpec?
     public let hasMropeSection: Bool
@@ -524,73 +553,9 @@ public struct QWModelDescriptor: Sendable, Hashable {
 
     /// Return a copy of this descriptor overriding `residentExpertsPerLayer`.
     public func withResidentExperts(_ count: Int?) -> QWModelDescriptor {
-        QWModelDescriptor(
-            family: family, modelType: modelType, capabilities: capabilities,
-            hidden: hidden, vocab: vocab, denseIntermediate: denseIntermediate,
-            numLayers: numLayers, layerTypes: layerTypes, fullAttentionInterval: fullAttentionInterval,
-            rmsEps: rmsEps, maxPositionEmbeddings: maxPositionEmbeddings,
-            qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
-            attnOutputGate: attnOutputGate, partialRotaryFactor: partialRotaryFactor, ropeTheta: ropeTheta,
-            indexerHeads: indexerHeads, indexerKvHeads: indexerKvHeads, indexerHeadDim: indexerHeadDim,
-            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio,
-            numExperts: numExperts, expertsPerTok: expertsPerTok, moeIntermediate: moeIntermediate,
-            sharedExpertIntermediate: sharedExpertIntermediate, expertGateType: expertGateType,
-            hcCount: hcCount, hcLowrank: hcLowrank,
-            gdnQKHeads: gdnQKHeads, gdnVHeads: gdnVHeads, gdnHeadDim: gdnHeadDim,
-            gdnQKVChannels: gdnQKVChannels, gdnZChannels: gdnZChannels, gdnConvKernel: gdnConvKernel,
-            pleLayerIds: pleLayerIds, pleEmbedDim: pleEmbedDim, pleConvKernel: pleConvKernel,
-            ngramSize: ngramSize, headsPerNgram: headsPerNgram, ngramVocabSizeBase: ngramVocabSizeBase,
-            makeNgramVocabDivisibleBy: makeNgramVocabDivisibleBy, splitNgramParts: splitNgramParts,
-            mtpLayers: mtpLayers, mtpUseDedicatedEmbeddings: mtpUseDedicatedEmbeddings, eosTokenId: eosTokenId,
-            mropeSection: mropeSection,
-            visDepth: visDepth, visHidden: visHidden, visHeads: visHeads,
-            visIntermediate: visIntermediate, visPatch: visPatch, visTemporal: visTemporal,
-            visMerge: visMerge, visPosEmbeds: visPosEmbeds, visOut: visOut,
-            imageTokenId: imageTokenId, videoTokenId: videoTokenId,
-            visionStartTokenId: visionStartTokenId, visionEndTokenId: visionEndTokenId,
-            hasQKNorm: hasQKNorm, hasQKVBias: hasQKVBias, hasAttnOutputBias: hasAttnOutputBias,
-            usesPlusOneRMSNorm: usesPlusOneRMSNorm,
-            quantization: quantization, hasMropeSection: hasMropeSection,
-            tieWordEmbeddings: tieWordEmbeddings, normTopKProb: normTopKProb,
-            eosTokenIds: eosTokenIds, envelopeModelType: envelopeModelType,
-            loopSettings: loopSettings, mhcConfig: mhcConfig,
-            firstKDenseReplace: firstKDenseReplace,
-            mlpOnlyLayers: mlpOnlyLayers,
-            decoderSparseStep: decoderSparseStep,
-            moeLayerFreq: moeLayerFreq,
-            routedScalingFactor: routedScalingFactor, swigluLimit: swigluLimit,
-            topkMethod: topkMethod, residentExpertsPerLayer: count,
-            sharedExpertHasGate: sharedExpertHasGate,
-            mlaUseNoPE: mlaUseNoPE, kvLoraRank: kvLoraRank, qLoraRank: qLoraRank,
-            qkNopeHeadDim: qkNopeHeadDim, qkRopeHeadDim: qkRopeHeadDim, vHeadDim: vHeadDim,
-            indexKPoolCompress: indexKPoolCompress, indexKPoolAlwaysSelectTail: indexKPoolAlwaysSelectTail,
-            indexShareForMTP: indexShareForMTP, indexerRopeInterleave: indexerRopeInterleave,
-            gdnVectorDecay: gdnVectorDecay, gdnLowRankDim: gdnLowRankDim,
-            gdnGateLowerBound: gdnGateLowerBound, gdnSeparateConv: gdnSeparateConv,
-            hcaConfig: hcaConfig, hybridMLAConfig: hybridMLAConfig,
-            blockSparseGQAConfig: blockSparseGQAConfig,
-            yarnRopeConfig: yarnRopeConfig,
-            ropeScaling: ropeScaling,
-            slidingWindow: slidingWindow,
-            layerSlidingWindows: layerSlidingWindows,
-            activationKind: activationKind, moeLatentSize: moeLatentSize,
-            latentMoeUseNorm: latentMoeUseNorm,
-            moeSplitFeatureRouting: moeSplitFeatureRouting,
-            moeRouterEnableExpertBias: moeRouterEnableExpertBias,
-            routedScalingFactorLearnable: routedScalingFactorLearnable,
-            multimaxHead: multimaxHead, mtpSharedLastLayer: mtpSharedLastLayer,
-            inkling2Config: inkling2Config, dsparkConfig: dsparkConfig,
-            mlaConfig: mlaConfig, kdaConfig: kdaConfig, attentionSinkRelConfig: attentionSinkRelConfig,
-            moeRoutingConfig: moeRoutingConfig, swigluClampConfig: swigluClampConfig,
-            mtpConfig: mtpConfig, visionTowerConfig: visionTowerConfig,
-            ropeInterleave: ropeInterleave, role: role,
-            shortConvConfig: shortConvConfig, normKind: normKind,
-            useSandwichNorm: useSandwichNorm, perKindRoPEConfig: perKindRoPEConfig,
-            attnGateMode: attnGateMode, decisionConfig: decisionConfig,
-            gatedNormConfig: gatedNormConfig, gdnGatingConfig: gdnGatingConfig,
-            finalLogitSoftcapping: finalLogitSoftcapping, v2DigestHeadDim: v2DigestHeadDim,
-            ngramSeed: ngramSeed, qwegnCompanionQWP: qwegnCompanionQWP, qwegnPLESourceDir: qwegnPLESourceDir
-        )
+        var copy = self
+        copy.residentExpertsPerLayer = count
+        return copy
     }
 
     /// 0-based module indices of paged-KV GQA attention layers (`full_attention` or `sliding_attention`).
@@ -605,8 +570,12 @@ public struct QWModelDescriptor: Sendable, Hashable {
     }
     public var hasAnySlidingWindow: Bool { layerTypes.indices.contains { layerSlidingWindow($0) > 0 } }
     private static func isGQALayerKind(_ kind: String) -> Bool { kind == "full_attention" || kind == "sliding_attention" }
-    /// q_proj output channels: Q‖gate when the attention carries an output gate.
-    public var qProjOut: Int { (attnOutputGate ? 2 : 1) * qHeads * headDim }
+    /// True when attention packs `[Q, gate]` interleaved inside `q_proj` output.
+    public var hasPackedAttnOutputGate: Bool { attnGateMode == .packedElementWiseQProj }
+    /// True when attention applies a separate `self_attn.gate_proj` sigmoid gate per Q head.
+    public var hasSeparateHeadWiseAttnGate: Bool { attnGateMode == .separateHeadWiseSigmoid }
+    /// q_proj output channels: Q‖gate when the attention carries a packed element-wise gate.
+    public var qProjOut: Int { (hasPackedAttnOutputGate ? 2 : 1) * qHeads * headDim }
     public var rotaryDims: Int { Int(Double(headDim) * partialRotaryFactor) }
 
     /// Starting channel offset within each attention head for LSA index projection.

@@ -350,7 +350,6 @@ extension QWLayerStreamTapRunner {
         let rawInTV = try workArena.allocate(QWTensorShape([headBatch * pp.layout.residualWidth], pp.layout.elemDtype))
         let normF16TV = try workArena.allocate(QWTensorShape([headBatch * h], .f16))
         let normBF16TV = try workArena.allocate(QWTensorShape([headBatch * h], .bf16))
-        let normF32TV = try workArena.allocate(QWTensorShape([headBatch * h], .f32))
         let tapOutTV = try workArena.allocate(QWTensorShape([headBatch * h], .bf16))
         let errTV = try workArena.allocate(QWTensorShape([4], .i32))
         let headInDtype: QWDType = isInk2
@@ -417,7 +416,7 @@ extension QWLayerStreamTapRunner {
 
             let (normedTapInput, normedHeadInput) = try encodeEpilogueNorm(
                 enc, hal: hal, geometry: geo, source: input.source,
-                rawIn: rawInTV, m: m, normF16: normF16TV, normBF16: normBF16TV, normF32: normF32TV,
+                rawIn: rawInTV, m: m, normF16: normF16TV, normBF16: normBF16TV,
                 mhcExit: mhcExit, finalGated: finalGated, finalNormTV: finalNormTV,
                 ink2FinalQ: ink2FinalQ, ink2BlocksSlots: input.ink2FinalBlocksSlots,
                 ink2Ring: ink2RingTV, ink2AROut: ink2AROutTV, hyperHead: hyperHead,
@@ -497,7 +496,6 @@ extension QWLayerStreamTapRunner {
         m: Int,
         normF16: QWTensorValue,
         normBF16: QWTensorValue,
-        normF32: QWTensorValue,
         mhcExit: QWEngineDriver.MHCExitHeadWeights?,
         finalGated: QWGatedNormWeights?,
         finalNormTV: QWTensorValue?,
@@ -591,7 +589,6 @@ extension QWLayerStreamTapRunner {
         if rawIn.shape.dtype == .f32 {
             try QWNorm.encodeRMSNormF32In(
                 enc, hal: hal, x32: inSlice, gamma: fnW, out: out16, rows: m, geometry: geometry)
-            _ = normF32
             return (out16, out16)
         }
         try QWNorm.encode(enc, hal: hal, variant: .rmsnorm, x: inSlice, gamma: fnW, out: out16, geometry: geometry)

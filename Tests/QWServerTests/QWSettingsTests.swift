@@ -708,6 +708,10 @@ final class QWSettingsTests: XCTestCase {
             512
         )
         XCTAssertEqual(
+            QWServerSettings.recommendedPrefillChunkSize(for: moeDesc, physicalMemory: UInt64(36) << 30),
+            512
+        )
+        XCTAssertEqual(
             QWServerSettings.recommendedPrefillChunkSize(for: moeDesc, physicalMemory: 64_000_000_000),
             4096
         )

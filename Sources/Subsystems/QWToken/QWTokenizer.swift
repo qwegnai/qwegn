@@ -56,13 +56,16 @@ public final class QWTokenizer: @unchecked Sendable {
     let symTok: [Int]
     /// token id → raw vocab piece (ByteLevel string)
     let idToPiece: [Int: String]
-    /// ByteLevel symbol scalar → original byte (inverse of byteMap)
-    let byteUnmap: [Unicode.Scalar: UInt8]
+    /// ByteLevel symbol scalar -> original byte O(1) lookup table (scalars < 384) + rare overflow map.
+    let byteUnmapTable: [Int16]
+    let byteUnmapOverflow: [Unicode.Scalar: UInt8]
     /// ByteFallback token id (<0x00>..<0xFF>) → original byte
     let byteFallbackUnmap: [Int: UInt8]
     /// added tokens (file order preserved; special flag from the file)
     let added: [(s: String, id: Int)]
+    let addedById: [Int: [UInt8]]
     let specialIds: Set<Int>
+    let cachedSpecialTokenStrings: [String]
     /// chained pre-tokenizer stages (from the file, compiled at load)
     let preSteps: [PreTokenStep]
     /// byte -> symbol interner id (direct O(1) table, zero allocations)
@@ -79,6 +82,8 @@ public final class QWTokenizer: @unchecked Sendable {
     let storedTokenizerConfigJSON: Data?
     let storedSpecialTokensMapJSON: Data?
     let storedGenerationConfigJSON: Data?
+    /// Striped persistent BPE word-merge cache across repeated encode calls.
+    let mergeCacheStripes: [WordCacheStripe]
 
     public enum Error: Swift.Error, CustomStringConvertible {
         case badJSON(String), unresolvedByte(String), regex(String)
@@ -243,7 +248,17 @@ public final class QWTokenizer: @unchecked Sendable {
             }
         }
         self.byteMap = map
-        self.byteUnmap = unmap
+        var unmapTbl = [Int16](repeating: -1, count: 384)
+        var unmapOver: [Unicode.Scalar: UInt8] = [:]
+        for (sc, b) in unmap {
+            if sc.value < 384 {
+                unmapTbl[Int(sc.value)] = Int16(b)
+            } else {
+                unmapOver[sc] = b
+            }
+        }
+        self.byteUnmapTable = unmapTbl
+        self.byteUnmapOverflow = unmapOver
         self.byteFallbackUnmap = bfUnmap
 
         // interner + eager merge-closure tables (load once, encode hot)
@@ -365,6 +380,46 @@ public final class QWTokenizer: @unchecked Sendable {
         )
         self.postProcessorPrefixIds = ppPrefix
         self.postProcessorSuffixIds = ppSuffix
+        self.addedById = Dictionary(
+            addedList.map { ($0.1, Array($0.0.utf8)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        self.cachedSpecialTokenStrings = Self.buildSpecialTokenStrings(
+            added: addedList,
+            specialIds: spIds,
+            idToPiece: ip
+        )
+        self.mergeCacheStripes = (0..<16).map { _ in WordCacheStripe() }
+    }
+
+    @inline(__always)
+    func byteUnmapByte(_ sc: Unicode.Scalar) -> UInt8? {
+        let v = Int(sc.value)
+        if v < 384 {
+            let b = byteUnmapTable[v]
+            return b >= 0 ? UInt8(b) : nil
+        }
+        return byteUnmapOverflow[sc]
+    }
+
+    private static func buildSpecialTokenStrings(
+        added: [(s: String, id: Int)],
+        specialIds: Set<Int>,
+        idToPiece: [Int: String]
+    ) -> [String] {
+        var set = Set<String>()
+        for entry in added where !entry.s.isEmpty {
+            if specialIds.contains(entry.id) || entry.s.hasPrefix("<") || entry.s.hasPrefix("[") {
+                set.insert(entry.s)
+            }
+        }
+        for sid in specialIds {
+            if let p = idToPiece[sid], !p.isEmpty { set.insert(p) }
+        }
+        return set.sorted { lhs, rhs in
+            if lhs.utf8.count != rhs.utf8.count { return lhs.utf8.count > rhs.utf8.count }
+            return lhs < rhs
+        }
     }
 
     private static func parseTemplateProcessingSingle(
@@ -432,7 +487,23 @@ public final class QWTokenizer: @unchecked Sendable {
     }
 }
 
-/// Thread-local bounded per-`encode` BPE word cache (max 4096 keys, zero per-lookup allocs).
+/// Thread-safe stripe around `QWWordMergeCache` without `@Sendable` pointer-capture errors.
+final class WordCacheStripe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cache = QWWordMergeCache()
+
+    @inline(__always)
+    func lookup(_ ptr: UnsafePointer<UInt8>, count: Int, hash: UInt64, into ids: inout [Int]) -> Bool {
+        lock.withLock { cache.lookup(ptr, count: count, hash: hash, into: &ids) }
+    }
+
+    @inline(__always)
+    func insert(_ ptr: UnsafePointer<UInt8>, count: Int, hash: UInt64, tokens: [Int]) {
+        lock.withLock { cache.insert(ptr, count: count, hash: hash, tokens: tokens) }
+    }
+}
+
+/// Striped bounded BPE word cache (max 2048 keys per stripe, zero per-lookup allocs).
 struct QWWordMergeCache {
     private struct Entry {
         let hash: UInt64
@@ -442,7 +513,7 @@ struct QWWordMergeCache {
         let outLen: UInt16
     }
 
-    static let maxEntries = 4096
+    static let maxEntries = 2048
     static let maxKeyBytes = 256
 
     private var slots: [Int32] = []

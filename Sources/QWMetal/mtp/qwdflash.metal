@@ -6,6 +6,7 @@
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
 #include "include/qw_vec_pack.metalh"
+#include "include/qw_dflash_fwht.metalh"
 using namespace metal;
 
 constant bool FC_DRAFTER_ROTATED [[function_constant(236)]];
@@ -35,16 +36,6 @@ static inline void dflash_fwht32_always(thread float (&f)[8], uint lane_id) {
         float p = simd_shuffle_xor(f[i], ushort(2));
         f[i] = (neg2 ? (p - f[i]) : (f[i] + p)) * inv_sqrt32;
     }
-}
-
-static inline half dflash_simd_fwht32_always(half val, uint lane_id) {
-    float x = float(val);
-    #pragma unroll
-    for (ushort s = 1; s < 32; s <<= 1) {
-        float partner = simd_shuffle_xor(x, s);
-        x = ((lane_id & s) == 0) ? (x + partner) : (partner - x);
-    }
-    return half(x * 0.17677669529663689f);
 }
 
 static inline void dflash_cond_fwht32_to_h8(thread float (&f)[8], thread half (&v)[8], uint lane_id, bool rotated) {
@@ -348,7 +339,7 @@ kernel void qwg_dflash_rope_qk_prop(
 }
 
 // Non-causal (DFlash2) or causal (DSpine) within-block + sliding-window context GQA attention.
-// Grid = (qHeads, M, 1), threadsPerThreadgroup = (32, 1, 1). Rotates output via simd_fwht32.
+// Grid = (kvHeads, (gqaRatio * M + 3) / 4, 1), threadsPerThreadgroup = (128, 1, 1).
 kernel void qwg_dflash_attn(
         device const half* qkvProp   [[buffer(0)]],
         device const half* kCache    [[buffer(1)]],
@@ -361,67 +352,140 @@ kernel void qwg_dflash_attn(
         constant uint& qHeads        [[buffer(8)]],
         constant uint& kvHeads       [[buffer(9)]],
         uint2 tg [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_threadgroup]]) {
-    const uint qh = tg.x;
-    const uint m = tg.y;
-    const uint gqaRatio = max(1u, qHeads / kvHeads);
-    const uint kvh = qh / gqaRatio;
-    const uint qDim = qHeads * 128u;
-    const uint kvDim = kvHeads * 128u;
-    const uint qkvStride = qDim + 2u * kvDim;
+        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half shK[4][128];
+    threadgroup half shV[4][128];
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint rTile = sg, c4 = lane * 4u;
+    const uint gqaRatio = max(1u, qHeads / max(1u, kvHeads));
+    const uint kvh = tg.x, totalQ = gqaRatio * M;
+    const uint qIdxBase = tg.y * 4u, qIdx = qIdxBase + sg;
+    const uint m = (gqaRatio > 0u) ? (qIdx / gqaRatio) : 0u;
+    const uint qh = kvh * gqaRatio + (qIdx % gqaRatio);
+    const bool validQ = (kvh < kvHeads) && (qIdx < totalQ) && (qh < qHeads);
+    const uint qDim = qHeads * 128u, kvDim = kvHeads * 128u, qkvStride = qDim + 2u * kvDim;
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
 
-    device const half* qv = qkvProp + (size_t)m * qkvStride + qh * 128u;
-    const float q0 = float(qv[lane]) * scale;
-    const float q1 = float(qv[lane + 32u]) * scale;
-    const float q2 = float(qv[lane + 64u]) * scale;
-    const float q3 = float(qv[lane + 96u]) * scale;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (validQ) {
+        device const half* qv = qkvProp + (size_t)m * qkvStride + qh * 128u;
+        q0 = float(qv[lane]) * scale;
+        q1 = float(qv[lane + 32u]) * scale;
+        q2 = float(qv[lane + 64u]) * scale;
+        q3 = float(qv[lane + 96u]) * scale;
+    }
 
-    float maxLogit = -3.4e38f;
+    float maxLogit = -3.4e38f, lsum = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     bool hasLogit = false;
-    float lsum = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-
     const uint absQ = newOffset + m;
-    const uint startK = (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u;
-    for (uint absK = startK; absK < newOffset; ++absK) {
-        const uint slot = absK % maxCacheSize;
-        device const half* kv = kCache + (size_t)slot * kvDim + kvh * 128u;
-        device const half* vv = vCache + (size_t)slot * kvDim + kvh * 128u;
-        float dot = q0 * float(kv[lane]) + q1 * float(kv[lane + 32u])
-                  + q2 * float(kv[lane + 64u]) + q3 * float(kv[lane + 96u]);
-        float s = simd_sum(dot);
-        float newMax = hasLogit ? max(maxLogit, s) : s;
-        float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
-        float p = exp(s - newMax);
-        lsum = lsum * corr + p;
-        o0 = o0 * corr + p * float(vv[lane]);
-        o1 = o1 * corr + p * float(vv[lane + 32u]);
-        o2 = o2 * corr + p * float(vv[lane + 64u]);
-        o3 = o3 * corr + p * float(vv[lane + 96u]);
-        maxLogit = newMax;
-        hasLogit = true;
+    const uint myStartK = (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u;
+    const uint mMin = min(M > 0u ? (M - 1u) : 0u, qIdxBase / gqaRatio);
+    const uint tgStartK = ((newOffset + mMin) > maxCacheSize) ? (newOffset + mMin - maxCacheSize) : 0u;
+
+    uint tileSlot = (maxCacheSize > 0u) ? (tgStartK % maxCacheSize) : 0u;
+    for (uint t0 = tgStartK; t0 < newOffset; t0 += 4u) {
+        const uint kPosR = t0 + rTile;
+        if (kPosR < newOffset) {
+            uint rSlot = tileSlot + rTile;
+            if (maxCacheSize >= 4u) { if (rSlot >= maxCacheSize) rSlot -= maxCacheSize; }
+            else { rSlot = kPosR % maxCacheSize; }
+            *(threadgroup half4*)(&shK[rTile][c4]) = *(device const half4*)(kCache + (size_t)rSlot * kvDim + kvh * 128u + c4);
+            *(threadgroup half4*)(&shV[rTile][c4]) = *(device const half4*)(vCache + (size_t)rSlot * kvDim + kvh * 128u + c4);
+        } else {
+            *(threadgroup half4*)(&shK[rTile][c4]) = half4(0.0h);
+            *(threadgroup half4*)(&shV[rTile][c4]) = half4(0.0h);
+        }
+        if (maxCacheSize >= 4u) { tileSlot += 4u; if (tileSlot >= maxCacheSize) tileSlot -= maxCacheSize; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (validQ) {
+            float4 dot4;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                dot4[u] = q0 * float(shK[u][lane]) + q1 * float(shK[u][lane + 32u])
+                        + q2 * float(shK[u][lane + 64u]) + q3 * float(shK[u][lane + 96u]);
+            }
+            float4 s4 = simd_sum(dot4);
+            const bool v0 = (t0 + 0u >= myStartK) && (t0 + 0u < newOffset);
+            const bool v1 = (t0 + 1u >= myStartK) && (t0 + 1u < newOffset);
+            const bool v2 = (t0 + 2u >= myStartK) && (t0 + 2u < newOffset);
+            const bool v3 = (t0 + 3u >= myStartK) && (t0 + 3u < newOffset);
+            if (!v0) s4.x = -3.4e38f;
+            if (!v1) s4.y = -3.4e38f;
+            if (!v2) s4.z = -3.4e38f;
+            if (!v3) s4.w = -3.4e38f;
+            const float blkMax = max(max(s4.x, s4.y), max(s4.z, s4.w));
+            if (v0 || v1 || v2 || v3) {
+                const float newMax = hasLogit ? max(maxLogit, blkMax) : blkMax;
+                const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
+                const float4 p4 = float4(v0 ? exp(s4.x - newMax) : 0.0f, v1 ? exp(s4.y - newMax) : 0.0f,
+                                         v2 ? exp(s4.z - newMax) : 0.0f, v3 ? exp(s4.w - newMax) : 0.0f);
+                lsum = lsum * corr + (p4.x + p4.y + p4.z + p4.w);
+                o0 *= corr; o1 *= corr; o2 *= corr; o3 *= corr;
+                #pragma unroll
+                for (uint u = 0u; u < 4u; ++u) {
+                    o0 = fma(p4[u], float(shV[u][lane]), o0);
+                    o1 = fma(p4[u], float(shV[u][lane + 32u]), o1);
+                    o2 = fma(p4[u], float(shV[u][lane + 64u]), o2);
+                    o3 = fma(p4[u], float(shV[u][lane + 96u]), o3);
+                }
+                maxLogit = newMax;
+                hasLogit = true;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const uint pLimit = (isCausal != 0u) ? (m + 1u) : M;
-    for (uint pIdx = 0u; pIdx < pLimit; ++pIdx) {
-        device const half* kv = qkvProp + (size_t)pIdx * qkvStride + qDim + kvh * 128u;
-        device const half* vv = qkvProp + (size_t)pIdx * qkvStride + qDim + kvDim + kvh * 128u;
-        float dot = q0 * float(kv[lane]) + q1 * float(kv[lane + 32u])
-                  + q2 * float(kv[lane + 64u]) + q3 * float(kv[lane + 96u]);
-        float s = simd_sum(dot);
-        float newMax = hasLogit ? max(maxLogit, s) : s;
-        float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
-        float p = exp(s - newMax);
-        lsum = lsum * corr + p;
-        o0 = o0 * corr + p * float(vv[lane]);
-        o1 = o1 * corr + p * float(vv[lane + 32u]);
-        o2 = o2 * corr + p * float(vv[lane + 64u]);
-        o3 = o3 * corr + p * float(vv[lane + 96u]);
-        maxLogit = newMax;
-        hasLogit = true;
+    const uint myPLimit = (isCausal != 0u) ? (m + 1u) : M;
+    for (uint p0 = 0u; p0 < M; p0 += 4u) {
+        const uint pIdxR = p0 + rTile;
+        if (pIdxR < M) {
+            device const half* pBase = qkvProp + (size_t)pIdxR * qkvStride + qDim + kvh * 128u + c4;
+            *(threadgroup half4*)(&shK[rTile][c4]) = *(device const half4*)pBase;
+            *(threadgroup half4*)(&shV[rTile][c4]) = *(device const half4*)(pBase + kvDim);
+        } else {
+            *(threadgroup half4*)(&shK[rTile][c4]) = half4(0.0h);
+            *(threadgroup half4*)(&shV[rTile][c4]) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (validQ) {
+            float4 dot4;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                dot4[u] = q0 * float(shK[u][lane]) + q1 * float(shK[u][lane + 32u])
+                        + q2 * float(shK[u][lane + 64u]) + q3 * float(shK[u][lane + 96u]);
+            }
+            float4 s4 = simd_sum(dot4);
+            const bool v0 = (p0 + 0u < myPLimit), v1 = (p0 + 1u < myPLimit);
+            const bool v2 = (p0 + 2u < myPLimit), v3 = (p0 + 3u < myPLimit);
+            if (!v0) s4.x = -3.4e38f;
+            if (!v1) s4.y = -3.4e38f;
+            if (!v2) s4.z = -3.4e38f;
+            if (!v3) s4.w = -3.4e38f;
+            const float blkMax = max(max(s4.x, s4.y), max(s4.z, s4.w));
+            if (v0 || v1 || v2 || v3) {
+                const float newMax = hasLogit ? max(maxLogit, blkMax) : blkMax;
+                const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
+                const float4 p4 = float4(v0 ? exp(s4.x - newMax) : 0.0f, v1 ? exp(s4.y - newMax) : 0.0f,
+                                         v2 ? exp(s4.z - newMax) : 0.0f, v3 ? exp(s4.w - newMax) : 0.0f);
+                lsum = lsum * corr + (p4.x + p4.y + p4.z + p4.w);
+                o0 *= corr; o1 *= corr; o2 *= corr; o3 *= corr;
+                #pragma unroll
+                for (uint u = 0u; u < 4u; ++u) {
+                    o0 = fma(p4[u], float(shV[u][lane]), o0);
+                    o1 = fma(p4[u], float(shV[u][lane + 32u]), o1);
+                    o2 = fma(p4[u], float(shV[u][lane + 64u]), o2);
+                    o3 = fma(p4[u], float(shV[u][lane + 96u]), o3);
+                }
+                maxLogit = newMax;
+                hasLogit = true;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (!validQ) return;
     const float invL = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     device half* dst = out + (size_t)m * qDim + qh * 128u;
     half h0 = half(o0 * invL), h1 = half(o1 * invL), h2 = half(o2 * invL), h3 = half(o3 * invL);

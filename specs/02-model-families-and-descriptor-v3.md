@@ -2,7 +2,7 @@
 
 > Normative specification for `QWModelDescriptor`, `QWModelRole`, `QWModelFamilyRegistry`, config-sourced geometry, and digest versioning (`Sources/Foundation/QWCore/`).
 
-## 1. Zero-Overload 21-Family Contract
+## 1. Zero-Overload 22-Family Contract
 Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an explicit `QWModelDescriptor.Family` case; no family case may be overloaded onto another architecture's traits or kernels. Unknown `model_type` strings throw `QWModelDescriptorError.unsupportedModelType`.
 
 | `QWModelDescriptor.Family` | `model_type` keys in `builtinSpecs` | Role / Key Architectural Traits |
@@ -28,6 +28,7 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 | `.lfm2Encoder` | `d1_omni`, `lfm2_encoder` | Bidirectional ShortConv (`isCentered: true`) + full encoder attention + `.optionMarkers` / multi-chain `.markerScorer` (`d1-omni-600M`, `.aimodel` CoreAI) |
 | `.modernBert` | `modernbert`, `bert`, `roberta`, `deberta`, `deberta-v2`, `xlm-roberta` | Bidirectional `LayerNorm` encoder (`global`/`local` RoPE) + `.pooledClassifier` / `.markerScorer` (`SequenceClassification` & cross-encoder rerankers) |
 | `.gigachat4` | `gigachat4` | Hybrid GDN (`GDNGatingConfig` sigmoid `*2.0`) + decoupled-RoPE MLA-DSA (`alphaQ`/`alphaKV` + YaRN `softmaxScale`), `GatedNormConfig` rank-16 `pre_post` sandwich norms, sigmoid bias-corrected MoE, `finalLogitSoftcapping = 30.0`, heterogeneous dense NextN MTP |
+| `.nanbeige` | `nanbeige` | Looped dense GQA (`num_loops`, `loop_loss_weights`) with unrotated inter-loop `finalNorm` (`skip_loop_final_norm = false`), decoupled `qProjOut`, standard SiLU MLP + RMSNorm, `auto_map` opt-in (`allowsAutoMap: true`) |
 
 ## 2. Explicit Execution Roles (`QWModelRole`)
 `QWModelDescriptor.role` (`typealias Role = QWModelRole`) separates execution semantics:
@@ -44,4 +45,4 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 
 ## 4. `geometryDigestV2` vs `geometryDigestV3`
 - **`geometryDigestV2` (`qwg-geo-v2:...`)**: Preserved **byte-identical** for on-disk `.qwp` pack headers and `.qlsa` sidecar trailers so existing packs validate without re-packing.
-- **`geometryDigestV3` (`qwg-geo-v3:...`)**: Extends `V2` with `family`, `role`, `env_type`, `kda`, `mla`, `loop`, `mhc`, native YaRN (`yarn=<factor>,<originalMaxPositionEmbeddings>` when `yarnRopeConfig != nil`), block-sparse GQA (`bsa=<blockSize>,<prefixBlocks>,<localBlocks>,<remoteBlocks>` when `blockSparseGQAConfig != nil`), vision geometry (`vis=...` when `.vision` capability is present), ShortConv (`sconv=<kernel>,<bias>,<centered>`), sandwich/layer normalization (`swnorm=<bool>,<kind>`), decision topology (`topo=...`), and decision head (`dhead=...`). Used for `QWEnginePlan`, compiled layer caches, and newly generated artifacts to eliminate cross-family/cross-role digest collisions while preserving existing model digests bit-identically when new fields are absent.
+- **`geometryDigestV3` (`qwg-geo-v3:...`)**: Extends `V2` with `family`, `role`, `env_type`, `kda`, `mla`, `loop` (plus `,fn=1` when `applyFinalNormBetweenLoops` is true), `mhc`, native YaRN (`yarn=<factor>,<originalMaxPositionEmbeddings>` when `yarnRopeConfig != nil`), block-sparse GQA (`bsa=<blockSize>,<prefixBlocks>,<localBlocks>,<remoteBlocks>` when `blockSparseGQAConfig != nil`), vision geometry (`vis=...` when `.vision` capability is present), ShortConv (`sconv=<kernel>,<bias>,<centered>`), sandwich/layer normalization (`swnorm=<bool>,<kind>`), decision topology (`topo=...`), and decision head (`dhead=...`). Used for `QWEnginePlan`, compiled layer caches, and newly generated artifacts to eliminate cross-family/cross-role digest collisions while preserving existing model digests bit-identically when new fields are absent.

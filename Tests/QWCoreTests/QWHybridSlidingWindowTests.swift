@@ -166,10 +166,5 @@ final class QWHybridSlidingWindowTests: XCTestCase {
         let wantHybridKV = (5 * 1280 + 65_536) * kvElemsPerTok * 2
         XCTAssertEqual(hybridState.kv, wantHybridKV)
         XCTAssertLessThan(hybridState.kv, fullState.kv / 4)
-
-        // Legacy kvBytesPerParam overload stays in lockstep when all windows are 0.
-        let fullBytesState = QWAdmissionPlan.perSequenceStateBytes(
-            descriptor: fullOnly, kvBytesPerParam: 2, contextTokens: ctx, scratchPerSeq: 0)
-        XCTAssertEqual(fullBytesState.kv, fullState.kv)
     }
 }

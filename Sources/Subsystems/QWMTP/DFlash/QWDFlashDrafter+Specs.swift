@@ -28,8 +28,9 @@ extension QWDFlashDrafter {
         specs.append(dflashSpec("qwg_dflash_rmsnorm", dualBasis: true))
         specs.append(dflashSpec("qwg_dflash_f16_gemv_batched"))
         specs.append(dflashSpec("qwg_dflash_conv_apply", dualBasis: true))
-        specs.append(dflashSpec("qwg_dflash_rope_kv_ctx"))
-        specs.append(dflashSpec("qwg_dflash_rope_qk_prop"))
+        let isD256 = !config.isMLA && config.headDim == 256
+        specs.append(dflashSpec(isD256 ? "qwg_dflash_rope_kv_ctx_d256" : "qwg_dflash_rope_kv_ctx"))
+        specs.append(dflashSpec(isD256 ? "qwg_dflash_rope_qk_prop_d256" : "qwg_dflash_rope_qk_prop"))
         if config.isMLA {
             specs.append(dflashSpec("qwg_dflash_gated_rmsnorm", dualBasis: true))
             specs.append(dflashSpec("qwg_dflash_gated_rmsnorm_sandwich", dualBasis: true))
@@ -41,7 +42,7 @@ extension QWDFlashDrafter {
             specs.append(dflashSpec("qwg_dflash_mla_proj_uv_gate", dualBasis: true))
             specs.append(dflashSpec("qwg_dflash_mla_proj_uv_gate_sub2", dualBasis: true))
         } else {
-            specs.append(dflashSpec("qwg_dflash_attn", dualBasis: true))
+            specs.append(dflashSpec(isD256 ? "qwg_dflash_attn_d256" : "qwg_dflash_attn", dualBasis: true))
         }
         specs.append(dflashSpec("qwg_dflash_top16_stage1"))
         specs.append(dflashSpec("qwg_dflash_top16_stage2"))
@@ -70,14 +71,14 @@ extension QWDFlashDrafter {
         if !drafterContainers.isEmpty {
             for m in 2...8 {
                 if hasIncumbent {
-                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)"))
                     specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)"))
-                    if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)")) }
+                    if m < 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)")) }
+                    else { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)")) }
                 }
                 if needsAQ4 {
-                    specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)", isAQ4: true))
                     specs.append(QWHalPipelineSpec(name: "qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true))
-                    if m >= 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)", isAQ4: true)) }
+                    if m < 4 { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_m\(m)", isAQ4: true)) }
+                    else { specs.append(QWHalPipelineSpec(name: "qwm_mlp_down_rp_m\(m)", isAQ4: true)) }
                 }
             }
         }

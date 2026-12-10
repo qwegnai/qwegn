@@ -30,6 +30,8 @@ private struct QWShortConvGatedMetalParams {
     var channels: UInt32
     var kernelSize: UInt32
     var hasBias: UInt32
+    var hasStateIn: UInt32
+    var hasStateOut: UInt32
 }
 
 /// Depthwise 1D convolution encoder for LFM ShortConv blocks (`k=3..7`).
@@ -65,7 +67,7 @@ public final class QWShortConv: @unchecked Sendable {
         channels: Int,
         kernelSize: Int
     ) throws {
-        guard seqLen > 0, channels > 0, (3...7).contains(kernelSize) else {
+        guard seqLen > 0, channels > 0, (1...16).contains(kernelSize) else {
             throw QWShortConvError.badShape("invalid ShortConv geometry T=\(seqLen) D=\(channels) K=\(kernelSize)")
         }
         guard x.shape.dtype == .f16, weight.shape.dtype == .f16, out.shape.dtype == .f16,
@@ -108,11 +110,10 @@ public final class QWShortConv: @unchecked Sendable {
         out.bind(enc, index: 4)
         if let stateOut { stateOut.bind(enc, index: 5) } else { enc.setBuffer(dummySlab, offset: 0, index: 5) }
         enc.setBytes(&params, length: MemoryLayout<QWShortConvMetalParams>.stride, index: 6)
-        let tgW = min(channels, 64)
-        let tgH = min(seqLen, 4)
+        let tgW = min(channels, 128)
         enc.dispatchThreads(
-            MTLSize(width: channels, height: seqLen, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+            MTLSize(width: channels, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
         )
     }
 
@@ -167,18 +168,20 @@ public final class QWShortConv: @unchecked Sendable {
         )
     }
 
-    /// Gated Lfm3ShortConv: `bcx [T, 3*D]` (`B|C|x`), `weight [D, K]`, optional `bias [D]`, `out [T, D]`.
+    /// Gated Lfm3ShortConv: `bcx [T, 3*D]` (`B|C|x`), `weight [D, K]`, optional `bias [D]`, optional `stateIn/Out [K-1, D]`, `out [T, D]`.
     public func encodeGatedCausal(
         _ enc: any MTLComputeCommandEncoder,
         bcx: QWTensorValue,
         weight: QWTensorValue,
         bias: QWTensorValue?,
+        stateIn: QWTensorValue? = nil,
         out: QWTensorValue,
+        stateOut: QWTensorValue? = nil,
         seqLen: Int,
         channels: Int,
         kernelSize: Int
     ) throws {
-        guard seqLen > 0, channels > 0, (1...15).contains(kernelSize) else {
+        guard seqLen > 0, channels > 0, (1...16).contains(kernelSize) else {
             throw QWShortConvError.badShape("invalid gated ShortConv T=\(seqLen) D=\(channels) K=\(kernelSize)")
         }
         guard bcx.shape.dtype == .f16, weight.shape.dtype == .f16, out.shape.dtype == .f16,
@@ -192,23 +195,37 @@ public final class QWShortConv: @unchecked Sendable {
                 throw QWShortConvError.badShape("bias must be [\(channels)] f16")
             }
         }
+        let stateRows = kernelSize - 1
+        if let stateIn {
+            guard stateIn.shape.dtype == .f16, stateIn.shape.elementCount == stateRows * channels else {
+                throw QWShortConvError.badShape("gated ShortConv stateIn must be [\(stateRows), \(channels)] f16")
+            }
+        }
+        if let stateOut {
+            guard stateOut.shape.dtype == .f16, stateOut.shape.elementCount == stateRows * channels else {
+                throw QWShortConvError.badShape("gated ShortConv stateOut must be [\(stateRows), \(channels)] f16")
+            }
+        }
         var params = QWShortConvGatedMetalParams(
             seqLen: UInt32(seqLen),
             channels: UInt32(channels),
             kernelSize: UInt32(kernelSize),
-            hasBias: bias != nil ? 1 : 0
+            hasBias: bias != nil ? 1 : 0,
+            hasStateIn: stateIn != nil ? 1 : 0,
+            hasStateOut: stateOut != nil ? 1 : 0
         )
         enc.setComputePipelineState(psoGatedCausal)
         bcx.bind(enc, index: 0)
         weight.bind(enc, index: 1)
         if let bias { bias.bind(enc, index: 2) } else { enc.setBuffer(dummySlab, offset: 0, index: 2) }
-        out.bind(enc, index: 3)
-        enc.setBytes(&params, length: MemoryLayout<QWShortConvGatedMetalParams>.stride, index: 4)
-        let tgW = min(channels, 64)
-        let tgH = min(seqLen, 4)
+        if let stateIn { stateIn.bind(enc, index: 3) } else { enc.setBuffer(dummySlab, offset: 0, index: 3) }
+        out.bind(enc, index: 4)
+        if let stateOut { stateOut.bind(enc, index: 5) } else { enc.setBuffer(dummySlab, offset: 0, index: 5) }
+        enc.setBytes(&params, length: MemoryLayout<QWShortConvGatedMetalParams>.stride, index: 6)
+        let tgW = min(channels, 128)
         enc.dispatchThreads(
-            MTLSize(width: channels, height: seqLen, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1)
+            MTLSize(width: channels, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
         )
     }
 }

@@ -175,6 +175,8 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
 
         for m in 2...4 {
             _ = try driver.hal.pipeline("qwg_head_f16_m\(m)")
+        }
+        for m in 2...3 {
             _ = try driver.hal.pipeline("qwg_head_q4g_m\(m)")
             _ = try driver.hal.pipeline("qwm_gdn_projection_m\(m)")
         }

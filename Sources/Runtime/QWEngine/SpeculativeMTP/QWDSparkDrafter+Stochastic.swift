@@ -77,7 +77,7 @@ extension QWDSparkDrafter {
         var enc = try makeProposeEncoder(blockCB)
         do {
             try encodeBlockAndBaseLogits(&enc, cb: blockCB, driver: driver, slot: slot, pos0: pos0,
-                                         anchorToken: anchorToken, headRows: headRows)
+                                         headRows: headRows)
         } catch {
             enc.endEncoding()
             throw error

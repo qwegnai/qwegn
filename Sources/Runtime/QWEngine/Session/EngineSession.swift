@@ -32,6 +32,8 @@ public final class QWEngineSession: @unchecked Sendable {
     let ring: [QWTensorValue]                 // [gdnLayer] → [3·10240] f16 (zeroed)
     let recSlab: QWTensorValue                // whole slab (memset at admission)
     let ringSlab: QWTensorValue
+    let shortConvRingSlab: QWTensorValue?
+    let shortConvRing: [QWTensorValue]
     let trunkHidden: QWTensorValue?
     let dflashSlot: QWDFlashSessionSlot?
     public internal(set) var dflashCacheOffset: Int = 0
@@ -117,10 +119,14 @@ public final class QWEngineSession: @unchecked Sendable {
          ring: [QWTensorValue], recSlab: QWTensorValue, ringSlab: QWTensorValue,
          trunkHidden: QWTensorValue? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
          dsparkSlot: QWDSparkDrafter.SessionSlot? = nil,
+         shortConvRingSlab: QWTensorValue? = nil,
+         shortConvRing: [QWTensorValue] = [],
          isSparseMoE: Bool = false,
          geometry: QWModelGeometry? = nil) {
         self.kv = kv; self.mtpKV = mtpKV; self.rec = rec; self.ring = ring
         self.recSlab = recSlab; self.ringSlab = ringSlab
+        self.shortConvRingSlab = shortConvRingSlab
+        self.shortConvRing = shortConvRing
         self.trunkHidden = trunkHidden
         self.dflashSlot = dflashSlot
         self.dsparkSlot = dsparkSlot

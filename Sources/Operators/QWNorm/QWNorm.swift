@@ -10,8 +10,6 @@ import QWAlloc
 public enum QWNormVariant: String, Sendable {
     case rmsnorm                       // variant 1: correctness anchor
     case rmsnormResidual               // variant 2: residual += x fused (shipping)
-    case rmsnormPrologueScale          // variant 3: row-scale side vector (P3 race, standalone)
-    case rmsnormResidualPrologueScale  // variant 4: fused residual + prologue-scale (P3 race, combined)
     case rmsnormFromRot                // variant 6: un-rotate rotated input, RMSNorm, re-rotate output (MTP preFcNormHidden)
     case headNorm                      // variant 5: lives in C08/C09 rope prologue
 }
@@ -34,21 +32,17 @@ public enum QWNorm {
         switch v {
         case .rmsnorm: return "qwg_rmsnorm"
         case .rmsnormResidual: return "qwg_rmsnorm_residual"
-        case .rmsnormPrologueScale: return "qwg_rmsnorm_prologue_scale"
-        case .rmsnormResidualPrologueScale: return "qwg_rmsnorm_residual_pscale"
         case .rmsnormFromRot: return "qwg_rmsnorm_from_rot"
         case .headNorm: return ""
         }
     }
 
     /// Encode one norm call. rows inferred from x (1-D [rows·hidden] or 2-D).
-    /// `residual` required for .rmsnormResidual; `rowScalesOut` for
-    /// .rmsnormPrologueScale. gamma is [hidden] f16.
+    /// `residual` required for .rmsnormResidual. gamma is [hidden] f16.
     public static func encode(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                               variant: QWNormVariant, x: QWTensorValue,
                               gamma: QWTensorValue, out: QWTensorValue,
                               residual: QWTensorValue? = nil,
-                              rowScalesOut: QWTensorValue? = nil,
                               geometry: QWModelGeometry) throws {
         guard variant != .headNorm else {
             throw QWNormError.variantNotHere("head-norm")
@@ -76,17 +70,6 @@ public enum QWNorm {
             guard let r = residual, r.shape.dtype == .f16, r.shape.dims.reduce(1, *) == elems else {
                 throw QWNormError.badShape("residual required, same f16 shape as x")
             }
-        case .rmsnormPrologueScale:
-            guard let s = rowScalesOut, s.shape.dtype == .f32, s.shape.dims == [rows] else {
-                throw QWNormError.badShape("rowScalesOut must be [\(rows)] f32")
-            }
-        case .rmsnormResidualPrologueScale:
-            guard let r = residual, r.shape.dtype == .f16, r.shape.dims.reduce(1, *) == elems else {
-                throw QWNormError.badShape("residual required, same f16 shape as x")
-            }
-            guard let s = rowScalesOut, s.shape.dtype == .f32, s.shape.dims == [rows] else {
-                throw QWNormError.badShape("rowScalesOut must be [\(rows)] f32")
-            }
         default: break
         }
         let pso = try hal.pipeline(kernelName(variant))
@@ -111,11 +94,7 @@ public enum QWNorm {
         enc.setBytes(&hiddenU4, length: 4, index: 3)
         enc.setBytes(&eps, length: 4, index: 4)
         switch variant {
-        case .rmsnormResidual:      residual!.bind(enc, index: 5)
-        case .rmsnormPrologueScale: rowScalesOut!.bind(enc, index: 5)
-        case .rmsnormResidualPrologueScale:
-            residual!.bind(enc, index: 5)
-            rowScalesOut!.bind(enc, index: 6)
+        case .rmsnormResidual: residual!.bind(enc, index: 5)
         default: break
         }
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),

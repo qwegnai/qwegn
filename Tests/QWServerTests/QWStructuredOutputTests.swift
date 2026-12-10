@@ -244,4 +244,97 @@ final class QWStructuredOutputTests: XCTestCase {
         try c.accept(1) // </tool_call>
         XCTAssertTrue(c.isUnconstrainedNow)
     }
+
+    func testStructuredOutputLRURetainsMultipleTokenizers() throws {
+        func makeTok(extraMerges: [[String]]) throws -> (tok: QWTokenizer, vocabCount: Int) {
+            var vocab: [String: Int] = [:]
+            var nextId = 0
+            var n = 0
+            for b in 0..<256 {
+                let printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF)
+                let sc = printable ? Unicode.Scalar(UInt8(b)) : Unicode.Scalar(0x100 + n)!
+                if !printable { n += 1 }
+                if b == 0xC0 || b == 0xC1 || b >= 0xF5 { continue }
+                vocab[String(sc)] = nextId
+                nextId += 1
+            }
+            for pair in extraMerges {
+                let joined = pair[0] + pair[1]
+                if vocab[joined] == nil {
+                    vocab[joined] = nextId
+                    nextId += 1
+                }
+            }
+            let pre: [[String: Any]] = [
+                ["type": "Split", "pattern": ["Regex": "[A-Za-z]+|\\s+"], "behavior": "Isolated", "invert": false],
+                ["type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false]
+            ]
+            let root: [String: Any] = [
+                "added_tokens": [],
+                "model": ["type": "BPE", "vocab": vocab, "merges": extraMerges],
+                "pre_tokenizer": ["type": "Sequence", "pretokenizers": pre]
+            ]
+            let tok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: root))
+            return (tok, nextId)
+        }
+
+        let (t1, v1) = try makeTok(extraMerges: [["h", "e"]])
+        let (t2, v2) = try makeTok(extraMerges: [["h", "e"], ["w", "o"]])
+        let (t3, v3) = try makeTok(extraMerges: [["h", "e"], ["w", "o"], ["f", "o"]])
+        let a = QWStructuredOutput.tokenTable(for: t1, vocabulary: v1)
+        let b = QWStructuredOutput.tokenTable(for: t2, vocabulary: v2)
+        let c = QWStructuredOutput.tokenTable(for: t3, vocabulary: v3)
+        XCTAssertTrue(QWStructuredOutput.tokenTable(for: t1, vocabulary: v1) === a)
+        XCTAssertTrue(QWStructuredOutput.tokenTable(for: t2, vocabulary: v2) === b)
+        XCTAssertTrue(QWStructuredOutput.tokenTable(for: t3, vocabulary: v3) === c)
+    }
+
+    func testToolCallFreeJsonHeaderAndWriteAllowedScratchParity() throws {
+        let pieces: [String?] = [
+            "<tool_call>", "</tool_call>", "\n", "{", "  {\"name\":", "{\"other\":",
+            "<function", "=read>", "abc"
+        ]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        let toolJson = try QWJson.parse("""
+        {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}
+        """)
+        let c = try XCTUnwrap(QWToolCallConstraint(tools: [toolJson], forcedToolName: nil,
+                                                   table: table, toolCallToken: 0, toolCallEndToken: 1))
+        try c.accept(0) // enter header
+        var scratch: [Int] = []
+        XCTAssertTrue(try c.writeAllowedTokens(into: &scratch))
+        XCTAssertEqual(scratch, [2, 3, 4, 5, 6], "must merge free-JSON header tokens with header Trie results")
+        try c.accept(4) //   {"name":
+        XCTAssertNil(try c.allowedTokens(), "free inside JSON args until parameter key")
+    }
+
+    func testJsonObjectPlainCacheMatchesNestedStringFieldsWithoutRecompute() throws {
+        let g = QWJSONGrammar.anyObject()
+        let pieces: [String?] = ["{", "}", "\"", ":", ",", "a", "b", " ", "1", nil]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        let c = QWStructuredOutputConstraint(grammar: g, table: table, stopTokens: [9])
+        for tok in [0, 2, 5, 2, 3, 2, 5] { try c.accept(tok) } // {"a":"a
+        var scratch1: [Int] = []
+        XCTAssertTrue(try c.writeAllowedTokens(into: &scratch1))
+        try c.accept(2) // close first value
+        try c.accept(4) // ,
+        for tok in [2, 6, 2, 3, 2] { try c.accept(tok) } // "b":"
+        var scratch2: [Int] = []
+        XCTAssertTrue(try c.writeAllowedTokens(into: &scratch2))
+        XCTAssertEqual(scratch1, scratch2)
+    }
+
+    func testThinkingBudgetTrailingDecomposeOutsideLock() throws {
+        let g = QWJSONGrammar.anyObject()
+        let pieces: [String?] = ["</think>{", "{", "}", "\"", "a"]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        let inner = QWStructuredOutputConstraint(grammar: g, table: table, stopTokens: [])
+        let budget = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 8, endThinkTokenId: 99, vocabularySize: pieces.count,
+            table: table, inner: inner, forwardEndThinkToInner: false
+        )
+        try budget.accept(0) // "</think>{" -> exits thinking + decomposes trailing "{" to token 1 into inner
+        let afterClose = try XCTUnwrap(try budget.allowedTokens())
+        XCTAssertEqual(afterClose, [2, 3], "after { inside object, inner allows only } or key quote")
+    }
 }

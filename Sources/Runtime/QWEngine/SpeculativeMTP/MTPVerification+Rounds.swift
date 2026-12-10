@@ -249,6 +249,7 @@ extension QWEngineDriver {
             let isUnconstrained = activeConstraint?.constraint.isUnconstrainedNow ?? true
             let asyncSpecAllowed = isUnconstrained || canSpeculateActiveConstraint
             if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
+               session.moeCostPolicy == nil,
                !mtpAdaptiveDepth, asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
                count <= dsparkDrafter.config.maxDrafts, !QWDSparkDrafter.stageProfileEnabled,
                let table = mtpDeviceEmbedding {
@@ -266,6 +267,7 @@ extension QWEngineDriver {
                     priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
                 window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
             } else if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
+               session.moeCostPolicy == nil,
                asyncSpecAllowed, let dflashDrafter,
                let table = mtpDeviceEmbedding {
                 guard let dSlot = session.dflashSlot else {
@@ -282,6 +284,7 @@ extension QWEngineDriver {
                     priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
                 window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
             } else if !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
+               session.moeCostPolicy == nil,
                !mtpAdaptiveDepth, asyncSpecAllowed, dflashDrafter == nil, dsparkDrafter == nil, !isWeightFreeSpeculation,
                let mtpCache, let handle = session.mtpKV, let views,
                let table = mtpDeviceEmbedding,

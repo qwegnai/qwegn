@@ -178,7 +178,7 @@ public enum QWQSAOperator {
         out: QWTensorValue,
         row: Int = 0
     ) throws {
-        try FNGPULayerPasses.attentionDecode(enc, ctx: ctx, a: a, c: c, mixed: mixed, pos: pos, out: out, row: row)
+        try FNGPULayerPasses.attentionDecode(enc, ctx: ctx, a: a, c: c, pos: pos, out: out, row: row)
     }
 
     public static func encodeDecodeRows(

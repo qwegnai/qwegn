@@ -14,7 +14,6 @@ final class QWInkling2Runtime: @unchecked Sendable {
     let ink2: QWModelDescriptor.Inkling2Config
     let geometry: QWModelGeometry
     let plan: QWEnginePlan
-    let layerKernels: [any QWLayerKernel]
     let weightFormat: QWWeightFormat
     let weightFormatDeclineReason: String?
     let hal: QWHal
@@ -43,6 +42,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
 
     let execLock = NSLock()
     let stateLock = NSLock()
+    let configuredOSReserveGiB: Double?
     var _onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?
     var _gpuTurnArbitrator: QWGPUTurnArbitrator?
     var _lastResult: QWGenerationResult?
@@ -68,6 +68,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         moeSpecBudget: Int = 0
     ) throws {
         let tLoad0 = ContinuousClock.now
+        self.configuredOSReserveGiB = osReserveGiB
         self.configuredRelaxedMargin = mtpRelaxedMargin
         self.configuredRelaxedMinProb = mtpRelaxedMinProb
         self.configuredMoESpecBudget = moeSpecBudget
@@ -185,7 +186,6 @@ final class QWInkling2Runtime: @unchecked Sendable {
             geometry: self.geometry, packPath: expanded,
             prefillChunkRows: maxChunkPlan, kvStorageMode: rawKVMode
         )
-        self.layerKernels = try QWLayerKernelRegistry.resolve(plan: self.plan)
         let hal = try QWHal(geometry: self.geometry, weightBasis: formatChoice.format.basis)
         self.hal = hal
         self.prefillProfiler = QWInkling2Profiler.makeIfEnabled(mode: .prefill, device: hal.device)
@@ -284,7 +284,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
         let tDrafterEnd = ContinuousClock.now
         let wavePlan = Self.planCompanionWaveSlots(
             sizing: sizing,
-            maxConcurrentSessions: maxConcurrentSessions
+            maxConcurrentSessions: maxConcurrentSessions,
+            requestedWarmCacheBytes: prefixCacheWarmByteLimit
         )
         var builtWaveSlots: [Ink2SlotState] = [session.primarySlotState]
         if wavePlan.targetSlots > 1 {
@@ -339,7 +340,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
         )
         self.prefixCache = QWInkling2PrefixCache(
             warmByteLimit: warmAdm.admittedWarmBytes,
-            maxEntries: max(32, warmAdm.maxConcurrentSessions)
+            maxEntries: max(32, warmAdm.maxConcurrentSessions),
+            maxSlots: warmAdm.maxConcurrentSessions
         )
         let psoM = hal.psoMetrics
         let tDone = ContinuousClock.now
@@ -406,7 +408,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         var pos = prefix.pos
         let dsparkActive = prefix.dsparkActive
         let dflashActive = prefix.dflashActive
-        let retainTarget = prefix.retainTarget
+        var retainQueue = prefix.retainTargets.filter { $0 > pos && $0 <= request.prompt.count }
 
         let V = ink2.unpaddedVocabSize
         let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
@@ -430,7 +432,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
             request.onPrefillProgress?(pos, request.prompt.count)
         }
         while pos < request.prompt.count {
-            let targetLimit: Int = if let r = retainTarget, r > pos, r < request.prompt.count {
+            let nextRetain = retainQueue.first
+            let targetLimit: Int = if let r = nextRetain, r > pos, r < request.prompt.count {
                 r
             } else {
                 request.prompt.count
@@ -469,7 +472,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
                         count: chunk.count, posOffset: pos, rowStride: chunk.count, profiler: prefillProfiler
                     )
                 } else if let df = tapDF, let dtBuf = dflashTapBuf,
-                          let dfWindowEnd = Optional(retainTarget.map { pos < $0 ? $0 : request.prompt.count } ?? request.prompt.count),
+                          let dfWindowEnd = Optional(nextRetain.map { pos < $0 ? $0 : request.prompt.count } ?? request.prompt.count),
                           let capSlice = QWDFlashConfig.prefillCaptureSlice(
                               startPos: pos, rows: chunk.count, windowEnd: dfWindowEnd,
                               maxCacheSize: df.config.maxCacheSize
@@ -479,7 +482,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
             }
             pos = nextEnd
             request.onPrefillProgress?(pos, request.prompt.count)
-            if let r = retainTarget, pos == r {
+            if let r = retainQueue.first, pos == r {
+                retainQueue.removeFirst()
                 storePrefixSnapshot(
                     slot: session.primarySlotState,
                     tokens: Array(request.prompt.prefix(r)),
@@ -487,7 +491,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
                     dspark: tapDS,
                     dflash: tapDF,
                     lsaOperator: lsaOperator,
-                    lastChunkRowsForFinalNorm: isLast ? chunk.count : nil
+                    lastChunkRowsForFinalNorm: isLast ? chunk.count : nil,
+                    isBranchCheckpoint: !isLast
                 )
             }
         }

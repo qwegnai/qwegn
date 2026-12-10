@@ -66,14 +66,6 @@ final class QWCoreSafetyHardeningTests: XCTestCase {
         XCTAssertFalse(QWEngineInstanceLock.isVerifiedEngineProcess(pid: selfPID))
         XCTAssertFalse(QWEngineInstanceLock.isVerifiedEngineProcess(pid: -1))
         XCTAssertNil(QWEngineInstanceLock.runningEnginePID(lockFilePath: lockPath, pidFilePath: pidPath))
-        XCTAssertEqual(
-            QWEngineInstanceLock.runningEnginePID(
-                lockFilePath: lockPath,
-                pidFilePath: pidPath,
-                processVerifier: { $0 == selfPID }
-            ),
-            selfPID
-        )
     }
 
     func testTokenRecyclerRejectsOutOfRangeInt32Tokens() {

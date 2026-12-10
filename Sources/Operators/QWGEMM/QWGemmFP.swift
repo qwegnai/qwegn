@@ -106,6 +106,14 @@ public enum QWGemmFP {
             "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
             "qwg_moe_compact_mxfp8_down",
             "qwg_moe_compact_mxfp8_down_t1",
+            "qwg_moe_compact_mxfp4_gate_up_swiglu",
+            "qwg_moe_compact_mxfp4_gate_up_swiglu_t1",
+            "qwg_moe_compact_mxfp4_down",
+            "qwg_moe_compact_mxfp4_down_t1",
+            "qwg_moe_compact_bf16_gate_up_swiglu",
+            "qwg_moe_compact_bf16_gate_up_swiglu_t1",
+            "qwg_moe_compact_bf16_down",
+            "qwg_moe_compact_bf16_down_t1",
             "qwg_swiglu_softcap_f16",
             "qwg_moe_down_reduce_combine_bf16"
         ])
@@ -169,7 +177,7 @@ public enum QWGemmFP {
             throw QWGemmError.badShape("qwg_gemm_bf16_nax_bm32 requires Apple7+ simdgroup or Metal 4 NAX tensor support")
         }
         guard m > 0, weight.n > 0, weight.k > 0 else { return }
-        let useBM64 = useNAX && (m >= 48)
+        let useBM64 = (m >= 48) && (useNAX || QWGemm.selectDenseSGBm(rows: m, nTiles: (weight.n + 63) / 64, caps: hal.caps) == 64)
         let kName = useBM64
             ? (useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64")
             : (useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32")

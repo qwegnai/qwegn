@@ -114,12 +114,17 @@ final class QWKernelDispatchTableTests: XCTestCase {
 
     /// The op axis is only meaningful if the bench and the engine share the
     /// vocabulary, so the list lives in the type both of them use.
-    func testTheKnownOpsCoverTheFamilySweepAndTheOperatorSuites() {
-        for op in ["gemv", "gdn_inproj_decode", "mlp_swiglu",
+    func testAllOperationTypesRoundTripThroughReader() throws {
+        let ops = ["gemv", "gdn_inproj_decode", "mlp_swiglu",
                    "attn_qkv", "lm_head", "moe_gateup_decode",
-                   "moe_gateup_prefill"] {
-            XCTAssertTrue(QWKernelDispatchTable.knownOps.contains(op),
-                          "the bench emits \(op), so it must be a known op")
+                   "moe_gateup_prefill"]
+        let entries = ops.enumerated().map { idx, op in
+            QWKernelDispatchEntry(nBucket: 64 * (idx + 1), op: op, bits: 4, group: 32, winner: "k_\(op)")
+        }
+        let table = QWKernelDispatchTable(schema: QWKernelDispatchTable.currentSchema, entries: entries)
+        let decoded = try QWKernelDispatchTable.decode(table.encoded())
+        for op in ops {
+            XCTAssertNotNil(decoded.entries.first { $0.op == op })
         }
     }
 

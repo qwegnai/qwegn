@@ -245,4 +245,185 @@ extension QWGemmFP {
             baseByteOffset: tileCount.region.base + tileCount.offset + 16,
             colTiles: colTiles, maxTiles: tilePlan.maxTiles, flags: 0, flagsIndex: 8)
     }
+
+    /// Encodes compact active-expert `MXFP4_G32` fused gate+up+SwiGLU (`T = 1..8`).
+    public static func encodeMoECompactMXFP4GateUpSwiGLU(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        x: QWFPBufferSlice, gate: MXFP4Bank, up: MXFP4Bank? = nil,
+        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
+        activeArgs: QWFPBufferSlice, sortedTok: QWFPBufferSlice,
+        sortedPairIdx: QWFPBufferSlice, actOut: QWFPBufferSlice,
+        intermediate: Int, topK: Int,
+        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
+        gateCap: Float = 0, upCap: Float = 0,
+        swigluClamp: QWSwiGLUClampSpec? = nil,
+        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
+        maxActiveExperts: Int? = nil, directT1: Bool = false
+    ) throws {
+        guard intermediate > 0, gate.k > 0, gate.k % 32 == 0 else {
+            throw QWGemmError.badShape("MXFP4 compact gate_up requires k % 32 == 0")
+        }
+        let upBank = up ?? gate
+        let isConcat = (up == nil)
+        if isConcat && gate.rowsPerExpert < 2 * intermediate {
+            throw QWGemmError.badShape("Concat gateUp MXFP4 bank rowsPerExpert \(gate.rowsPerExpert) < \(2 * intermediate)")
+        }
+        let flags: UInt32 = (sortedOrder ? 2 : 0) | (directT1 ? 4 : 0)
+        let params = QWGemmFPCompactMoEParams(
+            n: UInt32(intermediate), k: UInt32(gate.k), topK: UInt32(topK),
+            numExperts: UInt32(gate.experts), wExpertRows: UInt32(gate.rowsPerExpert),
+            upRowBias: UInt32(isConcat ? intermediate : 0),
+            inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
+            flags: flags, gateCap: gateCap, upCap: upCap)
+        let kName = directT1 ? "qwg_moe_compact_mxfp4_gate_up_swiglu_t1" : "qwg_moe_compact_mxfp4_gate_up_swiglu"
+        let pso = try hal.pipeline(kName, swigluClamp: (gateCap > 0 || upCap > 0) ? nil : swigluClamp)
+        enc.setComputePipelineState(pso)
+        x.bind(enc, index: 0)
+        gate.weights.bind(enc, index: 1)
+        gate.scales.bind(enc, index: 2)
+        upBank.weights.bind(enc, index: 3)
+        upBank.scales.bind(enc, index: 4)
+        expertOff.bind(enc, index: 5)
+        activeExperts.bind(enc, index: 6)
+        activeArgs.bind(enc, index: 7)
+        sortedTok.bind(enc, index: 8)
+        sortedPairIdx.bind(enc, index: 9)
+        actOut.bind(enc, index: 10)
+        enc.setPod(params, index: 11)
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
+            indirectOffset: MoEActiveBucketPlan.gateUpIndirectByteOffset,
+            gridX: (intermediate + 31) / 32,
+            maxActive: directT1 ? topK : (maxActiveExperts ?? gate.experts),
+            useIndirect: directT1 ? false : useIndirectDispatch)
+    }
+
+    /// Encodes compact active-expert `MXFP4_G32` down projection (`T = 1..8`).
+    public static func encodeMoECompactMXFP4Down(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        actIn: QWFPBufferSlice, down: MXFP4Bank,
+        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
+        activeArgs: QWFPBufferSlice, sortedPairIdx: QWFPBufferSlice,
+        slotOut: QWFPBufferSlice, topK: Int,
+        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
+        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
+        maxActiveExperts: Int? = nil, directT1: Bool = false
+    ) throws {
+        guard down.rowsPerExpert > 0, down.k > 0, down.k % 32 == 0 else {
+            throw QWGemmError.badShape("MXFP4 compact down requires k % 32 == 0")
+        }
+        let flags: UInt32 = (sortedOrder ? 2 : 0) | (directT1 ? 4 : 0)
+        let params = QWGemmFPCompactMoEParams(
+            n: UInt32(down.rowsPerExpert), k: UInt32(down.k), topK: UInt32(topK),
+            numExperts: UInt32(down.experts), wExpertRows: UInt32(down.rowsPerExpert),
+            upRowBias: 0, inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
+            flags: flags, gateCap: 0, upCap: 0)
+        let kName = directT1 ? "qwg_moe_compact_mxfp4_down_t1" : "qwg_moe_compact_mxfp4_down"
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
+        actIn.bind(enc, index: 0)
+        down.weights.bind(enc, index: 1)
+        down.scales.bind(enc, index: 2)
+        expertOff.bind(enc, index: 3)
+        activeExperts.bind(enc, index: 4)
+        activeArgs.bind(enc, index: 5)
+        sortedPairIdx.bind(enc, index: 6)
+        slotOut.bind(enc, index: 7)
+        enc.setPod(params, index: 8)
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
+            indirectOffset: MoEActiveBucketPlan.downIndirectByteOffset,
+            gridX: (down.rowsPerExpert + 31) / 32,
+            maxActive: directT1 ? topK : (maxActiveExperts ?? down.experts),
+            useIndirect: directT1 ? false : useIndirectDispatch)
+    }
+
+    /// Encodes compact active-expert `BF16` fused gate+up+SwiGLU (`T = 1..8`).
+    public static func encodeMoECompactBF16GateUpSwiGLU(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        x: QWFPBufferSlice, gate: BF16MoEBank, up: BF16MoEBank? = nil,
+        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
+        activeArgs: QWFPBufferSlice, sortedTok: QWFPBufferSlice,
+        sortedPairIdx: QWFPBufferSlice, actOut: QWFPBufferSlice,
+        intermediate: Int, topK: Int,
+        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
+        gateCap: Float = 0, upCap: Float = 0,
+        swigluClamp: QWSwiGLUClampSpec? = nil,
+        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
+        maxActiveExperts: Int? = nil, directT1: Bool = false
+    ) throws {
+        guard intermediate > 0, gate.k > 0 else {
+            throw QWGemmError.badShape("BF16 compact gate_up requires positive intermediate and k")
+        }
+        let upBank = up ?? gate
+        let isConcat = (up == nil)
+        if isConcat && gate.rowsPerExpert < 2 * intermediate {
+            throw QWGemmError.badShape("Concat gateUp BF16 bank rowsPerExpert \(gate.rowsPerExpert) < \(2 * intermediate)")
+        }
+        let flags: UInt32 = (sortedOrder ? 2 : 0) | (directT1 ? 4 : 0)
+        let params = QWGemmFPCompactMoEParams(
+            n: UInt32(intermediate), k: UInt32(gate.k), topK: UInt32(topK),
+            numExperts: UInt32(gate.experts), wExpertRows: UInt32(gate.rowsPerExpert),
+            upRowBias: UInt32(isConcat ? intermediate : 0),
+            inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
+            flags: flags, gateCap: gateCap, upCap: upCap)
+        let kName = directT1 ? "qwg_moe_compact_bf16_gate_up_swiglu_t1" : "qwg_moe_compact_bf16_gate_up_swiglu"
+        let pso = try hal.pipeline(kName, swigluClamp: (gateCap > 0 || upCap > 0) ? nil : swigluClamp)
+        enc.setComputePipelineState(pso)
+        x.bind(enc, index: 0)
+        gate.weights.bind(enc, index: 1)
+        upBank.weights.bind(enc, index: 2)
+        expertOff.bind(enc, index: 3)
+        activeExperts.bind(enc, index: 4)
+        activeArgs.bind(enc, index: 5)
+        sortedTok.bind(enc, index: 6)
+        sortedPairIdx.bind(enc, index: 7)
+        actOut.bind(enc, index: 8)
+        enc.setPod(params, index: 9)
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
+            indirectOffset: MoEActiveBucketPlan.gateUpIndirectByteOffset,
+            gridX: (intermediate + 31) / 32,
+            maxActive: directT1 ? topK : (maxActiveExperts ?? gate.experts),
+            useIndirect: directT1 ? false : useIndirectDispatch)
+    }
+
+    /// Encodes compact active-expert `BF16` down projection (`T = 1..8`).
+    public static func encodeMoECompactBF16Down(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        actIn: QWFPBufferSlice, down: BF16MoEBank,
+        expertOff: QWFPBufferSlice, activeExperts: QWFPBufferSlice,
+        activeArgs: QWFPBufferSlice, sortedPairIdx: QWFPBufferSlice,
+        slotOut: QWFPBufferSlice, topK: Int,
+        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
+        sortedOrder: Bool = true, useIndirectDispatch: Bool = true,
+        maxActiveExperts: Int? = nil, directT1: Bool = false
+    ) throws {
+        guard down.rowsPerExpert > 0, down.k > 0 else {
+            throw QWGemmError.badShape("BF16 compact down requires positive dimensions")
+        }
+        let flags: UInt32 = (sortedOrder ? 2 : 0) | (directT1 ? 4 : 0)
+        let params = QWGemmFPCompactMoEParams(
+            n: UInt32(down.rowsPerExpert), k: UInt32(down.k), topK: UInt32(topK),
+            numExperts: UInt32(down.experts), wExpertRows: UInt32(down.rowsPerExpert),
+            upRowBias: 0, inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
+            flags: flags, gateCap: 0, upCap: 0)
+        let kName = directT1 ? "qwg_moe_compact_bf16_down_t1" : "qwg_moe_compact_bf16_down"
+        let pso = try hal.pipeline(kName)
+        enc.setComputePipelineState(pso)
+        actIn.bind(enc, index: 0)
+        down.weights.bind(enc, index: 1)
+        expertOff.bind(enc, index: 2)
+        activeExperts.bind(enc, index: 3)
+        activeArgs.bind(enc, index: 4)
+        sortedPairIdx.bind(enc, index: 5)
+        slotOut.bind(enc, index: 6)
+        enc.setPod(params, index: 7)
+        try dispatchCompactGrid(
+            enc, pipeline: pso, name: kName, activeArgs: activeArgs,
+            indirectOffset: MoEActiveBucketPlan.downIndirectByteOffset,
+            gridX: (down.rowsPerExpert + 31) / 32,
+            maxActive: directT1 ? topK : (maxActiveExperts ?? down.experts),
+            useIndirect: directT1 ? false : useIndirectDispatch)
+    }
 }

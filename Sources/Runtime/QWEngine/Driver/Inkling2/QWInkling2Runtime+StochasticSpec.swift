@@ -73,16 +73,18 @@ extension QWInkling2Runtime {
         return 0
     }
 
-    func resolveSpeculativeMargin(request: QWGenerationRequest) -> (margin: Float, minLogProb: Float) {
+    static func resolveSpeculativeMargin(
+        request: QWGenerationRequest,
+        configuredRelaxedMargin: Double,
+        configuredRelaxedMinProb: Double
+    ) -> (margin: Float, minLogProb: Float) {
         let reqBackend = request.speculative.mtpBackend?.lowercased()
         let margin: Float = {
             if request.sampling.hasExplicitSeed { return 0 }
             if reqBackend == "variational" || reqBackend == "relaxed" || reqBackend == "plm" {
-                let m = request.speculative.mtpRelaxedMargin > 0
-                    ? request.speculative.mtpRelaxedMargin : configuredRelaxedMargin
-                return Float(max(0.0, m))
+                return Float(max(0.0, request.speculative.mtpRelaxedMargin))
             }
-            if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" { return 0 }
+            if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" { return 0 }
             return Float(max(0.0, configuredRelaxedMargin))
         }()
         let minProbRaw: Double = (reqBackend != nil)
@@ -90,6 +92,14 @@ extension QWInkling2Runtime {
             : (configuredRelaxedMinProb > 0 ? configuredRelaxedMinProb : request.speculative.mtpRelaxedMinProb)
         let minLogProb: Float = (margin > 0 && minProbRaw > 0) ? Float(log(min(1.0, minProbRaw))) : -.infinity
         return (margin, minLogProb)
+    }
+
+    func resolveSpeculativeMargin(request: QWGenerationRequest) -> (margin: Float, minLogProb: Float) {
+        Self.resolveSpeculativeMargin(
+            request: request,
+            configuredRelaxedMargin: configuredRelaxedMargin,
+            configuredRelaxedMinProb: configuredRelaxedMinProb
+        )
     }
 
     func runFlexibleSpeculativeDecode(

@@ -366,11 +366,3 @@ METAL_FUNC float qwg_gemv_shvq_row_f32_tg(device const char* blocks, device cons
     return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 1u, 32u, true, true>(
         blocks, x, row, 1u, K, lane, 32u, &tgLut).x;
 }
-
-template <int BITS, int GROUP>
-METAL_FUNC float4 qwg_moe_rows4_shvq_f32(device const char* blocks, device const float* x,
-                                         size_t rowBase, uint rowsLeft, uint K, uint lane,
-                                         threadgroup const ShvqTgLut<BITS> &tgLut) {
-    return qwg_gemv_shvq_rows_f32_impl<BITS, GROUP, 4u, 32u, true, true>(
-        blocks, x, rowBase, rowsLeft, K, lane, 32u, &tgLut);
-}

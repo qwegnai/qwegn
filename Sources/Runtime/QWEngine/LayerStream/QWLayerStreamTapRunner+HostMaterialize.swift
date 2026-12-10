@@ -415,4 +415,18 @@ extension QWStreamMaterializer {
         let names = ["\(mdl)lm_head.multimax_ranges", "\(mdl)lm_head.multimax_ts"]
         return try source.loadTensor(names: names, dtype: .f32, transform: .none, into: arena, hal: hal)
     }
+
+    static func loadInterLoopFinalNormOrFallback(
+        source: any QWStreamingCheckpointSource,
+        geometry: QWModelGeometry,
+        arena: QWSubArena,
+        hal: QWHal,
+        fallback: QWTensorValue
+    ) throws -> QWTensorValue {
+        guard geometry.loopSettings?.applyFinalNormBetweenLoops == true else { return fallback }
+        let mdl = modelPrefix(source: source)
+        return try source.loadTensor(
+            names: ["\(mdl)norm.weight", "\(mdl)embedding_norm.weight", "norm.weight"],
+            dtype: .f16, transform: normShift(geometry: geometry), into: arena, hal: hal)
+    }
 }

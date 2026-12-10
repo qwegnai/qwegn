@@ -60,6 +60,9 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
     /// Non-mutating probe checking whether `tokens` (plus optional `cacheSalt`) are currently resident.
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool
 
+    /// Reconfigures prefix-cache budgets after residency changes (e.g. eager vision-tower loading).
+    func configurePrefixCache(_ config: QWCacheConfig) throws
+
     /// Runs prefill-only forward passes over `sequences` and streams unrotated BF16 taps + optional top-K logprobs.
     func exportPrefillTaps(
         sequences: [[Int]],
@@ -72,6 +75,7 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
 
 extension QWInferenceEngine {
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool { false }
+    public func configurePrefixCache(_ config: QWCacheConfig) throws {}
     public var supportsTokenConstraints: Bool { false }
 
     public func buildStandalonePrefixCache(

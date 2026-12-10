@@ -390,6 +390,8 @@ public final class QWJSONTokenTable: @unchecked Sendable {
     let hasNewlineTokens: Bool
     /// Every token that keeps a free string in its plain state, ascending.
     let plainStringTokens: [Int]
+    /// Every token matching `^[ \t\r\n]*\{.*$`, ascending and de-duplicated.
+    let freeJsonHeaderTokens: [Int]
     let fullTrie: Trie
     /// Tokens not in `plainStringTokens` (walked from a plain string state).
     let stringEdgeTrie: Trie
@@ -407,16 +409,27 @@ public final class QWJSONTokenTable: @unchecked Sendable {
         var plain: [Int] = []
         var edge: [Int] = []
         var all: [Int] = []
+        var freeJsonHeaders: [Int] = []
         for (id, entry) in table.enumerated() {
             guard let b = entry, !b.isEmpty else { continue }
             if !sawNewline && b.contains(0x0A) { sawNewline = true }
             all.append(id)
+            if Self.isFreeJsonHeaderToken(b) { freeJsonHeaders.append(id) }
             if Self.isPlainStringToken(b) { plain.append(id) } else { edge.append(id) }
         }
         hasNewlineTokens = sawNewline
         plainStringTokens = plain
+        freeJsonHeaderTokens = freeJsonHeaders
         fullTrie = Self.buildTrie(all, bytes: table)
         stringEdgeTrie = Self.buildTrie(edge, bytes: table)
+    }
+
+    private static func isFreeJsonHeaderToken(_ b: [UInt8]) -> Bool {
+        for byte in b {
+            if QWJState.isWhitespace(byte) { continue }
+            return byte == UInt8(ascii: "{")
+        }
+        return false
     }
 
     private static func isPlainStringToken(_ b: [UInt8]) -> Bool {
@@ -494,25 +507,33 @@ public final class QWJSONTokenTable: @unchecked Sendable {
         }
     }
 
-    func allowed(from state: QWJState, stopTokens: [Int]) -> [Int] {
-        var extra: [Int] = []
+    func writeAllowed(from state: QWJState, stopTokens: [Int], into scratch: inout [Int]) {
+        scratch.removeAll(keepingCapacity: true)
         if state.isPlainString {
+            var extra: [Int] = []
             collect(stringEdgeTrie, from: state, into: &extra)
-        } else if !state.isDone {
-            collect(fullTrie, from: state, into: &extra)
+            if state.canEnd { extra.append(contentsOf: stopTokens) }
+            extra.sort()
+            // Both lists are ascending and disjoint (stop ids are special tokens).
+            scratch.reserveCapacity(plainStringTokens.count + extra.count)
+            var j = 0
+            for id in plainStringTokens {
+                while j < extra.count && extra[j] < id { scratch.append(extra[j]); j += 1 }
+                scratch.append(id)
+            }
+            scratch.append(contentsOf: extra[j...])
+            return
         }
-        if state.canEnd { extra.append(contentsOf: stopTokens) }
-        extra.sort()
-        guard state.isPlainString else { return extra }
-        // Both lists are ascending and disjoint (stop ids are special tokens).
+        if !state.isDone {
+            collect(fullTrie, from: state, into: &scratch)
+        }
+        if state.canEnd { scratch.append(contentsOf: stopTokens) }
+        scratch.sort()
+    }
+
+    func allowed(from state: QWJState, stopTokens: [Int]) -> [Int] {
         var out: [Int] = []
-        out.reserveCapacity(plainStringTokens.count + extra.count)
-        var j = 0
-        for id in plainStringTokens {
-            while j < extra.count && extra[j] < id { out.append(extra[j]); j += 1 }
-            out.append(id)
-        }
-        out.append(contentsOf: extra[j...])
+        writeAllowed(from: state, stopTokens: stopTokens, into: &out)
         return out
     }
 }
@@ -521,6 +542,12 @@ public final class QWJSONTokenTable: @unchecked Sendable {
 /// tool-call choice, then the constrained JSON document followed by a stop token.
 public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked Sendable {
     enum Phase { case thinking, choosing, json, free }
+    private enum PlainStringCacheKey: Hashable {
+        case unconstrained(isKey: Bool, sigLo: UInt64, sigHi: UInt64)
+        case exactFrame(frameID: ObjectIdentifier?, isKey: Bool)
+    }
+
+    private static let maxPlainCacheEntries = 8
 
     let table: QWJSONTokenTable
     let stopTokens: [Int]
@@ -531,8 +558,7 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
     var phase: Phase
     var state: QWJState
     var style = QWJSONFormattingStyle()
-    /// Within one plain string the mask cannot change; it is keyed by the open frame.
-    var plainCache: (frame: QWJFrame?, isKey: Bool, allowed: [Int])?
+    private var plainCaches: [(key: PlainStringCacheKey, allowed: [Int])] = []
 
     public init(grammar: QWJSONGrammar, table: QWJSONTokenTable, stopTokens: Set<Int>,
                 startsInThinking: Bool = false, endThinkToken: Int? = nil,
@@ -563,7 +589,7 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         self.phase = other.phase
         self.state = other.state
         self.style = other.style
-        self.plainCache = other.plainCache
+        self.plainCaches = other.plainCaches
     }
 
     /// Feeds text the model is continuing from (an assistant prefill).
@@ -586,28 +612,97 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         return false
     }
 
+    private func plainStringCacheKey(isKey: Bool) -> PlainStringCacheKey {
+        var sigLo: UInt64 = 0
+        var sigHi: UInt64 = 0
+        var depth = 0
+        var cur = state.frames
+        while let frame = cur {
+            guard depth < 8 else {
+                return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+            }
+            let packed: UInt64
+            switch frame.kind {
+            case .object(let obj, _, _):
+                guard obj.allMask == 0, obj.requiredMask == 0, let add = obj.additional, add.id >= 0, add.id < 16_384 else {
+                    return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+                }
+                packed = (UInt64(add.id) << 2) | 1
+            case .array(let arr, _):
+                guard arr.minItems == 0, arr.maxItems == nil, arr.itemsID >= 0, arr.itemsID < 16_384 else {
+                    return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+                }
+                packed = (UInt64(arr.itemsID) << 2) | 2
+            }
+            if depth < 4 {
+                sigLo |= packed << UInt64(depth * 16)
+            } else {
+                sigHi |= packed << UInt64((depth - 4) * 16)
+            }
+            depth += 1
+            cur = frame.parent
+        }
+        return .unconstrained(isKey: isKey, sigLo: sigLo, sigHi: sigHi)
+    }
+
+    private func cachedPlainAllowed(for key: PlainStringCacheKey) -> [Int]? {
+        guard let idx = plainCaches.firstIndex(where: { $0.key == key }) else { return nil }
+        if idx != plainCaches.count - 1 {
+            let entry = plainCaches.remove(at: idx)
+            plainCaches.append(entry)
+        }
+        return plainCaches[plainCaches.count - 1].allowed
+    }
+
+    private func insertPlainCache(key: PlainStringCacheKey, allowed: [Int]) {
+        if let idx = plainCaches.firstIndex(where: { $0.key == key }) {
+            plainCaches.remove(at: idx)
+        }
+        plainCaches.append((key: key, allowed: allowed))
+        if plainCaches.count > Self.maxPlainCacheEntries {
+            plainCaches.removeFirst()
+        }
+    }
+
     public func allowedTokens() throws -> [Int]? {
+        var out: [Int] = []
+        guard try writeAllowedTokens(into: &out) else { return nil }
+        return out
+    }
+
+    public func writeAllowedTokens(into scratch: inout [Int]) throws -> Bool {
         switch phase {
         case .thinking, .free:
-            return nil
+            return false
         case .json, .choosing:
             if phase == .choosing && toolPrefixMatched > 0 && toolPrefixMatched < toolCallOpenTokens.count {
-                return [toolCallOpenTokens[toolPrefixMatched]]
+                scratch.removeAll(keepingCapacity: true)
+                scratch.append(toolCallOpenTokens[toolPrefixMatched])
+                return true
             }
-            if state.isPlainString, case .string(let s) = state.mode, let cache = plainCache,
-               cache.frame === state.frames, cache.isKey == s.isKey {
-                return cache.allowed
-            }
-            var allowed = table.allowed(from: state, stopTokens: stopTokens)
             if state.isPlainString, case .string(let s) = state.mode {
-                plainCache = (state.frames, s.isKey, allowed)
+                let key = plainStringCacheKey(isKey: s.isKey)
+                if let cached = cachedPlainAllowed(for: key) {
+                    scratch.removeAll(keepingCapacity: true)
+                    scratch.append(contentsOf: cached)
+                    return true
+                }
+                table.writeAllowed(from: state, stopTokens: stopTokens, into: &scratch)
+                if phase == .choosing, let tool = toolCallOpenTokens.first {
+                    let at = scratch.firstIndex(where: { $0 >= tool }) ?? scratch.count
+                    if at == scratch.count || scratch[at] != tool { scratch.insert(tool, at: at) }
+                }
+                guard !scratch.isEmpty else { throw QWTokenConstraintError.emptySupport }
+                insertPlainCache(key: key, allowed: scratch)
+                return true
             }
+            table.writeAllowed(from: state, stopTokens: stopTokens, into: &scratch)
             if phase == .choosing, let tool = toolCallOpenTokens.first {
-                let at = allowed.firstIndex(where: { $0 >= tool }) ?? allowed.count
-                if at == allowed.count || allowed[at] != tool { allowed.insert(tool, at: at) }
+                let at = scratch.firstIndex(where: { $0 >= tool }) ?? scratch.count
+                if at == scratch.count || scratch[at] != tool { scratch.insert(tool, at: at) }
             }
-            guard !allowed.isEmpty else { throw QWTokenConstraintError.emptySupport }
-            return allowed
+            guard !scratch.isEmpty else { throw QWTokenConstraintError.emptySupport }
+            return true
         }
     }
 

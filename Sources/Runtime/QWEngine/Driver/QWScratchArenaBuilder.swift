@@ -199,8 +199,12 @@ enum QWScratchArenaBuilder {
         let attOutCols = max(qC, geometry.qHeads * geometry.vHeadDim)
         let fgbC = geometry.gdnVectorDecay ? geometry.kdaFgbChannels : 0
         let gdnYF32 = geometry.gdnVectorDecay ? 0 : (2 * vh)
+        let scInCols = geometry.shortConvLayerCount > 0
+            ? ((geometry.shortConvConfig?.isGated ?? true) ? 3 * H : H) : 0
+        let scOutCols = geometry.shortConvLayerCount > 0 ? H : 0
+        let attnGateCols = geometry.hasSeparateHeadWiseAttnGate ? geometry.qHeads : 0
         let needsWy = !geometry.gdnVectorDecay && geometry.gdnLayerCount > 0 && maxPrefillChunk > 4096
-        let attnF16 = attnScratchF16 + 2 * qkvC + 2 * zC + attOutCols + fgbC
+        let attnF16 = attnScratchF16 + 2 * qkvC + 2 * zC + attOutCols + fgbC + scInCols + scOutCols + attnGateCols
         let attnF32 = gdnYF32 + zC + vh + glogC + (needsWy ? 4 * zC : 0)
         let attnTransientBytes = attnF16 * 2 + attnF32 * 4
 
@@ -299,6 +303,7 @@ enum QWScratchArenaBuilder {
                 physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions)
             let slotBytes = gdnCount * (QWSlotGeometry.recElems(geometry: geometry) * 4
                 + QWSlotGeometry.ringElems(geometry: geometry) * 2)
+                + geometry.shortConvLayerCount * QWSlotGeometry.shortConvRingElems(geometry: geometry) * 2
             let trunkHidBytes = geometry.usesMultiStreamMTPHidden
                 ? geometry.mhcConfig!.streams * geometry.hidden * 4
                 : geometry.hidden * 2
@@ -466,12 +471,12 @@ enum QWScratchArenaBuilder {
             }
             return (raw, chunk0)
         }
-        for candChunk in [3584, 3072, 2560, 2048, 1536, 1024, 512] where candChunk < chunk0 {
+        for candChunk in [3584, 3072, 2560, 2048, 1536, 1024, 512, 256] where candChunk < chunk0 {
             if fullBytes0 <= safeWeightCap(forChunk: candChunk) {
                 return (raw, candChunk)
             }
         }
-        let fallbackChunk = min(chunk0, 1024)
+        let fallbackChunk = min(chunk0, 512)
         guard allowExpertReduction, isMoE0 else {
             return (raw, fallbackChunk)
         }

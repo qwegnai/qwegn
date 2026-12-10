@@ -302,7 +302,9 @@ extension QWEngineDriver {
             + attnCount * (mlpParams + qsaProjParams) + hcParams) * bytesPerParam)
         let minWeights = max(512 << 20, embedBytes + headBytes + trunkWeightBytes)
 
-        let onDisk = QWResidencyAdmission.hyperStreamOnDiskFootprint(packPath: packPath, minWeightsBytes: minWeights)
+        let onDisk = QWResidencyAdmission.hyperStreamOnDiskFootprint(
+            packPath: packPath, minWeightsBytes: minWeights, streamNgrams: tuning.streamNgrams
+        )
         let dflashDelta = QWDFlashFootprint.estimateFootprint(
             targetDescriptor: descriptor, targetPackPath: packPath, dflashPackPath: nil, isDFlash: isDFlash)
         let weightsBytes = max(512 << 20, onDisk.weightsBytes - dflashDelta.nativeMTPWeightBytes + dflashDelta.dflashWeightBytes)

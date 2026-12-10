@@ -106,6 +106,10 @@ struct ExportTaps: ParsableCommand {
           help: "Allow exporting even if shard manifest tokenizer_sha256 differs from model assets.")
     var allowTokenizerMismatch: Bool = false
 
+    @Flag(name: .customLong("force-tier-b"),
+          help: "Force disk-backed Tier B activation paging during layer-stream export.")
+    var forceTierB: Bool = false
+
     func run() throws {
         final class RunBox: @unchecked Sendable {
             let cmd: ExportTaps
@@ -200,7 +204,7 @@ struct ExportTaps: ParsableCommand {
             prefillChunkSize ?? QWServerSettings.recommendedPrefillChunkSize(for: desc))
 
         let autoStream = topKSupervisedNext || QWLayerStreamTapRunner.shouldAutoStream(
-            packURL: packURL, descriptor: desc,
+            packURL: packURL,
             layerTapDirRequested: layerTapDir != nil, osReserveGiB: osReserveGiB ?? tuning.osReserveGiB)
         let useStreamLayers = streamLayers ?? autoStream
         if !useStreamLayers && (layerTapDir != nil || sourceHF != nil || topKSupervisedNext) {
@@ -309,7 +313,8 @@ struct ExportTaps: ParsableCommand {
             kvModeRaw: kvRaw,
             maxChunkRows: chunkSize,
             scratchDirectory: scratchDir,
-            osReserveGiB: osReserve
+            osReserveGiB: osReserve,
+            forceTierB: forceTierB
         )
 
         let callbacks = QWLayerStreamTapCallbacks(

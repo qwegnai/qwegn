@@ -224,4 +224,19 @@ final class QWJsonSafetyTests: XCTestCase {
             XCTAssertEqual(decoded.nested, .object([("z", .int(10)), ("a", .int(20))]))
         }
     }
+
+    func testDataParserRejectsInvalidUTF8AndUnescapeBytesMatchesDecoder() throws {
+        let badUTF8 = Data([0x22, 0xFF, 0xFE, 0x22])
+        XCTAssertThrowsError(try QWJson.parse(badUTF8)) { err in
+            XCTAssertTrue(err is QWJsonParseError)
+        }
+        let nonASCIIEscaped = #"{"msg":"héllo\n😀\uD83D\uDE80"}"#
+        let parsed = try QWJson.parse(Data(nonASCIIEscaped.utf8))
+        XCTAssertEqual(parsed.get("msg"), .string("héllo\n😀🚀"))
+
+        let inner = Array(#"a\"b\nc\u0041\uD83D\uDE00"#.utf8)
+        XCTAssertEqual(QWJson.unescapeJSONStringBytes(inner[...]), "a\"b\ncA😀")
+        let badEscape = Array(#"bad\x"#.utf8)
+        XCTAssertNil(QWJson.unescapeJSONStringBytes(badEscape[...]))
+    }
 }

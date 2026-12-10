@@ -46,8 +46,6 @@ public enum QWMenuBarMetric: String, CaseIterable, Codable, Sendable, Hashable, 
 
 /// Pure formatter turning published `QWDashboardViewModel` cards into a fixed-width menu bar title.
 public enum QWMenuBarStatusFormatter {
-    public static let decodeFieldWidth = 5
-    public static let prefillFieldWidth = 6
     public static let memoryFieldWidth = 6
     public static let activeContextFieldWidth = 5
     public static let temperatureDigitsWidth = 3

@@ -134,8 +134,8 @@ extension QWGemm {
             return
         }
         precondition(x.shape.dtype == .f32, "qwg_router_gemm requires f32 activations")
-        let gemmPSO = try hal.pipeline("qwg_router_gemm")
-        enc.setComputePipelineState(gemmPSO)
+        let routerPSO = try hal.pipeline(rows <= 8 ? "qwg_router_gemv" : "qwg_router_gemm")
+        enc.setComputePipelineState(routerPSO)
         enc.bindTensors(weight, x, y, startIndex: 0)
         let weightMode = (weight.shape.dtype == .bf16) ? 1 : (weight.shape.dtype == .f16 ? 2 : 0)
         enc.setUInt32s(rows, n, k, weightMode, startIndex: 3)
@@ -149,14 +149,14 @@ extension QWGemm {
             enc.dispatchCheckedThreadgroups(
                 MTLSize(width: (sgs + sgPerTG - 1) / sgPerTG, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1),
-                pipeline: gemmPSO
+                pipeline: routerPSO
             )
             return
         }
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: (n + 31) / 32, height: (rows + 31) / 32, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-            pipeline: gemmPSO
+            pipeline: routerPSO
         )
     }
 }

@@ -64,18 +64,6 @@ public struct QWKernelDispatchEntry: Sendable, Hashable, Codable {
 public struct QWKernelDispatchTable: Sendable, Codable, Equatable {
     public static let currentSchema = "qwg-bench-kernels/2"
 
-    /// The operations the bench measures. The engine may ask for any of them.
-    /// The bench asserts every operation it emits is on the list, so the two
-    /// cannot drift; reading a map refuses no unknown operation.
-    public static let knownOps = [
-        // The family sweep.
-        "gemv",
-        // The per-operator suites.
-        "gdn_inproj_decode", "mlp_swiglu", "attn_qkv", "lm_head",
-        // The routed-MoE suites.
-        "moe_gateup_decode", "moe_gateup_prefill",
-    ]
-
     public let schema: String
     public let entries: [QWKernelDispatchEntry]
 

@@ -253,7 +253,7 @@ enum PrefillSuites {
                 for w in 0..<4 {
                     let word = slice.loadUnaligned(fromByteOffset: 4 + w * 4, as: UInt32.self)
                     for j in 0..<8 {
-                        let nib = word >> UInt32(QWAQProducer.hq4NibbleBitOffset(j)) & 0xF
+                        let nib = word >> UInt32(BenchHQ4Support.hq4NibbleBitOffset(j)) & 0xF
                         let weight = Float(Float16((1024.0 + Float(nib)) * scale + bias))
                         // The block's own slice: block g covers columns
                         // g * 32 ..< g * 32 + 32 of the activation vector.

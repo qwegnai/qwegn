@@ -82,8 +82,3 @@ kernel void qwg_head_q4g_m##M( \
 }
 QW_Q4G_ENTRY(2)
 QW_Q4G_ENTRY(3)
-QW_Q4G_ENTRY(4)
-QW_Q4G_ENTRY(5)
-QW_Q4G_ENTRY(6)
-QW_Q4G_ENTRY(7)
-QW_Q4G_ENTRY(8)

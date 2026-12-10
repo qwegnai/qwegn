@@ -192,7 +192,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             stContainer = nil
             qwpPack = openedPack
             qwpIO = PlaneIO(pack: openedPack, policy: LoadPolicy(descriptor: openedPack.descriptor))
-            wCapacity = Self.computeWeightCapacity(pack: openedPack, isDSpine: config.isDSpine)
+            wCapacity = Self.computeWeightCapacity(pack: openedPack)
             let fcEntry = try? openedPack.entry("fc.weight")
             drafterRotated = fcEntry.map { ($0.rawOff == nil) && ($0.hq?.vq != "aq") } ?? hal.weightBasis.rotatesActivations
         }
@@ -557,10 +557,11 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             fcDrafterRotated: drafterRotated,
             fcHeadRotated: resolvedHeadRotated
         )
-        self.psoRopeKVCtx = try hal.pipeline("qwg_dflash_rope_kv_ctx")
-        self.psoRopeQKProp = try hal.pipeline("qwg_dflash_rope_qk_prop")
+        let isD256 = !config.isMLA && config.headDim == 256
+        self.psoRopeKVCtx = try hal.pipeline(isD256 ? "qwg_dflash_rope_kv_ctx_d256" : "qwg_dflash_rope_kv_ctx")
+        self.psoRopeQKProp = try hal.pipeline(isD256 ? "qwg_dflash_rope_qk_prop_d256" : "qwg_dflash_rope_qk_prop")
         self.psoAttn = try hal.pipeline(
-            "qwg_dflash_attn",
+            isD256 ? "qwg_dflash_attn_d256" : "qwg_dflash_attn",
             fcDrafterRotated: drafterRotated,
             fcHeadRotated: resolvedHeadRotated
         )
@@ -594,16 +595,18 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         if hasQuantWeights {
             for m in 2...8 {
                 if needsIncumbent {
-                    downMap[m] = try hal.pipeline("qwm_mlp_down_m\(m)")
                     guMap[m] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)")
-                    if m >= Self.rowPairedMinimumRows {
+                    if m < Self.rowPairedMinimumRows {
+                        downMap[m] = try hal.pipeline("qwm_mlp_down_m\(m)")
+                    } else {
                         downRowPairedMap[m] = try hal.pipeline("qwm_mlp_down_rp_m\(m)")
                     }
                 }
                 if needsAQ4 {
-                    downAQ4Map[m] = try hal.pipeline("qwm_mlp_down_m\(m)", isAQ4: true)
                     guAQ4Map[m] = try hal.pipeline("qwm_mlp_gate_up_fwht32_m\(m)", isAQ4: true)
-                    if m >= Self.rowPairedMinimumRows {
+                    if m < Self.rowPairedMinimumRows {
+                        downAQ4Map[m] = try hal.pipeline("qwm_mlp_down_m\(m)", isAQ4: true)
+                    } else {
                         downRowPairedAQ4Map[m] = try hal.pipeline("qwm_mlp_down_rp_m\(m)", isAQ4: true)
                     }
                 }

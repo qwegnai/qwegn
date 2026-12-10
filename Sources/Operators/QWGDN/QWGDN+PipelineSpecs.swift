@@ -20,7 +20,7 @@ extension QWGDNDecode {
             "qwg_gdn_conv_headnorm_rows", "qwg_gdn_conv_headnorm_t1",
             "qwg_gdn_conv_prep_f32", "qwg_gdn_conv_prep_seq_f32", "qwg_gdn_conv_rotate",
             "qwg_gdn_norm_sigmoid_f32", "qwg_gdn_prefill_norm", "qwg_gdn_prefill_regres",
-            "qwg_gdn_prefill_scan", "qwg_gdn_prefill_scan_hybrid", "qwg_gdn_prefill_scan_nax",
+            "qwg_gdn_prefill_scan_hybrid",
             "qwg_gdn_prefill_solve", "qwg_gdn_recurrent", "qwg_gdn_recurrent_batch",
             "qwg_gdn_recurrent_batch_k4", "qwg_gdn_recurrent_f32", "qwg_gdn_recurrent_k4",
             "qwg_gdn_recurrent_rows", "qwg_gdn_recurrent_rows_f32", "qwg_gdn_recurrent_rows_k4",

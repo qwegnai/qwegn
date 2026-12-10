@@ -267,14 +267,13 @@ public enum QWEngineInstanceLock {
 
     static func runningEnginePID(
         lockFilePath: String,
-        pidFilePath: String,
-        processVerifier: (Int32) -> Bool = isVerifiedEngineProcess(pid:)
+        pidFilePath: String
     ) -> Int32? {
         for path in [lockFilePath, pidFilePath] {
             if let pid = readPID(fromPath: path),
                pid > 0,
                kill(pid, 0) == 0,
-               processVerifier(pid) {
+               isVerifiedEngineProcess(pid: pid) {
                 return pid
             }
         }

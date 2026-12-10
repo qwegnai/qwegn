@@ -178,7 +178,7 @@ final class QWHALTests: XCTestCase {
         XCTAssertTrue(QWNaxKernelRegistry.names.contains("qwg_gemm_q4g_h16_swiglu"))
         XCTAssertTrue(QWNaxKernelRegistry.names.contains("qwg_gemm_aq4_g32_h16"))
         XCTAssertTrue(QWNaxKernelRegistry.names.contains("qwg_gemm_shvq4_g32_h16"))
-        XCTAssertFalse(QWNaxKernelRegistry.names.contains("qwg_gdn_prefill_scan_nax"))
+        XCTAssertFalse(QWNaxKernelRegistry.names.contains("qwg_add_f32"))
         if !Self.hal.caps.isMetal4TensorCapable {
             XCTAssertThrowsError(try Self.hal.pipeline("qwg_gemm_q4g_h16")) { err in
                 guard case QWHalError.naxKernelDisallowed(let n) = err else {
@@ -377,17 +377,19 @@ final class QWHALTests: XCTestCase {
     }
 
     func testLowGPRRegisterBudgetTierMapsHalCompilation() throws {
-        for (a7, a8, a9, a10, arch, expectedTier, expectLowGPR) in [
-            (true, false, false, false, "applegpu_g13g", QWRegisterBudgetTier.staticM1M2, false),
-            (true, true, false, false, "applegpu_g14s", QWRegisterBudgetTier.staticM1M2, false),
-            (true, true, true, true, "applegpu_g17p", QWRegisterBudgetTier.gpr96Pro, true),
-            (true, true, true, true, "applegpu_g17s", QWRegisterBudgetTier.gpr128Max, false),
-            (true, true, true, false, "applegpu_g16s", QWRegisterBudgetTier.gpr96Pro, true),
-            (true, true, true, false, "applegpu_g15g", QWRegisterBudgetTier.gpr96Pro, true),
+        for (a7, a8, a9, a10, a11, arch, expectedTier, expectLowGPR) in [
+            (true, false, false, false, false, "applegpu_g13g", QWRegisterBudgetTier.staticM1M2, false),
+            (true, true, false, false, false, "applegpu_g14s", QWRegisterBudgetTier.staticM1M2, false),
+            (true, true, true, true, false, "applegpu_g17p", QWRegisterBudgetTier.gpr96Pro, true),
+            (true, true, true, true, false, "applegpu_g17s", QWRegisterBudgetTier.gpr128Max, false),
+            (true, true, true, true, true, "applegpu_g18p", QWRegisterBudgetTier.gpr96Pro, true),
+            (true, true, true, true, true, "applegpu_g18s", QWRegisterBudgetTier.gpr128Max, false),
+            (true, true, true, false, false, "applegpu_g16s", QWRegisterBudgetTier.gpr96Pro, true),
+            (true, true, true, false, false, "applegpu_g15g", QWRegisterBudgetTier.gpr96Pro, true),
         ] {
             let caps = QWDeviceCaps(
                 name: "Test GPU", familyApple7: a7, familyApple8: a8, familyApple9: a9,
-                familyApple10: a10, familyApple11: false, unifiedMemory: true,
+                familyApple10: a10, familyApple11: a11, unifiedMemory: true,
                 maxWorkingSetBytes: 1 << 30, maxBufferLength: 1 << 30, gpuCores: 20,
                 threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil,
                 isSimulated: true, architectureName: arch

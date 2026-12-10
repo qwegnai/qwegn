@@ -17,33 +17,6 @@ import QWMTP
 import QWQuant
 
 extension QWEngineDriver {
-    public func logitsStats() -> (nan: Int, argmax: Int, max: Float, min: Float) {
-        guard standardState != nil else { return (0, 0, -.infinity, .infinity) }
-        let p = sc.logits.region.buffer.contents()
-            .advanced(by: sc.logits.region.base + sc.logits.offset)
-            .assumingMemoryBound(to: Float.self)
-        var nan = 0, am = 0
-        var mx: Float = -.infinity, mn: Float = .infinity
-        for i in 0..<geometry.vocab {
-            let v = p[i]
-            if v.isNaN { nan += 1; continue }
-            if v > mx { mx = v; am = i }
-            if v < mn { mn = v }
-        }
-        return (nan, am, mx, mn)
-    }
-
-    /// Golden-fixture door (P0-4): the LAST step's logits as [Float] —
-    /// the f32 bytes exactly as the GPU wrote them (bitPattern-preserved
-    /// readback; the engine is deterministic under the pinned-FMA law, so
-    public func logitVector() -> [Float] {
-        guard standardState != nil else { return [] }
-        let p = sc.logits.region.buffer.contents()
-            .advanced(by: sc.logits.region.base + sc.logits.offset)
-            .assumingMemoryBound(to: Float.self)
-        return Array(UnsafeBufferPointer(start: p, count: geometry.vocab))
-    }
-
     /// Steady-state allocator counters (the soak gate's data feed).
     public var steadyAllocs: Int {
         trunkExecutor.steadyStateAllocations

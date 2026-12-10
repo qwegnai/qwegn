@@ -58,5 +58,31 @@ final class QWEngineTests: XCTestCase {
             QWPrefillScratchEvictionPolicy.never.shouldEvict(
                 totalMemoryBytes: UInt64(32) << 30,
                 wiredEngineBytes: 28 << 30))
+        // 36 GiB Macs (M3 Pro / M4 Pro = 38.65 GB decimal) must trigger <= 36.5 GiB eviction.
+        XCTAssertTrue(
+            QWPrefillScratchEvictionPolicy.auto.shouldEvict(
+                totalMemoryBytes: UInt64(36) << 30,
+                wiredEngineBytes: 12 << 30))
+    }
+
+    func testPrefixCacheCoordinatorSupportsSSDOnlyAndReportsDiskChargedBytes() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw-ssd-only-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let cfg = QWCacheConfig(warmByteLimit: 0, ssdByteLimit: 64 << 20, entryLimit: 8, cacheDirectory: tmp, wipeOnStart: true)
+        let coord = try QWPrefixCacheCoordinator(config: cfg, vocab: 128)
+        XCTAssertTrue(coord.isEnabled)
+        XCTAssertNil(coord.warmStore)
+        XCTAssertNotNil(coord.diskManager)
+
+        let dummyResult = QWGreedyGenerationLoop.Result(tokens: [1, 2], stepMs: [1.0], stepTokenCounts: [1])
+        let snap = QWPrefixCacheCoordinator.buildMetricsSnapshot(
+            promptCount: 32, output: dummyResult, prefillSec: 0.1, decodeSec: 0.1, firstTokenSec: 0.1,
+            speculative: false, matchedTokens: 16, tier: QWPrefixCacheTier.coldSSD.rawValue,
+            skippedOversize: false, store: nil, diskManager: coord.diskManager
+        )
+        XCTAssertTrue(snap.cache.hit)
+        XCTAssertEqual(snap.cache.tier, QWPrefixCacheTier.coldSSD.rawValue)
+        XCTAssertEqual(snap.cache.chargedBytes, coord.diskManager?.chargedBytes ?? -1)
     }
 }

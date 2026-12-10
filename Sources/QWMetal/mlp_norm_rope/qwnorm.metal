@@ -245,69 +245,6 @@ kernel void qwg_rmsnorm_residual_moe_wide(device const uint4* x       [[buffer(0
     qwg_rmsnorm_residual_wide_impl<true>(x, gamma, y, hiddenU4, eps, residual, xRot32, xPlain32, tg, ti, sx, rs);
 }
 
-// variant 3 (P3 race candidate): norm + write row-scale side vector instead of
-// scaling into y — the GEMM prologue applies rstd during tile load.
-// y = fwht32(x·γ) (unscaled by rstd), rowScales[row] = rstd.
-kernel void qwg_rmsnorm_prologue_scale(device const uint4* x    [[buffer(0)]],
-                                       device const uint4* gamma [[buffer(1)]],
-                                       device uint4* y          [[buffer(2)]],
-                                       constant uint& hiddenU4  [[buffer(3)]],
-                                       constant float& eps      [[buffer(4)]],
-                                       device float* rowScales  [[buffer(5)]],
-                                       uint tg [[threadgroup_position_in_grid]],
-                                       uint ti [[thread_index_in_threadgroup]]) {
-    device const uint4* xr = x + (size_t)tg * hiddenU4;
-    device uint4* yr = y + (size_t)tg * hiddenU4;
-    float acc = 0.0f;
-    for (uint u = ti; u < hiddenU4; u += 32) {
-        H8 hv = asH8(xr[u]);
-        for (int i = 0; i < 8; i++) { float t = float(hv.v[i]); acc += t * t; }
-    }
-    float total = simd_sum(acc);
-    float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-    if (ti == 0) rowScales[tg] = rstd;
-    for (uint u = ti; u < hiddenU4; u += 32) {
-        H8 hv = asH8(xr[u]), gv = asH8(gamma[u]), ov;
-        float f[8];
-        for (int i = 0; i < 8; i++) f[i] = float(hv.v[i]) * (float(gv.v[i]) + 1.0f);
-        fwht32_f32_to_h8(f, ov.v, ti);
-        yr[u] = qwg_h8_to_u4(ov);
-    }
-}
-
-// variant 4 (P3 race — the COMBINED candidate): fused residual + prologue-scale.
-kernel void qwg_rmsnorm_residual_pscale(device const uint4* x   [[buffer(0)]],
-                                        device const uint4* gamma [[buffer(1)]],
-                                        device uint4* y          [[buffer(2)]],
-                                        constant uint& hiddenU4  [[buffer(3)]],
-                                        constant float& eps      [[buffer(4)]],
-                                        device uint4* residual   [[buffer(5)]],
-                                        device float* rowScales  [[buffer(6)]],
-                                        uint tg [[threadgroup_position_in_grid]],
-                                        uint ti [[thread_index_in_threadgroup]]) {
-    device const uint4* xr = x + (size_t)tg * hiddenU4;
-    device uint4* rr = residual + (size_t)tg * hiddenU4;
-    device uint4* yr = y + (size_t)tg * hiddenU4;
-
-    float acc = 0.0f;
-    for (uint u = ti; u < hiddenU4; u += 32) {
-        uint4 xv = xr[u], rv0 = rr[u];
-        H8 av = asH8(xv), bv = asH8(rv0), sv;
-        for (int i = 0; i < 8; i++) { sv.v[i] = half(float(av.v[i]) + float(bv.v[i])); float t = float(sv.v[i]); acc += t * t; }
-        rr[u] = qwg_h8_to_u4(sv);
-    }
-    float total = simd_sum(acc);
-    float rstd = rsqrt(total / float(hiddenU4 * 8) + eps);
-    if (ti == 0) rowScales[tg] = rstd;
-    for (uint u = ti; u < hiddenU4; u += 32) {
-        H8 bv = asH8(rr[u]), gv = asH8(gamma[u]), ov;
-        float f[8];
-        for (int i = 0; i < 8; i++) f[i] = float(bv.v[i]) * (float(gv.v[i]) + 1.0f);
-        fwht32_f32_to_h8(f, ov.v, ti);
-        yr[u] = qwg_h8_to_u4(ov);
-    }
-}
-
 // Batched MTP pre-FC dual RMSNorm: replaces 2*pairs single-row dispatches with 1 grid=(pairs, 2, 1) dispatch.
 // tg.y == 0: qwg_rmsnorm on embeddings[tStart + p] -> out[p * 2 * hiddenU4]
 // tg.y == 1: qwg_rmsnorm_from_rot on (t == 0 ? previous : hidden[t - 1]) -> out[(p * 2 + 1) * hiddenU4]

@@ -33,7 +33,8 @@ extension QWInkling2Runtime {
 
     static func planCompanionWaveSlots(
         sizing: AdmissionSizing,
-        maxConcurrentSessions: Int
+        maxConcurrentSessions: Int,
+        requestedWarmCacheBytes: Int = 0
     ) -> WaveSlotPlan {
         guard maxConcurrentSessions > 1, sizing.finalCap < 524_288 else {
             return WaveSlotPlan(targetSlots: 1, waveSlotCap: sizing.finalCap, extraSlotBytes: 0)
@@ -43,10 +44,11 @@ extension QWInkling2Runtime {
         let extraSlotBytes = sizing.slidingVisits * sizing.slidingCap * sizing.kvRowTotal
             + sizing.globalVisits * waveSlotCap * sizing.kvRowTotal
             + sizing.convBytes
+        let headroomReserve = max(4 << 30, max(0, requestedWarmCacheBytes))
         var targetSlots = 1
         if maxCandidates >= 2 {
             for candidate in 2...maxCandidates {
-                if sizing.totalPlannedBytes + (candidate - 1) * extraSlotBytes + (4 << 30) <= sizing.availableBytes {
+                if sizing.totalPlannedBytes + (candidate - 1) * extraSlotBytes + headroomReserve <= sizing.availableBytes {
                     targetSlots = candidate
                 } else {
                     break

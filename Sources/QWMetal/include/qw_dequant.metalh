@@ -382,14 +382,6 @@ METAL_FUNC void qwg_gemv_hq4_rows_r_m_t(device const Block_HQ4_G32* const (&rows
     }
 }
 
-template <uint M, uint R, typename PtrT>
-METAL_FUNC void qwg_gemv_hq4_rows_r_m(device const Block_HQ4_G32* const (&rows)[R],
-                                      PtrT x, uint K, uint lane,
-                                      thread float (&out)[R][M], bool isAQ4 = false) {
-    if (isAQ4) qwg_gemv_hq4_rows_r_m_t<M, R, true>(rows, x, K, lane, out);
-    else qwg_gemv_hq4_rows_r_m_t<M, R, false>(rows, x, K, lane, out);
-}
-
 template <uint M, bool IS_AQ4, typename PtrT>
 METAL_FUNC void qwg_gemv_hq4_row_m_t(device const Block_HQ4_G32* blocks,
                                      PtrT x,
@@ -434,15 +426,6 @@ METAL_FUNC void qwg_gemv_hq4_rows2_m_t(device const Block_HQ4_G32* blocks,
         out0[m] = tmp[0][m];
         out1[m] = tmp[1][m];
     }
-}
-
-template <uint M, typename PtrT>
-METAL_FUNC void qwg_gemv_hq4_rows2_m(device const Block_HQ4_G32* blocks,
-                                     PtrT x, uint row0, uint N, uint K, uint lane,
-                                     thread float (&out0)[M], thread float (&out1)[M],
-                                     bool isAQ4 = false) {
-    if (isAQ4) qwg_gemv_hq4_rows2_m_t<M, true>(blocks, x, row0, N, K, lane, out0, out1);
-    else qwg_gemv_hq4_rows2_m_t<M, false>(blocks, x, row0, N, K, lane, out0, out1);
 }
 
 /// Register-only 32-point normalized Fast Walsh-Hadamard Transform across 32 SIMD lanes

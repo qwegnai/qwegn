@@ -19,9 +19,4 @@ public struct QWMLPWeight: Sendable {
                                    isIncumbentContainer: isIncumbentContainer, isSHVQ: isSHVQ) else { return nil }
         self.view = v
     }
-    public init?(nibbles: QWTensorValue, scales: QWTensorValue? = nil, mins: QWTensorValue? = nil,
-                 n: Int, k: Int, isRotated: Bool, isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false) {
-        self.init(blocks: nibbles, n: n, k: k, isRotated: isRotated,
-                  isIncumbentContainer: isIncumbentContainer, isSHVQ: isSHVQ)
-    }
 }

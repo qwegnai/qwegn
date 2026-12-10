@@ -57,4 +57,27 @@ final class QWEngineTuningTests: XCTestCase {
         XCTAssertFalse(overlaid.expertCache)
         XCTAssertEqual(overlaid.osReserveGiB, 10)
     }
+
+    func testStreamNgramsExplicitPreservedAcrossOverlaid() {
+        XCTAssertFalse(QWEngineTuning.default.streamNgramsExplicit)
+        XCTAssertFalse(QWEngineTuning.default.overlaid(environment: [:]).streamNgramsExplicit)
+
+        let explicitFalse = QWEngineTuning(values: ["streamNgrams": .bool(false)])
+        XCTAssertFalse(explicitFalse.streamNgrams)
+        XCTAssertTrue(explicitFalse.streamNgramsExplicit)
+        XCTAssertTrue(explicitFalse.overlaid(environment: [:]).streamNgramsExplicit)
+
+        let envFalse = QWEngineTuning.default.overlaid(environment: ["QW_STREAM_NGRAMS": "0"])
+        XCTAssertFalse(envFalse.streamNgrams)
+        XCTAssertTrue(envFalse.streamNgramsExplicit)
+
+        // Default knobValues must omit streamNgrams so persisting settings does not lock explicit=false.
+        XCTAssertNil(QWEngineTuning.default.knobValues["streamNgrams"])
+        let roundTrippedDefault = QWEngineTuning(values: QWEngineTuning.default.knobValues)
+        XCTAssertFalse(roundTrippedDefault.streamNgramsExplicit)
+
+        // Explicit false or true stays in knobValues and preserves streamNgramsExplicit across round-trips.
+        XCTAssertEqual(explicitFalse.knobValues["streamNgrams"], .bool(false))
+        XCTAssertTrue(QWEngineTuning(values: explicitFalse.knobValues).streamNgramsExplicit)
+    }
 }

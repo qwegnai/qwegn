@@ -121,6 +121,16 @@ public struct QWEngineReport: Sendable {
     public var weightFormatDeclineReason: String?
     /// Resolved PLE table backing (GPU shared zero-copy vs CPU mmap/pread stream).
     public var pleResidencyNote: String?
+    /// Free KV pages reported by the active trunk when backed by a paged KV pool.
+    public var freeKVPages: Int?
+    /// Physical KV pages allocated for an active verified session when measured.
+    public var allocatedKVPages: Int?
+    /// Number of active primary Metal steps registered with the turn arbitrator.
+    public var activePrimarySteps: Int?
+    /// Total queued primary + sidecar waiters registered with the turn arbitrator.
+    public var gpuWaiterCount: Int?
+    /// Cumulative Metal command-buffer errors observed by this engine instance.
+    public var commandBufferErrors: Int?
 
     /// The detail lines, ending with a newline when there are any.
     public var detailText: String {
@@ -134,7 +144,12 @@ public struct QWEngineReport: Sendable {
                 detailLines: String = "",
                 contextCapacity: Int? = nil, weightFormat: String? = nil,
                 weightFormatDeclineReason: String? = nil,
-                pleResidencyNote: String? = nil) {
+                pleResidencyNote: String? = nil,
+                freeKVPages: Int? = nil,
+                allocatedKVPages: Int? = nil,
+                activePrimarySteps: Int? = nil,
+                gpuWaiterCount: Int? = nil,
+                commandBufferErrors: Int? = nil) {
         self.capacityLog = capacityLog
         self.arenaBytes = arenaBytes
         self.weightUsedBytes = weightUsedBytes
@@ -147,5 +162,10 @@ public struct QWEngineReport: Sendable {
         self.weightFormat = weightFormat
         self.weightFormatDeclineReason = weightFormatDeclineReason
         self.pleResidencyNote = pleResidencyNote
+        self.freeKVPages = freeKVPages
+        self.allocatedKVPages = allocatedKVPages
+        self.activePrimarySteps = activePrimarySteps
+        self.gpuWaiterCount = gpuWaiterCount
+        self.commandBufferErrors = commandBufferErrors
     }
 }

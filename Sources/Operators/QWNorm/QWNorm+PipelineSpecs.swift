@@ -12,9 +12,9 @@ extension QWNorm {
         var specs = [
             "qwg_add_bias_f16", "qwg_add_residual_f16", "qwg_add_residual_f32",
             "qwg_rmsnorm", "qwg_rmsnorm_f16", "qwg_rmsnorm_f32_in", "qwg_rmsnorm_from_rot",
-            "qwg_rmsnorm_prologue_scale", "qwg_rmsnorm_residual", "qwg_rmsnorm_residual_f32",
+            "qwg_rmsnorm_residual", "qwg_rmsnorm_residual_f32",
             "qwg_rmsnorm_residual_moe", "qwg_rmsnorm_residual_moe_wide",
-            "qwg_rmsnorm_residual_pscale", "qwg_rmsnorm_residual_wide",
+            "qwg_rmsnorm_residual_wide",
         ].map { QWHalPipelineSpec(name: $0) }
 
         func appendClamped(_ name: String) {

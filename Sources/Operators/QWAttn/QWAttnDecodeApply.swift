@@ -65,13 +65,6 @@ public final class QWAttnDecode {
         case .q4:  return "qwg_attn_decode_sparse_batched_q4"
         }
     }
-    static func batchedKernelName(_ mode: QWKVMode) -> String {
-        switch mode {
-        case .f16: return "qwg_attn_decode_batched"
-        case .q8:  return "qwg_attn_decode_batched_q8"
-        case .q4:  return "qwg_attn_decode_batched_q4"
-        }
-    }
     static func sharedKernelName(_ mode: QWKVMode, _ b: Int) -> String {
         switch mode {
         case .f16: return "qwg_attn_decode_shared_m\(b)"
@@ -110,29 +103,12 @@ public final class QWAttnDecode {
     /// EXP-9 sub-item 3 (opt-in, NOT default): batched-dispatch variants of
     /// the two kernels above. Lazily resolved so callers that never use the
     /// batched path pay no extra pipeline-build cost.
-    private var cachedDecodeBatched: (any MTLComputePipelineState)?
     private var cachedDecodeSparseBatched: (any MTLComputePipelineState)?
-    private var cachedCombineBatched: (any MTLComputePipelineState)?
-
-    private func decodeBatchedPipeline() throws -> any MTLComputePipelineState {
-        if let p = cachedDecodeBatched { return p }
-        let p = try hal.pipeline(Self.batchedKernelName(self.kvMode))
-        cachedDecodeBatched = p
-        return p
-    }
 
     private func decodeSparseBatchedPipeline() throws -> any MTLComputePipelineState {
         if let p = cachedDecodeSparseBatched { return p }
         let p = try hal.pipeline(Self.sparseBatchedKernelName(self.kvMode))
         cachedDecodeSparseBatched = p
-        return p
-    }
-
-    private func combineBatchedPipeline() throws -> any MTLComputePipelineState {
-        if let p = cachedCombineBatched { return p }
-        let p = try hal.pipeline(isGeneral ? "qwg_attn_decode_combine_batched_general"
-                                           : "qwg_attn_decode_combine_batched")
-        cachedCombineBatched = p
         return p
     }
 
@@ -154,7 +130,7 @@ public final class QWAttnDecode {
         let gqa = geometry.gqaRatio
         let hasSlidingWindow = geometry.hasAnySlidingWindow
         let general = forceGeneral || !geometry.matchesHead256GQA6Kernel
-            || !geometry.attnOutputGate || hasSlidingWindow
+            || !geometry.hasPackedAttnOutputGate || hasSlidingWindow
         self.isGeneral = general
         self.hasSlidingWindow = hasSlidingWindow
         if general {
@@ -447,7 +423,9 @@ public final class QWAttnDecode {
 
         if splits > 1 {
             enc.memoryBarrier(scope: .buffers)
-            let combPSO = try combineBatchedPipeline()
+            let combPSO = try psoSharedCombine ?? hal.pipeline(
+                isGeneral ? "qwg_attn_decode_combine_batched_general" : "qwg_attn_decode_combine_batched"
+            )
             enc.setComputePipelineState(combPSO)
             qgate.bind(enc, index: 0)
             out.bind(enc, index: 1)
@@ -535,9 +513,9 @@ public final class QWAttnDecode {
         let active0 = resolvedSW > 0 ? min(cBase + 1, resolvedSW) : (cBase + 1)
         let activeLast = resolvedSW > 0 ? min(cBase + T, resolvedSW) : (cBase + T)
         let strideMismatch = sharedPrefix && ((active0 + splits - 1) / splits != (activeLast + splits - 1) / splits)
-        let useSequentialFallback = sharedPrefix
-            ? ((!isGeneral && (resolvedSW > 0 || hasSlidingWindow)) || strideMismatch)
-            : (isGeneral || resolvedSW > 0)
+        let useSequentialFallback = !sharedPrefix
+            || (!isGeneral && (resolvedSW > 0 || hasSlidingWindow))
+            || strideMismatch
         if useSequentialFallback {
             func row(_ tensor: QWTensorValue, _ index: Int, _ columns: Int) -> QWTensorValue {
                 QWTensorValue(region: tensor.region, offset: tensor.offset + index * columns * 2,
@@ -558,15 +536,10 @@ public final class QWAttnDecode {
             throw QWAttnDecodeError.badShape("view mode \(kv.k.mode) != pipeline mode \(kvMode)")
         }
 
-        let activeDecodePSO: any MTLComputePipelineState
-        if sharedPrefix {
-            guard let psoSharedPrefix = psoSharedPrefixByRows[T] else {
-                throw QWAttnDecodeError.badShape("shared prefix pipeline absent")
-            }
-            activeDecodePSO = psoSharedPrefix
-        } else {
-            activeDecodePSO = try decodeBatchedPipeline()
+        guard sharedPrefix, let psoSharedPrefix = psoSharedPrefixByRows[T] else {
+            throw QWAttnDecodeError.badShape("shared prefix pipeline absent")
         }
+        let activeDecodePSO: any MTLComputePipelineState = psoSharedPrefix
         guard threadsPerGroup <= activeDecodePSO.effectiveMaxThreadsPerThreadgroup else {
             throw QWAttnDecodeError.badShape(
                 "decode threadsPerGroup \(threadsPerGroup) exceeds batched pipeline limit \(activeDecodePSO.effectiveMaxThreadsPerThreadgroup)")
@@ -591,15 +564,9 @@ public final class QWAttnDecode {
             pipeline: activeDecodePSO
         )
 
-        let activeCombinePSO: any MTLComputePipelineState
-        if sharedPrefix {
-            guard let psoSharedCombine else { throw QWAttnDecodeError.badShape("shared combine pipeline absent") }
-            enc.memoryBarrier(scope: .buffers)
-            activeCombinePSO = psoSharedCombine
-        } else {
-            enc.memoryBarrier(scope: .buffers)
-            activeCombinePSO = try combineBatchedPipeline()
-        }
+        guard let psoSharedCombine else { throw QWAttnDecodeError.badShape("shared combine pipeline absent") }
+        enc.memoryBarrier(scope: .buffers)
+        let activeCombinePSO: any MTLComputePipelineState = psoSharedCombine
         enc.setComputePipelineState(activeCombinePSO)
         qgate.bind(enc, index: 0)
         out.bind(enc, index: 1)

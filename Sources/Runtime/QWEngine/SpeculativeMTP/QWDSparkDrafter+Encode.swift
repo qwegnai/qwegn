@@ -24,14 +24,12 @@ extension QWDSparkDrafter {
         driver: QWEngineDriver,
         slot: SessionSlot,
         pos0: Int,
-        anchorToken: Int,
         headRows: Int? = nil
     ) throws {
         try encodeBlockTrunk(&encRef, cb: cb, driver: driver, slot: slot, pos0: pos0)
         let rows = (config.sampleOffset == 0) ? min(config.blockSize, headRows ?? config.blockSize) : config.blockSize
         try encodeHeadNormAndProjection(encRef, driver: driver, rows: rows)
         encRef.memoryBarrier(scope: .buffers)
-        _ = anchorToken
     }
 
     func encodeBlockTrunk(

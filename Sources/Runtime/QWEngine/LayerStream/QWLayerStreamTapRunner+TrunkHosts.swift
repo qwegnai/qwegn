@@ -21,12 +21,7 @@ import QWRope
 // MARK: - Sub-Arena Allocation Helper
 
 enum QWStreamArenaFactory {
-    static func makeSubArena(
-        device: any MTLDevice,
-        bytes: Int,
-        label: String,
-        untracked: Bool = true
-    ) throws -> QWSubArena {
+    static func makeSubArena(device: any MTLDevice, bytes: Int, label: String, untracked: Bool = true) throws -> QWSubArena {
         let aligned = max(4096, ((bytes + 4095) / 4096) * 4096)
         let opts: MTLResourceOptions = untracked
             ? [.storageModeShared, .hazardTrackingModeUntracked]
@@ -109,7 +104,7 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             hal: hal, weightFormat: weightFormat, mhcConfig: geometry.mhcConfig)
         let mhcSplit = try QWMHCSplitRouter(hal: hal, geometry: geometry)
         let attnPrefill = try QWAttnPrefill(
-            hal: hal, backend: hal.caps.isMetal4TensorCapable ? .naxX64 : .scalar,
+            hal: hal, backend: .naxX64,
             geometry: geometry, enabled: stdAttnEnabled)
         let pagedAttnPrefill = try QWAttnPagedPrefill(hal: hal, geometry: geometry, kvMode: kvMode, enabled: stdAttnEnabled)
         let pagedAttnPrefillGen = try QWAttnPagedPrefillGeneral(hal: hal, geometry: geometry, enabled: stdAttnEnabled)
@@ -200,7 +195,8 @@ final class QWStandardStreamingHost: @unchecked Sendable {
         guard let embedStub = hal.device.makeBuffer(length: 4096, options: .storageModeShared) else {
             throw QWAllocError.outOfSpace(region: "stream.embedStub", asked: 4096, free: 0)
         }
-        let dummyFinalNorm = dummy.ln1
+        let hostFinalNorm = try QWStreamMaterializer.loadInterLoopFinalNormOrFallback(
+            source: source, geometry: geometry, arena: wsub, hal: hal, fallback: dummy.ln1)
         let dummyHead = QWHeadStorage.f16(dummy.ln1)
         let stdState = QWDriverStandardState(
             pack: nil, embedReader: nil, embedScalesReader: nil, embedBiasesReader: nil,
@@ -215,7 +211,7 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             embedPlane: "", embedRawOff: 0, mtpDeviceEmbedding: nil,
             mtpBatchedMLP: nil, mtpBatchedTrunk: nil, mtpSharedAttentionPartials: nil,
             embedStaging: embedStub, headStorage: dummyHead,
-            finalNorm: dummyFinalNorm, finalGatedNorm: nil,
+            finalNorm: hostFinalNorm, finalGatedNorm: nil,
             mtpDraftHead: nil, mtpScratch: nil, mtpDraftEncoder: nil, echoDrafter: nil,
             dflashDrafter: nil, dsparkDrafter: nil, gdnReplayCheckpoint: nil,
             mtpPromptEmbeddings: nil, verifyWindow: nil, mtpCache: nil,
@@ -240,7 +236,10 @@ final class QWStandardStreamingHost: @unchecked Sendable {
         let slot = gdnSlots[0]
         let sess = QWEngineSession(
             kv: kvHandle, rec: slot.rec, ring: slot.ring,
-            recSlab: slot.recSlab, ringSlab: slot.ringSlab, isSparseMoE: geometry.numExperts > 0)
+            recSlab: slot.recSlab, ringSlab: slot.ringSlab,
+            shortConvRingSlab: slot.shortConvRingSlab,
+            shortConvRing: slot.shortConvRing,
+            isSparseMoE: geometry.numExperts > 0)
         if hasAttn {
             sess.attnKVViews = try kvCache.layerViewsAll(kvHandle, layers: attnL)
         }
@@ -273,6 +272,10 @@ final class QWStandardStreamingHost: @unchecked Sendable {
         let ringBase = session.ringSlab.region.base + session.ringSlab.offset
         blit.fill(buffer: session.recSlab.region.buffer, range: recBase..<(recBase + session.recSlab.bytes), value: 0)
         blit.fill(buffer: session.ringSlab.region.buffer, range: ringBase..<(ringBase + session.ringSlab.bytes), value: 0)
+        if let scSlab = session.shortConvRingSlab {
+            let scBase = scSlab.region.base + scSlab.offset
+            blit.fill(buffer: scSlab.region.buffer, range: scBase..<(scBase + scSlab.bytes), value: 0)
+        }
         blit.endEncoding()
     }
 
@@ -328,7 +331,7 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             position: pos, layer: visit, weights: weights, rows: rows,
             mode: .chunked, isIsolatedLayerVisit: true)
         do {
-            try driver.layerKernels[visit].encodePrefillChunk(ctx)
+            try driver.layerKernels[p].encodePrefillChunk(ctx)
         } catch {
             let activeEnc = driver.activeEnc ?? enc
             driver.activeEnc = nil

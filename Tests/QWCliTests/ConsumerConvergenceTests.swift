@@ -67,11 +67,11 @@ final class ConsumerConvergenceTests: XCTestCase {
     /// The `m1` gate has a producer: `make m1` and `make bench-m1` can
     /// run to completion.
     func testMakeM1HasAProducer() throws {
-        let pkg = try source(repoRoot.appendingPathComponent("Package.swift").path)
-        XCTAssertTrue(pkg.contains("executableTarget(name: \"m1\""),
-                      "the m1 target is missing — make m1 and make bench-m1 cannot run")
+        let sub = try source(repoRoot.appendingPathComponent("Sources/Apps/qwg/QwgSubcommands.swift").path)
+        XCTAssertTrue(sub.contains("commandName:") || sub.contains("struct Bench") && sub.contains("--record") || sub.contains("customLong(\"record\")"),
+                      "qwg bench m1 --record producer is missing")
         let makefile = try source(repoRoot.appendingPathComponent("Makefile").path)
-        XCTAssertTrue(makefile.contains("m1_soak_") || makefile.contains("--export"),
+        XCTAssertTrue(makefile.contains("qwg bench m1 --record") && makefile.contains("--export"),
                       "make m1 does not produce the soak artifact bench-m1 verifies")
     }
 
@@ -113,5 +113,12 @@ final class ConsumerConvergenceTests: XCTestCase {
         }
         XCTAssertTrue(cli.contains("QWTokenRouter.thinkingBudgetNote"))
         XCTAssertTrue(repl.contains("QWTokenRouter.thinkingBudgetNote"))
+    }
+
+    /// Explicit CLI `--no-stream-ngrams` must set `streamNgramsExplicit = true` so auto-stream PLE honors the override.
+    func testCliResolverPlumbsExplicitStreamNgramsOverride() throws {
+        let resolver = try source(repoRoot.appendingPathComponent("Sources/Apps/qwg/Shared/QWCliEngineConfigResolver.swift").path)
+        XCTAssertTrue(resolver.contains("tuning.streamNgramsExplicit = true"),
+                      "QWCliEngineConfigResolver must mark explicit CLI --stream-ngrams/--no-stream-ngrams overrides")
     }
 }

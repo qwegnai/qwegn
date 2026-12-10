@@ -15,6 +15,9 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
     public static let rootPrefixTokenCount = QWSlotPinnedLRUStore<String, Data>.defaultRootPrefixTokenCount
 
     let core: QWSlotPinnedLRUStore<String, Data>
+    private let metaLock = NSLock()
+    private var recurrentOnlyKeys: Set<String> = []
+    private var noLogitsKeys: Set<String> = []
     public var onEvict: ((Int, Int) -> Void)?
 
     public init(byteLimit: Int, maxSlots: Int = FNPrefixWarmStore.defaultMaxSlots) {
@@ -24,6 +27,12 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
             rootPrefixTokenCount: Self.rootPrefixTokenCount
         )
         self.core = store
+        store.onRemove = { [weak self] key in
+            self?.metaLock.withLock {
+                _ = self?.recurrentOnlyKeys.remove(key)
+                _ = self?.noLogitsKeys.remove(key)
+            }
+        }
         store.onEvict = { [weak self] _, entry in
             guard entry.charge > 0 else { return }
             self?.onEvict?(entry.tokenCount, entry.charge)
@@ -100,12 +109,12 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
     }
 
     public func store(name: String, blob: Data, slot: Int? = nil, rootHash: UInt64? = nil,
-                      history: [Int64]? = nil, isSharedBase: Bool = false) {
+                      history: [Int64]? = nil, isSharedBase: Bool = false,
+                      isBranchCheckpoint: Bool = false) {
         guard core.isEnabled else { return }
-        core.forget(name)
         guard blob.count <= core.byteLimit else { return }
         let tokCount = Self.tokenCount(in: name) ?? (history?.count ?? 0)
-        _ = core.store(
+        let stored = core.store(
             key: name,
             value: blob,
             charge: blob.count,
@@ -114,8 +123,10 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
             slot: slot,
             rootHash: rootHash,
             history: history,
-            isSharedBase: isSharedBase
+            isSharedBase: isSharedBase,
+            isBranchCheckpoint: isBranchCheckpoint
         )
+        if stored { recordBlobKind(name: name, blob: blob) }
     }
 
     public func storeWithSlotPinning(
@@ -130,7 +141,7 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         guard core.isEnabled, blob.count <= core.byteLimit else { return false }
         let rHash = Self.rootHash(history: history, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker)
         let tokCount = Self.tokenCount(in: name) ?? history.count
-        return QWTwoTierPrefixCache.storeWithSlotPinning(
+        let stored = QWTwoTierPrefixCache.storeWithSlotPinning(
             in: core,
             key: name,
             value: blob,
@@ -146,6 +157,8 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
                 kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker
             )
         }
+        if stored { recordBlobKind(name: name, blob: blob) }
+        return stored
     }
 
     public func blob(name: String) -> Data? {
@@ -156,38 +169,93 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         core.contains(name)
     }
 
-    public func lookupWarmHit(
-        exactName: String,
+    /// Returns all matching prefix candidates ordered longest-first so callers can fall back
+    /// when a recurrent-only checkpoint lacks a surviving KV donor.
+    public func orderedPrefixCandidates(
         history: [Int64],
         rawHistory: [Int64],
         kvMode: FNKVStorageMode,
         hasMTP: Bool,
-        dflashMarker: String? = nil,
-        allowExact: Bool
-    ) -> QWTwoTierPrefixCache.WarmLookupHit<Data>? {
+        dflashMarker: String? = nil
+    ) -> [(name: String, hit: QWTwoTierPrefixCache.WarmLookupHit<Data>)] {
+        let snap = core.snapshotOrderedEntries()
         let queryRootHash: UInt64? = history.count >= Self.rootPrefixTokenCount
             ? Self.rootHash(history: history, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker)
             : nil
         let isSalted = rawHistory.first != history.first
-        return QWTwoTierPrefixCache.lookupWarmPrefix(
-            in: core,
-            exactKey: exactName,
-            saltedBaseKey: isSalted ? exactName : nil,
-            tokenCount: history.count,
-            queryRootHash: queryRootHash,
-            allowExact: allowExact,
-            allowPrefix: true,
-            sharedBaseOnly: false,
-            touchOnHit: true,
-            isCandidate: { _, _, _ in true },
-            matchesPrefix: { name, count, sharedFallback in
-                let toks = sharedFallback ? rawHistory : history
-                return Self.matchesEntry(
-                    name: name, count: count, history: toks,
-                    kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker
-                )
+        var matches: [(name: String, count: Int, isSharedFallback: Bool)] = []
+        for (name, entry) in snap.entries {
+            guard entry.allowsSuffix, entry.tokenCount > 0, entry.tokenCount < history.count else { continue }
+            let rootMismatch = entry.tokenCount >= core.rootPrefixTokenCount
+                && queryRootHash != nil && entry.rootHash != nil && queryRootHash != entry.rootHash
+            if !rootMismatch && Self.matchesEntry(
+                name: name, count: entry.tokenCount, history: history,
+                kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker
+            ) {
+                matches.append((name, entry.tokenCount, false))
+            } else if isSalted, snap.sharedBaseKeys.contains(name), Self.matchesEntry(
+                name: name, count: entry.tokenCount, history: rawHistory,
+                kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker
+            ) {
+                matches.append((name, entry.tokenCount, true))
             }
-        )
+        }
+        matches.sort { $0.count > $1.count }
+        var out: [(name: String, hit: QWTwoTierPrefixCache.WarmLookupHit<Data>)] = []
+        out.reserveCapacity(matches.count)
+        for m in matches {
+            if let entry = core.value(for: m.name, touchOnHit: false) {
+                out.append((m.name, QWTwoTierPrefixCache.WarmLookupHit(
+                    value: entry.value, matchedTokens: m.count, isUnsaltedSharedBase: m.isSharedFallback
+                )))
+            }
+        }
+        return out
+    }
+
+    public func touch(name: String) {
+        _ = core.value(for: name, touchOnHit: true)
+    }
+
+    /// Returns stored non-recurrent blobs with `tokenCount >= minTokens` ordered shortest-first for KV slicing.
+    public func fullCandidateBlobs(minTokens: Int, rootHash: UInt64? = nil) -> [Data] {
+        let snap = core.snapshotOrderedEntries()
+        let recurrentSet = metaLock.withLock { recurrentOnlyKeys }
+        return snap.entries
+            .filter { key, entry in
+                guard entry.tokenCount >= minTokens, !recurrentSet.contains(key) else { return false }
+                if let rootHash, entry.tokenCount >= core.rootPrefixTokenCount,
+                   let entryRoot = entry.rootHash, entryRoot != rootHash {
+                    return false
+                }
+                return true
+            }
+            .sorted { $0.value.tokenCount < $1.value.tokenCount }
+            .map(\.value.value)
+    }
+
+    public func isRecurrentOnly(name: String) -> Bool {
+        metaLock.withLock { recurrentOnlyKeys.contains(name) }
+    }
+
+    public func isNoLogits(name: String) -> Bool {
+        metaLock.withLock { noLogitsKeys.contains(name) }
+    }
+
+    private func recordBlobKind(name: String, blob: Data) {
+        let flags: (recurrent: Bool, noLogits: Bool) = blob.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress,
+                  let hdr = QWHyperStreamRuntime.FNPrefixHeader.read(from: base, count: raw.count),
+                  hdr.magic == QWHyperStreamRuntime.FNPrefixHeader.magic else { return (false, false) }
+            let isRec = (hdr.hasMTP & (QWHyperStreamRuntime.FNPrefixHeader.recurrentOnlyBit
+                                      | QWHyperStreamRuntime.FNPrefixHeader.compactInPlaceBit)) != 0
+            let isNoLog = (hdr.hasMTP & QWHyperStreamRuntime.FNPrefixHeader.noLogitsBit) != 0
+            return (isRec, isNoLog)
+        }
+        metaLock.withLock {
+            if flags.recurrent { recurrentOnlyKeys.insert(name) } else { recurrentOnlyKeys.remove(name) }
+            if flags.noLogits { noLogitsKeys.insert(name) } else { noLogitsKeys.remove(name) }
+        }
     }
 
     static func tokenCount(in name: String) -> Int? {

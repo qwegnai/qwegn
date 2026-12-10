@@ -99,13 +99,19 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         XCTAssertEqual(FNPrefixCacheTier.coldSSD.rawValue, "cold_ssd")
     }
 
-    /// The warm limit is the switch: with no room in the RAM there is no
-    /// cache at all, and the cold tier needs room of its own.
+    /// Warm and cold tiers are independently configurable: clamping warm RAM to 0 preserves Cold SSD.
     func testTheWarmLimitDecidesWhetherTheCacheRuns() {
-        XCTAssertFalse(FNPrefixCacheTiers(warmByteLimit: 0, ssdByteLimit: 1024).isEnabled)
-        XCTAssertEqual(FNPrefixCacheTiers(warmByteLimit: 0, ssdByteLimit: 1024).ssdByteLimit, 0)
-        XCTAssertTrue(FNPrefixCacheTiers(warmByteLimit: 1024, ssdByteLimit: 0).isEnabled)
-        XCTAssertEqual(FNPrefixCacheTiers(warmByteLimit: 1024, ssdByteLimit: 0).ssdByteLimit, 0)
+        let ssdOnly = FNPrefixCacheTiers(warmByteLimit: 0, ssdByteLimit: 1024)
+        XCTAssertTrue(ssdOnly.isEnabled)
+        XCTAssertFalse(ssdOnly.hasWarmTier)
+        XCTAssertTrue(ssdOnly.hasColdTier)
+        XCTAssertEqual(ssdOnly.ssdByteLimit, 1024)
+        XCTAssertFalse(FNPrefixCacheTiers(warmByteLimit: 0, ssdByteLimit: 0).isEnabled)
+        let warmOnly = FNPrefixCacheTiers(warmByteLimit: 1024, ssdByteLimit: 0)
+        XCTAssertTrue(warmOnly.isEnabled)
+        XCTAssertTrue(warmOnly.hasWarmTier)
+        XCTAssertFalse(warmOnly.hasColdTier)
+        XCTAssertEqual(warmOnly.ssdByteLimit, 0)
         XCTAssertEqual(FNPrefixCacheTiers(warmByteLimit: 1024, ssdByteLimit: 2048).ssdByteLimit, 2048)
     }
 
@@ -281,6 +287,129 @@ final class FNPrefixWarmStoreTests: XCTestCase {
                                          kvMode: .f16, hasMTP: true, allowExact: false)
         XCTAssertEqual(match6?.matchedTokens, sharedBase.count)
         XCTAssertEqual(match6?.value, Data(repeating: 0xAA, count: 400))
+    }
+
+    func testOrderedPrefixCandidatesAndBranchCheckpointsSupportFallback() {
+        let store = FNPrefixWarmStore(byteLimit: 8_000, maxSlots: 4)
+        let p256 = (0..<256).map { Int64(100 + $0) }
+        let p512 = p256 + (0..<256).map { Int64(1000 + $0) }
+        let p700 = p512 + (0..<188).map { Int64(2000 + $0) }
+        let root = FNPrefixWarmStore.rootHash(history: p700, kvMode: .q8, hasMTP: true)
+
+        let n256 = entryName(tokens: p256, kvMode: .q8, hasMTP: true)
+        let n512 = entryName(tokens: p512, kvMode: .q8, hasMTP: true)
+        let n700 = entryName(tokens: p700, kvMode: .q8, hasMTP: true)
+        store.store(name: n256, blob: Data(repeating: 1, count: 200), slot: nil, rootHash: nil,
+                    history: p256, isSharedBase: false, isBranchCheckpoint: true)
+        store.store(name: n512, blob: Data(repeating: 2, count: 200), slot: nil, rootHash: nil,
+                    history: p512, isSharedBase: false, isBranchCheckpoint: true)
+        let s0 = store.resolveSlot(rootHash: root, history: p700, kvMode: .q8, hasMTP: true)
+        store.prepareSlotForStore(slot: s0, rootHash: root, history: p700, incomingBytes: 800, kvMode: .q8, hasMTP: true)
+        store.store(name: n700, blob: Data(repeating: 3, count: 800), slot: s0, rootHash: root, history: p700)
+
+        // Branching query diverging after 512 tokens sees both 512 and 256 ordered longest-first,
+        // and fullCandidateBlobs(minTokens: 512) excludes p256 and returns candidates shortest-first.
+        let query = p512 + (0..<120).map { Int64(9000 + $0) }
+        let cands = store.orderedPrefixCandidates(history: query, rawHistory: query, kvMode: .q8, hasMTP: true)
+        XCTAssertEqual(cands.map(\.hit.matchedTokens), [512, 256])
+        let fullCands = store.fullCandidateBlobs(minTokens: 512)
+        XCTAssertEqual(fullCands.count, 2)
+        XCTAssertEqual(fullCands.first, Data(repeating: 2, count: 200))
+        XCTAssertEqual(fullCands.last, Data(repeating: 3, count: 800))
+    }
+
+    func testFullCandidateBlobsExcludesRecurrentOnlyAndFiltersRootHash() {
+        func makeHeaderBlob(tokenCount: UInt32, flags: UInt32, extraBytes: Int) -> Data {
+            var hdr = QWHyperStreamRuntime.FNPrefixHeader(
+                magic: QWHyperStreamRuntime.FNPrefixHeader.magic,
+                version: QWHyperStreamRuntime.FNPrefixHeader.version,
+                tokenCount: tokenCount, kvModeCode: 2, hasMTP: flags,
+                lastArgmax: 1, mtpDraft: 2, vocabCount: 16, hiddenSize: 8, widthSize: 8, hcSize: 4
+            )
+            var out = Data(count: MemoryLayout<QWHyperStreamRuntime.FNPrefixHeader>.size + extraBytes)
+            out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                guard let dst = raw.baseAddress else { return }
+                withUnsafeBytes(of: &hdr) { (src: UnsafeRawBufferPointer) in
+                    if let p = src.baseAddress { dst.copyMemory(from: p, byteCount: src.count) }
+                }
+            }
+            return out
+        }
+
+        let store = FNPrefixWarmStore(byteLimit: 16_000, maxSlots: 4)
+        let p512 = (0..<512).map { Int64(100 + $0) }
+        let p768 = p512 + (0..<256).map { Int64(900 + $0) }
+        let other768 = (0..<768).map { Int64(50_000 + $0) }
+        let rootA = FNPrefixWarmStore.rootHash(history: p768, kvMode: .q8, hasMTP: true)
+        let rootB = FNPrefixWarmStore.rootHash(history: other768, kvMode: .q8, hasMTP: true)
+
+        let recBlob = makeHeaderBlob(tokenCount: 512, flags: 1 | QWHyperStreamRuntime.FNPrefixHeader.recurrentOnlyBit, extraBytes: 64)
+        let fullA = makeHeaderBlob(tokenCount: 768, flags: 1, extraBytes: 256)
+        let fullB = makeHeaderBlob(tokenCount: 768, flags: 1, extraBytes: 128)
+        store.store(name: entryName(tokens: p512, kvMode: .q8, hasMTP: true), blob: recBlob,
+                    slot: nil, rootHash: rootA, history: p512, isBranchCheckpoint: true)
+        store.store(name: entryName(tokens: p768, kvMode: .q8, hasMTP: true), blob: fullA,
+                    slot: 0, rootHash: rootA, history: p768)
+        store.store(name: entryName(tokens: other768, kvMode: .q8, hasMTP: true), blob: fullB,
+                    slot: 1, rootHash: rootB, history: other768)
+
+        let filtered = store.fullCandidateBlobs(minTokens: 512, rootHash: rootA)
+        XCTAssertEqual(filtered.count, 1)
+        XCTAssertEqual(filtered.first, fullA)
+        XCTAssertTrue(store.isRecurrentOnly(name: entryName(tokens: p512, kvMode: .q8, hasMTP: true)))
+        XCTAssertFalse(store.isNoLogits(name: entryName(tokens: p768, kvMode: .q8, hasMTP: true)))
+
+        // Periodic checkpoint with noLogitsBit is tracked by isNoLogits and cleared when upgraded.
+        let noLogitsBlob = makeHeaderBlob(
+            tokenCount: 512,
+            flags: 1 | QWHyperStreamRuntime.FNPrefixHeader.recurrentOnlyBit | QWHyperStreamRuntime.FNPrefixHeader.noLogitsBit,
+            extraBytes: 64
+        )
+        let n512 = entryName(tokens: p512, kvMode: .q8, hasMTP: true)
+        store.store(name: n512, blob: noLogitsBlob, slot: nil, rootHash: rootA, history: p512, isBranchCheckpoint: true)
+        XCTAssertTrue(store.isNoLogits(name: n512))
+        store.store(name: n512, blob: makeHeaderBlob(tokenCount: 512, flags: 1, extraBytes: 64), slot: 0, rootHash: rootA, history: p512)
+        XCTAssertFalse(store.isNoLogits(name: n512))
+        XCTAssertFalse(store.isRecurrentOnly(name: n512))
+
+        // Header round-trip, file header read, and short-buffer guard.
+        let parsed = fullA.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            raw.baseAddress.flatMap { QWHyperStreamRuntime.FNPrefixHeader.read(from: $0, count: raw.count) }
+        }
+        XCTAssertEqual(parsed?.tokenCount, 768)
+        let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("fn_hdr_\(UUID().uuidString).qwcache")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        try? fullA.write(to: tmpFile)
+        XCTAssertEqual(QWHyperStreamRuntime.FNPrefixHeader.readFromFile(at: tmpFile)?.tokenCount, 768)
+        let shortParsed = Data([1, 2, 3]).withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            raw.baseAddress.flatMap { QWHyperStreamRuntime.FNPrefixHeader.read(from: $0, count: raw.count) }
+        }
+        XCTAssertNil(shortParsed)
+    }
+
+    func testPlanSparsePeriodicCheckpointsCapsAtFourIncludesTailAnchorAndRespectsBudget() {
+        let points97K = QWHyperStreamRuntime.planSparsePeriodicCheckpoints(
+            matchedTokens: 0, firstVis: 97_511, promptCount: 97_511,
+            fullBytes: 1_500 << 20, recurrentBytes: 65 << 20, activeTierBudget: 6 << 30
+        )
+        XCTAssertLessThanOrEqual(points97K.count, QWHyperStreamRuntime.maxHyperStreamPeriodicCheckpoints)
+        XCTAssertFalse(points97K.isEmpty)
+        XCTAssertEqual(points97K.last, 94_208)
+        XCTAssertEqual(points97K, points97K.sorted())
+
+        // Insufficient budget for full descendant + 2 recurrent checkpoints suppresses periodic saves.
+        let tight = QWHyperStreamRuntime.planSparsePeriodicCheckpoints(
+            matchedTokens: 0, firstVis: 97_511, promptCount: 97_511,
+            fullBytes: 1_500 << 20, recurrentBytes: 65 << 20, activeTierBudget: 1_550 << 20
+        )
+        XCTAssertTrue(tight.isEmpty)
+
+        // Short uncached suffix (< 8192 tokens) emits zero periodic checkpoints.
+        let short = QWHyperStreamRuntime.planSparsePeriodicCheckpoints(
+            matchedTokens: 92_000, firstVis: 97_511, promptCount: 97_511,
+            fullBytes: 1_500 << 20, recurrentBytes: 65 << 20, activeTierBudget: 6 << 30
+        )
+        XCTAssertTrue(short.isEmpty)
     }
 }
 

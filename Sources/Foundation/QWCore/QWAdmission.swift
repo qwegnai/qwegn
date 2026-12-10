@@ -394,25 +394,6 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         }
         return (kv, gdn, scratchPerSeq)
     }
-
-    /// Legacy byte-width overload retained for callers passing explicit `kvBytesPerParam`.
-    public static func perSequenceStateBytes(descriptor d: QWModelDescriptor,
-                                             kvBytesPerParam: Int,
-                                             contextTokens: Int,
-                                             scratchPerSeq: Int,
-                                             prefillChunk: Int = 4096)
-        -> (kv: Int, gdn: Int, scratch: Int) {
-        let dtype: QWAdmissionDtype = kvBytesPerParam >= 2 ? .f16 : .q8
-        var res = perSequenceStateBytes(descriptor: d, kvDtype: dtype, contextTokens: contextTokens,
-                                        scratchPerSeq: scratchPerSeq, prefillChunk: prefillChunk)
-        if kvBytesPerParam > 0 && kvBytesPerParam != dtype.bytesPerParam {
-            let effTokens = d.hcaConfig == nil && d.hybridMLAConfig == nil && d.mlaConfig == nil && !d.mlaUseNoPE
-                ? effectiveGQAKeyTokens(descriptor: d, contextTokens: contextTokens, prefillChunk: prefillChunk)
-                : d.executionPlan.filter { d.isFullAttention($0) }.count * contextTokens
-            res.kv = 2 * effTokens * d.kvHeads * d.headDim * kvBytesPerParam
-        }
-        return res
-    }
 }
 
 public enum QWAdmissionVerdict: Equatable, Sendable {

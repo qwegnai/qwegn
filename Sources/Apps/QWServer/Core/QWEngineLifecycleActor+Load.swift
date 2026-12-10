@@ -289,9 +289,9 @@ extension QWEngineLifecycleActor {
         telemetry.updateArena(reserved: Int(Self.deviceAllocatedBytes()))
         telemetry.updateCacheUsage(
             warmBytes: warmBytes,
-            warmLimit: config.cacheConfig.warmByteLimit,
+            warmLimit: cache.isConfigured ? (cache.warmLimitBytes ?? 0) : 0,
             ssdBytes: ssdBytes,
-            ssdLimit: config.cacheConfig.ssdByteLimit
+            ssdLimit: cache.isConfigured ? (cache.ssdLimitBytes ?? 0) : 0
         )
 
         let loadSec = Date().timeIntervalSince(t0)

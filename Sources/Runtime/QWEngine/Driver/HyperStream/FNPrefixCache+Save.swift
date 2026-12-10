@@ -9,6 +9,21 @@ import QWAttn
 import QWHyperPLE
 
 extension QWHyperStreamRuntime {
+    private struct FNPrefixSavePlan {
+        let filename: String
+        let hasMTP: Bool
+        let hasDFlash: Bool
+        let effectiveMarker: String?
+        let isRecurrentOnly: Bool
+        let preferRecurrent: Bool
+        let fitsWarm: Bool
+        let fitsCold: Bool
+        let fullTotalBytes: Int
+        let totalBytes: Int
+        let layerOffsets: [Int]
+        let mtpOffset: Int
+    }
+
     func savePrefixCache(
         history: [Int64],
         lastChunkRows: Int,
@@ -17,6 +32,9 @@ extension QWHyperStreamRuntime {
         mtpDraft: Int,
         cacheDir: URL?,
         isSharedBase: Bool = false,
+        isIntermediate: Bool = false,
+        hasFullDescendantCapacity: Bool = true,
+        skipLogits: Bool = false,
         customOutputFileURL: URL? = nil
     ) {
         try? savePrefixCacheOrThrow(
@@ -27,6 +45,9 @@ extension QWHyperStreamRuntime {
             mtpDraft: mtpDraft,
             cacheDir: cacheDir,
             isSharedBase: isSharedBase,
+            isIntermediate: isIntermediate,
+            hasFullDescendantCapacity: hasFullDescendantCapacity,
+            skipLogits: skipLogits,
             customOutputFileURL: customOutputFileURL
         )
     }
@@ -39,6 +60,9 @@ extension QWHyperStreamRuntime {
         mtpDraft: Int,
         cacheDir: URL?,
         isSharedBase: Bool = false,
+        isIntermediate: Bool = false,
+        hasFullDescendantCapacity: Bool = true,
+        skipLogits: Bool = false,
         customOutputFileURL: URL? = nil
     ) throws {
         let N = history.count
@@ -48,154 +72,150 @@ extension QWHyperStreamRuntime {
             guard prefixCacheSSDByteLimit > 0 || prefixCacheWarmStore != nil else { return }
             guard N >= 128 else { return }
         }
-        let fm = FileManager.default
+        guard let plan = measurePrefixSavePlan(
+            history: history, useSpec: useSpec, cacheDir: cacheDir,
+            isSharedBase: isSharedBase, isIntermediate: isIntermediate,
+            hasFullDescendantCapacity: hasFullDescendantCapacity,
+            skipLogits: skipLogits, customOutputFileURL: customOutputFileURL
+        ) else { return }
+        if customOutputFileURL == nil && !plan.fitsWarm && !plan.fitsCold {
+            if let warm = prefixCacheWarmStore, warm.isEnabled {
+                onCacheSkippedOversize?(N, plan.fullTotalBytes, warm.byteLimit, .warmRAM)
+            } else if prefixCacheSSDByteLimit > 0 {
+                onCacheSkippedOversize?(N, plan.fullTotalBytes, prefixCacheSSDByteLimit, .coldSSD)
+            }
+            return
+        }
+        if prefixCacheSSDByteLimit > 0, let cacheDir {
+            try? FileManager.default.createDirectory(
+                at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let rootHash = FNPrefixWarmStore.rootHash(history: history, kvMode: kvMode,
+                                                  hasMTP: plan.hasMTP, dflashMarker: plan.effectiveMarker)
+        var resolvedSlot: Int? = nil
+        if plan.fitsWarm, !isSharedBase, !isIntermediate, let warm = prefixCacheWarmStore {
+            let slot = warm.resolveSlot(rootHash: rootHash, history: history, kvMode: kvMode,
+                                        hasMTP: plan.hasMTP, dflashMarker: plan.effectiveMarker)
+            resolvedSlot = slot
+            warm.prepareSlotForStore(slot: slot, rootHash: rootHash, history: history,
+                                     incomingBytes: plan.totalBytes, kvMode: kvMode,
+                                     hasMTP: plan.hasMTP, dflashMarker: plan.effectiveMarker)
+        }
+        let out = serializePrefixBlob(
+            plan: plan, history: history, lastChunkRows: lastChunkRows,
+            lastArgmax: lastArgmax, mtpDraft: mtpDraft,
+            isIntermediate: isIntermediate, skipLogits: skipLogits
+        )
+        try commitPrefixBlobToTiers(
+            out: out, plan: plan, history: history, rootHash: rootHash, resolvedSlot: resolvedSlot,
+            cacheDir: cacheDir, isSharedBase: isSharedBase, isIntermediate: isIntermediate,
+            customOutputFileURL: customOutputFileURL
+        )
+    }
+
+    private func existingEntryAllowsUpgrade(
+        filename: String, cacheDir: URL?, incomingRecurrentOnly: Bool, incomingSkipLogits: Bool, incomingBytes: Int
+    ) -> Bool {
+        let warm = prefixCacheWarmStore
+        let inWarm = warm?.contains(name: filename) == true
+        let diskURL = (prefixCacheSSDByteLimit > 0) ? cacheDir?.appendingPathComponent(filename) : nil
+        let onDisk = diskURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        guard inWarm || onDisk else { return true }
+        if inWarm, let warm {
+            if !incomingSkipLogits && warm.isNoLogits(name: filename) { return true }
+            if !incomingRecurrentOnly && warm.isRecurrentOnly(name: filename) { return true }
+            return false
+        }
+        if onDisk, let diskURL {
+            if let hdr = FNPrefixHeader.readFromFile(at: diskURL), hdr.magic == FNPrefixHeader.magic {
+                let diskNoLogits = (hdr.hasMTP & FNPrefixHeader.noLogitsBit) != 0
+                let diskRecurrent = (hdr.hasMTP & (FNPrefixHeader.recurrentOnlyBit | FNPrefixHeader.compactInPlaceBit)) != 0
+                if (!incomingSkipLogits && diskNoLogits) || (!incomingRecurrentOnly && diskRecurrent) { return true }
+            }
+            if let warm, warm.canHold(bytes: incomingBytes) { return true }
+            return false
+        }
+        return false
+    }
+
+    private func measurePrefixSavePlan(
+        history: [Int64], useSpec: Bool, cacheDir: URL?,
+        isSharedBase: Bool, isIntermediate: Bool, hasFullDescendantCapacity: Bool,
+        skipLogits: Bool, customOutputFileURL: URL?
+    ) -> FNPrefixSavePlan? {
+        let N = history.count
         let hasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
         let hasDFlash = isSingleStreamDFlashSlot
             && (useSpec || hasPrefixCacheTier) && dflash != nil && dflashPrefixMarker != nil
         let effectiveMarker = hasDFlash ? dflashPrefixMarker : nil
-        let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
-                                      dflashMarker: effectiveMarker)
+        let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: effectiveMarker)
         let filename = String(format: "fn_entry_%016llx_%d.qwcache", hash, N)
-        if customOutputFileURL == nil, prefixCacheWarmStore?.contains(name: filename) == true { return }
-        if customOutputFileURL == nil, prefixCacheSSDByteLimit > 0, let cacheDir, fm.fileExists(atPath: cacheDir.appendingPathComponent(filename).path) { return }
-        if prefixCacheSSDByteLimit > 0, let cacheDir {
-            try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-
-        let hdrBytes = MemoryLayout<FNPrefixHeader>.size
-        let tokBytes = N * MemoryLayout<Int64>.size
-        let logitBytes = vocab * MemoryLayout<Float>.size
-        let h2Bytes = width * MemoryLayout<Float>.size
-        let moeBytes = hidden * MemoryLayout<Float>.size
-        let injBytes = hc * MemoryLayout<Float>.size
-
-        var fullTotalBytes = hdrBytes + tokBytes + logitBytes + h2Bytes + moeBytes + injBytes
-        var compactTotalBytes = fullTotalBytes
-        for rec in layerRecords {
+        let baseBytes = MemoryLayout<FNPrefixHeader>.size + N * MemoryLayout<Int64>.size
+            + (vocab + width + hidden + hc) * MemoryLayout<Float>.size
+        var fullLayerOffsets = [Int](repeating: 0, count: layerRecords.count)
+        var recLayerOffsets = [Int](repeating: 0, count: layerRecords.count)
+        var fullTotal = baseBytes, recTotal = baseBytes, kvOnlyBytes = 0
+        for (i, rec) in layerRecords.enumerated() {
+            fullLayerOffsets[i] = fullTotal
+            recLayerOffsets[i] = recTotal
             if let g = rec.gdn {
                 let gBytes = g.states[g.stateParity & QWFourSlotRollbackRing.ringMask].bytes
                     + g.convState[g.convParity & QWFourSlotRollbackRing.ringMask].bytes
-                fullTotalBytes += gBytes; compactTotalBytes += gBytes
+                fullTotal += gBytes; recTotal += gBytes
             }
             if let p = rec.weights.ple {
                 let pBytes = p.history[p.parity & QWFourSlotRollbackRing.ringMask].bytes
-                fullTotalBytes += pBytes; compactTotalBytes += pBytes
+                fullTotal += pBytes; recTotal += pBytes
             }
             if let a = rec.attnState {
-                let cap = max(1, a.capacity)
-                let kvRowBytes = (a.k.bytes / cap) * N
-                let metaRowBytes = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) * N : 0
-                let idxRowBytes = (a.indexK.bytes / cap) * N
-                let poolBlocks = (N + 3) / 4
-                let poolBytes = min(a.pooled.bytes, (a.pooled.bytes / max(1, cap / 4)) * poolBlocks)
-                fullTotalBytes += 2 * kvRowBytes + 2 * metaRowBytes + idxRowBytes + poolBytes
+                let L = FNAttnKVLayout(a)
+                let layerKV = L.fullBytes(tokens: N)
+                fullTotal += layerKV; kvOnlyBytes += layerKV
+                recTotal += L.recurrentBytes(isMTP: false)
             }
         }
+        let fullMTPOffset = fullTotal, recMTPOffset = recTotal
         if hasMTP, let mtp = self.mtp {
-            let a = mtp.attnState1
-            let cap = a.capacity
-            let kvRowStride = a.k.bytes / cap
-            let metaRowStride = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) : 0
-            let idxRowStride = a.indexK.bytes / cap
-            let poolBlockStride = a.pooled.bytes / max(1, cap / 4)
-            let poolBlocks = (N + 3) / 4
-            let poolBytes = min(a.pooled.bytes, poolBlockStride * poolBlocks)
-            fullTotalBytes += 2 * (kvRowStride * N) + 2 * (metaRowStride * N) + (idxRowStride * N) + poolBytes
-            compactTotalBytes += 2 * kvRowStride + 2 * metaRowStride + idxRowStride + poolBlockStride
+            let L = FNAttnKVLayout(mtp.attnState1)
+            let mtpKV = L.fullBytes(tokens: N)
+            fullTotal += mtpKV; kvOnlyBytes += mtpKV
+            recTotal += L.recurrentBytes(isMTP: true)
         }
         if hasDFlash, let dflash = self.dflash {
             let dflashBytes = FNGPUDFlash.prefixPayloadBytes(config: dflash.config, tokenCount: N)
-            fullTotalBytes += dflashBytes
-            compactTotalBytes += dflashBytes
+            fullTotal += dflashBytes; recTotal += dflashBytes
         }
-
-        let fitsWarmFull = prefixCacheWarmStore?.canHold(bytes: fullTotalBytes) == true
-        let fitsColdFull = prefixCacheSSDByteLimit > 0 && cacheDir != nil && fullTotalBytes <= prefixCacheSSDByteLimit && prefixCacheWarmStore?.hasSharedBase != true
-        let isCompactInPlace = customOutputFileURL == nil && !fitsWarmFull && !fitsColdFull
-            && (prefixCacheWarmStore?.canHold(bytes: compactTotalBytes) == true)
-        let fitsWarm = fitsWarmFull || isCompactInPlace
-        if customOutputFileURL == nil && !fitsWarm && !fitsColdFull {
-            if let warm = prefixCacheWarmStore, warm.isEnabled {
-                onCacheSkippedOversize?(N, fullTotalBytes, warm.byteLimit)
-            }
-            return
+        let ssdEligible = prefixCacheSSDByteLimit > 0 && cacheDir != nil && prefixCacheWarmStore?.hasSharedBase != true
+        let preferRecurrent = customOutputFileURL == nil && !isSharedBase && isIntermediate
+            && hasFullDescendantCapacity && kvOnlyBytes > Self.recurrentCheckpointKVThresholdBytes
+        let fitsWarmFull = !preferRecurrent && prefixCacheWarmStore?.canHold(bytes: fullTotal) == true
+        let fitsColdFull = !preferRecurrent && ssdEligible && fullTotal <= prefixCacheSSDByteLimit
+        let warmFitsRec = prefixCacheWarmStore?.canHold(bytes: recTotal) == true
+        let coldFitsRec = preferRecurrent && ssdEligible && recTotal <= prefixCacheSSDByteLimit
+        let isRecurrentOnly = customOutputFileURL == nil && !isSharedBase
+            && (preferRecurrent || (!fitsWarmFull && !fitsColdFull)) && (warmFitsRec || coldFitsRec)
+        let totalBytes = isRecurrentOnly ? recTotal : fullTotal
+        if customOutputFileURL == nil,
+           !existingEntryAllowsUpgrade(filename: filename, cacheDir: cacheDir,
+                                       incomingRecurrentOnly: isRecurrentOnly,
+                                       incomingSkipLogits: skipLogits, incomingBytes: totalBytes) {
+            return nil
         }
-
-        var hdr = FNPrefixHeader(
-            magic: FNPrefixHeader.magic,
-            version: FNPrefixHeader.version,
-            tokenCount: UInt32(N),
-            kvModeCode: kvModeCode(kvMode),
-            hasMTP: (hasMTP ? 1 : 0) | (isCompactInPlace ? 2 : 0) | (hasDFlash ? FNPrefixHeader.dflashBit : 0),
-            lastArgmax: Int32(lastArgmax),
-            mtpDraft: Int32(mtpDraft),
-            vocabCount: UInt32(vocab),
-            hiddenSize: UInt32(hidden),
-            widthSize: UInt32(width),
-            hcSize: UInt32(hc)
+        let fitsWarm = fitsWarmFull || (isRecurrentOnly && warmFitsRec)
+        let fitsCold = fitsColdFull || (isRecurrentOnly && coldFitsRec)
+        return FNPrefixSavePlan(
+            filename: filename, hasMTP: hasMTP, hasDFlash: hasDFlash, effectiveMarker: effectiveMarker,
+            isRecurrentOnly: isRecurrentOnly, preferRecurrent: preferRecurrent,
+            fitsWarm: fitsWarm, fitsCold: fitsCold, fullTotalBytes: fullTotal,
+            totalBytes: totalBytes,
+            layerOffsets: isRecurrentOnly ? recLayerOffsets : fullLayerOffsets,
+            mtpOffset: isRecurrentOnly ? recMTPOffset : fullMTPOffset
         )
+    }
 
-        var totalBytes = hdrBytes + tokBytes + logitBytes + h2Bytes + moeBytes + injBytes
-        var layerOffsets = [Int](repeating: 0, count: layerRecords.count)
-        for (i, rec) in layerRecords.enumerated() {
-            layerOffsets[i] = totalBytes
-            if let g = rec.gdn {
-                totalBytes += g.states[g.stateParity & QWFourSlotRollbackRing.ringMask].bytes
-                    + g.convState[g.convParity & QWFourSlotRollbackRing.ringMask].bytes
-            }
-            if let p = rec.weights.ple {
-                totalBytes += p.history[p.parity & QWFourSlotRollbackRing.ringMask].bytes
-            }
-            if !isCompactInPlace, let a = rec.attnState {
-                let cap = max(1, a.capacity)
-                let kvRowBytes = (a.k.bytes / cap) * N
-                let metaRowBytes = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) * N : 0
-                let idxRowBytes = (a.indexK.bytes / cap) * N
-                let poolBlocks = (N + 3) / 4
-                let poolBytes = min(a.pooled.bytes, (a.pooled.bytes / max(1, cap / 4)) * poolBlocks)
-                totalBytes += 2 * kvRowBytes + 2 * metaRowBytes + idxRowBytes + poolBytes
-            }
-        }
-        let mtpOffset = totalBytes
-        totalBytes = isCompactInPlace ? compactTotalBytes : fullTotalBytes
-
-        let rootHash = FNPrefixWarmStore.rootHash(history: history, kvMode: kvMode,
-                                                  hasMTP: hasMTP, dflashMarker: effectiveMarker)
-        var resolvedSlot: Int? = nil
-        if fitsWarm, let warm = prefixCacheWarmStore {
-            if isSharedBase {
-                warm.makeRoom(for: totalBytes, activeSlot: nil)
-            } else {
-                let slot = warm.resolveSlot(rootHash: rootHash, history: history, kvMode: kvMode,
-                                            hasMTP: hasMTP, dflashMarker: effectiveMarker)
-                resolvedSlot = slot
-                warm.prepareSlotForStore(slot: slot, rootHash: rootHash, history: history,
-                                         incomingBytes: totalBytes, kvMode: kvMode,
-                                         hasMTP: hasMTP, dflashMarker: effectiveMarker)
-            }
-        }
-
-        let headLogitsPtr = UnsafeRawPointer(arena.cpuPointer(of: head.logits))
-        let boundaryPtrs: (h2: UnsafeRawPointer, moe: UnsafeRawPointer, inj: UnsafeRawPointer)?
-        if lastChunkRows == 1, let lastSlot = decodeStack.slots.last {
-            let s = lastSlot.scratch
-            boundaryPtrs = (
-                UnsafeRawPointer(arena.cpuPointer(of: s.h2)),
-                UnsafeRawPointer(arena.cpuPointer(of: s.moeOut)),
-                UnsafeRawPointer(arena.cpuPointer(of: s.injB))
-            )
-        } else if let cached = cachedPrefill, let pArena = prefillArena, let lastSlot = cached.stack.slots.last {
-            let s = lastSlot.scratch
-            let r = max(0, lastChunkRows - 1)
-            boundaryPtrs = (
-                UnsafeRawPointer(pArena.cpuPointer(of: s.h2).advanced(by: r * h2Bytes)),
-                UnsafeRawPointer(pArena.cpuPointer(of: s.moeOut).advanced(by: r * moeBytes)),
-                UnsafeRawPointer(pArena.cpuPointer(of: s.injB).advanced(by: r * injBytes))
-            )
-        } else {
-            boundaryPtrs = nil
-        }
-        let layerChunks: [[(addr: Int, bytes: Int)]] = layerRecords.map { rec in
+    private func collectSaveLayerChunks(tokenCount N: Int, isRecurrentOnly: Bool) -> [[(addr: Int, bytes: Int)]] {
+        layerRecords.map { rec in
             var chunks: [(addr: Int, bytes: Int)] = []
             if let g = rec.gdn {
                 let s = g.states[g.stateParity & QWFourSlotRollbackRing.ringMask]
@@ -207,61 +227,98 @@ extension QWHyperStreamRuntime {
                 let h = p.history[p.parity & QWFourSlotRollbackRing.ringMask]
                 chunks.append((Int(bitPattern: arena.cpuPointer(of: h)), h.bytes))
             }
-            if !isCompactInPlace, let a = rec.attnState {
-                let cap = max(1, a.capacity)
-                let kvRowBytes = (a.k.bytes / cap) * N
-                let metaRowBytes = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) * N : 0
-                let idxRowBytes = (a.indexK.bytes / cap) * N
-                let poolBlocks = (N + 3) / 4
-                let poolBytes = min(a.pooled.bytes, (a.pooled.bytes / max(1, cap / 4)) * poolBlocks)
-                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.k)), kvRowBytes))
-                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.v)), kvRowBytes))
-                if metaRowBytes > 0 {
-                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta)), metaRowBytes))
-                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta)), metaRowBytes))
+            if let a = rec.attnState {
+                let L = FNAttnKVLayout(a)
+                if isRecurrentOnly {
+                    let lastBlock = max(0, N - 1) / 4
+                    let blockOff = min(lastBlock * L.poolBlockStride, max(0, a.pooled.bytes - L.poolBlockStride))
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+                } else {
+                    let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
+                    let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.k)), kvBytes))
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.v)), kvBytes))
+                    if metaBytes > 0 {
+                        chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta)), metaBytes))
+                        chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta)), metaBytes))
+                    }
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxBytes))
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), poolBytes))
                 }
-                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxRowBytes))
-                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), poolBytes))
             }
             return chunks
         }
-        var mtpChunks: [(ptr: UnsafeRawPointer, bytes: Int)] = []
-        if hasMTP, let mtp = self.mtp {
-            let a = mtp.attnState1
-            let cap = a.capacity
-            let kvRowStride = a.k.bytes / cap
-            let metaRowStride = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) : 0
-            let idxRowStride = a.indexK.bytes / cap
-            let poolBlockStride = a.pooled.bytes / max(1, cap / 4)
-            if isCompactInPlace {
-                let lastRow = max(0, N - 1)
-                let lastBlock = lastRow / 4
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.k).advanced(by: lastRow * kvRowStride)), kvRowStride))
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.v).advanced(by: lastRow * kvRowStride)), kvRowStride))
-                if metaRowStride > 0 {
-                    mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * metaRowStride)), metaRowStride))
-                    mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * metaRowStride)), metaRowStride))
-                }
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK).advanced(by: lastRow * idxRowStride)), idxRowStride))
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled).advanced(by: min(lastBlock * poolBlockStride, max(0, a.pooled.bytes - poolBlockStride)))), poolBlockStride))
-            } else {
-                let kvRowBytes = kvRowStride * N
-                let metaRowBytes = metaRowStride * N
-                let idxRowBytes = idxRowStride * N
-                let poolBlocks = (N + 3) / 4
-                let poolBytes = min(a.pooled.bytes, poolBlockStride * poolBlocks)
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.k)), kvRowBytes))
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.v)), kvRowBytes))
-                if metaRowBytes > 0 {
-                    mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta)), metaRowBytes))
-                    mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta)), metaRowBytes))
-                }
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK)), idxRowBytes))
-                mtpChunks.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled)), poolBytes))
-            }
-        }
+    }
 
-        var out = Data(count: totalBytes)
+    private func collectSaveMTPChunks(tokenCount N: Int, isRecurrentOnly: Bool) -> [(ptr: UnsafeRawPointer, bytes: Int)] {
+        guard let mtp = self.mtp else { return [] }
+        let a = mtp.attnState1
+        let L = FNAttnKVLayout(a)
+        var out: [(ptr: UnsafeRawPointer, bytes: Int)] = []
+        if isRecurrentOnly {
+            let lastRow = max(0, N - 1)
+            let lastBlock = lastRow / 4
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.k).advanced(by: lastRow * L.kvRowStride)), L.kvRowStride))
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.v).advanced(by: lastRow * L.kvRowStride)), L.kvRowStride))
+            if L.metaRowStride > 0 {
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
+            }
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride)), L.idxRowStride))
+            let blockOff = min(lastBlock * L.poolBlockStride, max(0, a.pooled.bytes - L.poolBlockStride))
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+        } else {
+            let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
+            let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.k)), kvBytes))
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.v)), kvBytes))
+            if metaBytes > 0 {
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta)), metaBytes))
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta)), metaBytes))
+            }
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK)), idxBytes))
+            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled)), poolBytes))
+        }
+        return out
+    }
+
+    private func serializePrefixBlob(
+        plan: FNPrefixSavePlan, history: [Int64], lastChunkRows: Int,
+        lastArgmax: Int, mtpDraft: Int, isIntermediate: Bool, skipLogits: Bool
+    ) -> Data {
+        let N = history.count
+        let hdrBytes = MemoryLayout<FNPrefixHeader>.size, tokBytes = N * MemoryLayout<Int64>.size
+        let logitBytes = vocab * MemoryLayout<Float>.size
+        let h2Bytes = width * MemoryLayout<Float>.size, moeBytes = hidden * MemoryLayout<Float>.size, injBytes = hc * MemoryLayout<Float>.size
+        let hdrFlags: UInt32 = (plan.hasMTP ? 1 : 0)
+            | (plan.hasDFlash ? FNPrefixHeader.dflashBit : 0)
+            | (plan.isRecurrentOnly ? FNPrefixHeader.recurrentOnlyBit : 0)
+            | (isIntermediate ? FNPrefixHeader.intermediateBit : 0)
+            | (skipLogits ? FNPrefixHeader.noLogitsBit : 0)
+        var hdr = FNPrefixHeader(
+            magic: FNPrefixHeader.magic, version: FNPrefixHeader.version, tokenCount: UInt32(N),
+            kvModeCode: kvModeCode(kvMode), hasMTP: hdrFlags,
+            lastArgmax: Int32(lastArgmax), mtpDraft: Int32(mtpDraft),
+            vocabCount: UInt32(vocab), hiddenSize: UInt32(hidden), widthSize: UInt32(width), hcSize: UInt32(hc)
+        )
+        let headLogitsPtr = UnsafeRawPointer(arena.cpuPointer(of: head.logits))
+        let boundaryPtrs: (h2: UnsafeRawPointer, moe: UnsafeRawPointer, inj: UnsafeRawPointer)?
+        if lastChunkRows == 1, let lastSlot = decodeStack.slots.last {
+            let s = lastSlot.scratch
+            boundaryPtrs = (UnsafeRawPointer(arena.cpuPointer(of: s.h2)),
+                            UnsafeRawPointer(arena.cpuPointer(of: s.moeOut)),
+                            UnsafeRawPointer(arena.cpuPointer(of: s.injB)))
+        } else if let cached = cachedPrefill, let pArena = prefillArena, let lastSlot = cached.stack.slots.last {
+            let s = lastSlot.scratch, r = max(0, lastChunkRows - 1)
+            boundaryPtrs = (UnsafeRawPointer(pArena.cpuPointer(of: s.h2).advanced(by: r * h2Bytes)),
+                            UnsafeRawPointer(pArena.cpuPointer(of: s.moeOut).advanced(by: r * moeBytes)),
+                            UnsafeRawPointer(pArena.cpuPointer(of: s.injB).advanced(by: r * injBytes)))
+        } else {
+            boundaryPtrs = nil
+        }
+        let layerChunks = collectSaveLayerChunks(tokenCount: N, isRecurrentOnly: plan.isRecurrentOnly)
+        let mtpChunks = plan.hasMTP ? collectSaveMTPChunks(tokenCount: N, isRecurrentOnly: plan.isRecurrentOnly) : []
+        var out = Data(count: plan.totalBytes)
         withExtendedLifetime((arena, prefillArena)) {
             out.withUnsafeMutableBytes { (rawOut: UnsafeMutableRawBufferPointer) in
                 guard let dstBase = rawOut.baseAddress else { return }
@@ -271,26 +328,25 @@ extension QWHyperStreamRuntime {
                     dstBase.advanced(by: writeOffset).copyMemory(from: src, byteCount: count)
                     writeOffset += count
                 }
-
                 withUnsafeBytes(of: &hdr) { (hdrBuf: UnsafeRawBufferPointer) in
                     if let p = hdrBuf.baseAddress { appendRaw(p, hdrBytes) }
                 }
                 history.withUnsafeBytes { (histBuf: UnsafeRawBufferPointer) in
                     if let p = histBuf.baseAddress { appendRaw(p, tokBytes) }
                 }
-                appendRaw(headLogitsPtr, logitBytes)
-
+                if skipLogits {
+                    memset(dstBase.advanced(by: writeOffset), 0, logitBytes)
+                    writeOffset += logitBytes
+                } else {
+                    appendRaw(headLogitsPtr, logitBytes)
+                }
                 if let b = boundaryPtrs {
-                    appendRaw(b.h2, h2Bytes)
-                    appendRaw(b.moe, moeBytes)
-                    appendRaw(b.inj, injBytes)
+                    appendRaw(b.h2, h2Bytes); appendRaw(b.moe, moeBytes); appendRaw(b.inj, injBytes)
                 } else {
                     memset(dstBase.advanced(by: writeOffset), 0, h2Bytes + moeBytes + injBytes)
                     writeOffset += h2Bytes + moeBytes + injBytes
                 }
-
-                let dstAddr = Int(bitPattern: dstBase)
-                let offsets = layerOffsets
+                let dstAddr = Int(bitPattern: dstBase), offsets = plan.layerOffsets
                 DispatchQueue.concurrentPerform(iterations: layerChunks.count) { idx in
                     var off = offsets[idx]
                     let basePtr = UnsafeMutableRawPointer(bitPattern: dstAddr)!
@@ -299,56 +355,70 @@ extension QWHyperStreamRuntime {
                         off += count
                     }
                 }
-
-                writeOffset = mtpOffset
-                for (src, count) in mtpChunks {
-                    appendRaw(src, count)
-                }
-                if hasDFlash, let dflash = self.dflash, let marker = dflashPrefixMarker {
+                writeOffset = plan.mtpOffset
+                for (src, count) in mtpChunks { appendRaw(src, count) }
+                if plan.hasDFlash, let dflash = self.dflash, let marker = dflashPrefixMarker {
                     FNGPUDFlash.appendPrefixPayload(to: dstBase, at: &writeOffset, dflash: dflash, marker: marker, tokenCount: N)
                 }
             }
         }
+        return out
+    }
 
-        // The cold tier holds the prefix for the next run; the warm tier
-        // holds it for the next request.
-        if let warm = prefixCacheWarmStore, warm.isEnabled {
-            if isSharedBase ? (out.count <= warm.byteLimit) : warm.canHold(bytes: out.count) {
-                if isSharedBase {
-                    warm.store(name: filename, blob: out, slot: nil, rootHash: nil, history: history, isSharedBase: true)
-                } else if let resolvedSlot {
-                    warm.store(name: filename, blob: out, slot: resolvedSlot, rootHash: rootHash, history: history, isSharedBase: false)
-                } else {
-                    _ = warm.storeWithSlotPinning(
-                        name: filename, blob: out, history: history,
-                        kvMode: kvMode, hasMTP: hasMTP, dflashMarker: effectiveMarker, isSharedBase: false
-                    )
-                }
-                onCacheRetained?(N, out.count, warm.state.bytes, warm.byteLimit)
+    private func commitPrefixBlobToTiers(
+        out: Data, plan: FNPrefixSavePlan, history: [Int64], rootHash: UInt64, resolvedSlot: Int?,
+        cacheDir: URL?, isSharedBase: Bool, isIntermediate: Bool, customOutputFileURL: URL?
+    ) throws {
+        let N = history.count
+        let fm = FileManager.default
+        var storedWarm = false
+        if let warm = prefixCacheWarmStore, warm.isEnabled,
+           (isSharedBase ? (out.count <= warm.byteLimit) : warm.canHold(bytes: out.count)) {
+            if isSharedBase {
+                warm.store(name: plan.filename, blob: out, slot: nil, rootHash: nil, history: history, isSharedBase: true)
+            } else if isIntermediate {
+                warm.store(name: plan.filename, blob: out, slot: nil, rootHash: rootHash,
+                           history: history, isSharedBase: false, isBranchCheckpoint: true)
+            } else if let resolvedSlot {
+                warm.store(name: plan.filename, blob: out, slot: resolvedSlot, rootHash: rootHash, history: history, isSharedBase: false)
             } else {
-                onCacheSkippedOversize?(N, out.count, warm.byteLimit)
+                _ = warm.storeWithSlotPinning(
+                    name: plan.filename, blob: out, history: history,
+                    kvMode: kvMode, hasMTP: plan.hasMTP, dflashMarker: plan.effectiveMarker, isSharedBase: false
+                )
             }
+            onCacheRetained?(N, out.count, warm.state.bytes, warm.byteLimit, .warmRAM)
+            storedWarm = true
         }
         if let customOutputFileURL {
             try fm.createDirectory(at: customOutputFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try out.write(to: customOutputFileURL, options: .atomic)
         }
-        if !isCompactInPlace,
+        let allowColdSpill = !plan.isRecurrentOnly || plan.preferRecurrent
+        var storedCold = false
+        if allowColdSpill,
            QWTwoTierPrefixCache.shouldSpillToCold(
-               isSharedBase: isSharedBase,
-               warmHasSharedBase: prefixCacheWarmStore?.hasSharedBase == true,
-               ssdByteLimit: prefixCacheSSDByteLimit,
-               entryBytes: out.count,
-               maxSpillBytes: Int.max
+               isSharedBase: isSharedBase, warmHasSharedBase: prefixCacheWarmStore?.hasSharedBase == true,
+               ssdByteLimit: prefixCacheSSDByteLimit, entryBytes: out.count, maxSpillBytes: Int.max
            ),
-           let cacheDir, customOutputFileURL == nil {
-            if out.count <= prefixCacheSSDByteLimit {
-                let limit = prefixCacheSSDByteLimit
-                let snapshot = out
-                Self.ssdWriteQueue.async {
-                    Self.makeRoom(in: cacheDir, for: snapshot.count, limit: limit)
-                    try? snapshot.write(to: cacheDir.appendingPathComponent(filename), options: .atomic)
-                }
+           let cacheDir, customOutputFileURL == nil, out.count <= prefixCacheSSDByteLimit {
+            let limit = prefixCacheSSDByteLimit
+            let snapshot = out
+            storedCold = true
+            if !storedWarm {
+                let estTotal = min(limit, (Self.diskState(in: cacheDir)?.bytes ?? 0) + out.count)
+                onCacheRetained?(N, out.count, estTotal, limit, .coldSSD)
+            }
+            Self.ssdWriteQueue.async {
+                Self.makeRoom(in: cacheDir, for: snapshot.count, limit: limit)
+                try? snapshot.write(to: cacheDir.appendingPathComponent(plan.filename), options: .atomic)
+            }
+        }
+        if !storedWarm && !storedCold && customOutputFileURL == nil {
+            if let warm = prefixCacheWarmStore, warm.isEnabled {
+                onCacheSkippedOversize?(N, out.count, warm.byteLimit, .warmRAM)
+            } else if prefixCacheSSDByteLimit > 0 {
+                onCacheSkippedOversize?(N, out.count, prefixCacheSSDByteLimit, .coldSSD)
             }
         }
     }
@@ -406,23 +476,13 @@ extension QWHyperStreamRuntime {
     public func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
         let data = try Data(contentsOf: fileURL)
         let hdrSize = MemoryLayout<FNPrefixHeader>.size
-        guard data.count >= hdrSize else {
+        let hdrOpt: FNPrefixHeader? = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return nil }
+            return FNPrefixHeader.read(from: base, count: raw.count)
+        }
+        guard let hdr = hdrOpt else {
             throw NSError(domain: "QWEngine", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "invalid HyperStream .qwcache header"])
-        }
-        var hdr = FNPrefixHeader(magic: 0, version: 0, tokenCount: 0, kvModeCode: 0,
-                                 hasMTP: 0, lastArgmax: 0, mtpDraft: 0,
-                                 vocabCount: 0, hiddenSize: 0, widthSize: 0, hcSize: 0)
-        let copiedHdr = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
-            guard let base = raw.baseAddress, raw.count >= hdrSize else { return false }
-            withUnsafeMutableBytes(of: &hdr) { (dst: UnsafeMutableRawBufferPointer) in
-                dst.copyMemory(from: UnsafeRawBufferPointer(start: base, count: hdrSize))
-            }
-            return true
-        }
-        guard copiedHdr else {
-            throw NSError(domain: "QWEngine", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "empty HyperStream .qwcache payload"])
         }
         let n = Int(hdr.tokenCount)
         guard hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version,
@@ -470,9 +530,7 @@ extension QWHyperStreamRuntime {
         prefixCacheWarmStore?.removeSharedBaseEntries()
     }
 
-    /// Makes room in the cold tier: the oldest saved prefixes go first
-    /// when the disk is at its limit. The cold tier is the overflow, so
-    /// it stays inside the limit the settings gave it.
+    /// Makes room in the cold tier: the oldest saved prefixes go first when the disk is at its limit.
     static func makeRoom(in dir: URL, for bytes: Int, limit: Int) {
         QWPrefixColdStore.makeRoom(in: dir, for: bytes, limit: limit, filePrefix: "fn_entry_", pathExtension: "qwcache")
     }

@@ -655,4 +655,49 @@ final class QWKVCacheTests: XCTestCase {
             XCTAssertEqual(cache.freePageCount, total, "mode \(mode) must return all pages with 0 leak")
         }
     }
+
+    func testSingleRefSharedPageReclaimsInPlaceWhileSnapshotPinForcesCOW() throws {
+        let (cache, _) = try makeCache(tokensCeiling: 2048, mode: .f16)
+        let total = cache.freePageCount
+        let count = 30
+
+        // Case A: sole-owned shared page (prefix released, no snapshot pin) reclaims in-place with zero new allocation.
+        let solo = try cache.allocate(promptTokens: 64)
+        let data = Self.kvSlice(from: 1, count: count)
+        for layer in Self.layers {
+            for kind in QWKVKind.allCases {
+                try cache.append(solo, positions: 0..<count, layer: layer, kind: kind, src: data)
+            }
+        }
+        let soloPrefix = try cache.captureSharedPrefix(solo)
+        cache.releaseSharedPrefix(soloPrefix)
+        let freeBeforeSoloWrite = cache.freePageCount
+        let firstLayer = Self.layers[0]
+        let beforePage = cache.pageIDs(solo, layer: firstLayer, kind: .k)[0]
+        try cache.prepareWrites(solo, positions: count..<(count + 1))
+        XCTAssertEqual(cache.freePageCount, freeBeforeSoloWrite, "sole-owned shared page must reclaim in place without COW")
+        XCTAssertEqual(cache.pageIDs(solo, layer: firstLayer, kind: .k)[0], beforePage)
+        cache.finish(solo)
+        XCTAssertEqual(cache.freePageCount, total)
+
+        // Case B: snapshot-pinned shared page MUST COW even at sharedPageRefs == 1 (zero corruption, zero double-free).
+        let seqA = try cache.allocate(promptTokens: 64)
+        for layer in Self.layers {
+            for kind in QWKVKind.allCases {
+                try cache.append(seqA, positions: 0..<count, layer: layer, kind: kind, src: data)
+            }
+        }
+        let shared = try cache.captureSharedPrefix(seqA)
+        let snapA = try cache.snapshot(seqA)
+        let seqB = try cache.allocate(adopting: shared, promptTokens: 64)
+        try cache.rollback(seqA, by: count)
+        cache.releaseSharedPrefix(shared)
+        let pinnedPage = cache.pageIDs(seqB, layer: firstLayer, kind: .k)[0]
+        try cache.prepareWrites(seqB, positions: count..<(count + 1))
+        XCTAssertNotEqual(cache.pageIDs(seqB, layer: firstLayer, kind: .k)[0], pinnedPage, "snapshot-pinned page must force COW")
+        cache.finish(seqB)
+        cache.finish(seqA)
+        cache.release(snapA)
+        XCTAssertEqual(cache.freePageCount, total, "snapshot pin + COW + release must return exact page count with 0 double-free")
+    }
 }

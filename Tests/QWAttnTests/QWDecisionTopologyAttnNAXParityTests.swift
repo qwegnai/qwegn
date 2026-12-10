@@ -47,7 +47,8 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
         stateEndPos: Int = 0,
         mediaPrefixLen: Int = 0,
         slidingWindow: Int = 0,
-        seed: UInt64
+        seed: UInt64,
+        forceMMA: Bool = false
     ) throws -> (maxDiff: Float, naxOut: [Float16]) {
         var rng = SplitMix64(state: seed)
         let qVals = (0..<(seqLen * qHeads * headDim)).map { _ in rng.nextSignedF32() }
@@ -71,7 +72,7 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
             enc, q: qT, k: kT, v: vT, groupIds: gT, out: outNax,
             seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
             topology: topology, stateEndPos: stateEndPos, mediaPrefixLen: mediaPrefixLen,
-            slidingWindow: slidingWindow, forceScalar: false
+            slidingWindow: slidingWindow, forceScalar: false, forceMMA: forceMMA
         )
         Self.hal.end(cb, enc)
         cb.waitUntilCompleted()
@@ -381,6 +382,38 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
                 groupIds: gCausal, mediaPrefixLen: 17, seed: UInt64(390 + headDim)
             )
             XCTAssertLessThan(beUniso.maxDiff, 2e-3, "scalar bidirEnc(iso=false) hd=\(headDim)")
+        }
+    }
+
+    func testAllTopologiesMMAParityD64AndD128() throws {
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA, "Decision topology MMA requires simdgroup_matrix hardware")
+        let op = try QWDecisionTopologyAttn(hal: Self.hal)
+        let seqLen = 73, qHeads = 8, kvHeads = 2
+        var gCausal = [Int32](repeating: 0, count: seqLen)
+        gCausal[5] = -1; gCausal[64] = -1; gCausal[72] = -1
+        var gPacked = [Int32](repeating: 0, count: seqLen)
+        for i in 12..<30 { gPacked[i] = 1 }
+        for i in 30..<52 { gPacked[i] = 2 }
+        for i in 52..<70 { gPacked[i] = 3 }
+        for i in 70..<seqLen { gPacked[i] = -1 }
+
+        for headDim in [64, 128] {
+            let cases: [(String, QWDecisionModelConfig.AttentionTopology, [Int32], Int, Int, Int)] = [
+                ("causal", .causal(supportsPrefixCache: false), gCausal, 0, 0, 0),
+                ("sliding", .causal(supportsPrefixCache: false), gCausal, 0, 0, 24),
+                ("prefixBidir", .prefixBidirectional, gCausal, 38, 0, 0),
+                ("promptBidir", .promptBidirectional, gCausal, 0, 0, 0),
+                ("packedSet", .packedSet(maxSetSize: 16), gPacked, 0, 0, 0),
+                ("bidirEnc", .bidirectionalEncoder(isolateMediaPrefix: true), gCausal, 0, 29, 0),
+            ]
+            for (i, c) in cases.enumerated() {
+                let res = try runPair(
+                    op: op, seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                    topology: c.1, groupIds: c.2, stateEndPos: c.3, mediaPrefixLen: c.4, slidingWindow: c.5,
+                    seed: UInt64(9000 + headDim * 17 + i), forceMMA: true
+                )
+                XCTAssertLessThan(res.maxDiff, 3e-3, "MMA \(c.0) hd=\(headDim)")
+            }
         }
     }
 }

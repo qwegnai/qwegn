@@ -146,7 +146,7 @@ final class QWOnlineQuantTests: XCTestCase {
         // FWHT-32, so the amax is taken after it.
         var values = [Float](repeating: 0, count: 32)
         values[0] = 1
-        let block = QWAQProducer.hq4G32Block(values)
+        let block = HQ4BlockTestHelper.hq4G32Block(values)
         let bytes = [UInt8](block)
         let scale = Float(Float16(bitPattern: UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)))
         let bias = Float(Float16(bitPattern: UInt16(bytes[2]) | (UInt16(bytes[3]) << 8)))
@@ -161,14 +161,14 @@ final class QWOnlineQuantTests: XCTestCase {
         // 15 for that slot and 8 for the rest. Which nibble holds which
         // element is the de-interleave, and it is what the device reads.
         let values = [Float](repeating: 1, count: 32)
-        let block = QWAQProducer.hq4G32Block(values)
+        let block = HQ4BlockTestHelper.hq4G32Block(values)
         let bytes = [UInt8](block)
         for w in 0..<4 {
             let word = UInt32(bytes[4 + w * 4]) | (UInt32(bytes[5 + w * 4]) << 8)
                 | (UInt32(bytes[6 + w * 4]) << 16) | (UInt32(bytes[7 + w * 4]) << 24)
             // The code of element 8w+j sits at 4*(j>>1) + 16*(j&1).
             for j in 0..<8 {
-                let nib = (word >> UInt32(QWAQProducer.hq4NibbleBitOffset(j))) & 0xF
+                let nib = (word >> UInt32(HQ4BlockTestHelper.hq4NibbleBitOffset(j))) & 0xF
                 let want: UInt32 = (w == 0 && j == 0) ? 15 : 8
                 XCTAssertEqual(nib, want, "word \(w) element \(j)")
             }

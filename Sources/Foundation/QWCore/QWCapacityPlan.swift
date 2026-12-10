@@ -104,11 +104,13 @@ public enum QWCapacityBudget {
     /// preserves 8 GiB on >= 64 GiB hosts (and <= 8 GiB CI VMs per Law 26) while scaling
     /// down on 16-32 GiB Macs so ~10 GiB resident packs and streaming MoE tiers remain admissible.
     public static func defaultOSReserveBytes(physicalBytes: Int?) -> Int {
-        guard let phys = physicalBytes, phys >= (12 << 30) else { return osReserveBytes }
+        guard let phys = physicalBytes else { return osReserveBytes }
         if phys >= (64 << 30) { return osReserveBytes }
         if phys >= (32 << 30) { return 6 << 30 }
         if phys >= (24 << 30) { return 5 << 30 }
-        return 4 << 30
+        if phys >= (12 << 30) { return 4 << 30 }
+        if phys >= (8 << 30) { return 7 << 29 }
+        return osReserveBytes
     }
 
     public enum MemoryValidationError: Error, LocalizedError, CustomStringConvertible, Equatable {
@@ -169,10 +171,11 @@ public enum QWCapacityBudget {
             throw MemoryValidationError.insufficientPhysicalMemory(requiredBytes: requiredBytes, budgetBytes: budget)
         }
         if var reclaimable = QWAdmission.reclaimableMemoryBytes() {
-            // For moderate arenas (< 64 GiB), allow up to 6 GiB of inactive anonymous compression slack.
-            // For massive arenas (>= 64 GiB) that wire most of physical RAM, require strict live
-            // reclaimable coverage with a 4 GiB safety floor so wired Metal pages never starve macOS.
-            let slack = requiredBytes >= (64 << 30) ? -(4 << 30) : (6 << 30)
+            // Scale inactive-compression slack to host RAM on <= 48 GiB Macs; require a strict
+            // 4 GiB live-reclaimable floor for massive >= 64 GiB arenas so wired pages never starve macOS.
+            let phys = QWAdmission.physicalMemoryBytes() ?? (64 << 30)
+            let scaledPositiveSlack = phys <= (24 << 30) ? (1 << 30) : min(6 << 30, phys / 10)
+            let slack = requiredBytes >= (64 << 30) ? -(4 << 30) : scaledPositiveSlack
             if requiredBytes > reclaimable + slack {
                 // If a previous model arena was just released, macOS IOKit/Metal reclaims wired
                 // pages asynchronously; poll briefly before declaring an OOM failure.

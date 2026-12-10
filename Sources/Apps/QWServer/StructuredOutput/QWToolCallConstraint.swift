@@ -259,49 +259,46 @@ public final class QWToolCallConstraint: QWTokenConstraint, @unchecked Sendable 
     }
 
     public func allowedTokens() throws -> [Int]? {
+        var out: [Int] = []
+        guard try writeAllowedTokens(into: &out) else { return nil }
+        return out
+    }
+
+    public func writeAllowedTokens(into scratch: inout [Int]) throws -> Bool {
         if mustEmitToolCallNow, openPrefixMatched < toolCallOpenTokens.count {
-            return [toolCallOpenTokens[openPrefixMatched]]
+            scratch.removeAll(keepingCapacity: true)
+            scratch.append(toolCallOpenTokens[openPrefixMatched])
+            return true
         }
-        guard inToolCall, let tag = activeTag else { return nil }
+        guard inToolCall, let tag = activeTag else { return false }
         let trie = table.fullTrie
         let targets = tag.targets
         let prefix = tag.prefix
         let kind = tag.kind
         let allIndices = Array(targets.indices)
         var out: [Int] = []
+        var includeFreeJson = false
 
         let initialActive = targets.indices.filter { targets[$0].starts(with: prefix) }
-        var stack: [(node: Int, depth: Int, active: [Int], inFreeJson: Bool)] = [(0, 0, initialActive, false)]
-        while let (node, depth, active, inFreeJson) = stack.popLast() {
+        var stack: [(node: Int, depth: Int, active: [Int])] = [(0, 0, initialActive)]
+        while let (node, depth, active) = stack.popLast() {
             let start = Int(trie.childStart[node])
             let end = start + Int(trie.childCount[node])
             let pos = prefix.count + depth
             for k in start..<end {
                 let b = trie.childByte[k]
                 let child = Int(trie.childNode[k])
-                if inFreeJson {
-                    let ts = Int(trie.tokenStart[child])
-                    for ti in ts..<(ts + Int(trie.tokenCount[child])) {
-                        out.append(Int(trie.tokens[ti]))
-                    }
-                    stack.append((child, depth + 1, [], true))
-                    continue
-                }
                 if kind == .header && pos == 0 {
                     if Self.isWhitespace(b) {
                         let ts = Int(trie.tokenStart[child])
                         for ti in ts..<(ts + Int(trie.tokenCount[child])) {
                             out.append(Int(trie.tokens[ti]))
                         }
-                        stack.append((child, 0, allIndices, false))
+                        stack.append((child, 0, allIndices))
                         continue
                     }
                     if b == UInt8(ascii: "{") {
-                        let ts = Int(trie.tokenStart[child])
-                        for ti in ts..<(ts + Int(trie.tokenCount[child])) {
-                            out.append(Int(trie.tokens[ti]))
-                        }
-                        stack.append((child, depth + 1, [], true))
+                        includeFreeJson = true
                         continue
                     }
                 }
@@ -323,7 +320,7 @@ public final class QWToolCallConstraint: QWTokenConstraint, @unchecked Sendable 
                 for ti in ts..<(ts + Int(trie.tokenCount[child])) {
                     out.append(Int(trie.tokens[ti]))
                 }
-                stack.append((child, depth + 1, nextActive, false))
+                stack.append((child, depth + 1, nextActive))
             }
         }
         if kind == .header, let endTok = toolCallEndToken,
@@ -332,17 +329,36 @@ public final class QWToolCallConstraint: QWTokenConstraint, @unchecked Sendable 
         }
         let vocab = table.vocabulary
         out.removeAll { $0 < 0 || $0 >= vocab }
-        guard !out.isEmpty else { return nil }
         out.sort()
-        var write = 1
-        for idx in 1..<out.count where out[idx] != out[write - 1] {
-            out[write] = out[idx]
-            write += 1
+        scratch.removeAll(keepingCapacity: true)
+        if includeFreeJson {
+            let freeJson = table.freeJsonHeaderTokens
+            scratch.reserveCapacity(out.count + freeJson.count)
+            var i = 0
+            var j = 0
+            var last = -1
+            while i < out.count || j < freeJson.count {
+                let nextVal: Int
+                if i < out.count && (j >= freeJson.count || out[i] <= freeJson[j]) {
+                    nextVal = out[i]
+                    i += 1
+                } else {
+                    nextVal = freeJson[j]
+                    j += 1
+                }
+                if nextVal != last {
+                    scratch.append(nextVal)
+                    last = nextVal
+                }
+            }
+        } else {
+            var last = -1
+            for tok in out where tok != last {
+                scratch.append(tok)
+                last = tok
+            }
         }
-        if write < out.count {
-            out.removeSubrange(write..<out.count)
-        }
-        return out
+        return !scratch.isEmpty
     }
 
     public func accept(_ token: Int) throws {

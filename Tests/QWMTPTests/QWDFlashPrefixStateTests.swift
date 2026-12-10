@@ -266,6 +266,26 @@ final class QWDFlashPrefixStateTests: XCTestCase {
             XCTAssertFalse(QWDFlashDrafter.validatePrefixBlob(
                 data: blob, expectedMarker: marker, expectedTokens: tokenCount + 1, config: cfg
             ))
+            let padded = Data(repeating: 0xAB, count: 32) + blob
+            padded.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let ptr = raw.baseAddress else { return XCTFail("empty buffer") }
+                XCTAssertTrue(QWDFlashDrafter.validatePrefixPayload(
+                    from: ptr, dataCount: raw.count, offset: 32, slot: dstSlot,
+                    config: cfg, expectedMarker: marker, expectedTokens: tokenCount
+                ))
+                XCTAssertFalse(QWDFlashDrafter.validatePrefixPayload(
+                    from: ptr, dataCount: raw.count, offset: 32, slot: nil,
+                    config: cfg, expectedMarker: marker, expectedTokens: tokenCount
+                ))
+                XCTAssertFalse(QWDFlashDrafter.validatePrefixPayload(
+                    from: ptr, dataCount: raw.count - 1, offset: 32, slot: dstSlot,
+                    config: cfg, expectedMarker: marker, expectedTokens: tokenCount
+                ))
+                XCTAssertFalse(QWDFlashDrafter.validatePrefixPayload(
+                    from: ptr, dataCount: raw.count, offset: 32, slot: dstSlot,
+                    config: cfg, expectedMarker: marker + ":bad", expectedTokens: tokenCount
+                ))
+            }
 
             var rOff = 0
             let restored = blob.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int? in

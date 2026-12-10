@@ -25,7 +25,7 @@ extension QWInkling2Runtime {
         let dsparkActive: Bool
         let dflashActive: Bool
         let restoredExactFinalNorm: Data?
-        let retainTarget: Int?
+        let retainTargets: [Int]
         let totalPromptTokens: Int
 
         var cacheAnswer: QWCacheAnswer? {
@@ -34,7 +34,7 @@ extension QWInkling2Runtime {
                 hit: cacheHit,
                 matchedTokens: matchedTokens,
                 totalTokens: totalPromptTokens,
-                tier: cacheHit ? "warm" : nil
+                tier: cacheHit ? QWPrefixCacheTier.warmRAM.rawValue : nil
             )
         }
     }
@@ -94,11 +94,11 @@ extension QWInkling2Runtime {
 
     var prefixCacheState: QWPrefixCacheState {
         guard prefixCache.isEnabled, let st = prefixCache.state else {
-            return QWPrefixCacheState(isConfigured: false)
+            return QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: nil)
         }
         return QWPrefixCacheState(
             isConfigured: true, warmBytes: st.bytes, ssdBytes: nil,
-            warmEntries: st.entries, ssdEntries: nil, warmLimitBytes: st.limit
+            warmEntries: st.entries, ssdEntries: nil, warmLimitBytes: st.limit, ssdLimitBytes: nil
         )
     }
 
@@ -132,7 +132,10 @@ extension QWInkling2Runtime {
             loadTiming: loadTiming,
             detailLines: lines,
             contextCapacity: capacity,
-            weightFormat: weightFormat.name
+            weightFormat: weightFormat.name,
+            freeKVPages: activeCapacity,
+            activePrimarySteps: gpuTurnArbitrator?.activePrimarySteps,
+            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries }
         )
     }
 
@@ -145,12 +148,14 @@ extension QWInkling2Runtime {
                 requestedWarmBytes: config.warmByteLimit,
                 requestedSessions: config.maxConcurrentSessions,
                 wiredEngineBytes: arenaBytes,
+                osReserveGiB: configuredOSReserveGiB,
                 measuredAfterWire: true,
                 snapshot: QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
             )
             prefixCache.reconfigure(
                 warmByteLimit: warmAdm.admittedWarmBytes,
-                maxEntries: max(1, config.entryLimit)
+                maxEntries: max(1, config.entryLimit),
+                maxSlots: warmAdm.maxConcurrentSessions
             )
         }
     }
@@ -326,7 +331,10 @@ extension QWInkling2Runtime {
         if canUseCache, request.prompt.count >= 1,
            let entry = prefixCache.matchLongestPrefix(
                tokens: request.prompt, salt: request.cacheSalt,
-               limit: request.prompt.count, allowExact: true
+               limit: request.prompt.count, allowExact: true,
+               requireLSA: allowAuxOperators && lsaOperator != nil,
+               requireDSpark: allowAuxOperators && dspark != nil,
+               requireDFlash: allowAuxOperators && dflash != nil
            ) {
             let outcome = QWInkling2PrefixCache.restore(
                 entry: entry, into: slot, kvModeRaw: session.kvModeRaw,
@@ -345,7 +353,7 @@ extension QWInkling2Runtime {
                 cacheHit = true
                 matchedTokens = pos
                 restoredFromCache = true
-                onCacheEvent?(.hit(tier: "warm", matchedTokens: pos, totalTokens: request.prompt.count))
+                onCacheEvent?(.hit(tier: QWPrefixCacheTier.warmRAM.rawValue, matchedTokens: pos, totalTokens: request.prompt.count))
             }
         }
         if !restoredFromCache {
@@ -356,19 +364,30 @@ extension QWInkling2Runtime {
             }
         }
 
-        let retainTarget: Int? = if canUseCache {
-            if let explicitLen = request.retainPrefixLength, explicitLen > 0, explicitLen <= request.prompt.count {
-                explicitLen
-            } else {
-                request.prompt.count
+        var retainTargets: [Int] = []
+        if canUseCache, pos < request.prompt.count {
+            let firstVis = request.visualSpans.map(\.tokenOffset).min() ?? request.prompt.count
+            let sharedBranch = prefixCache.sharedBranchPrefixLength(for: request.prompt, salt: request.cacheSalt)
+            let intermediates = QWTwoTierPrefixCache.computeRetainPoints(
+                explicitRetainLength: request.retainPrefixLength,
+                matchedTokens: pos,
+                firstVisualTokenOffset: firstVis,
+                promptCount: request.prompt.count,
+                sharedBranchPrefixLength: sharedBranch,
+                periodicCheckpointInterval: 0,
+                includeTrailingAutoRetain: false
+            )
+            for pt in intermediates
+            where pt > pos && pt < request.prompt.count
+                && (pt == request.retainPrefixLength || pt < request.prompt.count - 4) {
+                retainTargets.append(pt)
             }
-        } else {
-            nil
+            retainTargets.append(request.prompt.count)
         }
         return PrefixSetupResult(
             canUseCache: canUseCache, cacheHit: cacheHit, matchedTokens: matchedTokens,
             pos: pos, dsparkActive: dsparkActive, dflashActive: dflashActive,
-            restoredExactFinalNorm: restoredExactFinalNorm, retainTarget: retainTarget,
+            restoredExactFinalNorm: restoredExactFinalNorm, retainTargets: retainTargets,
             totalPromptTokens: request.prompt.count
         )
     }
@@ -380,7 +399,8 @@ extension QWInkling2Runtime {
         dspark: QWInkling2DSpark? = nil,
         dflash: QWDFlashDrafter? = nil,
         lsaOperator: QWLSAOperator? = nil,
-        lastChunkRowsForFinalNorm: Int? = nil
+        lastChunkRowsForFinalNorm: Int? = nil,
+        isBranchCheckpoint: Bool = false
     ) {
         let normRow = lastChunkRowsForFinalNorm.map {
             QWInkling2PrefixCache.captureFinalNormRow(
@@ -393,7 +413,7 @@ extension QWInkling2Runtime {
             tokens: tokens, salt: salt,
             slidingWindow: ink2.slidingWindowSize, finalNormRow: normRow
         )
-        prefixCache.store(entry: snap)
+        prefixCache.store(entry: snap, isBranchCheckpoint: isBranchCheckpoint)
     }
 
     @inline(__always)

@@ -256,7 +256,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             }
         }
         return try Self.expandMultimodalSequence(
-            seq: seq, entries: entries, encodedImages: encodedImages, spec: spec, hidden: descriptor.hidden, rawPtrLen: rawPtrLen
+            seq: seq, entries: entries, encodedImages: encodedImages, spec: spec, rawPtrLen: rawPtrLen
         )
     }
 
@@ -265,7 +265,6 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         entries: [(Int, QWDecisionSlotTarget)],
         encodedImages: [(grid: QWVisionGrid, features: [Float])],
         spec: QWMMSpec,
-        hidden: Int,
         rawPtrLen: Int
     ) throws -> PreparedDecisionSeq {
         let placeholders = seq.tokenIds.indices.filter { seq.tokenIds[$0] == spec.imageToken }
@@ -293,7 +292,6 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             }
         }
         origToExp[seq.tokenIds.count] = expandedTokens.count
-        _ = hidden
 
         func mapBoundary(_ origPos: Int) -> Int {
             let clamped = max(0, min(seq.tokenIds.count, origPos))

@@ -89,7 +89,7 @@ public enum QWDFlashFootprint {
            let data = try? Data(contentsOf: cfgURL),
            let desc = try? QWModelDescriptor.decodeDrafter(configJSON: data),
            let pack = try? QWQuant.Pack(url: url, descriptor: desc, skipIdentityCheck: true) {
-            return QWDFlashDrafter.computeWeightCapacity(pack: pack, isDSpine: isDSpine)
+            return QWDFlashDrafter.computeWeightCapacity(pack: pack)
         }
         let fileBytes = (try? FileManager.default.attributesOfItem(atPath: root.weights.path)[.size] as? Int) ?? 0
         return max(64 << 20, fileBytes + (32 << 20))

@@ -31,10 +31,15 @@ extension QWEngineDriver: QWSessionInferenceEngine {
     }
 
     func hasStandardCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
-        guard let store = prefixStore, !tokens.isEmpty else { return false }
+        guard (prefixStore != nil || cacheDiskManager != nil), !tokens.isEmpty else { return false }
         for mode in GDNPrefillMode.allCases {
             let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt)
-            if store.hasCachedPrefix(tokens: tokens, mode: key) {
+            if prefixStore?.hasCachedPrefix(tokens: tokens, mode: key) == true {
+                return true
+            }
+            if let dm = cacheDiskManager,
+               let hit = dm.lookup(tokens: tokens, mode: key),
+               hit.matchedTokens == tokens.count {
                 return true
             }
         }
@@ -44,7 +49,6 @@ extension QWEngineDriver: QWSessionInferenceEngine {
     public var arenaBytes: Int { trunkExecutor.arenaBytes }
     public var weightReservedBytes: Int { trunkExecutor.weightReservedBytes }
     public var weightUsedBytes: Int { trunkExecutor.weightUsedBytes }
-    public var freeKVPages: Int { trunkExecutor.activeCapacity }
     /// Derives engine capabilities from geometry, weight format, and attached vision weights.
     public var capabilities: Set<QWKnobCapability> { trunkExecutor.buildCapabilities() }
 
@@ -77,15 +81,22 @@ extension QWEngineDriver: QWSessionInferenceEngine {
     /// charged; an engine with no cache reports no cache at all.
     public var prefixCache: QWPrefixCacheState { trunkExecutor.prefixCacheState }
 
+    public func configurePrefixCache(_ config: QWCacheConfig) throws {
+        try configurePrefixCache(config: config)
+    }
+
     var standardPrefixCacheState: QWPrefixCacheState {
-        guard prefixStore != nil else { return QWPrefixCacheState(isConfigured: false) }
+        guard prefixStore != nil || cacheDiskManager != nil else {
+            return QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: 0)
+        }
         return QWPrefixCacheState(
             isConfigured: true,
-            warmBytes: prefixCacheChargedBytes,
-            ssdBytes: ssdCacheChargedBytes,
-            warmEntries: prefixCacheEntries,
-            ssdEntries: ssdCacheEntries,
-            warmLimitBytes: prefixStore?.byteLimit
+            warmBytes: prefixStore != nil ? prefixCacheChargedBytes : 0,
+            ssdBytes: cacheDiskManager != nil ? ssdCacheChargedBytes : 0,
+            warmEntries: prefixStore != nil ? prefixCacheEntries : 0,
+            ssdEntries: cacheDiskManager != nil ? ssdCacheEntries : 0,
+            warmLimitBytes: prefixStore?.byteLimit ?? 0,
+            ssdLimitBytes: cacheDiskManager?.config.ssdByteLimit ?? 0
         )
     }
 
@@ -161,6 +172,10 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             let accepted = Double(mtpDraftAccepted) / Double(mtpDraftProposals) * 100.0
             lines += "speculative cascade:     MTP: \(mtpDraftAccepted)/\(mtpDraftProposals) accepted (\(String(format: "%.1f", accepted))%)\n"
         }
+        let allocatedPages = verifiedSession.map { session in
+            kvCache.allocatedPhysicalPages(session.kv)
+        }
+        let arbitratorWaiters = trunkExecutor.gpuTurnArbitrator?.waiterCounts
         return QWEngineReport(
             capacityLog: capacityLogMessage,
             arenaBytes: arenaBytes,
@@ -171,7 +186,12 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             loadTiming: standardState?.loadTiming,
             detailLines: lines,
             weightFormat: weightFormat.name,
-            weightFormatDeclineReason: weightFormatDeclineReason
+            weightFormatDeclineReason: weightFormatDeclineReason,
+            freeKVPages: trunkExecutor.activeCapacity,
+            allocatedKVPages: allocatedPages,
+            activePrimarySteps: trunkExecutor.gpuTurnArbitrator?.activePrimarySteps,
+            gpuWaiterCount: arbitratorWaiters.map { $0.sidecars + $0.primaries },
+            commandBufferErrors: commandBufferErrors
         )
     }
 

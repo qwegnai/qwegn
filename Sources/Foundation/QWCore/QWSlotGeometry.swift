@@ -18,8 +18,19 @@ public enum QWSlotGeometry {
         (geometry.gdnConvKernel - 1) * geometry.gdnQKVChannels
     }
 
+    /// ShortConv layer count from the canonical execution plan.
+    public static func shortConvLayers(geometry: QWModelGeometry) -> Int {
+        geometry.shortConvLayerCount
+    }
+
+    /// fp16 elements of one ShortConv layer's causal conv ring (`(K - 1) * hidden`).
+    public static func shortConvRingElems(geometry: QWModelGeometry) -> Int {
+        max(0, geometry.shortConvKernelSize - 1) * geometry.hidden
+    }
+
     /// Bytes of one sequence's full fp32 recurrent + conv-ring state.
     public static func stateBytes(geometry: QWModelGeometry) -> Int {
         gdnLayers(geometry: geometry) * (recElems(geometry: geometry) + ringElems(geometry: geometry)) * 4
+            + shortConvLayers(geometry: geometry) * shortConvRingElems(geometry: geometry) * 2
     }
 }

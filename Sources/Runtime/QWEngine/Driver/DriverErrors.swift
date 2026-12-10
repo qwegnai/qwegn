@@ -53,8 +53,8 @@ public enum QWPrefillScratchEvictionPolicy: String, Sendable, CaseIterable {
         case .never:
             return false
         case .auto:
-            let ramGB = Double(totalMemoryBytes) / 1_000_000_000.0
-            if ramGB <= 36.5 { return true }
+            let ramGiB = Double(totalMemoryBytes) / Double(1 << 30)
+            if ramGiB <= 36.5 { return true }
             return wiredEngineBytes > 0 && UInt64(wiredEngineBytes) * 4 >= totalMemoryBytes * 3
         }
     }

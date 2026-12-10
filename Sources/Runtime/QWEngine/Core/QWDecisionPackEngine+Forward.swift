@@ -248,7 +248,7 @@ extension QWDecisionPackEngine {
         flatGroupIds.reserveCapacity(totalSeqLen)
         for (idx, item) in items.enumerated() {
             let xSlice = x16.slice(byteOffset: seqOffsets[idx] * hidden * 2, count: item.tokens.count * hidden, dtype: .f16)
-            fillInputEmbeddings(tokens: item.tokens, encodedImages: item.encodedImages, visualSpans: item.visualSpans, into: xSlice)
+            fillInputEmbeddings(tokens: item.tokens, visualSpans: item.visualSpans, into: xSlice)
             flatGroupIds.append(contentsOf: buildGroupIds(
                 seqLen: item.tokens.count, stateEndPos: item.stateEndPos, questionSpans: item.questionSpans
             ))
@@ -677,11 +677,9 @@ extension QWDecisionPackEngine {
 
     private func fillInputEmbeddings(
         tokens: [Int],
-        encodedImages: [(grid: QWVisionGrid, features: [Float])],
         visualSpans: [QWVisualSpan],
         into x16: QWTensorValue
     ) {
-        _ = encodedImages
         let hidden = descriptor.hidden
         let embPtr = weights.embedTokens.region.pointer.advanced(by: weights.embedTokens.offset).assumingMemoryBound(to: UInt16.self)
         let posPtr = weights.posEmbedBF16.map { $0.region.pointer.advanced(by: $0.offset).assumingMemoryBound(to: UInt16.self) }

@@ -124,6 +124,9 @@ extension QWEngineDriver {
         var rawGeometry = try QWModelGeometry.load(packPath: packPath).withResidentExperts(explicitResE)
         let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
         let isSafetensors = (root.kind == .safetensorsSingle || root.kind == .safetensorsSharded)
+        if isSafetensors && rawGeometry.numExperts > 0 && rawGeometry.effectiveResidentExperts < rawGeometry.numExperts {
+            rawGeometry = rawGeometry.withResidentExperts(rawGeometry.numExperts)
+        }
         let stContainer = isSafetensors ? try QWSafeTensorsContainer(url: root.weights) : nil
         let pack = isSafetensors ? nil : try QWQuant.Pack(url: URL(fileURLWithPath: packPath))
         func ckptHasTensor(_ name: String) -> Bool {
@@ -194,7 +197,7 @@ extension QWEngineDriver {
             gdnNormSigmoid: rawGeometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid },
             gdnGateScale: rawGeometry.gdnGatingConfig?.outputGateScale ?? 1.0
         )
-        let allowExpertReduction = (explicitResE == nil && rawGeometry.numExperts > 0)
+        let allowExpertReduction = (!isSafetensors && explicitResE == nil && rawGeometry.numExperts > 0)
         let (geometry, plannedChunk) = try Self.planResidencyAndChunk(
             raw: rawGeometry, cfg: resolvedCfg, hal: prelimHal, format: choice.format, tuning: tuning,
             osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
@@ -394,11 +397,19 @@ extension QWEngineDriver {
         var slots: [GdnSlot] = []
         let H = geometry.hidden
         let resolvedSlotCount = slotCount ?? Self.gdnSlotCount()
+        let scLayerCount = geometry.shortConvLayerCount
+        let scRingElems = QWSlotGeometry.shortConvRingElems(geometry: geometry)
         for slotIdx in 0..<resolvedSlotCount {
             let recSlab = try gsub.allocate(QWTensorShape([max(1, gdnLayerCount * QWSlotGeometry.recElems(geometry: geometry))], .f32))
             let ringSlab = try gsub.allocate(QWTensorShape([max(1, gdnLayerCount * QWSlotGeometry.ringElems(geometry: geometry))], .f16))
             let recViews = Self.slotViews(recSlab, elem: QWSlotGeometry.recElems(geometry: geometry), dt: .f32, layers: gdnLayerCount, geometry: geometry)
             let ringViews = Self.slotViews(ringSlab, elem: QWSlotGeometry.ringElems(geometry: geometry), dt: .f16, layers: gdnLayerCount, geometry: geometry)
+            let scRingSlab: QWTensorValue? = scLayerCount > 0 && scRingElems > 0
+                ? try gsub.allocate(QWTensorShape([scLayerCount * scRingElems], .f16))
+                : nil
+            let scRingViews: [QWTensorValue] = scRingSlab.map { slab in
+                Self.slotViews(slab, elem: scRingElems, dt: .f16, layers: scLayerCount, geometry: geometry)
+            } ?? []
             func disjoint(_ views: [QWTensorValue]) -> Bool {
                 guard views.count > 1 else { return true }
                 var spans = views.map { ($0.region.base + $0.offset, $0.bytes) }
@@ -410,6 +421,8 @@ extension QWEngineDriver {
                          "QWEngineDriver: GDN rec state views ALIAS (per-layer state law)")
             precondition(ringViews.count == gdnLayerCount && disjoint(ringViews),
                          "QWEngineDriver: GDN ring views ALIAS (per-layer state law)")
+            precondition(scRingViews.count == (scRingSlab != nil ? scLayerCount : 0) && disjoint(scRingViews),
+                         "QWEngineDriver: ShortConv ring views ALIAS (per-layer state law)")
             let trunkHidShape = geometry.usesMultiStreamMTPHidden
                 ? QWTensorShape([geometry.mhcConfig!.streams * H], .f32) : QWTensorShape([H], .f16)
             let dflashSlot = (dflashDrafter.map { slotIdx < $0.sessionSlots.count ? $0.sessionSlots[slotIdx] : nil }) ?? nil
@@ -417,6 +430,8 @@ extension QWEngineDriver {
             slots.append(GdnSlot(recSlab: recSlab, ringSlab: ringSlab,
                                  rec: recViews, ring: ringViews,
                                  trunkHidden: mtpDrafts > 0 ? try gsub.allocate(trunkHidShape) : nil,
+                                 shortConvRingSlab: scRingSlab,
+                                 shortConvRing: scRingViews,
                                  dflashSlot: dflashSlot,
                                  dsparkSlot: dsparkSlot))
         }
@@ -489,6 +504,10 @@ extension QWEngineDriver {
                 addWeight(a.o)
                 addBatchedProj(a.qkvProj)
                 addBatchedProj(a.o)
+                if let gp = a.gateProj {
+                    addWeight(gp)
+                    addBatchedProj(gp)
+                }
                 if let mla = a.mla {
                     addWeight(mla.qBProj)
                     addWeight(mla.kvBProj)
@@ -526,6 +545,12 @@ extension QWEngineDriver {
                         break
                     }
                 }
+            }
+            if let sc = lw.shortConv {
+                addWeight(sc.inProj)
+                addWeight(sc.outProj)
+                addBatchedProj(sc.inProj)
+                addBatchedProj(sc.outProj)
             }
         }
         try hal.prewarm(specs: specs)
@@ -621,7 +646,7 @@ extension QWEngineDriver {
     typealias SpecializedTrunk = (
         executor: any QWTrunkExecutor, geometry: QWModelGeometry, plan: QWEnginePlan,
         weightFormat: QWWeightFormat, declineReason: String?, hal: QWHal,
-        hasVisionWeights: Bool, layerKernels: [any QWLayerKernel], mtpDrafts: Int,
+        hasVisionWeights: Bool, mtpDrafts: Int,
         capacityPlan: QWCapacityPlan, capacityLogMessage: String,
         prefillChunkSize: Int, lsaConfig: QWLSAConfig
     )
@@ -644,7 +669,9 @@ extension QWEngineDriver {
                     prefixCacheWarmByteLimit: warmLimit, prefixCacheSSDByteLimit: prefixCacheSSDByteLimit,
                     maxConcurrentSessions: sessions, prefillScratchEviction: cfg.prefillScratchEviction,
                     prewarmDoors: QWKernelInventory.flash, lsaConfig: lsaConfig,
-                    streamNgrams: resolvedTuning.streamNgrams, ropeYarnFactor: ropeYarnFactor,
+                    streamNgrams: resolvedTuning.streamNgrams,
+                    streamNgramsExplicit: resolvedTuning.streamNgramsExplicit,
+                    ropeYarnFactor: ropeYarnFactor,
                     mtpBackend: mtpBackend?.rawValue, mtpDrafts: mtpDrafts,
                     dflashDraftPackPath: dflashDraftPackPath ?? cfg.dflashDraftPackPath,
                     dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
@@ -657,7 +684,7 @@ extension QWEngineDriver {
                 for: root, quantization: runtime.descriptor.quantization,
                 geometry: runtime.geometry, mtpDrafts: 0, pack: runtime.pack)
             return (runtime, runtime.geometry, runtime.plan, choice.format, choice.declineReason,
-                    runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, mtpDrafts,
+                    runtime.hal, runtime.hasVisionWeights, mtpDrafts,
                     runtime.capacityPlan, runtime.capacityLogMessage, runtime.maxPrefillRows, lsaConfig)
         }
         let runtime = try autoreleasepool {
@@ -676,7 +703,7 @@ extension QWEngineDriver {
             ? runtime.requestedMtpDrafts : max(0, min(15, mtpDrafts))
         let inkLSA = runtime.lsaOperator?.config ?? lsaConfig.resolvingAdaptiveBudget(forMaxContext: runtime.capacity)
         return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
-                runtime.hal, runtime.hasVisionWeights, runtime.layerKernels, inkDrafts,
+                runtime.hal, runtime.hasVisionWeights, inkDrafts,
                 runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, inkLSA)
     }
 }

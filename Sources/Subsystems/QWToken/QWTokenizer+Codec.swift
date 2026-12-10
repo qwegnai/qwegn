@@ -25,6 +25,10 @@ extension QWTokenizer {
     /// ties (strict `<` scan), ALL occurrences of that pair merge in one
     /// left-to-right pass; repeat until no ranked pair remains.
     private func bpeMergeInPlace(_ word: inout [UInt32]) {
+        if word.count > 32 {
+            bpeMergeLongWordInPlace(&word)
+            return
+        }
         var count = word.count
         while count > 1 {
             var bestRank = Int.max
@@ -100,8 +104,7 @@ extension QWTokenizer {
         if addSpecialTokens && !postProcessorPrefixIds.isEmpty {
             ids.append(contentsOf: postProcessorPrefixIds)
         }
-        let cacheEnabled = rawBytes.count >= 128
-        var wordCache = QWWordMergeCache()
+        let cacheEnabled = true
         var wordScratch: [UInt32] = []
         var tokScratch: [Int] = []
         var pieceBytes: [UInt8] = []
@@ -130,9 +133,10 @@ extension QWTokenizer {
             }
             if let hash = cacheKeyHash {
                 let len = keyHi - keyLo
+                let stripe = mergeCacheStripes[Int(hash & 0xF)]
                 keyBytes.withUnsafeBufferPointer { buf in
                     guard let base = buf.baseAddress else { return }
-                    wordCache.insert(base.advanced(by: keyLo), count: len, hash: hash, tokens: tokScratch)
+                    stripe.insert(base.advanced(by: keyLo), count: len, hash: hash, tokens: tokScratch)
                 }
             }
             ids.append(contentsOf: tokScratch)
@@ -163,11 +167,13 @@ extension QWTokenizer {
                         pieceBytes.removeAll(keepingCapacity: true)
                         pieceBytes.append(contentsOf: piece.utf8)
                         let len = pieceBytes.count
-                        if len <= QWWordMergeCache.maxKeyBytes {
+                        if len >= 2 && len <= QWWordMergeCache.maxKeyBytes {
                             let (hit, h) = pieceBytes.withUnsafeBufferPointer { buf -> (Bool, UInt64) in
                                 guard let base = buf.baseAddress else { return (false, 0) }
                                 let hash = QWWordMergeCache.hashBytes(base, count: len)
-                                return (wordCache.lookup(base, count: len, hash: hash, into: &ids), hash)
+                                let stripe = mergeCacheStripes[Int(hash & 0xF)]
+                                let found = stripe.lookup(base, count: len, hash: hash, into: &ids)
+                                return (found, hash)
                             }
                             if hit { continue }
                             missHash = h
@@ -261,7 +267,9 @@ extension QWTokenizer {
                         guard let base = buf.baseAddress else { return (false, 0) }
                         let ptr = base.advanced(by: pLo)
                         let hash = QWWordMergeCache.hashBytes(ptr, count: byteLen)
-                        return (wordCache.lookup(ptr, count: byteLen, hash: hash, into: &ids), hash)
+                        let stripe = mergeCacheStripes[Int(hash & 0xF)]
+                        let found = stripe.lookup(ptr, count: byteLen, hash: hash, into: &ids)
+                        return (found, hash)
                     }
                     if hit { continue }
                     missHash = h
@@ -270,9 +278,10 @@ extension QWTokenizer {
                     if let hash = missHash {
                         tokScratch.removeAll(keepingCapacity: true)
                         tokScratch.append(directTokId)
+                        let stripe = mergeCacheStripes[Int(hash & 0xF)]
                         bytes.withUnsafeBufferPointer { buf in
                             guard let base = buf.baseAddress else { return }
-                            wordCache.insert(base.advanced(by: pLo), count: byteLen, hash: hash, tokens: tokScratch)
+                            stripe.insert(base.advanced(by: pLo), count: byteLen, hash: hash, tokens: tokScratch)
                         }
                     }
                     ids.append(directTokId)
@@ -553,7 +562,7 @@ extension QWTokenizer {
             switch mode {
             case .byteLevel:
                 for sc in piece.unicodeScalars {
-                    if let b = byteUnmap[sc] {
+                    if let b = byteUnmapByte(sc) {
                         bytes.append(b)
                     } else {
                         bytes.append(contentsOf: String(sc).utf8)
@@ -589,7 +598,7 @@ extension QWTokenizer {
             switch mode {
             case .byteLevel:
                 for sc in piece.unicodeScalars {
-                    if let b = byteUnmap[sc] {
+                    if let b = byteUnmapByte(sc) {
                         out.append(b)
                     } else {
                         out.append(contentsOf: String(sc).utf8)   // lossy path (see above)
@@ -650,7 +659,7 @@ public struct QWStreamDecoder {
         switch tok.mode {
         case .byteLevel:
             for sc in piece.unicodeScalars {
-                if let b = tok.byteUnmap[sc] {
+                if let b = tok.byteUnmapByte(sc) {
                     pending.append(b)
                 } else {
                     pending.append(contentsOf: String(sc).utf8)   // lossy path (see decode)

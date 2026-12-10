@@ -57,9 +57,8 @@ extension QWHal {
         setU32(Int(standard.qStride), at: 26)
         var attnScale = standard.attnScale
         fc.setConstantValue(&attnScale, type: .float, index: 27)
-        // MLX's gather kernel reads three function constants (200, 201, 202)
-        // out of the vendored `quantized_nax.h`: each says that one extent is
-        // a whole number of tiles. Only that kernel reads them.
+        // Function constants (200, 201, 202) indicate that tensor extents
+        // are exact multiples of tile dimensions for aligned GEMM/NAX paths.
         var alignM = false, alignN = true, alignK = true
         fc.setConstantValue(&alignM, type: .bool, index: 200)
         fc.setConstantValue(&alignN, type: .bool, index: 201)

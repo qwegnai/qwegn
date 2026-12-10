@@ -534,12 +534,10 @@ extension QWModelDescriptor {
             parsedAct = .silu
         }
 
-        let rawLoop = t.loop_settings ?? env.loop_settings
         let hasLoopConfig = rawText["loop_config"] != nil
-        let parsedLoop: LoopSettings? = rawLoop.flatMap { rl in
-            guard let s = rl.start, let e = rl.end, s >= 0, e > s, e <= t.num_hidden_layers else { return nil }
-            return LoopSettings(start: s, end: e, evalCount: max(1, rl.eval_count ?? rl.counts?.first ?? 1), counts: rl.counts)
-        } ?? (hasLoopConfig ? inkling2LoopSettings(rawText: rawText, numLayers: t.num_hidden_layers) : nil)
+        let parsedLoop = try decodeLoopSettings(
+            text: t, env: env, rawText: rawText, hasLoopConfig: hasLoopConfig, inv: inv
+        )
         let parsedInk2 = (hasLoopConfig || rawText["d_rel"] != nil)
             ? try decodeInkling2Config(text: t, env: env, rawRoot: rawRoot, rawText: rawText, inv: inv)
             : nil

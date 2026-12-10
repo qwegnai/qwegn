@@ -400,12 +400,14 @@ extension QWEngineDriver {
             case .fullAttention, .moe:
                 weight = weights.attn!.o
                 outCols = weights.attn!.o.k
+            case .shortConv, .shortConvMoe:
+                throw QWEngineDriverError.state("batched MTP verification does not support shortConv layers")
             }
             try mtpBatchedMLP.encodeProjection(enc,
                 input: prefixRows(mtpBatchedTrunk.outputInputs, rows: activeRows,
                                   cols: outCols, dt: .f16),
                 weight: weight, output: mtpBatchedMLP.downRows,
-                activeRows: activeRows, preparedSums: isGDN)
+                activeRows: activeRows)
             if (weights.kind == .fullAttention || weights.kind == .moe),
                let oBias = weights.attn?.oBias {
                 enc.memoryBarrier(scope: .buffers)
@@ -523,9 +525,15 @@ extension QWEngineDriver {
                     out: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16))
                 enc.memoryBarrier(scope: .buffers)
             } else {
-                try encodeRMSNormResidualFast(enc, x: mtpBatchedMLP.downRows, gamma: gamma,
-                    out: normalized, residual: window.hidden, rows: activeRows)
-                enc.memoryBarrier(scope: .buffers)
+                try encodePostMLPLayerBoundary(
+                    enc,
+                    virtualLayer: layer,
+                    hasNextLayer: nextP != nil,
+                    branch: prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16),
+                    residual: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16),
+                    nextGamma: gamma,
+                    outNorm: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16),
+                    rows: activeRows, rowParallel: true, insertBarriers: true)
             }
             if dsparkDrafter != nil {
                 encodeDSparkTargetTapIfNeeded(

@@ -17,7 +17,7 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         self.driver = driver
     }
 
-    var hasPrefixCacheTier: Bool { driver.prefixStore != nil }
+    var hasPrefixCacheTier: Bool { driver.prefixStore != nil || driver.cacheDiskManager != nil }
     var arenaBytes: Int { driver.arena.committedBytes }
     var weightReservedBytes: Int { driver.arena.regionSizes.weights }
     var weightUsedBytes: Int { driver.arena.weightsSub.usedBytes }

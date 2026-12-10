@@ -136,4 +136,24 @@ final class QWResidencyPoolTests: XCTestCase {
         )
         XCTAssertTrue(afterRelease.admitted)
     }
+
+    func testANESidecarBytesCountTowardUnifiedWarmCacheClamp() async {
+        let snap = QWDeviceMemorySnapshot(
+            physicalBytes: 64 * giB, reclaimableBytes: 42 * giB, maxWorkingSetBytes: 56 * giB
+        )
+        let pool = QWResidencyPool(memorySnapshotSource: MockMemorySnapshotSource(snapshot: snap), osReserveGiB: 8.0)
+        await pool.commitLease(QWResidencyLease(
+            slot: .primaryLLM, modelName: "primary", packPath: "/p",
+            estimatedBytes: UInt64(32 * giB), computeUnit: "metal"
+        ))
+        // 32 GiB primary + 6 GiB ANE = 38 GiB combined -> 4 GiB post-wire < 6 GiB floor -> warm cache clamps to 0.
+        let aneAdmit = await pool.admit(
+            slot: .decisionSidecar, modelName: "d1-ane", packPath: "/d1.aimodel",
+            estimatedBytes: 6 * giB, computeUnit: "ane",
+            requestedWarmCacheBytes: 4 * giB, requestedSessions: 4
+        )
+        XCTAssertTrue(aneAdmit.admitted)
+        XCTAssertEqual(aneAdmit.committedMetalBytes, UInt64(32 * giB))
+        XCTAssertEqual(aneAdmit.warmCache.admittedWarmBytes, 0)
+    }
 }

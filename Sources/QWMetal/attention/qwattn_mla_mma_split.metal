@@ -11,7 +11,7 @@ using namespace metal;
 #define MLA_SPLIT_TK   16u
 #define MLA_SPLIT_RANK 512u
 #define MLA_SPLIT_KS   (MLA_SPLIT_RANK + 8u)
-#define MLA_SPLIT_KPS  72u
+#define MLA_SPLIT_KPS  68u
 
 static inline uint qw_mla_split_row(uint l) {
     return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u);
@@ -245,11 +245,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
     if (t >= p.T) return;
 
     threadgroup half  ks[MLA_SPLIT_TK * MLA_SPLIT_KS];
-    threadgroup half  kps[MLA_SPLIT_TK * MLA_SPLIT_KPS];
     threadgroup union {
+        half  kps[MLA_SPLIT_TK * MLA_SPLIT_KPS];
         float s[2u * MLA_SPLIT_HG * MLA_SPLIT_TK];
         half  p[MLA_SPLIT_HG * MLA_SPLIT_TK];
-    } spBuf;
+    } kpsSp;
     threadgroup float corrH[MLA_SPLIT_HG];
     threadgroup float mH[MLA_SPLIT_HG];
     threadgroup float lH[MLA_SPLIT_HG];
@@ -337,14 +337,14 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
                         : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
                     rv = *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + ropeOff + c4);
                 }
-                *(threadgroup half4*)(kps + r * MLA_SPLIT_KPS + c4) = rv;
+                *(threadgroup half4*)(kpsSp.kps + r * MLA_SPLIT_KPS + c4) = rv;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint ropeTiles = chunkCols >> 3u;
             for (uint d = kHalf; d < ropeTiles; d += 2u) {
                 simdgroup_half8x8 qf, kf;
                 simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, p.ropeDim);
-                simdgroup_load(kf, kps + sTb * 8u * MLA_SPLIT_KPS + d * 8u, MLA_SPLIT_KPS, ulong2(0, 0), true);
+                simdgroup_load(kf, kpsSp.kps + sTb * 8u * MLA_SPLIT_KPS + d * 8u, MLA_SPLIT_KPS, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -354,7 +354,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
             const uint hr = sHb * 8u + rl;
             for (uint i = 0u; i < 2u; ++i) {
                 const uint col = sTb * 8u + cl + i;
-                spBuf.s[(kHalf * MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + col] = e[i];
+                kpsSp.s[(kHalf * MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + col] = e[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -364,9 +364,9 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
         if (tid < 128u) {
             hr = tid >> 3u; c0 = (tid & 7u) * 2u;
             const float a = (s0 + c0 < sEnd)
-                ? (spBuf.s[hr * MLA_SPLIT_TK + c0] + spBuf.s[(MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + c0]) * scale2 : -1e30f;
+                ? (kpsSp.s[hr * MLA_SPLIT_TK + c0] + kpsSp.s[(MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + c0]) * scale2 : -1e30f;
             const float b = (s0 + c0 + 1u < sEnd)
-                ? (spBuf.s[hr * MLA_SPLIT_TK + c0 + 1u] + spBuf.s[(MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + c0 + 1u]) * scale2 : -1e30f;
+                ? (kpsSp.s[hr * MLA_SPLIT_TK + c0 + 1u] + kpsSp.s[(MLA_SPLIT_HG + hr) * MLA_SPLIT_TK + c0 + 1u]) * scale2 : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
             mx = max(mx, simd_shuffle_xor(mx, 2u));
@@ -391,18 +391,18 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 128u) {
-            spBuf.p[hr * MLA_SPLIT_TK + c0] = paH;
-            spBuf.p[hr * MLA_SPLIT_TK + c0 + 1u] = pbH;
+            kpsSp.p[hr * MLA_SPLIT_TK + c0] = paH;
+            kpsSp.p[hr * MLA_SPLIT_TK + c0 + 1u] = pbH;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         {
             const float c0 = corrH[rl], c1 = corrH[8u + rl];
             simdgroup_half8x8 pf00, pf01, pf10, pf11;
-            simdgroup_load(pf00, spBuf.p, MLA_SPLIT_TK);
-            simdgroup_load(pf01, spBuf.p + 8u, MLA_SPLIT_TK);
-            simdgroup_load(pf10, spBuf.p + 8u * MLA_SPLIT_TK, MLA_SPLIT_TK);
-            simdgroup_load(pf11, spBuf.p + 8u * MLA_SPLIT_TK + 8u, MLA_SPLIT_TK);
+            simdgroup_load(pf00, kpsSp.p, MLA_SPLIT_TK);
+            simdgroup_load(pf01, kpsSp.p + 8u, MLA_SPLIT_TK);
+            simdgroup_load(pf10, kpsSp.p + 8u * MLA_SPLIT_TK, MLA_SPLIT_TK);
+            simdgroup_load(pf11, kpsSp.p + 8u * MLA_SPLIT_TK + 8u, MLA_SPLIT_TK);
             qw_mla_split_pv_row8(oacc0, pf00, pf01, ks, MLA_SPLIT_KS, sg, c0);
             qw_mla_split_pv_row8(oacc1, pf10, pf11, ks, MLA_SPLIT_KS, sg, c1);
         }

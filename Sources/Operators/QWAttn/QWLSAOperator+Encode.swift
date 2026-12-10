@@ -35,7 +35,7 @@ extension QWLSAOperator {
         var kvHeadsU = UInt32(geometry.kvHeads)
         var headDimU = UInt32(geometry.headDim)
         var qProjOutU = UInt32(geometry.qProjOut)
-        var qStrideU = UInt32(geometry.descriptor.attnOutputGate ? 2 : 1)
+        var qStrideU = UInt32(geometry.hasPackedAttnOutputGate ? 2 : 1)
         var sliceStartU = UInt32(sliceStart)
         var sliceDimU = UInt32(sliceDim)
         var idxDimU = UInt32(indexDim)

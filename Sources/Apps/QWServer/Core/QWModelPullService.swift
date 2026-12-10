@@ -166,7 +166,6 @@ public actor QWModelPullService {
 
     private static let orgName = "qwegnai"
     private static let cacheTTLSeconds: TimeInterval = 900
-    private static let defaultDiskReserveBytes: Int64 = 2 * 1_073_741_824
     private static let allowedSuffixes = [".huggingface.co", ".hf.co"]
     private static let allowedExactHosts: Set<String> = ["huggingface.co", "hf.co"]
     private static let pullQueue = DispatchQueue(label: "qwg.model.pull.worker", qos: .utility, attributes: .concurrent)

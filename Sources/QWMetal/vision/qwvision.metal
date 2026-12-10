@@ -86,6 +86,62 @@ kernel void qwg_vis_pos_embed_f16(
     s[(size_t)p * dim + col] = half(acc);
 }
 
+// Shared 2D vision RoPE on Q and K slices of [qHeads*headDim, kvHeads*headDim, kvHeads*headDim] qkv rows.
+static inline void vis_rope_qkv_body(
+    device half*        qkv,
+    device const int*   posIds,
+    device const float* invFreq,
+    uint                nPatch,
+    uint                heads,
+    uint                kvHeads,
+    uint                headDim,
+    uint                invFreqCount,
+    uint                rowOffset,
+    uint                mode,
+    uint                tg,
+    uint                tid,
+    uint                tptg
+) {
+    const uint p = tg;
+    const uint halfDim = headDim >> 1u;
+    if (p >= nPatch || halfDim == 0u || kvHeads == 0u) return;
+    const float hPos = float(posIds[(size_t)p * 2u]);
+    const float wPos = float(posIds[(size_t)p * 2u + 1u]);
+    const uint qDim = heads * headDim;
+    const uint qkvStride = (heads + 2u * kvHeads) * headDim;
+    const size_t rowBase = (size_t)(p + rowOffset) * qkvStride;
+
+    for (uint i = tid; i < halfDim; i += tptg) {
+        float c = 1.0f;
+        float s = 0.0f;
+        if (i < invFreqCount) {
+            const float angle = hPos * invFreq[i];
+            c = metal::cos(angle);
+            s = metal::sin(angle);
+        } else if (i < 2u * invFreqCount) {
+            const float angle = wPos * invFreq[i - invFreqCount];
+            c = metal::cos(angle);
+            s = metal::sin(angle);
+        }
+        const uint e0 = (mode == 1u) ? (2u * i) : i;
+        const uint e1 = (mode == 1u) ? (2u * i + 1u) : (i + halfDim);
+        for (uint h = 0u; h < heads; ++h) {
+            const size_t qBase = rowBase + (size_t)h * headDim;
+            const float q0 = float(qkv[qBase + e0]);
+            const float q1 = float(qkv[qBase + e1]);
+            qkv[qBase + e0] = half(q0 * c - q1 * s);
+            qkv[qBase + e1] = half(q1 * c + q0 * s);
+        }
+        for (uint kh = 0u; kh < kvHeads; ++kh) {
+            const size_t kBase = rowBase + qDim + (size_t)kh * headDim;
+            const float k0 = float(qkv[kBase + e0]);
+            const float k1 = float(qkv[kBase + e1]);
+            qkv[kBase + e0] = half(k0 * c - k1 * s);
+            qkv[kBase + e1] = half(k1 * c + k0 * s);
+        }
+    }
+}
+
 // 2D vision RoPE on Q and K slices of interleaved [nPatch, 3 * dim] qkv buffer.
 kernel void qwg_vis_rope_qkv_f16(
     device half*        qkv          [[buffer(0)]],
@@ -99,39 +155,28 @@ kernel void qwg_vis_rope_qkv_f16(
     uint tg  [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint tptg [[threads_per_threadgroup]]) {
-    const uint p = tg;
-    const uint halfDim = headDim >> 1u;
-    if (p >= nPatch || halfDim == 0u) return;
-    const float hPos = float(posIds[(size_t)p * 2u]);
-    const float wPos = float(posIds[(size_t)p * 2u + 1u]);
-    const size_t rowBase = (size_t)p * (3u * dim);
+    (void)dim;
+    vis_rope_qkv_body(qkv, posIds, invFreq, nPatch, heads, heads, headDim,
+                      invFreqCount, 0u, 0u, tg, tid, tptg);
+}
 
-    for (uint i = tid; i < halfDim; i += tptg) {
-        float c = 0.0f;
-        float s = 0.0f;
-        if (i < invFreqCount) {
-            const float angle = hPos * invFreq[i];
-            c = metal::cos(angle);
-            s = metal::sin(angle);
-        } else if (i < 2u * invFreqCount) {
-            const float angle = wPos * invFreq[i - invFreqCount];
-            c = metal::cos(angle);
-            s = metal::sin(angle);
-        }
-        for (uint h = 0u; h < heads; ++h) {
-            const size_t qOff = rowBase + (size_t)h * headDim + i;
-            const size_t kOff = qOff + dim;
-            const float q0 = float(qkv[qOff]);
-            const float q1 = float(qkv[qOff + halfDim]);
-            qkv[qOff] = half(q0 * c - q1 * s);
-            qkv[qOff + halfDim] = half(q1 * c + q0 * s);
-
-            const float k0 = float(qkv[kOff]);
-            const float k1 = float(qkv[kOff + halfDim]);
-            qkv[kOff] = half(k0 * c - k1 * s);
-            qkv[kOff + halfDim] = half(k1 * c + k0 * s);
-        }
-    }
+// Generalized 2D vision RoPE (supports GQA kvHeads, leading CLS rowOffset, and half-split vs interleaved).
+kernel void qwg_vis_rope_qkv_ex_f16(
+    device half*        qkv          [[buffer(0)]],
+    device const int*   posIds       [[buffer(1)]],
+    device const float* invFreq      [[buffer(2)]],
+    constant uint&      nPatch       [[buffer(3)]],
+    constant uint&      heads        [[buffer(4)]],
+    constant uint&      kvHeads      [[buffer(5)]],
+    constant uint&      headDim      [[buffer(6)]],
+    constant uint&      invFreqCount [[buffer(7)]],
+    constant uint&      rowOffset    [[buffer(8)]],
+    constant uint&      mode         [[buffer(9)]],
+    uint tg  [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]]) {
+    vis_rope_qkv_body(qkv, posIds, invFreq, nPatch, heads, kvHeads, headDim,
+                      invFreqCount, rowOffset, mode, tg, tid, tptg);
 }
 
 // GELU tanh approximation (Law 4b: ViT MLP activation).
@@ -171,6 +216,14 @@ kernel void qwg_vis_gelu_erf_f16(
 }
 
 // Stage 32x64 tile of src [stride] from global (rowStart, colStart) into dst [32, 64] with zero-pad.
+#define kVisFlashLD 68u
+#define kVisWorkLD 34u
+
+union QWVisStageMem {
+    half  kv[32u * kVisFlashLD];
+    float work[32u * kVisWorkLD];
+};
+
 static inline void vis_stage_tile_32x64(
     device const half* src,
     uint rowStart, uint rowEnd,
@@ -183,7 +236,7 @@ static inline void vis_stage_tile_32x64(
         const uint c = idx & 63u;
         const uint gr = rowStart + r;
         const uint gc = colStart + c;
-        dst[idx] = (gr < rowEnd && gc < colEnd) ? src[(size_t)gr * stride + gc] : half(0.0h);
+        dst[r * kVisFlashLD + c] = (gr < rowEnd && gc < colEnd) ? src[(size_t)gr * stride + gc] : half(0.0h);
     }
 }
 
@@ -203,14 +256,14 @@ static inline __attribute__((always_inline)) void vis_qk_tile64(
     #pragma unroll
     for (uint kd = 0u; kd < 8u; ++kd) {
         simdgroup_half8x8 qf, kf;
-        simdgroup_load(qf, q_tg + (sgi * 8u) * 64u + kd * 8u, 64, ulong2(0, 0), false);
-        simdgroup_load(kf, k_tg + 0u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_load(qf, q_tg + (sgi * 8u) * kVisFlashLD + kd * 8u, kVisFlashLD, ulong2(0, 0), false);
+        simdgroup_load(kf, k_tg + 0u * 8u * kVisFlashLD + kd * 8u, kVisFlashLD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(s0, qf, kf, s0);
-        simdgroup_load(kf, k_tg + 1u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_load(kf, k_tg + 1u * 8u * kVisFlashLD + kd * 8u, kVisFlashLD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(s1, qf, kf, s1);
-        simdgroup_load(kf, k_tg + 2u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_load(kf, k_tg + 2u * 8u * kVisFlashLD + kd * 8u, kVisFlashLD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(s2, qf, kf, s2);
-        simdgroup_load(kf, k_tg + 3u * 8u * 64u + kd * 8u, 64, ulong2(0, 0), true);
+        simdgroup_load(kf, k_tg + 3u * 8u * kVisFlashLD + kd * 8u, kVisFlashLD, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(s3, qf, kf, s3);
     }
 }
@@ -226,13 +279,13 @@ static inline __attribute__((always_inline)) void vis_pv_half64(
         oe[0] *= corr; oe[1] *= corr;
         oacc[nd].thread_elements() = oe;
         simdgroup_half8x8 vf;
-        simdgroup_load(vf, v_tg + 0u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_load(vf, v_tg + 0u * 8u * kVisFlashLD + nd * 8u, kVisFlashLD, ulong2(0, 0), false);
         simdgroup_multiply_accumulate(oacc[nd], pt0, vf, oacc[nd]);
-        simdgroup_load(vf, v_tg + 1u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_load(vf, v_tg + 1u * 8u * kVisFlashLD + nd * 8u, kVisFlashLD, ulong2(0, 0), false);
         simdgroup_multiply_accumulate(oacc[nd], pt1, vf, oacc[nd]);
-        simdgroup_load(vf, v_tg + 2u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_load(vf, v_tg + 2u * 8u * kVisFlashLD + nd * 8u, kVisFlashLD, ulong2(0, 0), false);
         simdgroup_multiply_accumulate(oacc[nd], pt2, vf, oacc[nd]);
-        simdgroup_load(vf, v_tg + 3u * 8u * 64u + nd * 8u, 64, ulong2(0, 0), false);
+        simdgroup_load(vf, v_tg + 3u * 8u * kVisFlashLD + nd * 8u, kVisFlashLD, ulong2(0, 0), false);
         simdgroup_multiply_accumulate(oacc[nd], pt3, vf, oacc[nd]);
     }
 }
@@ -259,21 +312,23 @@ static inline __attribute__((always_inline)) void vis_store_half64(
     }
 }
 
-// O(N) tiled online-softmax FlashAttention over cu_seqlens segments in FP16 with FP32 accumulators.
-kernel void qwg_vis_flash_attn_f16(
-    device const half* qkv       [[buffer(0)]],
-    device half*       out       [[buffer(1)]],
-    device const int*  cuSeqlens [[buffer(2)]],
-    constant uint&     numSegs   [[buffer(3)]],
-    constant uint&     heads     [[buffer(4)]],
-    constant uint&     headDim   [[buffer(5)]],
-    constant uint&     dim       [[buffer(6)]],
-    constant float&    scale     [[buffer(7)]],
-    uint3 tg   [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sgi  [[simdgroup_index_in_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]]) {
-    if (tg.z >= numSegs || tg.y >= heads || headDim == 0u) return;
+static inline void vis_flash_attn_body(
+    device const half* qkv,
+    device half*       out,
+    device const int*  cuSeqlens,
+    uint               numSegs,
+    uint               heads,
+    uint               kvHeads,
+    uint               headDim,
+    uint               dim,
+    float              scale,
+    threadgroup half*  q_tg,
+    threadgroup union QWVisStageMem& stage,
+    threadgroup half*  p_tg,
+    threadgroup float* row_tg,
+    uint3 tg, uint tid, uint sgi, uint lane
+) {
+    if (tg.z >= numSegs || tg.y >= heads || kvHeads == 0u || headDim == 0u) return;
     const int loRaw = cuSeqlens[tg.z];
     const int hiRaw = cuSeqlens[tg.z + 1u];
     if (loRaw < 0 || hiRaw <= loRaw) return;
@@ -281,22 +336,16 @@ kernel void qwg_vis_flash_attn_f16(
     const uint q0 = lo + tg.x * 32u;
     if (q0 >= hi) return;
 
-    const uint qkvStride = 3u * dim;
-    const uint hOff = tg.y * headDim;
-    device const half* qBase = qkv + hOff;
-    device const half* kBase = qkv + dim + hOff;
-    device const half* vBase = qkv + 2u * dim + hOff;
-    device half* oBase = out + hOff;
+    const uint qkvStride = (heads + 2u * kvHeads) * headDim;
+    const uint kvDim = kvHeads * headDim;
+    const uint kvHead = min(kvHeads - 1u, (tg.y * kvHeads) / heads);
+    device const half* qBase = qkv + tg.y * headDim;
+    device const half* kBase = qkv + dim + kvHead * headDim;
+    device const half* vBase = qkv + dim + kvDim + kvHead * headDim;
+    device half* oBase = out + tg.y * headDim;
 
-    threadgroup half  q_tg[32u * 64u];
-    threadgroup union {
-        half  kv[32u * 64u];
-        float work[32u * 36u];
-    } stage;
     threadgroup half*  kv_tg = stage.kv;
     threadgroup float* work_tg = stage.work;
-    threadgroup half  p_tg[32u * 32u];
-    threadgroup float row_tg[32u];
 
     const uint rowInSg = lane >> 2u;
     const uint colGroup = lane & 3u;
@@ -333,10 +382,10 @@ kernel void qwg_vis_flash_attn_f16(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
-            simdgroup_store(s0, work_tg + (sgi * 8u) * 36u + 0u, 36, ulong2(0, 0), false);
-            simdgroup_store(s1, work_tg + (sgi * 8u) * 36u + 8u, 36, ulong2(0, 0), false);
-            simdgroup_store(s2, work_tg + (sgi * 8u) * 36u + 16u, 36, ulong2(0, 0), false);
-            simdgroup_store(s3, work_tg + (sgi * 8u) * 36u + 24u, 36, ulong2(0, 0), false);
+            simdgroup_store(s0, work_tg + (sgi * 8u) * kVisWorkLD + 0u, kVisWorkLD, ulong2(0, 0), false);
+            simdgroup_store(s1, work_tg + (sgi * 8u) * kVisWorkLD + 8u, kVisWorkLD, ulong2(0, 0), false);
+            simdgroup_store(s2, work_tg + (sgi * 8u) * kVisWorkLD + 16u, kVisWorkLD, ulong2(0, 0), false);
+            simdgroup_store(s3, work_tg + (sgi * 8u) * kVisWorkLD + 24u, kVisWorkLD, ulong2(0, 0), false);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             float localMax = -1e30f;
@@ -345,12 +394,12 @@ kernel void qwg_vis_flash_attn_f16(
             for (uint j = 0u; j < 8u; ++j) {
                 const uint col = colGroup * 8u + j;
                 if (k0 + col < hi) {
-                    const float v = work_tg[sgRow * 36u + col] * scale;
+                    const float v = work_tg[sgRow * kVisWorkLD + col] * scale;
                     if (!qw_is_finite_bits(v)) {
                         localBad = true;
-                        work_tg[sgRow * 36u + col] = -1e30f;
+                        work_tg[sgRow * kVisWorkLD + col] = -1e30f;
                     } else {
-                        work_tg[sgRow * 36u + col] = v;
+                        work_tg[sgRow * kVisWorkLD + col] = v;
                         localMax = max(localMax, v);
                     }
                 }
@@ -384,7 +433,7 @@ kernel void qwg_vis_flash_attn_f16(
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 const uint col = colGroup * 8u + j;
-                float pVal = (k0 + col < hi && !rowBad) ? metal::exp(work_tg[sgRow * 36u + col] - rowMax) : 0.0f;
+                float pVal = (k0 + col < hi && !rowBad) ? metal::exp(work_tg[sgRow * kVisWorkLD + col] - rowMax) : 0.0f;
                 if (!qw_is_finite_bits(pVal)) {
                     pVal = 0.0f;
                     rowBad = true;
@@ -434,6 +483,50 @@ kernel void qwg_vis_flash_attn_f16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+
+// O(N) tiled online-softmax FlashAttention over cu_seqlens segments in FP16 with FP32 accumulators.
+kernel void qwg_vis_flash_attn_f16(
+    device const half* qkv       [[buffer(0)]],
+    device half*       out       [[buffer(1)]],
+    device const int*  cuSeqlens [[buffer(2)]],
+    constant uint&     numSegs   [[buffer(3)]],
+    constant uint&     heads     [[buffer(4)]],
+    constant uint&     headDim   [[buffer(5)]],
+    constant uint&     dim       [[buffer(6)]],
+    constant float&    scale     [[buffer(7)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgi  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup half  q_tg[32u * kVisFlashLD];
+    threadgroup union QWVisStageMem stage;
+    threadgroup half  p_tg[32u * 32u];
+    threadgroup float row_tg[32u];
+    vis_flash_attn_body(qkv, out, cuSeqlens, numSegs, heads, heads, headDim, dim, scale,
+                        q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+}
+
+// GQA bidirectional tiled FlashAttention over cu_seqlens segments in FP16 with FP32 accumulators.
+kernel void qwg_vis_flash_attn_gqa_f16(
+    device const half* qkv       [[buffer(0)]],
+    device half*       out       [[buffer(1)]],
+    device const int*  cuSeqlens [[buffer(2)]],
+    constant uint&     numSegs   [[buffer(3)]],
+    constant uint&     heads     [[buffer(4)]],
+    constant uint&     kvHeads   [[buffer(5)]],
+    constant uint&     headDim   [[buffer(6)]],
+    constant float&    scale     [[buffer(7)]],
+    uint3 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgi  [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup half  q_tg[32u * kVisFlashLD];
+    threadgroup union QWVisStageMem stage;
+    threadgroup half  p_tg[32u * 32u];
+    threadgroup float row_tg[32u];
+    vis_flash_attn_body(qkv, out, cuSeqlens, numSegs, heads, kvHeads, headDim, heads * headDim, scale,
+                        q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
 }
 
 // Tiled FP16 GEMM (FP32 accumulate): Y = X * W^T (+ bias) (+ residual), arbitrary M/N/K.

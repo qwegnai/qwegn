@@ -94,12 +94,17 @@ extension QWDFlashDrafter {
             output.bind(enc, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: (n + 3) / 4, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-        } else if !useNaxSmall, let pso = psoDownBatched[rows] {
+        } else if !useNaxSmall, (2...8).contains(rows),
+                  let resolved = ({ () -> (any MTLComputePipelineState)? in
+                      let isAQ4 = !weight.isIncumbentContainer
+                      let rowPaired = Self.usesRowPairs(weight, activeRows: rows)
+                      if isAQ4 {
+                          return rowPaired ? psoDownRowPairedAQ4[rows] : psoDownBatchedAQ4[rows]
+                      }
+                      return rowPaired ? psoDownRowPaired[rows] : psoDownBatched[rows]
+                  })() {
             let isAQ4 = !weight.isIncumbentContainer
             let rowPaired = Self.usesRowPairs(weight, activeRows: rows)
-            let resolved = isAQ4
-                ? (rowPaired ? (psoDownRowPairedAQ4[rows] ?? pso) : (psoDownBatchedAQ4[rows] ?? pso))
-                : ((rowPaired ? psoDownRowPaired[rows] : nil) ?? pso)
             enc.setComputePipelineState(resolved)
             weight.blocks.bind(enc, index: 0)
             input.bind(enc, index: 1)
@@ -579,8 +584,10 @@ extension QWDFlashDrafter {
                 enc.setBytes(&isCausalU, length: 4, index: 7)
                 enc.setBytes(&qHeadsU, length: 4, index: 8)
                 enc.setBytes(&kvHeadsU, length: 4, index: 9)
-                enc.dispatchThreadgroups(MTLSize(width: config.numAttentionHeads, height: M, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                let gqaRatio = max(1, config.numAttentionHeads / max(1, config.numKeyValueHeads))
+                let qGroups = max(1, (gqaRatio * M + 3) / 4)
+                enc.dispatchThreadgroups(MTLSize(width: config.numKeyValueHeads, height: qGroups, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                 if config.isDSpine || !hasConv {
                     try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M)

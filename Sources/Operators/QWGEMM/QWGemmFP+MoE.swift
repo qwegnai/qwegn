@@ -412,7 +412,7 @@ extension QWGemmFP {
         )
     }
 
-    private static func dispatchCompactGrid(
+    static func dispatchCompactGrid(
         _ enc: any MTLComputeCommandEncoder,
         pipeline pso: any MTLComputePipelineState,
         name: String,
@@ -493,8 +493,44 @@ extension QWGemm {
                 gateCap: gateCap, upCap: upCap, swigluClamp: swigluClamp, sortedOrder: sortedOrder,
                 useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
                 directT1: directT1)
+        case (.mxfp4(let g), nil):
+            try QWGemmFP.encodeMoECompactMXFP4GateUpSwiGLU(
+                enc, hal: hal, x: x, gate: g, up: nil, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
+                intermediate: intermediate, topK: topK, inDtype: inDtype, outDtype: outDtype,
+                gateCap: gateCap, upCap: upCap, swigluClamp: swigluClamp, sortedOrder: sortedOrder,
+                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
+                directT1: directT1)
+        case (.mxfp4(let g), .mxfp4(let u)):
+            try QWGemmFP.encodeMoECompactMXFP4GateUpSwiGLU(
+                enc, hal: hal, x: x, gate: g, up: u, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
+                intermediate: intermediate, topK: topK, inDtype: inDtype, outDtype: outDtype,
+                gateCap: gateCap, upCap: upCap, swigluClamp: swigluClamp, sortedOrder: sortedOrder,
+                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
+                directT1: directT1)
+        case (.bf16(let g), nil):
+            try QWGemmFP.encodeMoECompactBF16GateUpSwiGLU(
+                enc, hal: hal, x: x, gate: g, up: nil, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
+                intermediate: intermediate, topK: topK, inDtype: inDtype, outDtype: outDtype,
+                gateCap: gateCap, upCap: upCap, swigluClamp: swigluClamp, sortedOrder: sortedOrder,
+                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
+                directT1: directT1)
+        case (.bf16(let g), .bf16(let u)):
+            try QWGemmFP.encodeMoECompactBF16GateUpSwiGLU(
+                enc, hal: hal, x: x, gate: g, up: u, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actOut: actOut,
+                intermediate: intermediate, topK: topK, inDtype: inDtype, outDtype: outDtype,
+                gateCap: gateCap, upCap: upCap, swigluClamp: swigluClamp, sortedOrder: sortedOrder,
+                useIndirectDispatch: useIndirectDispatch, maxActiveExperts: maxActiveExperts,
+                directT1: directT1)
         default:
-            throw QWGemmError.badWeights("compact FP gate_up requires matching NVFP4 or MXFP8 banks")
+            throw QWGemmError.badWeights("compact FP gate_up requires matching NVFP4, MXFP8, MXFP4, or BF16 banks")
         }
     }
 
@@ -526,8 +562,24 @@ extension QWGemm {
                 topK: topK, inDtype: inDtype, outDtype: outDtype,
                 sortedOrder: sortedOrder, useIndirectDispatch: useIndirectDispatch,
                 maxActiveExperts: maxActiveExperts, directT1: directT1)
-        case .weightView, .mxfp4, .bf16:
-            throw QWGemmError.badWeights("compact FP down requires NVFP4 or MXFP8 bank")
+        case .mxfp4(let d):
+            try QWGemmFP.encodeMoECompactMXFP4Down(
+                enc, hal: hal, actIn: actIn, down: d, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedPairIdx: sortedPairIdx, slotOut: slotOut,
+                topK: topK, inDtype: inDtype, outDtype: outDtype,
+                sortedOrder: sortedOrder, useIndirectDispatch: useIndirectDispatch,
+                maxActiveExperts: maxActiveExperts, directT1: directT1)
+        case .bf16(let d):
+            try QWGemmFP.encodeMoECompactBF16Down(
+                enc, hal: hal, actIn: actIn, down: d, expertOff: expertOff,
+                activeExperts: activeExperts, activeArgs: activeArgs,
+                sortedPairIdx: sortedPairIdx, slotOut: slotOut,
+                topK: topK, inDtype: inDtype, outDtype: outDtype,
+                sortedOrder: sortedOrder, useIndirectDispatch: useIndirectDispatch,
+                maxActiveExperts: maxActiveExperts, directT1: directT1)
+        case .weightView:
+            throw QWGemmError.badWeights("compact FP down requires NVFP4, MXFP8, MXFP4, or BF16 bank")
         }
     }
 }

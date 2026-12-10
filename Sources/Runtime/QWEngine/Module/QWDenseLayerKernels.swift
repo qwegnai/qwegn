@@ -205,6 +205,9 @@ class DenseLayerKernel: @unchecked Sendable {
             let nextGated = nextP.flatMap { driver.layersW[$0].gatedNorms?.input } ?? driver.finalGatedNorm
             try encodeDecodeSandwichGated(context, gatedNorms: gn, nextGatedNorm: nextGated)
             enc = driver.activeEnc ?? context.enc
+        } else if geometry.useSandwichNorm, let postAttn = lw.postSelfAttnNorm, let postFFN = lw.postFFNNorm {
+            try encodeDecodeSandwichPlain(context, postSelfAttn: postAttn, postFFN: postFFN, nextGamma: nextGamma)
+            enc = driver.activeEnc ?? context.enc
         } else {
             // ln1 for layer 0 ONLY: the plain norm. For l ≥ 1 the stream
             // already arrives normalized — rung 2 of layer l−1 emitted
@@ -242,9 +245,12 @@ class DenseLayerKernel: @unchecked Sendable {
             }
             enc = driver.activeEnc ?? context.enc
             // Rung 2: x := half(x + mlp) IN PLACE; the emitted norm uses the
-            // NEXT layer's ln1 gamma (final norm at l = 63) — the oracle's
-            // `x = x + mlp(...)` followed by the next layer's
-            try driver.encodeRMSNormResidualFast(enc, x: sc.dn16, gamma: nextGamma, out: sc.ln1, residual: sc.x)
+            // NEXT layer's ln1 gamma (final norm at last virtual layer).
+            try driver.encodePostMLPLayerBoundary(
+                enc, virtualLayer: l, hasNextLayer: nextP != nil,
+                branch: sc.dn16, residual: sc.x,
+                nextGamma: nextGamma, outNorm: sc.ln1,
+                rows: 1, rowParallel: true, insertBarriers: false)
             if let ts = context.traceStep {
                 try driver.traceActivationStage(sc.x, step: ts, phase: "decode", pos: context.position,
                                                 layer: l, physicalLayer: p, stage: "post_layer", cols: geometry.hidden)
@@ -358,6 +364,9 @@ class DenseLayerKernel: @unchecked Sendable {
                 ? nil : (nextP.flatMap { driver.layersW[$0].gatedNorms?.input } ?? driver.finalGatedNorm)
             try encodePrefillSandwichGated(context, gatedNorms: gn, nextGatedNorm: nextGated)
             enc = driver.activeEnc ?? context.enc
+        } else if geometry.useSandwichNorm, let postAttn = lw.postSelfAttnNorm, let postFFN = lw.postFFNNorm {
+            try encodePrefillSandwichPlain(context, postSelfAttn: postAttn, postFFN: postFFN, nextGamma: nextGamma)
+            enc = driver.activeEnc ?? context.enc
         } else {
             if l == 0 || isolated {
                 if useF32 {
@@ -422,26 +431,49 @@ class DenseLayerKernel: @unchecked Sendable {
             enc = driver.activeEnc ?? context.enc
             if isolated {
                 if useF32 {
+                    let x32 = driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32)
                     try QWNorm.encodeAddResidualF32(
                         enc, hal: driver.hal,
-                        residual: driver.prefixRows(psc.x32!, rows: T, cols: H, dt: .f32),
+                        residual: x32,
                         branch: driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32),
                         count: T * H)
+                    if nextP != nil,
+                       let loop = geometry.loopSettings,
+                       loop.isInterLoopFinalNormBoundary(afterVirtualLayer: l) {
+                        let x16 = driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
+                        try QWGemm.encodeCast(enc, hal: driver.hal, x32: x32, y16: x16, count: T * H)
+                        try QWNorm.encodeArbitraryRMSNorm(
+                            enc, hal: driver.hal,
+                            x: x16, gamma: driver.finalNorm, out: x16,
+                            rows: T, hidden: H, eps: geometry.rmsEps, hasUnitOffset: true)
+                        try QWGemm.encodeCastF16ToF32(enc, hal: driver.hal, x16: x16, y32: x32, count: T * H)
+                    }
                 } else {
+                    let activeX16 = driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16)
                     try QWNorm.encodeAddResidualF16(
                         enc, hal: driver.hal,
-                        residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                        residual: activeX16,
                         branch: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
                         count: T * H)
+                    if nextP != nil,
+                       let loop = geometry.loopSettings,
+                       loop.isInterLoopFinalNormBoundary(afterVirtualLayer: l) {
+                        try QWNorm.encodeArbitraryRMSNorm(
+                            enc, hal: driver.hal,
+                            x: activeX16, gamma: driver.finalNorm, out: activeX16,
+                            rows: T, hidden: H, eps: geometry.rmsEps, hasUnitOffset: true)
+                    }
                 }
             } else {
-                try driver.encodeRMSNormResidualFast(
+                try driver.encodePostMLPLayerBoundary(
                     enc,
-                    x: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
-                    gamma: nextGamma,
-                    out: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                    virtualLayer: l,
+                    hasNextLayer: nextP != nil,
+                    branch: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
                     residual: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
-                    rows: T, rowParallel: false)
+                    nextGamma: nextGamma,
+                    outNorm: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
+                    rows: T, rowParallel: false, insertBarriers: false)
             }
             if let ts = context.traceStep {
                 try driver.traceActivationStage(psc.x, step: ts, phase: "prefill", pos: context.position + T - 1,
@@ -496,6 +528,14 @@ class DenseLayerKernel: @unchecked Sendable {
             return
         }
         let nextGamma = nextP.map { driver.layersW[$0].ln1 } ?? driver.finalNorm
+        if geometry.useSandwichNorm, lw.mhc == nil,
+           let postAttn = lw.postSelfAttnNorm, let postFFN = lw.postFFNNorm {
+            try encodeBatchDecodeSandwichPlain(
+                curEnc, driver: driver, sessions: sessions,
+                layer: l, physicalLayer: p, weights: lw,
+                postSelfAttn: postAttn, postFFN: postFFN, nextGamma: nextGamma)
+            return
+        }
 
         let activeX = driver.prefixRows(psc.x, rows: B, cols: H, dt: .f16)
         let activeLn1 = driver.prefixRows(psc.ln1, rows: B, cols: H, dt: .f16)
@@ -524,6 +564,9 @@ class DenseLayerKernel: @unchecked Sendable {
         }
         if lw.kind == .gdn || lw.kind == .gdnMoe {
             try GDNLayerKernel.encodeAttentionBatch(
+                driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
+        } else if lw.kind == .shortConv || lw.kind == .shortConvMoe {
+            try ShortConvLayerKernel.encodeAttentionBatch(
                 driver: driver, enc: curEnc, sessions: sessions, layer: l, weights: lw)
         } else {
             try FullAttentionLayerKernel.encodeAttentionBatch(
@@ -602,14 +645,15 @@ class DenseLayerKernel: @unchecked Sendable {
                 curEnc.memoryBarrier(scope: .buffers)
             }
         } else {
-            try driver.encodeRMSNormResidualFast(
+            try driver.encodePostMLPLayerBoundary(
                 curEnc,
-                x: driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16),
-                gamma: nextGamma,
-                out: activeLn1,
+                virtualLayer: l,
+                hasNextLayer: nextP != nil,
+                branch: driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16),
                 residual: activeX,
-                rows: B)
-            curEnc.memoryBarrier(scope: .buffers)
+                nextGamma: nextGamma,
+                outNorm: activeLn1,
+                rows: B, rowParallel: true, insertBarriers: true)
         }
     }
 }

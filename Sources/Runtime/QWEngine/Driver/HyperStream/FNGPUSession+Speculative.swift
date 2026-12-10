@@ -35,6 +35,14 @@ extension FNGPUSessionData {
 }
 
 extension QWHyperStreamRuntime {
+    static func shouldSkipGreedyLogits(
+        isGreedy: Bool, hasConstraint: Bool, trackRepetition: Bool, collectLogprobs: Bool,
+        relaxedMargin: Float, debugTopK: Bool, traceActivations: Bool
+    ) -> Bool {
+        isGreedy && !hasConstraint && !trackRepetition && !collectLogprobs
+            && relaxedMargin == 0 && !debugTopK && !traceActivations
+    }
+
     static func makeMTPSelectionParams(
         config: QWSamplerConfig, vocab: Int, repetitionPenalty: Float, seed: UInt64, philoxOffsetBase: UInt64
     ) -> QWStochasticSelectionParams {
@@ -89,10 +97,15 @@ extension QWHyperStreamRuntime {
                     seed: stream.seed, philoxOffsetBase: lcWin.start),
                 repetitionHistoryByRow: repByRow)
         }
-        let skipGreedyLogits = isGreedy && isUnconstrained && !trackRep && !session.collectLogprobs
-            && session.relaxedMargin == 0
-            && ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] == nil
-            && ProcessInfo.processInfo.environment["QW_TRACE_ACTIVATIONS"] == nil
+        let skipGreedyLogits = Self.shouldSkipGreedyLogits(
+            isGreedy: isGreedy,
+            hasConstraint: session.constraint != nil,
+            trackRepetition: trackRep,
+            collectLogprobs: session.collectLogprobs,
+            relaxedMargin: session.mtpSourcedDrafts > 0 ? session.relaxedMargin : 0,
+            debugTopK: ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] != nil,
+            traceActivations: ProcessInfo.processInfo.environment["QW_TRACE_ACTIVATIONS"] != nil
+        )
         let stepT0 = Date()
         do {
             _ = try vStack.forwardRows(
@@ -399,7 +412,8 @@ extension QWHyperStreamRuntime {
             maxDrafts: session.maxDrafts, draftCapacity: FNGPUSessionData.draftCapacity,
             mtpDraft: session.mtpDraft, mtpChain: session.mtpChain,
             mtpChainPos: session.mtpChainPos, mtpActive: session.mtpActive,
-            relaxedMargin: session.relaxedMargin, quadraticSeeding: session.quadraticSeeding
+            relaxedMargin: session.sampler.config.isGreedy ? session.relaxedMargin : 0,
+            quadraticSeeding: session.quadraticSeeding
         )
         session.mtpActive = proposal.mtpActive
         session.mtpSourcedDrafts = proposal.mtpSourcedDrafts

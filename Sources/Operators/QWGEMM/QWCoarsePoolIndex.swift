@@ -130,11 +130,13 @@ public enum QWCoarsePoolIndex {
     /// Prewarmed shared pipelines used across all three attention subsystems.
     public struct Pipelines: @unchecked Sendable {
         public let cluster1024: any MTLComputePipelineState
+        public let cluster1024Wide: any MTLComputePipelineState
         public let collect: any MTLComputePipelineState
         public let finalize: any MTLComputePipelineState
 
         public init(hal: QWHal) throws {
             self.cluster1024 = try hal.pipeline("qwg_emeans_cluster_1024")
+            self.cluster1024Wide = try hal.pipeline("qwg_emeans_cluster_1024_wide")
             self.collect = try hal.pipeline("qwg_emeans_collect")
             self.finalize = try hal.pipeline("qwg_emeans_finalize")
         }
@@ -227,6 +229,7 @@ public enum QWCoarsePoolIndex {
     public static func encodeClusterMacros(
         _ enc: any MTLComputeCommandEncoder,
         pso: any MTLComputePipelineState,
+        widePso: (any MTLComputePipelineState)? = nil,
         pooledKeys: QWTensorValue,
         csr: LayerCSR,
         startMacro: Int,
@@ -239,7 +242,10 @@ public enum QWCoarsePoolIndex {
         var startU = UInt32(startMacro)
         var countU = UInt32(clamped)
         var dimU = UInt32(indexDim)
-        enc.setComputePipelineState(pso)
+        let useWide = indexDim > 128 && (widePso.map { $0.maxTotalThreadsPerThreadgroup >= 512 } ?? false)
+        let activePso = useWide ? widePso! : pso
+        let tgWidth = min(useWide ? 512 : 256, activePso.maxTotalThreadsPerThreadgroup)
+        enc.setComputePipelineState(activePso)
         pooledKeys.bind(enc, index: 0)
         csr.centroids.bind(enc, index: 1)
         csr.memberPools.bind(enc, index: 2)
@@ -249,7 +255,7 @@ public enum QWCoarsePoolIndex {
         enc.setBytes(&dimU, length: 4, index: 6)
         enc.dispatchThreadgroups(
             MTLSize(width: clamped, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
     }
 
     /// Encodes deterministic single-TG `collect -> scoreCands -> finalize` (with zero-Stage-1 flat bypass

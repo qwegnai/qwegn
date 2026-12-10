@@ -187,8 +187,7 @@ extension QWEngineDriver {
     func encodeTargetHeadGreedy(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue,
                                 writeLogits: Bool = true) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
-        if multimaxParams == nil, case .q4g(let weight) = headStorage,
-           head.splits == 1 || !weight.isIncumbentContainer {
+        if multimaxParams == nil, case .q4g(let weight) = headStorage {
             try head.encodeGreedyQ4g(enc, x: x, w: weight, y: sc.logits,
                                      keysHi: sc.keysHi, keysLo: sc.keysLo, token: sc.token,
                                      writeLogits: writeLogits, softcap: softcap)

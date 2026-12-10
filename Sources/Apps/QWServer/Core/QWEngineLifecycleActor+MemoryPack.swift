@@ -497,9 +497,9 @@ extension QWEngineLifecycleActor {
         let cacheState = loaded.modelBackend.prefixCache
         QWEngineTelemetryRegistry.shared.updateCacheUsage(
             warmBytes: cacheState.warmBytes,
-            warmLimit: config.cacheConfig.warmByteLimit,
+            warmLimit: cacheState.isConfigured ? (cacheState.warmLimitBytes ?? 0) : 0,
             ssdBytes: cacheState.ssdBytes,
-            ssdLimit: config.cacheConfig.ssdByteLimit
+            ssdLimit: cacheState.isConfigured ? (cacheState.ssdLimitBytes ?? 0) : 0
         )
 
         let deltaCache = self.memoryDeltaCache
@@ -565,9 +565,9 @@ extension QWEngineLifecycleActor {
                 let cacheState = loaded.modelBackend.prefixCache
                 QWEngineTelemetryRegistry.shared.updateCacheUsage(
                     warmBytes: cacheState.warmBytes,
-                    warmLimit: config.cacheConfig.warmByteLimit,
+                    warmLimit: cacheState.isConfigured ? (cacheState.warmLimitBytes ?? 0) : 0,
                     ssdBytes: cacheState.ssdBytes,
-                    ssdLimit: config.cacheConfig.ssdByteLimit
+                    ssdLimit: cacheState.isConfigured ? (cacheState.ssdLimitBytes ?? 0) : 0
                 )
             }
             let oldName = activeMemoryPack?.manifest.packName

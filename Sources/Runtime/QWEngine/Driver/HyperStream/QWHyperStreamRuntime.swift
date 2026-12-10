@@ -28,7 +28,6 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     public let descriptor: QWModelDescriptor
     public let geometry: QWModelGeometry
     public let hasVisionWeights: Bool
-    let layerKernels: [any QWLayerKernel]
     public let hal: QWHal
     let stateLock = NSLock()
     var _onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?
@@ -52,12 +51,14 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     /// The warm tier: the prefixes the RAM holds. Absent when the
     /// settings gave the engine no room for one.
     var prefixCacheWarmStore: FNPrefixWarmStore?
+    /// Optional explicit OS reserve override forwarded to warm-cache re-clamping.
+    let configuredOSReserveGiB: Double?
     /// The bytes the cold tier may hold. Zero means the disk tier is off.
     var prefixCacheSSDByteLimit: Int
-    /// Prefix cache retention callback: (tokens, chargedBytes, storeTotalBytes, warmLimitBytes).
-    public var onCacheRetained: ((Int, Int, Int, Int) -> Void)?
-    /// Prefix cache oversize skip callback: (tokens, charge, warmLimitBytes).
-    public var onCacheSkippedOversize: ((Int, Int, Int) -> Void)?
+    /// Prefix cache retention callback: (tokens, chargedBytes, storeTotalBytes, tierLimitBytes, tier).
+    public var onCacheRetained: ((Int, Int, Int, Int, QWPrefixCacheTier) -> Void)?
+    /// Prefix cache oversize skip callback: (tokens, charge, tierLimitBytes, tier).
+    public var onCacheSkippedOversize: ((Int, Int, Int, QWPrefixCacheTier) -> Void)?
     /// Prefix cache eviction callback: (tokens, freedBytes).
     public var onCacheEvicted: ((Int, Int) -> Void)?
 
@@ -126,7 +127,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             let key = layer.kernelKey
             let attnOK = switch key.attention {
             case .gdn, .kda, .qsaSparse, .fullAttention: true
-            case .mlaCompressed, .hcaCompressed: false
+            case .mlaCompressed, .hcaCompressed, .shortConv: false
             }
             let mlpOK = switch key.mlp {
             case .dense, .moe: true
@@ -208,6 +209,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 prewarmDoors: [String] = [],
                 lsaConfig: QWLSAConfig = QWLSAConfig(),
                 streamNgrams: Bool = false,
+                streamNgramsExplicit: Bool = false,
                 ropeYarnFactor: Double? = nil,
                 mtpBackend: String? = nil,
                 mtpDrafts: Int = 0,
@@ -218,6 +220,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let tLoad0 = ContinuousClock.now
         _ = mtpDraftStrategy
         self._configuredRelaxedMinProb = mtpRelaxedMinProb
+        self.configuredOSReserveGiB = osReserveGiB
         self.lsaConfig = lsaConfig
         self.prefixCacheDirectory = prefixCacheDirectory
         let resolvedMaxSessions = max(1, min(16, maxConcurrentSessions))
@@ -270,9 +273,13 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
         let minKVBytes = min(maxTokens, desc.maxPositionEmbeddings) * perTokBytes
         let resolvedPLE = try FNGPUPLETable.resolveBacking(
-            assetsURL: location.assets, weightsURL: location.weights, hasPLE: !desc.pleModuleIndices.isEmpty,
-            streamNgrams: streamNgrams, hal: hal, weightsEstimate: fnWeightsEstimate,
-            fixedScratchBytes: fnFixedScratchEstimate + (prefillScratchEviction == .never ? maxPrefillCapBytes : 0),
+            assetsURL: location.assets, weightsURL: location.weights, packDiskBytes: packDiskBytes,
+            hasPLE: !desc.pleModuleIndices.isEmpty,
+            streamNgrams: streamNgrams, streamNgramsExplicit: streamNgramsExplicit, hal: hal,
+            weightsEstimate: fnWeightsEstimate, fixedScratchBytes: fnFixedScratchEstimate,
+            retainedPrefillBytes: { prefillScratchEviction.shouldEvict(wiredEngineBytes: $0) ? 0 : maxPrefillCapBytes },
+            ngramRowCacheBytes: QWHyperStreamRuntime.ngramRowCacheBytes,
+            requestedWarmCacheBytes: prefixCacheWarmByteLimit, requestedSessions: resolvedMaxSessions,
             minKVBytes: minKVBytes, availableBytes: availBytes, osReserveGiB: osReserveGiB)
         let gpuPLE = resolvedPLE.gpuTable
         self.gpuPLETable = gpuPLE
@@ -294,8 +301,11 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.maxConcurrentSessions = admission.warmCache.maxConcurrentSessions
         let tiers = FNPrefixCacheTiers(warmByteLimit: admission.warmCache.admittedWarmBytes, ssdByteLimit: prefixCacheSSDByteLimit)
         self.prefixCacheSSDByteLimit = tiers.ssdByteLimit
-        self.prefixCacheWarmStore = tiers.isEnabled
+        self.prefixCacheWarmStore = tiers.hasWarmTier
             ? FNPrefixWarmStore(byteLimit: tiers.warmByteLimit, maxSlots: self.maxConcurrentSessions) : nil
+        if tiers.hasColdTier, let dir = prefixCacheDirectory {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         let fnFixedBytes = admission.totalFixedBytes
         let plan = try QWCapacityPlan.plan(
             nativeWindow: desc.maxPositionEmbeddings, requested: maxTokens, perTokenBytes: perTokBytes,
@@ -325,7 +335,6 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             rotatesActivations: hal.weightBasis.rotatesActivations,
             supportsNaxPrecast: hal.caps.supportsSimdgroupMMA
         )
-        self.layerKernels = []
         self.hasVisionWeights = desc.capabilities.contains(.vision)
             && desc.visDepth > 0
             && QWVisionOnDemandBackend.hasVisionWeights(modelPath: expanded)
@@ -348,7 +357,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             headRotated: !useStandardBasis,
             isEnabled: useDFlash
         )
-        let supportsEmeansCluster = (desc.indexerHeadDim ?? 0) == 128 && (desc.indexerHeads ?? 0) == 4
+        let idxD = desc.indexerHeadDim ?? 0
+        let idxH = desc.indexerHeads ?? 0
+        let supportsEmeansCluster = idxH > 0 && idxD > 0 && idxD <= 256 && (idxD % 4 == 0)
         let useQSAClusterEarly = supportsEmeansCluster && (lsaConfig.mode == .qsaCluster
             || (lsaConfig.mode == .auto && kvCap > QWLSAConfig.qsaAutoClusterThresholdTokens))
         let plannedSpecs = QWRuntimeDoorPlanner.planHyperStream(

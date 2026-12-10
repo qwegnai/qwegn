@@ -20,7 +20,6 @@ final class QWNormWave2Tests: XCTestCase {
         let shortOut = try a.allocate(QWTensorShape([hidden / 2], .f16))
         let zeroX = QWTensorValue(region: xF16.region, offset: xF16.offset, shape: QWTensorShape([0], .f16))
         let xF32 = try a.allocate(QWTensorShape([hidden], .f32))
-        let scalesF16 = try a.allocate(QWTensorShape([1], .f16))
 
         func expectBadShape(_ block: (any MTLComputeCommandEncoder) throws -> Void) throws {
             let (cb, enc) = try XCTUnwrap(hal.begin())
@@ -50,12 +49,6 @@ final class QWNormWave2Tests: XCTestCase {
         }
         try expectBadShape { enc in
             try QWNorm.encode(enc, hal: hal, variant: .rmsnorm, x: xF32, gamma: gammaF16, out: outF16, geometry: geometry)
-        }
-        try expectBadShape { enc in
-            try QWNorm.encode(
-                enc, hal: hal, variant: .rmsnormPrologueScale, x: xF16, gamma: gammaF16,
-                out: outF16, rowScalesOut: scalesF16, geometry: geometry
-            )
         }
     }
 }

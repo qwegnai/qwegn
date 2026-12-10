@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.51.0-green.svg" alt="Release v0.51.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.51.1-green.svg" alt="Release v0.51.1"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -33,7 +33,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.51.0:** Ships Developer ID signed and Apple-notarized drag-and-drop `.dmg` distribution for self-contained `Qwegn.app`, first-launch `/usr/local/bin/qwg` CLI symlink setup, opt-in Fan Helper prompt on `Pre-Spin` / `Max Blast`, one-click verified `.dmg` self-update & relaunch across `Qwegn.app` / `/ui` / `qwg update`, and flat model roots by default (`config.json` + `model.qwp` + `ngram.bin` side-by-side in `pack.py` and across `huggingface.co/qwegnai`), building on `v0.50.0`'s `+12.25%` `ES-Tree` speculative decode and `1M` LSA verification. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.51.1:** Fixes cross-chip warm/cold SSD prefix caching (`16–256+ GB`, `M1–M6`), auto-streams `ngram.bin` PLE on tight unified memory, adds HyperStream recurrent-only checkpoints + generalized partial-prefix turn reuse, ships `Nanbeige4.3-3B-QAT-QWP_4` support (QAT-trained on Qwegn Gym: `72.83%` `google/IFEval` `+18.86 pp`, `291/291` API conformance, `94.6%` capability, `2.8 GiB` disk / `3.11 GiB` UMA), and adds M1–M6 Metal 3.2/NAX vision, topology FlashAttention-2, and compact `MXFP4_G32`/`BF16` MoE kernels. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -275,7 +275,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.51.0},
+  version = {0.51.1},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

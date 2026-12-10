@@ -116,18 +116,31 @@ public enum QWCli {
         for name in pack.tensorNames {
             let e = try pack.entry(name)
             var row: [String: Any] = ["name": name, "shape": e.shape]
-            if e.hq8Quantized {
+            if e.rawOff != nil {
+                row["kind"] = e.kind ?? "bf16"
+            } else if e.hq8Quantized {
                 row["kind"] = "hq8_g32_m5"
                 row["rows"] = e.nRows ?? 0
                 row["cols"] = e.kCols ?? 0
                 row["groups"] = e.groups ?? 0
             } else if e.quantized {
-                row["kind"] = "q4g"
+                if e.isSHVQ {
+                    row["kind"] = "shvq\(e.hqBits)_g\(e.hqGroup)"
+                } else if e.isIncumbentHQ4 {
+                    row["kind"] = "q4g"
+                } else {
+                    row["kind"] = "aq\(e.hqBits)_g\(e.hqGroup)"
+                }
+                row["rows"] = e.nRows ?? 0
+                row["cols"] = e.kCols ?? 0
+                row["groups"] = e.groups ?? 0
+            } else if e.q8Off != nil {
+                row["kind"] = "q8"
                 row["rows"] = e.nRows ?? 0
                 row["cols"] = e.kCols ?? 0
                 row["groups"] = e.groups ?? 0
             } else {
-                row["kind"] = "bf16"
+                row["kind"] = e.kind ?? "bf16"
             }
             rows.append(row)
         }

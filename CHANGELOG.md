@@ -12,6 +12,54 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.51.1] - 2026-12-10
+
+This patch release fixes cross-chip warm and cold SSD prefix caches, auto-streams PLE tables on tight unified memory, and adds partial-prefix turn reuse. It also adds `Nanbeige4.3-3B-QAT-QWP_4` (QAT via Qwegn Gym) plus M1–M6 vision, attention, and MoE kernel upgrades.
+
+### Added
+
+- `Nanbeige4.3-3B-QAT-QWP_4` (`.nanbeige`, QAT on Qwegn Gym): Add `22 × 2` looped dense GQA with unrotated inter-loop `finalNorm` across decode, prefill, and batch paths. Single-pass `shvq4_g64` QAT on Qwegn Gym fits in `2.8 GiB` (`3.11 GiB` peak UMA) and lifts `google/IFEval` to `72.83%` prompt (`+18.86 pp`). This QAT pack hits `291/291` `llmprobe` conformance, `94.6%` capability (`6/6` JSON), `77.78%` eval accuracy, `83.33%` direct (`+33.33 pp`), and `63/100` `Code-100`.
+- `QWDecisionTopologyAttn`: Add zero-spill M1–M4 `simdgroup_half8x8` FlashAttention-2 kernels (`qwg_attn_topology_prefill_mma_d64`, `qwg_attn_topology_prefill_mma_d128`) across all 5 attention topologies.
+- `QWGemmFP`, `QWGemmMoE`, `QWMoEOperator`, and `QWInkling2`: Add compact active-bucket `MXFP4_G32` and `BF16` MoE decode kernels (`T = 1..8`) with zero encoder rotations.
+- `QWShortConv`, `QWEngineDriver`, and `QWModelFamilyRegistry`: Add generative `ShortConv`, plain sandwich RMSNorm, separate head-wise sigmoid gates, and official `.mistralDense` server support.
+- `QWVision`, `qwvision.metal`, `qwvision_ops.metal`, and `qwvision_nax.metal`: Add Metal 3.2 and Metal 4 NAX vision kernels (`qwg_vis_flash_attn_gqa_f16`, `qwg_vis_flash_attn_nax_f16`, `qwg_vis_gemm_nax_f16`) across `Qwen3-VL`, `SigLIP2`, `Inkling-2`, and `LFM3-VL`.
+
+### Changed
+
+- `QWHal`, `Scripts/check_metallib_target.py`, and `QWGemmFP`: Generalize 96-GPR Pro tiers (`g*p`, `applegpu_g18p`) across M1–M6. Scale `8 GiB` OS reserves (`3.5 GiB`) and enable `qwg_gemm_bf16_sg_bm64` on M1–M4.
+- `QWScratchArenaBuilder`, `QWHFSafeTensorsIndex`, and `QWMTPBatchedTrunk`: Raise shard reader rings to `48 MiB`, step chunks down to `256`, and forward `gpuCores` into MTP attention splits.
+- `Sources/QWMetal` and `QWAttn`: Split `qwg_router_gemv` (`0 B` TG SRAM) from `qwg_router_gemm`. Tile `qwg_gated_stage_h_g1_f16` (`4 KiB`), tighten MLA MMA SRAM (`19,008 B`), and wire split NoPE batch decode.
+- `QWHCAAttnOperator`, `QWQSA`, and `QWDFlashDrafter`: Route HCA `wo_a` chunks `9..15` through multi-row GEMV. Generalize E-Means and `DFlash` to `headDim = 256` with multi-warp GQA `qwg_dflash_attn` tiles.
+- `QWModelDescriptor`, `QWEngineDriver`, `QWInkling2DSpark`, and `QWCli`: Consolidate descriptor copy helpers, unify resident buffer traversal, reuse `encodeCommitVerifyConv`, and classify all `QWP1` container formats in `inspectReport`.
+- `QWStructuredOutput`, `QWJSONConstraint`, `QWToolCallConstraint`, `QWPrefixHealingConstraint`, and `QWThinkingBudgetConstraint`: Retain 4-entry tokenizer and 8-entry schema caches, and write allowed masks into caller scratch. Precompute free-JSON header tokens and decompose post-close bytes outside locks.
+- `QWTokenizer` and `QWJson`: Add 16-stripe persistent word caches and rank-batched min-heap BPE merges for long words. Add `O(1)` inverse byte tables, ASCII offset fast paths, and direct UTF-8 JSON parse paths.
+- `QWSequenceFramingEngine`, `QWTypedAnswerDecoder`, and `QWCognitiveRails`: Cache grid token groups and skip token coordinate maps when no read question exists. Precompile policy regexes and decode JSON strings directly on UTF-8 bytes.
+- `QWRadixPrefixTree`, `QWMemoryDenseVectorStore`, `QWMemoryInvertedIndex`, and `QWMountedVaultSet`: Traverse prefix pages without heap allocations and remove `Float32` duplicates via tiled Accelerate matrix multiplies. Precompute path metadata and cache recalled file text per query.
+- `Scripts/golden`, `Scripts/m1`, and `qwg`: Retire standalone `golden_pre_p3` and `m1` soak harnesses and fold `m1` metrics into `qwg bench m1 --record`.
+- `QWQuant`, `QWCore`, and `QWLoad`: Remove `QWStandardConfigDecoder`, isolate `QWQuantizationSpec`, and align multimodal and trunk telemetry interfaces across runtimes.
+- `Scripts/lint_dead_code.py`, `Scripts/lint_capability_seams.py`, and `Scripts/lint_kernels.py`: Enforce zero test-only seams, extend capability checks to Foundation modules, and audit `.metalh` helpers.
+
+### Removed
+
+- `Sources/QWMetal`: Remove 17 uncalled Metal kernels and obsolete `.metalh` headers across attention, GDN, norm, head, and MTP modules.
+- `Sources/`: Remove unused Swift declarations, test-only overloads, and ignored parameters across core, runtime, subsystem, and app modules.
+
+### Fixed
+
+- `QWResidencyAdmission`, `QWPrefixCacheTiers`, `QWHyperStreamRuntime`, `QWEngineDriver`, and `QWInkling2Runtime`: Decouple cold SSD tiers from warm RAM caps. Scale OS reserves across host sizes, forward `osReserveGiB`, reserve `Inkling-2` wave headroom, and report clamped limits.
+- `FNGPUPLETable` and `QWEngineTuning`: Auto-select CPU `pread` PLE when resident `ngram.bin` crushes warm RAM unless `--no-stream-ngrams` is explicit.
+- `QWServerSettings` and `QWPrefillScratchEvictionPolicy`: Use binary `GiB` units for `36 GiB` host thresholds in `recommendedPrefillChunkSize` and prefill scratch eviction.
+- `QWHyperStreamRuntime` and `FNPrefixWarmStore`: Add recurrent-only checkpoints with descendant KV restore, multi-candidate fallback, LSA cluster rebuilds, and `0-ULP` pooled-block restoration.
+- `QWServer`, `QWEngineDriver`, and `QWInkling2Runtime`: Extract penultimate turn boundaries across templates, retain full prompts on solo and batch paths, and isolate `Inkling-2` wavefront snapshots.
+- `QWHyperStreamRuntime`, `QWEngineDriver`, and `QWInkling2Runtime`: Zero `relaxedMargin` on stochastic HyperStream PLD and pure-PLD checks, and honor `dspark` and `margin=0` exact speculation.
+- `QWChatTemplate`: Strip initial whitespace before `{%-`, `{{-`, and `{#-` tags so Python Jinja2 whitespace rules match `Nanbeige4.3-3B-QAT-QWP_4` templates.
+- `QWLayerStreamTapRunner`: Resolve physical layer indices through `executionPlan` on looped dense trunks.
+- `QWUpdateDownloader`, `QWCli`, `QWEngineDriver`, and `MTPVerification`: Replace `defer { try? *.close() }` with POSIX file I/O, clamp safetensors experts, and guard async `moeCostPolicy`.
+- `QWHttpServer`: Cache discovered model catalogs and settings snapshots in `resolveReplyModelName` with explicit invalidation on settings save and hub pull events.
+- `FNGPUPrefillStack` and `QWHyperStreamRuntime`: Fall back to `pleEmbed` when `pleEmbedAlt` is `nil` and lock GPU-resident PLE parity at `0` across multi-chunk prefills (`> 4096` tokens). This prevents stale odd-chunk reads and `constrained logit is non-finite` errors.
+- `QWHyperStreamRuntime`: Gate `shouldSkipGreedyLogits` on `session.constraint != nil` so logits stay valid across mid-round constraint changes.
+- `QWServerDeepeningTests`, `QWGPUTurnArbitrator` tests, and `Scripts/lint_test_determinism.py`: Replace wall-clock `Task.sleep` and `Thread.sleep` races with deterministic clocks, `DispatchSemaphore`, and `waiterCounts` checks. Remove 27 post-`server.start()` sleeps and enforce `D1`–`D3` in `make lint` and `Scripts/ci.sh`.
+
 ## [0.51.0] - 2026-12-08
 
 This minor release ships Developer ID notarized drag-and-drop `.dmg` distribution for self-contained `Qwegn.app` with one-click verified `.dmg` self-updates. It also defaults `pack.py` to flat model roots and adds opt-in CLI symlink and Fan Helper setup prompts.
@@ -156,7 +204,7 @@ Patch release delivering HyperStream & speculative-decoding performance optimiza
 | `Qwen4-35B-A3B-QWP_4` (`code_edit`, `d=3 hybrid`) | 197.98 tok/s | **329.84 tok/s** | **1.671× ±0.008** | **+67.1%** | Exact |
 | `Qwen4-35B-A3B-QWP_4` (`code_edit`, `d=0` serial) | 99.35 tok/s | **122.16 tok/s** | **1.237× ±0.016** | **+23.7%** | Exact |
 
-*Offline `metal-tt` on `applegpu_g13g`/`applegpu_g14s` also verified `0 B` inner-loop stack spills across `qwg_gemv_q4g_f32_v4` (`#m2`: `128r/176sp -> 72r/0sp`, `#m4`: `128r/192sp -> 104r/0sp`), `_am#m4` (`128r/160sp -> 100r/0sp`), and `_am2` (`128r/160sp -> 68r/0sp`).*
+*Offline `metal-tt` on `applegpu_g13g`/`applegpu_g14s` also verified `0 B` inner-loop stack spills across `qwg_gemv_q4g_f32_v4` (`#m2`: `128r/176sp -> 72r/0sp`, `#m4`: `128r/192sp -> 104r/0sp`), `_am#m4` (`128r/160sp -> 100r/0sp`), and `_am2` (`128r/160sp -> 68r/0sp`). Note: absolute `tok/s` values in this simulated `applegpu_g13g` table reflect M5 Max host bandwidth and clocks. Only the paired ratios (`+23.7%` to `+70.1%`) measure the Metal 3.2 / `128`-GPR kernel fix.*
 
 ### Added
 - **HyperStream 0-ULP Deferred GDN State Replay (`qwgdn_f32.metal`, `QWGDNF32.swift`, `FNGPUWeights.swift`, `FNGPUScratch+Budget.swift`, `FNGPULayer.swift`, `FNGPUDecodeStack.swift`, `FNGPUSession.swift`, `FNPrefixCache*.swift`, `FNGPUBatchScheduler.swift`, `Scripts/agx_codegen_ceilings.json`, `Qwen4Wave2ParityTests.swift`)**:

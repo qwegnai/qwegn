@@ -106,7 +106,7 @@ final class QWGemmAQBenchTests: XCTestCase {
             seed = seed &* 1664525 &+ 1013904223
             return Float(Int32(truncatingIfNeeded: seed >> 8) % 512) / 512.0 - 0.5
         }
-        let one = QWAQProducer.hq4G32Block(weights)
+        let one = HQ4BlockTestHelper.hq4G32Block(weights)
         let blocks = rows * (k / 32)
         var out = Data(count: one.count * blocks)
         out.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in

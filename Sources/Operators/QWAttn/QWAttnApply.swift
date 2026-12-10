@@ -19,14 +19,7 @@ public enum QWAttnError: Error, CustomStringConvertible {
 /// Encoder for `qwg_attn_prefill`. Stateless after init (no host tables).
 public final class QWAttnPrefill {
     public enum Backend: Sendable {
-        case scalar
-        case nax
         case naxX64
-        /// EXP-9 sub-item 2 (opt-in, NOT shipping default): fully-participating
-        /// work distribution — all 4 simdgroups own a disjoint 16-row query
-        /// strip (BQ=64/threadgroup vs 32 for naxX64). See qwattn_nax.metal
-        /// `qwg_attn_prefill_nax_quad` header for the design rationale.
-        case naxQuad
     }
 
     /// Extra f16 rows every attention input tensor must carry past S.
@@ -39,30 +32,13 @@ public final class QWAttnPrefill {
     public let tileRows: Int
     public var padRows: Int { tileRows }
 
-    public init(hal: QWHal, backend: Backend = .nax, geometry: QWModelGeometry, enabled: Bool = true) throws {
+    public init(hal: QWHal, backend _: Backend = .naxX64, geometry: QWModelGeometry, enabled: Bool = true) throws {
         self.geometry = geometry
         self.hal = hal
-        // NAX prefill swap validated against CPU goldens; Apple9 routes cleanly to scalar.
-        let effectiveBackend: Backend = hal.caps.isMetal4TensorCapable ? backend : .scalar
-        switch effectiveBackend {
-        case .scalar:
-            self.kernelName = "qwg_attn_prefill"
-            self.threadsPerThreadgroup = 128
-            self.tileRows = 32
-        case .nax:
-            self.kernelName = "qwg_attn_prefill_nax"
-            self.threadsPerThreadgroup = 128
-            self.tileRows = 32
-        case .naxX64:
-            self.kernelName = "qwg_attn_prefill_nax_x64"
-            self.threadsPerThreadgroup = 128
-            self.tileRows = 32
-        case .naxQuad:
-            self.kernelName = "qwg_attn_prefill_nax_quad"
-            self.threadsPerThreadgroup = 128
-            self.tileRows = 64
-        }
-        self.pso = enabled ? try hal.pipeline(self.kernelName) : nil
+        self.kernelName = "qwg_attn_prefill_nax_x64"
+        self.threadsPerThreadgroup = 128
+        self.tileRows = 32
+        self.pso = (enabled && hal.caps.isMetal4TensorCapable) ? try hal.pipeline(self.kernelName) : nil
     }
 
     /// Encode one causal GQA prefill. q [S+32][12288] (Q‖gate interleaved),

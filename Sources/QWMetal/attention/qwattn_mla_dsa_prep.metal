@@ -4,7 +4,6 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "../include/qw_mla_dequant.metalh"
-#include "../include/qw_bf16_math.metalh"
 #include "../include/qw_fastmath_safe.metalh"
 #include "../include/qw_geometry_constants.metalh"
 using namespace metal;

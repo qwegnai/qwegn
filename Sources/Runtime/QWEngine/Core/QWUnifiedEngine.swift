@@ -76,6 +76,10 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
         underlying.hasCachedPrefix(tokens: tokens, cacheSalt: cacheSalt)
     }
 
+    public func configurePrefixCache(_ config: QWCacheConfig) throws {
+        try underlying.configurePrefixCache(config)
+    }
+
     public var onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)? {
         get { underlying.onCacheEvent }
         set { underlying.onCacheEvent = newValue }

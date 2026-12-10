@@ -46,8 +46,7 @@ struct QWBatchSlotState {
 
 extension QWEngineDriver {
     static func resolveSlotRelaxedOverrides(
-        request: QWGenerationRequest,
-        defaultMinProb: Double
+        request: QWGenerationRequest
     ) -> (margin: Float?, minProb: Double?) {
         let reqBackend = request.speculative.mtpBackend?.lowercased()
         if request.sampling.hasExplicitSeed {
@@ -56,10 +55,9 @@ extension QWEngineDriver {
         if reqBackend == "variational" || reqBackend == "relaxed" || reqBackend == "plm" {
             return (Float(max(0.0, request.speculative.mtpRelaxedMargin)), request.speculative.mtpRelaxedMinProb)
         }
-        if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" {
+        if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" {
             return (0.0, nil)
         }
-        _ = defaultMinProb
         return (nil, nil)
     }
 
@@ -142,9 +140,9 @@ extension QWEngineDriver {
         var exactHitFirst: Int? = nil
         var cacheMatched = 0
         var cacheTier: String? = nil
-        if req.usePrefixCache, let store = prefixStore {
-            let loaded = try prefixPagePressure(store) {
-                try cachedAdmission(prompt: req.prompt, mode: gdnPrefillMode, store: store, permit: permit)
+        if req.usePrefixCache, (prefixStore != nil || cacheDiskManager != nil) {
+            let loaded = try maybePrefixPagePressure {
+                try cachedAdmission(prompt: req.prompt, mode: gdnPrefillMode, store: prefixStore, permit: permit)
             }
             session = loaded.session; exactHitFirst = loaded.first
             cacheMatched = loaded.matched; cacheTier = loaded.tier
@@ -160,7 +158,7 @@ extension QWEngineDriver {
             allowsSpeculation: req.constraint?.allowsSpeculation ?? true,
             hasExplicitSeed: req.sampling.hasExplicitSeed, isGreedy: req.sampling.isGreedy
         )
-        let relaxed = Self.resolveSlotRelaxedOverrides(request: req, defaultMinProb: mtpRelaxedMinProb)
+        let relaxed = Self.resolveSlotRelaxedOverrides(request: req)
         let cacheAnswer = req.usePrefixCache
             ? QWCacheAnswer(hit: cacheMatched > 0, matchedTokens: cacheMatched,
                             totalTokens: req.prompt.count, tier: cacheTier)
@@ -200,16 +198,19 @@ extension QWEngineDriver {
                 onProgress: req.onPrefillProgress, permit: permit
             )
             let mode = gdnPrefillMode
+            let hasCacheTier = prefixStore != nil || cacheDiskManager != nil
             let retainPoints: [Int]
-            if req.usePrefixCache, let store = prefixStore, req.visualSpans.isEmpty {
+            if req.usePrefixCache, hasCacheTier, req.visualSpans.isEmpty {
                 let policyKey = prefixPolicyKey(mode: mode)
-                let periodic = (QWRadixKVGate.isEnabled && !canSlicePureAttentionPages && mode != .naive) ? 4096 : 0
+                let periodic = (prefixStore != nil && QWRadixKVGate.isEnabled && !canSlicePureAttentionPages && mode != .naive)
+                    ? QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: max(0, req.prompt.count - cacheMatched))
+                    : 0
                 retainPoints = QWTwoTierPrefixCache.computeRetainPoints(
                     explicitRetainLength: req.retainPrefixLength,
                     matchedTokens: cacheMatched,
                     firstVisualTokenOffset: req.prompt.count,
                     promptCount: req.prompt.count,
-                    sharedBranchPrefixLength: store.sharedBranchPrefixLength(for: req.prompt, mode: policyKey),
+                    sharedBranchPrefixLength: prefixStore?.sharedBranchPrefixLength(for: req.prompt, mode: policyKey),
                     commonWavePrefixLength: commonWavePrefix,
                     periodicCheckpointInterval: periodic,
                     includeTrailingAutoRetain: false
@@ -225,13 +226,12 @@ extension QWEngineDriver {
                 let tPrefill = Date()
                 let unconditionedFirst = try prefillWithRetainPoints(
                     session: session, prompt: req.prompt, retainPoints: retainPoints,
-                    mode: mode, store: req.usePrefixCache ? prefixStore : nil, permit: permit
+                    mode: mode, useCache: req.usePrefixCache && hasCacheTier, permit: permit
                 )
                 let prefillElapsed = Date().timeIntervalSince(tPrefill)
-                if req.usePrefixCache, let store = prefixStore, req.visualSpans.isEmpty,
-                   !(req.retainPrefixLength != nil && req.retainPrefixLength! > cacheMatched && req.retainPrefixLength! < req.prompt.count) {
+                if req.usePrefixCache, hasCacheTier, req.visualSpans.isEmpty {
                     _ = try? retainCachedPrompt(session, prompt: req.prompt, mode: mode,
-                                                first: unconditionedFirst, store: store, permit: permit)
+                                                first: unconditionedFirst, store: prefixStore, permit: permit)
                 }
                 if let stochasticOwner { session.stochastic = stochasticOwner }
                 var slot = QWBatchSlotState(
@@ -323,10 +323,10 @@ extension QWEngineDriver {
         prompt: [Int],
         retainPoints: [Int],
         mode: GDNPrefillMode,
-        store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
+        useCache: Bool,
         permit: QWGenerationPermit
     ) throws -> Int {
-        if let store, !retainPoints.isEmpty {
+        if useCache, !retainPoints.isEmpty {
             for retainLen in retainPoints where retainLen > session.position && retainLen < prompt.count {
                 let midFirst = try prefill(
                     session, tokens: Array(prompt[session.position..<retainLen]),
@@ -334,11 +334,11 @@ extension QWEngineDriver {
                 )
                 _ = try? retainCachedPrompt(
                     session, prompt: Array(prompt.prefix(retainLen)),
-                    mode: mode, first: midFirst, store: store, permit: permit
+                    mode: mode, first: midFirst, store: prefixStore, permit: permit, pinToSlot: false
                 )
                 resetIntermediatePrediction(session)
                 session.tokenHistory = Array(prompt.prefix(retainLen))
-                try prepareSuffixKVCacheWrites(session, store: store, from: retainLen, to: prompt.count, permit: permit)
+                try prepareSuffixKVCacheWrites(session, store: prefixStore, from: retainLen, to: prompt.count, permit: permit)
             }
         }
         return try prefill(session, tokens: Array(prompt[session.position..<prompt.count]), mode: mode, permit: permit)
@@ -419,15 +419,15 @@ extension QWEngineDriver {
 
         if reachesRetain {
             retainPoints.removeFirst()
-            if req.usePrefixCache, let store = prefixStore {
+            if req.usePrefixCache, (prefixStore != nil || cacheDiskManager != nil) {
                 _ = try? retainCachedPrompt(
                     slot.session, prompt: Array(prompt.prefix(newCursor)),
-                    mode: mode, first: rawToken, store: store, permit: permit
+                    mode: mode, first: rawToken, store: prefixStore, permit: permit, pinToSlot: false
                 )
                 resetIntermediatePrediction(slot.session)
                 slot.session.tokenHistory = prompt
                 slot.session.promptTokenCount = totalCount
-                try prepareSuffixKVCacheWrites(slot.session, store: store, from: newCursor, to: totalCount, permit: permit)
+                try prepareSuffixKVCacheWrites(slot.session, store: prefixStore, from: newCursor, to: totalCount, permit: permit)
             }
         }
 
@@ -447,13 +447,10 @@ extension QWEngineDriver {
         if prefillScratchEviction.shouldEvict(wiredEngineBytes: arena.committedBytes) {
             evictPrefillScratch()
         }
-        let needsFullRetain = !(req.retainPrefixLength != nil
-            && req.retainPrefixLength! > matchedTokens
-            && req.retainPrefixLength! < totalCount)
-        if req.usePrefixCache, needsFullRetain, let store = prefixStore, req.visualSpans.isEmpty {
+        if req.usePrefixCache, (prefixStore != nil || cacheDiskManager != nil), req.visualSpans.isEmpty {
             _ = try? retainCachedPrompt(
                 slot.session, prompt: prompt, mode: mode,
-                first: rawToken, store: store, permit: permit
+                first: rawToken, store: prefixStore, permit: permit
             )
         }
         if let stochasticOwner { slot.session.stochastic = stochasticOwner }

@@ -117,12 +117,14 @@ public struct FNGPUPLETable: @unchecked Sendable {
     }
 
     public static func isResidentMappingAdmissible(binRows: FNNgramBinRows, weightsURL: URL,
+                                                   packDiskBytes: Int? = nil,
                                                    hasPLE: Bool, streamNgrams: Bool, hal: QWHal,
                                                    weightsEstimate: Int, fixedScratchBytes: Int,
                                                    minKVBytes: Int, availableBytes: Int,
                                                    osReserveGiB: Double? = nil) -> Bool {
         guard hasPLE, !streamNgrams else { return false }
-        let packDiskBytes = (try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0
+        let resolvedPackBytes = packDiskBytes
+            ?? ((try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0)
         let liveSnap = QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
         let liveAvail = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB, physicalMemoryBytes: liveSnap.physicalBytes)
         let physBytes = (availableBytes > 0 && availableBytes < liveAvail)
@@ -134,12 +136,13 @@ public struct FNGPUPLETable: @unchecked Sendable {
             maxWorkingSetBytes: liveSnap.maxWorkingSetBytes
         )
         return QWResidencyAdmission.isPLEAdmissible(
-            weightsEstimate: weightsEstimate, packDiskBytes: packDiskBytes,
+            weightsEstimate: weightsEstimate, packDiskBytes: resolvedPackBytes,
             fixedScratchBytes: fixedScratchBytes, pleFileBytes: binRows.fileBytes,
             minKVBytes: minKVBytes, osReserveGiB: osReserveGiB, snapshot: snap)
     }
 
     public static func openIfAdmissible(backing: any FNNgramRows, weightsURL: URL,
+                                        packDiskBytes: Int? = nil,
                                         hasPLE: Bool, streamNgrams: Bool = false, hal: QWHal,
                                         weightsEstimate: Int, fixedScratchBytes: Int,
                                         minKVBytes: Int, availableBytes: Int,
@@ -148,15 +151,22 @@ public struct FNGPUPLETable: @unchecked Sendable {
               let binRows = backing as? FNNgramBinRows,
               (binRows.dtype == .vq2g32 || binRows.dtype == .vq4g32),
               isResidentMappingAdmissible(
-                  binRows: binRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
+                  binRows: binRows, weightsURL: weightsURL, packDiskBytes: packDiskBytes,
+                  hasPLE: hasPLE, streamNgrams: streamNgrams,
                   hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
                   minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB) else { return nil }
         return FNGPUPLETable(binRows: binRows, device: hal.device)
     }
 
     public static func resolveBacking(assetsURL: URL, weightsURL: URL,
-                                      hasPLE: Bool, streamNgrams: Bool, hal: QWHal,
+                                      packDiskBytes: Int? = nil,
+                                      hasPLE: Bool, streamNgrams: Bool,
+                                      streamNgramsExplicit: Bool = false, hal: QWHal,
                                       weightsEstimate: Int, fixedScratchBytes: Int,
+                                      retainedPrefillBytes: ((Int) -> Int)? = nil,
+                                      ngramRowCacheBytes: Int = 64 << 20,
+                                      requestedWarmCacheBytes: Int = 0,
+                                      requestedSessions: Int = 4,
                                       minKVBytes: Int, availableBytes: Int,
                                       osReserveGiB: Double? = nil) throws -> (
         rows: any FNNgramRows,
@@ -166,9 +176,38 @@ public struct FNGPUPLETable: @unchecked Sendable {
         residencyNote: String?
     ) {
         let baseRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: false)
+        let resolvedPackBytes = packDiskBytes
+            ?? ((try? FileManager.default.attributesOfItem(atPath: weightsURL.path)[.size] as? Int) ?? 0)
+        let effectiveWeights = max(weightsEstimate, resolvedPackBytes)
+        let pleDiskBytes = (baseRows as? FNNgramBinRows)?.fileBytes ?? 0
+        let retainedWithPLE = retainedPrefillBytes?(effectiveWeights + pleDiskBytes + fixedScratchBytes + minKVBytes) ?? 0
+        let retainedStreaming = retainedPrefillBytes?(effectiveWeights + ngramRowCacheBytes + fixedScratchBytes + minKVBytes) ?? 0
+        var effectiveStream = streamNgrams
+        var autoStreamed = false
+        if hasPLE, !streamNgrams, !streamNgramsExplicit, requestedWarmCacheBytes > 0,
+           let binRows = baseRows as? FNNgramBinRows {
+            let snap = QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
+            if QWResidencyAdmission.shouldAutoStreamPLE(
+                weightsEstimate: weightsEstimate, packDiskBytes: resolvedPackBytes,
+                baseScratchBytes: fixedScratchBytes,
+                retainedPrefillWithPLE: retainedWithPLE,
+                retainedPrefillStreaming: retainedStreaming,
+                pleFileBytes: binRows.fileBytes,
+                ngramRowCacheBytes: ngramRowCacheBytes,
+                minKVBytes: minKVBytes,
+                requestedWarmCacheBytes: requestedWarmCacheBytes,
+                requestedSessions: requestedSessions,
+                osReserveGiB: osReserveGiB, snapshot: snap
+            ) {
+                effectiveStream = true
+                autoStreamed = true
+            }
+        }
+        let residentScratch = fixedScratchBytes + max(0, retainedWithPLE)
         let gpuPLE = openIfAdmissible(
-            backing: baseRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
-            hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
+            backing: baseRows, weightsURL: weightsURL, packDiskBytes: resolvedPackBytes,
+            hasPLE: hasPLE, streamNgrams: effectiveStream,
+            hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: residentScratch,
             minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB)
         if let gpuPLE {
             let mode = FNPLEBackingMode.gpuShared
@@ -177,8 +216,9 @@ public struct FNGPUPLETable: @unchecked Sendable {
         }
         if let binRows = baseRows as? FNNgramBinRows,
            isResidentMappingAdmissible(
-               binRows: binRows, weightsURL: weightsURL, hasPLE: hasPLE, streamNgrams: streamNgrams,
-               hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: fixedScratchBytes,
+               binRows: binRows, weightsURL: weightsURL, packDiskBytes: resolvedPackBytes,
+               hasPLE: hasPLE, streamNgrams: effectiveStream,
+               hal: hal, weightsEstimate: weightsEstimate, fixedScratchBytes: residentScratch,
                minKVBytes: minKVBytes, availableBytes: availableBytes, osReserveGiB: osReserveGiB) {
             let mappedRows = try FNNgramRowsLoader.open(assetsURL: assetsURL, mapped: true)
             let mode = FNPLEBackingMode.mmapStream
@@ -186,8 +226,13 @@ public struct FNGPUPLETable: @unchecked Sendable {
                     hasPLE ? mode.residencyDescription(residentBytes: 0, fileBytes: binRows.fileBytes) : nil)
         }
         let mode = FNPLEBackingMode.preadStream
-        return (baseRows, nil, 0, mode,
-                hasPLE ? mode.residencyDescription(residentBytes: 0, fileBytes: 0) : nil)
+        let note: String?
+        if hasPLE && autoStreamed {
+            note = "CPU pread stream (auto-selected to preserve warm prefix cache on tight UMA; pass --no-stream-ngrams to force resident PLE)"
+        } else {
+            note = hasPLE ? mode.residencyDescription(residentBytes: 0, fileBytes: 0) : nil
+        }
+        return (baseRows, nil, 0, mode, note)
     }
 }
 
