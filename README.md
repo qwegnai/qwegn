@@ -6,6 +6,7 @@
 </p>
 
 <p align="center">
+  <a href="https://qwegn.app"><img src="https://img.shields.io/badge/Website-qwegn.app-0ea5e9.svg" alt="Website: qwegn.app"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
