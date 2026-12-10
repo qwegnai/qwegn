@@ -65,8 +65,9 @@ final class QWNanbeigeOracleTests: XCTestCase {
             parentCheckout.appendingPathComponent(".venv-oracle/lib/python3.13/site-packages").path,
         ]
         let site = siteCandidates.first(where: { FileManager.default.fileExists(atPath: $0) })
-        let paths = [site, repoRoot.appendingPathComponent("Scripts/quantize").path,
-                     repoRoot.appendingPathComponent("Scripts").path].compactMap { $0 }
+        let quantizePath: String = repoRoot.appendingPathComponent("Scripts/quantize").path
+        let scriptsPath: String = repoRoot.appendingPathComponent("Scripts").path
+        let paths: [String] = [site, quantizePath, scriptsPath].compactMap { $0 }
         return (exe, paths.joined(separator: ":"))
     }
 
