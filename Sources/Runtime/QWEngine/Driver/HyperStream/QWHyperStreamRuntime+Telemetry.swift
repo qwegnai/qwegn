@@ -59,20 +59,26 @@ extension QWHyperStreamRuntime {
                 collectWeight(attn.oProj)
                 collectTensor(attn.qNorm)
                 collectTensor(attn.kNorm)
-                collectTensor(attn.iqNorm)
-                collectTensor(attn.ikNorm)
+                if let iqNorm = attn.iqNorm { collectTensor(iqNorm) }
+                if let ikNorm = attn.ikNorm { collectTensor(ikNorm) }
             }
             collectHC(layer.attnHC)
             collectHC(layer.mlpHC)
-            collectTensor(layer.moe.gateAndSharedBF16)
-            collectWeight(layer.moe.gateUp)
-            collectWeight(layer.moe.down)
-            collectWeight(layer.moe.sharedGateUp)
-            collectWeight(layer.moe.sharedDown)
-            collectTensor(layer.moe.sharedGateScalar)
-            if let latentD = layer.moe.latentD { collectWeight(latentD) }
-            if let latentU = layer.moe.latentU { collectWeight(latentU) }
-            if let latentLabels = layer.moe.latentLabels { collectTensor(latentLabels) }
+            switch layer.ffn {
+            case .moe(let moe):
+                collectTensor(moe.gateAndSharedBF16)
+                collectWeight(moe.gateUp)
+                collectWeight(moe.down)
+                collectWeight(moe.sharedGateUp)
+                collectWeight(moe.sharedDown)
+                collectTensor(moe.sharedGateScalar)
+                if let latentD = moe.latentD { collectWeight(latentD) }
+                if let latentU = moe.latentU { collectWeight(latentU) }
+                if let latentLabels = moe.latentLabels { collectTensor(latentLabels) }
+            case .dense(let dense):
+                collectWeight(dense.gateUp)
+                collectWeight(dense.down)
+            }
             if let ple = layer.ple {
                 collectWeight(ple.keyValueBank)
                 collectWeight(ple.keyBank)

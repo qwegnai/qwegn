@@ -153,9 +153,6 @@ extension QWHyperStreamRuntime {
         let mtpFlags: [Bool] = (mtp != nil) ? [true, false] : [false]
         let markers: [String?] = dflashPrefixMarker.map { [$0, nil] } ?? [nil]
         let hasColdSSD = prefixCacheSSDByteLimit > 0 && prefixCacheDirectory != nil
-        if hasColdSSD {
-            Self.ssdWriteQueue.sync {}
-        }
         for marker in markers {
             for hasMTP in mtpFlags {
                 let hash = Self.fnPrefixHash(
@@ -173,6 +170,7 @@ extension QWHyperStreamRuntime {
                     }
                 }
                 if hasColdSSD, let cacheDir = prefixCacheDirectory {
+                    Self.syncColdWriteIfInFlight(name)
                     let fileURL = cacheDir.appendingPathComponent(name)
                     if FileManager.default.fileExists(atPath: fileURL.path) {
                         let hdr = FNPrefixHeader.readFromFile(at: fileURL)
@@ -228,6 +226,7 @@ extension QWHyperStreamRuntime {
             } else {
                 self.prefixCacheWarmStore = nil
             }
+            Self.drainSSDWriteQueue()
             if ssdBytes > 0 {
                 let dir = config.cacheDirectory
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

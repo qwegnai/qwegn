@@ -118,6 +118,8 @@ extension QWHal {
         var softcapVal = hasSoftcap
         fc.setConstantValue(&softcapVal, type: .bool, index: 242)
         setU32(Int(aqRowBucket), at: 243)
+        var qsaDisabled = !geometry.qsaAttentionEnabled
+        fc.setConstantValue(&qsaDisabled, type: .bool, index: 244)
         return fc
     }
 

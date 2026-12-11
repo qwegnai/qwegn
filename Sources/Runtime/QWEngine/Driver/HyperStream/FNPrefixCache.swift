@@ -7,12 +7,42 @@ import Foundation
 import QWAlloc
 import QWCore
 import QWGEMM
+import QWHAL
 import QWHead
 import QWAttn
 import QWHyperPLE
 
 extension QWHyperStreamRuntime {
-    static let ssdWriteQueue = DispatchQueue(label: "qwg.fn.prefix-cache.ssd", qos: .utility)
+    private static let ssdQueueKey = DispatchSpecificKey<UInt8>()
+    static let ssdWriteQueue: DispatchQueue = {
+        let q = DispatchQueue(label: "qwg.fn.prefix-cache.ssd", qos: .utility)
+        q.setSpecific(key: ssdQueueKey, value: 1)
+        return q
+    }()
+    private static let ssdInFlightLock = NSLock()
+    nonisolated(unsafe) private static var ssdInFlightCounts: [String: Int] = [:]
+
+    static func drainSSDWriteQueue() {
+        guard DispatchQueue.getSpecific(key: ssdQueueKey) == nil else { return }
+        ssdWriteQueue.sync {}
+    }
+
+    static func beginInFlightColdWrite(_ filename: String) {
+        ssdInFlightLock.withLock { ssdInFlightCounts[filename, default: 0] += 1 }
+    }
+
+    static func endInFlightColdWrite(_ filename: String) {
+        ssdInFlightLock.withLock {
+            guard let cur = ssdInFlightCounts[filename] else { return }
+            if cur <= 1 { ssdInFlightCounts.removeValue(forKey: filename) }
+            else { ssdInFlightCounts[filename] = cur - 1 }
+        }
+    }
+
+    static func syncColdWriteIfInFlight(_ filename: String) {
+        let inFlight = ssdInFlightLock.withLock { (ssdInFlightCounts[filename] ?? 0) > 0 }
+        if inFlight { drainSSDWriteQueue() }
+    }
 
     /// The cache's own size on disk: how many saved prefixes the directory holds and how many bytes they take.
     static func diskState(in dir: URL) -> (entries: Int, bytes: Int)? {
@@ -111,6 +141,63 @@ extension QWHyperStreamRuntime {
         }
     }
 
+    struct FNRestoreRejection {
+        let reason: String
+        let isBenign: Bool
+
+        init(_ reason: String, isBenign: Bool = false) {
+            self.reason = reason
+            self.isBenign = isBenign
+        }
+    }
+
+    struct FNRestoreDiagnostics {
+        var firstRejectReason: String?
+        var firstRejectIsBenign = false
+        var emittedIOFailure = false
+
+        mutating func recordReject(tier: String, tokenCount: Int, rejection: FNRestoreRejection?) {
+            guard let rejection else { return }
+            if firstRejectReason == nil || (firstRejectIsBenign && !rejection.isBenign) {
+                firstRejectReason = "\(tier) (\(tokenCount) tok): \(rejection.reason)"
+                firstRejectIsBenign = rejection.isBenign
+            }
+        }
+
+        var unrecoveredFailureMessage: String? {
+            guard !emittedIOFailure, !firstRejectIsBenign else { return nil }
+            return firstRejectReason
+        }
+    }
+
+    private func emitRestoreFailure(_ message: String) {
+        if let sink = onCacheEvent {
+            sink(.ioFailure(operation: .restore, message: message))
+        } else {
+            NSLog("Prefix cache restore failed: %@", message)
+        }
+    }
+
+    private func attemptCandidateRestore(
+        tier: String,
+        tokenCount: Int,
+        diagnostics: inout FNRestoreDiagnostics,
+        _ body: (inout FNRestoreRejection?) throws -> FNRestoredPrefix?
+    ) throws -> FNRestoredPrefix? {
+        var rejection: FNRestoreRejection?
+        do {
+            if let restored = try body(&rejection) { return restored }
+            diagnostics.recordReject(tier: tier, tokenCount: tokenCount, rejection: rejection)
+            return nil
+        } catch {
+            let message = "\(tier) (\(tokenCount) tok): \(error)"
+            diagnostics.emittedIOFailure = true
+            emitRestoreFailure(message)
+            if QWHal.isCommandQueuePoisonError(error) { throw error }
+            return nil
+        }
+    }
+
     func lookupAndRestorePrefixCache(
         history: [Int64],
         rawHistory: [Int64]? = nil,
@@ -131,25 +218,37 @@ extension QWHyperStreamRuntime {
             return [nil]
         }()
         var diskSnapshot: [FNPrefixDiskEntry]? = nil
+        var diagnostics = FNRestoreDiagnostics()
+        var hit: FNRestoredPrefix? = nil
+        defer {
+            if hit == nil, let reason = diagnostics.unrecoveredFailureMessage {
+                emitRestoreFailure(reason)
+            }
+        }
         if let warmHit = try lookupWarmPrefixTier(
             history: history, rawHist: rawHist, candidateMarkers: candidateMarkers,
             candidateMTPFlags: candidateMTPFlags, allowExact: allowExact,
-            cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec
+            cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+            diagnostics: &diagnostics
         ) {
+            hit = warmHit
             return warmHit
         }
         guard prefixCacheSSDByteLimit > 0, let cacheDir else { return nil }
-        return try lookupColdPrefixTier(
+        hit = try lookupColdPrefixTier(
             history: history, rawHist: rawHist, candidateMarkers: candidateMarkers,
             candidateMTPFlags: candidateMTPFlags, allowExact: allowExact,
-            cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec
+            cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+            diagnostics: &diagnostics
         )
+        return hit
     }
 
     private func lookupWarmPrefixTier(
         history: [Int64], rawHist: [Int64],
         candidateMarkers: [String?], candidateMTPFlags: [Bool], allowExact: Bool,
-        cacheDir: URL?, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double
+        cacheDir: URL?, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        diagnostics: inout FNRestoreDiagnostics
     ) throws -> FNRestoredPrefix? {
         guard let warm = prefixCacheWarmStore else { return nil }
         if allowExact {
@@ -158,10 +257,14 @@ extension QWHyperStreamRuntime {
                     let h = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
                     let name = String(format: "fn_entry_%016llx_%d.qwcache", h, history.count)
                     let rHash = FNPrefixWarmStore.rootHash(history: history, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
-                    if let blob = warm.blob(name: name),
-                       var restored = try? restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
-                                                         isExact: true, nextTokenAfterPrefix: nil, rootHash: rHash,
-                                                         cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec) {
+                    if let blob = warm.blob(name: name, touchOnHit: false),
+                       var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: history.count, diagnostics: &diagnostics, { rej in
+                           try restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
+                                             isExact: true, nextTokenAfterPrefix: nil, rootHash: rHash,
+                                             cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                             rejection: &rej)
+                       }) {
+                        warm.touch(name: name)
                         restored.tier = .warmRAM
                         return restored
                     }
@@ -184,11 +287,14 @@ extension QWHyperStreamRuntime {
                 : history.prefix(cand.hit.matchedTokens)
             let rHash = FNPrefixWarmStore.rootHash(history: Array(expectedToks), kvMode: kvMode,
                                                    hasMTP: cand.hasMTP, dflashMarker: cand.marker)
-            if var restored = try? restorePrefix(data: cand.hit.value, expectedTokens: expectedToks,
-                                                 hasMTP: cand.hasMTP, isExact: false,
-                                                 nextTokenAfterPrefix: Int32(rawHist[cand.hit.matchedTokens]),
-                                                 rootHash: rHash, cacheDir: cacheDir,
-                                                 diskSnapshot: &diskSnapshot, gpuSec: &gpuSec) {
+            if var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: cand.hit.matchedTokens, diagnostics: &diagnostics, { rej in
+                try restorePrefix(data: cand.hit.value, expectedTokens: expectedToks,
+                                  hasMTP: cand.hasMTP, isExact: false,
+                                  nextTokenAfterPrefix: Int32(rawHist[cand.hit.matchedTokens]),
+                                  rootHash: rHash, cacheDir: cacheDir,
+                                  diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                  rejection: &rej)
+            }) {
                 warm.touch(name: cand.name)
                 restored.tier = .warmRAM
                 return restored
@@ -200,7 +306,8 @@ extension QWHyperStreamRuntime {
     private func lookupColdPrefixTier(
         history: [Int64], rawHist: [Int64],
         candidateMarkers: [String?], candidateMTPFlags: [Bool], allowExact: Bool,
-        cacheDir: URL, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double
+        cacheDir: URL, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        diagnostics: inout FNRestoreDiagnostics
     ) throws -> FNRestoredPrefix? {
         if diskSnapshot == nil { diskSnapshot = snapshotColdPrefixEntries(in: cacheDir) }
         guard let entries = diskSnapshot, !entries.isEmpty else { return nil }
@@ -211,10 +318,13 @@ extension QWHyperStreamRuntime {
                     let expectedHex = String(format: "%016llx", Self.fnPrefixHash(
                         tokens: history[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker))
                     if let match = exactEntries.first(where: { $0.hex == expectedHex }),
-                       let restored = try? readPrefixFile(url: match.url, expectedTokens: history[...],
-                                                            hasMTP: hasMTP, matchedMarker: marker, isExact: true,
-                                                            nextTokenAfterPrefix: nil, cacheDir: cacheDir,
-                                                            diskSnapshot: &diskSnapshot, gpuSec: &gpuSec) {
+                       let restored = try attemptCandidateRestore(tier: "cold SSD", tokenCount: history.count, diagnostics: &diagnostics, { rej in
+                           try readPrefixFile(url: match.url, expectedTokens: history[...],
+                                              hasMTP: hasMTP, matchedMarker: marker, isExact: true,
+                                              nextTokenAfterPrefix: nil, cacheDir: cacheDir,
+                                              diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                              rejection: &rej)
+                       }) {
                         return restored
                     }
                 }
@@ -228,11 +338,13 @@ extension QWHyperStreamRuntime {
                     let expectedHex = String(format: "%016llx", Self.fnPrefixHash(
                         tokens: prefixSlice, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker))
                     if cand.hex == expectedHex,
-                       let restored = try? readPrefixFile(url: cand.url, expectedTokens: prefixSlice,
-                                                            hasMTP: hasMTP, matchedMarker: marker, isExact: false,
-                                                            nextTokenAfterPrefix: Int32(rawHist[cand.len]),
-                                                            cacheDir: cacheDir, diskSnapshot: &diskSnapshot,
-                                                            gpuSec: &gpuSec) {
+                       let restored = try attemptCandidateRestore(tier: "cold SSD", tokenCount: cand.len, diagnostics: &diagnostics, { rej in
+                           try readPrefixFile(url: cand.url, expectedTokens: prefixSlice,
+                                              hasMTP: hasMTP, matchedMarker: marker, isExact: false,
+                                              nextTokenAfterPrefix: Int32(rawHist[cand.len]),
+                                              cacheDir: cacheDir, diskSnapshot: &diskSnapshot,
+                                              gpuSec: &gpuSec, rejection: &rej)
+                       }) {
                         return restored
                     }
                 }
@@ -244,7 +356,8 @@ extension QWHyperStreamRuntime {
     private func readPrefixFile(
         url: URL, expectedTokens: ArraySlice<Int64>, hasMTP: Bool, matchedMarker: String?,
         isExact: Bool, nextTokenAfterPrefix: Int32?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double
+        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        rejection: inout FNRestoreRejection?
     ) throws -> FNRestoredPrefix? {
         let data: Data
         if let warm = prefixCacheWarmStore, warm.canHold(bytes: Self.fileSize(at: url)) {
@@ -258,7 +371,9 @@ extension QWHyperStreamRuntime {
                                                hasMTP: hasMTP, isExact: isExact,
                                                nextTokenAfterPrefix: nextTokenAfterPrefix,
                                                rootHash: rHash, cacheDir: cacheDir,
-                                               diskSnapshot: &diskSnapshot, gpuSec: &gpuSec) else { return nil }
+                                               diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                               rejection: &rejection) else { return nil }
+        Self.ssdWriteQueue.async { QWPrefixColdStore.touch(url) }
         if let warm = prefixCacheWarmStore, warm.canHold(bytes: data.count) {
             let isShared = warm.isSharedBaseEntry(url.lastPathComponent)
             let flags = Self.readHeaderFlags(from: data)
@@ -290,43 +405,39 @@ extension QWHyperStreamRuntime {
         (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
     }
 
-    /// Validates header, token table, payload bounds, DFlash metadata, and KV source before mutating GPU arenas.
-    private func validateAndPlanRestore(
-        base: UnsafeRawPointer, dataCount: Int, expectedTokens: ArraySlice<Int64>,
-        hasMTP: Bool, isExact: Bool, rootHash: UInt64?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?
-    ) -> FNValidatedRestorePlan? {
-        let hdrSize = MemoryLayout<FNPrefixHeader>.size
-        guard let hdr = FNPrefixHeader.read(from: base, count: dataCount) else { return nil }
-        let N = Int(hdr.tokenCount)
-        let isLegacyCompact = (hdr.hasMTP & FNPrefixHeader.compactInPlaceBit) != 0
-        let isRecurrentOnly = (hdr.hasMTP & FNPrefixHeader.recurrentOnlyBit) != 0
-        let isIntermediate = (hdr.hasMTP & FNPrefixHeader.intermediateBit) != 0
+    private func validateRestoreHeader(
+        _ hdr: FNPrefixHeader,
+        expectedCount: Int,
+        hasMTP: Bool,
+        isExact: Bool,
+        wantDFlash: Bool
+    ) -> FNRestoreRejection? {
         let isNoLogits = (hdr.hasMTP & FNPrefixHeader.noLogitsBit) != 0
-        let wantDFlash = (isSingleStreamDFlashSlot && dflash != nil && dflashPrefixMarker != nil)
         let fileHasDFlash = (hdr.hasMTP & FNPrefixHeader.dflashBit) != 0
-        guard !(isExact && isNoLogits),
-              hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version,
-              N == expectedTokens.count, N <= activeCapacity,
-              hdr.kvModeCode == kvModeCode(kvMode),
-              (hdr.hasMTP & 1) == (hasMTP ? 1 : 0),
-              (!wantDFlash || fileHasDFlash),
-              Int(hdr.vocabCount) == vocab, Int(hdr.hiddenSize) == hidden,
-              Int(hdr.widthSize) == width, Int(hdr.hcSize) == hc else { return nil }
-        var offset = hdrSize
-        let tokBytes = N * MemoryLayout<Int64>.size
-        guard offset + tokBytes <= dataCount else { return nil }
-        let storedToks = UnsafeBufferPointer(start: base.advanced(by: offset).assumingMemoryBound(to: Int64.self), count: N)
-        for (i, t) in expectedTokens.enumerated() where storedToks[i] != t { return nil }
-        offset += tokBytes
-        let logitBytes = vocab * MemoryLayout<Float>.size
-        let logitsSrcOff = offset
-        offset += logitBytes
-        let h2Bytes = width * MemoryLayout<Float>.size, moeBytes = hidden * MemoryLayout<Float>.size, injBytes = hc * MemoryLayout<Float>.size
-        guard offset + h2Bytes + moeBytes + injBytes <= dataCount else { return nil }
-        let h2Src = base.advanced(by: offset); offset += h2Bytes
-        let moeSrc = base.advanced(by: offset); offset += moeBytes
-        let injSrc = base.advanced(by: offset); offset += injBytes
+        if isExact && isNoLogits { return FNRestoreRejection("exact match has no logits (periodic checkpoint)", isBenign: true) }
+        guard hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version else {
+            return FNRestoreRejection("invalid prefix cache header magic or version")
+        }
+        let N = Int(hdr.tokenCount)
+        guard N == expectedCount, N <= activeCapacity else {
+            return FNRestoreRejection("token count \(N) mismatches expected \(expectedCount) or exceeds capacity \(activeCapacity)")
+        }
+        guard hdr.kvModeCode == kvModeCode(kvMode),
+              (hdr.hasMTP & 1) == (hasMTP ? 1 : 0) else {
+            return FNRestoreRejection("kvMode or MTP flag mismatch")
+        }
+        guard (!wantDFlash || fileHasDFlash) else { return FNRestoreRejection("DFlash state required but absent") }
+        guard Int(hdr.vocabCount) == vocab, Int(hdr.hiddenSize) == hidden,
+              Int(hdr.widthSize) == width, Int(hdr.hcSize) == hc else {
+            return FNRestoreRejection("model geometry mismatch")
+        }
+        return nil
+    }
+
+    private func computeRestoreLayerOffsets(
+        startOffset: Int, tokenCount N: Int, isRecurrentOnly: Bool, isLegacyCompact: Bool
+    ) -> (layerOffsets: [Int], nextOffset: Int) {
+        var offset = startOffset
         var layerOffsets = [Int](repeating: 0, count: layerRecords.count)
         for (i, rec) in layerRecords.enumerated() {
             layerOffsets[i] = offset
@@ -338,15 +449,72 @@ extension QWHyperStreamRuntime {
                 else if !isLegacyCompact { offset += L.fullBytes(tokens: N) }
             }
         }
+        return (layerOffsets, offset)
+    }
+
+    /// Validates header, token table, payload bounds, DFlash metadata, and KV source before mutating GPU arenas.
+    private func validateAndPlanRestore(
+        base: UnsafeRawPointer, dataCount: Int, expectedTokens: ArraySlice<Int64>,
+        hasMTP: Bool, isExact: Bool, rootHash: UInt64?, cacheDir: URL?,
+        diskSnapshot: inout [FNPrefixDiskEntry]?,
+        rejection: inout FNRestoreRejection?
+    ) -> FNValidatedRestorePlan? {
+        let hdrSize = MemoryLayout<FNPrefixHeader>.size
+        guard let hdr = FNPrefixHeader.read(from: base, count: dataCount) else {
+            rejection = FNRestoreRejection("truncated prefix cache header")
+            return nil
+        }
+        let N = Int(hdr.tokenCount)
+        let isLegacyCompact = (hdr.hasMTP & FNPrefixHeader.compactInPlaceBit) != 0
+        let isRecurrentOnly = (hdr.hasMTP & FNPrefixHeader.recurrentOnlyBit) != 0
+        let isIntermediate = (hdr.hasMTP & FNPrefixHeader.intermediateBit) != 0
+        let wantDFlash = (isSingleStreamDFlashSlot && dflash != nil && dflashPrefixMarker != nil)
+        if let hdrRej = validateRestoreHeader(
+            hdr, expectedCount: expectedTokens.count, hasMTP: hasMTP, isExact: isExact, wantDFlash: wantDFlash
+        ) {
+            rejection = hdrRej
+            return nil
+        }
+        var offset = hdrSize
+        let tokBytes = N * MemoryLayout<Int64>.size
+        guard offset + tokBytes <= dataCount else {
+            rejection = FNRestoreRejection("truncated token table")
+            return nil
+        }
+        let storedToks = UnsafeBufferPointer(start: base.advanced(by: offset).assumingMemoryBound(to: Int64.self), count: N)
+        for (i, t) in expectedTokens.enumerated() where storedToks[i] != t {
+            rejection = FNRestoreRejection("token mismatch at index \(i)")
+            return nil
+        }
+        offset += tokBytes
+        let logitsSrcOff = offset
+        offset += vocab * MemoryLayout<Float>.size
+        let h2Bytes = width * MemoryLayout<Float>.size, moeBytes = hidden * MemoryLayout<Float>.size, injBytes = hc * MemoryLayout<Float>.size
+        guard offset + h2Bytes + moeBytes + injBytes <= dataCount else {
+            rejection = FNRestoreRejection("truncated boundary state payload")
+            return nil
+        }
+        let h2Src = base.advanced(by: offset); offset += h2Bytes
+        let moeSrc = base.advanced(by: offset); offset += moeBytes
+        let injSrc = base.advanced(by: offset); offset += injBytes
+        let layout = computeRestoreLayerOffsets(
+            startOffset: offset, tokenCount: N, isRecurrentOnly: isRecurrentOnly, isLegacyCompact: isLegacyCompact
+        )
+        let layerOffsets = layout.layerOffsets
+        offset = layout.nextOffset
         let mtpSrcOffset = offset
         if hasMTP, let mtp = self.mtp {
             let L = FNAttnKVLayout(mtp.attnState1)
             if isLegacyCompact || isRecurrentOnly {
-                guard N > 0 else { return nil }
+                guard N > 0 else { rejection = FNRestoreRejection("empty recurrent MTP checkpoint"); return nil }
                 offset += L.recurrentBytes(isMTP: true)
             } else {
                 offset += L.fullBytes(tokens: N)
             }
+        }
+        guard offset <= dataCount else {
+            rejection = FNRestoreRejection("truncated KV payload (\(dataCount) < \(offset) bytes)")
+            return nil
         }
         let dflashOffset = offset
         if wantDFlash {
@@ -354,17 +522,19 @@ extension QWHyperStreamRuntime {
                   FNGPUDFlash.validatePrefixPayload(
                       from: base, dataCount: dataCount, offset: dflashOffset,
                       dflash: dflash, expectedMarker: marker, expectedTokens: N
-                  ) else { return nil }
+                  ) else { rejection = FNRestoreRejection("DFlash payload mismatch or truncation"); return nil }
         }
-        guard offset <= dataCount else { return nil }
         let inPlaceKV = residentKVWatermark.canReuseInPlace(expectedTokens: expectedTokens, hasMTP: hasMTP || wantDFlash)
-        if isLegacyCompact && !inPlaceKV { return nil }
+        if isLegacyCompact && !inPlaceKV {
+            rejection = FNRestoreRejection("legacy compact entry lacks resident in-place KV")
+            return nil
+        }
         let descendant: FNDescendantKVSource?
         if isRecurrentOnly && !inPlaceKV {
             guard let found = findFullDescendantKVSource(
                 expectedTokens: expectedTokens, requireMTP: hasMTP, rootHash: rootHash,
                 cacheDir: cacheDir, diskSnapshot: &diskSnapshot
-            ) else { return nil }
+            ) else { rejection = FNRestoreRejection("recurrent checkpoint has no surviving full KV donor"); return nil }
             descendant = found
         } else {
             descendant = nil
@@ -377,13 +547,52 @@ extension QWHyperStreamRuntime {
         )
     }
 
+    private func finalizeRestoredGPUState(
+        hit initialHit: FNRestoredPrefix,
+        inPlaceKV: Bool,
+        tokenCount: Int,
+        prevHighWater: Int,
+        hasMTP: Bool,
+        mtpSeedToken: Int32?,
+        projectLast: Bool,
+        gpuSec: inout Double
+    ) throws -> FNRestoredPrefix {
+        var hit = initialHit
+        do {
+            // Rebuild LSA clusters BEFORE MTP re-seeding so MTP row (N - 1) selects over fresh clusters.
+            if !inPlaceKV || tokenCount < prevHighWater {
+                try rebuildLSAClustersIfNeeded(count: tokenCount, includeMTP: hasMTP)
+            }
+            if let nextTok = mtpSeedToken, let mtp = self.mtp, let lastDecodeSlot = decodeStack.slots.last {
+                let s = lastDecodeSlot.scratch
+                let preInj = (base: s.h2, src: s.moeOut, scale: s.injB)
+                let updatedDraft = try mtp.forwardPrefill(streamBuf: decodeStack.lastStreamTensor, preInject: preInj,
+                                                          nextTokens: [nextTok], startPos: tokenCount - 1,
+                                                          prefillScratch: mtp.scratch1, projectLastRow: projectLast)
+                gpuSec += mtp.lastGPUMillis / 1000.0
+                if projectLast {
+                    hit = FNRestoredPrefix(matched: hit.matched, lastArgmax: hit.lastArgmax,
+                                           mtpDraft: updatedDraft, dflashCacheOffset: hit.dflashCacheOffset, tier: hit.tier)
+                }
+            }
+        } catch {
+            highWaterPos = max(highWaterPos, prevHighWater)
+            residentKVHistory.removeAll(keepingCapacity: true)
+            residentKVHasMTP = false
+            throw error
+        }
+        return hit
+    }
+
     /// Puts a saved prefix back into the engine's state; validates all bounds and KV sources before mutating GPU arenas.
     private func restorePrefix(
         data: Data, expectedTokens: ArraySlice<Int64>, hasMTP: Bool, isExact: Bool,
         nextTokenAfterPrefix: Int32?, rootHash: UInt64?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double
+        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        rejection: inout FNRestoreRejection?
     ) throws -> FNRestoredPrefix? {
         var pendingInPlaceKV = false
+        var pendingHasMTPWatermark = false
         var pendingPrevHighWater = 0
         var pendingN = 0
         var pendingMTPSeedToken: Int32? = nil
@@ -393,7 +602,7 @@ extension QWHyperStreamRuntime {
                   let plan = validateAndPlanRestore(
                       base: base, dataCount: data.count, expectedTokens: expectedTokens,
                       hasMTP: hasMTP, isExact: isExact, rootHash: rootHash,
-                      cacheDir: cacheDir, diskSnapshot: &diskSnapshot
+                      cacheDir: cacheDir, diskSnapshot: &diskSnapshot, rejection: &rejection
                   ) else { return nil }
             let N = plan.tokenCount
             if isExact {
@@ -434,37 +643,29 @@ extension QWHyperStreamRuntime {
                     from: base, dataCount: data.count, offset: &dfOff,
                     dflash: dflash, expectedMarker: marker, expectedTokens: N
                 ) else {
+                    highWaterPos = max(highWaterPos, prevWater)
                     residentKVHistory.removeAll(keepingCapacity: true)
                     residentKVHasMTP = false
+                    rejection = FNRestoreRejection("DFlash payload restore failed")
                     return nil
                 }
                 restoredDFlashOffset = off
             }
-            residentKVWatermark.recordRestored(expectedTokens: expectedTokens,
-                                               hasMTP: hasMTP || plan.wantDFlash, inPlace: plan.inPlaceKV)
             pendingInPlaceKV = plan.inPlaceKV
+            pendingHasMTPWatermark = hasMTP || plan.wantDFlash
             pendingPrevHighWater = prevWater
             pendingN = N
             return FNRestoredPrefix(matched: N, lastArgmax: Int(plan.hdr.lastArgmax),
                                     mtpDraft: Int(plan.hdr.mtpDraft), dflashCacheOffset: restoredDFlashOffset)
         }
-        guard var hit = restored else { return nil }
-        // Rebuild LSA clusters BEFORE MTP re-seeding so MTP row (N - 1) selects over fresh clusters.
-        if !pendingInPlaceKV || pendingN < pendingPrevHighWater {
-            try rebuildLSAClustersIfNeeded(count: pendingN, includeMTP: hasMTP)
-        }
-        if let nextTok = pendingMTPSeedToken, let mtp = self.mtp, let lastDecodeSlot = decodeStack.slots.last {
-            let s = lastDecodeSlot.scratch
-            let preInj = (base: s.h2, src: s.moeOut, scale: s.injB)
-            let updatedDraft = try mtp.forwardPrefill(streamBuf: decodeStack.lastStreamTensor, preInject: preInj,
-                                                      nextTokens: [nextTok], startPos: pendingN - 1,
-                                                      prefillScratch: mtp.scratch1, projectLastRow: pendingMTPProjectLast)
-            gpuSec += mtp.lastGPUMillis / 1000.0
-            if pendingMTPProjectLast {
-                hit = FNRestoredPrefix(matched: hit.matched, lastArgmax: hit.lastArgmax,
-                                       mtpDraft: updatedDraft, dflashCacheOffset: hit.dflashCacheOffset, tier: hit.tier)
-            }
-        }
+        guard let initialHit = restored else { return nil }
+        let hit = try finalizeRestoredGPUState(
+            hit: initialHit, inPlaceKV: pendingInPlaceKV, tokenCount: pendingN,
+            prevHighWater: pendingPrevHighWater, hasMTP: hasMTP,
+            mtpSeedToken: pendingMTPSeedToken, projectLast: pendingMTPProjectLast, gpuSec: &gpuSec
+        )
+        residentKVWatermark.recordRestored(expectedTokens: expectedTokens,
+                                           hasMTP: pendingHasMTPWatermark, inPlace: pendingInPlaceKV)
         return hit
     }
 }

@@ -124,10 +124,11 @@ public enum QWAttnSplitPolicy {
         kvHeads: Int,
         pos0: Int,
         maxSplits: Int = 32,
-        gpuCores: Int = 40
+        gpuCores: Int = 40,
+        hasQSA: Bool = true
     ) -> Int {
         let clampedMax = max(1, maxSplits)
-        let activeKeys = min(2051, max(1, pos0 + rows))
+        let activeKeys = hasQSA ? min(2051, max(1, pos0 + rows)) : max(1, pos0 + rows)
         let rawSplits = min(clampedMax, max(1, (activeKeys + 95) / 96))
         let baseTGs = max(1, rows * max(1, kvHeads))
         let targetCapTGs = min(rawSplits * baseTGs, 2 * max(1, gpuCores))

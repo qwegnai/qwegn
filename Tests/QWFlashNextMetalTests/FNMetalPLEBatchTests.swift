@@ -105,7 +105,7 @@ final class FNMetalPLEBatchTests: XCTestCase {
                            experts: 1, topK: 1, intermediate: 1, sharedIntermediate: 1)
         for strided in [false, true] {
             let scratch = try FNGPUScratch(arena: arena, T: batch, hidden: hidden, hc: hc, lowrank: 1,
-                                           moe: moe, ple: nil, gdn: nil, attn: nil)
+                                           ffn: .moe(moe), ple: nil, gdn: nil, attn: nil)
             arena.write(scratch.pleKV, from: kvValues)
             arena.write(scratch.pleQueryN, from: queryValues)
             let pair = try XCTUnwrap(hal.begin(.concurrent))
@@ -444,9 +444,9 @@ final class FNMetalPLEBatchTests: XCTestCase {
             let outRefBuf = try act.allocate(QWTensorShape([rows * width], .f32))
             let outFusedBuf = try act.allocate(QWTensorShape([rows * width], .f32))
             let scratch = try FNGPUScratch(arena: arena, T: rows, hidden: hidden, hc: hc, lowrank: 1,
-                                           moe: FNGPUMoE(gateAndSharedBF16: normKey, gateUp: dummy, down: dummy,
-                                                         sharedGateUp: dummy, sharedDown: dummy, sharedGateScalar: normKey,
-                                                         experts: 1, topK: 1, intermediate: 1, sharedIntermediate: 1),
+                                           ffn: .moe(FNGPUMoE(gateAndSharedBF16: normKey, gateUp: dummy, down: dummy,
+                                                              sharedGateUp: dummy, sharedDown: dummy, sharedGateScalar: normKey,
+                                                              experts: 1, topK: 1, intermediate: 1, sharedIntermediate: 1)),
                                            ple: nil, gdn: nil, attn: nil)
             let nk = (0..<width).map { Float((($0 * 7) % 19) - 9) * 0.04 }
             let nq = (0..<width).map { Float((($0 * 11) % 17) - 8) * 0.05 }

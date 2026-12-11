@@ -115,7 +115,7 @@
 }
 
 .chat-session-item.is-active {
-  border-color: rgba(110, 168, 255, 0.5);
+  border-color: rgba(103, 200, 255, 0.42);
   background: var(--accent-soft);
 }
 
@@ -357,7 +357,7 @@
   right: 16px;
   bottom: 12px;
   z-index: 4;
-  background: rgba(21, 27, 35, 0.92);
+  background: rgba(14, 16, 20, 0.92);
   border-color: var(--border-strong);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(8px);
@@ -406,8 +406,8 @@
 }
 
 .chat-turn-user {
-  border-color: rgba(110, 168, 255, 0.28);
-  background: rgba(110, 168, 255, 0.06);
+  border-color: rgba(103, 200, 255, 0.24);
+  background: rgba(103, 200, 255, 0.05);
 }
 
 .chat-turn-assistant {

@@ -129,7 +129,7 @@ extension QWInkling2Runtime {
                 storePrefixSnapshot(
                     slot: slot, tokens: Array(req.prompt.prefix(pos)),
                     salt: req.cacheSalt, lastChunkRowsForFinalNorm: lastChunkRows,
-                    isBranchCheckpoint: true
+                    isBranchCheckpoint: false, pinToSlot: false
                 )
             }
         }

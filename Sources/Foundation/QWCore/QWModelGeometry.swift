@@ -206,6 +206,9 @@ public struct QWModelGeometry: Sendable, Equatable {
     public var indexShareForMTP: Bool { descriptor.indexShareForMTP }
     public var indexerRopeInterleave: Bool { descriptor.indexerRopeInterleave }
     public var indexerHeads: Int { descriptor.indexerHeads ?? 0 }
+    /// True when HyperStream full-attention kernels run QSA block-sparse selection (`QW_FC_QSA_ENABLED`).
+    /// Non-HyperStream test geometries (`hcCount <= 1`) default to `true` to match QSA kernel fixtures.
+    public var qsaAttentionEnabled: Bool { (descriptor.hcCount ?? 0) <= 1 || indexerHeads > 0 }
     public var indexerHeadDim: Int { descriptor.indexerHeadDim ?? 0 }
     public var indexerBudget: Int { descriptor.indexerBudget ?? 0 }
     public var indexerCompressRatio: Int { max(1, descriptor.indexerCompressRatio ?? 1) }

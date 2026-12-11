@@ -186,6 +186,7 @@ public final class QWQSACacheState: @unchecked Sendable {
     public static let defaultMaxSplits = 32
     public let fullCapacity: Int, hidden: Int, rows: Int
     public let maxSplits: Int
+    public let hasIndexCache: Bool
     public private(set) var capacity: Int
     public let kvMode: QWQSAKVStorageMode
     public var lsaClusters: LSAClusterState? {
@@ -226,6 +227,8 @@ public final class QWQSACacheState: @unchecked Sendable {
         self.hidden = hidden
         self.rows = 1
         self.maxSplits = Self.defaultMaxSplits
+        let hasIdx = a.indexHeads > 0 && a.indexHeadDim > 0
+        self.hasIndexCache = hasIdx
         self.kvMode = kvMode
         let act = arena.activationsRegion()
         let kvAlloc = arena.regionSizes.kv > 0 ? arena.kvRegion() : act
@@ -262,8 +265,10 @@ public final class QWQSACacheState: @unchecked Sendable {
             kMeta = try kvF16(kvAlloc, capacity * a.kvHeads * 4)
             vMeta = try kvF16(kvVAlloc, capacity * a.kvHeads * 4)
         }
-        indexK = try kvF16(kvAlloc, capacity * a.indexHeadDim)
-        pooled = try kvF16(kvVAlloc, blocks * a.indexHeadDim)
+        let idxCacheElems = hasIdx ? capacity * a.indexHeadDim : 1
+        let poolCacheElems = hasIdx ? blocks * a.indexHeadDim : 1
+        indexK = try kvF16(kvAlloc, idxCacheElems)
+        pooled = try kvF16(kvVAlloc, poolCacheElems)
         fullK = k; fullV = v; fullKMeta = kMeta; fullVMeta = vMeta
         fullIndexK = indexK; fullPooled = pooled
         if let sr = sharedRope {
@@ -271,19 +276,21 @@ public final class QWQSACacheState: @unchecked Sendable {
         } else {
             let cosT = try f32(capacity * a.rotaryDim)
             let sinT = try f32(capacity * a.rotaryDim)
-            let bcosT = try f32(blocks * a.rotaryDim)
-            let bsinT = try f32(blocks * a.rotaryDim)
+            let bcosT = try f32(hasIdx ? blocks * a.rotaryDim : 1)
+            let bsinT = try f32(hasIdx ? blocks * a.rotaryDim : 1)
             withExtendedLifetime(arena) {
                 a.rope.writeTables(
                     count: capacity, stride: 1,
                     cosDst: arena.cpuPointer(of: cosT).assumingMemoryBound(to: Float.self),
                     sinDst: arena.cpuPointer(of: sinT).assumingMemoryBound(to: Float.self)
                 )
-                a.rope.writeTables(
-                    count: blocks, stride: a.compress,
-                    cosDst: arena.cpuPointer(of: bcosT).assumingMemoryBound(to: Float.self),
-                    sinDst: arena.cpuPointer(of: bsinT).assumingMemoryBound(to: Float.self)
-                )
+                if hasIdx {
+                    a.rope.writeTables(
+                        count: blocks, stride: a.compress,
+                        cosDst: arena.cpuPointer(of: bcosT).assumingMemoryBound(to: Float.self),
+                        sinDst: arena.cpuPointer(of: bsinT).assumingMemoryBound(to: Float.self)
+                    )
+                }
             }
             cos = cosT; sin = sinT; bcos = bcosT; bsin = bsinT
         }
@@ -291,16 +298,19 @@ public final class QWQSACacheState: @unchecked Sendable {
         src = try f32(a.bankRows)
         q = try f32(a.heads * a.headDim)
         gateF = try f32(a.heads * a.headDim)
-        idxQ = try f32(a.indexHeads * a.indexHeadDim)
-        list = try act.allocate(QWTensorShape([a.blockTopK], .i32))
-        arena.write(list, from: (0..<a.blockTopK).map(Int32.init))
+        idxQ = try f32(hasIdx ? a.indexHeads * a.indexHeadDim : 1)
+        let listCount = hasIdx ? max(1, a.blockTopK) : 1
+        list = try act.allocate(QWTensorShape([listCount], .i32))
+        if hasIdx && a.blockTopK > 0 {
+            arena.write(list, from: (0..<a.blockTopK).map(Int32.init))
+        }
         if let sq = sharedQSAScores {
             qsaScores = sq
         } else {
-            qsaScores = try act.allocate(QWTensorShape([max(1, blocks)], .i32))
+            qsaScores = try act.allocate(QWTensorShape([hasIdx ? max(1, blocks) : 1], .i32))
         }
-        qsaTopKPartScores = try act.allocate(QWTensorShape([4096], .i32))
-        qsaTopKPartIdx = try act.allocate(QWTensorShape([4096], .i32))
+        qsaTopKPartScores = try act.allocate(QWTensorShape([hasIdx ? 4096 : 1], .i32))
+        qsaTopKPartIdx = try act.allocate(QWTensorShape([hasIdx ? 4096 : 1], .i32))
         attnOut = try f32(a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([1, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([1, a.heads, maxSplits, 2], .f32))
@@ -315,6 +325,7 @@ public final class QWQSACacheState: @unchecked Sendable {
         self.hidden = base.hidden
         self.rows = rows
         self.maxSplits = Self.defaultMaxSplits
+        self.hasIndexCache = base.hasIndexCache
         self.kvMode = base.kvMode
         self.fullLSAClusters = base.fullLSAClusters ?? base.lsaClusters
         self.lsaClusters = base.lsaClusters
@@ -330,17 +341,20 @@ public final class QWQSACacheState: @unchecked Sendable {
         src = try f32(rows * a.bankRows)
         q = try f32(rows * a.heads * a.headDim)
         gateF = try f32(rows * a.heads * a.headDim)
-        idxQ = try f32(rows * a.indexHeads * a.indexHeadDim)
-        list = try act.allocate(QWTensorShape([rows * a.blockTopK], .i32))
-        arena.write(list, from: (0..<rows).flatMap { _ in (0..<a.blockTopK).map(Int32.init) })
+        idxQ = try f32(hasIndexCache ? rows * a.indexHeads * a.indexHeadDim : 1)
+        let listCount = hasIndexCache ? max(1, rows * a.blockTopK) : 1
+        list = try act.allocate(QWTensorShape([listCount], .i32))
+        if hasIndexCache && a.blockTopK > 0 {
+            arena.write(list, from: (0..<rows).flatMap { _ in (0..<a.blockTopK).map(Int32.init) })
+        }
         if let sq = sharedQSAScores {
             qsaScores = sq
         } else {
-            qsaScores = try act.allocate(QWTensorShape([max(1, rows * blocks)], .i32))
+            qsaScores = try act.allocate(QWTensorShape([hasIndexCache ? max(1, rows * blocks) : 1], .i32))
         }
         let splitRows = min(rows, 8)
-        qsaTopKPartScores = try act.allocate(QWTensorShape([splitRows * 4096], .i32))
-        qsaTopKPartIdx = try act.allocate(QWTensorShape([splitRows * 4096], .i32))
+        qsaTopKPartScores = try act.allocate(QWTensorShape([hasIndexCache ? splitRows * 4096 : 1], .i32))
+        qsaTopKPartIdx = try act.allocate(QWTensorShape([hasIndexCache ? splitRows * 4096 : 1], .i32))
         attnOut = try f32(rows * a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, 2], .f32))
@@ -373,10 +387,12 @@ public final class QWQSACacheState: @unchecked Sendable {
         let kvSlice = kvViews(pos: pos0, count: slotCap, kvHeads: a.kvHeads, headDim: a.headDim)
         capacity = slotCap
         k = kvSlice.k; v = kvSlice.v; kMeta = kvSlice.kMeta; vMeta = kvSlice.vMeta
-        indexK = fullIndexK.slice(byteOffset: pos0 * a.indexHeadDim * 2, count: slotCap * a.indexHeadDim, dtype: .f16)
-        let block0 = pos0 / a.compress
-        let blocks = slotCap / a.compress
-        pooled = fullPooled.slice(byteOffset: block0 * a.indexHeadDim * 2, count: blocks * a.indexHeadDim, dtype: .f16)
+        if hasIndexCache {
+            indexK = fullIndexK.slice(byteOffset: pos0 * a.indexHeadDim * 2, count: slotCap * a.indexHeadDim, dtype: .f16)
+            let block0 = pos0 / a.compress
+            let blocks = slotCap / a.compress
+            pooled = fullPooled.slice(byteOffset: block0 * a.indexHeadDim * 2, count: blocks * a.indexHeadDim, dtype: .f16)
+        }
     }
 
     /// Slices K, V, kMeta, and vMeta at `pos` for `count` rows.

@@ -457,7 +457,10 @@ final class QWHyperStreamStreamingHost: @unchecked Sendable {
         let pleHistRows = hasPLE ? ((descriptor.pleConvKernel ?? 4) - 1) * (descriptor.ngramSize ?? 3) : 0
         let pleHistBytes = hasPLE ? (8 * pleHistRows * width * 4) : 0
         let attnKVBytes = hasFull ? (kvCap * (2 * descriptor.kvHeads * descriptor.headDim * 4 + (descriptor.indexerHeadDim ?? 128) * 4) + (32 << 20)) : (1 << 20)
-        let scratchEst = max(128 << 20, maxChunk * max(width * 24, (descriptor.expertsPerTok ?? 8) * (descriptor.moeIntermediate ?? 1024) * 12) * 4)
+        let ffnScratchElems = max(
+            (descriptor.expertsPerTok ?? 8) * (descriptor.moeIntermediate ?? 1024) * 12,
+            (descriptor.denseIntermediate ?? 1024) * 16)
+        let scratchEst = max(128 << 20, maxChunk * max(width * 24, ffnScratchElems) * 4)
         let ropeBytes = hasFull ? (kvCap * descriptor.rotaryDims * 12) : 0
         let actBytes = qwAlignUp(scratchEst + gdnRingBytes + pleHistBytes + ropeBytes + 2 * maxChunk * width * 4 + (32 << 20), 4096)
 
@@ -494,25 +497,39 @@ final class QWHyperStreamStreamingHost: @unchecked Sendable {
             states: gdnStates, convState: gdnConv, replayLog: nil,
             vHeads: descriptor.gdnVHeads, kHeads: descriptor.gdnQKHeads,
             kDim: descriptor.gdnHeadDim, vDim: descriptor.gdnHeadDim, convDim: convDim) : nil
+        let hasQSA = descriptor.indexerHeads != nil
+        let dummyIxH = hasQSA ? (descriptor.indexerHeads ?? 4) : 0
+        let dummyIxKV = hasQSA ? (descriptor.indexerKvHeads ?? 1) : 0
+        let dummyIxD = hasQSA ? (descriptor.indexerHeadDim ?? 128) : 0
+        let dummyIxComp = descriptor.indexerCompressRatio ?? 4
+        let dummyTopK = hasQSA ? ((descriptor.indexerBudget ?? 2048) / max(1, dummyIxComp)) : 0
         let dummyAttn: FNGPUAttnMixer? = hasFull ? FNGPUAttnMixer(
-            bank: stubView, oProj: stubView, qNorm: stubTV, kNorm: stubTV, iqNorm: stubTV, ikNorm: stubTV,
+            bank: stubView, oProj: stubView, qNorm: stubTV, kNorm: stubTV,
+            iqNorm: hasQSA ? stubTV : nil, ikNorm: hasQSA ? stubTV : nil,
             heads: descriptor.qHeads, kvHeads: descriptor.kvHeads, headDim: descriptor.headDim,
-            indexHeads: descriptor.indexerHeads ?? 4, indexKVHeads: descriptor.indexerKvHeads ?? 1,
-            indexHeadDim: descriptor.indexerHeadDim ?? 128, rotaryDim: rope.rotaryDim,
-            compress: descriptor.indexerCompressRatio ?? 4,
-            blockTopK: (descriptor.indexerBudget ?? 2048) / max(1, descriptor.indexerCompressRatio ?? 4),
+            indexHeads: dummyIxH, indexKVHeads: dummyIxKV,
+            indexHeadDim: dummyIxD, rotaryDim: rope.rotaryDim,
+            compress: dummyIxComp,
+            blockTopK: dummyTopK,
             bankRows: descriptor.qHeads * 2 * descriptor.headDim + 2 * descriptor.kvHeads * descriptor.headDim
-                + ((descriptor.indexerHeads ?? 4) + (descriptor.indexerKvHeads ?? 1)) * (descriptor.indexerHeadDim ?? 128),
+                + (dummyIxH + dummyIxKV) * dummyIxD,
             rope: rope) : nil
-        let dummyMoE = FNGPUMoE(
-            gateAndSharedBF16: stubTV, gateUp: stubView, down: stubView,
-            sharedGateUp: stubView, sharedDown: stubView, sharedGateScalar: stubTV,
-            experts: descriptor.numExperts ?? 64, topK: descriptor.expertsPerTok ?? 8,
-            intermediate: descriptor.moeIntermediate ?? 1024,
-            sharedIntermediate: descriptor.sharedExpertIntermediate ?? 1024)
+        let dummyFFN: FNGPUFFN
+        if let experts = descriptor.numExperts {
+            dummyFFN = .moe(FNGPUMoE(
+                gateAndSharedBF16: stubTV, gateUp: stubView, down: stubView,
+                sharedGateUp: stubView, sharedDown: stubView, sharedGateScalar: stubTV,
+                experts: experts, topK: descriptor.expertsPerTok ?? 8,
+                intermediate: descriptor.moeIntermediate ?? 1024,
+                sharedIntermediate: descriptor.sharedExpertIntermediate ?? 1024))
+        } else {
+            dummyFFN = .dense(FNGPUDenseMLP(
+                gateUp: stubView, down: stubView,
+                intermediate: descriptor.denseIntermediate ?? 1024))
+        }
         self.scratch = try FNGPUScratch(
             arena: localArena, T: maxChunk, hidden: h, hc: hcCount, lowrank: lowrank,
-            moe: dummyMoE, ple: nil, gdn: dummyGDN, attn: dummyAttn,
+            ffn: dummyFFN, ple: nil, gdn: dummyGDN, attn: dummyAttn,
             extraEmbedDim: descriptor.pleEmbedDim ?? 0, maxCapacity: kvCap)
         self.attnState = try dummyAttn.map { a in
             try FNGPUAttnDecodeState(arena: localArena, mixer: a, hidden: h, capacity: kvCap, kvMode: kvMode)
@@ -532,57 +549,6 @@ final class QWHyperStreamStreamingHost: @unchecked Sendable {
         }
         self.pleEmbeddings = pleMap
         self.residentBytes = arena.committedBytes
-    }
-
-    func encodeResetRowState(_ cb: any MTLCommandBuffer, layer: FNGPULayerWeights) {
-        if case .gdn(let g) = layer.mixer { g.resetParities() }
-        layer.ple?.parity = 0
-        guard let blit = cb.makeBlitCommandEncoder() else { return }
-        if let r = gdnStateRing {
-            let b = r.region.base + r.offset
-            blit.fill(buffer: r.region.buffer, range: b..<(b + r.bytes), value: 0)
-        }
-        if let c = gdnConvRing {
-            let b = c.region.base + c.offset
-            blit.fill(buffer: c.region.buffer, range: b..<(b + c.bytes), value: 0)
-        }
-        if let p = pleHistoryRing {
-            let b = p.region.base + p.offset
-            blit.fill(buffer: p.region.buffer, range: b..<(b + p.bytes), value: 0)
-        }
-        blit.endEncoding()
-    }
-
-    func prewarmPLEIfNeeded(layerIndex: Int, config: QWLayerStreamTapConfig) throws {
-        guard let emb = pleEmbeddings[layerIndex],
-              let hfRows = emb.rows as? QWHFPLENgramRows else { return }
-        let hc = (emb.ngram - 1) * emb.headsPerNgram
-        guard hc > 0 else { return }
-        var rowIDs: [Int] = []
-        rowIDs.reserveCapacity(config.totalTokens * hc)
-        var scratchIDs = [UInt32](repeating: 0, count: hc)
-        for rowIdx in 0..<config.rowCount {
-            let start = config.rowOffsets[rowIdx]
-            let len = config.rowLengths[rowIdx]
-            let rowToks64 = (0..<len).map { Int64(config.activeInputIds[start + $0]) }
-            scratchIDs.withUnsafeMutableBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                for t in 0..<len {
-                    emb.writeTokenRowIds(into: base, tokens: rowToks64, startPos: t, t: 0)
-                    for hIdx in 0..<hc { rowIDs.append(Int(base[hIdx])) }
-                }
-            }
-        }
-        _ = try hfRows.prewarm(rowIDs: rowIDs)
-    }
-
-    func stagePLEIfNeeded(layerIndex: Int, rowTokens: [Int64], pos: Int, rows: Int) {
-        guard let emb = pleEmbeddings[layerIndex], rows > 0 else { return }
-        let dst = arena.cpuPointer(of: scratch.pleEmbed).assumingMemoryBound(to: Float.self)
-        let addr = Int(bitPattern: dst)
-        withExtendedLifetime(scratch.pleEmbed.region.buffer) {
-            QWPLEOperator.stageTargets([(emb, addr)], history: rowTokens, startPos: pos, count: rows)
-        }
     }
 
     func encodeLayerChunk(

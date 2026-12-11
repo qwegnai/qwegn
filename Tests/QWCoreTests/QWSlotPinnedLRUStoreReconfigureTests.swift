@@ -157,6 +157,119 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         store.removeAll()
         XCTAssertEqual(observedOutsideLock, ["a", "c", "b"])
     }
+
+    func testMakeRoomPreservesBranchCheckpointsWhenFullSlotEvictionIsRequired() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3880, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 97_487, slot: 0, history: Array(0..<10)))
+        for idx in 1...5 {
+            XCTAssertTrue(store.store(
+                key: "anchor-\(idx)", value: 10 + idx, charge: 11, tokenCount: 20_000 * idx,
+                slot: nil, isBranchCheckpoint: true
+            ))
+        }
+        XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
+        XCTAssertEqual(store.chargedBytes, 2955)
+
+        // Incoming 1450 needs 525 bytes; all 5 anchors total 55 bytes, so Pass 1b skips them and Pass 2 evicts slot0.
+        XCTAssertTrue(store.store(key: "slot2", value: 3, charge: 1450, tokenCount: 97_511, slot: 2, history: Array(200..<210)))
+        XCTAssertFalse(store.contains("slot0"))
+        XCTAssertTrue(store.contains("slot1"))
+        XCTAssertTrue(store.contains("slot2"))
+        for idx in 1...5 {
+            XCTAssertTrue(store.contains("anchor-\(idx)"), "branch anchor-\(idx) must survive stale full-slot eviction")
+        }
+        XCTAssertEqual(store.chargedBytes, 2955)
+    }
+
+    func testMakeRoomEvictsBranchCheckpointsWhenTheyAloneSatisfyDeficit() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 2970, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 97_487, slot: 0, history: Array(0..<10)))
+        for idx in 1...5 {
+            XCTAssertTrue(store.store(
+                key: "anchor-\(idx)", value: 10 + idx, charge: 11, tokenCount: 20_000 * idx,
+                slot: nil, isBranchCheckpoint: true
+            ))
+        }
+        XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
+
+        // Incoming 20 bytes needs 5 bytes (<= 55 branch bytes): Pass 1b evicts 1 oldest anchor, keeping both full slots.
+        XCTAssertTrue(store.store(key: "anchor-6", value: 16, charge: 20, tokenCount: 97_472, slot: nil, isBranchCheckpoint: true))
+        XCTAssertTrue(store.contains("slot0"))
+        XCTAssertTrue(store.contains("slot1"))
+        XCTAssertFalse(store.contains("anchor-1"))
+        for idx in 2...6 {
+            XCTAssertTrue(store.contains("anchor-\(idx)"))
+        }
+    }
+
+    func testMakeRoomEvictsBranchCheckpointsInPass3WhenBothSlotsAndBranchesNeeded() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3000, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 97_487, slot: 0, history: Array(0..<10)))
+        for idx in 1...5 {
+            XCTAssertTrue(store.store(
+                key: "anchor-\(idx)", value: 10 + idx, charge: 11, tokenCount: 20_000 * idx,
+                slot: nil, isBranchCheckpoint: true
+            ))
+        }
+        XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
+
+        // Incoming 2960 needs both full slots plus 2 oldest anchors (leaving 3 newest anchors + 2960 = 2993 <= 3000).
+        XCTAssertTrue(store.store(key: "huge", value: 9, charge: 2960, tokenCount: 120_000, slot: 2, history: Array(300..<310)))
+        XCTAssertFalse(store.contains("slot0"))
+        XCTAssertFalse(store.contains("slot1"))
+        XCTAssertFalse(store.contains("anchor-1"))
+        XCTAssertFalse(store.contains("anchor-2"))
+        XCTAssertTrue(store.contains("anchor-3"))
+        XCTAssertTrue(store.contains("anchor-4"))
+        XCTAssertTrue(store.contains("anchor-5"))
+        XCTAssertTrue(store.contains("huge"))
+        XCTAssertEqual(store.chargedBytes, 2993)
+    }
+
+    func testReconfigurePreservesBranchCheckpointsAndEvictOldestProtectsActiveSlots() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3000, entryLimit: 16, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 90_000, slot: 0, history: Array(0..<10)))
+        XCTAssertTrue(store.store(key: "anchor-1", value: 2, charge: 11, tokenCount: 24_000, slot: nil, isBranchCheckpoint: true))
+        XCTAssertTrue(store.store(key: "anchor-2", value: 3, charge: 11, tokenCount: 48_000, slot: nil, isBranchCheckpoint: true))
+        XCTAssertTrue(store.store(key: "slot1", value: 4, charge: 1450, tokenCount: 95_000, slot: 1, history: Array(50..<60)))
+
+        // Shrinking to 1600 needs 1322 bytes (> 22 branch bytes): evicts slot0, keeps slot1 and both anchors.
+        store.reconfigure(byteLimit: 1600)
+        XCTAssertFalse(store.contains("slot0"))
+        XCTAssertTrue(store.contains("slot1"))
+        XCTAssertTrue(store.contains("anchor-1"))
+        XCTAssertTrue(store.contains("anchor-2"))
+
+        // Single-entry evictOldest (used by Radix KV page pressure) evicts unpinned entries before active slots.
+        XCTAssertTrue(store.evictOldest())
+        XCTAssertFalse(store.contains("anchor-1"))
+        XCTAssertTrue(store.contains("slot1"))
+        XCTAssertTrue(store.evictOldest())
+        XCTAssertFalse(store.contains("anchor-2"))
+        XCTAssertTrue(store.contains("slot1"))
+        XCTAssertTrue(store.evictOldest())
+        XCTAssertFalse(store.contains("slot1"))
+    }
+
+    func testColdStoreTouchRefreshesMtimeSoHotEntrySurvivesMakeRoom() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("qw-cold-touch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let hot = dir.appendingPathComponent("fn_entry_0000000000000001_100.qwcache")
+        let stale = dir.appendingPathComponent("fn_entry_0000000000000002_200.qwcache")
+        let newer = dir.appendingPathComponent("fn_entry_0000000000000003_300.qwcache")
+        for (url, ts) in [(hot, 1_000.0), (stale, 1_100.0), (newer, 1_200.0)] {
+            try Data(repeating: 7, count: 100).write(to: url)
+            QWPrefixColdStore.touch(url, now: Date(timeIntervalSince1970: ts))
+        }
+        // Touch the oldest entry so it becomes freshest in cold SSD LRU order.
+        QWPrefixColdStore.touch(hot, now: Date(timeIntervalSince1970: 2_000.0))
+
+        QWPrefixColdStore.makeRoom(in: dir, for: 100, limit: 300)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        XCTAssertEqual(remaining, [hot.lastPathComponent, newer.lastPathComponent].sorted())
+    }
 }
 
 private extension QWSlotPinnedLRUStore {

@@ -208,7 +208,8 @@ extension QWEngineDriver {
             )
             var located = try QWPrefixCacheCoordinator.lookupTwoTier(
                 lookupTokens: lookupTokens, policyKey: policyKey, store: store,
-                diskManager: cacheDiskManager, onEvent: onCacheEvent,
+                diskManager: cacheDiskManager, coldWriteController: coldWriteController,
+                onEvent: onCacheEvent,
                 restoreFromDisk: { try restorePrefixFromDisk($0, store: store) }
             )
             if let store, QWRadixKVGate.isEnabled, canSlicePureAttentionPages, mode != .naive,
@@ -344,7 +345,8 @@ extension QWEngineDriver {
                 QWPrefixCacheCoordinator.spillEntryIfEligible(
                     diskManager: cacheDiskManager, isSharedBase: isSharedBase,
                     warmHasSharedBase: store.hasSharedBase, tokens: cacheTokens, mode: policyKey,
-                    value: value, kvCache: kvCache, mtpCache: mtpCache, allowsSuffix: mode != .naive
+                    value: value, kvCache: kvCache, mtpCache: mtpCache, allowsSuffix: mode != .naive,
+                    onEvent: onCacheEvent
                 )
                 onCacheEvent?(.retained(tokens: cacheTokens.count, chargedBytes: reportedCharge, storeTotalBytes: store.chargedBytes, warmLimitBytes: store.byteLimit))
             }

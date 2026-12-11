@@ -25,7 +25,7 @@ extension FNGPULayerPasses {
                       mixed: tail.mixedB, inj: tail.injB,
                       injectBase: streamLast, injectSrc: oGLast, injectScale: injALast, rows: 1)
             var mEnc = enc
-            try moe(&mEnc, ctx: ctx, m: layer.moe, s: tail, mixed: tail.mixedB, out: tail.moeOut, rows: 1)
+            try ffn(&mEnc, ctx: ctx, ffn: layer.ffn, s: tail, mixed: tail.mixedB, out: tail.moeOut, rows: 1)
         }
     }
 }

@@ -12,6 +12,36 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.52.0] - 2026-12-11
+
+This minor release ships fused `HQ4_G32` Hyper-Connection kernels, L1/L2-tiled `*_v4_am` argmax, low-GPR 8-bit GEMV paths, and `qwg inspect` `HQ` label fixes. It also adds Homebrew Cask automation, delta Hub pulls, Day-0 `Qwen4` dense MLP support, and the obsidian WebUI.
+
+### Speed Gains
+
+- `QWGemmF32`, `QWHyperPLE`, and `Sources/QWMetal` (`qwhc_q4g.metalh`, `qw_gemm_f32_common.metalh`, `qw_dequant_multi_b.metalh`): Fuse incumbent `HQ4_G32` Hyper-Connection mixers into single passes. Tile `*_v4_am` bucket-8 argmax across L1/L2, and stream 8-bit GEMV rows (`94 -> 58` GPR on M5, `0 B` spill M1–M6).
+- Paired M5 Max lossless `DFlash-2` decode (`3/3` SHA-256 parity): Improve `Qwen4-35B-A3B-QAT-QWP_4` by `+1.33%` adaptive (`195.86 -> 198.47 tok/s`) and `+1.13%` fixed (`195.66 -> 197.87 tok/s`, `-0.58 ms` verify wall). Improve `Qwen4-35B-A3B-QAT-QWP-Mixed` by `+0.93%` (`179.02 -> 180.69 tok/s`).
+- Standalone `384`-token M5 Max `DFlash-2` `w=8` runs: Hit `200.8 tok/s` (`τ = 3.02`, `+62.7%` vs `123.4` serial) on `Qwen4-35B-A3B-QAT-QWP_4`. Hit `176.9 tok/s` (`τ = 2.93`, `+68.5%` vs `105.0` serial) on `Qwen4-35B-A3B-QAT-QWP-Mixed`.
+
+### Added
+
+- `QWCore`, `QWAttn`, `QWEngine`, and `Scripts/oracle/emit_pack_identity.py` (`.qwen4Dense`, `.qwen4MoE`): Decode upstream `num_mtp_layers`, `mtp.num_hidden_layers`, and `mtp_layer_types` across Swift and Python pack identity. Add HyperStream dense SwiGLU MLP execution (`FNGPUDenseMLP`, `FNGPUFFN`) and non-QSA dense full-attention fallback past `2048` tokens (`QW_FC_QSA_DISABLED`).
+- Homebrew Cask (`qwegnai/homebrew-tap`, `Scripts/render_homebrew_cask.py`, `.github/workflows/release.yml`): Add `brew install --cask qwegnai/tap/qwegn` distribution with automated tap updates on release tags.
+- `/ui` `Models` tab (`QWModelHubDiff`, `QWPullReceipt`, `QWModelPullService`, `models-hub.js`, `models.css`): Add `NEW` stickers on recent uninstalled Hub drops (`<= 14` days). Add `UPDATE` stickers, `Update · <delta>` actions on stale local packs, and an `Updates` filter chip.
+- `QWCli.pullCheckpoint`: Compare LFS SHA-256 and Git blob SHA-1 fingerprints against `.qwg-pull-receipt.json`, `manifest.json`, and `.sha256` sidecars. Delta pulls re-download changed same-size files and skip unchanged weights.
+
+### Changed
+
+- `/ui` WebUI (`Sources/Apps/QWServer/Resources/css/*.css`, `controlbar.html`, `js/dashboard.js`, `assets/qwegn_*.png`): Adopt the obsidian palette (`#08090b` canvas, `#0e1014`/`#14171d` surfaces, `#ffffff` primary buttons, `#67c8ff` trace accent). Refresh all four `2×` Retina UI captures for `v0.51.1` (`Qwen4-35B-A3B-QAT-QWP_4` + `d1-2B-bf16`, `/v1/qwegn`).
+
+### Fixed
+
+- `QWCli` (`inspectReport`): Report `hq<bits>_g<group>` for Hadamard-rotated `HQ` weights instead of `aq<bits>_g<group>`. Reserve the `aq` prefix strictly for `vq == "aq"` tensors.
+- `QWCLIInstaller`: Detect `/opt/homebrew/bin/qwg` symlinks alongside `/usr/local/bin/qwg` so Homebrew installs skip duplicate first-launch CLI link prompts.
+- `QWHttpServer`: Store `hub-catalog-cache.json` beside the active settings file so `--config` runs stay isolated from `~/.qwg`.
+- `QWSlotPinnedLRUStore`, `QWPrefixColdStore`, `QWCacheDiskManager`, and `FNPrefixWarmStore`: Preserve warm branch anchors when a new entry forces stale full-slot eviction. Refresh cold SSD timestamps and warm donor LRU order on cache hits and KV slices.
+- `FNPrefixCache`, `QWPrefixCacheCoordinator`, `QWEngineDriver`, `QWInkling2Runtime`, and `QWModelBackend`: Update `residentKVWatermark` after GPU restore steps finish, and roll back on error. Drain in-flight cold writes before disk lookups, and log matched restore or SSD write failures.
+- `QWNanbeigeOracleTests`: Type `URL.path` strings explicitly so Xcode 26 CI compiles without `URL.path` overload ambiguity.
+
 ## [0.51.1] - 2026-12-10
 
 This patch release fixes cross-chip warm and cold SSD prefix caches, auto-streams PLE tables on tight unified memory, and adds partial-prefix turn reuse. It also adds `Nanbeige4.3-3B-QAT-QWP_4` (QAT via Qwegn Gym) plus M1–M6 vision, attention, and MoE kernel upgrades.

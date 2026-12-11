@@ -15,11 +15,11 @@ enum QWCacheIO {
         do {
             return try body()
         } catch {
-            let message = String(describing: error)
+            let message = "cold SSD: \(String(describing: error))"
             if let onEvent {
                 onEvent(.ioFailure(operation: operation, message: message))
             } else {
-                NSLog("Prefix cache SSD %@ failed: %@", operation.rawValue, message)
+                NSLog("Prefix cache %@ failed: %@", operation.rawValue, message)
             }
             return nil
         }
@@ -83,8 +83,16 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
             let capturedState = value.prefix.state
             let capturedLogits = value.logits
             let capturedNextToken = value.nextToken
+            let asyncEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?
+            if let sink = onEvent {
+                asyncEvent = { event in
+                    DispatchQueue.global(qos: .utility).async { sink(event) }
+                }
+            } else {
+                asyncEvent = nil
+            }
             coldWriteController.submitReserved(bytes: writeBytes) {
-                _ = QWCacheIO.attempt(.write, onEvent: onEvent) {
+                _ = QWCacheIO.attempt(.write, onEvent: asyncEvent) {
                     try dm.write(
                         tokens: key.tokens, mode: key.mode, nextToken: capturedNextToken,
                         state: capturedState, logits: capturedLogits,
@@ -95,7 +103,12 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
             }
         } catch {
             coldWriteController.cancelReservation(bytes: writeBytes)
-            onEvent?(.ioFailure(operation: .write, message: String(describing: error)))
+            let msg = "cold SSD: \(String(describing: error))"
+            if let onEvent {
+                onEvent(.ioFailure(operation: .write, message: msg))
+            } else {
+                NSLog("Prefix cache write failed: %@", msg)
+            }
         }
     }
 
@@ -104,6 +117,7 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
         policyKey: String,
         store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
         diskManager: QWCacheDiskManager?,
+        coldWriteController: QWAsyncColdWriteController? = nil,
         onEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?,
         restoreFromDisk: (QWCacheDiskManager.DiskHit) throws -> QWEngineCachedPrefix?
     ) throws -> (hit: QWEnginePrefixStore<QWEngineCachedPrefix>.Hit, tier: String)? {
@@ -111,15 +125,17 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
         if let store, let warmHit = try store.lookup(tokens: lookupTokens, mode: policyKey) {
             return (warmHit, QWPrefixCacheTier.warmRAM.rawValue)
         }
-        if let diskManager,
-           let diskHit = diskManager.lookup(tokens: lookupTokens, mode: policyKey),
-           store == nil || diskHit.matchedTokens >= 256 || (!diskManager.config.wipeOnStart && lookupTokens.count <= 16) {
-            if let result = QWCacheIO.attempt(.restore, onEvent: onEvent, { try restoreFromDisk(diskHit) }),
-               let restored = result {
-                return (
-                    QWEnginePrefixStore.Hit(value: restored, tokenCount: diskHit.matchedTokens),
-                    QWPrefixCacheTier.coldSSD.rawValue
-                )
+        if let diskManager {
+            coldWriteController?.waitUntilIdle()
+            if let diskHit = diskManager.lookup(tokens: lookupTokens, mode: policyKey),
+               store == nil || diskHit.matchedTokens >= 256 || (!diskManager.config.wipeOnStart && lookupTokens.count <= 16) {
+                if let result = QWCacheIO.attempt(.restore, onEvent: onEvent, { try restoreFromDisk(diskHit) }),
+                   let restored = result {
+                    return (
+                        QWEnginePrefixStore.Hit(value: restored, tokenCount: diskHit.matchedTokens),
+                        QWPrefixCacheTier.coldSSD.rawValue
+                    )
+                }
             }
         }
         return nil
@@ -215,7 +231,8 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
         value: QWEngineCachedPrefix,
         kvCache: QWKVCache,
         mtpCache: QWKVCache?,
-        allowsSuffix: Bool
+        allowsSuffix: Bool,
+        onEvent: (@Sendable (QWPrefixCacheEvent) -> Void)? = nil
     ) {
         guard let dm = diskManager, !dm.config.wipeOnStart,
               QWTwoTierPrefixCache.shouldSpillToCold(
@@ -225,11 +242,13 @@ public final class QWPrefixCacheCoordinator: @unchecked Sendable {
                   entryBytes: value.memoryBytes,
                   maxSpillBytes: maxOpportunisticColdWriteBytes
               ) else { return }
-        _ = try? dm.writeDirect(
-            tokens: tokens, mode: mode, nextToken: value.nextToken,
-            state: value.prefix.state, logits: value.logits,
-            trunk: value.prefix.trunk, kvCache: kvCache,
-            mtp: value.prefix.mtp, mtpCache: mtpCache, allowsSuffix: allowsSuffix
-        )
+        _ = QWCacheIO.attempt(.write, onEvent: onEvent) {
+            try dm.writeDirect(
+                tokens: tokens, mode: mode, nextToken: value.nextToken,
+                state: value.prefix.state, logits: value.logits,
+                trunk: value.prefix.trunk, kvCache: kvCache,
+                mtp: value.prefix.mtp, mtpCache: mtpCache, allowsSuffix: allowsSuffix
+            )
+        }
     }
 }

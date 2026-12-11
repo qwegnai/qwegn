@@ -22,6 +22,6 @@ public enum QWPrefixCacheEvent: Sendable {
     case skippedOversize(tokens: Int, charge: Int, warmLimitBytes: Int, tier: QWPrefixCacheTier = .warmRAM)
     /// The cache dropped an entry to make room.
     case evicted(tokens: Int, freedBytes: Int)
-    /// An SSD operation failed; generation may continue without the entry.
+    /// A cache I/O or restore operation failed; generation may continue without the entry.
     case ioFailure(operation: QWPrefixCacheIOOperation, message: String)
 }

@@ -24,6 +24,7 @@ extension QWCacheDiskManager {
             kvCache: kvCache,
             mtpCache: mtpCache
         )
+        QWPrefixColdStore.touch(hit.fileURL)
         return (read.state, read.nextToken, read.logits, read.trunk, read.mtp)
     }
 
@@ -109,6 +110,7 @@ extension QWCacheDiskManager {
 
         let trunkPlanes = try readPlanes(meta.trunkPlaneSizes)
         let mtpPlanes = meta.hasMtp ? try readPlanes(meta.mtpPlaneSizes) : []
+        QWPrefixColdStore.touch(hit.fileURL)
         return (decoded.state, meta.nextToken, decoded.logits, trunkPlanes, mtpPlanes)
     }
 

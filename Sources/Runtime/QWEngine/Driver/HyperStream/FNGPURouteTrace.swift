@@ -36,7 +36,7 @@ enum FNGPURouteTrace {
         // Other layers reuse scratch; only dedicated PLE scratch and the last
         // layer's scratch still contain their own routes after stack completion.
         for (index, slot) in slots.enumerated() where slot.weights.ple != nil || index == slots.count - 1 {
-            let m = slot.weights.moe
+            guard case .moe(let m) = slot.weights.ffn else { continue }
             let report = try Report(phase: phase, position: position, rows: rows,
                                     layer: slot.weights.index, experts: m.experts, routes: m.topK,
                                     ids: arena.read(slot.scratch.idx, as: Int32.self, count: rows * m.topK))

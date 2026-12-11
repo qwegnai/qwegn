@@ -23,7 +23,7 @@ def f64hex(x) -> str:
 def f32hex(x) -> str:
     return "0x" + format(struct.unpack(">I", struct.pack(">f", float(x)))[0], "x")
 
-def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
+def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = None) -> str:
     mt = tc.get("model_type") or parent_mt or ""
     if mt in ("qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"):
         tc = dict(tc)
@@ -169,9 +169,21 @@ def geo_v2(tc: dict, parent_mt: str | None = None) -> str:
     gdn_ck = (tc.get("linear_conv_kernel_dim") or lin_cfg.get("short_conv_kernel_size") or tc.get("short_conv_kernel_size") or 0) if has_lin else 0
     mtp_layers = tc.get("mtp_num_hidden_layers")
     if mtp_layers is None:
+        mtp_layers = tc.get("num_mtp_layers")
+    if mtp_layers is None and isinstance(parent_cfg, dict):
+        mtp_layers = parent_cfg.get("num_mtp_layers")
+    if mtp_layers is None:
         mtp_layers = tc.get("num_nextn_predict_layers")
     if mtp_layers is None:
-        mtp_layers = tc.get("mtp_num_layers", 0) or 0
+        mtp_layers = tc.get("mtp_num_layers")
+    if mtp_layers is None and isinstance(tc.get("mtp"), dict):
+        mtp_layers = tc["mtp"].get("num_hidden_layers")
+    if mtp_layers is None and isinstance(parent_cfg, dict) and isinstance(parent_cfg.get("mtp"), dict):
+        mtp_layers = parent_cfg["mtp"].get("num_hidden_layers")
+    root_cfg = parent_cfg if isinstance(parent_cfg, dict) else tc
+    if mtp_layers is None and isinstance(root_cfg.get("mtp_config"), dict):
+        mtp_layers = root_cfg["mtp_config"].get("num_hidden_layers")
+    mtp_layers = max(0, int(mtp_layers)) if mtp_layers is not None else 0
     kv_heads = tc.get("num_key_value_heads", tc["num_attention_heads"])
     eos_raw = tc.get("eos_token_id", 0)
     eos_id = eos_raw[0] if isinstance(eos_raw, list) else eos_raw
@@ -287,7 +299,7 @@ def main() -> int:
     cfg = json.loads(cfg_path.read_text())
     tc = cfg["text_config"] if "text_config" in cfg else cfg
     mt = tc.get("model_type") or cfg.get("model_type", "")
-    geo = geo_v2(tc, parent_mt=cfg.get("model_type"))
+    geo = geo_v2(tc, parent_mt=cfg.get("model_type"), parent_cfg=cfg)
     identity = {
         "model_id": MODEL_ID[mt],
         "geometry_digest": hashlib.sha256(geo.encode()).hexdigest(),

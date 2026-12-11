@@ -320,31 +320,6 @@ static inline void qwg_hc_norm_down_inject_aq_f32_body(device const char*   down
                                        tg - nDownTG, tid, sg, lane, part4, sInv);
 }
 
-METAL_FUNC float4 qwg_hc_fwht4_f32(float4 v) {
-    v = v.xxzz + v.yyww * float4(1.0f, -1.0f, 1.0f, -1.0f);
-    return v.xyxy + v.zwzw * float4(1.0f, 1.0f, -1.0f, -1.0f);
-}
-
-METAL_FUNC void qwg_hc_fwht32_slice_f32(thread float4 (&lo)[4], thread float4 (&hi)[4]) {
-    if (!QW_FWHT_ROTATED) return;
-    #pragma unroll
-    for (uint w = 0u; w < 4u; ++w) {
-        const float4 a = qwg_hc_fwht4_f32(lo[w]), b = qwg_hc_fwht4_f32(hi[w]);
-        lo[w] = a + b; hi[w] = a - b;
-    }
-    #pragma unroll
-    for (uint w = 0u; w < 4u; w += 2u) {
-        const float4 a = lo[w], b = lo[w + 1u], c = hi[w], d = hi[w + 1u];
-        lo[w] = a + b; lo[w + 1u] = a - b; hi[w] = c + d; hi[w + 1u] = c - d;
-    }
-    #pragma unroll
-    for (uint w = 0u; w < 2u; ++w) {
-        const float4 a = lo[w], b = lo[w + 2u], c = hi[w], d = hi[w + 2u];
-        lo[w] = (a + b) * 0.17677669529663689f; lo[w + 2u] = (a - b) * 0.17677669529663689f;
-        hi[w] = (c + d) * 0.17677669529663689f; hi[w + 2u] = (c - d) * 0.17677669529663689f;
-    }
-}
-
 template <int BITS, int GROUP>
 static inline void qwg_hc_up_mix_h32_aq_f32_fast1_body(device const char* upBytes, device const float* hcLow,
                                                        device const float* xn, device float* mixed,

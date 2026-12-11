@@ -4,6 +4,7 @@ let modelsHubPayload = null;
 let activeModelsFilter = "all";
 let modelsHubPollTimer = null;
 let modelsHubLastPhaseByRepo = {};
+let modelsHubPullModeByRepo = {};
 
 function formatModelBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "—";
@@ -56,19 +57,31 @@ function syncModelsHubPollTimer(items) {
 function detectCompletedOrFailedPulls(items) {
   if (!Array.isArray(items)) return;
   let needsLocalRescan = false;
+  const activeName = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.modelId : null;
   items.forEach((item) => {
     const pull = item.pullProgress;
     if (!pull || !pull.repoId) return;
     const prevPhase = modelsHubLastPhaseByRepo[pull.repoId];
     modelsHubLastPhaseByRepo[pull.repoId] = pull.phase;
     if (prevPhase && prevPhase !== pull.phase && isPullInFlight({ phase: prevPhase })) {
+      const wasUpdate = modelsHubPullModeByRepo[pull.repoId] === "update";
+      delete modelsHubPullModeByRepo[pull.repoId];
+      const isResident = Boolean(item.active || (activeName && item.name === activeName));
       if (pull.phase === "completed") {
         needsLocalRescan = true;
-        if (typeof showToast === "function") showToast(`Downloaded ${item.name} to models folder.`);
+        if (typeof showToast === "function") {
+          if (wasUpdate && isResident) {
+            showToast(`Updated ${item.name}. Click Reload Model to load new files.`);
+          } else if (wasUpdate) {
+            showToast(`Updated ${item.name} in models folder.`);
+          } else {
+            showToast(`Downloaded ${item.name} to models folder.`);
+          }
+        }
       } else if (pull.phase === "error") {
-        if (typeof showToast === "function") showToast(`Download failed (${item.name}): ${pull.errorMessage || "unknown error"}`, true);
+        if (typeof showToast === "function") showToast(`${wasUpdate ? "Update" : "Download"} failed (${item.name}): ${pull.errorMessage || "unknown error"}`, true);
       } else if (pull.phase === "cancelled") {
-        if (typeof showToast === "function") showToast(`Cancelled download for ${item.name}.`);
+        if (typeof showToast === "function") showToast(`Cancelled ${wasUpdate ? "update" : "download"} for ${item.name}.`);
       }
     }
   });
@@ -114,6 +127,7 @@ function filteredModelsHubItems(items) {
   const q = (qEl && qEl.value ? qEl.value : "").trim().toLowerCase();
   const filtered = items.filter((item) => {
     if (activeModelsFilter === "installed" && !item.installed) return false;
+    if (activeModelsFilter === "updates" && !(item.installed && item.updateAvailable)) return false;
     if (activeModelsFilter === "available" && item.installed) return false;
     if (activeModelsFilter === "drafters" && item.role !== "drafter") return false;
     if (!q) return true;
@@ -121,6 +135,8 @@ function filteredModelsHubItems(items) {
       item.name || "",
       item.repoId || "",
       item.role || "",
+      item.isNew ? "new" : "",
+      item.updateAvailable ? "update" : "",
       ...(Array.isArray(item.capabilities) ? item.capabilities : [])
     ].join(" ").toLowerCase();
     return hay.includes(q);
@@ -130,10 +146,14 @@ function filteredModelsHubItems(items) {
   const rankOf = (item) => {
     if (item.active || (activeName && item.name === activeName)) return 0;
     if (isPullInFlight(item.pullProgress)) return 1;
-    if (item.installed && item.role !== "drafter") return 2;
-    if (item.installed && item.role === "drafter") return 3;
-    if (!item.installed && item.role !== "drafter") return 4;
-    return 5;
+    if (item.installed && item.updateAvailable && item.role !== "drafter") return 2;
+    if (item.installed && item.updateAvailable && item.role === "drafter") return 3;
+    if (item.installed && item.role !== "drafter") return 4;
+    if (item.installed && item.role === "drafter") return 5;
+    if (!item.installed && item.isNew && item.role !== "drafter") return 6;
+    if (!item.installed && item.isNew && item.role === "drafter") return 7;
+    if (!item.installed && item.role !== "drafter") return 8;
+    return 9;
   };
   return filtered.slice().sort((a, b) => {
     const dr = rankOf(a) - rankOf(b);
@@ -146,12 +166,13 @@ function renderModelsHubMeta(payload) {
   const destEl = document.getElementById("models-dest-path");
   const freeEl = document.getElementById("models-free-disk");
   const syncEl = document.getElementById("models-hub-banner");
-  const counts = { all: 0, installed: 0, available: 0, drafters: 0 };
+  const counts = { all: 0, installed: 0, updates: 0, available: 0, drafters: 0 };
   const items = Array.isArray(payload.items) ? payload.items : [];
   items.forEach((m) => {
     counts.all += 1;
     if (m.installed) counts.installed += 1;
     else counts.available += 1;
+    if (m.installed && m.updateAvailable) counts.updates += 1;
     if (m.role === "drafter") counts.drafters += 1;
   });
   Object.keys(counts).forEach((k) => {
@@ -159,6 +180,9 @@ function renderModelsHubMeta(payload) {
     if (chip) {
       const label = k.charAt(0).toUpperCase() + k.slice(1);
       chip.textContent = `${label} (${counts[k]})`;
+      if (k === "updates" && chip.classList && typeof chip.classList.toggle === "function") {
+        chip.classList.toggle("has-updates", counts.updates > 0);
+      }
     }
   });
   if (destEl) {
@@ -227,12 +251,44 @@ function modelPullProgressHtml(item, cardIndex) {
     </div>`;
 }
 
+function formatShortIsoDate(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const match = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : "";
+}
+
+function modelUpdateTooltip(item) {
+  const count = typeof item.updateFileCount === "number" && item.updateFileCount > 0 ? item.updateFileCount : 0;
+  const sizePart = typeof item.updateBytes === "number" && item.updateBytes > 0
+    ? ` (${formatModelBytes(item.updateBytes)})`
+    : "";
+  if (count > 0) {
+    return `${count} ${count === 1 ? "file" : "files"} changed on Hugging Face${sizePart}`;
+  }
+  return `Updated files available on Hugging Face${sizePart}`;
+}
+
+function modelStickerHtml(item, activePull) {
+  if (activePull) return "";
+  if (item.installed && item.updateAvailable) {
+    const tip = modelUpdateTooltip(item);
+    return `<span class="model-sticker is-update mono" title="${escapeHtml(tip)}">Update</span>`;
+  }
+  if (!item.installed && item.isNew) {
+    const day = formatShortIsoDate(item.createdAt);
+    const tip = day ? `Published on qwegnai Hub (${day})` : "New on qwegnai Hub";
+    return `<span class="model-sticker is-new mono" title="${escapeHtml(tip)}">New</span>`;
+  }
+  return "";
+}
+
 function renderModelHubCard(item, idx, payload) {
   const activeName = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.modelId : null;
   const isResident = Boolean(item.active || (activeName && item.name === activeName));
   const pull = item.pullProgress;
   const activePull = isPullInFlight(pull);
   const pullError = Boolean(pull && pull.phase === "error");
+  const hasUpdate = Boolean(item.installed && item.updateAvailable);
 
   let statusText = "Available";
   let statusClass = "";
@@ -261,6 +317,7 @@ function renderModelHubCard(item, idx, payload) {
   const subTitle = item.installed && item.packPath ? item.packPath : (item.repoId || "");
   const sizeLabel = formatModelBytes(item.sizeBytes);
   const fitPill = umaFitBadgeHtml(item, payload.physicalMemoryBytes || 0);
+  const stickerHtml = modelStickerHtml(item, activePull);
   const caps = (Array.isArray(item.capabilities) ? item.capabilities : [])
     .map((c) => `<span class="knob-pill mono">${escapeHtml(c)}</span>`)
     .join("");
@@ -270,31 +327,47 @@ function renderModelHubCard(item, idx, payload) {
     ? `<a class="btn btn-sm model-hf-link" href="${escapeHtml(cardUrl)}" target="_blank" rel="noopener noreferrer" aria-label="HF Card for ${escapeHtml(item.name)} (opens in new tab)">HF Card ↗</a>`
     : `<span></span>`;
 
+  const disabledAttr = payload.loopbackActionsAllowed === false ? ` disabled title="Downloads restricted to loopback host"` : "";
   const actions = [];
   if (activePull && item.repoId) {
     actions.push(`<button type="button" class="btn btn-danger btn-sm" data-cancel-pull-repo="${escapeHtml(item.repoId)}" aria-label="Cancel download of ${escapeHtml(item.name)}">Cancel</button>`);
   } else if (!item.installed && item.repoId) {
-    const disabledAttr = payload.loopbackActionsAllowed === false ? ` disabled title="Downloads restricted to loopback host"` : "";
     const btnLabel = pullError ? "Retry Download" : "Download";
-    actions.push(`<button type="button" class="btn btn-primary btn-sm" data-pull-model-repo="${escapeHtml(item.repoId)}" aria-label="${btnLabel} ${escapeHtml(item.name)}"${disabledAttr}>${btnLabel}</button>`);
-  } else if (item.installed && item.role === "drafter") {
-    actions.push(`<button type="button" class="btn btn-sm" data-configure-drafter-path="${escapeHtml(item.packPath || "")}" aria-label="Configure drafter ${escapeHtml(item.name)} in Settings">Configure Drafter →</button>`);
+    actions.push(`<button type="button" class="btn btn-primary btn-sm" data-pull-model-repo="${escapeHtml(item.repoId)}" data-pull-mode="install" aria-label="${btnLabel} ${escapeHtml(item.name)}"${disabledAttr}>${btnLabel}</button>`);
   } else if (item.installed) {
-    if (item.isDecisionCapable) {
-      actions.push(`<button type="button" class="btn btn-sm" data-load-decision-path="${escapeHtml(item.packPath || "")}" data-load-decision-vision="${item.hasVision ? "true" : "false"}">Load Sidecar</button>`);
+    if ((hasUpdate || pullError) && item.repoId) {
+      const deltaText = typeof item.updateBytes === "number" && item.updateBytes > 0
+        ? ` · ${formatModelBytes(item.updateBytes)}`
+        : "";
+      const updateLabel = pullError ? "Retry Update" : `Update${deltaText}`;
+      const updateTip = payload.loopbackActionsAllowed === false
+        ? "Downloads restricted to loopback host"
+        : modelUpdateTooltip(item);
+      const dis = payload.loopbackActionsAllowed === false ? " disabled" : "";
+      actions.push(`<button type="button" class="btn btn-update btn-sm" data-pull-model-repo="${escapeHtml(item.repoId)}" data-pull-mode="update" title="${escapeHtml(updateTip)}" aria-label="${escapeHtml(updateLabel)} ${escapeHtml(item.name)}"${dis}>${escapeHtml(updateLabel)}</button>`);
     }
-    actions.push(`<button type="button" class="btn ${isResident ? "" : "btn-primary"} btn-sm" data-select-model-name="${escapeHtml(item.name)}" data-select-model-path="${escapeHtml(item.packPath || "")}" aria-label="${isResident ? "Reload" : "Activate"} ${escapeHtml(item.name)}">${isResident ? "Reload Model" : "Activate"}</button>`);
+    if (item.role === "drafter") {
+      actions.push(`<button type="button" class="btn btn-sm" data-configure-drafter-path="${escapeHtml(item.packPath || "")}" aria-label="Configure drafter ${escapeHtml(item.name)} in Settings">Configure Drafter →</button>`);
+    } else {
+      if (item.isDecisionCapable) {
+        actions.push(`<button type="button" class="btn btn-sm" data-load-decision-path="${escapeHtml(item.packPath || "")}" data-load-decision-vision="${item.hasVision ? "true" : "false"}">Load Sidecar</button>`);
+      }
+      actions.push(`<button type="button" class="btn ${isResident || hasUpdate ? "" : "btn-primary"} btn-sm" data-select-model-name="${escapeHtml(item.name)}" data-select-model-path="${escapeHtml(item.packPath || "")}" aria-label="${isResident ? "Reload" : "Activate"} ${escapeHtml(item.name)}">${isResident ? "Reload Model" : "Activate"}</button>`);
+    }
   }
 
   return `
-    <article class="model-card">
+    <article class="model-card${!activePull && hasUpdate ? " has-update" : ""}">
       <div class="model-card-body">
         <header class="model-card-head">
           <div style="min-width:0;flex:1;">
             <h3 class="model-card-title" style="margin:0;">${escapeHtml(item.name)}</h3>
             <div class="model-card-path mono" title="${escapeHtml(subTitle)}">${escapeHtml(subText)}</div>
           </div>
-          <span class="knob-pill mono model-status-pill ${statusClass}">${escapeHtml(statusText)}</span>
+          <div class="model-card-badges">
+            ${stickerHtml}
+            <span class="knob-pill mono model-status-pill ${statusClass}">${escapeHtml(statusText)}</span>
+          </div>
         </header>
         <div class="model-card-meta-row">
           <span class="model-size-pill mono num" title="Pack size">${escapeHtml(sizeLabel)}</span>
@@ -323,20 +396,28 @@ function renderModelsHubView() {
   container.innerHTML = visible.map((item, idx) => renderModelHubCard(item, idx, modelsHubPayload)).join("");
 }
 
-async function startModelPullFromHub(repoId) {
+async function startModelPullFromHub(repoId, mode = "install") {
   if (!repoId) return;
   try {
+    modelsHubPullModeByRepo[repoId] = mode === "update" ? "update" : "install";
     const res = await fetch(`${API_BASE}/v1/models/pull`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ repo: repoId })
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
-    if (typeof showToast === "function") showToast(`Started downloading ${repoId}.`);
+    if (!res.ok) {
+      delete modelsHubPullModeByRepo[repoId];
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    if (typeof showToast === "function") {
+      showToast(mode === "update" ? `Started updating ${repoId}.` : `Started downloading ${repoId}.`);
+    }
     await loadModelsHub(false, true);
   } catch (err) {
-    if (typeof showToast === "function") showToast("Download failed: " + err.message, true);
+    if (typeof showToast === "function") {
+      showToast(`${mode === "update" ? "Update" : "Download"} failed: ` + err.message, true);
+    }
   }
 }
 
@@ -373,7 +454,10 @@ if (typeof document !== "undefined") {
   document.addEventListener("click", (event) => {
     const pullBtn = event.target && event.target.closest ? event.target.closest("[data-pull-model-repo]") : null;
     if (pullBtn) {
-      startModelPullFromHub(pullBtn.getAttribute("data-pull-model-repo") || "");
+      startModelPullFromHub(
+        pullBtn.getAttribute("data-pull-model-repo") || "",
+        pullBtn.getAttribute("data-pull-mode") || "install"
+      );
       return;
     }
     const cancelBtn = event.target && event.target.closest ? event.target.closest("[data-cancel-pull-repo]") : null;

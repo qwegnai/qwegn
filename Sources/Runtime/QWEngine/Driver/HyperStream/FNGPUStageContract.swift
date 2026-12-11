@@ -94,23 +94,31 @@ public enum FNGPULayerStageGraph {
                     "layer \(layerIndex): self_attn head_dim=\(d.headDim) unsupported (expected 256)"
                 )
             }
-            guard let ixHeads = d.indexerHeads,
-                  d.indexerKvHeads != nil,
-                  let ixDim = d.indexerHeadDim,
-                  let ixCompress = d.indexerCompressRatio,
-                  let ixBudget = d.indexerBudget,
-                  ixCompress == 4, ixBudget / ixCompress == 512,
-                  ixDim > 0 && ixDim <= 256 && ixDim % 32 == 0,
-                  ixHeads * ixDim <= 4096 else {
+            guard d.kvHeads > 0, d.qHeads % d.kvHeads == 0 else {
                 throw FNGPUError.unsupportedStageContract(
-                    "layer \(layerIndex): HyperStream self_attn requires QSA indexer (compress=4, topK=512, headDim<=256)"
+                    "layer \(layerIndex): invalid GQA heads=\(d.qHeads) kvHeads=\(d.kvHeads)"
                 )
             }
+            if let ixHeads = d.indexerHeads {
+                guard d.indexerKvHeads != nil,
+                      let ixDim = d.indexerHeadDim,
+                      let ixCompress = d.indexerCompressRatio,
+                      let ixBudget = d.indexerBudget,
+                      ixCompress == 4, ixBudget / ixCompress == 512,
+                      ixDim > 0 && ixDim <= 256 && ixDim % 32 == 0,
+                      ixHeads * ixDim <= 4096 else {
+                    throw FNGPUError.unsupportedStageContract(
+                        "layer \(layerIndex): HyperStream self_attn QSA requires compress=4, topK=512, headDim<=256, idxH*idxD<=4096"
+                    )
+                }
+            }
         }
-        guard d.numExperts != nil, d.moeIntermediate != nil,
-              d.sharedExpertIntermediate != nil, d.expertsPerTok != nil else {
+        let isMoE = d.numExperts != nil && d.moeIntermediate != nil
+            && d.sharedExpertIntermediate != nil && d.expertsPerTok != nil
+        let isDense = d.numExperts == nil && (d.denseIntermediate ?? 0) > 0 && ((d.denseIntermediate ?? 0) % 32 == 0)
+        guard isMoE || isDense else {
             throw FNGPUError.unsupportedStageContract(
-                "layer \(layerIndex): HyperStream requires MoE expert geometry"
+                "layer \(layerIndex): HyperStream requires MoE or 32-aligned dense MLP geometry"
             )
         }
         let h = d.hidden
@@ -131,8 +139,9 @@ public enum FNGPULayerStageGraph {
             inputDomain: .linear, outputDomain: domain,
             precastIn: .none, precastOut: precast
         ))
+        let attnStage = isFull ? (d.indexerHeads != nil ? "qsa_attention" : "full_attention") : "gdn"
         list.append(FNGPUStageContract(
-            stage: isFull ? "qsa_attention" : "gdn",
+            stage: attnStage,
             inputShape: .single(hidden: h), outputShape: .single(hidden: h),
             inputDomain: domain, outputDomain: .linear,
             precastIn: precast, precastOut: .none
@@ -144,7 +153,7 @@ public enum FNGPULayerStageGraph {
             precastIn: .none, precastOut: precast
         ))
         list.append(FNGPUStageContract(
-            stage: "moe",
+            stage: isMoE ? "moe" : "dense_mlp",
             inputShape: .single(hidden: h), outputShape: .single(hidden: h),
             inputDomain: domain, outputDomain: .linear,
             precastIn: precast, precastOut: .none

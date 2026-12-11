@@ -68,7 +68,7 @@ extension QWGemm {
             }
             name = aqName
         }
-        let useBucket = !upWeight.isIncumbentContainer && !upWeight.isSHVQ
+        let useBucket = !upWeight.isSHVQ
         if useBucket && hal.caps.registerBudgetTier != .gpr96Pro {
             let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
             enc.setComputePipelineState(pso)
@@ -222,11 +222,18 @@ extension QWGemm {
                                                       injWeight: QWTensorValue, yInj: QWTensorValue,
                                                       width: Int, hidden: Int, eps: Float, hc: Int, scale: Float,
                                                       rows: Int) throws -> Bool {
-        guard !downWeight.isIncumbentContainer, hc <= 16, hidden % 32 == 0, width % hidden == 0,
-              width / hidden <= 4, downWeight.k == width,
-              let name = QWGemmAQ.hcNormDownInjectF32KernelName(bits: downWeight.bits, group: downWeight.groupSize,
-                                                                isSHVQ: downWeight.isSHVQ)
-        else { return false }
+        guard hc <= 16, hidden % 32 == 0, width % hidden == 0,
+              width / hidden <= 4, downWeight.k == width else { return false }
+        let name: String
+        if downWeight.isIncumbentContainer {
+            name = "qwg_hc_norm_down_inject_q4g_f32"
+        } else {
+            guard let aqName = QWGemmAQ.hcNormDownInjectF32KernelName(bits: downWeight.bits, group: downWeight.groupSize,
+                                                                      isSHVQ: downWeight.isSHVQ) else {
+                return false
+            }
+            name = aqName
+        }
         let injecting = src != nil && inj != nil && xOut != nil
         if injecting, let o = xOut, o.region.buffer === x.region.buffer {
             let a0 = o.region.base + o.offset, b0 = x.region.base + x.offset

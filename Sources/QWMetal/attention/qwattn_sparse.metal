@@ -492,7 +492,7 @@ inline void qwg_attn_sparse_gated_split_impl(device const float* q,
     const uint hPasses = (gqa + sgsPerTG - 1u) / sgsPerTG;
     const uint pq = pos0 + tq;
     const uint n = (pq + 1u) / BLOCK;
-    const uint cnt = min(TOPK, n);
+    const uint cnt = QW_QSA_ENABLED ? min(TOPK, n) : n;
     const uint tailStart = n * BLOCK;
     const uint slots = cnt * BLOCK + (pq + 1u - tailStart);
     const uint perSplit = (slots + splits - 1u) / splits;
@@ -523,7 +523,7 @@ inline void qwg_attn_sparse_gated_split_impl(device const float* q,
                 const uint vecIdx = e & 63u;
                 const uint slot = sBase + r;
                 const uint j = (slot < cnt * BLOCK)
-                    ? (((n <= TOPK) ? (slot >> 2u) : uint(rowList[slot >> 2u])) * BLOCK + (slot & 3u))
+                    ? (((!QW_QSA_ENABLED || n <= TOPK) ? (slot >> 2u) : uint(rowList[slot >> 2u])) * BLOCK + (slot & 3u))
                     : (tailStart + (slot - cnt * BLOCK));
                 const size_t seg = size_t(j) * nkv + g;
                 const uint vHalf = vecIdx >> 5u;

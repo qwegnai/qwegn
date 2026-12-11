@@ -312,9 +312,9 @@ final class Qwen4Wave2ParityTests: XCTestCase {
                 experts: experts, topK: topK, intermediate: inter, sharedIntermediate: sharedInter
             )
             let s1 = try FNGPUScratch(arena: arena, T: 1, hidden: hidden, hc: 4, lowrank: 64,
-                                      moe: moe, ple: nil, gdn: nil, attn: nil)
+                                      ffn: .moe(moe), ple: nil, gdn: nil, attn: nil)
             let s8 = try FNGPUScratch(arena: arena, T: maxRows, hidden: hidden, hc: 4, lowrank: 64,
-                                      moe: moe, ple: nil, gdn: nil, attn: nil)
+                                      ffn: .moe(moe), ple: nil, gdn: nil, attn: nil)
 
             guard let (cbR, encR) = hal.begin() else { throw XCTSkip("no command buffer") }
             var eR = encR

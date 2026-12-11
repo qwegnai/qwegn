@@ -282,26 +282,19 @@ extension QWCli {
         ))
         let treeData = try fetchSyncData(url: treeURL, token: token, range: nil, cancelToken: cancelToken)
         if cancelToken?.isCancelled == true { throw CancellationError() }
-        guard let entries = try JSONSerialization.jsonObject(with: treeData) as? [[String: Any]] else {
-            throw NSError(domain: "QWCli.pull", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "Unexpected HF tree response for '\(trimmed)'"])
-        }
-
-        var files: [(path: String, size: Int)] = []
-        for entry in entries {
-            guard (entry["type"] as? String) == "file",
-                  let path = entry["path"] as? String,
-                  shouldDownloadRepoFile(path) else { continue }
-            let lfsSize = (entry["lfs"] as? [String: Any])?["size"] as? Int
-            let directSize = entry["size"] as? Int
-            files.append((path: path, size: lfsSize ?? directSize ?? 0))
-        }
+        var files = try QWPullDiff.parseHFFileTree(treeData)
         guard !files.isEmpty else {
             throw NSError(domain: "QWCli.pull", code: 4,
                           userInfo: [NSLocalizedDescriptionKey: "No model files found in '\(trimmed)'"])
         }
 
-        let totalBytes = files.reduce(Int64(0)) { $0 + Int64($1.size) }
+        let diffSummary = QWPullDiff.diff(
+            remoteFiles: files,
+            localPackPath: targetDir.path,
+            maxInlineHashBytes: 8 * 1024 * 1024
+        )
+        let pathsToDownload = Set(diffSummary.changedFiles.map(\.path))
+        let totalBytes = files.reduce(Int64(0)) { $0 + $1.size }
         let totalFileCount = files.count
         if emitTerminalProgress {
             print(String(format: "pulling %@ -> %@ (%d files, %.2f GiB)",
@@ -309,7 +302,7 @@ extension QWCli {
         }
 
         let progress = emitTerminalProgress
-            ? PullProgress(files: files.map { PullProgress.Row(path: $0.path, total: $0.size) }, color: .auto())
+            ? PullProgress(files: files.map { PullProgress.Row(path: $0.path, total: Int($0.size)) }, color: .auto())
             : nil
         progress?.start()
         defer { progress?.finish() }
@@ -349,12 +342,9 @@ extension QWCli {
             if cancelToken?.isCancelled == true { throw CancellationError() }
             let dstURL = try validatedRelativeDestination(baseDir: targetDir, relativePath: file.path)
             try fm.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if file.size > 0,
-               let attrs = try? fm.attributesOfItem(atPath: dstURL.path),
-               let existingSize = attrs[.size] as? Int,
-               existingSize == file.size {
+            if !pathsToDownload.contains(file.path) {
                 progress?.markCached(index)
-                completedBytes += Int64(file.size)
+                completedBytes += file.size
                 emitSnapshot("downloading", completedBytes, index + 1, file.path, true)
                 continue
             }
@@ -367,7 +357,7 @@ extension QWCli {
             try downloadFileRanged(
                 url: fileURL,
                 dstURL: dstURL,
-                size: file.size,
+                size: Int(file.size),
                 parts: max(1, parts),
                 token: token,
                 cancelToken: cancelToken
@@ -379,12 +369,20 @@ extension QWCli {
             progress?.markDone(index)
             let actualSize: Int64
             if file.size > 0 {
-                actualSize = Int64(file.size)
+                actualSize = file.size
             } else if let attrs = try? fm.attributesOfItem(atPath: dstURL.path),
                       let n = attrs[.size] as? NSNumber {
                 actualSize = n.int64Value
             } else {
                 actualSize = 0
+            }
+            if file.size == 0 && actualSize > 0 {
+                files[index] = QWPullFileFingerprint(
+                    path: file.path,
+                    size: actualSize,
+                    gitOid: file.gitOid,
+                    lfsOid: file.lfsOid
+                )
             }
             completedBytes += actualSize
             emitSnapshot("downloading", completedBytes, index + 1, file.path, true)
@@ -397,8 +395,22 @@ extension QWCli {
            !fm.fileExists(atPath: modelST.path), !fm.fileExists(atPath: indexST.path) {
             try? fm.createSymbolicLink(atPath: modelST.path, withDestinationPath: stFiles[0])
         }
+        writePullReceipt(repoId: trimmed, files: files, to: targetDir)
         emitSnapshot("completed", totalBytes > 0 ? totalBytes : completedBytes, files.count, nil, true)
         return targetDir
+    }
+
+    private static func writePullReceipt(repoId: String, files: [QWPullFileFingerprint], to targetDir: URL) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let fileMap = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { _, latest in latest })
+        let receipt = QWPullReceipt(
+            repoId: repoId,
+            commitSha: nil,
+            pulledAt: formatter.string(from: Date()),
+            files: fileMap
+        )
+        QWPullReceipt.save(receipt, to: targetDir)
     }
 
     private final class PullBox<T>: @unchecked Sendable {

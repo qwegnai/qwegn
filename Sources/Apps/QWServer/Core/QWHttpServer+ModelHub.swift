@@ -23,6 +23,12 @@ public struct QWModelHubItem: Codable, Sendable, Equatable {
     public let hasVision: Bool
     public let isDecisionCapable: Bool
     public let isCoreAIBundle: Bool
+    public let isNew: Bool
+    public let updateAvailable: Bool
+    public let updateBytes: Int64?
+    public let updateFileCount: Int
+    public let createdAt: String?
+    public let lastModified: String?
     public let pullProgress: QWPullProgressSnapshot?
 }
 
@@ -183,7 +189,8 @@ extension QWHttpServer {
         remoteEntries: [QWHubRepoEntry],
         pulls: [String: QWPullProgressSnapshot],
         activeModelName: String,
-        physicalMemoryBytes: Int64
+        physicalMemoryBytes: Int64,
+        now: Date = Date()
     ) -> [QWModelHubItem] {
         var remoteByName: [String: QWHubRepoEntry] = [:]
         for entry in remoteEntries {
@@ -228,6 +235,12 @@ extension QWHttpServer {
                 badges.append("CoreAI")
             }
             let effectiveBytes = localBytes ?? remoteBytes
+            let freshness = QWModelHubDiff.evaluate(
+                installed: true,
+                packPath: m.packPath,
+                remote: remote,
+                now: now
+            )
             items.append(QWModelHubItem(
                 id: remote?.repoId ?? m.name,
                 name: m.name,
@@ -245,6 +258,12 @@ extension QWHttpServer {
                 hasVision: m.hasVision || (remote?.hasVision ?? false),
                 isDecisionCapable: m.isDecisionCapable,
                 isCoreAIBundle: m.isCoreAIBundle,
+                isNew: freshness.isNew,
+                updateAvailable: freshness.updateAvailable,
+                updateBytes: freshness.updateBytes,
+                updateFileCount: freshness.updateFileCount,
+                createdAt: remote?.createdAt,
+                lastModified: remote?.lastModified,
                 pullProgress: remote.flatMap { pulls[$0.repoId] }
             ))
         }
@@ -257,6 +276,12 @@ extension QWHttpServer {
             let remoteBytes = remote?.sizeBytes
             let backend = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: d.packPath).backend
             let badge = backend == "dspine" ? "DSpine" : "DFlash 2"
+            let freshness = QWModelHubDiff.evaluate(
+                installed: true,
+                packPath: d.packPath,
+                remote: remote,
+                now: now
+            )
             items.append(QWModelHubItem(
                 id: remote?.repoId ?? d.name,
                 name: d.name,
@@ -274,6 +299,12 @@ extension QWHttpServer {
                 hasVision: false,
                 isDecisionCapable: false,
                 isCoreAIBundle: false,
+                isNew: freshness.isNew,
+                updateAvailable: freshness.updateAvailable,
+                updateBytes: freshness.updateBytes,
+                updateFileCount: freshness.updateFileCount,
+                createdAt: remote?.createdAt,
+                lastModified: remote?.lastModified,
                 pullProgress: remote.flatMap { pulls[$0.repoId] }
             ))
         }
@@ -281,6 +312,12 @@ extension QWHttpServer {
         for remote in remoteEntries {
             let key = remote.name.lowercased()
             guard !matchedRemoteKeys.contains(key) else { continue }
+            let freshness = QWModelHubDiff.evaluate(
+                installed: false,
+                packPath: nil,
+                remote: remote,
+                now: now
+            )
             items.append(QWModelHubItem(
                 id: remote.repoId,
                 name: remote.name,
@@ -298,6 +335,12 @@ extension QWHttpServer {
                 hasVision: remote.hasVision,
                 isDecisionCapable: remote.isDecisionCapable,
                 isCoreAIBundle: false,
+                isNew: freshness.isNew,
+                updateAvailable: freshness.updateAvailable,
+                updateBytes: freshness.updateBytes,
+                updateFileCount: freshness.updateFileCount,
+                createdAt: remote.createdAt,
+                lastModified: remote.lastModified,
                 pullProgress: pulls[remote.repoId]
             ))
         }

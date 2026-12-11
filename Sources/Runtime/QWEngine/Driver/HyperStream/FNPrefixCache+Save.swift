@@ -120,6 +120,7 @@ extension QWHyperStreamRuntime {
         let warm = prefixCacheWarmStore
         let inWarm = warm?.contains(name: filename) == true
         let diskURL = (prefixCacheSSDByteLimit > 0) ? cacheDir?.appendingPathComponent(filename) : nil
+        if !inWarm, diskURL != nil { Self.syncColdWriteIfInFlight(filename) }
         let onDisk = diskURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         guard inWarm || onDisk else { return true }
         if inWarm, let warm {
@@ -230,20 +231,22 @@ extension QWHyperStreamRuntime {
             if let a = rec.attnState {
                 let L = FNAttnKVLayout(a)
                 if isRecurrentOnly {
-                    let lastBlock = max(0, N - 1) / 4
-                    let blockOff = min(lastBlock * L.poolBlockStride, max(0, a.pooled.bytes - L.poolBlockStride))
-                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+                    if L.poolBlockStride > 0 {
+                        let lastBlock = max(0, N - 1) / 4
+                        let blockOff = min(lastBlock * L.poolBlockStride, max(0, L.pooledBufferBytes - L.poolBlockStride))
+                        chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+                    }
                 } else {
                     let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
-                    let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
+                    let poolBytes = L.poolBlockStride > 0 ? min(L.pooledBufferBytes, L.poolBlockStride * ((N + 3) / 4)) : 0
                     chunks.append((Int(bitPattern: arena.cpuPointer(of: a.k)), kvBytes))
                     chunks.append((Int(bitPattern: arena.cpuPointer(of: a.v)), kvBytes))
                     if metaBytes > 0 {
                         chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta)), metaBytes))
                         chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta)), metaBytes))
                     }
-                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxBytes))
-                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), poolBytes))
+                    if idxBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxBytes)) }
+                    if poolBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), poolBytes)) }
                 }
             }
             return chunks
@@ -264,20 +267,24 @@ extension QWHyperStreamRuntime {
                 out.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
                 out.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
             }
-            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride)), L.idxRowStride))
-            let blockOff = min(lastBlock * L.poolBlockStride, max(0, a.pooled.bytes - L.poolBlockStride))
-            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+            if L.idxRowStride > 0 {
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride)), L.idxRowStride))
+            }
+            if L.poolBlockStride > 0 {
+                let blockOff = min(lastBlock * L.poolBlockStride, max(0, L.pooledBufferBytes - L.poolBlockStride))
+                out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled).advanced(by: blockOff)), L.poolBlockStride))
+            }
         } else {
             let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
-            let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
+            let poolBytes = L.poolBlockStride > 0 ? min(L.pooledBufferBytes, L.poolBlockStride * ((N + 3) / 4)) : 0
             out.append((UnsafeRawPointer(arena.cpuPointer(of: a.k)), kvBytes))
             out.append((UnsafeRawPointer(arena.cpuPointer(of: a.v)), kvBytes))
             if metaBytes > 0 {
                 out.append((UnsafeRawPointer(arena.cpuPointer(of: a.kMeta)), metaBytes))
                 out.append((UnsafeRawPointer(arena.cpuPointer(of: a.vMeta)), metaBytes))
             }
-            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK)), idxBytes))
-            out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled)), poolBytes))
+            if idxBytes > 0 { out.append((UnsafeRawPointer(arena.cpuPointer(of: a.indexK)), idxBytes)) }
+            if poolBytes > 0 { out.append((UnsafeRawPointer(arena.cpuPointer(of: a.pooled)), poolBytes)) }
         }
         return out
     }
@@ -409,9 +416,24 @@ extension QWHyperStreamRuntime {
                 let estTotal = min(limit, (Self.diskState(in: cacheDir)?.bytes ?? 0) + out.count)
                 onCacheRetained?(N, out.count, estTotal, limit, .coldSSD)
             }
+            let onEvent = onCacheEvent
+            let filename = plan.filename
+            Self.beginInFlightColdWrite(filename)
             Self.ssdWriteQueue.async {
+                defer { Self.endInFlightColdWrite(filename) }
                 Self.makeRoom(in: cacheDir, for: snapshot.count, limit: limit)
-                try? snapshot.write(to: cacheDir.appendingPathComponent(plan.filename), options: .atomic)
+                do {
+                    try snapshot.write(to: cacheDir.appendingPathComponent(filename), options: .atomic)
+                } catch {
+                    let message = "cold SSD (\(N) tok): \(error)"
+                    if let onEvent {
+                        DispatchQueue.global(qos: .utility).async {
+                            onEvent(.ioFailure(operation: .write, message: message))
+                        }
+                    } else {
+                        NSLog("Prefix cache write failed: %@", message)
+                    }
+                }
             }
         }
         if !storedWarm && !storedCold && customOutputFileURL == nil {

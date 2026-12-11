@@ -295,6 +295,7 @@ extension QWHyperStreamRuntime {
     @inline(__always)
     static func zeroAttentionTail(_ a: FNGPUAttnDecodeState, from startPos: Int, to endPos: Int,
                                   blockStart: Int, arena: QWArena) {
+        guard a.hasIndexCache else { return }
         let cap = max(1, a.capacity)
         let u = min(cap, endPos), s = min(cap, startPos)
         if u > s {

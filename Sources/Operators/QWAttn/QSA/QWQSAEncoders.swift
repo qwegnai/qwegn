@@ -336,10 +336,11 @@ public enum QWQSAEncoders {
         kvHeads: Int,
         pos0: Int,
         maxSplits: Int = 32,
-        gpuCores: Int = 40
+        gpuCores: Int = 40,
+        hasQSA: Bool = true
     ) -> Int {
         QWAttnSplitPolicy.qsaNAXSplits(
-            rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: gpuCores
+            rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: gpuCores, hasQSA: hasQSA
         )
     }
 
@@ -357,8 +358,9 @@ public enum QWQSAEncoders {
                                                 splits: Int? = nil) throws {
         let gqaRatio = heads / max(1, kvHeads)
         let dHead = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
+        let hasQSA = hal.geometry.qsaAttentionEnabled
         let usePrefillNAX = hal.caps.isMetal4TensorCapable
-            && rows > 8 && gqaRatio <= 16 && heads % max(1, kvHeads) == 0
+            && (rows > 8 || !hasQSA) && gqaRatio <= 16 && heads % max(1, kvHeads) == 0 && dHead == 256
         let useMMA = !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA
             && gqaRatio <= 16 && heads % max(1, kvHeads) == 0 && dHead == 256
         let minSplitPos = 256
@@ -367,7 +369,8 @@ public enum QWQSAEncoders {
             && ((!hal.caps.isMetal4TensorCapable && !useMMA) ? gqaRatio >= 1 : gqaRatio <= 16)
         if useSplitK, let partO = splitPartO, let partML = splitPartML {
             let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
-                rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits, gpuCores: hal.caps.gpuCores)))
+                rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits,
+                gpuCores: hal.caps.gpuCores, hasQSA: hasQSA)))
             let d = dHead
             let minPartOElems = rows * heads * resolvedSplits * d
             let minPartMLElems = rows * heads * resolvedSplits * 2
@@ -416,6 +419,14 @@ public enum QWQSAEncoders {
                 return
             }
         }
+        if !hasQSA && !usePrefillNAX && !useMMA && (pos0 + rows > 2048) {
+            try encodeUnboundedNonQSASplit(
+                enc, hal: hal, q: q, k: k, v: v, gate: gate, list: list, out: out,
+                rows: rows, heads: heads, kvHeads: kvHeads, pos0: pos0, kvMode: kvMode,
+                kMeta: kMeta, vMeta: vMeta, out16: out16, splitPartO: splitPartO,
+                splitPartML: splitPartML, maxSplits: maxSplits, splits: splits)
+            return
+        }
         let useGQA3 = !usePrefillNAX && !useMMA && (rows >= 2 || pos0 >= 64) && heads % 3 == 0 && gqaRatio % 3 == 0
         let kernelName = usePrefillNAX
             ? kvMode.sparseGatedNAXKernelName
@@ -441,6 +452,66 @@ public enum QWQSAEncoders {
             enc.dispatchCheckedThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                                             pipeline: attnPSO)
+        }
+    }
+
+    private static func encodeUnboundedNonQSASplit(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        q: QWTensorValue, k: QWTensorValue, v: QWTensorValue,
+        gate: QWTensorValue, list: QWTensorValue, out: QWTensorValue,
+        rows: Int, heads: Int, kvHeads: Int, pos0: Int, kvMode: FNKVStorageMode,
+        kMeta: QWTensorValue?, vMeta: QWTensorValue?, out16: QWTensorValue?,
+        splitPartO: QWTensorValue?, splitPartML: QWTensorValue?,
+        maxSplits: Int, splits: Int?
+    ) throws {
+        guard let partO = splitPartO, let partML = splitPartML,
+              heads % max(1, kvHeads) == 0, maxSplits >= 1 else {
+            throw QWQSAError.unsupportedGeometry(
+                "non-QSA attention at pos=\(pos0 + rows) without MMA/NAX requires split buffers"
+            )
+        }
+        let dHead = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
+        let gqaRatio = heads / max(1, kvHeads)
+        let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
+            rows: 1, kvHeads: kvHeads, pos0: pos0 + rows - 1, maxSplits: maxSplits,
+            gpuCores: hal.caps.gpuCores, hasQSA: false)))
+        let chunkCap = min(partO.shape.elementCount / max(1, heads * resolvedSplits * dHead),
+                           partML.shape.elementCount / max(1, heads * resolvedSplits * 2))
+        guard chunkCap >= 1 else {
+            throw QWQSAError.unsupportedGeometry(
+                "non-QSA split buffers too small for heads=\(heads) splits=\(resolvedSplits)"
+            )
+        }
+        let splitPSO = try hal.pipeline(kvMode.sparseGatedSplitKernelName)
+        let combinePSO = try hal.pipeline(FNKVStorageMode.sparseGatedNAXCombineKernelName)
+        let rowElems = heads * dHead
+        var r0 = 0
+        while r0 < rows {
+            let r = min(chunkCap, rows - r0)
+            let qSlice = q.slice(byteOffset: r0 * rowElems * 4, count: r * rowElems, dtype: .f32)
+            let gSlice = gate.slice(byteOffset: r0 * rowElems * 4, count: r * rowElems, dtype: .f32)
+            let oSlice = out.slice(byteOffset: r0 * rowElems * 4, count: r * rowElems, dtype: .f32)
+            let o16Slice = out16?.slice(byteOffset: r0 * rowElems * 2, count: r * rowElems, dtype: .f16)
+            enc.setComputePipelineState(splitPSO)
+            enc.bindTensors(qSlice, k, v, list, partO, partML, startIndex: 0)
+            enc.setUInt32s(r, heads, kvHeads, pos0 + r0, resolvedSplits, startIndex: 6)
+            (kMeta ?? k).bind(enc, index: 11)
+            (vMeta ?? v).bind(enc, index: 12)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: r, height: kvHeads, depth: resolvedSplits),
+                threadsPerThreadgroup: MTLSize(width: splitPSO.clampedSimdThreads(gqaRatio * 32), height: 1, depth: 1),
+                pipeline: splitPSO)
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(combinePSO)
+            enc.bindTensors(partO, partML, gSlice, oSlice, startIndex: 0)
+            enc.setUInt32s(r, heads, resolvedSplits, startIndex: 4)
+            (o16Slice ?? oSlice).bind(enc, index: 7)
+            enc.setUInt32s(o16Slice != nil ? 1 : 0, startIndex: 8)
+            enc.dispatchThreadgroups(
+                MTLSize(width: r * heads, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            if r0 + r < rows { enc.memoryBarrier(scope: .buffers) }
+            r0 += r
         }
     }
 }

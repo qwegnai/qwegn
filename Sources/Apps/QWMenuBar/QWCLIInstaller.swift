@@ -1,4 +1,4 @@
-// QWCLIInstaller.swift — Symlink-based /usr/local/bin/qwg installer for Qwegn.app.
+// QWCLIInstaller.swift — Symlink-based qwg CLI status and installer for Qwegn.app.
 
 import Foundation
 
@@ -31,6 +31,8 @@ public enum QWCLIInstallerError: LocalizedError, Equatable, Sendable {
 
 public enum QWCLIInstaller {
     public static let defaultLinkPath = "/usr/local/bin/qwg"
+    public static let homebrewLinkPath = "/opt/homebrew/bin/qwg"
+    public static let defaultLinkPaths = [defaultLinkPath, homebrewLinkPath]
     public static let firstLaunchDefaultsKey = "ai.qwegn.hasCompletedFirstLaunch"
 
     public static func bundledCLIPath(
@@ -44,7 +46,28 @@ public enum QWCLIInstaller {
     }
 
     public static func status(
-        linkPath: String = defaultLinkPath,
+        linkPaths: [String] = defaultLinkPaths,
+        bundledCLIPath: String?,
+        fileManager: FileManager = .default
+    ) -> QWCLIInstallStatus {
+        guard let bundledCLIPath, !bundledCLIPath.isEmpty else {
+            return .unavailable
+        }
+        for path in linkPaths {
+            let candidate = status(linkPath: path, bundledCLIPath: bundledCLIPath, fileManager: fileManager)
+            if candidate.isLinkedToCurrentApp {
+                return candidate
+            }
+        }
+        return status(
+            linkPath: linkPaths.first ?? defaultLinkPath,
+            bundledCLIPath: bundledCLIPath,
+            fileManager: fileManager
+        )
+    }
+
+    public static func status(
+        linkPath: String,
         bundledCLIPath: String?,
         fileManager: FileManager = .default
     ) -> QWCLIInstallStatus {

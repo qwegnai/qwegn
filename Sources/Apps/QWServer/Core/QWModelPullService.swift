@@ -73,7 +73,7 @@ public final class QWURLSessionHubTransport: QWHubHTTPTransport, @unchecked Send
     }
 }
 
-/// Remote `qwegnai` repository metadata enriched with exact downloadable pack size.
+/// Remote `qwegnai` repository metadata enriched with exact downloadable pack size and file fingerprints.
 public struct QWHubRepoEntry: Codable, Sendable, Equatable {
     public let repoId: String
     public let name: String
@@ -82,7 +82,10 @@ public struct QWHubRepoEntry: Codable, Sendable, Equatable {
     public let cardURL: String
     public let tags: [String]
     public let capabilities: [String]
+    public let createdAt: String?
     public let lastModified: String?
+    public let commitSha: String?
+    public let files: [QWPullFileFingerprint]?
     public let hasVision: Bool
     public let isDecisionCapable: Bool
 
@@ -94,7 +97,10 @@ public struct QWHubRepoEntry: Codable, Sendable, Equatable {
         cardURL: String,
         tags: [String] = [],
         capabilities: [String] = [],
+        createdAt: String? = nil,
         lastModified: String? = nil,
+        commitSha: String? = nil,
+        files: [QWPullFileFingerprint]? = nil,
         hasVision: Bool = false,
         isDecisionCapable: Bool = false
     ) {
@@ -105,7 +111,10 @@ public struct QWHubRepoEntry: Codable, Sendable, Equatable {
         self.cardURL = cardURL
         self.tags = tags
         self.capabilities = capabilities
+        self.createdAt = createdAt
         self.lastModified = lastModified
+        self.commitSha = commitSha
+        self.files = files
         self.hasVision = hasVision
         self.isDecisionCapable = isDecisionCapable
     }
@@ -117,12 +126,20 @@ public struct QWHubCatalogSnapshot: Codable, Sendable, Equatable {
     public let syncState: String
     public let lastSyncedAt: Date?
     public let errorMessage: String?
+    public let schemaVersion: Int
 
-    public init(entries: [QWHubRepoEntry], syncState: String, lastSyncedAt: Date?, errorMessage: String? = nil) {
+    public init(
+        entries: [QWHubRepoEntry],
+        syncState: String,
+        lastSyncedAt: Date?,
+        errorMessage: String? = nil,
+        schemaVersion: Int = 2
+    ) {
         self.entries = entries
         self.syncState = syncState
         self.lastSyncedAt = lastSyncedAt
         self.errorMessage = errorMessage
+        self.schemaVersion = schemaVersion
     }
 }
 
@@ -150,6 +167,7 @@ public enum QWModelPullError: Error, LocalizedError, Equatable, Sendable {
 }
 
 private struct QWHubCacheDiskEnvelope: Codable {
+    let schemaVersion: Int?
     let lastSyncedAt: Date
     let entries: [QWHubRepoEntry]
 }
@@ -166,6 +184,7 @@ public actor QWModelPullService {
 
     private static let orgName = "qwegnai"
     private static let cacheTTLSeconds: TimeInterval = 900
+    private static let currentCacheSchemaVersion = 2
     private static let allowedSuffixes = [".huggingface.co", ".hf.co"]
     private static let allowedExactHosts: Set<String> = ["huggingface.co", "hf.co"]
     private static let pullQueue = DispatchQueue(label: "qwg.model.pull.worker", qos: .utility, attributes: .concurrent)
@@ -175,6 +194,7 @@ public actor QWModelPullService {
     private let hfBaseOverride: String?
     private let pullRunner: PullRunner
     private let diskReserveBytes: Int64
+    private let availableDiskBytesProvider: @Sendable (URL) -> Int64?
 
     private var cachedSnapshot: QWHubCatalogSnapshot?
     private var inFlightCatalogTask: Task<QWHubCatalogSnapshot, Never>?
@@ -189,12 +209,14 @@ public actor QWModelPullService {
         cacheFileURL: URL = QWPaths.hubCatalogCacheFileURL,
         hfBaseOverride: String? = nil,
         diskReserveBytes: Int64 = 2 * 1_073_741_824,
+        availableDiskBytesProvider: (@Sendable (URL) -> Int64?)? = nil,
         pullRunner: PullRunner? = nil
     ) {
         self.transport = transport
         self.cacheFileURL = cacheFileURL
         self.hfBaseOverride = hfBaseOverride
         self.diskReserveBytes = max(0, diskReserveBytes)
+        self.availableDiskBytesProvider = availableDiskBytesProvider ?? Self.availableDiskBytes(at:)
         self.pullRunner = pullRunner ?? { repo, folder, baseOverride, cancelToken, onProgress in
             try QWCli.pullCheckpoint(
                 repo: repo,
@@ -269,9 +291,15 @@ public actor QWModelPullService {
         if !forceRefresh,
            let cached = cachedSnapshot ?? Self.loadDiskCache(from: cacheFileURL),
            let syncedAt = cached.lastSyncedAt,
+           cached.schemaVersion >= Self.currentCacheSchemaVersion,
            Date().timeIntervalSince(syncedAt) < Self.cacheTTLSeconds {
             cachedSnapshot = cached
-            return QWHubCatalogSnapshot(entries: cached.entries, syncState: "cached", lastSyncedAt: syncedAt)
+            return QWHubCatalogSnapshot(
+                entries: cached.entries,
+                syncState: "cached",
+                lastSyncedAt: syncedAt,
+                schemaVersion: cached.schemaVersion
+            )
         }
         if let existing = inFlightCatalogTask {
             return await existing.value
@@ -298,16 +326,24 @@ public actor QWModelPullService {
            current.phase == "queueing" || current.phase == "fetching_tree" || current.phase == "downloading" {
             return current
         }
-        let knownBytes = cachedSnapshot?.entries.first(where: { $0.repoId == repoId })?.sizeBytes ?? 0
-        if knownBytes > 0, let freeBytes = Self.availableDiskBytes(at: destinationRoot) {
-            let needed = knownBytes + diskReserveBytes
+        let leaf = String(repoId.split(separator: "/").last ?? "")
+        let destDir = destinationRoot.appendingPathComponent(leaf, isDirectory: true)
+        let entry = cachedSnapshot?.entries.first(where: { $0.repoId == repoId })
+        let knownBytes = entry?.sizeBytes ?? 0
+        let requiredDownloadBytes: Int64
+        if FileManager.default.fileExists(atPath: destDir.path),
+           let remoteFiles = entry?.files, !remoteFiles.isEmpty {
+            requiredDownloadBytes = QWPullDiff.diff(remoteFiles: remoteFiles, localPackPath: destDir.path).updateBytes
+        } else {
+            requiredDownloadBytes = knownBytes
+        }
+        if requiredDownloadBytes > 0, let freeBytes = availableDiskBytesProvider(destinationRoot) {
+            let needed = requiredDownloadBytes + diskReserveBytes
             if freeBytes < needed {
                 throw QWModelPullError.insufficientDiskSpace(requiredBytes: needed, availableBytes: freeBytes)
             }
         }
         try FileManager.default.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
-        let leaf = String(repoId.split(separator: "/").last ?? "")
-        let destDir = destinationRoot.appendingPathComponent(leaf, isDirectory: true)
         let queued = QWPullProgressSnapshot(
             repoId: repoId,
             phase: "queueing",
@@ -397,6 +433,7 @@ public actor QWModelPullService {
                         }
                     }
                 }
+                syncCachedEntryFromReceipt(repoId: repoId, destURL: destURL)
                 let prev = pullStates[repoId]
                 let finalTotal = prev?.totalBytes ?? 0
                 pullStates[repoId] = QWPullProgressSnapshot(
@@ -458,6 +495,42 @@ public actor QWModelPullService {
         }
     }
 
+    private func syncCachedEntryFromReceipt(repoId: String, destURL: URL) {
+        guard let receipt = QWPullReceipt.load(from: destURL),
+              let snap = cachedSnapshot,
+              let idx = snap.entries.firstIndex(where: { $0.repoId == repoId }) else {
+            return
+        }
+        let sortedFiles = receipt.files.values.sorted { $0.path < $1.path }
+        let total = sortedFiles.reduce(Int64(0)) { $0 + $1.size }
+        let old = snap.entries[idx]
+        var updated = snap.entries
+        updated[idx] = QWHubRepoEntry(
+            repoId: old.repoId,
+            name: old.name,
+            role: old.role,
+            sizeBytes: total > 0 ? total : old.sizeBytes,
+            cardURL: old.cardURL,
+            tags: old.tags,
+            capabilities: old.capabilities,
+            createdAt: old.createdAt,
+            lastModified: old.lastModified,
+            commitSha: receipt.commitSha ?? old.commitSha,
+            files: sortedFiles,
+            hasVision: old.hasVision,
+            isDecisionCapable: old.isDecisionCapable
+        )
+        cachedSnapshot = QWHubCatalogSnapshot(
+            entries: updated,
+            syncState: snap.syncState,
+            lastSyncedAt: snap.lastSyncedAt,
+            errorMessage: snap.errorMessage
+        )
+        if let syncedAt = snap.lastSyncedAt {
+            Self.saveDiskCache(entries: updated, syncedAt: syncedAt, to: cacheFileURL)
+        }
+    }
+
     private func applyProgress(_ snap: QWPullProgressSnapshot) {
         guard let existing = pullStates[snap.repoId],
               existing.phase == "cancelled" || existing.phase == "completed" else {
@@ -480,7 +553,7 @@ public actor QWModelPullService {
                 throw QWModelPullError.httpStatus(listResp.statusCode, "unexpected JSON format")
             }
 
-            let candidates = rawArray.compactMap { obj -> (repoId: String, tags: [String], lastMod: String?)? in
+            let candidates = rawArray.compactMap { obj -> HubCandidate? in
                 guard let rawId = obj["id"] as? String ?? obj["modelId"] as? String,
                       (obj["private"] as? Bool) != true,
                       (obj["gated"] as? Bool) != true,
@@ -488,8 +561,16 @@ public actor QWModelPullService {
                     return nil
                 }
                 let tags = (obj["tags"] as? [String]) ?? []
+                let createdAt = obj["createdAt"] as? String
                 let lastMod = obj["lastModified"] as? String
-                return (validated, tags, lastMod)
+                let sha = obj["sha"] as? String
+                return HubCandidate(
+                    repoId: validated,
+                    tags: tags,
+                    createdAt: createdAt,
+                    lastModified: lastMod,
+                    commitSha: sha
+                )
             }
 
             let resolved = await resolveEntriesWithBoundedTreeFetch(candidates: candidates, baseURL: base)
@@ -518,8 +599,16 @@ public actor QWModelPullService {
         }
     }
 
+    private struct HubCandidate: Sendable {
+        let repoId: String
+        let tags: [String]
+        let createdAt: String?
+        let lastModified: String?
+        let commitSha: String?
+    }
+
     private func resolveEntriesWithBoundedTreeFetch(
-        candidates: [(repoId: String, tags: [String], lastMod: String?)],
+        candidates: [HubCandidate],
         baseURL: String
     ) async -> [QWHubRepoEntry] {
         var results: [QWHubRepoEntry] = []
@@ -542,7 +631,7 @@ public actor QWModelPullService {
     }
 
     private func buildRepoEntry(
-        item: (repoId: String, tags: [String], lastMod: String?),
+        item: HubCandidate,
         baseURL: String
     ) async -> QWHubRepoEntry {
         let name = String(item.repoId.split(separator: "/").last ?? "")
@@ -550,23 +639,17 @@ public actor QWModelPullService {
         let lowerTags = Set(item.tags.map { $0.lowercased() })
         var totalSize: Int64? = nil
         var paths: [String] = []
+        var parsedFiles: [QWPullFileFingerprint]? = nil
         if let treeURL = URL(string: "\(baseURL)/api/models/\(item.repoId)/tree/main?recursive=true"),
            let (treeData, resp) = try? await transport.data(for: makeHFRequest(url: treeURL)),
            (200...299).contains(resp.statusCode),
            let entries = try? JSONSerialization.jsonObject(with: treeData) as? [[String: Any]] {
-            var sum: Int64 = 0
-            var foundAny = false
-            for entry in entries {
-                guard (entry["type"] as? String) == "file",
-                      let path = entry["path"] as? String,
-                      QWCli.shouldDownloadRepoFile(path) else { continue }
-                paths.append(path.lowercased())
-                let lfs = (entry["lfs"] as? [String: Any])?["size"] as? NSNumber
-                let direct = entry["size"] as? NSNumber
-                sum += lfs?.int64Value ?? direct?.int64Value ?? 0
-                foundAny = true
+            let files = QWPullDiff.parseHFFileTreeEntries(entries)
+            parsedFiles = files
+            paths = files.map { $0.path.lowercased() }
+            if !files.isEmpty {
+                totalSize = files.reduce(Int64(0)) { $0 + $1.size }
             }
-            if foundAny { totalSize = sum }
         }
 
         let isDrafter = lowerName.contains("dflash") || lowerName.contains("dspine")
@@ -600,7 +683,10 @@ public actor QWModelPullService {
             cardURL: "\(baseURL)/\(item.repoId)",
             tags: item.tags,
             capabilities: caps,
-            lastModified: item.lastMod,
+            createdAt: item.createdAt,
+            lastModified: item.lastModified,
+            commitSha: item.commitSha,
+            files: parsedFiles,
             hasVision: hasVision,
             isDecisionCapable: isDecision
         )
@@ -630,7 +716,12 @@ public actor QWModelPullService {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         guard let env = try? dec.decode(QWHubCacheDiskEnvelope.self, from: data) else { return nil }
-        return QWHubCatalogSnapshot(entries: env.entries, syncState: "cached", lastSyncedAt: env.lastSyncedAt)
+        return QWHubCatalogSnapshot(
+            entries: env.entries,
+            syncState: "cached",
+            lastSyncedAt: env.lastSyncedAt,
+            schemaVersion: env.schemaVersion ?? 1
+        )
     }
 
     private static func saveDiskCache(entries: [QWHubRepoEntry], syncedAt: Date, to url: URL) {
@@ -639,7 +730,12 @@ public actor QWModelPullService {
             let enc = JSONEncoder()
             enc.outputFormatting = [.sortedKeys]
             enc.dateEncodingStrategy = .iso8601
-            let data = try enc.encode(QWHubCacheDiskEnvelope(lastSyncedAt: syncedAt, entries: entries))
+            let envelope = QWHubCacheDiskEnvelope(
+                schemaVersion: currentCacheSchemaVersion,
+                lastSyncedAt: syncedAt,
+                entries: entries
+            )
+            let data = try enc.encode(envelope)
             try data.write(to: url, options: .atomic)
             QWPaths.setPrivateFilePermissions(atPath: url.path)
         } catch {

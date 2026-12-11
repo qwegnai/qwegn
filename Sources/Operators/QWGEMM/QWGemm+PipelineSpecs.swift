@@ -51,6 +51,7 @@ extension QWGemm {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
+        let allowM8 = halCaps.registerBudgetTier != .gpr96Pro
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
             let b = kind.bits
             let g = kind.groupSize
@@ -83,7 +84,7 @@ extension QWGemm {
             }
             if hasHyperConnections {
                 appendSpec(into: &specs, QWGemmAQ.f32V4ArgmaxKernelName(bits: b, group: g, isSHVQ: shvq),
-                           useNAX: useNAX, singleRowAlso: true, rowBuckets: [4])
+                           useNAX: useNAX, singleRowAlso: true, rowBuckets: (!shvq && allowM8) ? [4, 8] : [4])
                 appendSpec(into: &specs, QWGemmAQ.f32V4Argmax2KernelName(bits: b, group: g, isSHVQ: shvq),
                            useNAX: useNAX)
                 appendSpec(into: &specs, QWGemmAQ.hcUpMixH32F32KernelName(bits: b, group: g, isSHVQ: shvq),
@@ -197,6 +198,7 @@ extension QWGemm {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
+        let allowM8 = halCaps.registerBudgetTier != .gpr96Pro
 
         for name in ["qwg_gemv_f16_v4", "qwg_gemv_q4g_dx_h16_dual_t4", "qwg_skinny_m2", "qwg_skinny_m3"] {
             appendSpec(into: &specs, name, useNAX: useNAX)
@@ -219,6 +221,9 @@ extension QWGemm {
             specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4", aqSingleRow: true))
             specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4_am", aqSingleRow: true))
             specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4_am", aqRowBucket: 4))
+            if allowM8 {
+                specs.append(QWHalPipelineSpec(name: "qwg_gemv_q4g_f32_v4_am", aqRowBucket: 8))
+            }
             for name in ["qwg_gemv_q4g_silu_pair", "qwg_gemv_q4g_silu_pair_h16", "qwg_gemv_q4g_silu_pair_dx_h16"] {
                 appendSpec(into: &specs, name, useNAX: useNAX, clamps: swigluClamps)
             }

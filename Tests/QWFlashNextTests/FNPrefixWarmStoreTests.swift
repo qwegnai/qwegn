@@ -308,17 +308,17 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         store.store(name: n700, blob: Data(repeating: 3, count: 800), slot: s0, rootHash: root, history: p700)
 
         // Branching query diverging after 512 tokens sees both 512 and 256 ordered longest-first,
-        // and fullCandidateBlobs(minTokens: 512) excludes p256 and returns candidates shortest-first.
+        // and fullCandidates(minTokens: 512) excludes p256 and returns candidates shortest-first.
         let query = p512 + (0..<120).map { Int64(9000 + $0) }
         let cands = store.orderedPrefixCandidates(history: query, rawHistory: query, kvMode: .q8, hasMTP: true)
         XCTAssertEqual(cands.map(\.hit.matchedTokens), [512, 256])
-        let fullCands = store.fullCandidateBlobs(minTokens: 512)
+        let fullCands = store.fullCandidates(minTokens: 512).map(\.blob)
         XCTAssertEqual(fullCands.count, 2)
         XCTAssertEqual(fullCands.first, Data(repeating: 2, count: 200))
         XCTAssertEqual(fullCands.last, Data(repeating: 3, count: 800))
     }
 
-    func testFullCandidateBlobsExcludesRecurrentOnlyAndFiltersRootHash() {
+    func testFullCandidatesExcludesRecurrentOnlyAndFiltersRootHash() {
         func makeHeaderBlob(tokenCount: UInt32, flags: UInt32, extraBytes: Int) -> Data {
             var hdr = QWHyperStreamRuntime.FNPrefixHeader(
                 magic: QWHyperStreamRuntime.FNPrefixHeader.magic,
@@ -353,7 +353,7 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         store.store(name: entryName(tokens: other768, kvMode: .q8, hasMTP: true), blob: fullB,
                     slot: 1, rootHash: rootB, history: other768)
 
-        let filtered = store.fullCandidateBlobs(minTokens: 512, rootHash: rootA)
+        let filtered = store.fullCandidates(minTokens: 512, rootHash: rootA).map(\.blob)
         XCTAssertEqual(filtered.count, 1)
         XCTAssertEqual(filtered.first, fullA)
         XCTAssertTrue(store.isRecurrentOnly(name: entryName(tokens: p512, kvMode: .q8, hasMTP: true)))
@@ -410,6 +410,86 @@ final class FNPrefixWarmStoreTests: XCTestCase {
             fullBytes: 1_500 << 20, recurrentBytes: 65 << 20, activeTierBudget: 6 << 30
         )
         XCTAssertTrue(short.isEmpty)
+    }
+
+    func testWarmFullCandidatesReturnNamesAndTouchRefreshesDonorLRU() {
+        let store = FNPrefixWarmStore(byteLimit: 1_000, maxSlots: 4)
+        let donorTokens = (0..<512).map { Int64(100 + $0) }
+        let rivalTokens = (0..<512).map { Int64(9_000 + $0) }
+        let thirdTokens = (0..<512).map { Int64(20_000 + $0) }
+        let donorRoot = FNPrefixWarmStore.rootHash(history: donorTokens, kvMode: .q8, hasMTP: true)
+        let rivalRoot = FNPrefixWarmStore.rootHash(history: rivalTokens, kvMode: .q8, hasMTP: true)
+        let thirdRoot = FNPrefixWarmStore.rootHash(history: thirdTokens, kvMode: .q8, hasMTP: true)
+
+        let donorName = entryName(tokens: donorTokens, kvMode: .q8, hasMTP: true)
+        let rivalName = entryName(tokens: rivalTokens, kvMode: .q8, hasMTP: true)
+        let thirdName = entryName(tokens: thirdTokens, kvMode: .q8, hasMTP: true)
+        store.store(name: donorName, blob: Data(repeating: 1, count: 400), slot: 0, rootHash: donorRoot, history: donorTokens)
+        store.store(name: rivalName, blob: Data(repeating: 2, count: 400), slot: 1, rootHash: rivalRoot, history: rivalTokens)
+
+        let candidates = store.fullCandidates(minTokens: 256, rootHash: donorRoot)
+        XCTAssertEqual(candidates.map(\.name), [donorName])
+        // Touching the sliced full donor refreshes its LRU order so rivalName evicts first.
+        store.touch(name: candidates[0].name)
+        store.store(name: thirdName, blob: Data(repeating: 3, count: 400), slot: 2, rootHash: thirdRoot, history: thirdTokens)
+        XCTAssertTrue(store.contains(name: donorName))
+        XCTAssertFalse(store.contains(name: rivalName))
+        XCTAssertTrue(store.contains(name: thirdName))
+    }
+
+    func testRestoreDiagnosticsSuppressesBenignNoLogitsAndDedupesIOFailure() {
+        var diag = QWHyperStreamRuntime.FNRestoreDiagnostics()
+        diag.recordReject(
+            tier: "warm RAM", tokenCount: 24_576,
+            rejection: .init("exact match has no logits (periodic checkpoint)", isBenign: true)
+        )
+        XCTAssertNil(diag.unrecoveredFailureMessage, "benign exact noLogits skip must not warn on miss")
+
+        // A substantive failure supersedes a prior benign skip.
+        diag.recordReject(
+            tier: "warm RAM", tokenCount: 97_472,
+            rejection: .init("recurrent checkpoint has no surviving full KV donor")
+        )
+        XCTAssertEqual(
+            diag.unrecoveredFailureMessage,
+            "warm RAM (97472 tok): recurrent checkpoint has no surviving full KV donor"
+        )
+
+        // A later rejection does not overwrite the first substantive failure.
+        diag.recordReject(tier: "cold SSD", tokenCount: 49_152, rejection: .init("truncated KV payload"))
+        XCTAssertEqual(
+            diag.unrecoveredFailureMessage,
+            "warm RAM (97472 tok): recurrent checkpoint has no surviving full KV donor"
+        )
+
+        // Once an immediate I/O or GPU error was emitted, unrecoveredFailureMessage suppresses duplicate logging.
+        diag.emittedIOFailure = true
+        XCTAssertNil(diag.unrecoveredFailureMessage)
+    }
+
+    func testInFlightColdWriteTrackerOnlySyncsMatchingFilename() {
+        let activeFile = "fn_entry_active_\(UUID().uuidString)_512.qwcache"
+        let otherFile = "fn_entry_other_\(UUID().uuidString)_512.qwcache"
+        let gate = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+
+        QWHyperStreamRuntime.beginInFlightColdWrite(activeFile)
+        QWHyperStreamRuntime.ssdWriteQueue.async {
+            entered.signal()
+            gate.wait()
+            QWHyperStreamRuntime.endInFlightColdWrite(activeFile)
+            finished.signal()
+        }
+        entered.wait()
+
+        // A different filename must not block behind the stalled write on ssdWriteQueue.
+        QWHyperStreamRuntime.syncColdWriteIfInFlight(otherFile)
+
+        // Releasing the gate lets the matching filename drain deterministically.
+        gate.signal()
+        QWHyperStreamRuntime.syncColdWriteIfInFlight(activeFile)
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     }
 }
 

@@ -392,10 +392,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
 
         let prefix = loader.prefix
         defer { FNGPULoader.releaseRepackStageBuffer() }
-        let hasHiBitDense = self.pack?.tensors.values.contains(where: { $0.shape.count == 2 && $0.hqBits > 4 }) ?? false
-        let weightsArenaBytes = (self.pack != nil)
-            ? ((useDFlash ? (hasHiBitDense ? 3328 : 2304) : (hasHiBitDense ? 3584 : 2560)) << 20)
-            : (6 << 30)
+        let weightsArenaBytes = Self.weightsArenaBytes(
+            loader: loader, descriptor: desc, useStandardBasis: useStandardBasis,
+            useDFlash: useDFlash, maxBufferLength: Int(hal.device.maxBufferLength))
         let baseScratchBytes = FNGPUScratch.MemoryBudget.arenaBaseScratchBytes(
             descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash, capacity: kvCap)
         let combinedActBytes = kvCap * perTokBytes + baseScratchBytes
@@ -458,14 +457,14 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let tScratch0 = ContinuousClock.now
         let sharedDecodeScr: FNGPUScratch? = try records.first.map { firstRec in
             try FNGPUScratch(arena: arena, T: 1, hidden: H, hc: C, lowrank: firstRec.lowrank,
-                             moe: firstRec.weights.moe, ple: nil, gdn: sharedGDN, attn: sharedAttn,
+                             ffn: firstRec.weights.ffn, ple: nil, gdn: sharedGDN, attn: sharedAttn,
                              extraEmbedDim: pleDimMax, maxCapacity: kvCap)
         }
         for rec in records {
             let scr: FNGPUScratch
             if rec.weights.ple != nil || sharedDecodeScr == nil {
                 scr = try FNGPUScratch(arena: arena, T: 1, hidden: H, hc: C, lowrank: rec.lowrank,
-                                       moe: rec.weights.moe, ple: rec.weights.ple, gdn: rec.gdn ?? sharedGDN,
+                                       ffn: rec.weights.ffn, ple: rec.weights.ple, gdn: rec.gdn ?? sharedGDN,
                                        attn: rec.attn ?? sharedAttn, maxCapacity: kvCap)
             } else {
                 scr = sharedDecodeScr!
@@ -491,7 +490,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             var sharedQSAScores2: QWTensorValue?
             let sharedVerifyScr: FNGPUScratch? = try records.first.map { firstRec in
                 try FNGPUScratch(arena: arena, T: 8, hidden: H, hc: C, lowrank: firstRec.lowrank,
-                                 moe: firstRec.weights.moe, ple: nil, gdn: sharedGDN, attn: sharedAttn,
+                                 ffn: firstRec.weights.ffn, ple: nil, gdn: sharedGDN, attn: sharedAttn,
                                  extraEmbedDim: pleDimMax, maxCapacity: kvCap)
             }
             for rec in records {
@@ -506,7 +505,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 let scr2: FNGPUScratch
                 if rec.weights.ple != nil || sharedVerifyScr == nil {
                     scr2 = try FNGPUScratch(arena: arena, T: 8, hidden: H, hc: C, lowrank: rec.lowrank,
-                                            moe: rec.weights.moe, ple: rec.weights.ple, gdn: rec.gdn ?? sharedGDN,
+                                            ffn: rec.weights.ffn, ple: rec.weights.ple, gdn: rec.gdn ?? sharedGDN,
                                             attn: rec.attn ?? sharedAttn, maxCapacity: kvCap)
                 } else {
                     scr2 = sharedVerifyScr!
@@ -626,6 +625,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     }
 
     deinit {
+        Self.drainSSDWriteQueue()
         if let b = gpuPLETable?.buffer { hal.evictResident([b]) }
     }
 

@@ -73,7 +73,12 @@ extension QWStreamMaterializer {
                 blk: blk, source: source, descriptor: descriptor,
                 arena: arena, hal: hal, rope: rope))
         }
-        let moe = try loadHyperMoE(blk: blk, layer: layer, source: source, descriptor: descriptor, arena: arena, hal: hal)
+        let ffn: FNGPUFFN
+        if descriptor.numExperts != nil {
+            ffn = .moe(try loadHyperMoE(blk: blk, layer: layer, source: source, descriptor: descriptor, arena: arena, hal: hal))
+        } else {
+            ffn = .dense(try loadHyperDenseMLP(blk: blk, layer: layer, source: source, descriptor: descriptor, arena: arena, hal: hal))
+        }
         let ple: FNGPUPLE?
         if descriptor.pleModuleIndices.contains(layer) {
             ple = try loadHyperPLE(
@@ -84,7 +89,7 @@ extension QWStreamMaterializer {
         }
         let attnHC = try loadHyperStreamHC(prefix: "\(blk)attn_hyper_connection.", source: source, descriptor: descriptor, arena: arena, hal: hal)
         let mlpHC = try loadHyperStreamHC(prefix: "\(blk)mlp_hyper_connection.", source: source, descriptor: descriptor, arena: arena, hal: hal)
-        return FNGPULayerWeights(index: layer, mixer: mixer, attnHC: attnHC, mlpHC: mlpHC, moe: moe, ple: ple)
+        return FNGPULayerWeights(index: layer, mixer: mixer, attnHC: attnHC, mlpHC: mlpHC, ffn: ffn, ple: ple)
     }
 
     private static func loadHyperGDN(
@@ -138,33 +143,63 @@ extension QWStreamMaterializer {
         hal: QWHal,
         rope: QWRopeCPU
     ) throws -> FNGPUAttnMixer {
-        guard let ixH = descriptor.indexerHeads,
-              let ixKV = descriptor.indexerKvHeads,
-              let ixD = descriptor.indexerHeadDim,
-              let ixComp = descriptor.indexerCompressRatio,
-              let ixBudget = descriptor.indexerBudget else {
-            throw QWEngineDriverError.badConfig("HyperStream QSA indexer metadata missing")
-        }
         let ap = "\(blk)self_attn.", ixp = "\(ap)indexer."
         let h = descriptor.hidden
+        let ixH: Int, ixKV: Int, ixD: Int, ixComp: Int, blockTopK: Int
+        let bankNames: [String]
+        let iqNorm: QWTensorValue?, ikNorm: QWTensorValue?
+        if let qsaH = descriptor.indexerHeads {
+            guard let kv = descriptor.indexerKvHeads,
+                  let dim = descriptor.indexerHeadDim,
+                  let comp = descriptor.indexerCompressRatio,
+                  let budget = descriptor.indexerBudget else {
+                throw QWEngineDriverError.badConfig("HyperStream QSA indexer metadata incomplete")
+            }
+            ixH = qsaH; ixKV = kv; ixD = dim; ixComp = comp; blockTopK = budget / max(1, comp)
+            bankNames = ["\(ap)q_proj.weight", "\(ap)k_proj.weight", "\(ap)v_proj.weight", "\(ixp)index_qk_proj.weight"]
+            iqNorm = try source.loadTensor(names: ["\(ixp)q_layernorm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
+            ikNorm = try source.loadTensor(names: ["\(ixp)k_layernorm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
+        } else {
+            ixH = 0; ixKV = 0; ixD = 0; ixComp = 4; blockTopK = 0
+            bankNames = ["\(ap)q_proj.weight", "\(ap)k_proj.weight", "\(ap)v_proj.weight"]
+            iqNorm = nil; ikNorm = nil
+        }
         let bankRows = descriptor.qHeads * 2 * descriptor.headDim
             + 2 * descriptor.kvHeads * descriptor.headDim + (ixH + ixKV) * ixD
         let bank = try source.loadLinearView(
-            names: ["\(ap)q_proj.weight", "\(ap)k_proj.weight", "\(ap)v_proj.weight", "\(ixp)index_qk_proj.weight"],
-            n: bankRows, k: h, dtype: .bf16, transform: .none, into: arena, hal: hal)
+            names: bankNames, n: bankRows, k: h, dtype: .bf16, transform: .none, into: arena, hal: hal)
         let oProj = try source.loadLinearView(
             names: ["\(ap)o_proj.weight"], n: h, k: descriptor.qHeads * descriptor.headDim,
             dtype: .bf16, transform: .none, into: arena, hal: hal)
         let qNorm = try source.loadTensor(names: ["\(ap)q_norm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
         let kNorm = try source.loadTensor(names: ["\(ap)k_norm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
-        let iqNorm = try source.loadTensor(names: ["\(ixp)q_layernorm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
-        let ikNorm = try source.loadTensor(names: ["\(ixp)k_layernorm.weight"], dtype: .f32, transform: .none, into: arena, hal: hal)
         return FNGPUAttnMixer(
             bank: bank, oProj: oProj, qNorm: qNorm, kNorm: kNorm, iqNorm: iqNorm, ikNorm: ikNorm,
             heads: descriptor.qHeads, kvHeads: descriptor.kvHeads, headDim: descriptor.headDim,
             indexHeads: ixH, indexKVHeads: ixKV, indexHeadDim: ixD,
-            rotaryDim: rope.rotaryDim, compress: ixComp, blockTopK: ixBudget / max(1, ixComp),
+            rotaryDim: rope.rotaryDim, compress: ixComp, blockTopK: blockTopK,
             bankRows: bankRows, rope: rope)
+    }
+
+    private static func loadHyperDenseMLP(
+        blk: String, layer: Int,
+        source: any QWStreamingCheckpointSource,
+        descriptor: QWModelDescriptor,
+        arena: QWSubArena,
+        hal: QWHal
+    ) throws -> FNGPUDenseMLP {
+        guard let inter = descriptor.denseIntermediate, inter > 0 else {
+            throw QWEngineDriverError.badConfig("HyperStream dense MLP metadata missing on layer \(layer)")
+        }
+        let h = descriptor.hidden
+        let mp = "\(blk)mlp."
+        let gateUp = try source.loadLinearView(
+            names: ["\(mp)gate_proj.weight", "\(mp)up_proj.weight"],
+            n: 2 * inter, k: h, dtype: .bf16, transform: .none, into: arena, hal: hal)
+        let down = try source.loadLinearView(
+            names: ["\(mp)down_proj.weight"], n: h, k: inter,
+            dtype: .bf16, transform: .none, into: arena, hal: hal)
+        return FNGPUDenseMLP(gateUp: gateUp, down: down, intermediate: inter)
     }
 
     private static func loadHyperMoE(
@@ -428,5 +463,58 @@ extension QWStreamMaterializer {
         return try source.loadTensor(
             names: ["\(mdl)norm.weight", "\(mdl)embedding_norm.weight", "norm.weight"],
             dtype: .f16, transform: normShift(geometry: geometry), into: arena, hal: hal)
+    }
+}
+
+extension QWHyperStreamStreamingHost {
+    func encodeResetRowState(_ cb: any MTLCommandBuffer, layer: FNGPULayerWeights) {
+        if case .gdn(let g) = layer.mixer { g.resetParities() }
+        layer.ple?.parity = 0
+        guard let blit = cb.makeBlitCommandEncoder() else { return }
+        if let r = gdnStateRing {
+            let b = r.region.base + r.offset
+            blit.fill(buffer: r.region.buffer, range: b..<(b + r.bytes), value: 0)
+        }
+        if let c = gdnConvRing {
+            let b = c.region.base + c.offset
+            blit.fill(buffer: c.region.buffer, range: b..<(b + c.bytes), value: 0)
+        }
+        if let p = pleHistoryRing {
+            let b = p.region.base + p.offset
+            blit.fill(buffer: p.region.buffer, range: b..<(b + p.bytes), value: 0)
+        }
+        blit.endEncoding()
+    }
+
+    func prewarmPLEIfNeeded(layerIndex: Int, config: QWLayerStreamTapConfig) throws {
+        guard let emb = pleEmbeddings[layerIndex],
+              let hfRows = emb.rows as? QWHFPLENgramRows else { return }
+        let hc = (emb.ngram - 1) * emb.headsPerNgram
+        guard hc > 0 else { return }
+        var rowIDs: [Int] = []
+        rowIDs.reserveCapacity(config.totalTokens * hc)
+        var scratchIDs = [UInt32](repeating: 0, count: hc)
+        for rowIdx in 0..<config.rowCount {
+            let start = config.rowOffsets[rowIdx]
+            let len = config.rowLengths[rowIdx]
+            let rowToks64 = (0..<len).map { Int64(config.activeInputIds[start + $0]) }
+            scratchIDs.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                for t in 0..<len {
+                    emb.writeTokenRowIds(into: base, tokens: rowToks64, startPos: t, t: 0)
+                    for hIdx in 0..<hc { rowIDs.append(Int(base[hIdx])) }
+                }
+            }
+        }
+        _ = try hfRows.prewarm(rowIDs: rowIDs)
+    }
+
+    func stagePLEIfNeeded(layerIndex: Int, rowTokens: [Int64], pos: Int, rows: Int) {
+        guard let emb = pleEmbeddings[layerIndex], rows > 0 else { return }
+        let dst = arena.cpuPointer(of: scratch.pleEmbed).assumingMemoryBound(to: Float.self)
+        let addr = Int(bitPattern: dst)
+        withExtendedLifetime(scratch.pleEmbed.region.buffer) {
+            QWPLEOperator.stageTargets([(emb, addr)], history: rowTokens, startPos: pos, count: rows)
+        }
     }
 }

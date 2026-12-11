@@ -211,8 +211,8 @@ METAL_FUNC void qwg_gemv_aq_rows4_m4_f32(device const char* blocks,
         const uint st2 = (row0 + 2u < N) ? 2u * rowBytes : 0u;
         const uint st3 = (row0 + 3u < N) ? 3u * rowBytes : 0u;
         device const float* xm0 = x;
-        device const float* xm1 = x + K;
-        device const float* xm2 = x + 2u * K;
+        device const float* xm1 = x + (size_t)min(1u, M - 1u) * K;
+        device const float* xm2 = x + (size_t)min(2u, M - 1u) * K;
         device const float* xm3 = x + (size_t)min(3u, M - 1u) * K;
         for (uint g = lane; g < nBlocks; g += LS) {
             const uint col = g << 5u;
@@ -334,7 +334,7 @@ METAL_FUNC float4 qwg_gemv_aq_rows4_f32(device const char* blocks,
         const uint col = g << 5u;
         const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
         const uint byteInGroup = (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
-        if (QW_LOW_GPR) {
+        if (QW_LOW_GPR || BITS == 8) {
             qwg_aq_slice_dot_rows4_m1_acc_stream<BITS>(r0 + groupOff, st1, st2, st3, 4u, byteInGroup, x + col, acc);
         } else {
             float4 xlo[4], xhi[4];
@@ -508,7 +508,7 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
             const size_t groupOff = size_t(col / GROUP) * groupBytes;
             const uint byteInGroup = (col % GROUP) * BITS / 8u;
             device const char* gp0 = r0 + groupOff;
-            if (QW_LOW_GPR) {
+            if (QW_LOW_GPR || BITS == 8) {
                 #pragma unroll
                 for (uint p = 0u; p < 4u; ++p) {
                     if (p < chunkM) {

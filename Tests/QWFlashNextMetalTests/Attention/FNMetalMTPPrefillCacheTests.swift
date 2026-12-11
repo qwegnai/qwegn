@@ -48,7 +48,7 @@ final class FNMetalMTPPrefillCacheTests: XCTestCase {
                            experts: 1, topK: 1, intermediate: 32, sharedIntermediate: 32)
         func scratch() throws -> FNGPUScratch {
             let s = try FNGPUScratch(arena: arena, T: rows, hidden: hidden, hc: 1, lowrank: 32,
-                                     moe: moe, ple: nil, gdn: nil, attn: attention, maxCapacity: capacity)
+                                     ffn: .moe(moe), ple: nil, gdn: nil, attn: attention, maxCapacity: capacity)
             let inputs = (0..<(rows * hidden)).map { Float(($0 % 31) - 15) / 32 }
             arena.write(s.rot32, from: inputs)
             return s

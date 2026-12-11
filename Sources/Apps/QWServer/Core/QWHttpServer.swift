@@ -119,7 +119,10 @@ public final class QWHttpServer: @unchecked Sendable {
         }
         self.enableAutoUpdateChecks = enableAutoUpdateChecks
         self.updateService = updateService ?? QWServerUpdateService()
-        self.modelPullService = modelPullService ?? QWModelPullService()
+        let hubCacheURL = resolvedSettingsURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("hub-catalog-cache.json")
+        self.modelPullService = modelPullService ?? QWModelPullService(cacheFileURL: hubCacheURL)
         self.episodicStore = episodicStore
         self.sessionTree = sessionTree
         if !allowedWorkspaceRoots.isEmpty {

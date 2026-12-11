@@ -87,6 +87,37 @@ class Qwen4PackTests(unittest.TestCase):
         })
         self.assertIn("|idx=8,1,128,1024,8|", g)
 
+    def test_emit_pack_identity_qwen4_mtp_and_dense_non_qsa(self):
+        base = {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000},
+        }
+        g_num = geo_v2({**base, "num_mtp_layers": 2})
+        self.assertIn("|mtp=2,0|", g_num)
+        g_block = geo_v2({**base, "mtp": {"num_hidden_layers": 3}})
+        self.assertIn("|mtp=3,0|", g_block)
+        g_parent = geo_v2(base, parent_mt="qwen4_moe", parent_cfg={"num_mtp_layers": 1})
+        self.assertIn("|mtp=1,0|", g_parent)
+        g_parent_block = geo_v2(base, parent_mt="qwen4_moe", parent_cfg={"mtp": {"num_hidden_layers": 2}})
+        self.assertIn("|mtp=2,0|", g_parent_block)
+        # Explicit 0 on higher-precedence key must override lower-precedence block.
+        g_zero = geo_v2({**base, "num_mtp_layers": 0, "mtp": {"num_hidden_layers": 2}})
+        self.assertIn("|mtp=0,0|", g_zero)
+        # Dense Qwen4 without QSA emits dense intermediate, no moe, and zeroed idx.
+        g_dense = geo_v2({
+            "model_type": "qwen4_text", "hidden_size": 4096, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "enable_qwen4_qsa": False, "num_mtp_layers": 1,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000},
+        })
+        self.assertIn("model_type=qwen4_text|", g_dense)
+        self.assertIn("|idx=0,0,0,0,0|", g_dense)
+        self.assertIn("|moe=0,0,0,0,-|", g_dense)
+        self.assertIn("|mtp=1,0|", g_dense)
+
 
 if __name__ == "__main__":
     unittest.main()

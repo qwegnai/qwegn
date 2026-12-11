@@ -429,6 +429,39 @@ final class QWInkling2PrefixCacheStoreTests: XCTestCase {
         XCTAssertEqual(cache.core.maxSlots, 1)
     }
 
+    func testWavefrontUnpinnedFullSnapshotEvictsBeforePinnedSoloSlotAndReadOnlyProbePreservesLRU() {
+        let cache = QWInkling2PrefixCache(warmByteLimit: 2000, maxEntries: 8, maxSlots: 2)
+        let solo0 = QWInkling2PrefixCache.Entry(
+            key: QWInkling2PrefixCache.Key(salt: nil, tokens: [1, 2, 3, 4]),
+            convData: Data(repeating: 1, count: 16), visitSlices: [],
+            dflashState: Data(repeating: 9, count: 16),
+            lsaIndexerData: Data(repeating: 7, count: 16),
+            finalNormRow: Data(repeating: 3, count: 8), byteCount: 1000
+        )
+        let wave1 = makeEntry(tokens: [10, 11, 12, 13], finalNormRow: Data(repeating: 4, count: 8), bytes: 850)
+        cache.store(entry: solo0)
+        cache.store(entry: wave1, isBranchCheckpoint: false, pinToSlot: false)
+
+        // Read-only probe (`touchOnHit: false`) must not promote wave1 ahead of solo0.
+        XCTAssertNotNil(cache.matchLongestPrefix(tokens: [10, 11, 12, 13], salt: nil, limit: 4,
+                                                 allowExact: true, touchOnHit: false))
+
+        // Incoming 1000-byte solo1 needs 850 bytes: unslotted wave1 evicts in Pass 1 while rich pinned solo0 survives.
+        let solo1 = QWInkling2PrefixCache.Entry(
+            key: QWInkling2PrefixCache.Key(salt: nil, tokens: [20, 21, 22, 23]),
+            convData: Data(repeating: 2, count: 16), visitSlices: [],
+            dflashState: Data(repeating: 8, count: 16),
+            lsaIndexerData: Data(repeating: 6, count: 16),
+            finalNormRow: Data(repeating: 5, count: 8), byteCount: 1000
+        )
+        cache.store(entry: solo1)
+        XCTAssertNotNil(cache.matchLongestPrefix(tokens: [1, 2, 3, 4], salt: nil, limit: 4,
+                                                 allowExact: true, requireLSA: true, requireDFlash: true))
+        XCTAssertNil(cache.matchLongestPrefix(tokens: [10, 11, 12, 13], salt: nil, limit: 4, allowExact: true))
+        XCTAssertNotNil(cache.matchLongestPrefix(tokens: [20, 21, 22, 23], salt: nil, limit: 4,
+                                                 allowExact: true, requireLSA: true, requireDFlash: true))
+    }
+
     func testPlanCompanionWaveSlotsPreservesScaledWarmHeadroom() throws {
         let giB = 1 << 30
         let plan = try QWCapacityPlan.plan(

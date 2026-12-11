@@ -8,6 +8,7 @@
 #include "qw_dequant_f32.metalh"
 #include "qw_dequant_multi.metalh"
 #include "qwhc_common.metalh"
+#include "qwhc_q4g.metalh"
 using namespace metal;
 
 inline void qwg_hc_norm_impl(device const float* x, device const float* w, device float* xn,
@@ -145,72 +146,79 @@ kernel void qwg_hc_up_mix_h32_q4g_f32(device const Block_HQ4_G32* upBlocks [[buf
                                       uint2 tg   [[threadgroup_position_in_grid]],
                                       uint  sg   [[simdgroup_index_in_threadgroup]],
                                       uint  lane [[thread_index_in_simdgroup]]) {
-    threadgroup float sRot[4 * 512];
-    threadgroup float sMix[4 * 32];
-    const uint b = tg.x;
-    const uint realHC = hc & 0xFFu, packedM = (hc >> 8u) & 0xFFu;
-    if (R > 512u || (R & 31u) != 0u || realHC == 0u) return;
-    const uint M = (packedM > 0u) ? min(packedM, 4u) : 1u;
-    const uint tBase = (packedM > 0u) ? 0u : tg.y;
-    const uint nBlocks = R >> 5u;
-    const uint halfId = lane >> 4u;
-    const uint g = lane & 15u;
-    const uint h0 = b * 32u + sg * 4u;
-    for (uint m = 0u; m < M; ++m) {
-        for (uint jb = sg; jb < nBlocks; jb += 8u) {
-            const float v = hcLow[(size_t)(tBase + m) * R + jb * 32u + lane];
-            sRot[m * 512u + jb * 32u + lane] = qwg_fwht32_lane_f32(v, lane);
+    if (QW_AQ_SINGLE_ROW && !QW_LOW_GPR) {
+        threadgroup float sRot1[512];
+        threadgroup float sMix1[32];
+        qwg_hc_up_mix_h32_q4g_f32_fast1_body(upBlocks, hcLow, xn, mixed, rotMixed,
+                                             hidden, hc, R, tg, sg, lane, sRot1, sMix1);
+    } else {
+        threadgroup float sRot[4 * 512];
+        threadgroup float sMix[4 * 32];
+        const uint b = tg.x;
+        const uint realHC = hc & 0xFFu, packedM = (hc >> 8u) & 0xFFu;
+        if (R > 512u || (R & 31u) != 0u || realHC == 0u) return;
+        const uint M = (packedM > 0u) ? min(packedM, 4u) : 1u;
+        const uint tBase = (packedM > 0u) ? 0u : tg.y;
+        const uint nBlocks = R >> 5u;
+        const uint halfId = lane >> 4u;
+        const uint g = lane & 15u;
+        const uint h0 = b * 32u + sg * 4u;
+        for (uint m = 0u; m < M; ++m) {
+            for (uint jb = sg; jb < nBlocks; jb += 8u) {
+                const float v = hcLow[(size_t)(tBase + m) * R + jb * 32u + lane];
+                sRot[m * 512u + jb * 32u + lane] = qwg_fwht32_lane_f32(v, lane);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 prod[4];
-    #pragma unroll
-    for (uint m = 0u; m < 4u; ++m) prod[m] = float4(0.0f);
-    #pragma unroll
-    for (uint p = 0u; p < 2u; ++p) {
-        const uint c = halfId * 2u + p;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 prod[4];
         #pragma unroll
-        for (uint rr = 0u; rr < 4u; ++rr) {
-            float u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            if (g < nBlocks && c < realHC) {
-                const Block_HQ4_G32 blk = upBlocks[(size_t)(c * hidden + h0 + rr) * nBlocks + g];
-                const float sc = float(blk.scale), bs = float(blk.bias);
-                #pragma unroll
-                for (uint w = 0u; w < 4u; ++w) {
-                    float4 wLo, wHi;
-                    qwg_unpack_hq4_word8_vec_f32(blk.qs[w], sc, bs, wLo, wHi);
-                    for (uint m = 0u; m < M; ++m) {
-                        threadgroup const float4* p4 = (threadgroup const float4*)(sRot + m * 512u + (g << 5u) + w * 8u);
-                        u[m] += dot(wLo, p4[0]) + dot(wHi, p4[1]);
+        for (uint m = 0u; m < 4u; ++m) prod[m] = float4(0.0f);
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint c = halfId * 2u + p;
+            #pragma unroll
+            for (uint rr = 0u; rr < 4u; ++rr) {
+                float u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                if (g < nBlocks && c < realHC) {
+                    const Block_HQ4_G32 blk = upBlocks[(size_t)(c * hidden + h0 + rr) * nBlocks + g];
+                    const float sc = float(blk.scale), bs = float(blk.bias);
+                    #pragma unroll
+                    for (uint w = 0u; w < 4u; ++w) {
+                        float4 wLo, wHi;
+                        qwg_unpack_hq4_word8_vec_f32(blk.qs[w], sc, bs, wLo, wHi);
+                        for (uint m = 0u; m < M; ++m) {
+                            threadgroup const float4* p4 = (threadgroup const float4*)(sRot + m * 512u + (g << 5u) + w * 8u);
+                            u[m] += dot(wLo, p4[0]) + dot(wHi, p4[1]);
+                        }
+                    }
+                }
+                for (uint m = 0u; m < M; ++m) {
+                    u[m] += simd_shuffle_down(u[m], 8);
+                    u[m] += simd_shuffle_down(u[m], 4);
+                    u[m] += simd_shuffle_down(u[m], 2);
+                    u[m] += simd_shuffle_down(u[m], 1);
+                    if (g == 0u && c < realHC) {
+                        const float gate = 1.0f / (1.0f + exp(-u[m]));
+                        prod[m][rr] += gate * xn[((size_t)(tBase + m) * realHC + c) * hidden + h0 + rr];
                     }
                 }
             }
-            for (uint m = 0u; m < M; ++m) {
-                u[m] += simd_shuffle_down(u[m], 8);
-                u[m] += simd_shuffle_down(u[m], 4);
-                u[m] += simd_shuffle_down(u[m], 2);
-                u[m] += simd_shuffle_down(u[m], 1);
-                if (g == 0u && c < realHC) {
-                    const float gate = 1.0f / (1.0f + exp(-u[m]));
-                    prod[m][rr] += gate * xn[((size_t)(tBase + m) * realHC + c) * hidden + h0 + rr];
-                }
+        }
+        for (uint m = 0u; m < M; ++m) {
+            const float4 p2 = simd_shuffle_down(prod[m], 16);
+            if (lane == 0u) {
+                const float4 mv = (prod[m] + p2) / float(realHC);
+                *(device float4*)(mixed + (size_t)(tBase + m) * hidden + h0) = mv;
+                sMix[m * 32u + sg * 4u + 0u] = mv.x;
+                sMix[m * 32u + sg * 4u + 1u] = mv.y;
+                sMix[m * 32u + sg * 4u + 2u] = mv.z;
+                sMix[m * 32u + sg * 4u + 3u] = mv.w;
             }
         }
-    }
-    for (uint m = 0u; m < M; ++m) {
-        const float4 p2 = simd_shuffle_down(prod[m], 16);
-        if (lane == 0u) {
-            const float4 mv = (prod[m] + p2) / float(realHC);
-            *(device float4*)(mixed + (size_t)(tBase + m) * hidden + h0) = mv;
-            sMix[m * 32u + sg * 4u + 0u] = mv.x;
-            sMix[m * 32u + sg * 4u + 1u] = mv.y;
-            sMix[m * 32u + sg * 4u + 2u] = mv.z;
-            sMix[m * 32u + sg * 4u + 3u] = mv.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < M) {
+            rotMixed[(size_t)(tBase + sg) * hidden + b * 32u + lane] = qwg_fwht32_lane_f32(sMix[sg * 32u + lane], lane);
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < M) {
-        rotMixed[(size_t)(tBase + sg) * hidden + b * 32u + lane] = qwg_fwht32_lane_f32(sMix[sg * 32u + lane], lane);
     }
 }
 
@@ -543,4 +551,47 @@ kernel void qwg_hc_down_inject_f32(device const Block_HQ4_G32* downBlocks [[buff
         return;
     }
     qwg_hc_inject_bf16_f32_impl(injW, xXn, yInj, K, scale, realCH, rw, tg - nDownTG, sg, lane, (threadgroup float*)part4);
+}
+
+// Single-dispatch decode HC norm(+inject) + WHT32 + HQ4_G32 down + BF16 inject.
+kernel void qwg_hc_norm_down_inject_q4g_f32(device const Block_HQ4_G32* downBlocks [[buffer(0)]],
+                                            device const float*         x          [[buffer(1)]],
+                                            device const float*         src        [[buffer(2)]],
+                                            device const float*         inj        [[buffer(3)]],
+                                            device float*               xOut       [[buffer(4)]],
+                                            device const float*         normW      [[buffer(5)]],
+                                            device float*               xn         [[buffer(6)]],
+                                            device float*               yLow       [[buffer(7)]],
+                                            device const ushort*        injW       [[buffer(8)]],
+                                            device float*               yInj       [[buffer(9)]],
+                                            constant uint&              NDown      [[buffer(10)]],
+                                            constant uint&              K          [[buffer(11)]],
+                                            constant uint&              hidden     [[buffer(12)]],
+                                            constant float&             eps        [[buffer(13)]],
+                                            constant float&             scale      [[buffer(14)]],
+                                            constant uint&              CH         [[buffer(15)]],
+                                            constant uint&              hasInject  [[buffer(16)]],
+                                            uint2 tgp [[threadgroup_position_in_grid]],
+                                            uint  sg  [[simdgroup_index_in_threadgroup]],
+                                            uint  lane [[thread_index_in_simdgroup]]) {
+    if (QW_AQ_SINGLE_ROW && !QW_LOW_GPR) {
+        threadgroup float4 part4[4];
+        threadgroup float sInv[4];
+        qwg_hc_norm_down_inject_q4g_f32_fast1_body(downBlocks, x, src, inj, xOut, normW, xn, yLow,
+            injW, yInj, NDown, K, hidden, eps, scale, CH, hasInject, tgp, sg, lane, part4, sInv);
+    } else {
+        threadgroup float4 part4[16];
+        threadgroup float sInv[16];
+        threadgroup float sRot[4][2][4 * 32];
+        if (QW_AQ_SINGLE_ROW) {
+            qwg_hc_norm_down_inject_q4g_f32_body<1u>(downBlocks, x, src, inj, xOut, normW, xn, yLow,
+                injW, yInj, NDown, K, hidden, eps, scale, CH, hasInject, tgp, sg, lane, part4, sInv, sRot);
+        } else if (QW_ROW_BUCKET == 2u) {
+            qwg_hc_norm_down_inject_q4g_f32_body<2u>(downBlocks, x, src, inj, xOut, normW, xn, yLow,
+                injW, yInj, NDown, K, hidden, eps, scale, CH, hasInject, tgp, sg, lane, part4, sInv, sRot);
+        } else {
+            qwg_hc_norm_down_inject_q4g_f32_body<4u>(downBlocks, x, src, inj, xOut, normW, xn, yLow,
+                injW, yInj, NDown, K, hidden, eps, scale, CH, hasInject, tgp, sg, lane, part4, sInv, sRot);
+        }
+    }
 }

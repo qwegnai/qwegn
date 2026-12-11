@@ -118,32 +118,33 @@ extension FNGPULayerPasses {
         barrier(enc)
         var anyPool = false
         var anySelect = false
+        let hasQSA = a.hasQSA
         for b in 0..<B {
             c.selectPartition(slot: activeSlots[b], totalSlots: totalSlots, mixer: a)
             let pos = positions[b]
-            let needSelect = (pos + 1) / a.compress > a.blockTopK
+            let needSelect = hasQSA && ((pos + 1) / a.compress > a.blockTopK)
             if needSelect { anySelect = true }
-            if (pos + 1) % a.compress == 0 { anyPool = true }
+            if hasQSA && (pos + 1) % a.compress == 0 { anyPool = true }
             let rSrc = view(c.src, byteOffset: b * BN * 4, count: BN, dtype: .f32)
             let rQ = view(c.q, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
             let rGate = view(c.gateF, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
-            let rIdxQ = view(c.idxQ, byteOffset: b * NI * ID * 4, count: NI * ID, dtype: .f32)
             let cosP = view(c.cos, byteOffset: pos * ROT * 4, count: ROT, dtype: .f32)
             let sinP = view(c.sin, byteOffset: pos * ROT * 4, count: ROT, dtype: .f32)
-            let idxKView = view(c.indexK, byteOffset: pos * ID * 2, count: ID, dtype: .f16)
+            let idxKView: QWTensorValue? = hasQSA ? view(c.indexK, byteOffset: pos * ID * 2, count: ID, dtype: .f16) : nil
             let kv = c.kvViews(pos: pos, count: 1, kvHeads: NKV, headDim: D)
             try QWGemm.encodeFnAttnPrepF32(enc, hal: hal, src: rSrc, qNorm: a.qNorm, kNorm: a.kNorm, cos: cosP, sin: sinP,
                                            q: rQ, k: kv.k, v: kv.v,
                                            gate: rGate, rows: 1, heads: NH, kvHeads: NKV, rowStride: a.bankRows,
-                                           idxK: needSelect ? nil : idxKView, ikOff: a.ikOff,
+                                           idxK: needSelect ? nil : idxKView, ikOff: hasQSA ? a.ikOff : 0,
                                            kvMode: c.kvMode, kMeta: kv.kMeta, vMeta: kv.vMeta)
-            if needSelect {
-                try QWGemm.encodeFnIndexPrep(enc, hal: hal, src: rSrc, iqNorm: a.iqNorm, cos: cosP, sin: sinP, idxQ: rIdxQ,
-                                             idxK: idxKView, rows: 1, rowStride: a.bankRows, iqOff: a.iqOff, ikOff: a.ikOff)
+            if needSelect, let iqNorm = a.iqNorm, let idxK = idxKView {
+                let rIdxQ = view(c.idxQ, byteOffset: b * NI * ID * 4, count: NI * ID, dtype: .f32)
+                try QWGemm.encodeFnIndexPrep(enc, hal: hal, src: rSrc, iqNorm: iqNorm, cos: cosP, sin: sinP, idxQ: rIdxQ,
+                                             idxK: idxK, rows: 1, rowStride: a.bankRows, iqOff: a.iqOff, ikOff: a.ikOff)
             }
         }
         barrier(enc)
-        if anyPool {
+        if anyPool, let ikNorm = a.ikNorm {
             for b in 0..<B {
                 let pos = positions[b]
                 guard (pos + 1) % a.compress == 0 else { continue }
@@ -151,7 +152,7 @@ extension FNGPULayerPasses {
                 let blk = (pos + 1) / a.compress - 1
                 try QWGemm.encodeFnIndexPool(enc, hal: hal,
                                              idxK: view(c.indexK, byteOffset: blk * a.compress * ID * 2, count: a.compress * ID, dtype: .f16),
-                                             ikNorm: a.ikNorm,
+                                             ikNorm: ikNorm,
                                              bcos: view(c.bcos, byteOffset: blk * ROT * 4, count: ROT, dtype: .f32),
                                              bsin: view(c.bsin, byteOffset: blk * ROT * 4, count: ROT, dtype: .f32),
                                              pooled: view(c.pooled, byteOffset: blk * ID * 2, count: ID, dtype: .f16),
@@ -183,7 +184,7 @@ extension FNGPULayerPasses {
             let pos = positions[b]
             let rQ = view(c.q, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
             let rGate = view(c.gateF, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
-            let rList = view(c.list, byteOffset: b * BK * 4, count: BK, dtype: .i32)
+            let rList = hasQSA ? view(c.list, byteOffset: b * BK * 4, count: BK, dtype: .i32) : c.list
             let rAttn = view(c.attnOut, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
             let rPartO: QWTensorValue? = b < min(c.rows, 8)
                 ? view(c.splitPartO, byteOffset: b * NH * c.maxSplits * D * 4, count: NH * c.maxSplits * D, dtype: .f32)
@@ -240,7 +241,7 @@ extension FNGPULayerPasses {
         try hcMix(enc, hal: hal, hc: L.mlpHC, s: s, stream: s.h2, mixed: s.mixedB, inj: s.injB,
                   injectBase: h, injectSrc: s.oG, injectScale: s.injA, rows: B)
         var mEnc = enc
-        try moe(&mEnc, ctx: ctx, m: L.moe, s: s, mixed: s.mixedB, out: s.moeOut, rows: B)
+        try ffn(&mEnc, ctx: ctx, ffn: L.ffn, s: s, mixed: s.mixedB, out: s.moeOut, rows: B)
         if !deferOutInject {
             try QWGemm.encodeFnInject(enc, hal: hal, base: s.h2, src: s.moeOut, inj: s.injB, out: out, rows: B, hidden: s.hidden, hc: s.hc)
             barrier(enc)

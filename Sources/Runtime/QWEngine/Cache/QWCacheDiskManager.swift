@@ -194,6 +194,12 @@ public final class QWCacheDiskManager: @unchecked Sendable {
         return DiskHit(metadata: prefix.metadata, fileURL: prefix.fileURL, matchedTokens: prefix.matchedTokens)
     }
 
+    /// Read-only exact match check that preserves cold SSD LRU ordering.
+    public func containsExact(tokens: [Int], mode: String) -> Bool {
+        let exact = Self.cacheKey(tokens: tokens, mode: mode)
+        return index.containsExact(exact, verify: { $0.tokens == tokens && $0.mode == mode })
+    }
+
     func commitWrittenEntry(
         tempURL: URL,
         fileURL: URL,

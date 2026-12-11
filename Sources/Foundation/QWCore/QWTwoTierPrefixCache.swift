@@ -141,6 +141,14 @@ public final class QWColdCacheIndex<Metadata: Sendable>: @unchecked Sendable {
         }
     }
 
+    /// Read-only exact existence probe that does not mutate LRU ordering.
+    public func containsExact(_ key: String, verify: (Metadata) -> Bool) -> Bool {
+        lock.withLock {
+            guard let meta = entries[key], entryFiles[key] != nil else { return false }
+            return verify(meta)
+        }
+    }
+
     public func lookupBestPrefix(
         scoreMatch: (String, Metadata) -> Int?
     ) -> (key: String, metadata: Metadata, fileURL: URL, matchedTokens: Int)? {

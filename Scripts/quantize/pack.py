@@ -515,10 +515,13 @@ def quantize_model(source: Path, destination: Path,
         sha256_source_hex = h.hexdigest()
 
     tc = config["text_config"] if "text_config" in config else config
-    if tc.get("model_type") in MODEL_ID and "num_hidden_layers" in tc:
+    id_mt = tc.get("model_type") or config.get("model_type")
+    if id_mt in MODEL_ID and "num_hidden_layers" in tc:
         identity = {
-            "model_id": MODEL_ID[tc["model_type"]],
-            "geometry_digest": hashlib.sha256(geo_v2(tc).encode()).hexdigest(),
+            "model_id": MODEL_ID[id_mt],
+            "geometry_digest": hashlib.sha256(
+                geo_v2(tc, parent_mt=config.get("model_type"), parent_cfg=config).encode()
+            ).hexdigest(),
         }
     else:
         identity = {}

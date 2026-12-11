@@ -21,6 +21,7 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -135,6 +136,25 @@ jobs:
                 --generate-notes \
                 "$DMG" "$PKG" "$TAR" SHA256SUMS.txt
             fi
+          fi
+
+      - name: Update Homebrew tap (qwegnai/homebrew-tap)
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/qwegnai/homebrew-tap.git" "$TAP_DIR"
+          python3 Scripts/render_homebrew_cask.py \
+            --version "$VERSION" \
+            --checksums SHA256SUMS.txt \
+            --output "$TAP_DIR/Casks/qwegn.rb"
+          cd "$TAP_DIR"
+          if ! git diff --quiet Casks/qwegn.rb; then
+            git config user.name "qwegn-release-bot"
+            git config user.email "release@qwegn.app"
+            git add Casks/qwegn.rb
+            git commit -m "chore: bump qwegn cask to v${VERSION}"
+            git push origin HEAD:main
           fi
 
       - name: Clean up temporary signing keychain

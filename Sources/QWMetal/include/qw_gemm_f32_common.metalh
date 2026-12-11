@@ -171,7 +171,6 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
                 } else if constexpr (MAX_M == 2u) {
                     Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
                 } else if (QW_ROW_BUCKET == 4u) {
-                    // QWGemmF32.v4RowBucket maps M in {3, 4} to bucket 4 (never M <= 2).
                     Traits::template rows4_m4_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
                 } else {
                     qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, tg.y, lane, acc, tgLut);
@@ -305,7 +304,8 @@ METAL_FUNC void qwg_gemv_f32_v4_am_multi_impl(typename Traits::WeightPtr w, devi
     for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(0.0f);
     if (row0 < p.N) {
         if constexpr (MAX_M == 2u) Traits::template rows4_m2_f32<32u>(w, x, x + p.K, row0, p.N, p.K, lane, acc[0], acc[1], tgLut);
-        else                       qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, 0u, lane, acc, tgLut);
+        else if (QW_ROW_BUCKET == 4u || QW_ROW_BUCKET == 8u) Traits::template rows4_m4_f32<32u>(w, x, M, row0, p.N, p.K, lane, acc, tgLut);
+        else qwg_gemv_v4_rows4_dispatch<Traits, 32u>(w, x, M, row0, p.N, p.K, 0u, lane, acc, tgLut);
     }
     if (lane == 0u) {
         #pragma unroll
@@ -350,6 +350,18 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
     if (!QW_AQ_SINGLE_ROW) {
         if (QW_ROW_BUCKET == 4u) {
             qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+            return;
+        }
+        if (QW_ROW_BUCKET == 8u) {
+            #pragma clang loop unroll(disable)
+            for (uint mOff = 0u; mOff < M; mOff += 4u) {
+                const uint mSub = min(4u, M - mOff);
+                qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(
+                    w, x + (size_t)mOff * p.K, y + (size_t)mOff * p.N,
+                    keysHi + (size_t)mOff * slots, keysLo + (size_t)mOff * slots,
+                    p, ep, mSub, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+                if (mOff + 4u < M) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             return;
         }
         if (M > 1u && M <= 4u) {

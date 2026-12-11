@@ -21,6 +21,7 @@ import lint_skills  # noqa: E402
 import lint_style  # noqa: E402
 import lint_test_determinism  # noqa: E402
 import log_papercut  # noqa: E402
+import render_homebrew_cask  # noqa: E402
 
 VALID_SKILL = """---
 name: sample-skill
@@ -708,6 +709,34 @@ class MetalHeaderLinterTests(unittest.TestCase):
             self.assertTrue(any("orphan.metalh" in p for p in probs))
             self.assertTrue(any("orphan_fn" in p for p in probs))
             self.assertTrue(any("unused_hdr" in p for p in probs))
+
+
+class HomebrewCaskRendererTests(unittest.TestCase):
+    def test_renders_from_checksums_and_rejects_invalid_inputs(self) -> None:
+        digest = "a" * 64
+        checksums = f"{digest}  Qwegn-0.51.1-macos-arm64.dmg\n{'b' * 64}  Qwegn-0.51.1-macos-arm64.pkg\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sums_path = root / "SHA256SUMS.txt"
+            out_path = root / "Casks" / "qwegn.rb"
+            sums_path.write_text(checksums, encoding="utf-8")
+            rc = render_homebrew_cask.main([
+                "--version", "v0.51.1", "--checksums", str(sums_path), "--output", str(out_path),
+            ])
+            self.assertEqual(rc, 0)
+            body = out_path.read_text(encoding="utf-8")
+            self.assertIn('version "0.51.1"', body)
+            self.assertIn(f'sha256 "{digest}"', body)
+            self.assertIn("depends_on arch: :arm64", body)
+            self.assertIn("depends_on macos: :tahoe", body)
+            self.assertIn('binary "#{appdir}/Qwegn.app/Contents/MacOS/qwg"', body)
+            self.assertNotIn("verified:", body)
+        with self.assertRaises(ValueError):
+            render_homebrew_cask.render_cask("bad-version", digest)
+        with self.assertRaises(ValueError):
+            render_homebrew_cask.render_cask("0.51.1", "not-a-sha")
+        with self.assertRaises(ValueError):
+            render_homebrew_cask.parse_dmg_sha256("deadbeef  other.dmg\n", "0.51.1")
 
 
 if __name__ == "__main__":

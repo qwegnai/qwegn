@@ -67,7 +67,7 @@ final class FNTelemetryHonestyTests: XCTestCase {
         let ple = FNGPUPLE(keyValueBank: slabWeight, keyBank: slabWeight, valueBank: slabWeight,
                            normKey: arenaTensor, normQuery: arenaTensor, normConv: arenaTensor, convW: arenaTensor,
                            embedDim: 32, kernel: 4, dilation: 1, eps: 1e-6, history: [])
-        let layer = FNGPULayerWeights(index: 0, mixer: .attention(attn), attnHC: hc, mlpHC: hc, moe: moe, ple: ple)
+        let layer = FNGPULayerWeights(index: 0, mixer: .attention(attn), attnHC: hc, mlpHC: hc, ffn: .moe(moe), ple: ple)
 
         let arena = try QWArena(hal: hal, weights: 1 << 20, activations: 1 << 20, kv: 1 << 20, gdnStates: 0)
         let head = try FNGPUHead(arena: arena, hal: hal, head: try hq4Weight(headBuf),

@@ -68,15 +68,17 @@ public final class FNGPUGDNMixer: @unchecked Sendable {
     }
 }
 
-/// Full-attention mixer on the device: stacked q/k/v/index_qk bank, o_proj, and the norms and RoPE of the CPU layer.
+/// Full-attention mixer on the device: stacked q/k/v (and optional index_qk) bank, o_proj, norms, and RoPE.
 public struct FNGPUAttnMixer: Sendable {
     public let bank: QWWeightView, oProj: QWWeightView
-    public let qNorm: QWTensorValue, kNorm: QWTensorValue, iqNorm: QWTensorValue, ikNorm: QWTensorValue
+    public let qNorm: QWTensorValue, kNorm: QWTensorValue
+    public let iqNorm: QWTensorValue?, ikNorm: QWTensorValue?
     public let heads: Int, kvHeads: Int, headDim: Int, indexHeads: Int, indexKVHeads: Int, indexHeadDim: Int
     public let rotaryDim: Int, compress: Int, blockTopK: Int, bankRows: Int
     public let rope: QWRopeCPU
+    public var hasQSA: Bool { indexHeads > 0 }
     public var iqOff: Int { heads * 2 * headDim + 2 * kvHeads * headDim }
-    public var ikOff: Int { iqOff + indexHeads * indexHeadDim }
+    public var ikOff: Int { hasQSA ? (iqOff + indexHeads * indexHeadDim) : 0 }
 }
 
 extension FNGPUAttnMixer: QWQSAMixerSpec {}
@@ -148,12 +150,49 @@ public struct FNGPUMoE: Sendable {
     }
 }
 
+/// Dense SwiGLU MLP on the device: fused [gate_proj; up_proj] and down_proj banks.
+public struct FNGPUDenseMLP: Sendable {
+    public let gateUp: QWWeightView
+    public let down: QWWeightView
+    public let intermediate: Int
+
+    public init(gateUp: QWWeightView, down: QWWeightView, intermediate: Int) {
+        self.gateUp = gateUp
+        self.down = down
+        self.intermediate = intermediate
+    }
+}
+
+public enum FNGPUFFN: Sendable {
+    case moe(FNGPUMoE)
+    case dense(FNGPUDenseMLP)
+}
+
 public struct FNGPULayerWeights: Sendable {
     public let index: Int
     public let mixer: FNGPUMixer
     public let attnHC: FNGPUHC, mlpHC: FNGPUHC
-    public let moe: FNGPUMoE
+    public let ffn: FNGPUFFN
     public let ple: FNGPUPLE?
+
+    public var moe: FNGPUMoE? {
+        if case .moe(let m) = ffn { return m }
+        return nil
+    }
+
+    public var denseMLP: FNGPUDenseMLP? {
+        if case .dense(let d) = ffn { return d }
+        return nil
+    }
+
+    public init(index: Int, mixer: FNGPUMixer, attnHC: FNGPUHC, mlpHC: FNGPUHC, ffn: FNGPUFFN, ple: FNGPUPLE?) {
+        self.index = index
+        self.mixer = mixer
+        self.attnHC = attnHC
+        self.mlpHC = mlpHC
+        self.ffn = ffn
+        self.ple = ple
+    }
 }
 
 public enum FNGPUError: Error, Equatable {
@@ -360,20 +399,34 @@ public enum FNGPULoader {
             guard d.headDim == 256 else {
                 throw FNGPUError.notHQ4("layer \(index): self_attn head_dim=\(d.headDim) unsupported (expected 256)")
             }
-            guard let ixHeads = d.indexerHeads,
-                  let ixKVHeads = d.indexerKvHeads,
-                  let ixHeadDim = d.indexerHeadDim,
-                  let ixCompress = d.indexerCompressRatio,
-                  let ixBudget = d.indexerBudget,
-                  ixCompress == 4, ixBudget / ixCompress == 512,
-                  ixHeadDim > 0 && ixHeadDim <= 256 && ixHeadDim % 32 == 0,
-                  ixHeads * ixHeadDim <= 4096 else {
-                throw FNGPUError.notHQ4(
-                    "layer \(index): HyperStream self_attn requires QSA indexer geometry (compress=4, topK=512, headDim<=256, idxH*idxD<=4096)"
-                )
+            guard d.kvHeads > 0, d.qHeads % d.kvHeads == 0 else {
+                throw FNGPUError.notHQ4("layer \(index): invalid GQA heads=\(d.qHeads) kvHeads=\(d.kvHeads)")
             }
             let ap = p + "self_attn.", ixp = ap + "indexer."
-            let names = [ap + "q_proj.weight", ap + "k_proj.weight", ap + "v_proj.weight", ixp + "index_qk_proj.weight"]
+            let ixHeads: Int, ixKVHeads: Int, ixHeadDim: Int, ixCompress: Int, blockTopK: Int
+            let names: [String]
+            let iqNorm: QWTensorValue?, ikNorm: QWTensorValue?
+            if let h = d.indexerHeads {
+                guard let kv = d.indexerKvHeads,
+                      let dim = d.indexerHeadDim,
+                      let comp = d.indexerCompressRatio,
+                      let budget = d.indexerBudget,
+                      comp == 4, budget / comp == 512,
+                      dim > 0 && dim <= 256 && dim % 32 == 0,
+                      h * dim <= 4096 else {
+                    throw FNGPUError.notHQ4(
+                        "layer \(index): HyperStream self_attn QSA geometry unsupported (compress=4, topK=512, headDim<=256, idxH*idxD<=4096)"
+                    )
+                }
+                ixHeads = h; ixKVHeads = kv; ixHeadDim = dim; ixCompress = comp; blockTopK = budget / comp
+                names = [ap + "q_proj.weight", ap + "k_proj.weight", ap + "v_proj.weight", ixp + "index_qk_proj.weight"]
+                iqNorm = try f32(arena, try loader.tensor(ixp + "q_layernorm.weight"))
+                ikNorm = try f32(arena, try loader.tensor(ixp + "k_layernorm.weight"))
+            } else {
+                ixHeads = 0; ixKVHeads = 0; ixHeadDim = 0; ixCompress = 4; blockTopK = 0
+                names = [ap + "q_proj.weight", ap + "k_proj.weight", ap + "v_proj.weight"]
+                iqNorm = nil; ikNorm = nil
+            }
             let (bankView, rows) = try concatHQ4Bank(arena, loader, names, k: d.hidden, staging: staging)
             let oView = try hq4Bank(arena, loader, ap + "o_proj.weight", n: d.hidden, k: d.qHeads * d.headDim, staging: staging)
             let rope: QWRopeCPU
@@ -402,50 +455,69 @@ public enum FNGPULoader {
                 bank: bankView, oProj: oView,
                 qNorm: try f32(arena, try loader.tensor(ap + "q_norm.weight")),
                 kNorm: try f32(arena, try loader.tensor(ap + "k_norm.weight")),
-                iqNorm: try f32(arena, try loader.tensor(ixp + "q_layernorm.weight")),
-                ikNorm: try f32(arena, try loader.tensor(ixp + "k_layernorm.weight")),
+                iqNorm: iqNorm, ikNorm: ikNorm,
                 heads: d.qHeads, kvHeads: d.kvHeads, headDim: d.headDim,
                 indexHeads: ixHeads, indexKVHeads: ixKVHeads, indexHeadDim: ixHeadDim,
-                rotaryDim: rope.rotaryDim, compress: ixCompress, blockTopK: ixBudget / ixCompress,
+                rotaryDim: rope.rotaryDim, compress: ixCompress, blockTopK: blockTopK,
                 bankRows: rows, rope: rope))
         }
-        guard let experts = d.numExperts,
-              let inter = d.moeIntermediate,
-              let sharedInter = d.sharedExpertIntermediate,
-              let topK = d.expertsPerTok else {
-            throw FNGPUError.notHQ4("layer \(index): HyperStream requires MoE expert geometry (dense MLP unsupported)")
-        }
         let mp = p + "mlp."
-        let (guView, dnView) = try stackedExpertBanks(arena, loader, mp, experts: experts, inter: inter, hidden: d.hidden, staging: staging)
-        let sharedGU = try concatHQ4Bank(arena, loader, [mp + "shared_expert.gate_proj.weight", mp + "shared_expert.up_proj.weight"], k: d.hidden, staging: staging).view
-        let sharedDown = try hq4Bank(arena, loader, mp + "shared_expert.down_proj.weight", n: d.hidden, k: sharedInter, staging: staging)
-        let gateArr = try loader.tensor(mp + "gate.weight"), sharedGateScalarArr = try loader.tensor(mp + "shared_expert_gate.weight")
-        var latentD: QWWeightView? = nil
-        var latentU: QWWeightView? = nil
-        var latentLabels: QWTensorValue? = nil
-        var numLatentGroups = 0, latentDim = 0
-        if let pack = loader.pack,
-           let dEntry = try? pack.entry(mp + "experts.latent_d"),
-           let uEntry = try? pack.entry(mp + "experts.latent_u"),
-           dEntry.shape.count == 3, uEntry.shape.count == 3 {
-            let dSpan = try QWCheckpointTensorLoader.stackedSpan(pack, mp + "experts.latent_d")
-            let uSpan = try QWCheckpointTensorLoader.stackedSpan(pack, mp + "experts.latent_u")
-            latentD = try bankFrom(arena, pack, dSpan.span, n: dSpan.n, k: dSpan.k)
-            latentU = try bankFrom(arena, pack, uSpan.span, n: uSpan.n, k: uSpan.k)
-            numLatentGroups = dEntry.shape[0]
-            latentDim = dEntry.shape[1]
-            let labels = try loader.tensor(mp + "latent_labels").map { Int32($0.rounded()) }
-            let lt = try arena.weightsRegion().allocate(QWTensorShape([labels.count], .i32))
-            arena.write(lt, from: labels)
-            latentLabels = lt
+        let ffn: FNGPUFFN
+        if let experts = d.numExperts,
+           let inter = d.moeIntermediate,
+           let sharedInter = d.sharedExpertIntermediate,
+           let topK = d.expertsPerTok {
+            let (guView, dnView) = try stackedExpertBanks(arena, loader, mp, experts: experts, inter: inter, hidden: d.hidden, staging: staging)
+            let sharedGU = try concatHQ4Bank(arena, loader, [mp + "shared_expert.gate_proj.weight", mp + "shared_expert.up_proj.weight"], k: d.hidden, staging: staging).view
+            let sharedDown = try hq4Bank(arena, loader, mp + "shared_expert.down_proj.weight", n: d.hidden, k: sharedInter, staging: staging)
+            let gateArr = try loader.tensor(mp + "gate.weight"), sharedGateScalarArr = try loader.tensor(mp + "shared_expert_gate.weight")
+            var latentD: QWWeightView? = nil
+            var latentU: QWWeightView? = nil
+            var latentLabels: QWTensorValue? = nil
+            var numLatentGroups = 0, latentDim = 0
+            if let pack = loader.pack,
+               let dEntry = try? pack.entry(mp + "experts.latent_d"),
+               let uEntry = try? pack.entry(mp + "experts.latent_u"),
+               dEntry.shape.count == 3, uEntry.shape.count == 3 {
+                let dSpan = try QWCheckpointTensorLoader.stackedSpan(pack, mp + "experts.latent_d")
+                let uSpan = try QWCheckpointTensorLoader.stackedSpan(pack, mp + "experts.latent_u")
+                latentD = try bankFrom(arena, pack, dSpan.span, n: dSpan.n, k: dSpan.k)
+                latentU = try bankFrom(arena, pack, uSpan.span, n: uSpan.n, k: uSpan.k)
+                numLatentGroups = dEntry.shape[0]
+                latentDim = dEntry.shape[1]
+                let labels = try loader.tensor(mp + "latent_labels").map { Int32($0.rounded()) }
+                let lt = try arena.weightsRegion().allocate(QWTensorShape([labels.count], .i32))
+                arena.write(lt, from: labels)
+                latentLabels = lt
+            }
+            ffn = .moe(FNGPUMoE(
+                gateAndSharedBF16: try bf16FromF32(arena, gateArr + sharedGateScalarArr),
+                gateUp: guView, down: dnView, sharedGateUp: sharedGU, sharedDown: sharedDown,
+                sharedGateScalar: try f32(arena, sharedGateScalarArr),
+                latentD: latentD, latentU: latentU, latentLabels: latentLabels,
+                experts: experts, topK: topK, intermediate: inter, sharedIntermediate: sharedInter,
+                numLatentGroups: numLatentGroups, latentDim: latentDim))
+        } else if let inter = d.denseIntermediate, inter > 0 {
+            let gateUp: QWWeightView
+            if let pack = loader.pack,
+               let gateS = try? span(pack, mp + "gate_proj.weight"),
+               let upS = try? span(pack, mp + "up_proj.weight"),
+               gateS.rows == inter && upS.rows == inter && gateS.cols == d.hidden && upS.cols == d.hidden,
+               gateS.off + gateS.bytes == upS.off,
+               gateS.bits == upS.bits && gateS.group == upS.group
+                   && gateS.isIncumbent == upS.isIncumbent && gateS.isSHVQ == upS.isSHVQ {
+                let combinedSpan = Span(
+                    off: gateS.off, bytes: gateS.bytes + upS.bytes, rows: gateS.rows + upS.rows, cols: d.hidden,
+                    bits: gateS.bits, group: gateS.group, isIncumbent: gateS.isIncumbent, isSHVQ: gateS.isSHVQ)
+                gateUp = try bankFrom(arena, pack, combinedSpan, n: 2 * inter, k: d.hidden)
+            } else {
+                gateUp = try concatHQ4Bank(arena, loader, [mp + "gate_proj.weight", mp + "up_proj.weight"], k: d.hidden, staging: staging).view
+            }
+            let down = try hq4Bank(arena, loader, mp + "down_proj.weight", n: d.hidden, k: inter, staging: staging)
+            ffn = .dense(FNGPUDenseMLP(gateUp: gateUp, down: down, intermediate: inter))
+        } else {
+            throw FNGPUError.notHQ4("layer \(index): HyperStream requires MoE or dense MLP geometry")
         }
-        let moe = FNGPUMoE(
-            gateAndSharedBF16: try bf16FromF32(arena, gateArr + sharedGateScalarArr),
-            gateUp: guView, down: dnView, sharedGateUp: sharedGU, sharedDown: sharedDown,
-            sharedGateScalar: try f32(arena, sharedGateScalarArr),
-            latentD: latentD, latentU: latentU, latentLabels: latentLabels,
-            experts: experts, topK: topK, intermediate: inter, sharedIntermediate: sharedInter,
-            numLatentGroups: numLatentGroups, latentDim: latentDim)
         var ple: FNGPUPLE? = nil
         if prefix == nil && d.pleModuleIndices.contains(index) {
             guard let eDim = d.pleEmbedDim,
@@ -469,6 +541,6 @@ public enum FNGPULoader {
                            history: (0..<8).map { s in histRing.slice(byteOffset: s * histCount * 4, count: histCount, dtype: .f32) })
         }
         return FNGPULayerWeights(index: index, mixer: mixer, attnHC: try hcWeights(arena, loader, p + "attn_hyper_connection.", staging: staging),
-                                 mlpHC: try hcWeights(arena, loader, p + "mlp_hyper_connection.", staging: staging), moe: moe, ple: ple)
+                                 mlpHC: try hcWeights(arena, loader, p + "mlp_hyper_connection.", staging: staging), ffn: ffn, ple: ple)
     }
 }

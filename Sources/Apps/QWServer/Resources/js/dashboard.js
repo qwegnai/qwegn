@@ -286,7 +286,7 @@ function renderTraceLegend(slots) {
   const host = document.getElementById("trace-legend");
   if (!host) return;
   host.innerHTML = "";
-  const colors = ["#f0b429", "#388bfd"];
+  const colors = ["#f0b429", "#67c8ff"];
   const inks = ["ink-tertiary", "ink-primary"];
   slots.slice(0, 2).forEach((card, index) => {
     if (!card || !hasSample(card)) return;

@@ -37,9 +37,12 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             if prefixStore?.hasCachedPrefix(tokens: tokens, mode: key) == true {
                 return true
             }
-            if let dm = cacheDiskManager,
-               let hit = dm.lookup(tokens: tokens, mode: key),
-               hit.matchedTokens == tokens.count {
+        }
+        guard let dm = cacheDiskManager else { return false }
+        coldWriteController.waitUntilIdle()
+        for mode in GDNPrefillMode.allCases {
+            let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt)
+            if dm.containsExact(tokens: tokens, mode: key) {
                 return true
             }
         }
@@ -89,6 +92,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         guard prefixStore != nil || cacheDiskManager != nil else {
             return QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: 0)
         }
+        if cacheDiskManager != nil { coldWriteController.waitUntilIdle() }
         return QWPrefixCacheState(
             isConfigured: true,
             warmBytes: prefixStore != nil ? prefixCacheChargedBytes : 0,

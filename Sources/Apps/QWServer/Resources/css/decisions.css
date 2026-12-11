@@ -35,7 +35,7 @@
 
 .dec-pill.is-acting {
   background: var(--active-soft);
-  border-color: rgba(63, 185, 80, 0.35);
+  border-color: rgba(52, 211, 153, 0.35);
   color: var(--active);
 }
 
@@ -223,14 +223,14 @@
 
 .chat-sidecar-pill {
   cursor: pointer;
-  border-color: rgba(63, 185, 80, 0.35);
+  border-color: rgba(52, 211, 153, 0.35);
   background: var(--active-soft);
   color: var(--active);
   font-variant-numeric: tabular-nums;
 }
 
 .chat-route-badge {
-  border-color: rgba(56, 139, 253, 0.35);
+  border-color: rgba(103, 200, 255, 0.35);
   background: var(--accent-soft);
   color: var(--cool);
   font-variant-numeric: tabular-nums;

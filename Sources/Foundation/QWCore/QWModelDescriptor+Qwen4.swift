@@ -67,6 +67,42 @@ extension QWModelDescriptor {
         }
     }
 
+    internal static func resolveMTPGeometry(
+        text t: ConfigEnvelope.Text,
+        env: ConfigEnvelope,
+        family: Family,
+        rawRoot: [String: Any]?,
+        inv: (Bool, String) throws -> Void
+    ) throws -> (layers: Int, attentionIsLinear: Bool) {
+        let mtpCfgLayers = dictInt(rawRoot?["mtp_config"] as? [String: Any], "num_hidden_layers")
+        let layers = max(
+            0,
+            t.mtp_num_hidden_layers
+                ?? t.num_mtp_layers
+                ?? env.num_mtp_layers
+                ?? t.num_nextn_predict_layers
+                ?? t.mtp_num_layers
+                ?? t.mtp?.num_hidden_layers
+                ?? env.mtp?.num_hidden_layers
+                ?? mtpCfgLayers
+                ?? 0
+        )
+        let rawTypes = t.mtp_layer_types ?? t.mtp?.layer_types ?? env.mtp_layer_types ?? env.mtp?.layer_types
+        if let types = rawTypes, !types.isEmpty {
+            if family == .qwen4Dense || family == .qwen4MoE || family == .qwen38FlashNext {
+                let allowed: Set<String> = ["full_attention", "indexed_attention", "linear_attention"]
+                if let bad = types.first(where: { !allowed.contains($0) }) {
+                    throw DescriptorError.invariant("unsupported mtp_layer_types '\(bad)'")
+                }
+                if layers > 0 {
+                    try inv(types.count == layers, "mtp_layer_types count \(types.count) != mtp layers \(layers)")
+                }
+            }
+        }
+        let isLinear = t.nextn_is_linear ?? (rawTypes?.contains("linear_attention") == true)
+        return (layers, isLinear)
+    }
+
     internal static func decodeQwen4GDNGatingConfig(
         text t: ConfigEnvelope.Text,
         family: Family,

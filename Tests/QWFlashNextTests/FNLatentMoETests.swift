@@ -171,7 +171,7 @@ final class FNLatentMoETests: XCTestCase {
             let xPlain = Self.makePattern(count: rows * H, mul: 7, add: rows, mod: 23, shift: 11, scale: 0.1)
             let xRot = Self.fwhtCols32(xPlain, rows: rows, cols: H)
             let scr = try FNGPUScratch(arena: arena, T: rows, hidden: H, hc: 1, lowrank: 8,
-                                       moe: gpuMoe, ple: nil, gdn: nil, attn: nil)
+                                       ffn: .moe(gpuMoe), ple: nil, gdn: nil, attn: nil)
             let act = arena.activationsRegion()
             let mixedT = try act.allocate(QWTensorShape([rows * H], .f32))
             let outT = try act.allocate(QWTensorShape([rows * H], .f32))
@@ -209,7 +209,7 @@ final class FNLatentMoETests: XCTestCase {
         let xRot: [Float] = Self.fwhtCols32(xPlain, rows: rows, cols: H)
         let xRot16: [Float16] = xRot.map { Float16($0) }
         let scr = try FNGPUScratch(arena: arena, T: rows, hidden: H, hc: 1, lowrank: 8,
-                                   moe: gpuMoe, ple: nil, gdn: nil, attn: nil)
+                                   ffn: .moe(gpuMoe), ple: nil, gdn: nil, attn: nil)
         XCTAssertNotNil(scr.latentStage1Plan)
         XCTAssertNotNil(scr.latentStage4Plan)
         let act = arena.activationsRegion()

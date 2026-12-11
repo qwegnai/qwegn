@@ -170,7 +170,7 @@ static inline void qwg_attn_sparse_gated_mma_impl(device const float* q,
     const bool gqa8 = (gqa <= 8u);
     const uint pq = pos0 + tq;
     const uint complete = (pq + 1u) >> 2u;
-    const uint nsel = min(TOPK, complete);
+    const uint nsel = QW_QSA_ENABLED ? min(TOPK, complete) : complete;
     const uint ntail = (pq + 1u) - (complete << 2u);
     const uint total = nsel * 4u + ntail;
     uint sBegin = 0u, sEnd = total;
@@ -219,7 +219,7 @@ static inline void qwg_attn_sparse_gated_mma_impl(device const float* q,
             uint seg = 0u;
             if (slot < sEnd) {
                 const uint blkIdx = (slot < nsel * 4u)
-                    ? ((complete <= TOPK) ? (slot >> 2u) : uint(blk[slot >> 2u])) : complete;
+                    ? ((!QW_QSA_ENABLED || complete <= TOPK) ? (slot >> 2u) : uint(blk[slot >> 2u])) : complete;
                 seg = min(blkIdx * 4u + (slot & 3u), pq) * nkv + kvh;
             }
             tgSeg[tid] = seg;

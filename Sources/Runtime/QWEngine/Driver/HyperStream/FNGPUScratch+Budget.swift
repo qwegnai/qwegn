@@ -18,16 +18,18 @@ extension FNGPUScratch {
 
         private static func attnMetrics(for d: QWModelDescriptor) -> (
             heads: Int, kvHeads: Int, headDim: Int,
-            idxHeads: Int, idxKVHeads: Int, idxDim: Int,
+            hasQSA: Bool, idxHeads: Int, idxKVHeads: Int, idxDim: Int,
             compress: Int, topK: Int, bankRows: Int
         ) {
             let nh = max(1, d.qHeads), nkv = max(1, d.kvHeads), da = max(1, d.headDim)
-            let ih = max(1, d.indexerHeads ?? 1), ikv = max(1, d.indexerKvHeads ?? 1)
-            let id = max(1, d.indexerHeadDim ?? 1)
+            let hasQSA = (d.indexerHeads ?? 0) > 0 && (d.indexerHeadDim ?? 0) > 0
+            let ih = hasQSA ? max(1, d.indexerHeads ?? 1) : 0
+            let ikv = hasQSA ? max(1, d.indexerKvHeads ?? 1) : 0
+            let id = hasQSA ? max(1, d.indexerHeadDim ?? 1) : 0
             let comp = max(1, d.indexerCompressRatio ?? 4)
-            let topK = max(1, (d.indexerBudget ?? 2048) / comp)
+            let topK = hasQSA ? max(1, (d.indexerBudget ?? 2048) / comp) : 0
             let bankRows = 2 * nh * da + 2 * nkv * da + (ih + ikv) * id
-            return (nh, nkv, da, ih, ikv, id, comp, topK, bankRows)
+            return (nh, nkv, da, hasQSA, ih, ikv, id, comp, topK, bankRows)
         }
 
         /// Estimates byte footprint of one `FNGPUScratch` instance for `rows` tokens.
@@ -39,11 +41,12 @@ extension FNGPUScratch {
             let valDim = vh * vd, convDim = max(1, d.gdnQKVChannels)
             let a = attnMetrics(for: d)
             let attnP = isPrefill ? t * a.heads * a.headDim : 1
-            let maxBlocks = max(t, max(a.compress, capacity)) / max(1, a.compress)
-            let scoreElems = isPrefill
+            let maxBlocks = a.hasQSA ? (max(t, max(a.compress, capacity)) / max(1, a.compress)) : 1
+            let scoreElems = (isPrefill && a.hasQSA)
                 ? max(min(t, FNGPUScratch.defaultQSAScoreTileRows) * maxBlocks, min(t, 4096) * 2048) : 1
+            let isMoE = d.numExperts != nil
             let ne = max(1, d.numExperts ?? 1), tk = max(1, d.expertsPerTok ?? 1)
-            let inter = max(1, d.moeIntermediate ?? d.denseIntermediate ?? 1)
+            let inter = max(1, isMoE ? (d.moeIntermediate ?? 1) : (d.denseIntermediate ?? 1))
             let isShared = max(1, d.sharedExpertIntermediate ?? 0)
             // Conservative latent-group MoE headroom when a checkpoint uses grouped latent experts.
             let ngEst = (d.numExperts ?? 0) >= 128 ? 32 : 0
@@ -53,18 +56,27 @@ extension FNGPUScratch {
             let pleStreamF32 = t * (e + w + h + 7 * w + r + 2 * h + 2 * c) + (isPrefill ? t * w : 1) + 3 * attnP
             let gdnF32 = t * (convDim + valDim + 4 * vh + convDim + valDim)
             let qsaF32 = isPrefill ? (t * a.bankRows + t * a.idxHeads * a.idxDim) : 2
-            let moeF32 = t * (ne + 2 * tk + h + 1 + 2 * isShared + isShared) + 2 * r1Rows * inter + r1Rows * inter
-            let latentF32 = ngEst > 0 ? (t * ngEst * 256 + (isPrefill ? t * tk : max(t, 8) * ngEst) * 256) : 0
-            let f16Elems = isPrefill
-                ? (t * h + t * tk * 2 * inter + t * tk * inter + t * maxRoutes * h + t * w + t * ngEst * 256) : 4
-            let tcInts = isPrefill ? max(4096, t * maxRoutes) : 1
-            let latentPlanInts = (isPrefill && ngEst > 0)
+            let moeF32 = isMoE
+                ? (t * (ne + 2 * tk + h + 1 + 2 * isShared + isShared) + 3 * r1Rows * inter)
+                : (3 * t * inter)
+            let latentF32 = (isMoE && ngEst > 0) ? (t * ngEst * 256 + (isPrefill ? t * tk : max(t, 8) * ngEst) * 256) : 0
+            let f16Elems: Int
+            if isPrefill {
+                f16Elems = isMoE
+                    ? (t * h + t * tk * 2 * inter + t * tk * inter + t * maxRoutes * h + t * w + t * ngEst * 256)
+                    : (t * h + t * inter + t * max(w, inter))
+            } else {
+                f16Elems = 4
+            }
+            let tcInts = (isMoE && isPrefill) ? max(4096, t * maxRoutes) : 1
+            let latentPlanInts = (isMoE && isPrefill && ngEst > 0)
                 ? (2 * (ngEst + 1 + 5 * t * ngEst)
                    + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: 256, downRows: 64).scratchInts
                    + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: h, downRows: 64).scratchInts)
                 : 0
-            let i32Elems = t * tk + (isPrefill ? (ne + 1 + 5 * pairP + t * a.topK) : 8)
-                + scoreElems + tcInts + t * ngEst + latentPlanInts
+            let i32Elems = (isMoE ? t * tk : 1)
+                + (isPrefill ? ((isMoE ? ne + 1 + 5 * pairP : 4) + t * a.topK) : 8)
+                + scoreElems + tcInts + (isMoE ? t * ngEst : 0) + latentPlanInts
             let rawBytes = (pleStreamF32 + gdnF32 + qsaF32 + moeF32 + latentF32 + i32Elems) * 4 + f16Elems * 2
             return roundUpMiB((rawBytes * 115) / 100 + mib)
         }
@@ -83,11 +95,13 @@ extension FNGPUScratch {
         private static func qsaScratchBytes(descriptor d: QWModelDescriptor, rows: Int, capacity: Int,
                                             includeRoPETables: Bool, includeSharedScores: Bool) -> Int {
             let a = attnMetrics(for: d), h = max(1, d.hidden)
-            let blocks = max(1, capacity / a.compress), splitRows = min(rows, 8)
+            let blocks = a.hasQSA ? max(1, capacity / a.compress) : 1, splitRows = min(rows, 8)
             var floats = rows * (h + a.bankRows + 3 * a.heads * a.headDim + a.idxHeads * a.idxDim)
             floats += splitRows * a.heads * QWQSACacheState.defaultMaxSplits * (a.headDim + 2)
-            if includeRoPETables { floats += (2 * capacity + 2 * blocks) * max(1, d.rotaryDims) }
-            let ints = rows * a.topK + splitRows * 8192 + (includeSharedScores ? (rows * blocks) : 0)
+            if includeRoPETables {
+                floats += (2 * capacity + (a.hasQSA ? 2 * blocks : 0)) * max(1, d.rotaryDims)
+            }
+            let ints = a.hasQSA ? (rows * a.topK + splitRows * 8192 + (includeSharedScores ? (rows * blocks) : 0)) : 4
             return (floats + ints) * 4
         }
 

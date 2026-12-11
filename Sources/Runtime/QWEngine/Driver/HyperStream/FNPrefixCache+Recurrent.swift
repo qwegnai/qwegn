@@ -22,9 +22,15 @@ extension QWHyperStreamRuntime {
             let cap = max(1, a.capacity)
             self.kvRowStride = a.k.bytes / cap
             self.metaRowStride = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) : 0
-            self.idxRowStride = a.indexK.bytes / cap
-            self.poolBlockStride = a.pooled.bytes / max(1, cap / 4)
-            self.pooledBufferBytes = a.pooled.bytes
+            if a.hasIndexCache {
+                self.idxRowStride = a.indexK.bytes / cap
+                self.poolBlockStride = a.pooled.bytes / max(1, cap / 4)
+                self.pooledBufferBytes = a.pooled.bytes
+            } else {
+                self.idxRowStride = 0
+                self.poolBlockStride = 0
+                self.pooledBufferBytes = 0
+            }
         }
 
         func fullBytes(tokens N: Int, clampedToBuffer: Bool = true) -> Int {
@@ -143,10 +149,11 @@ extension QWHyperStreamRuntime {
     ) -> FNDescendantKVSource? {
         let N = expectedTokens.count
         if let warm = prefixCacheWarmStore {
-            for blob in warm.fullCandidateBlobs(minTokens: N, rootHash: rootHash) {
+            for candidate in warm.fullCandidates(minTokens: N, rootHash: rootHash) {
                 if let src = validateAndLocateFullDescendant(
-                    data: blob, expectedTokens: expectedTokens, requireMTP: requireMTP
+                    data: candidate.blob, expectedTokens: expectedTokens, requireMTP: requireMTP
                 ) {
+                    warm.touch(name: candidate.name)
                     return src
                 }
             }
@@ -164,6 +171,8 @@ extension QWHyperStreamRuntime {
             if let src = validateAndLocateFullDescendant(
                 data: mapped, expectedTokens: expectedTokens, requireMTP: requireMTP
             ) {
+                let donorURL = cand.url
+                Self.ssdWriteQueue.async { QWPrefixColdStore.touch(donorURL) }
                 return src
             }
         }
@@ -329,9 +338,11 @@ extension QWHyperStreamRuntime {
 
     func hasPrefixCacheEntry(named name: String, cacheDir: URL?) -> Bool {
         if prefixCacheWarmStore?.contains(name: name) == true { return true }
-        if prefixCacheSSDByteLimit > 0, let cacheDir,
-           FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(name).path) {
-            return true
+        if prefixCacheSSDByteLimit > 0, let cacheDir {
+            Self.syncColdWriteIfInFlight(name)
+            if FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(name).path) {
+                return true
+            }
         }
         return false
     }
@@ -388,9 +399,11 @@ extension QWHyperStreamRuntime {
             arena.cpuPointer(of: a.kMeta).copyMemory(from: srcPtr.advanced(by: off), byteCount: metaBytes); off += L.metaRowStride * M
             arena.cpuPointer(of: a.vMeta).copyMemory(from: srcPtr.advanced(by: off), byteCount: metaBytes); off += L.metaRowStride * M
         }
-        arena.cpuPointer(of: a.indexK).copyMemory(from: srcPtr.advanced(by: off), byteCount: idxBytes); off += L.idxRowStride * M
+        if L.idxRowStride > 0 {
+            arena.cpuPointer(of: a.indexK).copyMemory(from: srcPtr.advanced(by: off), byteCount: idxBytes); off += L.idxRowStride * M
+        }
         let poolBlocks = includePartialPoolBlock ? ((N + 3) / 4) : (N / 4)
-        let poolBytes = min(a.pooled.bytes, L.poolBlockStride * poolBlocks)
+        let poolBytes = L.poolBlockStride > 0 ? min(L.pooledBufferBytes, L.poolBlockStride * poolBlocks) : 0
         if poolBytes > 0 {
             arena.cpuPointer(of: a.pooled).copyMemory(from: srcPtr.advanced(by: off), byteCount: poolBytes)
         }
@@ -414,9 +427,9 @@ extension QWHyperStreamRuntime {
                     includePartialPoolBlock: false
                 )
             }
-            if N > 0 && N % 4 != 0 {
+            if L.poolBlockStride > 0 && N > 0 && N % 4 != 0 {
                 let lastBlock = (N - 1) / 4
-                if (lastBlock + 1) * L.poolBlockStride <= a.pooled.bytes {
+                if (lastBlock + 1) * L.poolBlockStride <= L.pooledBufferBytes {
                     arena.cpuPointer(of: a.pooled).advanced(by: lastBlock * L.poolBlockStride)
                         .copyMemory(from: basePtr.advanced(by: srcOff), byteCount: L.poolBlockStride)
                 }
@@ -429,10 +442,10 @@ extension QWHyperStreamRuntime {
                 into: a, layout: L, from: basePtr, sourceStartOff: srcOff,
                 sourceTokens: N, copyTokens: N, includePartialPoolBlock: true
             )
-        } else if N > 0 && N % 4 != 0 {
+        } else if L.poolBlockStride > 0 && N > 0 && N % 4 != 0 {
             let lastBlock = (N - 1) / 4
             let pooledStartOff = srcOff + 2 * (L.kvRowStride * N) + 2 * (L.metaRowStride * N) + (L.idxRowStride * N)
-            let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
+            let poolBytes = min(L.pooledBufferBytes, L.poolBlockStride * ((N + 3) / 4))
             if (lastBlock + 1) * L.poolBlockStride <= poolBytes {
                 arena.cpuPointer(of: a.pooled).advanced(by: lastBlock * L.poolBlockStride)
                     .copyMemory(from: basePtr.advanced(by: pooledStartOff + lastBlock * L.poolBlockStride),
@@ -466,9 +479,11 @@ extension QWHyperStreamRuntime {
                 arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.metaRowStride); mOff += L.metaRowStride
                 arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.metaRowStride); mOff += L.metaRowStride
             }
-            arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.idxRowStride); mOff += L.idxRowStride
+            if L.idxRowStride > 0 {
+                arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.idxRowStride); mOff += L.idxRowStride
+            }
             let lastBlock = lastRow / 4
-            if (lastBlock + 1) * L.poolBlockStride <= a.pooled.bytes {
+            if L.poolBlockStride > 0 && (lastBlock + 1) * L.poolBlockStride <= L.pooledBufferBytes {
                 arena.cpuPointer(of: a.pooled).advanced(by: lastBlock * L.poolBlockStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.poolBlockStride)
             }
             return
@@ -489,10 +504,12 @@ extension QWHyperStreamRuntime {
             arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.metaRowStride), byteCount: L.metaRowStride); mOff += metaBytes
             arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.metaRowStride), byteCount: L.metaRowStride); mOff += metaBytes
         }
-        arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.idxRowStride), byteCount: L.idxRowStride); mOff += idxBytes
+        if L.idxRowStride > 0 {
+            arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.idxRowStride), byteCount: L.idxRowStride); mOff += idxBytes
+        }
         let lastBlock = lastRow / 4
-        let poolBytes = min(a.pooled.bytes, L.poolBlockStride * ((N + 3) / 4))
-        if (lastBlock + 1) * L.poolBlockStride <= poolBytes {
+        let poolBytes = L.poolBlockStride > 0 ? min(L.pooledBufferBytes, L.poolBlockStride * ((N + 3) / 4)) : 0
+        if L.poolBlockStride > 0 && (lastBlock + 1) * L.poolBlockStride <= poolBytes {
             arena.cpuPointer(of: a.pooled).advanced(by: lastBlock * L.poolBlockStride)
                 .copyMemory(from: base.advanced(by: mOff + lastBlock * L.poolBlockStride), byteCount: L.poolBlockStride)
         }

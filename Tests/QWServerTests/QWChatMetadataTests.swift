@@ -674,6 +674,12 @@ final class QWChatMetadataTests: XCTestCase {
             tokens: 512, charge: 100 << 20, warmLimitBytes: 64 << 20, tier: .coldSSD
         ))
         XCTAssertTrue(coldSkip.message.contains("cold SSD limit"))
+        let warmRestoreFail = QWCacheReporting.formatEvent(.ioFailure(
+            operation: .restore, message: "warm RAM (97472 tok): recurrent checkpoint has no surviving full KV donor"
+        ))
+        XCTAssertEqual(warmRestoreFail.level, QWLogLevel.warn)
+        XCTAssertTrue(warmRestoreFail.message.contains("[PrefixCache] restore failed: warm RAM (97472 tok):"))
+        XCTAssertFalse(warmRestoreFail.message.contains("SSD restore failed"))
 
         // Server resolver sets streamNgramsExplicit when --no-stream-ngrams is passed explicitly.
         var sources: [String: String] = [:]

@@ -11,7 +11,7 @@ table.ledger {
   text-align: left;
 }
 table.ledger th {
-  background: #10151d;
+  background: #0b0d11;
   color: var(--ink-secondary);
   font-weight: 600;
   font-size: 11px;
@@ -27,7 +27,7 @@ table.ledger td {
 table.ledger tr.req-row { cursor: pointer; }
 table.ledger tr.req-row:hover { background: var(--bg-subtle); }
 table.ledger tr.inspector-row td {
-  background: #0f141c;
+  background: #0b0d11;
   padding: 12px 14px;
 }
 .waterfall-bar {
@@ -174,7 +174,7 @@ table.ledger tr.inspector-row td {
 }
 .chip-btn.is-active {
   background: var(--accent-soft);
-  border-color: rgba(56, 139, 253, 0.5);
+  border-color: rgba(103, 200, 255, 0.42);
   color: var(--ink);
 }
 
@@ -247,7 +247,7 @@ dialog#modal-switch-model { width: min(460px, 92vw); }
   max-width: 380px;
 }
 .toast {
-  background: #1b2431;
+  background: #1b1f27;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   padding: 9px 12px;
@@ -291,7 +291,7 @@ dialog#modal-switch-model { width: min(460px, 92vw); }
   gap: 8px;
   padding: 12px;
   border-radius: 10px;
-  background: #0f141c;
+  background: #0b0d11;
   border: 1px solid var(--border);
 }
 .probe-toolbar {
@@ -423,7 +423,7 @@ dialog#modal-switch-model { width: min(460px, 92vw); }
 .probe-markdown .md-code-block code .hl-num { color: #79c0ff; }
 .probe-markdown .md-code-block code .hl-prep { color: #56d4ff; }
 .probe-markdown .md-code-block code .hl-key { color: #7ee787; }
-.probe-markdown .md-code-block code .hl-add { color: #3fb950; background: rgba(63, 185, 80, 0.14); display: inline-block; width: 100%; }
+.probe-markdown .md-code-block code .hl-add { color: #34d399; background: rgba(52, 211, 153, 0.14); display: inline-block; width: 100%; }
 .probe-markdown .md-code-block code .hl-del { color: #ff7b72; background: rgba(248, 81, 73, 0.14); display: inline-block; width: 100%; }
 .probe-markdown ul,
 .probe-markdown ol {
@@ -442,7 +442,7 @@ dialog#modal-switch-model { width: min(460px, 92vw); }
   margin: 10px 0;
   padding: 6px 12px;
   border-left: 3px solid var(--accent);
-  background: rgba(56, 139, 253, 0.07);
+  background: rgba(103, 200, 255, 0.06);
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   color: var(--ink-secondary);
 }
@@ -531,7 +531,7 @@ dialog#modal-memory-pack :focus-visible {
   border: 1px solid var(--border);
   white-space: nowrap;
 }
-.mempack-badge.is-ready { background: var(--active-soft); color: var(--active); border-color: rgba(63, 185, 80, 0.35); }
+.mempack-badge.is-ready { background: var(--active-soft); color: var(--active); border-color: rgba(52, 211, 153, 0.35); }
 .mempack-badge.is-stale { background: var(--prefill-soft); color: var(--prefill); border-color: rgba(240, 180, 41, 0.4); }
 .mempack-badge.is-wrong_model { background: var(--accent-soft); color: var(--cool); border-color: rgba(86, 212, 255, 0.35); }
 .mempack-badge.is-missing { background: var(--error-soft); color: var(--error); border-color: rgba(255, 107, 107, 0.35); }
@@ -665,16 +665,16 @@ dialog#modal-memory-pack :focus-visible {
   padding: 1px 7px;
   margin-left: 4px;
   border-radius: 999px;
-  border: 1px solid rgba(56, 139, 253, 0.45);
+  border: 1px solid rgba(103, 200, 255, 0.38);
   background: var(--accent-soft);
-  color: #79c0ff;
+  color: var(--accent);
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
   line-height: 1.4;
 }
 .update-pill:hover {
-  background: rgba(56, 139, 253, 0.28);
+  background: rgba(103, 200, 255, 0.22);
   border-color: var(--accent);
 }
 .update-headline {
@@ -721,7 +721,7 @@ dialog#modal-memory-pack :focus-visible {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   background: var(--active-soft);
-  border: 1px solid rgba(63, 185, 80, 0.35);
+  border: 1px solid rgba(52, 211, 153, 0.35);
   color: var(--active);
   font-size: 11.5px;
   word-break: break-all;
@@ -764,7 +764,7 @@ dialog#modal-memory-pack :focus-visible {
 .chat-effort-warn-btn:focus-visible { outline: 2px solid var(--prefill); outline-offset: 2px; }
 .chat-effort-tooltip[popover] {
   padding: 6px 10px; border-radius: var(--radius-sm);
-  border: 1px solid rgba(240, 180, 41, 0.4); background: #141a24; color: var(--ink);
+  border: 1px solid rgba(240, 180, 41, 0.4); background: #14171d; color: var(--ink);
   font-size: 11.5px; line-height: 1.35; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); white-space: nowrap;
 }
 @supports (position-area: block-start) {

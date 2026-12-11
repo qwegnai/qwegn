@@ -105,7 +105,7 @@ extension QWInkling2Runtime {
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         guard !tokens.isEmpty, prefixCache.isEnabled else { return false }
         guard let entry = prefixCache.matchLongestPrefix(
-            tokens: tokens, salt: cacheSalt, limit: tokens.count, allowExact: true
+            tokens: tokens, salt: cacheSalt, limit: tokens.count, allowExact: true, touchOnHit: false
         ) else { return false }
         return entry.key.tokens.count == tokens.count
     }
@@ -354,6 +354,13 @@ extension QWInkling2Runtime {
                 matchedTokens = pos
                 restoredFromCache = true
                 onCacheEvent?(.hit(tier: QWPrefixCacheTier.warmRAM.rawValue, matchedTokens: pos, totalTokens: request.prompt.count))
+            } else {
+                let message = "warm RAM (\(entry.key.tokens.count) tok): incompatible slot state or capacity"
+                if let sink = onCacheEvent {
+                    sink(.ioFailure(operation: .restore, message: message))
+                } else {
+                    NSLog("Prefix cache restore failed: %@", message)
+                }
             }
         }
         if !restoredFromCache {
@@ -400,7 +407,8 @@ extension QWInkling2Runtime {
         dflash: QWDFlashDrafter? = nil,
         lsaOperator: QWLSAOperator? = nil,
         lastChunkRowsForFinalNorm: Int? = nil,
-        isBranchCheckpoint: Bool = false
+        isBranchCheckpoint: Bool = false,
+        pinToSlot: Bool = true
     ) {
         let normRow = lastChunkRowsForFinalNorm.map {
             QWInkling2PrefixCache.captureFinalNormRow(
@@ -413,7 +421,7 @@ extension QWInkling2Runtime {
             tokens: tokens, salt: salt,
             slidingWindow: ink2.slidingWindowSize, finalNormRow: normRow
         )
-        prefixCache.store(entry: snap, isBranchCheckpoint: isBranchCheckpoint)
+        prefixCache.store(entry: snap, isBranchCheckpoint: isBranchCheckpoint, pinToSlot: pinToSlot)
     }
 
     @inline(__always)

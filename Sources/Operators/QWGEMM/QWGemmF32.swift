@@ -272,6 +272,18 @@ extension QWGemm {
             throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
         }
         let logitSkipBit = writeLogits ? 0 : 0x10000
+        if rows >= 5 && rows <= 8 && !weight.isSHVQ && hal.caps.registerBudgetTier != .gpr96Pro {
+            let packedEpi = Int(epi) | (rows << 8) | logitSkipBit
+            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: false, aqRowBucket: 8))
+            enc.bindTensors(weight.blocks, x, y, startIndex: 0)
+            keysHi.bind(enc, index: 7)
+            keysLo.bind(enc, index: 8)
+            enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
+            enc.setPod(scale, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            return
+        }
         if rows > 4 {
             var r0 = 0
             while r0 < rows {

@@ -356,8 +356,9 @@ extension QWModelDescriptor {
             parsedMHC = nil
         }
         if t.hc_count != nil || parsedMHC != nil { caps.insert(.hyperConnections) }
-        let mtpCfgLayers = dictInt(rawRoot?["mtp_config"] as? [String: Any], "num_hidden_layers")
-        let resolvedMtpLayers = max(0, t.mtp_num_hidden_layers ?? t.num_nextn_predict_layers ?? t.mtp_num_layers ?? mtpCfgLayers ?? 0)
+        let (resolvedMtpLayers, resolvedMtpLinear) = try resolveMTPGeometry(
+            text: t, env: env, family: family, rawRoot: rawRoot, inv: inv
+        )
         if resolvedMtpLayers > 0 { caps.insert(.mtp) }
 
         let (resolvedRopeScaling, parsedYarn) = try parseRoPEScaling(text: t, env: env)
@@ -629,7 +630,7 @@ extension QWModelDescriptor {
             isMoE: mtpIsMoE,
             intermediateSize: mtpIsMoE ? t.moe_intermediate_size : resolvedDenseInter,
             attentionIsSparse: t.nextn_is_sparse ?? familySpec.defaultMTPAttentionIsSparse ?? mtpHasIndexer,
-            attentionIsLinear: t.nextn_is_linear ?? false,
+            attentionIsLinear: resolvedMtpLinear,
             sharedEmbedAndHead: !mtpDedicatedEmb
         ) : nil
         let parsedDSpark = try decodeDSparkConfig(

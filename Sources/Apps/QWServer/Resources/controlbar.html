@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0d1117" />
+  <meta name="theme-color" content="#08090b" />
   <title>Qwegn Engine Monitor</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600'%3E%3Crect width='600' height='600' rx='136' fill='%230d1117'/%3E%3Cg fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M272 132H178Q132 132 132 178V272M328 132H422Q468 132 468 178V272M132 328V422Q132 468 178 468H272M468 328V422Q468 468 422 468H328' stroke='%23e6edf3' stroke-width='32'/%3E%3Cpath d='M164 206L232 414L300 264L368 414L436 206' stroke='%2356d4ff' stroke-opacity='0.52' stroke-width='30'/%3E%3Crect x='172' y='182' width='106' height='232' rx='38' stroke='%23ffffff' stroke-width='34'/%3E%3Cpath d='M238 350L294 426M426 226Q426 182 382 182H366Q322 182 322 226V370Q322 414 366 414H386Q428 414 428 372V310H372' stroke='%23ffffff' stroke-width='34'/%3E%3C/g%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/ui/css/base.css" />
@@ -203,8 +203,8 @@
                     <stop offset="100%" stop-color="#f0b429" stop-opacity="0.0" />
                   </linearGradient>
                   <linearGradient id="grad-series-b" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#388bfd" stop-opacity="0.34" />
-                    <stop offset="100%" stop-color="#388bfd" stop-opacity="0.0" />
+                    <stop offset="0%" stop-color="#67c8ff" stop-opacity="0.28" />
+                    <stop offset="100%" stop-color="#67c8ff" stop-opacity="0.0" />
                   </linearGradient>
                 </defs>
                 <line x1="0" y1="25" x2="600" y2="25" stroke="rgba(255,255,255,0.05)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
@@ -216,10 +216,10 @@
                 <path id="sparkline-series-a-markers" d="" fill="none" stroke="#f0b429" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke" />
                 <circle id="sparkline-series-a-dot" cx="0" cy="0" r="3.5" fill="#f0b429" class="opacity-0" />
                 <path id="sparkline-series-b-area" d="" fill="url(#grad-series-b)" />
-                <path id="sparkline-series-b-guide" d="" fill="none" stroke="#388bfd" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" />
-                <path id="sparkline-series-b-path" d="" fill="none" stroke="#388bfd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
-                <path id="sparkline-series-b-markers" d="" fill="none" stroke="#388bfd" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-                <circle id="sparkline-series-b-dot" cx="0" cy="0" r="3.5" fill="#388bfd" class="opacity-0" />
+                <path id="sparkline-series-b-guide" d="" fill="none" stroke="#67c8ff" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" />
+                <path id="sparkline-series-b-path" d="" fill="none" stroke="#67c8ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                <path id="sparkline-series-b-markers" d="" fill="none" stroke="#67c8ff" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+                <circle id="sparkline-series-b-dot" cx="0" cy="0" r="3.5" fill="#67c8ff" class="opacity-0" />
               </svg>
             </div>
 
@@ -250,7 +250,7 @@
                 <div class="radial-wrap">
                   <svg viewBox="0 0 36 36" width="72" height="72" aria-hidden="true">
                     <path d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="3.2" />
-                    <path id="radial-ctx-path" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="#388bfd" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="0, 100" />
+                    <path id="radial-ctx-path" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="#67c8ff" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="0, 100" />
                   </svg>
                   <div id="radial-ctx-label" class="radial-center mono">—</div>
                 </div>
@@ -565,6 +565,7 @@
           <div class="chip-row" role="group" aria-label="Filter models">
             <button type="button" class="chip-btn is-active" data-models-filter="all" aria-pressed="true" onclick="setModelsFilter('all')">All</button>
             <button type="button" class="chip-btn" data-models-filter="installed" aria-pressed="false" onclick="setModelsFilter('installed')">Installed</button>
+            <button type="button" class="chip-btn" data-models-filter="updates" aria-pressed="false" onclick="setModelsFilter('updates')">Updates</button>
             <button type="button" class="chip-btn" data-models-filter="available" aria-pressed="false" onclick="setModelsFilter('available')">Available</button>
             <button type="button" class="chip-btn" data-models-filter="drafters" aria-pressed="false" onclick="setModelsFilter('drafters')">Drafters</button>
           </div>

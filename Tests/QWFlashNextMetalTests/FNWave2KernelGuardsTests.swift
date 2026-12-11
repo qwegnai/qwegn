@@ -140,17 +140,17 @@ final class FNWave2KernelGuardsTests: XCTestCase {
         let xVals = (0..<(2 * h)).map { Float(($0 * 7) % 19 - 9) * 0.0625 }
 
         let scrBatch = try FNGPUScratch(arena: arena, T: 2, hidden: h, hc: 1, lowrank: 32,
-                                        moe: moe, ple: nil, gdn: gdnBatch, attn: nil)
+                                        ffn: .moe(moe), ple: nil, gdn: gdnBatch, attn: nil)
         arena.write(scrBatch.rot32, from: xVals)
         let outBatch = try act.allocate(QWTensorShape([2 * h], .f32))
 
         let scrS0 = try FNGPUScratch(arena: arena, T: 1, hidden: h, hc: 1, lowrank: 32,
-                                     moe: moe, ple: nil, gdn: gdnS0, attn: nil)
+                                     ffn: .moe(moe), ple: nil, gdn: gdnS0, attn: nil)
         arena.write(scrS0.rot32, from: Array(xVals[0..<h]))
         let outS0 = try act.allocate(QWTensorShape([h], .f32))
 
         let scrS1 = try FNGPUScratch(arena: arena, T: 1, hidden: h, hc: 1, lowrank: 32,
-                                     moe: moe, ple: nil, gdn: gdnS1, attn: nil)
+                                     ffn: .moe(moe), ple: nil, gdn: gdnS1, attn: nil)
         arena.write(scrS1.rot32, from: Array(xVals[h..<(2 * h)]))
         let outS1 = try act.allocate(QWTensorShape([h], .f32))
 

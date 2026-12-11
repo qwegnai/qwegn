@@ -225,7 +225,7 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
 
     const uint pq = pos0 + tq;
     const int complete = int((pq + 1u) >> 2u);
-    const int nsel = min(int(TOPK), complete);
+    const int nsel = QW_QSA_ENABLED ? min(int(TOPK), complete) : complete;
     const int ntail = int(pq + 1u) - (complete << 2);
     const int U = nsel + (ntail > 0 ? 1 : 0);
     const uint total = uint(nsel) * 4u + uint(ntail);
@@ -306,7 +306,7 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
 
     auto blk_at = [&](int u) -> int {
         if (u < nsel) {
-            return (complete <= int(TOPK)) ? u : blk[u];
+            return (!QW_QSA_ENABLED || complete <= int(TOPK)) ? u : blk[u];
         }
         return complete;
     };

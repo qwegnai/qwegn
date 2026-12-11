@@ -41,7 +41,7 @@
   padding: 8px 11px;
   margin-bottom: 12px;
   border-radius: var(--radius-md);
-  background: #0f141c;
+  background: #0b0d11;
   border: 1px solid var(--border);
   font-size: 11px;
   color: var(--ink-secondary);
@@ -69,6 +69,61 @@ article.model-card {
   container-type: inline-size;
 }
 
+article.model-card.has-update {
+  border-color: rgba(240, 180, 41, 0.36);
+}
+
+.model-card-badges {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.model-sticker {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  line-height: 1.35;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.model-sticker.is-new {
+  background: rgba(86, 212, 255, 0.16);
+  border-color: rgba(86, 212, 255, 0.48);
+  color: var(--cool);
+}
+
+.model-sticker.is-update {
+  background: var(--prefill-soft);
+  border-color: rgba(240, 180, 41, 0.55);
+  color: var(--prefill);
+}
+
+.chip-btn.has-updates:not(.is-active) {
+  border-color: rgba(240, 180, 41, 0.45);
+  color: var(--prefill);
+}
+
+.btn-update {
+  background: var(--prefill-soft);
+  border-color: rgba(240, 180, 41, 0.52);
+  color: var(--prefill);
+}
+
+.btn-update:hover:not(:disabled) {
+  background: rgba(240, 180, 41, 0.24);
+  border-color: rgba(240, 180, 41, 0.72);
+}
+
 .model-card-body {
   display: flex;
   flex-direction: column;
@@ -88,7 +143,7 @@ article.model-card {
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  background: #0f141c;
+  background: #0b0d11;
   border: 1px solid var(--border);
   color: var(--ink);
   font-size: 11px;
@@ -107,7 +162,7 @@ article.model-card {
 
 .model-fit-pill.is-fits {
   background: var(--active-soft);
-  border-color: rgba(63, 185, 80, 0.35);
+  border-color: rgba(52, 211, 153, 0.35);
   color: var(--active);
 }
 
@@ -151,7 +206,7 @@ article.model-card {
 }
 
 .model-pull-box {
-  background: #0f141c;
+  background: #0b0d11;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 9px 10px;

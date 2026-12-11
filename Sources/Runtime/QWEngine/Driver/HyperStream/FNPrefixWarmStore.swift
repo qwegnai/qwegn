@@ -161,8 +161,8 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         return stored
     }
 
-    public func blob(name: String) -> Data? {
-        core.value(for: name, touchOnHit: true)?.value
+    public func blob(name: String, touchOnHit: Bool = true) -> Data? {
+        core.value(for: name, touchOnHit: touchOnHit)?.value
     }
 
     public func contains(name: String) -> Bool {
@@ -217,8 +217,8 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         _ = core.value(for: name, touchOnHit: true)
     }
 
-    /// Returns stored non-recurrent blobs with `tokenCount >= minTokens` ordered shortest-first for KV slicing.
-    public func fullCandidateBlobs(minTokens: Int, rootHash: UInt64? = nil) -> [Data] {
+    /// Returns stored non-recurrent `(name, blob)` entries with `tokenCount >= minTokens` ordered shortest-first for KV slicing.
+    public func fullCandidates(minTokens: Int, rootHash: UInt64? = nil) -> [(name: String, blob: Data)] {
         let snap = core.snapshotOrderedEntries()
         let recurrentSet = metaLock.withLock { recurrentOnlyKeys }
         return snap.entries
@@ -231,7 +231,7 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
                 return true
             }
             .sorted { $0.value.tokenCount < $1.value.tokenCount }
-            .map(\.value.value)
+            .map { (name: $0.key, blob: $0.value.value) }
     }
 
     public func isRecurrentOnly(name: String) -> Bool {

@@ -108,7 +108,8 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
 
     func matchLongestPrefix(
         tokens: [Int], salt: String?, limit: Int, allowExact: Bool = false,
-        requireLSA: Bool = false, requireDSpark: Bool = false, requireDFlash: Bool = false
+        requireLSA: Bool = false, requireDSpark: Bool = false, requireDFlash: Bool = false,
+        touchOnHit: Bool = true
     ) -> Entry? {
         guard limit > 0, core.isEnabled else { return nil }
         if allowExact, limit >= tokens.count {
@@ -117,7 +118,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                exactStored.value.finalNormRow != nil,
                Self.satisfiesRequirements(exactStored.value, requireLSA: requireLSA,
                                           requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
-                _ = core.value(for: exactKey, touchOnHit: true)
+                if touchOnHit { _ = core.value(for: exactKey, touchOnHit: true) }
                 return exactStored.value
             }
             if salt != nil {
@@ -127,7 +128,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                    sharedStored.value.finalNormRow != nil,
                    Self.satisfiesRequirements(sharedStored.value, requireLSA: requireLSA,
                                               requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
-                    _ = core.value(for: sharedKey, touchOnHit: true)
+                    if touchOnHit { _ = core.value(for: sharedKey, touchOnHit: true) }
                     return sharedStored.value
                 }
             }
@@ -152,7 +153,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             }
         }
         if let bestKey {
-            return core.value(for: bestKey, touchOnHit: true)?.value ?? bestEntry
+            return touchOnHit ? (core.value(for: bestKey, touchOnHit: true)?.value ?? bestEntry) : bestEntry
         }
         return nil
     }
@@ -380,7 +381,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             || (existing.finalNormRow != nil && incoming.finalNormRow == nil)
     }
 
-    func store(entry: Entry, isBranchCheckpoint: Bool = false) {
+    func store(entry: Entry, isBranchCheckpoint: Bool = false, pinToSlot: Bool = true) {
         let limit = core.byteLimit
         guard limit > 0 else { return }
         if let existing = core.value(for: entry.key, touchOnHit: false)?.value,
@@ -392,13 +393,13 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             return
         }
         let stored: Bool
-        if isBranchCheckpoint || entry.finalNormRow == nil {
+        if !pinToSlot || isBranchCheckpoint || entry.finalNormRow == nil {
             stored = core.store(
                 key: entry.key,
                 value: entry,
                 charge: entry.byteCount,
                 tokenCount: entry.key.tokens.count,
-                isBranchCheckpoint: true
+                isBranchCheckpoint: isBranchCheckpoint || entry.finalNormRow == nil
             )
         } else {
             let hist64 = entry.key.tokens.map(Int64.init)

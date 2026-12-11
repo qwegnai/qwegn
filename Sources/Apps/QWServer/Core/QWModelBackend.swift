@@ -632,7 +632,7 @@ enum QWCacheReporting {
                 format: "[PrefixCache] EVICTED: %d tokens to make room for newer prefixes (freed %.1f MB)",
                 tokens, Double(freedBytes) / 1_048_576.0))
         case .ioFailure(let operation, let message):
-            return (.warn, "[PrefixCache] SSD \(operation.rawValue) failed: \(message)")
+            return (.warn, "[PrefixCache] \(operation.rawValue) failed: \(message)")
         }
     }
 

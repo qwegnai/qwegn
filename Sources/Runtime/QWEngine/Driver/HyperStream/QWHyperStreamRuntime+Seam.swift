@@ -9,6 +9,7 @@ import QWHead
 import QWQuant
 import QWAttn
 import QWHyperPLE
+import QWLoad
 import QWMTP
 
 extension QWHyperStreamRuntime {
@@ -29,16 +30,54 @@ extension QWHyperStreamRuntime {
 
     /// Computes actual resident GPU weight bytes from the checkpoint rather than a static placeholder.
     static func estimateWeightBytes(loader: FNPackLoader, useStandardBasis: Bool) -> Int {
-        let hasHiBitDense = loader.pack?.tensors.values.contains(where: { $0.shape.count == 2 && $0.hqBits > 4 }) ?? false
-        let minEstimate = (hasHiBitDense ? 3_408 : 2_384) << 20
+        if let pack = loader.pack {
+            var total = 0
+            for entry in pack.tensors.values {
+                if let bytes = PlaneLayout.resolve(entry)?.byteCount(entry) {
+                    total += max(0, bytes)
+                }
+            }
+            return max(64 << 20, total)
+        }
+        let minEstimate = 2_384 << 20
         if let st = loader.st {
             var total = 0
             for t in st.tensors.values where !t.name.contains("ple_embed_tokens") {
                 total += (!useStandardBasis && t.dtype == .bf16 && t.shape.count >= 2) ? (t.byteLength * 20) / 64 : t.byteLength
             }
-            return max(minEstimate, total)
+            return max(64 << 20, total)
         }
         return minEstimate
+    }
+
+    /// Computes `arena.weightsSub` reservation from actual pack copy needs (including non-contiguous dense gate+up).
+    static func weightsArenaBytes(
+        loader: FNPackLoader,
+        descriptor d: QWModelDescriptor,
+        useStandardBasis: Bool,
+        useDFlash: Bool,
+        maxBufferLength: Int
+    ) -> Int {
+        guard let pack = loader.pack else {
+            let est = estimateWeightBytes(loader: loader, useStandardBasis: useStandardBasis)
+            return min(maxBufferLength, max(6 << 30, est + (2 << 30)))
+        }
+        let hasHiBitDense = pack.tensors.values.contains(where: { $0.shape.count == 2 && $0.hqBits > 4 })
+        let base = (useDFlash ? (hasHiBitDense ? 3328 : 2304) : (hasHiBitDense ? 3584 : 2560)) << 20
+        guard d.numExperts == nil else { return min(maxBufferLength, base) }
+        var extraDenseCopy = 0
+        var mlpPrefixes = (0..<d.numLayers).map { loader.layerPrefix($0) + "mlp." }
+        if d.mtpLayers > 0 { mlpPrefixes.append("mtp.layers.0.mlp.") }
+        for mp in mlpPrefixes {
+            if let g = try? FNGPULoader.span(pack, mp + "gate_proj.weight"),
+               let u = try? FNGPULoader.span(pack, mp + "up_proj.weight") {
+                let contiguous = (g.off + g.bytes == u.off) && g.bits == u.bits && g.group == u.group
+                    && g.isIncumbent == u.isIncumbent && g.isSHVQ == u.isSHVQ
+                if !contiguous { extraDenseCopy += g.bytes + u.bytes + 512 }
+            }
+        }
+        let needed = (extraDenseCopy > 0) ? (base + extraDenseCopy + (256 << 20)) : base
+        return min(maxBufferLength, needed)
     }
 
     private func buildPrefillStack(arena: QWArena, rows: Int) throws -> FNGPUPrefillStack {
@@ -46,7 +85,7 @@ extension QWHyperStreamRuntime {
         let sharedAttn = layerRecords.compactMap(\.attn).first
         let sharedGDN = layerRecords.compactMap(\.gdn).first
         let pscr = try FNGPUScratch(arena: arena, T: rows, hidden: hidden, hc: hc, lowrank: firstRec.lowrank,
-                                    moe: firstRec.weights.moe, ple: firstRec.weights.ple,
+                                    ffn: firstRec.weights.ffn, ple: firstRec.weights.ple,
                                     gdn: sharedGDN, attn: sharedAttn, extraEmbedDim: maxPLEDim, maxCapacity: capacity)
         var prefillSlots: [FNGPUPrefillStack.Slot] = []
         for rec in layerRecords {

@@ -1,4 +1,5 @@
 import XCTest
+@testable import QWCore
 @testable import QWEngine
 @testable import QWKV
 import QWHAL
@@ -21,12 +22,14 @@ final class QWTwoTierCacheTests: XCTestCase {
         XCTAssertEqual(events.values.count, 2)
         if case .ioFailure(let operation, let message) = events.values[0] {
             XCTAssertEqual(operation, .write)
+            XCTAssertTrue(message.hasPrefix("cold SSD: "))
             XCTAssertTrue(message.contains("unavailable"))
         } else {
             XCTFail("expected write failure")
         }
-        if case .ioFailure(let operation, _) = events.values[1] {
+        if case .ioFailure(let operation, let message) = events.values[1] {
             XCTAssertEqual(operation, .restore)
+            XCTAssertTrue(message.hasPrefix("cold SSD: "))
         } else {
             XCTFail("expected restore failure")
         }
@@ -260,5 +263,104 @@ final class QWTwoTierCacheTests: XCTestCase {
         XCTAssertEqual(try store.lookup(tokens: mountedBase + [1], mode: "chunked")?.value, 1)
         XCTAssertFalse(store.evictOldest())
         XCTAssertEqual(try store.lookup(tokens: mountedBase + [1], mode: "chunked")?.tokenCount, mountedBase.count)
+    }
+
+    func testDiskManagerReadTouchesFileMtimeForCrossRestartLRU() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw_test_lru_touch_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let roundRecord = QWRoundRecord(
+            pendingToken: 7, consumedCount: 4, outputCount: 1,
+            trunkHiddenSeed: nil, mtpPhysicalRows: 0, absolutePosition: 4, samplerDrawIndex: 0
+        )
+        let state = QWEnginePrefixState(
+            position: 4, generated: 1, roundRecord: roundRecord,
+            recData: Data(repeating: 1, count: 64), ringData: Data(repeating: 2, count: 64),
+            trunkHiddenData: nil, trunkHiddenValid: false, stochastic: nil
+        )
+        let cfg = QWCacheConfig(
+            warmByteLimit: 1024 * 1024, ssdByteLimit: 1024 * 1024,
+            entryLimit: 10, cacheDirectory: tempDir, wipeOnStart: false
+        )
+        let dm = QWCacheDiskManager(config: cfg)
+        let f1 = try XCTUnwrap(try dm.write(
+            tokens: [10, 11, 12, 13], mode: "m", nextToken: 14, state: state,
+            logits: Data(repeating: 3, count: 64), trunkPlanes: [Data(repeating: 4, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+        let f2 = try XCTUnwrap(try dm.write(
+            tokens: [20, 21, 22, 23], mode: "m", nextToken: 24, state: state,
+            logits: Data(repeating: 5, count: 64), trunkPlanes: [Data(repeating: 6, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+        QWPrefixColdStore.touch(f1, now: Date(timeIntervalSince1970: 1_000))
+        QWPrefixColdStore.touch(f2, now: Date(timeIntervalSince1970: 2_000))
+
+        // Reading f1 refreshes its on-disk mtime ahead of f2.
+        let hit1 = try XCTUnwrap(dm.lookup(tokens: [10, 11, 12, 13], mode: "m"))
+        _ = try dm.read(hit: hit1)
+
+        let size1 = (try f1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let tightCfg = QWCacheConfig(
+            warmByteLimit: 1024 * 1024, ssdByteLimit: size1 + 64,
+            entryLimit: 10, cacheDirectory: tempDir, wipeOnStart: false
+        )
+        let reloaded = QWCacheDiskManager(config: tightCfg)
+        XCTAssertNotNil(reloaded.lookup(tokens: [10, 11, 12, 13], mode: "m"),
+                        "Cold SSD entry refreshed by read() must survive post-restart LRU bootstrap")
+        XCTAssertNil(reloaded.lookup(tokens: [20, 21, 22, 23], mode: "m"))
+    }
+
+    func testDiskManagerContainsExactPreservesLRUAndRadixEvictOldestProtectsActiveSlots() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw_test_contains_exact_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let roundRecord = QWRoundRecord(
+            pendingToken: 7, consumedCount: 4, outputCount: 1,
+            trunkHiddenSeed: nil, mtpPhysicalRows: 0, absolutePosition: 4, samplerDrawIndex: 0
+        )
+        let state = QWEnginePrefixState(
+            position: 4, generated: 1, roundRecord: roundRecord,
+            recData: Data(repeating: 1, count: 64), ringData: Data(repeating: 2, count: 64),
+            trunkHiddenData: nil, trunkHiddenValid: false, stochastic: nil
+        )
+        let cfg = QWCacheConfig(
+            warmByteLimit: 1024 * 1024, ssdByteLimit: 1024 * 1024,
+            entryLimit: 10, cacheDirectory: tempDir, wipeOnStart: true
+        )
+        let dm = QWCacheDiskManager(config: cfg)
+        let f1 = try XCTUnwrap(try dm.write(
+            tokens: [1, 2, 3, 4], mode: "m", nextToken: 5, state: state,
+            logits: Data(repeating: 1, count: 64), trunkPlanes: [Data(repeating: 2, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+        _ = try XCTUnwrap(try dm.write(
+            tokens: [6, 7, 8, 9], mode: "m", nextToken: 10, state: state,
+            logits: Data(repeating: 3, count: 64), trunkPlanes: [Data(repeating: 4, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+        // Read-only probe must find f1 without promoting it ahead of f2 in LRU order.
+        XCTAssertTrue(dm.containsExact(tokens: [1, 2, 3, 4], mode: "m"))
+        XCTAssertFalse(dm.containsExact(tokens: [1, 2, 3], mode: "m"))
+        XCTAssertTrue(dm.index.evictOldest())
+        XCTAssertFalse(dm.containsExact(tokens: [1, 2, 3, 4], mode: "m"),
+                       "containsExact must not mutate cold LRU order")
+        XCTAssertTrue(dm.containsExact(tokens: [6, 7, 8, 9], mode: "m"))
+        _ = f1
+
+        // On QWEnginePrefixStore (Radix KV), evictOldest must evict unpinned trailing auto-retain before active slots.
+        let store = try QWEnginePrefixStore<Int>(byteLimit: 4000, entryLimit: 8, vocab: 1000, maxSlots: 4)
+        let slot0 = Array(100..<168)
+        let autoRetain0 = Array(100..<164)
+        XCTAssertTrue(try store.insert(tokens: autoRetain0, mode: "chunked", value: 1,
+                                       payloadBytes: 500, allowsSuffix: true, pinToSlot: false))
+        XCTAssertTrue(try store.insert(tokens: slot0, mode: "chunked", value: 2,
+                                       payloadBytes: 500, allowsSuffix: true, pinToSlot: true))
+        XCTAssertTrue(store.evictOldest())
+        XCTAssertFalse(store.hasCachedPrefix(tokens: autoRetain0, mode: "chunked"),
+                       "evictOldest must evict unpinned auto-retain before active pinned slot")
+        XCTAssertTrue(store.hasCachedPrefix(tokens: slot0, mode: "chunked"))
     }
 }

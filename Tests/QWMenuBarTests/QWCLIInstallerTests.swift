@@ -68,6 +68,54 @@ final class QWCLIInstallerTests: XCTestCase {
         )
     }
 
+    func testStatusRecognizesSecondaryHomebrewLinkPath() throws {
+        let root = try makeTempDir()
+        let bundledCLI = root.appendingPathComponent("Qwegn.app/Contents/MacOS/qwg")
+        try makeExecutable(at: bundledCLI)
+
+        let usrLocalLink = root.appendingPathComponent("usr-local-bin/qwg")
+        let brewLink = root.appendingPathComponent("homebrew-bin/qwg")
+
+        XCTAssertEqual(
+            QWCLIInstaller.status(
+                linkPaths: [usrLocalLink.path, brewLink.path],
+                bundledCLIPath: bundledCLI.path
+            ),
+            .notInstalled(linkPath: usrLocalLink.path)
+        )
+
+        try QWCLIInstaller.installSymlink(
+            linkPath: brewLink.path,
+            bundledCLIPath: bundledCLI.path,
+            privilegedShellRunner: { cmd in
+                XCTFail("Expected direct symlink write without privileged runner: \(cmd)")
+            }
+        )
+        let status = QWCLIInstaller.status(
+            linkPaths: [usrLocalLink.path, brewLink.path],
+            bundledCLIPath: bundledCLI.path
+        )
+        XCTAssertEqual(
+            status,
+            .linkedToCurrentApp(
+                linkPath: brewLink.path,
+                targetPath: bundledCLI.resolvingSymlinksInPath().standardizedFileURL.path
+            )
+        )
+
+        let suite = "ai.qwegn.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(
+            QWCLIInstaller.shouldPromptOnFirstLaunch(
+                defaults: defaults,
+                bundlePath: "/Applications/Qwegn.app",
+                cliStatus: status,
+                environment: [:]
+            )
+        )
+    }
+
     func testShellSingleQuotedAndFirstLaunchGate() {
         XCTAssertEqual(QWCLIInstaller.shellSingleQuoted("/Applications/My App's/qwg"), "'/Applications/My App'\\''s/qwg'")
 

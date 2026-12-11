@@ -400,4 +400,102 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         )
         XCTAssertGreaterThan(st1M.kv, 7 << 30, "QSA 1M KV state must include indexK/pooled and MTP KV")
     }
+
+    func testQwen4UpstreamMTPConfigAndNonQSAGeometry() throws {
+        let withNumMtp = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "num_mtp_layers": 2, "mtp_layer_types": ["full_attention", "indexed_attention"],
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(withNumMtp.mtpLayers, 2)
+        XCTAssertTrue(withNumMtp.capabilities.contains(.mtp))
+        XCTAssertEqual(withNumMtp.mtpConfig?.attentionIsLinear, false)
+
+        let withNestedMtpLinear = try decodeString("""
+        {
+          "model_type": "qwen4",
+          "text_config": {
+            "model_type": "qwen4_text", "hidden_size": 4096, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "enable_qwen4_qsa": false,
+            "mtp": {"num_hidden_layers": 1, "layer_types": ["linear_attention"]},
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 262144, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(withNestedMtpLinear.mtpLayers, 1)
+        XCTAssertEqual(withNestedMtpLinear.mtpConfig?.attentionIsLinear, true)
+        XCTAssertFalse(QWModelGeometry(descriptor: withNestedMtpLinear).qsaAttentionEnabled)
+        XCTAssertTrue(QWModelGeometry.qwen38_27b.qsaAttentionEnabled)
+        XCTAssertEqual(
+            withNestedMtpLinear.geometryDigestV2,
+            "qwg-geo-v2:model_type=qwen4_text|hidden=4096|vocab=248320|layers=4|layer_kinds=LLLF|fa_interval=4|q=24|kv=4|hd=256|qgate=1|rot_f=0x3ff0000000000000|theta=0x416312d000000000|gdn=16,32,128,4|mtp=1,0|eos=248044|rms=0x358637bd|maxpos=262144|idx=0,0,0,0,0|moe=0,0,0,0,-|hc=4,320|ple=,0,0,0,0,0,0,0"
+        )
+
+        let withTopLevelAndPrecedence = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "num_mtp_layers": 1,
+          "mtp": {"num_hidden_layers": 3},
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(withTopLevelAndPrecedence.mtpLayers, 1)
+
+        let explicitZeroOverrides = try decodeString("""
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "num_mtp_layers": 0, "mtp": {"num_hidden_layers": 2},
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """)
+        XCTAssertEqual(explicitZeroOverrides.mtpLayers, 0)
+        XCTAssertFalse(explicitZeroOverrides.capabilities.contains(.mtp))
+
+        let badKind = """
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "num_mtp_layers": 1, "mtp_layer_types": ["sliding_attention"],
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """
+        XCTAssertThrowsError(try decodeString(badKind))
+
+        let badLength = """
+        {
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "num_mtp_layers": 1, "mtp_layer_types": ["full_attention", "full_attention"],
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 32768, "eos_token_id": 248044,
+            "rope_parameters": {"rope_theta": 10000000}
+          }
+        }
+        """
+        XCTAssertThrowsError(try decodeString(badLength))
+    }
 }

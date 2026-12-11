@@ -317,7 +317,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
         let sharedAttn = engine.layerRecords.compactMap(\.attn).first
         let sharedBatchScr: FNGPUScratch? = try engine.layerRecords.first.map { firstRec in
             try FNGPUScratch(arena: bArena, T: Self.maxSlots, hidden: engine.hidden, hc: engine.hc,
-                             lowrank: firstRec.lowrank, moe: firstRec.weights.moe, ple: nil,
+                             lowrank: firstRec.lowrank, ffn: firstRec.weights.ffn, ple: nil,
                              gdn: sharedGDN, attn: sharedAttn, extraEmbedDim: engine.maxPLEDim,
                              maxCapacity: engine.capacity)
         }
@@ -333,7 +333,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             let scr4: FNGPUScratch
             if rec.weights.ple != nil || sharedBatchScr == nil {
                 scr4 = try FNGPUScratch(arena: bArena, T: Self.maxSlots, hidden: engine.hidden, hc: engine.hc,
-                                        lowrank: rec.lowrank, moe: rec.weights.moe, ple: rec.weights.ple,
+                                        lowrank: rec.lowrank, ffn: rec.weights.ffn, ple: rec.weights.ple,
                                         gdn: rec.gdn ?? sharedGDN, attn: rec.attn ?? sharedAttn,
                                         maxCapacity: engine.capacity)
             } else {
@@ -437,6 +437,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
                 for rec in engine.layerRecords {
                     if let a = rec.attnState, let m = rec.attn {
                         a.selectPartition(slot: s, totalSlots: Self.maxSlots, mixer: m)
+                        guard a.hasIndexCache else { continue }
                         let cap = max(1, a.capacity)
                         let u = min(cap, used)
                         let idxRowBytes = (a.indexK.bytes / cap) * u

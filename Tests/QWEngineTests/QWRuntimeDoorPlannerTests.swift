@@ -89,14 +89,14 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
         return QWModelGeometry(descriptor: desc)
     }
 
-    private func makeHybridGDNGeometry() -> QWModelGeometry {
+    private func makeHybridGDNGeometry(numExperts: Int? = nil) -> QWModelGeometry {
         let desc = QWModelDescriptor(
-            family: .qwen38Dense,
-            modelType: "qwen3_5",
-            capabilities: [],
+            family: numExperts != nil ? .qwen4MoE : .qwen38Dense,
+            modelType: numExperts != nil ? "qwen4_moe" : "qwen3_5",
+            capabilities: numExperts != nil ? [.moe] : [],
             hidden: 2048,
             vocab: 32768,
-            denseIntermediate: 6144,
+            denseIntermediate: numExperts == nil ? 6144 : nil,
             numLayers: 4,
             layerTypes: ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
             fullAttentionInterval: 4,
@@ -113,13 +113,13 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             indexerHeadDim: nil,
             indexerBudget: nil,
             indexerCompressRatio: nil,
-            numExperts: nil,
-            expertsPerTok: nil,
-            moeIntermediate: nil,
-            sharedExpertIntermediate: nil,
+            numExperts: numExperts,
+            expertsPerTok: numExperts != nil ? 8 : nil,
+            moeIntermediate: numExperts != nil ? 512 : nil,
+            sharedExpertIntermediate: numExperts != nil ? 512 : nil,
             expertGateType: nil,
-            hcCount: nil,
-            hcLowrank: nil,
+            hcCount: numExperts != nil ? 4 : nil,
+            hcLowrank: numExperts != nil ? 256 : nil,
             gdnQKHeads: 16,
             gdnVHeads: 32,
             gdnHeadDim: 64,
@@ -477,8 +477,9 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             .rotatedHQ(bits: 8, group: 32),
             .rotatedHQ(bits: 4, group: 64),
         ]
+        let moeGeom = makeHybridGDNGeometry(numExperts: 256)
         let naxSpecs = QWRuntimeDoorPlanner.planHyperStream(
-            geometry: makeHybridGDNGeometry(),
+            geometry: moeGeom,
             halCaps: Self.naxCaps,
             kvModeSuffix: "_q4",
             pack: nil,
@@ -504,8 +505,24 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             XCTAssertTrue(naxNames.contains(expected), "missing HyperStream container door \(expected)")
         }
 
+        let denseSpecs = QWRuntimeDoorPlanner.planHyperStream(
+            geometry: makeHybridGDNGeometry(numExperts: nil),
+            halCaps: Self.naxCaps,
+            kvModeSuffix: "_q4",
+            pack: nil,
+            containerKinds: containers,
+            hasDFlash: false,
+            hasMTP: false,
+            hasQSACluster: false,
+            dflashSpecs: []
+        )
+        let denseNames = Set(denseSpecs.map(\.name))
+        XCTAssertFalse(denseNames.contains("qwg_moe_route"))
+        XCTAssertTrue(denseNames.contains("qwg_swiglu_softcap_f16"))
+        XCTAssertTrue(denseNames.contains("qwg_gemm_q4g_h16_swiglu"))
+
         let m1Specs = QWRuntimeDoorPlanner.planHyperStream(
-            geometry: makeHybridGDNGeometry(),
+            geometry: moeGeom,
             halCaps: apple7Caps,
             kvModeSuffix: "_q4",
             pack: nil,

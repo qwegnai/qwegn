@@ -6,9 +6,15 @@ import QWCore
 final class FNGPUHostConvergenceTests: XCTestCase {
     private static func makeHyperStreamDescriptor(
         hidden: Int = 2560,
+        denseIntermediate: Int? = nil,
         numLayers: Int = 48,
         hcCount: Int? = 4,
         hcLowrank: Int? = 320,
+        indexerHeads: Int? = 4,
+        indexerKvHeads: Int? = 1,
+        indexerHeadDim: Int? = 128,
+        indexerBudget: Int? = 2048,
+        indexerCompressRatio: Int? = 4,
         numExperts: Int? = 512,
         expertsPerTok: Int? = 10,
         moeIntermediate: Int? = 640,
@@ -24,16 +30,17 @@ final class FNGPUHostConvergenceTests: XCTestCase {
     ) -> QWModelDescriptor {
         let types = (0..<numLayers).map { ($0 + 1) % 4 == 0 ? "full_attention" : "linear_attention" }
         return QWModelDescriptor(
-            family: .qwen38FlashNext, modelType: "qwen4_exp",
+            family: numExperts == nil ? .qwen4Dense : .qwen38FlashNext,
+            modelType: numExperts == nil ? "qwen4_text" : "qwen4_exp",
             capabilities: [.mtp],
             hidden: hidden, vocab: 248320,
-            denseIntermediate: nil, numLayers: numLayers,
+            denseIntermediate: denseIntermediate, numLayers: numLayers,
             layerTypes: types, fullAttentionInterval: 4, rmsEps: 1e-6,
             maxPositionEmbeddings: 262_144,
             qHeads: qHeads, kvHeads: 2, headDim: headDim,
             attnOutputGate: true, partialRotaryFactor: 0.25, ropeTheta: 1e7,
-            indexerHeads: 4, indexerKvHeads: 1, indexerHeadDim: 128,
-            indexerBudget: 2048, indexerCompressRatio: 4,
+            indexerHeads: indexerHeads, indexerKvHeads: indexerKvHeads, indexerHeadDim: indexerHeadDim,
+            indexerBudget: indexerBudget, indexerCompressRatio: indexerCompressRatio,
             numExperts: numExperts, expertsPerTok: expertsPerTok, moeIntermediate: moeIntermediate,
             sharedExpertIntermediate: sharedExpertIntermediate, expertGateType: nil,
             hcCount: hcCount, hcLowrank: hcLowrank,
@@ -144,5 +151,62 @@ final class FNGPUHostConvergenceTests: XCTestCase {
         XCTAssertThrowsError(try FNGPULayerStageGraph.validate(descriptor: noMoE, rotatesActivations: true, supportsNaxPrecast: true)) { err in
             guard case FNGPUError.unsupportedStageContract = err else { return XCTFail("unexpected error \(err)") }
         }
+
+        let unalignedDense = Self.makeHyperStreamDescriptor(
+            denseIntermediate: 100, numExperts: nil, expertsPerTok: nil, moeIntermediate: nil
+        )
+        XCTAssertThrowsError(try FNGPULayerStageGraph.validate(descriptor: unalignedDense, rotatesActivations: true, supportsNaxPrecast: true)) { err in
+            guard case FNGPUError.unsupportedStageContract = err else { return XCTFail("unexpected error \(err)") }
+        }
+    }
+
+    func testStageGraphValidatesDenseMLPAndNonQSAFullAttention() throws {
+        let denseQSA = Self.makeHyperStreamDescriptor(
+            hidden: 4096, denseIntermediate: 12288, numLayers: 4,
+            numExperts: nil, expertsPerTok: nil, moeIntermediate: nil, sharedExpertIntermediate: nil,
+            pleLayerIds: [4], pleEmbedDim: 4096
+        )
+        let denseGDN = try FNGPULayerStageGraph.stages(
+            descriptor: denseQSA, layerIndex: 0, rotatesActivations: true, supportsNaxPrecast: true
+        )
+        XCTAssertEqual(denseGDN.map(\.stage), ["attn_hc", "gdn", "mlp_hc", "dense_mlp"])
+        let denseAttnQSA = try FNGPULayerStageGraph.stages(
+            descriptor: denseQSA, layerIndex: 3, rotatesActivations: true, supportsNaxPrecast: true
+        )
+        XCTAssertEqual(denseAttnQSA.map(\.stage), ["ple", "attn_hc", "qsa_attention", "mlp_hc", "dense_mlp"])
+
+        let denseNoQSA = Self.makeHyperStreamDescriptor(
+            hidden: 4096, denseIntermediate: 12288, numLayers: 4,
+            indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+            indexerBudget: nil, indexerCompressRatio: nil,
+            numExperts: nil, expertsPerTok: nil, moeIntermediate: nil, sharedExpertIntermediate: nil,
+            pleLayerIds: [4], pleEmbedDim: 4096
+        )
+        let denseAttnFull = try FNGPULayerStageGraph.stages(
+            descriptor: denseNoQSA, layerIndex: 3, rotatesActivations: true, supportsNaxPrecast: true
+        )
+        XCTAssertEqual(denseAttnFull.map(\.stage), ["ple", "attn_hc", "full_attention", "mlp_hc", "dense_mlp"])
+
+        let smallDense = Self.makeHyperStreamDescriptor(
+            hidden: 1024, denseIntermediate: 2048, numLayers: 4,
+            indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+            indexerBudget: nil, indexerCompressRatio: nil,
+            numExperts: nil, expertsPerTok: nil, moeIntermediate: nil, sharedExpertIntermediate: nil,
+            pleLayerIds: nil, pleEmbedDim: nil
+        )
+        let smallPrefill = FNGPUScratch.MemoryBudget.prefillActivationBytes(descriptor: smallDense, maxRows: 512, capacity: 4096)
+        let largePrefill = FNGPUScratch.MemoryBudget.prefillActivationBytes(descriptor: denseNoQSA, maxRows: 512, capacity: 4096)
+        XCTAssertLessThan(smallPrefill, largePrefill)
+
+        let moeNoQSA = Self.makeHyperStreamDescriptor(
+            hidden: 2048, numLayers: 4,
+            indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+            indexerBudget: nil, indexerCompressRatio: nil,
+            pleLayerIds: [4], pleEmbedDim: 2048
+        )
+        let moeAttnFull = try FNGPULayerStageGraph.stages(
+            descriptor: moeNoQSA, layerIndex: 3, rotatesActivations: true, supportsNaxPrecast: true
+        )
+        XCTAssertEqual(moeAttnFull.map(\.stage), ["ple", "attn_hc", "full_attention", "mlp_hc", "moe"])
     }
 }

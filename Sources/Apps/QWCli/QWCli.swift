@@ -129,7 +129,8 @@ public enum QWCli {
                 } else if e.isIncumbentHQ4 {
                     row["kind"] = "q4g"
                 } else {
-                    row["kind"] = "aq\(e.hqBits)_g\(e.hqGroup)"
+                    let prefix = e.hq?.vq == "aq" ? "aq" : "hq"
+                    row["kind"] = "\(prefix)\(e.hqBits)_g\(e.hqGroup)"
                 }
                 row["rows"] = e.nRows ?? 0
                 row["cols"] = e.kCols ?? 0

@@ -144,4 +144,36 @@ final class FNPrefixCacheWiringTests: XCTestCase {
         XCTAssertTrue(mountSource.contains("if fileHasDFlash, let dflash = self.dflash"),
                       "non-DFlash engines must skip DFlash payload check so --mtp-drafts 0 can mount a DFlash .qwcache")
     }
+
+    func testRestoreDefersWatermarkUntilAfterGPUFinalizationAndLogsFailures() throws {
+        let restoreSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNPrefixCache.swift")
+        let finalizeRange = try XCTUnwrap(restoreSource.range(of: "let hit = try finalizeRestoredGPUState("))
+        let watermarkRange = try XCTUnwrap(restoreSource.range(of: "residentKVWatermark.recordRestored("))
+        XCTAssertLessThan(finalizeRange.lowerBound, watermarkRange.lowerBound,
+                          "residentKVWatermark must update only after LSA/MTP GPU finalization succeeds")
+        XCTAssertTrue(restoreSource.contains("emitRestoreFailure("))
+        XCTAssertTrue(restoreSource.contains("if QWHal.isCommandQueuePoisonError(error) { throw error }"))
+        XCTAssertTrue(restoreSource.contains("highWaterPos = max(highWaterPos, prevHighWater)"))
+        XCTAssertTrue(restoreSource.contains("warm.blob(name: name, touchOnHit: false)"))
+        XCTAssertTrue(restoreSource.contains("QWPrefixColdStore.touch(url)"))
+
+        let saveSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNPrefixCache+Save.swift")
+        XCTAssertTrue(saveSource.contains("if !inWarm, diskURL != nil { Self.syncColdWriteIfInFlight(filename) }"))
+        XCTAssertTrue(saveSource.contains("Self.beginInFlightColdWrite(filename)"))
+        XCTAssertTrue(saveSource.contains("onEvent(.ioFailure(operation: .write, message: message))"))
+
+        let recurrentSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNPrefixCache+Recurrent.swift")
+        XCTAssertTrue(recurrentSource.contains("warm.touch(name: candidate.name)"))
+        XCTAssertTrue(recurrentSource.contains("QWPrefixColdStore.touch(donorURL)"))
+        XCTAssertTrue(recurrentSource.contains("Self.syncColdWriteIfInFlight(name)"))
+
+        let genSource = try Self.read(Self.generationSource)
+        XCTAssertTrue(genSource.contains("Self.drainSSDWriteQueue()"))
+        XCTAssertTrue(genSource.contains("Self.syncColdWriteIfInFlight(name)"))
+        let runtimeSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/QWHyperStreamRuntime.swift")
+        XCTAssertTrue(runtimeSource.contains("Self.drainSSDWriteQueue()"))
+
+        let ink2Source = try Self.read("Sources/Runtime/QWEngine/Driver/Inkling2/QWInkling2Runtime+TrunkConformance.swift")
+        XCTAssertTrue(ink2Source.contains("sink(.ioFailure(operation: .restore, message: message))"))
+    }
 }

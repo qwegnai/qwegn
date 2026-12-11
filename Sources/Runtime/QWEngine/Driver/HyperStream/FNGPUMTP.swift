@@ -62,6 +62,9 @@ public final class FNGPUMTP: @unchecked Sendable {
         guard let C = d.hcCount, C > 1, let lowrank = d.hcLowrank, lowrank > 0 else {
             throw FNGPUError.notHQ4("mtp hyper_connections geometry missing")
         }
+        guard d.mtpConfig?.attentionIsLinear != true else {
+            throw FNGPUError.notHQ4("FNGPUMTP does not support linear_attention MTP layers")
+        }
         let H = d.hidden, W = C * H
         self.hidden = H; self.hc = C; self.width = W; self.eps = d.rmsEps
 
@@ -82,9 +85,9 @@ public final class FNGPUMTP: @unchecked Sendable {
         attnState2 = try FNGPUAttnDecodeState(sharingCachesOf: attnState1, arena: arena, mixer: attnM, rows: 8,
                                               sharedQSAScores: sharedQSAScores2)
         scratch1 = try FNGPUScratch(arena: arena, T: 1, hidden: H, hc: C, lowrank: lowrank,
-                                    moe: gw.moe, ple: nil, gdn: nil, attn: attnM, maxCapacity: capacity)
+                                    ffn: gw.ffn, ple: nil, gdn: nil, attn: attnM, maxCapacity: capacity)
         scratch2 = try FNGPUScratch(arena: arena, T: 8, hidden: H, hc: C, lowrank: lowrank,
-                                    moe: gw.moe, ple: nil, gdn: nil, attn: attnM, maxCapacity: capacity)
+                                    ffn: gw.ffn, ple: nil, gdn: nil, attn: attnM, maxCapacity: capacity)
 
         let mp = "mtp.hyper_connection_mixer."
         let mixerDown = try FNGPULoader.hq4Bank(arena, loader, mp + "input_mix_weight_down.weight", n: lowrank, k: W, staging: staging)
@@ -106,6 +109,7 @@ public final class FNGPUMTP: @unchecked Sendable {
     }
 
     public func resetState(usedPositions: Int? = nil) {
+        guard attnState1.hasIndexCache else { return }
         let cap = attnState1.capacity
         let n = min(cap, max(0, usedPositions ?? cap))
         guard n > 0 else { return }
@@ -117,6 +121,7 @@ public final class FNGPUMTP: @unchecked Sendable {
     }
 
     public func resetStateTail(from startPos: Int, usedPositions: Int) {
+        guard attnState1.hasIndexCache else { return }
         let cap = attnState1.capacity
         let s = min(cap, max(0, startPos))
         let e = min(cap, max(s, usedPositions))

@@ -512,3 +512,46 @@ func validatedRelativeDestinationGuard() throws {
         }
     }
 }
+
+@Test("inspect report distinguishes hq, aq, shvq, and q4g tensor kinds")
+func inspectReportDistinguishesHQAndAQKinds() throws {
+    let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("qwg_inspect_kinds_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let packURL = dir.appendingPathComponent("model.qwp")
+    let headerObj: [String: Any] = [
+        "provenance": [
+            "geometry_hash": QWQuant.geometryHash,
+            "source": "synth",
+            "sha256_source": "deadbeef",
+        ],
+        "tensors": [
+            "w_q4g": ["shape": [32, 64], "hq4_off": 12],
+            "w_hq4": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 32]],
+            "w_hq8": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 8, "group": 32]],
+            "w_aq4": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 32, "vq": "aq"]],
+            "w_shvq": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 32, "vq": "shvq1"]],
+        ],
+    ]
+    let hdrData = try JSONSerialization.data(withJSONObject: headerObj, options: [.sortedKeys])
+    var fileData = Data("QWP1".utf8)
+    var hdrLen = UInt64(hdrData.count).littleEndian
+    withUnsafeBytes(of: &hdrLen) { fileData.append(contentsOf: $0) }
+    fileData.append(hdrData)
+    try fileData.write(to: packURL)
+
+    let reportJSON = try QWCli.inspectReport(packURL: packURL)
+    let obj = try #require(JSONSerialization.jsonObject(with: Data(reportJSON.utf8)) as? [String: Any])
+    let table = try #require(obj["table"] as? [[String: Any]])
+    let kinds = Dictionary(uniqueKeysWithValues: table.compactMap { row -> (String, String)? in
+        guard let n = row["name"] as? String, let k = row["kind"] as? String else { return nil }
+        return (n, k)
+    })
+    #expect(kinds["w_q4g"] == "q4g")
+    #expect(kinds["w_hq4"] == "hq4_g32")
+    #expect(kinds["w_hq8"] == "hq8_g32")
+    #expect(kinds["w_aq4"] == "aq4_g32")
+    #expect(kinds["w_shvq"] == "shvq4_g32")
+}

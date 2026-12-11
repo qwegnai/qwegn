@@ -29,6 +29,10 @@ extension QWModelDescriptor {
             let mscale: Double?
             let mscale_all_dim: Double?
         }
+        final class RawMTPBlock: Decodable {
+            let num_hidden_layers: Int?
+            let layer_types: [String]?
+        }
         final class VisionConfig: Decodable {
             let depth: Int?
             var num_hidden_layers: Int? = nil
@@ -284,8 +288,11 @@ extension QWModelDescriptor {
             var enable_qwen4_qsa: Bool? = nil
             var seed: Int? = nil
             let mtp_num_hidden_layers: Int?
+            var num_mtp_layers: Int? = nil
             var num_nextn_predict_layers: Int? = nil
             var mtp_num_layers: Int? = nil
+            var mtp_layer_types: [String]? = nil
+            var mtp: RawMTPBlock? = nil
             var nextn_is_sparse: Bool? = nil
             var nextn_is_linear: Bool? = nil
             let mtp_use_dedicated_embeddings: Bool?
@@ -355,6 +362,9 @@ extension QWModelDescriptor {
         let num_labels: Int?
         let qwegn_companion_qwp: String?
         let qwegn_ple_source_dir: String?
+        let num_mtp_layers: Int?
+        let mtp_layer_types: [String]?
+        let mtp: RawMTPBlock?
     }
 
 }
