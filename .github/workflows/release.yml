@@ -21,7 +21,6 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -139,11 +138,20 @@ jobs:
           fi
 
       - name: Update Homebrew tap (qwegnai/homebrew-tap)
-        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          umask 077
           VERSION="${GITHUB_REF_NAME#v}"
           TAP_DIR="$RUNNER_TEMP/homebrew-tap"
-          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/qwegnai/homebrew-tap.git" "$TAP_DIR"
+          trap 'rm -rf "$TAP_DIR"' EXIT
+          AUTH_B64="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 "https://github.com/qwegnai/homebrew-tap.git" "$TAP_DIR"
           python3 Scripts/render_homebrew_cask.py \
             --version "$VERSION" \
             --checksums SHA256SUMS.txt \
@@ -154,8 +162,28 @@ jobs:
             git config user.email "release@qwegn.app"
             git add Casks/qwegn.rb
             git commit -m "chore: bump qwegn cask to v${VERSION}"
-            git push origin HEAD:main
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push origin HEAD:main
           fi
+
+      - name: Notify qwegnai/qwegn-site to sync release
+        env:
+          GH_TOKEN: ${{ secrets.QWEGN_SITE_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "QWEGN_SITE_TOKEN not configured; skipping qwegn-site sync."
+            exit 0
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          DMG_SHA256="$(awk -v f="Qwegn-${VERSION}-macos-arm64.dmg" '{sub(/^\*/, "", $2); if ($2 == f) print $1}' SHA256SUMS.txt)"
+          RELEASED_DATE="$(date -u +%Y-%m-%d)"
+          jq -n \
+            --arg tag "$GITHUB_REF_NAME" \
+            --arg version "$VERSION" \
+            --arg released_date "$RELEASED_DATE" \
+            --arg dmg_sha256 "$DMG_SHA256" \
+            '{event_type: "qwegn-release", client_payload: {tag: $tag, version: $version, released_date: $released_date, dmg_sha256: $dmg_sha256}}' \
+            | gh api --method POST repos/qwegnai/qwegn-site/dispatches --input -
 
       - name: Clean up temporary signing keychain
         if: always() && env.SIGN_KEYCHAIN != ''

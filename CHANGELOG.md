@@ -12,6 +12,12 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [Unreleased]
+
+### Changed
+
+- `.github/workflows/release.yml` and `QWCliTests`: Scope `HOMEBREW_TAP_TOKEN` and `QWEGN_SITE_TOKEN` strictly to their release steps with `umask 077` and ephemeral `extraheader` auth. Add the `qwegn-site` dispatch step, clean tap clones on exit, and verify secret isolation in `QWCliTests`.
+
 ## [0.52.0] - 2026-12-11
 
 This minor release ships fused `HQ4_G32` Hyper-Connection kernels, L1/L2-tiled `*_v4_am` argmax, low-GPR 8-bit GEMV paths, and `qwg inspect` `HQ` label fixes. It also adds Homebrew Cask automation, delta Hub pulls, Day-0 `Qwen4` dense MLP support, and the obsidian WebUI.

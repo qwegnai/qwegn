@@ -391,6 +391,13 @@ func releaseWorkflowHasWritePermissionsAndMetalToolchain() throws {
     #expect(!yml.contains("--product qwg --product qwg-menu"))
     #expect(yml.contains("Qwegn-${VERSION}-macos-arm64.pkg"))
     #expect(yml.contains("qwegn-${GITHUB_REF_NAME}-macos-arm64.tar.gz"))
+    let stepsRange = try #require(yml.range(of: "    steps:"))
+    let preSteps = String(yml[..<stepsRange.lowerBound])
+    #expect(!preSteps.contains("HOMEBREW_TAP_TOKEN"))
+    #expect(!preSteps.contains("QWEGN_SITE_TOKEN"))
+    #expect(!yml.contains("x-access-token:${HOMEBREW_TAP_TOKEN}@"))
+    #expect(yml.contains("http.https://github.com/.extraheader"))
+    #expect(yml.contains("trap 'rm -rf \"$TAP_DIR\"' EXIT"))
 }
 
 @Test("admissionPlanReport prices q4 (default), q8, and f16 on dense and MoE configs")
