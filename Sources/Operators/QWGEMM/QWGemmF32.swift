@@ -152,12 +152,14 @@ extension QWGemm {
                                       weight: QWWeightView, x: QWTensorValue, y: QWTensorValue,
                                       rows: Int, rowsPerTG: Int, epi: UInt32, scale: Float,
                                       v4: Bool = false) throws {
-        if rows > 4 && v4 {
+        let maxPairRows = (v4 && hal.caps.registerBudgetTier == .gpr96Pro
+            && !weight.isIncumbentContainer && !weight.isSHVQ) ? 2 : 4
+        if rows > maxPairRows && v4 {
             let xBytes = x.shape.dtype == .f16 ? 2 : 4
             let yBytes = y.shape.dtype == .f16 ? 2 : 4
             var r0 = 0
             while r0 < rows {
-                let r = min(4, rows - r0)
+                let r = min(maxPairRows, rows - r0)
                 let fuse = r >= 2
                 let packedEpi = fuse ? (Int(epi) | (r << 8)) : Int(epi)
                 enc.setComputePipelineState(try hal.pipeline(kernel, aqSingleRow: r == 1, aqRowBucket: v4RowBucket(for: r)))
@@ -224,6 +226,50 @@ extension QWGemm {
     /// Threadgroups the v4-GEMV argmax epilogue writes one key pair per: (N + 15) / 16 (16 rows/TG).
     public static func blockArgmaxSlots(_ N: Int) -> Int { (N + 15) / 16 }
 
+    private static func f32V4Argmax2KernelName(for weight: QWWeightView) throws -> String {
+        switch weight.containerKind {
+        case .incumbentHQ4G32:
+            return "qwg_gemv_q4g_f32_v4_am2"
+        case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
+            guard let aqName = QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group,
+                                                               isSHVQ: weight.containerKind.isSHVQ) else {
+                throw QWGemmError.badWeights("no affine-quantised f32 v4_am2 kernel for \(bits)-bit group \(group)")
+            }
+            return aqName
+        case .bf16, .f16:
+            throw QWGemmError.badWeights("no f32 v4_am2 kernel for \(weight.formatName)")
+        }
+    }
+
+    private static func f32V4ArgmaxKernelName(for weight: QWWeightView) throws -> String {
+        switch weight.containerKind {
+        case .incumbentHQ4G32:
+            return "qwg_gemv_q4g_f32_v4_am"
+        case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
+            guard let aqName = QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group,
+                                                              isSHVQ: weight.containerKind.isSHVQ) else {
+                throw QWGemmError.badWeights("no affine-quantised f32 v4_am kernel for \(bits)-bit group \(group)")
+            }
+            return aqName
+        case .bf16, .f16:
+            throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
+        }
+    }
+
+    private static func encodeHQ4F32V4Argmax2(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
+                                              x: QWTensorValue, y: QWTensorValue,
+                                              keysHi: QWTensorValue, keysLo: QWTensorValue,
+                                              slots: Int, writeLogits: Bool) throws {
+        let name = try f32V4Argmax2KernelName(for: weight)
+        enc.setComputePipelineState(try hal.pipeline(name))
+        enc.bindTensors(weight.blocks, x, keysHi, keysLo, startIndex: 0)
+        let nPacked = writeLogits ? weight.n : (weight.n | 0x8000_0000)
+        enc.setUInt32s(nPacked, weight.k, startIndex: 4)
+        y.bind(enc, index: 6)
+        enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
     /// HQ4 rot-domain GEMV with the greedy argmax folded into the epilogue: one sortable
     /// (logit, row) key pair per threadgroup (ties → lowest row; = qwg_head_argmax encoding).
     /// Follow with encodeArgmaxFin. epi: 0 none, 1 silu(y/scale), 2 sigmoid.
@@ -236,41 +282,11 @@ extension QWGemm {
         precondition(keysHi.shape.elementCount >= rows * slots && keysLo.shape.elementCount >= rows * slots,
                      "v4 argmax key buffers need \(rows * slots) slots")
         if rows == 2 && epi == 0 {
-            let name: String
-            switch weight.containerKind {
-            case .incumbentHQ4G32:
-                name = "qwg_gemv_q4g_f32_v4_am2"
-            case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
-                guard let aqName = QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group,
-                                                                   isSHVQ: weight.containerKind.isSHVQ) else {
-                    throw QWGemmError.badWeights("no affine-quantised f32 v4_am2 kernel for \(bits)-bit group \(group)")
-                }
-                name = aqName
-            case .bf16, .f16:
-                throw QWGemmError.badWeights("no f32 v4_am2 kernel for \(weight.formatName)")
-            }
-            enc.setComputePipelineState(try hal.pipeline(name))
-            enc.bindTensors(weight.blocks, x, keysHi, keysLo, startIndex: 0)
-            let nPacked = writeLogits ? weight.n : (weight.n | 0x8000_0000)
-            enc.setUInt32s(nPacked, weight.k, startIndex: 4)
-            y.bind(enc, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            try encodeHQ4F32V4Argmax2(enc, hal: hal, weight: weight, x: x, y: y,
+                                      keysHi: keysHi, keysLo: keysLo, slots: slots, writeLogits: writeLogits)
             return
         }
-        let name: String
-        switch weight.containerKind {
-        case .incumbentHQ4G32:
-            name = "qwg_gemv_q4g_f32_v4_am"
-        case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
-            guard let aqName = QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group,
-                                                              isSHVQ: weight.containerKind.isSHVQ) else {
-                throw QWGemmError.badWeights("no affine-quantised f32 v4_am kernel for \(bits)-bit group \(group)")
-            }
-            name = aqName
-        case .bf16, .f16:
-            throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
-        }
+        let name = try f32V4ArgmaxKernelName(for: weight)
         let logitSkipBit = writeLogits ? 0 : 0x10000
         if rows >= 5 && rows <= 8 && !weight.isSHVQ && hal.caps.registerBudgetTier != .gpr96Pro {
             let packedEpi = Int(epi) | (rows << 8) | logitSkipBit
@@ -288,19 +304,28 @@ extension QWGemm {
             var r0 = 0
             while r0 < rows {
                 let r = min(4, rows - r0)
-                let fuse = r > 1
-                let packedEpi = (fuse ? (Int(epi) | (r << 8)) : Int(epi)) | logitSkipBit
-                let chunkBucket: UInt8 = (r >= 2 && r <= 4) ? 4 : 0
-                enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: r == 1, aqRowBucket: chunkBucket))
-                weight.blocks.bind(enc, index: 0)
-                x.slice(byteOffset: r0 * weight.k * 4, count: r * weight.k, dtype: .f32).bind(enc, index: 1)
-                (writeLogits ? y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32) : y).bind(enc, index: 2)
-                keysHi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysHi.shape.dtype).bind(enc, index: 7)
-                keysLo.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysLo.shape.dtype).bind(enc, index: 8)
-                enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
-                enc.setPod(scale, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: slots, height: fuse ? 1 : r, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                let xSlice = x.slice(byteOffset: r0 * weight.k * 4, count: r * weight.k, dtype: .f32)
+                let ySlice = writeLogits ? y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32) : y
+                let hiSlice = keysHi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysHi.shape.dtype)
+                let loSlice = keysLo.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysLo.shape.dtype)
+                if r == 2 && epi == 0 && !weight.isSHVQ {
+                    try encodeHQ4F32V4Argmax2(enc, hal: hal, weight: weight, x: xSlice, y: ySlice,
+                                              keysHi: hiSlice, keysLo: loSlice, slots: slots, writeLogits: writeLogits)
+                } else {
+                    let fuse = r > 1
+                    let packedEpi = (fuse ? (Int(epi) | (r << 8)) : Int(epi)) | logitSkipBit
+                    let chunkBucket: UInt8 = (r >= 2 && r <= 4) ? 4 : 0
+                    enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: r == 1, aqRowBucket: chunkBucket))
+                    weight.blocks.bind(enc, index: 0)
+                    xSlice.bind(enc, index: 1)
+                    ySlice.bind(enc, index: 2)
+                    hiSlice.bind(enc, index: 7)
+                    loSlice.bind(enc, index: 8)
+                    enc.setUInt32s(weight.n, weight.k, packedEpi, startIndex: 3)
+                    enc.setPod(scale, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: slots, height: fuse ? 1 : r, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
                 r0 += r
             }
             return

@@ -30,21 +30,32 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         let l = context.layer
         let w = context.weights.gdn!
         let H = geometry.hidden
+        var qkvForConv = sc.qkv16
         if geometry.gdnVectorDecay, let fgbProj = w.fgbProj, let fgb16 = sc.fgb16 {
-            if context.weights.mhc == nil { mark("kda.in_proj") }
-            try driver.gemvH16T4(enc, n: geometry.gdnQKVChannels, k: H, x: sc.ln1, gs: sc.gs,
-                                 wQ4: w.inProj, y16: sc.qkv16)
-            mark("kda.fgb_proj")
-            try driver.gemvH16T4(enc, n: fgbProj.n, k: H, x: sc.ln1, gs: sc.gs,
-                                 wQ4: fgbProj, y16: fgb16)
+            let fgbInput: QWTensorValue
+            if let qkvFgbProj = w.qkvFgbProj, let qkvFgb16 = sc.qkvFgb16 {
+                if context.weights.mhc == nil { mark("kda.in_proj") }
+                try driver.gemvH16T4(enc, n: qkvFgbProj.n, k: H, x: sc.ln1, gs: sc.gs,
+                                     wQ4: qkvFgbProj, y16: qkvFgb16)
+                qkvForConv = qkvFgb16.slice(byteOffset: 0, count: geometry.gdnQKVChannels, dtype: .f16)
+                fgbInput = qkvFgb16.slice(byteOffset: geometry.gdnQKVChannels * 2, count: fgbProj.n, dtype: .f16)
+            } else {
+                if context.weights.mhc == nil { mark("kda.in_proj") }
+                try driver.gemvH16T4(enc, n: geometry.gdnQKVChannels, k: H, x: sc.ln1, gs: sc.gs,
+                                     wQ4: w.inProj, y16: sc.qkv16)
+                mark("kda.fgb_proj")
+                try driver.gemvH16T4(enc, n: fgbProj.n, k: H, x: sc.ln1, gs: sc.gs,
+                                     wQ4: fgbProj, y16: fgb16)
+                fgbInput = fgb16
+            }
             mark("kda.gates")
             if let fB = w.fB, let gB = w.gB {
                 try driver.gdnDecode.encodeKDAGates(
-                    enc, fgb: fgb16, fB: fB, gB: gB, aLog: w.aLog, dtBias: w.dtBias,
+                    enc, fgb: fgbInput, fB: fB, gB: gB, aLog: w.aLog, dtBias: w.dtBias,
                     betas: sc.betas, glog: sc.glog, zOut: sc.z16, rows: 1)
             } else {
                 try driver.gdnDecode.encodeKDAGatesDirect(
-                    enc, fgb: fgb16, ln1: sc.ln1, bProjF16: w.bProjF16,
+                    enc, fgb: fgbInput, ln1: sc.ln1, bProjF16: w.bProjF16,
                     aLog: w.aLog, dtBias: w.dtBias,
                     betas: sc.betas, glog: sc.glog, zOut: sc.z16, rows: 1)
             }
@@ -57,7 +68,7 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         mark("gdn.conv")
         // C11 conv + headnorm fused for T=1:
         let gi = driver.gdnIndexMap[l]
-        try driver.gdnConv.encodeT1WithHeadnorm(enc, x: sc.qkv16, w: w.conv, bias: nil,
+        try driver.gdnConv.encodeT1WithHeadnorm(enc, x: qkvForConv, w: w.conv, bias: nil,
                                                  stIn: context.session.ring[gi], y: sc.convY,
                                                  stOut: context.session.ring[gi])
         mark("gdn.recurrent")

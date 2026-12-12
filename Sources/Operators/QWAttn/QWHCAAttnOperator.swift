@@ -83,10 +83,15 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     internal let psoVhaInvRopeNAX: (any MTLComputePipelineState)?
     public var hcaVhaNAXEnabled = ProcessInfo.processInfo.environment["QW_HCA_VHA_NAX"] != "0"
     public var hcaWoANAXEnabled = ProcessInfo.processInfo.environment["QW_HCA_WOA_NAX"] != "0"
-    internal static let woANaxMinRows = 8
+    internal static let woANaxMinRows = 5
     internal let psoGroupedWoAGemv: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvHQ4: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvAQ8: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvAQ4: any MTLComputePipelineState
     internal let psoGroupedWoAGemvSub2: any MTLComputePipelineState
     internal let psoGroupedWoAGemvMR: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvMRHQ4: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvMRAQ8: any MTLComputePipelineState
     internal let psoGroupedWoAGemvMRSub2: any MTLComputePipelineState
     internal let psoGroupedWoAMMA: any MTLComputePipelineState
     internal let psoGroupedWoAMMASub2: any MTLComputePipelineState
@@ -319,8 +324,13 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         self.psoVhaInvRope = try hal.pipeline("qwg_hca_vha_invrope")
         self.psoVhaInvRopeNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_vha_invrope_nax") : nil
         self.psoGroupedWoAGemv = try hal.pipeline("qwg_hca_grouped_wo_a_gemv")
+        self.psoGroupedWoAGemvHQ4 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_hq4")
+        self.psoGroupedWoAGemvAQ8 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_aq8")
+        self.psoGroupedWoAGemvAQ4 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_aq4")
         self.psoGroupedWoAGemvSub2 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_sub2")
         self.psoGroupedWoAGemvMR = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr")
+        self.psoGroupedWoAGemvMRHQ4 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_hq4")
+        self.psoGroupedWoAGemvMRAQ8 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_aq8")
         self.psoGroupedWoAGemvMRSub2 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_sub2")
         self.psoGroupedWoAMMA = try hal.pipeline("qwg_hca_grouped_wo_a_mma")
         self.psoGroupedWoAMMASub2 = try hal.pipeline("qwg_hca_grouped_wo_a_mma_sub2")

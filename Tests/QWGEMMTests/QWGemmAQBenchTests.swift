@@ -361,4 +361,167 @@ final class QWGemmAQBenchTests: XCTestCase {
             """)
         }
     }
+
+    private func medianMs(_ xs: [Double]) -> Double {
+        let s = xs.sorted()
+        return s[s.count / 2]
+    }
+
+    private func benchTimed(_ hal: QWHal, _ flush: any MTLBuffer, rounds: Int,
+                            _ encode: (any MTLComputeCommandEncoder) throws -> Void) throws -> Double {
+        var times: [Double] = []
+        for idx in 0..<(rounds + 1) {
+            guard let cbF = hal.queue.makeCommandBuffer(), let blit = cbF.makeBlitCommandEncoder() else {
+                throw XCTSkip("no blit")
+            }
+            blit.__fill(flush, range: NSRange(location: 0, length: Self.flushBytes), value: 0xA5)
+            blit.endEncoding(); cbF.commit(); cbF.waitUntilCompleted()
+            guard let cb = hal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+                throw XCTSkip("no enc")
+            }
+            try encode(enc)
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            if idx > 0 { times.append(Double(cb.gpuEndTime - cb.gpuStartTime) * 1000.0) }
+        }
+        return medianMs(times)
+    }
+
+    func testApple9H16AndColdLMHeadBench() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"
+                && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true",
+            "Cold-cache Apple9 H16/LM-head microbench requires QW_PERF_GATE=1"
+        )
+        let hal = try QWHal(geometry: .qwen38_27b)
+        guard let flush = hal.device.makeBuffer(length: Self.flushBytes, options: .storageModeShared) else {
+            throw XCTSkip("no flush buffer")
+        }
+        let rounds = 5
+        let n = 4096, k = 4096, inter = 4096, maxM = 6
+        let formats: [(Int, Int)] = [(4, 64), (8, 32)]
+        let maxRowBytes = QWGemmAQ.rowBytes(bits: 8, group: 32, k: k)!
+        let arena = try QWArena(hal: hal, weights: (2 * inter * maxRowBytes) + (32 << 20),
+                                activations: (32 << 20), kv: 0, gdnStates: 0)
+        let wBuf = try arena.weightsRegion().allocate(QWTensorShape([(2 * inter * maxRowBytes) / 2], .f16))
+        let act = arena.activationsRegion()
+        let x16 = try act.allocate(QWTensorShape([maxM * k], .f16))
+        let y16 = try act.allocate(QWTensorShape([maxM * 2 * inter], .f16))
+        let y32 = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let hi = try act.allocate(QWTensorShape([maxM * ((n + 31) / 32)], .i32))
+        let lo = try act.allocate(QWTensorShape([maxM * ((n + 31) / 32)], .i32))
+        let aLog = try act.allocate(QWTensorShape([64], .f32))
+        let dtBias = try act.allocate(QWTensorShape([64], .f32))
+        let ctrl = try act.allocate(QWTensorShape([maxM * 128], .f32))
+
+        for (bits, group) in formats {
+            let tag = "AQ\(bits)_G\(group)"
+            let data = bankBytes(bits: bits, group: group, rows: 2 * inter, k: k)
+            arena.copyIn(wBuf, from: data)
+            let mlpPSO = try hal.pipeline(try XCTUnwrap(QWGemmAQ.siluPairKernelName(bits: bits, group: group)))
+            let gdnPSO = try hal.pipeline(try XCTUnwrap(QWGemmAQ.gdnInProjDecodeKernelName(bits: bits, group: group)))
+            let headPSO = try hal.pipeline(try XCTUnwrap(QWGemmAQ.headArgmaxKernelName(bits: bits, group: group)))
+            for m in [1, 2, 4, 6] {
+                let tDx = try benchTimed(hal, flush, rounds: rounds) { enc in
+                    try QWGemmAQ.encodeDecodeT4(enc, hal: hal, blocks: wBuf, x: x16, y16: y16,
+                                                n: n, k: k, bits: bits, group: group, rows: m)
+                }
+                let tMlp = try benchTimed(hal, flush, rounds: rounds) { enc in
+                    enc.setComputePipelineState(mlpPSO)
+                    wBuf.bind(enc, index: 0); x16.bind(enc, index: 1); y16.bind(enc, index: 8)
+                    var nU = UInt32(2 * inter) | 0x4000_0000 | (m >= 2 ? (UInt32(m) << 24) : 0)
+                    var kU = UInt32(k)
+                    enc.setBytes(&nU, length: 4, index: 4); enc.setBytes(&kU, length: 4, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: inter / 32, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                }
+                let tGdn = try benchTimed(hal, flush, rounds: rounds) { enc in
+                    enc.setComputePipelineState(gdnPSO)
+                    wBuf.bind(enc, index: 0); x16.bind(enc, index: 1); y32.bind(enc, index: 3); y16.bind(enc, index: 8)
+                    aLog.bind(enc, index: 9); dtBias.bind(enc, index: 10); ctrl.bind(enc, index: 11); ctrl.bind(enc, index: 12)
+                    var nU = UInt32(n) | 0x4000_0000 | (m >= 2 ? (UInt32(m) << 24) : 0)
+                    var kU = UInt32(k)
+                    enc.setBytes(&nU, length: 4, index: 4); enc.setBytes(&kU, length: 4, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: n / 16, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+                var headStr = "-"
+                if m <= 4 {
+                    let tHead = try benchTimed(hal, flush, rounds: rounds) { enc in
+                        enc.setComputePipelineState(headPSO)
+                        wBuf.bind(enc, index: 0); x16.bind(enc, index: 1); y32.bind(enc, index: 3)
+                        var nU = UInt32(n) | 0xC000_0000 | (m >= 2 ? (UInt32(m) << 24) : 0)
+                        var kU = UInt32(k)
+                        enc.setBytes(&nU, length: 4, index: 4); enc.setBytes(&kU, length: 4, index: 5)
+                        hi.bind(enc, index: 6); lo.bind(enc, index: 7)
+                        enc.dispatchThreadgroups(MTLSize(width: (n + 31) / 32, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    headStr = String(format: "%.4f", tHead)
+                }
+                print("H16_BENCH \(tag) M=\(m) dx=\(String(format: "%.4f", tDx)) mlp=\(String(format: "%.4f", tMlp)) gdn=\(String(format: "%.4f", tGdn)) head=\(headStr) ms")
+            }
+        }
+    }
+
+    func testColdDRAMLMHeadM4VsPairAM2() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"
+                && ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true",
+            "Cold-DRAM LM-head roofline microbench requires QW_PERF_GATE=1"
+        )
+        let hal = try QWHal(geometry: .qwen38_27b)
+        guard let flush = hal.device.makeBuffer(length: Self.flushBytes, options: .storageModeShared) else {
+            throw XCTSkip("no flush buffer")
+        }
+        let n = 248_320, k = 2048, slots = QWGemm.blockArgmaxSlots(n), rounds = 5
+        for (bits, group) in [(4, 64), (8, 32)] {
+            let rowBytes = QWGemmAQ.rowBytes(bits: bits, group: group, k: k)!
+            let wBytes = n * rowBytes
+            let arena = try QWArena(hal: hal, weights: wBytes + (16 << 20),
+                                    activations: (16 << 20), kv: 0, gdnStates: 0)
+            let wBuf = try arena.weightsRegion().allocate(QWTensorShape([wBytes / 2], .f16))
+            let view = QWWeightView(blocks: wBuf, n: n, k: k, bits: bits, groupSize: group, isRotated: true)!
+            let act = arena.activationsRegion()
+            let x32 = try act.allocate(QWTensorShape([6 * k], .f32))
+            let yDummy = try act.allocate(QWTensorShape([n], .f32))
+            let hi = try act.allocate(QWTensorShape([6 * slots], .i32))
+            let lo = try act.allocate(QWTensorShape([6 * slots], .i32))
+            let am2Name = try XCTUnwrap(QWGemmAQ.f32V4Argmax2KernelName(bits: bits, group: group))
+            let am1Name = try XCTUnwrap(QWGemmAQ.f32V4ArgmaxKernelName(bits: bits, group: group))
+
+            for rows in [3, 4, 6] {
+                let t1Pass = try benchTimed(hal, flush, rounds: rounds) { enc in
+                    try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: view, x: x32, y: yDummy,
+                                                    keysHi: hi, keysLo: lo, rows: rows, writeLogits: false)
+                }
+                let tPair = try benchTimed(hal, flush, rounds: rounds) { enc in
+                    var r0 = 0
+                    while r0 < rows {
+                        let r = min(2, rows - r0)
+                        let xs = x32.slice(byteOffset: r0 * k * 4, count: r * k, dtype: .f32)
+                        let hs = hi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: .i32)
+                        let ls = lo.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: .i32)
+                        if r == 2 {
+                            enc.setComputePipelineState(try hal.pipeline(am2Name))
+                            enc.bindTensors(view.blocks, xs, hs, ls, startIndex: 0)
+                            enc.setUInt32s(n | 0x8000_0000, k, startIndex: 4)
+                            yDummy.bind(enc, index: 6)
+                        } else {
+                            enc.setComputePipelineState(try hal.pipeline(am1Name, aqSingleRow: true, aqRowBucket: 0))
+                            enc.bindTensors(view.blocks, xs, yDummy, startIndex: 0)
+                            hs.bind(enc, index: 7); ls.bind(enc, index: 8)
+                            enc.setUInt32s(n, k, 0x10000, startIndex: 3)
+                            enc.setPod(Float(1.0), index: 6)
+                        }
+                        enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                        r0 += r
+                    }
+                }
+                let mb = Double(wBytes) / 1e6
+                print("LMHEAD_ROOFLINE AQ\(bits)_G\(group) (\(String(format: "%.0f", mb))MB) rows=\(rows) tier=\(hal.caps.registerBudgetTier) cur=\(String(format: "%.3f", t1Pass))ms (\(String(format: "%.0f", mb / t1Pass))GB/s) pair_am2=\(String(format: "%.3f", tPair))ms ratio=\(String(format: "%.2f", t1Pass / tPair))x")
+            }
+        }
+    }
 }

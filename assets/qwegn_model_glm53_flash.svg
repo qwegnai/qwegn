@@ -38,11 +38,11 @@
   </g>
 
   <g transform="translate(28, 24)">
-    <rect x="0.0" y="0.0" width="266" height="28" rx="14.0" fill="#361620" stroke="#e11d48" stroke-width="1.2"/>
+    <rect x="0.0" y="0.0" width="272" height="28" rx="14.0" fill="#361620" stroke="#e11d48" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#fb7185"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#fda4af" letter-spacing="0.25">QWEGN v0.28.0 · MODEL PROFILE</text>
-    <rect x="276.0" y="0.0" width="420" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-    <text x="486.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">321B TOTAL (18B ACT) · 100.6 GiB UMA RESIDENT</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#fda4af" letter-spacing="0.25">QWEGN v0.52.0+ · MODEL PROFILE</text>
+    <rect x="282.0" y="0.0" width="414" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <text x="489.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">321B TOTAL (18B ACT) · 100.6 GiB UMA RESIDENT</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="27">GLM-5.3-Flash (SHVQ4_G32 + SHVQ2/3_G64)</text>
     <text x="0" y="92" fill="#cbd5e1" class="subtitle" font-size="14.5">45-Layer Hybrid MoE (3 Dense + 42 MoE × 288 Experts · 34 KDA + 11 NoPE MLA)</text>
     <text x="0" y="114" fill="#cbd5e1" class="subtitle" font-size="14.5">4-Stream Sinkhorn-20 mHC · NextN MTP · 2.69 bpp Spherical SHVQ · 100% UMA · 0 Swap</text>
@@ -60,40 +60,40 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#3a2346" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="164" height="26" rx="13.0" fill="#0c2a3a" stroke="#0ea5e9" stroke-width="1.2"/>
     <text x="100.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.2">PREFILL &amp; PREFIX</text>
-    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="42">1,014</text>
-    <text x="155.0" y="88" fill="#38bdf8" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">1,014 @4K · 1,006 @5.2K · 869 Srv</text>
+    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="44">840</text>
+    <text x="116.0" y="88" fill="#38bdf8" class="title mono" font-size="17">tok/s</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">840 @4.6K · 825 @18K · 803 Srv</text>
     <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">Apple10 NAX q4/SHVQ Sparse MLA</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">10–18 ms warm prefix cache (193×)</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">9 ms warm prefix cache (1,349×)</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">931 @16K · 817 @32K · 780 @65.6K</text>
-    <text x="18" y="238" fill="#38bdf8" class="mono" font-size="13">743 tok/s @242.5K (4096 chunk)</text>
+    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">799 @16K · 740 @63K · 796 @66K</text>
+    <text x="18" y="238" fill="#38bdf8" class="mono" font-size="13">661 tok/s @259K (4096 chunk)</text>
   </g>
   <g transform="translate(336, 160)">
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#3a2346" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="184" height="26" rx="13.0" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
     <text x="110.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">100% UMA RESIDENT</text>
-    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">46.0</text>
+    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">41.7</text>
     <text x="137.2" y="88" fill="#c084fc" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Serial · 46.4 Peak · 43.3 @21m</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Serial · 43.5 @1M · 52.0 @21m</text>
     <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">288/288 experts resident per layer</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">0 SSD misses/tok · 97.8 GiB RSS</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">0 SSD misses · 103.0 GiB @ 1M</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">SHVQ4 32K LUT + ShvqTgLut&lt;2|3&gt;</text>
-    <text x="18" y="238" fill="#c084fc" class="mono" font-size="13">Auto scratch evict · 10.9s boot</text>
+    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">Merged KDA qkv+fgb + SHVQ LUT</text>
+    <text x="18" y="238" fill="#c084fc" class="mono" font-size="13">Auto scratch evict · 99.4G base</text>
   </g>
   <g transform="translate(644, 160)">
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#3a2346" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="195" height="26" rx="13.0" fill="#33230c" stroke="#f59e0b" stroke-width="1.2"/>
     <text x="115.5" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#fde68a" letter-spacing="0.2">NEXTN SPECULATIVE</text>
-    <text x="18" y="90" fill="url(#amberGrad)" class="title mono" font-size="44">54.7</text>
+    <text x="18" y="90" fill="url(#amberGrad)" class="title mono" font-size="44">55.6</text>
     <text x="137.2" y="88" fill="#fbbf24" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Spec · 51.4 CLI · 50.8 Serve</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Pred · 50.1 CLI 18K · 49.2 Srv</text>
     <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">Exact Layer-45 NextN (1.98/step)</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">99.74% fidelity · 3/3 exact greedy</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">64.1 B=4 · 78.0 B=8 · +5.7% drift</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">80/100 Code (92% HE) · 292/292 API</text>
-    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">100% Cap &amp; Fid · 72/88 (81.8%) Ag</text>
+    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">78/100 Code (88% HE) · 291/291</text>
+    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">97.3% Cap · 70/88 Ag · 8/10 Core</text>
   </g>
   <g transform="translate(28, 446)">
     <rect width="904" height="214" rx="16" fill="url(#cardGrad)" stroke="#3a2346" stroke-width="1.4"/>
@@ -103,8 +103,8 @@
     <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14.5">• NoPE MLA     : SHVQ/AQ MMA absorb + q8/q4 Apple10 NAX sparse attn</text>
     <text x="22" y="122" fill="#38bdf8" class="mono" font-size="14.5">• NAX Split-K  : 1.72 ms/tok decode MLA · 0.92 ms/tok Key-Pool(4) indexer</text>
     <text x="22" y="146" fill="#38bdf8" class="mono" font-size="14.5">• 4-Stream mHC : 64-TG split Gram-matrix Sinkhorn-20 router (1.38 ms/tok)</text>
-    <text x="22" y="170" fill="#38bdf8" class="mono" font-size="14.5">• KDA Linear   : 64H×128D vector-decay exp(g) + MMA gate expansion</text>
-    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• Long Context : 743 / 45.0 tok/s @242.5K (e-means, 3/3 needle) · 1M UMA</text>
+    <text x="22" y="170" fill="#38bdf8" class="mono" font-size="14.5">• KDA Linear   : Merged qkv+fgb T=1 GEMV · 64H×128D exp(g) + half4 gates</text>
+    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• Long Context : 661 / 36.8 tok/s @259K (3/3 needle) · 103.0 GiB RAM @ 1M</text>
   </g>
   <g transform="translate(28, 676)">
     <rect width="904" height="214" rx="16" fill="url(#cardGrad)" stroke="#3a2346" stroke-width="1.4"/>
@@ -114,8 +114,8 @@
     <text x="22" y="98" fill="#34d399" class="mono" font-size="14.5">• Expert Gate/Up: 207.77B @ SHVQ2_G64 (2.25 bpw, 64.66% params, SRAM LUT)</text>
     <text x="22" y="122" fill="#34d399" class="mono" font-size="14.5">• Expert Down   : 103.88B @ SHVQ3_G64 (3.25 bpw, 32.33% params, SRAM LUT)</text>
     <text x="22" y="146" fill="#c084fc" class="mono" font-size="14.5">• Dense &amp; MLA   : 8.30B @ SHVQ4_G32 (4.50 bpw, 32K direct LUT) + 1.37B BF16</text>
-    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• Full llmprobe : 292/292 API · 100% Cap · 72/88 (81.8%) Ag · 100% Fid</text>
-    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Code &amp; Cache  : 80/100 Code (46/50 HE, 34/50 MBPP) · 18 ms cache (99.8×)</text>
+    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• Full llmprobe : 291/291 API · 97.3% Cap · 70/88 (79.5%) Ag · 99.23% Fid</text>
+    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Code &amp; Cache  : 78/100 Code · 8/10 Core (2/2 AIME25) · 9 ms cache (1,349×)</text>
   </g>
 
   <g transform="translate(28, 906)">
@@ -124,6 +124,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.28.0 · q4 KV · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="11" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.0+ · q4 KV · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

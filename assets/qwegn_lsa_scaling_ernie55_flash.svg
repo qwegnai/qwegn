@@ -42,13 +42,13 @@
 
   <g transform="translate(28, 142)">
     <rect width="224" height="72" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.52" stroke-width="1.2"/>
-    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#7dd3fc">989 tok/s</text>
-    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">Prefill @4K (992 pk · 909 @16K)</text>
+    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#7dd3fc">1,421 tok/s</text>
+    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">Prefill @4.4K (1,203 srv)</text>
   </g>
   <g transform="translate(268, 142)">
     <rect width="224" height="72" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.52" stroke-width="1.2"/>
-    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#6ee7b7">42.6 tok/s</text>
-    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">Built-in ECHO d=1 (+28%)</text>
+    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#6ee7b7">53.6 tok/s</text>
+    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">Serve ECHO (52.6 CLI · 54.5 pred)</text>
   </g>
   <g transform="translate(508, 142)">
     <rect width="224" height="72" rx="12" fill="#0f172a" stroke="#818cf8" stroke-opacity="0.52" stroke-width="1.2"/>
@@ -57,59 +57,54 @@
   </g>
   <g transform="translate(748, 142)">
     <rect width="224" height="72" rx="12" fill="#0f172a" stroke="#a855f7" stroke-opacity="0.52" stroke-width="1.2"/>
-    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#e9d5ff">91.3 GiB · 3/3</text>
-    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">1M q4 RSS &amp; needle recall</text>
+    <text x="16" y="34" class="sans" font-size="22" font-weight="800" fill="#e9d5ff">85.1 GiB · 3/3</text>
+    <text x="16" y="56" class="sans" font-size="13" font-weight="600" fill="#cbd5e1">1M q4 RAM (82G plan) · 3/3</text>
   </g>
 
   <g transform="translate(28, 230)">
     <rect width="460" height="384" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="20" y="32" class="sans" font-size="15" font-weight="800" fill="#f8fafc" letter-spacing="0.2">PREFILL PROFILE (578 – 300K TOKENS)</text>
+    <text x="20" y="32" class="sans" font-size="15" font-weight="800" fill="#f8fafc" letter-spacing="0.2">CLI PREFILL PROFILE (4.4K – 296K, d=0)</text>
     <rect x="372" y="15" width="68" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
     <text x="406" y="30" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">tok/s</text>
     <line x1="68.0" y1="322.0" x2="424.0" y2="322.0" stroke="#475569" stroke-width="1.4"/>
     <line x1="68.0" y1="82.0" x2="68.0" y2="322.0" stroke="#475569" stroke-width="1.4"/>
     <text x="58.0" y="326.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">0</text>
     <line x1="68.0" y1="262.0" x2="424.0" y2="262.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="58.0" y="266.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">300</text>
+    <text x="58.0" y="266.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">400</text>
     <line x1="68.0" y1="202.0" x2="424.0" y2="202.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="58.0" y="206.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">600</text>
+    <text x="58.0" y="206.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">800</text>
     <line x1="68.0" y1="142.0" x2="424.0" y2="142.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="58.0" y="146.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">900</text>
+    <text x="58.0" y="146.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">1.2k</text>
     <line x1="68.0" y1="82.0" x2="424.0" y2="82.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="58.0" y="86.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">1.2k</text>
+    <text x="58.0" y="86.5" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">1.6k</text>
     <line x1="68.0" y1="322.0" x2="68.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="68.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">578</text>
-    <line x1="139.2" y1="322.0" x2="139.2" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="139.2" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">4K</text>
-    <line x1="210.4" y1="322.0" x2="210.4" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="210.4" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">16K</text>
-    <line x1="281.6" y1="322.0" x2="281.6" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="281.6" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">18.8K</text>
-    <line x1="352.8" y1="322.0" x2="352.8" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="352.8" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">149.5K</text>
-    <line x1="424.0" y1="322.0" x2="424.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="424.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#6ee7b7">300K</text>
+    <text x="68.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">4.4K</text>
+    <line x1="157.0" y1="322.0" x2="157.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="157.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">17.2K</text>
+    <line x1="246.0" y1="322.0" x2="246.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="246.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">18.7K</text>
+    <line x1="335.0" y1="322.0" x2="335.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="335.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">147.6K</text>
+    <line x1="424.0" y1="322.0" x2="424.0" y2="327.0" stroke="#10b981" stroke-width="1.2"/>
+    <text x="424.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#6ee7b7">296K</text>
     <text x="246.0" y="370.0" text-anchor="middle" class="mono" font-size="11" fill="#64748b">PROMPT CONTEXT TOKENS</text>
-    <polygon points="68.0,156.9 139.2,124.2 210.4,140.2 281.6,142.2 352.8,201.3 424.0,261.5 424.0,322.0 68.0,322.0" fill="url(#aCy)"/>
-    <polyline points="68.0,156.9 139.2,124.2 210.4,140.2 281.6,142.2 352.8,201.3 424.0,261.5" fill="none" stroke="#38bdf8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-    <polygon points="68.0,150.4 74.5,156.9 68.0,163.4 61.5,156.9" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="139.2,117.7 145.7,124.2 139.2,130.7 132.7,124.2" fill="#10b981" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="210.4,133.7 216.9,140.2 210.4,146.7 203.9,140.2" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="281.6,135.7 288.1,142.2 281.6,148.7 275.1,142.2" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="352.8,194.8 359.3,201.3 352.8,207.8 346.3,201.3" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="424.0,255.0 430.5,261.5 424.0,268.0 417.5,261.5" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <text x="72.0" y="178.9" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">825</text>
-    <text x="72.0" y="178.9" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">825</text>
-    <text x="139.2" y="111.2" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">989 (992 pk)</text>
-    <text x="139.2" y="111.2" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">989 (992 pk)</text>
-    <text x="206.4" y="162.2" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">909</text>
-    <text x="206.4" y="162.2" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">909</text>
-    <text x="287.6" y="129.2" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">899</text>
-    <text x="287.6" y="129.2" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">899</text>
-    <text x="352.8" y="187.3" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">604</text>
-    <text x="352.8" y="187.3" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">604</text>
-    <text x="434.0" y="247.5" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">303 (3/3)</text>
-    <text x="434.0" y="247.5" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="#34d399">303 (3/3)</text>
+    <polygon points="68.0,108.9 157.0,158.9 246.0,168.4 335.0,186.7 424.0,250.0 424.0,322.0 68.0,322.0" fill="url(#aCy)"/>
+    <polyline points="68.0,108.9 157.0,158.9 246.0,168.4 335.0,186.7 424.0,250.0" fill="none" stroke="#38bdf8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="68.0,102.4 74.5,108.9 68.0,115.4 61.5,108.9" fill="#10b981" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="157.0,152.4 163.5,158.9 157.0,165.4 150.5,158.9" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="246.0,161.9 252.5,168.4 246.0,174.9 239.5,168.4" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="335.0,180.2 341.5,186.7 335.0,193.2 328.5,186.7" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="424.0,243.5 430.5,250.0 424.0,256.5 417.5,250.0" fill="#10b981" stroke="#0b1220" stroke-width="1.2"/>
+    <text x="74.0" y="96.0" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">1,421 GPU</text>
+    <text x="74.0" y="96.0" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">1,421 GPU</text>
+    <text x="157.0" y="144.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">1,087</text>
+    <text x="157.0" y="144.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">1,087</text>
+    <text x="246.0" y="191.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">1,024 (3/3)</text>
+    <text x="246.0" y="191.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">1,024 (3/3)</text>
+    <text x="335.0" y="172.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">902 (3/3)</text>
+    <text x="335.0" y="172.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">902 (3/3)</text>
+    <text x="434.0" y="235.0" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">480 (3/3)</text>
+    <text x="434.0" y="235.0" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="#34d399">480 (3/3)</text>
   </g>
 
   <g transform="translate(512, 230)">
@@ -131,36 +126,36 @@
     <line x1="68.0" y1="107.1" x2="424.0" y2="107.1" stroke="#f59e0b" stroke-opacity="0.78" stroke-width="1.4" stroke-dasharray="6 4"/>
     <text x="424.0" y="99.1" text-anchor="end" class="mono" font-size="11" fill="#fbbf24">107.5 GiB available UMA</text>
     <line x1="68.0" y1="158.8" x2="424.0" y2="158.8" stroke="#10b981" stroke-opacity="0.7" stroke-width="1.4" stroke-dasharray="4 4"/>
-    <text x="424.0" y="174.8" text-anchor="end" class="mono" font-size="11" fill="#6ee7b7">81.61 GiB QWP pack (0 swap)</text>
+    <text x="424.0" y="176.0" text-anchor="end" class="mono" font-size="11" fill="#6ee7b7">81.61 GiB QWP pack (0 swap)</text>
     <line x1="68.0" y1="322.0" x2="68.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="68.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">4K</text>
+    <text x="68.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">4.4K</text>
     <line x1="157.0" y1="322.0" x2="157.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="157.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">18.8K</text>
+    <text x="157.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">18.7K</text>
     <line x1="246.0" y1="322.0" x2="246.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="246.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">149.5K</text>
+    <text x="246.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">147.6K</text>
     <line x1="335.0" y1="322.0" x2="335.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
-    <text x="335.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">300K</text>
+    <text x="335.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">296K</text>
     <line x1="424.0" y1="322.0" x2="424.0" y2="327.0" stroke="#475569" stroke-width="1.2"/>
     <text x="424.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#c084fc">1M</text>
     <text x="246.0" y="370.0" text-anchor="middle" class="mono" font-size="11" fill="#64748b">CONTEXT CAPACITY &amp; q4 KV RESIDENCY</text>
-    <polygon points="68.0,149.5 157.0,149.3 246.0,148.1 335.0,146.5 424.0,139.4 424.0,322.0 68.0,322.0" fill="url(#aPu)"/>
-    <polyline points="68.0,149.5 157.0,149.3 246.0,148.1 335.0,146.5 424.0,139.4" fill="none" stroke="#c084fc" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-    <circle cx="424.0" cy="146.8" r="4.5" fill="#10b981" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="68.0,143.0 74.5,149.5 68.0,156.0 61.5,149.5" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="157.0,142.8 163.5,149.3 157.0,155.8 150.5,149.3" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="246.0,141.6 252.5,148.1 246.0,154.6 239.5,148.1" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="335.0,140.0 341.5,146.5 335.0,153.0 328.5,146.5" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
-    <polygon points="424.0,132.9 430.5,139.4 424.0,145.9 417.5,139.4" fill="#c084fc" stroke="#0b1220" stroke-width="1.2"/>
-    <text x="72.0" y="135.5" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">86.3 GiB</text>
-    <text x="72.0" y="135.5" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">86.3 GiB</text>
-    <text x="163.0" y="170.3" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">86.4 GiB</text>
-    <text x="163.0" y="170.3" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">86.4 GiB</text>
-    <text x="246.0" y="134.1" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">87.0 GiB</text>
-    <text x="246.0" y="134.1" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">87.0 GiB</text>
-    <text x="335.0" y="133.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">87.8 GiB</text>
-    <text x="335.0" y="133.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">87.8 GiB</text>
-    <text x="434.0" y="118.4" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">91.3 GiB (1M RSS)</text>
-    <text x="434.0" y="118.4" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="#e9d5ff">91.3 GiB (1M RSS)</text>
+    <polygon points="68.0,149.6 157.0,150.0 246.0,148.9 335.0,147.5 335.0,322.0 68.0,322.0" fill="url(#aPu)"/>
+    <polyline points="68.0,149.6 157.0,150.0 246.0,148.9 335.0,147.5" fill="none" stroke="#c084fc" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="68.0,143.1 74.5,149.6 68.0,156.1 61.5,149.6" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="157.0,143.5 163.5,150.0 157.0,156.5 150.5,150.0" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="246.0,142.4 252.5,148.9 246.0,155.4 239.5,148.9" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="335.0,141.0 341.5,147.5 335.0,154.0 328.5,147.5" fill="#38bdf8" stroke="#0b1220" stroke-width="1.2"/>
+    <polygon points="424.0,145.4 430.5,151.9 424.0,158.4 417.5,151.9" fill="#c084fc" stroke="#0b1220" stroke-width="1.2"/>
+    <circle cx="424.0" cy="158.1" r="4.5" fill="#10b981" stroke="#0b1220" stroke-width="1.2"/>
+    <text x="72.0" y="135.0" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">86.2 GiB</text>
+    <text x="72.0" y="135.0" text-anchor="start" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">86.2 GiB</text>
+    <text x="157.0" y="174.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">86.0 GiB</text>
+    <text x="157.0" y="174.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">86.0 GiB</text>
+    <text x="246.0" y="134.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">86.6 GiB</text>
+    <text x="246.0" y="134.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">86.6 GiB</text>
+    <text x="335.0" y="134.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">87.2 GiB</text>
+    <text x="335.0" y="134.0" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#7dd3fc">87.2 GiB</text>
+    <text x="434.0" y="121.0" text-anchor="end" class="mono" font-size="11" font-weight="800" fill="none" stroke="#0b1120" stroke-width="4.2" stroke-linejoin="round">85.1G RAM (82G plan)</text>
+    <text x="434.0" y="121.0" text-anchor="end" class="mono" font-size="11" font-weight="800" fill="#e9d5ff">85.1G RAM (82G plan)</text>
   </g>
 
   <g transform="translate(28, 628)">
@@ -170,10 +165,10 @@
     <text x="60" y="40" class="mono" font-size="11" fill="#94a3b8">81.61 GiB · 2.52 bpp · 0.1757 Teacher-KL</text>
     <line x1="336" y1="27" x2="366" y2="27" stroke="#10b981" stroke-width="3.2" stroke-dasharray="4 4"/>
     <text x="376" y="23" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">HCA + 64H MLA-DSA e-means</text>
-    <text x="376" y="40" class="mono" font-size="11" fill="#94a3b8">3/3 Needle 18.8K–300K · 0 steady allocs</text>
+    <text x="376" y="40" class="mono" font-size="11" fill="#94a3b8">3/3 Needle 18.7K–296K · 0 steady allocs</text>
     <line x1="652" y1="27" x2="682" y2="27" stroke="#c084fc" stroke-width="3.2"/>
     <text x="692" y="23" class="sans" font-size="13" font-weight="700" fill="#e9d5ff">Shared-Layer-43 ECHO &amp; 1M q4</text>
-    <text x="692" y="40" class="mono" font-size="11" fill="#94a3b8">42.6 tok/s decode · 87.6 GiB planned @ 1M</text>
+    <text x="692" y="40" class="mono" font-size="11" fill="#94a3b8">53.6 srv / 52.6 CLI · 82.0 GiB plan @ 1M</text>
   </g>
 
   <g transform="translate(28, 696)">
@@ -182,9 +177,9 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#c7d2fe">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="124" y="27" class="mono" font-size="12" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="124" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26+ · Qwegn v0.27.0 (Swift 6.2 &amp; Metal 4) · q4 KV · Temp 0 · 0 Steady Allocs</text>
+    <text x="124" y="46" class="mono" font-size="11" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.0+ (Swift 6.2 &amp; Metal 4) · q4 KV · Temp 0 · 0 Allocs</text>
   </g>
 
-  <text x="500" y="782" text-anchor="middle" class="mono" font-size="12" fill="#94a3b8">HCA Weight-SVD e-means (&gt;262K) + 64H MLA e-means (&gt;=41K) preserve 3/3 passkey needle recall through 300K tokens.</text>
-  <text x="500" y="802" text-anchor="middle" class="mono" font-size="12" fill="#64748b">All 512 routed experts across 42 Latent-MoE layers remain 100% resident in UMA through 1M context (4,925 B/tok q4 KV).</text>
+  <text x="500" y="782" text-anchor="middle" class="mono" font-size="12" fill="#94a3b8">HCA Weight-SVD e-means (&gt;262K) + 64H MLA e-means (&gt;=41K) preserve 3/3 passkey needle recall through 296K tokens.</text>
+  <text x="500" y="802" text-anchor="middle" class="mono" font-size="12" fill="#64748b">All 512 routed experts across 42 Latent-MoE layers remain 100% resident in UMA through 1M context (85.1 GiB RAM, 0 swap).</text>
 </svg>

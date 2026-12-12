@@ -46,7 +46,7 @@
   <g transform="translate(28, 24)">
     <rect x="0.0" y="0.0" width="464" height="28" rx="14.0" fill="#17253b" stroke="#38bdf8" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#38bdf8"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#7dd3fc" letter-spacing="0.25">QWEGN v0.52.0 · Qwen4 · 1M LSA · METAL ViT</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#7dd3fc" letter-spacing="0.25">QWEGN v0.52.1 · Qwen4 · 1M LSA · METAL ViT</text>
     <rect x="474.0" y="0.0" width="222" height="28" rx="14.0" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
     <text x="585.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">100% STANDALONE METAL 4</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="28">Qwegn — Apple Silicon LLM &amp; VLM Engine</text>
@@ -88,7 +88,7 @@
     <text x="20" y="120" fill="#f8fafc" class="title" font-size="17">Sustained Long-Prompt Ingestion</text>
     <text x="20" y="144" fill="#e2e8f0" class="subtitle" font-size="14.5">• 6,462 @2K · 6,316 @6.5K · 6,142 @64K (35B)</text>
     <text x="20" y="166" fill="#e2e8f0" class="subtitle" font-size="14.5">• 5,324 Maxwell · 3,035 Flash-Next · 2,572 Edge0</text>
-    <text x="20" y="188" fill="#e2e8f0" class="subtitle" font-size="14.5">• 3,638 Inkling-2 · 2,045 9B · 1,040 GLM · 1,545 ERNIE</text>
+    <text x="20" y="188" fill="#e2e8f0" class="subtitle" font-size="14.5">• 3,638 Inkling-2 · 2,045 9B · 840 GLM · 1,421 ERNIE</text>
     <rect x="20" y="206" width="402" height="30" rx="8" fill="#091526" stroke="#1e3a5f" stroke-width="1"/>
     <text x="221" y="226" text-anchor="middle" fill="#7dd3fc" class="mono" font-size="12.5">NAX MoE + MBSA/MLA/HCA Tiles · q4/SHVQ KV</text>
   </g>
@@ -126,10 +126,10 @@
 <text x="143.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.3">321B MOE · 100% UMA RESIDENT</text>
     <text x="422" y="34" text-anchor="end" fill="#6ee7b7" class="mono" font-size="13">0 OS Swap</text>
     <text x="20" y="90" fill="url(#emeraldGrad)" class="title mono" font-size="46">321B</text>
-    <text x="149.6" y="88" fill="#34d399" class="title mono" font-size="18">54.7 tok/s</text>
+    <text x="149.6" y="88" fill="#34d399" class="title mono" font-size="18">55.6 tok/s</text>
     <text x="20" y="120" fill="#f8fafc" class="title" font-size="17">100.6 GiB GLM · 76–80 GiB ERNIE 280B UMA</text>
-    <text x="20" y="144" fill="#e2e8f0" class="subtitle" font-size="14.5">• GLM 321B: 1,040 pre · 54.7 NextN · 81/100 Code</text>
-    <text x="20" y="166" fill="#e2e8f0" class="subtitle" font-size="14.5">• ERNIE 280B: 1,545 pre · 110.6 DSpark · 76G</text>
+    <text x="20" y="144" fill="#e2e8f0" class="subtitle" font-size="14.5">• GLM 321B: 840 pre · 55.6 NextN · 78/100 Code</text>
+    <text x="20" y="166" fill="#e2e8f0" class="subtitle" font-size="14.5">• ERNIE 280B: 1,418 pre · 119.4 DSpark · 76G</text>
     <text x="20" y="188" fill="#e2e8f0" class="subtitle" font-size="14.5">• &gt;128 GB MoE engine: GPU LRU + ColdEventPipeline</text>
     <rect x="20" y="206" width="402" height="30" rx="8" fill="#062019" stroke="#065f46" stroke-width="1"/>
     <text x="221" y="226" text-anchor="middle" fill="#6ee7b7" class="mono" font-size="13">GLM-5.3-Flash (SHVQ4/2/3 · 99.74% Fidelity)</text>
@@ -197,6 +197,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="10.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.0 · q4 KV · Zero External Runtimes · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="10.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.1 · q4 KV · Zero External Runtimes · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

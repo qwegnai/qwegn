@@ -174,30 +174,60 @@ static inline void qwg_hc_norm_down_inject_q4g_f32_fast1_body(device const Block
     if (tg < nDownTG) {
         const uint row0 = tg * 4u, nBlocks = K >> 5u;
         device const Block_HQ4_G32* r0 = downBlocks + (size_t)row0 * nBlocks;
-        device const Block_HQ4_G32* r1 = (row0 + 1u < NDown) ? (r0 + nBlocks) : r0;
-        device const Block_HQ4_G32* r2 = (row0 + 2u < NDown) ? (r0 + 2u * nBlocks) : r0;
-        device const Block_HQ4_G32* r3 = (row0 + 3u < NDown) ? (r0 + 3u * nBlocks) : r0;
         float4 acc = float4(0.0f);
-        for (uint b = tid; b < nBlocks; b += 128u) {
-            const uint col = b << 5u, g = pow2H ? (col >> hShift) : (col / hidden);
-            const uint srcCol = pow2H ? (col & hMask) : (col - g * hidden);
-            const float inv = sInv[g], sc = injecting ? ir[g] : 0.0f;
-            device const float4* x4 = (device const float4*)(xr + col);
-            device const float4* s4 = (device const float4*)(sr + srcCol);
-            device const float4* w4 = (device const float4*)(normW + col);
-            float4 xlo[4], xhi[4];
-            #pragma unroll
-            for (uint w = 0u; w < 4u; ++w) {
-                float4 a = x4[2u * w], c = x4[2u * w + 1u];
-                if (injecting) { a += s4[2u * w] * sc; c += s4[2u * w + 1u] * sc; }
-                xlo[w] = a * inv * (1.0f + w4[2u * w]);
-                xhi[w] = c * inv * (1.0f + w4[2u * w + 1u]);
+        if (QW_LOW_GPR) {
+            const uint rowsLeft = (row0 < NDown) ? min(4u, NDown - row0) : 0u;
+            float accA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (uint b = tid; b < nBlocks; b += 128u) {
+                const uint col = b << 5u, g = pow2H ? (col >> hShift) : (col / hidden);
+                const uint srcCol = pow2H ? (col & hMask) : (col - g * hidden);
+                const float inv = sInv[g], sc = injecting ? ir[g] : 0.0f;
+                float4 xlo[4], xhi[4];
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    const uint c4 = (col >> 2u) + 2u * w;
+                    float4 a = ((device const float4*)xr)[c4], c = ((device const float4*)xr)[c4 + 1u];
+                    if (injecting) {
+                        const uint s4 = (srcCol >> 2u) + 2u * w;
+                        a += ((device const float4*)sr)[s4] * sc;
+                        c += ((device const float4*)sr)[s4 + 1u] * sc;
+                    }
+                    xlo[w] = a * inv * (1.0f + ((device const float4*)normW)[c4]);
+                    xhi[w] = c * inv * (1.0f + ((device const float4*)normW)[c4 + 1u]);
+                }
+                qwg_hc_fwht32_slice_f32(xlo, xhi);
+                #pragma clang loop unroll(disable)
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    const size_t rOff = (rr < rowsLeft) ? ((size_t)rr * nBlocks) : 0u;
+                    accA[rr] += qwg_dot_hq4_block_f32_reg(r0[rOff + b], xlo, xhi);
+                }
             }
-            qwg_hc_fwht32_slice_f32(xlo, xhi);
-            acc.x += qwg_dot_hq4_block_f32_reg(r0[b], xlo, xhi);
-            acc.y += qwg_dot_hq4_block_f32_reg(r1[b], xlo, xhi);
-            acc.z += qwg_dot_hq4_block_f32_reg(r2[b], xlo, xhi);
-            acc.w += qwg_dot_hq4_block_f32_reg(r3[b], xlo, xhi);
+            acc = float4(accA[0], accA[1], accA[2], accA[3]);
+        } else {
+            device const Block_HQ4_G32* r1 = (row0 + 1u < NDown) ? (r0 + nBlocks) : r0;
+            device const Block_HQ4_G32* r2 = (row0 + 2u < NDown) ? (r0 + 2u * nBlocks) : r0;
+            device const Block_HQ4_G32* r3 = (row0 + 3u < NDown) ? (r0 + 3u * nBlocks) : r0;
+            for (uint b = tid; b < nBlocks; b += 128u) {
+                const uint col = b << 5u, g = pow2H ? (col >> hShift) : (col / hidden);
+                const uint srcCol = pow2H ? (col & hMask) : (col - g * hidden);
+                const float inv = sInv[g], sc = injecting ? ir[g] : 0.0f;
+                device const float4* x4 = (device const float4*)(xr + col);
+                device const float4* s4 = (device const float4*)(sr + srcCol);
+                device const float4* w4 = (device const float4*)(normW + col);
+                float4 xlo[4], xhi[4];
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    float4 a = x4[2u * w], c = x4[2u * w + 1u];
+                    if (injecting) { a += s4[2u * w] * sc; c += s4[2u * w + 1u] * sc; }
+                    xlo[w] = a * inv * (1.0f + w4[2u * w]);
+                    xhi[w] = c * inv * (1.0f + w4[2u * w + 1u]);
+                }
+                qwg_hc_fwht32_slice_f32(xlo, xhi);
+                acc.x += qwg_dot_hq4_block_f32_reg(r0[b], xlo, xhi);
+                acc.y += qwg_dot_hq4_block_f32_reg(r1[b], xlo, xhi);
+                acc.z += qwg_dot_hq4_block_f32_reg(r2[b], xlo, xhi);
+                acc.w += qwg_dot_hq4_block_f32_reg(r3[b], xlo, xhi);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         qwg_hc_down_rows4_store(acc, yLow, NDown, rw, row0, scale, sg, lane, part4);
@@ -228,7 +258,7 @@ static inline void qwg_hc_norm_down_inject_q4g_f32_fast1_body(device const Block
     }
 }
 
-template <uint MAX_M>
+template <uint MAX_M, uint SROT_M = MAX_M>
 static inline void qwg_hc_norm_down_inject_q4g_f32_body(device const Block_HQ4_G32* downBlocks,
                                                         device const float* x, device const float* src,
                                                         device const float* inj, device float* xOut,
@@ -238,7 +268,7 @@ static inline void qwg_hc_norm_down_inject_q4g_f32_body(device const Block_HQ4_G
                                                         uint NDown, uint K, uint hidden, float eps, float scale,
                                                         uint CH, uint hasInject, uint2 tgp, uint sg, uint lane,
                                                         threadgroup float4* part4, threadgroup float* sInv,
-                                                        threadgroup float (&sRot)[4][2][4 * 32]) {
+                                                        threadgroup float (&sRot)[4][2][SROT_M * 32]) {
     const uint tg = tgp.x, realCH = CH & 0xFFu, packedM = (CH >> 8u) & 0xFFu;
     const uint M = (packedM > 0u) ? min(packedM, uint(MAX_M)) : 1u;
     const uint rwBase = (packedM > 0u) ? 0u : tgp.y;

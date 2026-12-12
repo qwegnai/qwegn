@@ -365,9 +365,90 @@ kernel void qwg_head_argmax_fin_variational(
                       uint ti [[thread_index_in_threadgroup]]) {             \
         const uint sg = ti >> 5u;                                           \
         const uint lane = ti & 31u;                                         \
-        threadgroup uint sh[QW_HEAD_C], sl[QW_HEAD_C];                      \
+        threadgroup uint sh[4u * QW_HEAD_C], sl[4u * QW_HEAD_C];            \
         const bool skipY = (N & 0x40000000u) != 0u;                         \
         if ((N & 0x80000000u) != 0u) {                                      \
+            const uint mRows = (N >> 24u) & 0x1Fu;                          \
+            if (!QW_AQ_SINGLE_ROW && mRows >= 2u && mRows <= 4u) {          \
+                const uint realN = N & 0x00FFFFFFu;                         \
+                const uint row0 = (tg * QW_HEAD_C + sg) * 4u;               \
+                if (QW_LOW_GPR) {                                           \
+                    for (uint mBase = 0u; mBase < mRows; mBase += 2u) {     \
+                        const bool hasSecond = (mBase + 1u) < mRows;        \
+                        float4 a0 = float4(-INFINITY), a1 = float4(-INFINITY); \
+                        if (row0 < realN) {                                 \
+                            qwg_gemv_aq_rows4_m2_lowgpr_f16<BITS, GROUP>(   \
+                                blocks, x, row0, realN, K, mBase, hasSecond,\
+                                lane, a0, a1);                              \
+                        }                                                   \
+                        if (lane == 0u) {                                   \
+                            const uint mCount = hasSecond ? 2u : 1u;        \
+                            _Pragma("clang loop unroll(disable)")           \
+                            for (uint m = 0u; m < mCount; ++m) {            \
+                                const float4 am = (m == 0u) ? a0 : a1;      \
+                                const uint mi = mBase + m;                  \
+                                uint bh = qw_sortable(-INFINITY), bl = 0u;  \
+                                const float vals[4] = { am.x, am.y, am.z, am.w }; \
+                                _Pragma("unroll")                           \
+                                for (uint r = 0u; r < 4u; ++r) {            \
+                                    const uint row = row0 + r;              \
+                                    if (row < realN) {                      \
+                                        const float v = vals[r];            \
+                                        if (!skipY) y[size_t(mi) * realN + row] = v; \
+                                        qw_head_argmax_step(v, row, bh, bl);\
+                                    }                                       \
+                                }                                           \
+                                sh[mi * QW_HEAD_C + sg] = bh;               \
+                                sl[mi * QW_HEAD_C + sg] = bl;               \
+                            }                                               \
+                        }                                                   \
+                    }                                                       \
+                } else {                                                    \
+                    float4 acc[4];                                          \
+                    if (row0 < realN) {                                     \
+                        qwg_gemv_aq_rows4_m4_acc<BITS, GROUP>(              \
+                            blocks, x, row0, realN, K, mRows, lane, acc);   \
+                    } else {                                                \
+                        _Pragma("unroll")                                   \
+                        for (uint m = 0u; m < 4u; ++m) acc[m] = float4(-INFINITY); \
+                    }                                                       \
+                    if (lane == 0u) {                                       \
+                        for (uint m = 0u; m < 4u; ++m) {                    \
+                            if (m >= mRows) break;                          \
+                            uint bh = qw_sortable(-INFINITY), bl = 0u;      \
+                            const float4 am = acc[m];                       \
+                            const float vals[4] = { am.x, am.y, am.z, am.w }; \
+                            _Pragma("unroll")                               \
+                            for (uint r = 0u; r < 4u; ++r) {                \
+                                const uint row = row0 + r;                  \
+                                if (row < realN) {                          \
+                                    const float v = vals[r];                \
+                                    if (!skipY) y[size_t(m) * realN + row] = v; \
+                                    qw_head_argmax_step(v, row, bh, bl);    \
+                                }                                           \
+                            }                                               \
+                            sh[m * QW_HEAD_C + sg] = bh;                    \
+                            sl[m * QW_HEAD_C + sg] = bl;                    \
+                        }                                                   \
+                    }                                                       \
+                }                                                           \
+                threadgroup_barrier(mem_flags::mem_threadgroup);            \
+                if (ti < mRows) {                                           \
+                    const uint base = ti * QW_HEAD_C;                       \
+                    uint bh = sh[base], bl = sl[base];                      \
+                    for (uint q = 1u; q < QW_HEAD_C; ++q) {                 \
+                        const uint kh = sh[base + q], kl = sl[base + q];    \
+                        if (kh > bh || (kh == bh && kl > bl)) {             \
+                            bh = kh;                                        \
+                            bl = kl;                                        \
+                        }                                                   \
+                    }                                                       \
+                    const uint slots = (realN + 31u) >> 5u;                 \
+                    keysHi[size_t(ti) * slots + tg] = bh;                   \
+                    keysLo[size_t(ti) * slots + tg] = bl;                   \
+                }                                                           \
+                return;                                                     \
+            }                                                               \
             const uint realN = N & 0x3FFFFFFFu;                             \
             const uint row0 = (tg * QW_HEAD_C + sg) * 4u;                   \
             float4 vx = (row0 < realN)                                      \

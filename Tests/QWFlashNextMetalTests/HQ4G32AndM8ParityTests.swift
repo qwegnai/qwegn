@@ -267,4 +267,77 @@ final class HQ4G32AndM8ParityTests: XCTestCase {
             }
         }
     }
+
+    func testF32V4ArgmaxApple9Rows1To8AndDummyLogitBuffer() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true", "Requires Apple Silicon GPU")
+        let prior = getenv("QW_SIMULATE_GPU_FAMILY").map { String(cString: $0) }
+        setenv("QW_SIMULATE_GPU_FAMILY", "apple9", 1)
+        defer {
+            if let prior { setenv("QW_SIMULATE_GPU_FAMILY", prior, 1) } else { unsetenv("QW_SIMULATE_GPU_FAMILY") }
+        }
+        let hal = try QWHal(geometry: QWModelGeometry(descriptor: try Self.makeDescriptor(hidden: 128)))
+        try XCTSkipUnless(hal.caps.supportsSimdgroupMMA, "Requires Apple Silicon GPU")
+        XCTAssertEqual(hal.caps.registerBudgetTier, .gpr96Pro)
+
+        let n = 99, k = 128, maxM = 8
+        let slots = QWGemm.blockArgmaxSlots(n)
+        let arena = try QWArena(hal: hal, weights: 8 << 20, activations: 8 << 20, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+        let xT = try act.allocate(QWTensorShape([maxM * k], .f32))
+        let yRef = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let yGot = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let yDummy = try act.allocate(QWTensorShape([n], .f32))
+        let kHiRef = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let kLoRef = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let kHiGot = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let kLoGot = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let tokRef = try act.allocate(QWTensorShape([maxM], .i32))
+        let tokGot = try act.allocate(QWTensorShape([maxM], .i32))
+        arena.write(xT, from: Self.randF32(maxM * k, seed: 0x9A99, scale: 0.35))
+
+        let kinds: [QWWeightView.ContainerKind] = [
+            .incumbentHQ4G32,
+            .rotatedHQ(bits: 4, group: 64),
+            .rotatedHQ(bits: 8, group: 32),
+            .shvq(bits: 4, group: 32),
+        ]
+        for (ki, kind) in kinds.enumerated() {
+            let wView = try Self.makeSynthBank(arena: arena, n: n, k: k, kind: kind, seed: UInt32(0xF100 + ki))
+            guard let (cbR, encR) = hal.begin() else { throw XCTSkip("no command buffer") }
+            for m in 0..<maxM {
+                let xm = xT.slice(byteOffset: m * k * 4, count: k, dtype: .f32)
+                let ym = yRef.slice(byteOffset: m * n * 4, count: n, dtype: .f32)
+                let hm = kHiRef.slice(byteOffset: m * slots * 4, count: slots, dtype: .i32)
+                let lm = kLoRef.slice(byteOffset: m * slots * 4, count: slots, dtype: .i32)
+                let tm = tokRef.slice(byteOffset: m * 4, count: 1, dtype: .i32)
+                try QWGemm.encodeHQ4F32V4Argmax(encR, hal: hal, weight: wView, x: xm, y: ym, keysHi: hm, keysLo: lm, rows: 1)
+                encR.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeArgmaxFin(encR, hal: hal, keysHi: hm, keysLo: lm, token: tm, slots: slots, rows: 1)
+            }
+            hal.end(cbR, encR); cbR.waitUntilCompleted()
+            XCTAssertNil(cbR.error)
+            let wantY = arena.read(yRef, as: Float.self, count: maxM * n)
+            let wantTok = arena.read(tokRef, as: Int32.self, count: maxM)
+
+            for rows in 1...maxM {
+                for writeLogits in [true, false] {
+                    guard let (cbA, encA) = hal.begin() else { throw XCTSkip("no command buffer") }
+                    try QWGemm.encodeHQ4F32V4Argmax(
+                        encA, hal: hal, weight: wView, x: xT, y: writeLogits ? yGot : yDummy,
+                        keysHi: kHiGot, keysLo: kLoGot, rows: rows, writeLogits: writeLogits)
+                    encA.memoryBarrier(scope: .buffers)
+                    try QWGemm.encodeArgmaxFin(encA, hal: hal, keysHi: kHiGot, keysLo: kLoGot, token: tokGot, slots: slots, rows: rows)
+                    hal.end(cbA, encA); cbA.waitUntilCompleted()
+                    XCTAssertNil(cbA.error)
+                    let gotTok = arena.read(tokGot, as: Int32.self, count: rows)
+                    XCTAssertEqual(gotTok, Array(wantTok.prefix(rows)), "apple9 argmax kind=\(kind) rows=\(rows) writeY=\(writeLogits)")
+                    if writeLogits {
+                        let gotAM = arena.read(yGot, as: Float.self, count: rows * n)
+                        let maxDiff = zip(gotAM, wantY.prefix(rows * n)).map { abs($0 - $1) }.max() ?? 0
+                        XCTAssertLessThan(maxDiff, 1e-4, "apple9 logits kind=\(kind) rows=\(rows): \(maxDiff)")
+                    }
+                }
+            }
+        }
+    }
 }

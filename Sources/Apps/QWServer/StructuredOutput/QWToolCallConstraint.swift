@@ -231,6 +231,7 @@ public final class QWToolCallConstraint: QWTokenConstraint, @unchecked Sendable 
             hdr.append(Array(("<invoke name=\"" + name + "\">").utf8))
             hdr.append(Array((Self.gcmlInvokePrefix + name + "\">").utf8))
             hdr.append(Array((name + "<arg_key>").utf8))
+            hdr.append(Array((name + "\n<arg_key>").utf8))
             for closeTag in closeTags {
                 hdr.append(Array((name + closeTag).utf8))
                 hdr.append(Array((name + "\n" + closeTag).utf8))

@@ -250,13 +250,11 @@ struct QWWeightAllocationPlan {
             } else {
                 if geometry.gdnVectorDecay {
                     if geometry.kdaConfig?.isFullRank == true {
-                        q4(geometry.gdnQKVChannels, h)
-                        q4(2 * geometry.gdnZChannels, h)
+                        q4(geometry.gdnQKVChannels + 2 * geometry.gdnZChannels, h)
                         tensor(geometry.gdnVHeads * h, .f16)
                     } else {
                         let lr = geometry.kdaConfig?.lowRankDim ?? geometry.gdnLowRankDim
-                        q4(geometry.gdnQKVChannels, h)
-                        q4(2 * lr + geometry.gdnVHeads, h)
+                        q4(geometry.gdnQKVChannels + 2 * lr + geometry.gdnVHeads, h)
                         tensor(geometry.gdnZChannels * lr, .f16)
                         tensor(geometry.gdnZChannels * lr, .f16)
                     }

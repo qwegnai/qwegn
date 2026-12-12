@@ -181,6 +181,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
     let psoTapMean: any MTLComputePipelineState
     let psoCtxKVWrite: any MTLComputePipelineState
     let psoBlockAttn: any MTLComputePipelineState
+    let psoBlockAttnNAX: (any MTLComputePipelineState)?
     let psoMarkovArgmax: any MTLComputePipelineState
     let psoMarkovLogits: any MTLComputePipelineState
     let psoConfDot: any MTLComputePipelineState
@@ -191,6 +192,9 @@ final class QWDSparkDrafter: @unchecked Sendable {
     let psoGroupedWoAGemvMR: any MTLComputePipelineState
     let psoGroupedWoAGemvSub2: any MTLComputePipelineState
     let psoGroupedWoAGemvMRSub2: any MTLComputePipelineState
+    let psoGroupedWoANAXT16: (any MTLComputePipelineState)?
+    let psoGroupedWoANAXT16Shvq4: (any MTLComputePipelineState)?
+    let psoGroupedWoANAXT16Sub2: (any MTLComputePipelineState)?
 
     var activeBuffers: [any MTLBuffer] {
         [scratchBuffer, promptToksBuf, tokSeqBuf] + sessionSlots.map(\.ringBuffer)
@@ -238,6 +242,8 @@ final class QWDSparkDrafter: @unchecked Sendable {
         self.psoTapMean = try hal.pipeline("qwg_dspark_mhc_tap_mean")
         self.psoCtxKVWrite = try hal.pipeline("qwg_dspark_swa_ctx_kv_write")
         self.psoBlockAttn = try hal.pipeline("qwg_dspark_block_hca_attn")
+        self.psoBlockAttnNAX = hal.caps.isMetal4TensorCapable
+            ? try hal.pipeline("qwg_dspark_block_hca_attn_nax") : nil
         self.psoMarkovArgmax = try hal.pipeline("qwg_dspark_markov_aq8_argmax")
         self.psoMarkovLogits = try hal.pipeline("qwg_dspark_markov_aq8_logits")
         self.psoConfDot = try hal.pipeline("qwg_dspark_confidence_dot")
@@ -248,6 +254,12 @@ final class QWDSparkDrafter: @unchecked Sendable {
         self.psoGroupedWoAGemvMR = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr")
         self.psoGroupedWoAGemvSub2 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_sub2")
         self.psoGroupedWoAGemvMRSub2 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_sub2")
+        self.psoGroupedWoANAXT16 = hal.caps.isMetal4TensorCapable
+            ? try hal.pipeline("qwg_hca_grouped_wo_a_nax_t16") : nil
+        self.psoGroupedWoANAXT16Shvq4 = hal.caps.isMetal4TensorCapable
+            ? try hal.pipeline("qwg_hca_grouped_wo_a_nax_t16_shvq4") : nil
+        self.psoGroupedWoANAXT16Sub2 = hal.caps.isMetal4TensorCapable
+            ? try hal.pipeline("qwg_hca_grouped_wo_a_nax_t16_sub2") : nil
 
         let ringLayerBytes = ((config.slidingWindow * aGeo.headDim * 2) + 255) & ~255
         let ringTotalBytes = config.numHiddenLayers * ringLayerBytes

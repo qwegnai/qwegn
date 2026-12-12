@@ -12,11 +12,30 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
-## [Unreleased]
+## [0.52.1] - 2026-12-12
+
+This patch release adds zero-spill M3, M4, and M5 Pro Metal decode kernels alongside KDA, HCA, MoE, DSpark, and LM-head speedups. It also fixes XML tool-call headers, tightens release token scopes, and refreshes flagship model cards and benchmarks.
+
+### Speed Gains
+
+- `QWMoE` (`6ff92bda`): Dispatch group-latent `latentD` in parallel via `encodeMoEGateUpF32R1`. Lift `Edge0-145B-QWP-Mixed` by `+1.96%` at `d=0` (`47.40 -> 48.29 tok/s`) and `+2.88%` at `d=3` (`62.53 -> 64.43 tok/s`).
+- `QWHead` (`5676037b`): Batch `M=2..4` greedy argmax weight reads for `AQ` and `HQ` LM heads. Lift `Ling-3.2-air` `d=1` by `+4.63%`, `Edge0-145B` `d=1` by `+3.79%`, and `ERNIE-5.5-Flash-Base` `ECHO` by `+3.16%`.
+- `QWKDA` (`793c8df9`, `129b4ef5`): Merge `qkv` and `fgb` decode projections into one `T=1` GEMV, and vectorize `qwg_kda_gates_direct` with `half4`. Lift `GLM-5.3-Flash` `d=0` by `+3.02%` (`40.17 -> 41.68 tok/s`). Lift `Ling-3.2-air` by `+2.00%` at `d=0` and `+5.50%` at `d=1` (`97.93 -> 103.12 tok/s`).
+- `QWDSpark` and `QWHCA` (`90e6325c`, `437d0511`): Add Metal 4 NAX SWA block attention and route `M=5..16` `wo_a` and latent MoE to NAX. Gate draft-head NAX at `rows >= 7` to cut `DSpark` latency by `-27.0%` (`9.41 -> 6.87 ms`). Lift `ERNIE-5.5-Flash-Preview-QWP-Mixed-Fast` by `+4.77%` (`58.02 -> 60.89 tok/s`) and Track A JSON by `+4.78%` (`80.97 -> 84.97 tok/s`).
+- `QWHCA` (`164acaa1`): Add bit-exact zero-barrier `wo_a` GEMV and multi-row kernels for `HQ4`, `AQ8`, and `AQ4`. Cut `hca.grouped_wo_a` by `-16.9%` (`1.958 -> 1.628 ms/tok`) and lift `ERNIE-5.5` serial decode by `+1.25%` to `+1.73%` with zero flagship regressions.
+- `QWHyperPLE` and `QWGemmF32` (`5c357f66`): Enable parallel single-row Hyper-Connection dispatch with `4×` smaller threadgroup SRAM on `.gpr96Pro` GPUs (`4416 -> 1104 B`, `8704 -> 2176 B`). Tile `rows >= 3` AQ `f32_v4` GEMV calls in zero-spill pairs. On simulated Apple9 M4 Max, cut `rows=4` latency by `-41.9%` and lift `Qwen4-35B-A3B-QWP_4` by `+22.5%` (`d=3`) and `+33.7%` (`d=5`). Lift `Qwen4-35B-A3B-QAT-QWP_4` by `+16.0%` and `Qwen3.8-Flash-Next-QWP-Mixed` by `+13.7%` with zero Apple10 regression.
+- `Sources/QWMetal` (`b4870396`): Unlock zero-spill `fast1_body` Hyper-Connection kernels (`80 B` / `2176 B` SRAM) and vectorized `M=1` AQ4 GEMV on `.gpr96Pro` GPUs. On simulated Apple9 M4 Max, lift `Qwen4-35B-A3B-QWP_4` by `+19.6%` (`d=0`), `+6.7%` (`d=3`), `+12.7%` (`d=5`), and `+14.6%` (`DFlash2 w=6`, `228.93 tok/s`). Lift `Qwen4-35B-A3B-QAT-QWP_4` by `+16.6%` (`160.52 tok/s`), match Apple8 `d=0` SHA-256 bit-for-bit, with zero Apple10 regression.
+- `QWGemmF32` and `Sources/QWMetal` (`4c81f8d0`): Route zero-extra-pass `r == 2` argmax chunks through `*_v4_am2`, which lifts `Qwen4-35B` `DFlash2 w=6` by `+1.86%` on simulated Apple9. Add a zero-spill 2-row `QW_LOW_GPR` path for `h16` AQ decode, GDN, SiLU-pair, and head kernels (`0 B` spill on M3, M4, and M5 Pro). Lift cold-cache simulated Apple9 kernel speed by `+9%` to `+35%` with zero M1, M2, M5 Max, or SHVQ regression.
 
 ### Changed
 
-- `.github/workflows/release.yml` and `QWCliTests`: Scope `HOMEBREW_TAP_TOKEN` and `QWEGN_SITE_TOKEN` strictly to their release steps with `umask 077` and ephemeral `extraheader` auth. Add the `qwegn-site` dispatch step, clean tap clones on exit, and verify secret isolation in `QWCliTests`.
+- `.github/workflows/release.yml` and `QWCliTests` (`1f6228a5`): Scope `HOMEBREW_TAP_TOKEN` and `QWEGN_SITE_TOKEN` strictly to their release steps with `umask 077` and ephemeral `extraheader` auth. Add the `qwegn-site` dispatch step, clean tap clones on exit, and verify secret isolation in `QWCliTests`.
+- `README.md`, `docs/`, `assets/`, and `qwegnai/*` cards (`ca7a4eb2`, `df35e525`): Refresh M5 Max metrics, `Qwen4` QAT v2 catalog rows, `.gpr96Pro` Apple9 benchmarks, and flagship infographics.
+
+### Fixed
+
+- `QWToolCallConstraint` (`162aa685`): Allow a newline before `<arg_key>` in tool-call headers. Lift `Ling-3.2-air` `tool-args` from `0/6` to `6/6`, capability to `100%`, and agentic score from `18/88` to `64/88`.
+- `Qwen4Day0GapsOracleTests` (`823dd95f`): Gate `BF16` activation precision checks on Metal 4 NAX so non-NAX Metal 3.2 runners verify oracle parity cleanly.
 
 ## [0.52.0] - 2026-12-11
 

@@ -41,7 +41,7 @@
   <g transform="translate(28, 24)">
     <rect x="0.0" y="0.0" width="266" height="28" rx="14.0" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#c084fc"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#e9d5ff" letter-spacing="0.25">QWEGN v0.48.0 · MODEL PROFILE</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#e9d5ff" letter-spacing="0.25">QWEGN v0.52.1 · MODEL PROFILE</text>
     <rect x="276.0" y="0.0" width="420" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
     <text x="486.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">5,068 TOK/S PREFILL · 291/291 CONFORMANCE</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="27">Qwen4-35B-A3B (HQ4_G64 + VQ2_G32 PLE)</text>
@@ -92,8 +92,8 @@
     <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">178.0 tok/s novel · 0 off-script</text>
     <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">Calibrated Chain + Backoff</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">192.9–196.5 CLI d=3 (SHA Exact)</text>
-    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">+ Native GPU T&gt;0 Sampling</text>
+    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">193.0 tok/s Lossless DFlash-2</text>
+    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">223.4 math · 196.5 CLI d=3</text>
   </g>
 
   <g transform="translate(28, 446)">
@@ -101,7 +101,7 @@
     <rect x="22.0" y="16.0" width="368" height="26" rx="13.0" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
     <text x="206.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.3">UNIFIED M1–M5 RUNTIME &amp; CONTEXT SCALING</text>
     <text x="22" y="68" fill="#f8fafc" class="title" font-size="18">Cross-Generation Apple7–Apple10 Support · QSA (e-means-4096) to 1M</text>
-    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14">• M1–M5 Coverage     : M5 (Apple10 NAX) + M1 (Apple7) + M2 (Apple8) + M3/M4 (Apple9)</text>
+    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14">• M1–M6 Coverage     : M5/M6 (Apple10 NAX) + M1/M2 + M3/M4/M5 Pro (0 B Spill)</text>
     <text x="22" y="122" fill="#38bdf8" class="mono" font-size="14">• Hybrid Stack (40L) : 30 GDN (sigmoid gates) + 10 QSA (4H idx, 128D) + 1-Layer MTP</text>
     <text x="22" y="146" fill="#34d399" class="mono" font-size="14">• Context Sweep (q4) : 5,136 @4K · 4,988 @8K · 4,934 @16K · 4,832 @32K · 4,641 @65K</text>
     <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14">• Sparse QSA (&gt;2048) : 3.6K+ block-pooled top-k routing exact across M1 / M2 / M3-M4 / M5</text>
@@ -125,6 +125,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.48.0 · q4 KV + VQ2 PLE · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.1 · q4 KV + VQ2 PLE · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

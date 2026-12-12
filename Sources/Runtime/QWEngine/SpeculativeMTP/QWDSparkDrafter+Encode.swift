@@ -237,7 +237,8 @@ extension QWDSparkDrafter {
                                             isSHVQ: view.isSHVQ)
                     }
                 } else {
-                    try QWHead.encodeBatched(enc, hal: hal, view: view, x: xIn, gs: gsIn, y: yOut, m: rows)
+                    try QWHead.encodeBatched(enc, hal: hal, view: view, x: xIn, gs: gsIn, y: yOut, m: rows,
+                                             preferNAX: rows >= 7)
                 }
             case .bf16(let w, let n, _):
                 try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
@@ -250,7 +251,8 @@ extension QWDSparkDrafter {
             if rows == 1 {
                 try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut)
             } else {
-                try QWHead.encodeBatched(enc, hal: hal, view: hw, x: xIn, gs: gsIn, y: yOut, m: rows)
+                try QWHead.encodeBatched(enc, hal: hal, view: hw, x: xIn, gs: gsIn, y: yOut, m: rows,
+                                         preferNAX: rows >= 7)
             }
         case .bf16(let w):
             try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
@@ -416,14 +418,16 @@ extension QWDSparkDrafter {
             ringSize: UInt32(config.slidingWindow), slidingWindow: UInt32(config.slidingWindow),
             hasSink: lw.attnSink != nil ? 1 : 0, swaMaskMode: 1
         )
-        enc.setComputePipelineState(psoBlockAttn)
+        let useNAX = psoBlockAttnNAX != nil && aGeo.headDim == 512 && (aGeo.qHeads % 16) == 0
+        enc.setComputePipelineState(useNAX ? psoBlockAttnNAX! : psoBlockAttn)
         blkQUpGate.bind(enc, index: 0)
         swaKV.bind(enc, index: 1)
         blkKV.bind(enc, index: 2)
         (lw.attnSink ?? zeroSinkBuf).bind(enc, index: 3)
         blkAttOut.bind(enc, index: 4)
         enc.setBytes(&attP, length: MemoryLayout<DSparkBlockAttnParams>.stride, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (aGeo.qHeads + 7) / 8, height: B, depth: 1),
+        let attnGroups = useNAX ? (aGeo.qHeads + 31) / 32 : (aGeo.qHeads + 7) / 8
+        enc.dispatchThreadgroups(MTLSize(width: attnGroups, height: B, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
@@ -456,18 +460,31 @@ extension QWDSparkDrafter {
             bits: UInt32(lw.woA.bits), group: UInt32(lw.woA.groupSize),
             isIncumbent: baseInc | (skipExit ? 0x10000 : 0)
         )
+        let isShvq4 = baseInc == 2 && lw.woA.bits == 4
         let isSub2 = baseInc == 2 && (lw.woA.bits == 1 || lw.woA.bits == 15)
-        let useMR = B > 1 && B <= 8 && (aGeo.oLoraRank % 32 == 0) && (aGeo.groupIn % 32 == 0)
-        let pso: any MTLComputePipelineState = useMR
-            ? (isSub2 ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
-            : (isSub2 ? psoGroupedWoAGemvSub2 : psoGroupedWoAGemv)
+        let naxT16PSO = isShvq4 ? psoGroupedWoANAXT16Shvq4
+            : (isSub2 ? psoGroupedWoANAXT16Sub2 : psoGroupedWoANAXT16)
+        let useNaxT16 = naxT16PSO != nil && B >= 5 && B <= 16
+            && (aGeo.oLoraRank % 64 == 0) && (aGeo.groupIn % 32 == 0)
+        let useMR = !useNaxT16 && B > 1 && B <= 8 && (aGeo.oLoraRank % 32 == 0) && (aGeo.groupIn % 32 == 0)
+        let pso: any MTLComputePipelineState = useNaxT16
+            ? naxT16PSO!
+            : (useMR
+                ? (isSub2 ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
+                : (isSub2 ? psoGroupedWoAGemvSub2 : psoGroupedWoAGemv))
         enc.setComputePipelineState(pso)
         enc.bindTensors(blkZVha, lw.woA.blocks, blkQUpGate, blkZGated, startIndex: 0)
         enc.setBytes(&woP, length: MemoryLayout<DSparkGroupedWoAParams>.stride, index: 4)
-        let grid = useMR
-            ? MTLSize(width: aGeo.oLoraRank / 32, height: aGeo.oGroups, depth: 1)
-            : MTLSize(width: aGeo.oLoraRank / 32, height: aGeo.oGroups, depth: B)
-        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if useNaxT16 {
+            enc.dispatchThreadgroups(
+                MTLSize(width: aGeo.oLoraRank / 64, height: (B + 15) / 16, depth: aGeo.oGroups),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else {
+            let grid = useMR
+                ? MTLSize(width: aGeo.oLoraRank / 32, height: aGeo.oGroups, depth: 1)
+                : MTLSize(width: aGeo.oLoraRank / 32, height: aGeo.oGroups, depth: B)
+            enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
     }
 
     func encodeGreedyProfiledCBs(

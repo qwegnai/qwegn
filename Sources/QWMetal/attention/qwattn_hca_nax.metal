@@ -34,10 +34,23 @@ struct HCAAttnParams {
     uint hasSink;
 };
 
+struct DSparkNAXAttnParams {
+    uint B;
+    uint qHeads;
+    uint headDim;
+    uint qUpStride;
+    uint pos0;
+    uint ringSize;
+    uint slidingWindow;
+    uint hasSink;
+    uint swaMaskMode;
+};
+
 typedef BaseNAXFrag::dtype_frag_t<half>  hca_hfrag;
 typedef BaseNAXFrag::dtype_frag_t<float> hca_ffrag;
 
 // Grid: (T, (qHeads + 31) / 32, nSplit) or prefill ((qHeads + 31) / 32, T, 1), TG: (256, 1, 1).
+template <bool DSPARK_SWA = false>
 METAL_FUNC void qw_hca_attn_nax_run(
     device const half*     qUpGate,
     device const half*     compKV,
@@ -47,7 +60,7 @@ METAL_FUNC void qw_hca_attn_nax_run(
     device const float*    attnSink,
     device half*           outBuf,
     device float2*         partML,
-    constant HCAAttnParams& p,
+    HCAAttnParams          p,
     uint                   t,
     uint                   hGroup0,
     uint                   z,
@@ -62,12 +75,20 @@ METAL_FUNC void qw_hca_attn_nax_run(
     threadgroup float* part = sPart + sg_h * (4u * 16u * 32u);
 
     const uint pos = p.pos0 + t;
-    const uint totalComp = (pos + 1u) / p.compressRatio;
-    const bool sparseComp = (p.useBlockList != 0u) && (totalComp > p.compBudget);
-    const uint nCompSlots = sparseComp ? uint(blockCount[t]) : totalComp;
-    const uint swaStart = (pos + 1u > p.slidingWindow) ? (pos + 1u - p.slidingWindow) : 0u;
-    const uint nSwaSlots = (pos + 1u) - swaStart;
-    const uint slots = nCompSlots + nSwaSlots;
+    uint nCompSlots, swaStart, slots;
+    bool sparseComp = false;
+    if constexpr (DSPARK_SWA) {
+        const uint ctxRef = (p.useBlockList != 0u) ? p.pos0 : (pos + 1u);
+        swaStart = (ctxRef > p.slidingWindow) ? (ctxRef - p.slidingWindow) : 0u;
+        nCompSlots = (p.pos0 > swaStart) ? (p.pos0 - swaStart) : 0u;
+        slots = nCompSlots + p.T;
+    } else {
+        const uint totalComp = (pos + 1u) / p.compressRatio;
+        sparseComp = (p.useBlockList != 0u) && (totalComp > p.compBudget);
+        nCompSlots = sparseComp ? uint(blockCount[t]) : totalComp;
+        swaStart = (pos + 1u > p.slidingWindow) ? (pos + 1u - p.slidingWindow) : 0u;
+        slots = nCompSlots + ((pos + 1u) - swaStart);
+    }
     const float scale2 = rsqrt(float(HCA_NAX_DIM)) * 1.4426950408889634f;
 
     uint sBegin = 0u, sEnd = slots;
@@ -117,7 +138,7 @@ METAL_FUNC void qw_hca_attn_nax_run(
         }
     }
 
-    device const int* rowList = blockList + (size_t)t * p.listStride;
+    device const int* rowList = DSPARK_SWA ? nullptr : (blockList + (size_t)t * p.listStride);
     for (uint s0 = sBegin; s0 < sEnd; s0 += HCA_NAX_BK) {
         hca_hfrag kf[2][8];
         STEEL_PRAGMA_UNROLL
@@ -127,7 +148,14 @@ METAL_FUNC void qw_hca_attn_nax_run(
                 const uint slot = s0 + uint(f * 16 + sm + i * 8);
                 device const half* src = nullptr;
                 if (slot < sEnd) {
-                    if (slot < nCompSlots) {
+                    if constexpr (DSPARK_SWA) {
+                        if (slot < nCompSlots) {
+                            const uint ringIdx = (swaStart + slot) % p.ringMask;
+                            src = compKV + (size_t)ringIdx * HCA_NAX_DIM + dimCol;
+                        } else {
+                            src = swaKV + (size_t)(slot - nCompSlots) * HCA_NAX_DIM + dimCol;
+                        }
+                    } else if (slot < nCompSlots) {
                         const uint cIdx = sparseComp ? uint(rowList[slot]) : slot;
                         src = compKV + (size_t)cIdx * HCA_NAX_DIM + dimCol;
                     } else {
@@ -282,5 +310,27 @@ kernel void qwg_hca_attn_nax_prefill(
     const uint t = p.T - 1u - tg.y;
     qw_hca_attn_nax_run(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
                         t, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+}
+
+// DSpark SWA ring + bidirectional block KV attention on NAX: ((qHeads + 31) / 32, B, 1), TG: (256, 1, 1).
+kernel void qwg_dspark_block_hca_attn_nax(
+    device const half*               qUpGate  [[buffer(0)]],
+    device const half*               swaKV    [[buffer(1)]],
+    device const half*               blkKV    [[buffer(2)]],
+    device const float*              attnSink [[buffer(3)]],
+    device half*                     attOut   [[buffer(4)]],
+    constant DSparkNAXAttnParams&    dp       [[buffer(5)]],
+    uint2                            tg       [[threadgroup_position_in_grid]],
+    uint                             sg       [[simdgroup_index_in_threadgroup]],
+    uint                             lane     [[thread_index_in_simdgroup]]
+) {
+    if (tg.y >= dp.B || tg.x * 32u >= dp.qHeads || dp.headDim != HCA_NAX_DIM) return;
+    threadgroup float sPart[2u * 4u * 16u * 32u];
+    const HCAAttnParams p = {
+        dp.B, dp.pos0, dp.qHeads, dp.headDim, dp.qUpStride, 1u,
+        dp.slidingWindow, max(1u, dp.ringSize), 0u, 0u, dp.swaMaskMode, dp.hasSink
+    };
+    qw_hca_attn_nax_run<true>(qUpGate, swaKV, blkKV, nullptr, nullptr, attnSink, attOut, nullptr, p,
+                              tg.y, tg.x * 32u, 0u, 1u, sg, lane, sPart);
 }
 #endif // !defined(QW_DISABLE_NAX)

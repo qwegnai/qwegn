@@ -120,6 +120,29 @@ static inline void qwg_gemv_aq_gdn_inproj_rows4_m_body(device const char* blocks
     const uint tgEff = tg + (K >> 16u);
     const uint row0 = (tgEff * simd_per_tg + simd_id) * 4u;
     if (row0 >= realN) return;
+    const uint ctrlStride = 2u * QW_GDN_V_HEADS;
+    if (QW_LOW_GPR) {
+        for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
+            const bool hasSecond = (mBase + 1u) < mRows;
+            float4 acc0, acc1;
+            qwg_gemv_aq_rows4_m2_lowgpr_f16<BITS, GROUP>(blocks, x, row0, realN, realK, mBase, hasSecond, lane, acc0, acc1);
+            if (lane == 0u) {
+                const uint mCount = hasSecond ? 2u : 1u;
+                #pragma clang loop unroll(disable)
+                for (uint m = 0u; m < mCount; ++m) {
+                    const float4 am = (m == 0u) ? acc0 : acc1;
+                    device half* ym = y16 + (size_t)(mBase + m) * realN;
+                    device float* bm = controls + (size_t)(mBase + m) * ctrlStride;
+                    device float* gm = bm + QW_GDN_V_HEADS;
+                    qwg_aq_gdn_inproj_store_row(row0, am.x, ym, nullptr, aLog, dtBias, bm, gm);
+                    if (row0 + 1u < realN) qwg_aq_gdn_inproj_store_row(row0 + 1u, am.y, ym, nullptr, aLog, dtBias, bm, gm);
+                    if (row0 + 2u < realN) qwg_aq_gdn_inproj_store_row(row0 + 2u, am.z, ym, nullptr, aLog, dtBias, bm, gm);
+                    if (row0 + 3u < realN) qwg_aq_gdn_inproj_store_row(row0 + 3u, am.w, ym, nullptr, aLog, dtBias, bm, gm);
+                }
+            }
+        }
+        return;
+    }
     const uint nBlocks = realK >> 5u;
     const uint groupBytes = GROUP * BITS / 8 + 4u;
     const uint rowBytes = (realK / GROUP) * groupBytes;
@@ -127,7 +150,6 @@ static inline void qwg_gemv_aq_gdn_inproj_rows4_m_body(device const char* blocks
     const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
     const uint st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
     const uint st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
-    const uint ctrlStride = 2u * QW_GDN_V_HEADS;
     for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
         const uint mLim = min(4u, mRows - mBase);
         float4 acc[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};

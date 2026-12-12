@@ -110,23 +110,60 @@ extension QWEngineDriver.WeightLoader {
         let kConv = geometry.gdnConvKernel
 
         let ap = hasTensor(blk + "self_attn.q_proj.weight") ? (blk + "self_attn.") : (blk + "attention.")
-        let (inProj, qkvSub) = try concatQ4([
+        let qkvSpecs: [(name: String, n: Int)] = [
             (ap + "q_proj.weight", qkCh),
             (ap + "k_proj.weight", qkCh),
             (ap + "v_proj.weight", zC)
-        ], k: h)
+        ]
+        let isFullRank = geometry.kdaConfig?.isFullRank == true
+        let lowRank = geometry.kdaConfig?.lowRankDim ?? lr
+        let fgbSpecs: [(name: String, n: Int)] = isFullRank
+            ? [(ap + "f_proj.weight", zC), (ap + "g_proj.weight", zC)]
+            : [(ap + "f_a_proj.weight", lowRank), (ap + "g_a_proj.weight", lowRank), (ap + "b_proj.weight", vh)]
 
+        let qkvLayout = resolvedPlaneLayout(qkvSpecs[0].name, k: h)
+        let allSpecs = qkvSpecs + fgbSpecs
+        let canFuseQKVFGB = allSpecs.dropFirst().allSatisfy { spec in
+            let l = resolvedPlaneLayout(spec.name, k: h)
+            return l.bits == qkvLayout.bits && l.group == qkvLayout.group
+                && l.incumbent == qkvLayout.incumbent && l.shvq == qkvLayout.shvq
+                && l.rowBytes == qkvLayout.rowBytes
+        }
+
+        let inProj: QWWeightView
+        let qkvSub: [QWWeightView]
         let fgbProj: QWWeightView
         let fgbSub: [QWWeightView]
+        let qkvFgbProj: QWWeightView?
+        if canFuseQKVFGB {
+            let (merged, mergedSubs) = try concatQ4(qkvSpecs + fgbSpecs, k: h)
+            let rowBytes = qkvLayout.rowBytes
+            let qkvBytes = qkvC * rowBytes
+            let fgbN = fgbSpecs.reduce(0) { $0 + $1.n }
+            let inBlocks = QWTensorValue(region: merged.blocks.region, offset: merged.blocks.offset,
+                                         shape: QWTensorShape([qkvBytes / 2], .f16))
+            let fgbBlocks = QWTensorValue(region: merged.blocks.region, offset: merged.blocks.offset + qkvBytes,
+                                          shape: QWTensorShape([fgbN * rowBytes / 2], .f16))
+            guard let inV = merged.subview(blocks: inBlocks, n: qkvC, k: h),
+                  let fgbV = merged.subview(blocks: fgbBlocks, n: fgbN, k: h) else {
+                throw QWEngineDriverError.weightMissing(qkvSpecs[0].name, "kda qkv+fgb subview invalid")
+            }
+            qkvFgbProj = merged
+            inProj = inV
+            fgbProj = fgbV
+            qkvSub = Array(mergedSubs[0..<3])
+            fgbSub = Array(mergedSubs[3...])
+        } else {
+            (inProj, qkvSub) = try concatQ4(qkvSpecs, k: h)
+            (fgbProj, fgbSub) = try concatQ4(fgbSpecs, k: h)
+            qkvFgbProj = nil
+        }
+
         let bProjF16: QWTensorValue?
         let fB: QWTensorValue?
         let gB: QWTensorValue?
         let bSlotView: QWWeightView
-        if geometry.kdaConfig?.isFullRank == true {
-            (fgbProj, fgbSub) = try concatQ4([
-                (ap + "f_proj.weight", zC),
-                (ap + "g_proj.weight", zC)
-            ], k: h)
+        if isFullRank {
             var bFloats = try rawFloats(ap + "b_proj.weight", vh * h)
             if hl.weightBasis.rotatesActivations {
                 Self.fwht32OrthoInPlace(&bFloats)
@@ -136,12 +173,6 @@ extension QWEngineDriver.WeightLoader {
             gB = nil
             bSlotView = fgbSub[1]
         } else {
-            let lowRank = geometry.kdaConfig?.lowRankDim ?? lr
-            (fgbProj, fgbSub) = try concatQ4([
-                (ap + "f_a_proj.weight", lowRank),
-                (ap + "g_a_proj.weight", lowRank),
-                (ap + "b_proj.weight", vh)
-            ], k: h)
             fB = try f16w(ap + "f_b_proj.weight", zC * lowRank)
             gB = try f16w(ap + "g_b_proj.weight", zC * lowRank)
             bProjF16 = nil
@@ -186,7 +217,7 @@ extension QWEngineDriver.WeightLoader {
             gdn: QWEngineDriver.GdnW(
                 inProj: inProj, qkv: qkvSub[0], z: qkvSub[2], a: fgbSub[0], b: bSlotView,
                 conv: conv, normW: gnw, aLog: aLog, dtBias: dtB, out: out,
-                fgbProj: fgbProj, bProjF16: bProjF16, fB: fB, gB: gB),
+                fgbProj: fgbProj, qkvFgbProj: qkvFgbProj, bProjF16: bProjF16, fB: fB, gB: gB),
             attn: nil, moe: moe, mhc: mhcW
         )
     }

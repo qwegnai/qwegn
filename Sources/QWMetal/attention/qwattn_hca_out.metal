@@ -636,3 +636,140 @@ kernel void qwg_hca_grouped_wo_a_gemv_mr_sub2(
     threadgroup HCAWoAGemvMRTg st;
     qw_hca_grouped_wo_a_gemv_mr_body<true>(zIn, woABlocks, qUpGate, zGatedOut, p, st, tg, tid, sg, lane);
 }
+
+// 6d. Bit-exact zero-barrier grouped wo_a GEMV (T=1) & MR (2<=T<=4) for HQ4/AQ8/AQ4.
+METAL_FUNC void qw_hca_fma8_exact(thread float& acc, float4 wLo, float4 wHi, float4 x0, float4 x1) {
+    acc = precise::fma(wLo.x, x0.x, acc); acc = precise::fma(wHi.x, x1.x, acc);
+    acc = precise::fma(wLo.y, x0.y, acc); acc = precise::fma(wHi.y, x1.y, acc);
+    acc = precise::fma(wLo.z, x0.z, acc); acc = precise::fma(wHi.z, x1.z, acc);
+    acc = precise::fma(wLo.w, x0.w, acc); acc = precise::fma(wHi.w, x1.w, acc);
+}
+
+METAL_FUNC float qw_hca_reduce16(float v) {
+    v += simd_shuffle_xor(v, 8u); v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u); v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+
+template <int MODE>
+METAL_FUNC void qw_hca_unpack8(device const char* gp, float sc, float bi, uint w,
+                               thread float4& wLo, thread float4& wHi) {
+    if constexpr (MODE == 1) {
+        const Block_HQ4_G32 blk = *(device const Block_HQ4_G32*)gp;
+        half2 a01, a23, a45, a67;
+        unpack_hq4_word8(blk.qs[w], half2(blk.scale), half2(blk.bias), a01, a23, a45, a67);
+        wLo = float4(float(a01.x), float(a01.y), float(a23.x), float(a23.y));
+        wHi = float4(float(a45.x), float(a45.y), float(a67.x), float(a67.y));
+    } else if constexpr (MODE == 8) {
+        device const uchar4* p4 = (device const uchar4*)(gp + 4);
+        wLo = fma(float4(p4[2u * w + 0u]), sc, bi);
+        wHi = fma(float4(p4[2u * w + 1u]), sc, bi);
+    } else {
+        const uchar4 q = *(device const uchar4*)(gp + 4 + w * 4u);
+        wLo = fma(float4(uchar4(q.x & 0x0Fu, q.x >> 4u, q.y & 0x0Fu, q.y >> 4u)), sc, bi);
+        wHi = fma(float4(uchar4(q.z & 0x0Fu, q.z >> 4u, q.w & 0x0Fu, q.w >> 4u)), sc, bi);
+    }
+}
+
+template <int MODE, bool IS_MR>
+METAL_FUNC void qw_hca_grouped_wo_a_fast_body(
+    device const half* zIn, device const char* woABlocks,
+    device const half* qUpGate, device half* zGatedOut,
+    constant HCAGroupedWoAParams& p, threadgroup float* shOut,
+    uint3 tg, uint sg, uint lane
+) {
+    const uint cBase = tg.x * 32u, g = tg.y, rowsT = IS_MR ? min(p.T, 4u) : 1u, t0 = IS_MR ? 0u : tg.z;
+    if ((!IS_MR && t0 >= p.T) || rowsT == 0u || g >= p.oGroups || cBase >= p.oLoraRank) return;
+    const bool skipFwht = (p.isIncumbent & 0x10000u) != 0u;
+    const uint subRow = lane >> 4u, blkIdx = lane & 15u;
+    const uint baseRow = g * p.oLoraRank + cBase + sg * 4u + subRow;
+    const uint nBlocks = p.groupIn >> 5u;
+    const size_t blkBytes = (MODE == 8) ? 36u : 20u, rowBytes = (size_t)nBlocks * blkBytes;
+    device const char* r0 = woABlocks + (size_t)baseRow * rowBytes;
+    device const char* r1 = r0 + 2u * rowBytes;
+    const size_t xStride = (size_t)p.oGroups * p.groupIn;
+    device const half* xBase = zIn + ((size_t)t0 * p.oGroups + g) * p.groupIn;
+    constexpr uint MAXM = IS_MR ? 4u : 1u;
+    float acc0[MAXM], acc1[MAXM];
+    #pragma unroll
+    for (uint m = 0u; m < MAXM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    for (uint b = blkIdx; b < nBlocks; b += 16u) {
+        device const char* gp0 = r0 + (size_t)b * blkBytes;
+        device const char* gp1 = r1 + (size_t)b * blkBytes;
+        const float sc0 = (MODE == 1) ? 0.0f : float(*(device const half*)gp0);
+        const float bi0 = (MODE == 1) ? 0.0f : float(*(device const half*)(gp0 + 2));
+        const float sc1 = (MODE == 1) ? 0.0f : float(*(device const half*)gp1);
+        const float bi1 = (MODE == 1) ? 0.0f : float(*(device const half*)(gp1 + 2));
+        const size_t col = (size_t)(b << 5u);
+        #pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            float4 wLo0, wHi0, wLo1, wHi1;
+            qw_hca_unpack8<MODE>(gp0, sc0, bi0, w, wLo0, wHi0);
+            qw_hca_unpack8<MODE>(gp1, sc1, bi1, w, wLo1, wHi1);
+            #pragma unroll
+            for (uint m = 0u; m < MAXM; ++m) {
+                if (!IS_MR || m < rowsT) {
+                    device const half* xm = xBase + (size_t)m * xStride + col + w * 8u;
+                    const float4 x0 = float4(*(device const half4*)xm);
+                    const float4 x1 = float4(*(device const half4*)(xm + 4u));
+                    qw_hca_fma8_exact(acc0[m], wLo0, wHi0, x0, x1);
+                    qw_hca_fma8_exact(acc1[m], wLo1, wHi1, x0, x1);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < MAXM; ++m) {
+        if (!IS_MR || m < rowsT) {
+            const float s0 = qw_hca_reduce16(acc0[m]), s1 = qw_hca_reduce16(acc1[m]);
+            if (blkIdx == 0u) {
+                shOut[m * 32u + sg * 4u + subRow] = s0;
+                shOut[m * 32u + sg * 4u + subRow + 2u] = s1;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < rowsT) {
+        const uint tOut = IS_MR ? sg : t0;
+        const uint globalCol = g * p.oLoraRank + cBase + lane;
+        const float gate = float(qUpGate[(size_t)tOut * p.qUpStride + p.oGateOffset + globalCol]);
+        const float gated = shOut[sg * 32u + lane] / (1.0f + exp(-gate));
+        zGatedOut[(size_t)tOut * (p.oGroups * p.oLoraRank) + globalCol] =
+            half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
+    }
+}
+
+kernel void qwg_hca_grouped_wo_a_gemv_hq4(
+    device const half* zIn [[buffer(0)]], device const char* woABlocks [[buffer(1)]],
+    device const half* qUpGate [[buffer(2)]], device half* zGatedOut [[buffer(3)]],
+    constant HCAGroupedWoAParams& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { threadgroup float shOut[32]; qw_hca_grouped_wo_a_fast_body<1, false>(zIn, woABlocks, qUpGate, zGatedOut, p, shOut, tg, sg, lane); }
+
+kernel void qwg_hca_grouped_wo_a_gemv_aq8(
+    device const half* zIn [[buffer(0)]], device const char* woABlocks [[buffer(1)]],
+    device const half* qUpGate [[buffer(2)]], device half* zGatedOut [[buffer(3)]],
+    constant HCAGroupedWoAParams& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { threadgroup float shOut[32]; qw_hca_grouped_wo_a_fast_body<8, false>(zIn, woABlocks, qUpGate, zGatedOut, p, shOut, tg, sg, lane); }
+
+kernel void qwg_hca_grouped_wo_a_gemv_aq4(
+    device const half* zIn [[buffer(0)]], device const char* woABlocks [[buffer(1)]],
+    device const half* qUpGate [[buffer(2)]], device half* zGatedOut [[buffer(3)]],
+    constant HCAGroupedWoAParams& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { threadgroup float shOut[32]; qw_hca_grouped_wo_a_fast_body<4, false>(zIn, woABlocks, qUpGate, zGatedOut, p, shOut, tg, sg, lane); }
+
+kernel void qwg_hca_grouped_wo_a_gemv_mr_hq4(
+    device const half* zIn [[buffer(0)]], device const char* woABlocks [[buffer(1)]],
+    device const half* qUpGate [[buffer(2)]], device half* zGatedOut [[buffer(3)]],
+    constant HCAGroupedWoAParams& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { threadgroup float shOut[128]; qw_hca_grouped_wo_a_fast_body<1, true>(zIn, woABlocks, qUpGate, zGatedOut, p, shOut, tg, sg, lane); }
+
+kernel void qwg_hca_grouped_wo_a_gemv_mr_aq8(
+    device const half* zIn [[buffer(0)]], device const char* woABlocks [[buffer(1)]],
+    device const half* qUpGate [[buffer(2)]], device half* zGatedOut [[buffer(3)]],
+    constant HCAGroupedWoAParams& p [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { threadgroup float shOut[128]; qw_hca_grouped_wo_a_fast_body<8, true>(zIn, woABlocks, qUpGate, zGatedOut, p, shOut, tg, sg, lane); }

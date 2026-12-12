@@ -698,13 +698,23 @@ kernel void qwg_kda_gates_direct(
     device const half* fgbRow = fgb + (size_t)t * fgbStride;
 
     threadgroup float sgSum[8];
-    threadgroup float sDecayRate;
     if (hasRawBProj != 0u) {
         device const half* xRow = ln1 + (size_t)t * QW_HIDDEN;
         device const half* bRow = bProjF16 + (size_t)h * QW_HIDDEN;
         float bPart = 0.0f;
-        for (uint k = tid; k < QW_HIDDEN; k += QW_GDN_HEAD_DIM) {
-            bPart = fma(float(xRow[k]), float(bRow[k]), bPart);
+        if ((QW_HIDDEN & 3u) == 0u) {
+            const uint h4 = QW_HIDDEN >> 2u;
+            device const half4* x4 = (device const half4*)xRow;
+            device const half4* b4 = (device const half4*)bRow;
+            for (uint k4 = tid; k4 < h4; k4 += QW_GDN_HEAD_DIM) {
+                const float4 xv = float4(x4[k4]);
+                const float4 bv = float4(b4[k4]);
+                bPart = fma(xv.x, bv.x, fma(xv.y, bv.y, fma(xv.z, bv.z, fma(xv.w, bv.w, bPart))));
+            }
+        } else {
+            for (uint k = tid; k < QW_HIDDEN; k += QW_GDN_HEAD_DIM) {
+                bPart = fma(float(xRow[k]), float(bRow[k]), bPart);
+            }
         }
         bPart = simd_sum(bPart);
         if ((tid & 31u) == 0u) sgSum[tid >> 5u] = bPart;
@@ -714,23 +724,21 @@ kernel void qwg_kda_gates_direct(
             float bVal = 0.0f;
             for (uint s = 0u; s < nSG; ++s) bVal += sgSum[s];
             betas[(size_t)t * QW_GDN_V_HEADS + h] = 1.0f / (1.0f + exp(-bVal));
-            sDecayRate = exp(aLog[h]);
         }
     } else if (tid == 0u) {
         const float bVal = float(fgbRow[2u * QW_GDN_Z_CH + h]);
         betas[(size_t)t * QW_GDN_V_HEADS + h] = 1.0f / (1.0f + exp(-bVal));
-        sDecayRate = exp(aLog[h]);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const float decayRate = exp(aLog[h]);
     const uint c = h * QW_GDN_HEAD_DIM + tid;
     const float gVal = float(fgbRow[c]) + dtBias[c];
     const size_t outIdx = (size_t)t * QW_GDN_Z_CH + c;
     if (gateLowerBound > -1.0e30f) {
-        glog[outIdx] = exp(gateLowerBound / (1.0f + exp(-(sDecayRate * gVal))));
+        glog[outIdx] = exp(gateLowerBound / (1.0f + exp(-(decayRate * gVal))));
     } else {
         const float sp = (gVal > 20.0f) ? gVal : log(1.0f + exp(gVal));
-        glog[outIdx] = exp(-sDecayRate * sp);
+        glog[outIdx] = exp(-decayRate * sp);
     }
     zOut[outIdx] = fgbRow[QW_GDN_Z_CH + c];
 }

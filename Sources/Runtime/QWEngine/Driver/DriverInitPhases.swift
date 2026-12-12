@@ -401,6 +401,11 @@ extension QWEngineDriver {
             ? ((geometry.shortConvConfig?.isGated ?? true) ? 3 * H : H) : 0
         let scOutCols = geometry.shortConvLayerCount > 0 ? H : 0
         let gateCols = geometry.hasSeparateHeadWiseAttnGate ? geometry.qHeads : 0
+        let qkvFgb16: QWTensorValue? = geometry.gdnVectorDecay ? try tv(qkvC + fgbC, .f16) : nil
+        let fgb16: QWTensorValue? = qkvFgb16.map {
+            QWTensorValue(region: $0.region, offset: $0.offset + qkvC * 2,
+                          shape: QWTensorShape([max(1, fgbC)], .f16))
+        }
         let sc = Scratch(
             x: try tv(H, .f16),
             ln1: try tv(H, .f16), ln2: try tv(H, .f16),
@@ -429,7 +434,7 @@ extension QWEngineDriver {
             moe: geometry.numExperts > 0 ? try Self.makeMoEScratch(tv, rows: 1, geometry: geometry, useGroupedNAX: useGroupedNAX) : nil,
             mhcStream: try geometry.mhcConfig.map { try tv($0.streams * H, .f32) },
             mhcControls: try geometry.mhcConfig.map { try tv($0.streams + $0.streams * $0.streams, .f32) },
-            fgb16: geometry.gdnVectorDecay ? try tv(fgbC, .f16) : nil,
+            fgb16: fgb16, qkvFgb16: qkvFgb16,
             shortConvIn16: try tv(scInCols, .f16),
             shortConvOut16: try tv(scOutCols, .f16),
             attnGate16: try tv(gateCols, .f16)

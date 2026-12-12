@@ -25,17 +25,19 @@ extension QWEngineDriver {
         let conv: QWTensorValue, normW: QWTensorValue, aLog: QWTensorValue, dtBias: QWTensorValue
         let out: QWWeightView
         let fgbProj: QWWeightView?
+        let qkvFgbProj: QWWeightView?
         let bProjF16: QWTensorValue?
         let fB: QWTensorValue?
         let gB: QWTensorValue?
 
         init(inProj: QWWeightView, qkv: QWWeightView, z: QWWeightView, a: QWWeightView, b: QWWeightView,
              conv: QWTensorValue, normW: QWTensorValue, aLog: QWTensorValue, dtBias: QWTensorValue,
-             out: QWWeightView, fgbProj: QWWeightView? = nil, bProjF16: QWTensorValue? = nil,
-             fB: QWTensorValue? = nil, gB: QWTensorValue? = nil) {
+             out: QWWeightView, fgbProj: QWWeightView? = nil, qkvFgbProj: QWWeightView? = nil,
+             bProjF16: QWTensorValue? = nil, fB: QWTensorValue? = nil, gB: QWTensorValue? = nil) {
             self.inProj = inProj; self.qkv = qkv; self.z = z; self.a = a; self.b = b
             self.conv = conv; self.normW = normW; self.aLog = aLog; self.dtBias = dtBias
-            self.out = out; self.fgbProj = fgbProj; self.bProjF16 = bProjF16; self.fB = fB; self.gB = gB
+            self.out = out; self.fgbProj = fgbProj; self.qkvFgbProj = qkvFgbProj
+            self.bProjF16 = bProjF16; self.fB = fB; self.gB = gB
         }
     }
     final class AttnW: @unchecked Sendable {
@@ -302,6 +304,7 @@ extension QWEngineDriver {
         let mhcStream: QWTensorValue?
         let mhcControls: QWTensorValue?
         let fgb16: QWTensorValue?
+        let qkvFgb16: QWTensorValue?
         let shortConvIn16: QWTensorValue
         let shortConvOut16: QWTensorValue
         let attnGate16: QWTensorValue
@@ -326,7 +329,7 @@ extension QWEngineDriver {
              keysHi: QWTensorValue, keysLo: QWTensorValue, token: QWTensorValue,
              partials: QWMRegion, moe: MoEScratch?,
              mhcStream: QWTensorValue? = nil, mhcControls: QWTensorValue? = nil,
-             fgb16: QWTensorValue? = nil,
+             fgb16: QWTensorValue? = nil, qkvFgb16: QWTensorValue? = nil,
              shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
              attnGate16: QWTensorValue) {
             self.x = x; self.ln1 = ln1; self.ln2 = ln2
@@ -350,6 +353,7 @@ extension QWEngineDriver {
             self.partials = partials; self.moe = moe
             self.mhcStream = mhcStream; self.mhcControls = mhcControls
             self.fgb16 = fgb16
+            self.qkvFgb16 = qkvFgb16
             self.shortConvIn16 = shortConvIn16
             self.shortConvOut16 = shortConvOut16
             self.attnGate16 = attnGate16

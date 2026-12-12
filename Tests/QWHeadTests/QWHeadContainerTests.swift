@@ -158,4 +158,73 @@ final class QWHeadContainerTests: XCTestCase {
             }
         }
     }
+
+    func testBatchedGreedyArgmaxAQMultiRowMatchesHostReference() throws {
+        let geom = QWModelGeometry.qwen38_27b
+        let testK = geom.hidden
+        let testRows = 73
+        for (bits, group) in [(8, 32), (4, 64)] {
+            var bytes = Data()
+            let maxVal = UInt32((1 << bits) - 1)
+            for r in 0..<testRows {
+                for g in 0..<(testK / group) {
+                    let vals = (0..<group).map { i in UInt32((i * 3 + r * 17 + g * 29) % Int(maxVal + 1)) }
+                    bytes.append(try QWAQBlock.pack(bits: bits, group: group, values: vals,
+                                                    scale: 0.00390625, bias: -0.0078125))
+                }
+            }
+            let arena = try arena(weights: bytes.count)
+            let w = try arena.weightsRegion().allocate(QWTensorShape([bytes.count / 2], .f16))
+            arena.copyIn(w, from: bytes)
+            let view = try XCTUnwrap(QWWeightView(blocks: w, n: testRows, k: testK,
+                                                  bits: bits, groupSize: group, isRotated: false))
+            let act = arena.activationsRegion()
+            let slots = (testRows + 31) / 32
+            for m in [2, 3, 4, 5, 8] {
+                let x = try act.allocate(QWTensorShape([m * testK], .f16))
+                let kh = try act.allocate(QWTensorShape([m * slots], .i32))
+                let kl = try act.allocate(QWTensorShape([m * slots], .i32))
+                let toks = try act.allocate(QWTensorShape([m], .i32))
+                let xp = arena.cpuPointer(of: x).assumingMemoryBound(to: Float16.self)
+                var expected: [Int32] = []
+                for row in 0..<m {
+                    let rowX: [Float16] = (0..<testK).map { i in
+                        Float16(Float((i * (row + 3) + row * 19) % 19 - 9) / 16)
+                    }
+                    for i in 0..<testK { xp[row * testK + i] = rowX[i] }
+                    let blockBytes = QWAQBlock.bytes(bits: bits, group: group)
+                    let xs = rowX.map(Float.init)
+                    var bestVal = -Float.infinity
+                    var bestIdx = 0
+                    bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                        for r in 0..<testRows {
+                            var s: Float = 0
+                            for g in 0..<(testK / group) {
+                                let at = (r * (testK / group) + g) * blockBytes
+                                let blk = UnsafeRawBufferPointer(rebasing: raw[at..<(at + blockBytes)])
+                                s += QWAQBlock.dot(group: blk, bits: bits, group: group,
+                                                   x: Array(xs[(g * group)..<((g + 1) * group)]))
+                            }
+                            if s > bestVal { bestVal = s; bestIdx = r }
+                        }
+                    }
+                    expected.append(Int32(bestIdx))
+                }
+                let cb = try XCTUnwrap(Self.hal.queue.makeCommandBuffer())
+                let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+                try QWHead.encodeBatchedGreedyArgmax(
+                    enc, hal: Self.hal, storage: .q4g(view), x: x,
+                    keysHi: kh, keysLo: kl, tokens: toks,
+                    geometry: geom, M: m, N: testRows, softcap: 0.0
+                )
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                let got = arena.cpuPointer(of: toks).assumingMemoryBound(to: Int32.self)
+                for row in 0..<m {
+                    XCTAssertEqual(got[row], expected[row], "aq\(bits)_g\(group) M=\(m) row=\(row)")
+                }
+            }
+        }
+    }
 }

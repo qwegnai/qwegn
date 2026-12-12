@@ -39,11 +39,11 @@
   </g>
 
   <g transform="translate(28, 24)">
-    <rect x="0.0" y="0.0" width="266" height="28" rx="14.0" fill="#1c1936" stroke="#818cf8" stroke-width="1.2"/>
+    <rect x="0.0" y="0.0" width="272" height="28" rx="14.0" fill="#1c1936" stroke="#818cf8" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#a5b4fc"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#c7d2fe" letter-spacing="0.25">QWEGN v0.41.1 · MODEL PROFILE</text>
-    <rect x="276.0" y="0.0" width="420" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-    <text x="486.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">280B (14B ACT) · DSPARK · 2 UMA PACKS</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#c7d2fe" letter-spacing="0.25">QWEGN v0.52.0+ · MODEL PROFILE</text>
+    <rect x="282.0" y="0.0" width="414" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <text x="489.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">280B (14B ACT) · DSPARK · 2 UMA PACKS</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="27">ERNIE-5.5-Flash-Preview (Track C &amp; Track A)</text>
     <text x="0" y="92" fill="#cbd5e1" class="subtitle" font-size="14.5">43L Hybrid Latent-MoE (512 Experts · Dual-Split Top-10 + 1 Shared · 37 HCA + 6 MLA-DSA)</text>
     <text x="0" y="114" fill="#cbd5e1" class="subtitle" font-size="14.5">Native chatv2p3 &amp; Parallel &lt;ernie:tool_call&gt; · Bundled DSpark + FlashIndexer · 1M Context</text>
@@ -61,13 +61,13 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="184" height="26" rx="13.0" fill="#0c2a3a" stroke="#0ea5e9" stroke-width="1.2"/>
     <text x="110.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.2">NAX PREFILL &amp; SCALING</text>
-    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="44">1,545</text>
+    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="44">1,418</text>
     <text x="164.5" y="88" fill="#38bdf8" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">1,545 @4K · 1,260 @16K (C)</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">1,051 @4K · 1,000 @16K (Track A)</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">1,111 @65.6K · 38×–77× Cache</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">1,418 @4.4K · 1,168 @17K (C)</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">1,368 @4.4K · 1,203 @17K (A)</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">1,258–1,268 srv · 930×–997×</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">18–30 ms warm TTFT · QLSA v1</text>
+    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">7–8 ms warm TTFT · 1M Admit</text>
     <text x="18" y="238" fill="#38bdf8" class="mono" font-size="13">37 HCA NAX + 6 MLA-DSA Tiles</text>
   </g>
 
@@ -75,13 +75,13 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="188" height="26" rx="13.0" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
     <text x="112.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">DSPARK SPECULATIVE</text>
-    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">110.6</text>
+    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">119.4</text>
     <text x="164.5" y="88" fill="#c084fc" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">DSpark · 7.11 tok/step (3.47×)</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">JSON 89.5 · Code 63.9 · Prose 62.7</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">60.9 @65.6K · 43.3–44.8 Serial</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">DSpark @65.6K · 7.38/step</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">JSON 95.2 (C) · 85.0 (A) · 60.9 d7</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">68.0 @65.6K (C) · 47.4 / 35.8 d0</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">dspark.qwp 4.39 GiB · Conf Sched</text>
+    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">dspark.qwp 4.39 GiB · NAX SWA</text>
     <text x="18" y="238" fill="#c084fc" class="mono" font-size="13">0 Heap &amp; 0 Metal Decode Allocs</text>
   </g>
 
@@ -89,14 +89,14 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="188" height="26" rx="13.0" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
     <text x="112.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">QUALITY &amp; 100% UMA</text>
-    <text x="18" y="90" fill="url(#emeraldGrad)" class="title mono" font-size="44">81–83</text>
+    <text x="18" y="90" fill="url(#emeraldGrad)" class="title mono" font-size="44">82–83</text>
     <text x="164.5" y="88" fill="#34d399" class="title mono" font-size="17">/100</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Code-100 (Track A) · 78 (Track C)</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">291/291–292/292 API · 36/36 Fid</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">3/3 16K Needles · 9/9 Server QA</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Code-100: 82 (C) · 83 (A)</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">291/291 API · 36/36 (100%) Fid</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">100% Cap (A) · 10/10 Core (C)</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#34d399" class="mono" font-size="13">77.9 GiB (C) · 81.6 GiB (A) Disk</text>
-    <text x="18" y="238" fill="#34d399" class="mono" font-size="13">Apache-2.0 · 100% UMA Resident</text>
+    <text x="18" y="218" fill="#34d399" class="mono" font-size="13">3/3 16K–126K Needles · 9/9 QA</text>
+    <text x="18" y="238" fill="#34d399" class="mono" font-size="13">77.9G (C) · 81.6G (A) · 1M UMA</text>
   </g>
 
   <g transform="translate(28, 446)">
@@ -104,11 +104,11 @@
     <rect x="22.0" y="16.0" width="388" height="26" rx="13.0" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
     <text x="216.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.3">37 HCA + 6 MLA-DSA + DSPARK + CHATV2P3</text>
     <text x="22" y="68" fill="#f8fafc" class="title" font-size="18">ernie5_5_moe: MXFP4/FP8 Source → Native QWP1 + DSpark + FlashIndexer</text>
-    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14.5">• 37 HCA + 6 MLA: 128:1 SWA HCA + 64H MLA-DSA w/ FlashIndexer (3.00 MiB BF16)</text>
+    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14.5">• 37 HCA + 6 MLA: 0-barrier wo_a GEMV/MR · 64H MLA-DSA + FlashIndexer (3.0M)</text>
     <text x="22" y="122" fill="#38bdf8" class="mono" font-size="14.5">• Latent-MoE + mHC: 4-stream Sinkhorn-20 · 512 experts (latent=2048) · top-10+1</text>
-    <text x="22" y="146" fill="#c084fc" class="mono" font-size="14.5">• Bundled dspark: 4.39 GiB (86 tensors) · d=7 Markov+Tree + confidence sched</text>
-    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• chatv2p3 &amp; Tools: Parallel &lt;ernie:tool_call&gt;/&lt;invoke&gt; · reasoning off/low/high</text>
-    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• 513→65.6K Scale: 962–1,193 pre · 53.4–60.9 dec · 90.2–96.0 spec (Track C)</text>
+    <text x="22" y="146" fill="#c084fc" class="mono" font-size="14.5">• Bundled dspark: 4.39 GiB · NAX SWA block attn + M=5..16 NAX MoE/wo_a</text>
+    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• chatv2p3 &amp; Tools: Parallel &lt;ernie:tool_call&gt;/&lt;invoke&gt; · 94.4–100% cap (low)</text>
+    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• 514→65.6K Scale: 935–1,214 pre · 52.5–70.8 dec · 112.7–119.4 spec (Track C)</text>
   </g>
 
   <g transform="translate(28, 676)">
@@ -119,8 +119,8 @@
     <text x="22" y="98" fill="#34d399" class="mono" font-size="14.5">• Track C QWP1: 397 HQ4_M5 trunk + HQ8 head + 64,512 SHVQ15/3 (76.37G GPU)</text>
     <text x="22" y="122" fill="#34d399" class="mono" font-size="14.5">• Track A QWP1: 398 HQ8_G32 trunk/head + 64,512 SHVQ15/3 (80.02G GPU)</text>
     <text x="22" y="146" fill="#c084fc" class="mono" font-size="14.5">• Routed &amp; Router: 43,008 SHVQ15_G64 gate/up + 21,504 SHVQ3_G64 down + BF16/F32</text>
-    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• Sidecars &amp; RAM: model.qlsa (4.05M) · 77.1–82.3 GiB (C) · 80.8–85.8 GiB (A)</text>
-    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Parity &amp; Gates: 100% greedy determinism · 0.998–0.999 top-1 prob · audit ok</text>
+    <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• 1M Admission  : 78.3G plan / 81.5G RAM (C) · 82.0G plan / 85.1G RAM (A)</text>
+    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Parity &amp; Gates: 100% greedy parity · 0.998–0.999 top-1 · 3/3 16K–126K needles</text>
   </g>
 
   <g transform="translate(28, 906)">
@@ -129,6 +129,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="10.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.41.1 · q4 KV · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="11" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.0+ · q4 KV · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

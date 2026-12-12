@@ -55,7 +55,7 @@ extension QWMoEOperator {
         let I = w.intermediate, ISh = w.sharedIntermediate
         let routerCols = w.splitFeatureRouting ? (2 * E) : E
         let allowDenseNax = supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
-        let minNax = allowDenseNax ? 8 : Int.max
+        let minNax = allowDenseNax ? 5 : Int.max
         let neededGU32 = T * K * 2 * I
         let neededAct32 = T * K * I
         let hasFallbackF32Scratch = T <= 8

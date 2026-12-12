@@ -206,7 +206,7 @@ public enum QWRuntimeDoorPlanner {
         ))
 
         specs.append(contentsOf: QWMTPDraftEncoder.requiredPipelineSpecs(needsMTP: needsMTP))
-        if hasDSpark { specs.append(contentsOf: QWDSparkDrafter.requiredPipelineSpecs()) }
+        if hasDSpark { specs.append(contentsOf: QWDSparkDrafter.requiredPipelineSpecs(halCaps: halCaps)) }
         if hasEcho { specs.append(contentsOf: QWEchoDraftEncoder.requiredPipelineSpecs()) }
 
         let includeBatchMLP = needsMTP || (geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil)

@@ -294,14 +294,17 @@ extension QWHead {
                 var kU = UInt32(hidden)
                 enc.setBytes(&kU, length: 4, index: 5)
                 finSoftcap = softcap
-                if view.isSHVQ && M >= 2 && vocabN < (1 << 24) {
-                    let psoM4 = QWGemmAQ.headArgmaxM4KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true)
-                        .flatMap { try? hal.pipeline($0) }
+                if M >= 2 && vocabN < (1 << 24) {
+                    let psoM4 = view.isSHVQ
+                        ? QWGemmAQ.headArgmaxM4KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true)
+                            .flatMap { try? hal.pipeline($0) }
+                        : nil
+                    let maxChunk = (view.isSHVQ && psoM4 == nil) ? 8 : 4
                     var activeIsM4 = false
                     var rowOffset = 0
                     while rowOffset < M {
                         let rem = M - rowOffset
-                        let chunk = (psoM4 != nil)
+                        let chunk = (maxChunk == 4)
                             ? ((rem > 4 && rem - 4 == 1) ? 3 : min(4, rem))
                             : min(8, rem)
                         let useM4 = (chunk >= 2 && chunk <= 4) && (psoM4 != nil)

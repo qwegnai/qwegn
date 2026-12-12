@@ -69,7 +69,7 @@ extension QWGemm {
             name = aqName
         }
         let useBucket = !upWeight.isSHVQ
-        if useBucket && hal.caps.registerBudgetTier != .gpr96Pro {
+        if useBucket {
             let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
             enc.setComputePipelineState(pso)
             enc.bindTensors(upWeight.blocks, hcLow, xn, mixed, rotMixed, startIndex: 0)
@@ -241,7 +241,7 @@ extension QWGemm {
             if a0 < b0 + len && b0 < a0 + len { return false }
         }
         let useBucket = !downWeight.isSHVQ
-        if useBucket && hal.caps.registerBudgetTier != .gpr96Pro {
+        if useBucket {
             let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
             enc.setComputePipelineState(pso)
             enc.bindTensors(downWeight.blocks, x, src ?? x, inj ?? x, xOut ?? xn, normWeight, xn, yLow, injWeight, yInj,

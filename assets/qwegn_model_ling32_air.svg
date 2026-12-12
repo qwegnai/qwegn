@@ -39,11 +39,11 @@
   </g>
 
   <g transform="translate(28, 24)">
-    <rect x="0.0" y="0.0" width="266" height="28" rx="14.0" fill="#1c1936" stroke="#818cf8" stroke-width="1.2"/>
+    <rect x="0.0" y="0.0" width="272" height="28" rx="14.0" fill="#1c1936" stroke="#818cf8" stroke-width="1.2"/>
     <circle cx="15.0" cy="14.0" r="4.5" fill="#a5b4fc"/>
-    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#c7d2fe" letter-spacing="0.25">QWEGN v0.36.0 · MODEL PROFILE</text>
-    <rect x="276.0" y="0.0" width="420" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-    <text x="486.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">124B (5.5B ACT) · 2,847 PRE · 103.7 NEXTN</text>
+    <text x="27.0" y="18.6" class="sans" font-size="12.5" font-weight="700" fill="#c7d2fe" letter-spacing="0.25">QWEGN v0.52.0+ · MODEL PROFILE</text>
+    <rect x="282.0" y="0.0" width="414" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <text x="489.0" y="18.6" text-anchor="middle" class="sans" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">124B (5.5B ACT) · 3,204 PRE · 118.5 SPEC</text>
     <text x="0" y="64" fill="#f8fafc" class="title" font-size="27">Ling-3.2-air (HQ8_G32 + SHVQ3_G64)</text>
     <text x="0" y="92" fill="#cbd5e1" class="subtitle" font-size="14.5">42L Hybrid-Linear MoE (512 Experts · Top-8 + 1 Shared · 35 KDA + 7 Direct-Q MLA)</text>
     <text x="0" y="114" fill="#cbd5e1" class="subtitle" font-size="14.5">Group-8 Router · NextN MTP · 27L Metal ViT + VideoRoPE · 52.23 GiB (3.41 bpw) · 262K</text>
@@ -61,13 +61,13 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="184" height="26" rx="13.0" fill="#0c2a3a" stroke="#0ea5e9" stroke-width="1.2"/>
     <text x="110.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.2">NAX KDA + MLA PREFILL</text>
-    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="44">2,847</text>
+    <text x="18" y="90" fill="url(#cyanGrad)" class="title mono" font-size="44">3,204</text>
     <text x="164.5" y="88" fill="#38bdf8" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">2,847 @4.1K · 2,292 @8.3K</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">2,141.4 @10.4K srv · 1,651 @16K</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">14.5× warm cache (535 → 37 ms)</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">3,204 CLI · 3,128 @4.1K</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">2,934 unseen · 2,732 @10.4K srv</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">540.1× warm cache (3.8 s → 7 ms)</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">124 ms cold TTFT (llmprobe)</text>
+    <text x="18" y="218" fill="#38bdf8" class="mono" font-size="13">87 ms cold TTFT (llmprobe)</text>
     <text x="18" y="238" fill="#38bdf8" class="mono" font-size="13">Full-Rank KDA + Direct-Q MLA</text>
   </g>
 
@@ -75,13 +75,13 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="188" height="26" rx="13.0" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
     <text x="112.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">DECODE &amp; 52.2 GiB UMA</text>
-    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">100.0</text>
+    <text x="18" y="90" fill="url(#purpleGrad)" class="title mono" font-size="44">105.4</text>
     <text x="164.5" y="88" fill="#c084fc" class="title mono" font-size="17">tok/s</text>
-    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Serve NextN · 103.7 CLI MTP</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">76.2–78.3 serial (100% SHA-256)</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">50.1–51.4 GiB CLI · 55.0 GiB srv</text>
+    <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Serve NextN · 103.1 CLI MTP</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">80.1 serial · 151 B=4 · 205 B=8</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">51.5–52.8 GiB CLI · 55.0 GiB srv</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">+1.6% steady drift · 0 allocs</text>
+    <text x="18" y="218" fill="#c084fc" class="mono" font-size="13">0.0% steady drift · 0 allocs</text>
     <text x="18" y="238" fill="#c084fc" class="mono" font-size="13">2,800 B/tok q4 · 4,508 B q8 KV</text>
   </g>
 
@@ -89,14 +89,14 @@
     <rect width="288" height="268" rx="16" fill="url(#cardGrad)" stroke="#2c3563" stroke-width="1.4"/>
     <rect x="18.0" y="16.0" width="188" height="26" rx="13.0" fill="#33230c" stroke="#f59e0b" stroke-width="1.2"/>
     <text x="112.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#fde68a" letter-spacing="0.2">NEXTN MTP-1 &amp; QUALITY</text>
-    <text x="18" y="90" fill="url(#amberGrad)" class="title mono" font-size="44">110.5</text>
+    <text x="18" y="90" fill="url(#amberGrad)" class="title mono" font-size="44">118.5</text>
     <text x="164.5" y="88" fill="#fbbf24" class="title mono" font-size="17">tok/s</text>
     <text x="18" y="120" fill="#f8fafc" class="title" font-size="15.5">Predictable · 1.98 tok/step</text>
-    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">86.0 novel (1.29×) · 95–100% acc</text>
-    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">100% capability (strong)</text>
+    <text x="18" y="144" fill="#cbd5e1" class="subtitle" font-size="13.5">89.8 novel (1.32×) · 100% cap</text>
+    <text x="18" y="165" fill="#cbd5e1" class="subtitle" font-size="13.5">79/100 Code-100 · 10/10 Core-10</text>
     <line x1="18" y1="196" x2="270" y2="196" stroke="#1e293b" stroke-width="1"/>
-    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">98.04% fidelity (36/36 items)</text>
-    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">285/293 API · 67/88 agentic</text>
+    <text x="18" y="218" fill="#fbbf24" class="mono" font-size="13">291/291 API · 100% fid (36/36)</text>
+    <text x="18" y="238" fill="#fbbf24" class="mono" font-size="13">64/88 agentic · 3/3 to 137.4K</text>
   </g>
 
   <g transform="translate(28, 446)">
@@ -104,11 +104,11 @@
     <rect x="22.0" y="16.0" width="404" height="26" rx="13.0" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
     <text x="224.0" y="33.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.3">35 KDA + 7 DIRECT-Q MLA + GROUP-8 MOE (E=512)</text>
     <text x="22" y="68" fill="#f8fafc" class="title" font-size="18">bailing_moe_v3_vl: Hybrid-Linear Recurrence + 3D VideoRoPE Vision</text>
-    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14.5">• 35 Full-Rank KDA : no_kda_lora · conv_k=4 · kda_lower_bound=-5 · 2560D hidden</text>
+    <text x="22" y="98" fill="#38bdf8" class="mono" font-size="14.5">• 35 Full-Rank KDA : Merged qkv+fgb T=1 GEMV · half4 gates · 2560D hidden</text>
     <text x="22" y="122" fill="#38bdf8" class="mono" font-size="14.5">• 7 Direct-Q MLA   : 512D latent KV · 128D nope + 64D interleaved RoPE · norm_qkv</text>
     <text x="22" y="146" fill="#38bdf8" class="mono" font-size="14.5">• Group-Limited MoE: 2 dense L0–1 (6144) + 40 × 512 exp (n_grp=8/4, clamp L35–41)</text>
     <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• 27L ViT + Video  : 1152D ViT · 2-layer GELU linear_proj · 3D VideoRoPE [8,12,12]</text>
-    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• NextN &amp; Context  : Dedicated NextN L42 (+1.2 GiB) · 262,144 native · 3/3 @ 16.9K</text>
+    <text x="22" y="194" fill="#34d399" class="mono" font-size="14.5">• NextN &amp; Context  : Dedicated NextN L42 (+1.2 GiB) · 262K native · 3/3 16.9K–137K</text>
   </g>
 
   <g transform="translate(28, 676)">
@@ -120,7 +120,7 @@
     <text x="22" y="122" fill="#34d399" class="mono" font-size="14.5">• Trunk/Head/ViT   : 373 HQ8_G32 (8.5 bpw) + 615 BF16 + 152 F32 gates/biases</text>
     <text x="22" y="146" fill="#c084fc" class="mono" font-size="14.5">• PyTorch Oracle   : &lt; 5e-3 FP16 2-layer parity &amp; 100% greedy match (text + VL)</text>
     <text x="22" y="170" fill="#fbbf24" class="mono" font-size="14.5">• Residency Toggles: 49.22 GiB weights (mtp=0) · --no-load-vision / f16/q8/q4</text>
-    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Long-Ctx Fidelity: 3/3 (100%) needle @ 16.9K · 3/3 CLI SHA-256 parity · 0 allocs</text>
+    <text x="22" y="194" fill="#38bdf8" class="mono" font-size="14.5">• Long-Ctx Fidelity: 3/3 needle @ 16.9K (2,520) · 67K (1,110) · 137.4K (595 tok/s)</text>
   </g>
 
   <g transform="translate(28, 906)">
@@ -129,6 +129,6 @@
     <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
     <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.36.0 · q4 KV · Temp 0 · 0 Steady Allocs</text>
+    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.52.0+ · q4 KV · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

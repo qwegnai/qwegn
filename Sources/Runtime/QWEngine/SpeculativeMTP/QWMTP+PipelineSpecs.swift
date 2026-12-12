@@ -81,12 +81,21 @@ extension QWMTPDraftEncoder {
 }
 
 extension QWDSparkDrafter {
-    static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
-        [
+    static func requiredPipelineSpecs(halCaps: QWDeviceCaps) -> [QWHalPipelineSpec] {
+        var names = [
             "qwg_dspark_block_hca_attn", "qwg_dspark_confidence_dot",
             "qwg_dspark_markov_aq8_argmax", "qwg_dspark_markov_aq8_logits",
             "qwg_dspark_mhc_tap_mean", "qwg_dspark_swa_ctx_kv_write",
-        ].map { QWHalPipelineSpec(name: $0) }
+        ]
+        if halCaps.isMetal4TensorCapable {
+            names.append(contentsOf: [
+                "qwg_dspark_block_hca_attn_nax",
+                "qwg_hca_grouped_wo_a_nax_t16",
+                "qwg_hca_grouped_wo_a_nax_t16_shvq4",
+                "qwg_hca_grouped_wo_a_nax_t16_sub2",
+            ])
+        }
+        return names.map { QWHalPipelineSpec(name: $0) }
     }
 }
 

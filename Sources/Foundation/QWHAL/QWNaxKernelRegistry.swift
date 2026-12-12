@@ -29,6 +29,7 @@ public enum QWNaxKernelRegistry {
         "qwg_attn_sparse_gated_nax_split_q8",
         "qwg_attn_topology_prefill_nax_d128",
         "qwg_attn_topology_prefill_nax_d64",
+        "qwg_dspark_block_hca_attn_nax",
         "qwg_gemm_aq2_g128_h16",
         "qwg_gemm_aq2_g128_h16_gdn_inproj",
         "qwg_gemm_aq2_g128_h16_swiglu",

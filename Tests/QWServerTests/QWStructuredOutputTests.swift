@@ -308,6 +308,30 @@ final class QWStructuredOutputTests: XCTestCase {
         XCTAssertNil(try c.allowedTokens(), "free inside JSON args until parameter key")
     }
 
+    func testToolCallNewlineArgKeyHeaderAllowsParameters() throws {
+        let pieces: [String?] = [
+            "<tool_call>", "</tool_call>", "get_weather", "\n", "<arg_key>", "city", "</arg_key>",
+            "<arg_value>", "Paris", "</arg_value>", "other"
+        ]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        let toolJson = try QWJson.parse("""
+        {"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}
+        """)
+        let c = try XCTUnwrap(QWToolCallConstraint(tools: [toolJson], forcedToolName: nil,
+                                                   table: table, toolCallToken: 0, toolCallEndToken: 1))
+        try c.accept(0) // <tool_call>
+        try c.accept(2) // get_weather
+        try c.accept(3) // \n
+        let afterNewline = try XCTUnwrap(try c.allowedTokens())
+        XCTAssertTrue(afterNewline.contains(4), "must allow <arg_key> after newline following tool name")
+        try c.accept(4) // <arg_key>
+        let keyAllowed = try XCTUnwrap(try c.allowedTokens())
+        XCTAssertEqual(keyAllowed, [5], "must constrain parameter name to declared 'city' inside <arg_key>")
+        try c.accept(5) // city
+        try c.accept(6) // </arg_key>
+        XCTAssertNil(try c.allowedTokens(), "unconstrained for <arg_value> body after </arg_key>")
+    }
+
     func testJsonObjectPlainCacheMatchesNestedStringFieldsWithoutRecompute() throws {
         let g = QWJSONGrammar.anyObject()
         let pieces: [String?] = ["{", "}", "\"", ":", ",", "a", "b", " ", "1", nil]

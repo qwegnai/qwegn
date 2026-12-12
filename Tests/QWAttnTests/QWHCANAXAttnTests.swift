@@ -273,6 +273,55 @@ final class QWHCANAXAttnTests: XCTestCase {
         }
     }
 
+    func testHCAGroupedWoAFastGemvAndMRMatchReference() throws {
+        let cases: [(String, Int, Int, Int, String, Bool, [Int])] = [
+            ("gemv_hq4", 1, 4, 32, "qwg_hca_grouped_wo_a_gemv_hq4", false, [1]),
+            ("gemv_aq8", 0, 8, 32, "qwg_hca_grouped_wo_a_gemv_aq8", false, [1]),
+            ("gemv_aq4", 0, 4, 32, "qwg_hca_grouped_wo_a_gemv_aq4", false, [1]),
+            ("mr_hq4", 1, 4, 32, "qwg_hca_grouped_wo_a_gemv_mr_hq4", true, [2, 3, 4]),
+            ("mr_aq8", 0, 8, 32, "qwg_hca_grouped_wo_a_gemv_mr_aq8", true, [2, 3, 4]),
+        ]
+        let oGroups = 4, oLoraRank = 128, groupIn = 256, oGateOffset = 64
+        let qUpStride = oGateOffset + oGroups * oLoraRank, wRows = oGroups * oLoraRank
+        let pRef = try Self.hal.pipeline("qwg_hca_grouped_wo_a_gemv")
+        for (label, inc, bits, group, kName, isMR, ts) in cases {
+            let pCand = try Self.hal.pipeline(kName)
+            let bank = makeWoABank(inc: inc, bits: bits, group: group, rows: wRows, cols: groupIn)
+            let arena = try QWArena(hal: Self.hal, weights: max(4096, bank.count + 4096),
+                                    activations: 16 << 20, kv: 0, gdnStates: 0)
+            let wBuf = try arena.weightsRegion().allocate(QWTensorShape([max(1, (bank.count + 1) / 2)], .f16))
+            arena.copyIn(wBuf, from: bank)
+            let ar = arena.activationsRegion()
+            for t in ts {
+                let zIn = try ar.allocate(QWTensorShape([t * oGroups * groupIn], .f16))
+                let qUp = try ar.allocate(QWTensorShape([t * qUpStride], .f16))
+                let outRef = try ar.allocate(QWTensorShape([t * wRows], .f16))
+                let outCand = try ar.allocate(QWTensorShape([t * wRows], .f16))
+                arena.write(zIn, from: makeData(count: t * oGroups * groupIn, seed: 0x7777, scale: 0.25).map { Float16($0) })
+                arena.write(qUp, from: makeData(count: t * qUpStride, seed: 0x8888, scale: 0.5).map { Float16($0) })
+                var prm = QWHCAAttnOperator.GroupedWoAParams(
+                    T: UInt32(t), oGroups: UInt32(oGroups), oLoraRank: UInt32(oLoraRank),
+                    groupIn: UInt32(groupIn), qUpStride: UInt32(qUpStride), oGateOffset: UInt32(oGateOffset),
+                    bits: UInt32(bits), group: UInt32(group), isIncumbent: UInt32(inc)
+                )
+                func run(_ pso: any MTLComputePipelineState, dst: QWTensorValue, grid: MTLSize) throws {
+                    guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+                    enc.setComputePipelineState(pso)
+                    zIn.bind(enc, index: 0); wBuf.bind(enc, index: 1); qUp.bind(enc, index: 2); dst.bind(enc, index: 3)
+                    enc.setBytes(&prm, length: MemoryLayout<QWHCAAttnOperator.GroupedWoAParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    Self.hal.end(cb, enc); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
+                }
+                try run(pRef, dst: outRef, grid: MTLSize(width: oLoraRank / 32, height: oGroups, depth: t))
+                try run(pCand, dst: outCand, grid: MTLSize(width: oLoraRank / 32, height: oGroups, depth: isMR ? 1 : t))
+                let ref = arena.read(outRef, as: Float16.self, count: t * wRows)
+                let got = arena.read(outCand, as: Float16.self, count: t * wRows)
+                XCTAssertEqual(got.map(\.bitPattern), ref.map(\.bitPattern),
+                               "\(label) T=\(t) must be bit-exact with reference gemv")
+            }
+        }
+    }
+
     func testHCAAttnNAXPrefillBitExactMatchesNAX() throws {
         try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "qwg_hca_attn_nax_prefill requires Apple10+ NAX")
         let pRef = try Self.hal.pipeline("qwg_hca_attn_nax")

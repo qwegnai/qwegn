@@ -262,12 +262,9 @@ extension QWMoEOperator {
                                     sharedSwigluClamp: w.sharedSwigluClamp)
         barrier()
         if !concurrentBarriers, let nextEnc = profileStage?("moe.latent_down") { enc = nextEnc }
-        try QWGemm.encodeMoEDownSharedCombineF32(enc, hal: hal, x: xRot, bank: latentD,
-                                                 rowsPerRoute: L, routes: NG, weights: onesRoute,
-                                                 shared: s.shared, gate: s.gate, out: xLatent32,
-                                                 ids: groupIds, tokens: T, routeOutput: true,
-                                                 reuseExpertsAcrossTokens: w.reuseExpertsAcrossTokens,
-                                                 skipShared: true, numGroups: 0, tokenIndexedX: true)
+        try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: xRot, bank: latentD, ids: groupIds,
+                                        out: xLatent32, rowsPerExpert: L, routes: NG, tokens: T,
+                                        fuseSiluFwht: false, reuseExpertsAcrossTokens: false)
         barrier()
         let fuseRoutedGU = I > 0 && (I % 32 == 0)
         if concurrentBarriers {

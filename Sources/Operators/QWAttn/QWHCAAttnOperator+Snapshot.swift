@@ -201,7 +201,8 @@ extension QWHCAAttnOperator {
                 chunk = 8
             }
             let useMR = !useNAX && !useMMA && chunk > 1 && chunk <= 8 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0)
-            let mode = useNAX ? (useT16 ? 4 : 0) : (useMMA ? 1 : (useMR ? 2 : 3))
+            let useMRFast = useMR && chunk <= 4
+            let mode = useNAX ? (useT16 ? 4 : 0) : (useMMA ? 1 : (useMRFast ? 5 : (useMR ? 2 : 3)))
             if mode != activeMode {
                 activeMode = mode
                 if let chosenNaxPSO, useNAX {
@@ -209,9 +210,27 @@ extension QWHCAAttnOperator {
                 } else if useMMA {
                     enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAMMASub2 : psoGroupedWoAMMA)
                 } else if useMR {
-                    enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
+                    if chunk <= 4 && (groupIn % 32 == 0) {
+                        if baseInc == 1 {
+                            enc.setComputePipelineState(psoGroupedWoAGemvMRHQ4)
+                        } else if baseInc == 0 && bits == 8 && group == 32 {
+                            enc.setComputePipelineState(psoGroupedWoAGemvMRAQ8)
+                        } else {
+                            enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
+                        }
+                    } else {
+                        enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
+                    }
                 } else {
-                    enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvSub2 : psoGroupedWoAGemv)
+                    if (groupIn % 32 == 0) && baseInc == 1 {
+                        enc.setComputePipelineState(psoGroupedWoAGemvHQ4)
+                    } else if (groupIn % 32 == 0) && baseInc == 0 && bits == 8 && group == 32 {
+                        enc.setComputePipelineState(psoGroupedWoAGemvAQ8)
+                    } else if (groupIn % 32 == 0) && baseInc == 0 && bits == 4 && group == 32 {
+                        enc.setComputePipelineState(psoGroupedWoAGemvAQ4)
+                    } else {
+                        enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvSub2 : psoGroupedWoAGemv)
+                    }
                 }
             }
             let zVhaSub = rowStart == 0 && chunk == rows ? zVhaScratch
