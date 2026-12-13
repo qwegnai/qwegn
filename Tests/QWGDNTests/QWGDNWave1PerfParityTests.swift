@@ -32,22 +32,49 @@ final class QWGDNWave1PerfParityTests: XCTestCase {
         }
     }
 
+    private func makeFloats(_ count: Int, _ body: (Int) -> Float) -> [Float] {
+        var out = [Float]()
+        out.reserveCapacity(count)
+        for i in 0..<count { out.append(body(i)) }
+        return out
+    }
+
+    private func makeF16s(_ count: Int, _ body: (Int) -> Float16) -> [Float16] {
+        var out = [Float16]()
+        out.reserveCapacity(count)
+        for i in 0..<count { out.append(body(i)) }
+        return out
+    }
+
     func testGDNF32K4DeferredReplayBitExact() throws {
         let hal = try makeHal()
         let vh = 48, kh = 16, hd = 128, qkv = 10240, zCh = 6144
         let keyDim = kh * hd, valDim = vh * hd, logStride = keyDim + valDim + vh
         let rows1 = 5, rows2 = 4
+        let vhF = Float(vh)
 
-        let y1 = (0..<(rows1 * qkv)).map { sin(Float($0) * 0.013) * 0.2 }
-        let z1 = (0..<(rows1 * zCh)).map { cos(Float($0) * 0.019) * 0.35 }
-        let b1 = (0..<(rows1 * vh)).map { 0.15 + 0.55 * Float($0 % vh) / Float(vh) }
-        let g1 = (0..<(rows1 * vh)).map { -0.04 - 0.18 * Float($0 % 7) / 7.0 }
-        let y2 = (0..<(rows2 * qkv)).map { cos(Float($0) * 0.011) * 0.22 }
-        let z2 = (0..<(rows2 * zCh)).map { sin(Float($0) * 0.023) * 0.3 }
-        let b2 = (0..<(rows2 * vh)).map { 0.2 + 0.5 * Float(($0 + 3) % vh) / Float(vh) }
-        let g2 = (0..<(rows2 * vh)).map { -0.06 - 0.15 * Float(($0 + 2) % 5) / 5.0 }
-        let nw = (0..<hd).map { Float(0.85 + 0.15 * sin(Float($0) * 0.07)) }
-        let sInit = (0..<(vh * hd * hd)).map { sin(Float($0) * 0.0029) * 0.09 }
+        let y1 = makeFloats(rows1 * qkv) { sin(Float($0) * Float(0.013)) * Float(0.2) }
+        let z1 = makeFloats(rows1 * zCh) { cos(Float($0) * Float(0.019)) * Float(0.35) }
+        let b1 = makeFloats(rows1 * vh) {
+            let frac = Float($0 % vh) / vhF
+            return Float(0.15) + Float(0.55) * frac
+        }
+        let g1 = makeFloats(rows1 * vh) {
+            let frac = Float($0 % 7) / Float(7.0)
+            return Float(-0.04) - Float(0.18) * frac
+        }
+        let y2 = makeFloats(rows2 * qkv) { cos(Float($0) * Float(0.011)) * Float(0.22) }
+        let z2 = makeFloats(rows2 * zCh) { sin(Float($0) * Float(0.023)) * Float(0.3) }
+        let b2 = makeFloats(rows2 * vh) {
+            let frac = Float(($0 + 3) % vh) / vhF
+            return Float(0.2) + Float(0.5) * frac
+        }
+        let g2 = makeFloats(rows2 * vh) {
+            let frac = Float(($0 + 2) % 5) / Float(5.0)
+            return Float(-0.06) - Float(0.15) * frac
+        }
+        let nw = makeFloats(hd) { Float(0.85) + Float(0.15) * sin(Float($0) * Float(0.07)) }
+        let sInit = makeFloats(vh * hd * hd) { sin(Float($0) * Float(0.0029)) * Float(0.09) }
 
         func run(cap: Int) throws -> (out1: Data, out2: Data, end1: Data, mid2: Data, end2: Data) {
             let arena = try QWArena(hal: hal, weights: 64 << 10, activations: 16 << 20, kv: 0, gdnStates: 48 << 20)
@@ -117,15 +144,15 @@ final class QWGDNWave1PerfParityTests: XCTestCase {
         let fgbC = 2 * lr + vh, qkvC = geo.gdnQKVChannels, mergedStride = qkvC + fgbC
         let rows = 6
 
-        let fgbVals = (0..<(rows * fgbC)).map { Float16(sin(Float($0) * 0.037) * 0.8) }
+        let fgbVals = makeF16s(rows * fgbC) { Float16(sin(Float($0) * Float(0.037)) * Float(0.8)) }
         var mergedVals = [Float16](repeating: 0, count: rows * mergedStride)
         for r in 0..<rows {
             for c in 0..<fgbC { mergedVals[r * mergedStride + qkvC + c] = fgbVals[r * fgbC + c] }
         }
-        let fBVals = (0..<(zCh * lr)).map { Float16(cos(Float($0) * 0.019) * 0.25) }
-        let gBVals = (0..<(zCh * lr)).map { Float16(sin(Float($0) * 0.023) * 0.25) }
-        let aLogVals = (0..<vh).map { Float(-0.4 + 0.1 * Float($0)) }
-        let dtBiasVals = (0..<zCh).map { Float(0.05 * sin(Float($0) * 0.11)) }
+        let fBVals = makeF16s(zCh * lr) { Float16(cos(Float($0) * Float(0.019)) * Float(0.25)) }
+        let gBVals = makeF16s(zCh * lr) { Float16(sin(Float($0) * Float(0.023)) * Float(0.25)) }
+        let aLogVals = makeFloats(vh) { Float(-0.4) + Float(0.1) * Float($0) }
+        let dtBiasVals = makeFloats(zCh) { Float(0.05) * sin(Float($0) * Float(0.11)) }
 
         let arena = try QWArena(hal: hal, weights: 2 << 20, activations: 2 << 20, kv: 0, gdnStates: 0)
         let act = arena.activationsRegion()
