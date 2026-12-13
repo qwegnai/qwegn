@@ -7,6 +7,12 @@
 #include "qw_fastmath_safe.metalh"
 using namespace metal;
 
+#ifndef QW_FC_LOW_GPR_DEFINED
+#define QW_FC_LOW_GPR_DEFINED
+constant bool QW_FC_LOW_GPR [[function_constant(241)]];
+constant bool QW_LOW_GPR = is_function_constant_defined(QW_FC_LOW_GPR) ? QW_FC_LOW_GPR : false;
+#endif
+
 // Biased LayerNorm: y = ((x - mu) / sqrt(var + eps)) * gamma + beta in FP32.
 kernel void qwg_vis_layernorm_f16(
     device const half* x     [[buffer(0)]],
@@ -312,6 +318,7 @@ static inline __attribute__((always_inline)) void vis_store_half64(
     }
 }
 
+template <bool LOW_GPR>
 static inline void vis_flash_attn_body(
     device const half* qkv,
     device half*       out,
@@ -359,15 +366,17 @@ static inline void vis_flash_attn_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint dPass = 0u; dPass < headDim; dPass += 128u) {
+    constexpr uint kDPassStep = LOW_GPR ? 64u : 128u;
+    for (uint dPass = 0u; dPass < headDim; dPass += kDPassStep) {
         float rowMax = 0.0f;
         float rowSum = 0.0f;
         bool rowBad = false;
-        simdgroup_float8x8 oAccLo[8], oAccHi[8];
+        simdgroup_float8x8 oAccLo[8];
+        simdgroup_float8x8 oAccHi[LOW_GPR ? 1 : 8];
         #pragma unroll
         for (uint nd = 0u; nd < 8u; ++nd) {
             oAccLo[nd] = simdgroup_float8x8(0.0f);
-            oAccHi[nd] = simdgroup_float8x8(0.0f);
+            if constexpr (!LOW_GPR) oAccHi[nd] = simdgroup_float8x8(0.0f);
         }
 
         for (uint k0 = lo; k0 < hi; k0 += 32u) {
@@ -430,17 +439,22 @@ static inline void vis_flash_attn_body(
             if (colGroup == 0u) row_tg[sgRow] = corr;
 
             float localSum = 0.0f;
+            bool localBadP = false;
             #pragma unroll
             for (uint j = 0u; j < 8u; ++j) {
                 const uint col = colGroup * 8u + j;
                 float pVal = (k0 + col < hi && !rowBad) ? metal::exp(work_tg[sgRow * kVisWorkLD + col] - rowMax) : 0.0f;
                 if (!qw_is_finite_bits(pVal)) {
                     pVal = 0.0f;
-                    rowBad = true;
+                    localBadP = true;
                 }
                 p_tg[sgRow * 32u + col] = half(pVal);
                 localSum += pVal;
             }
+            uint badBitsP = localBadP ? 1u : 0u;
+            badBitsP |= simd_shuffle_xor(badBitsP, 1u);
+            badBitsP |= simd_shuffle_xor(badBitsP, 2u);
+            if (badBitsP != 0u) rowBad = true;
             localSum += simd_shuffle_xor(localSum, 1u);
             localSum += simd_shuffle_xor(localSum, 2u);
             rowSum += localSum;
@@ -458,12 +472,13 @@ static inline void vis_flash_attn_body(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             vis_pv_half64(oAccLo, pt0, pt1, pt2, pt3, kv_tg, myCorr);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (dPass + 64u < headDim) {
-                vis_stage_tile_32x64(vBase, k0, hi, dPass + 64u, headDim, qkvStride, kv_tg, tid);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                vis_pv_half64(oAccHi, pt0, pt1, pt2, pt3, kv_tg, myCorr);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            if constexpr (!LOW_GPR) {
+                if (dPass + 64u < headDim) {
+                    vis_stage_tile_32x64(vBase, k0, hi, dPass + 64u, headDim, qkvStride, kv_tg, tid);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    vis_pv_half64(oAccHi, pt0, pt1, pt2, pt3, kv_tg, myCorr);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
         }
 
@@ -475,11 +490,13 @@ static inline void vis_flash_attn_body(
         const float invSum = row_tg[mmaSgRow];
         if (globalRow < hi) {
             vis_store_half64(oAccLo, oBase, globalRow, dim, dPass, headDim, mmaCol, invSum);
-            if (dPass + 64u < headDim) {
-                vis_store_half64(oAccHi, oBase, globalRow, dim, dPass + 64u, headDim, mmaCol, invSum);
+            if constexpr (!LOW_GPR) {
+                if (dPass + 64u < headDim) {
+                    vis_store_half64(oAccHi, oBase, globalRow, dim, dPass + 64u, headDim, mmaCol, invSum);
+                }
             }
         }
-        if (dPass + 128u < headDim) {
+        if (dPass + kDPassStep < headDim) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -503,8 +520,13 @@ kernel void qwg_vis_flash_attn_f16(
     threadgroup union QWVisStageMem stage;
     threadgroup half  p_tg[32u * 32u];
     threadgroup float row_tg[32u];
-    vis_flash_attn_body(qkv, out, cuSeqlens, numSegs, heads, heads, headDim, dim, scale,
-                        q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    if (QW_LOW_GPR) {
+        vis_flash_attn_body<true>(qkv, out, cuSeqlens, numSegs, heads, heads, headDim, dim, scale,
+                                  q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    } else {
+        vis_flash_attn_body<false>(qkv, out, cuSeqlens, numSegs, heads, heads, headDim, dim, scale,
+                                   q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    }
 }
 
 // GQA bidirectional tiled FlashAttention over cu_seqlens segments in FP16 with FP32 accumulators.
@@ -525,8 +547,13 @@ kernel void qwg_vis_flash_attn_gqa_f16(
     threadgroup union QWVisStageMem stage;
     threadgroup half  p_tg[32u * 32u];
     threadgroup float row_tg[32u];
-    vis_flash_attn_body(qkv, out, cuSeqlens, numSegs, heads, kvHeads, headDim, heads * headDim, scale,
-                        q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    if (QW_LOW_GPR) {
+        vis_flash_attn_body<true>(qkv, out, cuSeqlens, numSegs, heads, kvHeads, headDim, heads * headDim, scale,
+                                  q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    } else {
+        vis_flash_attn_body<false>(qkv, out, cuSeqlens, numSegs, heads, kvHeads, headDim, heads * headDim, scale,
+                                   q_tg, stage, p_tg, row_tg, tg, tid, sgi, lane);
+    }
 }
 
 // Tiled FP16 GEMM (FP32 accumulate): Y = X * W^T (+ bias) (+ residual), arbitrary M/N/K.

@@ -29,6 +29,15 @@ public struct QWStochasticSelectionParams: Sendable, Equatable {
         self.seed = seed
         self.philoxOffsetBase = philoxOffsetBase
     }
+
+    public init(config: QWSamplerConfig, vocab: Int, seed: UInt64, philoxOffsetBase: UInt64) {
+        self.temperature = config.temperature
+        self.topK = config.topK > 0 ? min(config.topK, vocab) : vocab
+        self.topP = config.topP
+        self.repetitionPenalty = config.repetitionPenalty
+        self.seed = seed
+        self.philoxOffsetBase = philoxOffsetBase
+    }
 }
 
 public struct QWSparseProposalHeader: Sendable, Equatable {
@@ -110,12 +119,109 @@ public struct QWGPUVerifyResolution: Sendable, Equatable {
     }
 }
 
+/// Lightweight sparse proposal storage matching `QWTokenSelector`'s GPU LC verify layout.
+public struct QWSparseProposalBuffers: Sendable {
+    public let maxRows: Int
+    public let proposalHeaders: QWTensorValue
+    public let proposalIds: QWTensorValue
+    public let proposalProbs: QWTensorValue
+
+    public static func allocationBytes(maxRows: Int) -> Int {
+        precondition(maxRows >= 1)
+        let candElems = maxRows * QWTokenSelector.maxSparseCandidates
+        let sizes = [maxRows * QWTokenSelector.headerStrideWords * 4, candElems * 4, candElems * 4]
+        return sizes.reduce(0) { $0 + qwAlignUp($1, 256) }
+    }
+
+    public init(maxRows: Int, proposalHeaders: QWTensorValue, proposalIds: QWTensorValue, proposalProbs: QWTensorValue) {
+        self.maxRows = maxRows
+        self.proposalHeaders = proposalHeaders
+        self.proposalIds = proposalIds
+        self.proposalProbs = proposalProbs
+    }
+
+    public init(allocator: QWSubAllocator, maxRows: Int) throws {
+        guard maxRows >= 1 else {
+            throw QWHeadError.badShape("sparse proposal buffer maxRows must be >= 1")
+        }
+        let candElems = maxRows * QWTokenSelector.maxSparseCandidates
+        self.maxRows = maxRows
+        self.proposalHeaders = try allocator.allocate(QWTensorShape([maxRows * QWTokenSelector.headerStrideWords], .i32))
+        self.proposalIds = try allocator.allocate(QWTensorShape([candElems], .i32))
+        self.proposalProbs = try allocator.allocate(QWTensorShape([candElems], .f32))
+    }
+
+    public func readSparseProposal(row: Int = 0, vocabulary: Int) throws -> QWSparseProposalBuffer {
+        guard (0..<maxRows).contains(row) else {
+            throw QWHeadError.badShape("sparse proposal row \(row) out of range 0..<\(maxRows)")
+        }
+        let hdrBuf = proposalHeaders.region.buffer
+        let base = proposalHeaders.region.pointer.advanced(by: proposalHeaders.offset)
+            .assumingMemoryBound(to: UInt32.self)
+            .advanced(by: row * QWTokenSelector.headerStrideWords)
+        let header = try withExtendedLifetime(hdrBuf) {
+            let tok = Int(Int32(bitPattern: base[0]))
+            let isFinite = base[4] != 0
+            guard isFinite, (0..<vocabulary).contains(tok) else {
+                throw QWHeadError.badShape("stochastic proposal row \(row) rejected non-finite logits or token \(tok)")
+            }
+            return QWSparseProposalHeader(
+                token: tok, isSparse: base[1] == 0, overflow: base[3] != 0, isFinite: isFinite,
+                count: Int(base[2]), maxLogit: Float(bitPattern: base[5]),
+                logSumExp: Float(bitPattern: base[6]), logZ: Float(bitPattern: base[7]),
+                temperature: Float(bitPattern: base[10]), topK: Int(base[11]), topP: Float(bitPattern: base[12]),
+                gumbelToken: Int(Int32(bitPattern: base[13])), gumbelLogProb: Float(bitPattern: base[14])
+            )
+        }
+        guard header.isSparse else {
+            return QWSparseProposalBuffer(header: header, ids: [], probs: [])
+        }
+        guard (1...QWTokenSelector.maxSparseCandidates).contains(header.count) else {
+            throw QWHeadError.badShape("sparse proposal count \(header.count) invalid")
+        }
+        let idBuf = proposalIds.region.buffer
+        let idPtr = proposalIds.region.pointer.advanced(by: proposalIds.offset)
+            .assumingMemoryBound(to: UInt32.self)
+            .advanced(by: row * QWTokenSelector.maxSparseCandidates)
+        let ids: [Int] = try withExtendedLifetime(idBuf) {
+            var out: [Int] = []
+            out.reserveCapacity(header.count)
+            for i in 0..<header.count {
+                let id = Int(idPtr[i])
+                guard (0..<vocabulary).contains(id) else {
+                    throw QWHeadError.badShape("sparse proposal token \(id) outside 0..<\(vocabulary)")
+                }
+                out.append(id)
+            }
+            return out
+        }
+        let pBuf = proposalProbs.region.buffer
+        let pPtr = proposalProbs.region.pointer.advanced(by: proposalProbs.offset)
+            .assumingMemoryBound(to: Float.self)
+            .advanced(by: row * QWTokenSelector.maxSparseCandidates)
+        let probs: [Double] = withExtendedLifetime(pBuf) {
+            var out: [Double] = []
+            out.reserveCapacity(header.count)
+            for i in 0..<header.count { out.append(Double(pPtr[i])) }
+            return out
+        }
+        return QWSparseProposalBuffer(header: header, ids: ids, probs: probs)
+    }
+}
+
 /// GPU greedy and stochastic token selector with sparse top-k/top-p export and LC verifier.
 public struct QWTokenSelector: Sendable {
     public static let maxSparseCandidates = 512
     public static let maxRepetitionTokens = 256
-    private static let statsThreadgroups = 256
-    private static let headerStrideWords = 16
+    static let statsThreadgroups = 256
+    public static let headerStrideWords = 16
+
+    public var proposalBuffers: QWSparseProposalBuffers {
+        QWSparseProposalBuffers(
+            maxRows: maxRows, proposalHeaders: proposalHeaders,
+            proposalIds: proposalIds, proposalProbs: proposalProbs
+        )
+    }
 
     public let vocabLimit: Int
     public let vocabulary: Int
@@ -145,7 +251,7 @@ public struct QWTokenSelector: Sendable {
         let slots = (vocabulary + 255) / 256
         let statsElems = maxRows * statsThreadgroups
         let candElems = maxRows * maxSparseCandidates
-        let repElems = maxRows * maxRepetitionTokens
+        let repElems = (maxRows + 1) * maxRepetitionTokens
         let sizes = [
             maxRows * slots * 4, maxRows * slots * 4, 4,
             statsElems * 4, statsElems * 4, statsElems * 4, statsElems * 4, statsElems * 4,
@@ -166,7 +272,7 @@ public struct QWTokenSelector: Sendable {
         let slots = (vocabulary + 255) / 256
         let statsElems = maxRows * Self.statsThreadgroups
         let candElems = maxRows * Self.maxSparseCandidates
-        let repElems = maxRows * Self.maxRepetitionTokens
+        let repElems = (maxRows + 1) * Self.maxRepetitionTokens
         keysHi = try allocator.allocate(QWTensorShape([maxRows * slots], .i32))
         keysLo = try allocator.allocate(QWTensorShape([maxRows * slots], .i32))
         token = try allocator.allocate(QWTensorShape([1], .i32))
@@ -244,7 +350,8 @@ public struct QWTokenSelector: Sendable {
         destination: QWTensorValue? = nil,
         journal: QWTensorValue? = nil,
         journalOffset: Int = 0,
-        repetitionHistoryByRow: [[Int]] = []
+        repetitionHistoryByRow: [[Int]] = [],
+        deviceRepetitionStep: (baseHistory: [Int], draftTokens: QWTensorValue, draftOffset: Int, draftCount: Int)? = nil
     ) throws {
         let dest = destination ?? token
         guard (1...maxRows).contains(rows),
@@ -270,9 +377,18 @@ public struct QWTokenSelector: Sendable {
         if let journal { scratchList.append(journal) }
         try validateNoOverlap(logits, against: scratchList, label: "stochastic draft")
 
-        let hasRep = try stageRepetitionMask(
-            repetitionHistoryByRow, rows: rows, slotBase: proposalSlotBase, penalty: params.repetitionPenalty
-        )
+        let hasRep: UInt32
+        if let devStep = deviceRepetitionStep, params.repetitionPenalty != 1.0, rows == 1 {
+            hasRep = try encodeDeviceRepetitionSingleSlot(
+                enc, hal: hal, baseHistory: devStep.baseHistory,
+                draftTokens: devStep.draftTokens, draftOffset: devStep.draftOffset,
+                draftCount: devStep.draftCount, targetSlot: proposalSlotBase
+            )
+        } else {
+            hasRep = try stageRepetitionMask(
+                repetitionHistoryByRow, rows: rows, slotBase: proposalSlotBase, penalty: params.repetitionPenalty
+            )
+        }
         let psoStats = try hal.pipeline("qwg_spec_stats")
         let psoStatsFin = try hal.pipeline("qwg_spec_stats_fin")
         let isPureT = params.topP >= 1.0 && params.topK >= vocabulary
@@ -320,7 +436,29 @@ public struct QWTokenSelector: Sendable {
         draftCount: Int,
         params: QWStochasticSelectionParams,
         draftProposalSlotBase: Int = 0,
-        repetitionHistoryByRow: [[Int]] = []
+        repetitionHistoryByRow: [[Int]] = [],
+        deviceRepetition: QWDeviceRepetitionSource? = nil
+    ) throws {
+        try encodeStochasticVerifyLC(
+            enc, hal: hal, logits: logits,
+            draftProposals: draftProposals.proposalBuffers,
+            draftCount: draftCount, params: params,
+            draftProposalSlotBase: draftProposalSlotBase,
+            repetitionHistoryByRow: repetitionHistoryByRow,
+            deviceRepetition: deviceRepetition
+        )
+    }
+
+    public func encodeStochasticVerifyLC(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        logits: QWTensorValue,
+        draftProposals: QWSparseProposalBuffers,
+        draftCount: Int,
+        params: QWStochasticSelectionParams,
+        draftProposalSlotBase: Int = 0,
+        repetitionHistoryByRow: [[Int]] = [],
+        deviceRepetition: QWDeviceRepetitionSource? = nil
     ) throws {
         let rows = draftCount + 1
         guard draftCount >= 1, rows <= maxRows,
@@ -335,14 +473,20 @@ public struct QWTokenSelector: Sendable {
             candCounts, candOverflows, proposalHeaders, verifyResolvedTokens, verifyMeta,
         ], label: "stochastic verify")
 
-        let hasRep = try stageRepetitionMask(
-            repetitionHistoryByRow, rows: rows, slotBase: 0, penalty: params.repetitionPenalty
-        )
+        let hasRep: UInt32
+        if let devRep = deviceRepetition, params.repetitionPenalty != 1.0 {
+            hasRep = try encodeDeviceRepetitionRows(
+                enc, hal: hal, source: devRep, draftCount: draftCount, slotBase: 0
+            )
+        } else {
+            hasRep = try stageRepetitionMask(
+                repetitionHistoryByRow, rows: rows, slotBase: 0, penalty: params.repetitionPenalty
+            )
+        }
         let psoStats = try hal.pipeline("qwg_spec_stats")
         let psoStatsFin = try hal.pipeline("qwg_spec_stats_fin")
-        let psoCollect = try hal.pipeline("qwg_spec_collect_trunc")
-        let psoResolve = try hal.pipeline("qwg_spec_verify_lc_resolve")
         let effTopK = UInt32(min(params.topK, vocabulary))
+        let isPureTemp = params.topP >= 1.0 && Int(effTopK) >= vocabulary
 
         encodeStatsAndFin(
             enc, psoStats: psoStats, psoStatsFin: psoStatsFin, logits: logits, rows: rows,
@@ -351,6 +495,16 @@ public struct QWTokenSelector: Sendable {
             draftTokenOut: verifyResolvedTokens, journalOut: verifyResolvedTokens, hasJournal: 0, journalOffset: 0
         )
         enc.memoryBarrier(scope: .buffers)
+        if isPureTemp {
+            try encodePureTempVerifyLC(
+                enc, hal: hal, logits: logits, draftProposals: draftProposals,
+                draftCount: draftCount, params: params, hasRep: hasRep,
+                draftProposalSlotBase: draftProposalSlotBase
+            )
+            return
+        }
+        let psoCollect = try hal.pipeline("qwg_spec_collect_trunc")
+        let psoResolve = try hal.pipeline("qwg_spec_verify_lc_resolve")
         encodeCollect(
             enc, psoCollect: psoCollect, logits: logits, rows: rows,
             repPenalty: params.repetitionPenalty, hasRep: hasRep, repSlotBase: 0, proposalSlotBase: 0
@@ -402,57 +556,7 @@ public struct QWTokenSelector: Sendable {
     }
 
     public func readSparseProposal(row: Int = 0) throws -> QWSparseProposalBuffer {
-        guard (0..<maxRows).contains(row) else {
-            throw QWHeadError.badShape("sparse proposal row \(row) out of range 0..<\(maxRows)")
-        }
-        let base = proposalHeaders.region.pointer.advanced(by: proposalHeaders.offset)
-            .assumingMemoryBound(to: UInt32.self)
-            .advanced(by: row * Self.headerStrideWords)
-        let header = try withExtendedLifetime(proposalHeaders.region.buffer) {
-            let tok = Int(Int32(bitPattern: base[0]))
-            let isFinite = base[4] != 0
-            guard isFinite, (0..<vocabulary).contains(tok) else {
-                throw QWHeadError.badShape("stochastic proposal row \(row) rejected non-finite logits or token \(tok)")
-            }
-            return QWSparseProposalHeader(
-                token: tok, isSparse: base[1] == 0, overflow: base[3] != 0, isFinite: isFinite,
-                count: Int(base[2]), maxLogit: Float(bitPattern: base[5]),
-                logSumExp: Float(bitPattern: base[6]), logZ: Float(bitPattern: base[7]),
-                temperature: Float(bitPattern: base[10]), topK: Int(base[11]), topP: Float(bitPattern: base[12]),
-                gumbelToken: Int(Int32(bitPattern: base[13])), gumbelLogProb: Float(bitPattern: base[14])
-            )
-        }
-        guard header.isSparse else {
-            return QWSparseProposalBuffer(header: header, ids: [], probs: [])
-        }
-        guard (1...Self.maxSparseCandidates).contains(header.count) else {
-            throw QWHeadError.badShape("sparse proposal count \(header.count) invalid")
-        }
-        let idPtr = proposalIds.region.pointer.advanced(by: proposalIds.offset)
-            .assumingMemoryBound(to: UInt32.self)
-            .advanced(by: row * Self.maxSparseCandidates)
-        let ids: [Int] = try withExtendedLifetime(proposalIds.region.buffer) {
-            var out: [Int] = []
-            out.reserveCapacity(header.count)
-            for i in 0..<header.count {
-                let id = Int(idPtr[i])
-                guard (0..<vocabulary).contains(id) else {
-                    throw QWHeadError.badShape("sparse proposal token \(id) outside 0..<\(vocabulary)")
-                }
-                out.append(id)
-            }
-            return out
-        }
-        let pPtr = proposalProbs.region.pointer.advanced(by: proposalProbs.offset)
-            .assumingMemoryBound(to: Float.self)
-            .advanced(by: row * Self.maxSparseCandidates)
-        let probs: [Double] = withExtendedLifetime(proposalProbs.region.buffer) {
-            var out: [Double] = []
-            out.reserveCapacity(header.count)
-            for i in 0..<header.count { out.append(Double(pPtr[i])) }
-            return out
-        }
-        return QWSparseProposalBuffer(header: header, ids: ids, probs: probs)
+        try proposalBuffers.readSparseProposal(row: row, vocabulary: vocabulary)
     }
 
     public func readGPUVerifyResolution(draftCount: Int) throws -> QWGPUVerifyResolution {
@@ -484,7 +588,7 @@ public struct QWTokenSelector: Sendable {
         }
     }
 
-    private func stageRepetitionMask(
+    func stageRepetitionMask(
         _ historyByRow: [[Int]], rows: Int, slotBase: Int, penalty: Float
     ) throws -> UInt32 {
         if historyByRow.isEmpty || penalty == 1.0 { return 0 }
@@ -519,7 +623,7 @@ public struct QWTokenSelector: Sendable {
         return any ? 1 : 0
     }
 
-    private func bindPhilox(
+    func bindPhilox(
         _ enc: any MTLComputeCommandEncoder, params: QWStochasticSelectionParams, startIndex: Int
     ) {
         enc.setPod(UInt32(truncatingIfNeeded: params.seed >> 32), index: startIndex)
@@ -605,7 +709,7 @@ public struct QWTokenSelector: Sendable {
         }
     }
 
-    private static func hasValidWordExtent(_ tensor: QWTensorValue) -> Bool {
+    static func hasValidWordExtent(_ tensor: QWTensorValue) -> Bool {
         tensor.offset >= 0 && tensor.region.base >= 0
             && tensor.offset <= tensor.region.length
             && tensor.bytes <= tensor.region.length - tensor.offset

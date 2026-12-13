@@ -713,11 +713,27 @@ inline void qwg_mhc_exit_head_f16_impl(device const float* mhcStream,
     }
 
     float bss = 0.0f;
-    for (uint h = tid; h < hidden; h += 256u) {
-        float bv = 0.0f;
+    float regB[16];
+    const bool cached = hidden <= 4096u;
+    if (cached) {
         #pragma unroll
-        for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
-        bss = fma(bv, bv, bss);
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint h = it * 256u + tid;
+            float bv = 0.0f;
+            if (h < hidden) {
+                #pragma unroll
+                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+                bss = fma(bv, bv, bss);
+            }
+            regB[it] = bv;
+        }
+    } else {
+        for (uint h = tid; h < hidden; h += 256u) {
+            float bv = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+            bss = fma(bv, bv, bss);
+        }
     }
     bss = simd_sum(bss);
     if (lane == 0u) partSS[sg] = bss;
@@ -725,39 +741,37 @@ inline void qwg_mhc_exit_head_f16_impl(device const float* mhcStream,
     float totBSS = 0.0f;
     for (uint i = 0u; i < 8u; ++i) totBSS += partSS[i];
     const float rstdOut = rsqrt(totBSS / float(hidden) + eps);
-    const uint lim = (hidden + 255u) & ~255u;
-    for (uint b0 = 0u; b0 < lim; b0 += 256u) {
-        const uint h = b0 + tid;
-        float bv = 0.0f;
-        if (h < hidden) {
-            #pragma unroll
-            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+    if (cached) {
+        #pragma unroll
+        for (uint it = 0u; it < 16u; ++it) {
+            if (it * 256u >= hidden) break;
+            const uint h = it * 256u + tid;
+            float v = qwg_fwht32_lane_f32(regB[it] * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
+            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
         }
-        float v = bv * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f));
-        v = qwg_fwht32_lane_f32(v, lane);
-        if (h < hidden) {
-            dst16[h] = half(v);
-            if (writeRot32) dst32[h] = v;
+    } else {
+        const uint lim = (hidden + 255u) & ~255u;
+        for (uint b0 = 0u; b0 < lim; b0 += 256u) {
+            const uint h = b0 + tid;
+            float bv = 0.0f;
+            if (h < hidden) {
+                #pragma unroll
+                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+            }
+            float v = qwg_fwht32_lane_f32(bv * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
+            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
         }
     }
 }
 
-kernel void qwg_mhc_exit_head_f16(device const float* mhcStream [[buffer(0)]],
-                                  device const float* headW     [[buffer(1)]],
-                                  device const float* headB     [[buffer(2)]],
-                                  device const half*  normGamma [[buffer(3)]],
-                                  device half*        outNorm   [[buffer(4)]],
-                                  device float*       outRot32  [[buffer(5)]],
-                                  constant uint&      hidden    [[buffer(6)]],
-                                  constant float&     eps       [[buffer(7)]],
-                                  constant float&     preScale  [[buffer(8)]],
-                                  constant uint&      flags     [[buffer(9)]],
-                                  uint tg   [[threadgroup_position_in_grid]],
-                                  uint sg   [[simdgroup_index_in_threadgroup]],
+kernel void qwg_mhc_exit_head_f16(device const float* mhcStream [[buffer(0)]], device const float* headW [[buffer(1)]],
+                                  device const float* headB [[buffer(2)]], device const half* normGamma [[buffer(3)]],
+                                  device half* outNorm [[buffer(4)]], device float* outRot32 [[buffer(5)]],
+                                  constant uint& hidden [[buffer(6)]], constant float& eps [[buffer(7)]],
+                                  constant float& preScale [[buffer(8)]], constant uint& flags [[buffer(9)]],
+                                  uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partSS[8];
-    threadgroup float partDots[32];
-    threadgroup float sPre[4];
+    threadgroup float partSS[8], partDots[32], sPre[4];
     if (QW_MHC_STREAMS == 4u) {
         qwg_mhc_exit_head_f16_impl<4u>(mhcStream, headW, headB, normGamma, outNorm, outRot32,
                                        hidden, eps, preScale, flags, tg, sg, lane, partSS, partDots, sPre);

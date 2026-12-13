@@ -14,11 +14,11 @@ extension FNGPULayerPasses {
     /// Multi-session batched PLE over `B` active slots (`1 <= B <= 4`), sharing weight projections while stepping each slot's PLE history.
     static func pleBatch(_ enc: any MTLComputeCommandEncoder, hal: QWHal, layerIndex: Int, p: FNGPUPLE, s: FNGPUScratch,
                          stream: QWTensorValue, out: QWTensorValue, activeSlots: [Int],
-                         slotStates: inout [FNBatchSlotState]) throws {
-        let B = activeSlots.count, W = s.width, H = s.hidden, E = p.embedDim
+                         slotStates: inout [FNBatchSlotState], plePreRotated: Bool = false) throws {
+        let B = activeSlots.count, W = s.width, H = s.hidden, C = s.hc, E = p.embedDim
         let e = s.pleEmbed
         let rotEmbed: QWTensorValue
-        if hal.weightBasis.rotatesActivations {
+        if hal.weightBasis.rotatesActivations && !plePreRotated {
             try QWGemm.encodeH32F32(enc, hal: hal, x: e, out: s.rot32, rows: B, hidden: E)
             barrier(enc)
             rotEmbed = s.rot32
@@ -28,26 +28,31 @@ extension FNGPULayerPasses {
         try QWGemm.encodeFnHCNorm(enc, hal: hal, x: stream, weight: p.normQuery, xn: s.pleQueryN, rows: B, width: W, hidden: H, eps: p.eps)
         try denseProj(enc, hal: hal, s: s, weight: p.keyValueBank, x: rotEmbed, y: s.pleKV, rows: B)
         barrier(enc)
-        try pleBatchKeyGate(enc, hal: hal, p: p, s: s, rows: B, strided: true)
-        barrier(enc)
-        try QWGemm.encodeFnHCNorm(enc, hal: hal, x: s.pleGV, weight: p.normConv, xn: s.pleGVN, rows: B, width: W, hidden: H, eps: p.eps)
+        if pleFusedEnabled {
+            try QWGemm.encodeFnPLEFusedGateNorm(
+                enc, hal: hal, kv: s.pleKV, queryNorm: s.pleQueryN, normKey: p.normKey, normConv: p.normConv,
+                gv: s.pleGV, gvNorm: s.pleGVN, rows: B, hidden: H, hc: C, kvStride: W + H, eps: p.eps)
+        } else {
+            try pleBatchKeyGate(enc, hal: hal, p: p, s: s, rows: B, strided: true)
+            barrier(enc)
+            try QWGemm.encodeFnHCNorm(enc, hal: hal, x: s.pleGV, weight: p.normConv, xn: s.pleGVN, rows: B, width: W, hidden: H, eps: p.eps)
+        }
         barrier(enc)
         for b in 0..<B {
             let slotIdx = activeSlots[b]
             let pleGV = s.pleGV.slice(byteOffset: b * W * 4, count: W, dtype: .f32)
             let pleGVN = s.pleGVN.slice(byteOffset: b * W * 4, count: W, dtype: .f32)
-            let pleOut = s.pleOut.slice(byteOffset: b * W * 4, count: W, dtype: .f32)
+            let rowStream = stream.slice(byteOffset: b * W * 4, count: W, dtype: .f32)
+            let rowOut = out.slice(byteOffset: b * W * 4, count: W, dtype: .f32)
             let par = slotStates[slotIdx].pleParity[layerIndex] & QWFourSlotRollbackRing.ringMask
             let parNext = (par + 1) & QWFourSlotRollbackRing.ringMask
             let histPair = slotStates[slotIdx].pleHistory[layerIndex]
-            try QWGemm.encodeFnPLEConv(enc, hal: hal, gv: pleGV, gvNorm: pleGVN, convWeight: p.convW, out: pleOut, rows: 1,
-                                       width: W, kernel: p.kernel, dilation: p.dilation, hist: histPair[par])
+            try QWGemm.encodeFnPLEConv(enc, hal: hal, gv: pleGV, gvNorm: pleGVN, convWeight: p.convW, out: rowOut, rows: 1,
+                                       width: W, kernel: p.kernel, dilation: p.dilation, hist: histPair[par], residual: rowStream)
             try QWGemm.encodeFnPLEHistory(enc, hal: hal, oldHist: histPair[par], gvNorm: pleGVN, newHist: histPair[parNext],
                                           width: W, historyRows: p.historyRows, rows: 1)
             slotStates[slotIdx].pleParity[layerIndex] = parNext
         }
-        barrier(enc)
-        try QWGemm.encodeAddF32(enc, hal: hal, a: stream, b: s.pleOut, out: out, count: B * W)
         barrier(enc)
     }
 
@@ -68,41 +73,75 @@ extension FNGPULayerPasses {
         let xStride = interleaved ? (CONV + VALUE) : CONV
         let zStride = interleaved ? (CONV + VALUE) : VALUE
         let baStride = 2 * VH
-        for b in 0..<B {
-            let slotIdx = activeSlots[b]
-            let p0 = slotStates[slotIdx].gdnConvParity[layerIndex] & QWFourSlotRollbackRing.ringMask
-            let p1 = (p0 + 1) & QWFourSlotRollbackRing.ringMask
-            slotStates[slotIdx].gdnConvParity[layerIndex] = p1
-            let convPair = slotStates[slotIdx].gdnConvState[layerIndex]
-            let xRow = view(interleaved ? s.qkvZ32 : s.qkv32, byteOffset: b * xStride * 4, count: xStride, dtype: .f32)
-            let bRow = view(s.gdnBA, byteOffset: b * baStride * 4, count: baStride, dtype: .f32)
-            let aRow = view(s.gdnBA, byteOffset: (b * baStride + VH) * 4, count: VH, dtype: .f32)
-            let yRow = view(s.yDense32, byteOffset: b * CONV * 4, count: CONV, dtype: .f32)
-            let glogRow = view(s.glog, byteOffset: b * VH * 4, count: VH, dtype: .f32)
-            let betaRow = view(s.beta, byteOffset: b * VH * 4, count: VH, dtype: .f32)
-            try QWGDNF32.encodeConvPrepF32(enc, hal: hal, x: xRow, w: g.conv,
-                                           stIn: convPair[p0], stOut: convPair[p1],
-                                           b: bRow, a: aRow, aLog: g.aLog, dtBias: g.dtBias,
-                                           y: yRow, glog: glogRow, beta: betaRow,
-                                           rows: 1, xStride: xStride, baStride: baStride)
+        if (2...8).contains(B) {
+            var stIns: [QWTensorValue] = []
+            var stOuts: [QWTensorValue] = []
+            var recStates: [QWTensorValue] = []
+            stIns.reserveCapacity(B); stOuts.reserveCapacity(B); recStates.reserveCapacity(B)
+            for b in 0..<B {
+                let slotIdx = activeSlots[b]
+                let p0 = slotStates[slotIdx].gdnConvParity[layerIndex] & QWFourSlotRollbackRing.ringMask
+                let p1 = (p0 + 1) & QWFourSlotRollbackRing.ringMask
+                slotStates[slotIdx].gdnConvParity[layerIndex] = p1
+                let convPair = slotStates[slotIdx].gdnConvState[layerIndex]
+                stIns.append(convPair[p0]); stOuts.append(convPair[p1])
+                let sp = slotStates[slotIdx].gdnStateParity[layerIndex] & QWFourSlotRollbackRing.ringMask
+                recStates.append(slotStates[slotIdx].gdnStates[layerIndex][sp])
+            }
+            let xBatch = interleaved ? s.qkvZ32 : s.qkv32
+            let aBatch = view(s.gdnBA, byteOffset: VH * 4, count: B * baStride - VH, dtype: .f32)
+            try QWGDNF32.encodeConvPrepBatchF32(
+                enc, hal: hal, x: xBatch, w: g.conv, stIns: stIns, stOuts: stOuts,
+                b: s.gdnBA, a: aBatch, aLog: g.aLog, dtBias: g.dtBias,
+                y: s.yDense32, glog: s.glog, beta: s.beta, xStride: xStride, baStride: baStride
+            )
+            barrier(enc)
+            let zBatch = interleaved
+                ? view(s.qkvZ32, byteOffset: CONV * 4, count: B * xStride - CONV, dtype: .f32)
+                : s.z32
+            try QWGDNF32.encodeRecurrentBatchF32(
+                enc, hal: hal, y: s.yDense32, betas: s.beta, glog: s.glog,
+                states: recStates, z: zBatch, zStride: zStride,
+                normWeight: g.normWeight, out: s.outNorm32
+            )
+            barrier(enc)
+        } else {
+            for b in 0..<B {
+                let slotIdx = activeSlots[b]
+                let p0 = slotStates[slotIdx].gdnConvParity[layerIndex] & QWFourSlotRollbackRing.ringMask
+                let p1 = (p0 + 1) & QWFourSlotRollbackRing.ringMask
+                slotStates[slotIdx].gdnConvParity[layerIndex] = p1
+                let convPair = slotStates[slotIdx].gdnConvState[layerIndex]
+                let xRow = view(interleaved ? s.qkvZ32 : s.qkv32, byteOffset: b * xStride * 4, count: xStride, dtype: .f32)
+                let bRow = view(s.gdnBA, byteOffset: b * baStride * 4, count: baStride, dtype: .f32)
+                let aRow = view(s.gdnBA, byteOffset: (b * baStride + VH) * 4, count: VH, dtype: .f32)
+                let yRow = view(s.yDense32, byteOffset: b * CONV * 4, count: CONV, dtype: .f32)
+                let glogRow = view(s.glog, byteOffset: b * VH * 4, count: VH, dtype: .f32)
+                let betaRow = view(s.beta, byteOffset: b * VH * 4, count: VH, dtype: .f32)
+                try QWGDNF32.encodeConvPrepF32(enc, hal: hal, x: xRow, w: g.conv,
+                                               stIn: convPair[p0], stOut: convPair[p1],
+                                               b: bRow, a: aRow, aLog: g.aLog, dtBias: g.dtBias,
+                                               y: yRow, glog: glogRow, beta: betaRow,
+                                               rows: 1, xStride: xStride, baStride: baStride)
+            }
+            barrier(enc)
+            for b in 0..<B {
+                let slotIdx = activeSlots[b]
+                let sp = slotStates[slotIdx].gdnStateParity[layerIndex] & QWFourSlotRollbackRing.ringMask
+                let st = slotStates[slotIdx].gdnStates[layerIndex][sp]
+                let yRow = view(s.yDense32, byteOffset: b * CONV * 4, count: CONV, dtype: .f32)
+                let glogRow = view(s.glog, byteOffset: b * VH * 4, count: VH, dtype: .f32)
+                let betaRow = view(s.beta, byteOffset: b * VH * 4, count: VH, dtype: .f32)
+                let zRow = interleaved
+                    ? view(s.qkvZ32, byteOffset: (b * xStride + CONV) * 4, count: VALUE, dtype: .f32)
+                    : view(s.z32, byteOffset: b * VALUE * 4, count: VALUE, dtype: .f32)
+                let outNormRow = view(s.outNorm32, byteOffset: b * VALUE * 4, count: VALUE, dtype: .f32)
+                try QWGDNF32.encodeRecurrentRowsF32(enc, hal: hal, y: yRow, betas: betaRow, glog: glogRow,
+                                                    state: st, stateRow0: st, z: zRow, zStride: zStride,
+                                                    normWeight: g.normWeight, out: outNormRow, rows: 1)
+            }
+            barrier(enc)
         }
-        barrier(enc)
-        for b in 0..<B {
-            let slotIdx = activeSlots[b]
-            let sp = slotStates[slotIdx].gdnStateParity[layerIndex] & QWFourSlotRollbackRing.ringMask
-            let st = slotStates[slotIdx].gdnStates[layerIndex][sp]
-            let yRow = view(s.yDense32, byteOffset: b * CONV * 4, count: CONV, dtype: .f32)
-            let glogRow = view(s.glog, byteOffset: b * VH * 4, count: VH, dtype: .f32)
-            let betaRow = view(s.beta, byteOffset: b * VH * 4, count: VH, dtype: .f32)
-            let zRow = interleaved
-                ? view(s.qkvZ32, byteOffset: (b * xStride + CONV) * 4, count: VALUE, dtype: .f32)
-                : view(s.z32, byteOffset: b * VALUE * 4, count: VALUE, dtype: .f32)
-            let outNormRow = view(s.outNorm32, byteOffset: b * VALUE * 4, count: VALUE, dtype: .f32)
-            try QWGDNF32.encodeRecurrentRowsF32(enc, hal: hal, y: yRow, betas: betaRow, glog: glogRow,
-                                                state: st, stateRow0: st, z: zRow, zStride: zStride,
-                                                normWeight: g.normWeight, out: outNormRow, rows: 1)
-        }
-        barrier(enc)
         try denseProj(enc, hal: hal, s: s, weight: g.out, x: s.outNorm32, y: out, rows: B)
         barrier(enc)
     }
@@ -209,7 +248,7 @@ extension FNGPULayerPasses {
                                   attnState: FNGPUAttnDecodeState?, activeSlots: [Int], positions: [Int],
                                   totalSlots: Int, slotStates: inout [FNBatchSlotState],
                                   inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
-                                  deferOutInject: Bool = false) throws {
+                                  deferOutInject: Bool = false, plePreRotated: Bool = false) throws {
         let hal = ctx.hal, B = activeSlots.count
         var h = stream
         var attnInject = inInject
@@ -221,7 +260,7 @@ extension FNGPULayerPasses {
                 attnInject = nil
             }
             try pleBatch(enc, hal: hal, layerIndex: L.index, p: p, s: s, stream: stream, out: s.h,
-                         activeSlots: activeSlots, slotStates: &slotStates)
+                         activeSlots: activeSlots, slotStates: &slotStates, plePreRotated: plePreRotated)
             h = s.h
         }
         try hcMix(enc, hal: hal, hc: L.attnHC, s: s, stream: h, mixed: s.mixedA, inj: s.injA,

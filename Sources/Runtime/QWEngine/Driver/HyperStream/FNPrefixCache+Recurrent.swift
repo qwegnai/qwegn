@@ -261,6 +261,30 @@ extension QWHyperStreamRuntime {
         return periodic.prefix(maxByBudget).sorted()
     }
 
+    /// Plans one 64-aligned near-tail recurrent-only checkpoint (~128..191 tokens before `firstVis`)
+    /// so partial-suffix rewrites avoid re-prefilling long unchanged prefixes.
+    static func planNearTailRecurrentCheckpoint(
+        matchedTokens: Int,
+        firstVis: Int,
+        promptCount: Int,
+        existingPoints: [Int],
+        fullBytes: Int,
+        recurrentBytes: Int,
+        activeTierBudget: Int
+    ) -> Int? {
+        guard firstVis >= 1024,
+              firstVis - matchedTokens >= 512,
+              activeTierBudget >= fullBytes + recurrentBytes else { return nil }
+        let tailLow = firstVis - 512
+        let tailHigh = firstVis - 32
+        if existingPoints.contains(where: { $0 >= tailLow && $0 < tailHigh }) { return nil }
+        let anchor = ((firstVis - 128) / 64) * 64
+        guard anchor >= 128, anchor > matchedTokens + 64, anchor < tailHigh, anchor < promptCount else {
+            return nil
+        }
+        return anchor
+    }
+
     /// Computes one-shot intermediate retain offsets anchored to the initial post-restore position.
     func computeHyperStreamRetainPlan(
         explicitRetainLength: Int?,
@@ -296,9 +320,16 @@ extension QWHyperStreamRuntime {
             fullBytes: fullBytes, recurrentBytes: recBytes, activeTierBudget: activeTierBudget
         )
         let explicitSet = Set(explicitAndBranch)
-        let periodicOnly = Set(periodicList.filter { pt in
+        var periodicOnly = Set(periodicList.filter { pt in
             !explicitSet.contains(pt) && !explicitAndBranch.contains(where: { abs($0 - pt) < 2048 })
         })
+        if let nearTail = Self.planNearTailRecurrentCheckpoint(
+            matchedTokens: matchedTokens, firstVis: firstVis, promptCount: promptCount,
+            existingPoints: Array(explicitSet.union(periodicOnly)),
+            fullBytes: fullBytes, recurrentBytes: recBytes, activeTierBudget: activeTierBudget
+        ) {
+            periodicOnly.insert(nearTail)
+        }
         let merged = Array(explicitSet.union(periodicOnly)).sorted()
         return FNRetainPlan(
             points: merged,

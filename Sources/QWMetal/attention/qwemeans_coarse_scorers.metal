@@ -557,7 +557,7 @@ kernel void qwg_emeans_mla_flat_fallback(device const half*        mlaQFull   [[
 }
 
 // 2a-tiled. Matrix-tiled coarse centroid scoring for Flash-Next QSA (8 rows x 32 clusters, dim=128).
-// Splits K-dim (0..63, 64..127) across sg 0..3 and sg 4..7 so all 8 simdgroups stay active at 21.1 KiB TG SRAM.
+// Unions matmul staging with post-loop histogram to fit 12.9 KiB TG SRAM (4 TGs/core).
 kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ         [[buffer(0)]],
                                               device const half*        centroids    [[buffer(1)]],
                                               device const ushort2*     clusterSpans [[buffer(2)]],
@@ -577,14 +577,15 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
     const uint cBase = tg.x * BN;
     if (gLast.dense || cBase >= gLast.numClusters) return;
 
-    threadgroup half        shK[BN * LDK];
-    threadgroup half        shQ[BM * LDK];
-    threadgroup float       shTmp[8u * 64u];
-    threadgroup atomic_uint hist[BM][256u];
+    alignas(16) threadgroup union {
+        struct {
+            half  shK[BN * LDK];
+            half  shQ[BM * LDK];
+            float shTmp[8u * 64u];
+        } mat;
+        uint hist[BM][256u];
+    } tgMem;
 
-    for (uint r = 0u; r < BM; r++) {
-        atomic_store_explicit(&hist[r][tid], 0u, memory_order_relaxed);
-    }
     const bool singleChunk = (DI <= 128u);
     if (singleChunk) {
         for (uint i = tid; i < BN * 32u; i += 256u) {
@@ -594,7 +595,7 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
             const half4 cv = (gb < gLast.numClusters && clusterSpans[gb].y > 0u)
                 ? *((device const half4*)(centroids + uint64_t(gb) * DI) + d4)
                 : half4(0.0h);
-            *((threadgroup half4*)(shK + c * LDK) + d4) = cv;
+            *((threadgroup half4*)(tgMem.mat.shK + c * LDK) + d4) = cv;
         }
     }
 
@@ -628,47 +629,51 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
                     const half4 cv  = (gb < gLast.numClusters && clusterSpans[gb].y > 0u)
                         ? *((device const half4*)(centroids + uint64_t(gb) * DI + dOff) + d4)
                         : half4(0.0h);
-                    *((threadgroup half4*)(shK + cIdx * LDK) + d4) = cv;
+                    *((threadgroup half4*)(tgMem.mat.shK + cIdx * LDK) + d4) = cv;
                 }
             }
             const float4 qf = qLoadValid
                 ? *((device const float4*)(idxQ + (uint64_t(qLoadGlobRow) * NI + h) * DI + dOff) + qLoadD4)
                 : float4(0.0f);
             const half4 qHi = half4(qf);
-            *((threadgroup half4*)(shQ + qLoadRow * LDK) + qLoadD4) = qHi;
+            *((threadgroup half4*)(tgMem.mat.shQ + qLoadRow * LDK) + qLoadD4) = qHi;
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
             for (uint k0 = 0u; k0 < 64u; k0 += 8u) {
                 const uint k = sgDBase + k0;
                 simdgroup_half8x8 a, b;
-                simdgroup_load(a, shQ + k, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + (sgCTile * 8u) * LDK + k, LDK, ulong2(0, 0), true);
+                simdgroup_load(a, tgMem.mat.shQ + k, LDK, ulong2(0, 0), false);
+                simdgroup_load(b, tgMem.mat.shK + (sgCTile * 8u) * LDK + k, LDK, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            *((threadgroup half4*)(shQ + qLoadRow * LDK) + qLoadD4) = half4(qf - float4(qHi));
+            *((threadgroup half4*)(tgMem.mat.shQ + qLoadRow * LDK) + qLoadD4) = half4(qf - float4(qHi));
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma unroll
             for (uint k0 = 0u; k0 < 64u; k0 += 8u) {
                 const uint k = sgDBase + k0;
                 simdgroup_half8x8 a, b;
-                simdgroup_load(a, shQ + k, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + (sgCTile * 8u) * LDK + k, LDK, ulong2(0, 0), true);
+                simdgroup_load(a, tgMem.mat.shQ + k, LDK, ulong2(0, 0), false);
+                simdgroup_load(b, tgMem.mat.shK + (sgCTile * 8u) * LDK + k, LDK, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             if (dOff + 128u < DI) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
-        simdgroup_store(acc, shTmp + sgi * 64u, 8u, ulong2(0, 0), false);
+        simdgroup_store(acc, tgMem.mat.shTmp + sgi * 64u, 8u, ulong2(0, 0), false);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float dotH = shTmp[cTile * 64u + inTile] + shTmp[(cTile + 4u) * 64u + inTile];
+        const float dotH = tgMem.mat.shTmp[cTile * 64u + inTile] + tgMem.mat.shTmp[(cTile + 4u) * 64u + inTile];
         scoreSum += max(dotH, 0.0f);
     }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = 0u; row < BM; row++) tgMem.hist[row][tid] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint elemUnit = unitBase + r;
     const uint gb = cBase + c;
@@ -680,7 +685,7 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
                 u = emeans_nonzero_score_u32(scoreSum * rsqrt(float(DI)));
             }
             cScore[uint64_t(elemUnit) * p.clusterStride + gb] = u;
-            atomic_fetch_add_explicit(&hist[r][(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit((threadgroup atomic_uint*)&tgMem.hist[r][(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -688,7 +693,7 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
     for (uint row = 0u; row < BM; row++) {
         const uint uRow = unitBase + row;
         if (uRow >= p.T) break;
-        const uint cnt = atomic_load_explicit(&hist[row][tid], memory_order_relaxed);
+        const uint cnt = tgMem.hist[row][tid];
         if (cnt != 0u) atomic_fetch_add_explicit(&uHist[uRow * 512u + tid], cnt, memory_order_relaxed);
     }
 }

@@ -18,22 +18,9 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_12(
         typename Traits::WeightPtr gp = Traits::group_ptr(a0, s);
         const uint byteInGroup = Traits::byte_in_group(s);
         if (mCount == 1u) {
-            typename Traits::ActSlice a;
-            Traits::load_act_f32(x0 + col, a);
-            accM[0].x = Traits::slice_dot_acc(gp, byteInGroup, a, tgLut, accM[0].x);
-            accM[0].y = Traits::slice_dot_acc(gp + st1, byteInGroup, a, tgLut, accM[0].y);
-            accM[0].z = Traits::slice_dot_acc(gp + st2, byteInGroup, a, tgLut, accM[0].z);
-            accM[0].w = Traits::slice_dot_acc(gp + st3, byteInGroup, a, tgLut, accM[0].w);
+            Traits::slice_dot_rows4_m1_acc(gp, st1, st2, st3, rows, byteInGroup, x0 + col, tgLut, accM[0]);
         } else {
-            typename Traits::ActSlice a0x, a1x;
-            Traits::load_act_f32(x0 + col, a0x);
-            Traits::load_act_f32(x1 + col, a1x);
-            const float2 d0 = Traits::slice_dot2_acc(gp, byteInGroup, a0x, a1x, tgLut, float2(accM[0].x, accM[1].x));
-            const float2 d1 = Traits::slice_dot2_acc(gp + st1, byteInGroup, a0x, a1x, tgLut, float2(accM[0].y, accM[1].y));
-            const float2 d2 = Traits::slice_dot2_acc(gp + st2, byteInGroup, a0x, a1x, tgLut, float2(accM[0].z, accM[1].z));
-            const float2 d3 = Traits::slice_dot2_acc(gp + st3, byteInGroup, a0x, a1x, tgLut, float2(accM[0].w, accM[1].w));
-            accM[0] = float4(d0.x, d1.x, d2.x, d3.x);
-            accM[1] = float4(d0.y, d1.y, d2.y, d3.y);
+            Traits::slice_dot_rows4_m2_acc(gp, st1, st2, st3, rows, byteInGroup, x0 + col, x1 + col, tgLut, accM[0], accM[1]);
         }
     }
 }
@@ -121,19 +108,18 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
     if (QW_LOW_GPR) {
         for (uint base = 0u; base < uint(cnt); base += 2u) {
             const uint mCount = min(2u, uint(cnt) - base);
-            uint tokIds[2], pairSlots[2];
-            for (uint m = 0u; m < mCount; ++m) {
-                const uint idx = uint(off) + base + m;
-                tokIds[m] = uint(sortedTok[idx]);
-                pairSlots[m] = sortedOut ? idx : uint(sortedPairIdx[idx]);
-            }
+            const uint idx0 = uint(off) + base;
+            const uint tok0 = uint(sortedTok[idx0]);
+            const uint tok1 = (mCount > 1u) ? uint(sortedTok[idx0 + 1u]) : tok0;
             float4 accM[2] = {float4(0.0f), float4(0.0f)};
             qwg_moe_compact_shvq_gateup_12<Traits, 2>(
                 a0, st1, st2, st3,
-                x + size_t(tokIds[0]) * p.K,
-                x + size_t(tokIds[mCount > 1u ? 1u : 0u]) * p.K,
+                x + size_t(tok0) * p.K,
+                x + size_t(tok1) * p.K,
                 mCount, nSlices, rows, hl, tgLut, accM);
-            for (uint m = 0u; m < mCount; ++m) {
+            #pragma unroll
+            for (uint m = 0u; m < 2u; ++m) {
+                if (m >= mCount) break;
                 accM[m] = qwg_simd_reduce_down<16u>(accM[m]);
                 const float4 uAcc = simd_shuffle_down(accM[m], 16);
                 if (lane == 0u) {
@@ -155,7 +141,9 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
             if (sgi < mCount) {
                 const float act = (rBase + lane < I) ? tgAct[sgi * 32u + lane] : 0.0f;
                 const float v = applyFwht ? qwg_fwht32_lane_f32(act, lane) : act;
-                if (rBase + lane < I) actOut[size_t(pairSlots[sgi]) * I + rBase + lane] = v;
+                const uint idxOut = idx0 + sgi;
+                const uint pairOut = sortedOut ? idxOut : uint(sortedPairIdx[idxOut]);
+                if (rBase + lane < I) actOut[size_t(pairOut) * I + rBase + lane] = v;
             }
             if (base + 2u < uint(cnt)) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -164,18 +152,17 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
 
     for (uint base = 0u; base < uint(cnt); base += 4u) {
         const uint mCount = min(4u, uint(cnt) - base);
-        uint tokIds[4], pairSlots[4];
-        for (uint m = 0u; m < mCount; ++m) {
-            const uint idx = uint(off) + base + m;
-            tokIds[m] = uint(sortedTok[idx]);
-            pairSlots[m] = sortedOut ? idx : uint(sortedPairIdx[idx]);
-        }
+        const uint idx0 = uint(off) + base;
+        const uint tok0 = uint(sortedTok[idx0]);
+        const uint tok1 = (mCount > 1u) ? uint(sortedTok[idx0 + 1u]) : tok0;
+        const uint tok2 = (mCount > 2u) ? uint(sortedTok[idx0 + 2u]) : tok0;
+        const uint tok3 = (mCount > 3u) ? uint(sortedTok[idx0 + 3u]) : tok0;
         float4 accM[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
         if (mCount <= 2u) {
             qwg_moe_compact_shvq_gateup_12<Traits>(
                 a0, st1, st2, st3,
-                x + size_t(tokIds[0]) * p.K,
-                x + size_t(tokIds[mCount > 1u ? 1u : 0u]) * p.K,
+                x + size_t(tok0) * p.K,
+                x + size_t(tok1) * p.K,
                 mCount, nSlices, rows, hl, tgLut, accM);
         } else {
             for (uint s = hl; rows != 0u && s < nSlices; s += 16u) {
@@ -183,12 +170,16 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
                 typename Traits::WeightPtr gp = Traits::group_ptr(a0, s);
                 const uint byteInGroup = Traits::byte_in_group(s);
                 device const float* xsCol[4];
-                #pragma unroll
-                for (uint m = 0u; m < 4u; ++m) xsCol[m] = (m < mCount) ? (x + size_t(tokIds[m]) * p.K + col) : x;
+                xsCol[0] = x + size_t(tok0) * p.K + col;
+                xsCol[1] = x + size_t(tok1) * p.K + col;
+                xsCol[2] = x + size_t(tok2) * p.K + col;
+                xsCol[3] = x + size_t(tok3) * p.K + col;
                 Traits::slice_dot_rows4_m4_acc(gp, st1, st2, st3, rows, byteInGroup, xsCol, mCount, tgLut, accM);
             }
         }
-        for (uint m = 0u; m < mCount; ++m) {
+        #pragma unroll
+        for (uint m = 0u; m < 4u; ++m) {
+            if (m >= mCount) break;
             accM[m] = qwg_simd_reduce_down<16u>(accM[m]);
             const float4 uAcc = simd_shuffle_down(accM[m], 16);
             if (lane == 0u) {
@@ -210,7 +201,9 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
         if (sgi < mCount) {
             const float act = (rBase + lane < I) ? tgAct[sgi * 32u + lane] : 0.0f;
             const float v = applyFwht ? qwg_fwht32_lane_f32(act, lane) : act;
-            if (rBase + lane < I) actOut[size_t(pairSlots[sgi]) * I + rBase + lane] = v;
+            const uint idxOut = idx0 + sgi;
+            const uint pairOut = sortedOut ? idxOut : uint(sortedPairIdx[idxOut]);
+            if (rBase + lane < I) actOut[size_t(pairOut) * I + rBase + lane] = v;
         }
         if (base + 4u < uint(cnt)) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -380,19 +373,24 @@ METAL_FUNC void qwg_moe_compact_shvq_down_impl(
                 qwg_moe_write_route4(dnSlotOut, slotB, p.N, r0, rowsLeft, vx1);
             }
         } else {
-            device const float* xs[4];
-            uint slots[4];
-            for (uint m = 0u; m < mCount; ++m) {
-                const uint idx = uint(off) + base + m;
-                slots[m] = sortedOut ? idx : uint(sortedPairIdx[idx]);
-                xs[m] = x + size_t(slots[m]) * p.K;
-            }
+            const uint idx0 = uint(off) + base;
+            const uint slot0 = sortedOut ? idx0 : uint(sortedPairIdx[idx0]);
+            const uint slot1 = (mCount > 1u) ? (sortedOut ? (idx0 + 1u) : uint(sortedPairIdx[idx0 + 1u])) : slot0;
+            const uint slot2 = (mCount > 2u) ? (sortedOut ? (idx0 + 2u) : uint(sortedPairIdx[idx0 + 2u])) : slot0;
+            const uint slot3 = (mCount > 3u) ? (sortedOut ? (idx0 + 3u) : uint(sortedPairIdx[idx0 + 3u])) : slot0;
+            device const float* xs[4] = {
+                x + size_t(slot0) * p.K,
+                x + size_t(slot1) * p.K,
+                x + size_t(slot2) * p.K,
+                x + size_t(slot3) * p.K
+            };
             float4 vx[4];
             qwg_moe_down_rows4_m4<Traits>(wSrc, xs, mCount, wExp, r0, rowsLeft, p.N, p.K, nSlices, lane, tgLut, vx);
             if (lane == 0u) {
-                for (uint m = 0u; m < mCount; ++m) {
-                    qwg_moe_write_route4(dnSlotOut, slots[m], p.N, r0, rowsLeft, vx[m]);
-                }
+                qwg_moe_write_route4(dnSlotOut, slot0, p.N, r0, rowsLeft, vx[0]);
+                if (mCount > 1u) qwg_moe_write_route4(dnSlotOut, slot1, p.N, r0, rowsLeft, vx[1]);
+                if (mCount > 2u) qwg_moe_write_route4(dnSlotOut, slot2, p.N, r0, rowsLeft, vx[2]);
+                if (mCount > 3u) qwg_moe_write_route4(dnSlotOut, slot3, p.N, r0, rowsLeft, vx[3]);
             }
         }
     }

@@ -376,12 +376,12 @@ METAL_FUNC void qmm_t_nax_split_kloop(
 template <const int BM, const int WM, const int WN,
           const int AQ_BITS = 0, const int AQ_GROUP = 0,
           const bool IS_SHVQ = false, const bool HAS_TG_LUT = false,
-          const bool splitLo = true, const bool ALLOW_BF16 = true>
+          const bool splitLo = true, const bool ALLOW_BF16 = true,
+          const int BN = 64>
 METAL_FUNC void qmm_t_nax_split_impl(
     const device char* w, const device half* xh, const device half* xl, device char* yRaw,
     int K, int N, int M, uint outDtype, uint3 tid, uint simd_gid,
     threadgroup const ushort4* shvqLut16 = nullptr) {
-    constexpr int BN = 64;
     constexpr short SM = BM / WM, SN = BN / WN;
     constexpr short TM = SM / 16, TN = SN / 16, TK = 2;
     const int K_g = K / 32, y_row = int(tid.y) * BM, y_col = int(tid.x) * BN;
@@ -462,7 +462,10 @@ METAL_FUNC void qwg_gemm_nax_split_mode_dispatch(const device char* w, const dev
                                                  int K, int N, int M, uint mode, uint outDtype,
                                                  uint3 tid, uint simd_gid,
                                                  threadgroup const ushort4* shvqLut16 = nullptr) {
-    if (mode == 1u) {
+    if (mode == 3u) {
+        qmm_t_nax_split_impl<16, 1, 2, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, ALLOW_BF16, 32>(
+            w, xh, xl, yRaw, K, N, M, outDtype, tid, simd_gid, shvqLut16);
+    } else if (mode == 1u) {
         qmm_t_nax_split_impl<16, 1, 4, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, false, ALLOW_BF16>(
             w, xh, xl, yRaw, K, N, M, outDtype, tid, simd_gid, shvqLut16);
     } else if (mode == 2u) {

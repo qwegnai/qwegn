@@ -264,6 +264,8 @@ extension QWDFlashDrafter {
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 r0 += chunkRows
             }
+        } else if isMetal4TensorCapable && !weight.isSHVQ && rows <= 16 && (n / 128) < max(1, gpuCores) {
+            try QWGemm.encodeNaxF32(enc, hal: hal, weight: weight, x16: input, y16: input, y32: output, rows: rows)
         } else if let pso = qps.gemmBatched {
             encodeSmallTileNAX(enc, pso: pso, weight: weight, input: input, output: output, rows: rows)
         } else {
@@ -301,6 +303,7 @@ extension QWDFlashDrafter {
             let guScratch = QWTensorValue(region: draftLogits.region, offset: draftLogits.offset,
                                           shape: QWTensorShape([rows * 2 * I], .f16))
             try encodeAQMatmul(enc, weight: weight, input: input, output: guScratch, rows: rows)
+            enc.memoryBarrier(scope: .buffers)
             encodeSiluMulF16(enc, gu: guScratch, out: output, rows: rows, i: I)
             return
         }

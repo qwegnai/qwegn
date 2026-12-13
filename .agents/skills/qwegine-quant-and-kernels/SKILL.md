@@ -40,6 +40,7 @@ Follow these eight gates in order when introducing or optimizing a quantization 
      ```bash
      ./Scripts/preflight.sh --require-quiet-gpu && ./Scripts/build_metallib.sh && python3 Scripts/lint_metal_dispatches.py && python3 Scripts/check_metallib_target.py && ./Scripts/verify_m_family.sh
      ```
+   - Whenever an edit branches on `QW_LOW_GPR` (`FC 241`), `QW_AQ_SINGLE_ROW` (`FC 238`), or `QW_ROW_BUCKET` (`FC 243`), exercise **both** sides explicitly (native M5 Max + `QW_SIMULATE_GPU_FAMILY=apple8` + `apple9`) across multi-row parity suites (`QWMTPBatchedMLPTests`, `QWAttentionBiasTests`, `QWSafeTensorsMTPParityTests`), not only the newly optimized tier.
 8. **Paired Flagship & Speculative Parity Qualification:**
    - Run `python3 Scripts/paired_perf.py --strict` (see [kernel-invariants-and-bench-flags.md](./references/kernel-invariants-and-bench-flags.md) for required flags) against fresh `master` release across flagship packs, `qwg-bench-kernels`, `llmprobe`, and `16K+` passkey needles (`100%` SHA-256 greedy parity, `0` steady-state allocations; preserve `out/llmprobe/*.json`).
 
@@ -69,3 +70,4 @@ Follow these eight gates in order when introducing or optimizing a quantization 
 | `NAXTile::frag_at<0, nn>()` fails Metal template compilation on loop variable `nn` | Use `const_for_loop<0, N, 1>([&](auto idx) { ... frag_at<0, idx.value>() ... })` so fragment indices are compile-time constants. |
 | `audit_agx_codegen.py --nax` flags `> 16 KiB` `__TEXT,__text` I-cache bloat on NAX GEMM | Add `STEEL_PRAGMA_NO_UNROLL` to fallback scalar tail loops and inner epilogue `j`-loops, then re-verify `spills=0` and `>16KiB_text=0` via `python3 Scripts/audit_agx_codegen.py --nax --filter <name>`. |
 | Shared `static inline` Metal helper fails with `program scope variable must reside in constant address space` or `threadgroup` in non-kernel | Mark program-scope constants `constant` (or `#define`), declare `threadgroup` arrays in the `kernel` entry point, and pass `threadgroup` pointers into `static inline` helpers. |
+| One `QW_LOW_GPR` / `FC 241` branch passes `0`-ULP while the opposite branch silently corrupts odd rows (`M >= 2`) | Probe `lowGPR=true` vs `lowGPR=false` directly against `M=1` and inspect LLVM AIR IR (`xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min=26.2 -ISources/QWMetal -ISources/QWMetal/include -S -emit-llvm <file.metal> -o /tmp/out.ll`) to pinpoint the exact wrong shuffle/accumulator operand without guessing. |

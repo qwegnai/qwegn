@@ -271,6 +271,47 @@ final class QWHCANAXAttnTests: XCTestCase {
             try runGroupedWoACase(label: "mr_AQ8_G32_k4096", rows: t, useNAX: false, inc: 0, bits: 8, group: 32,
                                   oGroups: 2, oLoraRank: 128, groupIn: 4096)
         }
+        try runGroupedWoAMMANon128RankParity()
+    }
+
+    private func runGroupedWoAMMANon128RankParity() throws {
+        let oGroups = 2, oLoraRank = 64, groupIn = 256, oGateOffset = 32
+        let qUpStride = oGateOffset + oGroups * oLoraRank, wRows = oGroups * oLoraRank
+        let pRef = try Self.hal.pipeline("qwg_hca_grouped_wo_a_gemv")
+        let pMma = try Self.hal.pipeline("qwg_hca_grouped_wo_a_mma")
+        let bank = makeWoABank(inc: 1, bits: 4, group: 32, rows: wRows, cols: groupIn)
+        let arena = try QWArena(hal: Self.hal, weights: max(4096, bank.count + 4096),
+                                activations: 8 << 20, kv: 0, gdnStates: 0)
+        let wBuf = try arena.weightsRegion().allocate(QWTensorShape([max(1, (bank.count + 1) / 2)], .f16))
+        arena.copyIn(wBuf, from: bank)
+        let ar = arena.activationsRegion()
+        for rows in [9, 15] {
+            let zIn = try ar.allocate(QWTensorShape([rows * oGroups * groupIn], .f16))
+            let qUp = try ar.allocate(QWTensorShape([rows * qUpStride], .f16))
+            let outRef = try ar.allocate(QWTensorShape([rows * wRows], .f16))
+            let outMma = try ar.allocate(QWTensorShape([rows * wRows], .f16))
+            arena.write(zIn, from: makeData(count: rows * oGroups * groupIn, seed: 0x3344, scale: 0.2).map { Float16($0) })
+            arena.write(qUp, from: makeData(count: rows * qUpStride, seed: 0x5566, scale: 0.4).map { Float16($0) })
+            var prm = QWHCAAttnOperator.GroupedWoAParams(
+                T: UInt32(rows), oGroups: UInt32(oGroups), oLoraRank: UInt32(oLoraRank),
+                groupIn: UInt32(groupIn), qUpStride: UInt32(qUpStride), oGateOffset: UInt32(oGateOffset),
+                bits: 4, group: 32, isIncumbent: 1
+            )
+            func run(_ pso: any MTLComputePipelineState, dst: QWTensorValue, grid: MTLSize, tpg: Int) throws {
+                guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
+                enc.setComputePipelineState(pso)
+                zIn.bind(enc, index: 0); wBuf.bind(enc, index: 1); qUp.bind(enc, index: 2); dst.bind(enc, index: 3)
+                enc.setBytes(&prm, length: MemoryLayout<QWHCAAttnOperator.GroupedWoAParams>.stride, index: 4)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1))
+                Self.hal.end(cb, enc); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
+            }
+            try run(pRef, dst: outRef, grid: MTLSize(width: oLoraRank / 32, height: oGroups, depth: rows), tpg: 256)
+            try run(pMma, dst: outMma, grid: MTLSize(width: oGroups, height: (rows + 31) / 32, depth: (oLoraRank + 127) / 128), tpg: 128)
+            let ref = arena.read(outRef, as: Float16.self, count: rows * wRows).map(Float.init)
+            let got = arena.read(outMma, as: Float16.self, count: rows * wRows).map(Float.init)
+            let maxDiff = zip(ref, got).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+            XCTAssertLessThan(maxDiff, 0.03, "MMA oLoraRank=\(oLoraRank) T=\(rows) maxDiff=\(maxDiff)")
+        }
     }
 
     func testHCAGroupedWoAFastGemvAndMRMatchReference() throws {
@@ -280,6 +321,7 @@ final class QWHCANAXAttnTests: XCTestCase {
             ("gemv_aq4", 0, 4, 32, "qwg_hca_grouped_wo_a_gemv_aq4", false, [1]),
             ("mr_hq4", 1, 4, 32, "qwg_hca_grouped_wo_a_gemv_mr_hq4", true, [2, 3, 4]),
             ("mr_aq8", 0, 8, 32, "qwg_hca_grouped_wo_a_gemv_mr_aq8", true, [2, 3, 4]),
+            ("mr_aq4", 0, 4, 32, "qwg_hca_grouped_wo_a_gemv_mr_aq4", true, [2, 3, 4]),
         ]
         let oGroups = 4, oLoraRank = 128, groupIn = 256, oGateOffset = 64
         let qUpStride = oGateOffset + oGroups * oLoraRank, wRows = oGroups * oLoraRank

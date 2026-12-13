@@ -248,9 +248,11 @@ extension QWEngineDriver {
             let window: QWVerifyWindow
             let isUnconstrained = activeConstraint?.constraint.isUnconstrainedNow ?? true
             let asyncSpecAllowed = isUnconstrained || canSpeculateActiveConstraint
+            let dflashAsyncStochasticOK = owner != nil && !(owner?.config.isGreedy ?? true)
+                && isUnconstrained && effectiveRelaxedMargin == 0
+                && dflashDrafter.map { $0.stochasticProposalBuffers != nil } ?? false
             if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
-               session.moeCostPolicy == nil,
-               !mtpAdaptiveDepth, asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
+               asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
                count <= dsparkDrafter.config.maxDrafts, !QWDSparkDrafter.stageProfileEnabled,
                let table = mtpDeviceEmbedding {
                 guard let dsSlot = session.dsparkSlot else {
@@ -266,8 +268,8 @@ extension QWEngineDriver {
                     draftPlan, session: session, pending: pending, table: table,
                     priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
                 window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
-            } else if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
-               session.moeCostPolicy == nil,
+            } else if (owner == nil || dflashAsyncStochasticOK), !mtpStageProfiling, !mtpVerificationProfiling,
+               coldEvents == nil,
                asyncSpecAllowed, let dflashDrafter,
                let table = mtpDeviceEmbedding {
                 guard let dSlot = session.dflashSlot else {
@@ -276,16 +278,20 @@ extension QWEngineDriver {
                 }
                 let draftPlan = try prepareAsyncDFlashOrPLDRound(
                     session: session, dflashDrafter: dflashDrafter, dSlot: dSlot,
-                    pending: pending, count: count, table: table)
+                    pending: pending, count: count, table: table, owner: owner)
                 let commitCB = pendingCommitCB
                 pendingCommitCB = nil
                 let verified = try verifyAsyncSlotDraftPlan(
                     draftPlan, session: session, pending: pending, table: table,
-                    priorCommitCB: commitCB, isUnconstrained: isUnconstrained)
-                window = verified.window; drafts = verified.drafts; draftedPairs = verified.draftedPairs
+                    priorCommitCB: commitCB, isUnconstrained: isUnconstrained,
+                    owner: owner, verifyWindow: verifyWindow, dflashDrafter: dflashDrafter)
+                window = verified.window; drafts = verified.drafts
+                draftProposals = verified.draftProposals
+                gpuVerifyResolution = verified.gpuVerifyResolution
+                draftedPairs = verified.draftedPairs
             } else if !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
-               session.moeCostPolicy == nil,
-               !mtpAdaptiveDepth, asyncSpecAllowed, dflashDrafter == nil, dsparkDrafter == nil, !isWeightFreeSpeculation,
+               !(mtpAdaptiveDepth && owner == nil && count > 1), asyncSpecAllowed,
+               dflashDrafter == nil, dsparkDrafter == nil, !isWeightFreeSpeculation,
                let mtpCache, let handle = session.mtpKV, let views,
                let table = mtpDeviceEmbedding,
                let draftPlan = try prepareAsyncNeuralDraft(
@@ -306,13 +312,14 @@ extension QWEngineDriver {
             } else {
                 if Self.shouldDrainPendingCommitInSyncBranch(
                     hasOwner: owner != nil,
-                    adaptiveDepth: mtpAdaptiveDepth,
+                    adaptiveDepth: mtpAdaptiveDepth && owner == nil && count > 1,
                     hasDeviceEmbedding: mtpDeviceEmbedding != nil,
                     hasColdEvents: coldEvents != nil,
                     hasDSpark: dsparkDrafter != nil
                 ) {
                     try drainPendingCommitIfNeeded()
                 }
+                var syncGPUProposalBuffers: QWSparseProposalBuffers? = nil
                 if let dsparkDrafter {
                     guard let dsSlot = session.dsparkSlot else {
                         try? drainPendingCommitIfNeeded()
@@ -322,6 +329,7 @@ extension QWEngineDriver {
                         session: session, dsparkDrafter: dsparkDrafter, dsSlot: dsSlot,
                         pending: pending, count: count, owner: owner, draftCompleted: draftCompleted)
                     drafts = proposed.drafts; proposals = proposed.proposals; draftedPairs = proposed.draftedPairs
+                    syncGPUProposalBuffers = proposed.gpuProposalBuffers
                     if session.dsparkRoundStartNs != nil {
                         session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
                     }
@@ -335,6 +343,7 @@ extension QWEngineDriver {
                         pending: pending, count: count, owner: owner, draftCompleted: draftCompleted)
                     drafts = proposed.drafts; proposals = proposed.proposals
                     draftProposals = proposed.draftProposals; draftedPairs = proposed.draftedPairs
+                    syncGPUProposalBuffers = proposed.gpuProposalBuffers
                 } else if let echoDrafter {
                     guard let views else {
                         try? drainPendingCommitIfNeeded()
@@ -373,22 +382,65 @@ extension QWEngineDriver {
                 if let mtpCache, let handle = session.mtpKV {
                     mtpCache.markWritten(handle, upTo: basePairs + draftedPairs)
                 }
+                let syncGPUVerify = !lastRoundUsedPLD && !drafts.isEmpty
+                    && owner != nil && !(owner?.config.isGreedy ?? true)
+                    && isUnconstrained && effectiveRelaxedMargin == 0
+                    && !mtpStageProfiling && !mtpVerificationProfiling
+                    && syncGPUProposalBuffers != nil
+                    && verifyWindow.targetSelector != nil
+                var usedSyncGPUVerify = false
+                if syncGPUVerify, let owner, let propBufs = syncGPUProposalBuffers {
+                    let repPen = owner.config.repetitionPenalty
+                    let repByRow: [[Int]] = repPen != 1.0
+                        ? (0...drafts.count).map { row in
+                            session.activeRepetitionHistory(extraTokens: Array(drafts.prefix(row)))
+                        }
+                        : []
+                    if repByRow.allSatisfy({ $0.count <= QWTokenSelector.maxRepetitionTokens }) {
+                        let lcWin = try owner.stream.beginLCRound(drafts: drafts.count, maxDrafts: max(15, drafts.count))
+                        let effTopK = owner.config.topK > 0 ? min(owner.config.topK, geometry.vocab) : geometry.vocab
+                        verifyWindow.stochasticVerifyBox.pending = QWVerifyWindow.PendingStochasticVerify(
+                            params: QWStochasticSelectionParams(
+                                temperature: owner.config.temperature, topK: effTopK, topP: owner.config.topP,
+                                repetitionPenalty: repPen, seed: owner.stream.seed, philoxOffsetBase: lcWin.start),
+                            draftProposals: propBufs, draftProposalSlotBase: 0,
+                            repetitionHistoryByRow: repByRow, draftCount: drafts.count)
+                        usedSyncGPUVerify = true
+                    }
+                }
+                defer { verifyWindow.stochasticVerifyBox.pending = nil }
                 let fusedGreedy = canUseFusedVerifyArgmax(
                     owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: lastRoundUsedPLD)
-                if canOverlapPriorCommit {
-                    let embedTable = mtpDeviceEmbedding
-                    let commitCB = pendingCommitCB
-                    pendingCommitCB = nil
-                    window = try verifyTokensCore(
-                        session, explicitTokens: [pending] + drafts, rowCount: 1 + drafts.count,
-                        pendingToken: nil, useDeviceEmbed: embedTable,
-                        priorCommitCB: commitCB, inFlightDraftCBs: [],
-                        greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted).window
-                } else {
-                    try drainPendingCommitIfNeeded()
-                    window = try verifyTokensLocked(
-                        session, tokens: [pending] + drafts,
-                        greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted)
+                do {
+                    if canOverlapPriorCommit {
+                        let embedTable = mtpDeviceEmbedding
+                        let commitCB = pendingCommitCB
+                        pendingCommitCB = nil
+                        window = try verifyTokensCore(
+                            session, explicitTokens: [pending] + drafts, rowCount: 1 + drafts.count,
+                            pendingToken: nil, useDeviceEmbed: embedTable,
+                            priorCommitCB: commitCB, inFlightDraftCBs: [],
+                            greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted).window
+                    } else {
+                        try drainPendingCommitIfNeeded()
+                        window = try verifyTokensLocked(
+                            session, tokens: [pending] + drafts,
+                            greedyArgmaxOnly: fusedGreedy, completed: verifyCompleted)
+                    }
+                } catch {
+                    if usedSyncGPUVerify { owner?.stream.cancelActiveRound() }
+                    throw error
+                }
+                if usedSyncGPUVerify, let sel = window.targetSelector {
+                    gpuVerifyResolution = try sel.readGPUVerifyResolution(draftCount: drafts.count)
+                }
+                if !lastRoundUsedPLD, !drafts.isEmpty, let owner, !owner.config.isGreedy,
+                   let propBufs = syncGPUProposalBuffers,
+                   gpuVerifyResolution?.resolved != true, draftProposals.isEmpty {
+                    draftProposals = try (0..<drafts.count).map { row in
+                        let sp = try propBufs.readSparseProposal(row: row, vocabulary: geometry.vocab)
+                        return .sparse(token: sp.token, ids: sp.ids, probs: sp.probs)
+                    }
                 }
             }
             var rawDecision: QWGreedyRoundDecision

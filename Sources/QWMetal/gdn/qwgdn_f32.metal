@@ -4,6 +4,7 @@
 #include <metal_simdgroup>
 #include "include/qw_geometry_constants.metalh"
 #include "qw_dequant.metalh"
+#include "qwgdn_decode_types.metalh"
 using namespace metal;
 
 #define QW_GDN_F32_CHUNKS 8u
@@ -104,7 +105,7 @@ kernel void qwg_gdn_recurrent_f32(
         uint3 tg                   [[threadgroup_position_in_grid]],
         uint  tid                  [[thread_index_in_threadgroup]],
         uint3 tptg3                [[threads_per_threadgroup]]) {
-    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS;
     const uint VPK = QW_GDN_V_PER_QK, KEYDIM = KH * DK;
     const uint h = tg.x;                 // v-head 0..VH-1
     const uint c = tid & (DK - 1u);      // v-column (32 consecutive per SG)
@@ -619,11 +620,168 @@ kernel void qwg_gdn_recurrent_rows_f32(
             x = qwg_fwht32_lane_f32(x, lane);
             out[t * VALDIM + idx] = x;
         }
-        if (t + 1u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if ((rPacked & 0x10000u) != 0u && kChunks == 8u) {
         device float* SEnd = stateRow0 + hOff;
         #pragma unroll
         for (uint j = 0u; j < QW_GDN_F32_KC; ++j) SEnd[(k0 + j) * 128u + c] = sreg[j];
+    }
+}
+
+static inline float qwg_conv4_dot_f32(float w0, float p0, float w1, float p1, float w2, float p2, float w3, float p3) {
+#pragma clang fp contract(off) reassociate(off)
+    return fma(w3, p3, fma(w2, p2, fma(w1, p1, w0 * p0)));
+}
+
+// Batched multi-slot T = 1 depthwise conv + SiLU + q/k L2 norm + glog/beta in f32 (grid.z = B <= 8).
+kernel void qwg_gdn_conv_prep_batch_f32(
+        device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+        constant QWGDNBatchPtrTable8& stInPtrs [[buffer(2)]], constant QWGDNBatchPtrTable8& stOutPtrs [[buffer(3)]],
+        device const float* bIn [[buffer(4)]], device const float* aIn [[buffer(5)]],
+        device const float* aLog [[buffer(6)]], device const float* dtBias [[buffer(7)]],
+        device float* y [[buffer(8)]], device float* glog [[buffer(9)]], device float* beta [[buffer(10)]],
+        constant uint& batch [[buffer(11)]], constant uint& xStride [[buffer(12)]], constant uint& baStride [[buffer(13)]],
+        uint3 tg [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    const uint b = tg.z;
+    if (b >= batch) return;
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint CONV = QW_GDN_QKV_CH, KEYDIM = KH * DK;
+    device const float* stIn = (device const float*)stInPtrs.addrs[b];
+    device float* stOut = (device float*)stOutPtrs.addrs[b];
+    device const float* xRow = x + (uint64_t)b * xStride;
+    device float* yRow = y + (uint64_t)b * CONV;
+    threadgroup float qPart[4], kPart[4];
+    if (tg.x < KH) {
+        const uint cq = tg.x * DK + d;
+        const float pq0 = stIn[cq], pq1 = stIn[CONV + cq], pq2 = stIn[2u * CONV + cq], pq3 = xRow[cq];
+        const float accQ = qwg_conv4_dot_f32(w[cq * 4u], pq0, w[cq * 4u + 1u], pq1, w[cq * 4u + 2u], pq2, w[cq * 4u + 3u], pq3);
+        const float q = accQ / (1.0f + exp(-accQ));
+        stOut[cq] = pq1; stOut[CONV + cq] = pq2; stOut[2u * CONV + cq] = pq3;
+
+        const uint ck = KEYDIM + cq;
+        const float pk0 = stIn[ck], pk1 = stIn[CONV + ck], pk2 = stIn[2u * CONV + ck], pk3 = xRow[ck];
+        const float accK = qwg_conv4_dot_f32(w[ck * 4u], pk0, w[ck * 4u + 1u], pk1, w[ck * 4u + 2u], pk2, w[ck * 4u + 3u], pk3);
+        const float k = accK / (1.0f + exp(-accK));
+        stOut[ck] = pk1; stOut[CONV + ck] = pk2; stOut[2u * CONV + ck] = pk3;
+
+        const float qn = simd_sum(q * q), kn = simd_sum(k * k);
+        if ((d & 31u) == 0u) { qPart[d >> 5u] = qn; kPart[d >> 5u] = kn; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float qTot = qPart[0] + qPart[1] + qPart[2] + qPart[3];
+        const float kTot = kPart[0] + kPart[1] + kPart[2] + kPart[3];
+        const float qScale = 1.0f / sqrt(float(DK));
+        const float qInv = 1.0f / sqrt(qTot + 1e-6f), kInv = 1.0f / sqrt(kTot + 1e-6f);
+        yRow[cq] = q * qInv * qScale;
+        yRow[ck] = k * kInv;
+    } else {
+        const uint hv = tg.x - KH;
+        const uint cv = 2u * KEYDIM + hv * DK + d;
+        const float pv0 = stIn[cv], pv1 = stIn[CONV + cv], pv2 = stIn[2u * CONV + cv], pv3 = xRow[cv];
+        const float accV = qwg_conv4_dot_f32(w[cv * 4u], pv0, w[cv * 4u + 1u], pv1, w[cv * 4u + 2u], pv2, w[cv * 4u + 3u], pv3);
+        yRow[cv] = accV / (1.0f + exp(-accV));
+        stOut[cv] = pv1; stOut[CONV + cv] = pv2; stOut[2u * CONV + cv] = pv3;
+        if (d == 0u) {
+            const float xv = aIn[(uint64_t)b * baStride + hv] + dtBias[hv];
+            const float sp = (xv > 20.0f) ? xv : log(1.0f + exp(xv));
+            glog[(uint64_t)b * VH + hv] = (-exp(aLog[hv])) * sp;
+            beta[(uint64_t)b * VH + hv] = 1.0f / (1.0f + exp(-bIn[(uint64_t)b * baStride + hv]));
+        }
+    }
+}
+
+// Batched multi-slot T = 1 GDN recurrence + gated norm + H_32 in f32 (grid.z = B <= 8).
+kernel void qwg_gdn_recurrent_batch_f32(
+        device const float* y [[buffer(0)]], device const float* betas [[buffer(1)]],
+        device const float* glog [[buffer(2)]], constant QWGDNBatchPtrTable8& statePtrs [[buffer(3)]],
+        device const float* z [[buffer(4)]], device const float* nw [[buffer(5)]],
+        device float* out [[buffer(6)]], constant uint& batch [[buffer(7)]], constant uint& zStride [[buffer(8)]],
+        uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+        uint3 tptg3 [[threads_per_threadgroup]]) {
+    const uint b = tg.z;
+    if (b >= batch) return;
+    const uint DK = QW_GDN_HEAD_DIM, KH = QW_GDN_QK_HEADS, VH = QW_GDN_V_HEADS;
+    const uint VPK = QW_GDN_V_PER_QK, KEYDIM = KH * DK, VALDIM = VH * DK, CONV = QW_GDN_QKV_CH;
+    const uint h = tg.x;
+    const uint c = tid & (DK - 1u);
+    const uint kch = tid >> 7u;
+    const uint kChunks = max(1u, tptg3.x >> 7u);
+    const uint i = h / VPK;
+    const float beta = betas[(uint64_t)b * VH + h];
+    const float eg = exp(glog[(uint64_t)b * VH + h]);
+    device float* S = ((device float*)statePtrs.addrs[b]) + (uint64_t)h * (DK * DK);
+    device const float* yB = y + (uint64_t)b * CONV;
+    device const float* qrow = yB + (uint64_t)i * DK;
+    device const float* krow = yB + KEYDIM + (uint64_t)i * DK;
+    threadgroup float2 red[1024];
+    threadgroup float rho_shared;
+    threadgroup float redNorm[4];
+
+    if (tid < 32u) {
+        device const float4* k4 = (device const float4*)krow;
+        device const float4* q4 = (device const float4*)qrow;
+        const float4 kh = k4[tid], qh = q4[tid];
+        const float rho_sum = simd_sum(kh.x * qh.x + kh.y * qh.y + kh.z * qh.z + kh.w * qh.w);
+        if (tid == 0u) rho_shared = rho_sum;
+    }
+
+    float sreg[QW_GDN_F32_KC];
+    if (kChunks == 8u) {
+        const uint k0 = kch * QW_GDN_F32_KC;
+        float kvp = 0.0f, up = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+            const uint k = k0 + j;
+            const float s = S[k * 128u + c] * eg;
+            sreg[j] = s;
+            kvp = fma(s, krow[k], kvp);
+            up  = fma(s, qrow[k], up);
+        }
+        red[tid] = float2(kvp, up);
+    } else {
+        for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+            const uint tk0 = tile * QW_GDN_F32_KC;
+            float kvp = 0.0f, up = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = tk0 + j;
+                const float s = S[k * 128u + c] * eg;
+                kvp = fma(s, krow[k], kvp);
+                up  = fma(s, qrow[k], up);
+            }
+            red[tile * 128u + c] = float2(kvp, up);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 kv_u = float2(0.0f, 0.0f);
+    for (uint q = 0u; q < QW_GDN_F32_CHUNKS; q++) kv_u += red[q * 128u + c];
+    const float delta = (yB[2u * KEYDIM + (uint64_t)h * DK + c] - kv_u.x) * beta;
+    const float o = kv_u.y + rho_shared * delta;
+    if (kch == 0u) {
+        const float sq = simd_sum(o * o);
+        if ((tid & 31u) == 0u) redNorm[tid >> 5u] = sq;
+    }
+
+    if (kChunks == 8u) {
+        const uint k0 = kch * QW_GDN_F32_KC;
+        #pragma unroll
+        for (uint j = 0u; j < QW_GDN_F32_KC; ++j) S[(k0 + j) * 128u + c] = sreg[j] + krow[k0 + j] * delta;
+    } else {
+        for (uint tile = kch; tile < QW_GDN_F32_CHUNKS; tile += kChunks) {
+            const uint tk0 = tile * QW_GDN_F32_KC;
+            #pragma unroll
+            for (uint j = 0u; j < QW_GDN_F32_KC; ++j) {
+                const uint k = tk0 + j;
+                S[k * 128u + c] = (S[k * 128u + c] * eg) + krow[k] * delta;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kch == 0u) {
+        const uint idx = h * DK + c;
+        const float rms = rsqrt((redNorm[0] + redNorm[1] + redNorm[2] + redNorm[3]) * (1.0f / float(DK)) + QW_RMS_EPS);
+        const float zv = z[(uint64_t)b * zStride + idx];
+        const float sig = 1.0f / (1.0f + exp(-zv));
+        out[(uint64_t)b * VALDIM + idx] = qwg_fwht32_lane_f32(o * rms * nw[c] * (QW_GDN_NORM_SIGMOID ? sig : (zv * sig)), c & 31u);
     }
 }

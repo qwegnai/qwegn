@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import Metal
 import QWAlloc
+import QWAttn
 import QWCore
 import QWGEMM
 import QWHead
@@ -67,6 +68,7 @@ extension QWDFlashDrafter {
                 x: QWFPBufferSlice(input), y: QWFPBufferSlice(guScratch),
                 m: rows, inDtype: .f16, outDtype: .f16
             )
+            enc.memoryBarrier(scope: .buffers)
             encodeSiluMulF16(enc, gu: guScratch, out: output, rows: rows, i: config.intermediateSize)
         }
     }
@@ -125,6 +127,8 @@ extension QWDFlashDrafter {
             }
         } else if !weight.isIncumbentContainer {
             try encodeAQMatmul(enc, weight: weight, input: input, output: output, rows: rows)
+        } else if isMetal4TensorCapable && rows <= 16 && (n / 128) < max(1, gpuCores) {
+            try QWGemm.encodeNaxF32(enc, hal: hal, weight: weight, x16: input, y16: input, y32: output, rows: rows)
         } else if let pso = psoGemmBatched {
             encodeSmallTileNAX(enc, pso: pso, weight: weight, input: input, output: output, rows: rows)
         } else {
@@ -230,23 +234,35 @@ extension QWDFlashDrafter {
 
         var cOff = UInt32(posOffset), eps = config.rmsNormEps
         var maxCacheU = UInt32(config.maxCacheSize), kvHeadsU = UInt32(config.numKeyValueHeads)
-        for l in 0..<config.numLayers {
-            let lw = layers[l]
-            try encodeLinearMatmul(enc, weight: lw.kvProj, input: hCtx, output: kvCtx, rows: captureRows)
+        let layerElems = captureRows * 2 * config.numKeyValueHeads * config.headDim
+        let ropeGrid = MTLSize(width: captureRows, height: config.numKeyValueHeads, depth: 1)
+        let ropeTptg = MTLSize(width: 32, height: 1, depth: 1)
+        @inline(__always) func bindRope(_ kv: QWTensorValue, _ l: Int) {
+            kv.bind(enc, index: 0); layers[l].kNorm.bind(enc, index: 1)
+            invFreq.bind(enc, index: 2); slot.kLayers[l].bind(enc, index: 3); slot.vLayers[l].bind(enc, index: 4)
+            enc.setBytes(&cOff, length: 4, index: 5); enc.setBytes(&eps, length: 4, index: 6)
+            enc.setBytes(&maxCacheU, length: 4, index: 7); enc.setBytes(&kvHeadsU, length: 4, index: 8)
+            enc.dispatchThreadgroups(ropeGrid, threadsPerThreadgroup: ropeTptg)
+        }
+        if config.numLayers > 1 && kvCtx.shape.elementCount >= config.numLayers * layerElems {
+            for l in 0..<config.numLayers {
+                let dst = kvCtx.slice(byteOffset: l * layerElems * 2, count: layerElems, dtype: .f16)
+                try encodeLinearMatmul(enc, weight: layers[l].kvProj, input: hCtx, output: dst, rows: captureRows)
+            }
             enc.memoryBarrier(scope: .buffers)
             enc.setComputePipelineState(psoRopeKVCtx)
-            kvCtx.bind(enc, index: 0)
-            lw.kNorm.bind(enc, index: 1)
-            invFreq.bind(enc, index: 2)
-            slot.kLayers[l].bind(enc, index: 3)
-            slot.vLayers[l].bind(enc, index: 4)
-            enc.setBytes(&cOff, length: 4, index: 5)
-            enc.setBytes(&eps, length: 4, index: 6)
-            enc.setBytes(&maxCacheU, length: 4, index: 7)
-            enc.setBytes(&kvHeadsU, length: 4, index: 8)
-            enc.dispatchThreadgroups(MTLSize(width: captureRows, height: config.numKeyValueHeads, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            for l in 0..<config.numLayers {
+                bindRope(kvCtx.slice(byteOffset: l * layerElems * 2, count: layerElems, dtype: .f16), l)
+            }
             enc.memoryBarrier(scope: .buffers)
+        } else {
+            for l in 0..<config.numLayers {
+                try encodeLinearMatmul(enc, weight: layers[l].kvProj, input: hCtx, output: kvCtx, rows: captureRows)
+                enc.memoryBarrier(scope: .buffers)
+                enc.setComputePipelineState(psoRopeKVCtx)
+                bindRope(kvCtx, l)
+                enc.memoryBarrier(scope: .buffers)
+            }
         }
     }
 
@@ -350,7 +366,7 @@ extension QWDFlashDrafter {
         }
     }
 
-    /// Encodes a complete greedy DFlash proposal into a caller-owned `.serial` compute encoder.
+    /// Encodes a complete greedy DFlash proposal into a caller-owned compute encoder.
     public func encodePropose(
         _ enc: any MTLComputeCommandEncoder,
         slot: QWDFlashSessionSlot,
@@ -377,7 +393,7 @@ extension QWDFlashDrafter {
         }
     }
 
-    private func encodeAndCommitPropose(
+    func encodeAndCommitPropose(
         hal: QWHal,
         slot: QWDFlashSessionSlot,
         cacheOffset: Int,
@@ -392,6 +408,7 @@ extension QWDFlashDrafter {
                                  _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void)?,
         embedding: ((Int, QWTensorValue) throws -> Void)?,
         stochastic: (temperature: Float, stream: QWMTPRandomStream)?,
+        stochasticGPU: QWDFlashStochasticSelection? = nil,
         preEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)?,
         preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)?,
         journalCopy: (buffer: any MTLBuffer, byteOffset: Int)?
@@ -438,7 +455,8 @@ extension QWDFlashDrafter {
             }
         }
 
-        guard let (cb, enc) = hal.beginUnretained(.serial) else {
+        let useConcurrent = (mlaState == nil && !config.isDSpine)
+        guard let (cb, enc) = hal.beginUnretained(useConcurrent ? .concurrent : .serial) else {
             throw QWDFlashError.state("QWDFlashDrafter: command buffer creation failed")
         }
         var encoderEnded = false
@@ -453,7 +471,7 @@ extension QWDFlashDrafter {
             draftCount: D, draftVocab: draftVocab, targetVocab: targetVocab,
             headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
             encodeAnchorMaskEmbed: encodeAnchorMaskEmbed, stochastic: stochastic,
-            preEncode: preEncode, preContextUpdate: preContextUpdate
+            stochasticGPU: stochasticGPU, preEncode: preEncode, preContextUpdate: preContextUpdate
         )
 
         encoderEnded = true
@@ -475,7 +493,7 @@ extension QWDFlashDrafter {
         return cb
     }
 
-    private func encodeProposeBody(
+    func encodeProposeBody(
         _ enc: any MTLComputeCommandEncoder,
         slot: QWDFlashSessionSlot,
         cacheOffset: Int,
@@ -489,9 +507,12 @@ extension QWDFlashDrafter {
         encodeAnchorMaskEmbed: ((_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
                                  _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void)?,
         stochastic: (temperature: Float, stream: QWMTPRandomStream)?,
+        stochasticGPU: QWDFlashStochasticSelection? = nil,
         preEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)?,
         preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)?
     ) throws {
+        let needsBarriers = enc.dispatchType == .concurrent
+        @inline(__always) func bar() { if needsBarriers { enc.memoryBarrier(scope: .buffers) } }
         let M = D + 1
         let maxDrafts = max(7, config.blockSize - 1)
         guard (1...maxDrafts).contains(D) else {
@@ -514,13 +535,14 @@ extension QWDFlashDrafter {
             try preEncode(enc)
             enc.memoryBarrier(scope: .buffers)
         }
-        if let pre = preContextUpdate, min(pre.totalCount, config.maxCacheSize) > 0 {
-            try encodeContextUpdate(enc, slot: pre.slot, startPosition: pre.startPosition, totalCount: pre.totalCount)
-            enc.memoryBarrier(scope: .buffers)
-        }
         if let encodeAnchorMaskEmbed {
             let propXSlice = QWTensorValue(region: propX.region, offset: propX.offset, shape: QWTensorShape([M * H], .f32))
             try encodeAnchorMaskEmbed(enc, propXSlice, safeAnchor, safeMask, M)
+        }
+        if let pre = preContextUpdate, min(pre.totalCount, config.maxCacheSize) > 0 {
+            try encodeContextUpdate(enc, slot: pre.slot, startPosition: pre.startPosition, totalCount: pre.totalCount)
+        }
+        if encodeAnchorMaskEmbed != nil || preContextUpdate != nil {
             enc.memoryBarrier(scope: .buffers)
         }
 
@@ -540,9 +562,11 @@ extension QWDFlashDrafter {
                 propXDraftSlice: propXDraftSlice, propNormSlice: propNormSlice,
                 propRotSlice: propRotSlice, propRot32Slice: propRot32Slice, mla: mla
             )
+            bar()
         } else {
             if config.numLayers > 0 && (config.isDSpine || !hasConv) {
                 encodeRMSNorm(enc, x: propX, gamma: layers[0].ln1, y: propNorm, yRot: propRot, rows: M, mode: 2)
+                bar()
             }
 
             var maxCacheU = UInt32(config.maxCacheSize)
@@ -553,11 +577,11 @@ extension QWDFlashDrafter {
             for l in 0..<config.numLayers {
                 let lw = layers[l]
                 if !config.isDSpine, let acProj = lw.attnConvProj, let acBase = lw.attnConvBase, let pDyn = propDyn {
-                    encodeRMSNorm(enc, x: propX, gamma: lw.ln1, y: propNorm, yRot: propNorm, rows: M, mode: 0)
-                    encodeF16GemvBatched(enc, w: acProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M)
-                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propRot, rows: M, mode: 0)
+                    encodeRMSNorm(enc, x: propX, gamma: lw.ln1, y: propNorm, yRot: propNorm, rows: M, mode: 0); bar()
+                    encodeF16GemvBatched(enc, w: acProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propRot, rows: M, mode: 0); bar()
                 }
-                try encodeLinearMatmul(enc, weight: lw.qkvProj, input: propRot, output: qkvProp, rows: M)
+                try encodeLinearMatmul(enc, weight: lw.qkvProj, input: propRot, output: qkvProp, rows: M); bar()
 
                 enc.setComputePipelineState(psoRopeQKProp)
                 qkvProp.bind(enc, index: 0)
@@ -571,45 +595,90 @@ extension QWDFlashDrafter {
                 enc.setBytes(&kvHeadsU, length: 4, index: 7)
                 enc.dispatchThreadgroups(MTLSize(width: M, height: config.numAttentionHeads + config.numKeyValueHeads, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                bar()
 
-                enc.setComputePipelineState(psoAttn)
-                qkvProp.bind(enc, index: 0)
-                slot.kLayers[l].bind(enc, index: 1)
-                slot.vLayers[l].bind(enc, index: 2)
-                attnOut.bind(enc, index: 3)
-                var nOff = UInt32(cacheOffset), mU = UInt32(M)
-                enc.setBytes(&nOff, length: 4, index: 4)
-                enc.setBytes(&mU, length: 4, index: 5)
-                enc.setBytes(&maxCacheU, length: 4, index: 6)
-                enc.setBytes(&isCausalU, length: 4, index: 7)
-                enc.setBytes(&qHeadsU, length: 4, index: 8)
-                enc.setBytes(&kvHeadsU, length: 4, index: 9)
+                let activeCtx = min(cacheOffset, config.maxCacheSize)
                 let gqaRatio = max(1, config.numAttentionHeads / max(1, config.numKeyValueHeads))
-                let qGroups = max(1, (gqaRatio * M + 3) / 4)
-                enc.dispatchThreadgroups(MTLSize(width: config.numKeyValueHeads, height: qGroups, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-
-                if config.isDSpine || !hasConv {
-                    try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M)
-                    encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propDown, yRot: propRot, rows: M, mode: 3)
-                } else if let acBase = lw.attnConvBase, let mcProj = lw.mlpConvProj,
-                          let mcBase = lw.mlpConvBase, let pDyn = propDyn {
-                    try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propNorm, rows: M)
-                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1)
-                    encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propNorm, yRot: propNorm, rows: M, mode: 0)
-                    encodeF16GemvBatched(enc, w: mcProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M)
-                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: mcBase, outOrResidual: propRot, rows: M, mode: 0)
+                let useNaxSplit = psoAttnNaxSplit != nil
+                let splitQTiles = useNaxSplit
+                    ? max(1, (gqaRatio * M + 15) / 16)
+                    : max(1, (gqaRatio * M + 3) / 4)
+                let attnSplits = (attnPartO != nil && attnPartML != nil && psoAttnCombine != nil)
+                    ? QWAttnSplitPolicy.dflashAttnSplits(
+                        kvHeads: config.numKeyValueHeads, qTiles: splitQTiles, activeKeys: activeCtx,
+                        maxSplits: QWDFlashFootprint.maxAttnSplits, gpuCores: gpuCores)
+                    : 1
+                var nOff = UInt32(cacheOffset), mU = UInt32(M)
+                if attnSplits > 1, let partO = attnPartO, let partML = attnPartML,
+                   let splitPSO = psoAttnNaxSplit ?? psoAttnSplit, let combinePSO = psoAttnCombine {
+                    var splitsU = UInt32(attnSplits), headDimU = UInt32(config.headDim)
+                    enc.setComputePipelineState(splitPSO)
+                    qkvProp.bind(enc, index: 0)
+                    slot.kLayers[l].bind(enc, index: 1)
+                    slot.vLayers[l].bind(enc, index: 2)
+                    partO.bind(enc, index: 3)
+                    partML.bind(enc, index: 4)
+                    enc.setBytes(&nOff, length: 4, index: 5)
+                    enc.setBytes(&mU, length: 4, index: 6)
+                    enc.setBytes(&maxCacheU, length: 4, index: 7)
+                    enc.setBytes(&isCausalU, length: 4, index: 8)
+                    enc.setBytes(&qHeadsU, length: 4, index: 9)
+                    enc.setBytes(&kvHeadsU, length: 4, index: 10)
+                    enc.setBytes(&splitsU, length: 4, index: 11)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: config.numKeyValueHeads, height: splitQTiles, depth: attnSplits),
+                        threadsPerThreadgroup: MTLSize(width: useNaxSplit ? 32 : 128, height: 1, depth: 1))
+                    enc.memoryBarrier(scope: .buffers)
+                    enc.setComputePipelineState(combinePSO)
+                    partO.bind(enc, index: 0)
+                    partML.bind(enc, index: 1)
+                    attnOut.bind(enc, index: 2)
+                    enc.setBytes(&mU, length: 4, index: 3)
+                    enc.setBytes(&qHeadsU, length: 4, index: 4)
+                    enc.setBytes(&splitsU, length: 4, index: 5)
+                    enc.setBytes(&headDimU, length: 4, index: 6)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: M * config.numAttentionHeads, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                } else {
+                    enc.setComputePipelineState(psoAttn)
+                    qkvProp.bind(enc, index: 0)
+                    slot.kLayers[l].bind(enc, index: 1)
+                    slot.vLayers[l].bind(enc, index: 2)
+                    attnOut.bind(enc, index: 3)
+                    enc.setBytes(&nOff, length: 4, index: 4)
+                    enc.setBytes(&mU, length: 4, index: 5)
+                    enc.setBytes(&maxCacheU, length: 4, index: 6)
+                    enc.setBytes(&isCausalU, length: 4, index: 7)
+                    enc.setBytes(&qHeadsU, length: 4, index: 8)
+                    enc.setBytes(&kvHeadsU, length: 4, index: 9)
+                    let qGroups = max(1, (gqaRatio * M + 3) / 4)
+                    enc.dispatchThreadgroups(MTLSize(width: config.numKeyValueHeads, height: qGroups, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
 
-                try encodeLinearGateUpMatmul(enc, weight: lw.gateUpProj, input: propRot, output: mlpInter, rows: M)
-                try encodeLinearMatmul(enc, weight: lw.downProj, input: mlpInter, output: propDown, rows: M)
+                bar()
+                if config.isDSpine || !hasConv {
+                    try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M); bar()
+                    encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propDown, yRot: propRot, rows: M, mode: 3); bar()
+                } else if let acBase = lw.attnConvBase, let mcProj = lw.mlpConvProj,
+                          let mcBase = lw.mlpConvBase, let pDyn = propDyn {
+                    try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propNorm, rows: M); bar()
+                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1); bar()
+                    encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propNorm, yRot: propNorm, rows: M, mode: 0); bar()
+                    encodeF16GemvBatched(enc, w: mcProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                    encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: mcBase, outOrResidual: propRot, rows: M, mode: 0); bar()
+                }
+
+                try encodeLinearGateUpMatmul(enc, weight: lw.gateUpProj, input: propRot, output: mlpInter, rows: M); bar()
+                try encodeLinearMatmul(enc, weight: lw.downProj, input: mlpInter, output: propDown, rows: M); bar()
                 if let bw = dspineBridge, let bs = dspineScratch {
-                    encodeDSpineBridgeLayer(enc, layer: l, anchorToken: safeAnchor, rows: M, bw: bw, bs: bs)
+                    encodeDSpineBridgeLayer(enc, layer: l, anchorToken: safeAnchor, rows: M, bw: bw, bs: bs); bar()
                 } else if let mcBase = lw.mlpConvBase, let pDyn = propDyn {
-                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propX, rows: M, mode: 1)
+                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propX, rows: M, mode: 1); bar()
                 } else {
                     let nextGamma = (l + 1 < config.numLayers) ? layers[l + 1].ln1 : finalNorm
-                    encodeRMSNorm(enc, x: propX, gamma: nextGamma, y: propDown, yRot: propRot, rows: M, mode: 3)
+                    encodeRMSNorm(enc, x: propX, gamma: nextGamma, y: propDown, yRot: propRot, rows: M, mode: 3); bar()
                 }
             }
 
@@ -626,6 +695,7 @@ extension QWDFlashDrafter {
                                                shape: QWTensorShape([D * H], .f32))
             encodeRMSNorm(enc, x: propXDraftSlice, gamma: finalNorm,
                           y: propNormSlice, yRot: propRotSlice, rows: D, mode: 5, yRot32: propRot32Slice)
+            bar()
         }
 
         let propNormSlice = QWTensorValue(region: propNorm.region, offset: propNorm.offset,
@@ -642,6 +712,7 @@ extension QWDFlashDrafter {
         }
 
         try encodeHeadLogits(enc, propRotSlice, propNormSlice, propRot32Slice, logitsSlice, D, vocabRows)
+        bar()
 
         var vocabU = UInt32(vocabRows), topKU = UInt32(topK)
         enc.setComputePipelineState(psoTop16Stage1)
@@ -652,6 +723,7 @@ extension QWDFlashDrafter {
         enc.setBytes(&topKU, length: 4, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: 256, height: D, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        bar()
 
         enc.setComputePipelineState(psoTop16Stage2)
         top16PartialsVal.bind(enc, index: 0)
@@ -662,14 +734,27 @@ extension QWDFlashDrafter {
         enc.setBytes(&vocabU, length: 4, index: 5)
         enc.dispatchThreadgroups(MTLSize(width: D, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        bar()
 
         if let bw = dspineBridge, let bs = dspineScratch {
             guard let headStorage else {
                 throw QWDFlashError.state("QWDFlashDrafter: DSpine refinement requires headStorage")
             }
             try encodeDSpineRefinementTail(
-                enc, draftCount: D, topK: topK, headStorage: headStorage,
-                bw: bw, bs: bs, stochastic: stochastic != nil
+                enc, draftCount: D, topK: topK, vocabRows: vocabRows, headStorage: headStorage,
+                bw: bw, bs: bs, stochastic: stochastic != nil || stochasticGPU != nil,
+                stochasticGPU: stochasticGPU
+            )
+        } else if let stochasticGPU,
+                  let hProjOut = hiddenProjOut,
+                  let pBook = predecessorCodebook,
+                  let sBook = successorCodebook,
+                  let propBufs = stochasticProposalBuffers {
+            encodeStochasticSelector(
+                enc, hiddenProj: hProjOut, predBook: pBook, succBook: sBook,
+                proposalBuffers: propBufs, anchorToken: safeAnchor,
+                draftCount: D, topK: topK, vocabRows: vocabRows,
+                codebookVocab: V, rank: R, selection: stochasticGPU
             )
         } else if stochastic == nil,
                   let hProjOut = hiddenProjOut,

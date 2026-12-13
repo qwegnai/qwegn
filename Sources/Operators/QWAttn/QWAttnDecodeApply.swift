@@ -156,8 +156,10 @@ public final class QWAttnDecode {
                                                      : "qwg_attn_decode_combine")
         self.sharedPrefixRows = sharedPrefixRows
         if let sharedPrefixRows, general || !hasSlidingWindow {
+            // Cap shared-prefix runs at B <= 4 (0 B spill across M1-M5; m5..m8 spill 176-304 B).
+            let maxLoadRows = min(4, sharedPrefixRows)
             var map: [Int: any MTLComputePipelineState] = [:]
-            for r in 2...sharedPrefixRows {
+            for r in 2...maxLoadRows {
                 let name = general
                     ? Self.generalSharedKernelName(kvMode, r, headDim: geometry.headDim)
                     : Self.sharedKernelName(kvMode, r)
@@ -504,23 +506,18 @@ public final class QWAttnDecode {
               kv.v.table.shape.elementCount >= pages
         else { throw QWAttnDecodeError.badShape("page table too short for cBase=\(cBase) T=\(T)") }
 
-        // General non-shared batched (`sharedPrefix == false`), specialized sliding-window,
-        // and split-stride transitions fall back to sequential `encode` for exactness.
+        // Shared-prefix paths partition split-stride transitions into exact contiguous sub-ranges.
         let resolvedSW = max(0, slidingWindow ?? geometry.descriptor.slidingWindow ?? 0)
         if resolvedSW > 0 && !isGeneral {
             throw QWAttnDecodeError.badShape("slidingWindow \(resolvedSW) requires general decode pipeline")
         }
-        let active0 = resolvedSW > 0 ? min(cBase + 1, resolvedSW) : (cBase + 1)
-        let activeLast = resolvedSW > 0 ? min(cBase + T, resolvedSW) : (cBase + T)
-        let strideMismatch = sharedPrefix && ((active0 + splits - 1) / splits != (activeLast + splits - 1) / splits)
         let useSequentialFallback = !sharedPrefix
             || (!isGeneral && (resolvedSW > 0 || hasSlidingWindow))
-            || strideMismatch
+        func row(_ tensor: QWTensorValue, _ index: Int, _ columns: Int) -> QWTensorValue {
+            QWTensorValue(region: tensor.region, offset: tensor.offset + index * columns * 2,
+                          shape: QWTensorShape([columns], .f16))
+        }
         if useSequentialFallback {
-            func row(_ tensor: QWTensorValue, _ index: Int, _ columns: Int) -> QWTensorValue {
-                QWTensorValue(region: tensor.region, offset: tensor.offset + index * columns * 2,
-                              shape: QWTensorShape([columns], .f16))
-            }
             for query in 0..<T {
                 try encode(enc, qgate: row(qgate, query, geometry.qProjOut), kv: kv,
                     knew: row(knew, query, geometry.kvHeads * geometry.headDim),
@@ -531,52 +528,132 @@ public final class QWAttnDecode {
             }
             return
         }
-        var cU = UInt32(cBase), sU = UInt32(splits), swU = UInt32(resolvedSW)
         guard kv.k.mode == kvMode else {
             throw QWAttnDecodeError.badShape("view mode \(kv.k.mode) != pipeline mode \(kvMode)")
         }
-
-        guard sharedPrefix, let psoSharedPrefix = psoSharedPrefixByRows[T] else {
-            throw QWAttnDecodeError.badShape("shared prefix pipeline absent")
-        }
-        let activeDecodePSO: any MTLComputePipelineState = psoSharedPrefix
-        guard threadsPerGroup <= activeDecodePSO.effectiveMaxThreadsPerThreadgroup else {
-            throw QWAttnDecodeError.badShape(
-                "decode threadsPerGroup \(threadsPerGroup) exceeds batched pipeline limit \(activeDecodePSO.effectiveMaxThreadsPerThreadgroup)")
-        }
-        enc.setComputePipelineState(activeDecodePSO)
-        qgate.bind(enc, index: 0)
-        kv.k.pool.bindTo(enc, index: 1)
-        kv.v.pool.bindTo(enc, index: 2)
-        kv.k.table.bind(enc, index: 3)
-        kv.v.table.bind(enc, index: 4)
-        knew.bind(enc, index: 5)
-        vnew.bind(enc, index: 6)
-        enc.setBuffer(partials.buffer, offset: partials.base, index: 7)
-        enc.setBytes(&cU, length: 4, index: 8)
-        enc.setBytes(&sU, length: 4, index: 9)
-        if sharedPrefix && isGeneral {
-            enc.setBytes(&swU, length: 4, index: 10)
-        }
-        enc.dispatchCheckedThreadgroups(
-            MTLSize(width: geometry.kvHeads, height: splits, depth: sharedPrefix ? 1 : T),
-            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
-            pipeline: activeDecodePSO
+        try encodeSharedPrefixBatched(
+            enc, qgate: qgate, kv: kv, knew: knew, vnew: vnew, partials: partials, out: out,
+            cBase: cBase, T: T, splits: splits, resolvedSW: resolvedSW
         )
+    }
 
+    private func encodeSharedPrefixBatched(
+        _ enc: any MTLComputeCommandEncoder,
+        qgate: QWTensorValue,
+        kv: (k: QWKVLayerView, v: QWKVLayerView),
+        knew: QWTensorValue,
+        vnew: QWTensorValue,
+        partials: QWMRegion,
+        out: QWTensorValue,
+        cBase: Int,
+        T: Int,
+        splits: Int,
+        resolvedSW: Int
+    ) throws {
         guard let psoSharedCombine else { throw QWAttnDecodeError.badShape("shared combine pipeline absent") }
-        enc.memoryBarrier(scope: .buffers)
-        let activeCombinePSO: any MTLComputePipelineState = psoSharedCombine
-        enc.setComputePipelineState(activeCombinePSO)
-        qgate.bind(enc, index: 0)
-        out.bind(enc, index: 1)
-        enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
-        enc.setBytes(&sU, length: 4, index: 3)
-        enc.dispatchCheckedThreadgroups(
-            MTLSize(width: geometry.qHeads, height: T, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
-            pipeline: activeCombinePSO
-        )
+        func row(_ tensor: QWTensorValue, _ index: Int, _ columns: Int) -> QWTensorValue {
+            QWTensorValue(region: tensor.region, offset: tensor.offset + index * columns * 2,
+                          shape: QWTensorShape([columns], .f16))
+        }
+        func sliceRows(_ tensor: QWTensorValue, start: Int, count: Int, columns: Int) -> QWTensorValue {
+            QWTensorValue(region: tensor.region, offset: tensor.offset + start * columns * 2,
+                          shape: QWTensorShape([count * columns], .f16))
+        }
+        func splitStrideFor(_ query: Int) -> Int {
+            let active = resolvedSW > 0 ? min(cBase + query + 1, resolvedSW) : (cBase + query + 1)
+            return (active + splits - 1) / splits
+        }
+        let maxRunLen = min(4, sharedPrefixRows ?? 4)
+        var ranges: [(start: Int, len: Int)] = []
+        var qIdx = 0
+        while qIdx < T {
+            let per0 = splitStrideFor(qIdx)
+            var qEnd = qIdx + 1
+            while qEnd < T && qEnd - qIdx < maxRunLen && splitStrideFor(qEnd) == per0 {
+                qEnd += 1
+            }
+            ranges.append((qIdx, qEnd - qIdx))
+            qIdx = qEnd
+        }
+
+        let rowPartialsBytes = Self.decodePartialsBytes(geometry: geometry, maxSplits: max(Self.maxSplits, splits))
+        let allSharedRuns = ranges.allSatisfy { $0.len >= 2 }
+        var sU = UInt32(splits), swU = UInt32(resolvedSW)
+        for (rangeIdx, range) in ranges.enumerated() {
+            let subPartials = QWMRegion(
+                buffer: partials.buffer,
+                base: partials.base + range.start * rowPartialsBytes,
+                length: range.len * rowPartialsBytes
+            )
+            if range.len == 1 {
+                if rangeIdx > 0 && ranges[rangeIdx - 1].len > 1 { enc.memoryBarrier(scope: .buffers) }
+                try encode(enc, qgate: row(qgate, range.start, geometry.qProjOut), kv: kv,
+                    knew: row(knew, range.start, geometry.kvHeads * geometry.headDim),
+                    vnew: row(vnew, range.start, geometry.kvHeads * geometry.headDim),
+                    partials: subPartials, out: row(out, range.start, geometry.qHeads * geometry.headDim),
+                    C: cBase + range.start, splits: splits, slidingWindow: resolvedSW)
+                if rangeIdx + 1 < ranges.count { enc.memoryBarrier(scope: .buffers) }
+                continue
+            }
+            guard let psoSharedPrefix = psoSharedPrefixByRows[range.len] else {
+                throw QWAttnDecodeError.badShape("shared prefix pipeline absent for rows=\(range.len)")
+            }
+            guard threadsPerGroup <= psoSharedPrefix.effectiveMaxThreadsPerThreadgroup else {
+                throw QWAttnDecodeError.badShape(
+                    "decode threadsPerGroup \(threadsPerGroup) exceeds batched pipeline limit \(psoSharedPrefix.effectiveMaxThreadsPerThreadgroup)")
+            }
+            let subQ = (range.start == 0 && range.len == T) ? qgate
+                : sliceRows(qgate, start: range.start, count: range.len, columns: geometry.qProjOut)
+            let subK = (range.start == 0 && range.len == T) ? knew
+                : sliceRows(knew, start: range.start, count: range.len, columns: geometry.kvHeads * geometry.headDim)
+            let subV = (range.start == 0 && range.len == T) ? vnew
+                : sliceRows(vnew, start: range.start, count: range.len, columns: geometry.kvHeads * geometry.headDim)
+            var cSubU = UInt32(cBase + range.start)
+            enc.setComputePipelineState(psoSharedPrefix)
+            subQ.bind(enc, index: 0)
+            kv.k.pool.bindTo(enc, index: 1)
+            kv.v.pool.bindTo(enc, index: 2)
+            kv.k.table.bind(enc, index: 3)
+            kv.v.table.bind(enc, index: 4)
+            subK.bind(enc, index: 5)
+            subV.bind(enc, index: 6)
+            enc.setBuffer(subPartials.buffer, offset: subPartials.base, index: 7)
+            enc.setBytes(&cSubU, length: 4, index: 8)
+            enc.setBytes(&sU, length: 4, index: 9)
+            if isGeneral { enc.setBytes(&swU, length: 4, index: 10) }
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: geometry.kvHeads, height: splits, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
+                pipeline: psoSharedPrefix
+            )
+            if !allSharedRuns {
+                let subOut = sliceRows(out, start: range.start, count: range.len, columns: geometry.qHeads * geometry.headDim)
+                enc.memoryBarrier(scope: .buffers)
+                enc.setComputePipelineState(psoSharedCombine)
+                subQ.bind(enc, index: 0)
+                subOut.bind(enc, index: 1)
+                enc.setBuffer(subPartials.buffer, offset: subPartials.base, index: 2)
+                enc.setBytes(&sU, length: 4, index: 3)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: geometry.qHeads, height: range.len, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                    pipeline: psoSharedCombine
+                )
+            }
+        }
+        if allSharedRuns {
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(psoSharedCombine)
+            qgate.bind(enc, index: 0)
+            out.bind(enc, index: 1)
+            enc.setBuffer(partials.buffer, offset: partials.base, index: 2)
+            enc.setBytes(&sU, length: 4, index: 3)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: geometry.qHeads, height: T, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: psoSharedCombine
+            )
+        }
     }
 }
 

@@ -137,9 +137,7 @@ kernel void qwg_gdn_prefill_solve(
 
     threadgroup float raw[2080u];              // packed triangle (nM strict, then diag)
     threadgroup float tgGsum[64u], tgEg[64u], tgEGam[64u], tgBg[64u];
-    // MTILDE (folded-decay, per-V-head): the fold lives in DEDICATED
-    // storage — writing it back into `raw` is ILLEGAL: glog/beta are per
-    // v-head (h = i·3 + hh), so lanes of the other two v-heads would read
+    // Lane-local scratch stays contiguous in AGX L1 stack cache (beats 16 KiB-strided Ubuf/Wbuf reloads).
     float ucol[64], wcol[64];
     if (tid < Lc) {
         const float gl = glog[(t0 + tid) * NVH + h];
@@ -186,19 +184,19 @@ kernel void qwg_gdn_prefill_solve(
         float su = 0.0f;
         float sw = 0.0f;
         for (uint c = r; c-- > 0u;) {
-            float m_rc = raw[r * (r - 1u) / 2u + c];
+            const float m_rc = raw[r * (r - 1u) / 2u + c];
             su = fma(m_rc, ucol[c], su);
             sw = fma(m_rc, wcol[c], sw);
         }
-        float rhs = float(y[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + qkCh + i0]);
+        const float rhs = float(y[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + qkCh + i0]);
         const float bgr = tgBg[r];
-        float U_r = bgr * (rhs - su);
+        const float U_r = bgr * (rhs - su);
         ucol[r] = U_r;
-        Ubuf[(uint64_t)(t0 + r) * NCOL + i0] = U_r;
-
-        float wh = fma(-bgr, sw, bgr * tgEGam[r] * float(kbase[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + d]));
+        const uint64_t rOff = (uint64_t)(t0 + r) * NCOL + i0;
+        Ubuf[rOff] = U_r;
+        const float wh = fma(-bgr, sw, bgr * tgEGam[r] * float(kbase[(uint64_t)(t0 + r) * QW_GDN_QKV_CH + d]));
         wcol[r] = wh;
-        Wbuf[(uint64_t)(t0 + r) * NCOL + i0] = wh;
+        Wbuf[rOff] = wh;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);        // M-raw consumed
 
@@ -214,17 +212,18 @@ kernel void qwg_gdn_prefill_solve(
         float acc_a = 0.0f;
         float acc_b = 0.0f;
         for (uint c = t; c-- > 0u;) {
-            float qk_tc = raw[t * (t - 1u) / 2u + c];
+            const float qk_tc = raw[t * (t - 1u) / 2u + c];
             acc_a = fma(qk_tc, ucol[c], acc_a);
             acc_b = fma(-qk_tc, wcol[c], acc_b);
         }
-        float diag = raw[diagBase + t];
+        const float diag = raw[diagBase + t];
+        const uint64_t tOff = (uint64_t)(t0 + t) * NCOL + i0;
         acc_a = fma(diag, ucol[t], acc_a);
         acc_b = fma(-diag, wcol[t], acc_b);
         acc_b += tgEGam[t] * float(qbase[(uint64_t)(t0 + t) * QW_GDN_QKV_CH + d]);
 
-        Abuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_a;
-        Bbuf[(uint64_t)(t0 + t) * NCOL + i0] = acc_b;
+        Abuf[tOff] = acc_a;
+        Bbuf[tOff] = acc_b;
     }
     #undef STAGE_M
     #undef STAGE_Q
@@ -250,7 +249,13 @@ kernel void qwg_gdn_prefill_scan_hybrid(
     const uint nb = 16u, vx = vb * nb;
     threadgroup float S[128u * 16u];              // COLUMN-major: S[x*128+j]
     threadgroup float WS[64u * 16u];              // kge·UD [x*64+t] (4 KiB)
-    threadgroup float K_shared[8][128];          // [t8][j128] cooperative staging (4 KiB) -> Total TG = 16 KiB <= 16 KiB (2 TG/SM)
+    threadgroup union {
+        float K_shared[8][128];                   // Phase-2 cooperative staging (4 KiB); total TG = 16 KiB
+        struct {
+            float tab[64];
+            float egL;
+        } kge;
+    } stage;
     device float* stg = state + (uint64_t)h * 16384u;
 
     for (uint e = lane; e < 128u * nb; e += NH128) {   // load+transpose band
@@ -262,18 +267,18 @@ kernel void qwg_gdn_prefill_scan_hybrid(
     for (uint c = 0u; c < nchunks; c++) {
         const uint t0 = c * L;
         const uint Lc = min(L, T - t0);
-        float gsum = 0.0f;
-        for (uint r = 0u; r < Lc; r++) gsum += glog[(t0 + r) * NVH + h];
-        const float egL = QW_EXP(gsum);
-        float kgeTab[64];
-        {   // kge[t] = e^{ΓL−Γt}: ONE backward recurrence — 64 MUFU total.
-            float kg = 1.0f;                       // e^{ΓL−Γ(Lc−1)} = 1
+        if (tid == 0u) {
+            float gsum = 0.0f;
+            for (uint r = 0u; r < Lc; r++) gsum += glog[(t0 + r) * NVH + h];
+            stage.kge.egL = QW_EXP(gsum);
+            float kg = 1.0f;
             for (uint t = Lc; t-- > 0u;) {
                 if (t != Lc - 1u) kg *= QW_EXP(glog[(t0 + t + 1u) * NVH + h]);
-                kgeTab[t] = kg;
+                stage.kge.tab[t] = kg;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);   // S band resident
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // S band and kgeTab resident
+        const float egL = stage.kge.egL;
 
         // ── Phase 1: UD + o_scr dots (Tensor accelerated for Lc==64) ──
         if (Lc == 64u) {
@@ -346,7 +351,7 @@ kernel void qwg_gdn_prefill_scan_hybrid(
             // Cooperative (U - ws) * kgeTab update
             for (uint e = lane; e < 64u * nb; e += NH128) {
                 const uint t = e / nb, x = e % nb;
-                WS[x * 64u + t] = (Ubuf[(uint64_t)(t0 + t) * NCOL + h * NH128 + vx + x] - WS[x * 64u + t]) * kgeTab[t];
+                WS[x * 64u + t] = (Ubuf[(uint64_t)(t0 + t) * NCOL + h * NH128 + vx + x] - WS[x * 64u + t]) * stage.kge.tab[t];
             }
         } else {
             // Ragged chunk fallback
@@ -367,7 +372,7 @@ kernel void qwg_gdn_prefill_scan_hybrid(
                     oacc = fma(bv.x, sv.x, oacc); oacc = fma(bv.y, sv.y, oacc);
                     oacc = fma(bv.z, sv.z, oacc); oacc = fma(bv.w, sv.w, oacc);
                 }
-                WS[x * 64u + t] = (Ubuf[(uint64_t)(t0 + t) * NCOL + h * NH128 + vx + x] - ws) * kgeTab[t];
+                WS[x * 64u + t] = (Ubuf[(uint64_t)(t0 + t) * NCOL + h * NH128 + vx + x] - ws) * stage.kge.tab[t];
                 o_scr[(uint64_t)(t0 + t) * NCOL + h * NH128 + vx + x] = oacc;
             }
             for (uint e = lane + n2; e < 64u * nb; e += NH128) {
@@ -412,17 +417,17 @@ kernel void qwg_gdn_prefill_scan_hybrid(
             const uint t_curr0 = t_base + t_r0;
             if (t_curr0 < Lc) {
                 device const half4* k_ptr0 = (device const half4*)(kdev_base + (uint64_t)(t0 + t_curr0) * QW_GDN_QKV_CH + col0);
-                *(threadgroup float4*)&K_shared[t_r0][col0] = float4(*k_ptr0);
+                *(threadgroup float4*)&stage.K_shared[t_r0][col0] = float4(*k_ptr0);
             } else {
-                *(threadgroup float4*)&K_shared[t_r0][col0] = float4(0.0f);
+                *(threadgroup float4*)&stage.K_shared[t_r0][col0] = float4(0.0f);
             }
 
             const uint t_curr1 = t_base + t_r1;
             if (t_curr1 < Lc) {
                 device const half4* k_ptr1 = (device const half4*)(kdev_base + (uint64_t)(t0 + t_curr1) * QW_GDN_QKV_CH + col0);
-                *(threadgroup float4*)&K_shared[t_r1][col0] = float4(*k_ptr1);
+                *(threadgroup float4*)&stage.K_shared[t_r1][col0] = float4(*k_ptr1);
             } else {
-                *(threadgroup float4*)&K_shared[t_r1][col0] = float4(0.0f);
+                *(threadgroup float4*)&stage.K_shared[t_r1][col0] = float4(0.0f);
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -432,10 +437,10 @@ kernel void qwg_gdn_prefill_scan_hybrid(
             simdgroup_load(af[1], WS + 8u * 64u + t_base, 64, ulong2(0, 0), false);
 
             simdgroup_float8x8 bf0[2], bf1[2];
-            simdgroup_load(bf0[0], &K_shared[0][g0], 128, ulong2(0, 0), false);
-            simdgroup_load(bf0[1], &K_shared[0][g0 + 8u], 128, ulong2(0, 0), false);
-            simdgroup_load(bf1[0], &K_shared[0][g1], 128, ulong2(0, 0), false);
-            simdgroup_load(bf1[1], &K_shared[0][g1 + 8u], 128, ulong2(0, 0), false);
+            simdgroup_load(bf0[0], &stage.K_shared[0][g0], 128, ulong2(0, 0), false);
+            simdgroup_load(bf0[1], &stage.K_shared[0][g0 + 8u], 128, ulong2(0, 0), false);
+            simdgroup_load(bf1[0], &stage.K_shared[0][g1], 128, ulong2(0, 0), false);
+            simdgroup_load(bf1[1], &stage.K_shared[0][g1 + 8u], 128, ulong2(0, 0), false);
 
             simdgroup_multiply_accumulate(accum0[0][0], af[0], bf0[0], accum0[0][0]);
             simdgroup_multiply_accumulate(accum0[0][1], af[0], bf0[1], accum0[0][1]);

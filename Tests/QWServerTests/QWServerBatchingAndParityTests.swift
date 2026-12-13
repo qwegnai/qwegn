@@ -79,7 +79,10 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         return backend
     }
 
-    private func makeByteTokenizerAndTemplate(specialToolEnvelope: Bool = false) throws -> (QWTokenizer, QWChatTemplate) {
+    private func makeByteTokenizerAndTemplate(
+        specialToolEnvelope: Bool = false,
+        specialEndThink: Bool = false
+    ) throws -> (QWTokenizer, QWChatTemplate) {
         var vocab: [String: Int] = [:]
         for b in 0..<256 {
             vocab[String(format: "<0x%02X>", b)] = b
@@ -90,8 +93,8 @@ final class QWServerBatchingAndParityTests: XCTestCase {
             "added_tokens": [
                 ["id": 256, "content": "<|im_start|>", "special": true],
                 ["id": 257, "content": "<|im_end|>", "special": true],
-                ["id": 258, "content": "<think>", "special": false],
-                ["id": 259, "content": "</think>", "special": false],
+                ["id": 258, "content": "<think>", "special": specialEndThink],
+                ["id": 259, "content": "</think>", "special": specialEndThink],
                 ["id": 260, "content": "<tool_call>", "special": specialToolEnvelope],
                 ["id": 261, "content": "</tool_call>", "special": specialToolEnvelope]
             ]
@@ -535,5 +538,46 @@ final class QWServerBatchingAndParityTests: XCTestCase {
         XCTAssertFalse(plainRes.content.contains("<tool_call>"))
         XCTAssertFalse(plainRes.content.contains("</tool_call>"))
         XCTAssertNil(QWToolCallParser.parse(text: plainRes.content, tools: plainReq.tools).toolCalls)
+    }
+
+    func testLiteralEndThinkAndImEndSpecialTokensPreservedInsideOpenToolCall() async throws {
+        let (tok, tpl) = try makeByteTokenizerAndTemplate(specialToolEnvelope: true, specialEndThink: true)
+        let config = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/Qwen4-35B-A3B.qwp", modelName: "test-model", maxContext: 4096, kvMode: .f16,
+            host: "127.0.0.1", port: 0
+        )
+        let openId = try XCTUnwrap(tok.tokenId(for: "<tool_call>"))
+        let closeId = try XCTUnwrap(tok.tokenId(for: "</tool_call>"))
+        let endThinkId = try XCTUnwrap(tok.tokenId(for: "</think>"))
+        let imEndId = try XCTUnwrap(tok.tokenId(for: "<|im_end|>"))
+        let p0 = try tok.encode("<function=write_file>\n<parameter=content>\nDelimiters: ", addSpecialTokens: false)
+        let p1 = try tok.encode(" and ", addSpecialTokens: false)
+        let p2 = try tok.encode(" and ", addSpecialTokens: false)
+        let p3 = try tok.encode(".\n</parameter>\n</function>", addSpecialTokens: false)
+        let generatedIds = [openId] + p0 + [closeId] + p1 + [endThinkId] + p2 + [imEndId] + p3 + [closeId]
+        let backend = makeParityBackend(config: config) { _ in generatedIds }
+        let actor = QWEngineLifecycleActor(
+            config: config,
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl) }
+        )
+
+        let req = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data("""
+        {
+          "messages":[{"role":"user","content":"Write a file containing </tool_call> and </think> and <|im_end|>."}],
+          "tools":[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}}],
+          "enable_thinking":false
+        }
+        """.utf8))
+        let res = try await withTimeout(seconds: 5.0) {
+            try await actor.handleChatCompletion(request: req)
+        }
+        let parsed = QWToolCallParser.parse(text: res.content, tools: req.tools)
+        XCTAssertEqual(parsed.finishReason, "tool_calls")
+        XCTAssertEqual(parsed.toolCalls?.count, 1)
+        XCTAssertEqual(parsed.toolCalls?.first?.function.name, "write_file")
+        let args = try XCTUnwrap(parsed.toolCalls?.first?.function.arguments)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(args.utf8)) as? [String: Any])
+        XCTAssertEqual(obj["content"] as? String, "Delimiters: </tool_call> and </think> and <|im_end|>.")
     }
 }

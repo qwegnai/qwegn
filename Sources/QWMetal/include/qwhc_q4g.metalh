@@ -37,10 +37,18 @@ static inline void qwg_hc_up_mix_h32_q4g_f32_fast1_body(device const Block_HQ4_G
         float4 u = float4(0.0f);
         if (qs < nBlocks) {
             device const Block_HQ4_G32* r0p = upBlocks + (size_t)(c * hidden + h0) * nBlocks + qs;
-            u.x = qwg_dot_hq4_block_f32_reg(r0p[0], lo, hi);
-            u.y = qwg_dot_hq4_block_f32_reg(r0p[nBlocks], lo, hi);
-            u.z = qwg_dot_hq4_block_f32_reg(r0p[2u * nBlocks], lo, hi);
-            u.w = qwg_dot_hq4_block_f32_reg(r0p[3u * nBlocks], lo, hi);
+            if (QW_LOW_GPR) {
+                #pragma clang loop unroll(disable)
+                for (uint rr = 0u; rr < 4u; ++rr) {
+                    const float d = qwg_dot_hq4_block_f32_reg(r0p[(size_t)rr * nBlocks], lo, hi);
+                    if (rr == 0u) u.x = d; else if (rr == 1u) u.y = d; else if (rr == 2u) u.z = d; else u.w = d;
+                }
+            } else {
+                u.x = qwg_dot_hq4_block_f32_reg(r0p[0], lo, hi);
+                u.y = qwg_dot_hq4_block_f32_reg(r0p[nBlocks], lo, hi);
+                u.z = qwg_dot_hq4_block_f32_reg(r0p[2u * nBlocks], lo, hi);
+                u.w = qwg_dot_hq4_block_f32_reg(r0p[3u * nBlocks], lo, hi);
+            }
         }
         u += simd_shuffle_down(u, 4); u += simd_shuffle_down(u, 2); u += simd_shuffle_down(u, 1);
         float4 prod = float4(0.0f);
@@ -70,10 +78,18 @@ static inline void qwg_hc_up_mix_h32_q4g_f32_fast1_body(device const Block_HQ4_G
             float4 u = float4(0.0f);
             if (s < nBlocks && c < realHC) {
                 device const Block_HQ4_G32* r0p = upBlocks + (size_t)(c * hidden + h0) * nBlocks + s;
-                u.x = qwg_dot_hq4_block_f32_reg(r0p[0], lo, hi);
-                u.y = qwg_dot_hq4_block_f32_reg(r0p[nBlocks], lo, hi);
-                u.z = qwg_dot_hq4_block_f32_reg(r0p[2u * nBlocks], lo, hi);
-                u.w = qwg_dot_hq4_block_f32_reg(r0p[3u * nBlocks], lo, hi);
+                if (QW_LOW_GPR) {
+                    #pragma clang loop unroll(disable)
+                    for (uint rr = 0u; rr < 4u; ++rr) {
+                        const float d = qwg_dot_hq4_block_f32_reg(r0p[(size_t)rr * nBlocks], lo, hi);
+                        if (rr == 0u) u.x = d; else if (rr == 1u) u.y = d; else if (rr == 2u) u.z = d; else u.w = d;
+                    }
+                } else {
+                    u.x = qwg_dot_hq4_block_f32_reg(r0p[0], lo, hi);
+                    u.y = qwg_dot_hq4_block_f32_reg(r0p[nBlocks], lo, hi);
+                    u.z = qwg_dot_hq4_block_f32_reg(r0p[2u * nBlocks], lo, hi);
+                    u.w = qwg_dot_hq4_block_f32_reg(r0p[3u * nBlocks], lo, hi);
+                }
             }
             u += simd_shuffle_down(u, 8); u += simd_shuffle_down(u, 4);
             u += simd_shuffle_down(u, 2); u += simd_shuffle_down(u, 1);
@@ -177,7 +193,6 @@ static inline void qwg_hc_norm_down_inject_q4g_f32_fast1_body(device const Block
         float4 acc = float4(0.0f);
         if (QW_LOW_GPR) {
             const uint rowsLeft = (row0 < NDown) ? min(4u, NDown - row0) : 0u;
-            float accA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (uint b = tid; b < nBlocks; b += 128u) {
                 const uint col = b << 5u, g = pow2H ? (col >> hShift) : (col / hidden);
                 const uint srcCol = pow2H ? (col & hMask) : (col - g * hidden);
@@ -199,10 +214,10 @@ static inline void qwg_hc_norm_down_inject_q4g_f32_fast1_body(device const Block
                 #pragma clang loop unroll(disable)
                 for (uint rr = 0u; rr < 4u; ++rr) {
                     const size_t rOff = (rr < rowsLeft) ? ((size_t)rr * nBlocks) : 0u;
-                    accA[rr] += qwg_dot_hq4_block_f32_reg(r0[rOff + b], xlo, xhi);
+                    const float d = qwg_dot_hq4_block_f32_reg(r0[rOff + b], xlo, xhi);
+                    if (rr == 0u) acc.x += d; else if (rr == 1u) acc.y += d; else if (rr == 2u) acc.z += d; else acc.w += d;
                 }
             }
-            acc = float4(accA[0], accA[1], accA[2], accA[3]);
         } else {
             device const Block_HQ4_G32* r1 = (row0 + 1u < NDown) ? (r0 + nBlocks) : r0;
             device const Block_HQ4_G32* r2 = (row0 + 2u < NDown) ? (r0 + 2u * nBlocks) : r0;

@@ -22,6 +22,15 @@ struct Ink2AttnProjViews {
 }
 
 extension QWInkling2Forward {
+    private func canUseQuantNax(_ view: QWWeightView, rows m: Int) -> Bool {
+        guard m > 16, hal.caps.supportsSimdgroupMMA, (view.k % 64) == 0 else { return false }
+        if view.isIncumbentContainer { return (view.n % 64) == 0 }
+        return QWGemmAQ.naxF32KernelName(
+            bits: view.bits, group: view.groupSize, isSHVQ: view.isSHVQ,
+            useNAX: hal.caps.isMetal4TensorCapable
+        ) != nil
+    }
+
     func encodeFPGemm(
         _ enc: any MTLComputeCommandEncoder,
         bank: QWGemmFP.BF16Bank,
@@ -135,8 +144,7 @@ extension QWInkling2Forward {
                                                  count: m * view.k, dtype: .f16)
             let yBF16TV = QWTensorValue(region: QWMRegion(buffer: yBuf, base: 0, length: yBuf.length),
                                         offset: yOff, shape: QWTensorShape([m * view.n], .bf16))
-            if m > 16 && hal.caps.supportsSimdgroupMMA
-                && ((view.n % 64) == 0 || !view.isIncumbentContainer) && (view.k % 64) == 0 {
+            if canUseQuantNax(view, rows: m) {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yBF16TV, rows: m)
                 return
             }
@@ -206,24 +214,43 @@ extension QWInkling2Forward {
         case .quant(let view):
             if xIsF32 {
                 encodeF32ToBF16(enc, src: xBuf, srcOff: xOff, dst: session.qwpF16OutBuf, count: m * view.k, softcap: 0)
-                encodeRotateToF16(enc, srcBF16: session.qwpF16OutBuf, dst: session.qwpF16InBuf,
-                                  count: m * view.k, rotate: view.isRotated, outIsF32: false)
-            } else {
-                encodeRotateToF16(enc, srcBF16: xBuf, srcOff: xOff, dst: session.qwpF16InBuf,
-                                  count: m * view.k, rotate: view.isRotated, outIsF32: false)
             }
-            let x16TV = session.qwpF16InTV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
-            if m > 16 && hal.caps.supportsSimdgroupMMA
-                && ((view.n % 64) == 0 || !view.isIncumbentContainer) && (view.k % 64) == 0 {
+            let srcBF16 = xIsF32 ? session.qwpF16OutBuf : xBuf
+            let srcBF16Off = xIsF32 ? 0 : xOff
+            if canUseQuantNax(view, rows: m) {
+                encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off, dst: session.qwpF16InBuf,
+                                  count: m * view.k, rotate: view.isRotated, outIsF32: false)
+                let x16TV = session.qwpF16InTV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yTV, rows: m)
                 return
             }
             if !view.isIncumbentContainer {
+                encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off, dst: session.qwpF16InBuf,
+                                  count: m * view.k, rotate: view.isRotated, outIsF32: false)
+                let x16TV = session.qwpF16InTV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
                 try QWGemmAQ.encode(enc, hal: hal, blocks: view.blocks, x: x16TV, y: yTV,
                                     n: view.n, k: view.k, bits: view.bits, group: view.groupSize,
                                     rows: m, isSHVQ: view.isSHVQ)
                 return
             }
+            let maxF32Rows = session.qwpF32OutElems / max(1, view.k)
+            if m >= 2 && maxF32Rows >= 2 {
+                var r0 = 0
+                while r0 < m {
+                    let chunk = min(maxF32Rows, m - r0)
+                    encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off + r0 * view.k * 2,
+                                      dst: session.qwpF32OutBuf, count: chunk * view.k,
+                                      rotate: view.isRotated, outIsF32: true)
+                    let x32Sub = session.qwpF32OutTV.slice(byteOffset: 0, count: chunk * view.k, dtype: .f32)
+                    let ySub = yTV.slice(byteOffset: r0 * view.n * 4, count: chunk * view.n, dtype: .f32)
+                    try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: view, x: x32Sub, y: ySub, rows: chunk)
+                    r0 += chunk
+                }
+                return
+            }
+            encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off, dst: session.qwpF16InBuf,
+                              count: m * view.k, rotate: view.isRotated, outIsF32: false)
+            let x16TV = session.qwpF16InTV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
             let plan = QWGemm.plan(QWGemmShape(m: 1, n: view.n, k: view.k), dtype: .q4g, epi: .none)
             for rr in 0..<m {
                 let xSub = x16TV.slice(byteOffset: rr * view.k * 2, count: view.k, dtype: .f16)
@@ -248,8 +275,7 @@ extension QWInkling2Forward {
                               count: t * view.k, rotate: view.isRotated)
         }
         let x16 = session.qwpF16InTV.slice(byteOffset: 0, count: t * view.k, dtype: .f16)
-        if t > 16 && hal.caps.supportsSimdgroupMMA
-            && ((view.n % 64) == 0 || !view.isIncumbentContainer) && (view.k % 64) == 0 {
+        if canUseQuantNax(view, rows: t) {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16, y16: x16, y32: yBF16, rows: t)
             return
         }

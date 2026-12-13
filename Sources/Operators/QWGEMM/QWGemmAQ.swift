@@ -597,12 +597,13 @@ extension QWGemm {
         while r0 < rows {
             let r = min(chunk, rows - r0)
             let nTiles = intermediate / 32
-            let bm = useNAX
+            let rawBm = useNAX
                 ? selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps)
                 : QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
-            let use64 = useNAX && bm == 16 && (intermediate & 63) == 0
+            let use64 = useNAX && rawBm == 16 && (intermediate & 63) == 0
+            let bm = (useNAX && rawBm == 16 && !use64) ? 32 : rawBm
             let bn = use64 ? 64 : 32
-            let modeBits = (use64 || bm == 16) ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
+            let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * xs * 2, count: r * xs).bind(enc, index: 1)
                 out16.slice(byteOffset: r0 * ys * 2, count: r * ys).bind(enc, index: 2)

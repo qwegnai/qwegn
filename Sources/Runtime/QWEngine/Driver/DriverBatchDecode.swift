@@ -12,58 +12,6 @@ import QWKV
 import QWHead
 import QWMTP
 
-/// Preallocated 8-row head output and argmax scratch shared across batched steps.
-final class QWBatchHeadScratch {
-    static let maxBatchRows = 8
-    let buffer: any MTLBuffer
-    let vocab: Int
-    let argmaxSlots: Int
-    private let region: QWMRegion
-    private let logitsOffset: Int
-    private let keysHiOffset: Int
-    private let keysLoOffset: Int
-    private let tokensOffset: Int
-
-    init(hal: QWHal, vocab: Int) throws {
-        func align256(_ bytes: Int) -> Int { (bytes + 255) / 256 * 256 }
-        let slots = max(1, max(QWHead.argmaxSlots(vocab), QWHead.batchedArgmaxSlots(vocab)))
-        let rows = Self.maxBatchRows
-        let logitsBytes = align256(rows * max(1, vocab) * 4)
-        let keysBytes = align256(rows * slots * 4)
-        let tokensBytes = align256(rows * 4)
-        let total = logitsBytes + 2 * keysBytes + tokensBytes
-        guard let buf = hal.device.makeBuffer(length: total, options: .storageModeShared) else {
-            throw QWEngineDriverError.state("failed to allocate batched head scratch")
-        }
-        self.buffer = buf; self.vocab = vocab; self.argmaxSlots = slots
-        self.region = QWMRegion(buffer: buf, base: 0, length: total)
-        self.logitsOffset = 0; self.keysHiOffset = logitsBytes
-        self.keysLoOffset = logitsBytes + keysBytes; self.tokensOffset = logitsBytes + 2 * keysBytes
-    }
-
-    private func rowTensor(_ base: Int, stride: Int, _ row: Int, _ count: Int, _ dt: QWDType) -> QWTensorValue {
-        QWTensorValue(region: region, offset: base + row * stride, shape: QWTensorShape([count], dt))
-    }
-
-    func logitsView(rows: Int) -> QWTensorValue { rowTensor(logitsOffset, stride: 0, 0, rows * vocab, .f32) }
-    func logitRow(_ row: Int) -> QWTensorValue { rowTensor(logitsOffset, stride: vocab * 4, row, vocab, .f32) }
-    func keysHiView(rows: Int) -> QWTensorValue { rowTensor(keysHiOffset, stride: 0, 0, rows * argmaxSlots, .i32) }
-    func keysHiRow(_ row: Int) -> QWTensorValue { rowTensor(keysHiOffset, stride: argmaxSlots * 4, row, argmaxSlots, .i32) }
-    func keysLoView(rows: Int) -> QWTensorValue { rowTensor(keysLoOffset, stride: 0, 0, rows * argmaxSlots, .i32) }
-    func keysLoRow(_ row: Int) -> QWTensorValue { rowTensor(keysLoOffset, stride: argmaxSlots * 4, row, argmaxSlots, .i32) }
-    func tokensView(rows: Int) -> QWTensorValue { rowTensor(tokensOffset, stride: 0, 0, rows, .i32) }
-    func tokenRow(_ row: Int) -> QWTensorValue { rowTensor(tokensOffset, stride: 4, row, 1, .i32) }
-
-    func readToken(_ row: Int) -> Int {
-        Int(buffer.contents().advanced(by: tokensOffset + row * 4).assumingMemoryBound(to: Int32.self).pointee)
-    }
-
-    func logitBuffer(_ row: Int) -> UnsafeBufferPointer<Float> {
-        let ptr = buffer.contents().advanced(by: logitsOffset + row * vocab * 4).assumingMemoryBound(to: Float.self)
-        return UnsafeBufferPointer(start: ptr, count: vocab)
-    }
-}
-
 /// Thread-safe handle for one submitted request tracked across a batch wave.
 final class QWBatchScheduledJob: @unchecked Sendable {
     let request: QWGenerationRequest
@@ -91,6 +39,34 @@ final class QWBatchScheduledJob: @unchecked Sendable {
 extension QWEngineDriver {
     nonisolated(unsafe) private static var batchHeadScratchAssocKey: UInt8 = 0
     nonisolated(unsafe) private static var batchMLPAssocKey: UInt8 = 0
+    nonisolated(unsafe) private static var batchAttnPartialsAssocKey: UInt8 = 0
+
+    struct QWBatchSlotSamplingPlan {
+        let params: QWStochasticSelectionParams
+        let repHistory: [Int]
+    }
+
+    func sharedBatchAttentionPartials(rows B: Int) throws -> (region: QWMRegion, rowBytes: Int)? {
+        guard B >= 2 else { return nil }
+        let rowBytes = sc.partials.length
+        guard rowBytes > 0 else { return nil }
+        if let shared = mtpSharedAttentionPartials, shared.length >= B * rowBytes {
+            return (shared, rowBytes)
+        }
+        let maxTotal = QWBatchHeadScratch.maxBatchRows * rowBytes
+        let buf: any MTLBuffer = try slotLock.withLock {
+            if let existing = objc_getAssociatedObject(self, &Self.batchAttnPartialsAssocKey) as? (any MTLBuffer),
+               existing.length >= maxTotal {
+                return existing
+            }
+            guard let created = hal.device.makeBuffer(length: maxTotal, options: .storageModeShared) else {
+                throw QWEngineDriverError.state("failed to allocate batched attention partials")
+            }
+            objc_setAssociatedObject(self, &Self.batchAttnPartialsAssocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            return created
+        }
+        return (QWMRegion(buffer: buf, base: 0, length: maxTotal), rowBytes)
+    }
 
     var canRunBatchedDecode: Bool {
         hcaOperator == nil && echoDrafter == nil && mbsaOperator == nil
@@ -139,7 +115,8 @@ extension QWEngineDriver {
     func forwardBatchStep(
         _ sessions: [QWEngineSession], tokens: [Int],
         permit: QWGenerationPermit? = nil, headScratch: QWBatchHeadScratch? = nil,
-        greedyOnly: Bool = false
+        greedyOnly: Bool = false,
+        gpuSamplingPlans: [QWBatchSlotSamplingPlan?]? = nil
     ) throws -> (rawIds: [Int], stepMs: Double, scratch: QWBatchHeadScratch) {
         let B = sessions.count
         guard (2...QWBatchHeadScratch.maxBatchRows).contains(B), tokens.count == B else {
@@ -149,12 +126,16 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("model geometry/operators require quantum-interleaved batching")
         }
         return try withFlightPermit(permit) {
-            try forwardBatchStepLocked(sessions, tokens: tokens, headScratch: headScratch, greedyOnly: greedyOnly)
+            try forwardBatchStepLocked(
+                sessions, tokens: tokens, headScratch: headScratch,
+                greedyOnly: greedyOnly, gpuSamplingPlans: gpuSamplingPlans
+            )
         }
     }
 
     private func forwardBatchStepLocked(
-        _ sessions: [QWEngineSession], tokens: [Int], headScratch: QWBatchHeadScratch?, greedyOnly: Bool
+        _ sessions: [QWEngineSession], tokens: [Int], headScratch: QWBatchHeadScratch?,
+        greedyOnly: Bool, gpuSamplingPlans: [QWBatchSlotSamplingPlan?]?
     ) throws -> (rawIds: [Int], stepMs: Double, scratch: QWBatchHeadScratch) {
         let arb = gpuTurnArbitrator
         arb?.acquirePrimaryStepSync()
@@ -212,7 +193,9 @@ extension QWEngineDriver {
             try denseKernel.encodeBatchDecode(activeEnc ?? enc, driver: self, sessions: sessions, layer: v, weights: layersW[p])
         }
         cb = activeCB ?? cb; enc = activeEnc ?? enc
-        try encodeBatchedHead(enc, scratch: scratch, count: B, greedyOnly: greedyOnly)
+        try encodeBatchedHead(
+            enc, scratch: scratch, count: B, greedyOnly: greedyOnly, gpuSamplingPlans: gpuSamplingPlans
+        )
         encoderEnded = true
         hal.end(cb, enc)
         committedFinalCB = true
@@ -223,12 +206,10 @@ extension QWEngineDriver {
         rawIds.reserveCapacity(B)
         for b in 0..<B {
             let tokId = scratch.readToken(b)
-            guard (0..<geometry.vocab).contains(tokId) else {
-                throw QWEngineDriverError.state("batched head row \(b) rejected non-finite logits or invalid token \(tokId)")
-            }
-            rawIds.append(tokId)
+            rawIds.append((0..<geometry.vocab).contains(tokId) ? tokId : -1)
         }
         for b in 0..<B {
+            guard rawIds[b] >= 0 else { continue }
             let pos = sessions[b].position
             sessions[b].position += 1; sessions[b].generated += 1
             sessions[b].neuralDraftBackoff?.recordSerialStep()
@@ -268,7 +249,8 @@ extension QWEngineDriver {
         _ enc: any MTLComputeCommandEncoder,
         scratch: QWBatchHeadScratch,
         count B: Int,
-        greedyOnly: Bool = false
+        greedyOnly: Bool = false,
+        gpuSamplingPlans: [QWBatchSlotSamplingPlan?]? = nil
     ) throws {
         enc.useResource(scratch.buffer, usage: [.read, .write])
         let xBatch = prefixRows(psc.ln1, rows: B, cols: geometry.hidden, dt: .f16)
@@ -301,11 +283,23 @@ extension QWEngineDriver {
             try head.encodeMultiMax(enc, logits: logitsBatch, params: mm, count: B * geometry.vocab)
         }
         enc.memoryBarrier(scope: .buffers)
+        let selector = (multimaxParams == nil) ? scratch.tokenSelector : nil
+        var usedSelector = false
         for b in 0..<B {
-            try head.encodeArgmax(enc, y: scratch.logitRow(b), keysHi: scratch.keysHiRow(b),
-                                  keysLo: scratch.keysLoRow(b), token: scratch.tokenRow(b),
-                                  N: geometry.vocab, rejectNonFinite: true)
-            enc.memoryBarrier(scope: .buffers)
+            if let plan = gpuSamplingPlans?[b], let selector {
+                if usedSelector { enc.memoryBarrier(scope: .buffers) }
+                let reps = plan.params.repetitionPenalty == 1.0 ? [] : [plan.repHistory]
+                try selector.encodeStochasticDraft(
+                    enc, hal: hal, logits: scratch.logitRow(b),
+                    params: plan.params, rows: 1, proposalSlotBase: b,
+                    destination: scratch.tokenRow(b), repetitionHistoryByRow: reps
+                )
+                usedSelector = true
+            } else {
+                try head.encodeArgmax(enc, y: scratch.logitRow(b), keysHi: scratch.keysHiRow(b),
+                                      keysLo: scratch.keysLoRow(b), token: scratch.tokenRow(b),
+                                      N: geometry.vocab, rejectNonFinite: true)
+            }
         }
     }
 
@@ -426,11 +420,41 @@ extension QWEngineDriver {
                         let slot = active[idx]
                         return slot.lpSampler == nil && slot.constraint == nil && slot.session.stochastic == nil
                     }
+                    var gpuPlans: [QWBatchSlotSamplingPlan?]? = nil
+                    if !greedyOnly && multimaxParams == nil, scratch?.tokenSelector != nil {
+                        var built: [QWBatchSlotSamplingPlan?] = []
+                        built.reserveCapacity(stepIndices.count)
+                        var anyGPU = false
+                        for idx in stepIndices {
+                            let slot = active[idx]
+                            if slot.lpSampler == nil, slot.constraint == nil,
+                               let owner = slot.session.stochastic, !owner.config.isGreedy,
+                               !owner.config.hasExplicitSeed {
+                                let cfg = owner.config
+                                let effTopK = cfg.topK > 0 ? min(cfg.topK, geometry.vocab) : geometry.vocab
+                                let isPureT = cfg.topP >= 1.0 && effTopK >= geometry.vocab
+                                let repArr = cfg.repetitionPenalty == 1.0 ? [] : slot.session.activeRepetitionHistory()
+                                if !isPureT && repArr.count <= QWTokenSelector.maxRepetitionTokens,
+                                   let drawBase = try? owner.stream.reserveDraws(1) {
+                                    let p = QWStochasticSelectionParams(
+                                        temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
+                                        repetitionPenalty: cfg.repetitionPenalty,
+                                        seed: owner.stream.seed, philoxOffsetBase: drawBase
+                                    )
+                                    built.append(QWBatchSlotSamplingPlan(params: p, repHistory: repArr))
+                                    anyGPU = true
+                                    continue
+                                }
+                            }
+                            built.append(nil)
+                        }
+                        if anyGPU { gpuPlans = built }
+                    }
                     let stepResult: (rawIds: [Int], stepMs: Double, scratch: QWBatchHeadScratch)
                     do {
                         stepResult = try forwardBatchStep(
                             stepIndices.map { active[$0].session }, tokens: stepIndices.map { active[$0].pendingToken },
-                            permit: permit, headScratch: scratch, greedyOnly: greedyOnly)
+                            permit: permit, headScratch: scratch, greedyOnly: greedyOnly, gpuSamplingPlans: gpuPlans)
                     } catch {
                         for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
                         recoverFromCommandQueueFaultIfNeeded(error)
@@ -439,11 +463,18 @@ extension QWEngineDriver {
                     var failed: [(Int, any Error)] = []
                     for (batchIdx, slotIdx) in stepIndices.enumerated() {
                         active[slotIdx].output.markDecodeStartedIfNeeded()
+                        let rawId = stepResult.rawIds[batchIdx]
+                        guard (0..<geometry.vocab).contains(rawId) else {
+                            failed.append((slotIdx, QWEngineDriverError.state(
+                                "batched head row \(batchIdx) rejected non-finite logits or invalid token \(rawId)")))
+                            continue
+                        }
                         do {
                             try consumeBatchPredictedToken(
-                                slot: &active[slotIdx], rawArgmax: stepResult.rawIds[batchIdx],
+                                slot: &active[slotIdx], rawArgmax: rawId,
                                 logitsTensor: stepResult.scratch.logitRow(batchIdx),
-                                logitBuf: stepResult.scratch.logitBuffer(batchIdx), stepMsValue: stepResult.stepMs)
+                                logitBuf: stepResult.scratch.logitBuffer(batchIdx), stepMsValue: stepResult.stepMs,
+                                preSampledToken: gpuPlans?[batchIdx] != nil ? rawId : nil)
                         } catch { failed.append((slotIdx, error)) }
                     }
                     for (slotIdx, slotError) in failed.sorted(by: { $0.0 > $1.0 }) { failSlot(at: slotIdx, error: slotError) }
@@ -635,12 +666,18 @@ extension QWEngineDriver {
 
     func consumeBatchPredictedToken(
         slot: inout QWBatchSlotState, rawArgmax: Int, logitsTensor: QWTensorValue,
-        logitBuf: UnsafeBufferPointer<Float>, stepMsValue: Double?
+        logitBuf: UnsafeBufferPointer<Float>, stepMsValue: Double?,
+        preSampledToken: Int? = nil
     ) throws {
-        let repArr = slot.session.activeRepetitionHistory()
-        let chosen = try selectBatchToken(
-            slot: slot, rawArgmax: rawArgmax, logitsTensor: logitsTensor, logitBuf: logitBuf, repArr: repArr
-        )
+        let chosen: Int
+        if let preSampledToken {
+            chosen = preSampledToken
+        } else {
+            let repArr = slot.session.activeRepetitionHistory()
+            chosen = try selectBatchToken(
+                slot: slot, rawArgmax: rawArgmax, logitsTensor: logitsTensor, logitBuf: logitBuf, repArr: repArr
+            )
+        }
         if let owner = slot.session.stochastic {
             slot.session.roundRecord.samplerDrawIndex = owner.stream.drawsConsumed
         }

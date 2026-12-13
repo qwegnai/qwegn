@@ -43,13 +43,22 @@ extension QWDFlashDrafter {
             specs.append(dflashSpec("qwg_dflash_mla_proj_uv_gate_sub2", dualBasis: true))
         } else {
             specs.append(dflashSpec(isD256 ? "qwg_dflash_attn_d256" : "qwg_dflash_attn", dualBasis: true))
+            specs.append(dflashSpec(isD256 ? "qwg_dflash_attn_split_d256" : "qwg_dflash_attn_split"))
+            if halCaps.isMetal4TensorCapable && !isD256 {
+                specs.append(dflashSpec("qwg_dflash_attn_nax_split_d128"))
+            }
+            specs.append(dflashSpec("qwg_dflash_attn_combine", dualBasis: true))
         }
         specs.append(dflashSpec("qwg_dflash_top16_stage1"))
         specs.append(dflashSpec("qwg_dflash_top16_stage2"))
         specs.append(dflashSpec("qwg_dflash_selector_greedy"))
+        specs.append(dflashSpec("qwg_dflash_selector_stochastic"))
         specs.append(dflashSpec("qwg_gemv_q4g_dx_h16_t4"))
         if halCaps.supportsSimdgroupMMA {
             specs.append(dflashSpec(halCaps.isMetal4TensorCapable ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
+            if halCaps.isMetal4TensorCapable {
+                specs.append(dflashSpec("qwg_gemm_q4g_nax_f32"))
+            }
         }
         specs.append(dflashSpec("qwg_dflash_silu_mul_f16", dualBasis: true))
 
@@ -58,7 +67,7 @@ extension QWDFlashDrafter {
                 "qwg_dspine_bridge_state", "qwg_dspine_bridge_write_add",
                 "qwg_dspine_refine_code_to_msg", "qwg_dspine_refine_write",
                 "qwg_dspine_refine_scores", "qwg_dspine_refine_scores_sub2",
-                "qwg_dspine_refine_chain",
+                "qwg_dspine_refine_chain", "qwg_dspine_refine_chain_stochastic",
             ] {
                 specs.append(dflashSpec(name))
             }
@@ -91,6 +100,9 @@ extension QWDFlashDrafter {
                 if halCaps.supportsSimdgroupMMA {
                     let useNAX = halCaps.isMetal4TensorCapable
                     if let n = QWGemmAQ.gemmKernelName(bits: b, group: g, isSHVQ: shvq, useNAX: useNAX) {
+                        specs.append(dflashSpec(n))
+                    }
+                    if useNAX && !shvq, let n = QWGemmAQ.naxF32KernelName(bits: b, group: g, isSHVQ: false, useNAX: true) {
                         specs.append(dflashSpec(n))
                     }
                     if let n = QWGemmAQ.swigluGemmKernelName(bits: b, group: g, isSHVQ: shvq, useNAX: useNAX) {

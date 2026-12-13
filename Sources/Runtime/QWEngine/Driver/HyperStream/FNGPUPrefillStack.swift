@@ -283,7 +283,8 @@ public final class FNGPUPrefillStack {
                                                     rowIds: gple.rowIds, targetFloatOffsets: dstOffs,
                                                     outRegion: arena.activationsRegion().region,
                                                     rowsPerTarget: rows * gple.headCount,
-                                                    numTargets: gple.embeddings.count)
+                                                    numTargets: gple.embeddings.count,
+                                                    applyH32: ctx.hal.weightBasis.rotatesActivations)
                 }
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -296,9 +297,35 @@ public final class FNGPUPrefillStack {
                     : nil
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil || fusePLEInj) : true
                 let pleBuf = Self.resolvePLEBuffer(pleEmbed: slot.pleEmbed, pleEmbedAlt: slot.pleEmbedAlt, parity: pleParity)
+                let nextHasPLE = (i + 1 < slots.count) ? (slots[i + 1].weights.ple != nil) : false
+                let deferToNextMixed = (tapSink == nil) && dflash.map {
+                    dflashCapture != nil && FNGPUDFlash.shouldCaptureViaNextAttnMixed(
+                        config: $0.config, tapSink: $0.tapCaptureSink, layerIndex: i,
+                        nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count)
+                } ?? false
+                let onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
+                    (tapSink == nil && i > 0 && slot.weights.ple == nil)
+                    ? dflash.flatMap { df in
+                        guard FNGPUDFlash.usesNextAttnHCTap(config: df.config), let cap = dflashCapture else { return nil }
+                        return { enc, mixedA in
+                            FNGPUDFlash.encodeNextAttnMixedCapture(
+                                enc, config: df.config, tapSink: df.tapCaptureSink, layerIndex: i,
+                                layerHasPLE: false, mixedA: mixedA,
+                                srcRowOffset: cap.localStart, dstRowOffset: 0, rows: cap.captureRows)
+                        }
+                    }
+                    : nil
+                let dflashNeedsLast = (dflashCapture != nil) && (dflash.map { df in
+                    df.tapCaptureSink.slot(forVirtualLayer: i, physicalLayer: i) >= 0
+                        || df.tapCaptureSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count) >= 0
+                } ?? false)
+                let tailMode: FNPrefillTailMode = (i + 1 == slots.count && rows > 1 && mtp == nil && tapSink == nil && !dflashNeedsLast)
+                    ? (needHead ? .lastRowOnly : .cacheOnly)
+                    : .full
                 try FNGPULayerPasses.layerPrefill(&enc, cb: cb, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
                                                   attnState: slot.attn, pos: startPos, pleEmbed: pleBuf,
-                                                  inInject: inInj, deferOutInject: deferOut)
+                                                  inInject: inInj, deferOutInject: deferOut, tailMode: tailMode,
+                                                  onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
                 swap(&cur, &nxt)
                 if let tapSink {
                     FNGPUDFlash.encodeLayerCapture(
@@ -306,7 +333,7 @@ public final class FNGPUPrefillStack {
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
                         cur: cur, srcRowOffset: 0, dstRowOffset: 0,
                         rows: rows, hc: slot.scratch.hc)
-                } else if let dflash, let cap = dflashCapture {
+                } else if let dflash, let cap = dflashCapture, !deferToNextMixed {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, dflash: dflash, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,

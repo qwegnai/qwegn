@@ -1,0 +1,391 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1554" width="960" height="1554">
+  <defs>
+    <radialGradient id="bgGlow" cx="20%" cy="8%" r="92%">
+      <stop offset="0%" stop-color="#141e36"/>
+      <stop offset="55%" stop-color="#090e1c"/>
+      <stop offset="100%" stop-color="#04060d"/>
+    </radialGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#172036" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0c1220" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#67c8ff"/><stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c084fc"/><stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+  <style>
+    svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; font-weight: 800; }
+    .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; font-weight: 500; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
+  </style>
+  <rect width="960" height="1554" rx="20" fill="url(#bgGlow)" stroke="#1e293b" stroke-width="2"/>
+  <g opacity="0.04" stroke="#ffffff" stroke-width="1">
+    <line x1="0" y1="148" x2="960" y2="148"/>
+    <line x1="0" y1="392" x2="960" y2="392"/>
+    <line x1="480" y1="148" x2="480" y2="1102"/>
+  </g>
+
+  <!-- Header -->
+  <g transform="translate(28, 22)">
+    <rect x="0" y="0" width="286" height="28" rx="14" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
+    <circle cx="15" cy="14" r="4.5" fill="#34d399"/>
+    <text x="27" y="18.6" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">QWEGN vs MTPLX v3.0.1 · M5 MAX</text>
+    <rect x="296" y="0" width="404" height="28" rx="14" fill="#17253b" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="498" y="18.6" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#7dd3fc">SPLIT-KV/NAX DFLASH-2 · LLMPROBE EVAL</text>
+    <text x="0" y="64" fill="#f8fafc" class="title" font-size="24">Qwegn vs MTPLX v3.0.1 — Apple Silicon Inference Race</text>
+    <text x="0" y="88" fill="#cbd5e1" class="subtitle" font-size="14">Matched Qwen4-35B-A3B QAT + Lossless DFlash-2 · 73,728 Context · GPU PLE · Sequential Solo Server</text>
+    <text x="0" y="111" fill="#94a3b8" class="mono" font-size="13">Swift 6.2 &amp; Metal 4 NAX (0 External Runtimes · True f16 &amp; q4 KV) vs MTPLX v3.0.1 (Python / MLX V3)</text>
+  </g>
+
+  <!-- Top-Right Qwegn Logo Badge -->
+  <g transform="translate(736, 20)">
+    <rect width="196" height="58" rx="13" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="11" y="11" width="36" height="36" rx="9" fill="url(#mark)"/>
+    <text x="29" y="36" text-anchor="middle" class="sans" font-size="21" font-weight="900" fill="#04110c">Q</text>
+    <text x="56" y="29" class="sans" font-size="21" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="56" y="46" class="mono" font-size="13" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  </g>
+
+  <!-- Row 1: 3 Hero Summary Cards -->
+  <g transform="translate(28, 152)">
+    <rect width="288" height="226" rx="16" fill="url(#cardGrad)" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="16" y="14" width="234" height="26" rx="13" fill="#0c2a3a" stroke="#0ea5e9" stroke-width="1.2"/>
+    <text x="133" y="31.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#7dd3fc">10/10 DECODE · 9/9 q4 SWEEP</text>
+    <text x="16" y="82" fill="url(#cyanGrad)" class="title mono" font-size="40">250.4</text>
+    <text x="152" y="80" fill="#38bdf8" class="title mono" font-size="15">tok/s HTTP</text>
+    <text x="16" y="109" fill="#f8fafc" class="title" font-size="14.2">301.9 CLI · 433.0 Spec · 362.4 @65K</text>
+    <text x="16" y="133" fill="#cbd5e1" class="subtitle" font-size="13">• 5/5 f16-KV wins (up to 246 tok/s, +39%)</text>
+    <text x="16" y="154" fill="#cbd5e1" class="subtitle" font-size="13">• 9/9 true q4-KV sweep (+15% to +48%)</text>
+    <text x="16" y="175" fill="#cbd5e1" class="subtitle" font-size="13">• 54 ms TTFT (3.0× lower vs 163 ms)</text>
+    <line x1="16" y1="191" x2="272" y2="191" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="212" fill="#7dd3fc" class="mono" font-size="13">65.4K stoch: 212.8 vs 200.3 (+6.2%)</text>
+  </g>
+
+  <g transform="translate(336, 152)">
+    <rect width="288" height="226" rx="16" fill="url(#cardGrad)" stroke="#a855f7" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="16" y="14" width="236" height="26" rx="13" fill="#281638" stroke="#a855f7" stroke-width="1.2"/>
+    <text x="134" y="31.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#e9d5ff">4 / 4 CACHE &amp; x8 SCALE</text>
+    <text x="16" y="82" fill="url(#purpleGrad)" class="title mono" font-size="40">614.6</text>
+    <text x="150" y="80" fill="#c084fc" class="title mono" font-size="15">tok/s x8</text>
+    <text x="16" y="109" fill="#f8fafc" class="title" font-size="14.2">2.27× vs 270.5 · 7–8 ms Exact Cache</text>
+    <text x="16" y="133" fill="#cbd5e1" class="subtitle" font-size="13">• 57 ms turn-2 (2.28× vs 130 ms)</text>
+    <text x="16" y="154" fill="#cbd5e1" class="subtitle" font-size="13">• 107 ms suffix 10.6K (1.61× vs 172 ms)</text>
+    <text x="16" y="175" fill="#cbd5e1" class="subtitle" font-size="13">• 122 ms partial 4K (6.64× vs 812 ms)</text>
+    <line x1="16" y1="191" x2="272" y2="191" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="212" fill="#e9d5ff" class="mono" font-size="13">3.12 s boot (8.7×) · Deferred KV save</text>
+  </g>
+
+  <g transform="translate(644, 152)">
+    <rect width="288" height="226" rx="16" fill="url(#cardGrad)" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.4"/>
+    <rect x="16" y="14" width="234" height="26" rx="13" fill="#062e22" stroke="#10b981" stroke-width="1.2"/>
+    <text x="133" y="31.5" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">100% API &amp; FIDELITY</text>
+    <text x="16" y="82" fill="url(#emeraldGrad)" class="title mono" font-size="38">294/294</text>
+    <text x="206" y="80" fill="#34d399" class="title mono" font-size="15">MUST</text>
+    <text x="16" y="109" fill="#f8fafc" class="title" font-size="14.2">rc=0 · 0 HTTP 500s · 37/37 Cap</text>
+    <text x="16" y="133" fill="#cbd5e1" class="subtitle" font-size="13">• MTPLX: 265/276 (11 fails, 6× 500s)</text>
+    <text x="16" y="154" fill="#cbd5e1" class="subtitle" font-size="13">• 100% Fidelity (36/36) vs 38.5%</text>
+    <text x="16" y="175" fill="#cbd5e1" class="subtitle" font-size="13">• 6m 11s full suite (-27.9% vs 8m 35s)</text>
+    <line x1="16" y1="191" x2="272" y2="191" stroke="#1e293b" stroke-width="1"/>
+    <text x="16" y="212" fill="#6ee7b7" class="mono" font-size="13">76/100 Code-100 · +2.6% steady</text>
+  </g>
+  <g transform="translate(28, 396)">
+    <rect width="442" height="346" rx="16" fill="url(#cardGrad)" stroke="#273252" stroke-width="1.4"/>
+    <text x="18" y="28" class="title" font-size="15.5" fill="#f8fafc">Matched f16-KV HTTP Decode (tok/s · 5/5 Wins)</text>
+    <rect x="18" y="42" width="13" height="11" rx="2.5" fill="#38bdf8"/>
+    <text x="37" y="52" class="sans" font-size="13" font-weight="600" fill="#e2e8f0">Qwegn (f16 KV)</text>
+    <rect x="218" y="42" width="13" height="11" rx="2.5" fill="#f59e0b"/>
+    <text x="237" y="52" class="sans" font-size="13" font-weight="500" fill="#cbd5e1">MTPLX v3.0.1 (f16)</text>
+    <line x1="54.0" y1="266.0" x2="424.0" y2="266.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="270.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">0</text>
+    <line x1="54.0" y1="220.0" x2="424.0" y2="220.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="224.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">70</text>
+    <line x1="54.0" y1="174.0" x2="424.0" y2="174.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="178.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">140</text>
+    <line x1="54.0" y1="128.0" x2="424.0" y2="128.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="132.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">210</text>
+    <line x1="54.0" y1="82.0" x2="424.0" y2="82.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="86.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">280</text>
+    <rect x="64.5" y="111.7" width="24.0" height="154.3" rx="3.5" fill="#38bdf8"/>
+    <text x="76.5" y="105.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">235</text>
+    <text x="76.5" y="105.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">235</text>
+    <rect x="93.5" y="148.7" width="24.0" height="117.3" rx="3.5" fill="#f59e0b"/>
+    <text x="105.5" y="142.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">178</text>
+    <text x="105.5" y="142.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">178</text>
+    <text x="91.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Code</text>
+    <text x="91.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="138.5" y="150.0" width="24.0" height="116.0" rx="3.5" fill="#38bdf8"/>
+    <text x="150.5" y="144.0" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">177</text>
+    <text x="150.5" y="144.0" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">177</text>
+    <rect x="167.5" y="182.6" width="24.0" height="83.4" rx="3.5" fill="#f59e0b"/>
+    <text x="179.5" y="176.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">127</text>
+    <text x="179.5" y="176.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">127</text>
+    <text x="165.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Systems</text>
+    <text x="165.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="212.5" y="163.5" width="24.0" height="102.5" rx="3.5" fill="#38bdf8"/>
+    <text x="224.5" y="157.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">156</text>
+    <text x="224.5" y="157.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">156</text>
+    <rect x="241.5" y="176.8" width="24.0" height="89.2" rx="3.5" fill="#f59e0b"/>
+    <text x="253.5" y="170.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">136</text>
+    <text x="253.5" y="170.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">136</text>
+    <text x="239.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Code</text>
+    <text x="239.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=1.0</text>
+    <rect x="286.5" y="140.4" width="24.0" height="125.6" rx="3.5" fill="#38bdf8"/>
+    <text x="298.5" y="134.4" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">191</text>
+    <text x="298.5" y="134.4" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">191</text>
+    <rect x="315.5" y="142.5" width="24.0" height="123.5" rx="3.5" fill="#f59e0b"/>
+    <text x="327.5" y="136.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">188</text>
+    <text x="327.5" y="136.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">188</text>
+    <text x="313.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Math</text>
+    <text x="313.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=1.0</text>
+    <rect x="360.5" y="113.9" width="24.0" height="152.1" rx="3.5" fill="#38bdf8"/>
+    <text x="372.5" y="107.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">231</text>
+    <text x="372.5" y="107.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">231</text>
+    <rect x="389.5" y="151.6" width="24.0" height="114.4" rx="3.5" fill="#f59e0b"/>
+    <text x="401.5" y="145.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">174</text>
+    <text x="401.5" y="145.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">174</text>
+    <text x="387.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Rewrite</text>
+    <text x="387.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="16" y="308" width="410" height="26" rx="7" fill="#0a1324" stroke="#1e3a5f" stroke-width="1"/>
+    <text x="221" y="325.5" text-anchor="middle" class="mono" font-size="13" fill="#7dd3fc">Peaks: 246.0 Code T=0 · 229.3 Math T=1 · 241.3 Rew</text>
+  </g>
+  <g transform="translate(490, 396)">
+    <rect width="442" height="346" rx="16" fill="url(#cardGrad)" stroke="#273252" stroke-width="1.4"/>
+    <text x="18" y="28" class="title" font-size="15.5" fill="#f8fafc">q4-KV HTTP Decode Race (tok/s · 9/9 Full Sweep)</text>
+    <rect x="18" y="42" width="13" height="11" rx="2.5" fill="#10b981"/>
+    <text x="37" y="52" class="sans" font-size="13" font-weight="600" fill="#e2e8f0">Qwegn (True q4)</text>
+    <rect x="218" y="42" width="13" height="11" rx="2.5" fill="#f59e0b"/>
+    <text x="237" y="52" class="sans" font-size="13" font-weight="500" fill="#cbd5e1">MTPLX (f16*)</text>
+    <line x1="54.0" y1="266.0" x2="424.0" y2="266.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="270.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">0</text>
+    <line x1="54.0" y1="220.0" x2="424.0" y2="220.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="224.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">70</text>
+    <line x1="54.0" y1="174.0" x2="424.0" y2="174.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="178.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">140</text>
+    <line x1="54.0" y1="128.0" x2="424.0" y2="128.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="132.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">210</text>
+    <line x1="54.0" y1="82.0" x2="424.0" y2="82.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="46.0" y="86.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">280</text>
+    <rect x="64.5" y="101.5" width="24.0" height="164.5" rx="3.5" fill="#10b981"/>
+    <text x="76.5" y="95.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">250</text>
+    <text x="76.5" y="95.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">250</text>
+    <rect x="93.5" y="147.2" width="24.0" height="118.8" rx="3.5" fill="#f59e0b"/>
+    <text x="105.5" y="141.2" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">181</text>
+    <text x="105.5" y="141.2" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">181</text>
+    <text x="91.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Code</text>
+    <text x="91.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="138.5" y="147.9" width="24.0" height="118.1" rx="3.5" fill="#10b981"/>
+    <text x="150.5" y="141.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">180</text>
+    <text x="150.5" y="141.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">180</text>
+    <rect x="167.5" y="184.1" width="24.0" height="81.9" rx="3.5" fill="#f59e0b"/>
+    <text x="179.5" y="178.1" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">125</text>
+    <text x="179.5" y="178.1" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">125</text>
+    <text x="165.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Systems</text>
+    <text x="165.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="212.5" y="144.5" width="24.0" height="121.5" rx="3.5" fill="#10b981"/>
+    <text x="224.5" y="138.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">185</text>
+    <text x="224.5" y="138.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">185</text>
+    <rect x="241.5" y="186.8" width="24.0" height="79.2" rx="3.5" fill="#f59e0b"/>
+    <text x="253.5" y="180.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">121</text>
+    <text x="253.5" y="180.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">121</text>
+    <text x="239.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Code</text>
+    <text x="239.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=1.0</text>
+    <rect x="286.5" y="127.8" width="24.0" height="138.2" rx="3.5" fill="#10b981"/>
+    <text x="298.5" y="121.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">210</text>
+    <text x="298.5" y="121.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">210</text>
+    <rect x="315.5" y="166.7" width="24.0" height="99.3" rx="3.5" fill="#f59e0b"/>
+    <text x="327.5" y="160.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">151</text>
+    <text x="327.5" y="160.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">151</text>
+    <text x="313.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Math</text>
+    <text x="313.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=1.0</text>
+    <rect x="360.5" y="111.8" width="24.0" height="154.2" rx="3.5" fill="#10b981"/>
+    <text x="372.5" y="105.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">235</text>
+    <text x="372.5" y="105.8" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">235</text>
+    <rect x="389.5" y="161.9" width="24.0" height="104.1" rx="3.5" fill="#f59e0b"/>
+    <text x="401.5" y="155.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">158</text>
+    <text x="401.5" y="155.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">158</text>
+    <text x="387.0" y="286.0" text-anchor="middle" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Rewrite</text>
+    <text x="387.0" y="303.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">T=0</text>
+    <rect x="16" y="308" width="410" height="26" rx="7" fill="#0a1324" stroke="#1e3a5f" stroke-width="1"/>
+    <text x="221" y="325.5" text-anchor="middle" class="mono" font-size="13" fill="#7dd3fc">*MTPLX downgrades q4-&gt;f16; Qwegn 16K prefill 5,425</text>
+  </g>
+  <g transform="translate(28, 760)">
+    <rect width="442" height="328" rx="16" fill="url(#cardGrad)" stroke="#273252" stroke-width="1.4"/>
+    <text x="18" y="28" class="title" font-size="15.5" fill="#f8fafc">Warm Prefix-Cache &amp; TTFT (ms · Lower = Faster)</text>
+    <rect x="18" y="42" width="13" height="11" rx="2.5" fill="#38bdf8"/>
+    <text x="37" y="52" class="sans" font-size="13" font-weight="600" fill="#e2e8f0">Qwegn (4/4 Wins)</text>
+    <rect x="198" y="42" width="13" height="11" rx="2.5" fill="#f59e0b"/>
+    <text x="217" y="52" class="sans" font-size="13" font-weight="500" fill="#cbd5e1">MTPLX v3.0.1</text>
+    <line x1="128.0" y1="70.0" x2="128.0" y2="298.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="128.0" y="317.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">0</text>
+    <line x1="205.3" y1="70.0" x2="205.3" y2="298.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="205.3" y="317.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">300</text>
+    <line x1="282.7" y1="70.0" x2="282.7" y2="298.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="282.7" y="317.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">600</text>
+    <line x1="360.0" y1="70.0" x2="360.0" y2="298.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="360.0" y="317.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">900</text>
+    <text x="118.0" y="97.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Exact 10.6K</text>
+    <rect x="128.0" y="78.0" width="5.0" height="14" rx="3" fill="#38bdf8"/>
+    <text x="139.0" y="89.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">8 ms (32.6×)</text>
+    <text x="139.0" y="89.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">8 ms (32.6×)</text>
+    <rect x="128.0" y="95.0" width="67.3" height="13" rx="3" fill="#f59e0b"/>
+    <text x="201.3" y="106.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">261 ms</text>
+    <text x="201.3" y="106.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">261 ms</text>
+    <text x="118.0" y="143.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Turn-2 10.7K</text>
+    <rect x="128.0" y="124.0" width="14.7" height="14" rx="3" fill="#38bdf8"/>
+    <text x="148.7" y="135.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">57 ms (2.3×)</text>
+    <text x="148.7" y="135.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">57 ms (2.3×)</text>
+    <rect x="128.0" y="141.0" width="33.5" height="13" rx="3" fill="#f59e0b"/>
+    <text x="167.5" y="152.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">130 ms</text>
+    <text x="167.5" y="152.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">130 ms</text>
+    <text x="118.0" y="189.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Suffix 10.6K</text>
+    <rect x="128.0" y="170.0" width="27.6" height="14" rx="3" fill="#38bdf8"/>
+    <text x="161.6" y="181.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">107 ms (1.6×)</text>
+    <text x="161.6" y="181.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">107 ms (1.6×)</text>
+    <rect x="128.0" y="187.0" width="44.3" height="13" rx="3" fill="#f59e0b"/>
+    <text x="178.3" y="198.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">172 ms</text>
+    <text x="178.3" y="198.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">172 ms</text>
+    <text x="118.0" y="235.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Partial 4K</text>
+    <rect x="128.0" y="216.0" width="31.4" height="14" rx="3" fill="#38bdf8"/>
+    <text x="165.4" y="227.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">122 ms (6.6×)</text>
+    <text x="165.4" y="227.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">122 ms (6.6×)</text>
+    <rect x="128.0" y="233.0" width="209.3" height="13" rx="3" fill="#f59e0b"/>
+    <text x="343.3" y="244.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">812 ms</text>
+    <text x="343.3" y="244.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">812 ms</text>
+    <text x="118.0" y="281.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Short TTFT</text>
+    <rect x="128.0" y="262.0" width="13.9" height="14" rx="3" fill="#38bdf8"/>
+    <text x="147.9" y="273.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">54 ms (3.0×)</text>
+    <text x="147.9" y="273.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#7dd3fc">54 ms (3.0×)</text>
+    <rect x="128.0" y="279.0" width="42.0" height="13" rx="3" fill="#f59e0b"/>
+    <text x="176.0" y="290.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">163 ms</text>
+    <text x="176.0" y="290.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">163 ms</text>
+  </g>
+  <g transform="translate(490, 760)">
+    <rect width="442" height="328" rx="16" fill="url(#cardGrad)" stroke="#273252" stroke-width="1.4"/>
+    <text x="18" y="28" class="title" font-size="15.5" fill="#f8fafc">Multi-Client Concurrency (Aggregate Decode tok/s)</text>
+    <rect x="18" y="42" width="13" height="11" rx="2.5" fill="#a855f7"/>
+    <text x="37" y="52" class="sans" font-size="13" font-weight="600" fill="#e2e8f0">Qwegn (llmprobe --full)</text>
+    <rect x="242" y="42" width="13" height="11" rx="2.5" fill="#f59e0b"/>
+    <text x="261" y="52" class="sans" font-size="13" font-weight="500" fill="#cbd5e1">MTPLX v3.0.1</text>
+    <line x1="62.0" y1="256.0" x2="424.0" y2="256.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="54.0" y="260.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">0</text>
+    <line x1="62.0" y1="198.0" x2="424.0" y2="198.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="54.0" y="202.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">220</text>
+    <line x1="62.0" y1="140.0" x2="424.0" y2="140.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="54.0" y="144.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">440</text>
+    <line x1="62.0" y1="82.0" x2="424.0" y2="82.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="54.0" y="86.5" text-anchor="end" class="mono" font-size="13" fill="#94a3b8">660</text>
+    <rect x="75.2" y="200.5" width="29.0" height="55.5" rx="3.5" fill="#a855f7"/>
+    <text x="89.8" y="194.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">211</text>
+    <text x="89.8" y="194.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#e9d5ff">211</text>
+    <rect x="110.2" y="207.6" width="29.0" height="48.4" rx="3.5" fill="#f59e0b"/>
+    <text x="124.8" y="201.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">184</text>
+    <text x="124.8" y="201.6" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">184</text>
+    <text x="107.2" y="278.0" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#f8fafc">x2</text>
+    <rect x="165.8" y="173.5" width="29.0" height="82.5" rx="3.5" fill="#a855f7"/>
+    <text x="180.2" y="167.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">313</text>
+    <text x="180.2" y="167.5" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#e9d5ff">313</text>
+    <rect x="200.8" y="190.9" width="29.0" height="65.1" rx="3.5" fill="#f59e0b"/>
+    <text x="215.2" y="184.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">247</text>
+    <text x="215.2" y="184.9" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">247</text>
+    <text x="197.8" y="278.0" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#f8fafc">x4</text>
+    <rect x="256.2" y="118.7" width="29.0" height="137.3" rx="3.5" fill="#a855f7"/>
+    <text x="270.8" y="112.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">521</text>
+    <text x="270.8" y="112.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#e9d5ff">521</text>
+    <rect x="291.2" y="197.1" width="29.0" height="58.9" rx="3.5" fill="#f59e0b"/>
+    <text x="305.8" y="191.1" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">223</text>
+    <text x="305.8" y="191.1" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">223</text>
+    <text x="288.2" y="278.0" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#f8fafc">x6</text>
+    <rect x="346.8" y="94.0" width="29.0" height="162.0" rx="3.5" fill="#a855f7"/>
+    <text x="361.2" y="88.0" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">615</text>
+    <text x="361.2" y="88.0" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#e9d5ff">615</text>
+    <rect x="381.8" y="184.7" width="29.0" height="71.3" rx="3.5" fill="#f59e0b"/>
+    <text x="396.2" y="178.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">271</text>
+    <text x="396.2" y="178.7" text-anchor="middle" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">271</text>
+    <text x="378.8" y="278.0" text-anchor="middle" class="mono" font-size="14" font-weight="700" fill="#f8fafc">x8</text>
+    <rect x="16" y="290" width="410" height="26" rx="7" fill="#160d29" stroke="#581c87" stroke-width="1"/>
+    <text x="221" y="307.5" text-anchor="middle" class="mono" font-size="13" fill="#e9d5ff">2.27× at x8 (614.6 vs 270.5) · Flat 362.4 @65K</text>
+  </g>
+  <g transform="translate(28, 1106)">
+    <rect width="904" height="352" rx="16" fill="url(#cardGrad)" stroke="#273252" stroke-width="1.4"/>
+    <text x="20" y="28" class="title" font-size="16" fill="#f8fafc">Full llmprobe Verification Scorecard: Conformance, Fidelity &amp; Task Suites (%)</text>
+    <rect x="20" y="42" width="13" height="11" rx="2.5" fill="#10b981"/>
+    <text x="39" y="52" class="sans" font-size="13" font-weight="600" fill="#e2e8f0">Qwegn (QAT-QWP_4 / QAT-QWP-Mixed · 6m 11s · rc=0)</text>
+    <rect x="418" y="42" width="13" height="11" rx="2.5" fill="#f59e0b"/>
+    <text x="437" y="52" class="sans" font-size="13" font-weight="500" fill="#cbd5e1">MTPLX v3.0.1 (Bare-Speed · 8m 35s · rc=1)</text>
+    <line x1="236.0" y1="66.0" x2="236.0" y2="322.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="236.0" y="340.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">0%</text>
+    <line x1="318.5" y1="66.0" x2="318.5" y2="322.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="318.5" y="340.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">25%</text>
+    <line x1="401.0" y1="66.0" x2="401.0" y2="322.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="401.0" y="340.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">50%</text>
+    <line x1="483.5" y1="66.0" x2="483.5" y2="322.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="483.5" y="340.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">75%</text>
+    <line x1="566.0" y1="66.0" x2="566.0" y2="322.0" stroke="#1e293b" stroke-width="1"/>
+    <text x="566.0" y="340.0" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">100%</text>
+    <text x="224.0" y="91.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Engine Conformance (MUST)</text>
+    <rect x="236.0" y="72.0" width="330.0" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="88.0" width="316.8" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="83.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 100% (294/294 · rc=0)</text>
+    <text x="578.0" y="83.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 100% (294/294 · rc=0)</text>
+    <text x="578.0" y="100.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 96.0% (265/276 · 11 fails)</text>
+    <text x="578.0" y="100.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 96.0% (265/276 · 11 fails)</text>
+    <text x="224.0" y="134.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Model Capability &amp; Tools</text>
+    <rect x="236.0" y="115.0" width="330.0" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="131.0" width="303.3" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="126.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 100% (37/37 · 0× 500s)</text>
+    <text x="578.0" y="126.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 100% (37/37 · 0× 500s)</text>
+    <text x="578.0" y="143.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 91.9% (34/37 · 6× 500s)</text>
+    <text x="578.0" y="143.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 91.9% (34/37 · 6× 500s)</text>
+    <text x="224.0" y="177.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Extended API Surface</text>
+    <rect x="236.0" y="158.0" width="330.0" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="174.0" width="286.1" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="169.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 100% (15/15 + Ollama)</text>
+    <text x="578.0" y="169.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 100% (15/15 + Ollama)</text>
+    <text x="578.0" y="186.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 86.7% (13/15 · no LP)</text>
+    <text x="578.0" y="186.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 86.7% (13/15 · no LP)</text>
+    <text x="224.0" y="220.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Engine Fidelity (Cloze+LP)</text>
+    <rect x="236.0" y="201.0" width="330.0" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="217.0" width="127.0" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="212.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 100% (36/36 · 0.982)</text>
+    <text x="578.0" y="212.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 100% (36/36 · 0.982)</text>
+    <text x="578.0" y="229.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 38.5% (0/36 · HTTP 400)</text>
+    <text x="578.0" y="229.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 38.5% (0/36 · HTTP 400)</text>
+    <text x="224.0" y="263.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Code-100 &amp; Agentic (T=0)</text>
+    <rect x="236.0" y="244.0" width="250.8" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="260.0" width="250.8" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="255.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 76/100 (49s) · 69-70/88</text>
+    <text x="578.0" y="255.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 76/100 (49s) · 69-70/88</text>
+    <text x="578.0" y="272.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 76/100 (55s) · 70/88 Ag</text>
+    <text x="578.0" y="272.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 76/100 (55s) · 70/88 Ag</text>
+    <text x="224.0" y="306.0" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Core-92 (No-Think / Think*)</text>
+    <rect x="236.0" y="287.0" width="233.3" height="14" rx="3" fill="url(#emeraldGrad)"/>
+    <rect x="236.0" y="303.0" width="254.8" height="13" rx="3" fill="#f59e0b"/>
+    <text x="578.0" y="298.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">Q: 65/92 Mix (492s) · 71/92*</text>
+    <text x="578.0" y="298.5" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#6ee7b7">Q: 65/92 Mix (492s) · 71/92*</text>
+    <text x="578.0" y="315.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">M: 71/92 (579s · 646 8b)</text>
+    <text x="578.0" y="315.0" text-anchor="start" class="mono" font-size="13.0" font-weight="700" fill="#fde68a">M: 71/92 (579s · 646 8b)</text>
+  </g>
+  <g transform="translate(28, 1472)">
+    <rect width="904" height="64" rx="11" fill="#0a101f" stroke="#334155" stroke-width="1.2"/>
+    <rect x="14" y="13" width="102" height="38" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="65" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#7dd3fc">M5 MAX</text>
+    <text x="65" y="45" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">128 GB</text>
+    <text x="128" y="27" class="mono" font-size="13" font-weight="700" fill="#e2e8f0">Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
+    <text x="128" y="47" class="mono" font-size="13" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.53.0 vs MTPLX v3.0.1 · 0 Steady Allocs</text>
+  </g>
+</svg>

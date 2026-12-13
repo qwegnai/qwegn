@@ -28,6 +28,7 @@ public final class QWSampler {
 
     public init(config: QWSamplerConfig) { self.config = config }
     public var drawsConsumed: UInt64 { callIndex }
+    public func advanceDraws(by count: UInt64 = 1) { callIndex &+= count }
 
     @inline(__always)
     static func allFiniteSIMD(_ buf: UnsafeBufferPointer<Float>) -> Bool {

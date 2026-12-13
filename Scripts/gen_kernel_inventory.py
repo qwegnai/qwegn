@@ -57,7 +57,10 @@ def render(inventory):
              "enum QWKernelInventory {"]
     for group in GROUPS:
         lines.append(f"    static let {group}: [String] = [")
-        lines.extend(f'        "{name}",' for name in inventory[group])
+        names = inventory[group]
+        for i in range(0, len(names), 2):
+            chunk = ", ".join(f'"{name}"' for name in names[i:i + 2])
+            lines.append(f"        {chunk},")
         lines.append("    ]")
     lines.extend(["    static let dense = common + dense_only",
                   "    static let flash = common + hyper_only",

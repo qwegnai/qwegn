@@ -9,6 +9,7 @@ using namespace metal;
 
 #define QW_MBSA_MMA_BK 32u
 #define QW_MBSA_MMA_HDIM 128u
+#define QW_MBSA_MMA_STRIDE 136u
 
 static inline uint qw_mbsa_mma_row(uint l) {
     return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u);
@@ -339,7 +340,7 @@ static inline void mbsa_prefill_paged_mma_body(
                 const uint kr = (QW_HEAD_DIM == 128u) ? (e >> 4u) : (e / VecPerRow);
                 const uint dim0 = (QW_HEAD_DIM == 128u) ? ((e & 15u) << 3u) : ((e % VecPerRow) << 3u);
                 const uint absKey = n0 + kr;
-                const uint ob = kr * QW_MBSA_MMA_HDIM + dim0;
+                const uint ob = kr * QW_MBSA_MMA_STRIDE + dim0;
                 if (kr < subValid) {
                     const uint page = absKey >> 8u, slot = absKey & 255u;
                     const uint pk = (uint)ktab[page];
@@ -367,13 +368,13 @@ static inline void mbsa_prefill_paged_mma_body(
                 for (uint d = 0u; d < nq8; ++d) {
                     const simdgroup_half8x8 qf = qw_mbsa_load_q_tile(qdev, QW_QPROJ_OUT, rl, cl, d * 8u, QW_HEAD_DIM, fullRowTile, rowLive);
                     simdgroup_half8x8 kf;
-                    simdgroup_load(kf, kvbuf + 0u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM, ulong2(0, 0), true);
+                    simdgroup_load(kf, kvbuf + 0u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(s0, qf, kf, s0);
-                    simdgroup_load(kf, kvbuf + 1u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM, ulong2(0, 0), true);
+                    simdgroup_load(kf, kvbuf + 1u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(s1, qf, kf, s1);
-                    simdgroup_load(kf, kvbuf + 2u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM, ulong2(0, 0), true);
+                    simdgroup_load(kf, kvbuf + 2u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(s2, qf, kf, s2);
-                    simdgroup_load(kf, kvbuf + 3u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM, ulong2(0, 0), true);
+                    simdgroup_load(kf, kvbuf + 3u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(s3, qf, kf, s3);
                 }
 
@@ -427,7 +428,7 @@ static inline void mbsa_prefill_paged_mma_body(
                 const uint kr = (QW_HEAD_DIM == 128u) ? (e >> 4u) : (e / VecPerRow);
                 const uint dim0 = (QW_HEAD_DIM == 128u) ? ((e & 15u) << 3u) : ((e % VecPerRow) << 3u);
                 const uint absKey = n0 + kr;
-                const uint ob = kr * QW_MBSA_MMA_HDIM + dim0;
+                const uint ob = kr * QW_MBSA_MMA_STRIDE + dim0;
                 if (kr < subValid) {
                     const uint page = absKey >> 8u, slot = absKey & 255u;
                     const uint pvIdx = (uint)vtab[page];
@@ -456,13 +457,13 @@ static inline void mbsa_prefill_paged_mma_body(
                         oe[0] *= corr; oe[1] *= corr;
                         oacc[d].thread_elements() = oe;
                         simdgroup_half8x8 vf;
-                        simdgroup_load(vf, kvbuf + 0u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM);
+                        simdgroup_load(vf, kvbuf + 0u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE);
                         simdgroup_multiply_accumulate(oacc[d], pt0, vf, oacc[d]);
-                        simdgroup_load(vf, kvbuf + 1u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM);
+                        simdgroup_load(vf, kvbuf + 1u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE);
                         simdgroup_multiply_accumulate(oacc[d], pt1, vf, oacc[d]);
-                        simdgroup_load(vf, kvbuf + 2u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM);
+                        simdgroup_load(vf, kvbuf + 2u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE);
                         simdgroup_multiply_accumulate(oacc[d], pt2, vf, oacc[d]);
-                        simdgroup_load(vf, kvbuf + 3u * 8u * QW_MBSA_MMA_HDIM + d * 8u, QW_MBSA_MMA_HDIM);
+                        simdgroup_load(vf, kvbuf + 3u * 8u * QW_MBSA_MMA_STRIDE + d * 8u, QW_MBSA_MMA_STRIDE);
                         simdgroup_multiply_accumulate(oacc[d], pt3, vf, oacc[d]);
                     }
                 }
@@ -541,7 +542,7 @@ kernel void qwg_mbsa_prefill_paged_mma##SFX( \
         uint lane [[thread_index_in_simdgroup]], \
         uint3 tptg [[threads_per_threadgroup]], \
         uint3 tg  [[threadgroup_position_in_grid]]) { \
-    threadgroup half kvbuf[QW_MBSA_MMA_BK * QW_MBSA_MMA_HDIM]; \
+    threadgroup half kvbuf[QW_MBSA_MMA_BK * QW_MBSA_MMA_STRIDE]; \
     mbsa_prefill_paged_mma_body<MODE>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
                                       tileBlockList, tileBlockMask, tileBlockCount, \
                                       tileListStride, blockSize, tid, sgi, lane, tptg.x, tg, kvbuf); \

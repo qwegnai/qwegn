@@ -133,6 +133,7 @@ extension FNGPUScratch {
                 ? (stackSlots * scratchBytes(descriptor: d, rows: 8, capacity: capacity) + (16 * w + 32) * 4) : 0
             let vocab = max(1, d.vocab), headRows = 8
             let headBytes = headRows * (vocab + 2 * w + 2 * h + r + QWGemm.blockArgmaxSlots(vocab) * 2) * 4
+                + headRows * h * 2
                 + QWTokenSelector.allocationBytes(vocabLimit: vocab, vocabulary: vocab, maxRows: headRows)
             let mtpBytes = hasMTP ? (
                 scratchBytes(descriptor: d, rows: 1, capacity: capacity)

@@ -73,7 +73,9 @@ struct QWQuantHQ4 {
 
     METAL_FUNC static constexpr bool has_tg_lut() { return false; }
     METAL_FUNC static constexpr bool has_streamed_rows4() { return false; }
-    METAL_FUNC static constexpr bool has_streamed_down() { return false; }
+    METAL_FUNC static constexpr bool has_streamed_down() { return true; }
+    METAL_FUNC static constexpr bool prefer_streamed_srow() { return false; }
+    METAL_FUNC static constexpr bool has_row1_m8() { return true; }
 
     METAL_FUNC static size_t row_stride(uint K) {
         return size_t(K >> 5u);
@@ -117,6 +119,58 @@ struct QWQuantHQ4 {
         return acc + slice_dot2(gp, byteInGroup, a0, a1, tgLut);
     }
 
+    METAL_FUNC static float slice_dot_1row_m1_stream(WeightPtr gp, uint, device const float* xg,
+                                                     threadgroup const TgLut&) {
+        return qwg_hq4_slice_dot_1row_m1_stream(gp, xg);
+    }
+
+    METAL_FUNC static float slice_dot_1row_m1_stream_acc(WeightPtr gp, uint, device const float* xg,
+                                                         threadgroup const TgLut&, float acc) {
+        return acc + qwg_hq4_slice_dot_1row_m1_stream(gp, xg);
+    }
+
+    METAL_FUNC static float2 slice_dot_1row_m2_stream(WeightPtr gp, uint,
+                                                      device const float* xg0, device const float* xg1,
+                                                      threadgroup const TgLut&) {
+        return qwg_hq4_slice_dot_1row_m2_stream(gp, xg0, xg1);
+    }
+
+    METAL_FUNC static float2 slice_dot_1row_m2_stream_acc(WeightPtr gp, uint,
+                                                          device const float* xg0, device const float* xg1,
+                                                          threadgroup const TgLut&, float2 acc) {
+        return acc + qwg_hq4_slice_dot_1row_m2_stream(gp, xg0, xg1);
+    }
+
+    METAL_FUNC static float2 slice_dot_rows2_m1_stream(WeightPtr gp0, size_t st1, uint, device const float* xg,
+                                                       threadgroup const TgLut&) {
+        return qwg_hq4_slice_dot_rows2_m1_stream(gp0, st1, xg);
+    }
+
+    METAL_FUNC static float2 slice_dot_rows2_m1_stream_acc(WeightPtr gp0, size_t st1, uint, device const float* xg,
+                                                           threadgroup const TgLut&, float2 acc) {
+        return acc + qwg_hq4_slice_dot_rows2_m1_stream(gp0, st1, xg);
+    }
+
+    METAL_FUNC static void slice_dot_rows4_m1_acc(WeightPtr gp0, size_t st1, size_t st2, size_t st3,
+                                                  uint rows, uint, device const float* xg,
+                                                  threadgroup const TgLut&, thread float4& out) {
+        qwg_hq4_slice_dot_rows4_m1_acc_stream(gp0, st1, st2, st3, rows, xg, out);
+    }
+
+    template <bool FMA_ACC = true>
+    METAL_FUNC static void slice_dot_rows4_m2_acc(WeightPtr gp0, size_t st1, size_t st2, size_t st3,
+                                                  uint rows, uint, device const float* xg0, device const float* xg1,
+                                                  threadgroup const TgLut&, thread float4& out0, thread float4& out1) {
+        qwg_hq4_slice_dot_rows4_m2_acc_stream(gp0, st1, st2, st3, rows, xg0, xg1, out0, out1);
+    }
+
+    METAL_FUNC static void slice_dot_rows4_m4_acc(WeightPtr gp0, size_t st1, size_t st2, size_t st3,
+                                                  uint rows, uint,
+                                                  thread device const float* const (&xs)[4], uint mCount,
+                                                  threadgroup const TgLut&, thread float4 (&accM)[4]) {
+        qwg_hq4_slice_dot_rows4_m4_acc_stream(gp0, st1, st2, st3, rows, xs, mCount, accM);
+    }
+
     METAL_FUNC static void unpack_lane4_f32(WeightPtr wrow, uint g, uint dl,
                                             thread float2& w01, thread float2& w23) {
         qwg_unpack_hq4_lane4_f32(wrow[g], dl, w01, w23);
@@ -144,6 +198,13 @@ struct QWQuantHQ4 {
         qwg_gemv_hq4_rows4_m4_f32<LS>(w, x, M, row0, N, K, lane, acc);
     }
 
+    METAL_FUNC static void row1_m8_f32(WeightPtr w, device const float* x, uint M,
+                                       uint row, uint K, uint lane,
+                                       thread float4& accLo, thread float4& accHi,
+                                       threadgroup const TgLut&) {
+        qwg_gemv_hq4_row1_m8_f32(w, x, row, K, M, lane, accLo, accHi);
+    }
+
     METAL_FUNC static float row_f32(WeightPtr w, device const float* x, size_t row, uint K,
                                     uint lane, threadgroup const TgLut&) {
         const uint nBlocks = K >> 5u;
@@ -168,6 +229,8 @@ struct QWQuantAQ {
     METAL_FUNC static constexpr bool has_tg_lut() { return false; }
     METAL_FUNC static constexpr bool has_streamed_rows4() { return true; }
     METAL_FUNC static constexpr bool has_streamed_down() { return true; }
+    METAL_FUNC static constexpr bool prefer_streamed_srow() { return false; }
+    METAL_FUNC static constexpr bool has_row1_m8() { return true; }
     METAL_FUNC static constexpr uint group_bytes() { return 4u + ((uint(GROUP) * uint(BITS)) >> 3u); }
     METAL_FUNC static constexpr uint slices_per_group() { return uint(GROUP) >> 5u; }
     METAL_FUNC static constexpr uint slice_payload_bytes() { return 4u * uint(BITS); }
@@ -241,12 +304,20 @@ struct QWQuantAQ {
         qwg_gemv_aq_rows4_m4_f32<BITS, GROUP, LS>(w, x, M, row0, N, K, lane, acc);
     }
 
+    METAL_FUNC static void row1_m8_f32(WeightPtr w, device const float* x, uint M,
+                                       uint row, uint K, uint lane,
+                                       thread float4& accLo, thread float4& accHi,
+                                       threadgroup const TgLut&) {
+        qwg_gemv_aq_row1_m8_f32<BITS, GROUP>(w, x, row, K, M, lane, accLo, accHi);
+    }
+
     METAL_FUNC static void slice_dot_rows4_m1_acc(
         WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
         device const float* xs0, threadgroup const TgLut&, thread float4& acc0) {
         qwg_aq_slice_dot_rows4_m1_acc_stream<BITS>(gp0, st1, st2, st3, rows, byteInGroup, xs0, acc0);
     }
 
+    template <bool FMA_ACC = true>
     METAL_FUNC static void slice_dot_rows4_m2_acc(
         WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
         device const float* xs0, device const float* xs1, threadgroup const TgLut&,
@@ -261,18 +332,38 @@ struct QWQuantAQ {
         qwg_aq_slice_dot_rows4_m4_acc_stream<BITS>(gp0, st1, st2, st3, rows, byteInGroup, xs, mCount, accM);
     }
 
-    METAL_FUNC static float slice_dot_1row_m1_stream(WeightPtr gp, uint byteInGroup, device const float* xg) {
+    METAL_FUNC static float slice_dot_1row_m1_stream(WeightPtr gp, uint byteInGroup, device const float* xg,
+                                                     threadgroup const TgLut&) {
         return qwg_aq_slice_dot_1row_m1_stream<BITS>(gp, byteInGroup, xg);
     }
 
+    METAL_FUNC static float slice_dot_1row_m1_stream_acc(WeightPtr gp, uint byteInGroup, device const float* xg,
+                                                         threadgroup const TgLut&, float acc) {
+        return acc + qwg_aq_slice_dot_1row_m1_stream<BITS>(gp, byteInGroup, xg);
+    }
+
     METAL_FUNC static float2 slice_dot_1row_m2_stream(WeightPtr gp, uint byteInGroup,
-                                                      device const float* xg0, device const float* xg1) {
+                                                      device const float* xg0, device const float* xg1,
+                                                      threadgroup const TgLut&) {
         return qwg_aq_slice_dot_1row_m2_stream<BITS>(gp, byteInGroup, xg0, xg1);
     }
 
+    METAL_FUNC static float2 slice_dot_1row_m2_stream_acc(WeightPtr gp, uint byteInGroup,
+                                                          device const float* xg0, device const float* xg1,
+                                                          threadgroup const TgLut&, float2 acc) {
+        return acc + qwg_aq_slice_dot_1row_m2_stream<BITS>(gp, byteInGroup, xg0, xg1);
+    }
+
     METAL_FUNC static float2 slice_dot_rows2_m1_stream(WeightPtr gp0, size_t st1,
-                                                       uint byteInGroup, device const float* xg) {
+                                                       uint byteInGroup, device const float* xg,
+                                                       threadgroup const TgLut&) {
         return qwg_aq_slice_dot_rows2_m1_stream<BITS>(gp0, st1, byteInGroup, xg);
+    }
+
+    METAL_FUNC static float2 slice_dot_rows2_m1_stream_acc(WeightPtr gp0, size_t st1,
+                                                           uint byteInGroup, device const float* xg,
+                                                           threadgroup const TgLut&, float2 acc) {
+        return acc + qwg_aq_slice_dot_rows2_m1_stream<BITS>(gp0, st1, byteInGroup, xg);
     }
 
     METAL_FUNC static float row_f32(WeightPtr w, device const float* x, size_t row, uint K,

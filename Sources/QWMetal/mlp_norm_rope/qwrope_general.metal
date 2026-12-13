@@ -11,19 +11,20 @@ using namespace metal;
 typedef QWH8 H8;
 static inline H8 asH8(uint4 w) { return qwg_u4_to_h8(w); }
 
-kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
-                                device const uint4* kIn      [[buffer(1)]],
-                                device uint4* qOut           [[buffer(2)]],
-                                device uint4* kOut           [[buffer(3)]],
-                                device const uint4* wq       [[buffer(4)]],
-                                device const uint4* wk       [[buffer(5)]],
-                                device const float* table    [[buffer(6)]],
-                                device uint4* normOut        [[buffer(7)]],
-                                constant uint4& flags        [[buffer(8)]],
-                                constant float& eps          [[buffer(9)]],
-                                device const uint4* qkvBias  [[buffer(10)]],
-                                uint2 tg [[threadgroup_position_in_grid]],
-                                uint ti [[thread_index_in_threadgroup]]) {
+template <bool RUNTIME_ROPE>
+static inline void qwg_rope_qk_general_body(device const uint4* qIn,
+                                            device const uint4* kIn,
+                                            device uint4* qOut,
+                                            device uint4* kOut,
+                                            device const uint4* wq,
+                                            device const uint4* wk,
+                                            device const float* table,
+                                            device uint4* normOut,
+                                            constant uint4& flags,
+                                            constant float& eps,
+                                            device const uint4* qkvBias,
+                                            uint2 tg,
+                                            uint ti) {
     const uint s = tg.x;
     const bool isQ = tg.y < QW_Q_HEADS;
     const uint row = isQ ? tg.y : (tg.y - QW_Q_HEADS);
@@ -75,47 +76,33 @@ kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
     }
 
     // The roped dims pair k with k + ropeDims/2, which is ropeDims/16 uint4s
-    // away — the partner lane in the 32-lane simdgroup. Exchange via simd_shuffle
-    // for any rotary width (power-of-two or non-power-of-two) up to 256 dims.
-    const uint ropeSlots = QW_ROPE_DIMS / 8u;
-    const uint partnerHalf = QW_ROPE_DIMS / 16u;   // the partner is half the roped slots away
-    const uint partner = (ti < partnerHalf) ? (ti + partnerHalf) : (ti - partnerHalf);
-
-    float pf[8];
-    if (partnerHalf > 0u && ropeSlots <= 32u) {
-        const ushort srcLane = ushort(partner & 31u);
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            pf[i] = simd_shuffle(xn[i], srcLane);
-        }
-    } else if (ti < ropeSlots) {
-        H8 xvP = asH8(active && partner < headU4 ? src[partner] : uint4(0u));
-        H8 bvP = asH8(hasBias && active && partner < headU4 ? bPtr[partner] : uint4(0u));
-        float xfP[8];
-        for (int i = 0; i < 8; i++) xfP[i] = float(xvP.v[i]) + (hasBias ? float(bvP.v[i]) : 0.0f);
-        if (hasNorm) {
-            H8 wvP = asH8(active && partner < headU4 ? w[partner] : uint4(0u));
-            for (int i = 0; i < 8; i++) {
-                pf[i] = xfP[i] * rstd * (float(wvP.v[i]) + 1.0f);
-            }
-        } else {
-            for (int i = 0; i < 8; i++) pf[i] = xfP[i];
-        }
-    }
+    // away — the partner lane in the 32-lane simdgroup. Bits 8..15 of flags.w
+    // optionally override rotaryDims/8; bit 2 zeroes passthrough tail dims.
+    const uint ropeOverride = RUNTIME_ROPE ? ((flags.w >> 8u) & 0xFFu) : 0u;
+    const uint ropeSlots = RUNTIME_ROPE
+        ? (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u)
+        : (QW_ROPE_DIMS / 8u);
+    const uint ropeDims = RUNTIME_ROPE ? (ropeSlots * 8u) : QW_ROPE_DIMS;
+    const uint partnerHalf = RUNTIME_ROPE ? (ropeSlots >> 1u) : (QW_ROPE_DIMS / 16u);
+    const bool zeroTail = RUNTIME_ROPE ? ((flags.w & 4u) != 0u) : false;
 
     uint4 o;
     if (ti < ropeSlots) {
-        device const float* cs = table + (size_t)s * QW_ROPE_DIMS;
         const bool firstHalf = ti < partnerHalf;
+        const ushort srcLane = ushort((firstHalf ? (ti + partnerHalf) : (ti - partnerHalf)) & 31u);
+        device const float* cs = table + (size_t)s * ropeDims;
         const uint pBase = (firstHalf ? ti : (ti - partnerHalf)) * 8u;
         H8 out8;
         for (int i = 0; i < 8; i++) {
+            float pfi = simd_shuffle(xn[i], srcLane);
             uint p = pBase + uint(i);
-            float c = cs[p], sn = cs[QW_ROPE_DIMS / 2u + p];
-            float rotv = firstHalf ? -pf[i] : pf[i];
+            float c = cs[p], sn = cs[ropeDims / 2u + p];
+            float rotv = firstHalf ? -pfi : pfi;
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
         o = qwg_h8_to_u4(out8);
+    } else if (zeroTail) {
+        o = uint4(0u);
     } else {                                               // passthrough dims
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
@@ -136,20 +123,53 @@ kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
     }
 }
 
+kernel void qwg_rope_qk_general(device const uint4* qIn      [[buffer(0)]],
+                                device const uint4* kIn      [[buffer(1)]],
+                                device uint4* qOut           [[buffer(2)]],
+                                device uint4* kOut           [[buffer(3)]],
+                                device const uint4* wq       [[buffer(4)]],
+                                device const uint4* wk       [[buffer(5)]],
+                                device const float* table    [[buffer(6)]],
+                                device uint4* normOut        [[buffer(7)]],
+                                constant uint4& flags        [[buffer(8)]],
+                                constant float& eps          [[buffer(9)]],
+                                device const uint4* qkvBias  [[buffer(10)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint ti [[thread_index_in_threadgroup]]) {
+    qwg_rope_qk_general_body<false>(qIn, kIn, qOut, kOut, wq, wk, table, normOut, flags, eps, qkvBias, tg, ti);
+}
+
+kernel void qwg_rope_qk_general_override(device const uint4* qIn      [[buffer(0)]],
+                                         device const uint4* kIn      [[buffer(1)]],
+                                         device uint4* qOut           [[buffer(2)]],
+                                         device uint4* kOut           [[buffer(3)]],
+                                         device const uint4* wq       [[buffer(4)]],
+                                         device const uint4* wk       [[buffer(5)]],
+                                         device const float* table    [[buffer(6)]],
+                                         device uint4* normOut        [[buffer(7)]],
+                                         constant uint4& flags        [[buffer(8)]],
+                                         constant float& eps          [[buffer(9)]],
+                                         device const uint4* qkvBias  [[buffer(10)]],
+                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint ti [[thread_index_in_threadgroup]]) {
+    qwg_rope_qk_general_body<true>(qIn, kIn, qOut, kOut, wq, wk, table, normOut, flags, eps, qkvBias, tg, ti);
+}
+
 // ── General extract + RoPE (+ optional norm) + V copy ─────────────────────
 // Reads the packed attnY row (attnTotalN halfs) and emits q, k and v.
-kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]],
-                                        device uint4* qOut           [[buffer(1)]],
-                                        device uint4* kOut           [[buffer(2)]],
-                                        device uint4* vOut           [[buffer(3)]],
-                                        device const uint4* wq       [[buffer(4)]],
-                                        device const uint4* wk       [[buffer(5)]],
-                                        device const float* table    [[buffer(6)]],
-                                        constant uint4& flags        [[buffer(8)]],
-                                        constant float& eps          [[buffer(7)]],
-                                        device const uint4* qkvBias  [[buffer(9)]],
-                                        uint2 tg [[threadgroup_position_in_grid]],
-                                        uint ti [[thread_index_in_threadgroup]]) {
+template <bool RUNTIME_ROPE>
+static inline void qwg_extract_rope_qk_general_body(device const uint4* attnY,
+                                                    device uint4* qOut,
+                                                    device uint4* kOut,
+                                                    device uint4* vOut,
+                                                    device const uint4* wq,
+                                                    device const uint4* wk,
+                                                    device const float* table,
+                                                    constant uint4& flags,
+                                                    constant float& eps,
+                                                    device const uint4* qkvBias,
+                                                    uint2 tg,
+                                                    uint ti) {
     const uint s = tg.x;
     const bool isQ = tg.y < QW_Q_HEADS;
     const uint row = isQ ? tg.y : (tg.y - QW_Q_HEADS);
@@ -194,45 +214,31 @@ kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]
         for (int i = 0; i < 8; i++) xn[i] = xf[i];
     }
 
-    const uint ropeSlots = QW_ROPE_DIMS / 8u;
-    const uint partnerHalf = QW_ROPE_DIMS / 16u;   // the partner is half the roped slots away
-    const uint partner = (ti < partnerHalf) ? (ti + partnerHalf) : (ti - partnerHalf);
-
-    float pf[8];
-    if (partnerHalf > 0u && ropeSlots <= 32u) {
-        const ushort srcLane = ushort(partner & 31u);
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            pf[i] = simd_shuffle(xn[i], srcLane);
-        }
-    } else if (ti < ropeSlots) {
-        H8 xvP = asH8(active && partner < headU4 ? src[partner] : uint4(0u));
-        H8 bvP = asH8(hasBias && active && partner < headU4 ? bPtr[partner] : uint4(0u));
-        float xfP[8];
-        for (int i = 0; i < 8; i++) xfP[i] = float(xvP.v[i]) + (hasBias ? float(bvP.v[i]) : 0.0f);
-        if (hasNorm) {
-            H8 wvP = asH8(active && partner < headU4 ? w[partner] : uint4(0u));
-            for (int i = 0; i < 8; i++) {
-                pf[i] = xfP[i] * rstd * (float(wvP.v[i]) + 1.0f);
-            }
-        } else {
-            for (int i = 0; i < 8; i++) pf[i] = xfP[i];
-        }
-    }
+    const uint ropeOverride = RUNTIME_ROPE ? ((flags.w >> 8u) & 0xFFu) : 0u;
+    const uint ropeSlots = RUNTIME_ROPE
+        ? (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u)
+        : (QW_ROPE_DIMS / 8u);
+    const uint ropeDims = RUNTIME_ROPE ? (ropeSlots * 8u) : QW_ROPE_DIMS;
+    const uint partnerHalf = RUNTIME_ROPE ? (ropeSlots >> 1u) : (QW_ROPE_DIMS / 16u);
+    const bool zeroTail = RUNTIME_ROPE ? ((flags.w & 4u) != 0u) : false;
 
     uint4 o;
     if (ti < ropeSlots) {
-        device const float* cs = table + (size_t)s * QW_ROPE_DIMS;
         const bool firstHalf = ti < partnerHalf;
+        const ushort srcLane = ushort((firstHalf ? (ti + partnerHalf) : (ti - partnerHalf)) & 31u);
+        device const float* cs = table + (size_t)s * ropeDims;
         const uint pBase = (firstHalf ? ti : (ti - partnerHalf)) * 8u;
         H8 out8;
         for (int i = 0; i < 8; i++) {
+            float pfi = simd_shuffle(xn[i], srcLane);
             uint p = pBase + uint(i);
-            float c = cs[p], sn = cs[QW_ROPE_DIMS / 2u + p];
-            float rotv = firstHalf ? -pf[i] : pf[i];
+            float c = cs[p], sn = cs[ropeDims / 2u + p];
+            float rotv = firstHalf ? -pfi : pfi;
             out8.v[i] = half(xn[i] * c + rotv * sn);
         }
         o = qwg_h8_to_u4(out8);
+    } else if (zeroTail) {
+        o = uint4(0u);
     } else {
         H8 out8;
         for (int i = 0; i < 8; i++) out8.v[i] = half(xn[i]);
@@ -267,6 +273,36 @@ kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]
             }
         }
     }
+}
+
+kernel void qwg_extract_rope_qk_general(device const uint4* attnY   [[buffer(0)]],
+                                        device uint4* qOut           [[buffer(1)]],
+                                        device uint4* kOut           [[buffer(2)]],
+                                        device uint4* vOut           [[buffer(3)]],
+                                        device const uint4* wq       [[buffer(4)]],
+                                        device const uint4* wk       [[buffer(5)]],
+                                        device const float* table    [[buffer(6)]],
+                                        constant uint4& flags        [[buffer(8)]],
+                                        constant float& eps          [[buffer(7)]],
+                                        device const uint4* qkvBias  [[buffer(9)]],
+                                        uint2 tg [[threadgroup_position_in_grid]],
+                                        uint ti [[thread_index_in_threadgroup]]) {
+    qwg_extract_rope_qk_general_body<false>(attnY, qOut, kOut, vOut, wq, wk, table, flags, eps, qkvBias, tg, ti);
+}
+
+kernel void qwg_extract_rope_qk_general_override(device const uint4* attnY   [[buffer(0)]],
+                                                 device uint4* qOut           [[buffer(1)]],
+                                                 device uint4* kOut           [[buffer(2)]],
+                                                 device uint4* vOut           [[buffer(3)]],
+                                                 device const uint4* wq       [[buffer(4)]],
+                                                 device const uint4* wk       [[buffer(5)]],
+                                                 device const float* table    [[buffer(6)]],
+                                                 constant uint4& flags        [[buffer(8)]],
+                                                 constant float& eps          [[buffer(7)]],
+                                                 device const uint4* qkvBias  [[buffer(9)]],
+                                                 uint2 tg [[threadgroup_position_in_grid]],
+                                                 uint ti [[thread_index_in_threadgroup]]) {
+    qwg_extract_rope_qk_general_body<true>(attnY, qOut, kOut, vOut, wq, wk, table, flags, eps, qkvBias, tg, ti);
 }
 
 struct QWRopeZeroTailParams {

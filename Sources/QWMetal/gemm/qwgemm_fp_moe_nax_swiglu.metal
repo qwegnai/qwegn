@@ -62,6 +62,19 @@ kernel void qwg_moe_gather_x(
             uint(h1.x) | (uint(h1.y) << 16u), uint(h1.z) | (uint(h1.w) << 16u));
         return;
     }
+    if (vec8 && p.inDtype == 0u && p.outDtype == 1u) {
+        const float4 f0 = float4(*(device const half4*)((device const half*)x + srcBase));
+        const float4 f1 = float4(*(device const half4*)((device const half*)x + srcBase + 4u));
+        const uint4 u0 = as_type<uint4>(f0), u1 = as_type<uint4>(f1);
+        const ushort4 b0 = select(ushort4((u0 + 0x7FFFu + ((u0 >> 16u) & 1u)) >> 16u),
+                                  as_type<ushort4>(bfloat4(f0)), (u0 & 0x7F800000u) == 0x7F800000u);
+        const ushort4 b1 = select(ushort4((u1 + 0x7FFFu + ((u1 >> 16u) & 1u)) >> 16u),
+                                  as_type<ushort4>(bfloat4(f1)), (u1 & 0x7F800000u) == 0x7F800000u);
+        *(device uint4*)((device bfloat*)xSorted + dstBase) = uint4(
+            uint(b0.x) | (uint(b0.y) << 16u), uint(b0.z) | (uint(b0.w) << 16u),
+            uint(b1.x) | (uint(b1.y) << 16u), uint(b1.z) | (uint(b1.w) << 16u));
+        return;
+    }
     for (uint j = 0u; j < 8u && c8 + j < p.k; ++j) {
         float v = qwg_fp_read(x, srcBase + j, p.inDtype);
         if (p.outDtype == 0u) v = clamp(v, -65504.0f, 65504.0f);

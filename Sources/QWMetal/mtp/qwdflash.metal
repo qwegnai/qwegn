@@ -64,7 +64,7 @@ kernel void qwg_dflash_rmsnorm(
         device void* x               [[buffer(0)]],
         device const uint4* gamma    [[buffer(1)]],
         device uint4* y              [[buffer(2)]],
-        device uint4* yRot           [[buffer(3)]],
+        device void* yRot            [[buffer(3)]],
         constant float& eps          [[buffer(4)]],
         constant uint& mode          [[buffer(5)]],
         constant uint& hidden        [[buffer(6)]],
@@ -103,7 +103,7 @@ kernel void qwg_dflash_rmsnorm(
     }
     const float meanSq = simd_sum(acc) * (1.0f / float(hidden));
     device uint4* yr = y + (size_t)tg * hiddenU4;
-    device uint4* yrr = yRot + (size_t)tg * hiddenU4;
+    device uint4* yrr = (device uint4*)yRot + (size_t)tg * hiddenU4;
     if (mode == 4u) {
         const float rms = sqrt(max(meanSq, 1.17549435e-38f));
         if (ti == 0u) ((device float*)yRot)[tg] = rms;
@@ -169,12 +169,12 @@ kernel void qwg_dflash_f16_gemv_batched(
     const uint safeM = min(M, 16u);
     float acc[16] = {0.0f};
     for (uint c = lane; c < chunks; c += 32u) {
-        DFlashH8 wv = asDFlashH8(wr[c]);
+        const uint4 wRaw = wr[c];
+        const float4 w0 = float4(as_type<half4>(wRaw.xy));
+        const float4 w1 = float4(as_type<half4>(wRaw.zw));
         for (uint m = 0; m < safeM; ++m) {
-            DFlashH8 xv = asDFlashH8(x[(size_t)m * chunks + c]);
-            float s = 0.0f;
-            for (int i = 0; i < 8; ++i) s += float(wv.v[i]) * float(xv.v[i]);
-            acc[m] += s;
+            const uint4 xRaw = x[(size_t)m * chunks + c];
+            acc[m] += dot(w0, float4(as_type<half4>(xRaw.xy))) + dot(w1, float4(as_type<half4>(xRaw.zw)));
         }
     }
     for (uint m = 0; m < safeM; ++m) {

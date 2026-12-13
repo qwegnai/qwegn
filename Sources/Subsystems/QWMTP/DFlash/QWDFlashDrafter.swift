@@ -84,6 +84,8 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let propDyn: QWTensorValue?
     let qkvProp: QWTensorValue
     let attnOut: QWTensorValue
+    let attnPartO: QWTensorValue?
+    let attnPartML: QWTensorValue?
     let mlpInter: QWTensorValue
     let propDown: QWTensorValue
     let draftLogits: QWTensorValue
@@ -93,6 +95,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let candidatesOut: QWTensorValue
     let hiddenProjOut: QWTensorValue?
     public let draftTokensOut: QWTensorValue
+    public let stochasticProposalBuffers: QWSparseProposalBuffers?
     let dspineScratch: DSpineBridgeScratch?
 
     let psoCaptureTarget: any MTLComputePipelineState
@@ -105,9 +108,13 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let psoRopeKVCtx: any MTLComputePipelineState
     let psoRopeQKProp: any MTLComputePipelineState
     let psoAttn: any MTLComputePipelineState
+    let psoAttnSplit: (any MTLComputePipelineState)?
+    let psoAttnNaxSplit: (any MTLComputePipelineState)?
+    let psoAttnCombine: (any MTLComputePipelineState)?
     let psoTop16Stage1: any MTLComputePipelineState
     let psoTop16Stage2: any MTLComputePipelineState
     let psoSelectorGreedy: any MTLComputePipelineState
+    let psoSelectorStochastic: any MTLComputePipelineState
     let psoGemvT4: any MTLComputePipelineState
     let psoGemmBatched: (any MTLComputePipelineState)?
     let psoSiluMulF16: any MTLComputePipelineState
@@ -459,6 +466,16 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.propDyn = hasConv ? try sSub.allocate(QWTensorShape([maxB * convProjDim], .f32)) : nil
         self.qkvProp = try sSub.allocate(QWTensorShape([maxB * qkvPropRowElems], .f16))
         self.attnOut = try sSub.allocate(QWTensorShape([maxB * attnOutRowElems], .f16))
+        if config.isMLA {
+            self.attnPartO = nil
+            self.attnPartML = nil
+        } else {
+            let maxSplits = QWDFlashFootprint.maxAttnSplits
+            self.attnPartO = try sSub.allocate(
+                QWTensorShape([maxB * config.numAttentionHeads * maxSplits * config.headDim], .f32))
+            self.attnPartML = try sSub.allocate(
+                QWTensorShape([maxB * config.numAttentionHeads * maxSplits * 2], .f32))
+        }
         self.mlpInter = try sSub.allocate(QWTensorShape([maxB * I], .f16))
         self.propDown = try sSub.allocate(QWTensorShape([maxB * H], .f16))
         self.draftLogits = try sSub.allocate(QWTensorShape([max(maxD * V, maxB * I)], .f32))
@@ -468,6 +485,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.candidatesOut = try sSub.allocate(QWTensorShape([maxD * 16], .i32))
         self.hiddenProjOut = config.isDSpine ? nil : try sSub.allocate(QWTensorShape([maxD * R], .f32))
         self.draftTokensOut = try sSub.allocate(QWTensorShape([maxB], .i32))
+        self.stochasticProposalBuffers = try QWSparseProposalBuffers(allocator: sSub, maxRows: maxD)
         self.dspineScratch = config.isDSpine
             ? try Self.allocateDSpineScratch(config: config, sSub: sSub, maxB: maxB, maxD: maxD)
             : nil
@@ -565,9 +583,25 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             fcDrafterRotated: drafterRotated,
             fcHeadRotated: resolvedHeadRotated
         )
+        if config.isMLA {
+            self.psoAttnSplit = nil
+            self.psoAttnNaxSplit = nil
+            self.psoAttnCombine = nil
+        } else {
+            self.psoAttnSplit = try hal.pipeline(isD256 ? "qwg_dflash_attn_split_d256" : "qwg_dflash_attn_split")
+            self.psoAttnNaxSplit = (hal.caps.isMetal4TensorCapable && !isD256)
+                ? try hal.pipeline("qwg_dflash_attn_nax_split_d128")
+                : nil
+            self.psoAttnCombine = try hal.pipeline(
+                "qwg_dflash_attn_combine",
+                fcDrafterRotated: drafterRotated,
+                fcHeadRotated: resolvedHeadRotated
+            )
+        }
         self.psoTop16Stage1 = try hal.pipeline("qwg_dflash_top16_stage1")
         self.psoTop16Stage2 = try hal.pipeline("qwg_dflash_top16_stage2")
         self.psoSelectorGreedy = try hal.pipeline("qwg_dflash_selector_greedy")
+        self.psoSelectorStochastic = try hal.pipeline("qwg_dflash_selector_stochastic")
         self.psoGemvT4 = try hal.pipeline("qwg_gemv_q4g_dx_h16_t4")
         let canSG = hal.caps.supportsSimdgroupMMA
         self.psoGemmBatched = canSG

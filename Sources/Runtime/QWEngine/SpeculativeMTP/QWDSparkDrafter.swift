@@ -56,6 +56,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
         var ringSize: UInt32
         var flags: UInt32
         var rmsEps: Float
+        var mscale: Float = 1.0
     }
 
     struct DSparkBlockAttnParams {
@@ -68,6 +69,19 @@ final class QWDSparkDrafter: @unchecked Sendable {
         var slidingWindow: UInt32
         var hasSink: UInt32
         var swaMaskMode: UInt32
+    }
+
+    struct DSparkBlockAttnSGParams {
+        var B: UInt32
+        var qHeads: UInt32
+        var headDim: UInt32
+        var qUpStride: UInt32
+        var pos0: UInt32
+        var ringSize: UInt32
+        var slidingWindow: UInt32
+        var hasSink: UInt32
+        var swaMaskMode: UInt32
+        var nSplits: UInt32
     }
 
     struct DSparkMarkovParams {
@@ -176,12 +190,19 @@ final class QWDSparkDrafter: @unchecked Sendable {
     let invFreqBuf: QWTensorValue
     let zeroSinkBuf: QWTensorValue
     let zeroVhaBuf: QWTensorValue
+    let sgSplitO: QWTensorValue?
+    let sgSplitML: QWTensorValue?
+    let tokenSelector: QWTokenSelector
+    let ropeMscale: Float
     let argmaxPartCount: Int
+    static let sgMaxSplits = 8
 
     let psoTapMean: any MTLComputePipelineState
     let psoCtxKVWrite: any MTLComputePipelineState
     let psoBlockAttn: any MTLComputePipelineState
     let psoBlockAttnNAX: (any MTLComputePipelineState)?
+    let psoBlockAttnSG: (any MTLComputePipelineState)?
+    let psoBlockAttnCombine: (any MTLComputePipelineState)?
     let psoMarkovArgmax: any MTLComputePipelineState
     let psoMarkovLogits: any MTLComputePipelineState
     let psoConfDot: any MTLComputePipelineState
@@ -244,6 +265,9 @@ final class QWDSparkDrafter: @unchecked Sendable {
         self.psoBlockAttn = try hal.pipeline("qwg_dspark_block_hca_attn")
         self.psoBlockAttnNAX = hal.caps.isMetal4TensorCapable
             ? try hal.pipeline("qwg_dspark_block_hca_attn_nax") : nil
+        let canSGAttn = !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA
+        self.psoBlockAttnSG = canSGAttn ? try hal.pipeline("qwg_dspark_block_hca_attn_sg") : nil
+        self.psoBlockAttnCombine = canSGAttn ? try hal.pipeline("qwg_dspark_block_hca_combine") : nil
         self.psoMarkovArgmax = try hal.pipeline("qwg_dspark_markov_aq8_argmax")
         self.psoMarkovLogits = try hal.pipeline("qwg_dspark_markov_aq8_logits")
         self.psoConfDot = try hal.pipeline("qwg_dspark_confidence_dot")
@@ -342,6 +366,13 @@ final class QWDSparkDrafter: @unchecked Sendable {
         let invSpec = reserve(ropePairs, .f32)
         let sinkSpec = reserve(aGeo.qHeads, .f32)
         let vhaSpec = reserve(aGeo.qHeads * aGeo.qHeads, .f16)
+        let needSGSplit = canSGAttn && aGeo.headDim == 512
+        let sgSplitOSpec = needSGSplit ? reserve(B * aGeo.qHeads * Self.sgMaxSplits * aGeo.headDim, .f16) : nil
+        let sgSplitMLSpec = needSGSplit ? reserve(B * aGeo.qHeads * Self.sgMaxSplits * 2, .f32) : nil
+        let selRows = max(16, config.maxDrafts)
+        let selBytes = QWTokenSelector.allocationBytes(vocabLimit: V, vocabulary: V, maxRows: selRows)
+        let selOff = cursor
+        cursor = align256(cursor + selBytes)
 
         guard let sBuf = hal.device.makeBuffer(length: max(256, cursor), options: .storageModeShared) else {
             throw QWEngineDriverError.state("DSpark scratch buffer allocation failed (\(cursor) B)")
@@ -383,6 +414,10 @@ final class QWDSparkDrafter: @unchecked Sendable {
         self.invFreqBuf = bind(invSpec)
         self.zeroSinkBuf = bind(sinkSpec)
         self.zeroVhaBuf = bind(vhaSpec)
+        self.sgSplitO = sgSplitOSpec.map(bind)
+        self.sgSplitML = sgSplitMLSpec.map(bind)
+        let selSub = QWSubAllocator(region: QWMRegion(buffer: sBuf, base: selOff, length: selBytes))
+        self.tokenSelector = try QWTokenSelector(vocabLimit: V, allocator: selSub, vocabulary: V, maxRows: selRows)
 
         if moeBytes > 0 {
             var mCur = moeOff
@@ -405,13 +440,18 @@ final class QWDSparkDrafter: @unchecked Sendable {
             self.blkMoe = nil
         }
 
-        let (invFreqVals, _) = QWModelDescriptor.computeRopeInvFreq(
-            rotaryDim: aGeo.ropeDim, base: config.ropeTheta, yarn: nil
+        let yarnCfg = geometry.descriptor.hcaConfig?.yarn ?? geometry.descriptor.yarnRopeConfig
+        let (invFreqVals, yarnMscale) = QWModelDescriptor.computeRopeInvFreq(
+            rotaryDim: aGeo.ropeDim, base: config.ropeTheta, yarn: yarnCfg
         )
-        let invDst = sBuf.contents().advanced(by: invSpec.off).assumingMemoryBound(to: Float.self)
-        for i in 0..<min(ropePairs, invFreqVals.count) { invDst[i] = invFreqVals[i] }
-        memset(sBuf.contents().advanced(by: sinkSpec.off), 0, sinkSpec.bytes)
-        memset(sBuf.contents().advanced(by: vhaSpec.off), 0, vhaSpec.bytes)
+        self.ropeMscale = yarnMscale
+        let sPtr = sBuf.contents()
+        withExtendedLifetime(sBuf) {
+            let invDst = sPtr.advanced(by: invSpec.off).assumingMemoryBound(to: Float.self)
+            for i in 0..<min(ropePairs, invFreqVals.count) { invDst[i] = invFreqVals[i] }
+            memset(sPtr.advanced(by: sinkSpec.off), 0, sinkSpec.bytes)
+            memset(sPtr.advanced(by: vhaSpec.off), 0, vhaSpec.bytes)
+        }
 
         hal.makeResident([sBuf, pTokBuf, tSeqBuf] + slots.map(\.ringBuffer))
         try Self.prewarmDSparkPipelines(hal: hal, weights: weights)
@@ -426,14 +466,48 @@ final class QWDSparkDrafter: @unchecked Sendable {
         try warm("qwg_fwht32_f16")
         try warm("qwg_multimax_f32")
         try warm("qwg_gemv_q4g_dx_h16_t4")
+        for specName in [
+            "qwg_spec_stats", "qwg_spec_stats_fin", "qwg_spec_collect_trunc",
+            "qwg_spec_sample_trunc", "qwg_spec_build_loop_rep_rows",
+        ] {
+            try warm(specName)
+        }
         let useNAX = hal.caps.isMetal4TensorCapable
         let canSG = hal.caps.supportsSimdgroupMMA
         if canSG {
             try warm(useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg")
             try warm(useNAX ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu")
+            if !useNAX {
+                try warm("qwg_dspark_block_hca_attn_sg")
+                try warm("qwg_dspark_block_hca_combine")
+            }
         }
-        if case .quantized(let dhView) = weights.draftHead, !dhView.isIncumbentContainer {
-            try warm(QWGemmAQ.kernelName(bits: dhView.bits, group: dhView.groupSize, isSHVQ: dhView.isSHVQ))
+        if let dh = weights.draftHead {
+            switch dh {
+            case .quantized(let dhView):
+                if !dhView.isIncumbentContainer {
+                    if let kName = QWGemmAQ.kernelName(bits: dhView.bits, group: dhView.groupSize, isSHVQ: dhView.isSHVQ) {
+                        try warm(kName)
+                        _ = try hal.pipeline(kName, aqSingleRow: true)
+                    }
+                    if canSG {
+                        try warm(QWGemmAQ.naxF32KernelName(bits: dhView.bits, group: dhView.groupSize, isSHVQ: dhView.isSHVQ, useNAX: useNAX))
+                    }
+                } else {
+                    try warm("qwg_gemv_q4g_v4")
+                    if canSG {
+                        try warm(useNAX ? "qwg_gemm_q4g_nax_f32" : "qwg_gemm_q4g_sg_f32")
+                    }
+                }
+                if !dhView.isSHVQ && (dhView.isIncumbentContainer || (dhView.bits == 4 && dhView.groupSize == 32)) {
+                    let isAQ4 = !dhView.isIncumbentContainer
+                    for m in 2...3 { _ = try hal.pipeline("qwg_head_q4g_m\(m)", isAQ4: isAQ4) }
+                    for m in 4...8 { _ = try hal.pipeline("qwg_head_q4g_rp_m\(m)", isAQ4: isAQ4) }
+                }
+            case .bf16:
+                for m in 1...8 { try warm("qwg_head_bf16_m\(m)") }
+                try warm("qwg_head_bf16_m16")
+            }
         }
         for lw in weights.layers {
             for w in [weights.mainProj, lw.qDownProj, lw.kvProj, lw.qUpGateProj, lw.oProj] {
@@ -466,9 +540,11 @@ final class QWDSparkDrafter: @unchecked Sendable {
         }
     }
 
-    /// Overlap of the prior commit CB is safe only for 1-CB async greedy DSpark (`count <= maxDrafts`).
+    /// Prior commit CB only ingests context taps into SWA KV on the serial queue, so it safely overlaps
+    /// greedy DSpark propose/verify regardless of confidence-scheduler truncation whenever `verifyRows - 1 <= maxDrafts`.
     static func allowsPriorCommitOverlap(schedulerEnabled: Bool, verifyRows: Int, maxDrafts: Int) -> Bool {
-        !schedulerEnabled && (verifyRows - 1) <= maxDrafts
+        _ = schedulerEnabled
+        return (verifyRows - 1) <= maxDrafts
     }
 
     /// Computes trailing slice within `slidingWindow` (`[max(0, windowEnd - W) ..< pos + T)`).

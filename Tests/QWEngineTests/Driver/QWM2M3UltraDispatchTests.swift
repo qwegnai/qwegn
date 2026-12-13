@@ -27,8 +27,8 @@ final class QWM2M3UltraDispatchTests: XCTestCase {
         XCTAssertEqual(m3_5120.nArg, 5120 | 0x4000_0000)
         XCTAssertEqual(m3_5120.tgCount, 320)
 
-        // M3 Ultra (60 & 80 cores): N=4096..8192 hit rows2; N>=10240 hit rows4.
-        for n in [4096, 5120, 6144, 8192] {
+        // M3 Ultra (60 & 80 cores): N=2048..8192 hit rows2; N>=10240 hit rows4.
+        for n in [2048, 4096, 5120, 6144, 8192] {
             let u80 = QWEngineDriver.selectIncumbentGemvRowsMode(n: n, isMetal4TensorCapable: false, gpuCores: 80)
             XCTAssertEqual(u80.nArg, n | 0x8000_0000)
             XCTAssertEqual(u80.tgCount, (n + 7) / 8)
@@ -37,8 +37,9 @@ final class QWM2M3UltraDispatchTests: XCTestCase {
         XCTAssertEqual(u80_10240.nArg, 10240 | 0x4000_0000)
         XCTAssertEqual(u80_10240.tgCount, 640)
 
-        // M1 Pro (16 cores): N=1024 hits rows2, N=2048 hits rows4, N=512 stays rows1.
-        XCTAssertEqual(QWEngineDriver.selectIncumbentGemvRowsMode(n: 512, isMetal4TensorCapable: false, gpuCores: 16).nArg, 512)
+        // M1 Pro (16 cores): N=128 stays rows1, N=512..1024 hit rows2, N=2048 hits rows4.
+        XCTAssertEqual(QWEngineDriver.selectIncumbentGemvRowsMode(n: 128, isMetal4TensorCapable: false, gpuCores: 16).nArg, 128)
+        XCTAssertEqual(QWEngineDriver.selectIncumbentGemvRowsMode(n: 512, isMetal4TensorCapable: false, gpuCores: 16).nArg, 512 | 0x8000_0000)
         XCTAssertEqual(QWEngineDriver.selectIncumbentGemvRowsMode(n: 1024, isMetal4TensorCapable: false, gpuCores: 16).nArg, 1024 | 0x8000_0000)
         XCTAssertEqual(QWEngineDriver.selectIncumbentGemvRowsMode(n: 2048, isMetal4TensorCapable: false, gpuCores: 16).nArg, 2048 | 0x4000_0000)
     }

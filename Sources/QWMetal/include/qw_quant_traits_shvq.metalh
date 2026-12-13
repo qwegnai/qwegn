@@ -13,7 +13,17 @@ struct QWQuantSHVQ {
 
     METAL_FUNC static constexpr bool has_tg_lut() { return BITS <= 3; }
     METAL_FUNC static constexpr bool has_streamed_rows4() { return true; }
-    METAL_FUNC static constexpr bool has_streamed_down() { return false; }
+    METAL_FUNC static constexpr bool has_streamed_down() { return true; }
+    METAL_FUNC static constexpr bool prefer_streamed_srow() { return true; }
+    METAL_FUNC static constexpr bool has_row1_m8() { return false; }
+
+    METAL_FUNC static void row1_m8_f32(WeightPtr, device const float*, uint,
+                                       uint, uint, uint,
+                                       thread float4& accLo, thread float4& accHi,
+                                       threadgroup const TgLut&) {
+        accLo = float4(0.0f);
+        accHi = float4(0.0f);
+    }
     METAL_FUNC static constexpr uint group_bytes() { return qwg_shvq_group_bytes(BITS, GROUP); }
     METAL_FUNC static constexpr uint slices_per_group() { return uint(GROUP) >> 5u; }
     METAL_FUNC static constexpr uint slice_payload_bytes() { return qwg_shvq_slice_bytes(BITS); }
@@ -62,50 +72,139 @@ struct QWQuantSHVQ {
         return qwg_shvq_slice_dot2_acc_tg<BITS>(gp, byteInGroup, a0.lo, a0.hi, a1.lo, a1.hi, tgLut, acc);
     }
 
+    METAL_FUNC static float slice_dot_1row_m1_stream(WeightPtr gp, uint byteInGroup,
+                                                     device const float* xg,
+                                                     threadgroup const TgLut& tgLut) {
+        return qwg_shvq_slice_dot_1row_m1_f32_stream<BITS, true>(gp, byteInGroup, xg, &tgLut);
+    }
+
+    METAL_FUNC static float slice_dot_1row_m1_stream_acc(WeightPtr gp, uint byteInGroup,
+                                                         device const float* xg,
+                                                         threadgroup const TgLut& tgLut, float acc) {
+        return qwg_shvq_slice_dot_1row_m1_f32_stream_acc<BITS, true>(gp, byteInGroup, xg, &tgLut, acc);
+    }
+
+    METAL_FUNC static float2 slice_dot_1row_m2_stream(WeightPtr gp, uint byteInGroup,
+                                                      device const float* xg0, device const float* xg1,
+                                                      threadgroup const TgLut& tgLut) {
+        return qwg_shvq_slice_dot_1row_m2_f32_stream<BITS, true>(gp, byteInGroup, xg0, xg1, &tgLut);
+    }
+
+    METAL_FUNC static float2 slice_dot_1row_m2_stream_acc(WeightPtr gp, uint byteInGroup,
+                                                          device const float* xg0, device const float* xg1,
+                                                          threadgroup const TgLut& tgLut, float2 acc) {
+        return qwg_shvq_slice_dot_1row_m2_f32_stream_acc<BITS, true>(gp, byteInGroup, xg0, xg1, &tgLut, acc);
+    }
+
+    METAL_FUNC static float2 slice_dot_rows2_m1_stream(WeightPtr gp0, size_t st1, uint byteInGroup,
+                                                       device const float* xg,
+                                                       threadgroup const TgLut& tgLut) {
+        return float2(
+            qwg_shvq_slice_dot_1row_m1_f32_stream<BITS, true>(gp0, byteInGroup, xg, &tgLut),
+            qwg_shvq_slice_dot_1row_m1_f32_stream<BITS, true>(gp0 + st1, byteInGroup, xg, &tgLut));
+    }
+
+    METAL_FUNC static float2 slice_dot_rows2_m1_stream_acc(WeightPtr gp0, size_t st1, uint byteInGroup,
+                                                           device const float* xg,
+                                                           threadgroup const TgLut& tgLut, float2 acc) {
+        return float2(
+            qwg_shvq_slice_dot_1row_m1_f32_stream_acc<BITS, true>(gp0, byteInGroup, xg, &tgLut, acc.x),
+            qwg_shvq_slice_dot_1row_m1_f32_stream_acc<BITS, true>(gp0 + st1, byteInGroup, xg, &tgLut, acc.y));
+    }
+
+    template <bool FMA_ACC = true>
+    METAL_FUNC static void slice_dot_rows4_m2_acc(
+        WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
+        device const float* xs0, device const float* xs1, threadgroup const TgLut& tgLut,
+        thread float4& acc0, thread float4& acc1) {
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r < rows) {
+                const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                float sc = 0.0f;
+                const float2 dm = qwg_shvq_slice_dot_1row_m2_f32_unscaled<BITS, true>(
+                    gp0 + st, byteInGroup, xs0, xs1, &tgLut, sc);
+                if constexpr (FMA_ACC) {
+                    if (r == 0u)      { acc0.x = fma(dm.x, sc, acc0.x); acc1.x = fma(dm.y, sc, acc1.x); }
+                    else if (r == 1u) { acc0.y = fma(dm.x, sc, acc0.y); acc1.y = fma(dm.y, sc, acc1.y); }
+                    else if (r == 2u) { acc0.z = fma(dm.x, sc, acc0.z); acc1.z = fma(dm.y, sc, acc1.z); }
+                    else              { acc0.w = fma(dm.x, sc, acc0.w); acc1.w = fma(dm.y, sc, acc1.w); }
+                } else {
+                    const float2 d = dm * sc;
+                    if (r == 0u)      { acc0.x += d.x; acc1.x += d.y; }
+                    else if (r == 1u) { acc0.y += d.x; acc1.y += d.y; }
+                    else if (r == 2u) { acc0.z += d.x; acc1.z += d.y; }
+                    else              { acc0.w += d.x; acc1.w += d.y; }
+                }
+            }
+        }
+    }
+
+    METAL_FUNC static float4 slice_dot_1row_m4_stream(
+        WeightPtr gp, uint byteInGroup, thread device const float* const (&xs)[4], uint mCount,
+        threadgroup const TgLut& tgLut, thread float& scOut) {
+        scOut = qwg_shvq_eff_scale<BITS>(gp);
+        device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
+        float4 dm = float4(0.0f);
+        if constexpr (BITS == 15) {
+            #pragma clang loop unroll(disable)
+            for (uint w = 0u; w < 4u; ++w) {
+                float4 fLo, fHi;
+                const bool neg = qwg_shvq15_oct_f4(qwg_shvq15_u12(p, w), fLo, fHi);
+                const float s = neg ? -1.0f : 1.0f;
+                device const float4* p0 = (device const float4*)(xs[0] + w * 8u);
+                dm.x += s * (dot(fLo, p0[0]) + dot(fHi, p0[1]));
+                if (mCount > 1u) {
+                    device const float4* p1 = (device const float4*)(xs[1] + w * 8u);
+                    dm.y += s * (dot(fLo, p1[0]) + dot(fHi, p1[1]));
+                }
+                if (mCount > 2u) {
+                    device const float4* p2 = (device const float4*)(xs[2] + w * 8u);
+                    dm.z += s * (dot(fLo, p2[0]) + dot(fHi, p2[1]));
+                }
+                if (mCount > 3u) {
+                    device const float4* p3 = (device const float4*)(xs[3] + w * 8u);
+                    dm.w += s * (dot(fLo, p3[0]) + dot(fHi, p3[1]));
+                }
+            }
+            return dm;
+        }
+        #pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            half4 hLo, hHi;
+            qwg_shvq_unpack_oct8_tg<BITS>(p, w, tgLut, hLo, hHi);
+            const float4 fLo = float4(hLo), fHi = float4(hHi);
+            device const float4* p0 = (device const float4*)(xs[0] + w * 8u);
+            dm.x += dot(fLo, p0[0]) + dot(fHi, p0[1]);
+            if (mCount > 1u) {
+                device const float4* p1 = (device const float4*)(xs[1] + w * 8u);
+                dm.y += dot(fLo, p1[0]) + dot(fHi, p1[1]);
+            }
+            if (mCount > 2u) {
+                device const float4* p2 = (device const float4*)(xs[2] + w * 8u);
+                dm.z += dot(fLo, p2[0]) + dot(fHi, p2[1]);
+            }
+            if (mCount > 3u) {
+                device const float4* p3 = (device const float4*)(xs[3] + w * 8u);
+                dm.w += dot(fLo, p3[0]) + dot(fHi, p3[1]);
+            }
+        }
+        return dm;
+    }
+
     template <uint MAX_R>
     METAL_FUNC static void slice_dot_rowsN_m4_acc(
         WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
         thread device const float* const (&xs)[4], uint mCount,
         threadgroup const TgLut& tgLut, thread float4 (&dmOut)[MAX_R], thread float (&scOut)[MAX_R]) {
-        const size_t steps[4] = { 0u, st1, st2, st3 };
-        uint u15[4][4];
         #pragma unroll
         for (uint r = 0u; r < MAX_R; ++r) {
-            dmOut[r] = float4(0.0f);
-            scOut[r] = (r < rows) ? qwg_shvq_eff_scale<BITS>(gp0 + steps[r]) : 0.0f;
-            if constexpr (BITS == 15) {
-                if (r < rows) qwg_shvq15_slice_u12x4((device const uchar*)(gp0 + steps[r] + 2u + byteInGroup), u15[r]);
-                else { u15[r][0] = 0u; u15[r][1] = 0u; u15[r][2] = 0u; u15[r][3] = 0u; }
-            }
-        }
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            device const float4* p0 = (device const float4*)(xs[0] + w * 8u);
-            device const float4* p1 = (device const float4*)(xs[1] + w * 8u);
-            device const float4* p2 = (device const float4*)(xs[2] + w * 8u);
-            device const float4* p3 = (device const float4*)(xs[3] + w * 8u);
-            const float4 xLo0 = p0[0], xHi0 = p0[1];
-            const float4 xLo1 = (mCount > 1u) ? p1[0] : float4(0.0f), xHi1 = (mCount > 1u) ? p1[1] : float4(0.0f);
-            const float4 xLo2 = (mCount > 2u) ? p2[0] : float4(0.0f), xHi2 = (mCount > 2u) ? p2[1] : float4(0.0f);
-            const float4 xLo3 = (mCount > 3u) ? p3[0] : float4(0.0f), xHi3 = (mCount > 3u) ? p3[1] : float4(0.0f);
-            #pragma unroll
-            for (uint r = 0u; r < MAX_R; ++r) {
-                if (r < rows) {
-                    float4 fLo, fHi;
-                    bool neg = false;
-                    if constexpr (BITS == 15) {
-                        neg = qwg_shvq15_oct_f4(u15[r][w], fLo, fHi);
-                    } else {
-                        half4 hLo, hHi;
-                        qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp0 + steps[r] + 2u + byteInGroup), w, tgLut, hLo, hHi);
-                        fLo = float4(hLo); fHi = float4(hHi);
-                    }
-                    const float s = neg ? -1.0f : 1.0f;
-                    dmOut[r].x += s * (dot(fLo, xLo0) + dot(fHi, xHi0));
-                    if (mCount > 1u) dmOut[r].y += s * (dot(fLo, xLo1) + dot(fHi, xHi1));
-                    if (mCount > 2u) dmOut[r].z += s * (dot(fLo, xLo2) + dot(fHi, xHi2));
-                    if (mCount > 3u) dmOut[r].w += s * (dot(fLo, xLo3) + dot(fHi, xHi3));
-                }
+            if (r < rows) {
+                const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                dmOut[r] = slice_dot_1row_m4_stream(gp0 + st, byteInGroup, xs, mCount, tgLut, scOut[r]);
+            } else {
+                dmOut[r] = float4(0.0f);
+                scOut[r] = 0.0f;
             }
         }
     }
@@ -114,42 +213,45 @@ struct QWQuantSHVQ {
         WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
         thread device const float* const (&xs)[4], uint mCount,
         threadgroup const TgLut& tgLut, thread float4 (&accM)[4]) {
-        float4 dm[4]; float sc[4];
-        slice_dot_rowsN_m4_acc<4u>(gp0, st1, st2, st3, rows, byteInGroup, xs, mCount, tgLut, dm, sc);
-        if (rows > 0u) {
-            accM[0].x = fma(dm[0].x, sc[0], accM[0].x);
-            if (mCount > 1u) accM[1].x = fma(dm[0].y, sc[0], accM[1].x);
-            if (mCount > 2u) accM[2].x = fma(dm[0].z, sc[0], accM[2].x);
-            if (mCount > 3u) accM[3].x = fma(dm[0].w, sc[0], accM[3].x);
-        }
-        if (rows > 1u) {
-            accM[0].y = fma(dm[1].x, sc[1], accM[0].y);
-            if (mCount > 1u) accM[1].y = fma(dm[1].y, sc[1], accM[1].y);
-            if (mCount > 2u) accM[2].y = fma(dm[1].z, sc[1], accM[2].y);
-            if (mCount > 3u) accM[3].y = fma(dm[1].w, sc[1], accM[3].y);
-        }
-        if (rows > 2u) {
-            accM[0].z = fma(dm[2].x, sc[2], accM[0].z);
-            if (mCount > 1u) accM[1].z = fma(dm[2].y, sc[2], accM[1].z);
-            if (mCount > 2u) accM[2].z = fma(dm[2].z, sc[2], accM[2].z);
-            if (mCount > 3u) accM[3].z = fma(dm[2].w, sc[2], accM[3].z);
-        }
-        if (rows > 3u) {
-            accM[0].w = fma(dm[3].x, sc[3], accM[0].w);
-            if (mCount > 1u) accM[1].w = fma(dm[3].y, sc[3], accM[1].w);
-            if (mCount > 2u) accM[2].w = fma(dm[3].z, sc[3], accM[2].w);
-            if (mCount > 3u) accM[3].w = fma(dm[3].w, sc[3], accM[3].w);
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 4u; ++r) {
+            if (r < rows) {
+                const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                float sc = 0.0f;
+                const float4 dm = slice_dot_1row_m4_stream(gp0 + st, byteInGroup, xs, mCount, tgLut, sc);
+                if (r == 0u) {
+                    accM[0].x = fma(dm.x, sc, accM[0].x);
+                    if (mCount > 1u) accM[1].x = fma(dm.y, sc, accM[1].x);
+                    if (mCount > 2u) accM[2].x = fma(dm.z, sc, accM[2].x);
+                    if (mCount > 3u) accM[3].x = fma(dm.w, sc, accM[3].x);
+                } else if (r == 1u) {
+                    accM[0].y = fma(dm.x, sc, accM[0].y);
+                    if (mCount > 1u) accM[1].y = fma(dm.y, sc, accM[1].y);
+                    if (mCount > 2u) accM[2].y = fma(dm.z, sc, accM[2].y);
+                    if (mCount > 3u) accM[3].y = fma(dm.w, sc, accM[3].y);
+                } else if (r == 2u) {
+                    accM[0].z = fma(dm.x, sc, accM[0].z);
+                    if (mCount > 1u) accM[1].z = fma(dm.y, sc, accM[1].z);
+                    if (mCount > 2u) accM[2].z = fma(dm.z, sc, accM[2].z);
+                    if (mCount > 3u) accM[3].z = fma(dm.w, sc, accM[3].z);
+                } else {
+                    accM[0].w = fma(dm.x, sc, accM[0].w);
+                    if (mCount > 1u) accM[1].w = fma(dm.y, sc, accM[1].w);
+                    if (mCount > 2u) accM[2].w = fma(dm.z, sc, accM[2].w);
+                    if (mCount > 3u) accM[3].w = fma(dm.w, sc, accM[3].w);
+                }
+            }
         }
     }
 
     METAL_FUNC static void slice_dot_rows4_m1_acc(
         WeightPtr gp0, size_t st1, size_t st2, size_t st3, uint rows, uint byteInGroup,
         device const float* xs0, threadgroup const TgLut& tgLut, thread float4& acc0) {
-        const size_t steps[4] = { 0u, st1, st2, st3 };
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint r = 0u; r < 4u; ++r) {
             if (r < rows) {
-                WeightPtr gp = gp0 + steps[r];
+                const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                WeightPtr gp = gp0 + st;
                 const float sc = qwg_shvq_eff_scale<BITS>(gp);
                 device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
                 float dm = 0.0f;
@@ -170,7 +272,10 @@ struct QWQuantSHVQ {
                     const float d = dot(fLo, px[0]) + dot(fHi, px[1]);
                     dm += neg ? -d : d;
                 }
-                acc0[r] = fma(dm, sc, acc0[r]);
+                if (r == 0u) acc0.x = fma(dm, sc, acc0.x);
+                else if (r == 1u) acc0.y = fma(dm, sc, acc0.y);
+                else if (r == 2u) acc0.z = fma(dm, sc, acc0.z);
+                else acc0.w = fma(dm, sc, acc0.w);
             }
         }
     }
@@ -225,11 +330,12 @@ struct QWQuantSHVQ {
             const uint col = g << 5u;
             const size_t groupOff = size_t(g / slices_per_group()) * group_bytes();
             const uint byteInGroup = byte_in_group(g);
-            #pragma unroll
+            #pragma clang loop unroll(disable)
             for (uint r = 0u; r < 4u; ++r) {
+                WeightPtr rp = (r == 0u) ? rPtr[0] : ((r == 1u) ? rPtr[1] : ((r == 2u) ? rPtr[2] : rPtr[3]));
                 float dm[MAX_M]; float sc;
                 qwg_shvq_slice_dot_strided_row<BITS, float, MAX_M>(
-                    rPtr[r] + groupOff, byteInGroup, x + col, K, M, tgLut, dm, sc);
+                    rp + groupOff, byteInGroup, x + col, K, M, tgLut, dm, sc);
                 #pragma unroll
                 for (uint m = 0u; m < MAX_M; ++m) {
                     if (m < M) {

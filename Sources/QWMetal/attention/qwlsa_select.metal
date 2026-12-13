@@ -153,11 +153,10 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
             const float cDot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * indexDim, dLim, indexDim);
             if (cDot >= centroidThresh) {
                 const uint baseBlk = (b >> 6u) * 128u;
-                const uchar4 mem = bucketMembers[b];
-                const uchar mArr[4] = { mem.x, mem.y, mem.z, mem.w };
+                const uint memBits = as_type<uint>(bucketMembers[b]);
                 const uint nMem = min(4u, uint(bucketSizes[b]) >> 2u);
                 for (uint k = 0u; k < nMem; k++) {
-                    const uint m = baseBlk + uint(mArr[k]);
+                    const uint m = baseBlk + ((memBits >> (k << 3u)) & 0xFFu);
                     if (m >= 1u && m < middleEnd) {
                         const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * indexDim, dLim, indexDim);
                         const uint su = lsa_float_to_sortable_u32(kDot);
@@ -488,11 +487,10 @@ kernel void qwg_lsa_select_expand(device const half*   qIdx          [[buffer(0)
         const float cDot = lsa_sortable_to_float(cScore[uint64_t(unit) * p.bucketStride + b]);
         if (cDot >= centroidThresh) {
             const uint baseBlk = (b >> 6u) * 128u;
-            const uchar4 mem = bucketMembers[b];
-            const uchar mArr[4] = { mem.x, mem.y, mem.z, mem.w };
+            const uint memBits = as_type<uint>(bucketMembers[b]);
             const uint nMem = min(4u, uint(bucketSizes[b]) >> 2u);
             for (uint k = 0u; k < nMem; k++) {
-                const uint m = baseBlk + uint(mArr[k]);
+                const uint m = baseBlk + ((memBits >> (k << 3u)) & 0xFFu);
                 if (m >= 1u && m < g.middleEnd) {
                     const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * p.indexDim, dLim, p.indexDim);
                     lsa_add_candidate(unit, m, kDot, p, marks, candCount, candM, candU);

@@ -24,16 +24,31 @@ extension QWMoEOperator {
         let H = w.hidden, E = w.experts, K = w.topK, I = w.intermediate, ISh = w.sharedIntermediate
         let routerCols = w.splitFeatureRouting ? (2 * E) : E
         let needsRot = ISh > 0 && (w.sharedGateUp?.isRotated == true)
+        let canShGUNax = ISh == 0 || canUseNaxDenseProj(
+            hal: hal, weight: w.sharedGateUp, rows: T, maxTileWidth: s.maxTileWidth, minNaxRows: 9
+        )
         let xPlain: QWTensorValue, xRot: QWTensorValue
         let castSrc: QWFPBufferSlice, castSrcDtype: QWFPElemDtype
+        let shPrecast16: QWTensorValue?
         switch input {
         case .f16Normed(let x16):
-            try QWGemm.encodeMoEBridgeF16ToF32(enc, hal: hal, x: x16, xRot32: s.xRot32,
-                                               xPlain32: s.xPlain32, rows: T, hidden: H, skipRot32: !needsRot)
-            xPlain = s.xPlain32; xRot = s.xRot32
+            let skipBridge = T >= 9 && H % 32 == 0 && !needsRot && canShGUNax && hal.weightBasis == .standard
+            if skipBridge {
+                xPlain = x16; xRot = s.xRot32
+                shPrecast16 = (ISh > 0) ? x16 : nil
+            } else {
+                let skipRot = !needsRot && (ISh == 0 || (T >= 9 && H % 32 == 0 && canShGUNax))
+                (xPlain, xRot) = try Self.resolveF16NormedBridgeInputs(
+                    enc, hal: hal, x16: x16, scratch: s, router: w.router,
+                    rows: T, hidden: H, routerCols: routerCols,
+                    isGroupedNax: supportsGroupedNaxPrefill && T >= 9,
+                    skipRot32: skipRot, exactFP32Router: w.exactFP32Router)
+                shPrecast16 = (T >= 9 && !needsRot && canShGUNax && xPlain.shape.dtype == .f16) ? xPlain : nil
+            }
             castSrc = QWFPBufferSlice(x16); castSrcDtype = .f16
-        case .f32PreRotated(let plain, let rotated, _):
+        case .f32PreRotated(let plain, let rotated, let precast16):
             xPlain = plain; xRot = rotated
+            shPrecast16 = (T >= 9 && canShGUNax && (needsRot || hal.weightBasis == .standard)) ? precast16 : nil
             castSrc = QWFPBufferSlice(plain); castSrcDtype = .f32
         }
         try QWGemm.encodeFnRouterGemm(
@@ -48,47 +63,84 @@ extension QWMoEOperator {
             useSigmoid: w.useSigmoidScore, nGroup: w.nGroup, topkGroup: w.topkGroup, groupTopM: w.groupTopM)
         if ISh > 0, let shGU = w.sharedGateUp, let shDn = w.sharedDown,
            let guSh = s.guSh32, let actSh = s.actSh32 {
-            try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shGU, x: xRot, y: guSh,
-                                          naxX16: s.naxX16 ?? guSh, naxY16: s.naxY16 ?? guSh,
-                                          maxTileWidth: 0, rows: T)
+            let hasNaxH = (s.naxX16?.shape.elementCount ?? 0) >= T * H
+                && (s.naxY16?.shape.elementCount ?? s.naxX16?.shape.elementCount ?? 0) >= T * H
+            let shGUX = shPrecast16 ?? s.naxX16 ?? guSh
+            let shGUY = shPrecast16 ?? s.naxY16 ?? shGUX
+            let shGUMaxTile = (shPrecast16 != nil || hasNaxH) ? s.maxTileWidth : 0
+            try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shGU, x: needsRot ? xRot : xPlain, y: guSh,
+                                          naxX16: shGUX, naxY16: shGUY,
+                                          maxTileWidth: shGUMaxTile, rows: T,
+                                          x16Precast: shPrecast16, minNaxRows: 9)
             barrier()
+            let canShDnNax = canUseNaxDenseProj(hal: hal, weight: shDn, rows: T,
+                                                maxTileWidth: s.maxTileWidth, minNaxRows: 9)
+            let shAct16: QWTensorValue? = (canShDnNax && actSh.bytes >= T * ISh * 2)
+                ? actSh.slice(byteOffset: 0, count: T * ISh, dtype: .f16)
+                : nil
             try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSh, act: actSh, rows: T,
-                                        intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
+                                        intermediate: ISh, act16: shAct16,
+                                        swigluClamp: w.sharedSwigluClamp)
             barrier()
+            let hasNaxISh = (s.naxX16?.shape.elementCount ?? 0) >= T * ISh
+                && (s.naxY16?.shape.elementCount ?? s.naxX16?.shape.elementCount ?? 0) >= T * ISh
+            let shDnX = shAct16 ?? s.naxX16 ?? actSh
+            let shDnY = shAct16 ?? s.naxY16 ?? shDnX
+            let shDnMaxTile = (shAct16 != nil || hasNaxISh) ? s.maxTileWidth : 0
             try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDn, x: actSh, y: s.shared,
-                                          naxX16: s.naxX16 ?? actSh, naxY16: s.naxY16 ?? s.shared,
-                                          maxTileWidth: 0, rows: T)
+                                          naxX16: shDnX, naxY16: shDnY,
+                                          maxTileWidth: shDnMaxTile, rows: T,
+                                          x16Precast: shAct16, minNaxRows: 9)
         }
         barrier()
 
+        let guBuf = s.gu16 ?? s.gu32, actBuf = s.dnHi ?? s.act32
+        let minRows = 9
+        let needsBF16Cast = QWGemm.needsBF16CastForMoEBank(
+            hal: hal, xDtype: castSrcDtype,
+            gateUp: fpGateUp, up: fpUp, down: fpDown,
+            hidden: H, topK: K, intermediate: I, rows: T,
+            hasActiveBuckets: s.activeExperts != nil && s.activeIndirect != nil,
+            guBufBytes: guBuf.bytes,
+            supportsGroupedNaxPrefill: supportsGroupedNaxPrefill,
+            hasTileBuffers: s.tileE != nil && s.tileR != nil && s.tileCount != nil,
+            minNaxRows: minRows)
         let xFP: QWFPBufferSlice
-        let bf16Target: QWTensorValue? = {
-            if let nax = s.naxX16, nax.bytes >= T * H * 2 { return nax }
-            let aliasesPlain = (castSrc.buffer === s.xPlain32.region.buffer)
-                && (castSrc.offset == s.xPlain32.region.base + s.xPlain32.offset)
-            if !aliasesPlain && s.xPlain32.bytes >= T * H * 2 { return s.xPlain32 }
-            let aliasesRot = (castSrc.buffer === s.xRot32.region.buffer)
-                && (castSrc.offset == s.xRot32.region.base + s.xRot32.offset)
-            if !aliasesRot && s.xRot32.bytes >= T * H * 2 { return s.xRot32 }
-            return nil
-        }()
-        if let bf16Dst = bf16Target {
-            xFP = QWFPBufferSlice(bf16Dst)
-            try QWGemmFP.encodeCastToBF16(
-                enc, hal: hal, src: castSrc, srcDtype: castSrcDtype,
-                dst: xFP, count: T * H, errFlag: QWFPBufferSlice(expOff))
-            barrier()
+        let xFPDtype: QWFPElemDtype
+        if needsBF16Cast {
+            let bf16Target: QWTensorValue? = {
+                if let nax = s.naxX16, nax.bytes >= T * H * 2 { return nax }
+                let aliasesPlain = (castSrc.buffer === s.xPlain32.region.buffer)
+                    && (castSrc.offset == s.xPlain32.region.base + s.xPlain32.offset)
+                if !aliasesPlain && s.xPlain32.bytes >= T * H * 2 { return s.xPlain32 }
+                let aliasesRot = (castSrc.buffer === s.xRot32.region.buffer)
+                    && (castSrc.offset == s.xRot32.region.base + s.xRot32.offset)
+                if !aliasesRot && s.xRot32.bytes >= T * H * 2 { return s.xRot32 }
+                return nil
+            }()
+            if let bf16Dst = bf16Target {
+                xFP = QWFPBufferSlice(bf16Dst)
+                xFPDtype = .bf16
+                try QWGemmFP.encodeCastToBF16(
+                    enc, hal: hal, src: castSrc, srcDtype: castSrcDtype,
+                    dst: xFP, count: T * H, errFlag: QWFPBufferSlice(expOff))
+                barrier()
+            } else {
+                throw QWGemmError.badShape("FP MoE requires a non-aliasing [T, H] bf16 staging scratch buffer")
+            }
         } else {
-            throw QWGemmError.badShape("FP MoE requires a non-aliasing [T, H] bf16 staging scratch buffer")
+            xFP = castSrc
+            xFPDtype = castSrcDtype
         }
 
-        let guBuf = s.gu16 ?? s.gu32, actBuf = s.dnHi ?? s.act32
-        let write16Only = skipOut32 && out16 != nil
+        let write16Only = skipOut32 && out16?.shape.dtype == .f16
         let targetOut = write16Only ? (out16 ?? out32) : out32
         let targetDtype: QWFPElemDtype = write16Only ? .f16 : .f32
-        let minRows = 9
+        let dualOut16: QWFPBufferSlice? = (!write16Only && out16?.shape.dtype == .f16)
+            ? out16.map { QWFPBufferSlice($0) }
+            : nil
         try QWGemm.encodeMoEBankRoutedCombine(
-            &enc, hal: hal, x: xFP, xDtype: .bf16, interDtype: .bf16,
+            &enc, hal: hal, x: xFP, xDtype: xFPDtype, interDtype: .bf16,
             gateUp: fpGateUp, up: fpUp, down: fpDown, idx: s.idx, wts: s.wts,
             shared: ISh > 0 ? QWFPBufferSlice(s.shared) : nil, sharedDtype: .f32,
             gate: ISh > 0 ? QWFPBufferSlice(s.gate) : nil,
@@ -102,8 +154,8 @@ extension QWMoEOperator {
             swigluClamp: w.routedSwigluClamp,
             supportsGroupedNaxPrefill: supportsGroupedNaxPrefill,
             concurrentBarriers: concurrentBarriers, rotateEncoder: rotateEncoder,
-            minNaxRows: minRows)
-        if !write16Only, let y16 = out16 {
+            minNaxRows: minRows, out16: dualOut16)
+        if !write16Only, dualOut16 == nil, let y16 = out16 {
             barrier()
             try QWGemm.encodeCast(enc, hal: hal, x32: out32, y16: y16, count: T * H)
         }

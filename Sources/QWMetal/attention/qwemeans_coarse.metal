@@ -58,14 +58,18 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     const uint initPool = (cId * 197u + 13u) & 1023u;
     const float invInit = tgInvNorm[initPool];
     float initNorm2 = 0.0f;
-    for (uint d = 0u; d < subDim; d++) {
-        const float v = (cId < K_BASE) ? (float(chunkKeys[initPool * indexDim + dBase + d]) * invInit) : 0.0f;
-        regSumEma[d] = v * 1e-5f;
+    #pragma unroll
+    for (uint d = 0u; d < 32u; d++) {
+        regSumEma[d] = 0.0f;
         regLastSum[d] = 0.0f;
-        const half h = half(v);
-        tgCent[cId * 128u + dBase + d] = h;
-        const float hf = float(h);
-        initNorm2 = fma(hf, hf, initNorm2);
+        if (d < subDim) {
+            const float v = (cId < K_BASE) ? (float(chunkKeys[initPool * indexDim + dBase + d]) * invInit) : 0.0f;
+            regSumEma[d] = v * 1e-5f;
+            const half h = half(v);
+            tgCent[cId * 128u + dBase + d] = h;
+            const float hf = float(h);
+            initNorm2 = fma(hf, hf, initNorm2);
+        }
     }
     initNorm2 += simd_shuffle_xor(initNorm2, 1u);
     initNorm2 += simd_shuffle_xor(initNorm2, 2u);
@@ -83,16 +87,13 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
 
         const uint poolIdx = ((bId + (step & 7u) * B) * 197u + (step >> 3u) * 37u) & 1023u;
         const float invB = tgInvNorm[poolIdx];
-        float xReg[64];
-        for (uint d = 0u; d < halfDim; d++) {
-            xReg[d] = float(chunkKeys[poolIdx * indexDim + hBase + d]) * invB;
-        }
+        device const half* xRow = chunkKeys + poolIdx * indexDim + hBase;
         float bestDist = 1e30f;
         uint bestJ = 0u;
         for (uint j = 0u; j < K_BASE; j++) {
             float dot = 0.0f;
             threadgroup const half* cj = tgCent + j * 128u + hBase;
-            for (uint d = 0u; d < halfDim; d++) dot = fma(xReg[d], float(cj[d]), dot);
+            for (uint d = 0u; d < halfDim; d++) dot = fma(float(xRow[d]) * invB, float(cj[d]), dot);
             dot += simd_shuffle_xor(dot, 1u);
             const float dist = tgNorm2[j] - 2.0f * dot;
             if (dist < bestDist) { bestDist = dist; bestJ = j; }
@@ -109,18 +110,6 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
 
         if (cId < K_BASE) {
             const float bCnt = float(atomic_load_explicit(&tgCnt[cId], memory_order_relaxed));
-            float bSum[32];
-            for (uint d = 0u; d < subDim; d++) bSum[d] = 0.0f;
-            if (bCnt > 0.0f) {
-                for (uint b = 0u; b < B; b++) {
-                    if (tgAssign[b] == cId) {
-                        const uint pIdx = ((b + (step & 7u) * B) * 197u + (step >> 3u) * 37u) & 1023u;
-                        const float invP = tgInvNorm[pIdx];
-                        device const half* xp = chunkKeys + pIdx * indexDim + dBase;
-                        for (uint d = 0u; d < subDim; d++) bSum[d] += float(xp[d]) * invP;
-                    }
-                }
-            }
             const float newCnt = gammaT * tgCountEma[cId] + alphaT * bCnt;
             const float targetB = float(B) / float(K_BASE);
             if (sub == 0u) {
@@ -130,13 +119,36 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
             }
             const float invCnt = 1.0f / max(newCnt, 1e-12f);
             float n2 = 0.0f;
-            for (uint d = 0u; d < subDim; d++) {
-                regSumEma[d] = gammaT * regSumEma[d] + alphaT * bSum[d];
-                if (step >= (STEPS >> 1u)) regLastSum[d] += bSum[d];
-                const half ch = half(regSumEma[d] * invCnt);
-                tgCent[cId * 128u + dBase + d] = ch;
-                const float cf = float(ch);
-                n2 = fma(cf, cf, n2);
+            #pragma unroll
+            for (uint blk = 0u; blk < 32u; blk += 8u) {
+                if (blk < subDim) {
+                    float bSum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    if (bCnt > 0.0f) {
+                        for (uint b = 0u; b < B; b++) {
+                            if (tgAssign[b] == cId) {
+                                const uint pIdx = ((b + (step & 7u) * B) * 197u + (step >> 3u) * 37u) & 1023u;
+                                const float invP = tgInvNorm[pIdx];
+                                device const half* xp = chunkKeys + pIdx * indexDim + dBase + blk;
+                                #pragma unroll
+                                for (uint k = 0u; k < 8u; k++) {
+                                    if (blk + k < subDim) bSum[k] += float(xp[k]) * invP;
+                                }
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (uint k = 0u; k < 8u; k++) {
+                        if (blk + k < subDim) {
+                            const uint d = blk + k;
+                            regSumEma[d] = gammaT * regSumEma[d] + alphaT * bSum[k];
+                            if (step >= (STEPS >> 1u)) regLastSum[d] += bSum[k];
+                            const half ch = half(regSumEma[d] * invCnt);
+                            tgCent[cId * 128u + dBase + d] = ch;
+                            const float cf = float(ch);
+                            n2 = fma(cf, cf, n2);
+                        }
+                    }
+                }
             }
             n2 += simd_shuffle_xor(n2, 1u);
             n2 += simd_shuffle_xor(n2, 2u);
@@ -150,12 +162,15 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
                 const float invR = tgInvNorm[rPool];
                 device const half* xr = chunkKeys + rPool * indexDim + dBase;
                 float n2 = 0.0f;
-                for (uint d = 0u; d < subDim; d++) {
-                    const float rv = float(xr[d]) * invR;
-                    regSumEma[d] = 0.5f * rv;
-                    const half ch = half(rv);
-                    tgCent[cId * 128u + dBase + d] = ch;
-                    n2 = fma(float(ch), float(ch), n2);
+                #pragma unroll
+                for (uint d = 0u; d < 32u; d++) {
+                    if (d < subDim) {
+                        const float rv = float(xr[d]) * invR;
+                        regSumEma[d] = 0.5f * rv;
+                        const half ch = half(rv);
+                        tgCent[cId * 128u + dBase + d] = ch;
+                        n2 = fma(float(ch), float(ch), n2);
+                    }
                 }
                 n2 += simd_shuffle_xor(n2, 1u);
                 n2 += simd_shuffle_xor(n2, 2u);
@@ -173,16 +188,21 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
         const bool useLast = (tgLastCount[cId] > 0.0f);
         const float denom = 1.0f / max(useLast ? tgLastCount[cId] : tgCountEma[cId], 1e-12f);
         float n2 = 0.0f;
-        float vals[32];
-        for (uint d = 0u; d < subDim; d++) {
-            vals[d] = (useLast ? regLastSum[d] : regSumEma[d]) * denom;
-            n2 = fma(vals[d], vals[d], n2);
+        #pragma unroll
+        for (uint d = 0u; d < 32u; d++) {
+            if (d < subDim) {
+                regSumEma[d] = (useLast ? regLastSum[d] : regSumEma[d]) * denom;
+                n2 = fma(regSumEma[d], regSumEma[d], n2);
+            }
         }
         n2 += simd_shuffle_xor(n2, 1u);
         n2 += simd_shuffle_xor(n2, 2u);
         const float invN = rsqrt(max(n2, 1e-12f));
-        for (uint d = 0u; d < subDim; d++) {
-            tgCent[cId * 128u + dBase + d] = half(vals[d] * invN);
+        #pragma unroll
+        for (uint d = 0u; d < 32u; d++) {
+            if (d < subDim) {
+                tgCent[cId * 128u + dBase + d] = half(regSumEma[d] * invN);
+            }
         }
         if (sub == 0u) tgBias[cId] = 0.0f;
     } else if (sub == 0u) {
@@ -314,24 +334,32 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     const ushort startM = tgOff[cId];
     const ushort countM = tgOff[cId + 1u] - startM;
     float meanSub[32];
-    for (uint d = 0u; d < subDim; d++) meanSub[d] = 0.0f;
+    #pragma unroll
+    for (uint d = 0u; d < 32u; d++) meanSub[d] = 0.0f;
     for (ushort k = 0u; k < countM; k++) {
         const uint pLocal = uint(tgMem[startM + k]);
         const float invP = tgInvNorm[pLocal];
         device const half* xp = chunkKeys + pLocal * indexDim + dBase;
-        for (uint d = 0u; d < subDim; d++) meanSub[d] += float(xp[d]) * invP;
+        #pragma unroll
+        for (uint d = 0u; d < 32u; d++) {
+            if (d < subDim) meanSub[d] += float(xp[d]) * invP;
+        }
     }
     float mNorm2 = 0.0f;
-    for (uint d = 0u; d < subDim; d++) {
-        if (countM == 0u) meanSub[d] = float(tgCent[cId * 128u + dBase + d]);
-        mNorm2 = fma(meanSub[d], meanSub[d], mNorm2);
+    #pragma unroll
+    for (uint d = 0u; d < 32u; d++) {
+        if (d < subDim) {
+            if (countM == 0u) meanSub[d] = float(tgCent[cId * 128u + dBase + d]);
+            mNorm2 = fma(meanSub[d], meanSub[d], mNorm2);
+        }
     }
     mNorm2 += simd_shuffle_xor(mNorm2, 1u);
     mNorm2 += simd_shuffle_xor(mNorm2, 2u);
     const float invM = rsqrt(max(mNorm2, 1e-12f));
     device half* dstC = centroids + uint64_t(macroIdx * K_ALL + cId) * indexDim + dBase;
-    for (uint d = 0u; d < subDim; d++) {
-        dstC[d] = half(meanSub[d] * invM);
+    #pragma unroll
+    for (uint d = 0u; d < 32u; d++) {
+        if (d < subDim) dstC[d] = half(meanSub[d] * invM);
     }
 }
 

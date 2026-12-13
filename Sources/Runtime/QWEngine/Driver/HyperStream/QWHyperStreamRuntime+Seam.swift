@@ -313,17 +313,60 @@ extension QWHyperStreamRuntime {
     }
 
     /// Flushes a deferred prefix cache save after the first token has been emitted to the caller.
-    public func flushPendingPrefixCache(_ session: inout FNGPUSessionData) {
+    public func flushPendingPrefixCache(_ session: inout FNGPUSessionData, deferKVCopy: Bool = false) {
         guard session.pendingPrefixSave else { evictPrefillScratchIfNeeded(); return }
         session.pendingPrefixSave = false
         if hasPrefixCacheTier && session.usePrefixCache {
             let cacheHistory = QWVisualSpan.saltedCacheHistory(
                 history: session.history, visualSpans: session.visualSpans, cacheSalt: session.cacheSalt
             )
-            savePrefixCache(history: cacheHistory, lastChunkRows: session.lastRows, useSpec: session.useSpec,
-                            lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft, cacheDir: prefixCacheDirectory)
+            if deferKVCopy {
+                session.deferredPrefixSave = captureDeferredPrefixSave(
+                    history: cacheHistory, lastChunkRows: session.lastRows, useSpec: session.useSpec,
+                    lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft, cacheDir: prefixCacheDirectory
+                )
+            } else {
+                savePrefixCache(history: cacheHistory, lastChunkRows: session.lastRows, useSpec: session.useSpec,
+                                lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft, cacheDir: prefixCacheDirectory)
+            }
         }
         evictPrefillScratchIfNeeded()
+    }
+
+    /// Persists a clean single-stream post-EOS snapshot (`skipLogits: true`) so follow-up turns reuse assistant tokens.
+    public func savePostDecodePrefixCache(_ session: inout FNGPUSessionData) {
+        guard mtp == nil,
+              hasPrefixCacheTier,
+              session.usePrefixCache,
+              !session.pendingPrefixSave,
+              session.pendingTokens.isEmpty,
+              session.visualSpans.isEmpty,
+              session.history.count >= 256 else { return }
+        if isSingleStreamDFlashSlot, let dflash, let slot = dflash.sessionSlots.first {
+            guard session.dflashCacheOffset == session.history.count else { return }
+            if let pending = FNGPUDFlash.consumePendingContextUpdate(&session, slot: slot) {
+                guard let pair = ctx.hal.beginUnretained(.concurrent) else { return }
+                let (cb, enc) = pair
+                do {
+                    try dflash.encodeContextUpdate(enc, slot: pending.slot,
+                                                   startPosition: pending.startPosition,
+                                                   totalCount: pending.totalCount)
+                    ctx.hal.end(cb, enc)
+                    cb.waitUntilCompleted()
+                    guard cb.error == nil && cb.status != .error else { return }
+                } catch {
+                    ctx.hal.end(cb, enc)
+                    cb.waitUntilCompleted()
+                    return
+                }
+            }
+        }
+        let cacheHistory = QWVisualSpan.saltedCacheHistory(
+            history: session.history, visualSpans: session.visualSpans, cacheSalt: session.cacheSalt
+        )
+        savePrefixCache(history: cacheHistory, lastChunkRows: 1, useSpec: session.useSpec,
+                        lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft,
+                        cacheDir: prefixCacheDirectory, skipLogits: true)
     }
 
     private func restoreOrWipeSessionIfNeeded(
@@ -411,7 +454,7 @@ extension QWHyperStreamRuntime {
                                 lastArgmax: session.lastArgmax, mtpDraft: session.mtpDraft,
                                 cacheDir: prefixCacheDirectory, isSharedBase: false, isIntermediate: true,
                                 hasFullDescendantCapacity: session.plannedHasFullDescendant,
-                                skipLogits: isPeriodic)
+                                skipLogits: isPeriodic, forceRecurrentOnly: isPeriodic)
             }
             if session.prefillPos >= limit { break }
         }
@@ -523,15 +566,27 @@ extension QWHyperStreamRuntime {
         session.history.append(Int64(token))
         if residentKVHistory.count == prevCount { residentKVHistory.append(Int64(token)) }
         highWaterPos = max(highWaterPos, session.history.count)
-        let skipGreedyLogits = session.sampler.config.isGreedy && session.constraint == nil
-            && session.sampler.config.repetitionPenalty == 1.0 && !session.collectLogprobs
-            && ProcessInfo.processInfo.environment["QWG_DEBUG_TOPK"] == nil
-            && ProcessInfo.processInfo.environment["QW_TRACE_ACTIVATIONS"] == nil
+        let samplerCfg = session.sampler.config
+        let env = ProcessInfo.processInfo.environment
+        let debugLogits = env["QWG_DEBUG_TOPK"] != nil || env["QW_TRACE_ACTIVATIONS"] != nil
+        let skipGreedyLogits = samplerCfg.isGreedy && session.constraint == nil
+            && samplerCfg.repetitionPenalty == 1.0 && !session.collectLogprobs && !debugLogits
+        let canGPUStochastic = !samplerCfg.isGreedy && !samplerCfg.hasExplicitSeed
+            && session.constraint == nil && samplerCfg.uniformVersion == .upper24 && !debugLogits
+            && (samplerCfg.repetitionPenalty == 1.0 || session.seenTokenList.count <= QWTokenSelector.maxRepetitionTokens)
+        let gpuDraftReq: FNGPUStochasticDraftRequest? = canGPUStochastic
+            ? FNGPUStochasticDraftRequest(
+                params: QWStochasticSelectionParams(
+                    config: samplerCfg, vocab: vocab, seed: samplerCfg.seed,
+                    philoxOffsetBase: session.sampler.drawsConsumed),
+                repetitionHistoryByRow: samplerCfg.repetitionPenalty == 1.0 ? [] : [session.seenTokenList])
+            : nil
         let stepT0 = Date()
         let r = try decodeStack.forwardToken(history: session.history, embedTable: embedTable,
                                               head: head, readStream: false,
                                               dflash: activeDFlash, dflashSlot: dflashSlot,
                                               preContextUpdate: preContextUpdate,
+                                              stochasticDraft: gpuDraftReq,
                                               skipGreedyLogits: skipGreedyLogits)
         if activeDFlash != nil {
             session.dflashCacheOffset = session.history.count
@@ -539,9 +594,17 @@ extension QWHyperStreamRuntime {
         session.stepMs = Date().timeIntervalSince(stepT0) * 1000.0
         session.lastStepGPUMillis = decodeStack.lastGPUMillis
         session.headToken = r.token
-        let next = try sampleFromHead(argmaxToken: r.token, seenTokens: session.seenTokens,
+        let next: Int
+        if gpuDraftReq != nil,
+           let hdr = try? head.selector.proposalBuffers.readSparseProposal(row: 0, vocabulary: vocab).header,
+           hdr.isFinite, !hdr.overflow {
+            session.sampler.advanceDraws(by: 1)
+            next = hdr.token
+        } else {
+            next = try sampleFromHead(argmaxToken: r.token, seenTokens: session.seenTokens,
                                       seenTokenList: session.seenTokenList,
                                       sampler: session.sampler, constraint: session.constraint)
+        }
         if session.sampler.config.repetitionPenalty != 1.0 { session.recordSeenToken(next, vocab: vocab) }
         if session.collectLogprobs { recordTokenLogprob(&session, token: next, row: 0) }
         if next != r.token {

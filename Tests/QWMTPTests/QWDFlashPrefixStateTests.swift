@@ -7,7 +7,9 @@ import XCTest
 @testable import QWMTP
 import QWAlloc
 import QWCore
+import QWGEMM
 import QWHAL
+import QWHead
 
 final class QWDFlashPrefixStateTests: XCTestCase {
     private static func bf16Bits(_ value: Float) -> UInt16 {
@@ -356,5 +358,124 @@ final class QWDFlashPrefixStateTests: XCTestCase {
                 }
             }
         }
+    }
+
+    private func runSyntheticPropose(
+        drafter: QWDFlashDrafter,
+        hal: QWHal,
+        slot: QWDFlashSessionSlot,
+        headWeight: QWTensorValue,
+        embedRows: QWTensorValue,
+        dispatchType: QWHal.ComputeDispatchMode,
+        stochastic: QWDFlashStochasticSelection?
+    ) throws -> (drafts: [Int], unary: [Float], sparseTokens: [Int]) {
+        let draftCount = 5
+        let vocab = drafter.config.vocabSize
+        let hidden = drafter.config.hiddenSize
+        guard let (cb, enc) = hal.beginUnretained(dispatchType) else {
+            throw XCTSkip("command buffer unavailable")
+        }
+        let encodeHead: (any MTLComputeCommandEncoder, QWTensorValue, QWTensorValue, QWTensorValue?, QWTensorValue, Int, Int) throws -> Void = {
+            enc, _, xNorm16, _, yLogits32, rows, vocabRows in
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: headWeight, n: vocabRows, k: hidden),
+                x: QWFPBufferSlice(xNorm16), y: QWFPBufferSlice(yLogits32),
+                m: rows, inDtype: .f16, outDtype: .f32
+            )
+        }
+        let encodeEmbed: (any MTLComputeCommandEncoder, QWTensorValue, Int, Int, Int) throws -> Void = {
+            enc, propX32, anchorToken, maskToken, rows in
+            drafter.encodeStagePropBF16(
+                enc, table: embedRows, propX: propX32,
+                anchorToken: anchorToken, maskToken: maskToken, rows: rows
+            )
+        }
+        if let stochastic {
+            try drafter.encodeProposeStochastic(
+                enc, slot: slot, cacheOffset: 6, pendingToken: 7, draftCount: draftCount,
+                selection: stochastic, draftVocab: vocab, targetVocab: vocab,
+                encodeHeadLogits: encodeHead, encodeAnchorMaskEmbed: encodeEmbed
+            )
+        } else {
+            try drafter.encodePropose(
+                enc, slot: slot, cacheOffset: 6, pendingToken: 7, draftCount: draftCount,
+                draftVocab: vocab, targetVocab: vocab,
+                encodeHeadLogits: encodeHead, encodeAnchorMaskEmbed: encodeEmbed
+            )
+        }
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, MTLCommandBufferStatus.completed)
+        let drafts = drafter.readGreedyDraftTokens(count: draftCount, scoreVocab: vocab)
+        let unaryBuf = drafter.unaryOut.region.buffer
+        let uPtr = unaryBuf.contents()
+            .advanced(by: drafter.unaryOut.region.base + drafter.unaryOut.offset)
+            .assumingMemoryBound(to: Float.self)
+        let unary: [Float] = withExtendedLifetime(unaryBuf) { (0..<(draftCount * 16)).map { uPtr[$0] } }
+        var sparseTokens: [Int] = []
+        if stochastic != nil, let bufs = drafter.stochasticProposalBuffers {
+            for r in 0..<draftCount {
+                sparseTokens.append(try bufs.readSparseProposal(row: r, vocabulary: vocab).token)
+            }
+        }
+        return (drafts, unary, sparseTokens)
+    }
+
+    func testConcurrentEncoderMatchesSerialForGreedyAndStochasticPropose() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal GPU")
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg_df_conc_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let target = try Self.makeTargetDescriptor()
+        let hal = try QWHal(geometry: QWModelGeometry(descriptor: target), weightBasis: .standard)
+        let drafter = try Self.makeSyntheticDrafter(
+            at: tmp.appendingPathComponent("d"), target: target, hal: hal, slidingWindow: 17, targetLayerIds: [0, 2]
+        )
+        let slot = drafter.sessionSlots[0]
+        populateSlot(slot, config: drafter.config, seed: 19)
+
+        let H = drafter.config.hiddenSize, V = drafter.config.vocabSize
+        let headVals = (0..<(V * H)).map { Self.bf16Bits(sin(Float($0 % 211) * 0.17) * 0.08) }
+        let embedVals = (0..<(V * H)).map { Self.bf16Bits(cos(Float($0 % 193) * 0.13) * 0.08) }
+        let headBuf = try XCTUnwrap(hal.device.makeBuffer(length: headVals.count * 2, options: .storageModeShared))
+        let embedBuf = try XCTUnwrap(hal.device.makeBuffer(length: embedVals.count * 2, options: .storageModeShared))
+        let headDst = headBuf.contents(), embedDst = embedBuf.contents()
+        withExtendedLifetime((headBuf, embedBuf)) {
+            headVals.withUnsafeBytes { (r: UnsafeRawBufferPointer) in
+                if let p = r.baseAddress { headDst.copyMemory(from: p, byteCount: r.count) }
+            }
+            embedVals.withUnsafeBytes { (r: UnsafeRawBufferPointer) in
+                if let p = r.baseAddress { embedDst.copyMemory(from: p, byteCount: r.count) }
+            }
+        }
+        let headTV = QWTensorValue(region: QWMRegion(buffer: headBuf, base: 0, length: headBuf.length),
+                                   offset: 0, shape: QWTensorShape([V, H], .bf16))
+        let embedTV = QWTensorValue(region: QWMRegion(buffer: embedBuf, base: 0, length: embedBuf.length),
+                                    offset: 0, shape: QWTensorShape([V, H], .bf16))
+
+        let greedySerial = try runSyntheticPropose(
+            drafter: drafter, hal: hal, slot: slot, headWeight: headTV, embedRows: embedTV,
+            dispatchType: .serial, stochastic: nil)
+        let greedyConc = try runSyntheticPropose(
+            drafter: drafter, hal: hal, slot: slot, headWeight: headTV, embedRows: embedTV,
+            dispatchType: .concurrent, stochastic: nil)
+        XCTAssertEqual(greedyConc.drafts, greedySerial.drafts)
+        XCTAssertEqual(greedyConc.unary.map(\.bitPattern), greedySerial.unary.map(\.bitPattern))
+
+        let sel = QWDFlashStochasticSelection(
+            temperature: 0.9, topK: 8, topP: 0.92, seed: 0xDEAD_BEEF_1234_5678, philoxOffsetBase: 42)
+        let stochSerial = try runSyntheticPropose(
+            drafter: drafter, hal: hal, slot: slot, headWeight: headTV, embedRows: embedTV,
+            dispatchType: .serial, stochastic: sel)
+        let stochConc = try runSyntheticPropose(
+            drafter: drafter, hal: hal, slot: slot, headWeight: headTV, embedRows: embedTV,
+            dispatchType: .concurrent, stochastic: sel)
+        XCTAssertEqual(stochConc.drafts, stochSerial.drafts)
+        XCTAssertEqual(stochConc.sparseTokens, stochSerial.sparseTokens)
+        XCTAssertEqual(stochConc.unary.map(\.bitPattern), stochSerial.unary.map(\.bitPattern))
     }
 }

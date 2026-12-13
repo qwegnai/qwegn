@@ -559,11 +559,10 @@ kernel void qwg_lsa_qsa_select(device const float*  idxQ          [[buffer(0)]],
             }
             if ((cScore * invSqrtD) >= centroidThresh || b == 0u || (b >> 6u) + 1u == numClusters) {
                 const uint baseBlk = (b >> 6u) * 128u;
-                const uchar4 mem = bucketMembers[b];
-                const uchar mArr[4] = { mem.x, mem.y, mem.z, mem.w };
+                const uint memBits = as_type<uint>(bucketMembers[b]);
                 const uint nMem = min(4u, uint(bucketSizes[b]) >> 2u);
                 for (uint k = 0u; k < nMem; k++) {
-                    const uint m = baseBlk + uint(mArr[k]);
+                    const uint m = baseBlk + ((memBits >> (k << 3u)) & 0xFFu);
                     if (m < n) {
                         device const half4* pb = (device const half4*)(pooled + uint64_t(m) * DI);
                         float score = 0.0f;

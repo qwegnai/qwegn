@@ -206,7 +206,6 @@ kernel void qwg_mla_sparse_attn(
     if (t >= p.T) return;
 
     threadgroup float score[4100];
-    threadgroup uint blkIdx[1024];
     threadgroup float sgScratch[8];
 
     const uint pq = p.pos0 + t;
@@ -215,14 +214,8 @@ kernel void qwg_mla_sparse_attn(
     const uint tailStart = nPools << 2u;
     const uint slots = (cnt << 2u) + (pq + 1u - tailStart);
     const float scale = rsqrt(float(p.headDim));
-
-    if (nPools <= p.topKPools) {
-        for (uint i = d; i < cnt; i += 256u) blkIdx[i] = i << 2u;
-    } else {
-        device const int* rowList = blockList + (size_t)t * p.listStride;
-        for (uint i = d; i < cnt; i += 256u) blkIdx[i] = uint(rowList[i]) << 2u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool densePools = (nPools <= p.topKPools);
+    device const int* rowList = blockList + (size_t)t * p.listStride;
 
     const uint halfRank = p.kvLoraRank >> 1u; // 256
     device const half* qRow = qAbs + ((size_t)t * p.qHeads + h) * p.kvLoraRank;
@@ -236,7 +229,7 @@ kernel void qwg_mla_sparse_attn(
 
     if (p.kvMode == 0u) {
         for (uint b = sg; b < cnt; b += 8u) {
-            const uint baseJ = blkIdx[b];
+            const uint baseJ = densePools ? (b << 2u) : (uint(rowList[b]) << 2u);
             const uint pageSlot = baseJ >> 8u;
             const uint pageOff = baseJ & 255u;
             const uint pageK = uint(kTable[pageSlot]);
@@ -291,7 +284,7 @@ kernel void qwg_mla_sparse_attn(
         device const uchar* kBytes = (device const uchar*)kPool;
         device const uchar* vBytes = (device const uchar*)vPool;
         for (uint b = sg; b < cnt; b += 8u) {
-            const uint baseJ = blkIdx[b];
+            const uint baseJ = densePools ? (b << 2u) : (uint(rowList[b]) << 2u);
             const uint pageSlot = baseJ >> 8u;
             const uint pageOff = baseJ & 255u;
             const uint pageK = uint(kTable[pageSlot]);
@@ -354,7 +347,7 @@ kernel void qwg_mla_sparse_attn(
     } else {
         for (uint slot = sg; slot < slots; slot += 8u) {
             const uint j = (slot < (cnt << 2u))
-                ? (blkIdx[slot >> 2u] + (slot & 3u))
+                ? ((densePools ? (slot & ~3u) : (uint(rowList[slot >> 2u]) << 2u)) + (slot & 3u))
                 : (tailStart + (slot - (cnt << 2u)));
             const uint pageSlot = j >> 8u;
             const uint pageOff = j & 255u;
@@ -415,7 +408,7 @@ kernel void qwg_mla_sparse_attn(
     float accV = 0.0f;
     if (p.kvMode == 0u) {
         for (uint b = 0u; b < cnt; ++b) {
-            const uint baseJ = blkIdx[b];
+            const uint baseJ = densePools ? (b << 2u) : (uint(rowList[b]) << 2u);
             const uint pageSlot = baseJ >> 8u;
             const uint pageOff = baseJ & 255u;
             const uint pageK = uint(kTable[pageSlot]);
@@ -448,7 +441,7 @@ kernel void qwg_mla_sparse_attn(
         device const uchar* kBytes = (device const uchar*)kPool;
         device const uchar* vBytes = (device const uchar*)vPool;
         for (uint b = 0u; b < cnt; ++b) {
-            const uint baseJ = blkIdx[b];
+            const uint baseJ = densePools ? (b << 2u) : (uint(rowList[b]) << 2u);
             const uint pageSlot = baseJ >> 8u;
             const uint pageOff = baseJ & 255u;
             const uint pageK = uint(kTable[pageSlot]);
@@ -486,7 +479,7 @@ kernel void qwg_mla_sparse_attn(
     } else {
         for (uint slot = 0u; slot < slots; ++slot) {
             const uint j = (slot < (cnt << 2u))
-                ? (blkIdx[slot >> 2u] + (slot & 3u))
+                ? ((densePools ? (slot & ~3u) : (uint(rowList[slot >> 2u]) << 2u)) + (slot & 3u))
                 : (tailStart + (slot - (cnt << 2u)));
             const uint pageSlot = j >> 8u;
             const uint pageOff = j & 255u;

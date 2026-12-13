@@ -170,6 +170,10 @@ struct QWMTPBatchedMLP {
             || (mbsaIdxCols > 0 && weight.n == mbsaIdxCols && weight.k == geometry.hidden)
             || (weight.n == geometry.gdnQKVChannels && weight.k == geometry.hidden)
             || (weight.n == kdaFgbCols && weight.k == geometry.hidden)
+            || ((weight.n == geometry.gdnQKVChannels + kdaFgbCols
+                 || (geometry.gdnVectorDecay
+                     && weight.n == geometry.gdnQKVChannels + 2 * geometry.gdnZChannels + geometry.gdnVHeads))
+                && weight.k == geometry.hidden)
             || (weight.n == mlaLatentCols && weight.k == geometry.hidden)
             || (weight.n == mlaQBCols && weight.k == mlaQBInCols)
             || validDecMlaLat

@@ -321,9 +321,13 @@ kernel void qwg_mla_flashindexer_select_heads(
     const uint tBase = tg * BM;
     if (tBase >= p.T || p.fullIdxHeads > BN) return;
 
-    threadgroup half  shX[BM * KSTR];
-    threadgroup half  shW[BN * KSTR];
-    threadgroup float shS[BM * SSTR];
+    alignas(16) threadgroup union {
+        struct {
+            half shX[BM * KSTR];
+            half shW[BN * KSTR];
+        } xw;
+        float shS[BM * SSTR];
+    } tgMem;
 
     simdgroup_float8x8 acc[2][2];
     for (uint a = 0u; a < 2u; ++a) {
@@ -342,7 +346,7 @@ kernel void qwg_mla_flashindexer_select_heads(
                 for (uint c = 0u; c < 4u && (k0 + xC4 + c < p.hidden); ++c) xv[c] = xp[c];
             }
         }
-        *(threadgroup half4*)(shX + xRow * KSTR + xC4) = xv;
+        *(threadgroup half4*)(tgMem.xw.shX + xRow * KSTR + xC4) = xv;
 
         for (uint u = 0u; u < 2u; ++u) {
             const uint wIdx = tid + u * 256u;
@@ -356,16 +360,16 @@ kernel void qwg_mla_flashindexer_select_heads(
                     for (uint c = 0u; c < 4u && (k0 + c4 + c < p.hidden); ++c) wv[c] = wp[c];
                 }
             }
-            *(threadgroup half4*)(shW + h * KSTR + c4) = wv;
+            *(threadgroup half4*)(tgMem.xw.shW + h * KSTR + c4) = wv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < BK; kk += 8u) {
             simdgroup_half8x8 af[2], bf[2];
-            for (uint a = 0u; a < 2u; ++a) simdgroup_load(af[a], shX + (sgRow * 16u + a * 8u) * KSTR + kk, KSTR);
+            for (uint a = 0u; a < 2u; ++a) simdgroup_load(af[a], tgMem.xw.shX + (sgRow * 16u + a * 8u) * KSTR + kk, KSTR);
             for (uint b = 0u; b < 2u; ++b) {
-                simdgroup_load(bf[b], shW + (sgCol * 16u + b * 8u) * KSTR + kk, KSTR, ulong2(0, 0), true);
+                simdgroup_load(bf[b], tgMem.xw.shW + (sgCol * 16u + b * 8u) * KSTR + kk, KSTR, ulong2(0, 0), true);
             }
             for (uint a = 0u; a < 2u; ++a) {
                 for (uint b = 0u; b < 2u; ++b) simdgroup_multiply_accumulate(acc[a][b], af[a], bf[b], acc[a][b]);
@@ -376,7 +380,7 @@ kernel void qwg_mla_flashindexer_select_heads(
 
     for (uint a = 0u; a < 2u; ++a) {
         for (uint b = 0u; b < 2u; ++b) {
-            simdgroup_store(acc[a][b], shS + (sgRow * 16u + a * 8u) * SSTR + (sgCol * 16u + b * 8u), SSTR);
+            simdgroup_store(acc[a][b], tgMem.shS + (sgRow * 16u + a * 8u) * SSTR + (sgCol * 16u + b * 8u), SSTR);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -388,8 +392,8 @@ kernel void qwg_mla_flashindexer_select_heads(
     for (uint tLocal = sg; tLocal < BM; tLocal += 8u) {
         const uint t = tBase + tLocal;
         if (t >= p.T) break;
-        const float g0 = (h0 < p.fullIdxHeads) ? shS[tLocal * SSTR + h0] : 0.0f;
-        const float g1 = (h1 < p.fullIdxHeads) ? shS[tLocal * SSTR + h1] : 0.0f;
+        const float g0 = (h0 < p.fullIdxHeads) ? tgMem.shS[tLocal * SSTR + h0] : 0.0f;
+        const float g1 = (h1 < p.fullIdxHeads) ? tgMem.shS[tLocal * SSTR + h1] : 0.0f;
         float s0 = (h0 < p.fullIdxHeads) ? (g0 + bias0) : -INFINITY;
         float s1 = (h1 < p.fullIdxHeads) ? (g1 + bias1) : -INFINITY;
         device const half* qSrcBase = mlaQFull + (size_t)t * p.qFullStride + p.qChannels;
@@ -406,7 +410,7 @@ kernel void qwg_mla_flashindexer_select_heads(
                 }
             }
             if (lane == 0u) {
-                const float winnerGate = shS[tLocal * SSTR + candH];
+                const float winnerGate = tgMem.shS[tLocal * SSTR + candH];
                 wSelOut[(size_t)t * p.selHeads + k] = idxWeights[(size_t)t * p.fullIdxHeads + candH] * winnerGate;
             }
             device const half* qHeadSrc = qSrcBase + (size_t)candH * p.idxDim;

@@ -4,6 +4,7 @@ import Metal
 import QWAlloc
 import QWCore
 import QWHAL
+import QWHead
 import QWMTP
 
 extension QWEngineDriver {
@@ -211,6 +212,33 @@ extension QWEngineDriver {
         session.dsparkRoundStartNs = startNs
 
         if let owner {
+            let isUnconstrained = activeConstraint?.constraint.isUnconstrainedNow ?? true
+            if !owner.config.isGreedy, isUnconstrained, effectiveRelaxedMargin == 0,
+               !mtpStageProfiling, !mtpVerificationProfiling {
+                let gpuRes: (drafts: [Int], usedGPU: Bool)
+                do {
+                    gpuRes = try dsparkDrafter.proposeStochasticGPU(
+                        driver: self, session: session, slot: dsSlot,
+                        pos0: session.dsparkCacheOffset, anchorToken: pending,
+                        requestedDrafts: activeCount, owner: owner,
+                        copyEmbedRow: { tok, dst in try self.copyEmbedRow(tok, to: dst) },
+                        completed: draftCompleted
+                    )
+                } catch {
+                    admission.commandBufferErrors += 1
+                    throw error
+                }
+                if gpuRes.usedGPU {
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
+                    dsparkDrafter.confidenceScheduler.recordDraft(seconds: elapsed)
+                    mtpDraftProposals += gpuRes.drafts.count
+                    return MTPRoundProposal(
+                        drafts: gpuRes.drafts, proposals: [], draftProposals: [],
+                        gpuProposalBuffers: dsparkDrafter.tokenSelector.proposalBuffers,
+                        draftedPairs: gpuRes.drafts.count
+                    )
+                }
+            }
             let res: (drafts: [Int], proposals: [QWMTPGumbelProposal])
             do {
                 res = try dsparkDrafter.proposeStochastic(
@@ -289,7 +317,8 @@ extension QWEngineDriver {
         hasColdEvents: Bool,
         hasDSpark: Bool
     ) -> Bool {
-        hasOwner || adaptiveDepth || !hasDeviceEmbedding || hasColdEvents || hasDSpark
+        _ = hasDSpark
+        return hasOwner || adaptiveDepth || !hasDeviceEmbedding || hasColdEvents
     }
 
     func verifyAsyncSlotDraftPlan(
@@ -298,22 +327,64 @@ extension QWEngineDriver {
         pending: Int,
         table: QWMTPEmbeddingTable,
         priorCommitCB: (any MTLCommandBuffer)?,
-        isUnconstrained: Bool
-    ) throws -> (window: QWVerifyWindow, drafts: [Int], draftedPairs: Int) {
+        isUnconstrained: Bool,
+        owner: QWStochasticSession? = nil,
+        verifyWindow: QWVerifyWindow? = nil,
+        dflashDrafter: QWDFlashDrafter? = nil
+    ) throws -> (
+        window: QWVerifyWindow, drafts: [Int],
+        draftProposals: [QWSpeculativeRoundResolver.DraftProposal],
+        gpuVerifyResolution: QWGPUVerifyResolution?, draftedPairs: Int
+    ) {
         switch draftPlan {
         case .pld(let chosen):
             let fusedGreedy = canUseFusedVerifyArgmax(
-                owner: nil, isUnconstrained: isUnconstrained, roundUsedPLD: true)
+                owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: true)
             let window = try verifyTokensCore(
                 session, explicitTokens: [pending] + chosen, rowCount: 1 + chosen.count,
                 pendingToken: nil, useDeviceEmbed: table, priorCommitCB: priorCommitCB,
                 inFlightDraftCBs: [], greedyArgmaxOnly: fusedGreedy).window
             lastRoundUsedPLD = true
             mtpDraftProposals += chosen.count
-            return (window, chosen, chosen.count)
+            let pldProps: [QWSpeculativeRoundResolver.DraftProposal] = owner != nil
+                ? chosen.map { .greedyToken($0) } : []
+            return (window, chosen, pldProps, nil, chosen.count)
         case .asyncNeural(let draftCBs, let neuralCount):
+            var baseRecent = (owner?.config.repetitionPenalty ?? 1.0) != 1.0
+                ? session.recentGeneratedHistory() : []
+            if (owner?.config.repetitionPenalty ?? 1.0) != 1.0,
+               let extra = pendingHistoryContext(session: session, pending: pending).extraPending {
+                baseRecent.append(extra)
+            }
+            let gpuVerifyEligible = owner != nil && !(owner?.config.isGreedy ?? true)
+                && isUnconstrained
+                && effectiveRelaxedMargin == 0
+                && verifyWindow != nil && dflashDrafter?.stochasticProposalBuffers != nil
+            if gpuVerifyEligible, let owner, let verifyWindow, let propBufs = dflashDrafter?.stochasticProposalBuffers {
+                let lcWin = try owner.stream.beginLCRound(drafts: neuralCount, maxDrafts: max(15, neuralCount))
+                let effTopK = owner.config.topK > 0 ? min(owner.config.topK, geometry.vocab) : geometry.vocab
+                let devRep: QWDeviceRepetitionSource? = owner.config.repetitionPenalty != 1.0
+                    ? QWDeviceRepetitionSource(
+                        baseHistory: baseRecent,
+                        draftTokens: QWTensorValue(
+                            region: QWMRegion(buffer: table.tokens, base: 0, length: table.tokens.length),
+                            offset: 0, shape: QWTensorShape([table.tokens.length / 4], .i32)
+                        ),
+                        draftOffset: 1
+                    )
+                    : nil
+                verifyWindow.stochasticVerifyBox.pending = QWVerifyWindow.PendingStochasticVerify(
+                    params: QWStochasticSelectionParams(
+                        temperature: owner.config.temperature, topK: effTopK, topP: owner.config.topP,
+                        repetitionPenalty: owner.config.repetitionPenalty,
+                        seed: owner.stream.seed, philoxOffsetBase: lcWin.start),
+                    draftProposals: propBufs, draftProposalSlotBase: 0,
+                    repetitionHistoryByRow: [], draftCount: neuralCount,
+                    deviceRepetition: devRep)
+            }
+            defer { verifyWindow?.stochasticVerifyBox.pending = nil }
             let fusedGreedy = canUseFusedVerifyArgmax(
-                owner: nil, isUnconstrained: isUnconstrained, roundUsedPLD: false)
+                owner: owner, isUnconstrained: isUnconstrained, roundUsedPLD: false)
             let (verifiedWindow, resolvedTokens) = try verifyTokensCore(
                 session, explicitTokens: nil, rowCount: 1 + neuralCount,
                 pendingToken: pending, useDeviceEmbed: table,
@@ -322,7 +393,17 @@ extension QWEngineDriver {
             let drafts = Array(resolvedTokens.dropFirst())
             lastRoundUsedPLD = false
             mtpDraftProposals += drafts.count
-            return (verifiedWindow, drafts, neuralCount)
+            var gpuRes: QWGPUVerifyResolution? = nil
+            var sparseProps: [QWSpeculativeRoundResolver.DraftProposal] = []
+            if gpuVerifyEligible, let sel = verifiedWindow.targetSelector {
+                gpuRes = try sel.readGPUVerifyResolution(draftCount: drafts.count)
+            }
+            if owner != nil && !(owner?.config.isGreedy ?? true), gpuRes?.resolved != true, let dflashDrafter {
+                sparseProps = try dflashDrafter.readStochasticProposals(
+                    count: drafts.count, vocabulary: geometry.vocab
+                ).proposals
+            }
+            return (verifiedWindow, drafts, sparseProps, gpuRes, neuralCount)
         }
     }
 }

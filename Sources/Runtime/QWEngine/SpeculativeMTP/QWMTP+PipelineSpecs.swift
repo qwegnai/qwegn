@@ -94,6 +94,11 @@ extension QWDSparkDrafter {
                 "qwg_hca_grouped_wo_a_nax_t16_shvq4",
                 "qwg_hca_grouped_wo_a_nax_t16_sub2",
             ])
+        } else if halCaps.supportsSimdgroupMMA {
+            names.append(contentsOf: [
+                "qwg_dspark_block_hca_attn_sg",
+                "qwg_dspark_block_hca_combine",
+            ])
         }
         return names.map { QWHalPipelineSpec(name: $0) }
     }

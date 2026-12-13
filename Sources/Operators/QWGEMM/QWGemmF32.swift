@@ -288,7 +288,7 @@ extension QWGemm {
         }
         let name = try f32V4ArgmaxKernelName(for: weight)
         let logitSkipBit = writeLogits ? 0 : 0x10000
-        if rows >= 5 && rows <= 8 && !weight.isSHVQ && hal.caps.registerBudgetTier != .gpr96Pro {
+        if rows >= 5 && rows <= 8 && !weight.isSHVQ {
             let packedEpi = Int(epi) | (rows << 8) | logitSkipBit
             enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: false, aqRowBucket: 8))
             enc.bindTensors(weight.blocks, x, y, startIndex: 0)
@@ -308,7 +308,7 @@ extension QWGemm {
                 let ySlice = writeLogits ? y.slice(byteOffset: r0 * weight.n * 4, count: r * weight.n, dtype: .f32) : y
                 let hiSlice = keysHi.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysHi.shape.dtype)
                 let loSlice = keysLo.slice(byteOffset: r0 * slots * 4, count: r * slots, dtype: keysLo.shape.dtype)
-                if r == 2 && epi == 0 && !weight.isSHVQ {
+                if r == 2 && epi == 0 {
                     try encodeHQ4F32V4Argmax2(enc, hal: hal, weight: weight, x: xSlice, y: ySlice,
                                               keysHi: hiSlice, keysLo: loSlice, slots: slots, writeLogits: writeLogits)
                 } else {
@@ -396,7 +396,9 @@ extension QWGemm {
                                     m: rows, inDtype: inDt, outDtype: outDt)
             return
         }
-        let smallRows = rows == 32 || (rows > 32 && rows < 64 && weight.k / 2 >= weight.n)
+        let bmNTiles = (weight.n + 31) / 32
+        let smallRows = rows <= 32
+            || (rows < 64 && (bmNTiles < max(1, hal.caps.gpuCores) || weight.k / 2 >= weight.n))
         let smallEligible = smallRows && epi <= 3 && hal.caps.supportsSimdgroupMMA
         let bm32Name: String? = switch weight.containerKind {
         case .incumbentHQ4G32 where smallEligible:
@@ -503,14 +505,18 @@ extension QWGemm {
             let bm = useNAX
                 ? selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps)
                 : selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
-            let modeBits = bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0)
+            let useNarrowBN32 = useNAX && !weight.isSHVQ && bm == 16
+                && weight.n % 32 == 0 && nTiles < max(1, hal.caps.gpuCores)
+            let modeBits = useNarrowBN32 ? 0x6000_0000 : (bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0))
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * weight.k * 2, count: r * weight.k).bind(enc, index: 1)
                 y32.slice(byteOffset: r0 * weight.n * outBytes, count: r * weight.n).bind(enc, index: 3)
             }
             enc.setUInt32s(r | flag | modeBits, startIndex: 4)
-            enc.dispatchThreadgroups(MTLSize(width: nTiles, height: (r + bm - 1) / bm, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            let gridW = useNarrowBN32 ? ((weight.n + 31) / 32) : nTiles
+            let tptg = useNarrowBN32 ? 64 : 128
+            enc.dispatchThreadgroups(MTLSize(width: gridW, height: (r + bm - 1) / bm, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
             r0 += r
         }
     }
@@ -520,24 +526,26 @@ extension QWGemm {
     /// Selects BM tile height (16, 32, or 64) for M1-M4 simdgroup dense prefill GEMMs.
     /// Uses BM=64 when the resulting grid keeps >= 2 TGs/core busy (scales cleanly from 10c M3 to 80c M3 Ultra).
     public static func selectDenseSGBm(rows: Int, nTiles: Int, caps: QWDeviceCaps) -> Int {
+        let cores = max(1, caps.gpuCores)
         if rows <= 16 { return 16 }
-        if rows <= 32 { return 32 }
+        if rows <= 32 { return nTiles < cores ? 16 : 32 }
         if sgBM64Override == "0" { return 32 }
-        if nTiles * ((rows + 63) / 64) >= max(1, caps.gpuCores) * 2 {
+        if nTiles * ((rows + 63) / 64) >= cores * 2 {
             return 64
         }
         return 32
     }
 
     /// Selects BM tile height (16, 32, or 64) for Metal 4 NAX dense prefill GEMMs across M5..M5 Ultra.
-    /// Drops BM=64 to BM=32 when the 64-row grid would leave GPU cores idle (`grid < gpuCores`).
+    /// Drops BM=64 to BM=32 (or BM=32 to BM=16 for rows <= 32) when the grid would leave GPU cores idle (`grid < gpuCores`).
     public static func selectDenseNAXBm(
         rows: Int, nTiles: Int, gpuCores: Int, supportsSmallTile: Bool = true
     ) -> Int {
         guard supportsSmallTile else { return 64 }
+        let cores = max(1, gpuCores)
         if rows <= 16 { return 16 }
-        if rows <= 32 { return 32 }
-        if nTiles * ((rows + 63) / 64) < max(1, gpuCores) { return 32 }
+        if rows <= 32 { return nTiles < cores ? 16 : 32 }
+        if nTiles * ((rows + 63) / 64) < cores { return 32 }
         return 64
     }
 
@@ -582,9 +590,12 @@ extension QWGemm {
                                     m: rows, inDtype: inDt, outDtype: outDt)
             return
         }
+        let count = rows * weight.k
+        let hasNaxScratch = x16Precast != nil
+            || (naxX16.shape.dtype == .f16 && naxX16.shape.elementCount >= count
+                && naxY16.shape.dtype == .f16 && naxY16.shape.elementCount >= count)
         if hal.caps.supportsSimdgroupMMA && rows >= minNaxRows && epi == 0 && scale == 1 &&
-           weight.k % 64 == 0 && weight.k <= maxTileWidth {
-            let count = rows * weight.k
+           weight.k % 64 == 0 && weight.k <= maxTileWidth && hasNaxScratch {
             if let precast = x16Precast {
                 let xHi = precast.slice(byteOffset: 0, count: count, dtype: .f16)
                 try encodeNaxF32(enc, hal: hal, weight: weight, x16: xHi, y16: xHi, y32: y, rows: rows)

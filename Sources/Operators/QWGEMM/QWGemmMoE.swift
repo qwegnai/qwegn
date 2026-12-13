@@ -548,6 +548,54 @@ extension QWGemm {
         }
     }
 
+    private static func gateUpAcceptsF32OnSG(_ bank: QWMoEExpertBank) -> Bool {
+        if case .mxfp4 = bank { return true }
+        if case .bf16 = bank { return true }
+        return false
+    }
+
+    /// Returns whether an FP MoE bank needs a standalone `[T, H]` `encodeCastToBF16` pre-pass before `encodeMoEBankRoutedCombine`.
+    public static func needsBF16CastForMoEBank(
+        hal: QWHal, xDtype: QWFPElemDtype,
+        gateUp: QWMoEExpertBank, up: QWMoEExpertBank?, down: QWMoEExpertBank,
+        hidden H: Int, topK K: Int, intermediate I: Int, rows T: Int,
+        hasActiveBuckets: Bool, guBufBytes: Int,
+        supportsGroupedNaxPrefill: Bool, hasTileBuffers: Bool,
+        minNaxRows: Int = 9
+    ) -> Bool {
+        if xDtype == .bf16 { return false }
+        let isFPBank: Bool = {
+            switch (gateUp, down) {
+            case (.weightView, _), (_, .weightView): return false
+            default: return true
+            }
+        }()
+        let preferCompact = isFPBank && ((T == 1) || (T < minNaxRows && hasActiveBuckets))
+        if preferCompact { return false }
+        let canGrouped = supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA && hasTileBuffers
+        if !canGrouped { return false }
+        let downIsRotated: Bool = {
+            if case .weightView(let d) = down { return d.isRotated }
+            return false
+        }()
+        let useFusedFPGateUpSwiGLU: Bool = {
+            guard up == nil, I % 32 == 0, !downIsRotated else { return false }
+            if case .weightView = gateUp { return false }
+            return true
+        }()
+        if useFusedFPGateUpSwiGLU && guBufBytes >= T * K * H * 2 { return false }
+        let isBlockFP: Bool = {
+            switch (gateUp, down) {
+            case (.mxfp4, _), (.bf16, _), (_, .mxfp4), (_, .bf16): return true
+            default: return false
+            }
+        }()
+        if !hal.caps.isMetal4TensorCapable {
+            return xDtype != .f16 && !gateUpAcceptsF32OnSG(gateUp)
+        }
+        return isBlockFP || xDtype != .f16
+    }
+
     /// Runs grouped-NAX prefill (`T > 8`) or active-bucket compact decode (`T <= 8`) across FP MoE banks, then combines routes + shared output.
     public static func encodeMoEBankRoutedCombine(
         _ enc: inout any MTLComputeCommandEncoder, hal: QWHal,
@@ -566,7 +614,8 @@ extension QWGemm {
         swigluClamp: QWSwiGLUClampSpec? = nil,
         supportsGroupedNaxPrefill: Bool, concurrentBarriers: Bool,
         rotateEncoder: ((inout any MTLComputeCommandEncoder) throws -> Void)?,
-        minNaxRows: Int = 9
+        minNaxRows: Int = 9,
+        out16: QWFPBufferSlice? = nil
     ) throws {
         @inline(__always) func barrier() {
             if concurrentBarriers { enc.memoryBarrier(scope: .buffers) }
@@ -583,25 +632,29 @@ extension QWGemm {
             default: return true
             }
         }()
+        let downIsRotated: Bool = {
+            if case .weightView(let d) = down { return d.isRotated }
+            return false
+        }()
+        let useFusedFPGateUpSwiGLU: Bool = {
+            guard up == nil, I % 32 == 0, !downIsRotated else { return false }
+            if case .weightView = gateUp { return false }
+            return true
+        }()
+        let canPreGather = useFusedFPGateUpSwiGLU && guBuf.bytes >= T * K * H * 2
         let hasActiveBuckets = (activeExperts != nil && activeIndirect != nil)
         let preferCompact = isFPBank && ((T == 1) || (T < minNaxRows && hasActiveBuckets))
+        let canAcceptXInNax = (xDtype == .f16 || xDtype == .bf16)
+            || canPreGather
+            || (!hal.caps.isMetal4TensorCapable && gateUpAcceptsF32OnSG(gateUp) && xDtype == .f32)
         let useNax = !preferCompact && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
-            && (xDtype == .f16 || xDtype == .bf16)
+            && canAcceptXInNax
             && tileE != nil && tileR != nil && tileCount != nil
         if useNax, let te = tileE, let tr = tileR, let tc = tileCount {
             guard let rotateEncoder else {
                 throw QWGemmError.badShape("FP grouped NAX prefill requires rotateEncoder for indirect slices")
             }
-            let downIsRotated: Bool = {
-                if case .weightView(let d) = down { return d.isRotated }
-                return false
-            }()
             let isNVFP4GU: Bool = { if case .nvfp4 = gateUp { return true }; return false }()
-            let useFusedFPGateUpSwiGLU: Bool = {
-                guard up == nil, I % 32 == 0, !downIsRotated else { return false }
-                if case .weightView = gateUp { return false }
-                return true
-            }()
             let guProjRows = useFusedFPGateUpSwiGLU ? (2 * I) : ((up != nil) ? I : (2 * I))
             let tilePlan = MoETilePlan(experts: E, pairs: T * K, gateUpRows: guProjRows, downRows: H)
             try encodeMoEGroupPairsF32(
@@ -610,8 +663,9 @@ extension QWGemm {
                 experts: E, totalPairs: T * K, routes: K,
                 invPerm: invPerm, tileE: te, tileR: tr, tileCount: tc, tilePlan: tilePlan)
             let guSlice = QWFPBufferSlice(guBuf), actSlice = QWFPBufferSlice(actBuf)
-            let canPreGather = useFusedFPGateUpSwiGLU && guBuf.bytes >= T * K * H * 2
-            let gatherDtype: QWFPElemDtype = isNVFP4GU ? .f16 : (isBlockFP ? .bf16 : xDtype)
+            let gatherDtype: QWFPElemDtype = isNVFP4GU
+                ? .f16
+                : (isBlockFP ? .bf16 : (xDtype == .f32 ? .bf16 : xDtype))
             let naxInterDtype: QWFPElemDtype = isBlockFP ? .bf16 : ((canPreGather && isNVFP4GU) ? .f16 : interDtype)
             if canPreGather {
                 barrier()
@@ -672,7 +726,7 @@ extension QWGemm {
                 enc, hal: hal, dnAcc: QWFPBufferSlice(dnAccBuf), invPerm: QWFPBufferSlice(invPerm),
                 weights: QWFPBufferSlice(wts), shared: shared, gate: gate, out: out,
                 hidden: H, topK: K, tokens: T,
-                inDtype: naxInterDtype, outDtype: outDtype, sharedDtype: sharedDtype)
+                inDtype: naxInterDtype, outDtype: outDtype, sharedDtype: sharedDtype, out16: out16)
             return
         } else if T == 1 {
             let idxSlice = QWFPBufferSlice(idx)
@@ -698,7 +752,7 @@ extension QWGemm {
                 enc, hal: hal, dnAcc: QWFPBufferSlice(dnAccBuf), invPerm: nil,
                 weights: QWFPBufferSlice(wts), shared: shared, gate: gate, out: out,
                 hidden: H, topK: K, tokens: T,
-                inDtype: interDtype, outDtype: outDtype, sharedDtype: sharedDtype, ids: idxSlice)
+                inDtype: interDtype, outDtype: outDtype, sharedDtype: sharedDtype, ids: idxSlice, out16: out16)
             return
         } else {
             guard let actExp = activeExperts, let actInd = activeIndirect,
@@ -740,6 +794,6 @@ extension QWGemm {
             enc, hal: hal, dnAcc: QWFPBufferSlice(dnAccBuf), invPerm: QWFPBufferSlice(invPerm),
             weights: QWFPBufferSlice(wts), shared: shared, gate: gate, out: out,
             hidden: H, topK: K, tokens: T,
-            inDtype: interDtype, outDtype: outDtype, sharedDtype: sharedDtype)
+            inDtype: interDtype, outDtype: outDtype, sharedDtype: sharedDtype, out16: out16)
     }
 }

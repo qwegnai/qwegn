@@ -332,8 +332,8 @@ kernel void qwg_qsa_topk_radix(device const uint* scores      [[buffer(0)]],
     }
 }
 
-// Stage 1C — qwg_qsa_scores_mat: 2D grid (ceil(maxBlocks / 64), ceil(T / 16)), tpg = 256.
-// Tiles idxQ[16, 128] x pooled[64, 128]^T with simdgroup_half8x8 -> float8x8 across 4 heads.
+// Stage 1C — qwg_qsa_scores_mat: 2D grid (ceil(maxBlocks / 32), ceil(T / 16)), tpg = 256.
+// Tiles idxQ[16, DI] x pooled[32, DI]^T (DI in {64, 128}) at 13,056 B TG SRAM (4 TGs/core).
 kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
                                device const half*  pooled      [[buffer(1)]],
                                device uint*        scores      [[buffer(2)]],
@@ -344,11 +344,12 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
                                uint2 tg  [[threadgroup_position_in_grid]],
                                uint  tid [[thread_index_in_threadgroup]],
                                uint  sgi [[simdgroup_index_in_threadgroup]]) {
-    const uint BM = 16u, DI = QW_INDEX_HEAD_DIM, NI = QW_INDEX_HEADS;
-    const uint BN = (DI > 128u) ? 32u : 64u;
+    constexpr uint BM = 16u, BN = 32u;
+    const uint DI = QW_INDEX_HEAD_DIM, NI = QW_INDEX_HEADS;
+    if (DI < 64u || DI > 128u || (DI & 63u) != 0u) return;
     const uint LDK = DI + 8u, D4 = DI / 4u;
     const uint Q_PASS = (BM * D4) / 256u;
-    const uint C_PASS = (BM * BN) / 256u;
+    constexpr uint C_PASS = (BM * BN) / 256u;
     const uint tBase = tg.y * BM;
     if (tBase >= T) return;
     const uint tMax = min(tBase + BM - 1u, T - 1u);
@@ -357,8 +358,8 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
     const uint bBase = tg.x * BN;
     if (bBase >= nMax) return;
 
-    threadgroup half  shK[8704];
-    threadgroup float shQScore[2112];
+    alignas(16) threadgroup half  shK[4352];
+    alignas(16) threadgroup float shQScore[1088];
     threadgroup half* shQ = (threadgroup half*)shQScore;
     threadgroup float* shScore = shQScore;
 
@@ -372,10 +373,12 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
         *((threadgroup half4*)(shK + blk * LDK) + d4) = kv;
     }
 
-    float myScore[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float myScore[C_PASS] = {0.0f, 0.0f};
+    const uint rOff = (sgi >> 2u) * 8u;
+    const uint nOff = (sgi & 3u) * 8u;
     for (uint h = 0u; h < NI; h++) {
         // Dual-half Q split keeps ~22-bit mantissa precision while driving 4x-rate half8x8 MMA.
-        float4 qf[4];
+        float4 qf[2];
         for (uint u = 0u; u < Q_PASS; u++) {
             const uint idx = tid + u * 256u;
             const uint qr  = idx / D4;
@@ -388,60 +391,27 @@ kernel void qwg_qsa_scores_mat(device const float* idxQ        [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (BN == 64u) {
-            const uint nOff = sgi * 8u;
-            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (uint k0 = 0u; k0 < DI; k0 += 8u) {
-                simdgroup_half8x8 a0, a1, b;
-                simdgroup_load(a0, shQ + 0u * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(a1, shQ + 8u * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint u = 0u; u < Q_PASS; u++) {
-                const uint idx = tid + u * 256u;
-                *((threadgroup half4*)(shQ + (idx / D4) * LDK) + (idx % D4)) = half4(qf[u] - float4(half4(qf[u])));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint k0 = 0u; k0 < DI; k0 += 8u) {
-                simdgroup_half8x8 a0, a1, b;
-                simdgroup_load(a0, shQ + 0u * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(a1, shQ + 8u * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-                simdgroup_multiply_accumulate(acc1, a1, b, acc1);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_store(acc0, shScore + 0u * BN + nOff, BN, ulong2(0, 0), false);
-            simdgroup_store(acc1, shScore + 8u * BN + nOff, BN, ulong2(0, 0), false);
-        } else {
-            const uint rOff = (sgi >> 2u) * 8u;
-            const uint nOff = (sgi & 3u) * 8u;
-            simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (uint k0 = 0u; k0 < DI; k0 += 8u) {
-                simdgroup_half8x8 a0, b;
-                simdgroup_load(a0, shQ + rOff * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint u = 0u; u < Q_PASS; u++) {
-                const uint idx = tid + u * 256u;
-                *((threadgroup half4*)(shQ + (idx / D4) * LDK) + (idx % D4)) = half4(qf[u] - float4(half4(qf[u])));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint k0 = 0u; k0 < DI; k0 += 8u) {
-                simdgroup_half8x8 a0, b;
-                simdgroup_load(a0, shQ + rOff * LDK + k0, LDK, ulong2(0, 0), false);
-                simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc0, a0, b, acc0);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_store(acc0, shScore + rOff * BN + nOff, BN, ulong2(0, 0), false);
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k0 = 0u; k0 < DI; k0 += 8u) {
+            simdgroup_half8x8 a0, b;
+            simdgroup_load(a0, shQ + rOff * LDK + k0, LDK, ulong2(0, 0), false);
+            simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, a0, b, acc0);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint u = 0u; u < Q_PASS; u++) {
+            const uint idx = tid + u * 256u;
+            *((threadgroup half4*)(shQ + (idx / D4) * LDK) + (idx % D4)) = half4(qf[u] - float4(half4(qf[u])));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k0 = 0u; k0 < DI; k0 += 8u) {
+            simdgroup_half8x8 a0, b;
+            simdgroup_load(a0, shQ + rOff * LDK + k0, LDK, ulong2(0, 0), false);
+            simdgroup_load(b, shK + nOff * LDK + k0, LDK, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, a0, b, acc0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc0, shScore + rOff * BN + nOff, BN, ulong2(0, 0), false);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint u = 0u; u < C_PASS; u++) {

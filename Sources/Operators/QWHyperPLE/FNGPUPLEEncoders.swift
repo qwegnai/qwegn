@@ -64,6 +64,22 @@ extension QWGemm {
         enc.dispatchThreads(MTLSize(width: width, height: historyRows, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
     }
+
+    /// Roll all `rows` (1..<8) contiguous 8-slot PLE rollback ring entries in one parallel dispatch.
+    public static func encodeFnPLEHistoryRing(_ enc: any MTLComputeCommandEncoder, hal: QWHal, oldHist: QWTensorValue,
+                                              gvNorm: QWTensorValue, ringBase: QWTensorValue, width: Int,
+                                              historyRows: Int, rows: Int, parity: Int) throws {
+        precondition(rows >= 1 && rows < 8, "8-slot PLE history ring requires rows in 1..<8")
+        enc.setComputePipelineState(try hal.pipeline("qwg_ple_hist"))
+        enc.bindTensors(oldHist, gvNorm, ringBase, startIndex: 0)
+        let tPacked = UInt32(0x8000_0000) | (UInt32(parity & 7) << 24) | UInt32(rows & 0x00FF_FFFF)
+        var wU = UInt32(width), hlU = UInt32(historyRows), tU = tPacked
+        enc.setBytes(&wU, length: 4, index: 3)
+        enc.setBytes(&hlU, length: 4, index: 4)
+        enc.setBytes(&tU, length: 4, index: 5)
+        enc.dispatchThreads(MTLSize(width: width, height: historyRows, depth: rows),
+                            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+    }
 }
 
 public enum FNPLEBackingMode: String, Sendable {
@@ -241,7 +257,8 @@ extension QWGemm {
     public static func encodeFnPLEVQ2Gather(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                                             table: FNGPUPLETable, rowIds: QWTensorValue,
                                             targetFloatOffsets: QWTensorValue, outRegion: QWMRegion,
-                                            rowsPerTarget: Int, numTargets: Int) throws {
+                                            rowsPerTarget: Int, numTargets: Int,
+                                            applyH32: Bool = false) throws {
         guard rowsPerTarget > 0, numTargets > 0 else { return }
         precondition(table.headDim % 32 == 0, "VQ PLE gather requires headDim % 32 == 0")
         let isVQ4 = table.dtype == .vq4g32
@@ -252,7 +269,8 @@ extension QWGemm {
         targetFloatOffsets.bind(enc, index: 2)
         enc.setBuffer(outRegion.buffer, offset: outRegion.base, index: 3)
         enc.setUInt32s(table.headDim, rowsPerTarget, numTargets,
-                       table.dataOffset, table.rowsPerSector, table.rowBytes, startIndex: 4)
+                       table.dataOffset, table.rowsPerSector, table.rowBytes,
+                       applyH32 ? 1 : 0, startIndex: 4)
         let groupsPerRow = table.headDim / 32
         let totalTeams = numTargets * rowsPerTarget * groupsPerRow
         let teamsPerTG = isVQ4 ? 32 : 16

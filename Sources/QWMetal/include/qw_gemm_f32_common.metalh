@@ -178,7 +178,8 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
             }
             if (lane == 0u) {
                 #pragma unroll
-                for (uint m = 0u; m < loopM; ++m) {
+                for (uint m = 0u; m < MAX_M; ++m) {
+                    if (m >= loopM) break;
                     const float o[4] = { acc[m].x, acc[m].y, acc[m].z, acc[m].w };
                     for (uint r = 0u; r < 4u; ++r) {
                         const uint col = pass * 16u + sg * 4u + r;
@@ -217,7 +218,8 @@ METAL_FUNC void qwg_gemv_f32_v4_multi_body(typename Traits::WeightPtr w,
         }
         if (hl != 0u) return;
         #pragma unroll
-        for (uint m = 0u; m < loopM; ++m) {
+        for (uint m = 0u; m < MAX_M; ++m) {
+            if (m >= loopM) break;
             const size_t outRow = (MAX_M == 1u) ? size_t(tg.y) : size_t(multi ? m : tg.y);
             qwg_gemv_f32_store4(y + outRow * p.N, row0, p.N, ep, p.scale, acc[m]);
         }
@@ -328,6 +330,54 @@ METAL_FUNC void qwg_gemv_f32_v4_am_multi_impl(typename Traits::WeightPtr w, devi
 }
 
 template <typename Traits>
+METAL_FUNC void qwg_gemv_f32_v4_am_single_pass_m8(typename Traits::WeightPtr w, device const float* x,
+                                                  device float* y, device uint* keysHi, device uint* keysLo,
+                                                  QWGemmF32V4Params p, uint ep, uint M, bool writeY,
+                                                  uint row0, uint slots,
+                                                  uint3 tg, uint tid, uint sg, uint lane,
+                                                  threadgroup uint* bHi, threadgroup uint* bLo,
+                                                  threadgroup typename Traits::TgLut& tgLut) {
+    if (lane == 0u) {
+        for (uint m = 0u; m < M; ++m) {
+            bHi[m * 4u + sg] = 0u;
+            bLo[m * 4u + sg] = 0u;
+        }
+    }
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint row = row0 + r;
+        if (row >= p.N) break;
+        float4 accLo, accHi;
+        Traits::row1_m8_f32(w, x, M, row, p.K, lane, accLo, accHi, tgLut);
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint m = 0u; m < 8u; ++m) {
+                if (m >= M) break;
+                const float vm = (m < 4u)
+                    ? ((m == 0u) ? accLo.x : (m == 1u) ? accLo.y : (m == 2u) ? accLo.z : accLo.w)
+                    : ((m == 4u) ? accHi.x : (m == 5u) ? accHi.y : (m == 6u) ? accHi.z : accHi.w);
+                const float v = qwg_apply_v4_epi_f32(vm, ep, p.scale);
+                if (writeY) y[(size_t)m * p.N + row] = v;
+                const uint hi = qw_sortable_f32_u32(v);
+                const uint lo = ~row;
+                const uint idx = m * 4u + sg;
+                if (r == 0u || hi > bHi[idx] || (hi == bHi[idx] && lo > bLo[idx])) {
+                    bHi[idx] = hi;
+                    bLo[idx] = lo;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint m = tid; m < M; m += 128u) {
+        uint bh, bl;
+        qwg_gemv_am_reduce4(bHi, bLo, m * 4u, bh, bl);
+        keysHi[(size_t)m * slots + tg.x] = bh;
+        keysLo[(size_t)m * slots + tg.x] = bl;
+    }
+}
+
+template <typename Traits>
 METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
                                         device const float* x,
                                         device float* y,
@@ -348,6 +398,13 @@ METAL_FUNC void qwg_gemv_f32_v4_am_body(typename Traits::WeightPtr w,
     const uint row0 = (tg.x * 4u + sg) * 4u;
     const uint slots = (p.N + 15u) >> 4u;
     if (!QW_AQ_SINGLE_ROW) {
+        if constexpr (Traits::has_row1_m8()) {
+            if (QW_LOW_GPR && (QW_ROW_BUCKET == 8u || (M >= 3u && M <= 8u))) {
+                qwg_gemv_f32_v4_am_single_pass_m8<Traits>(
+                    w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
+                return;
+            }
+        }
         if (QW_ROW_BUCKET == 4u) {
             qwg_gemv_f32_v4_am_multi_impl<Traits, 4u>(w, x, y, keysHi, keysLo, p, ep, M, writeY, row0, slots, tg, tid, sg, lane, bHi, bLo, tgLut);
             return;

@@ -247,7 +247,8 @@ final class QWGDNReplayCheckpoint {
                           convWeight: QWTensorValue, normWeight: QWTensorValue,
                           zScratch: QWTensorValue,
                           ring: QWTensorValue, state: QWTensorValue,
-                          output: QWTensorValue) throws {
+                          output: QWTensorValue,
+                          xStride: Int? = nil, fgbRowStride: Int = 0) throws {
         guard sourceRec != nil, sourceRing != nil,
               (0..<layers).contains(layer), (2...rows).contains(activeRows) else {
             throw QWEngineDriverError.state("GPU batched KDA capture index or active row count is invalid")
@@ -255,23 +256,25 @@ final class QWGDNReplayCheckpoint {
         let startRow = layer * rows
         let qkvC = geometry.gdnQKVChannels, gdnVH = geometry.gdnVHeads, zC = geometry.gdnZChannels
         let glogC = geometry.gdnGlogChannels
+        let effXStride = xStride ?? qkvC
         let r = slice(raw, startRow: startRow, rowCount: activeRows, rowWidth: qkvC)
         let n = slice(normalized, startRow: startRow, rowCount: activeRows, rowWidth: qkvC)
         let b = slice(betas, startRow: startRow, rowCount: activeRows, rowWidth: gdnVH)
         let g = slice(glog, startRow: startRow, rowCount: activeRows, rowWidth: glogC)
         let inv = slice(innovations, startRow: startRow, rowCount: activeRows, rowWidth: zC)
         let xView = QWTensorValue(region: gdnProjection.region, offset: gdnProjection.offset,
-                                  shape: QWTensorShape([activeRows * qkvC], .f16))
+                                  shape: QWTensorShape([(activeRows - 1) * effXStride + qkvC], .f16))
         let zView = QWTensorValue(region: zScratch.region, offset: zScratch.offset,
                                   shape: QWTensorShape([activeRows * zC], .f16))
         let recTarget = prepareBatchedVerifyTarget(layer: layer, activeRows: activeRows, state: state)
         try decoder.encodeKDAGates(
             enc, fgb: fgbProjection, fB: fBWeight, gB: gBWeight,
-            aLog: aLog, dtBias: dtBias, betas: b, glog: g, zOut: zView, rows: activeRows)
+            aLog: aLog, dtBias: dtBias, betas: b, glog: g, zOut: zView,
+            rows: activeRows, fgbRowStride: fgbRowStride)
         try conv.encodeRowsWithHeadnorm(
             enc, x: xView, w: convWeight, bias: nil,
             stIn: ring, y: n, stOut: ring,
-            rows: activeRows, xStride: qkvC, rawCapture: r)
+            rows: activeRows, xStride: effXStride, rawCapture: r)
         enc.memoryBarrier(scope: .buffers)
         try decoder.encodeRows(
             enc, y: n, betas: b, glog: g, state: state,
@@ -291,7 +294,8 @@ final class QWGDNReplayCheckpoint {
                                 convWeight: QWTensorValue, normWeight: QWTensorValue,
                                 zScratch: QWTensorValue,
                                 ring: QWTensorValue, state: QWTensorValue,
-                                output: QWTensorValue) throws {
+                                output: QWTensorValue,
+                                xStride: Int? = nil, fgbRowStride: Int = 0) throws {
         guard sourceRec != nil, sourceRing != nil,
               (0..<layers).contains(layer), (2...rows).contains(activeRows) else {
             throw QWEngineDriverError.state("GPU batched KDA capture index or active row count is invalid")
@@ -299,23 +303,25 @@ final class QWGDNReplayCheckpoint {
         let startRow = layer * rows
         let qkvC = geometry.gdnQKVChannels, gdnVH = geometry.gdnVHeads, zC = geometry.gdnZChannels
         let glogC = geometry.gdnGlogChannels
+        let effXStride = xStride ?? qkvC
         let r = slice(raw, startRow: startRow, rowCount: activeRows, rowWidth: qkvC)
         let n = slice(normalized, startRow: startRow, rowCount: activeRows, rowWidth: qkvC)
         let b = slice(betas, startRow: startRow, rowCount: activeRows, rowWidth: gdnVH)
         let g = slice(glog, startRow: startRow, rowCount: activeRows, rowWidth: glogC)
         let inv = slice(innovations, startRow: startRow, rowCount: activeRows, rowWidth: zC)
         let xView = QWTensorValue(region: gdnProjection.region, offset: gdnProjection.offset,
-                                  shape: QWTensorShape([activeRows * qkvC], .f16))
+                                  shape: QWTensorShape([(activeRows - 1) * effXStride + qkvC], .f16))
         let zView = QWTensorValue(region: zScratch.region, offset: zScratch.offset,
                                   shape: QWTensorShape([activeRows * zC], .f16))
         let recTarget = prepareBatchedVerifyTarget(layer: layer, activeRows: activeRows, state: state)
         try decoder.encodeKDAGatesDirect(
             enc, fgb: fgbProjection, ln1: ln1, bProjF16: bProjF16,
-            aLog: aLog, dtBias: dtBias, betas: b, glog: g, zOut: zView, rows: activeRows)
+            aLog: aLog, dtBias: dtBias, betas: b, glog: g, zOut: zView,
+            rows: activeRows, fgbRowStride: fgbRowStride)
         try conv.encodeRowsWithHeadnorm(
             enc, x: xView, w: convWeight, bias: nil,
             stIn: ring, y: n, stOut: ring,
-            rows: activeRows, xStride: qkvC, rawCapture: r)
+            rows: activeRows, xStride: effXStride, rawCapture: r)
         enc.memoryBarrier(scope: .buffers)
         try decoder.encodeRows(
             enc, y: n, betas: b, glog: g, state: state,

@@ -44,17 +44,20 @@ extension QWEngineDriver {
         let drafts: [Int]
         let proposals: [QWMTPGumbelProposal]
         let draftProposals: [QWSpeculativeRoundResolver.DraftProposal]
+        let gpuProposalBuffers: QWSparseProposalBuffers?
         let draftedPairs: Int
 
         init(
             drafts: [Int],
             proposals: [QWMTPGumbelProposal] = [],
             draftProposals: [QWSpeculativeRoundResolver.DraftProposal] = [],
+            gpuProposalBuffers: QWSparseProposalBuffers? = nil,
             draftedPairs: Int
         ) {
             self.drafts = drafts
             self.proposals = proposals
             self.draftProposals = draftProposals
+            self.gpuProposalBuffers = gpuProposalBuffers
             self.draftedPairs = draftedPairs
         }
     }
@@ -87,6 +90,9 @@ extension QWEngineDriver {
         resolvedStrategy: QWDraftStrategy
     ) -> [Int] {
         let ctx = pendingHistoryContext(session: session, pending: pending)
+        let dflashWindow: Int? = dflashDrafter.map { df in
+            df.config.slidingWindow > 0 ? min(df.config.slidingWindow, df.config.maxCacheSize) : df.config.maxCacheSize
+        }
         var cand = QWContextCopyDrafter.selectHybridPLDDrafts(
             history: session.tokenHistory,
             extraToken: ctx.extraPending,
@@ -94,7 +100,8 @@ extension QWEngineDriver {
             pendingToken: pending,
             mode: resolvedStrategy,
             maxDrafts: count,
-            recycler: session.tokenRecycler
+            recycler: session.tokenRecycler,
+            dflashContextWindow: dflashWindow
         )
         if cand.count > 7 && cand.count < 12 {
             cand = Array(cand.prefix(7))
@@ -136,10 +143,12 @@ extension QWEngineDriver {
 
     func prepareAsyncDFlashOrPLDRound(
         session: QWEngineSession, dflashDrafter: QWDFlashDrafter, dSlot: QWDFlashSessionSlot,
-        pending: Int, count: Int, table: QWMTPEmbeddingTable
+        pending: Int, count: Int, table: QWMTPEmbeddingTable,
+        owner: QWStochasticSession? = nil
     ) throws -> AsyncNeuralDraftPlan {
         let resolvedStrategy = (try? QWDraftStrategy.resolve(mtpDraftStrategy)) ?? .hybrid
-        if let cand = proposeCanonicalOrFilteredDrafts(
+        if owner == nil,
+           let cand = proposeCanonicalOrFilteredDrafts(
             constraint: activeConstraint?.constraint, maxCount: count,
             fallbackCandidates: {
                 guard resolvedStrategy != .mtp else { return nil }
@@ -159,17 +168,36 @@ extension QWEngineDriver {
         let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
         let draftCB: any MTLCommandBuffer
         do {
-            draftCB = try dflashDrafter.enqueueGreedyPropose(
-                hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
-                pendingToken: pending, draftCount: activeCount,
-                draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
-                headStorage: headStorage,
-                encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
-                    try self.encodeDFlashHeadLogits(
-                        enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
-                },
-                encodeAnchorMaskEmbed: dflashAnchorEmbed(dflashDrafter, table: table),
-                journalBuffer: table.tokens, journalByteOffset: 4)
+            if let owner, !owner.config.isGreedy {
+                let draftBase = try owner.stream.reserveDraws(UInt64(activeCount))
+                let selection = QWDFlashStochasticSelection(
+                    temperature: Float(max(owner.config.temperature, 1e-6)),
+                    topK: owner.config.topK, topP: owner.config.topP,
+                    seed: owner.stream.seed, philoxOffsetBase: draftBase)
+                draftCB = try dflashDrafter.enqueueStochasticPropose(
+                    hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
+                    pendingToken: pending, draftCount: activeCount, selection: selection,
+                    draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
+                    headStorage: headStorage,
+                    encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
+                        try self.encodeDFlashHeadLogits(
+                            enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+                    },
+                    encodeAnchorMaskEmbed: dflashAnchorEmbed(dflashDrafter, table: table),
+                    journalBuffer: table.tokens, journalByteOffset: 4)
+            } else {
+                draftCB = try dflashDrafter.enqueueGreedyPropose(
+                    hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
+                    pendingToken: pending, draftCount: activeCount,
+                    draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
+                    headStorage: headStorage,
+                    encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
+                        try self.encodeDFlashHeadLogits(
+                            enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+                    },
+                    encodeAnchorMaskEmbed: dflashAnchorEmbed(dflashDrafter, table: table),
+                    journalBuffer: table.tokens, journalByteOffset: 4)
+            }
         } catch {
             admission.commandBufferErrors += 1; throw error
         }
@@ -195,13 +223,46 @@ extension QWEngineDriver {
             session.moeDraftProbs.removeAll(keepingCapacity: true)
             return MTPRoundProposal(drafts: cand, proposals: [], draftedPairs: cand.count)
         }
-        let useMoECost = !dflashDrafter.config.isDSpine && canAdapt && session.ensureMoECostPolicy(geometry: geometry)
+        let isGreedyRound = (owner == nil || owner?.config.isGreedy == true)
+        let useMoECost = isGreedyRound && !dflashDrafter.config.isDSpine && canAdapt
+            && session.ensureMoECostPolicy(geometry: geometry)
         let activeCount = useMoECost
             ? count
             : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count)
         session.dflashRoundStartNs = (!useMoECost && canAdapt) ? DispatchTime.now().uptimeNanoseconds : nil
         session.moeDraftProbs.removeAll(keepingCapacity: true)
         let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
+        if let owner, !owner.config.isGreedy,
+           dflashDrafter.stochasticProposalBuffers != nil {
+            let draftBase = try owner.stream.reserveDraws(UInt64(activeCount))
+            let selection = QWDFlashStochasticSelection(
+                temperature: Float(max(owner.config.temperature, 1e-6)),
+                topK: owner.config.topK, topP: owner.config.topP,
+                seed: owner.stream.seed, philoxOffsetBase: draftBase)
+            let drafts: [Int]
+            do {
+                drafts = try dflashDrafter.proposeStochasticGPU(
+                    hal: hal, slot: dSlot, cacheOffset: session.dflashCacheOffset,
+                    pendingToken: pending, draftCount: activeCount, selection: selection,
+                    draftVocab: resolvedDraftVocab, targetVocab: geometry.vocab,
+                    headStorage: headStorage,
+                    encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
+                        try self.encodeDFlashHeadLogits(
+                            enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+                    },
+                    encodeAnchorMaskEmbed: mtpDeviceEmbedding.map { dflashAnchorEmbed(dflashDrafter, table: $0) },
+                    embedding: { try self.copyEmbedRow($0, to: $1) },
+                    completed: draftCompleted)
+            } catch {
+                admission.commandBufferErrors += 1; throw error
+            }
+            mtpDraftProposals += drafts.count
+            return MTPRoundProposal(
+                drafts: drafts, proposals: [], draftProposals: [],
+                gpuProposalBuffers: dflashDrafter.stochasticProposalBuffers,
+                draftedPairs: drafts.count
+            )
+        }
         let draftStream: QWMTPRandomStream? = try owner.map { o in
             let draftBase = try o.stream.reserveDraws(UInt64(activeCount + 1) * UInt64(geometry.vocab))
             let ds = QWMTPRandomStream(seed: o.stream.seed, drawIndex: draftBase)
@@ -302,7 +363,7 @@ extension QWEngineDriver {
             defaultTrunkBits: 8, owner: owner, traceTag: "[echo-draft]",
             useFullNeuralDepth: { $0 == .mtp || mtpStageProfiling || owner != nil },
             proposeNeural: { neuralCount, sampledToken, stopAfterDraft in
-                if let owner, !owner.config.isGreedy, !mtpStageProfiling, !mtpAdaptiveDepth,
+                if let owner, !owner.config.isGreedy, !mtpStageProfiling,
                    mtpDeviceEmbedding != nil {
                     let drawBase = try owner.stream.reserveDraws(UInt64(neuralCount))
                     let params = QWStochasticSelectionParams(
@@ -342,7 +403,7 @@ extension QWEngineDriver {
             maxHybridNeuralDepth: neuralCap,
             useFullNeuralDepth: { !($0 == .ngram && owner == nil && !mtpStageProfiling) },
             proposeNeural: { neuralCount, sampledToken, stopAfterDraft in
-                if let owner, !owner.config.isGreedy, !mtpStageProfiling, !mtpAdaptiveDepth,
+                if let owner, !owner.config.isGreedy, !mtpStageProfiling,
                    let table = mtpDeviceEmbedding {
                     let drawBase = try owner.stream.reserveDraws(UInt64(neuralCount))
                     let params = QWStochasticSelectionParams(

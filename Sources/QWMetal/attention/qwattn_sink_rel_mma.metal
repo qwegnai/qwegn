@@ -78,17 +78,6 @@ static inline __attribute__((always_inline)) void qw_sr_mma_pv(
     }
 }
 
-METAL_FUNC void qw_sr_mma_hoist_r(
-    device const bfloat* rBF16, uint rowBase, uint head, uint nH, uint T,
-    uint dRel, uint rl, thread float* rReg
-) {
-    const uint qLoc = rowBase + rl;
-    const device bfloat* rPtr = (qLoc < T) ? (rBF16 + (size_t(qLoc) * nH + head) * dRel) : nullptr;
-    for (uint dr = 0u; dr < 16u; dr++) {
-        rReg[dr] = (rPtr != nullptr && dr < dRel) ? float(rPtr[dr]) : 0.0f;
-    }
-}
-
 METAL_FUNC void qw_sr_mma_stage_proj(
     device const bfloat* relProj, threadgroup bfloat* relStage, uint tid, uint kThreads,
     uint dr0, uint dRel, uint relExtent, int tileDStart, int tileDEnd
@@ -169,16 +158,19 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
     device const uchar* kCache, device const uchar* vCache,
     device const uchar* kMeta, device const uchar* vMeta,
     device bfloat* outBF16, constant QWSinkRelAttnParams& p,
-    uint tid, uint sgi, uint lane, uint2 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint2 tg,
     threadgroup half* kvbuf, threadgroup bfloat* relStage
 ) {
-    const uint gqaRatio = p.nH / p.nKV, kThreads = 64u * gqaRatio;
-    const uint tile0 = tg.x * QW_SR_MMA_BM, kvh = tg.y;
+    const uint gqaRatio = p.nH / p.nKV;
+    const bool twoSG = (tptg >= 64u * gqaRatio);
+    const uint kThreads = twoSG ? (64u * gqaRatio) : (32u * gqaRatio);
+    const uint tileRows = twoSG ? QW_SR_MMA_BM : 8u;
+    const uint tile0 = tg.x * tileRows, kvh = tg.y;
     if (tile0 >= p.T || kvh >= p.nKV) return;
 
-    const uint sgiH = sgi >> 1u, sgiLocal = sgi & 1u;
+    const uint sgiH = twoSG ? (sgi >> 1u) : sgi, sgiLocal = twoSG ? (sgi & 1u) : 0u;
     const uint head = kvh * gqaRatio + sgiH, rowBase = tile0 + sgiLocal * 8u;
-    const uint kEnd = min(p.posOffset + min(tile0 + QW_SR_MMA_BM, p.T), p.kvLen);
+    const uint kEnd = min(p.posOffset + min(tile0 + tileRows, p.T), p.kvLen);
     const uint kStartRaw = (p.sliding > 0u && (p.posOffset + tile0 + 1u) > p.sliding)
         ? ((p.posOffset + tile0 + 1u) - p.sliding) : 0u;
     const uint nStart = kStartRaw & ~(QW_SR_MMA_BK - 1u);
@@ -189,11 +181,6 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
     const uint rLoc = rowBase + rl;
     device const bfloat* qSrc = (rLoc < p.T)
         ? (qBF16 + (size_t(rLoc) * p.nH + head) * QW_SR_MMA_HDIM + cl) : nullptr;
-
-    float rReg[16];
-    if (p.hasRelBias != 0u && p.dRel > 0u && p.dRel <= 16u) {
-        qw_sr_mma_hoist_r(rBF16, rowBase, head, p.nH, p.T, p.dRel, rl, rReg);
-    }
 
     simdgroup_float8x8 otile[16];
     #pragma unroll
@@ -234,7 +221,7 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
         const bool tileHasRel = (p.hasRelBias != 0u) && (p.dRel > 0u) && (p.relExtent > 0u)
                               && (tileMinDist < p.relExtent);
         const int tileDStart = int(tileMinDist);
-        const int tileDEnd = min(int(p.relExtent) - 1, int(p.posOffset + min(tile0 + QW_SR_MMA_BM, p.T)) - 1 - int(n0));
+        const int tileDEnd = min(int(p.relExtent) - 1, int(p.posOffset + min(tile0 + tileRows, p.T)) - 1 - int(n0));
         if (tileHasRel) {
             qw_sr_mma_stage_proj(relProj, relStage, tid, kThreads, 0u, p.dRel, p.relExtent, tileDStart, tileDEnd);
         }
@@ -264,7 +251,7 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
             auto e3 = st3.thread_elements(); se[3] = float2(e3[0], e3[1]) * qkScale2;
         }
         if (tileHasRel) {
-            const device bfloat* rRow = (qLoc < p.T && p.dRel > 16u) ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
+            const device bfloat* rRow = (qLoc < p.T) ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
             #pragma unroll
             for (uint ik = 0u; ik < 4u; ik++) {
                 float s2[2] = { se[ik].x, se[ik].y };
@@ -276,8 +263,7 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_mma_body(
                             float bias = 0.0f;
                             const uint lim0 = min(p.dRel, 16u);
                             for (uint dr = 0u; dr < lim0; dr++) {
-                                const float rv = (p.dRel <= 16u) ? rReg[dr] : float((rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel)[dr]);
-                                bias = fma(rv, float(relStage[dr * QW_SR_MMA_REL_STRIDE + uint(dist - tileDStart)]), bias);
+                                bias = fma(float(rRow[dr]), float(relStage[dr * QW_SR_MMA_REL_STRIDE + uint(dist - tileDStart)]), bias);
                             }
                             for (uint dr = 16u; dr < p.dRel; dr++) {
                                 bias = fma(float(rRow[dr]), float(relProj[size_t(dr) * p.relExtent + size_t(dist)]), bias);
@@ -367,13 +353,14 @@ kernel void qwg_attn_prefill_sink_rel_mma##SFX( \
     device const uchar* vMeta [[buffer(8)]], device bfloat* outBF16 [[buffer(9)]], \
     constant QWSinkRelAttnParams& p [[buffer(10)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]] \
+    uint lane [[thread_index_in_simdgroup]], uint2 tptg [[threads_per_threadgroup]], \
+    uint2 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_SR_MMA_BK * QW_SR_MMA_KV_STRIDE]; \
     threadgroup bfloat relStage[16u * QW_SR_MMA_REL_STRIDE]; \
     qwg_attn_prefill_sink_rel_mma_body<MODE>( \
         qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta, outBF16, \
-        p, tid, sgi, lane, tg, &kvbuf[0], &relStage[0]); \
+        p, tid, sgi, lane, tptg.x, tg, &kvbuf[0], &relStage[0]); \
 }
 QW_SR_MMA_PREFILL_ENTRY(_f16, 0u)
 QW_SR_MMA_PREFILL_ENTRY(_q8, 1u)
@@ -395,20 +382,23 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
     device const uchar* kMeta, device const uchar* vMeta,
     device bfloat* outBF16, constant QWSinkRelAttnParams& p,
     device const int* blockList, device const uint* blockCount, constant QWSinkRelSparseMetaMMA& sp,
-    uint tid, uint sgi, uint lane, uint2 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint2 tg,
     threadgroup half* kvbuf, threadgroup uint* absKeySh
 ) {
-    const uint gqaRatio = p.nH / p.nKV, kThreads = 64u * gqaRatio;
-    const uint tile0 = tg.x * QW_SR_MMA_BM, kvh = tg.y;
+    const uint gqaRatio = p.nH / p.nKV;
+    const bool twoSG = (tptg >= 64u * gqaRatio);
+    const uint kThreads = twoSG ? (64u * gqaRatio) : (32u * gqaRatio);
+    const uint tileRows = twoSG ? QW_SR_MMA_BM : 8u;
+    const uint tile0 = tg.x * tileRows, kvh = tg.y;
     if (tile0 >= p.T || kvh >= p.nKV) return;
 
-    const uint sgiH = sgi >> 1u, sgiLocal = sgi & 1u;
+    const uint sgiH = twoSG ? (sgi >> 1u) : sgi, sgiLocal = twoSG ? (sgi & 1u) : 0u;
     const uint head = kvh * gqaRatio + sgiH, rowBase = tile0 + sgiLocal * 8u;
-    const uint kEnd = min(p.posOffset + min(tile0 + QW_SR_MMA_BM, p.T), p.kvLen);
+    const uint kEnd = min(p.posOffset + min(tile0 + tileRows, p.T), p.kvLen);
     const uint kStartRaw = (p.sliding > 0u && (p.posOffset + tile0 + 1u) > p.sliding)
         ? ((p.posOffset + tile0 + 1u) - p.sliding) : 0u;
 
-    const uint listRow = (sp.rowIndexed != 0u) ? min(tile0 + 15u, p.T - 1u) : (tg.x >> 1u);
+    const uint listRow = (sp.rowIndexed != 0u) ? min(tile0 | 31u, p.T - 1u) : (tile0 >> 5u);
     const device int* myList = blockList + size_t(listRow) * sp.listStride;
     const uint totalCompleteBlocks = kEnd >> 2u;
     const uint2 range = qw_sr_mma_sparse_range(myList, blockCount[listRow], kStartRaw, totalCompleteBlocks);
@@ -422,11 +412,6 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
     const uint rLoc = rowBase + rl;
     device const bfloat* qSrc = (rLoc < p.T)
         ? (qBF16 + (size_t(rLoc) * p.nH + head) * QW_SR_MMA_HDIM + cl) : nullptr;
-
-    float rReg[16];
-    if (p.hasRelBias != 0u && p.dRel > 0u && p.dRel <= 16u) {
-        qw_sr_mma_hoist_r(rBF16, rowBase, head, p.nH, p.T, p.dRel, rl, rReg);
-    }
 
     simdgroup_float8x8 otile[16];
     #pragma unroll
@@ -503,11 +488,9 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_mma_body(
                         if (stepHasRel && (absRR - absCC) < p.relExtent) {
                             const uint dist = absRR - absCC;
                             float bias = 0.0f;
-                            const device bfloat* rPtr = (p.dRel > 16u)
-                                ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
+                            const device bfloat* rPtr = rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel;
                             for (uint dr = 0u; dr < p.dRel; ++dr) {
-                                const float rv = (p.dRel <= 16u) ? rReg[dr] : float(rPtr[dr]);
-                                bias = fma(rv, float(relProj[size_t(dr) * p.relExtent + dist]), bias);
+                                bias = fma(float(rPtr[dr]), float(relProj[size_t(dr) * p.relExtent + dist]), bias);
                             }
                             s2[j] += bias * log2e;
                         }
@@ -571,13 +554,14 @@ kernel void qwg_attn_prefill_sink_rel_sparse_mma##SFX( \
     constant QWSinkRelAttnParams& p [[buffer(10)]], device const int* blockList [[buffer(11)]], \
     device const uint* blockCount [[buffer(12)]], constant QWSinkRelSparseMetaMMA& sp [[buffer(13)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
-    uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]] \
+    uint lane [[thread_index_in_simdgroup]], uint2 tptg [[threads_per_threadgroup]], \
+    uint2 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_SR_MMA_BK * QW_SR_MMA_KV_STRIDE]; \
     threadgroup uint absKeySh[32]; \
     qwg_attn_prefill_sink_rel_sparse_mma_body<MODE>( \
         qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta, outBF16, \
-        p, blockList, blockCount, sp, tid, sgi, lane, tg, &kvbuf[0], &absKeySh[0]); \
+        p, blockList, blockCount, sp, tid, sgi, lane, tptg.x, tg, &kvbuf[0], &absKeySh[0]); \
 }
 QW_SR_MMA_SPARSE_ENTRY(_f16, 0u)
 QW_SR_MMA_SPARSE_ENTRY(_q8, 1u)

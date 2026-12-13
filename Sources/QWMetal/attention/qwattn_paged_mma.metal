@@ -379,9 +379,9 @@ kernel void qwg_attn_prefill_paged_mma_pair##SFX( \
     qwg_attn_prefill_paged_mma_pair_body<MODE, STAGE_HDIM, STAGE_STRIDE>( \
         qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, lane, tptg.x, tg, kvbuf); \
 }
-QW_PAGED_MMA_PREFILL_ENTRY(, 0u, 256u, 256u)
-QW_PAGED_MMA_PREFILL_ENTRY(_q8, 1u, 256u, 256u)
-QW_PAGED_MMA_PREFILL_ENTRY(_q4, 2u, 256u, 256u)
+QW_PAGED_MMA_PREFILL_ENTRY(, 0u, 256u, 264u)
+QW_PAGED_MMA_PREFILL_ENTRY(_q8, 1u, 256u, 264u)
+QW_PAGED_MMA_PREFILL_ENTRY(_q4, 2u, 256u, 264u)
 QW_PAGED_MMA_PREFILL_ENTRY(_hd128, 0u, 128u, 136u)
 QW_PAGED_MMA_PREFILL_ENTRY(_hd128_q8, 1u, 128u, 136u)
 QW_PAGED_MMA_PREFILL_ENTRY(_hd128_q4, 2u, 128u, 136u)
@@ -591,9 +591,9 @@ kernel void qwg_attn_prefill_paged_mma_sparse_pair##SFX( \
         qgate, kpool, vpool, ktab, vtab, outp, pos, T, blockList, blockCountBuf, listStride, \
         tid, sgi, lane, tptg.x, tg, kvbuf); \
 }
-QW_PAGED_MMA_SPARSE_ENTRY(, 0u, 256u, 256u)
-QW_PAGED_MMA_SPARSE_ENTRY(_q8, 1u, 256u, 256u)
-QW_PAGED_MMA_SPARSE_ENTRY(_q4, 2u, 256u, 256u)
+QW_PAGED_MMA_SPARSE_ENTRY(, 0u, 256u, 264u)
+QW_PAGED_MMA_SPARSE_ENTRY(_q8, 1u, 256u, 264u)
+QW_PAGED_MMA_SPARSE_ENTRY(_q4, 2u, 256u, 264u)
 QW_PAGED_MMA_SPARSE_ENTRY(_hd128, 0u, 128u, 136u)
 QW_PAGED_MMA_SPARSE_ENTRY(_hd128_q8, 1u, 128u, 136u)
 QW_PAGED_MMA_SPARSE_ENTRY(_hd128_q4, 2u, 128u, 136u)

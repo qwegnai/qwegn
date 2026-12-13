@@ -308,6 +308,7 @@ extension QWEngineDriver {
         let shortConvIn16: QWTensorValue
         let shortConvOut16: QWTensorValue
         let attnGate16: QWTensorValue
+        let tokenSelector: QWTokenSelector?
 
         init(x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
              gs: QWTensorValue, gs48: QWTensorValue, gsI: QWTensorValue,
@@ -331,7 +332,7 @@ extension QWEngineDriver {
              mhcStream: QWTensorValue? = nil, mhcControls: QWTensorValue? = nil,
              fgb16: QWTensorValue? = nil, qkvFgb16: QWTensorValue? = nil,
              shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
-             attnGate16: QWTensorValue) {
+             attnGate16: QWTensorValue, tokenSelector: QWTokenSelector? = nil) {
             self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gs = gs; self.gs48 = gs48; self.gsI = gsI
             self.gdnY = gdnY; self.gdnY16 = gdnY16
@@ -357,6 +358,7 @@ extension QWEngineDriver {
             self.shortConvIn16 = shortConvIn16
             self.shortConvOut16 = shortConvOut16
             self.attnGate16 = attnGate16
+            self.tokenSelector = tokenSelector
         }
     }
     struct PrefillScratch {
@@ -392,6 +394,7 @@ extension QWEngineDriver {
         let shortConvIn16: QWTensorValue
         let shortConvOut16: QWTensorValue
         let attnGate16: QWTensorValue
+        let tokenSelector: QWTokenSelector?
 
         init(maxChunk: Int, x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
              gdnY: QWTensorValue, attnY16: QWTensorValue,
@@ -407,7 +410,7 @@ extension QWEngineDriver {
              fgb16: QWTensorValue? = nil,
              x32: QWTensorValue? = nil, o32: QWTensorValue? = nil,
              shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
-             attnGate16: QWTensorValue) {
+             attnGate16: QWTensorValue, tokenSelector: QWTokenSelector? = nil) {
             self.maxChunk = maxChunk; self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gdnY = gdnY; self.attnY16 = attnY16
             self.qkv16 = qkv16; self.z16 = z16
@@ -424,6 +427,7 @@ extension QWEngineDriver {
             self.shortConvIn16 = shortConvIn16
             self.shortConvOut16 = shortConvOut16
             self.attnGate16 = attnGate16
+            self.tokenSelector = tokenSelector
         }
     }
     struct GdnSlot {

@@ -77,8 +77,14 @@ extension QWInkling2DSpark {
             let x16TV = rotF16TV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
             let yBF16TV = QWTensorValue(region: QWMRegion(buffer: yBF16, base: 0, length: yBF16.length),
                                         offset: yOff, shape: QWTensorShape([m * view.n], .bf16))
-            if m >= 5 && hal.caps.supportsSimdgroupMMA
-                && ((view.n % 64) == 0 || !view.isIncumbentContainer) && (view.k % 64) == 0 {
+            let useNAX = hal.caps.isMetal4TensorCapable
+            let canNaxQuant = m >= 5 && hal.caps.supportsSimdgroupMMA && (view.k % 64) == 0
+                && (view.isIncumbentContainer
+                    ? (view.n % 64) == 0
+                    : QWGemmAQ.naxF32KernelName(
+                        bits: view.bits, group: view.groupSize, isSHVQ: view.isSHVQ, useNAX: useNAX
+                    ) != nil)
+            if canNaxQuant {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yBF16TV, rows: m)
                 return
             }

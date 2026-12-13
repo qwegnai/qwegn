@@ -62,18 +62,36 @@ public enum QWGDNF32 {
                                         pipeline: psoConvSeq)
     }
 
+    private static func selectRecurrentF32Pipeline(
+        hal: QWHal,
+        baseName: String,
+        k4Name: String
+    ) throws -> (pipeline: any MTLComputePipelineState, idealWidth: Int, isK4: Bool) {
+        let base = try hal.pipeline(baseName)
+        let baseWidth = base.clampedPowerOfTwoThreads(1024, unit: 128)
+        let hd = hal.geometry.gdnHeadDim > 0 ? hal.geometry.gdnHeadDim : 128
+        if baseWidth < 1024 && hd == 128 {
+            let k4 = try hal.pipeline(k4Name)
+            if k4.effectiveMaxThreadsPerThreadgroup >= 512 {
+                return (k4, 512, true)
+            }
+        }
+        return (base, 1024, false)
+    }
+
     /// Recurrent step on f32 y with fused sigmoid-gated RMSNorm and H_32 rotation.
     public static func encodeRecurrentF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                                           y: QWTensorValue, betas: QWTensorValue, glog: QWTensorValue,
                                           state: QWTensorValue, z: QWTensorValue,
                                           normWeight: QWTensorValue, out: QWTensorValue) throws {
-        let pso = try hal.pipeline("qwg_gdn_recurrent_f32")
-        let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
+        let (pso, idealWidth, _) = try selectRecurrentF32Pipeline(
+            hal: hal, baseName: "qwg_gdn_recurrent_f32", k4Name: "qwg_gdn_recurrent_f32_k4")
         enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
         let vHeads = hal.geometry.gdnVHeads > 0 ? hal.geometry.gdnVHeads : 48
+        let tgW = pso.clampedPowerOfTwoThreads(idealWidth, unit: 128)
         enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: 1, depth: 1),
-                                        threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1),
                                         pipeline: pso)
     }
 
@@ -97,10 +115,12 @@ public enum QWGDNF32 {
 
     public static let deferredReplayBankRows = 12
 
-    /// True when `qwg_gdn_recurrent_rows_f32` runs at full `1024`-thread (`kChunks == 8`) register-resident width.
+    /// True when `qwg_gdn_recurrent_rows_f32` (1024-thread) or `qwg_gdn_recurrent_rows_f32_k4` (512-thread)
+    /// runs register-resident across the full 128-row key dimension.
     public static func supportsDeferredReplay(hal: QWHal) throws -> Bool {
-        let pso = try hal.pipeline("qwg_gdn_recurrent_rows_f32")
-        return pso.clampedPowerOfTwoThreads(1024, unit: 128) == 1024
+        let (pso, idealWidth, isK4) = try selectRecurrentF32Pipeline(
+            hal: hal, baseName: "qwg_gdn_recurrent_rows_f32", k4Name: "qwg_gdn_recurrent_rows_f32_k4")
+        return pso.clampedPowerOfTwoThreads(idealWidth, unit: 128) == 1024 || isK4
     }
 
     /// Verify rows: R tokens through the T = 1 recurrence in one dispatch (state carried in registers).
@@ -118,11 +138,12 @@ public enum QWGDNF32 {
                                    normWeight: normWeight, out: out)
             return
         }
-        let pso = try hal.pipeline("qwg_gdn_recurrent_rows_f32")
-        let tptg = pso.clampedPowerOfTwoThreads(1024, unit: 128)
+        let (pso, idealWidth, isK4) = try selectRecurrentF32Pipeline(
+            hal: hal, baseName: "qwg_gdn_recurrent_rows_f32", k4Name: "qwg_gdn_recurrent_rows_f32_k4")
+        let tptg = pso.clampedPowerOfTwoThreads(idealWidth, unit: 128)
         enc.setComputePipelineState(pso)
         enc.bindTensors(y, betas, glog, state, z, normWeight, out, startIndex: 0)
-        if let def = deferred, tptg == 1024 {
+        if let def = deferred, (tptg == 1024 || isK4) {
             let midFlag = def.stateMid != nil ? 0x20000 : 0
             let rPacked = 0x10000 | midFlag | ((def.readBank & 1) << 18) | ((def.replayCount & 0xF) << 20) | (rows & 0xFF)
             enc.setUInt32s(rPacked, startIndex: 7)
@@ -178,5 +199,73 @@ public enum QWGDNF32 {
         enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: tokens, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                                         pipeline: psoNorm)
+    }
+
+    /// Multi-slot batched T = 1 depthwise conv + SiLU + q/k L2 norm + glog/beta in f32 (`grid.z = B <= 8`).
+    public static func encodeConvPrepBatchF32(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        x: QWTensorValue, w: QWTensorValue,
+        stIns: [QWTensorValue], stOuts: [QWTensorValue],
+        b: QWTensorValue, a: QWTensorValue, aLog: QWTensorValue,
+        dtBias: QWTensorValue, y: QWTensorValue, glog: QWTensorValue,
+        beta: QWTensorValue, xStride: Int, baStride: Int
+    ) throws {
+        let rows = stIns.count
+        guard (1...8).contains(rows), stOuts.count == rows else {
+            throw QWGDNConvError.badShape("encodeConvPrepBatchF32 requires 1...8 matching states")
+        }
+        let convElems = stIns[0].shape.elementCount
+        var inPtrs = try qwGDNPackBatchStateAddresses(
+            enc, rows: rows, expectedElements: convElems, dtype: .f32, alignment: 4,
+            stateAt: { stIns[$0] }, badShapeError: QWGDNConvError.badShape
+        )
+        var outPtrs = try qwGDNPackBatchStateAddresses(
+            enc, rows: rows, expectedElements: convElems, dtype: .f32, alignment: 4,
+            stateAt: { stOuts[$0] }, badShapeError: QWGDNConvError.badShape
+        )
+        let pso = try hal.pipeline("qwg_gdn_conv_prep_batch_f32")
+        enc.setComputePipelineState(pso)
+        x.bind(enc, index: 0)
+        w.bind(enc, index: 1)
+        enc.setBytes(&inPtrs, length: MemoryLayout<QWGDNBatchPtrTable8>.stride, index: 2)
+        enc.setBytes(&outPtrs, length: MemoryLayout<QWGDNBatchPtrTable8>.stride, index: 3)
+        enc.bindTensors(b, a, aLog, dtBias, y, glog, beta, startIndex: 4)
+        enc.setUInt32s(rows, xStride, baStride, startIndex: 11)
+        let kHeads = hal.geometry.gdnQKHeads
+        let vHeads = hal.geometry.gdnVHeads
+        let totalTG = (kHeads + vHeads) > 0 ? (kHeads + vHeads) : 64
+        enc.dispatchCheckedThreadgroups(MTLSize(width: totalTG, height: 1, depth: rows),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                                        pipeline: pso)
+    }
+
+    /// Multi-slot batched T = 1 GDN recurrence + gated norm + H_32 in f32 (`grid.z = B <= 8`).
+    public static func encodeRecurrentBatchF32(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        y: QWTensorValue, betas: QWTensorValue, glog: QWTensorValue,
+        states: [QWTensorValue], z: QWTensorValue, zStride: Int,
+        normWeight: QWTensorValue, out: QWTensorValue
+    ) throws {
+        let rows = states.count
+        guard (1...8).contains(rows) else {
+            throw QWGDNConvError.badShape("encodeRecurrentBatchF32 requires 1...8 states")
+        }
+        let stateElems = states[0].shape.elementCount
+        var statePtrs = try qwGDNPackBatchStateAddresses(
+            enc, rows: rows, expectedElements: stateElems, dtype: .f32, alignment: 4,
+            stateAt: { states[$0] }, badShapeError: QWGDNConvError.badShape
+        )
+        let (pso, idealWidth, _) = try selectRecurrentF32Pipeline(
+            hal: hal, baseName: "qwg_gdn_recurrent_batch_f32", k4Name: "qwg_gdn_recurrent_batch_f32_k4")
+        let tptg = pso.clampedPowerOfTwoThreads(idealWidth, unit: 128)
+        enc.setComputePipelineState(pso)
+        enc.bindTensors(y, betas, glog, startIndex: 0)
+        enc.setBytes(&statePtrs, length: MemoryLayout<QWGDNBatchPtrTable8>.stride, index: 3)
+        enc.bindTensors(z, normWeight, out, startIndex: 4)
+        enc.setUInt32s(rows, zStride, startIndex: 7)
+        let vHeads = hal.geometry.gdnVHeads > 0 ? hal.geometry.gdnVHeads : 48
+        enc.dispatchCheckedThreadgroups(MTLSize(width: vHeads, height: 1, depth: rows),
+                                        threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1),
+                                        pipeline: pso)
     }
 }

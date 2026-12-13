@@ -8,24 +8,45 @@ import QWHead
 import QWMTP
 
 public struct FNGPUStochasticVerifyRequest: Sendable {
-    public let draftProposals: QWTokenSelector
+    public let draftProposals: QWSparseProposalBuffers
     public let draftCount: Int
     public let params: QWStochasticSelectionParams
     public let draftProposalSlotBase: Int
     public let repetitionHistoryByRow: [[Int]]
+    public let deviceRepetition: QWDeviceRepetitionSource?
 
     public init(
-        draftProposals: QWTokenSelector,
+        draftProposals: QWSparseProposalBuffers,
         draftCount: Int,
         params: QWStochasticSelectionParams,
         draftProposalSlotBase: Int = 0,
-        repetitionHistoryByRow: [[Int]] = []
+        repetitionHistoryByRow: [[Int]] = [],
+        deviceRepetition: QWDeviceRepetitionSource? = nil
     ) {
         self.draftProposals = draftProposals
         self.draftCount = draftCount
         self.params = params
         self.draftProposalSlotBase = draftProposalSlotBase
         self.repetitionHistoryByRow = repetitionHistoryByRow
+        self.deviceRepetition = deviceRepetition
+    }
+
+    public init(
+        draftProposals: QWTokenSelector,
+        draftCount: Int,
+        params: QWStochasticSelectionParams,
+        draftProposalSlotBase: Int = 0,
+        repetitionHistoryByRow: [[Int]] = [],
+        deviceRepetition: QWDeviceRepetitionSource? = nil
+    ) {
+        self.init(
+            draftProposals: draftProposals.proposalBuffers,
+            draftCount: draftCount,
+            params: params,
+            draftProposalSlotBase: draftProposalSlotBase,
+            repetitionHistoryByRow: repetitionHistoryByRow,
+            deviceRepetition: deviceRepetition
+        )
     }
 }
 
@@ -68,6 +89,7 @@ public final class FNGPUHead {
     let mixed: QWTensorValue     // f32 [maxRows * hidden] mixed hidden
     public var mixedHidden: QWTensorValue { mixed }
     let rotM: QWTensorValue      // f32 [maxRows * hidden] rotated hidden (head input)
+    let rotM16: QWTensorValue    // f16 [maxRows * hidden] NAX head verify input
     let logits: QWTensorValue    // f32 [maxRows * vocab]
     let keysHi: QWTensorValue, keysLo: QWTensorValue
     public let token: QWTensorValue     // i32 [maxRows]
@@ -98,6 +120,7 @@ public final class FNGPUHead {
         low = try act.allocate(QWTensorShape([R * lowrank], .f32))
         mixed = try act.allocate(QWTensorShape([R * hidden], .f32))
         rotM = try act.allocate(QWTensorShape([R * hidden], .f32))
+        rotM16 = try act.allocate(QWTensorShape([R * hidden], .f16))
         logits = try act.allocate(QWTensorShape([R * head.n], .f32))
         let slots = QWGemm.blockArgmaxSlots(head.n)
         keysHi = try act.allocate(QWTensorShape([R * slots], .i32))
@@ -219,6 +242,43 @@ public final class FNGPUHead {
         }
     }
 
+    private func canUseNaxHead(hal: QWHal, rows: Int) -> Bool {
+        rows >= 5 && hal.caps.isMetal4TensorCapable
+            && weight.k >= 512 && weight.k % 64 == 0 && weight.containerKind != .bf16
+            && (weight.isIncumbentContainer
+                || QWGemmAQ.naxF32KernelName(bits: weight.bits, group: weight.groupSize,
+                                             isSHVQ: weight.isSHVQ, useNAX: true) != nil)
+    }
+
+    private func encodeHeadLogitsNax(_ enc: any MTLComputeCommandEncoder, hal: QWHal, rows: Int) throws {
+        let x16 = rotM16.slice(byteOffset: 0, count: rows * hidden, dtype: .f16)
+        try QWGemm.encodeCast(enc, hal: hal, x32: rotM, y16: x16, count: rows * hidden)
+        enc.memoryBarrier(scope: .buffers)
+        try QWGemm.encodeNaxF32(enc, hal: hal, weight: weight, x16: x16, y16: x16, y32: logits, rows: rows)
+    }
+
+    private func encodeStochasticLogits(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        activeLogits: QWTensorValue, rows: Int, allowSinglePassArgmax: Bool
+    ) throws {
+        if weight.containerKind == .bf16 {
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                x: QWFPBufferSlice(mixed), y: QWFPBufferSlice(activeLogits),
+                m: rows, inDtype: .f32, outDtype: .f32
+            )
+        } else if canUseNaxHead(hal: hal, rows: rows) {
+            try encodeHeadLogitsNax(enc, hal: hal, rows: rows)
+        } else if allowSinglePassArgmax && rows >= 5 && rows <= 8 && !weight.isSHVQ {
+            try QWGemm.encodeHQ4F32V4Argmax(
+                enc, hal: hal, weight: weight, x: rotM, y: logits,
+                keysHi: keysHi, keysLo: keysLo, rows: rows, writeLogits: true)
+        } else {
+            try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)
+        }
+    }
+
     /// The final mixer + LM head + argmax (or stochastic LC verify / draft selection) for `rows` streams.
     public func encode(_ enc: any MTLComputeCommandEncoder, hal: QWHal, stream: QWTensorValue,
                        inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
@@ -233,7 +293,7 @@ public final class FNGPUHead {
         try encodeMixerOnly(enc, hal: hal, stream: stream, inInject: inInject, rows: rows, selectRowFrom: selectRowFrom)
         let activeLogits = logits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
         if let sv = stochasticVerify {
-            try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)
+            try encodeStochasticLogits(enc, hal: hal, activeLogits: activeLogits, rows: rows, allowSinglePassArgmax: true)
             enc.memoryBarrier(scope: .buffers)
             try selector.encodeStochasticVerifyLC(
                 enc, hal: hal, logits: activeLogits,
@@ -241,7 +301,8 @@ public final class FNGPUHead {
                 draftCount: sv.draftCount,
                 params: sv.params,
                 draftProposalSlotBase: sv.draftProposalSlotBase,
-                repetitionHistoryByRow: sv.repetitionHistoryByRow
+                repetitionHistoryByRow: sv.repetitionHistoryByRow,
+                deviceRepetition: sv.deviceRepetition
             )
             enc.memoryBarrier(scope: .buffers)
             let copy = try hal.pipeline("qwg_verify_copy")
@@ -253,7 +314,7 @@ public final class FNGPUHead {
             enc.dispatchThreads(MTLSize(width: rows, height: 1, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: min(32, rows), height: 1, depth: 1))
         } else if let sd = stochasticDraft {
-            try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)
+            try encodeStochasticLogits(enc, hal: hal, activeLogits: activeLogits, rows: rows, allowSinglePassArgmax: false)
             enc.memoryBarrier(scope: .buffers)
             try selector.encodeStochasticDraft(
                 enc, hal: hal, logits: activeLogits,
@@ -265,6 +326,31 @@ public final class FNGPUHead {
                 journalOffset: sd.journalOffset,
                 repetitionHistoryByRow: sd.repetitionHistoryByRow
             )
+        } else if weight.containerKind == .bf16 {
+            try QWGemmFP.encodeBF16(
+                enc, hal: hal,
+                weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
+                x: QWFPBufferSlice(mixed), y: QWFPBufferSlice(activeLogits),
+                m: rows, inDtype: .f32, outDtype: .f32
+            )
+            enc.memoryBarrier(scope: .buffers)
+            if let v = variational, v.margin > 0, rows > 1 {
+                let slots = QWHead.argmaxSlots(vocab)
+                let psoAmax = try hal.pipeline("qwg_mtp_argmax_target_checked")
+                enc.setComputePipelineState(psoAmax)
+                enc.bindTensors(activeLogits, keysHi, keysLo, startIndex: 0)
+                enc.setUInt32s(vocab, startIndex: 3)
+                enc.dispatchThreadgroups(MTLSize(width: slots, height: rows, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
+                                           token: token, slots: slots, rows: rows, variational: v)
+            } else {
+                try selector.encodeGreedyBatched(
+                    enc, hal: hal, logits: activeLogits, rows: rows,
+                    ordering: .shippingTarget, destination: token
+                )
+            }
         } else {
             try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: weight, x: rotM, y: logits,
                                             keysHi: keysHi, keysLo: keysLo, rows: rows,

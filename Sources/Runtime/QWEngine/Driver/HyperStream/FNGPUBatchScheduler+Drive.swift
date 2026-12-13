@@ -70,6 +70,9 @@ extension FNGPUBatchScheduler {
                         }
                         continue
                     }
+                    if let job0 = coordinator.job(at: 0), job0.session.deferredPrefixSave != nil {
+                        engine.finalizeDeferredPrefixSave(&job0.session)
+                    }
                     for s in allActiveSlots { coordinator.job(at: s)?.inBatchMode = true }
                 }
 
@@ -246,6 +249,12 @@ extension FNGPUBatchScheduler {
         }
         guard !validSlots.isEmpty, let bStack = batchStack else { return }
 
+        let allGreedy = validSlots.allSatisfy { s in
+            guard let job = coordinator.job(at: s) else { return true }
+            let cfg = job.session.sampler.config
+            return cfg.isGreedy && cfg.repetitionPenalty == 1.0
+                && job.session.constraint == nil && !job.session.collectLogprobs
+        }
         let rawArgmaxes: [Int]
         let wallMs: Double
         do {
@@ -256,7 +265,8 @@ extension FNGPUBatchScheduler {
                 totalSlots: Self.maxSlots,
                 slotStates: &slotStates,
                 embedTable: engine.embedTable,
-                head: engine.head
+                head: engine.head,
+                skipLogits: allGreedy
             )
             wallMs = Date().timeIntervalSince(started) * 1000.0
             let gpuMs = bStack.lastGPUMillis
@@ -350,7 +360,9 @@ extension FNGPUBatchScheduler {
             finishJob(slot: syncSlot, job: job)
         } else {
             let done = emitAndCheckDone(token: firstTok, slot: syncSlot, job: job)
-            engine.flushPendingPrefixCache(&job.session)
+            let canDeferKV = !done && job.generatedTokens.count < effectiveMaxNew
+                && syncSlot == 0 && !job.inBatchMode && !job.everInBatchMode
+            engine.flushPendingPrefixCache(&job.session, deferKVCopy: canDeferKV)
             job.decodeStart = Date()
             if !done && job.generatedTokens.count >= effectiveMaxNew {
                 finishJob(slot: syncSlot, job: job)

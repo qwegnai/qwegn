@@ -9,19 +9,22 @@ using namespace metal;
 
 // 32-point normalized WHT in f32 (8 elements per thread across 4 threads).
 inline void qwg_route_fwht32_f32(thread float (&f)[8], uint lane_id) {
-    // The STANDARD basis: the hidden is not rotated, so neither is the
-    // router's copy of it.
     if (!QW_FWHT_ROTATED) return;
+    #pragma unroll
     for (int i = 0; i < 8; i += 2) { float a = f[i], b = f[i + 1]; f[i] = a + b; f[i + 1] = a - b; }
+    #pragma unroll
     for (int i = 0; i < 8; i += 4) {
         float a0 = f[i], a1 = f[i + 1], b0 = f[i + 2], b1 = f[i + 3];
         f[i] = a0 + b0; f[i + 1] = a1 + b1; f[i + 2] = a0 - b0; f[i + 3] = a1 - b1;
     }
+    #pragma unroll
     for (int i = 0; i < 4; ++i) { float a = f[i], b = f[i + 4]; f[i] = a + b; f[i + 4] = a - b; }
     bool neg1 = (lane_id & 1u) != 0;
+    #pragma unroll
     for (int i = 0; i < 8; ++i) { float p = simd_shuffle_xor(f[i], ushort(1)); f[i] = neg1 ? (p - f[i]) : (f[i] + p); }
     bool neg2 = (lane_id & 2u) != 0;
     constexpr float inv_sqrt32 = 0.17677669529663689f;
+    #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float p = simd_shuffle_xor(f[i], ushort(2));
         f[i] = (neg2 ? (p - f[i]) : (f[i] + p)) * inv_sqrt32;
@@ -333,58 +336,66 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
     threadgroup uint  sWinMask[2];
 
     const uint JN = min((E + 31u) >> 5u, 16u);
-    const uint e[2] = { tid, tid + 512u };
-    const bool valid[2] = { e[0] < E, e[1] < E };
-    const float lv[2] = {
-        valid[0] ? logits[e[0]] : -1e30f,
-        valid[1] ? logits[e[1]] : -1e30f
-    };
-    const bool lvFinite[2] = {
-        valid[0] && qw_is_finite_bits(lv[0]),
-        valid[1] && qw_is_finite_bits(lv[1])
-    };
-    float p[2] = { -1e30f, -1e30f };
-    bool cand[2] = { false, false };
+    const uint e0 = tid, e1 = tid + 512u;
+    const bool valid0 = e0 < E, valid1 = e1 < E;
+    const float lv0 = valid0 ? logits[e0] : -1e30f;
+    const float lv1 = valid1 ? logits[e1] : -1e30f;
+    const bool lvFinite0 = valid0 && qw_is_finite_bits(lv0);
+    const bool lvFinite1 = valid1 && qw_is_finite_bits(lv1);
+    float p0 = -1e30f, p1 = -1e30f;
+    bool cand0 = false, cand1 = false;
     if (useSigmoid) {
-        for (uint pass = 0u; pass < 2u; ++pass) {
-            float sig = lvFinite[pass] ? (1.0f / (1.0f + exp(-lv[pass]))) : 0.0f;
+        {
+            float sig = lvFinite0 ? (1.0f / (1.0f + exp(-lv0))) : 0.0f;
             bool sfOk = true;
-            if (splitFeature && valid[pass]) {
-                const float lvSecond = logits[E + e[pass]];
+            if (splitFeature && valid0) {
+                const float lvSecond = logits[E + e0];
                 sig += 1.0f / (1.0f + exp(-lvSecond));
                 sfOk = qw_is_finite_bits(lvSecond);
             }
-            const float score = valid[pass] ? (hasBias ? (sig + bias[e[pass]]) : sig) : -1e30f;
-            cand[pass] = lvFinite[pass] && sfOk && qw_is_finite_bits(sig) && qw_is_finite_bits(score);
-            p[pass] = cand[pass] ? score : -1e30f;
+            const float score = valid0 ? (hasBias ? (sig + bias[e0]) : sig) : -1e30f;
+            cand0 = lvFinite0 && sfOk && qw_is_finite_bits(sig) && qw_is_finite_bits(score);
+            p0 = cand0 ? score : -1e30f;
+        }
+        {
+            float sig = lvFinite1 ? (1.0f / (1.0f + exp(-lv1))) : 0.0f;
+            bool sfOk = true;
+            if (splitFeature && valid1) {
+                const float lvSecond = logits[E + e1];
+                sig += 1.0f / (1.0f + exp(-lvSecond));
+                sfOk = qw_is_finite_bits(lvSecond);
+            }
+            const float score = valid1 ? (hasBias ? (sig + bias[e1]) : sig) : -1e30f;
+            cand1 = lvFinite1 && sfOk && qw_is_finite_bits(sig) && qw_is_finite_bits(score);
+            p1 = cand1 ? score : -1e30f;
         }
     } else {
         float myMax = -3.4e38f;
         bool myHas = false;
-        if (lvFinite[0]) { myMax = lv[0]; myHas = true; }
-        if (lvFinite[1]) { myMax = myHas ? max(myMax, lv[1]) : lv[1]; myHas = true; }
+        if (lvFinite0) { myMax = lv0; myHas = true; }
+        if (lvFinite1) { myMax = myHas ? max(myMax, lv1) : lv1; myHas = true; }
         const float sgMax = simd_max(myMax);
         const bool sgHas = simd_any(myHas);
         if (lane == 0u) sMaxArr[sgi] = sgHas ? sgMax : -3.4e38f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float maxLogit = simd_max((lane < JN) ? sMaxArr[lane] : -3.4e38f);
-        const float ex0 = lvFinite[0] ? exp(lv[0] - maxLogit) : 0.0f;
-        const float ex1 = lvFinite[1] ? exp(lv[1] - maxLogit) : 0.0f;
+        const float ex0 = lvFinite0 ? exp(lv0 - maxLogit) : 0.0f;
+        const float ex1 = lvFinite1 ? exp(lv1 - maxLogit) : 0.0f;
         const float sgSum = simd_sum(ex0 + ex1);
         if (lane == 0u) sSumArr[sgi] = sgSum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float total = 0.0f;
         for (uint j = 0u; j < JN; j++) total += sSumArr[j];
-        cand[0] = lvFinite[0] && (total > 0.0f);
-        cand[1] = lvFinite[1] && (total > 0.0f);
-        p[0] = cand[0] ? (ex0 / total) : -1e30f;
-        p[1] = cand[1] ? (ex1 / total) : -1e30f;
+        cand0 = lvFinite0 && (total > 0.0f);
+        cand1 = lvFinite1 && (total > 0.0f);
+        p0 = cand0 ? (ex0 / total) : -1e30f;
+        p1 = cand1 ? (ex1 / total) : -1e30f;
     }
     if (nGroup > 1u && topkGroup > 0u && topkGroup < nGroup && nGroup <= 64u && (E % nGroup) == 0u) {
-        if (valid[0]) { tgShared.route.sGroupP[e[0]] = p[0]; tgShared.route.sGroupValid[e[0]] = cand[0] ? 1u : 0u; }
-        if (valid[1]) { tgShared.route.sGroupP[e[1]] = p[1]; tgShared.route.sGroupValid[e[1]] = cand[1] ? 1u : 0u; }
+        if (valid0) { tgShared.route.sGroupP[e0] = p0; tgShared.route.sGroupValid[e0] = cand0 ? 1u : 0u; }
+        if (valid1) { tgShared.route.sGroupP[e1] = p1; tgShared.route.sGroupValid[e1] = cand1 ? 1u : 0u; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint epg = E / nGroup;
         for (uint g = sgi; g < nGroup; g += 16u) {
@@ -424,14 +435,15 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sgi == 0u) {
             if (lane < 2u) sWinMask[lane] = 0u;
-            bool gTaken[2] = { false, false };
+            uint gTakenMask = 0u;
             for (uint r = 0u; r < topkGroup; ++r) {
                 float bv = -3.4e38f;
                 uint bi = 0xFFFFFFFFu;
                 bool bhas = false;
+                #pragma unroll
                 for (uint pass = 0u; pass < 2u; ++pass) {
                     const uint g = lane + 32u * pass;
-                    if (g < nGroup && !gTaken[pass] && tgShared.route.sGroupHas[g] != 0u) {
+                    if (g < nGroup && ((gTakenMask & (1u << pass)) == 0u) && tgShared.route.sGroupHas[g] != 0u) {
                         const float v = tgShared.route.sGroupScore[g];
                         if (!bhas || v > bv) { bv = v; bi = g; bhas = true; }
                     }
@@ -440,27 +452,27 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
                 const float gMax = simd_max(bhas ? bv : -3.4e38f);
                 const uint gw = anyG ? simd_min((bhas && bv == gMax) ? bi : 0xFFFFFFFFu) : 0xFFFFFFFFu;
                 if (gw < nGroup) {
-                    if ((gw & 31u) == lane) gTaken[gw >> 5u] = true;
+                    if ((gw & 31u) == lane) gTakenMask |= (1u << (gw >> 5u));
                     if (lane == 0u) sWinMask[gw >> 5u] |= (1u << (gw & 31u));
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (valid[0]) {
-            const uint g0 = e[0] / epg;
-            if ((sWinMask[g0 >> 5u] & (1u << (g0 & 31u))) == 0u) cand[0] = false;
+        if (valid0) {
+            const uint g0 = e0 / epg;
+            if ((sWinMask[g0 >> 5u] & (1u << (g0 & 31u))) == 0u) cand0 = false;
         }
-        if (valid[1]) {
-            const uint g1 = e[1] / epg;
-            if ((sWinMask[g1 >> 5u] & (1u << (g1 & 31u))) == 0u) cand[1] = false;
+        if (valid1) {
+            const uint g1 = e1 / epg;
+            if ((sWinMask[g1 >> 5u] & (1u << (g1 & 31u))) == 0u) cand1 = false;
         }
     }
     {
         float myVal = -3.4e38f;
         uint myIdx = 0xFFFFFFFFu;
         bool myHas = false;
-        if (cand[0]) { myVal = p[0]; myIdx = e[0]; myHas = true; }
-        if (cand[1] && (!myHas || p[1] > myVal)) { myVal = p[1]; myIdx = e[1]; myHas = true; }
+        if (cand0) { myVal = p0; myIdx = e0; myHas = true; }
+        if (cand1 && (!myHas || p1 > myVal)) { myVal = p1; myIdx = e1; myHas = true; }
         const float bMax = simd_max(myHas ? myVal : -3.4e38f);
         const bool sgHas = simd_any(myHas);
         const uint bIdx = sgHas ? simd_min((myHas && myVal == bMax) ? myIdx : 0xFFFFFFFFu) : 0xFFFFFFFFu;
@@ -506,13 +518,13 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
         if (r + 1u == K) break;
         const uint winSG = (w < E) ? ((w & 511u) >> 5u) : 0xFFFFFFFFu;
         if (sgi == winSG) {
-            if (e[0] == w) cand[0] = false;
-            if (e[1] == w) cand[1] = false;
+            if (e0 == w) cand0 = false;
+            if (e1 == w) cand1 = false;
             float myVal = -3.4e38f;
             uint myIdx = 0xFFFFFFFFu;
             bool myHas = false;
-            if (cand[0]) { myVal = p[0]; myIdx = e[0]; myHas = true; }
-            if (cand[1] && (!myHas || p[1] > myVal)) { myVal = p[1]; myIdx = e[1]; myHas = true; }
+            if (cand0) { myVal = p0; myIdx = e0; myHas = true; }
+            if (cand1 && (!myHas || p1 > myVal)) { myVal = p1; myIdx = e1; myHas = true; }
             const float bMax = simd_max(myHas ? myVal : -3.4e38f);
             const bool sgHas = simd_any(myHas);
             const uint bIdx = sgHas ? simd_min((myHas && myVal == bMax) ? myIdx : 0xFFFFFFFFu) : 0xFFFFFFFFu;
@@ -714,11 +726,12 @@ kernel void qwg_router_gemm(device const float* W [[buffer(0)]],
                             constant uint&      weightMode [[buffer(6)]],
                             device const float* shGateW [[buffer(7)]],
                             device float*       shGateOut [[buffer(8)]],
-                            constant uint&      hasShGate [[buffer(9)]],
+                            constant uint&      flags [[buffer(9)]],
                             uint2 tg  [[threadgroup_position_in_grid]],
                             uint  lid [[thread_index_in_threadgroup]],
                             uint2 tpg [[threads_per_threadgroup]]) {
     device const ushort* W16 = (device const ushort*)W;
+    device const half* X16 = (device const half*)X;
     threadgroup float As[32][36];
     threadgroup float Bs[32][36];
     threadgroup float shWs[32];
@@ -726,12 +739,18 @@ kernel void qwg_router_gemm(device const float* W [[buffer(0)]],
     const uint tx = lid & 31u, ty = lid >> 5u;
     const uint sgM = ty >> 1u, sgN = ty & 1u;
     const uint r = lid >> 3u, c = (lid & 7u) << 2u;
-    const bool computeSh = (hasShGate != 0u && tg.x == 0u);
+    const bool computeSh = ((flags & 1u) != 0u && tg.x == 0u);
+    const bool xIsF16 = (flags & 2u) != 0u;
     float shAcc = 0.0f;
     simdgroup_float8x8 acc0 = simdgroup_float8x8(0.0f);
     simdgroup_float8x8 acc1 = simdgroup_float8x8(0.0f);
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
-        const float4 xv = (t0 + r < M) ? *(device const float4*)(X + (size_t)(t0 + r) * K + k0 + c) : float4(0.0f);
+        float4 xv = float4(0.0f);
+        if (t0 + r < M) {
+            const size_t xOff = (size_t)(t0 + r) * K + k0 + c;
+            xv = xIsF16 ? float4(*(device const half4*)(X16 + xOff))
+                        : *(device const float4*)(X + xOff);
+        }
         float4 wv = float4(0.0f);
         if (e0 + r < N) {
             if (weightMode == 1u) {

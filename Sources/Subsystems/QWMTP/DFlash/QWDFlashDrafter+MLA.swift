@@ -504,6 +504,8 @@ extension QWDFlashDrafter {
         let hasConv = config.convKernelSize > 0
         let convProjDim = hasConv ? (2 * config.convKernelSize * (H / max(1, config.convGroupSize))) : 0
         let sc = mla.scratch
+        let needsBarriers = enc.dispatchType == .concurrent
+        @inline(__always) func bar() { if needsBarriers { enc.memoryBarrier(scope: .buffers) } }
 
         if config.numLayers > 0 {
             encodeDFlashNorm(
@@ -511,6 +513,7 @@ extension QWDFlashDrafter {
                 y: propNorm, yRot: propRot, rows: M,
                 mode: hasConv ? 0 : 2, mlaPSO: mla.pso
             )
+            bar()
         }
 
         var lp = DFlashMLALatentMetalParams(
@@ -544,11 +547,11 @@ extension QWDFlashDrafter {
         for l in 0..<config.numLayers {
             let lw = mla.layers[l]
             if let acProj = lw.attnConvProj, let acBase = lw.attnConvBase, let pDyn = propDyn {
-                encodeF16GemvBatched(enc, w: acProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M)
-                encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propRot, rows: M, mode: 0)
+                encodeF16GemvBatched(enc, w: acProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propRot, rows: M, mode: 0); bar()
             }
 
-            try encodeLinearMatmul(enc, weight: lw.qkvGateProj, input: propRot, output: qkvProp, rows: M)
+            try encodeLinearMatmul(enc, weight: lw.qkvGateProj, input: propRot, output: qkvProp, rows: M); bar()
 
             enc.setComputePipelineState(mla.pso.psoLatentPrep)
             qkvProp.bind(enc, index: 0)
@@ -567,8 +570,9 @@ extension QWDFlashDrafter {
                 MTLSize(width: M, height: 2, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
             )
+            bar()
 
-            try encodeLinearMatmul(enc, weight: lw.qbProj, input: sc.qLat, output: sc.qFull, rows: M)
+            try encodeLinearMatmul(enc, weight: lw.qbProj, input: sc.qLat, output: sc.qFull, rows: M); bar()
 
             let kvBSpec = Self.kvBQuantSpec(lw.kvBProj)
             var qbp = DFlashMLAQBMetalParams(
@@ -593,6 +597,7 @@ extension QWDFlashDrafter {
                 threadsPerThreadgroup: MTLSize(width: qAbsTptg, height: 1, depth: 1),
                 pipeline: qAbsPSO
             )
+            bar()
 
             let attnTptg = (mla.pso.psoAttn.effectiveMaxThreadsPerThreadgroup >= 256) ? 256 : 32
             enc.setComputePipelineState(mla.pso.psoAttn)
@@ -609,6 +614,7 @@ extension QWDFlashDrafter {
                 threadsPerThreadgroup: MTLSize(width: attnTptg, height: 1, depth: 1),
                 pipeline: mla.pso.psoAttn
             )
+            bar()
 
             let projPSO = kvBSpec.sub2 ? mla.pso.psoProjUVGateSub2 : mla.pso.psoProjUVGate
             enc.setComputePipelineState(projPSO)
@@ -622,14 +628,15 @@ extension QWDFlashDrafter {
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                 pipeline: projPSO
             )
+            bar()
 
-            try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M)
+            try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propDown, rows: M); bar()
 
             if case let .gated(postSelf)? = lw.postSelfAttnNorm,
                case let .gated(postAttn) = lw.postAttentionNorm {
                 let branch: QWTensorValue
                 if let acBase = lw.attnConvBase, let pDyn = propDyn {
-                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propNorm, rows: M, mode: 2)
+                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propNorm, rows: M, mode: 2); bar()
                     branch = propNorm
                 } else {
                     branch = propDown
@@ -638,35 +645,35 @@ extension QWDFlashDrafter {
                     enc, branch16: branch, postNorm: postSelf, preNorm: postAttn,
                     outPre16: hasConv ? propNorm : propRot, rotateOut: !hasConv,
                     rows: M, mlaPSO: mla.pso
-                )
+                ); bar()
             } else if let acBase = lw.attnConvBase, let pDyn = propDyn {
-                encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1)
+                encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1); bar()
                 encodeDFlashNorm(
                     enc, x: propX, norm: lw.postAttentionNorm,
                     y: propNorm, yRot: propRot, rows: M,
                     mode: hasConv ? 0 : 2, mlaPSO: mla.pso
-                )
+                ); bar()
             } else {
                 encodeDFlashNorm(
                     enc, x: propX, norm: lw.postAttentionNorm,
                     y: propDown, yRot: propRot, rows: M,
                     mode: 3, mlaPSO: mla.pso
-                )
+                ); bar()
             }
 
             if let mcProj = lw.mlpConvProj, let mcBase = lw.mlpConvBase, let pDyn = propDyn {
-                encodeF16GemvBatched(enc, w: mcProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M)
-                encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: mcBase, outOrResidual: propRot, rows: M, mode: 0)
+                encodeF16GemvBatched(enc, w: mcProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: mcBase, outOrResidual: propRot, rows: M, mode: 0); bar()
             }
 
-            try encodeLinearGateUpMatmul(enc, weight: lw.gateUpProj, input: propRot, output: mlpInter, rows: M)
-            try encodeLinearMatmul(enc, weight: lw.downProj, input: mlpInter, output: propDown, rows: M)
+            try encodeLinearGateUpMatmul(enc, weight: lw.gateUpProj, input: propRot, output: mlpInter, rows: M); bar()
+            try encodeLinearMatmul(enc, weight: lw.downProj, input: mlpInter, output: propDown, rows: M); bar()
 
             let isLast = (l == config.numLayers - 1)
             if case let .gated(postFFN)? = lw.postFeedforwardNorm {
                 let branch: QWTensorValue
                 if let mcBase = lw.mlpConvBase, let pDyn = propDyn {
-                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propNorm, rows: M, mode: 2)
+                    encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propNorm, rows: M, mode: 2); bar()
                     branch = propNorm
                 } else {
                     branch = propDown
@@ -681,15 +688,15 @@ extension QWDFlashDrafter {
                     enc, branch16: branch, postNorm: postFFN, preNorm: nextPre,
                     outPre16: hasConv ? propNorm : propRot, rotateOut: !hasConv,
                     rows: M, mlaPSO: mla.pso
-                )
+                ); bar()
             } else if let mcBase = lw.mlpConvBase, let pDyn = propDyn {
-                encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propX, rows: M, mode: 1)
+                encodeConvApply(enc, x: propDown, dyn: pDyn, baseKernel: mcBase, outOrResidual: propX, rows: M, mode: 1); bar()
                 if !isLast {
                     encodeDFlashNorm(
                         enc, x: propX, norm: mla.layers[l + 1].inputNorm,
                         y: propNorm, yRot: propRot, rows: M,
                         mode: hasConv ? 0 : 2, mlaPSO: mla.pso
-                    )
+                    ); bar()
                 }
             } else {
                 let nextNorm = isLast ? mla.finalNorm : mla.layers[l + 1].inputNorm
@@ -697,7 +704,7 @@ extension QWDFlashDrafter {
                     enc, x: propX, norm: nextNorm,
                     y: propDown, yRot: propRot, rows: M,
                     mode: 3, mlaPSO: mla.pso
-                )
+                ); bar()
             }
         }
 

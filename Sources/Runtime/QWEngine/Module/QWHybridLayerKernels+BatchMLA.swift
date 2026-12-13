@@ -86,7 +86,7 @@ extension FullAttentionLayerKernel {
                 weight: gateProj, output: gateSlice, activeRows: B)
         }
         let pk = driver.perKindRopeTables[w.layerKind]
-        let usesPerKindZeroTail = (pk != nil && pk!.rotaryDims != geometry.rotaryDims)
+        let usesPerKindZeroTail = (pk != nil && pk!.rotaryDims != geometry.rotaryDims && pk!.rotaryDims % 16 != 0)
         let qTmp = driver.prefixRows(psc.attnY16, rows: B, cols: qOut, dt: .f16)
         let kOff = ((B * qOut * 2 + 15) & ~15)
         let kTmp = QWTensorValue(region: psc.attnY16.region, offset: psc.attnY16.offset + kOff,
@@ -116,14 +116,11 @@ extension FullAttentionLayerKernel {
         let layerSW = geometry.virtualLayerSlidingWindow(l)
         for b in 0..<B {
             let sess = sessions[b]
-            let pos = sess.position
-            let ropePos = max(0, pos + sess.roundRecord.mropeDelta)
-            let views = sess.attnKVViews[fullAttnIdx]
+            let ropePos = max(0, sess.position + sess.roundRecord.mropeDelta)
             let qRow = driver.stridedRow(psc.attQR16, row: b, cols: qOut, dt: .f16)
             let kRow = driver.stridedRow(psc.attKR16, row: b, cols: kvC, dt: .f16)
             let vRow = driver.stridedRow(psc.attV16, row: b, cols: kvC, dt: .f16)
-            let oRow = driver.stridedRow(psc.attOut, row: b, cols: qC, dt: .f16)
-            if let pk, pk.rotaryDims != geometry.rotaryDims {
+            if usesPerKindZeroTail, let pk {
                 let qRowIn = driver.stridedRow(qTmp, row: b, cols: qOut, dt: .f16)
                 let kRowIn = driver.stridedRow(kTmp, row: b, cols: kvC, dt: .f16)
                 try QWRopeApply.encodeZeroTail(
@@ -143,17 +140,37 @@ extension FullAttentionLayerKernel {
                     enc, hal: driver.hal,
                     attnY: yRow, qOut: qRow, kOut: kRow, vOut: vRow,
                     wq: w.wq, wk: w.wkTiled, qkvBias: w.qkvBias,
-                    positionStart: ropePos, count: 1, customTable: pkTable)
+                    positionStart: ropePos, count: 1, customTable: pkTable,
+                    rotaryDims: pk?.rotaryDims)
             }
-            enc.memoryBarrier(scope: .buffers)
+        }
+        enc.memoryBarrier(scope: .buffers)
+        let batchPartials = try driver.sharedBatchAttentionPartials(rows: B)
+        if let batchPartials {
+            enc.useResource(batchPartials.region.buffer, usage: [.read, .write])
+        }
+        for b in 0..<B {
+            let sess = sessions[b]
+            let pos = sess.position
+            let views = sess.attnKVViews[fullAttnIdx]
+            let qRow = driver.stridedRow(psc.attQR16, row: b, cols: qOut, dt: .f16)
+            let kRow = driver.stridedRow(psc.attKR16, row: b, cols: kvC, dt: .f16)
+            let vRow = driver.stridedRow(psc.attV16, row: b, cols: kvC, dt: .f16)
+            let oRow = driver.stridedRow(psc.attOut, row: b, cols: qC, dt: .f16)
             let activeKeys = layerSW > 0 ? min(pos + 1, layerSW) : (pos + 1)
+            let slotPartials: QWMRegion = batchPartials.map { bp in
+                QWMRegion(buffer: bp.region.buffer, base: bp.region.base + b * bp.rowBytes, length: bp.rowBytes)
+            } ?? driver.sc.partials
             try attnDecode.encode(
                 enc, qgate: qRow, kv: views, knew: kRow, vnew: vRow,
-                partials: driver.sc.partials, out: oRow,
+                partials: slotPartials, out: oRow,
                 C: pos, splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
                 slidingWindow: layerSW)
-            enc.memoryBarrier(scope: .buffers)
+            if batchPartials == nil && b + 1 < B {
+                enc.memoryBarrier(scope: .buffers)
+            }
         }
+        enc.memoryBarrier(scope: .buffers)
         if w.gateProj != nil, let gatePSO = driver.headwiseGatePSO {
             try encodeHeadwiseGate(
                 enc, hal: driver.hal, pso: gatePSO,
@@ -227,13 +244,13 @@ extension FullAttentionLayerKernel {
         if let wq = w.wq {
             try QWNorm.encodeArbitraryRMSNorm(
                 enc, hal: driver.hal, x: qIn, gamma: wq, out: qIn,
-                rows: rows * g.qHeads, hidden: g.headDim, eps: g.rmsEps, hasUnitOffset: false)
+                rows: rows * g.qHeads, hidden: g.headDim, eps: g.rmsEps, hasUnitOffset: true)
         }
         if let wk = w.wkTiled {
             let wkOne = wk.slice(byteOffset: 0, count: g.headDim, dtype: .f16)
             try QWNorm.encodeArbitraryRMSNorm(
                 enc, hal: driver.hal, x: kIn, gamma: wkOne, out: kIn,
-                rows: rows * g.kvHeads, hidden: g.headDim, eps: g.rmsEps, hasUnitOffset: false)
+                rows: rows * g.kvHeads, hidden: g.headDim, eps: g.rmsEps, hasUnitOffset: true)
         }
     }
 }

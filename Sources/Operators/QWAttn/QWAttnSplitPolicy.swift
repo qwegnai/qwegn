@@ -48,15 +48,16 @@ public enum QWAttnSplitPolicy {
 
         if wFloor == 0 {
             let sWave = min(cap, cores / heads)
-            if sWave > raw && keys >= sWave * 64 && waveEfficiency(sWave) > waveEfficiency(raw) {
-                return sWave
+            let target = min(sWave, keys / 64)
+            if target > raw && waveEfficiency(target) > waveEfficiency(raw) {
+                return target
             }
             return raw
         }
 
         let sDown = max(1, (wFloor * cores) / heads)
         let sUp = min(cap, ((wFloor + 1) * cores) / heads)
-        let minDown = max(1, (raw * 3 + 3) / 4)
+        let minDown = max(8, (raw * 3 + 3) / 4)
         if rem * 2 <= cores && sDown >= minDown && waveEfficiency(sDown) > waveEfficiency(raw) {
             return sDown
         }
@@ -145,5 +146,41 @@ public enum QWAttnSplitPolicy {
         if gpuCores >= 56 { return 16 }
         if gpuCores >= 13 { return 8 }
         return 4
+    }
+
+    /// Wave-aligned Split-KV split count for DFlash 2 / DSpine attention (`activeKeys >= 256`).
+    public static func dflashAttnSplits(
+        kvHeads: Int,
+        qTiles: Int,
+        activeKeys: Int,
+        maxSplits: Int = 16,
+        gpuCores: Int = 40,
+        tokensPerSplit: Int = 256
+    ) -> Int {
+        let cap = max(1, maxSplits)
+        guard activeKeys >= 256, cap > 1 else { return 1 }
+        let groups = max(1, kvHeads * max(1, qTiles))
+        let cores = max(1, gpuCores)
+        let tps = max(32, tokensPerSplit)
+        let raw = min(cap, max(2, (activeKeys + tps - 1) / tps))
+        let step = waveAlignedStep(cores: cores, groups: groups)
+        let waveTarget = max(raw, min(cap, max(1, (2 * cores + groups - 1) / groups)))
+        let aligned = ((waveTarget + step - 1) / step) * step
+        if aligned <= cap && aligned * 64 <= activeKeys + 63 {
+            return aligned
+        }
+        if step <= cap && step * 64 <= activeKeys + 63 {
+            let maxAligned = (min(cap, max(1, activeKeys / 64)) / step) * step
+            if maxAligned >= 2 { return maxAligned }
+        }
+        return max(1, min(cap, raw))
+    }
+
+    /// Core- and head-group-aware HCA Split-KV splits targeting at least one full GPU wave at `T=1`.
+    public static func hcaDefaultSplits(gpuCores: Int, qHeads: Int, hgPerTG: Int, maxSplits: Int = 32) -> Int {
+        let cores = max(1, gpuCores)
+        let headGroups = max(1, (qHeads + max(1, hgPerTG) - 1) / max(1, hgPerTG))
+        let target = (cores + headGroups - 1) / headGroups
+        return max(1, min(maxSplits, max(hcaDefaultSplits(gpuCores: cores), target)))
     }
 }

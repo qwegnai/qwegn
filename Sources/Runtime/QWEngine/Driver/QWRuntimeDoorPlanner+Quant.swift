@@ -85,6 +85,7 @@ extension QWRuntimeDoorPlanner {
         ) -> ActiveQuantProfile {
             var kinds = Set<QWWeightView.ContainerKind>()
             var headKind: HeadKind?
+            var embedHeadKind: HeadKind?
             var hasFP = false
             var hasSub2 = false
             var hasDense = false
@@ -119,13 +120,24 @@ extension QWRuntimeDoorPlanner {
                                 group: kind.groupSize,
                                 isSHVQ: kind.isSHVQ
                             )
+                        } else if isEmbedTokensTensor(name) {
+                            let isInc = kind.isIncumbentContainer
+                            embedHeadKind = .q4g(
+                                isIncumbent: isInc,
+                                isAQ4: !isInc,
+                                bits: kind.bits,
+                                group: kind.groupSize,
+                                isSHVQ: kind.isSHVQ
+                            )
                         }
                     } else if isLMHeadTensor(name) {
                         headKind = (kindTag == "f16") ? .f16 : .bf16
+                    } else if isEmbedTokensTensor(name) {
+                        embedHeadKind = (kindTag == "f16") ? .f16 : .bf16
                     }
                 }
                 if headKind == nil, geometry.descriptor.tieWordEmbeddings {
-                    headKind = .bf16
+                    headKind = embedHeadKind ?? .bf16
                 }
             } else {
                 addContainers(from: weightFormat, into: &kinds)
@@ -164,6 +176,13 @@ extension QWRuntimeDoorPlanner {
                 || name == "model.lm_head.weight"
                 || name == "language_model.lm_head.weight"
                 || name == "model.language_model.lm_head.weight"
+        }
+
+        private static func isEmbedTokensTensor(_ name: String) -> Bool {
+            name == "embed_tokens.weight"
+                || name == "model.embed_tokens.weight"
+                || name == "language_model.model.embed_tokens.weight"
+                || name == "model.language_model.embed_tokens.weight"
         }
 
         internal static func containerKind(for entry: QWQTensorEntry) -> QWWeightView.ContainerKind? {

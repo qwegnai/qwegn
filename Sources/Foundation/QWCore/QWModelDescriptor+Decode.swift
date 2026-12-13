@@ -409,7 +409,8 @@ extension QWModelDescriptor {
             )
         }()
 
-        let resolvedRopeInterleave = t.rope_interleave ?? t.indexer_rope_interleave ?? familySpec.defaultRopeInterleave
+        let resolvedRopeInterleave = t.rope_interleave ?? familySpec.defaultRopeInterleave
+        let resolvedIndexerRopeInterleave = t.indexer_rope_interleave ?? resolvedRopeInterleave
         let parsedHybridMLA: HybridMLAConfig? = try {
             guard hasHybridMLA else { return nil }
             guard let qLora = t.hybrid_mla_q_lora_rank ?? t.q_lora_rank else {
@@ -750,7 +751,7 @@ extension QWModelDescriptor {
             indexKPoolCompress: t.index_kpool_compress ?? false,
             indexKPoolAlwaysSelectTail: t.index_kpool_always_select_tail ?? false,
             indexShareForMTP: t.index_share_for_mtp_iteration ?? false,
-            indexerRopeInterleave: resolvedRopeInterleave,
+            indexerRopeInterleave: resolvedIndexerRopeInterleave,
             gdnVectorDecay: isKDA,
             gdnLowRankDim: gdnLowRank,
             gdnGateLowerBound: kdaLower,

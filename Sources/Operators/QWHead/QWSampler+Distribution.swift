@@ -122,22 +122,31 @@ extension QWSampler {
         guard sum.isFinite, sum > 0, Self.allFiniteNonNegSIMD(e, sum: sum) else {
             throw QWSamplerError.invalid("invalid softmax mass")
         }
-        // ── top-k 64: BOUNDED MIN-HEAP of the k LARGEST (O(N log k),
-        //    reused scratch, e never mutated). v1/v2 median-of-medians cost
-        //    2977 µs of swaps+pivot allocations (sampler_profile: exp pass
-        //    33 µs, select 2977 — the select WAS the sampler). v3 first
-        //    cut had the comparison BACKWARDS (e[i] < root keeps the k
-        //    SMALLEST → keepK held ~N ids → the desc sort cost 5 ms and
-        //    the peaked fixture's tests still passed because the nucleus
-        //    cumsum breaks long before the kth boundary matters when the
-        //    top-k mass ≥ p). The contract only binds on a FLAT fixture
-        //    (top-64 mass < p): torch restricts candidates to the k — a
-        //    superset select would draw from the whole tail. Law: test
-        //    the boundary the code implements, not just the headline path.
+        // Pure-temperature O(N) bypass when untruncated; otherwise bounded O(N log K) min-heap of the K largest.
+        let count = e.count
+        if K >= count && P >= 1.0 {
+            var keep: [Int] = []
+            var weights: [Double] = []
+            keep.reserveCapacity(count)
+            weights.reserveCapacity(count)
+            var massD = 0.0
+            for i in 0..<count {
+                let w = Double(e[i])
+                if w > 0.0 {
+                    keep.append(i)
+                    weights.append(w)
+                    massD += w
+                }
+            }
+            guard massD.isFinite, massD > 0, !keep.isEmpty else {
+                throw QWSamplerError.invalid("invalid survivor mass")
+            }
+            return QWSamplingDistribution(vocabulary: count, ids: keep, weights: weights,
+                                          mass: massD, fullMass: Double(sum))
+        }
         heapScratch.removeAll(keepingCapacity: true)
         heapScratch.reserveCapacity(K)
         var maxEvicted: Float = -1.0
-        let count = e.count
         let initK = min(K, count)
         for i in 0..<initK {
             heapScratch.append(i)

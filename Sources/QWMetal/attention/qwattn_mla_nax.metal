@@ -14,22 +14,20 @@ kernel void qwg_mla_sparse_attn_nax(
     device half*                 uLatOut   [[buffer(6)]],
     constant MLASparseAttnParams& p        [[buffer(7)]],
     uint2                        tg        [[threadgroup_position_in_grid]],
-    uint                         tid       [[thread_index_in_threadgroup]],
     uint                         sg        [[simdgroup_index_in_threadgroup]],
     uint                         lane      [[thread_index_in_simdgroup]]
 ) {
     if (tg.x >= p.T) return;
-    threadgroup float sPart[2 * 4 * 16 * 32];
-    threadgroup uint  blkIdx[1024];
+    threadgroup float sPart[4 * 16 * 32];
     if (p.kvMode == 0u) {
         qwg_mla_nax_attend<false, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
-                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, tid, 0u, sg, lane, sPart, blkIdx);
+                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
     } else if (p.kvMode == 1u) {
         qwg_mla_nax_attend<false, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
-                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, tid, 0u, sg, lane, sPart, blkIdx);
+                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
     } else {
         qwg_mla_nax_attend<false, 2u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
-                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, tid, 0u, sg, lane, sPart, blkIdx);
+                                          tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
     }
 }
 
@@ -47,22 +45,20 @@ kernel void qwg_mla_sparse_attn_nax_split(
     device float2*               partML    [[buffer(8)]],
     uint3                        tg        [[threadgroup_position_in_grid]],
     uint3                        ntg       [[threadgroups_per_grid]],
-    uint                         tid       [[thread_index_in_threadgroup]],
     uint                         sg        [[simdgroup_index_in_threadgroup]],
     uint                         lane      [[thread_index_in_simdgroup]]
 ) {
     if (tg.x >= p.T) return;
-    threadgroup float sPart[2 * 4 * 16 * 32];
-    threadgroup uint  blkIdx[1024];
+    threadgroup float sPart[4 * 16 * 32];
     if (p.kvMode == 0u) {
         qwg_mla_nax_attend<true, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
-                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, tid, 0u, sg, lane, sPart, blkIdx);
+                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
     } else if (p.kvMode == 1u) {
         qwg_mla_nax_attend<true, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
-                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, tid, 0u, sg, lane, sPart, blkIdx);
+                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
     } else {
         qwg_mla_nax_attend<true, 2u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
-                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, tid, 0u, sg, lane, sPart, blkIdx);
+                                         tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
     }
 }
 #else

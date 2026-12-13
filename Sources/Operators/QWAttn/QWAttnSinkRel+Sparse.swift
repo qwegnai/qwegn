@@ -85,15 +85,25 @@ extension QWAttnSinkRel {
             throw QWAttnSinkRelError.badShape("listStride \(listStride) must be >= 0")
         }
         let useNAX = hal.caps.isMetal4TensorCapable
+        let pso = try prefillSparsePipeline(config.kvMode)
+        let gqa = config.nH / config.nKV
+        let limit = pso.effectiveMaxThreadsPerThreadgroup
+        let twoSG = useNAX || (64 * gqa <= limit)
+        let tileRows = useNAX ? 32 : (twoSG ? 16 : 8)
+        let tgWidth = (twoSG ? 64 : 32) * gqa
+        guard tgWidth <= limit else {
+            throw QWAttnSinkRelError.unsupportedHardware(
+                "sparse prefill threadgroup \(tgWidth) (gqa \(gqa)) exceeds PSO limit \(limit)"
+            )
+        }
         let listTiles = (T + 31) / 32
-        let numTiles = (T + (useNAX ? 31 : 15)) / (useNAX ? 32 : 16)
+        let numTiles = (T + tileRows - 1) / tileRows
         let isCompactTile = perTileBlockList
             ?? (blockCount.shape.elementCount < T || blockList.shape.elementCount < T * listStride)
         let reqRows = isCompactTile ? listTiles : T
         try validateIntTensor(blockCount, minElements: reqRows, name: "blockCount")
         try validateIntTensor(blockList, minElements: reqRows * listStride, name: "blockList")
 
-        let pso = try prefillSparsePipeline(config.kvMode)
         var params = makeMetalParams(
             config: config, T: T, posOffset: posOffset, kvLen: resolvedKVLen,
             ringCap: kv.ringCap, splits: 1
@@ -116,14 +126,6 @@ extension QWAttnSinkRel {
         blockCount.bind(enc, index: 12)
         enc.setBytes(&sp, length: MemoryLayout<SparseMeta>.stride, index: 13)
 
-        let gqa = config.nH / config.nKV
-        let tgWidth = 64 * gqa
-        let limit = pso.effectiveMaxThreadsPerThreadgroup
-        guard tgWidth <= limit else {
-            throw QWAttnSinkRelError.unsupportedHardware(
-                "sparse prefill threadgroup \(tgWidth) (64 * gqa \(gqa)) exceeds PSO limit \(limit)"
-            )
-        }
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: numTiles, height: config.nKV, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),

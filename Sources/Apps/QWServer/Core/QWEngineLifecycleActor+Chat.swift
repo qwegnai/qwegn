@@ -169,6 +169,13 @@ private final class ChatStreamCapture: @unchecked Sendable {
             }
             return true
         }
+        if sawToolCallOpen,
+           let lo = toolOpenTargets.compactMap({ Self.lastOffsetOfBytes(fullUTF8, needle: $0) }).max() {
+            let tail = String(decoding: fullUTF8[lo...], as: UTF8.self)
+            if QWToolCallParser.firstCompleteToolCallEnd(in: tail, envelopes: toolEnvelopes) == nil {
+                return true
+            }
+        }
         return false
     }
 
@@ -228,7 +235,9 @@ private final class ChatStreamCapture: @unchecked Sendable {
                     return (false, nil)
                 }
             } else if let decoded = try? streamDecoder.decode(id, skipSpecialTokens: !preservedSpecialIds.contains(id)) {
-                piece = (decoded.isEmpty && wasInThinking && id == endThinkTokenId) ? endThinkCloseTag : decoded
+                let insideOpenJson = isConstrainedJson && (jsonTracker.completedByteOffset == nil)
+                let preserveEndThink = wasInThinking || insideOpenToolFunctionLocked() || insideOpenJson
+                piece = (decoded.isEmpty && preserveEndThink && id == endThinkTokenId) ? endThinkCloseTag : decoded
             }
             guard !piece.isEmpty else { return (true, nil) }
 

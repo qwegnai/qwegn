@@ -310,6 +310,7 @@ enum Ink2FPCandidates {
         enc.setBuffer(bufs.topWBuf, offset: 0, index: 4); enc.setBuffer(bufs.outBuf, offset: 0, index: 5)
         enc.setBytes(&cp, length: MemoryLayout<Ink2MoECombineP>.stride, index: 6)
         enc.setBuffer(bufs.topWBuf, offset: 0, index: 7)
+        enc.setBuffer(bufs.outBuf, offset: 0, index: 8)
         let gx = (((bufs.h + 3) / 4) + 255) / 256
         enc.dispatchThreadgroups(MTLSize(width: gx, height: t, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))

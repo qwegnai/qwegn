@@ -14,10 +14,8 @@ public enum QWMoEOperator {
         routerCols: Int, isGroupedNax: Bool, skipRot32: Bool,
         exactFP32Router: Bool = false
     ) throws -> (xPlain: QWTensorValue, xRot: QWTensorValue) {
-        let useRouterPlainF16 = !exactFP32Router && skipRot32 && isGroupedNax && T >= 64
-            && hal.caps.isMetal4TensorCapable
-            && (router.shape.dtype == .bf16 || router.shape.dtype == .f32)
-            && routerCols % 64 == 0 && H % 32 == 0
+        let useRouterPlainF16 = skipRot32 && T >= 9 && H % 32 == 0
+        let _ = (isGroupedNax, router, routerCols, exactFP32Router)
         if useRouterPlainF16 && hal.weightBasis == .standard {
             return (x16, s.xRot32)
         }
@@ -417,7 +415,10 @@ public enum QWMoEOperator {
             && s.tileCount != nil && (useFusedMoE || s.gu16 != nil)
             && s.dnHi != nil && s.naxX16 != nil
         let skipRot32 = isGroupedNax && (
-            ISh == 0 || (T >= 64 && H % 64 == 0 && (2 * ISh) % 64 == 0)
+            ISh == 0 || (T >= 9 && H % 64 == 0 && (2 * ISh) % 64 == 0 && H <= s.maxTileWidth
+                && (w.sharedGateUp == nil
+                    || canUseNaxDenseProj(hal: hal, weight: w.sharedGateUp, rows: T,
+                                          maxTileWidth: s.maxTileWidth, minNaxRows: 9)))
         )
 
         let xPlain: QWTensorValue
@@ -433,13 +434,13 @@ public enum QWMoEOperator {
                 isGroupedNax: isGroupedNax, skipRot32: skipRot32,
                 exactFP32Router: w.exactFP32Router)
             xe16ForNax = x16
-            shPrecast16 = T >= 64 ? x16 : nil
+            shPrecast16 = T >= 9 ? x16 : nil
             needsCastXe16 = false
         case .f32PreRotated(let plain, let rotated, let precast16):
             xPlain = plain
             xRot = rotated
             xe16ForNax = precast16 ?? s.naxX16
-            shPrecast16 = T >= 64 ? (precast16 ?? s.naxX16) : nil
+            shPrecast16 = T >= 9 ? (precast16 ?? s.naxX16) : nil
             needsCastXe16 = (precast16 == nil)
         }
 
@@ -455,7 +456,8 @@ public enum QWMoEOperator {
             }
             let canAliasShAct16 = ISh > 0
                 && naxX16.shape.elementCount >= T * (H + ISh)
-                && canUseNaxDenseProj(hal: hal, weight: w.sharedDown, rows: T, maxTileWidth: s.maxTileWidth)
+                && canUseNaxDenseProj(hal: hal, weight: w.sharedDown, rows: T,
+                                      maxTileWidth: s.maxTileWidth, minNaxRows: 9)
             let shAct16 = canAliasShAct16
                 ? naxX16.slice(byteOffset: T * H * 2, count: T * ISh, dtype: .f16)
                 : nil
@@ -474,7 +476,7 @@ public enum QWMoEOperator {
                     let naxY = s.naxY16 ?? naxX16
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shGU, x: xRot, y: guSh,
                                                   naxX16: naxX16, naxY16: naxY, maxTileWidth: s.maxTileWidth,
-                                                  rows: T, x16Precast: shPrecast16)
+                                                  rows: T, x16Precast: shPrecast16, minNaxRows: 9)
                 }
             }
             barrier()
@@ -490,20 +492,25 @@ public enum QWMoEOperator {
                                                     rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: s.actSh32 ?? s.shared,
                                                   y: s.shared, naxX16: out16Sh, naxY16: out16Sh,
-                                                  maxTileWidth: s.maxTileWidth, rows: T, x16Precast: out16Sh)
+                                                  maxTileWidth: s.maxTileWidth, rows: T,
+                                                  x16Precast: out16Sh, minNaxRows: 9)
                 } else if let guSh = s.guSh32, let actSh = s.actSh32 {
                     let shScratch0 = naxX16.slice(byteOffset: 0, count: T * H, dtype: .f16)
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shGU, x: xRot, y: guSh,
-                                                  naxX16: shScratch0, naxY16: shScratch0, maxTileWidth: H,
-                                                  rows: T, x16Precast: shPrecast16)
+                                                  naxX16: shScratch0, naxY16: shScratch0, maxTileWidth: s.maxTileWidth,
+                                                  rows: T, x16Precast: shPrecast16, minNaxRows: 9)
                     try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSh, act: actSh, rows: T,
                                                 intermediate: ISh, act16: shAct16,
                                                 swigluClamp: w.sharedSwigluClamp)
+                    let xeAliasesNax = (xe16.region.buffer === naxX16.region.buffer)
+                        && (xe16.region.base + xe16.offset == naxX16.region.base + naxX16.offset)
                     let shScratch = shAct16 ?? shScratch0
+                    let shDownMaxTile = (shAct16 != nil || (!needsCastXe16 && !xeAliasesNax && shScratch0.shape.elementCount >= T * ISh))
+                        ? s.maxTileWidth : 0
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: actSh, y: s.shared,
                                                   naxX16: shScratch, naxY16: shScratch,
-                                                  maxTileWidth: shAct16 != nil ? s.maxTileWidth : 0,
-                                                  rows: T, x16Precast: shAct16)
+                                                  maxTileWidth: shDownMaxTile,
+                                                  rows: T, x16Precast: shAct16, minNaxRows: 9)
                 }
             } else if concurrentBarriers, !useFusedSh, let guSh = s.guSh32, let actSh = s.actSh32, ISh > 0 {
                 try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSh, act: actSh, rows: T,
@@ -526,7 +533,7 @@ public enum QWMoEOperator {
                 try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: actSh, y: s.shared,
                                               naxX16: naxX16, naxY16: naxY,
                                               maxTileWidth: shAct16 != nil ? s.maxTileWidth : 0,
-                                              rows: T, x16Precast: shAct16)
+                                              rows: T, x16Precast: shAct16, minNaxRows: 9)
             }
             try rotateEncoder(&enc)
             try Self.encodeRoutedNaxGateUpAndAct(

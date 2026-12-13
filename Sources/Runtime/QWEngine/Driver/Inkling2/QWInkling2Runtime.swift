@@ -594,20 +594,40 @@ final class QWInkling2Runtime: @unchecked Sendable {
                     let stepUnconstrained = (request.constraint == nil || request.constraint?.isUnconstrainedNow == true)
                     let stepGreedyHead = sampler.config.isGreedy && stepUnconstrained && lpSampler == nil
                         && (!usePenalty || penaltyHistory.isEmpty)
+                    let canGPUStochastic = !sampler.config.isGreedy && !sampler.config.hasExplicitSeed
+                        && stepUnconstrained && sampler.config.uniformVersion == .upper24
+                        && session.tokenSelector != nil
+                        && (!usePenalty || penaltyHistory.count <= QWTokenSelector.maxRepetitionTokens)
+                    let gpuDraftReq: FNGPUStochasticDraftRequest? = canGPUStochastic
+                        ? FNGPUStochasticDraftRequest(
+                            params: QWStochasticSelectionParams(
+                                config: sampler.config, vocab: V, seed: sampler.config.seed,
+                                philoxOffsetBase: sampler.drawsConsumed),
+                            repetitionHistoryByRow: usePenalty ? [penaltyHistory] : [])
+                        : nil
                     try withGPUTurn {
                         try forwardPass.forward(
                             tokens: [lastTok], posOffset: pos, runHeadRows: 1,
                             greedyHead: stepGreedyHead,
-                            updateState: true, profiler: decodeProfiler
+                            updateState: true, profiler: decodeProfiler,
+                            stochasticDraft: gpuDraftReq
                         )
                     }
                     pos += 1
-                    let tok = try sampleRowToken(
-                        row: 0, vocab: V, useGreedyHead: stepGreedyHead,
-                        logitsPtr: logitsPtr, headTokPtr: headTokPtr,
-                        sampler: sampler, penaltyHistory: penaltyHistory,
-                        constraint: request.constraint, allowedScratch: &allowedScratch
-                    )
+                    let tok: Int
+                    if gpuDraftReq != nil, let sel = session.tokenSelector,
+                       let hdr = try? sel.proposalBuffers.readSparseProposal(row: 0, vocabulary: V).header,
+                       hdr.isFinite, !hdr.overflow {
+                        sampler.advanceDraws(by: 1)
+                        tok = hdr.token
+                    } else {
+                        tok = try sampleRowToken(
+                            row: 0, vocab: V, useGreedyHead: stepGreedyHead,
+                            logitsPtr: logitsPtr, headTokPtr: headTokPtr,
+                            sampler: sampler, penaltyHistory: penaltyHistory,
+                            constraint: request.constraint, allowedScratch: &allowedScratch
+                        )
+                    }
                     stepMs.append(elapsedSeconds(stepStart.duration(to: clock.now)) * 1000.0)
                     let outcome = try consumeEmittedToken(
                         tok, row: 0, vocab: V, logitsPtr: logitsPtr,

@@ -60,6 +60,9 @@ extension QWInkling2Runtime {
         let weightEst = QWDFlashFootprint.drafterWeightBytes(packPath: url.path, isDSpine: false)
         let maxChunkPlan = max(32, min(8192, prefillChunkSize))
         let baseScratch = QWDFlashFootprint.estimateScratchBytes(config: cfg, sessionSlotCount: 1)
+            + QWTokenSelector.allocationBytes(
+                vocabLimit: descriptor.vocab, vocabulary: descriptor.vocab, maxRows: 16
+            )
         let extraTapBytes = max(0, maxChunkPlan - cfg.maxCacheSize) * cfg.targetLayerIds.count * descriptor.hidden * 2
         return DFlashStartupSelection(
             path: url.path, config: cfg, weightBytes: weightEst, fixedBytes: baseScratch + extraTapBytes
@@ -121,6 +124,87 @@ extension QWInkling2Runtime {
                 throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DFlash post-verify ingest failed")
             }
         }
+    }
+
+    private func encodeDFlashAnchorMaskEmbed(
+        _ enc: any MTLComputeCommandEncoder,
+        dflash: QWDFlashDrafter,
+        propX32: QWTensorValue,
+        anchorTok: Int,
+        maskTok: Int,
+        rows: Int
+    ) {
+        let H = descriptor.hidden
+        let tokPtr = session.dflashEmbedTokBuf.contents().assumingMemoryBound(to: Int32.self)
+        withExtendedLifetime(session.dflashEmbedTokBuf) {
+            tokPtr[0] = Int32(anchorTok)
+            tokPtr[1] = Int32(maskTok)
+        }
+        var ep = QWInkling2Forward.EmbedP(
+            T: 2, H: UInt32(H), V: UInt32(descriptor.vocab), eps: descriptor.rmsEps
+        )
+        enc.setComputePipelineState(forwardPass.pEmbed)
+        enc.setBuffer(session.dflashEmbedTokBuf, offset: 0, index: 0)
+        enc.setBuffer(weights.embedTokens.buffer, offset: weights.embedTokens.offset, index: 1)
+        enc.setBuffer(weights.embedNorm.buffer, offset: weights.embedNorm.offset, index: 2)
+        enc.setBuffer(session.dflashEmbedOutBuf, offset: 0, index: 3)
+        enc.setBytes(&ep, length: MemoryLayout<QWInkling2Forward.EmbedP>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: 2, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        enc.memoryBarrier(scope: .buffers)
+        dflash.encodeStagePropBF16(
+            enc, tableBuffer: session.dflashEmbedOutBuf, byteOffset: 0,
+            propX: propX32, anchorToken: 0, maskToken: 1, rows: rows
+        )
+    }
+
+    private func makeDFlashStochasticVerifyRequest(
+        dflash: QWDFlashDrafter,
+        drafts: [Int],
+        usedGPUProposals: Bool,
+        activeTreePlan: Ink2TreeVerifyPlan?,
+        constraint: (any QWTokenConstraint)?,
+        sampler: QWSampler,
+        stream: QWMTPRandomStream?,
+        usePenalty: Bool,
+        recentGeneratedForPenalty: [Int],
+        penaltyHistory: [Int]
+    ) throws -> FNGPUStochasticVerifyRequest? {
+        let V = ink2.unpaddedVocabSize
+        let cfg = sampler.config
+        guard !cfg.isGreedy, usedGPUProposals, activeTreePlan == nil, constraint == nil,
+              !drafts.isEmpty,
+              session.tokenSelector != nil,
+              let propBufs = dflash.stochasticProposalBuffers,
+              let stream else {
+            return nil
+        }
+        var repByRow: [[Int]] = []
+        if usePenalty {
+            repByRow.reserveCapacity(1 + drafts.count)
+            for row in 0...drafts.count {
+                let rep = Self.loopPenaltyHistory(
+                    baseRecent: recentGeneratedForPenalty,
+                    baseActive: penaltyHistory,
+                    draftPrefix: drafts.prefix(row),
+                    vocab: V
+                )
+                guard rep.count <= QWTokenSelector.maxRepetitionTokens else { return nil }
+                repByRow.append(rep)
+            }
+        }
+        let lcWin = try stream.beginLCRound(drafts: drafts.count, maxDrafts: max(15, drafts.count))
+        let effTopK = cfg.topK > 0 ? min(cfg.topK, V) : V
+        return FNGPUStochasticVerifyRequest(
+            draftProposals: propBufs,
+            draftCount: drafts.count,
+            params: QWStochasticSelectionParams(
+                temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
+                repetitionPenalty: cfg.repetitionPenalty,
+                seed: stream.seed, philoxOffsetBase: lcWin.start
+            ),
+            repetitionHistoryByRow: repByRow
+        )
     }
 
     func runDFlashSpeculativeDecode(
@@ -212,17 +296,62 @@ extension QWInkling2Runtime {
             anchor: Int,
             stream: QWMTPRandomStream?,
             pendingIngest: (rowStride: Int, oldPos: Int, keptNodes: [Int])? = nil
-        ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal], usedPLD: Bool) {
+        ) throws -> (drafts: [Int], proposals: [QWMTPGumbelProposal], usedGPUProposals: Bool, usedPLD: Bool) {
             if pendingIngest == nil {
                 let fast = proposeCanonicalOrPLD()
-                if !fast.isEmpty { return (fast, [], true) }
+                if !fast.isEmpty { return (fast, [], false, true) }
             }
             let cnt = maxVerifyDrafts(cap: linCap)
             guard cnt > 0 else {
                 if let pi = pendingIngest {
                     try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
                 }
-                return ([], [], false)
+                return ([], [], false, false)
+            }
+            let preEncodeHook: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = pendingIngest.map { pi in
+                let isContiguous = pi.keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
+                return { enc in
+                    try self.session.encodeCommitVerifyConvTree(enc, hal: self.hal, keptNodes: pi.keptNodes)
+                    try self.session.encodeTreeKVCompact(enc, hal: self.hal, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
+                    dflash.encodePackBF16Taps(
+                        enc, source: tapBuf, srcPlaneStrideElems: pi.rowStride * H,
+                        srcRowOffset: 0, dstRowOffset: 0, rows: pi.keptNodes.count,
+                        rowMap: isContiguous ? nil : pi.keptNodes
+                    )
+                }
+            }
+            let preCtx = pendingIngest.map { (slot: dSlot, startPosition: $0.oldPos, totalCount: $0.keptNodes.count) }
+            let draftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: V, defaultCap: nil) ?? V
+            if let s = stream, !isGreedy, dflash.stochasticProposalBuffers != nil {
+                let draftBase = try s.reserveDraws(UInt64(cnt))
+                let selection = QWDFlashStochasticSelection(
+                    temperature: Float(max(sampler.config.temperature, 1e-6)),
+                    topK: sampler.config.topK, topP: sampler.config.topP,
+                    seed: s.seed, philoxOffsetBase: draftBase
+                )
+                let drafted = try withGPUTurn {
+                    try dflash.proposeStochasticGPU(
+                        hal: hal, slot: dSlot, cacheOffset: pos, pendingToken: anchor,
+                        draftCount: cnt, selection: selection,
+                        draftVocab: draftVocab, targetVocab: V,
+                        headStorage: self.weights.lmHeadStorage,
+                        encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
+                            try self.forwardPass.encodeDFlashHeadLogits(
+                                enc, xNorm16: xNorm16, xRot16: xRot16,
+                                logitsOut: yLogits32, rows: rows, vocabRows: vocabRows
+                            )
+                        },
+                        encodeAnchorMaskEmbed: { enc, propX32, anchorTok, maskTok, rows in
+                            self.encodeDFlashAnchorMaskEmbed(
+                                enc, dflash: dflash, propX32: propX32,
+                                anchorTok: anchorTok, maskTok: maskTok, rows: rows
+                            )
+                        },
+                        preEncode: preEncodeHook,
+                        preContextUpdate: preCtx
+                    )
+                }
+                return (drafted, [], true, false)
             }
             let draftStream: QWMTPRandomStream? = try stream.map { s in
                 let draftBase = try s.reserveDraws(UInt64(cnt + 1) * UInt64(V))
@@ -231,24 +360,11 @@ extension QWInkling2Runtime {
                 return ds
             }
             do {
-                let preEncodeHook: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = pendingIngest.map { pi in
-                    let isContiguous = pi.keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
-                    return { enc in
-                        try self.session.encodeCommitVerifyConvTree(enc, hal: self.hal, keptNodes: pi.keptNodes)
-                        try self.session.encodeTreeKVCompact(enc, hal: self.hal, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
-                        dflash.encodePackBF16Taps(
-                            enc, source: tapBuf, srcPlaneStrideElems: pi.rowStride * H,
-                            srcRowOffset: 0, dstRowOffset: 0, rows: pi.keptNodes.count,
-                            rowMap: isContiguous ? nil : pi.keptNodes
-                        )
-                    }
-                }
-                let preCtx = pendingIngest.map { (slot: dSlot, startPosition: $0.oldPos, totalCount: $0.keptNodes.count) }
                 let res = try withGPUTurn {
                     try dflash.propose(
                         hal: hal, slot: dSlot, cacheOffset: pos, pendingToken: anchor,
                         draftCount: cnt,
-                        draftVocab: QWDFlashDrafter.resolveDraftVocab(fullVocab: V, defaultCap: nil) ?? V,
+                        draftVocab: draftVocab,
                         targetVocab: V,
                         headStorage: self.weights.lmHeadStorage,
                         encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
@@ -258,26 +374,9 @@ extension QWInkling2Runtime {
                             )
                         },
                         encodeAnchorMaskEmbed: { enc, propX32, anchorTok, maskTok, rows in
-                            let tokPtr = self.session.tokIdsBuf.contents().assumingMemoryBound(to: Int32.self)
-                            withExtendedLifetime(self.session.tokIdsBuf) {
-                                tokPtr[0] = Int32(anchorTok)
-                                tokPtr[1] = Int32(maskTok)
-                            }
-                            var ep = QWInkling2Forward.EmbedP(
-                                T: 2, H: UInt32(H), V: UInt32(self.descriptor.vocab), eps: self.descriptor.rmsEps
-                            )
-                            enc.setComputePipelineState(self.forwardPass.pEmbed)
-                            enc.setBuffer(self.session.tokIdsBuf, offset: 0, index: 0)
-                            enc.setBuffer(self.weights.embedTokens.buffer, offset: self.weights.embedTokens.offset, index: 1)
-                            enc.setBuffer(self.weights.embedNorm.buffer, offset: self.weights.embedNorm.offset, index: 2)
-                            enc.setBuffer(self.session.oOutBuf, offset: 0, index: 3)
-                            enc.setBytes(&ep, length: MemoryLayout<QWInkling2Forward.EmbedP>.stride, index: 4)
-                            enc.dispatchThreadgroups(MTLSize(width: 2, height: 1, depth: 1),
-                                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                            enc.memoryBarrier(scope: .buffers)
-                            dflash.encodeStagePropBF16(
-                                enc, tableBuffer: self.session.oOutBuf, byteOffset: 0,
-                                propX: propX32, anchorToken: 0, maskToken: 1, rows: rows
+                            self.encodeDFlashAnchorMaskEmbed(
+                                enc, dflash: dflash, propX32: propX32,
+                                anchorTok: anchorTok, maskTok: maskTok, rows: rows
                             )
                         },
                         stochastic: draftStream.map { (Float(max(sampler.config.temperature, 1e-6)), $0) },
@@ -285,7 +384,7 @@ extension QWInkling2Runtime {
                         preContextUpdate: preCtx
                     )
                 }
-                return (res.drafts, res.proposals, false)
+                return (res.drafts, res.proposals, false, false)
             } catch {
                 draftStream?.cancelActiveRound()
                 throw error
@@ -300,6 +399,13 @@ extension QWInkling2Runtime {
         verifyTokens.reserveCapacity(16)
         var lowYieldStreak = 0
         var cooldownSteps = 0
+        var pendingIngest: (rowStride: Int, oldPos: Int, keptNodes: [Int])? = nil
+        func flushPendingIngest() throws {
+            if let pi = pendingIngest {
+                try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
+                pendingIngest = nil
+            }
+        }
 
         while !nextProposal.drafts.isEmpty && generated.count < effectiveMaxNew {
             let roundStart = clock.now
@@ -373,13 +479,41 @@ extension QWInkling2Runtime {
             let B = verifyTokens.count
 
             let runGreedyHead = isGreedy && constraint == nil && (!usePenalty || penaltyHistory.isEmpty)
-            try withGPUTurn {
-                try forwardPass.forward(
-                    tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: runGreedyHead,
-                    updateState: true, captureTapBuf: tapBuf, tapVisits: dflash.config.targetLayerIds,
-                    recordVerifyConv: true, treePlan: activeTreePlan,
-                    profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B)
-                )
+            let verifyReq = try makeDFlashStochasticVerifyRequest(
+                dflash: dflash, drafts: drafts, usedGPUProposals: nextProposal.usedGPUProposals,
+                activeTreePlan: activeTreePlan, constraint: constraint, sampler: sampler,
+                stream: stream, usePenalty: usePenalty,
+                recentGeneratedForPenalty: recentGeneratedForPenalty,
+                penaltyHistory: penaltyHistory
+            )
+            let foldedIngest = pendingIngest
+            pendingIngest = nil
+            let verifyPreEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = foldedIngest.map { pi in
+                let isContiguous = pi.keptNodes.enumerated().allSatisfy { $0.offset == $0.element }
+                return { enc in
+                    try self.session.encodeCommitVerifyConvTree(enc, hal: self.hal, keptNodes: pi.keptNodes)
+                    try self.session.encodeTreeKVCompact(enc, hal: self.hal, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
+                    dflash.encodePackBF16Taps(
+                        enc, source: tapBuf, srcPlaneStrideElems: pi.rowStride * H,
+                        srcRowOffset: 0, dstRowOffset: 0, rows: pi.keptNodes.count,
+                        rowMap: isContiguous ? nil : pi.keptNodes
+                    )
+                    try dflash.encodeContextUpdate(enc, slot: dSlot, startPosition: pi.oldPos, totalCount: pi.keptNodes.count)
+                }
+            }
+            do {
+                try withGPUTurn {
+                    try forwardPass.forward(
+                        tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: runGreedyHead,
+                        updateState: true, captureTapBuf: tapBuf, tapVisits: dflash.config.targetLayerIds,
+                        recordVerifyConv: true, treePlan: activeTreePlan,
+                        profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B),
+                        stochasticVerify: verifyReq, preEncode: verifyPreEncode
+                    )
+                }
+            } catch {
+                if verifyReq != nil { stream?.cancelActiveRound() }
+                throw error
             }
 
             let accepted: Int
@@ -413,11 +547,23 @@ extension QWInkling2Runtime {
                 }
                 accepted = acc; emitted = em; stopped = st; cancelled = ca
             } else {
-                let draftProposals: [QWSpeculativeRoundResolver.DraftProposal] = !proposals.isEmpty
-                    ? proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
-                    : drafts.map { .greedyToken($0) }
+                var gpuRes: QWGPUVerifyResolution? = nil
+                if verifyReq != nil, let sel = session.tokenSelector {
+                    gpuRes = try sel.readGPUVerifyResolution(draftCount: drafts.count)
+                }
+                let draftProposals: [QWSpeculativeRoundResolver.DraftProposal]
+                if gpuRes?.resolved == true {
+                    draftProposals = drafts.map { .greedyToken($0) }
+                } else if nextProposal.usedGPUProposals && !drafts.isEmpty {
+                    draftProposals = try dflash.readStochasticProposals(count: drafts.count, vocabulary: V).proposals
+                } else if !proposals.isEmpty {
+                    draftProposals = proposals.map { .distribution(token: $0.token, distribution: $0.distribution) }
+                } else {
+                    draftProposals = drafts.map { .greedyToken($0) }
+                }
                 let roundRes = try QWSpeculativeRoundResolver.resolve(
                     draftProposals: draftProposals,
+                    gpuResolution: gpuRes,
                     stream: stream,
                     isGreedy: isGreedy,
                     maxNew: effectiveMaxNew - generated.count,
@@ -468,13 +614,7 @@ extension QWInkling2Runtime {
             let oldPos = pos
             let safeKept = keptNodes.isEmpty ? [0] : keptNodes
             pos += safeKept.count
-            var pendingIngest: (rowStride: Int, oldPos: Int, keptNodes: [Int])? = (B, oldPos, safeKept)
-            func flushPendingIngest() throws {
-                if let pi = pendingIngest {
-                    try commitVerifyAndIngestDFlash(df: dflash, tapBuf: tapBuf, rowStride: pi.rowStride, oldPos: pi.oldPos, keptNodes: pi.keptNodes)
-                    pendingIngest = nil
-                }
-            }
+            pendingIngest = (B, oldPos, safeKept)
 
             let elapsedMs = elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0
             stepMs.append(elapsedMs)
@@ -502,7 +642,7 @@ extension QWInkling2Runtime {
                 try flushPendingIngest()
                 guard Self.canSpeculate(constraint: constraint) else { return (stats, false) }
                 let fast = proposeCanonicalOrPLD()
-                if !fast.isEmpty { cooldownSteps = 0; nextProposal = (fast, [], true); hasCooldownPLD = true; break }
+                if !fast.isEmpty { cooldownSteps = 0; nextProposal = (fast, [], false, true); hasCooldownPLD = true; break }
                 let cStart = clock.now
                 let stepPos = pos
                 let aTok = generated[generated.count - 1]
@@ -565,7 +705,7 @@ extension QWInkling2Runtime {
                 }
                 let fast = proposeCanonicalOrPLD()
                 if !fast.isEmpty {
-                    try flushPendingIngest(); nextProposal = (fast, [], true)
+                    nextProposal = (fast, [], false, true)
                 } else {
                     let pi = pendingIngest; pendingIngest = nil
                     nextProposal = try proposeNextDrafts(
@@ -574,6 +714,7 @@ extension QWInkling2Runtime {
             }
             if nextProposal.drafts.isEmpty { try flushPendingIngest(); break }
         }
+        try flushPendingIngest()
         return (stats, false)
     }
 }

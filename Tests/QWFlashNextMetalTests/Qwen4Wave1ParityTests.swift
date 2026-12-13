@@ -62,7 +62,7 @@ final class Qwen4Wave1ParityTests: XCTestCase {
         let arena = try QWArena(hal: hal, weights: 4 << 20, activations: 64 << 20, kv: 0, gdnStates: 0)
         let act = arena.activationsRegion()
         let maxBlocks = 16384
-        let maxRows = 4
+        let maxRows = 8
         let idxQ = try act.allocate(QWTensorShape([maxRows * ni * di], .f32))
         let pooled = try act.allocate(QWTensorShape([maxBlocks * di], .f16))
         let listSingle = try act.allocate(QWTensorShape([maxRows * topK], .i32))
@@ -83,7 +83,7 @@ final class Qwen4Wave1ParityTests: XCTestCase {
         arena.write(idxQ, from: qVals)
         arena.write(pooled, from: poolVals)
 
-        for (rows, nBlocks) in [(1, 4097), (4, 8192), (1, 16384)] {
+        for (rows, nBlocks) in [(1, 4097), (4, 8192), (8, 6144), (1, 16384)] {
             let pos0 = nBlocks * 4 - 1
             guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
             try QWQSAEncoders.encodeQSASelect(

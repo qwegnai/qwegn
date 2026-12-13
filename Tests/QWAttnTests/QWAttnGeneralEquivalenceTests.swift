@@ -583,6 +583,7 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
         try cacheM.append(hM, positions: 0..<cMis, layer: Self.layer, kind: .k, src: kPreM)
         try cacheM.append(hM, positions: 0..<cMis, layer: Self.layer, kind: .v, src: vPreM)
         let viewsM = try cacheM.layerViews(hM, layer: Self.layer)
+        try Self.writePagedKV(hal: halFull, views: viewsM, k: kNewM, v: vNewM, startPos: cMis, count: bMis, geometry: gFull)
         let decM = try QWAttnDecode(hal: halFull, sharedPrefixRows: bMis, kvMode: .f16, geometry: gFull)
         let outM = try XCTUnwrap(halFull.device.makeBuffer(length: bMis * outElems * 2, options: .storageModeShared))
         guard let (cbM, encM) = halFull.begin() else { throw XCTSkip("no command buffer") }

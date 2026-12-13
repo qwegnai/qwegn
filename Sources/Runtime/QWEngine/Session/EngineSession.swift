@@ -122,7 +122,8 @@ public final class QWEngineSession: @unchecked Sendable {
          shortConvRingSlab: QWTensorValue? = nil,
          shortConvRing: [QWTensorValue] = [],
          isSparseMoE: Bool = false,
-         geometry: QWModelGeometry? = nil) {
+         geometry: QWModelGeometry? = nil,
+         drafterWeightBytes: Double? = nil) {
         self.kv = kv; self.mtpKV = mtpKV; self.rec = rec; self.ring = ring
         self.recSlab = recSlab; self.ringSlab = ringSlab
         self.shortConvRingSlab = shortConvRingSlab
@@ -130,16 +131,25 @@ public final class QWEngineSession: @unchecked Sendable {
         self.trunkHidden = trunkHidden
         self.dflashSlot = dflashSlot
         self.dsparkSlot = dsparkSlot
-        self.dflashPolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE))
-        self.moeCostPolicy = geometry.map { QWMoECostDraftPolicy(geometry: $0) }
+        self.dflashPolicy = geometry.map {
+            QWAdaptiveDraftPolicy(
+                mode: .blockDiffusion(isSparseMoE: isSparseMoE), geometry: $0,
+                drafterWeightBytes: drafterWeightBytes
+            )
+        } ?? QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE))
+        self.moeCostPolicy = geometry.map {
+            QWMoECostDraftPolicy(geometry: $0, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0)
+        }
         self.moeDraftProbs.reserveCapacity(16)
         self.roundRecord = QWRoundRecord()
     }
 
     @discardableResult
-    func ensureMoECostPolicy(geometry: QWModelGeometry) -> Bool {
+    func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
         if moeCostPolicy == nil {
-            moeCostPolicy = QWMoECostDraftPolicy(geometry: geometry)
+            moeCostPolicy = QWMoECostDraftPolicy(
+                geometry: geometry, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
+            )
         }
         return moeCostPolicy?.isApplicable ?? false
     }
@@ -160,6 +170,15 @@ public final class QWEngineSession: @unchecked Sendable {
     /// Identifies active repetition-loop tokens in a trailing generated window.
     public static func loopRepetitionTokens(in window: [Int]) -> [Int] {
         QWSampler.loopRepetitionTokens(in: window)
+    }
+
+    /// Returns the trailing `repetitionPenaltyWindow` current-turn generated tokens.
+    public func recentGeneratedHistory() -> [Int] {
+        let baseStart = min(max(0, promptTokenCount), tokenHistory.count)
+        let generatedCount = tokenHistory.count - baseStart
+        guard generatedCount > 0 else { return [] }
+        let start = max(baseStart, tokenHistory.count - Self.repetitionPenaltyWindow)
+        return Array(tokenHistory[start..<tokenHistory.count])
     }
 
     /// Returns loop-targeted tokens from the trailing `repetitionPenaltyWindow` current-turn generated tokens.

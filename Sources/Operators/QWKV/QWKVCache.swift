@@ -71,6 +71,7 @@ public final class QWKVCache: @unchecked Sendable {
     public static let maxTokensPerSeq = (tableSlotBytes / 4) * pageTokens
     let tableBuffer: any MTLBuffer
     let tableBase: Int
+    private var uploadedCounts: [Int]
 
     public private(set) var steadyStateAppends: Int = 0
     var steady = false
@@ -117,6 +118,11 @@ public final class QWKVCache: @unchecked Sendable {
         self.layerToLi = lmap
         self.tableBuffer = built.tableBuffer
         self.tableBase = built.tableBase
+        self.uploadedCounts = Array(repeating: 0, count: Self.maxSeqs * layers.count * 2)
+        let tableDst = built.tableBuffer.contents().advanced(by: built.tableBase)
+        withExtendedLifetime(built.tableBuffer) {
+            _ = memset(tableDst, 0, tablesTotal)
+        }
     }
 
     func layerIndex(_ l: Int) -> Int? { layerToLi[l] }
@@ -594,10 +600,13 @@ public final class QWKVCache: @unchecked Sendable {
                              offset: 0, shape: QWTensorShape([max(count, 1)], .i32))
     }
 
-    /// Rewrite a (seq, layer, kind) device slot in place and tail-zero unused entries.
+    /// Rewrite a (seq, layer, kind) device slot in place and zero only newly shrunk tail entries.
     func uploadSlot(_ seq: QWKVSeqID, _ li: Int, _ kind: QWKVKind, _ ids: [Int32]) {
-        let base = slotBase(seq, li, kind)
-        let byteCount = ids.count * 4
+        let slotIdx = (Int(seq) * layers.count + li) * 2 + (kind == .k ? 0 : 1)
+        let base = tableBase + slotIdx * Self.tableSlotBytes
+        let count = ids.count
+        let byteCount = count * 4
+        let prevCount = uploadedCounts[slotIdx]
         let dstBase = tableBuffer.contents().advanced(by: base)
         withExtendedLifetime(tableBuffer) {
             if byteCount > 0 {
@@ -606,10 +615,14 @@ public final class QWKVCache: @unchecked Sendable {
                     dstBase.copyMemory(from: addr, byteCount: byteCount)
                 }
             }
-            if byteCount < Self.tableSlotBytes {
-                memset(dstBase.advanced(by: byteCount), 0, Self.tableSlotBytes - byteCount)
+            if count < prevCount {
+                let clearBytes = min((prevCount - count) * 4, Self.tableSlotBytes - byteCount)
+                if clearBytes > 0 {
+                    _ = memset(dstBase.advanced(by: byteCount), 0, clearBytes)
+                }
             }
         }
+        uploadedCounts[slotIdx] = count
     }
 
     public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {

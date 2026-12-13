@@ -313,10 +313,20 @@ final class QWVisionMetalAllTowersTests: XCTestCase {
         let nPatch = Int(cuSeqlens.last!)
         let heads = 4
         let isNax = QWDeviceCaps.current?.isMetal4TensorCapable == true
-        let kernelNames = isNax ? ["qwg_vis_flash_attn_gqa_f16", "qwg_vis_flash_attn_nax_f16"] : ["qwg_vis_flash_attn_gqa_f16"]
+        var variants: [(String, Bool?)] = [("qwg_vis_flash_attn_gqa_f16", false), ("qwg_vis_flash_attn_gqa_f16", true)]
+        if isNax { variants.append(("qwg_vis_flash_attn_nax_f16", nil)) }
 
-        for kName in kernelNames {
-            let pso = try dev.makeComputePipelineState(function: try XCTUnwrap(lib.makeFunction(name: kName)))
+        for (kName, lowGpr) in variants {
+            let fn: any MTLFunction
+            if let lowGpr {
+                let fc = MTLFunctionConstantValues()
+                var flag = lowGpr
+                fc.setConstantValue(&flag, type: .bool, index: 241)
+                fn = try lib.makeFunction(name: kName, constantValues: fc)
+            } else {
+                fn = try XCTUnwrap(lib.makeFunction(name: kName))
+            }
+            let pso = try dev.makeComputePipelineState(function: fn)
             for (kvHeads, headDim) in [(1, 64), (2, 72), (4, 128)] {
                 let qDim = heads * headDim, kvDim = kvHeads * headDim, qkvStride = qDim + 2 * kvDim
                 var rng = LCG(state: UInt64(kvHeads * 31 + headDim))

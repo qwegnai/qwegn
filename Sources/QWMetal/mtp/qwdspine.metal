@@ -7,6 +7,7 @@
 #include "include/qw_dequant.metalh"
 #include "include/qw_dequant_shvq4.metalh"
 #include "include/qw_fastmath_safe.metalh"
+#include "include/qw_spec_common.metalh"
 #include "include/qw_vec_pack.metalh"
 using namespace metal;
 
@@ -383,5 +384,136 @@ kernel void qwg_dspine_refine_chain(
             int rawTok = candidates[d * 16u + sender];
             draftTokensOut[d] = (rawTok >= 0 && rawTok != 0x7fffffff) ? rawTok : 0;
         }
+    }
+}
+
+struct DSpineStochasticChainP {
+    uint draftCount;
+    uint topK;
+    uint vocab;
+    float temperature;
+    uint filterTopK;
+    float filterTopP;
+    uint seedHi;
+    uint seedLo;
+    uint philoxBaseLo;
+    uint philoxBaseHi;
+    uint pad0;
+    uint pad1;
+};
+
+// Kernel 7: Stochastic D-step DSpine refinement walker exporting sorted sparse proposals for GPU LC verify.
+// Grid = (1, 1, 1), threadsPerThreadgroup = (32, 1, 1).
+kernel void qwg_dspine_refine_chain_stochastic(
+        device const float* refineTable        [[buffer(0)]],
+        device const int* candidates           [[buffer(1)]],
+        device int* draftTokensOut             [[buffer(2)]],
+        device QWSpecHeader* proposalHeaders   [[buffer(3)]],
+        device uint* proposalIds               [[buffer(4)]],
+        device float* proposalProbs            [[buffer(5)]],
+        constant DSpineStochasticChainP& p     [[buffer(6)]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    if (lane != 0u) return;
+    const uint safeTopK = min(max(1u, p.topK), 16u);
+    const float safeTemp = max(p.temperature, 1e-6f);
+    const float invT = 1.0f / safeTemp;
+    uint sender = 0u;
+    for (uint d = 0u; d < p.draftCount; ++d) {
+        uint ids[16], origK[16];
+        float vals[16];
+        uint n = 0u;
+        const size_t rowBase = (size_t)(d * 16u + sender) * 16u;
+        for (uint k = 0u; k < safeTopK; ++k) {
+            const int rawTok = candidates[d * 16u + k];
+            if (rawTok < 0 || rawTok == 0x7fffffff || uint(rawTok) >= p.vocab) continue;
+            const float rawSc = refineTable[rowBase + k];
+            if (!qw_is_finite_bits(rawSc)) continue;
+            const uint id = uint(rawTok);
+            bool dup = false;
+            for (uint j = 0u; j < n; ++j) {
+                if (ids[j] == id) {
+                    if (rawSc > vals[j]) { vals[j] = rawSc; origK[j] = k; }
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) { ids[n] = id; vals[n] = rawSc; origK[n] = k; ++n; }
+        }
+        float maxScore = 0.0f;
+        uint keepN = 1u;
+        if (n == 0u) {
+            ids[0] = 0u; vals[0] = 1.0f; origK[0] = 0u;
+        } else {
+            for (uint i = 1u; i < n; ++i) {
+                const uint keyId = ids[i], keyK = origK[i];
+                const float keyV = vals[i];
+                uint j = i;
+                while (j > 0u && (vals[j - 1u] < keyV || (vals[j - 1u] == keyV && ids[j - 1u] > keyId))) {
+                    ids[j] = ids[j - 1u]; vals[j] = vals[j - 1u]; origK[j] = origK[j - 1u];
+                    --j;
+                }
+                ids[j] = keyId; vals[j] = keyV; origK[j] = keyK;
+            }
+            maxScore = vals[0];
+            float sumP = 0.0f;
+            for (uint i = 0u; i < n; ++i) {
+                const float w = qw_safe_exp((vals[i] - maxScore) * invT);
+                vals[i] = qw_is_finite_bits(w) ? w : 0.0f;
+                sumP += vals[i];
+            }
+            if (!(sumP > 0.0f && qw_is_finite_bits(sumP))) {
+                vals[0] = 1.0f; keepN = 1u;
+            } else {
+                const float invS = 1.0f / sumP;
+                for (uint i = 0u; i < n; ++i) vals[i] *= invS;
+                const uint effK = (p.filterTopK > 0u) ? min(n, p.filterTopK) : n;
+                keepN = effK;
+                if (p.filterTopP > 0.0f && p.filterTopP < 1.0f) {
+                    float cum = 0.0f;
+                    for (uint i = 0u; i < effK; ++i) {
+                        cum += vals[i];
+                        if (cum >= p.filterTopP) { keepN = i + 1u; break; }
+                    }
+                }
+                float normMass = 0.0f;
+                for (uint i = 0u; i < keepN; ++i) normMass += vals[i];
+                if (normMass > 0.0f && qw_is_finite_bits(normMass)) {
+                    const float invM = 1.0f / normMass;
+                    for (uint i = 0u; i < keepN; ++i) vals[i] *= invM;
+                } else {
+                    vals[0] = 1.0f; keepN = 1u;
+                }
+            }
+            for (uint i = 1u; i < keepN; ++i) {
+                const uint keyId = ids[i], keyK = origK[i];
+                const float keyP = vals[i];
+                uint j = i;
+                while (j > 0u && ids[j - 1u] > keyId) {
+                    ids[j] = ids[j - 1u]; vals[j] = vals[j - 1u]; origK[j] = origK[j - 1u];
+                    --j;
+                }
+                ids[j] = keyId; vals[j] = keyP; origK[j] = keyK;
+            }
+        }
+        const float u = qw_philox_u24_offset(p.philoxBaseLo, p.philoxBaseHi, ulong(d), p.seedHi, p.seedLo);
+        float cdf = 0.0f;
+        uint chosenIdx = keepN - 1u;
+        for (uint i = 0u; i < keepN; ++i) {
+            cdf += vals[i];
+            if (u < cdf) { chosenIdx = i; break; }
+        }
+        const uint chosen = ids[chosenIdx];
+        sender = origK[chosenIdx];
+        draftTokensOut[d] = int(chosen);
+        QWSpecHeader hdr = {
+            int(chosen), 0u, keepN, 0u, 1u,
+            maxScore, 0.0f, 0.0f, 1.0f, -3.4e38f,
+            safeTemp, p.filterTopK, p.filterTopP,
+            int(chosen), 0.0f, 0u
+        };
+        proposalHeaders[d] = hdr;
+        device uint* dstIds = proposalIds + (size_t)d * QW_SPEC_MAX_CAND;
+        device float* dstProbs = proposalProbs + (size_t)d * QW_SPEC_MAX_CAND;
+        for (uint i = 0u; i < keepN; ++i) { dstIds[i] = ids[i]; dstProbs[i] = vals[i]; }
     }
 }

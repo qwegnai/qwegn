@@ -4,6 +4,7 @@ import QWAttn
 import QWCore
 import QWHAL
 import QWKV
+import QWMTP
 import QWQuant
 @testable import QWEngine
 
@@ -731,5 +732,37 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
         let expected = Set(QWKernelInventory.dense).subtracting(excluded)
         let missing = expected.subtracting(covered)
         XCTAssertTrue(missing.isEmpty, "Missing standard inventory kernels: \(missing.sorted())")
+    }
+
+    func testDFlashRequiredSpecsGateNAXByCapabilityAndHeadDim() {
+        let apple7Caps = QWDeviceCaps(
+            name: "Apple M1 Max", familyApple7: true, familyApple8: false, familyApple9: false,
+            familyApple10: false, familyApple11: false, unifiedMemory: true,
+            maxWorkingSetBytes: 64 << 30, maxBufferLength: 32 << 30, gpuCores: 32,
+            threadsPerTG: 1024, measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true
+        )
+        let geo = makeHybridGDNGeometry()
+        let cfg128 = QWDFlashConfig(headDim: 128)
+        let cfg256 = QWDFlashConfig(headDim: 256)
+        let a7Names = Set(QWDFlashDrafter.requiredPipelineSpecs(
+            config: cfg128, geometry: geo, halCaps: apple7Caps,
+            drafterContainers: [.incumbentHQ4G32], drafterRotated: true, headRotated: true
+        ).map(\.name))
+        XCTAssertTrue(a7Names.isDisjoint(with: QWNaxKernelRegistry.names))
+        XCTAssertTrue(a7Names.contains("qwg_dflash_attn_split"))
+        XCTAssertTrue(a7Names.contains("qwg_dflash_attn_combine"))
+
+        let m5D128 = Set(QWDFlashDrafter.requiredPipelineSpecs(
+            config: cfg128, geometry: geo, halCaps: Self.naxCaps,
+            drafterContainers: [.incumbentHQ4G32], drafterRotated: true, headRotated: true
+        ).map(\.name))
+        XCTAssertTrue(m5D128.contains("qwg_dflash_attn_nax_split_d128"))
+
+        let m5D256 = Set(QWDFlashDrafter.requiredPipelineSpecs(
+            config: cfg256, geometry: geo, halCaps: Self.naxCaps,
+            drafterContainers: [.incumbentHQ4G32], drafterRotated: true, headRotated: true
+        ).map(\.name))
+        XCTAssertFalse(m5D256.contains("qwg_dflash_attn_nax_split_d128"))
+        XCTAssertTrue(m5D256.contains("qwg_dflash_attn_split_d256"))
     }
 }

@@ -86,6 +86,7 @@ final class QWDriverStandardState: @unchecked Sendable {
     let pscByteOffset: Int
     let pscByteLength: Int
     var loadTiming: QWLoadTimingBreakdown?
+    var lastStepGPUStochastic: (sessionID: ObjectIdentifier, position: Int, drawIndex: UInt64, token: Int)?
 
     init(
         pack: QWQuant.Pack?,
@@ -324,4 +325,8 @@ extension QWEngineDriver {
     var shortConvOp: QWShortConv? { standardState?.shortConvOp }
     var headwiseGatePSO: (any MTLComputePipelineState)? { standardState?.headwiseGatePSO }
     var perKindRopeTables: [String: (table: QWTensorValue, rotaryDims: Int)] { standardState?.perKindRopeTables ?? [:] }
+    var lastStepGPUStochastic: (sessionID: ObjectIdentifier, position: Int, drawIndex: UInt64, token: Int)? {
+        get { standardState?.lastStepGPUStochastic }
+        set { standardState?.lastStepGPUStochastic = newValue }
+    }
 }

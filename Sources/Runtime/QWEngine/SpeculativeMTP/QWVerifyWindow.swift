@@ -10,10 +10,45 @@ import QWGDN
 struct QWVerifyWindow {
     struct PendingStochasticVerify {
         let params: QWStochasticSelectionParams
-        let draftProposals: QWTokenSelector
+        let draftProposals: QWSparseProposalBuffers
         let draftProposalSlotBase: Int
         let repetitionHistoryByRow: [[Int]]
+        let deviceRepetition: QWDeviceRepetitionSource?
         let draftCount: Int
+
+        init(
+            params: QWStochasticSelectionParams,
+            draftProposals: QWSparseProposalBuffers,
+            draftProposalSlotBase: Int,
+            repetitionHistoryByRow: [[Int]],
+            draftCount: Int,
+            deviceRepetition: QWDeviceRepetitionSource? = nil
+        ) {
+            self.params = params
+            self.draftProposals = draftProposals
+            self.draftProposalSlotBase = draftProposalSlotBase
+            self.repetitionHistoryByRow = repetitionHistoryByRow
+            self.deviceRepetition = deviceRepetition
+            self.draftCount = draftCount
+        }
+
+        init(
+            params: QWStochasticSelectionParams,
+            draftProposals: QWTokenSelector,
+            draftProposalSlotBase: Int,
+            repetitionHistoryByRow: [[Int]],
+            draftCount: Int,
+            deviceRepetition: QWDeviceRepetitionSource? = nil
+        ) {
+            self.init(
+                params: params,
+                draftProposals: draftProposals.proposalBuffers,
+                draftProposalSlotBase: draftProposalSlotBase,
+                repetitionHistoryByRow: repetitionHistoryByRow,
+                draftCount: draftCount,
+                deviceRepetition: deviceRepetition
+            )
+        }
     }
 
     final class StochasticVerifyBox: @unchecked Sendable {
@@ -274,7 +309,9 @@ struct QWVerifyWindow {
                 let output = QWTensorValue(region: logits.region, offset: logits.offset,
                                            shape: QWTensorShape([count * vocabulary], .f32))
                 try QWHead.encodeBatched(enc, hal: hal, view: weight,
-                                         x: input, gs: sums, y: output, m: count, softcap: softcap)
+                                         x: input, gs: sums, y: output, m: count,
+                                         preferNAX: count >= 5 && stochasticVerifyBox.pending != nil,
+                                         softcap: softcap)
             }
         }
         if let mm = multimaxParams {
@@ -300,7 +337,8 @@ struct QWVerifyWindow {
                     draftCount: stoch.draftCount,
                     params: stoch.params,
                     draftProposalSlotBase: stoch.draftProposalSlotBase,
-                    repetitionHistoryByRow: stoch.repetitionHistoryByRow
+                    repetitionHistoryByRow: stoch.repetitionHistoryByRow,
+                    deviceRepetition: stoch.deviceRepetition
                 )
             }
         }

@@ -485,11 +485,17 @@ public final class QWHal: @unchecked Sendable {
                                            searchDirs: [URL]? = nil) -> String {
         let env = ProcessInfo.processInfo.environment
         if !metal4 {
-            if basis == .standard, let m3StdEnv = env["QW_METALLIB_M3_STD"] { return m3StdEnv }
-            if let m3Env = env["QW_METALLIB_M3"] { return m3Env }
+            if basis == .standard {
+                if let m3StdEnv = env["QW_METALLIB_M3_STD"], !m3StdEnv.isEmpty { return m3StdEnv }
+            } else {
+                if let m3Env = env["QW_METALLIB_M3"], !m3Env.isEmpty { return m3Env }
+            }
         }
-        if basis == .standard, let stdEnv = env["QW_METALLIB_STD"] { return stdEnv }
-        if let rotEnv = env["QW_METALLIB"] { return rotEnv }
+        if basis == .standard {
+            if let stdEnv = env["QW_METALLIB_STD"], !stdEnv.isEmpty { return stdEnv }
+        } else {
+            if let rotEnv = env["QW_METALLIB"], !rotEnv.isEmpty { return rotEnv }
+        }
         // A bundle that ships one library per basis names them after the
         // basis; the incumbent's generic "default" is the last resort, and a
         // bundle holding the wrong one is refused by the basis check below.

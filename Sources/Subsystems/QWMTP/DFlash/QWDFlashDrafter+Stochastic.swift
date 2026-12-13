@@ -5,8 +5,221 @@ import Metal
 import QWAlloc
 import QWCore
 import QWHead
+import QWHAL
+
+public struct QWDFlashStochasticSelection: Sendable, Equatable {
+    public let temperature: Float
+    public let topK: Int
+    public let topP: Float
+    public let seed: UInt64
+    public let philoxOffsetBase: UInt64
+
+    public init(temperature: Float, topK: Int, topP: Float, seed: UInt64, philoxOffsetBase: UInt64) {
+        self.temperature = temperature
+        self.topK = topK
+        self.topP = topP
+        self.seed = seed
+        self.philoxOffsetBase = philoxOffsetBase
+    }
+}
 
 extension QWDFlashDrafter {
+    struct DFlashStochasticSelectorP {
+        var anchorToken: Int32
+        var draftCount: UInt32
+        var topK: UInt32
+        var vocab: UInt32
+        var softcap: Float
+        var softcapMode: UInt32
+        var rank: UInt32
+        var codebookVocab: UInt32
+        var temperature: Float
+        var filterTopK: UInt32
+        var filterTopP: Float
+        var seedHi: UInt32
+        var seedLo: UInt32
+        var philoxBaseLo: UInt32
+        var philoxBaseHi: UInt32
+        var reserved: UInt32
+    }
+
+    func encodeStochasticSelector(
+        _ enc: any MTLComputeCommandEncoder,
+        hiddenProj: QWTensorValue,
+        predBook: QWTensorValue,
+        succBook: QWTensorValue,
+        proposalBuffers: QWSparseProposalBuffers,
+        anchorToken: Int,
+        draftCount: Int,
+        topK: Int,
+        vocabRows: Int,
+        codebookVocab: Int,
+        rank: Int,
+        selection: QWDFlashStochasticSelection
+    ) {
+        var params = DFlashStochasticSelectorP(
+            anchorToken: Int32(anchorToken),
+            draftCount: UInt32(draftCount),
+            topK: UInt32(topK),
+            vocab: UInt32(vocabRows),
+            softcap: config.finalLogitSoftcapping,
+            softcapMode: config.selectorSoftcapMode.rawValue,
+            rank: UInt32(rank),
+            codebookVocab: UInt32(codebookVocab),
+            temperature: max(selection.temperature, 1e-6),
+            filterTopK: UInt32(selection.topK > 0 ? min(selection.topK, topK) : 0),
+            filterTopP: selection.topP,
+            seedHi: UInt32(truncatingIfNeeded: selection.seed >> 32),
+            seedLo: UInt32(truncatingIfNeeded: selection.seed),
+            philoxBaseLo: UInt32(truncatingIfNeeded: selection.philoxOffsetBase),
+            philoxBaseHi: UInt32(truncatingIfNeeded: selection.philoxOffsetBase >> 32),
+            reserved: 0
+        )
+        enc.setComputePipelineState(psoSelectorStochastic)
+        hiddenProj.bind(enc, index: 0)
+        unaryOut.bind(enc, index: 1)
+        candidatesOut.bind(enc, index: 2)
+        predBook.bind(enc, index: 3)
+        succBook.bind(enc, index: 4)
+        draftTokensOut.bind(enc, index: 5)
+        proposalBuffers.proposalHeaders.bind(enc, index: 6)
+        proposalBuffers.proposalIds.bind(enc, index: 7)
+        proposalBuffers.proposalProbs.bind(enc, index: 8)
+        enc.setBytes(&params, length: MemoryLayout<DFlashStochasticSelectorP>.stride, index: 9)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    /// Encodes a complete GPU stochastic DFlash proposal into a caller-owned compute encoder.
+    public func encodeProposeStochastic(
+        _ enc: any MTLComputeCommandEncoder,
+        slot: QWDFlashSessionSlot,
+        cacheOffset: Int,
+        pendingToken: Int,
+        draftCount: Int,
+        selection: QWDFlashStochasticSelection,
+        draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
+        headStorage: QWHeadStorage? = nil,
+        encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
+                           _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
+        encodeAnchorMaskEmbed: (_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
+                                _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void,
+        preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil
+    ) throws {
+        guard stochasticProposalBuffers != nil else {
+            throw QWDFlashError.state("QWDFlashDrafter: GPU stochastic selector requires proposal buffers")
+        }
+        try withoutActuallyEscaping(encodeAnchorMaskEmbed) { anchorEmbed in
+            try encodeProposeBody(
+                enc, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
+                draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab,
+                headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
+                encodeAnchorMaskEmbed: anchorEmbed, stochastic: nil,
+                stochasticGPU: selection, preEncode: nil, preContextUpdate: preContextUpdate
+            )
+        }
+    }
+
+    /// Enqueues a GPU stochastic DFlash proposal CB and blits `draftTokensOut` into `journalBuffer`.
+    public func enqueueStochasticPropose(
+        hal: QWHal,
+        slot: QWDFlashSessionSlot,
+        cacheOffset: Int,
+        pendingToken: Int,
+        draftCount: Int,
+        selection: QWDFlashStochasticSelection,
+        draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
+        headStorage: QWHeadStorage? = nil,
+        encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
+                           _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
+        encodeAnchorMaskEmbed: (_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
+                                _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void,
+        journalBuffer: any MTLBuffer,
+        journalByteOffset: Int
+    ) throws -> any MTLCommandBuffer {
+        guard stochasticProposalBuffers != nil else {
+            throw QWDFlashError.state("QWDFlashDrafter: GPU stochastic selector requires proposal buffers")
+        }
+        guard journalByteOffset >= 0, journalByteOffset % 4 == 0,
+              journalByteOffset + draftCount * 4 <= journalBuffer.length,
+              journalBuffer !== draftTokensOut.region.buffer else {
+            throw QWDFlashError.state("QWDFlashDrafter: invalid async journal destination")
+        }
+        return try withoutActuallyEscaping(encodeAnchorMaskEmbed) { anchorEmbed in
+            try encodeAndCommitPropose(
+                hal: hal, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
+                draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab,
+                headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
+                encodeAnchorMaskEmbed: anchorEmbed, embedding: nil, stochastic: nil,
+                stochasticGPU: selection, preEncode: nil, preContextUpdate: nil,
+                journalCopy: (journalBuffer, journalByteOffset)
+            )
+        }
+    }
+
+    /// Runs a synchronous GPU stochastic DFlash proposal and returns drafted token IDs.
+    public func proposeStochasticGPU(
+        hal: QWHal,
+        slot: QWDFlashSessionSlot,
+        cacheOffset: Int,
+        pendingToken: Int,
+        draftCount: Int,
+        selection: QWDFlashStochasticSelection,
+        draftVocab: Int? = nil,
+        targetVocab: Int? = nil,
+        headStorage: QWHeadStorage? = nil,
+        encodeHeadLogits: (_ enc: any MTLComputeCommandEncoder, _ xRot16: QWTensorValue, _ xNorm16: QWTensorValue,
+                           _ xRot32: QWTensorValue?, _ yLogits32: QWTensorValue, _ rows: Int, _ vocabRows: Int) throws -> Void,
+        encodeAnchorMaskEmbed: ((_ enc: any MTLComputeCommandEncoder, _ propX32: QWTensorValue,
+                                 _ anchorToken: Int, _ maskToken: Int, _ rows: Int) throws -> Void)? = nil,
+        embedding: ((Int, QWTensorValue) throws -> Void)? = nil,
+        preEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = nil,
+        preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
+        completed: ((any MTLCommandBuffer) throws -> Void)? = nil
+    ) throws -> [Int] {
+        guard stochasticProposalBuffers != nil else {
+            throw QWDFlashError.state("QWDFlashDrafter: GPU stochastic selector requires proposal buffers")
+        }
+        let cb = try encodeAndCommitPropose(
+            hal: hal, slot: slot, cacheOffset: cacheOffset, pendingToken: pendingToken,
+            draftCount: draftCount, draftVocab: draftVocab, targetVocab: targetVocab,
+            headStorage: headStorage, encodeHeadLogits: encodeHeadLogits,
+            encodeAnchorMaskEmbed: encodeAnchorMaskEmbed, embedding: embedding, stochastic: nil,
+            stochasticGPU: selection, preEncode: preEncode, preContextUpdate: preContextUpdate,
+            journalCopy: nil
+        )
+        cb.waitUntilCompleted()
+        guard cb.status == .completed, cb.error == nil else {
+            throw hal.annotatedCommandBufferError(cb, context: "QWDFlashDrafter.proposeStochasticGPU")
+        }
+        try completed?(cb)
+        let vocabs = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize, draftVocab: draftVocab, targetVocab: targetVocab
+        )
+        return readGreedyDraftTokens(count: draftCount, scoreVocab: vocabs.scoreVocab)
+    }
+
+    /// Reads GPU-generated sparse proposals from `stochasticProposalBuffers` for CPU fallback resolution.
+    public func readStochasticProposals(
+        count: Int, vocabulary: Int
+    ) throws -> (drafts: [Int], proposals: [QWSpeculativeRoundResolver.DraftProposal]) {
+        guard let bufs = stochasticProposalBuffers else {
+            throw QWDFlashError.state("QWDFlashDrafter: stochastic proposal buffers unavailable")
+        }
+        var drafts: [Int] = []
+        var props: [QWSpeculativeRoundResolver.DraftProposal] = []
+        drafts.reserveCapacity(count)
+        props.reserveCapacity(count)
+        for row in 0..<count {
+            let sp = try bufs.readSparseProposal(row: row, vocabulary: vocabulary)
+            drafts.append(sp.token)
+            props.append(.sparse(token: sp.token, ids: sp.ids, probs: sp.probs))
+        }
+        return (drafts, props)
+    }
+
     static func buildSparseDistribution(
         vocab: Int,
         candidates: [(id: Int, score: Double)],

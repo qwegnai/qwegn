@@ -36,4 +36,33 @@ final class QWAttnSplitPolicyTests: XCTestCase {
         XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 60), 16)
         XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 80), 16)
     }
+
+    func testDFlashAttnSplitsThresholdsAndWaveAlignment() {
+        XCTAssertEqual(QWAttnSplitPolicy.dflashAttnSplits(kvHeads: 2, qTiles: 4, activeKeys: 255, gpuCores: 40), 1)
+        XCTAssertGreaterThan(QWAttnSplitPolicy.dflashAttnSplits(kvHeads: 2, qTiles: 4, activeKeys: 256, gpuCores: 40), 1)
+        let s2k = QWAttnSplitPolicy.dflashAttnSplits(kvHeads: 2, qTiles: 4, activeKeys: 2048, maxSplits: 16, gpuCores: 40)
+        XCTAssertEqual(s2k, 10)
+        XCTAssertEqual((2 * 4 * s2k) % 40, 0)
+        for cores in [10, 20, 40, 60, 80] {
+            let s = QWAttnSplitPolicy.dflashAttnSplits(kvHeads: 8, qTiles: 2, activeKeys: 2048, maxSplits: 16, gpuCores: cores)
+            XCTAssertGreaterThanOrEqual(s, 2)
+            XCTAssertLessThanOrEqual(s, 16)
+        }
+    }
+
+    func testDenseDecodeFloorShortContextFillAndHCAWaveSplits() {
+        for cores in [10, 14, 19, 28, 30] {
+            for keys in [256, 512, 1024, 1536, 2048] {
+                let s = QWAttnSplitPolicy.denseDecodeSplits(keys: keys, kvHeads: 4, gpuCores: cores)
+                XCTAssertGreaterThanOrEqual(s, 8, "cores=\(cores) keys=\(keys) must stay >= 8 splits")
+            }
+        }
+        XCTAssertEqual(QWAttnSplitPolicy.denseDecodeSplits(keys: 1024, kvHeads: 2, gpuCores: 40), 16)
+        XCTAssertEqual(QWAttnSplitPolicy.denseDecodeSplits(keys: 1024, kvHeads: 2, gpuCores: 80), 16)
+        XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 10, qHeads: 64, hgPerTG: 32), 5)
+        XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 20, qHeads: 64, hgPerTG: 32), 10)
+        XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 40, qHeads: 64, hgPerTG: 32), 20)
+        XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 80, qHeads: 64, hgPerTG: 32), 32)
+        XCTAssertEqual(QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: 40, qHeads: 64, hgPerTG: 16), 10)
+    }
 }

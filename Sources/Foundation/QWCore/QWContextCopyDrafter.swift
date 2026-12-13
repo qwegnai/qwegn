@@ -137,17 +137,20 @@ public enum QWContextCopyDrafter {
     }
 
     private static func draftsCore<T: FixedWidthInteger>(
-        _ seq: VirtualIntSequence<T>, maxCount: Int, minMatchLen: Int, maxMatchLen: Int
+        _ seq: VirtualIntSequence<T>, maxCount: Int, minMatchLen: Int, maxMatchLen: Int,
+        maxEndPos: Int? = nil, maxSearchWindow: Int = 32768
     ) -> (tokens: [Int], matchLen: Int)? {
         let count = seq.count
         guard maxCount > 0, minMatchLen >= 1, maxMatchLen >= minMatchLen, count > minMatchLen else { return nil }
         let maxN = min(maxMatchLen, count - 1)
         guard maxN >= minMatchLen else { return nil }
         let lastTok = seq[count - 1]
-        let minEnd = max(minMatchLen - 1, count - 1 - 32768)
+        let startEnd = min(count - 2, maxEndPos ?? (count - 2))
+        let minEnd = max(minMatchLen - 1, count - 1 - maxSearchWindow)
+        guard startEnd >= minEnd else { return nil }
         var bestLen = 0
         var bestEnd = -1
-        for endPos in stride(from: count - 2, through: minEnd, by: -1) {
+        for endPos in stride(from: startEnd, through: minEnd, by: -1) {
             guard seq[endPos] == lastTok else { continue }
             let limit = min(maxN, endPos + 1)
             if limit <= bestLen { break }
@@ -279,11 +282,13 @@ public enum QWContextCopyDrafter {
         pendingToken: Int,
         mode: QWDraftStrategy,
         maxDrafts: Int,
-        recycler: QWTokenRecycler
+        recycler: QWTokenRecycler,
+        dflashContextWindow: Int? = nil
     ) -> [Int] {
         selectHybridPLDDraftsCore(
             history: history, extraToken: extraToken, previousToken: previousToken,
-            pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts, recycler: recycler
+            pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts,
+            recycler: recycler, dflashContextWindow: dflashContextWindow
         )
     }
 
@@ -294,11 +299,13 @@ public enum QWContextCopyDrafter {
         pendingToken: Int,
         mode: QWDraftStrategy,
         maxDrafts: Int,
-        recycler: QWTokenRecycler
+        recycler: QWTokenRecycler,
+        dflashContextWindow: Int? = nil
     ) -> [Int] {
         selectHybridPLDDraftsCore(
             history: history, extraToken: extraToken, previousToken: previousToken,
-            pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts, recycler: recycler
+            pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts,
+            recycler: recycler, dflashContextWindow: dflashContextWindow
         )
     }
 
@@ -309,10 +316,13 @@ public enum QWContextCopyDrafter {
         pendingToken: Int,
         mode: QWDraftStrategy,
         maxDrafts: Int,
-        recycler: QWTokenRecycler
+        recycler: QWTokenRecycler,
+        dflashContextWindow: Int?
     ) -> [Int] {
         guard maxDrafts > 0, mode != .mtp else { return [] }
         let minPld = (mode == .ngram) ? min(4, maxDrafts) : min(7, maxDrafts)
+        let seqCount = history.count + (extraToken != nil ? 1 : 0)
+        let searchWindow = min(max(32768, seqCount), 131_072)
         let periodic = history.withUnsafeBufferPointer { base in
             [].withUnsafeBufferPointer { empty in
                 periodicCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
@@ -326,7 +336,8 @@ public enum QWContextCopyDrafter {
         let match = history.withUnsafeBufferPointer { base in
             [].withUnsafeBufferPointer { empty in
                 draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
-                           maxCount: maxDrafts, minMatchLen: 6, maxMatchLen: 20)
+                           maxCount: maxDrafts, minMatchLen: 6, maxMatchLen: 20,
+                           maxSearchWindow: searchWindow)
             }
         }
         if let match, !match.tokens.isEmpty {
@@ -339,6 +350,21 @@ public enum QWContextCopyDrafter {
                 maxUnigramFallbacks: 0
             )
             if drafts.count >= minPld { return drafts }
+        }
+        // When context exceeds DFlash's sliding window, DFlash cannot attend to evicted prefix tokens;
+        // accept exact 4-gram copy matches strictly inside the evicted prefix (< seqCount - ctxWin).
+        if let ctxWin = dflashContextWindow, ctxWin > 0, seqCount > ctxWin {
+            let evictedLimit = seqCount - 1 - ctxWin
+            let evictedMatch = history.withUnsafeBufferPointer { base in
+                [].withUnsafeBufferPointer { empty in
+                    draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
+                               maxCount: maxDrafts, minMatchLen: 4, maxMatchLen: 20,
+                               maxEndPos: evictedLimit, maxSearchWindow: searchWindow)
+                }
+            }
+            if let evictedMatch, evictedMatch.tokens.count >= min(4, maxDrafts) {
+                return Array(evictedMatch.tokens.prefix(maxDrafts))
+            }
         }
         return []
     }

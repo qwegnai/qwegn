@@ -119,6 +119,8 @@ public struct FNGPUSessionData {
     public var specAccepted: Int = 0
     /// Whether the prefix cache snapshot from prefill is pending persistence after first-token emission.
     public var pendingPrefixSave: Bool = false
+    /// Mutable pre-decode prefix snapshot awaiting post-response immutable KV assembly.
+    var deferredPrefixSave: FNDeferredPrefixSave? = nil
     /// Whether per-token log-probabilities are collected for this session.
     public var collectLogprobs: Bool
     /// Number of top candidate logprobs (`0..20`) to collect per token when `collectLogprobs` is true.
@@ -148,8 +150,9 @@ public struct FNGPUSessionData {
     var plannedPeriodicPoints: Set<Int> = []
     /// Whether at least one active prefix-cache tier can hold the full prompt descendant for KV slicing.
     var plannedHasFullDescendant: Bool = false
-    /// Online DFlash adaptive window selector (MoE-calibrated priors).
+    /// Online DFlash adaptive window selector (geometry-calibrated on first step).
     var dflashPolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: true))
+    var dflashPolicySeeded: Bool = false
     /// Lossless MoE expert-union cost-aware draft truncation policy.
     var moeCostPolicy: QWMoECostDraftPolicy? = nil
     /// Reusable top-1 draft probability scratch for MoE cost-aware truncation.
@@ -187,10 +190,23 @@ public struct FNGPUSessionData {
         self.moeDraftProbs.reserveCapacity(16)
     }
 
+    mutating func ensureDFlashPolicyGeometry(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) {
+        guard !dflashPolicySeeded else { return }
+        dflashPolicySeeded = true
+        dflashPolicy = QWAdaptiveDraftPolicy(
+            mode: .blockDiffusion(isSparseMoE: geometry.numExperts > 1),
+            geometry: geometry,
+            drafterWeightBytes: drafterWeightBytes
+        )
+    }
+
     @discardableResult
-    mutating func ensureMoECostPolicy(geometry: QWModelGeometry) -> Bool {
+    mutating func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
         if moeCostPolicy == nil {
-            moeCostPolicy = QWMoECostDraftPolicy(geometry: geometry)
+            moeCostPolicy = QWMoECostDraftPolicy(
+                geometry: geometry,
+                draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
+            )
         }
         return moeCostPolicy?.isApplicable ?? false
     }

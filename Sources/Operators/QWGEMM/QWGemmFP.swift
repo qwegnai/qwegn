@@ -177,28 +177,43 @@ public enum QWGemmFP {
             throw QWGemmError.badShape("qwg_gemm_bf16_nax_bm32 requires Apple7+ simdgroup or Metal 4 NAX tensor support")
         }
         guard m > 0, weight.n > 0, weight.k > 0 else { return }
-        let useBM64 = (m >= 48) && (useNAX || QWGemm.selectDenseSGBm(rows: m, nTiles: (weight.n + 63) / 64, caps: hal.caps) == 64)
-        let kName = useBM64
-            ? (useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64")
-            : (useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32")
-        let bm = useBM64 ? 64 : 32
         let sx = strideX ?? weight.k
         let sy = strideY ?? weight.n
-        let params = QWGemmFPBF16Params(
-            m: UInt32(m), n: UInt32(weight.n), k: UInt32(weight.k),
-            strideX: UInt32(sx), strideY: UInt32(sy),
-            inIsF32: inDtype.bf16KernelCode, outIsF32: outDtype.bf16KernelCode,
-            addResidual: addResidual ? 1 : 0, softcap: softcap)
-        enc.setComputePipelineState(try hal.pipeline(kName))
-        weight.weights.bind(enc, index: 0)
-        x.bind(enc, index: 1)
-        x.bind(enc, index: 2)
-        y.bind(enc, index: 3)
-        y.bind(enc, index: 4)
-        enc.setPod(params, index: 5)
-        enc.dispatchThreadgroups(
-            MTLSize(width: (weight.n + 63) / 64, height: (m + bm - 1) / bm, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        let nTiles = (weight.n + 63) / 64
+        let chunk = QWGemm.naxRowChunk(rows: m, k: weight.k, gpuCores: hal.caps.gpuCores)
+        var lastKernel: String? = nil
+        var r0 = 0
+        while r0 < m {
+            let r = min(chunk, m - r0)
+            let useBM64 = (r >= 48) && (useNAX
+                ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps) == 64
+                : QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps) == 64)
+            let kName = useBM64
+                ? (useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64")
+                : (useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32")
+            let bm = useBM64 ? 64 : 32
+            if kName != lastKernel {
+                enc.setComputePipelineState(try hal.pipeline(kName))
+                weight.weights.bind(enc, index: 0)
+                lastKernel = kName
+            }
+            let xSlice = r0 == 0 ? x : x.slice(byteOffset: r0 * sx * inDtype.byteSize)
+            let ySlice = r0 == 0 ? y : y.slice(byteOffset: r0 * sy * outDtype.byteSize)
+            let params = QWGemmFPBF16Params(
+                m: UInt32(r), n: UInt32(weight.n), k: UInt32(weight.k),
+                strideX: UInt32(sx), strideY: UInt32(sy),
+                inIsF32: inDtype.bf16KernelCode, outIsF32: outDtype.bf16KernelCode,
+                addResidual: addResidual ? 1 : 0, softcap: softcap)
+            xSlice.bind(enc, index: 1)
+            xSlice.bind(enc, index: 2)
+            ySlice.bind(enc, index: 3)
+            ySlice.bind(enc, index: 4)
+            enc.setPod(params, index: 5)
+            enc.dispatchThreadgroups(
+                MTLSize(width: nTiles, height: (r + bm - 1) / bm, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            r0 += r
+        }
     }
 
     /// Encodes row-paired `BF16` GEMV across arbitrary `M` in chunks of `1..8`.

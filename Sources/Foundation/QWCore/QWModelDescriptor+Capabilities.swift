@@ -560,7 +560,8 @@ extension QWModelDescriptor {
             disableInternalMergerProj: vt.disableInternalMergerProj,
             kvHeads: vt.kvHeads,
             layerTypes: vt.layerTypes,
-            convKernelSize: vt.convKernelSize
+            convKernelSize: vt.convKernelSize,
+            projectorNormEps: vt.projectorNormEps
         )
         var copy = self
         copy.visionTowerConfig = updatedVT

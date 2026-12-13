@@ -31,6 +31,11 @@ public struct QWDFlashConfig: Sendable, Equatable {
         case afterCorrection = 2
     }
 
+    public enum HCTapReduction: String, Sendable, Equatable {
+        case streamMean = "stream_mean"
+        case nextAttnHC = "next_attn_hc"
+    }
+
     public let hiddenSize: Int
     public let numLayers: Int
     public let numAttentionHeads: Int
@@ -76,6 +81,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
     public let ropeInterleave: Bool
     public let softmaxScale: Float
     public let contextInputNorm: String
+    public let hcTapReduction: HCTapReduction
 
     public var isMLA: Bool { attentionMode == .mla }
 
@@ -120,7 +126,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
         ropeYarn: QWModelDescriptor.YarnRopeConfig? = nil,
         ropeInterleave: Bool? = nil,
         softmaxScale: Float? = nil,
-        contextInputNorm: String = "none"
+        contextInputNorm: String = "none",
+        hcTapReduction: HCTapReduction = .streamMean
     ) {
         self.hiddenSize = hiddenSize; self.numLayers = numLayers
         self.numAttentionHeads = numAttentionHeads; self.numKeyValueHeads = numKeyValueHeads
@@ -165,6 +172,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
             self.softmaxScale = Float(baseScale * mAll * mAll)
         }
         self.contextInputNorm = contextInputNorm
+        self.hcTapReduction = hcTapReduction
     }
 
     public struct PrefillCaptureSlice: Sendable, Equatable {
@@ -669,6 +677,27 @@ public struct QWDFlashConfig: Sendable, Equatable {
             parsedYarn = nil
         }
         let ropeInterleave = (json["rope_interleave"] as? Bool) ?? (rope["rope_interleave"] as? Bool) ?? isMLA
+        let hcTapRaw = ((dflash["hc_tap_reduction"] as? String) ?? (json["hc_tap_reduction"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let specForgeFormat = ((json["specforge_artifact"] as? [String: Any])?["format"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hcTapReduction: HCTapReduction = switch hcTapRaw {
+        case "next_attn_hc": .nextAttnHC
+        case "stream_mean": .streamMean
+        default: (specForgeFormat == "sglang") ? .nextAttnHC : .streamMean
+        }
+
+        let explicitSliding = (dflash["sliding_window"] as? Int) ?? (json["sliding_window"] as? Int)
+        let useSliding = (dflash["use_sliding_window"] as? Bool) ?? (json["use_sliding_window"] as? Bool)
+        let maxPos = (json["max_position_embeddings"] as? Int) ?? target?.maxPositionEmbeddings ?? 0
+        let resolvedSliding: Int
+        if let sw = explicitSliding, sw > 0 {
+            resolvedSliding = sw
+        } else if useSliding == false, maxPos > 0 {
+            resolvedSliding = min(maxPos, 8192)
+        } else {
+            resolvedSliding = isDSpine ? 8192 : 2048
+        }
 
         return QWDFlashConfig(
             hiddenSize: (json["hidden_size"] as? Int) ?? target?.hidden ?? 0,
@@ -680,16 +709,20 @@ public struct QWDFlashConfig: Sendable, Equatable {
             vocabSize: (json["vocab_size"] as? Int) ?? target?.vocab ?? 0,
             rmsNormEps: rmsEps,
             ropeTheta: ropeTheta,
-            slidingWindow: (json["sliding_window"] as? Int) ?? (isDSpine ? 8192 : 2048),
+            slidingWindow: resolvedSliding,
             blockSize: (dflash["block_size"] as? Int) ?? (json["block_size"] as? Int) ?? (isDSpine ? 16 : 8),
-            maskTokenId: (dflash["mask_token_id"] as? Int) ?? 248070,
-            targetLayerIds: (dflash["target_layer_ids"] as? [Int]) ?? (isDSpine ? [1, 16, 31, 46, 61] : [5, 19, 33, 47, 61]),
-            convKernelSize: (dflash["conv_kernel_size"] as? Int) ?? (isDSpine ? 0 : 2),
-            convGroupSize: (dflash["conv_group_size"] as? Int) ?? 16,
-            selectorRank: (dflash["selector_rank"] as? Int) ?? 256,
+            maskTokenId: (dflash["mask_token_id"] as? Int) ?? (json["mask_token_id"] as? Int) ?? 248070,
+            targetLayerIds: (dflash["target_layer_ids"] as? [Int]) ?? (json["target_layer_ids"] as? [Int])
+                ?? (isDSpine ? [1, 16, 31, 46, 61] : [5, 19, 33, 47, 61]),
+            convKernelSize: (dflash["conv_kernel_size"] as? Int) ?? (json["conv_kernel_size"] as? Int) ?? (isDSpine ? 0 : 2),
+            convGroupSize: (dflash["conv_group_size"] as? Int) ?? (json["conv_group_size"] as? Int) ?? 16,
+            selectorRank: (dflash["selector_rank"] as? Int) ?? (json["selector_rank"] as? Int) ?? 256,
             selectorTopK: topK,
             isDSpine: isDSpine,
-            draftBlockCausal: (dflash["draft_block_causal"] as? Bool) ?? isDSpine,
+            draftBlockCausal: (dflash["draft_block_causal"] as? Bool)
+                ?? (dflash["is_causal"] as? Bool)
+                ?? (json["is_causal"] as? Bool)
+                ?? isDSpine,
             bridgeCodeSize: (bridgeDict?["code_size"] as? Int) ?? (json["selected_prefix_code_size"] as? Int) ?? 1024,
             bridgeRank: (bridgeDict?["rank"] as? Int) ?? (json["selected_prefix_rank"] as? Int) ?? 512,
             bridgeEps: (bridgeDict?["eps"] as? NSNumber)?.floatValue ?? 1e-6,
@@ -714,7 +747,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
             ropeYarn: parsedYarn,
             ropeInterleave: ropeInterleave,
             contextInputNorm: (dflash["context_input_norm"] as? String)
-                ?? (json["context_input_norm"] as? String) ?? "none"
+                ?? (json["context_input_norm"] as? String) ?? "none",
+            hcTapReduction: hcTapReduction
         )
     }
 }

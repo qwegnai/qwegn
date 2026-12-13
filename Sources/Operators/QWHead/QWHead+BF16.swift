@@ -257,7 +257,7 @@ extension QWHead {
                 enc.setBytes(&cap, length: 4, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: M > 8 ? 256 : 128, height: 1, depth: 1))
-            } else if view.isSHVQ && M > 8,
+            } else if view.isSHVQ && M >= (hal.caps.registerBudgetTier == .gpr96Pro ? 9 : 5) && vocabN < (1 << 24),
                       let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true) {
                 stage1Slots = (vocabN + 15) / 16
                 finSoftcap = softcap
@@ -299,7 +299,7 @@ extension QWHead {
                         ? QWGemmAQ.headArgmaxM4KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true)
                             .flatMap { try? hal.pipeline($0) }
                         : nil
-                    let maxChunk = (view.isSHVQ && psoM4 == nil) ? 8 : 4
+                    let maxChunk = (view.isSHVQ && psoM4 != nil) ? 4 : 8
                     var activeIsM4 = false
                     var rowOffset = 0
                     while rowOffset < M {

@@ -13,6 +13,63 @@ struct QWSHVQSiluPair {
     float4 up;
 };
 
+template <int BITS>
+static inline float qwg_shvq_slice_dot1_h16_stream_tg(device const char* gp, uint byteInGroup,
+                                                      device const half* xg,
+                                                      threadgroup const ShvqTgLut<BITS> &tgLut) {
+    const float sc = qwg_shvq_eff_scale<BITS>(gp);
+    device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
+    float dm = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (uint w = 0u; w < 4u; ++w) {
+        half4 xlo, xhi;
+        qwg_load_half8(xg + w * 8u, xlo, xhi);
+        float4 fLo, fHi;
+        bool neg = false;
+        if constexpr (BITS == 15) {
+            neg = qwg_shvq15_oct_f4(qwg_shvq15_u12(p, w), fLo, fHi);
+        } else {
+            half4 uLo, uHi;
+            qwg_shvq_unpack_oct8_tg<BITS>(p, w, tgLut, uLo, uHi);
+            fLo = float4(uLo); fHi = float4(uHi);
+        }
+        const float d = dot(fLo, float4(xlo)) + dot(fHi, float4(xhi));
+        dm += neg ? -d : d;
+    }
+    return dm * sc;
+}
+
+template <int BITS>
+static inline float2 qwg_shvq_slice_dot2_h16_stream_tg(device const char* gp, uint byteInGroup,
+                                                       device const half* xg0, device const half* xg1,
+                                                       threadgroup const ShvqTgLut<BITS> &tgLut) {
+    const float sc = qwg_shvq_eff_scale<BITS>(gp);
+    device const uchar* p = (device const uchar*)(gp + 2u + byteInGroup);
+    uint u15[4];
+    if constexpr (BITS == 15) qwg_shvq15_slice_u12x4(p, u15);
+    float2 dm = float2(0.0f);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        half4 xlo0, xhi0, xlo1, xhi1;
+        qwg_load_half8(xg0 + w * 8u, xlo0, xhi0);
+        qwg_load_half8(xg1 + w * 8u, xlo1, xhi1);
+        float4 fLo, fHi;
+        bool neg = false;
+        if constexpr (BITS == 15) {
+            neg = qwg_shvq15_oct_f4(u15[w], fLo, fHi);
+        } else {
+            half4 uLo, uHi;
+            qwg_shvq_unpack_oct8_tg<BITS>(p, w, tgLut, uLo, uHi);
+            fLo = float4(uLo); fHi = float4(uHi);
+        }
+        const float d0 = dot(fLo, float4(xlo0)) + dot(fHi, float4(xhi0));
+        const float d1 = dot(fLo, float4(xlo1)) + dot(fHi, float4(xhi1));
+        dm.x += neg ? -d0 : d0;
+        dm.y += neg ? -d1 : d1;
+    }
+    return dm * sc;
+}
+
 template <int BITS, int GROUP>
 static inline QWSHVQSiluPair qwg_shvq_silu_pair_rows4(device const char* blocks,
                                                       device const half* x,
@@ -33,34 +90,57 @@ static inline QWSHVQSiluPair qwg_shvq_silu_pair_rows4(device const char* blocks,
         const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
         device const char* gp = g0 + groupOff;
         device const char* up = u0 + groupOff;
+        if (QW_LOW_GPR && BITS != 4) {
+            #pragma clang loop unroll(disable)
+            for (uint idx = 0u; idx < 8u; ++idx) {
+                const uint r = idx & 3u;
+                const size_t step = (r0 + r < I) ? (size_t)r * rowBytes : 0u;
+                device const char* p = ((idx < 4u) ? g0 : u0) + step + groupOff;
+                const float d = qwg_shvq_slice_dot1_h16_stream_tg<BITS>(p, byteInGroup, x + col, tgLut);
+                if (idx == 0u)      acc.gate.x += d;
+                else if (idx == 1u) acc.gate.y += d;
+                else if (idx == 2u) acc.gate.z += d;
+                else if (idx == 3u) acc.gate.w += d;
+                else if (idx == 4u) acc.up.x += d;
+                else if (idx == 5u) acc.up.y += d;
+                else if (idx == 6u) acc.up.z += d;
+                else                acc.up.w += d;
+            }
+            continue;
+        }
         if constexpr (BITS == 15) {
             const uint steps[4] = { 0u, st1, st2, st3 };
             float4 dmG = float4(0.0f), dmU = float4(0.0f);
             float scG[4], scU[4];
             #pragma unroll
             for (uint r = 0u; r < 4u; ++r) {
-                scG[r] = float(*(device const half*)(gp + steps[r]));
-                scU[r] = float(*(device const half*)(up + steps[r]));
+                scG[r] = qwg_shvq_eff_scale<15>(gp + steps[r]);
+                scU[r] = qwg_shvq_eff_scale<15>(up + steps[r]);
             }
             #pragma unroll
             for (uint w = 0u; w < 4u; ++w) {
                 half4 xlo, xhi;
                 qwg_load_half8(x + col + w * 8u, xlo, xhi);
+                const float4 fxLo = float4(xlo), fxHi = float4(xhi);
                 #pragma unroll
                 for (uint r = 0u; r < 4u; ++r) {
-                    half4 uLo, uHi;
-                    qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                    dmG[r] += dot(float4(uLo), float4(xlo)) + dot(float4(uHi), float4(xhi));
+                    float4 fLo, fHi;
+                    const uint u12 = qwg_shvq15_u12((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w);
+                    const bool neg = qwg_shvq15_oct_f4(u12, fLo, fHi);
+                    const float d = dot(fLo, fxLo) + dot(fHi, fxHi);
+                    dmG[r] += neg ? -d : d;
                 }
                 #pragma unroll
                 for (uint r = 0u; r < 4u; ++r) {
-                    half4 uLo, uHi;
-                    qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                    dmU[r] += dot(float4(uLo), float4(xlo)) + dot(float4(uHi), float4(xhi));
+                    float4 fLo, fHi;
+                    const uint u12 = qwg_shvq15_u12((device const uchar*)(up + steps[r] + 2u + byteInGroup), w);
+                    const bool neg = qwg_shvq15_oct_f4(u12, fLo, fHi);
+                    const float d = dot(fLo, fxLo) + dot(fHi, fxHi);
+                    dmU[r] += neg ? -d : d;
                 }
             }
-            acc.gate = fma(dmG, float4(scG[0], scG[1], scG[2], scG[3]), acc.gate);
-            acc.up = fma(dmU, float4(scU[0], scU[1], scU[2], scU[3]), acc.up);
+            acc.gate += dmG * float4(scG[0], scG[1], scG[2], scG[3]);
+            acc.up += dmU * float4(scU[0], scU[1], scU[2], scU[3]);
         } else {
             half4 xlo[4], xhi[4];
             qwg_shvq_load_half32(x + col, xlo, xhi);
@@ -108,6 +188,7 @@ static inline void qwg_shvq_silu_pair_rows4_m(device const char* blocks,
         const uint st2 = (r0 + 2u < I) ? 2u * rowBytes : 0u;
         const uint st3 = (r0 + 3u < I) ? 3u * rowBytes : 0u;
         const uint mLim = min(mRows, 4u);
+        #pragma clang loop unroll(disable)
         for (uint mBase = 0u; mBase < mLim; mBase += 2u) {
             const uint chunkM = min(2u, mLim - mBase);
             float4 gate0 = float4(0.0f), gate1 = float4(0.0f);
@@ -118,66 +199,39 @@ static inline void qwg_shvq_silu_pair_rows4_m(device const char* blocks,
                 const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
                 device const char* gp = g0 + groupOff;
                 device const char* up_p = u0 + groupOff;
-                const uint steps[4] = { 0u, st1, st2, st3 };
                 if (chunkM == 2u) {
-                    float2 dmG[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
-                    float2 dmU[4] = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
-                    #pragma unroll
-                    for (uint w = 0u; w < 4u; ++w) {
-                        half4 xlo0, xhi0, xlo1, xhi1;
-                        qwg_load_half8(x + (size_t)mBase * K + col + w * 8u, xlo0, xhi0);
-                        qwg_load_half8(x + (size_t)(mBase + 1u) * K + col + w * 8u, xlo1, xhi1);
-                        const float4 fxLo0 = float4(xlo0), fxHi0 = float4(xhi0);
-                        const float4 fxLo1 = float4(xlo1), fxHi1 = float4(xhi1);
-                        #pragma unroll
-                        for (uint r = 0u; r < 4u; ++r) {
-                            half4 uLo, uHi;
-                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                            dmG[r].x += dot(float4(uLo), fxLo0) + dot(float4(uHi), fxHi0);
-                            dmG[r].y += dot(float4(uLo), fxLo1) + dot(float4(uHi), fxHi1);
-                        }
-                        #pragma unroll
-                        for (uint r = 0u; r < 4u; ++r) {
-                            half4 uLo, uHi;
-                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up_p + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                            dmU[r].x += dot(float4(uLo), fxLo0) + dot(float4(uHi), fxHi0);
-                            dmU[r].y += dot(float4(uLo), fxLo1) + dot(float4(uHi), fxHi1);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint r = 0u; r < 4u; ++r) {
-                        const float scG = float(*(device const half*)(gp + steps[r]));
-                        const float scU = float(*(device const half*)(up_p + steps[r]));
-                        gate0[r] = fma(dmG[r].x, scG, gate0[r]);
-                        gate1[r] = fma(dmG[r].y, scG, gate1[r]);
-                        up0[r] = fma(dmU[r].x, scU, up0[r]);
-                        up1[r] = fma(dmU[r].y, scU, up1[r]);
+                    #pragma clang loop unroll(disable)
+                    for (uint idx = 0u; idx < 8u; ++idx) {
+                        const uint r = idx & 3u;
+                        const uint step = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                        device const char* p = ((idx < 4u) ? gp : up_p) + step;
+                        const float2 d = qwg_shvq_slice_dot2_h16_stream_tg<BITS>(
+                            p, byteInGroup, x + (size_t)mBase * K + col, x + (size_t)(mBase + 1u) * K + col, tgLut);
+                        if (idx == 0u)      { gate0.x += d.x; gate1.x += d.y; }
+                        else if (idx == 1u) { gate0.y += d.x; gate1.y += d.y; }
+                        else if (idx == 2u) { gate0.z += d.x; gate1.z += d.y; }
+                        else if (idx == 3u) { gate0.w += d.x; gate1.w += d.y; }
+                        else if (idx == 4u) { up0.x += d.x;   up1.x += d.y; }
+                        else if (idx == 5u) { up0.y += d.x;   up1.y += d.y; }
+                        else if (idx == 6u) { up0.z += d.x;   up1.z += d.y; }
+                        else                { up0.w += d.x;   up1.w += d.y; }
                     }
                 } else {
-                    float4 dmG = float4(0.0f), dmU = float4(0.0f);
-                    #pragma unroll
-                    for (uint w = 0u; w < 4u; ++w) {
-                        half4 xlo0, xhi0;
-                        qwg_load_half8(x + (size_t)mBase * K + col + w * 8u, xlo0, xhi0);
-                        #pragma unroll
-                        for (uint r = 0u; r < 4u; ++r) {
-                            half4 uLo, uHi;
-                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(gp + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                            dmG[r] += dot(float4(uLo), float4(xlo0)) + dot(float4(uHi), float4(xhi0));
-                        }
-                        #pragma unroll
-                        for (uint r = 0u; r < 4u; ++r) {
-                            half4 uLo, uHi;
-                            qwg_shvq_unpack_oct8_tg<BITS>((device const uchar*)(up_p + steps[r] + 2u + byteInGroup), w, tgLut, uLo, uHi);
-                            dmU[r] += dot(float4(uLo), float4(xlo0)) + dot(float4(uHi), float4(xhi0));
-                        }
-                    }
-                    #pragma unroll
-                    for (uint r = 0u; r < 4u; ++r) {
-                        const float scG = float(*(device const half*)(gp + steps[r]));
-                        const float scU = float(*(device const half*)(up_p + steps[r]));
-                        gate0[r] = fma(dmG[r], scG, gate0[r]);
-                        up0[r] = fma(dmU[r], scU, up0[r]);
+                    #pragma clang loop unroll(disable)
+                    for (uint idx = 0u; idx < 8u; ++idx) {
+                        const uint r = idx & 3u;
+                        const uint step = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+                        device const char* p = ((idx < 4u) ? gp : up_p) + step;
+                        const float d = qwg_shvq_slice_dot1_h16_stream_tg<BITS>(
+                            p, byteInGroup, x + (size_t)mBase * K + col, tgLut);
+                        if (idx == 0u)      gate0.x += d;
+                        else if (idx == 1u) gate0.y += d;
+                        else if (idx == 2u) gate0.z += d;
+                        else if (idx == 3u) gate0.w += d;
+                        else if (idx == 4u) up0.x += d;
+                        else if (idx == 5u) up0.y += d;
+                        else if (idx == 6u) up0.z += d;
+                        else                up0.w += d;
                     }
                 }
             }

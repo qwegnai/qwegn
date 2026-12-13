@@ -27,6 +27,8 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("target sampling requires an idle live stochastic session")
         }
         do {
+            let pendingGPU = lastStepGPUStochastic
+            lastStepGPUStochastic = nil
             let repHistory = session.activeRepetitionHistory()
             let token: Int
             if let active = activeConstraint, let allowed = try active.constraint.allowedTokens() {
@@ -35,6 +37,10 @@ extension QWEngineDriver {
                 let rowBuf = UnsafeBufferPointer(start: rawLogits, count: geometry.vocab)
                 let repSet = owner.config.repetitionPenalty == 1.0 ? Set<Int>() : Set(repHistory)
                 token = try active.sampler.constrainedToken(logits: rowBuf, allowed: allowed, repetitionHistory: repSet)
+            } else if let g = pendingGPU, g.sessionID == ObjectIdentifier(session),
+                      g.position == session.position, g.drawIndex == owner.stream.drawsConsumed {
+                _ = try owner.stream.reserveDraws(1)
+                token = g.token
             } else {
                 token = try owner.stream.sampleTarget(
                     owner.distribution(logits: sc.logits, repetitionHistory: repHistory))

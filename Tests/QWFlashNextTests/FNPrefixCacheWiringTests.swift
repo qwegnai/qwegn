@@ -176,4 +176,45 @@ final class FNPrefixCacheWiringTests: XCTestCase {
         let ink2Source = try Self.read("Sources/Runtime/QWEngine/Driver/Inkling2/QWInkling2Runtime+TrunkConformance.swift")
         XCTAssertTrue(ink2Source.contains("sink(.ioFailure(operation: .restore, message: message))"))
     }
+
+    func testDeferredPrefixSavePoolSplitParityAndSchedulerWiring() throws {
+        let stride = 64
+        let capBytes = 1024
+        for n in [1, 2, 3, 4, 5, 7, 8, 13, 16, 63, 64, 65, 100] {
+            let split = QWHyperStreamRuntime.splitPooledBytesForDeferredSave(
+                tokenCount: n, poolBlockStride: stride, pooledBufferBytes: capBytes
+            )
+            let expectedTotal = min(capBytes, stride * ((n + 3) / 4))
+            XCTAssertEqual(split.fullBytes + split.tailBytes, expectedTotal, "N=\(n)")
+            if n % 4 == 0 {
+                XCTAssertEqual(split.tailBytes, 0, "aligned N=\(n) must have zero partial block")
+            } else if expectedTotal > stride * (n / 4) {
+                XCTAssertEqual(split.tailBytes, expectedTotal - stride * (n / 4), "unaligned N=\(n)")
+            }
+            // Simulate T0 capture + decode mutation of partial block (N-1)/4 + T1 assembly.
+            var pooled = Data((0..<capBytes).map { UInt8(($0 &* 31 &+ n) & 0xFF) })
+            let syncSlice = pooled.prefix(expectedTotal)
+            let tailSnap = split.tailBytes > 0 ? Data(pooled[split.fullBytes..<(split.fullBytes + split.tailBytes)]) : Data()
+            if split.tailBytes > 0 {
+                for b in split.fullBytes..<(split.fullBytes + split.tailBytes) { pooled[b] ^= 0xAA }
+            }
+            var assembled = Data(pooled.prefix(split.fullBytes))
+            assembled.append(tailSnap)
+            XCTAssertEqual(assembled, Data(syncSlice), "deferred pool reassembly must be byte-exact for N=\(n)")
+        }
+
+        let driveSrc = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler+Drive.swift")
+        let promoFinalize = try XCTUnwrap(driveSrc.range(of: "engine.finalizeDeferredPrefixSave(&job0.session)"))
+        let setBatch = try XCTUnwrap(driveSrc.range(of: "for s in allActiveSlots { coordinator.job(at: s)?.inBatchMode = true }"))
+        XCTAssertLessThan(promoFinalize.lowerBound, setBatch.lowerBound)
+        XCTAssertTrue(driveSrc.contains("let canDeferKV = !done && job.generatedTokens.count < effectiveMaxNew"))
+
+        let schedSrc = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler.swift")
+        let promiseDone = try XCTUnwrap(schedSrc.range(of: "job.promise.complete(.success(out))"))
+        let finishFinalize = try XCTUnwrap(schedSrc.range(of: "engine.finalizeDeferredPrefixSave(&job.session)"))
+        let postDecode = try XCTUnwrap(schedSrc.range(of: "engine.savePostDecodePrefixCache(&job.session)"))
+        XCTAssertLessThan(promiseDone.lowerBound, finishFinalize.lowerBound)
+        XCTAssertLessThan(finishFinalize.lowerBound, postDecode.lowerBound)
+        XCTAssertTrue(schedSrc.contains("job.session.deferredPrefixSave = nil"))
+    }
 }

@@ -96,7 +96,8 @@ extension QWEngineDriver {
                                     dsparkSlot: slot.dsparkSlot,
                                     shortConvRingSlab: slot.shortConvRingSlab,
                                     shortConvRing: slot.shortConvRing,
-                                    isSparseMoE: geometry.numExperts > 1)
+                                    isSparseMoE: geometry.numExperts > 1,
+                                    geometry: geometry)
             s.attnKVViews = try kvCache.layerViewsAll(h, layers: attnLayers)
             if let mtpCache, let mtpH {
                 s.mtpKVViews = [try mtpCache.layerViews(mtpH, layer: 0)]

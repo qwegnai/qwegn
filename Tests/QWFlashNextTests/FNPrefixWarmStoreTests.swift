@@ -412,6 +412,44 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         XCTAssertTrue(short.isEmpty)
     }
 
+    func testPlanNearTailRecurrentCheckpointAlignsTo64AndRespectsExistingAndBudget() {
+        let anchor10K = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
+            matchedTokens: 0, firstVis: 10_580, promptCount: 10_580,
+            existingPoints: [4_096, 8_192],
+            fullBytes: 310 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
+        )
+        XCTAssertEqual(anchor10K, 10_432)
+
+        let anchor4K = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
+            matchedTokens: 0, firstVis: 4_196, promptCount: 4_196,
+            existingPoints: [],
+            fullBytes: 160 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
+        )
+        XCTAssertEqual(anchor4K, 4_032)
+
+        // Existing checkpoint within [firstVis - 512, firstVis - 32) suppresses duplicate near-tail anchor.
+        let alreadyCovered = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
+            matchedTokens: 0, firstVis: 10_580, promptCount: 10_580,
+            existingPoints: [10_240],
+            fullBytes: 310 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
+        )
+        XCTAssertNil(alreadyCovered)
+
+        // Tight budget or short prompt/suffix suppresses the near-tail anchor cleanly.
+        let tight = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
+            matchedTokens: 0, firstVis: 4_196, promptCount: 4_196,
+            existingPoints: [],
+            fullBytes: 160 << 20, recurrentBytes: 65 << 20, activeTierBudget: 200 << 20
+        )
+        XCTAssertNil(tight)
+        let shortPrompt = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
+            matchedTokens: 0, firstVis: 512, promptCount: 512,
+            existingPoints: [],
+            fullBytes: 80 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
+        )
+        XCTAssertNil(shortPrompt)
+    }
+
     func testWarmFullCandidatesReturnNamesAndTouchRefreshesDonorLRU() {
         let store = FNPrefixWarmStore(byteLimit: 1_000, maxSlots: 4)
         let donorTokens = (0..<512).map { Int64(100 + $0) }

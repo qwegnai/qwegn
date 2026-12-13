@@ -732,7 +732,7 @@ final class FNMetalPLEBatchTests: XCTestCase {
     }
 }
 
-private extension QWNgramFormat {
+extension QWNgramFormat {
     static func makeHeader(
         version: UInt16,
         dtype: QWNgramDType,

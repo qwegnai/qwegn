@@ -437,7 +437,10 @@ extension QWEngineDriver {
             fgb16: fgb16, qkvFgb16: qkvFgb16,
             shortConvIn16: try tv(scInCols, .f16),
             shortConvOut16: try tv(scOutCols, .f16),
-            attnGate16: try tv(gateCols, .f16)
+            attnGate16: try tv(gateCols, .f16),
+            tokenSelector: (asub.freeBytes >= QWTokenSelector.allocationBytes(vocabLimit: V, vocabulary: V, maxRows: 1) + 4096)
+                ? (try? QWTokenSelector(vocabLimit: V, allocator: asub, vocabulary: V, maxRows: 1))
+                : nil
         )
 
         let maxT = maxPrefillChunk

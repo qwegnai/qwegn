@@ -315,9 +315,6 @@ kernel void qwg_gdn_recurrent_rows_k4(
             o_out[(uint64_t)r * QW_GDN_Z_CH + idx] = qw_gdn_gated_norm_elem(
                 o, rms, w[c], zBase[(uint64_t)r * zStride + idx], c & 31u);
         }
-        if (r + 1u < rowCount) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
     }
 
     qwg_k4_store_slice(S_out, sreg0, k0, c);

@@ -14,6 +14,7 @@ public enum QWDFlashFootprint {
     public static let defaultMTPPackSavingsBytes = 1_440 << 20
     public static let defaultDFlashWeightBytes = 576 << 20
     public static let defaultDFlashScratchBytes = 112 << 20
+    public static let maxAttnSplits = 32
 
     public static func isDFlashName(_ raw: String?) -> Bool {
         guard let lower = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
@@ -130,6 +131,8 @@ public enum QWDFlashFootprint {
             let qDim = config.numAttentionHeads * config.headDim
             let kvDim = config.numKeyValueHeads * config.headDim
             total += aligned(maxB * (qDim + 2 * kvDim) * 2) + aligned(maxB * qDim * 2)
+            total += aligned(maxB * config.numAttentionHeads * maxAttnSplits * config.headDim * 4)
+            total += aligned(maxB * config.numAttentionHeads * maxAttnSplits * 2 * 4)
             let alignedSlotKV = 2 * aligned(config.numLayers * maxCtx * kvDim * 2)
             total += slots * max(slotKVFloor, alignedSlotKV)
         }
@@ -142,6 +145,7 @@ public enum QWDFlashFootprint {
         } else {
             total += aligned(maxD * config.selectorRank * 4)
         }
+        total += aligned(QWSparseProposalBuffers.allocationBytes(maxRows: maxD))
         return max(32 << 20, total + (16 << 20))
     }
 

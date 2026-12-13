@@ -134,4 +134,30 @@ final class QWDFlashFootprintTests: XCTestCase {
             [502, 503, 504, 505]
         )
     }
+
+    func testSelectHybridPLDDraftsEvictedWindowFallbackOnlyOutsideSlidingWindow() {
+        let recycler = QWTokenRecycler()
+        // A 4-token match inside the sliding window (2048) must NOT bypass DFlash.
+        var inWindow = [Int](repeating: 1, count: 100)
+        inWindow.append(contentsOf: [70, 71, 72, 73, 74, 75, 76, 77])
+        inWindow.append(contentsOf: (200..<250))
+        inWindow.append(contentsOf: [70, 71, 72])
+        XCTAssertEqual(
+            QWContextCopyDrafter.selectHybridPLDDrafts(
+                history: inWindow, extraToken: 73, previousToken: 72, pendingToken: 73,
+                mode: .hybrid, maxDrafts: 7, recycler: recycler, dflashContextWindow: 2048),
+            []
+        )
+
+        // The exact same 4-token match strictly outside a 64-token sliding window fires cleanly.
+        var outWindow = [Int]([70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80])
+        outWindow.append(contentsOf: (1000..<1120))
+        outWindow.append(contentsOf: [70, 71, 72])
+        XCTAssertEqual(
+            QWContextCopyDrafter.selectHybridPLDDrafts(
+                history: outWindow, extraToken: 73, previousToken: 72, pendingToken: 73,
+                mode: .hybrid, maxDrafts: 7, recycler: recycler, dflashContextWindow: 64),
+            [74, 75, 76, 77, 78, 79, 80]
+        )
+    }
 }

@@ -183,7 +183,7 @@ extension QWHCAAttnOperator {
         let allowNAX = hcaWoANAXEnabled && (naxPSO != nil || naxT16PSO != nil)
             && (oLoraRank % 64 == 0) && (groupIn % 32 == 0)
         let useNax0 = allowNAX && rows >= Self.woANaxMinRows
-        let useMma0 = !useNax0 && rows >= 16 && (oLoraRank % 128 == 0) && (groupIn % 32 == 0)
+        let useMma0 = !useNax0 && rows >= 9 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0)
         let kEff = max(1, qHeads * headDim + oGroups * oLoraRank)
         let chunkRows = (useNax0 || useMma0)
             ? QWGemm.naxRowChunk(rows: rows, k: kEff, gpuCores: hal.caps.gpuCores)
@@ -192,14 +192,11 @@ extension QWHCAAttnOperator {
         var rowStart = 0
         var activeMode = -1
         while rowStart < rows {
-            var chunk = min(chunkRows, rows - rowStart)
+            let chunk = min(chunkRows, rows - rowStart)
             let useT16 = chunk <= 16 && naxT16PSO != nil
             let chosenNaxPSO = useT16 ? naxT16PSO : naxPSO
             let useNAX = allowNAX && chosenNaxPSO != nil && chunk >= Self.woANaxMinRows
-            let useMMA = !useNAX && chunk >= 16 && (oLoraRank % 128 == 0) && (groupIn % 32 == 0)
-            if !useNAX && !useMMA && chunk > 8 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0) {
-                chunk = 8
-            }
+            let useMMA = !useNAX && chunk >= 9 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0)
             let useMR = !useNAX && !useMMA && chunk > 1 && chunk <= 8 && (oLoraRank % 32 == 0) && (groupIn % 32 == 0)
             let useMRFast = useMR && chunk <= 4
             let mode = useNAX ? (useT16 ? 4 : 0) : (useMMA ? 1 : (useMRFast ? 5 : (useMR ? 2 : 3)))
@@ -215,6 +212,8 @@ extension QWHCAAttnOperator {
                             enc.setComputePipelineState(psoGroupedWoAGemvMRHQ4)
                         } else if baseInc == 0 && bits == 8 && group == 32 {
                             enc.setComputePipelineState(psoGroupedWoAGemvMRAQ8)
+                        } else if baseInc == 0 && bits == 4 && group == 32 {
+                            enc.setComputePipelineState(psoGroupedWoAGemvMRAQ4)
                         } else {
                             enc.setComputePipelineState(isSub2SHVQ ? psoGroupedWoAGemvMRSub2 : psoGroupedWoAGemvMR)
                         }
@@ -257,7 +256,7 @@ extension QWHCAAttnOperator {
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             } else if useMMA {
                 enc.dispatchThreadgroups(
-                    MTLSize(width: oGroups, height: (chunk + 31) / 32, depth: oLoraRank / 128),
+                    MTLSize(width: oGroups, height: (chunk + 31) / 32, depth: (oLoraRank + 127) / 128),
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             } else if useMR {
                 enc.dispatchThreadgroups(

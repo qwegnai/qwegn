@@ -233,8 +233,15 @@ final class QWWave6VisionMetalTests: XCTestCase {
     func testTiledFlashAttentionParityAcrossHeadDimsAndHeterogeneousSegments() throws {
         let (dev, lib) = try Self.skipUnlessMetalAvailable()
         let queue = try XCTUnwrap(dev.makeCommandQueue())
-        let fn = try XCTUnwrap(lib.makeFunction(name: "qwg_vis_flash_attn_f16"))
-        let pso = try dev.makeComputePipelineState(function: fn)
+        let psos: [(Bool, any MTLComputePipelineState)] = try [false, true].map { lowGpr in
+            let fc = MTLFunctionConstantValues()
+            var flag = lowGpr
+            fc.setConstantValue(&flag, type: .bool, index: 241)
+            let pso = try dev.makeComputePipelineState(
+                function: try lib.makeFunction(name: "qwg_vis_flash_attn_f16", constantValues: fc)
+            )
+            return (lowGpr, pso)
+        }
 
         let cuSeqlens: [Int32] = [0, 7, 25, 38, 105]
         let nPatch = Int(cuSeqlens.last!)
@@ -288,28 +295,30 @@ final class QWWave6VisionMetalTests: XCTestCase {
             let cuBuf = try XCTUnwrap(dev.makeBuffer(length: cuSeqlens.count * 4, options: .storageModeShared))
             cuBuf.contents().copyMemory(from: cuSeqlens, byteCount: cuSeqlens.count * 4)
 
-            let cb = try XCTUnwrap(queue.makeCommandBuffer())
-            let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
-            enc.setComputePipelineState(pso)
-            enc.setBuffer(qkvBuf, offset: 0, index: 0)
-            enc.setBuffer(outBuf, offset: 0, index: 1)
-            enc.setBuffer(cuBuf, offset: 0, index: 2)
-            Self.setU32(enc, cuSeqlens.count - 1, index: 3)
-            Self.setU32(enc, heads, index: 4)
-            Self.setU32(enc, headDim, index: 5)
-            Self.setU32(enc, dim, index: 6)
-            Self.setF32(enc, scale, index: 7)
-            let grid = MTLSize(width: (67 + 31) / 32, height: heads, depth: cuSeqlens.count - 1)
-            enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            enc.endEncoding()
-            cb.commit()
-            cb.waitUntilCompleted()
-            XCTAssertNil(cb.error)
+            for (lowGpr, pso) in psos {
+                let cb = try XCTUnwrap(queue.makeCommandBuffer())
+                let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+                enc.setComputePipelineState(pso)
+                enc.setBuffer(qkvBuf, offset: 0, index: 0)
+                enc.setBuffer(outBuf, offset: 0, index: 1)
+                enc.setBuffer(cuBuf, offset: 0, index: 2)
+                Self.setU32(enc, cuSeqlens.count - 1, index: 3)
+                Self.setU32(enc, heads, index: 4)
+                Self.setU32(enc, headDim, index: 5)
+                Self.setU32(enc, dim, index: 6)
+                Self.setF32(enc, scale, index: 7)
+                let grid = MTLSize(width: (67 + 31) / 32, height: heads, depth: cuSeqlens.count - 1)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
 
-            let gpuOut = Self.readF16Buffer(outBuf, count: nPatch * dim)
-            let stats = Self.errorStats(gpuOut, cpuOut)
-            XCTAssertLessThan(stats.maxAbs, 5e-3, "headDim=\(headDim) maxAbs=\(stats.maxAbs)")
-            XCTAssertGreaterThan(stats.cosSim, 0.9999, "headDim=\(headDim) cosSim=\(stats.cosSim)")
+                let gpuOut = Self.readF16Buffer(outBuf, count: nPatch * dim)
+                let stats = Self.errorStats(gpuOut, cpuOut)
+                XCTAssertLessThan(stats.maxAbs, 5e-3, "headDim=\(headDim) lowGpr=\(lowGpr) maxAbs=\(stats.maxAbs)")
+                XCTAssertGreaterThan(stats.cosSim, 0.9999, "headDim=\(headDim) lowGpr=\(lowGpr) cosSim=\(stats.cosSim)")
+            }
         }
     }
 

@@ -76,6 +76,155 @@ METAL_FUNC float2 qwg_dot_hq4_block_f32_reg2(Block_HQ4_G32 blk,
     return acc;
 }
 
+/// Bit-exact word-streamed HQ4_G32 1-row M=1 dot (cuts 32 activation VGPRs -> 8 VGPRs).
+METAL_FUNC float qwg_hq4_slice_dot_1row_m1_stream(device const Block_HQ4_G32* blk, device const float* xg) {
+    const float s = float(blk->scale), b = float(blk->bias);
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p4 = (device const float4*)(xg + w * 8u);
+        const float4 lo = p4[0], hi = p4[1];
+        float2 w01, w23, w45, w67;
+        qwg_unpack_hq4_word8_f32(blk->qs[w], s, b, w01, w23, w45, w67);
+        acc = fma(w01.x, lo.x, acc);
+        acc = fma(w01.y, lo.y, acc);
+        acc = fma(w23.x, lo.z, acc);
+        acc = fma(w23.y, lo.w, acc);
+        acc = fma(w45.x, hi.x, acc);
+        acc = fma(w45.y, hi.y, acc);
+        acc = fma(w67.x, hi.z, acc);
+        acc = fma(w67.y, hi.w, acc);
+    }
+    return acc;
+}
+
+/// Bit-exact word-streamed HQ4_G32 1-row M=2 dot (cuts 64 activation VGPRs -> 16 VGPRs).
+METAL_FUNC float2 qwg_hq4_slice_dot_1row_m2_stream(device const Block_HQ4_G32* blk,
+                                                   device const float* xg0,
+                                                   device const float* xg1) {
+    const float s = float(blk->scale), b = float(blk->bias);
+    float2 acc = float2(0.0f);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        device const float4* p0 = (device const float4*)(xg0 + w * 8u);
+        device const float4* p1 = (device const float4*)(xg1 + w * 8u);
+        const float4 lo0 = p0[0], hi0 = p0[1], lo1 = p1[0], hi1 = p1[1];
+        float2 w01, w23, w45, w67;
+        qwg_unpack_hq4_word8_f32(blk->qs[w], s, b, w01, w23, w45, w67);
+        acc = fma(float2(w01.x), float2(lo0.x, lo1.x), acc);
+        acc = fma(float2(w01.y), float2(lo0.y, lo1.y), acc);
+        acc = fma(float2(w23.x), float2(lo0.z, lo1.z), acc);
+        acc = fma(float2(w23.y), float2(lo0.w, lo1.w), acc);
+        acc = fma(float2(w45.x), float2(hi0.x, hi1.x), acc);
+        acc = fma(float2(w45.y), float2(hi0.y, hi1.y), acc);
+        acc = fma(float2(w67.x), float2(hi0.z, hi1.z), acc);
+        acc = fma(float2(w67.y), float2(hi0.w, hi1.w), acc);
+    }
+    return acc;
+}
+
+/// Bit-exact word-streamed HQ4_G32 2-row M=1 dot.
+METAL_FUNC float2 qwg_hq4_slice_dot_rows2_m1_stream(device const Block_HQ4_G32* gp0,
+                                                    size_t st1,
+                                                    device const float* xg) {
+    return float2(qwg_hq4_slice_dot_1row_m1_stream(gp0, xg),
+                  qwg_hq4_slice_dot_1row_m1_stream(gp0 + st1, xg));
+}
+
+/// Bit-exact word-streamed HQ4_G32 4-row M=1 dot with non-unrolled row loop under low GPR.
+METAL_FUNC void qwg_hq4_slice_dot_rows4_m1_acc_stream(device const Block_HQ4_G32* gp0,
+                                                      size_t st1, size_t st2, size_t st3,
+                                                      uint rows, device const float* xg,
+                                                      thread float4& out) {
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < rows) {
+            const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+            const float d = qwg_hq4_slice_dot_1row_m1_stream(gp0 + st, xg);
+            if (r == 0u) out.x += d;
+            else if (r == 1u) out.y += d;
+            else if (r == 2u) out.z += d;
+            else out.w += d;
+        }
+    }
+}
+
+/// Bit-exact word-streamed HQ4_G32 4-row M=2 dot with non-unrolled row loop.
+METAL_FUNC void qwg_hq4_slice_dot_rows4_m2_acc_stream(device const Block_HQ4_G32* gp0,
+                                                      size_t st1, size_t st2, size_t st3,
+                                                      uint rows, device const float* xg0,
+                                                      device const float* xg1,
+                                                      thread float4& out0, thread float4& out1) {
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < rows) {
+            const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+            const float2 d = qwg_hq4_slice_dot_1row_m2_stream(gp0 + st, xg0, xg1);
+            if (r == 0u)      { out0.x += d.x; out1.x += d.y; }
+            else if (r == 1u) { out0.y += d.x; out1.y += d.y; }
+            else if (r == 2u) { out0.z += d.x; out1.z += d.y; }
+            else              { out0.w += d.x; out1.w += d.y; }
+        }
+    }
+}
+
+/// Bit-exact word-streamed HQ4_G32 4-row M<=4 dot.
+METAL_FUNC void qwg_hq4_slice_dot_rows4_m4_acc_stream(device const Block_HQ4_G32* gp0,
+                                                      size_t st1, size_t st2, size_t st3,
+                                                      uint rows,
+                                                      thread device const float* const (&xs)[4],
+                                                      uint mCount,
+                                                      thread float4 (&accM)[4]) {
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 4u; ++r) {
+        if (r < rows) {
+            const size_t st = (r == 0u) ? 0u : ((r == 1u) ? st1 : ((r == 2u) ? st2 : st3));
+            device const Block_HQ4_G32* blk = gp0 + st;
+            const float s = float(blk->scale), b = float(blk->bias);
+            float4 dm = float4(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                float2 w01, w23, w45, w67;
+                qwg_unpack_hq4_word8_f32(blk->qs[w], s, b, w01, w23, w45, w67);
+                #pragma unroll
+                for (uint m = 0u; m < 4u; ++m) {
+                    if (m < mCount) {
+                        device const float4* p4 = (device const float4*)(xs[m] + w * 8u);
+                        const float4 lo = p4[0], hi = p4[1];
+                        float v = dm[m];
+                        v = fma(w01.x, lo.x, v); v = fma(w01.y, lo.y, v);
+                        v = fma(w23.x, lo.z, v); v = fma(w23.y, lo.w, v);
+                        v = fma(w45.x, hi.x, v); v = fma(w45.y, hi.y, v);
+                        v = fma(w67.x, hi.z, v); v = fma(w67.y, hi.w, v);
+                        dm[m] = v;
+                    }
+                }
+            }
+            if (r == 0u) {
+                accM[0].x += dm.x;
+                if (mCount > 1u) accM[1].x += dm.y;
+                if (mCount > 2u) accM[2].x += dm.z;
+                if (mCount > 3u) accM[3].x += dm.w;
+            } else if (r == 1u) {
+                accM[0].y += dm.x;
+                if (mCount > 1u) accM[1].y += dm.y;
+                if (mCount > 2u) accM[2].y += dm.z;
+                if (mCount > 3u) accM[3].y += dm.w;
+            } else if (r == 2u) {
+                accM[0].z += dm.x;
+                if (mCount > 1u) accM[1].z += dm.y;
+                if (mCount > 2u) accM[2].z += dm.z;
+                if (mCount > 3u) accM[3].z += dm.w;
+            } else {
+                accM[0].w += dm.x;
+                if (mCount > 1u) accM[1].w += dm.y;
+                if (mCount > 2u) accM[2].w += dm.z;
+                if (mCount > 3u) accM[3].w += dm.w;
+            }
+        }
+    }
+}
+
 METAL_FUNC void qwg_unpack_hq4_word8_vec_f32(uint32_t packed, float s, float b,
                                              thread float4 &wLo, thread float4 &wHi) {
     float2 w01, w23, w45, w67;

@@ -300,7 +300,8 @@ final class QWGemmM2M3UltraTests: XCTestCase {
         let m5Ultra80 = makeCaps(gpuCores: 80, apple9: true, apple10: true)
 
         XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 16, nTiles: 32, caps: m5Max40), 16)
-        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 32, nTiles: 32, caps: m5Max40), 32)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 32, nTiles: 32, caps: m5Max40), 16)
+        XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 32, nTiles: 64, caps: m5Max40), 32)
         // Saturated grid keeps BM=64 across M5..M5 Ultra.
         XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 32, caps: m5Base10), 64)
         XCTAssertEqual(QWGemm.selectDenseNAXBm(rows: 64, nTiles: 32, caps: m5Pro20), 64)

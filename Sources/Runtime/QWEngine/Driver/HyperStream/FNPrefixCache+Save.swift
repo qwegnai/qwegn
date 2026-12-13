@@ -9,7 +9,7 @@ import QWAttn
 import QWHyperPLE
 
 extension QWHyperStreamRuntime {
-    private struct FNPrefixSavePlan {
+    struct FNPrefixSavePlan {
         let filename: String
         let hasMTP: Bool
         let hasDFlash: Bool
@@ -20,6 +20,7 @@ extension QWHyperStreamRuntime {
         let fitsCold: Bool
         let fullTotalBytes: Int
         let totalBytes: Int
+        let kvOnlyBytes: Int
         let layerOffsets: [Int]
         let mtpOffset: Int
     }
@@ -35,6 +36,7 @@ extension QWHyperStreamRuntime {
         isIntermediate: Bool = false,
         hasFullDescendantCapacity: Bool = true,
         skipLogits: Bool = false,
+        forceRecurrentOnly: Bool = false,
         customOutputFileURL: URL? = nil
     ) {
         try? savePrefixCacheOrThrow(
@@ -48,6 +50,7 @@ extension QWHyperStreamRuntime {
             isIntermediate: isIntermediate,
             hasFullDescendantCapacity: hasFullDescendantCapacity,
             skipLogits: skipLogits,
+            forceRecurrentOnly: forceRecurrentOnly,
             customOutputFileURL: customOutputFileURL
         )
     }
@@ -63,6 +66,7 @@ extension QWHyperStreamRuntime {
         isIntermediate: Bool = false,
         hasFullDescendantCapacity: Bool = true,
         skipLogits: Bool = false,
+        forceRecurrentOnly: Bool = false,
         customOutputFileURL: URL? = nil
     ) throws {
         let N = history.count
@@ -76,7 +80,8 @@ extension QWHyperStreamRuntime {
             history: history, useSpec: useSpec, cacheDir: cacheDir,
             isSharedBase: isSharedBase, isIntermediate: isIntermediate,
             hasFullDescendantCapacity: hasFullDescendantCapacity,
-            skipLogits: skipLogits, customOutputFileURL: customOutputFileURL
+            skipLogits: skipLogits, forceRecurrentOnly: forceRecurrentOnly,
+            customOutputFileURL: customOutputFileURL
         ) else { return }
         if customOutputFileURL == nil && !plan.fitsWarm && !plan.fitsCold {
             if let warm = prefixCacheWarmStore, warm.isEnabled {
@@ -114,7 +119,7 @@ extension QWHyperStreamRuntime {
         )
     }
 
-    private func existingEntryAllowsUpgrade(
+    func existingEntryAllowsUpgrade(
         filename: String, cacheDir: URL?, incomingRecurrentOnly: Bool, incomingSkipLogits: Bool, incomingBytes: Int
     ) -> Bool {
         let warm = prefixCacheWarmStore
@@ -140,10 +145,10 @@ extension QWHyperStreamRuntime {
         return false
     }
 
-    private func measurePrefixSavePlan(
+    func measurePrefixSavePlan(
         history: [Int64], useSpec: Bool, cacheDir: URL?,
         isSharedBase: Bool, isIntermediate: Bool, hasFullDescendantCapacity: Bool,
-        skipLogits: Bool, customOutputFileURL: URL?
+        skipLogits: Bool, forceRecurrentOnly: Bool, customOutputFileURL: URL?
     ) -> FNPrefixSavePlan? {
         let N = history.count
         let hasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
@@ -189,7 +194,8 @@ extension QWHyperStreamRuntime {
         }
         let ssdEligible = prefixCacheSSDByteLimit > 0 && cacheDir != nil && prefixCacheWarmStore?.hasSharedBase != true
         let preferRecurrent = customOutputFileURL == nil && !isSharedBase && isIntermediate
-            && hasFullDescendantCapacity && kvOnlyBytes > Self.recurrentCheckpointKVThresholdBytes
+            && hasFullDescendantCapacity
+            && (forceRecurrentOnly || kvOnlyBytes > Self.recurrentCheckpointKVThresholdBytes)
         let fitsWarmFull = !preferRecurrent && prefixCacheWarmStore?.canHold(bytes: fullTotal) == true
         let fitsColdFull = !preferRecurrent && ssdEligible && fullTotal <= prefixCacheSSDByteLimit
         let warmFitsRec = prefixCacheWarmStore?.canHold(bytes: recTotal) == true
@@ -209,7 +215,7 @@ extension QWHyperStreamRuntime {
             filename: filename, hasMTP: hasMTP, hasDFlash: hasDFlash, effectiveMarker: effectiveMarker,
             isRecurrentOnly: isRecurrentOnly, preferRecurrent: preferRecurrent,
             fitsWarm: fitsWarm, fitsCold: fitsCold, fullTotalBytes: fullTotal,
-            totalBytes: totalBytes,
+            totalBytes: totalBytes, kvOnlyBytes: kvOnlyBytes,
             layerOffsets: isRecurrentOnly ? recLayerOffsets : fullLayerOffsets,
             mtpOffset: isRecurrentOnly ? recMTPOffset : fullMTPOffset
         )
@@ -289,10 +295,11 @@ extension QWHyperStreamRuntime {
         return out
     }
 
-    private func serializePrefixBlob(
+    func writeHeaderAndBoundary(
+        to dstBase: UnsafeMutableRawPointer,
         plan: FNPrefixSavePlan, history: [Int64], lastChunkRows: Int,
         lastArgmax: Int, mtpDraft: Int, isIntermediate: Bool, skipLogits: Bool
-    ) -> Data {
+    ) {
         let N = history.count
         let hdrBytes = MemoryLayout<FNPrefixHeader>.size, tokBytes = N * MemoryLayout<Int64>.size
         let logitBytes = vocab * MemoryLayout<Float>.size
@@ -323,36 +330,46 @@ extension QWHyperStreamRuntime {
         } else {
             boundaryPtrs = nil
         }
+        var writeOffset = 0
+        func appendRaw(_ src: UnsafeRawPointer, _ count: Int) {
+            guard count > 0 else { return }
+            dstBase.advanced(by: writeOffset).copyMemory(from: src, byteCount: count)
+            writeOffset += count
+        }
+        withUnsafeBytes(of: &hdr) { (hdrBuf: UnsafeRawBufferPointer) in
+            if let p = hdrBuf.baseAddress { appendRaw(p, hdrBytes) }
+        }
+        history.withUnsafeBytes { (histBuf: UnsafeRawBufferPointer) in
+            if let p = histBuf.baseAddress { appendRaw(p, tokBytes) }
+        }
+        if skipLogits {
+            memset(dstBase.advanced(by: writeOffset), 0, logitBytes)
+            writeOffset += logitBytes
+        } else {
+            appendRaw(headLogitsPtr, logitBytes)
+        }
+        if let b = boundaryPtrs {
+            appendRaw(b.h2, h2Bytes); appendRaw(b.moe, moeBytes); appendRaw(b.inj, injBytes)
+        } else {
+            memset(dstBase.advanced(by: writeOffset), 0, h2Bytes + moeBytes + injBytes)
+        }
+    }
+
+    private func serializePrefixBlob(
+        plan: FNPrefixSavePlan, history: [Int64], lastChunkRows: Int,
+        lastArgmax: Int, mtpDraft: Int, isIntermediate: Bool, skipLogits: Bool
+    ) -> Data {
+        let N = history.count
         let layerChunks = collectSaveLayerChunks(tokenCount: N, isRecurrentOnly: plan.isRecurrentOnly)
         let mtpChunks = plan.hasMTP ? collectSaveMTPChunks(tokenCount: N, isRecurrentOnly: plan.isRecurrentOnly) : []
         var out = Data(count: plan.totalBytes)
         withExtendedLifetime((arena, prefillArena)) {
             out.withUnsafeMutableBytes { (rawOut: UnsafeMutableRawBufferPointer) in
                 guard let dstBase = rawOut.baseAddress else { return }
-                var writeOffset = 0
-                func appendRaw(_ src: UnsafeRawPointer, _ count: Int) {
-                    guard count > 0 else { return }
-                    dstBase.advanced(by: writeOffset).copyMemory(from: src, byteCount: count)
-                    writeOffset += count
-                }
-                withUnsafeBytes(of: &hdr) { (hdrBuf: UnsafeRawBufferPointer) in
-                    if let p = hdrBuf.baseAddress { appendRaw(p, hdrBytes) }
-                }
-                history.withUnsafeBytes { (histBuf: UnsafeRawBufferPointer) in
-                    if let p = histBuf.baseAddress { appendRaw(p, tokBytes) }
-                }
-                if skipLogits {
-                    memset(dstBase.advanced(by: writeOffset), 0, logitBytes)
-                    writeOffset += logitBytes
-                } else {
-                    appendRaw(headLogitsPtr, logitBytes)
-                }
-                if let b = boundaryPtrs {
-                    appendRaw(b.h2, h2Bytes); appendRaw(b.moe, moeBytes); appendRaw(b.inj, injBytes)
-                } else {
-                    memset(dstBase.advanced(by: writeOffset), 0, h2Bytes + moeBytes + injBytes)
-                    writeOffset += h2Bytes + moeBytes + injBytes
-                }
+                writeHeaderAndBoundary(
+                    to: dstBase, plan: plan, history: history, lastChunkRows: lastChunkRows,
+                    lastArgmax: lastArgmax, mtpDraft: mtpDraft, isIntermediate: isIntermediate, skipLogits: skipLogits
+                )
                 let dstAddr = Int(bitPattern: dstBase), offsets = plan.layerOffsets
                 DispatchQueue.concurrentPerform(iterations: layerChunks.count) { idx in
                     var off = offsets[idx]
@@ -362,8 +379,11 @@ extension QWHyperStreamRuntime {
                         off += count
                     }
                 }
-                writeOffset = plan.mtpOffset
-                for (src, count) in mtpChunks { appendRaw(src, count) }
+                var writeOffset = plan.mtpOffset
+                for (src, count) in mtpChunks where count > 0 {
+                    dstBase.advanced(by: writeOffset).copyMemory(from: src, byteCount: count)
+                    writeOffset += count
+                }
                 if plan.hasDFlash, let dflash = self.dflash, let marker = dflashPrefixMarker {
                     FNGPUDFlash.appendPrefixPayload(to: dstBase, at: &writeOffset, dflash: dflash, marker: marker, tokenCount: N)
                 }
@@ -372,7 +392,7 @@ extension QWHyperStreamRuntime {
         return out
     }
 
-    private func commitPrefixBlobToTiers(
+    func commitPrefixBlobToTiers(
         out: Data, plan: FNPrefixSavePlan, history: [Int64], rootHash: UInt64, resolvedSlot: Int?,
         cacheDir: URL?, isSharedBase: Bool, isIntermediate: Bool, customOutputFileURL: URL?
     ) throws {

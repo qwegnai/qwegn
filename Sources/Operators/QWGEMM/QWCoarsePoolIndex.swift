@@ -242,9 +242,9 @@ public enum QWCoarsePoolIndex {
         var startU = UInt32(startMacro)
         var countU = UInt32(clamped)
         var dimU = UInt32(indexDim)
-        let useWide = indexDim > 128 && (widePso.map { $0.maxTotalThreadsPerThreadgroup >= 512 } ?? false)
+        let useWide = indexDim > 128 && (widePso.map { $0.effectiveMaxThreadsPerThreadgroup >= 512 } ?? false)
         let activePso = useWide ? widePso! : pso
-        let tgWidth = min(useWide ? 512 : 256, activePso.maxTotalThreadsPerThreadgroup)
+        let tgWidth = min(useWide ? 512 : 256, activePso.effectiveMaxThreadsPerThreadgroup)
         enc.setComputePipelineState(activePso)
         pooledKeys.bind(enc, index: 0)
         csr.centroids.bind(enc, index: 1)

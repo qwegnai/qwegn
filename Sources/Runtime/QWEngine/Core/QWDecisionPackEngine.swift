@@ -95,7 +95,8 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             hasAttn: hasAttn,
             activationKind: descriptor.activationKind,
             isRotated: usesRotated,
-            containerKinds: quantProfile.containers
+            containerKinds: quantProfile.containers,
+            hasVision: loadVision && (visionBackend?.isVisionEnabled ?? false)
         ))
         self.weights = try QWDecisionWeightLoader.load(
             root: root, descriptor: descriptor, hal: hal, preopenedPack: quantProfile.pack
@@ -113,6 +114,19 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             acc[pair.element.sequenceIndex, default: []].append((pair.offset, pair.element))
         }
         let sortedSeqs = grouped.keys.sorted()
+        let batchHasAnyImages = sortedSeqs.contains { seqIdx in
+            seqIdx >= 0 && seqIdx < request.sequences.count && !request.sequences[seqIdx].images.isEmpty
+        }
+        if let vb = visionBackend {
+            if batchHasAnyImages {
+                guard loadVision, vb.isVisionEnabled else {
+                    throw QWDecisionError.backendFailed("Vision tower is disabled (--no-load-vision) or unavailable for this model")
+                }
+                try vb.prepareForPrompt(hasImages: true)
+            } else if vb.isLoaded {
+                try vb.prepareForPrompt(hasImages: false)
+            }
+        }
         var encodedCache: [Data: (grid: QWVisionGrid, features: [Float])] = [:]
         var prepared: [PreparedDecisionSeq] = []
         prepared.reserveCapacity(sortedSeqs.count)
@@ -169,6 +183,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         truncateDimensions: Int?
     ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double) {
         guard !tokenBatches.isEmpty else { return ([], 0, 0) }
+        if let vb = visionBackend, vb.isLoaded { try vb.prepareForPrompt(hasImages: false) }
         let t0 = ContinuousClock.now
         let prepared: [PreparedDecisionSeq] = tokenBatches.map { toks in
             let clamped = Array(toks.prefix(maxContextLength))
@@ -228,7 +243,6 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
     ) async throws -> PreparedDecisionSeq {
         let rawPtrLen = seq.pointerValidMask.isEmpty ? max(1, seq.stateEndPosition) : seq.pointerValidMask.count
         if seq.images.isEmpty {
-            if let vb = visionBackend, vb.isLoaded { try vb.prepareForPrompt(hasImages: false) }
             let slotTargets = entries.map { (slotIdx: $0.0, pos: $0.1.tokenPosition, endPos: $0.1.pointerEndPosition, isPtr: $0.1.isPointerSlot) }
             return PreparedDecisionSeq(
                 tokens: seq.tokenIds, visualSpans: [], encodedImages: [],
@@ -241,7 +255,6 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         guard loadVision, let vb = visionBackend, vb.isVisionEnabled else {
             throw QWDecisionError.backendFailed("Vision tower is disabled (--no-load-vision) or unavailable for this model")
         }
-        try vb.prepareForPrompt(hasImages: true)
         let visCap = decisionConfig.visionMaxPixels ?? 1_638_400
         let spec = QWMMSpec(visionConfig: vb.visionConfig, minPixels: 65_536, maxPixels: 16_777_216)
         var encodedImages: [(grid: QWVisionGrid, features: [Float])] = []

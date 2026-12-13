@@ -222,20 +222,38 @@ extension QWEngineDriver {
             return (window, chosen, owner != nil ? chosen.map { .greedyToken($0) } : [], nil, 0)
         case .asyncNeural(let draftCBs, let neuralCount):
             let draftSelector = echoDrafter?.selector ?? mtpDraftEncoder?.scratch.selector
+            var baseRecent = (owner?.config.repetitionPenalty ?? 1.0) != 1.0
+                ? session.recentGeneratedHistory() : []
+            if (owner?.config.repetitionPenalty ?? 1.0) != 1.0,
+               let extra = pendingHistoryContext(session: session, pending: pending).extraPending {
+                baseRecent.append(extra)
+            }
             let gpuVerifyEligible = owner != nil && !(owner?.config.isGreedy ?? true)
-                && isUnconstrained && owner?.config.repetitionPenalty == 1.0
+                && isUnconstrained
                 && effectiveRelaxedMargin == 0
                 && !mtpStageProfiling && !mtpVerificationProfiling
-                && !(owner!.config.topP >= 1.0 && owner!.config.topK >= geometry.vocab)
                 && draftSelector != nil
             if gpuVerifyEligible, let owner, let draftSelector {
                 let lcWin = try owner.stream.beginLCRound(drafts: neuralCount, maxDrafts: 15)
+                let effTopK = owner.config.topK > 0 ? min(owner.config.topK, geometry.vocab) : geometry.vocab
+                let devRep: QWDeviceRepetitionSource? = owner.config.repetitionPenalty != 1.0
+                    ? QWDeviceRepetitionSource(
+                        baseHistory: baseRecent,
+                        draftTokens: QWTensorValue(
+                            region: QWMRegion(buffer: table.tokens, base: 0, length: table.tokens.length),
+                            offset: 0, shape: QWTensorShape([table.tokens.length / 4], .i32)
+                        ),
+                        draftOffset: 1
+                    )
+                    : nil
                 verifyWindow.stochasticVerifyBox.pending = QWVerifyWindow.PendingStochasticVerify(
                     params: QWStochasticSelectionParams(
-                        temperature: owner.config.temperature, topK: owner.config.topK, topP: owner.config.topP,
-                        repetitionPenalty: 1.0, seed: owner.config.seed, philoxOffsetBase: lcWin.start),
+                        temperature: owner.config.temperature, topK: effTopK, topP: owner.config.topP,
+                        repetitionPenalty: owner.config.repetitionPenalty,
+                        seed: owner.config.seed, philoxOffsetBase: lcWin.start),
                     draftProposals: draftSelector, draftProposalSlotBase: 0,
-                    repetitionHistoryByRow: [], draftCount: neuralCount)
+                    repetitionHistoryByRow: [], draftCount: neuralCount,
+                    deviceRepetition: devRep)
             }
             defer { verifyWindow.stochasticVerifyBox.pending = nil }
             let fusedGreedy = canUseFusedVerifyArgmax(

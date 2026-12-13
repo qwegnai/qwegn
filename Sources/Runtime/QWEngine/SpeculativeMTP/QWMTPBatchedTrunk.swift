@@ -4,6 +4,7 @@ import QWAttn
 import QWCore
 import QWGEMM
 import QWHAL
+import QWRope
 
 struct QWMTPBatchedTrunk {
     let hal: QWHal
@@ -28,7 +29,13 @@ struct QWMTPBatchedTrunk {
     static func allocationBytes(geometry: QWModelGeometry, rows: Int) -> Int {
         precondition((2...16).contains(rows))
         func aligned(_ bytes: Int) -> Int { (bytes + 255) / 256 * 256 }
-        let projCols = max(1, max(geometry.gdnTotalN, geometry.attnProjTotalN))
+        let kdaFgbMax = geometry.gdnVectorDecay
+            ? max(geometry.kdaFgbChannels, 2 * geometry.gdnZChannels + geometry.gdnVHeads)
+            : 0
+        let gdnCols = geometry.gdnVectorDecay
+            ? max(geometry.gdnTotalN, geometry.gdnQKVChannels + kdaFgbMax)
+            : geometry.gdnTotalN
+        let projCols = max(1, max(gdnCols, geometry.attnProjTotalN))
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         let outCols = max(1, max(geometry.gdnZChannels,
                                  max(geometry.qHeads * geometry.headDim,
@@ -61,7 +68,13 @@ struct QWMTPBatchedTrunk {
         gdnRowPairedPipelines = rowPaired
         let gdnVH = max(1, geometry.gdnVHeads)
         let ctrlStride = 2 * gdnVH
-        let projCols = max(1, max(geometry.gdnTotalN, geometry.attnProjTotalN))
+        let kdaFgbMax = geometry.gdnVectorDecay
+            ? max(geometry.kdaFgbChannels, 2 * geometry.gdnZChannels + geometry.gdnVHeads)
+            : 0
+        let gdnCols = geometry.gdnVectorDecay
+            ? max(geometry.gdnTotalN, geometry.gdnQKVChannels + kdaFgbMax)
+            : geometry.gdnTotalN
+        let projCols = max(1, max(gdnCols, geometry.attnProjTotalN))
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         let outCols = max(1, max(geometry.gdnZChannels,
                                  max(geometry.qHeads * geometry.headDim,
@@ -131,13 +144,19 @@ extension QWEngineDriver {
             if geometry.gdnVectorDecay {
                 let qkvC = geometry.gdnQKVChannels
                 let fgbC = geometry.kdaFgbChannels
-                let qkvOut = prefixRows(mtpBatchedTrunk.gdnProjection, rows: activeRows, cols: qkvC, dt: .f16)
-                try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: w.inProj,
-                                                   output: qkvOut, activeRows: activeRows)
-                if let fgbProj = w.fgbProj, let fgb16 = psc.fgb16 {
-                    let fgbOut = prefixRows(fgb16, rows: activeRows, cols: fgbC, dt: .f16)
-                    try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: fgbProj,
-                                                       output: fgbOut, activeRows: activeRows)
+                if let qkvFgbProj = w.qkvFgbProj {
+                    let mergedOut = prefixRows(mtpBatchedTrunk.gdnProjection, rows: activeRows, cols: qkvFgbProj.n, dt: .f16)
+                    try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: qkvFgbProj,
+                                                       output: mergedOut, activeRows: activeRows)
+                } else {
+                    let qkvOut = prefixRows(mtpBatchedTrunk.gdnProjection, rows: activeRows, cols: qkvC, dt: .f16)
+                    try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: w.inProj,
+                                                       output: qkvOut, activeRows: activeRows)
+                    if let fgbProj = w.fgbProj, let fgb16 = psc.fgb16 {
+                        let fgbOut = prefixRows(fgb16, rows: activeRows, cols: fgbC, dt: .f16)
+                        try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: fgbProj,
+                                                           output: fgbOut, activeRows: activeRows)
+                    }
                 }
             } else {
                 try mtpBatchedMLP.encodeGDNProjection(enc, input: activeNormalized, weight: w.inProj,
@@ -222,8 +241,15 @@ extension QWEngineDriver {
         let gdnOut = prefixRows(mtpBatchedTrunk.outputInputs, rows: activeRows,
                                 cols: geometry.gdnZChannels, dt: .f16)
         if geometry.gdnVectorDecay, let fgb16 = psc.fgb16 {
-            let fgbC = geometry.kdaFgbChannels
-            let fgbView = prefixRows(fgb16, rows: activeRows, cols: fgbC, dt: .f16)
+            let qkvC = geometry.gdnQKVChannels
+            let fgbC = w.fgbProj?.n ?? geometry.kdaFgbChannels
+            let mergedStride = w.qkvFgbProj?.n ?? 0
+            let fgbView: QWTensorValue = mergedStride > 0
+                ? QWTensorValue(region: mtpBatchedTrunk.gdnProjection.region,
+                                offset: mtpBatchedTrunk.gdnProjection.offset + qkvC * 2,
+                                shape: QWTensorShape([(activeRows - 1) * mergedStride + fgbC], .f16))
+                : prefixRows(fgb16, rows: activeRows, cols: fgbC, dt: .f16)
+            let xStride: Int? = mergedStride > 0 ? mergedStride : nil
             if let fB = w.fB, let gB = w.gB {
                 try checkpoint.encodeBatchedKDA(
                     enc, conv: gdnConv, decoder: gdnDecode,
@@ -234,7 +260,8 @@ extension QWEngineDriver {
                     convWeight: w.conv, normWeight: w.normW,
                     zScratch: psc.z16,
                     ring: session.ring[index], state: session.rec[index],
-                    output: gdnOut)
+                    output: gdnOut,
+                    xStride: xStride, fgbRowStride: mergedStride)
             } else {
                 try checkpoint.encodeBatchedKDADirect(
                     enc, conv: gdnConv, decoder: gdnDecode,
@@ -246,7 +273,8 @@ extension QWEngineDriver {
                     convWeight: w.conv, normWeight: w.normW,
                     zScratch: psc.z16,
                     ring: session.ring[index], state: session.rec[index],
-                    output: gdnOut)
+                    output: gdnOut,
+                    xStride: xStride, fgbRowStride: mergedStride)
             }
         } else {
             try checkpoint.encodeBatchedGDN(
@@ -303,13 +331,44 @@ extension QWEngineDriver {
         let values = prefixRows(psc.attV16, rows: activeRows, cols: geometry.kvChannels, dt: .f16)
         let qgate = prefixRows(psc.attQR16, rows: activeRows, cols: geometry.qProjOut, dt: .f16)
         let qkvCols = weights.attn!.qkvProj.n
-        try ropeApply.encodeExtractQK(enc, hal: hal,
-            attnY: prefixRows(mtpBatchedTrunk.attentionProjection, rows: activeRows, cols: qkvCols, dt: .f16),
-            qOut: qgate, kOut: keys, vOut: values,
-            wq: weights.attn!.wq, wk: weights.attn!.wkTiled,
-            qkvBias: weights.attn!.qkvBias,
-            positionStart: max(0, session.position + session.roundRecord.mropeDelta), count: activeRows,
-            inRowCols: qkvCols)
+        let ropePos = max(0, session.position + session.roundRecord.mropeDelta)
+        let pkRope = perKindRopeTables[weights.attn!.layerKind]
+        if let pk = pkRope, pk.rotaryDims != geometry.rotaryDims, pk.rotaryDims % 16 != 0 {
+            let w = weights.attn!
+            let qOut = geometry.qProjOut, kvC = geometry.kvChannels
+            let qTmp = prefixRows(psc.attnY16, rows: activeRows, cols: qOut, dt: .f16)
+            let kOff = (activeRows * qOut * 2 + 15) & ~15
+            let kTmp = QWTensorValue(region: psc.attnY16.region, offset: psc.attnY16.offset + kOff,
+                                     shape: QWTensorShape([activeRows * kvC], .f16))
+            try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: w.q, output: qTmp, activeRows: activeRows)
+            try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: w.k, output: kTmp, activeRows: activeRows)
+            try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: w.v, output: values, activeRows: activeRows)
+            enc.memoryBarrier(scope: .buffers)
+            try FullAttentionLayerKernel.encodePerKindQKNorm(
+                enc, driver: self, w: w, qIn: qTmp, kIn: kTmp, vIn: values, rows: activeRows)
+            enc.memoryBarrier(scope: .buffers)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: hal, x: qTmp, out: qgate, table: pk.table,
+                seqLen: activeRows, numHeads: geometry.qHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
+            try QWRopeApply.encodeZeroTail(
+                enc, hal: hal, x: kTmp, out: keys, table: pk.table,
+                seqLen: activeRows, numHeads: geometry.kvHeads, headDim: geometry.headDim,
+                rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
+        } else {
+            let attnY = prefixRows(mtpBatchedTrunk.attentionProjection, rows: activeRows, cols: qkvCols, dt: .f16)
+            let activeTable = pkRope.map {
+                $0.table.slice(byteOffset: ropePos * $0.rotaryDims * 4, count: activeRows * $0.rotaryDims, dtype: .f32)
+            }
+            try ropeApply.encodeExtractQK(enc, hal: hal, attnY: attnY,
+                qOut: qgate, kOut: keys, vOut: values,
+                wq: weights.attn!.wq, wk: weights.attn!.wkTiled,
+                qkvBias: weights.attn!.qkvBias,
+                positionStart: ropePos, count: activeRows,
+                inRowCols: qkvCols,
+                customTable: activeTable,
+                rotaryDims: pkRope?.rotaryDims)
+        }
         enc.memoryBarrier(scope: .buffers)
         let layerSW = geometry.virtualLayerSlidingWindow(layer)
         let mtpSparseThreshold = lsaConfig.denseBypassThreshold

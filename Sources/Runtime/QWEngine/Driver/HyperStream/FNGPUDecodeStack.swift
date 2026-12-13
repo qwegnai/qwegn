@@ -171,7 +171,7 @@ public final class FNGPUDecodeStack {
                            skipGreedyLogits: skipGreedyLogits)
     }
 
-    /// Fuses greedy DFlash proposal + on-device PLE hashing + trunk verification into one `MTLCommandBuffer`.
+    /// Fuses DFlash proposal + on-device PLE hashing + trunk verification into pipelined command buffers.
     public func forwardRowsFusedWithDFlash(
         historyPrefix: [Int64],
         pendingToken: Int,
@@ -179,6 +179,7 @@ public final class FNGPUDecodeStack {
         embedTable: FNGPUEmbedTable,
         head: FNGPUHead,
         dflash: QWDFlashDrafter,
+        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
         encodePropose: (_ enc: any MTLComputeCommandEncoder) throws -> Void
     ) throws {
         let k = 1 + draftCount
@@ -222,7 +223,9 @@ public final class FNGPUDecodeStack {
                 throw NSError(domain: "FNGPUDecodeStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
             }
             if c == 0 {
-                guard let enc1 = cb.makeComputeCommandEncoder(dispatchType: .serial) else {
+                let proposeDispatch: MTLDispatchType = (!dflash.config.isMLA && !dflash.config.isDSpine)
+                    ? .concurrent : .serial
+                guard let enc1 = cb.makeComputeCommandEncoder(dispatchType: proposeDispatch) else {
                     throw NSError(domain: "FNGPUDecodeStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no propose encoder"])
                 }
                 if ctx.hal.commandBufferDiagnosticsEnabled { enc1.label = "fn-dflash-propose" }
@@ -257,8 +260,8 @@ public final class FNGPUDecodeStack {
                     try QWGemm.encodeFnPLEVQ2Gather(
                         enc2, hal: ctx.hal, table: gple.table, rowIds: gple.rowIds,
                         targetFloatOffsets: gple.dstOffsets, outRegion: arena.activationsRegion().region,
-                        rowsPerTarget: k * gple.headCount, numTargets: gple.embeddings.count
-                    )
+                        rowsPerTarget: k * gple.headCount, numTargets: gple.embeddings.count,
+                        applyH32: ctx.hal.weightBasis.rotatesActivations)
                 }
                 try embedTable.gather(enc: enc2, hal: ctx.hal, token: tokensBuf, out: streamA, rows: k, hc: embedTable.hc)
                 enc2.memoryBarrier(scope: .buffers)
@@ -270,17 +273,34 @@ public final class FNGPUDecodeStack {
                     ? (slots[i - 1].scratch.h2, slots[i - 1].scratch.moeOut, slots[i - 1].scratch.injB)
                     : nil
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil) : true
+                let nextHasPLE = (i + 1 < slots.count) ? (slots[i + 1].weights.ple != nil) : false
+                let deferToNextMixed = FNGPUDFlash.shouldCaptureViaNextAttnMixed(
+                    config: dflash.config, tapSink: dflash.tapCaptureSink, layerIndex: i,
+                    nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count)
+                let onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
+                    (i > 0 && slot.weights.ple == nil && FNGPUDFlash.usesNextAttnHCTap(config: dflash.config))
+                    ? { enc, mixedA in
+                        FNGPUDFlash.encodeNextAttnMixedCapture(
+                            enc, config: dflash.config, tapSink: dflash.tapCaptureSink, layerIndex: i,
+                            layerHasPLE: false, mixedA: mixedA,
+                            srcRowOffset: 0, dstRowOffset: 0, rows: k)
+                    }
+                    : nil
                 try FNGPULayerPasses.layer(enc2, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
-                                           attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut)
+                                           attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut,
+                                           onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
                 swap(&cur, &nxt)
-                FNGPUDFlash.encodeLayerCapture(
-                    enc2, dflash: dflash, layerIndex: i, deferOut: deferOut,
-                    base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
-                    cur: cur, srcRowOffset: 0, dstRowOffset: 0, rows: k, hc: slot.scratch.hc)
+                if !deferToNextMixed {
+                    FNGPUDFlash.encodeLayerCapture(
+                        enc2, dflash: dflash, layerIndex: i, deferOut: deferOut,
+                        base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
+                        cur: cur, srcRowOffset: 0, dstRowOffset: 0, rows: k, hc: slot.scratch.hc)
+                }
             }
             if hi == slots.count {
                 let tailInj = slots.last.map { ($0.scratch.h2, $0.scratch.moeOut, $0.scratch.injB) }
-                try head.encode(enc2, hal: ctx.hal, stream: cur, inInject: tailInj, rows: k, writeLogits: false)
+                try head.encode(enc2, hal: ctx.hal, stream: cur, inInject: tailInj, rows: k,
+                                stochasticVerify: stochasticVerify, writeLogits: stochasticVerify != nil)
                 let finalSlot = dflash.tapCaptureSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count)
                 if finalSlot >= 0 {
                     dflash.tapCaptureSink.encodeCaptureHCTargetHidden(
@@ -370,9 +390,9 @@ public final class FNGPUDecodeStack {
                          dflashSlot: QWDFlashSessionSlot? = nil,
                          preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
                          stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
+                         stochasticDraft: FNGPUStochasticDraftRequest? = nil,
                          mtpStochasticDraft: FNGPUStochasticDraftRequest? = nil,
-                         skipGreedyLogits: Bool = false,
-                         tapSink: QWTapCaptureSink? = nil) throws -> (stream: [Float], token: Int) {
+                         skipGreedyLogits: Bool = false, tapSink: QWTapCaptureSink? = nil) throws -> (stream: [Float], token: Int) {
         let k = activeRows ?? rows
         // Rows at or beyond `relaxedRows` verify by exact argmax.
         let relaxedLimit = min(relaxedRows ?? k, k)
@@ -456,11 +476,10 @@ public final class FNGPUDecodeStack {
                                           rows: k, hc: embedTable.hc)
                 }
                 if let gple = gpuPLE {
-                    try QWGemm.encodeFnPLEVQ2Gather(enc, hal: ctx.hal, table: gple.table,
-                                                    rowIds: gple.rowIds, targetFloatOffsets: gple.dstOffsets,
-                                                    outRegion: arena.activationsRegion().region,
-                                                    rowsPerTarget: k * gple.headCount,
-                                                    numTargets: gple.embeddings.count)
+                    try QWGemm.encodeFnPLEVQ2Gather(enc, hal: ctx.hal, table: gple.table, rowIds: gple.rowIds,
+                                                    targetFloatOffsets: gple.dstOffsets, outRegion: arena.activationsRegion().region,
+                                                    rowsPerTarget: k * gple.headCount, numTargets: gple.embeddings.count,
+                                                    applyH32: ctx.hal.weightBasis.rotatesActivations)
                 }
                 if let pre = preContextUpdate, let dflash {
                     try dflash.encodeContextUpdate(enc, slot: pre.slot, startPosition: pre.startPosition,
@@ -476,15 +495,34 @@ public final class FNGPUDecodeStack {
                     : nil
                 let deferLast = verifyAllRows || !readStream || k == 1
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil) : deferLast
+                let nextHasPLE = (i + 1 < slots.count) ? (slots[i + 1].weights.ple != nil) : false
+                let deferToNextMixed = (tapSink == nil) && dflash.map {
+                    FNGPUDFlash.shouldCaptureViaNextAttnMixed(
+                        config: $0.config, tapSink: $0.tapCaptureSink, layerIndex: i,
+                        nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count)
+                } ?? false
+                let onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
+                    (tapSink == nil && i > 0 && slot.weights.ple == nil)
+                    ? dflash.flatMap { df in
+                        guard FNGPUDFlash.usesNextAttnHCTap(config: df.config) else { return nil }
+                        return { enc, mixedA in
+                            FNGPUDFlash.encodeNextAttnMixedCapture(
+                                enc, config: df.config, tapSink: df.tapCaptureSink, layerIndex: i,
+                                layerHasPLE: false, mixedA: mixedA,
+                                srcRowOffset: 0, dstRowOffset: 0, rows: k)
+                        }
+                    }
+                    : nil
                 try FNGPULayerPasses.layer(enc, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
-                                           attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut)
+                                           attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut,
+                                           onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
                 swap(&cur, &nxt)
                 if let tapSink {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, tapSink: tapSink, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
                         cur: cur, srcRowOffset: 0, dstRowOffset: 0, rows: k, hc: slot.scratch.hc)
-                } else if let dflash {
+                } else if let dflash, !deferToNextMixed {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, dflash: dflash, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,
@@ -529,7 +567,7 @@ public final class FNGPUDecodeStack {
                     let finalSlot = capSink?.slot(forVirtualLayer: slots.count, physicalLayer: slots.count) ?? -1
                     if !(tapSink != nil && skipGreedyLogits) {
                         try head.encode(enc, hal: ctx.hal, stream: view(cur, row: k - 1), inInject: tailInj, rows: 1,
-                                        writeLogits: !skipGreedyLogits)
+                                        stochasticDraft: stochasticDraft, writeLogits: !skipGreedyLogits || stochasticDraft != nil)
                         if finalSlot >= 0, let capSink {
                             capSink.encodeCaptureHCTargetHidden(
                                 enc, base: head.mixedHidden, srcRowOffset: 0, dstRowOffset: 0,
@@ -614,16 +652,14 @@ public final class FNGPUDecodeStack {
     /// Residual stream is gathered on-device from the raw-bf16 table using `head.token` — no host staging.
     public func forwardToken(history: [Int64], embedTable: FNGPUEmbedTable, head: FNGPUHead,
                              readStream: Bool = true, mtp: FNGPUMTP? = nil,
-                             dflash: QWDFlashDrafter? = nil,
-                             dflashSlot: QWDFlashSessionSlot? = nil,
+                             dflash: QWDFlashDrafter? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
                              preContextUpdate: (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? = nil,
-                             skipGreedyLogits: Bool = false,
-                             tapSink: QWTapCaptureSink? = nil) throws -> (token: Int, stream: [Float]) {
+                             stochasticDraft: FNGPUStochasticDraftRequest? = nil,
+                             skipGreedyLogits: Bool = false, tapSink: QWTapCaptureSink? = nil) throws -> (token: Int, stream: [Float]) {
         precondition(!history.isEmpty && embedTable.hc * embedTable.hidden == width)
         let r = try runRows(history: history, stage: .gathered(embedTable), head: head, readStream: readStream,
-                            mtp: mtp, dflash: dflash, dflashSlot: dflashSlot,
-                            preContextUpdate: preContextUpdate, skipGreedyLogits: skipGreedyLogits,
-                            tapSink: tapSink)
+                            mtp: mtp, dflash: dflash, dflashSlot: dflashSlot, preContextUpdate: preContextUpdate,
+                            stochasticDraft: stochasticDraft, skipGreedyLogits: skipGreedyLogits, tapSink: tapSink)
         return (r.token, r.stream)
     }
 
@@ -646,7 +682,8 @@ public final class FNGPUDecodeStack {
     /// Runs one batched decode step across `B` active sessions (`1 <= B <= rows`), returning the `B` argmax tokens.
     public func forwardBatch(histories: [[Int64]], activeSlots: [Int], totalSlots: Int,
                              slotStates: inout [FNBatchSlotState],
-                             embedTable: FNGPUEmbedTable, head: FNGPUHead) throws -> [Int] {
+                             embedTable: FNGPUEmbedTable, head: FNGPUHead,
+                             skipLogits: Bool = false) throws -> [Int] {
         let B = activeSlots.count
         precondition(B >= 1 && B <= rows && histories.count == B && embedTable.hc * embedTable.hidden == width)
         let tokPtr = arena.cpuPointer(of: tokensBuf).assumingMemoryBound(to: Int32.self)
@@ -702,11 +739,10 @@ public final class FNGPUDecodeStack {
                 try embedTable.gather(enc: enc, hal: ctx.hal, token: tokensBuf, out: streamA,
                                       rows: B, hc: embedTable.hc)
                 if let gple = gpuPLE {
-                    try QWGemm.encodeFnPLEVQ2Gather(enc, hal: ctx.hal, table: gple.table,
-                                                    rowIds: gple.rowIds, targetFloatOffsets: gple.dstOffsets,
-                                                    outRegion: arena.activationsRegion().region,
-                                                    rowsPerTarget: B * gple.headCount,
-                                                    numTargets: gple.embeddings.count)
+                    try QWGemm.encodeFnPLEVQ2Gather(enc, hal: ctx.hal, table: gple.table, rowIds: gple.rowIds,
+                                                    targetFloatOffsets: gple.dstOffsets, outRegion: arena.activationsRegion().region,
+                                                    rowsPerTarget: B * gple.headCount, numTargets: gple.embeddings.count,
+                                                    applyH32: ctx.hal.weightBasis.rotatesActivations)
                 }
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -721,12 +757,12 @@ public final class FNGPUDecodeStack {
                                                 stream: cur, out: nxt, attnState: slot.attn,
                                                 activeSlots: activeSlots, positions: positions,
                                                 totalSlots: totalSlots, slotStates: &slotStates,
-                                                inInject: inInj, deferOutInject: deferOut)
+                                                inInject: inInj, deferOutInject: deferOut, plePreRotated: gpuPLE != nil)
                 swap(&cur, &nxt)
             }
             if hi == slots.count {
                 let tailInj = slots.last.map { ($0.scratch.h2, $0.scratch.moeOut, $0.scratch.injB) }
-                try head.encode(enc, hal: ctx.hal, stream: cur, inInject: tailInj, rows: B)
+                try head.encode(enc, hal: ctx.hal, stream: cur, inInject: tailInj, rows: B, writeLogits: !skipLogits)
             }
             for step in steps[c] {
                 switch step {

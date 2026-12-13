@@ -711,11 +711,10 @@ final class QWDSparkTests: XCTestCase {
         XCTAssertTrue(QWDSparkDrafter.allowsPriorCommitOverlap(schedulerEnabled: false, verifyRows: 8, maxDrafts: 7))
         XCTAssertFalse(QWDSparkDrafter.allowsPriorCommitOverlap(schedulerEnabled: false, verifyRows: 12, maxDrafts: 7))
         XCTAssertFalse(QWDSparkDrafter.allowsPriorCommitOverlap(schedulerEnabled: false, verifyRows: 16, maxDrafts: 7))
-        XCTAssertFalse(QWDSparkDrafter.allowsPriorCommitOverlap(schedulerEnabled: true, verifyRows: 8, maxDrafts: 7))
-        XCTAssertTrue(QWEngineDriver.shouldDrainPendingCommitInSyncBranch(
-            hasOwner: false, adaptiveDepth: false, hasDeviceEmbedding: true, hasColdEvents: false, hasDSpark: true))
-        XCTAssertFalse(QWEngineDriver.shouldDrainPendingCommitInSyncBranch(
-            hasOwner: false, adaptiveDepth: false, hasDeviceEmbedding: true, hasColdEvents: false, hasDSpark: false))
+        XCTAssertTrue(QWDSparkDrafter.allowsPriorCommitOverlap(schedulerEnabled: true, verifyRows: 8, maxDrafts: 7))
+        XCTAssertFalse(QWEngineDriver.shouldDrainPendingCommitInSyncBranch(hasOwner: false, adaptiveDepth: false, hasDeviceEmbedding: true, hasColdEvents: false, hasDSpark: true))
+        XCTAssertTrue(QWEngineDriver.shouldDrainPendingCommitInSyncBranch(hasOwner: false, adaptiveDepth: false, hasDeviceEmbedding: false, hasColdEvents: false, hasDSpark: true))
+        XCTAssertFalse(QWEngineDriver.shouldDrainPendingCommitInSyncBranch(hasOwner: false, adaptiveDepth: false, hasDeviceEmbedding: true, hasColdEvents: false, hasDSpark: false))
     }
 
     func testDSparkWeightsLoadsBundledDraftHeadFromPrimaryPack() throws {

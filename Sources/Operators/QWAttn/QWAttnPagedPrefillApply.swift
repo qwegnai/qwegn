@@ -30,7 +30,7 @@ public final class QWAttnPagedPrefill: Sendable {
         if enabled && (useNAX || hal.caps.supportsSimdgroupMMA) {
             let tag = useNAX ? "nax" : "mma"
             let hd128 = geometry.headDim <= 128
-            let pairHDTag = (!useNAX && hd128) ? "_hd128" : ""
+            let pairHDTag = hd128 ? "_hd128" : ""
             let wantF16 = kvMode == nil || kvMode == .f16
             let wantQ8 = kvMode == nil || kvMode == .q8
             let wantQ4 = kvMode == nil || kvMode == .q4

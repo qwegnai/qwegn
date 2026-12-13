@@ -20,9 +20,11 @@ public enum QWPLEOperator {
         stream: QWTensorValue,
         out: QWTensorValue,
         embed: QWTensorValue? = nil,
-        inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil
+        inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
+        plePreRotated: Bool = false
     ) throws {
-        try FNGPULayerPasses.ple(enc, hal: hal, p: p, s: s, stream: stream, out: out, embed: embed, inInject: inInject)
+        try FNGPULayerPasses.ple(enc, hal: hal, p: p, s: s, stream: stream, out: out, embed: embed,
+                                 inInject: inInject, plePreRotated: plePreRotated)
     }
 
     public static func stageTargets(

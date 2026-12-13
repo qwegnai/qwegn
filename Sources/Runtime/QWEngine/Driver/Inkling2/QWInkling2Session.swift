@@ -165,6 +165,10 @@ final class QWInkling2Session: @unchecked Sendable {
 
     let convPreVerifyBuf: (any MTLBuffer)?
     let convVerifyInputsBuf: (any MTLBuffer)?
+    let dflashEmbedTokBuf: any MTLBuffer
+    let dflashEmbedOutBuf: any MTLBuffer
+    let tokenSelectorBuf: (any MTLBuffer)?
+    let tokenSelector: QWTokenSelector?
     let convVerifyOffsets: [Int]
     let convVerifyChannels: [Int]
     let convSlots: Int
@@ -385,6 +389,19 @@ final class QWInkling2Session: @unchecked Sendable {
         }
         self.convVerifyOffsets = cvOffsets
         self.convVerifyChannels = cvChans
+        let selRows = enableSpeculative ? 16 : 1
+        let selBytes = QWTokenSelector.allocationBytes(
+            vocabLimit: ink2.unpaddedVocabSize, vocabulary: ink2.unpaddedVocabSize, maxRows: selRows
+        )
+        let selBuf = try alloc(selBytes, label: "tokenSelector")
+        let selSub = QWSubAllocator(region: QWMRegion(buffer: selBuf, base: 0, length: selBuf.length))
+        self.tokenSelectorBuf = selBuf
+        self.tokenSelector = try QWTokenSelector(
+            vocabLimit: ink2.unpaddedVocabSize, allocator: selSub,
+            vocabulary: ink2.unpaddedVocabSize, maxRows: selRows
+        )
+        self.dflashEmbedTokBuf = try alloc(16, label: "dflashEmbedTok")
+        self.dflashEmbedOutBuf = try alloc(enableSpeculative ? 2 * H * 2 : 16, label: "dflashEmbedOut")
         if enableSpeculative {
             self.convPreVerifyBuf = try alloc(slot0.state.convStatesSlab.length, label: "convPreVerify")
             self.convVerifyInputsBuf = try alloc(cvCursor, label: "convVerifyInputs")
@@ -404,10 +421,11 @@ final class QWInkling2Session: @unchecked Sendable {
             moeOutBuf, logitsF32Buf, headKeysHiBuf, headKeysLoBuf, headTokensBuf,
             qwpF16InBuf, qwpF16OutBuf, qwpF32OutBuf,
             qwpMoERotF32Buf, qwpMoEGUF32Buf, qwpMoEActF32Buf, qwpMoEOutF32Buf,
-            dummyB, dummyF
+            dflashEmbedTokBuf, dflashEmbedOutBuf, dummyB, dummyF
         ]
         if let pre = convPreVerifyBuf { allScratch.append(pre) }
         if let vIn = convVerifyInputsBuf { allScratch.append(vIn) }
+        if let sel = tokenSelectorBuf { allScratch.append(sel) }
         self.scratchBytes = allScratch.reduce(0) { $0 + $1.length }
         resetConvStates()
     }
@@ -674,10 +692,11 @@ final class QWInkling2Session: @unchecked Sendable {
             moeOutBuf, logitsF32Buf, headKeysHiBuf, headKeysLoBuf, headTokensBuf,
             qwpF16InBuf, qwpF16OutBuf, qwpF32OutBuf,
             qwpMoERotF32Buf, qwpMoEGUF32Buf, qwpMoEActF32Buf, qwpMoEOutF32Buf,
-            dummyB, dummyF
+            dflashEmbedTokBuf, dflashEmbedOutBuf, dummyB, dummyF
         ])
         if let pre = convPreVerifyBuf { out.append(pre) }
         if let vIn = convVerifyInputsBuf { out.append(vIn) }
+        if let sel = tokenSelectorBuf { out.append(sel) }
         return out
     }
 }

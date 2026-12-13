@@ -22,11 +22,10 @@ public final class QWRopeApply: @unchecked Sendable {
     /// The 27B's kernels are frozen — their arithmetic is the golden's.
     private let psoGeneral: any MTLComputePipelineState
     private let psoExtractGeneral: any MTLComputePipelineState
+    private let psoGeneralOverride: any MTLComputePipelineState
+    private let psoExtractGeneralOverride: any MTLComputePipelineState
 
     enum Buffer: Int { case qIn = 0, kIn, qOut, kOut, wq, wk, table, normOut, headU4, eps, qkvBias }
-
-    /// Floats per table row: the model's rotary dims.
-    private var tableWidth: Int { geometry.rotaryDims }
 
     /// True when the frozen 27B kernels cannot serve this call: a 256-half
     /// head, q/k norm, and hardcoded `simd_shuffle_xor(lo, 4)` (`rotaryDims == 64`).
@@ -59,6 +58,8 @@ public final class QWRopeApply: @unchecked Sendable {
         self.psoExtract = try hal.pipeline("qwg_extract_rope_norm_qk")
         self.psoGeneral = try hal.pipeline("qwg_rope_qk_general")
         self.psoExtractGeneral = try hal.pipeline("qwg_extract_rope_qk_general")
+        self.psoGeneralOverride = try hal.pipeline("qwg_rope_qk_general_override")
+        self.psoExtractGeneralOverride = try hal.pipeline("qwg_extract_rope_qk_general_override")
     }
 
     public init(tables: QWRopeTables, hal: QWHal, weights: QWSubAllocator, arena: QWArena,
@@ -79,6 +80,8 @@ public final class QWRopeApply: @unchecked Sendable {
         self.psoExtract = try hal.pipeline("qwg_extract_rope_norm_qk")
         self.psoGeneral = try hal.pipeline("qwg_rope_qk_general")
         self.psoExtractGeneral = try hal.pipeline("qwg_extract_rope_qk_general")
+        self.psoGeneralOverride = try hal.pipeline("qwg_rope_qk_general_override")
+        self.psoExtractGeneralOverride = try hal.pipeline("qwg_extract_rope_qk_general_override")
     }
 
     /// Encode the fused q‖k norm+rope (f16). q [S·qProjOut] (Q‖gate
@@ -120,7 +123,9 @@ public final class QWRopeApply: @unchecked Sendable {
                          normOut: QWTensorValue? = nil,
                          qkvBias: QWTensorValue? = nil,
                          positionStart: Int, count: Int,
-                         customTable: QWTensorValue? = nil) throws {
+                         customTable: QWTensorValue? = nil,
+                         rotaryDims: Int? = nil,
+                         zeroTail: Bool = false) throws {
         try Self.validateGeometry(geometry)
         guard count > 0 else { throw QWRopeError.badShape("q/k/weights/positions mismatch: S=\(count)") }
         if customTable == nil {
@@ -132,7 +137,7 @@ public final class QWRopeApply: @unchecked Sendable {
         try encodeQKContiguous(enc, q: q, k: k, wq: wq, wk: wk,
                                qOut: qOut, kOut: kOut, normOut: normOut, qkvBias: qkvBias,
                                rowBase: customTable == nil ? positionStart : 0, rows: count,
-                               customTable: customTable)
+                               customTable: customTable, rotaryDims: rotaryDims, zeroTail: zeroTail)
     }
 
     private func encodeQKContiguous(_ enc: any MTLComputeCommandEncoder,
@@ -142,11 +147,15 @@ public final class QWRopeApply: @unchecked Sendable {
                                     normOut: QWTensorValue?,
                                     qkvBias: QWTensorValue?,
                                     rowBase: Int, rows: Int,
-                                    customTable: QWTensorValue? = nil) throws {
+                                    customTable: QWTensorValue? = nil,
+                                    rotaryDims: Int? = nil,
+                                    zeroTail: Bool = false) throws {
         let qSlot = geometry.qProjOut                             // Q‖gate or Q only
         let kAll = geometry.kvHeads * geometry.headDim
         let S = rows
-        guard q.shape.dtype == .f16, k.shape.dtype == .f16,
+        let effRotaryDims = rotaryDims ?? geometry.rotaryDims
+        guard effRotaryDims > 0, effRotaryDims <= geometry.headDim, effRotaryDims % 16 == 0,
+              q.shape.dtype == .f16, k.shape.dtype == .f16,
               q.shape.elementCount == S * qSlot, k.shape.elementCount == S * kAll,
               qOut.shape == q.shape, kOut.shape == k.shape,
               wq.map({ $0.shape.elementCount == geometry.headDim }) ?? true,
@@ -158,8 +167,10 @@ public final class QWRopeApply: @unchecked Sendable {
                       && ($0.region.base + $0.offset) % 16 == 0
               }) ?? true
         else { throw QWRopeError.badShape("q/k/weights/positions mismatch: S=\(S)") }
+        let hasOverride = effRotaryDims != geometry.rotaryDims
+        let useOverride = hasOverride || zeroTail
         let general = needsGeneralKernel(hasNorm: wq != nil, hasBias: qkvBias != nil)
-        enc.setComputePipelineState(general ? psoGeneral : pso)
+        enc.setComputePipelineState(useOverride ? psoGeneralOverride : (general ? psoGeneral : pso))
         q.bind(enc, index: Buffer.qIn.rawValue)
         k.bind(enc, index: Buffer.kIn.rawValue)
         qOut.bind(enc, index: Buffer.qOut.rawValue)
@@ -181,7 +192,10 @@ public final class QWRopeApply: @unchecked Sendable {
         struct RopeFlags { var headU4, writeNorm, kNormBaseU4, normOn: UInt32 }   // metal uint4
         // staged-norm layout law (mirrored in tests): q heads at [0, S·qProjOut/8),
         // k heads at the tail [S·qProjOut/8, S·(qProjOut+kvWidth)/8). uint4 units.
-        let flagsW: UInt32 = (wq != nil ? 1 : 0) | (qkvBias != nil ? 2 : 0)
+        let flagsW: UInt32 = (wq != nil ? 1 : 0)
+            | (qkvBias != nil ? 2 : 0)
+            | (zeroTail ? 4 : 0)
+            | (hasOverride ? (UInt32(effRotaryDims / 8) << 8) : 0)
         var flags = RopeFlags(headU4: UInt32(geometry.headDim / 8),      // 32
                               writeNorm: normOut == nil ? 0 : 1,         // ptr never null → gate
                               kNormBaseU4: UInt32(S * qSlot / 8),
@@ -195,7 +209,7 @@ public final class QWRopeApply: @unchecked Sendable {
         }
         // fold rowBase into the table bind: +rowBase·width f32 = rowBase·width·4 B
         enc.setBuffer(activeTable.region.buffer,
-                      offset: activeTable.region.base + activeTable.offset + rowBase * tableWidth * 4,
+                      offset: activeTable.region.base + activeTable.offset + rowBase * effRotaryDims * 4,
                       index: Buffer.table.rawValue)
         enc.dispatchThreadgroups(MTLSize(width: S, height: geometry.qHeads + geometry.kvHeads, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -211,9 +225,14 @@ public final class QWRopeApply: @unchecked Sendable {
                                 qkvBias: QWTensorValue? = nil,
                                 positionStart: Int, count: Int,
                                 inRowCols: Int? = nil,
-                                customTable: QWTensorValue? = nil) throws {
+                                customTable: QWTensorValue? = nil,
+                                rotaryDims: Int? = nil,
+                                zeroTail: Bool = false) throws {
         try Self.validateGeometry(geometry)
-        guard count > 0 else { throw QWRopeError.badShape("count mismatch: S=\(count)") }
+        let effRotaryDims = rotaryDims ?? geometry.rotaryDims
+        guard count > 0, effRotaryDims > 0, effRotaryDims <= geometry.headDim, effRotaryDims % 16 == 0 else {
+            throw QWRopeError.badShape("count or rotaryDims mismatch: S=\(count) rot=\(effRotaryDims)")
+        }
         if customTable == nil {
             let nrows = tables?.rows ?? (tableTensor.shape.dims.first ?? 0)
             guard positionStart >= 0, positionStart + count <= nrows else {
@@ -242,8 +261,10 @@ public final class QWRopeApply: @unchecked Sendable {
               }) ?? true
         else { throw QWRopeError.badShape("extractQK tensor shapes mismatch: S=\(S)") }
 
+        let hasOverride = effRotaryDims != geometry.rotaryDims
+        let useOverride = hasOverride || zeroTail
         let general = needsGeneralKernel(hasNorm: wq != nil, hasBias: qkvBias != nil) || rowCols != totalN
-        enc.setComputePipelineState(general ? psoExtractGeneral : psoExtract)
+        enc.setComputePipelineState(useOverride ? psoExtractGeneralOverride : (general ? psoExtractGeneral : psoExtract))
         attnY.bind(enc, index: 0)
         qOut.bind(enc, index: 1)
         kOut.bind(enc, index: 2)
@@ -258,12 +279,15 @@ public final class QWRopeApply: @unchecked Sendable {
             enc.useResource(activeTable.region.buffer, usage: .read)
         }
         enc.setBuffer(activeTable.region.buffer,
-                      offset: activeTable.region.base + activeTable.offset + tableRowBase * tableWidth * 4,
+                      offset: activeTable.region.base + activeTable.offset + tableRowBase * effRotaryDims * 4,
                       index: 6)
         var eps = geometry.rmsEps
         enc.setBytes(&eps, length: 4, index: 7)
         struct RopeFlags { var headU4, inRowU4, kNormBaseU4, normOn: UInt32 }
-        let flagsW: UInt32 = (wq != nil ? 1 : 0) | (qkvBias != nil ? 2 : 0)
+        let flagsW: UInt32 = (wq != nil ? 1 : 0)
+            | (qkvBias != nil ? 2 : 0)
+            | (zeroTail ? 4 : 0)
+            | (hasOverride ? (UInt32(effRotaryDims / 8) << 8) : 0)
         var flags = RopeFlags(headU4: UInt32(geometry.headDim / 8),
                               inRowU4: rowCols == totalN ? 0 : UInt32(rowCols / 8),
                               kNormBaseU4: UInt32(S * (geometry.qHeads * geometry.headDim) / 8),
@@ -282,8 +306,10 @@ public final class QWRopeApply: @unchecked Sendable {
         [
             "qwg_extract_rope_norm_qk",
             "qwg_extract_rope_qk_general",
+            "qwg_extract_rope_qk_general_override",
             "qwg_rope_norm_qk",
             "qwg_rope_qk_general",
+            "qwg_rope_qk_general_override",
             "qwg_rope_zero_tail_f16",
         ].map { QWHalPipelineSpec(name: $0) }
     }

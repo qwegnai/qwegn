@@ -82,7 +82,7 @@ extension QWHCAAttnOperator {
             "qwg_hca_q_prep", "qwg_hca_vha_invrope", "qwg_hca_vha_invrope_nax",
             "qwg_hca_grouped_wo_a_gemv", "qwg_hca_grouped_wo_a_gemv_aq4", "qwg_hca_grouped_wo_a_gemv_aq8",
             "qwg_hca_grouped_wo_a_gemv_hq4", "qwg_hca_grouped_wo_a_gemv_mr",
-            "qwg_hca_grouped_wo_a_gemv_mr_aq8", "qwg_hca_grouped_wo_a_gemv_mr_hq4",
+            "qwg_hca_grouped_wo_a_gemv_mr_aq4", "qwg_hca_grouped_wo_a_gemv_mr_aq8", "qwg_hca_grouped_wo_a_gemv_mr_hq4",
             "qwg_hca_grouped_wo_a_mma",
             "qwg_hca_grouped_wo_a_nax", "qwg_hca_grouped_wo_a_nax_aq4", "qwg_hca_grouped_wo_a_nax_aq8",
             "qwg_hca_grouped_wo_a_nax_hq4", "qwg_hca_grouped_wo_a_nax_shvq4",
@@ -176,7 +176,7 @@ extension QWAttnDecode {
         let hdTag = geometry.headDim <= 128 ? "_hd128" : ""
         names.append("qwg_attn_prefill_paged_mma_pair\(hdTag)\(modeTail)")
         names.append("qwg_attn_prefill_paged_mma_sparse_pair\(hdTag)\(modeTail)")
-        names.append("qwg_attn_prefill_paged_nax_pair\(modeTail)")
+        names.append("qwg_attn_prefill_paged_nax_pair\(hdTag)\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair_hd128\(modeTail)")
         return filterNaxSpecs(names, halCaps: halCaps)

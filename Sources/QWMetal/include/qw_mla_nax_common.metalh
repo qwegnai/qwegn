@@ -35,8 +35,8 @@ METAL_FUNC void qwg_mla_nax_attend(
     device const half* qAbs, device const half* kPool, device const half* vPool,
     device const int* kTable, device const int* vTable, device const int* blockList,
     device half* uLatOut, device float2* partML, constant MLASparseAttnParams& p,
-    uint t, uint h0, uint z, uint nSplit, uint tid, uint sg_h, uint sg_d, uint lane,
-    threadgroup float* sPart, threadgroup uint* blkIdx
+    uint t, uint h0, uint z, uint nSplit, uint sg_h, uint sg_d, uint lane,
+    threadgroup float* sPart
 ) {
     const uint halfRank = MLA_NAX_RANK / 2u;
     const uint pq = p.pos0 + t;
@@ -53,14 +53,8 @@ METAL_FUNC void qwg_mla_nax_attend(
         sEnd = min(slots, sBegin + chunk);
     }
 
-    const uint nThreads = NG * 128u;
-    if (nPools <= p.topKPools) {
-        for (uint i = tid; i < cnt; i += nThreads) blkIdx[i] = i << 2u;
-    } else {
-        device const int* rowList = blockList + (size_t)t * p.listStride;
-        for (uint i = tid; i < cnt; i += nThreads) blkIdx[i] = uint(rowList[i]) << 2u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool densePools = (nPools <= p.topKPools);
+    device const int* rowList = blockList + (size_t)t * p.listStride;
 
     const short2 sc = BaseNAXFrag::get_coord();
     const short sm = sc.y, sn = sc.x;
@@ -91,7 +85,6 @@ METAL_FUNC void qwg_mla_nax_attend(
     float mrow[2] = {-1e30f, -1e30f};
     float lrow[2] = {0.0f, 0.0f};
 
-    uint buf = 0u;
     for (uint s0 = sBegin; s0 < sEnd; s0 += MLA_NAX_BK) {
         mla_hfrag kf[2][8];
         STEEL_PRAGMA_UNROLL
@@ -102,8 +95,9 @@ METAL_FUNC void qwg_mla_nax_attend(
                 if constexpr (KV_MODE == 0u) {
                     device const half* src = nullptr;
                     if (slot < sEnd) {
-                        const uint j = (slot < selSlots) ? (blkIdx[slot >> 2u] + (slot & 3u))
-                                                         : (tailStart + (slot - selSlots));
+                        const uint j = (slot < selSlots)
+                            ? ((densePools ? (slot & ~3u) : (uint(rowList[slot >> 2u]) << 2u)) + (slot & 3u))
+                            : (tailStart + (slot - selSlots));
                         const uint pg = uint(table[j >> 8u]);
                         src = pool + ((size_t)pg * 256u + (j & 255u)) * halfRank + poolCol;
                     }
@@ -117,8 +111,9 @@ METAL_FUNC void qwg_mla_nax_attend(
                     device const char* qRow = nullptr;
                     half rowSc = 0.0h;
                     if (slot < sEnd) {
-                        const uint j = (slot < selSlots) ? (blkIdx[slot >> 2u] + (slot & 3u))
-                                                         : (tailStart + (slot - selSlots));
+                        const uint j = (slot < selSlots)
+                            ? ((densePools ? (slot & ~3u) : (uint(rowList[slot >> 2u]) << 2u)) + (slot & 3u))
+                            : (tailStart + (slot - selSlots));
                         const uint pg = uint(table[j >> 8u]);
                         const uint pageOff = j & 255u;
                         device const uchar* pageBase = poolBytes + (size_t)pg * 66048ul;
@@ -135,8 +130,9 @@ METAL_FUNC void qwg_mla_nax_attend(
                     device const uchar* qRow = nullptr;
                     half2 smQ4 = half2(0.0h);
                     if (slot < sEnd) {
-                        const uint j = (slot < selSlots) ? (blkIdx[slot >> 2u] + (slot & 3u))
-                                                         : (tailStart + (slot - selSlots));
+                        const uint j = (slot < selSlots)
+                            ? ((densePools ? (slot & ~3u) : (uint(rowList[slot >> 2u]) << 2u)) + (slot & 3u))
+                            : (tailStart + (slot - selSlots));
                         const uint pg = uint(table[j >> 8u]);
                         const uint pageOff = j & 255u;
                         device const uchar* pageBase = poolBytes + (size_t)pg * 34816ul;
@@ -159,12 +155,8 @@ METAL_FUNC void qwg_mla_nax_attend(
             BaseNAXFrag::mma(s[0], s[1], qf[d], metal::false_type{},
                              kf[0][d], kf[1][d], metal::true_type{});
         }
-        if constexpr (NG == 2u) {
-            if (s0 > sBegin) threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        threadgroup float* part = (NG == 1u)
-            ? (sPart + buf * (4u * 16u * 32u))
-            : (sPart + sg_h * (4u * 16u * 32u));
+        if (s0 > sBegin) threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* part = sPart + sg_h * (4u * 16u * 32u);
         STEEL_PRAGMA_UNROLL
         for (short e = 0; e < 16; e++) part[(sg_d * 16u + uint(e)) * 32u + lane] = s[e >> 3][e & 7];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -176,7 +168,6 @@ METAL_FUNC void qwg_mla_nax_attend(
             v += part[(48u + uint(e)) * 32u + lane];
             s[e >> 3][e & 7] = v;
         }
-        if constexpr (NG == 1u) buf ^= 1u;
 
         float mnew[2] = {mrow[0], mrow[1]};
         STEEL_PRAGMA_UNROLL

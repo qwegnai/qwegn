@@ -162,7 +162,16 @@ final class QWInkling2Forward: @unchecked Sendable {
             "qwg_moe_down_reduce_combine_f32",
             "qwg_moe_down_reduce_combine_f32_nofma",
             "qwg_moe_down_reduce_combine_bf16",
-            "qwg_head_argmax_batched_fin"
+            "qwg_head_argmax_batched_fin",
+            "qwg_spec_stats",
+            "qwg_spec_stats_fin",
+            "qwg_spec_collect_trunc",
+            "qwg_spec_sample_trunc",
+            "qwg_spec_verify_lc_resolve",
+            "qwg_spec_build_loop_rep_rows",
+            "qwg_spec_verify_lc_pure_accept",
+            "qwg_spec_verify_lc_pure_mass",
+            "qwg_spec_verify_lc_pure_sample"
         ] {
             _ = try hal.pipeline(name)
         }
@@ -401,7 +410,10 @@ final class QWInkling2Forward: @unchecked Sendable {
         forceDenseAttention: Bool = false,
         captureFinalNorm: Bool = false,
         profiler: QWInkling2Profiler? = nil,
-        moeSpecBudget: Int = 0
+        moeSpecBudget: Int = 0,
+        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
+        stochasticDraft: FNGPUStochasticDraftRequest? = nil,
+        preEncode: ((_ enc: any MTLComputeCommandEncoder) throws -> Void)? = nil
     ) throws {
         let activeSlot = slot ?? session.primarySlotState
         let useSlotLSA = useLSA && activeSlot.slotIndex == 0
@@ -463,6 +475,12 @@ final class QWInkling2Forward: @unchecked Sendable {
         }
         var pendingCBs: [any MTLCommandBuffer] = []
         var encOpt: (any MTLComputeCommandEncoder)? = nil
+        defer {
+            encOpt?.endEncoding()
+            encOpt = nil
+            for prev in pendingCBs where prev.status != .notEnqueued { prev.waitUntilCompleted() }
+            if cb.status != .notEnqueued { cb.waitUntilCompleted() }
+        }
         func flushCommandBufferSlice() throws {
             profiler?.endActiveStage(encoder: &encOpt)
             encOpt?.endEncoding()
@@ -497,6 +515,7 @@ final class QWInkling2Forward: @unchecked Sendable {
         var (curXBuf, curXOff) = initialXTarget(ink: ink, xBytes: xBytes)
         do {
             let e0 = try encoder(.embed)
+            if let preEncode { try preEncode(e0) }
             encodeEmbedChunk(e0, t: t, tokIdsBuf: session.tokIdsBuf, outBuf: curXBuf, outOff: curXOff)
             if !visRanges.isEmpty {
                 for vr in visRanges {
@@ -531,7 +550,8 @@ final class QWInkling2Forward: @unchecked Sendable {
         }
 
         for visit in 0..<session.executionPlan.count {
-            if t >= 2048 && visit > 0 && visit % 24 == 0 {
+            if (t <= 16 && profiler == nil && session.executionPlan.count >= 24 && visit == 8)
+                || (t >= 2048 && visit > 0 && visit % 24 == 0) {
                 try flushCommandBufferSlice()
             }
             let lIdx = session.executionPlan[visit]
@@ -585,12 +605,15 @@ final class QWInkling2Forward: @unchecked Sendable {
                 t: t, H: H, thStride: thStride, xBytes: xBytes, eps: eps,
                 blocksSlots: blocksSlots, partialBF16: curXBuf, partialBF16Off: curXOff,
                 captureTapBuf: captureTapBuf, finalTapSlot: finalTapSlot,
-                runHeadRows: runHeadRows, greedyHead: greedyHead, beginEncoder: encoder
+                runHeadRows: runHeadRows, greedyHead: greedyHead,
+                stochasticVerify: stochasticVerify, stochasticDraft: stochasticDraft,
+                beginEncoder: encoder
             )
         }
 
         profiler?.endActiveStage(encoder: &encOpt)
         encOpt?.endEncoding()
+        encOpt = nil
         profiler?.endHostTimer(hostStartNs)
         cb.commit()
         var gpuSeconds = 0.0

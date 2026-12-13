@@ -590,8 +590,6 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
     threadgroup float sgDot[32];
     threadgroup float invRmsSh[8];
     threadgroup float alphaSh[32];
-    threadgroup bfloat pairSh[8192];
-    threadgroup float hidSh[256];
 
     uint blkReg[7][8];
     float partReg[16];
@@ -670,14 +668,16 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
             const uint d0 = tid + (2u * k) * 256u;
             const uint d1 = d0 + 256u;
             float acc0 = 0.0f, acc1 = 0.0f;
-            for (uint b = 0u; b < nBlocks; ++b) {
-                const uint pk = blkReg[b][k];
-                const float inv = invRmsSh[b];
-                const float a = alphaSh[qIdx * 8u + b];
-                const float v0 = float(as_type<bfloat>(ushort(pk)));
-                const float v1 = float(as_type<bfloat>(ushort(pk >> 16u)));
-                acc0 += a * ((p.normalizeValues != 0u) ? (v0 * inv) : v0);
-                acc1 += a * ((p.normalizeValues != 0u) ? (v1 * inv) : v1);
+            if (d0 < p.H) {
+                for (uint b = 0u; b < nBlocks; ++b) {
+                    const uint pk = blkReg[b][k];
+                    const float inv = invRmsSh[b];
+                    const float a = alphaSh[qIdx * 8u + b];
+                    const float v0 = float(as_type<bfloat>(ushort(pk)));
+                    const float v1 = float(as_type<bfloat>(ushort(pk >> 16u)));
+                    acc0 += a * ((p.normalizeValues != 0u) ? (v0 * inv) : v0);
+                    acc1 += a * ((p.normalizeValues != 0u) ? (v1 * inv) : v1);
+                }
             }
             const float invP = invRmsSh[nBlocks];
             const float aP = alphaSh[qIdx * 8u + nBlocks];
@@ -698,58 +698,6 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
             const float acc = qw_ink2_eval_ar_tail(blocksBuf, partialF32, partialBF16, p,
                                                    invRmsSh, alphaSh, nBlocks, qIdx, t, d);
             sqAr += acc * acc;
-        }
-
-        if (p.useCtrl != 0u && p.H <= 4096u) {
-            device const float* mp = msgF32 + size_t(outIdx) * p.msgStride + size_t(t) * p.H;
-            float msgReg[16];
-            float sqM = 0.0f;
-            for (uint k = 0u; k < nSteps; ++k) {
-                const uint d = tid + (k << 8u);
-                if (d < p.H) { msgReg[k] = mp[d]; sqM += msgReg[k] * msgReg[k]; }
-            }
-            const float sX = simd_sum(sqAr), sM = simd_sum(sqM);
-            if (lane == 0u) { sgSq[simd_id] = sX; sgDot[simd_id] = sM; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_id == 0u) {
-                const float vx = simd_sum((lane < 8u) ? sgSq[lane] : 0.0f);
-                const float vm = simd_sum((lane < 8u) ? sgDot[lane] : 0.0f);
-                if (lane == 0u) { sgSq[0] = rsqrt(vx / float(p.H) + p.rmsEps); sgDot[0] = rsqrt(vm / float(p.H) + p.rmsEps); }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float invX = sgSq[0], invM = sgDot[0];
-            for (uint k = 0u; k < nSteps; ++k) {
-                const uint d = tid + (k << 8u);
-                if (d < p.H) { pairSh[d] = qw_ink2_bf16(arReg[k] * invX); pairSh[p.H + d] = qw_ink2_bf16(msgReg[k] * invM); }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const uint rank = min(p.rank, 256u), twoH = p.H * 2u;
-            device const bfloat* dW = downW + p.ctrlDownOffsets[outIdx];
-            for (uint r = simd_id; r < rank; r += 8u) {
-                device const bfloat* dr = dW + size_t(r) * twoH;
-                float acc = 0.0f;
-                for (uint j = lane; j < twoH; j += 32u) acc += float(pairSh[j]) * float(dr[j]);
-                const float v = simd_sum(acc);
-                if (lane == 0u) hidSh[r] = v;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            device const bfloat* fW = forgetW + p.ctrlForgetOffsets[outIdx];
-            device const bfloat* gW = gainW + p.ctrlGainOffsets[outIdx];
-            sqAr = 0.0f;
-            for (uint k = 0u; k < nSteps; ++k) {
-                const uint d = tid + (k << 8u);
-                if (d < p.H) {
-                    device const bfloat* fw = fW + size_t(d) * rank;
-                    device const bfloat* gw = gW + size_t(d) * rank;
-                    float fDot = 0.0f, gDot = 0.0f;
-                    for (uint r = 0u; r < rank; ++r) { const float hr = hidSh[r]; fDot += hr * float(fw[r]); gDot += hr * float(gw[r]); }
-                    const float val = (1.0f - qw_ink2_tanh_safe(fDot)) * arReg[k] + qw_ink2_tanh_safe(gDot) * msgReg[k];
-                    arReg[k] = val;
-                    sqAr += val * val;
-                }
-            }
         }
 
         const float sqTail = simd_sum(sqAr);

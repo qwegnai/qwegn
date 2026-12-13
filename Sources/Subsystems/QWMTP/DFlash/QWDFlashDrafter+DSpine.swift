@@ -40,6 +40,7 @@ struct DSpinePipelines {
     let psoRefineScores: any MTLComputePipelineState
     let psoRefineScoresSub2: any MTLComputePipelineState
     let psoRefineChain: any MTLComputePipelineState
+    let psoRefineChainStochastic: any MTLComputePipelineState
 
     init(hal: QWHal) throws {
         self.psoBridgeState = try hal.pipeline("qwg_dspine_bridge_state")
@@ -49,6 +50,7 @@ struct DSpinePipelines {
         self.psoRefineScores = try hal.pipeline("qwg_dspine_refine_scores")
         self.psoRefineScoresSub2 = try hal.pipeline("qwg_dspine_refine_scores_sub2")
         self.psoRefineChain = try hal.pipeline("qwg_dspine_refine_chain")
+        self.psoRefineChainStochastic = try hal.pipeline("qwg_dspine_refine_chain_stochastic")
     }
 }
 
@@ -149,6 +151,8 @@ extension QWDFlashDrafter {
         bs: DSpineBridgeScratch
     ) {
         guard let dspinePSO = self.dspinePSO else { return }
+        let needsBarriers = enc.dispatchType == .concurrent
+        @inline(__always) func bar() { if needsBarriers { enc.memoryBarrier(scope: .buffers) } }
         let D = M - 1
         let H = config.hiddenSize
         let C = config.bridgeCodeSize
@@ -158,12 +162,14 @@ extension QWDFlashDrafter {
             enc, x: propX, gamma: propDown, y: propNorm, yRot: bs.bridgeRms,
             rows: M, mode: 4, epsOverride: config.bridgeEps
         )
+        bar()
 
         let propNormDraft = QWTensorValue(
             region: propNorm.region, offset: propNorm.offset + H * 2,
             shape: QWTensorShape([D * H], .f16)
         )
         encodeF16GemvBatched(enc, w: bw.readWeights[layer], x: propNormDraft, y: bs.bridgeProj, n: C, k: H, m: D)
+        bar()
 
         var anchorI = Int32(anchorToken), dimC = UInt32(C), bEps = config.bridgeEps, mode0: UInt32 = 0
         enc.setComputePipelineState(dspinePSO.psoBridgeState)
@@ -176,8 +182,10 @@ extension QWDFlashDrafter {
         enc.setBytes(&mode0, length: 4, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: M, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        bar()
 
         encodeF16GemvBatched(enc, w: bw.packedGatePrev, x: bs.bridgeCodes, y: bs.bridgePacked, n: 3 * R, k: C, m: M)
+        bar()
 
         var dimR = UInt32(R), mode1: UInt32 = 1
         enc.setComputePipelineState(dspinePSO.psoBridgeState)
@@ -190,6 +198,7 @@ extension QWDFlashDrafter {
         enc.setBytes(&mode1, length: 4, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: D, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        bar()
 
         let propXDraft = QWTensorValue(
             region: propX.region, offset: propX.offset + H * 4,
@@ -216,6 +225,7 @@ extension QWDFlashDrafter {
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         if !isLast {
+            bar()
             encodeRMSNorm(enc, x: propX, gamma: layers[layer + 1].ln1, y: propNorm, yRot: propRot, rows: M, mode: 2)
         }
     }
@@ -234,10 +244,11 @@ extension QWDFlashDrafter {
         let H = config.hiddenSize
         let I = config.intermediateSize
         if (config.swigluLimit > 0 && draftLogits.bytes >= rows * 2 * I * 2)
-            || (supportsSimdgroupGemm && rows >= 9 && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
+            || (supportsSimdgroupGemm && rows >= 4 && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
             let guScratch = QWTensorValue(region: draftLogits.region, offset: draftLogits.offset,
                                           shape: QWTensorShape([rows * 2 * I], .f16))
             try encodeQ4Matmul(enc, weight: weight, input: input, output: guScratch, rows: rows)
+            enc.memoryBarrier(scope: .buffers)
             encodeSiluMulF16(enc, gu: guScratch, out: output, rows: rows, i: I)
             return
         }
@@ -265,16 +276,35 @@ extension QWDFlashDrafter {
         }
     }
 
+    private struct DSpineStochasticChainP {
+        var draftCount: UInt32
+        var topK: UInt32
+        var vocab: UInt32
+        var temperature: Float
+        var filterTopK: UInt32
+        var filterTopP: Float
+        var seedHi: UInt32
+        var seedLo: UInt32
+        var philoxBaseLo: UInt32
+        var philoxBaseHi: UInt32
+        var pad0: UInt32
+        var pad1: UInt32
+    }
+
     func encodeDSpineRefinementTail(
         _ enc: any MTLComputeCommandEncoder,
         draftCount D: Int,
         topK: Int,
+        vocabRows: Int,
         headStorage: QWHeadStorage,
         bw: DSpineBridgeWeights,
         bs: DSpineBridgeScratch,
-        stochastic: Bool
+        stochastic: Bool,
+        stochasticGPU: QWDFlashStochasticSelection? = nil
     ) throws {
         guard let dspinePSO else { throw QWDFlashError.state("DSpine pipelines unavailable") }
+        let needsBarriers = enc.dispatchType == .concurrent
+        @inline(__always) func bar() { if needsBarriers { enc.memoryBarrier(scope: .buffers) } }
         let H = config.hiddenSize
         let C = config.bridgeCodeSize
         let R = config.bridgeRank
@@ -292,6 +322,7 @@ extension QWDFlashDrafter {
         enc.setBytes(&topKU, length: 4, index: 8)
         enc.dispatchThreadgroups(MTLSize(width: (R + 3) / 4, height: D, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        bar()
 
         let propXDraft = QWTensorValue(
             region: propX.region, offset: propX.offset + H * 4,
@@ -312,11 +343,13 @@ extension QWDFlashDrafter {
         enc.setBytes(&topKU, length: 4, index: 7)
         enc.dispatchThreadgroups(MTLSize(width: (H + 3) / 4, height: D, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        bar()
 
         encodeRMSNorm(
             enc, x: bs.refineStates, gamma: finalNorm,
             y: bs.refineNorm, yRot: bs.refineRot, rows: D * 16, mode: 2
         )
+        bar()
 
         var headMode: UInt32
         var useSub2Refine = false
@@ -347,7 +380,33 @@ extension QWDFlashDrafter {
         enc.dispatchThreadgroups(MTLSize(width: 16, height: D, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-        if !stochastic {
+        if let sel = stochasticGPU, let propBufs = stochasticProposalBuffers {
+            bar()
+            var sp = DSpineStochasticChainP(
+                draftCount: UInt32(D),
+                topK: UInt32(topK),
+                vocab: UInt32(vocabRows),
+                temperature: max(sel.temperature, 1e-6),
+                filterTopK: UInt32(sel.topK > 0 ? min(sel.topK, topK) : 0),
+                filterTopP: sel.topP,
+                seedHi: UInt32(truncatingIfNeeded: sel.seed >> 32),
+                seedLo: UInt32(truncatingIfNeeded: sel.seed),
+                philoxBaseLo: UInt32(truncatingIfNeeded: sel.philoxOffsetBase),
+                philoxBaseHi: UInt32(truncatingIfNeeded: sel.philoxOffsetBase >> 32),
+                pad0: 0, pad1: 0
+            )
+            enc.setComputePipelineState(dspinePSO.psoRefineChainStochastic)
+            bs.refineTable.bind(enc, index: 0)
+            candidatesOut.bind(enc, index: 1)
+            draftTokensOut.bind(enc, index: 2)
+            propBufs.proposalHeaders.bind(enc, index: 3)
+            propBufs.proposalIds.bind(enc, index: 4)
+            propBufs.proposalProbs.bind(enc, index: 5)
+            enc.setBytes(&sp, length: MemoryLayout<DSpineStochasticChainP>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        } else if !stochastic {
+            bar()
             enc.setComputePipelineState(dspinePSO.psoRefineChain)
             bs.refineTable.bind(enc, index: 0)
             candidatesOut.bind(enc, index: 1)

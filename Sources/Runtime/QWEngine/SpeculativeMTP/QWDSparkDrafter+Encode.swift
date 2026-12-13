@@ -218,48 +218,45 @@ extension QWDSparkDrafter {
         let yOut = rows < config.blockSize
             ? baseLogits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
             : baseLogits
+        let cap = targetGeometry.finalLogitSoftcapping ?? 0.0
         if let dh = weights.draftHead {
             switch dh {
             case .quantized(let view):
                 if rows == 1 {
-                    if view.isIncumbentContainer {
-                        guard let hw = QWHeadWeight(
-                            blocks: view.blocks, n: view.n, k: view.k,
-                            bits: view.bits, groupSize: view.groupSize,
-                            isRotated: view.isRotated, isIncumbentContainer: true, isSHVQ: view.isSHVQ
-                        ) else {
-                            throw QWHeadError.badShape("invalid DSpark draft_head weight")
-                        }
-                        try QWHead.encodeQ4g(enc, hal: hal, weight: hw, x: xIn, gs: gsIn, y: yOut)
+                    if let hw = QWHeadWeight(
+                        blocks: view.blocks, n: view.n, k: view.k,
+                        bits: view.bits, groupSize: view.groupSize,
+                        isRotated: view.isRotated, isIncumbentContainer: view.isIncumbentContainer,
+                        isSHVQ: view.isSHVQ
+                    ) {
+                        try QWHead.encodeQ4g(enc, hal: hal, weight: hw, x: xIn, gs: gsIn, y: yOut, softcap: cap)
                     } else {
-                        try QWGemmAQ.encode(enc, hal: hal, blocks: view.blocks, x: xIn, y: yOut,
-                                            n: view.n, k: view.k, bits: view.bits, group: view.groupSize,
-                                            isSHVQ: view.isSHVQ)
+                        throw QWHeadError.badShape("invalid DSpark draft_head weight")
                     }
                 } else {
                     try QWHead.encodeBatched(enc, hal: hal, view: view, x: xIn, gs: gsIn, y: yOut, m: rows,
-                                             preferNAX: rows >= 7)
+                                             preferNAX: rows >= 7, softcap: cap)
                 }
             case .bf16(let w, let n, _):
                 try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                      geometry: draftGeometry, M: rows, N: n)
+                                      geometry: draftGeometry, M: rows, N: n, softcap: cap)
             }
             return
         }
         switch driver.headStorage {
         case .q4g(let hw):
             if rows == 1 {
-                try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut)
+                try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut, softcap: cap)
             } else {
                 try QWHead.encodeBatched(enc, hal: hal, view: hw, x: xIn, gs: gsIn, y: yOut, m: rows,
-                                         preferNAX: rows >= 7)
+                                         preferNAX: rows >= 7, softcap: cap)
             }
         case .bf16(let w):
             try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                  geometry: targetGeometry, M: rows, N: vocab)
+                                  geometry: targetGeometry, M: rows, N: vocab, softcap: cap)
         case .f16(let w):
             try QWHead.encodeF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                 geometry: targetGeometry, M: rows, N: vocab)
+                                 geometry: targetGeometry, M: rows, N: vocab, softcap: cap)
         }
     }
 
@@ -381,7 +378,7 @@ extension QWDSparkDrafter {
         var kp = DSparkCtxKVParams(
             T: UInt32(rows), dim: UInt32(dim), nopeDim: UInt32(nopeDim), ropeDim: UInt32(ropeDim),
             pos0: UInt32(pos0), ringSize: UInt32(max(1, ringSize)), flags: flags,
-            rmsEps: targetGeometry.rmsEps
+            rmsEps: targetGeometry.rmsEps, mscale: ropeDim > 0 ? ropeMscale : 1.0
         )
         enc.setComputePipelineState(psoCtxKVWrite)
         enc.bindTensors(rawIn, normW, invFreqBuf, kvOut, startIndex: 0)
@@ -402,7 +399,7 @@ extension QWDSparkDrafter {
             T: UInt32(B), pos0: UInt32(pos0), qHeads: UInt32(aGeo.qHeads),
             headDim: UInt32(aGeo.headDim), nopeDim: UInt32(aGeo.nopeDim), ropeDim: UInt32(aGeo.ropeDim),
             qUpStride: UInt32(aGeo.qUpStride), indexDim: 0,
-            rmsEps: targetGeometry.rmsEps, mscale: 1.0
+            rmsEps: targetGeometry.rmsEps, mscale: ropeMscale
         )
         enc.setComputePipelineState(psoQPrep)
         blkQUpGate.bind(enc, index: 0)
@@ -412,23 +409,63 @@ extension QWDSparkDrafter {
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.memoryBarrier(scope: .buffers)
 
-        var attP = DSparkBlockAttnParams(
-            B: UInt32(B), qHeads: UInt32(aGeo.qHeads), headDim: UInt32(aGeo.headDim),
-            qUpStride: UInt32(aGeo.qUpStride), pos0: UInt32(pos0),
-            ringSize: UInt32(config.slidingWindow), slidingWindow: UInt32(config.slidingWindow),
-            hasSink: lw.attnSink != nil ? 1 : 0, swaMaskMode: 1
-        )
         let useNAX = psoBlockAttnNAX != nil && aGeo.headDim == 512 && (aGeo.qHeads % 16) == 0
-        enc.setComputePipelineState(useNAX ? psoBlockAttnNAX! : psoBlockAttn)
-        blkQUpGate.bind(enc, index: 0)
-        swaKV.bind(enc, index: 1)
-        blkKV.bind(enc, index: 2)
-        (lw.attnSink ?? zeroSinkBuf).bind(enc, index: 3)
-        blkAttOut.bind(enc, index: 4)
-        enc.setBytes(&attP, length: MemoryLayout<DSparkBlockAttnParams>.stride, index: 5)
-        let attnGroups = useNAX ? (aGeo.qHeads + 31) / 32 : (aGeo.qHeads + 7) / 8
-        enc.dispatchThreadgroups(MTLSize(width: attnGroups, height: B, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if !useNAX, let psoSG = psoBlockAttnSG, let psoComb = psoBlockAttnCombine,
+           let spO = sgSplitO, let spML = sgSplitML, aGeo.headDim == 512 {
+            let qGroups = (aGeo.qHeads + 15) / 16
+            let baseTGs = qGroups * B
+            let totalSlots = min(pos0, config.slidingWindow) + B
+            let targetTGs = max(1, 2 * hal.caps.gpuCores)
+            let nSplits: Int = (baseTGs < targetTGs && totalSlots >= 64)
+                ? max(1, min(Self.sgMaxSplits, min(totalSlots / 16, (targetTGs + baseTGs - 1) / max(1, baseTGs))))
+                : 1
+            var sgP = DSparkBlockAttnSGParams(
+                B: UInt32(B), qHeads: UInt32(aGeo.qHeads), headDim: UInt32(aGeo.headDim),
+                qUpStride: UInt32(aGeo.qUpStride), pos0: UInt32(pos0),
+                ringSize: UInt32(config.slidingWindow), slidingWindow: UInt32(config.slidingWindow),
+                hasSink: lw.attnSink != nil ? 1 : 0, swaMaskMode: 1, nSplits: UInt32(nSplits)
+            )
+            enc.setComputePipelineState(psoSG)
+            blkQUpGate.bind(enc, index: 0)
+            swaKV.bind(enc, index: 1)
+            blkKV.bind(enc, index: 2)
+            (lw.attnSink ?? zeroSinkBuf).bind(enc, index: 3)
+            blkAttOut.bind(enc, index: 4)
+            spO.bind(enc, index: 5)
+            spML.bind(enc, index: 6)
+            enc.setBytes(&sgP, length: MemoryLayout<DSparkBlockAttnSGParams>.stride, index: 7)
+            enc.dispatchThreadgroups(MTLSize(width: qGroups, height: B, depth: nSplits),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            if nSplits > 1 {
+                enc.memoryBarrier(scope: .buffers)
+                var qhU = UInt32(aGeo.qHeads), spU = UInt32(nSplits)
+                enc.setComputePipelineState(psoComb)
+                spO.bind(enc, index: 0)
+                spML.bind(enc, index: 1)
+                blkAttOut.bind(enc, index: 2)
+                enc.setBytes(&qhU, length: 4, index: 3)
+                enc.setBytes(&spU, length: 4, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: aGeo.qHeads, height: B, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
+        } else {
+            var attP = DSparkBlockAttnParams(
+                B: UInt32(B), qHeads: UInt32(aGeo.qHeads), headDim: UInt32(aGeo.headDim),
+                qUpStride: UInt32(aGeo.qUpStride), pos0: UInt32(pos0),
+                ringSize: UInt32(config.slidingWindow), slidingWindow: UInt32(config.slidingWindow),
+                hasSink: lw.attnSink != nil ? 1 : 0, swaMaskMode: 1
+            )
+            enc.setComputePipelineState(useNAX ? psoBlockAttnNAX! : psoBlockAttn)
+            blkQUpGate.bind(enc, index: 0)
+            swaKV.bind(enc, index: 1)
+            blkKV.bind(enc, index: 2)
+            (lw.attnSink ?? zeroSinkBuf).bind(enc, index: 3)
+            blkAttOut.bind(enc, index: 4)
+            enc.setBytes(&attP, length: MemoryLayout<DSparkBlockAttnParams>.stride, index: 5)
+            let attnGroups = useNAX ? (aGeo.qHeads + 31) / 32 : (aGeo.qHeads + 7) / 8
+            enc.dispatchThreadgroups(MTLSize(width: attnGroups, height: B, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
     }
 
     func encodeVhaInvRopeAndWoA(
@@ -442,7 +479,8 @@ extension QWDSparkDrafter {
         var vhaP = DSparkVhaInvRopeParams(
             T: UInt32(B), pos0: UInt32(pos0), qHeads: UInt32(aGeo.qHeads),
             headDim: UInt32(aGeo.headDim), nopeDim: UInt32(aGeo.nopeDim), ropeDim: UInt32(aGeo.ropeDim),
-            invMscale: 1.0, hasVHA: (lw.vhaMix != nil ? 1 : 0) | (skipInter ? 0x10000 : 0)
+            invMscale: ropeMscale > 0 ? (1.0 / ropeMscale) : 1.0,
+            hasVHA: (lw.vhaMix != nil ? 1 : 0) | (skipInter ? 0x10000 : 0)
         )
         enc.setComputePipelineState(psoVhaInvRope)
         enc.bindTensors(blkAttOut, lw.vhaMix ?? zeroVhaBuf, invFreqBuf, blkZVha, startIndex: 0)

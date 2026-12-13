@@ -1,9 +1,9 @@
 // qwple.metal — Per-layer embedding math after key/value projections.
 // gate: per (token, stream), g = <keyNorm, queryNorm> / sqrt(H); gate = sign(g) * sqrt(max(|g|, 1e-6));
 //       gv[t, c, :] = sigmoid(gate) * vals[t, :].
-// conv: out[t, c] = gv[t, c] + SiLU(sum_j w[c, j] * gvNorm[t - (K - 1 - j) * dilation, c]), causal, zero history.
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "include/qw_weight_basis.metalh"
 using namespace metal;
 
 inline void qwg_ple_gate_impl(device const float* keyNorm, device const float* queryNorm,
@@ -141,16 +141,26 @@ kernel void qwg_ple_conv(device const float* gv         [[buffer(0)]],
     out[(size_t)t * W + c] = hasRes ? (residual[(size_t)t * W + c] + convOut) : convOut;
 }
 
-// History roll: newHist[i] = the last HL rows of [oldHist (HL rows) | gvNorm (T rows)]. dispatch: (W, HL) threads.
+// History roll: newHist[i] = last HL rows of [oldHist | gvNorm]. Bit 31 of T enables 8-slot ring mode (grid.z = rows).
 kernel void qwg_ple_hist(device const float* oldHist [[buffer(0)]],
                          device const float* gvNorm  [[buffer(1)]],
                          device float*       newHist [[buffer(2)]],
                          constant uint&      W       [[buffer(3)]],
                          constant uint&      HL      [[buffer(4)]],
                          constant uint&      T       [[buffer(5)]],
-                         uint2 gid [[thread_position_in_grid]]) {
+                         uint3 gid [[thread_position_in_grid]]) {
     const uint c = gid.x, i = gid.y;
     if (c >= W || i >= HL) return;
+    if ((T & 0x80000000u) != 0u) {
+        const uint p0 = (T >> 24u) & 7u;
+        const uint rows = T & 0x00FFFFFFu;
+        const uint step = gid.z + 1u;
+        if (rows == 0u || rows >= 8u || step > rows) return;
+        const uint slot = (p0 + step) & 7u;
+        const uint k = i + step;
+        newHist[((size_t)slot * HL + i) * W + c] = k < HL ? oldHist[(size_t)k * W + c] : gvNorm[(size_t)(k - HL) * W + c];
+        return;
+    }
     const uint k = i + T;
     newHist[(size_t)i * W + c] = k < HL ? oldHist[(size_t)k * W + c] : gvNorm[(size_t)(k - HL) * W + c];
 }
@@ -183,6 +193,7 @@ kernel void qwg_ple_vq2_gather(device const uchar* ngramFile          [[buffer(0
                                constant uint&      dataOffset         [[buffer(7)]],
                                constant uint&      rowsPerSector      [[buffer(8)]],
                                constant uint&      rowBytes           [[buffer(9)]],
+                               constant uint&      applyH32           [[buffer(10)]],
                                uint tg   [[threadgroup_position_in_grid]],
                                uint nTGs [[threadgroups_per_grid]],
                                uint tid  [[thread_index_in_threadgroup]]) {
@@ -207,7 +218,16 @@ kernel void qwg_ple_vq2_gather(device const uchar* ngramFile          [[buffer(0
         const uint code = uint(grp[lane]);
         const ushort sBits = ushort(grp[16]) | (ushort(grp[17]) << 8u);
         const float scale = float(as_type<half>(sBits));
-        const float2 val = lut[code] * scale;
+        float2 val = lut[code] * scale;
+        if (applyH32 != 0u && QW_FWHT_ROTATED) {
+            val = float2(val.x + val.y, val.x - val.y);
+            #pragma unroll
+            for (ushort s = 1; s < 16; s <<= 1) {
+                const float2 p = simd_shuffle_xor(val, s);
+                val = ((lane & uint(s)) == 0u) ? (val + p) : (p - val);
+            }
+            val *= 0.17677669529663689f;
+        }
         const ulong outIdx = targetFloatOffsets[tIdx] + ulong(rIdx) * ulong(headDim)
                            + ulong(g) * 32ul + ulong(lane) * 2ul;
         outBase[outIdx] = val.x;
@@ -227,6 +247,7 @@ kernel void qwg_ple_vq4_gather(device const uchar* ngramFile          [[buffer(0
                                constant uint&      dataOffset         [[buffer(7)]],
                                constant uint&      rowsPerSector      [[buffer(8)]],
                                constant uint&      rowBytes           [[buffer(9)]],
+                               constant uint&      applyH32           [[buffer(10)]],
                                uint tg   [[threadgroup_position_in_grid]],
                                uint nTGs [[threadgroups_per_grid]],
                                uint tid  [[thread_index_in_threadgroup]]) {
@@ -251,7 +272,17 @@ kernel void qwg_ple_vq4_gather(device const uchar* ngramFile          [[buffer(0
         const uint code = uint(grp[lane]);
         const ushort sBits = ushort(grp[8]) | (ushort(grp[9]) << 8u);
         const float scale = float(as_type<half>(sBits));
-        const float4 val = lut[code] * scale;
+        float4 val = lut[code] * scale;
+        if (applyH32 != 0u && QW_FWHT_ROTATED) {
+            val = float4(val.x + val.y, val.x - val.y, val.z + val.w, val.z - val.w);
+            val = float4(val.x + val.z, val.y + val.w, val.x - val.z, val.y - val.w);
+            #pragma unroll
+            for (ushort s = 1; s < 8; s <<= 1) {
+                const float4 p = simd_shuffle_xor(val, s);
+                val = ((lane & uint(s)) == 0u) ? (val + p) : (p - val);
+            }
+            val *= 0.17677669529663689f;
+        }
         const ulong outIdx = targetFloatOffsets[tIdx] + ulong(rIdx) * ulong(headDim)
                            + ulong(g) * 32ul + ulong(lane) * 4ul;
         outBase[outIdx] = val.x;

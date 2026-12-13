@@ -133,7 +133,12 @@ extension QWGemm {
             )
             return
         }
-        precondition(x.shape.dtype == .f32, "qwg_router_gemm requires f32 activations")
+        if rows <= 8 {
+            precondition(x.shape.dtype == .f32, "qwg_router_gemv requires f32 activations")
+        } else {
+            precondition(x.shape.dtype == .f32 || x.shape.dtype == .f16,
+                         "qwg_router_gemm requires f32 or f16 activations")
+        }
         let routerPSO = try hal.pipeline(rows <= 8 ? "qwg_router_gemv" : "qwg_router_gemm")
         enc.setComputePipelineState(routerPSO)
         enc.bindTensors(weight, x, y, startIndex: 0)
@@ -141,7 +146,8 @@ extension QWGemm {
         enc.setUInt32s(rows, n, k, weightMode, startIndex: 3)
         (shGateWeight ?? weight).bind(enc, index: 7)
         (shGateOut ?? y).bind(enc, index: 8)
-        enc.setUInt32s(hasShGate, startIndex: 9)
+        let routerFlags = hasShGate | (rows > 8 && x.shape.dtype == .f16 ? 2 : 0)
+        enc.setUInt32s(routerFlags, startIndex: 9)
         if rows <= 8 {
             let tpg = 64
             let sgs = n + hasShGate

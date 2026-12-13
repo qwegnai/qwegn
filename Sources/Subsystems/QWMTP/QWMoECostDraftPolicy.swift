@@ -71,7 +71,7 @@ public struct QWMoECostDraftPolicy: Sendable {
         self.fixedWindow = fixedWindow
     }
 
-    private static func accumulateTrunkAndMoELayers(
+    static func accumulateTrunkAndMoELayers(
         geometry: QWModelGeometry,
         trunkBytesPerParam: Double
     ) -> (trunkParams: Double, moeLayers: Int) {

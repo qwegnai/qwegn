@@ -64,7 +64,10 @@ public final class FNBatchJob: @unchecked Sendable {
     var stopTokenID: Int? { get { output.stoppedToken } set { output.stoppedToken = newValue } }
     var lastToken: Int = 0
     var position: Int = 0
-    var inBatchMode: Bool = false
+    var inBatchMode: Bool = false {
+        didSet { if inBatchMode { everInBatchMode = true } }
+    }
+    var everInBatchMode: Bool = false
     var isPrefilling: Bool = false
     var prefillCursor: Int = 0
     var effectiveMaxNew: Int = 0
@@ -461,6 +464,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
         coordinator.setJob(nil, at: slot)
         externalPollBlocked = false
         if let error {
+            job.session.deferredPrefixSave = nil
             job.promise.complete(.failure(error))
             job.scheduledJob?.complete(.failure(engine.mapBatchError(error)))
             return
@@ -482,10 +486,27 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             specAccepted: job.session.specAccepted,
             tokenLogprobs: Array(job.session.tokenLogprobs.prefix(job.generatedTokens.count))
         )
+        let shouldSavePostDecode = (error == nil)
+            && slot == 0 && !job.inBatchMode && !job.everInBatchMode
+            && job.stopTokenID != nil
+            && job.session.pendingTokens.isEmpty
+            && job.session.visualSpans.isEmpty
+            && job.generatedTokens.count >= 4
+            && job.session.history.count == job.prompt.count + job.generatedTokens.count
+        let hasDeferredPrefix = job.session.deferredPrefixSave != nil
+            && slot == 0 && !job.inBatchMode && !job.everInBatchMode
         job.promise.complete(.success(out))
         if let scheduledJob = job.scheduledJob {
             let result = engine.finalizeGenerationResult(from: out, promptCount: job.prompt.count)
             scheduledJob.complete(.success(result))
+        }
+        if hasDeferredPrefix {
+            engine.finalizeDeferredPrefixSave(&job.session)
+        } else {
+            job.session.deferredPrefixSave = nil
+        }
+        if shouldSavePostDecode {
+            engine.savePostDecodePrefixCache(&job.session)
         }
     }
 

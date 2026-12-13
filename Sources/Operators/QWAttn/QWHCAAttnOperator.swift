@@ -92,6 +92,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     internal let psoGroupedWoAGemvMR: any MTLComputePipelineState
     internal let psoGroupedWoAGemvMRHQ4: any MTLComputePipelineState
     internal let psoGroupedWoAGemvMRAQ8: any MTLComputePipelineState
+    internal let psoGroupedWoAGemvMRAQ4: any MTLComputePipelineState
     internal let psoGroupedWoAGemvMRSub2: any MTLComputePipelineState
     internal let psoGroupedWoAMMA: any MTLComputePipelineState
     internal let psoGroupedWoAMMASub2: any MTLComputePipelineState
@@ -308,8 +309,10 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         )
         self.ropeMscale = mscale
 
+        let hcaUseNAX = hal.caps.isMetal4TensorCapable && self.headDim == 512 && self.qHeads % 16 == 0
         let splits = Int(ProcessInfo.processInfo.environment["QW_HCA_ATTN_SPLIT"] ?? "")
-            ?? QWAttnSplitPolicy.hcaDefaultSplits(gpuCores: hal.caps.gpuCores)
+            ?? QWAttnSplitPolicy.hcaDefaultSplits(
+                gpuCores: hal.caps.gpuCores, qHeads: self.qHeads, hgPerTG: hcaUseNAX ? 32 : 16)
         self.attnSplits = (self.headDim >= 128 && self.headDim <= 512 && self.headDim % 128 == 0 && self.qHeads % 16 == 0)
             ? max(1, min(32, splits)) : 1
 
@@ -331,6 +334,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         self.psoGroupedWoAGemvMR = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr")
         self.psoGroupedWoAGemvMRHQ4 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_hq4")
         self.psoGroupedWoAGemvMRAQ8 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_aq8")
+        self.psoGroupedWoAGemvMRAQ4 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_aq4")
         self.psoGroupedWoAGemvMRSub2 = try hal.pipeline("qwg_hca_grouped_wo_a_gemv_mr_sub2")
         self.psoGroupedWoAMMA = try hal.pipeline("qwg_hca_grouped_wo_a_mma")
         self.psoGroupedWoAMMASub2 = try hal.pipeline("qwg_hca_grouped_wo_a_mma_sub2")

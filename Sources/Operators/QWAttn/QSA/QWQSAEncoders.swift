@@ -219,9 +219,10 @@ public enum QWQSAEncoders {
             }
             return
         }
-        let useMatCandidate = QWQSAEnvironmentToggles.qsaMatEnabled && tileRows >= 16
-        let useTiledScores = tileRows >= 8 && idxRowElems <= 512
-        let bn = idxD > 128 ? 32 : 64
+        let useMatCandidate = QWQSAEnvironmentToggles.qsaMatEnabled
+            && tileRows >= 16 && idxD >= 64 && idxD <= 128 && (idxD % 64 == 0)
+        let useTiledScores = tileRows >= 2 && idxRowElems <= 512
+        let bn = 32
         let rawMatPso = useMatCandidate ? try hal.pipeline("qwg_qsa_scores_mat") : nil
         let matFitsTG = rawMatPso.map { $0.effectiveMaxThreadsPerThreadgroup(simulatedMax: hal.caps.threadsPerTG) >= 256 } ?? false
         let scoreMatPso = matFitsTG ? rawMatPso : nil
@@ -247,7 +248,7 @@ public enum QWQSAEncoders {
                     MTLSize(width: (subMaxBlocks + bn - 1) / bn, height: (subRows + 15) / 16, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                     pipeline: scoreMatPso, simulatedMax: simMax)
-            } else if let tiledPso, subRows >= 8 {
+            } else if let tiledPso, subRows >= 2 && (subRows >= 16 || subNumChunks >= 16) {
                 enc.setComputePipelineState(tiledPso)
                 enc.bindTensors(qSlice, pooled, scores, startIndex: 0)
                 enc.setUInt32s(subRows, blockTopK, subPos0, subMaxBlocks, startIndex: 3)
@@ -268,7 +269,7 @@ public enum QWQSAEncoders {
             enc.memoryBarrier(scope: .buffers)
             let minRowBlocks = (subPos0 + 1) / 4
             let neededPartElems = subRows * 4096
-            if subRows <= 8, blockTopK == 512, minRowBlocks > 4096, subNumChunks <= 128,
+            if subRows <= 8, blockTopK == 512, minRowBlocks >= 4096, subNumChunks <= 128,
                let partScores, let partIdx, let partRadixPso, let mergeRadixPso,
                partScores.shape.elementCount >= neededPartElems,
                partIdx.shape.elementCount >= neededPartElems {
@@ -363,7 +364,7 @@ public enum QWQSAEncoders {
             && (rows > 8 || !hasQSA) && gqaRatio <= 16 && heads % max(1, kvHeads) == 0 && dHead == 256
         let useMMA = !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA
             && gqaRatio <= 16 && heads % max(1, kvHeads) == 0 && dHead == 256
-        let minSplitPos = 256
+        let minSplitPos = 64
         let useSplitK = rows >= 1 && rows <= 8 && heads % max(1, kvHeads) == 0
             && pos0 >= minSplitPos && maxSplits >= 1
             && ((!hal.caps.isMetal4TensorCapable && !useMMA) ? gqaRatio >= 1 : gqaRatio <= 16)
@@ -374,7 +375,8 @@ public enum QWQSAEncoders {
             let d = dHead
             let minPartOElems = rows * heads * resolvedSplits * d
             let minPartMLElems = rows * heads * resolvedSplits * 2
-            if partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
+            if (resolvedSplits > 1 || hal.caps.isMetal4TensorCapable)
+                && partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
                 if hal.caps.isMetal4TensorCapable {
                     enc.setComputePipelineState(try hal.pipeline(kvMode.sparseGatedNAXSplitKernelName))
                     enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)

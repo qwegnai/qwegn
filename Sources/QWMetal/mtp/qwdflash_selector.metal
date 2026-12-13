@@ -1,7 +1,8 @@
-// ── QWDFlash Selector — Top-16 candidate extraction & greedy selector ────────
+// ── QWDFlash Selector — Top-16 candidate extraction & greedy/stochastic selector
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_fastmath_safe.metalh"
+#include "include/qw_spec_common.metalh"
 using namespace metal;
 
 static inline float dflash_bf16_to_f32(ushort b) { return as_type<float>(uint(b) << 16u); }
@@ -373,6 +374,289 @@ kernel void qwg_dflash_selector_greedy(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         pred = sWinner;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+struct DFlashStochasticSelectorP {
+    int   anchorToken;
+    uint  draftCount;
+    uint  topK;
+    uint  vocab;
+    float softcap;
+    uint  softcapMode;
+    uint  rank;
+    uint  codebookVocab;
+    float temperature;
+    uint  filterTopK;
+    float filterTopP;
+    uint  seedHi;
+    uint  seedLo;
+    uint  philoxBaseLo;
+    uint  philoxBaseHi;
+    uint  reserved;
+};
+
+static inline void dflash_score_candidates(
+        device const float* hiddenProj,
+        device const float* unary,
+        device const int* candidates,
+        device const ushort* predBook,
+        device const ushort* succBook,
+        uint pos, int pred, uint safeTopK, uint candVocab,
+        float softcap, uint softcapMode, uint rank, bool fastRank256,
+        uint ti, threadgroup float* sScores, threadgroup int* sCands,
+        threadgroup uint* sValid, threadgroup float* sSums) {
+    const uint simd_id = ti >> 5u;
+    const uint lane = ti & 31u;
+    if (fastRank256) {
+        const uint r8 = lane * 8u;
+        device const float4* hp4 = (device const float4*)(hiddenProj + (size_t)pos * 256u + r8);
+        const float4 h0 = hp4[0], h1 = hp4[1];
+        const uint4 pb = *((device const uint4*)(predBook + (size_t)pred * 256u + r8));
+        const float4 p0 = float4(
+            dflash_bf16_to_f32(ushort(pb.x & 0xFFFFu)),
+            dflash_bf16_to_f32(ushort(pb.x >> 16u)),
+            dflash_bf16_to_f32(ushort(pb.y & 0xFFFFu)),
+            dflash_bf16_to_f32(ushort(pb.y >> 16u))) * h0;
+        const float4 p1 = float4(
+            dflash_bf16_to_f32(ushort(pb.z & 0xFFFFu)),
+            dflash_bf16_to_f32(ushort(pb.z >> 16u)),
+            dflash_bf16_to_f32(ushort(pb.w & 0xFFFFu)),
+            dflash_bf16_to_f32(ushort(pb.w >> 16u))) * h1;
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint k = simd_id + pass * 8u;
+            if (k < safeTopK) {
+                const int rawCand = candidates[pos * 16u + k];
+                const bool validCand = (rawCand >= 0 && rawCand < int(candVocab) && rawCand != 0x7fffffff);
+                const int cand = validCand ? rawCand : 0;
+                const uint4 sb = *((device const uint4*)(succBook + (size_t)cand * 256u + r8));
+                const float4 s0 = float4(
+                    dflash_bf16_to_f32(ushort(sb.x & 0xFFFFu)),
+                    dflash_bf16_to_f32(ushort(sb.x >> 16u)),
+                    dflash_bf16_to_f32(ushort(sb.y & 0xFFFFu)),
+                    dflash_bf16_to_f32(ushort(sb.y >> 16u)));
+                const float4 s1 = float4(
+                    dflash_bf16_to_f32(ushort(sb.z & 0xFFFFu)),
+                    dflash_bf16_to_f32(ushort(sb.z >> 16u)),
+                    dflash_bf16_to_f32(ushort(sb.w & 0xFFFFu)),
+                    dflash_bf16_to_f32(ushort(sb.w >> 16u)));
+                const float edge = simd_sum(dot(p0, s0) + dot(p1, s1));
+                if (lane == 0u) {
+                    if (validCand) {
+                        float u = unary[pos * 16u + k];
+                        const bool ok = qw_is_finite_bits(u) && qw_is_finite_bits(edge);
+                        if (softcapMode == 1u && softcap > 0.0f) u = dflash_apply_softcap(u, softcap);
+                        float rawScore = u + edge;
+                        if (softcapMode == 2u && softcap > 0.0f) rawScore = dflash_apply_softcap(rawScore, softcap);
+                        sScores[k] = (ok && qw_is_finite_bits(rawScore)) ? max(rawScore, -1e30f) : -1e30f;
+                        sCands[k] = cand;
+                        sValid[k] = 1u;
+                    } else {
+                        sScores[k] = -3.4e38f;
+                        sCands[k] = 0;
+                        sValid[k] = 0u;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (uint k = 0u; k < safeTopK; ++k) {
+        const int rawCand = candidates[pos * 16u + k];
+        const bool validCand = (rawCand >= 0 && rawCand < int(candVocab) && rawCand != 0x7fffffff);
+        const int cand = validCand ? rawCand : 0;
+        float localSum = 0.0f;
+        for (uint r = ti; r < rank; r += 256u) {
+            float hVal = hiddenProj[(size_t)pos * rank + r];
+            float pVal = dflash_bf16_to_f32(predBook[(size_t)pred * rank + r]) * hVal;
+            localSum += pVal * dflash_bf16_to_f32(succBook[(size_t)cand * rank + r]);
+        }
+        float prod = simd_sum(localSum);
+        if (lane == 0u) sSums[simd_id] = prod;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ti == 0u) {
+            if (validCand) {
+                float edge = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) edge += sSums[s];
+                float u = unary[pos * 16u + k];
+                bool ok = qw_is_finite_bits(u) && qw_is_finite_bits(edge);
+                if (softcapMode == 1u && softcap > 0.0f) u = dflash_apply_softcap(u, softcap);
+                float rawScore = u + edge;
+                if (softcapMode == 2u && softcap > 0.0f) rawScore = dflash_apply_softcap(rawScore, softcap);
+                sScores[k] = (ok && qw_is_finite_bits(rawScore)) ? max(rawScore, -1e30f) : -1e30f;
+                sCands[k] = cand;
+                sValid[k] = 1u;
+            } else {
+                sScores[k] = -3.4e38f;
+                sCands[k] = 0;
+                sValid[k] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Stochastic sequential pairwise CandidateSelector exporting sorted sparse proposals for GPU LC verify.
+// Grid = (1, 1, 1), threadsPerThreadgroup = (256, 1, 1).
+kernel void qwg_dflash_selector_stochastic(
+        device const float* hiddenProj         [[buffer(0)]],
+        device const float* unary              [[buffer(1)]],
+        device const int* candidates           [[buffer(2)]],
+        device const ushort* predBook          [[buffer(3)]],
+        device const ushort* succBook          [[buffer(4)]],
+        device int* draftTokensOut             [[buffer(5)]],
+        device QWSpecHeader* proposalHeaders   [[buffer(6)]],
+        device uint* proposalIds               [[buffer(7)]],
+        device float* proposalProbs            [[buffer(8)]],
+        constant DFlashStochasticSelectorP& p  [[buffer(9)]],
+        uint ti [[thread_index_in_threadgroup]]) {
+    const uint candVocab = min(p.vocab, p.codebookVocab);
+    const float safeTemp = max(p.temperature, 1e-6f);
+    if (candVocab == 0u || p.codebookVocab == 0u) {
+        if (ti == 0u) {
+            for (uint pos = 0u; pos < p.draftCount; ++pos) {
+                draftTokensOut[pos] = 0;
+                QWSpecHeader hdr = {0, 0u, 1u, 0u, 1u, 0.0f, 0.0f, 0.0f, 1.0f, -3.4e38f,
+                                    safeTemp, p.filterTopK, p.filterTopP, 0, 0.0f, 0u};
+                proposalHeaders[pos] = hdr;
+                proposalIds[(size_t)pos * QW_SPEC_MAX_CAND] = 0u;
+                proposalProbs[(size_t)pos * QW_SPEC_MAX_CAND] = 1.0f;
+            }
+        }
+        return;
+    }
+
+    const uint safeTopK = min(max(1u, p.topK), 16u);
+    threadgroup float sScores[16];
+    threadgroup int   sCands[16];
+    threadgroup uint  sValid[16];
+    threadgroup uint  sIds[16];
+    threadgroup float sVals[16];
+    threadgroup float sSums[8];
+    threadgroup int   sWinner;
+
+    int pred = (p.anchorToken >= 0 && p.anchorToken < int(p.codebookVocab) && p.anchorToken != 0x7fffffff)
+        ? p.anchorToken : 0;
+    const bool fastRank256 = (p.rank == 256u)
+        && (((size_t)predBook & 15u) == 0u)
+        && (((size_t)succBook & 15u) == 0u)
+        && (((size_t)hiddenProj & 15u) == 0u);
+    const float invT = 1.0f / safeTemp;
+
+    for (uint pos = 0u; pos < p.draftCount; ++pos) {
+        dflash_score_candidates(
+            hiddenProj, unary, candidates, predBook, succBook,
+            pos, pred, safeTopK, candVocab, p.softcap, p.softcapMode,
+            p.rank, fastRank256, ti, sScores, sCands, sValid, sSums);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ti == 0u) {
+            uint n = 0u;
+            for (uint k = 0u; k < safeTopK; ++k) {
+                if (sValid[k] == 0u) continue;
+                uint id = uint(sCands[k]);
+                float sc = sScores[k];
+                bool dup = false;
+                for (uint j = 0u; j < n; ++j) {
+                    if (sIds[j] == id) {
+                        if (sc > sVals[j]) sVals[j] = sc;
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) { sIds[n] = id; sVals[n] = sc; ++n; }
+            }
+            float maxScore = 0.0f;
+            uint keepN = 1u;
+            if (n == 0u) {
+                sIds[0] = 0u;
+                sVals[0] = 1.0f;
+            } else {
+                for (uint i = 1u; i < n; ++i) {
+                    uint keyId = sIds[i];
+                    float keyV = sVals[i];
+                    uint j = i;
+                    while (j > 0u && (sVals[j - 1u] < keyV || (sVals[j - 1u] == keyV && sIds[j - 1u] > keyId))) {
+                        sIds[j] = sIds[j - 1u];
+                        sVals[j] = sVals[j - 1u];
+                        --j;
+                    }
+                    sIds[j] = keyId;
+                    sVals[j] = keyV;
+                }
+                maxScore = sVals[0];
+                float sumP = 0.0f;
+                for (uint i = 0u; i < n; ++i) {
+                    float w = qw_safe_exp((sVals[i] - maxScore) * invT);
+                    sVals[i] = qw_is_finite_bits(w) ? w : 0.0f;
+                    sumP += sVals[i];
+                }
+                if (!(sumP > 0.0f && qw_is_finite_bits(sumP))) {
+                    sVals[0] = 1.0f;
+                    keepN = 1u;
+                } else {
+                    float invS = 1.0f / sumP;
+                    for (uint i = 0u; i < n; ++i) sVals[i] *= invS;
+                    uint effK = (p.filterTopK > 0u) ? min(n, p.filterTopK) : n;
+                    keepN = effK;
+                    if (p.filterTopP > 0.0f && p.filterTopP < 1.0f) {
+                        float cum = 0.0f;
+                        keepN = effK;
+                        for (uint i = 0u; i < effK; ++i) {
+                            cum += sVals[i];
+                            if (cum >= p.filterTopP) { keepN = i + 1u; break; }
+                        }
+                    }
+                    float normMass = 0.0f;
+                    for (uint i = 0u; i < keepN; ++i) normMass += sVals[i];
+                    if (normMass > 0.0f && qw_is_finite_bits(normMass)) {
+                        float invM = 1.0f / normMass;
+                        for (uint i = 0u; i < keepN; ++i) sVals[i] *= invM;
+                    } else {
+                        sVals[0] = 1.0f;
+                        keepN = 1u;
+                    }
+                }
+                for (uint i = 1u; i < keepN; ++i) {
+                    uint keyId = sIds[i];
+                    float keyP = sVals[i];
+                    uint j = i;
+                    while (j > 0u && sIds[j - 1u] > keyId) {
+                        sIds[j] = sIds[j - 1u];
+                        sVals[j] = sVals[j - 1u];
+                        --j;
+                    }
+                    sIds[j] = keyId;
+                    sVals[j] = keyP;
+                }
+            }
+
+            float u = qw_philox_u24_offset(p.philoxBaseLo, p.philoxBaseHi, ulong(pos), p.seedHi, p.seedLo);
+            float cdf = 0.0f;
+            uint chosen = sIds[keepN - 1u];
+            for (uint i = 0u; i < keepN; ++i) {
+                cdf += sVals[i];
+                if (u < cdf) { chosen = sIds[i]; break; }
+            }
+            draftTokensOut[pos] = int(chosen);
+            QWSpecHeader hdr = {
+                int(chosen), 0u, keepN, 0u, 1u,
+                maxScore, 0.0f, 0.0f, 1.0f, -3.4e38f,
+                safeTemp, p.filterTopK, p.filterTopP,
+                int(chosen), 0.0f, 0u
+            };
+            proposalHeaders[pos] = hdr;
+            device uint* dstIds = proposalIds + (size_t)pos * QW_SPEC_MAX_CAND;
+            device float* dstProbs = proposalProbs + (size_t)pos * QW_SPEC_MAX_CAND;
+            for (uint i = 0u; i < keepN; ++i) {
+                dstIds[i] = sIds[i];
+                dstProbs[i] = sVals[i];
+            }
+            sWinner = int(chosen);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pred = (sWinner >= 0 && sWinner < int(p.codebookVocab)) ? sWinner : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

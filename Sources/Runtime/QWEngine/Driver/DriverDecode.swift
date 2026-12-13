@@ -47,6 +47,7 @@ extension QWEngineDriver {
 
     /// Ordinary single-token forward pass across the 64-layer trunk.
     func forwardStep(_ session: QWEngineSession, token: Int) throws -> Int? {
+        lastStepGPUStochastic = nil
         let arb = gpuTurnArbitrator
         arb?.acquirePrimaryStepSync()
         defer { arb?.releasePrimaryStep() }
@@ -150,9 +151,35 @@ extension QWEngineDriver {
             }
         }
 
-        try encodeTargetHeadGreedy(enc, x: sc.ln1,
-                                   writeLogits: session.stochastic != nil || activeCollectLogprobs
-                                       || activeConstraint != nil || traceStep != nil)
+        let gpuStochasticSel: (QWTokenSelector, QWStochasticSelectionParams, [[Int]], UInt64)?
+        if let owner = session.stochastic, !owner.config.isGreedy, !owner.config.hasExplicitSeed,
+           owner.config.uniformVersion == .upper24, activeConstraint == nil, traceStep == nil,
+           let sel = sc.tokenSelector {
+            let repHist = owner.config.repetitionPenalty == 1.0 ? [] : session.activeRepetitionHistory()
+            if repHist.count <= QWTokenSelector.maxRepetitionTokens {
+                let drawIdx = owner.stream.drawsConsumed
+                let params = QWStochasticSelectionParams(
+                    config: owner.config, vocab: geometry.vocab,
+                    seed: owner.config.seed, philoxOffsetBase: drawIdx)
+                gpuStochasticSel = (sel, params, repHist.isEmpty ? [] : [repHist], drawIdx)
+            } else {
+                gpuStochasticSel = nil
+            }
+        } else {
+            gpuStochasticSel = nil
+        }
+        if let (sel, params, repRows, _) = gpuStochasticSel {
+            try encodeTargetHead(enc, x: sc.ln1)
+            enc.memoryBarrier(scope: .buffers)
+            try sel.encodeStochasticDraft(
+                enc, hal: hal, logits: sc.logits, params: params, rows: 1,
+                proposalSlotBase: 0, destination: sc.token, repetitionHistoryByRow: repRows
+            )
+        } else {
+            try encodeTargetHeadGreedy(enc, x: sc.ln1,
+                                       writeLogits: session.stochastic != nil || activeCollectLogprobs
+                                           || activeConstraint != nil || traceStep != nil)
+        }
         if seedMTP, (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil) {
             activeEnc = nil
             enc.endEncoding()
@@ -250,6 +277,12 @@ extension QWEngineDriver {
         }
         if seedMTP || (isWeightFreeSpeculation && !session.batchedDecodeTouched) {
             commitMTPSeeding(session, position: pos, count: 1, cacheRows: mtpRows)
+        }
+        lastStepGPUStochastic = nil
+        if let (sel, _, _, drawIdx) = gpuStochasticSel,
+           let hdr = try? sel.proposalBuffers.readSparseProposal(row: 0, vocabulary: geometry.vocab).header,
+           hdr.isFinite, !hdr.overflow {
+            lastStepGPUStochastic = (ObjectIdentifier(session), session.position, drawIdx, hdr.token)
         }
         let rawId = Int(sc.token.region.buffer.contents()
             .advanced(by: sc.token.region.base + sc.token.offset)

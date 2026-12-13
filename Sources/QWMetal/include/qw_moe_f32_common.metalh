@@ -78,10 +78,10 @@ METAL_FUNC float4 qwg_moe_rows4_f32_t(typename Traits::WeightPtr blocks,
         }
         typename Traits::ActSlice a;
         Traits::load_act_f32(x + (g << 5u), a);
-        acc.x += Traits::slice_dot(Traits::group_ptr(r0, g), byteInGroup, a, tgLut);
-        acc.y += Traits::slice_dot(Traits::group_ptr(r1, g), byteInGroup, a, tgLut);
-        acc.z += Traits::slice_dot(Traits::group_ptr(r2, g), byteInGroup, a, tgLut);
-        acc.w += Traits::slice_dot(Traits::group_ptr(r3, g), byteInGroup, a, tgLut);
+        acc.x = Traits::slice_dot_acc(Traits::group_ptr(r0, g), byteInGroup, a, tgLut, acc.x);
+        acc.y = Traits::slice_dot_acc(Traits::group_ptr(r1, g), byteInGroup, a, tgLut, acc.y);
+        acc.z = Traits::slice_dot_acc(Traits::group_ptr(r2, g), byteInGroup, a, tgLut, acc.z);
+        acc.w = Traits::slice_dot_acc(Traits::group_ptr(r3, g), byteInGroup, a, tgLut, acc.w);
     }
     return qwg_simd_reduce_down<32u>(acc);
 }
@@ -109,8 +109,8 @@ METAL_FUNC void qwg_moe_rows4_f32_2_t(typename Traits::WeightPtr blocks,
         const uint col = g << 5u;
         const uint byteInGroup = Traits::byte_in_group(g);
         if constexpr (Traits::has_streamed_down()) {
-            Traits::slice_dot_rows4_m2_acc(Traits::group_ptr(r0, g), st1, st2, st3, rowsLeft, byteInGroup,
-                                           x0 + col, x1 + col, tgLut, acc0, acc1);
+            Traits::template slice_dot_rows4_m2_acc<FMA_ACC>(Traits::group_ptr(r0, g), st1, st2, st3, rowsLeft, byteInGroup,
+                                                             x0 + col, x1 + col, tgLut, acc0, acc1);
             continue;
         }
         typename Traits::ActSlice a0, a1;
@@ -150,7 +150,7 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
         for (uint s = ql; s < nSlices; s += 8u) {
             if constexpr (Traits::has_streamed_down()) {
                 if (QW_LOW_GPR) {
-                    v += Traits::slice_dot_1row_m1_stream(Traits::group_ptr(rSub, s), Traits::byte_in_group(s), xRow + (s << 5u));
+                    v = Traits::slice_dot_1row_m1_stream_acc(Traits::group_ptr(rSub, s), Traits::byte_in_group(s), xRow + (s << 5u), tgLut, v);
                     continue;
                 }
             }
@@ -196,14 +196,14 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
             typename Traits::WeightPtr gp = Traits::group_ptr(r0p, s);
             if constexpr (Traits::has_streamed_down()) {
                 if (QW_LOW_GPR) {
-                    vx += Traits::slice_dot_rows2_m1_stream(gp, rowStride, byteInGroup, xRow + (s << 5u));
+                    vx = Traits::slice_dot_rows2_m1_stream_acc(gp, rowStride, byteInGroup, xRow + (s << 5u), tgLut, vx);
                     continue;
                 }
             }
             typename Traits::ActSlice a;
             Traits::load_act_f32(xRow + (s << 5u), a);
-            vx.x += Traits::slice_dot(gp, byteInGroup, a, tgLut);
-            vx.y += Traits::slice_dot(gp + rowStride, byteInGroup, a, tgLut);
+            vx.x = Traits::slice_dot_acc(gp, byteInGroup, a, tgLut, vx.x);
+            vx.y = Traits::slice_dot_acc(gp + rowStride, byteInGroup, a, tgLut, vx.y);
         }
         vx = qwg_simd_reduce_down<16u>(vx);
         const float2 vxHi = simd_shuffle_down(vx, 16);
@@ -228,7 +228,8 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(s);
             typename Traits::WeightPtr gp = Traits::group_ptr(rSub, s);
             if constexpr (Traits::has_streamed_down()) {
-                v += Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
+                if constexpr (FMA_ACC) v = Traits::slice_dot_1row_m2_stream_acc(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut, v);
+                else                   v += Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut);
                 continue;
             }
             typename Traits::ActSlice a0, a1;
@@ -241,12 +242,9 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             }
         }
         v = qwg_simd_reduce_down<8u>(v);
-        const float2 c0 = simd_shuffle(v, 0u);
-        const float2 c1 = simd_shuffle(v, 8u);
-        const float2 c2 = simd_shuffle(v, 16u);
-        const float2 c3 = simd_shuffle(v, 24u);
-        vx0 = float4(c0.x, c1.x, c2.x, c3.x);
-        vx1 = float4(c0.y, c1.y, c2.y, c3.y);
+        const float2 c0 = simd_shuffle(v, 0u), c1 = simd_shuffle(v, 8u);
+        const float2 c2 = simd_shuffle(v, 16u), c3 = simd_shuffle(v, 24u);
+        vx0 = float4(c0.x, c1.x, c2.x, c3.x); vx1 = float4(c0.y, c1.y, c2.y, c3.y);
         return;
     }
     if (nSlices <= 32u && rowsLeft >= 4u) {
@@ -257,8 +255,8 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             typename Traits::WeightPtr rp = Traits::group_ptr(
                 Traits::row_ptr(wSrc, (size_t)wExp * N + r0, rowStride), lane);
             if constexpr (Traits::has_streamed_down()) {
-                Traits::slice_dot_rows4_m2_acc(rp, rowStride, 2u * rowStride, 3u * rowStride, 4u, byteInGroup,
-                                               xA + (lane << 5u), xB + (lane << 5u), tgLut, vx0, vx1);
+                Traits::template slice_dot_rows4_m2_acc<FMA_ACC>(rp, rowStride, 2u * rowStride, 3u * rowStride, 4u, byteInGroup,
+                                                                 xA + (lane << 5u), xB + (lane << 5u), tgLut, vx0, vx1);
             } else {
                 typename Traits::ActSlice a0, a1;
                 Traits::load_act_f32(xA + (lane << 5u), a0);
@@ -284,10 +282,15 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(s);
             typename Traits::WeightPtr gp = Traits::group_ptr(r0p, s);
             if constexpr (Traits::has_streamed_down()) {
-                const float2 d0 = Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u));
-                const float2 d1 = Traits::slice_dot_1row_m2_stream(gp + rowStride, byteInGroup, xA + (s << 5u), xB + (s << 5u));
-                v0 += float2(d0.x, d1.x);
-                v1 += float2(d0.y, d1.y);
+                if constexpr (FMA_ACC) {
+                    const float2 d0 = Traits::slice_dot_1row_m2_stream_acc(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut, float2(v0.x, v1.x));
+                    const float2 d1 = Traits::slice_dot_1row_m2_stream_acc(gp + rowStride, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut, float2(v0.y, v1.y));
+                    v0 = float2(d0.x, d1.x); v1 = float2(d0.y, d1.y);
+                } else {
+                    const float2 d0 = Traits::slice_dot_1row_m2_stream(gp, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut);
+                    const float2 d1 = Traits::slice_dot_1row_m2_stream(gp + rowStride, byteInGroup, xA + (s << 5u), xB + (s << 5u), tgLut);
+                    v0 += float2(d0.x, d1.x); v1 += float2(d0.y, d1.y);
+                }
                 continue;
             }
             typename Traits::ActSlice a0, a1;
@@ -296,21 +299,16 @@ METAL_FUNC void qwg_moe_down_rows4_2x(typename Traits::WeightPtr wSrc,
             if constexpr (FMA_ACC) {
                 const float2 d0 = Traits::slice_dot2_acc(gp, byteInGroup, a0, a1, tgLut, float2(v0.x, v1.x));
                 const float2 d1 = Traits::slice_dot2_acc(gp + rowStride, byteInGroup, a0, a1, tgLut, float2(v0.y, v1.y));
-                v0 = float2(d0.x, d1.x);
-                v1 = float2(d0.y, d1.y);
+                v0 = float2(d0.x, d1.x); v1 = float2(d0.y, d1.y);
             } else {
                 const float2 d0 = Traits::slice_dot2(gp, byteInGroup, a0, a1, tgLut);
                 const float2 d1 = Traits::slice_dot2(gp + rowStride, byteInGroup, a0, a1, tgLut);
-                v0 += float2(d0.x, d1.x);
-                v1 += float2(d0.y, d1.y);
+                v0 += float2(d0.x, d1.x); v1 += float2(d0.y, d1.y);
             }
         }
-        v0 = qwg_simd_reduce_down<16u>(v0);
-        v1 = qwg_simd_reduce_down<16u>(v1);
-        const float2 v0Hi = simd_shuffle_down(v0, 16);
-        const float2 v1Hi = simd_shuffle_down(v1, 16);
-        vx0 = float4(v0.x, v0.y, v0Hi.x, v0Hi.y);
-        vx1 = float4(v1.x, v1.y, v1Hi.x, v1Hi.y);
+        v0 = qwg_simd_reduce_down<16u>(v0); v1 = qwg_simd_reduce_down<16u>(v1);
+        const float2 v0Hi = simd_shuffle_down(v0, 16), v1Hi = simd_shuffle_down(v1, 16);
+        vx0 = float4(v0.x, v0.y, v0Hi.x, v0Hi.y); vx1 = float4(v1.x, v1.y, v1Hi.x, v1Hi.y);
         return;
     }
     qwg_moe_rows4_f32_2_t<Traits, FMA_ACC>(wSrc, xA, xB, (size_t)wExp * N + r0, rowsLeft, K, lane, vx0, vx1, tgLut);
@@ -378,8 +376,8 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 const uint col = s << 5u;
                 typename Traits::WeightPtr gp = Traits::group_ptr(a0, s);
                 const uint byteInGroup = Traits::byte_in_group(s);
-                if constexpr (Traits::has_streamed_rows4()) {
-                    if (!Traits::has_streamed_down() || QW_LOW_GPR) {
+                if constexpr (Traits::prefer_streamed_srow() || Traits::has_streamed_down()) {
+                    if (Traits::prefer_streamed_srow() || QW_LOW_GPR) {
                         Traits::slice_dot_rows4_m1_acc(gp, st1, st2, st3, rows, byteInGroup, x + xRow0 * p.K + col, tgLut, acc0);
                         continue;
                     }
@@ -417,9 +415,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
             return;
         }
         if (QW_LOW_GPR && (!Traits::has_streamed_rows4() || Traits::has_streamed_down())) {
-            uint mCount = 1u;
-            uint2 tokIds = uint2(t, 0u);
-            uint2 pairSlots = uint2(t * realE + k, 0u);
+            uint mCount = 1u, tok0 = t, tok1 = t, pair0 = t * realE + k, pair1 = 0u;
             if (numToks >= 2u) {
                 uint prevHits = 0u;
                 for (uint tPrev = 0u; tPrev <= t; ++tPrev) {
@@ -430,15 +426,11 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 }
                 if ((prevHits & 1u) != 0u) return;
                 for (uint kNext = k + 1u; kNext < realE && mCount < 2u; ++kNext) {
-                    if (ids[t * realE + kNext] == rawExpSigned) {
-                        tokIds[mCount] = t; pairSlots[mCount] = t * realE + kNext; ++mCount;
-                    }
+                    if (ids[t * realE + kNext] == rawExpSigned) { tok1 = t; pair1 = t * realE + kNext; ++mCount; }
                 }
                 for (uint tNext = t + 1u; tNext < numToks && mCount < 2u; ++tNext) {
                     for (uint kNext = 0u; kNext < realE && mCount < 2u; ++kNext) {
-                        if (ids[tNext * realE + kNext] == rawExpSigned) {
-                            tokIds[mCount] = tNext; pairSlots[mCount] = tNext * realE + kNext; ++mCount;
-                        }
+                        if (ids[tNext * realE + kNext] == rawExpSigned) { tok1 = tNext; pair1 = tNext * realE + kNext; ++mCount; }
                     }
                 }
             }
@@ -452,7 +444,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 typename Traits::WeightPtr gp = Traits::group_ptr(a0, s);
                 const uint byteInGroup = Traits::byte_in_group(s);
                 if (mCount == 1u) {
-                    if constexpr (Traits::has_streamed_rows4()) {
+                    if constexpr (Traits::has_streamed_rows4() || Traits::has_streamed_down()) {
                         Traits::slice_dot_rows4_m1_acc(gp, st1, st2, st3, rows, byteInGroup, x + xRow0 * p.K + col, tgLut, accM[0]);
                     } else {
                         typename Traits::ActSlice a;
@@ -463,13 +455,13 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                         accM[0].w = Traits::slice_dot_acc(gp + st3, byteInGroup, a, tgLut, accM[0].w);
                     }
                 } else if constexpr (Traits::has_streamed_down()) {
-                    const size_t xr0 = (gStride > 0u) ? ((size_t)tokIds[0] * gStride + gIdx) : (size_t)tokIds[0];
-                    const size_t xr1 = (gStride > 0u) ? ((size_t)tokIds[1] * gStride + gIdx) : (size_t)tokIds[1];
+                    const size_t xr0 = (gStride > 0u) ? ((size_t)tok0 * gStride + gIdx) : (size_t)tok0;
+                    const size_t xr1 = (gStride > 0u) ? ((size_t)tok1 * gStride + gIdx) : (size_t)tok1;
                     Traits::slice_dot_rows4_m2_acc(gp, st1, st2, st3, rows, byteInGroup,
                                                    x + xr0 * p.K + col, x + xr1 * p.K + col, tgLut, accM[0], accM[1]);
                 } else {
-                    const size_t xr0 = (gStride > 0u) ? ((size_t)tokIds[0] * gStride + gIdx) : (size_t)tokIds[0];
-                    const size_t xr1 = (gStride > 0u) ? ((size_t)tokIds[1] * gStride + gIdx) : (size_t)tokIds[1];
+                    const size_t xr0 = (gStride > 0u) ? ((size_t)tok0 * gStride + gIdx) : (size_t)tok0;
+                    const size_t xr1 = (gStride > 0u) ? ((size_t)tok1 * gStride + gIdx) : (size_t)tok1;
                     typename Traits::ActSlice a0x, a1x;
                     Traits::load_act_f32(x + xr0 * p.K + col, a0x);
                     Traits::load_act_f32(x + xr1 * p.K + col, a1x);
@@ -490,7 +482,9 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                     }
                 }
             }
-            for (uint m = 0u; m < mCount; ++m) {
+            #pragma unroll
+            for (uint m = 0u; m < 2u; ++m) {
+                if (m >= mCount) break;
                 accM[m] = qwg_simd_reduce_down<16u>(accM[m]);
                 const float4 uAcc = simd_shuffle_down(accM[m], 16);
                 if (lane == 0u) {
@@ -513,13 +507,13 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
             if (sgi < mCount) {
                 const float act = (rBase + lane < I) ? tgAct[sgi * 32u + lane] : 0.0f;
                 const float v = qwg_fwht32_lane_f32(act, lane);
-                if (rBase + lane < I) out[(size_t)pairSlots[sgi] * I + rBase + lane] = v;
+                const uint pairOut = (sgi == 0u) ? pair0 : pair1;
+                if (rBase + lane < I) out[(size_t)pairOut * I + rBase + lane] = v;
             }
             return;
         }
-        uint mCount = 1u;
-        uint4 tokIds = uint4(t, 0u, 0u, 0u);
-        uint4 pairSlots = uint4(t * realE + k, 0u, 0u, 0u);
+        uint mCount = 1u, tok0 = t, tok1 = t, tok2 = t, tok3 = t;
+        uint pair0 = t * realE + k, pair1 = 0u, pair2 = 0u, pair3 = 0u;
         if (numToks >= 2u) {
             uint prevHits = 0u;
             for (uint tPrev = 0u; tPrev <= t; ++tPrev) {
@@ -531,16 +525,20 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
             if ((prevHits & 3u) != 0u) return;
             for (uint kNext = k + 1u; kNext < realE && mCount < 4u; ++kNext) {
                 if (ids[t * realE + kNext] == rawExpSigned) {
-                    tokIds[mCount] = t;
-                    pairSlots[mCount] = t * realE + kNext;
+                    const uint ps = t * realE + kNext;
+                    if (mCount == 1u) { tok1 = t; pair1 = ps; }
+                    else if (mCount == 2u) { tok2 = t; pair2 = ps; }
+                    else { tok3 = t; pair3 = ps; }
                     ++mCount;
                 }
             }
             for (uint tNext = t + 1u; tNext < numToks && mCount < 4u; ++tNext) {
                 for (uint kNext = 0u; kNext < realE && mCount < 4u; ++kNext) {
                     if (ids[tNext * realE + kNext] == rawExpSigned) {
-                        tokIds[mCount] = tNext;
-                        pairSlots[mCount] = tNext * realE + kNext;
+                        const uint ps = tNext * realE + kNext;
+                        if (mCount == 1u) { tok1 = tNext; pair1 = ps; }
+                        else if (mCount == 2u) { tok2 = tNext; pair2 = ps; }
+                        else { tok3 = tNext; pair3 = ps; }
                         ++mCount;
                     }
                 }
@@ -559,7 +557,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 device const float* xsCol[4];
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
-                    const uint tm = (m < mCount) ? tokIds[m] : t;
+                    const uint tm = (m == 0u) ? tok0 : ((m == 1u) ? tok1 : ((m == 2u) ? tok2 : tok3));
                     const size_t xr = (gStride > 0u) ? ((size_t)tm * gStride + gIdx) : (size_t)tm;
                     xsCol[m] = x + xr * p.K + col;
                 }
@@ -572,8 +570,8 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 accM[0].z = Traits::slice_dot_acc(gp + st2, byteInGroup, a, tgLut, accM[0].z);
                 accM[0].w = Traits::slice_dot_acc(gp + st3, byteInGroup, a, tgLut, accM[0].w);
             } else {
-                const size_t xr0 = (gStride > 0u) ? ((size_t)tokIds[0] * gStride + gIdx) : (size_t)tokIds[0];
-                const size_t xr1 = (gStride > 0u) ? ((size_t)tokIds[1] * gStride + gIdx) : (size_t)tokIds[1];
+                const size_t xr0 = (gStride > 0u) ? ((size_t)tok0 * gStride + gIdx) : (size_t)tok0;
+                const size_t xr1 = (gStride > 0u) ? ((size_t)tok1 * gStride + gIdx) : (size_t)tok1;
                 typename Traits::ActSlice a0x, a1x;
                 Traits::load_act_f32(x + xr0 * p.K + col, a0x);
                 Traits::load_act_f32(x + xr1 * p.K + col, a1x);
@@ -593,15 +591,15 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                     accM[1] += float4(d0.y, d1.y, d2.y, d3.y);
                 }
                 if (mCount == 3u) {
-                    const size_t xr2 = (gStride > 0u) ? ((size_t)tokIds[2] * gStride + gIdx) : (size_t)tokIds[2];
+                    const size_t xr2 = (gStride > 0u) ? ((size_t)tok2 * gStride + gIdx) : (size_t)tok2;
                     Traits::load_act_f32(x + xr2 * p.K + col, a0x);
                     accM[2].x += Traits::slice_dot(gp, byteInGroup, a0x, tgLut);
                     accM[2].y += Traits::slice_dot(gp + st1, byteInGroup, a0x, tgLut);
                     accM[2].z += Traits::slice_dot(gp + st2, byteInGroup, a0x, tgLut);
                     accM[2].w += Traits::slice_dot(gp + st3, byteInGroup, a0x, tgLut);
                 } else if (mCount == 4u) {
-                    const size_t xr2 = (gStride > 0u) ? ((size_t)tokIds[2] * gStride + gIdx) : (size_t)tokIds[2];
-                    const size_t xr3 = (gStride > 0u) ? ((size_t)tokIds[3] * gStride + gIdx) : (size_t)tokIds[3];
+                    const size_t xr2 = (gStride > 0u) ? ((size_t)tok2 * gStride + gIdx) : (size_t)tok2;
+                    const size_t xr3 = (gStride > 0u) ? ((size_t)tok3 * gStride + gIdx) : (size_t)tok3;
                     Traits::load_act_f32(x + xr2 * p.K + col, a0x);
                     Traits::load_act_f32(x + xr3 * p.K + col, a1x);
                     if (QW_HAS_SOFTCAP) {
@@ -622,7 +620,9 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 }
             }
         }
-        for (uint m = 0u; m < mCount; ++m) {
+        #pragma unroll
+        for (uint m = 0u; m < 4u; ++m) {
+            if (m >= mCount) break;
             accM[m] = qwg_simd_reduce_down<16u>(accM[m]);
             const float4 uAcc = simd_shuffle_down(accM[m], 16);
             if (lane == 0u) {
@@ -645,7 +645,8 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
         if (sgi < mCount) {
             const float act = (rBase + lane < I) ? tgAct[sgi * 32u + lane] : 0.0f;
             const float v = qwg_fwht32_lane_f32(act, lane);
-            if (rBase + lane < I) out[(size_t)pairSlots[sgi] * I + rBase + lane] = v;
+            const uint pairOut = (sgi == 0u) ? pair0 : ((sgi == 1u) ? pair1 : ((sgi == 2u) ? pair2 : pair3));
+            if (rBase + lane < I) out[(size_t)pairOut * I + rBase + lane] = v;
         }
         return;
     }
@@ -733,7 +734,7 @@ METAL_FUNC void qwg_moe_down_shared_combine_f32_body(
                         const uint sB = (pair == 0u) ? mSlot1 : mSlot3, tB = (pair == 0u) ? mTok1 : mTok3;
                         const uint xRowB = tokenIndexedX ? tB : sB;
                         float4 vx0, vx1;
-                        qwg_moe_down_rows4_2x<Traits>(
+                        qwg_moe_down_rows4_2x<Traits, true>(
                             wSrc, x + (size_t)xRowA * p.K, x + (size_t)xRowB * p.K,
                             wExp, r0, rowsLeft, p.N, p.K, nSlices, lane, tgLut, vx0, vx1);
                         if (routeOutput) {

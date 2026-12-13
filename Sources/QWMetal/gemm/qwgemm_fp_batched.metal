@@ -642,16 +642,19 @@ kernel void qwg_moe_down_reduce_combine_bf16(
     device const float* weights [[buffer(2)]], device const char* shared [[buffer(3)]],
     device const float* gate [[buffer(4)]], device char* out [[buffer(5)]],
     constant QWGemmFPCombineParams& p [[buffer(6)]], device const int32_t* ids [[buffer(7)]],
+    device half* out16 [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint h = (tg.x * 256u + tid) * 4u, t = tg.y;
     if (t >= p.tokens || h >= p.hidden) return;
     const bool idPerm = (p.flags & 1u) != 0u, skipSh = (p.flags & 2u) != 0u;
     const float g = (skipSh || (p.flags & 8u) == 0u) ? 1.0f : gate[t];
     const bool hasIds = (p.flags & 16u) != 0u;
+    const bool hasOut16 = (p.flags & 32u) != 0u;
     const uint basePair = t * p.topK;
     const bool vec4 = (h + 4u <= p.hidden) && ((p.hidden & 3u) == 0u)
         && ((size_t(dnAcc) & 15u) == 0u) && ((size_t(out) & 15u) == 0u)
-        && (skipSh || ((size_t(shared) & 15u) == 0u));
+        && (skipSh || ((size_t(shared) & 15u) == 0u))
+        && (!hasOut16 || ((size_t(out16) & 7u) == 0u));
 
     if (vec4) {
         float4 acc = float4(0.0f);
@@ -666,8 +669,9 @@ kernel void qwg_moe_down_reduce_combine_bf16(
         const size_t outIdx = size_t(t) * p.hidden + h;
         if (!skipSh) acc += g * qwg_fp_read4(shared, outIdx, p.sharedDtype);
         qwg_fp_write4(out, outIdx, acc, p.outDtype);
+        if (hasOut16) *(device half4*)(out16 + outIdx) = half4(acc);
     } else {
-        for (uint i = 0u; h + i < p.hidden; ++i) {
+        for (uint i = 0u; i < 4u && h + i < p.hidden; ++i) {
             float acc = 0.0f;
             for (uint k = 0u; k < p.topK; ++k) {
                 if (hasIds && ids[basePair + k] < 0) continue;
@@ -680,6 +684,7 @@ kernel void qwg_moe_down_reduce_combine_bf16(
             const size_t outIdx = size_t(t) * p.hidden + h + i;
             if (!skipSh) acc += g * qwg_fp_read(shared, outIdx, p.sharedDtype);
             qwg_fp_write(out, outIdx, acc, p.outDtype);
+            if (hasOut16) out16[outIdx] = half(acc);
         }
     }
 }

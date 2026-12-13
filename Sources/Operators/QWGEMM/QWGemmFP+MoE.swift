@@ -381,7 +381,8 @@ extension QWGemmFP {
         hidden: Int, topK: Int, tokens: Int,
         inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
         sharedDtype: QWFPElemDtype = .bf16,
-        ids: QWFPBufferSlice? = nil
+        ids: QWFPBufferSlice? = nil,
+        out16: QWFPBufferSlice? = nil
     ) throws {
         guard hidden > 0, topK > 0, tokens > 0 else { return }
         var flags: UInt32 = 0
@@ -389,6 +390,7 @@ extension QWGemmFP {
         if shared == nil { flags |= 2 }
         if gate != nil && shared != nil { flags |= 8 }
         if ids != nil { flags |= 16 }
+        if out16 != nil { flags |= 32 }
         let params = QWGemmFPCombineParams(
             hidden: UInt32(hidden), topK: UInt32(topK), tokens: UInt32(tokens),
             inDtype: inDtype.rawValue, outDtype: outDtype.rawValue,
@@ -403,6 +405,7 @@ extension QWGemmFP {
         out.bind(enc, index: 5)
         enc.setPod(params, index: 6)
         (ids ?? weights).bind(enc, index: 7)
+        (out16 ?? out).bind(enc, index: 8)
         let vecGroups = (hidden + 3) / 4
         let gridX = (vecGroups + 255) / 256
         enc.dispatchCheckedThreadgroups(

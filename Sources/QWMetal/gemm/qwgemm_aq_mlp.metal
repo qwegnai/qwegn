@@ -38,10 +38,22 @@ static inline float4 qwg_aq_silu_pair_rows2(device const char* blocks,
         const uint byteInGroup = (col % GROUP) * BITS / 8u;
         device const char* gp0 = g0 + groupOff;
         device const char* up0 = u0 + groupOff;
-        acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
-        acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
-        acc.z += qwg_aq_slice_dot<BITS>(up0, byteInGroup, xlo, xhi, sumX);
-        acc.w += qwg_aq_slice_dot<BITS>(up0 + s1, byteInGroup, xlo, xhi, sumX);
+        if (QW_LOW_GPR) {
+            #pragma clang loop unroll(disable)
+            for (uint idx = 0u; idx < 4u; ++idx) {
+                device const char* p = ((idx < 2u) ? gp0 : up0) + (((idx & 1u) != 0u) ? s1 : 0u);
+                const float d = qwg_aq_slice_dot<BITS>(p, byteInGroup, xlo, xhi, sumX);
+                if (idx == 0u) acc.x += d;
+                else if (idx == 1u) acc.y += d;
+                else if (idx == 2u) acc.z += d;
+                else acc.w += d;
+            }
+        } else {
+            acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
+            acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
+            acc.z += qwg_aq_slice_dot<BITS>(up0, byteInGroup, xlo, xhi, sumX);
+            acc.w += qwg_aq_slice_dot<BITS>(up0 + s1, byteInGroup, xlo, xhi, sumX);
+        }
     }
     acc += simd_shuffle_down(acc, 16);
     acc += simd_shuffle_down(acc, 8);

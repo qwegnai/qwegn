@@ -458,15 +458,27 @@ METAL_FUNC float4 qwg_gemv_aq_rowsN(device const char* blocks,
         const size_t groupOff = size_t(col / GROUP) * groupBytes;
         const uint byteInGroup = (col % GROUP) * BITS / 8u;
         device const char* gp0 = r0 + groupOff;
-        acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
-        if constexpr (ROWS > 1u) {
-            acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
-        }
-        if constexpr (ROWS > 2u) {
-            acc.z += qwg_aq_slice_dot<BITS>(gp0 + s2, byteInGroup, xlo, xhi, sumX);
-        }
-        if constexpr (ROWS > 3u) {
-            acc.w += qwg_aq_slice_dot<BITS>(gp0 + s3, byteInGroup, xlo, xhi, sumX);
+        if (QW_LOW_GPR && ROWS > 1u) {
+            #pragma clang loop unroll(disable)
+            for (uint r = 0u; r < ROWS; ++r) {
+                const uint st = (r == 0u) ? 0u : ((r == 1u) ? s1 : ((r == 2u) ? s2 : s3));
+                const float d = qwg_aq_slice_dot<BITS>(gp0 + st, byteInGroup, xlo, xhi, sumX);
+                if (r == 0u) acc.x += d;
+                else if (r == 1u) acc.y += d;
+                else if (r == 2u) acc.z += d;
+                else acc.w += d;
+            }
+        } else {
+            acc.x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo, xhi, sumX);
+            if constexpr (ROWS > 1u) {
+                acc.y += qwg_aq_slice_dot<BITS>(gp0 + s1, byteInGroup, xlo, xhi, sumX);
+            }
+            if constexpr (ROWS > 2u) {
+                acc.z += qwg_aq_slice_dot<BITS>(gp0 + s2, byteInGroup, xlo, xhi, sumX);
+            }
+            if constexpr (ROWS > 3u) {
+                acc.w += qwg_aq_slice_dot<BITS>(gp0 + s3, byteInGroup, xlo, xhi, sumX);
+            }
         }
     }
     #pragma unroll
@@ -651,6 +663,8 @@ METAL_FUNC void qwg_gemv_aq_rows4_m2_lowgpr_f16(device const char* blocks,
     }
 }
 
+#include "qw_dequant_multi_m8.metalh"
+
 /// Multi-row (M = 2..8) GEMV over 4 output rows per simdgroup, loading each weight block once across all M activation rows.
 template <int BITS, int GROUP, typename OutT = float>
 METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
@@ -662,6 +676,26 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
                                     uint mRows,
                                     uint lane) {
 #pragma clang fp contract(off) reassociate(off)
+    if ((mRows >= 3u && mRows <= 8u && QW_LOW_GPR) || (mRows >= 5u && mRows <= 8u)) {
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint row = row0 + r;
+            if (row >= realN) break;
+            float4 accLo, accHi;
+            qwg_gemv_aq_row1_m8_f16<BITS, GROUP>(blocks, x, row, K, mRows, lane, accLo, accHi);
+            if (lane == 0u) {
+                #pragma unroll
+                for (uint m = 0u; m < 8u; ++m) {
+                    if (m >= mRows) break;
+                    const float v = (m < 4u)
+                        ? ((m == 0u) ? accLo.x : (m == 1u) ? accLo.y : (m == 2u) ? accLo.z : accLo.w)
+                        : ((m == 4u) ? accHi.x : (m == 5u) ? accHi.y : (m == 6u) ? accHi.z : accHi.w);
+                    y[(size_t)m * realN + row] = OutT(v);
+                }
+            }
+        }
+        return;
+    }
     if (QW_LOW_GPR) {
         for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
             const bool hasSecond = (mBase + 1u) < mRows;
@@ -737,25 +771,17 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
             }
         }
         #pragma unroll
-        for (uint m = 0u; m < 4u; ++m) {
-            if (m < chunkM) {
-                acc[m] += simd_shuffle_down(acc[m], 16);
-                acc[m] += simd_shuffle_down(acc[m], 8);
-                acc[m] += simd_shuffle_down(acc[m], 4);
-                acc[m] += simd_shuffle_down(acc[m], 2);
-                acc[m] += simd_shuffle_down(acc[m], 1);
-            }
+        for (uint m = 0u; m < 4u; ++m) if (m < chunkM) {
+            acc[m] += simd_shuffle_down(acc[m], 16); acc[m] += simd_shuffle_down(acc[m], 8);
+            acc[m] += simd_shuffle_down(acc[m], 4); acc[m] += simd_shuffle_down(acc[m], 2);
+            acc[m] += simd_shuffle_down(acc[m], 1);
         }
         if (lane == 0u) {
             #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) {
-                if (m < chunkM) {
-                    device OutT* ym = y + (size_t)(mBase + m) * realN;
-                    #pragma unroll
-                    for (uint r = 0u; r < 4u; ++r) {
-                        if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
-                    }
-                }
+            for (uint m = 0u; m < 4u; ++m) if (m < chunkM) {
+                device OutT* ym = y + (size_t)(mBase + m) * realN;
+                #pragma unroll
+                for (uint r = 0u; r < 4u; ++r) if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
             }
         }
     }

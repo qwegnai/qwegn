@@ -27,14 +27,21 @@ public final class QWGDNDecode {
     private let psoRecRowsK4: (any MTLComputePipelineState)?
     private let psoRollbackRows: (any MTLComputePipelineState)?
     private var cachedKDAGates: (any MTLComputePipelineState)?
+    private var cachedKDAGatesMR: (any MTLComputePipelineState)?
     private var cachedKDAGatesMMA: (any MTLComputePipelineState)?
     private var cachedKDAGatesDirect: (any MTLComputePipelineState)?
 
-    private func kdaGatesPipeline(mma: Bool) throws -> any MTLComputePipelineState {
+    private func kdaGatesPipeline(mma: Bool, multiRow: Bool = false) throws -> any MTLComputePipelineState {
         if mma {
             if let p = cachedKDAGatesMMA { return p }
             let p = try hal.pipeline("qwg_kda_gates_mma")
             cachedKDAGatesMMA = p
+            return p
+        }
+        if multiRow {
+            if let p = cachedKDAGatesMR { return p }
+            let p = try hal.pipeline("qwg_kda_gates_mr")
+            cachedKDAGatesMR = p
             return p
         }
         if let p = cachedKDAGates { return p }
@@ -88,6 +95,7 @@ public final class QWGDNDecode {
                     _ = try hal.pipeline("qwg_kda_gates_direct")
                 } else {
                     _ = try hal.pipeline("qwg_kda_gates")
+                    _ = try hal.pipeline("qwg_kda_gates_mr")
                 }
             }
         } else {
@@ -105,7 +113,8 @@ public final class QWGDNDecode {
                                fgb: QWTensorValue, fB: QWTensorValue, gB: QWTensorValue,
                                aLog: QWTensorValue, dtBias: QWTensorValue,
                                betas: QWTensorValue, glog: QWTensorValue, zOut: QWTensorValue,
-                               rows: Int = 1, lowRankDim: Int? = nil) throws {
+                               rows: Int = 1, lowRankDim: Int? = nil,
+                               fgbRowStride: Int = 0) throws {
         let vh = instVHeads, hd = instHeadDim
         guard rows > 0 else { return }
         let lr = lowRankDim ?? hal.geometry.kdaConfig?.lowRankDim ?? hal.geometry.gdnLowRankDim
@@ -113,7 +122,8 @@ public final class QWGDNDecode {
             throw QWGDNDecodeError.badShape("KDA lowRankDim \(lr) must be multiple of 4 in 4...256")
         }
         let useMMA = kdaGatesMMAEnabled && rows >= 16 && (lr % 8 == 0) && hd <= 128
-        let kdaPSO = try kdaGatesPipeline(mma: useMMA)
+        let useMR = !useMMA && rows >= 2 && hd >= 8
+        let kdaPSO = try kdaGatesPipeline(mma: useMMA, multiRow: useMR)
         let tgWidth = useMMA ? 128 : hd
         guard tgWidth <= kdaPSO.effectiveMaxThreadsPerThreadgroup else {
             throw QWGDNDecodeError.badShape("KDA gates threadgroup \(tgWidth) exceeds PSO max \(kdaPSO.effectiveMaxThreadsPerThreadgroup)")
@@ -130,11 +140,14 @@ public final class QWGDNDecode {
         var glb = hal.geometry.gdnGateLowerBound
         var tU = UInt32(rows)
         var lrU = UInt32(lr)
+        var strideU = UInt32(max(0, fgbRowStride))
         enc.setBytes(&glb, length: 4, index: 8)
         enc.setBytes(&tU, length: 4, index: 9)
         enc.setBytes(&lrU, length: 4, index: 10)
+        enc.setBytes(&strideU, length: 4, index: 11)
+        let gridH = useMMA ? (rows + 31) / 32 : (useMR ? (rows + 7) / 8 : rows)
         enc.dispatchCheckedThreadgroups(
-            MTLSize(width: vh, height: useMMA ? (rows + 31) / 32 : rows, depth: 1),
+            MTLSize(width: vh, height: gridH, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1),
             pipeline: kdaPSO
         )
@@ -145,7 +158,7 @@ public final class QWGDNDecode {
                                      bProjF16: QWTensorValue? = nil, aLog: QWTensorValue,
                                      dtBias: QWTensorValue, betas: QWTensorValue,
                                      glog: QWTensorValue, zOut: QWTensorValue,
-                                     rows: Int = 1) throws {
+                                     rows: Int = 1, fgbRowStride: Int = 0) throws {
         let vh = instVHeads, hd = instHeadDim
         guard rows > 0 else { return }
         let hasRawB = (ln1 != nil && bProjF16 != nil)
@@ -165,9 +178,11 @@ public final class QWGDNDecode {
         var glb = hal.geometry.gdnGateLowerBound
         var tU = UInt32(rows)
         var rawBU: UInt32 = hasRawB ? 1 : 0
+        var strideU = UInt32(max(0, fgbRowStride))
         enc.setBytes(&glb, length: 4, index: 8)
         enc.setBytes(&tU, length: 4, index: 9)
         enc.setBytes(&rawBU, length: 4, index: 10)
+        enc.setBytes(&strideU, length: 4, index: 11)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: vh, height: rows, depth: 1),
             threadsPerThreadgroup: MTLSize(width: hd, height: 1, depth: 1),

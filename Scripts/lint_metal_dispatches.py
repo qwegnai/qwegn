@@ -15,7 +15,6 @@ GUARD_TOKENS = (
     "clampedSimdThreads",
     "clampedPowerOfTwoThreads",
     "effectiveMaxThreadsPerThreadgroup",
-    "maxTotalThreadsPerThreadgroup",
     "supportsGQA",
     "supportsPrefill",
     "supportsPrefillSparse",

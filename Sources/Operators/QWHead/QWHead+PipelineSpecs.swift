@@ -117,6 +117,8 @@ extension QWHead {
             "qwg_head_argmax_batched_fin", "qwg_head_argmax_batched_fin_softcap",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc",
             "qwg_spec_stats", "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve",
+            "qwg_spec_build_loop_rep_rows", "qwg_spec_verify_lc_pure_accept",
+            "qwg_spec_verify_lc_pure_mass", "qwg_spec_verify_lc_pure_sample",
         ].map { QWHalPipelineSpec(name: $0) }
         if includeVariational {
             specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_fin_variational"))

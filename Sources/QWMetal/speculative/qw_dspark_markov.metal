@@ -154,6 +154,7 @@ struct DSparkCtxKVParams {
     uint ringSize;
     uint flags;
     float rmsEps;
+    float mscale;
 };
 
 // 2. RMSNorm + optional plain GPT-J RoPE -> circular SWA ring or linear row buffer.
@@ -217,7 +218,7 @@ kernel void qwg_dspark_swa_ctx_kv_write(
                 const float even = float(shOut[b]);
                 const float odd  = float(shOut[b + 1u]);
                 const float ang = float(pos) * invFreq[i];
-                const float c = cos(ang), s = sin(ang);
+                const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
                 shOut[b]      = half(even * c - odd * s);
                 shOut[b + 1u] = half(odd * c + even * s);
             }

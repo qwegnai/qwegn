@@ -441,6 +441,20 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         }
     }
 
+    public static func requiredPipelineSpecs(halCaps: QWDeviceCaps) -> [QWHalPipelineSpec] {
+        var names = [
+            "qwg_vis_gemm_f16", "qwg_vis_pos_embed_f16", "qwg_vis_layernorm_f16",
+            "qwg_vis_rmsnorm_f16", "qwg_vis_rope_qkv_f16", "qwg_vis_rope_qkv_ex_f16",
+            "qwg_vis_flash_attn_f16", "qwg_vis_flash_attn_gqa_f16", "qwg_vis_gelu_tanh_f16",
+            "qwg_vis_gelu_erf_f16", "qwg_vis_prepend_cls_f16", "qwg_vis_layerscale_add_f16",
+            "qwg_vis_swiglu_f16", "qwg_vis_conv2d_scatter_f16", "qwg_vis_conv2d_gather_f16",
+        ]
+        if halCaps.isMetal4TensorCapable {
+            names.append(contentsOf: ["qwg_vis_gemm_nax_f16", "qwg_vis_flash_attn_nax_f16"])
+        }
+        return names.map { QWHalPipelineSpec(name: $0) }
+    }
+
     private static func loadPipelines(hal: QWHal) throws -> Pipelines {
         let useNax = hal.caps.isMetal4TensorCapable
         return Pipelines(

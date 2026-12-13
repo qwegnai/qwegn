@@ -384,6 +384,8 @@ extension QWInkling2Forward {
         blocksSlots: [Int], partialBF16: any MTLBuffer, partialBF16Off: Int,
         captureTapBuf: (any MTLBuffer)?, finalTapSlot: Int?,
         runHeadRows: Int, greedyHead: Bool,
+        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
+        stochasticDraft: FNGPUStochasticDraftRequest? = nil,
         beginEncoder: (Ink2Stage?) throws -> any MTLComputeCommandEncoder
     ) throws {
         let ef = try beginEncoder(.loopResCtrlNorm)
@@ -402,7 +404,9 @@ extension QWInkling2Forward {
             let efHead = try beginEncoder(.finalHead)
             let headStartRow = max(0, t - runHeadRows)
             try encodeHeadProjection(
-                efHead, headStartRow: headStartRow, runHeadRows: runHeadRows, greedyHead: greedyHead
+                efHead, headStartRow: headStartRow, runHeadRows: runHeadRows,
+                greedyHead: greedyHead, stochasticVerify: stochasticVerify,
+                stochasticDraft: stochasticDraft
             )
         }
     }
@@ -411,7 +415,9 @@ extension QWInkling2Forward {
         _ efHead: any MTLComputeCommandEncoder,
         headStartRow: Int,
         runHeadRows: Int,
-        greedyHead: Bool
+        greedyHead: Bool,
+        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
+        stochasticDraft: FNGPUStochasticDraftRequest? = nil
     ) throws {
         let H = session.descriptor.hidden
         let V = session.ink2.unpaddedVocabSize
@@ -468,7 +474,8 @@ extension QWInkling2Forward {
                 if runHeadRows == 1 {
                     try QWHead.encodeQ4g(efHead, hal: hal, weight: hw, x: x16HeadTV, y: logitsTV)
                 } else {
-                    try QWHead.encodeBatched(efHead, hal: hal, view: hw, x: x16HeadTV, y: logitsTV, m: runHeadRows)
+                    try QWHead.encodeBatched(efHead, hal: hal, view: hw, x: x16HeadTV, y: logitsTV,
+                                             m: runHeadRows, preferNAX: runHeadRows >= 5)
                 }
                 if cap > 0 {
                     encodeSoftcapF32(efHead, data: session.logitsF32Buf, count: runHeadRows * V, softcap: cap)
@@ -476,6 +483,34 @@ extension QWInkling2Forward {
             }
         case .f16:
             throw QWInkling2Error.badState("unsupported .f16 lmHeadStorage for Inkling-2")
+        }
+        if !greedyHead, let sv = stochasticVerify, let sel = session.tokenSelector,
+           runHeadRows == sv.draftCount + 1 {
+            efHead.memoryBarrier(scope: .buffers)
+            try sel.encodeStochasticVerifyLC(
+                efHead, hal: hal,
+                logits: session.logitsF32TV.slice(byteOffset: 0, count: runHeadRows * V, dtype: .f32),
+                draftProposals: sv.draftProposals,
+                draftCount: sv.draftCount,
+                params: sv.params,
+                draftProposalSlotBase: sv.draftProposalSlotBase,
+                repetitionHistoryByRow: sv.repetitionHistoryByRow,
+                deviceRepetition: sv.deviceRepetition
+            )
+        } else if !greedyHead, let sd = stochasticDraft, let sel = session.tokenSelector,
+                  runHeadRows >= 1, runHeadRows <= sel.maxRows {
+            efHead.memoryBarrier(scope: .buffers)
+            try sel.encodeStochasticDraft(
+                efHead, hal: hal,
+                logits: session.logitsF32TV.slice(byteOffset: 0, count: runHeadRows * V, dtype: .f32),
+                params: sd.params,
+                rows: runHeadRows,
+                proposalSlotBase: sd.proposalSlotBase,
+                destination: session.headTokensTV,
+                journal: sd.journal,
+                journalOffset: sd.journalOffset,
+                repetitionHistoryByRow: sd.repetitionHistoryByRow
+            )
         }
     }
 

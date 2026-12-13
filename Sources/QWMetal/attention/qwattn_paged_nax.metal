@@ -25,7 +25,7 @@ using namespace mlx::steel;
 #define QW_BK       32u                          // keys per online-softmax block
 #define QW_NAX_HDIM 256u                         // NAX tile head_dim = 16 frags × 16
 
-template <uint MODE>
+template <uint MODE, uint STAGE_HDIM>
 METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
     const device half*  qgate,
     const device half*  kpool,
@@ -56,6 +56,8 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
 
     const float scale2 = QW_ATTN_SCALE * 1.4426950408889634f;
     constexpr short kU = 16;
+    constexpr short kMaxNQ = short(STAGE_HDIM >> 4);
+    constexpr short kMaxNPair = short(STAGE_HDIM >> 5);
     const short nq = short(QW_HEAD_DIM >> 4);
     const short npair = short(QW_HEAD_DIM >> 5);
 
@@ -65,10 +67,10 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
     const short2 sc = BaseNAXFrag::get_coord();
     const short sm = sc.y, sn = sc.x;
 
-    NAXTile<half, 1, 1> Qf[16];
+    NAXTile<half, 1, 1> Qf[kMaxNQ];
     const short validRows = short(clamp(int(T) - int(rowBase), 0, 16));
     STEEL_PRAGMA_UNROLL
-    for (short id = 0; id < 16; id++) {
+    for (short id = 0; id < kMaxNQ; id++) {
         if (id < nq) {
             if (validRows == 16)
                 Qf[id].load(qdev + id * kU, int(QW_QPROJ_OUT));
@@ -77,7 +79,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
         }
     }
 
-    NAXTile<float, 1, 16> Otile;
+    NAXTile<float, 1, kMaxNQ> Otile;
     Otile.clear();
 
     float mrow[2], lrow[2];
@@ -85,7 +87,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
     for (short i = 0; i < 2; i++) { mrow[i] = -1e30f; lrow[i] = 0.0f; }
 
     const uint kLoadVec8 = 4u * QW_HEAD_DIM;
-    const uint kStageStride = QW_NAX_HDIM;
+    constexpr uint kStageStride = STAGE_HDIM;
     const uint kStartRaw = (slidingWindow > 0u && (pos + tile0 + 1u) > slidingWindow)
         ? ((pos + tile0 + 1u) - slidingWindow) : 0u;
     const uint nStart = kStartRaw & ~(QW_BK - 1u);
@@ -131,10 +133,10 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
         NAXTile<float, 1, 2> Stile;
         Stile.clear();
         STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < 16; id++) {
+        for (short id = 0; id < kMaxNQ; id++) {
             if (id < nq) {
                 NAXTile<half, 2, 1> Kt;
-                Kt.template load<half, QW_NAX_HDIM, 1>(kvblk + id * kU);
+                Kt.template load<half, STAGE_HDIM, 1>(kvblk + id * kU);
                 BaseNAXFrag::mma(Stile.frag_at(0, 0),
                                  Stile.frag_at(0, 1),
                                  Qf[id].frag_at(0, 0), metal::false_type{},
@@ -232,7 +234,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
             lrow[i] = lrow[i] * corr + psum[i];
             if (grew) {
                 STEEL_PRAGMA_UNROLL
-                for (short d = 0; d < 16; d++) {
+                for (short d = 0; d < kMaxNQ; d++) {
                     if (d < nq) {
                         thread auto& ofg = Otile.frag_at(0, d);
                         STEEL_PRAGMA_UNROLL
@@ -247,10 +249,10 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < short(QW_BK / kU); ik++) {
             STEEL_PRAGMA_UNROLL
-            for (short pair = 0; pair < 8; pair++) {
+            for (short pair = 0; pair < kMaxNPair; pair++) {
                 if (pair < npair) {
                     NAXTile<half, 1, 2> Vt;
-                    Vt.template load<half, QW_NAX_HDIM, 1>(vblk + (uint(ik * kU)) * kStageStride + pair * (2 * kU));
+                    Vt.template load<half, STAGE_HDIM, 1>(vblk + (uint(ik * kU)) * kStageStride + pair * (2 * kU));
                     BaseNAXFrag::mma(Otile.frag_at(0, 2 * pair),
                                      Otile.frag_at(0, 2 * pair + 1),
                                      Pt.frag_at(0, ik), metal::false_type{},
@@ -274,7 +276,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
         if ((sgi_h >> 1u) == pass) {
             threadgroup half* obuf = ((sgi_h & 1u) == 0u) ? kvblk : vblk;
             STEEL_PRAGMA_UNROLL
-            for (short d = 0; d < 16; d++) {
+            for (short d = 0; d < kMaxNQ; d++) {
                 if (d < nq) {
                     const uint col0 = (uint)(d * kU) + (uint)sn;
                     STEEL_PRAGMA_UNROLL
@@ -324,7 +326,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
     }
 }
 
-template <uint MODE>
+template <uint MODE, uint STAGE_HDIM>
 METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     const device half*  qgate,
     const device half*  kpool,
@@ -357,6 +359,8 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
 
     const float scale2 = QW_ATTN_SCALE * 1.4426950408889634f;
     constexpr short kU = 16;
+    constexpr short kMaxNQ = short(STAGE_HDIM >> 4);
+    constexpr short kMaxNPair = short(STAGE_HDIM >> 5);
     const short nq = short(QW_HEAD_DIM >> 4);
     const short npair = short(QW_HEAD_DIM >> 5);
 
@@ -366,13 +370,13 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     const short2 sc = BaseNAXFrag::get_coord();
     const short sm = sc.y, sn = sc.x;
 
-    NAXTile<int8_t, 1, 1> Qfi8[16];
+    NAXTile<int8_t, 1, 1> Qfi8[kMaxNQ];
     float qScale2[2];
     {
-        NAXTile<half, 1, 1> Qf[16];
+        NAXTile<half, 1, 1> Qf[kMaxNQ];
         const short validRows = short(clamp(int(T) - int(rowBase), 0, 16));
         STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < 16; id++) {
+        for (short id = 0; id < kMaxNQ; id++) {
             if (id < nq) {
                 if (validRows == 16)
                     Qf[id].load(qdev + id * kU, int(QW_QPROJ_OUT));
@@ -382,7 +386,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
         }
         float qmax[2] = {0.0f, 0.0f};
         STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < 16; id++) {
+        for (short id = 0; id < kMaxNQ; id++) {
             if (id < nq) {
                 thread auto& fg = Qf[id].frag_at(0, 0);
                 STEEL_PRAGMA_UNROLL
@@ -406,7 +410,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
             qInv[i]    = (qmax[i] > 0.0f) ? (127.0f / qmax[i]) : 0.0f;
         }
         STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < 16; id++) {
+        for (short id = 0; id < kMaxNQ; id++) {
             if (id < nq) {
                 thread auto& src = Qf[id].frag_at(0, 0);
                 thread auto& dst = Qfi8[id].frag_at(0, 0);
@@ -421,7 +425,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
         }
     }
 
-    NAXTile<float, 1, 16> Otile;
+    NAXTile<float, 1, kMaxNQ> Otile;
     Otile.clear();
 
     float mrow[2], lrow[2];
@@ -429,8 +433,8 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     for (short i = 0; i < 2; i++) { mrow[i] = -1e30f; lrow[i] = 0.0f; }
 
     const uint kLoadVec8 = 4u * QW_HEAD_DIM;
-    constexpr uint kStageStrideI8 = QW_NAX_HDIM + 16u;
-    constexpr uint kStageStrideV  = QW_NAX_HDIM;
+    constexpr uint kStageStrideI8 = STAGE_HDIM + 16u;
+    constexpr uint kStageStrideV  = STAGE_HDIM;
     const uint kStartRaw = (slidingWindow > 0u && (pos + tile0 + 1u) > slidingWindow)
         ? ((pos + tile0 + 1u) - slidingWindow) : 0u;
     const uint nStart = kStartRaw & ~(QW_BK - 1u);
@@ -512,7 +516,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
         NAXTile<int32_t, 1, 2> Stile_i32;
         Stile_i32.clear();
         STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < 16; id++) {
+        for (short id = 0; id < kMaxNQ; id++) {
             if (id < nq) {
                 NAXTile<int8_t, 2, 1> Kt;
                 Kt.template load<int8_t, kStageStrideI8, 1>(kvblk_i8 + id * kU);
@@ -620,7 +624,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
             lrow[i] = lrow[i] * corr + psum[i];
             if (grew) {
                 STEEL_PRAGMA_UNROLL
-                for (short d = 0; d < 16; d++) {
+                for (short d = 0; d < kMaxNQ; d++) {
                     if (d < nq) {
                         thread auto& ofg = Otile.frag_at(0, d);
                         STEEL_PRAGMA_UNROLL
@@ -635,7 +639,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < short(QW_BK / kU); ik++) {
             STEEL_PRAGMA_UNROLL
-            for (short pair = 0; pair < 8; pair++) {
+            for (short pair = 0; pair < kMaxNPair; pair++) {
                 if (pair < npair) {
                     NAXTile<half, 1, 2> Vt;
                     Vt.template load<half, kStageStrideV, 1>(vblk + (uint(ik * kU)) * kStageStrideV + pair * (2 * kU));
@@ -662,7 +666,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
         if ((sgi_h >> 1u) == pass) {
             threadgroup half* obuf = ((sgi_h & 1u) == 0u) ? obuf1 : vblk;
             STEEL_PRAGMA_UNROLL
-            for (short d = 0; d < 16; d++) {
+            for (short d = 0; d < kMaxNQ; d++) {
                 if (d < nq) {
                     const uint col0 = (uint)(d * kU) + (uint)sn;
                     STEEL_PRAGMA_UNROLL
@@ -712,7 +716,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     }
 }
 
-template <uint MODE>
+template <uint MODE, uint STAGE_HDIM>
 METAL_FUNC void qwg_attn_prefill_paged_nax_pair_body(
     const device half*  qgate,
     const device half*  kpool,
@@ -730,14 +734,14 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_body(
     threadgroup half*   vblk) {
     if (MODE != 0u && (QW_HEAD_DIM & (QW_HEAD_DIM - 1u)) == 0u) {
         threadgroup int8_t* kvblk_i8 = (threadgroup int8_t*)kvblk;
-        threadgroup float* kScale = (threadgroup float*)(kvblk_i8 + QW_BK * (QW_NAX_HDIM + 16u));
-        qwg_attn_prefill_paged_nax_pair_i8_body<MODE>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk_i8, kScale, vblk, kvblk);
+        threadgroup float* kScale = (threadgroup float*)(kvblk_i8 + QW_BK * (STAGE_HDIM + 16u));
+        qwg_attn_prefill_paged_nax_pair_i8_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk_i8, kScale, vblk, kvblk);
     } else {
-        qwg_attn_prefill_paged_nax_pair_f16_body<MODE>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk, vblk);
+        qwg_attn_prefill_paged_nax_pair_f16_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk, vblk);
     }
 }
 
-#define QW_PAGED_PREFILL_ENTRY(SFX, MODE) \
+#define QW_PAGED_PREFILL_ENTRY(SFX, MODE, STAGE_HDIM) \
 kernel void qwg_attn_prefill_paged_nax_pair##SFX( \
     const device half*  qgate   [[buffer(0)]], \
     const device half*  kpool   [[buffer(1)]], \
@@ -751,12 +755,15 @@ kernel void qwg_attn_prefill_paged_nax_pair##SFX( \
     uint tid   [[thread_index_in_threadgroup]], \
     uint sgi   [[simdgroup_index_in_threadgroup]], \
     uint3 tg   [[threadgroup_position_in_grid]]) { \
-    threadgroup half kvblk[QW_BK * QW_NAX_HDIM]; \
-    threadgroup half vblk[QW_BK * QW_NAX_HDIM]; \
-    qwg_attn_prefill_paged_nax_pair_body<MODE>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk, vblk); \
+    threadgroup half kvblk[QW_BK * STAGE_HDIM]; \
+    threadgroup half vblk[QW_BK * STAGE_HDIM]; \
+    qwg_attn_prefill_paged_nax_pair_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tg, kvblk, vblk); \
 }
-QW_PAGED_PREFILL_ENTRY(, 0)
-QW_PAGED_PREFILL_ENTRY(_q8, 1)
-QW_PAGED_PREFILL_ENTRY(_q4, 2)
+QW_PAGED_PREFILL_ENTRY(, 0, 256u)
+QW_PAGED_PREFILL_ENTRY(_q8, 1, 256u)
+QW_PAGED_PREFILL_ENTRY(_q4, 2, 256u)
+QW_PAGED_PREFILL_ENTRY(_hd128, 0, 128u)
+QW_PAGED_PREFILL_ENTRY(_hd128_q8, 1, 128u)
+QW_PAGED_PREFILL_ENTRY(_hd128_q4, 2, 128u)
 #undef QW_PAGED_PREFILL_ENTRY
 #endif // !defined(QW_DISABLE_NAX)

@@ -1,0 +1,273 @@
+// qw_dequant_multi_m8.metalh — Single-pass M=2..8 affine-quantized LM-head helpers.
+// Keeps <= 64 GPRs and 0 B spill across M1..M5 (including .gpr96Pro) with 0-ULP parity.
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+template <int BITS, typename Vec4>
+METAL_FUNC float qwg_aq_slice_dot_words(half2 sb,
+                                        thread const uint* w,
+                                        thread const Vec4 (&lo)[4],
+                                        thread const Vec4 (&hi)[4],
+                                        float sumX) {
+#pragma clang fp contract(off) reassociate(off)
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if constexpr (BITS == 2) {
+        const ushort2 r0 = as_type<ushort2>(w[0]);
+        const ushort2 r1 = as_type<ushort2>(w[1]);
+        qwg_aq_accum_pair8_2bit(r0, lo[0], lo[1], acc0, acc1);
+        qwg_aq_accum_pair8_2bit(r0 >> 8u, hi[0], hi[1], acc0, acc1);
+        qwg_aq_accum_pair8_2bit(r1, lo[2], lo[3], acc0, acc1);
+        qwg_aq_accum_pair8_2bit(r1 >> 8u, hi[2], hi[3], acc0, acc1);
+        return fma(acc0 + acc1, float(sb.x), float(sb.y) * sumX);
+    } else if constexpr (BITS == 3) {
+        const uint w0 = w[0], w1 = w[1], w2 = w[2];
+        const uint v0 = w0;
+        const uint v1 = (w0 >> 24u) | (w1 << 8u);
+        const uint v2 = (w1 >> 16u) | (w2 << 16u);
+        const uint v3 = w2 >> 8u;
+        qwg_aq_accum_pair8<3u, 0x0007u>(ushort2(ushort(v0), ushort(v0 >> 12u)), lo[0], hi[0], acc0, acc1);
+        qwg_aq_accum_pair8<3u, 0x0007u>(ushort2(ushort(v1), ushort(v1 >> 12u)), lo[1], hi[1], acc0, acc1);
+        qwg_aq_accum_pair8<3u, 0x0007u>(ushort2(ushort(v2), ushort(v2 >> 12u)), lo[2], hi[2], acc0, acc1);
+        qwg_aq_accum_pair8<3u, 0x0007u>(ushort2(ushort(v3), ushort(v3 >> 12u)), lo[3], hi[3], acc0, acc1);
+    } else if constexpr (BITS == 4) {
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            qwg_aq_accum_pair8<4u, 0x000Fu>(as_type<ushort2>(w[wi]), lo[wi], hi[wi], acc0, acc1);
+        }
+    } else if constexpr (BITS == 6) {
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint w0 = w[3u * h], w1 = w[3u * h + 1u], w2 = w[3u * h + 2u];
+            const uint u0 = w0;
+            const uint u1 = (w0 >> 24u) | (w1 << 8u);
+            const uint u2 = (w1 >> 16u) | (w2 << 16u);
+            const uint u3 = w2 >> 8u;
+            {
+                const ushort2 r01 = ushort2(ushort(u0), ushort(u1));
+                const ushort2 r23 = ushort2(ushort(u0 >> 12u), ushort(u1 >> 12u));
+                const half2 c0 = as_type<half2>((r01 & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c1 = as_type<half2>(((r01 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c2 = as_type<half2>((r23 & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c3 = as_type<half2>(((r23 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+                acc0 = fma(float(c0.x), float(lo[2u * h].x), acc0);
+                acc1 = fma(float(c0.y), float(hi[2u * h].x), acc1);
+                acc0 = fma(float(c1.x), float(lo[2u * h].y), acc0);
+                acc1 = fma(float(c1.y), float(hi[2u * h].y), acc1);
+                acc0 = fma(float(c2.x), float(lo[2u * h].z), acc0);
+                acc1 = fma(float(c2.y), float(hi[2u * h].z), acc1);
+                acc0 = fma(float(c3.x), float(lo[2u * h].w), acc0);
+                acc1 = fma(float(c3.y), float(hi[2u * h].w), acc1);
+            }
+            {
+                const ushort2 r01 = ushort2(ushort(u2), ushort(u3));
+                const ushort2 r23 = ushort2(ushort(u2 >> 12u), ushort(u3 >> 12u));
+                const half2 c0 = as_type<half2>((r01 & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c1 = as_type<half2>(((r01 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c2 = as_type<half2>((r23 & ushort2(0x003Fu)) | ushort2(0x6400u));
+                const half2 c3 = as_type<half2>(((r23 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
+                acc0 = fma(float(c0.x), float(lo[2u * h + 1u].x), acc0);
+                acc1 = fma(float(c0.y), float(hi[2u * h + 1u].x), acc1);
+                acc0 = fma(float(c1.x), float(lo[2u * h + 1u].y), acc0);
+                acc1 = fma(float(c1.y), float(hi[2u * h + 1u].y), acc1);
+                acc0 = fma(float(c2.x), float(lo[2u * h + 1u].z), acc0);
+                acc1 = fma(float(c2.y), float(hi[2u * h + 1u].z), acc1);
+                acc0 = fma(float(c3.x), float(lo[2u * h + 1u].w), acc0);
+                acc1 = fma(float(c3.y), float(hi[2u * h + 1u].w), acc1);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const ushort2 rLo = as_type<ushort2>(w[2u * wi]);
+            const ushort2 rHi = as_type<ushort2>(w[2u * wi + 1u]);
+            const half2 cLoXZ = as_type<half2>((rLo & ushort2(0x00FFu)) | ushort2(0x6400u));
+            const half2 cLoYW = as_type<half2>((rLo >> 8u) | ushort2(0x6400u));
+            const half2 cHiXZ = as_type<half2>((rHi & ushort2(0x00FFu)) | ushort2(0x6400u));
+            const half2 cHiYW = as_type<half2>((rHi >> 8u) | ushort2(0x6400u));
+            acc0 = fma(float(cLoXZ.x), float(lo[wi].x), acc0);
+            acc0 = fma(float(cLoYW.x), float(lo[wi].y), acc0);
+            acc0 = fma(float(cLoXZ.y), float(lo[wi].z), acc0);
+            acc0 = fma(float(cLoYW.y), float(lo[wi].w), acc0);
+            acc1 = fma(float(cHiXZ.x), float(hi[wi].x), acc1);
+            acc1 = fma(float(cHiYW.x), float(hi[wi].y), acc1);
+            acc1 = fma(float(cHiXZ.y), float(hi[wi].z), acc1);
+            acc1 = fma(float(cHiYW.y), float(hi[wi].w), acc1);
+        }
+    }
+    const float raw = acc0 + acc1;
+    const float unscaled = fma(-1024.0f, sumX, raw);
+    const float biasTerm = float(sb.y) * sumX;
+    return fma(unscaled, float(sb.x), biasTerm);
+}
+
+/// Single-pass M=2..8 FP16-activation GEMV for 1 output row (0-ULP identical to M=1).
+template <int BITS, int GROUP>
+METAL_FUNC void qwg_gemv_aq_row1_m8_f16(device const char* blocks,
+                                        device const half* x,
+                                        uint row,
+                                        uint K,
+                                        uint mRows,
+                                        uint lane,
+                                        thread float4& accLo,
+                                        thread float4& accHi) {
+#pragma clang fp contract(off) reassociate(off)
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = (uint(GROUP) * uint(BITS)) / 8u + 4u;
+    constexpr uint nWords = uint(BITS);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* rRow = blocks + (size_t)row * rowBytes;
+    accLo = float4(0.0f);
+    accHi = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+        const uint byteInGroup = ((col % uint(GROUP)) * uint(BITS)) >> 3u;
+        device const char* gp = rRow + groupOff;
+        const half2 sb = *(device const half2*)gp;
+        device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+        uint wCache[nWords];
+        #pragma unroll
+        for (uint wi = 0u; wi < nWords; ++wi) wCache[wi] = pw[wi];
+        #pragma clang loop unroll(disable)
+        for (uint m = 0u; m < mRows; ++m) {
+            half4 xlo[4], xhi[4];
+            const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)m * K + col, xlo, xhi);
+            const float d = qwg_aq_slice_dot_words<BITS>(sb, wCache, xlo, xhi, sumX);
+            if (m < 4u) {
+                accLo += select(float4(0.0f), float4(d), uint4(m) == uint4(0u, 1u, 2u, 3u));
+            } else {
+                accHi += select(float4(0.0f), float4(d), uint4(m - 4u) == uint4(0u, 1u, 2u, 3u));
+            }
+        }
+    }
+    accLo += simd_shuffle_down(accLo, 16);
+    accLo += simd_shuffle_down(accLo, 8);
+    accLo += simd_shuffle_down(accLo, 4);
+    accLo += simd_shuffle_down(accLo, 2);
+    accLo += simd_shuffle_down(accLo, 1);
+    if (mRows > 4u) {
+        accHi += simd_shuffle_down(accHi, 16);
+        accHi += simd_shuffle_down(accHi, 8);
+        accHi += simd_shuffle_down(accHi, 4);
+        accHi += simd_shuffle_down(accHi, 2);
+        accHi += simd_shuffle_down(accHi, 1);
+    }
+}
+
+/// Single-pass M=2..8 FP32-activation GEMV for 1 AQ output row (0-ULP identical to M=1).
+template <int BITS, int GROUP>
+METAL_FUNC void qwg_gemv_aq_row1_m8_f32(device const char* blocks,
+                                        device const float* x,
+                                        uint row,
+                                        uint K,
+                                        uint mRows,
+                                        uint lane,
+                                        thread float4& accLo,
+                                        thread float4& accHi) {
+#pragma clang fp contract(off) reassociate(off)
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = (uint(GROUP) * uint(BITS)) / 8u + 4u;
+    constexpr uint nWords = uint(BITS);
+    const uint rowBytes = (K / uint(GROUP)) * groupBytes;
+    device const char* rRow = blocks + (size_t)row * rowBytes;
+    accLo = float4(0.0f);
+    accHi = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
+        const uint byteInGroup = ((col % uint(GROUP)) * uint(BITS)) >> 3u;
+        device const char* gp = rRow + groupOff;
+        const half2 sb = *(device const half2*)gp;
+        device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
+        uint wCache[nWords];
+        #pragma unroll
+        for (uint wi = 0u; wi < nWords; ++wi) wCache[wi] = pw[wi];
+        #pragma clang loop unroll(disable)
+        for (uint m = 0u; m < mRows; ++m) {
+            float4 xlo[4], xhi[4];
+            const float sumX = qwg_aq_load_prescaled32_f32<BITS>(x + (size_t)m * K + col, xlo, xhi);
+            const float d = qwg_aq_slice_dot_words<BITS>(sb, wCache, xlo, xhi, sumX);
+            if (m < 4u) {
+                accLo += select(float4(0.0f), float4(d), uint4(m) == uint4(0u, 1u, 2u, 3u));
+            } else {
+                accHi += select(float4(0.0f), float4(d), uint4(m - 4u) == uint4(0u, 1u, 2u, 3u));
+            }
+        }
+    }
+    accLo += simd_shuffle_down(accLo, 16);
+    accLo += simd_shuffle_down(accLo, 8);
+    accLo += simd_shuffle_down(accLo, 4);
+    accLo += simd_shuffle_down(accLo, 2);
+    accLo += simd_shuffle_down(accLo, 1);
+    if (mRows > 4u) {
+        accHi += simd_shuffle_down(accHi, 16);
+        accHi += simd_shuffle_down(accHi, 8);
+        accHi += simd_shuffle_down(accHi, 4);
+        accHi += simd_shuffle_down(accHi, 2);
+        accHi += simd_shuffle_down(accHi, 1);
+    }
+}
+
+/// Single-pass M=2..8 FP32-activation GEMV for 1 HQ4_G32 output row (0-ULP identical to M=1).
+METAL_FUNC void qwg_gemv_hq4_row1_m8_f32(device const Block_HQ4_G32* blocks,
+                                         device const float* x,
+                                         uint row,
+                                         uint K,
+                                         uint mRows,
+                                         uint lane,
+                                         thread float4& accLo,
+                                         thread float4& accHi) {
+    const uint nBlocks = K >> 5u;
+    device const Block_HQ4_G32* rRow = blocks + (size_t)row * nBlocks;
+    accLo = float4(0.0f);
+    accHi = float4(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const Block_HQ4_G32 blk = rRow[g];
+        const float s = float(blk.scale), b = float(blk.bias);
+        float4 rLo = float4(0.0f), rHi = float4(0.0f);
+        #pragma clang loop unroll(disable)
+        for (uint w = 0u; w < 4u; ++w) {
+            float2 w01, w23, w45, w67;
+            qwg_unpack_hq4_word8_f32(blk.qs[w], s, b, w01, w23, w45, w67);
+            #pragma clang loop unroll(disable)
+            for (uint m = 0u; m < mRows; ++m) {
+                device const float4* pm = (device const float4*)(x + (size_t)m * K + col + w * 8u);
+                const float4 p0 = pm[0], p1 = pm[1];
+                float d = (m < 4u)
+                    ? ((m == 0u) ? rLo.x : (m == 1u) ? rLo.y : (m == 2u) ? rLo.z : rLo.w)
+                    : ((m == 4u) ? rHi.x : (m == 5u) ? rHi.y : (m == 6u) ? rHi.z : rHi.w);
+                d = fma(w01.x, p0.x, d);
+                d = fma(w01.y, p0.y, d);
+                d = fma(w23.x, p0.z, d);
+                d = fma(w23.y, p0.w, d);
+                d = fma(w45.x, p1.x, d);
+                d = fma(w45.y, p1.y, d);
+                d = fma(w67.x, p1.z, d);
+                d = fma(w67.y, p1.w, d);
+                if (m < 4u) {
+                    rLo = select(rLo, float4(d), uint4(m) == uint4(0u, 1u, 2u, 3u));
+                } else {
+                    rHi = select(rHi, float4(d), uint4(m - 4u) == uint4(0u, 1u, 2u, 3u));
+                }
+            }
+        }
+        accLo += rLo;
+        accHi += rHi;
+    }
+    accLo += simd_shuffle_down(accLo, 16);
+    accLo += simd_shuffle_down(accLo, 8);
+    accLo += simd_shuffle_down(accLo, 4);
+    accLo += simd_shuffle_down(accLo, 2);
+    accLo += simd_shuffle_down(accLo, 1);
+    if (mRows > 4u) {
+        accHi += simd_shuffle_down(accHi, 16);
+        accHi += simd_shuffle_down(accHi, 8);
+        accHi += simd_shuffle_down(accHi, 4);
+        accHi += simd_shuffle_down(accHi, 2);
+        accHi += simd_shuffle_down(accHi, 1);
+    }
+}

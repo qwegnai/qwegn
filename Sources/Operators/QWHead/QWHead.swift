@@ -166,7 +166,12 @@ public final class QWHead {
               y.shape.dtype == .f32, y.shape.elementCount >= m * view.n else {
             throw QWHeadError.badShape("batched HQ4_G32 head x/y shape-dtype mismatch")
         }
-        if preferNAX && hal.caps.isMetal4TensorCapable && (view.k % 64) == 0 {
+        let hasNaxKernel = view.isIncumbentContainer
+            || QWGemmAQ.naxF32KernelName(bits: view.bits, group: view.groupSize,
+                                         isSHVQ: view.isSHVQ,
+                                         useNAX: hal.caps.isMetal4TensorCapable) != nil
+        let allowSGHead = hal.caps.isMetal4TensorCapable || (hal.caps.supportsSimdgroupMMA && m >= 9)
+        if preferNAX && allowSGHead && (view.k % 64) == 0 && hasNaxKernel {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x, y16: x, y32: y, rows: m)
             if softcap > 0 {
                 enc.memoryBarrier(scope: .buffers)

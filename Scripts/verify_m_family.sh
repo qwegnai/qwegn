@@ -49,6 +49,17 @@ swift test --no-parallel \
   --filter QWGDNTests \
   --filter QWGEMMTests \
   --filter QWMLPTests \
+  --filter QWHeadTests \
+  --filter QWMTPTests \
+  --filter QWEngineTests \
   --filter QWFlashNextMetalTests
+
+for cores in 10 20 80; do
+  echo "== verify_m_family: simulated gpuCores=${cores}"
+  QW_SIMULATE_GPU_CORES="${cores}" \
+  swift test --no-parallel \
+    --filter QWHALTests \
+    --filter QWAttnTests
+done
 
 echo "verify_m_family: PASS"

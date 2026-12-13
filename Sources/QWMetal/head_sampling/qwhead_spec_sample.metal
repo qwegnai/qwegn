@@ -2,84 +2,8 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_fastmath_safe.metalh"
+#include "include/qw_spec_common.metalh"
 using namespace metal;
-
-#define QW_SPEC_MAX_CAND 512u
-#define QW_SPEC_MAX_REP  256u
-#define QW_SPEC_EMPTY_ID 0xFFFFFFFFu
-
-struct QWSpecHeader {
-    int   token;
-    uint  mode;
-    uint  count;
-    uint  overflow;
-    uint  finite;
-    float maxLogit;
-    float logSumExp;
-    float logZ;
-    float totalSum;
-    float cutoffLogit;
-    float temperature;
-    uint  topK;
-    float topP;
-    int   gumbelToken;
-    float gumbelLogProb;
-    uint  reserved;
-};
-
-static inline float qw_safe_exp(float x) {
-    return (x < -88.0f) ? 0.0f : exp(x);
-}
-
-static inline uint4 qw_philox4(uint4 ctr, uint k0, uint k1) {
-    const uint d1 = 0xD2511F53u, d2 = 0xCD9E8D57u;
-    for (uint r = 0u; r < 10u; ++r) {
-        uint h0_hi = mulhi(d1, ctr.x), h0_lo = d1 * ctr.x;
-        uint h1_hi = mulhi(d2, ctr.z), h1_lo = d2 * ctr.z;
-        ctr = uint4(h1_hi ^ ctr.y ^ k0, h1_lo, h0_hi ^ ctr.w ^ k1, h0_lo);
-        k0 += d2;
-        k1 += d1;
-    }
-    return ctr;
-}
-
-static inline float qw_philox_u24(uint word) {
-    return float(word >> 8u) * (1.0f / 16777216.0f);
-}
-
-static inline float qw_philox_u24_offset(uint lo, uint hi, ulong delta, uint k0, uint k1) {
-    ulong n = ((ulong(hi) << 32u) | ulong(lo)) + delta;
-    uint4 r = qw_philox4(uint4(uint(n & 0xFFFFFFFFull), uint(n >> 32u), 0u, 0u), k0, k1);
-    return qw_philox_u24(r.x);
-}
-
-static inline void qw_spec_init_rep_mask(
-        device const uint* repTokens, uint repSlot, uint repCount, uint tid,
-        threadgroup uint* sRep, threadgroup atomic_uint* sBloom) {
-    if (repCount == 0u) return;
-    if (tid < 16u) atomic_store_explicit(&sBloom[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < repCount) {
-        uint rt = repTokens[(size_t)repSlot * QW_SPEC_MAX_REP + tid];
-        sRep[tid] = rt;
-        uint h = (rt * 2654435761u) >> 23u;
-        atomic_fetch_or_explicit(&sBloom[h >> 5u], 1u << (h & 31u), memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-static inline float qw_spec_apply_rep(
-        float raw, uint v, uint repCount, float repPenalty,
-        threadgroup const uint* sRep, threadgroup atomic_uint* sBloom) {
-    if (repCount == 0u || repPenalty == 1.0f) return raw;
-    uint h = (v * 2654435761u) >> 23u;
-    uint bits = atomic_load_explicit(&sBloom[h >> 5u], memory_order_relaxed);
-    if ((bits & (1u << (h & 31u))) == 0u) return raw;
-    for (uint j = 0u; j < repCount; ++j) {
-        if (sRep[j] == v) return (raw < 0.0f) ? (raw * repPenalty) : (raw / repPenalty);
-    }
-    return raw;
-}
 
 static inline float qw_tg_max_256(float m, bool hasVal, uint tid, threadgroup float* sMax, threadgroup uint* sHas) {
     const uint sg = tid >> 5u, lane = tid & 31u;
@@ -121,28 +45,6 @@ static inline void qw_bitonic_sort_512(threadgroup float* sVal, threadgroup uint
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-}
-
-static inline float qw_lookup_sorted_prob(
-        device const uint* ids, device const float* probs, uint count, uint target) {
-    uint lo = 0u, hi = count;
-    while (lo < hi) {
-        uint mid = lo + ((hi - lo) >> 1u), val = ids[mid];
-        if (val == target) return probs[mid];
-        if (val < target) lo = mid + 1u; else hi = mid;
-    }
-    return 0.0f;
-}
-
-static inline float qw_lookup_tg_prob(
-        threadgroup const uint* ids, threadgroup const float* probs, uint count, uint target) {
-    uint lo = 0u, hi = count;
-    while (lo < hi) {
-        uint mid = lo + ((hi - lo) >> 1u), val = ids[mid];
-        if (val == target) return probs[mid];
-        if (val < target) lo = mid + 1u; else hi = mid;
-    }
-    return 0.0f;
 }
 
 static inline uint qw_sample_cdf_tg(

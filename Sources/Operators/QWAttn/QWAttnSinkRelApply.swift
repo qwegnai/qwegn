@@ -233,7 +233,7 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         }
     }
 
-    /// Returns whether `64 * gqa` threads fit the prefill pipeline's effective threadgroup ceiling.
+    /// Returns whether `64 * gqa` (NAX) or `32 * gqa` (MMA 1-SG fallback) fits the prefill pipeline ceiling.
     public func supportsPrefill(mode: QWKVMode, gqa: Int) -> Bool {
         let pso: (any MTLComputePipelineState)? = switch mode {
         case .f16: psoPrefillF16
@@ -241,10 +241,11 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         case .q4:  psoPrefillQ4
         }
         guard gqa > 0, let pso else { return false }
-        return 64 * gqa <= pso.effectiveMaxThreadsPerThreadgroup
+        let minThreads = (hal.caps.isMetal4TensorCapable ? 64 : 32) * gqa
+        return minThreads <= pso.effectiveMaxThreadsPerThreadgroup
     }
 
-    /// Returns whether `64 * gqa` threads fit the sparse prefill pipeline's effective threadgroup ceiling.
+    /// Returns whether `64 * gqa` (NAX) or `32 * gqa` (MMA 1-SG fallback) fits the sparse prefill pipeline ceiling.
     public func supportsPrefillSparse(mode: QWKVMode, gqa: Int) -> Bool {
         let pso: (any MTLComputePipelineState)? = switch mode {
         case .f16: psoPrefillSparseF16
@@ -252,7 +253,8 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         case .q4:  psoPrefillSparseQ4
         }
         guard gqa > 0, let pso else { return false }
-        return 64 * gqa <= pso.effectiveMaxThreadsPerThreadgroup
+        let minThreads = (hal.caps.isMetal4TensorCapable ? 64 : 32) * gqa
+        return minThreads <= pso.effectiveMaxThreadsPerThreadgroup
     }
 
     static func prefillKernelName(_ mode: QWKVMode, useNAX: Bool = true) -> String {
@@ -635,14 +637,16 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         out.bind(enc, index: 9)
         enc.setBytes(&params, length: MemoryLayout<MetalParams>.stride, index: 10)
 
-        let tileRows = hal.caps.isMetal4TensorCapable ? 32 : 16
-        let numTiles = (T + tileRows - 1) / tileRows
+        let useNAX = hal.caps.isMetal4TensorCapable
         let gqa = config.nH / config.nKV
-        let tgWidth = 64 * gqa
         let limit = pso.effectiveMaxThreadsPerThreadgroup
+        let twoSG = useNAX || (64 * gqa <= limit)
+        let tileRows = useNAX ? 32 : (twoSG ? 16 : 8)
+        let numTiles = (T + tileRows - 1) / tileRows
+        let tgWidth = (twoSG ? 64 : 32) * gqa
         guard tgWidth <= limit else {
             throw QWAttnSinkRelError.unsupportedHardware(
-                "prefill threadgroup \(tgWidth) (64 * gqa \(gqa)) exceeds PSO limit \(limit)"
+                "prefill threadgroup \(tgWidth) (gqa \(gqa)) exceeds PSO limit \(limit)"
             )
         }
         enc.dispatchCheckedThreadgroups(
