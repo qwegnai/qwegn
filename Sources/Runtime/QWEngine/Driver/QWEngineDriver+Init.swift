@@ -701,7 +701,7 @@ extension QWEngineDriver {
         }
         let inkDrafts = (runtime.dspark != nil || runtime.dflash != nil)
             ? runtime.requestedMtpDrafts : max(0, min(15, mtpDrafts))
-        let inkLSA = runtime.lsaOperator?.config ?? lsaConfig.resolvingAdaptiveBudget(forMaxContext: runtime.capacity)
+        let inkLSA = runtime.lsaOperator?.config ?? lsaConfig
         return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
                 runtime.hal, runtime.hasVisionWeights, inkDrafts,
                 runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, inkLSA)

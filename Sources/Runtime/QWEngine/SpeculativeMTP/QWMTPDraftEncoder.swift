@@ -316,7 +316,7 @@ final class QWMTPDraftEncoder {
         let h = geometry.hidden
         guard embedding.shape.dtype == .f16, embedding.shape.elementCount == h,
               hidden.shape.dtype == .f16, hidden.shape.elementCount == h,
-              cacheRows >= 0, cacheRows < QWKVCache.maxTokensPerSeq,
+              cacheRows >= 0, cacheRows < QWKVCache.hardMaxTokensPerSeq,
               absolutePosition >= 0, absolutePosition < ropeRows else {
             throw QWEngineDriverError.state("MTP input shape or position is invalid")
         }

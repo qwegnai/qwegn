@@ -751,7 +751,8 @@ extension QWEngineDriver {
             try validateMLAIndexerState(read.state.mlaIndexerData, position: read.state.position)
             let sharedPrefix = QWEngineSharedPrefix(state: read.state, trunk: read.trunk, mtp: read.mtp)
             let cached = QWEngineCachedPrefix(prefix: sharedPrefix, nextToken: read.nextToken, logits: read.logits)
-            guard try pinSharedBaseValue(store: store, tokens: read.metadata.tokens, mode: read.metadata.mode, value: cached) else {
+            let pinMode = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: gdnPrefillMode)
+            guard try pinSharedBaseValue(store: store, tokens: read.metadata.tokens, mode: pinMode, value: cached) else {
                 throw QWEngineDriverError.state("failed to pin mounted prefix cache into warm store")
             }
             return (read.metadata.tokens, cached.memoryBytes)

@@ -386,6 +386,7 @@ extension QWEngineLifecycleActor {
             self.activeMemoryPack = nil
             self.preMountKVMode = nil
             self.preMountMaxContext = nil
+            self.preMountLSAConfig = nil
             self.vaultSetBox.unmountPrimaryOnly()
             self.statusBox.updateMountedMemoryPack(nil)
             self.config = newConfig
@@ -449,7 +450,7 @@ extension QWEngineLifecycleActor {
 
         let enforcedKVMode = try QWCli.resolveKVMode(artifact.kvMode)
         let minMemoryContext = min(
-            QWKVCache.maxTokensPerSeq,
+            QWKVCache.hardMaxTokensPerSeq,
             max(4096, ((artifact.tokenCount + 16384 + 255) / 256) * 256)
         )
         let requiredContext = max(config.maxContext, minMemoryContext)
@@ -457,24 +458,31 @@ extension QWEngineLifecycleActor {
         if waitForInFlight {
             await waitForInFlightRequests()
         }
-        if config.kvMode != enforcedKVMode || config.maxContext < requiredContext {
+        let updatedLSA = QWLSAConfig(
+            mode: QWLSAMode.resolve(artifact.lsaMode) ?? config.lsaConfig.mode,
+            budget: config.lsaConfig.budget,
+            clusterBlock: manifest.clusterBlockTokens,
+            sidecarPath: config.lsaConfig.sidecarPath,
+            crossLoopReuse: config.lsaConfig.crossLoopReuse,
+            loopShareStride: config.lsaConfig.loopShareStride,
+            explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
+            explicitClusterBlock: true
+        )
+        let lsaChanged = config.lsaConfig != updatedLSA
+        if config.kvMode != enforcedKVMode || config.maxContext < requiredContext || lsaChanged {
             if preMountKVMode == nil { preMountKVMode = config.kvMode }
             if preMountMaxContext == nil { preMountMaxContext = config.maxContext }
-            let updatedLSA = QWLSAConfig(
-                mode: QWLSAMode.resolve(artifact.lsaMode) ?? config.lsaConfig.mode,
-                budget: config.lsaConfig.budget,
-                clusterBlock: manifest.clusterBlockTokens,
-                sidecarPath: config.lsaConfig.sidecarPath
-            )
+            if preMountLSAConfig == nil { preMountLSAConfig = config.lsaConfig }
             var updatedSources = config.sourceSummary
             updatedSources["kvMode"] = "memory-pack"
+            if lsaChanged { updatedSources["lsaMode"] = "memory-pack" }
             let newConfig = config.updating(
                 maxContext: requiredContext,
                 kvMode: enforcedKVMode,
                 lsaConfig: updatedLSA,
                 sourceSummary: updatedSources
             )
-            logger.log(.info, "[MemoryPack] Enforcing kvMode=\(artifact.kvMode) and maxContext=\(requiredContext) for '\(manifest.packName)'")
+            logger.log(.info, "[MemoryPack] Enforcing kvMode=\(artifact.kvMode), lsaMode=\(updatedLSA.mode.rawValue) (cluster=\(updatedLSA.clusterBlock)), and maxContext=\(requiredContext) for '\(manifest.packName)'")
             _ = try await unloadModel(waitForInFlight: false, forReconfigure: true)
             self.config = newConfig
             self.configRevision &+= 1
@@ -506,6 +514,7 @@ extension QWEngineLifecycleActor {
         let rootPath = rootURL.path
         let modCount = await Task.detached(priority: .utility) {
             deltaCache.invalidate()
+            QWMemoryVault.clearTurnRecallCaches()
             return deltaCache.cachedOrCompute(for: manifest, rootPath: rootPath)
         }.value
         let info = QWEngineInfoResponse.MountedMemoryPackInfo(
@@ -560,6 +569,7 @@ extension QWEngineLifecycleActor {
         await withExclusiveTransition {
             await waitForInFlightRequests()
             memoryDeltaCache.invalidate()
+            QWMemoryVault.clearTurnRecallCaches()
             if case .loaded(let loaded) = state {
                 loaded.modelBackend.unmountSharedBasePrefixes()
                 let cacheState = loaded.modelBackend.prefixCache
@@ -578,15 +588,20 @@ extension QWEngineLifecycleActor {
                 vaultSetBox.unmountPrimaryOnly()
             }
             statusBox.updateMountedMemoryPack(nil)
-            if let savedKV = preMountKVMode {
+            if preMountKVMode != nil || preMountMaxContext != nil || preMountLSAConfig != nil {
+                let savedKV = preMountKVMode ?? config.kvMode
                 let savedCtx = preMountMaxContext ?? config.maxContext
+                let savedLSA = preMountLSAConfig ?? config.lsaConfig
                 preMountKVMode = nil
                 preMountMaxContext = nil
+                preMountLSAConfig = nil
                 var updatedSources = config.sourceSummary
                 updatedSources.removeValue(forKey: "kvMode")
+                updatedSources.removeValue(forKey: "lsaMode")
                 let restored = config.updating(
                     maxContext: savedCtx,
                     kvMode: savedKV,
+                    lsaConfig: savedLSA,
                     sourceSummary: updatedSources
                 )
                 self.config = restored

@@ -65,6 +65,7 @@ models/
 !/docs/settings-reference.md
 !/docs/lsa.md
 !/docs/lsa-codebase-memory-whitepaper.md
+!/docs/beyond-1m-ulsa-whitepaper.md
 !/docs/benchmarks.md
 !/docs/quantization.md
 !/docs/tuning.md

@@ -55,7 +55,7 @@ static inline void qwg_dflash_attn_split_scalar_impl(
         device const half* qkvProp, device const half* kCache, device const half* vCache,
         device float* partO, device float2* partML,
         uint newOffset, uint M, uint maxCacheSize, uint isCausal,
-        uint qHeads, uint kvHeads, uint splits,
+        uint qHeads, uint kvHeads, uint splits, uint validStart,
         threadgroup half (&shK)[4][D], threadgroup half (&shV)[4][D],
         uint3 tg, uint tid) {
     constexpr uint CHUNKS = D / 32u;
@@ -71,9 +71,9 @@ static inline void qwg_dflash_attn_split_scalar_impl(
     const float scale2 = rsqrt(float(D)) * 1.4426950408889634f;
 
     const uint absQ = newOffset + m;
-    const uint myStartK = (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u;
+    const uint myStartK = max(validStart, (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u);
     const uint mMin = min(M > 0u ? (M - 1u) : 0u, qIdxBase / gqaRatio);
-    const uint tgStartK = ((newOffset + mMin) > maxCacheSize) ? (newOffset + mMin - maxCacheSize) : 0u;
+    const uint tgStartK = max(validStart, ((newOffset + mMin) > maxCacheSize) ? (newOffset + mMin - maxCacheSize) : 0u);
     const uint ctxTotal = (newOffset > tgStartK) ? (newOffset - tgStartK) : 0u;
     const uint chunk = (ctxTotal > 0u) ? ((((ctxTotal + splits - 1u) / splits) + 31u) & ~31u) : 0u;
     const uint sBegin = tgStartK + min(ctxTotal, splitIdx * chunk);
@@ -238,11 +238,12 @@ kernel void qwg_dflash_attn_split(
         constant uint& M           [[buffer(6)]], constant uint& maxCache   [[buffer(7)]],
         constant uint& isCausal    [[buffer(8)]], constant uint& qHeads     [[buffer(9)]],
         constant uint& kvHeads     [[buffer(10)]], constant uint& splits    [[buffer(11)]],
+        constant uint& validStart  [[buffer(12)]],
         uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half shK[4][128];
     threadgroup half shV[4][128];
     qwg_dflash_attn_split_scalar_impl<128u>(qkvProp, kCache, vCache, partO, partML,
-                                            newOffset, M, maxCache, isCausal, qHeads, kvHeads, splits,
+                                            newOffset, M, maxCache, isCausal, qHeads, kvHeads, splits, validStart,
                                             shK, shV, tg, tid);
 }
 
@@ -253,11 +254,12 @@ kernel void qwg_dflash_attn_split_d256(
         constant uint& M           [[buffer(6)]], constant uint& maxCache   [[buffer(7)]],
         constant uint& isCausal    [[buffer(8)]], constant uint& qHeads     [[buffer(9)]],
         constant uint& kvHeads     [[buffer(10)]], constant uint& splits    [[buffer(11)]],
+        constant uint& validStart  [[buffer(12)]],
         uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half shK[4][256];
     threadgroup half shV[4][256];
     qwg_dflash_attn_split_scalar_impl<256u>(qkvProp, kCache, vCache, partO, partML,
-                                            newOffset, M, maxCache, isCausal, qHeads, kvHeads, splits,
+                                            newOffset, M, maxCache, isCausal, qHeads, kvHeads, splits, validStart,
                                             shK, shV, tg, tid);
 }
 
@@ -276,6 +278,7 @@ kernel void qwg_dflash_attn_nax_split_d128(
         constant uint& M           [[buffer(6)]], constant uint& maxCache   [[buffer(7)]],
         constant uint& isCausal    [[buffer(8)]], constant uint& qHeads     [[buffer(9)]],
         constant uint& kvHeads     [[buffer(10)]], constant uint& splits    [[buffer(11)]],
+        constant uint& validStart  [[buffer(12)]],
         uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr uint D = 128u;
     const uint kvh = tg.x, splitIdx = tg.z;
@@ -301,12 +304,12 @@ kernel void qwg_dflash_attn_nax_split_d128(
         r_ok[i] = ok;
         m_row[i] = mr;
         qh_row[i] = qhr;
-        myStartK[i] = ((newOffset + mr) > maxCache) ? (newOffset + mr - maxCache) : 0u;
+        myStartK[i] = max(validStart, ((newOffset + mr) > maxCache) ? (newOffset + mr - maxCache) : 0u);
         myPLimit[i] = (isCausal != 0u) ? (mr + 1u) : M;
     }
 
     const uint mMin = min(M > 0u ? (M - 1u) : 0u, qIdxBase / gqaRatio);
-    const uint tgStartK = ((newOffset + mMin) > maxCache) ? (newOffset + mMin - maxCache) : 0u;
+    const uint tgStartK = max(validStart, ((newOffset + mMin) > maxCache) ? (newOffset + mMin - maxCache) : 0u);
     const uint ctxTotal = (newOffset > tgStartK) ? (newOffset - tgStartK) : 0u;
     const uint chunk = (ctxTotal > 0u) ? ((((ctxTotal + splits - 1u) / splits) + 31u) & ~31u) : 0u;
     const uint sBegin = tgStartK + min(ctxTotal, splitIdx * chunk);

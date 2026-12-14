@@ -179,4 +179,9 @@ final class QWMTPWave2PolicyAndDrafterTests: XCTestCase {
         XCTAssertLessThan(maxErr1, 3e-3, "nSplits=1 SG max abs err=\(maxErr1)")
         XCTAssertLessThan(maxErr4, 3e-3, "nSplits=4 SG+combine max abs err=\(maxErr4)")
     }
+
+    func testDFlashAQMatmulMinSimdRowsPolicy() {
+        XCTAssertEqual(QWDFlashDrafter.aqMatmulMinSimdRows(isMetal4TensorCapable: true), 4)
+        XCTAssertEqual(QWDFlashDrafter.aqMatmulMinSimdRows(isMetal4TensorCapable: false), 9)
+    }
 }

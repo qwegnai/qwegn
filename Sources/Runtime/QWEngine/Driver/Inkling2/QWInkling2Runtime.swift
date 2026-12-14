@@ -144,7 +144,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
             baseModelBytes = try QWAdmissionPlan.modelResidentBytes(descriptor: desc)
         }
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
-        let lsaHint = Self.resolveLSAAdmissionHint(packPath: expanded, descriptor: desc, lsaConfig: lsaConfig)
+        let lsaHint = Self.resolveLSAAdmissionHint(
+            packPath: expanded, descriptor: desc, lsaConfig: lsaConfig, requestedTokens: maxTokens)
         let sizing = try Self.computeAdmissionSizing(
             descriptor: desc,
             ink2: ink2,
@@ -209,14 +210,13 @@ final class QWInkling2Runtime: @unchecked Sendable {
             isEnabled: dflashSel != nil && resolvedActiveDrafts > 0
         )
         let globalVisitIndices = desc.executionPlan.indices.filter { !ink2.isSlidingLayer(desc.executionPlan[$0]) }
-        let effectiveLSAConfig = lsaConfig.resolvingAdaptiveBudget(forMaxContext: finalCap)
         _ = try hal.prewarm(specs: QWRuntimeDoorPlanner.planInkling2(
             geometry: self.geometry,
             halCaps: hal.caps,
             kvMode: kvMode,
             isQuantizedQWP: isQWP,
             pack: qwpPack,
-            hasLSA: effectiveLSAConfig.isEnabled && !globalVisitIndices.isEmpty,
+            hasLSA: lsaConfig.isEnabled && !globalVisitIndices.isEmpty,
             hasDSpark: dflashSel == nil && resolvedActiveDrafts > 0 && dsparkCfg != nil && resolvedMtpURL != nil,
             hasDFlash: dflashSel != nil && resolvedActiveDrafts > 0,
             dflashSpecs: preparedDFlash.specs
@@ -245,7 +245,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         )
         self.configuredPrefillChunkSize = session.maxChunk
         let lsaOperator = try QWLSAOperator.makeIfEnabled(
-            hal: hal, geometry: self.geometry, lsaConfig: effectiveLSAConfig, packPath: expanded,
+            hal: hal, geometry: self.geometry, lsaConfig: lsaConfig, packPath: expanded,
             pack: qwpPack, safetensors: st, attnLayers: globalVisitIndices,
             maxContext: finalCap, maxPrefillChunk: session.maxChunk
         )

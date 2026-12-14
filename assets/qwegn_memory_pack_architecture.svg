@@ -1,13 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1336" width="960" height="1336">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1364" width="960" height="1364">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#070a12"/><stop offset="0.5" stop-color="#0d1323"/><stop offset="1" stop-color="#090d18"/>
     </linearGradient>
     <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#131c31" stop-opacity="0.96"/><stop offset="1" stop-color="#0b101d" stop-opacity="0.98"/>
+      <stop offset="0" stop-color="#131c31" stop-opacity="0.96"/><stop offset="1" stop-color="#0b1120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="aEm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#10b981" stop-opacity="0.24"/><stop offset="1" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aCy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.24"/><stop offset="1" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aPu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a855f7" stop-opacity="0.24"/><stop offset="1" stop-color="#a855f7" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aAmb" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f59e0b" stop-opacity="0.22"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aRo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f43f5e" stop-opacity="0.22"/><stop offset="1" stop-color="#f43f5e" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="emGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#34d399"/>
     </linearGradient>
     <linearGradient id="cyGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#0284c7"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="coGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e11d48"/><stop offset="1" stop-color="#f87171"/>
+    </linearGradient>
+    <linearGradient id="ambGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d97706"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="puGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="coV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f87171"/><stop offset="1" stop-color="#be123c"/>
+    </linearGradient>
+    <linearGradient id="emV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cyV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="ambV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#d97706"/>
     </linearGradient>
     <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#38bdf8"/>
@@ -15,144 +54,133 @@
   </defs>
   <style>
     svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
-    .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; font-weight: 800; }
-    .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; font-weight: 500; }
     .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
     .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
   </style>
 
-  <rect width="960" height="1336" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
-  <rect x="0" y="0" width="960" height="5" fill="url(#cyGrad)" opacity="0.9"/>
-
-  <g transform="translate(28, 24)">
-    <rect x="0.0" y="0.0" width="477" height="28" rx="14.0" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
-<text x="238.5" y="18.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">TWO-TIER REPOSITORY MEMORY · LSA (arXiv:2610.42147)</text>
-    <text x="0" y="64" class="sans" font-size="25" font-weight="800" fill="#f8fafc">Two-Tier Hierarchical Codebase Memory &amp; Off-Context Vault</text>
-    <text x="0" y="90" class="mono" font-size="13.5" fill="#cbd5e1">32.7K Resident Cortex · &lt;0.5 ms Causal Vault Paging · 96.9% Free 1M Context · Prefix-Invariant State</text>
+  <rect width="960" height="1364" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="960" height="5" fill="url(#cyGrad)" opacity="0.94"/>
+  <g transform="translate(28, 20)">
+    <rect x="0" y="0" width="516" height="26" rx="13" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="258" y="17.5" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#7dd3fc" letter-spacing="0.25">TWO-TIER REPOSITORY MEMORY · VAULT v2 &amp; DFLASH-2 DECOUPLING</text>
+    <text x="0" y="58" class="sans" font-size="24" font-weight="800" fill="#f8fafc">Two-Tier Codebase Memory, Surgical Vault v2 &amp; DFlash-2</text>
+    <text x="0" y="84" class="mono" font-size="12" fill="#cbd5e1">32.8K Pinned Cortex · Surgical Span + 1-Hop AST Recall (-70% tok) · validStart DFlash-2 · Live Delta</text>
   </g>
-  <g transform="translate(748, 16)">
-    <rect width="184" height="54" rx="12" fill="#0b1222" stroke="#334155" stroke-width="1.2"/>
-    <rect x="11" y="10" width="34" height="34" rx="9" fill="url(#mark)"/>
-    <text x="28" y="34" text-anchor="middle" class="sans" font-size="20" font-weight="900" fill="#04110c">Q</text>
-    <text x="55" y="29" class="sans" font-size="21" font-weight="800" fill="#f8fafc">Qwegn</text>
-    <text x="55" y="46" class="mono" font-size="11.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  <g transform="translate(744, 18)">
+    <rect width="188" height="54" rx="12" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="10" width="34" height="34" rx="8.5" fill="url(#mark)"/>
+    <text x="27" y="34" text-anchor="middle" class="sans" font-size="20" font-weight="900" fill="#04110c">Q</text>
+    <text x="53" y="28" class="sans" font-size="20" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="53" y="45" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
   </g>
-
-  <!-- PANEL 1: 3-STAGE PIPELINE -->
-  <g transform="translate(28, 134)">
-    <rect width="904" height="598" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="22" y="32" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">END-TO-END REPOSITORY MEMORY DATAFLOW — WORKSPACE TO SPARSE DECODE</text>
+  <g transform="translate(28, 124)">
+    <rect width="904" height="618" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="31" class="sans" font-size="15" font-weight="800" fill="#f8fafc">END-TO-END MEMORY PACK DATAFLOW — INDEX TO SPECULATIVE SPARSE DECODE</text>
 
     <!-- Stage 1 -->
-    <g transform="translate(20, 48)">
-      <rect width="864" height="142" rx="12" fill="#0d1424" stroke="#0ea5e9" stroke-opacity="0.65" stroke-width="1.2"/>
-      <rect x="18.0" y="14.0" width="269" height="26" rx="13.0" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
-<text x="152.5" y="31.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.2">1. OFFLINE TWO-TIER INDEXING</text>
-      <text x="844" y="32" text-anchor="end" class="sans" font-size="15" font-weight="800" fill="#f8fafc">Depth + Stability Order + Universal Map</text>
+    <g transform="translate(18, 46)">
+      <rect width="868" height="146" rx="12" fill="#0d1424" stroke="#0ea5e9" stroke-opacity="0.65" stroke-width="1.2"/>
+      <rect x="16" y="13" width="276" height="25" rx="12.5" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
+      <text x="154" y="30" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#7dd3fc">1. OFFLINE TWO-TIER INDEXING</text>
+      <text x="850" y="30" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">1,055 Files · Cortex + Vault v2 Graph</text>
 
-      <rect x="18" y="50" width="268" height="44" rx="8" fill="#132038" stroke="#1e3a5f"/>
-      <text x="152" y="69" text-anchor="middle" class="mono" font-size="13" fill="#7dd3fc">Bounded Concept Map</text>
-      <text x="152" y="86" text-anchor="middle" class="sans" font-size="13" fill="#cbd5e1">100% workspace topology</text>
+      <rect x="16" y="48" width="270" height="46" rx="8" fill="#132038" stroke="#1e3a5f"/>
+      <text x="151" y="67" text-anchor="middle" class="mono" font-size="12.5" fill="#7dd3fc">Bounded Concept Map</text>
+      <text x="151" y="85" text-anchor="middle" class="sans" font-size="12" fill="#cbd5e1">100% files + decl anchors</text>
 
-      <rect x="298" y="50" width="268" height="44" rx="8" fill="#132038" stroke="#1e3a5f"/>
-      <text x="432" y="69" text-anchor="middle" class="mono" font-size="13" fill="#38bdf8">Tier 1 Resident Cortex</text>
-      <text x="432" y="86" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">32.7K tok (265–464 MiB)</text>
+      <rect x="299" y="48" width="270" height="46" rx="8" fill="#132038" stroke="#1e3a5f"/>
+      <text x="434" y="67" text-anchor="middle" class="mono" font-size="12.5" fill="#38bdf8">Tier 1 Resident Cortex</text>
+      <text x="434" y="85" class="mono" text-anchor="middle" font-size="12" fill="#cbd5e1">32.8K tok (266–433 MiB q4)</text>
 
-      <rect x="578" y="50" width="268" height="44" rx="8" fill="#132038" stroke="#1e3a5f"/>
-      <text x="712" y="69" text-anchor="middle" class="mono" font-size="13" fill="#c084fc">Tier 2 Off-Context Vault</text>
-      <text x="712" y="86" text-anchor="middle" class="sans" font-size="13" fill="#cbd5e1">Full sources + symbols</text>
+      <rect x="582" y="48" width="270" height="46" rx="8" fill="#132038" stroke="#1e3a5f"/>
+      <text x="717" y="67" text-anchor="middle" class="mono" font-size="12.5" fill="#c084fc">Tier 2 Vault v2 Index</text>
+      <text x="717" y="85" text-anchor="middle" class="sans" font-size="12" fill="#cbd5e1">span_index.qidx + AST graph</text>
 
-      <text x="18" y="122" class="mono" font-size="13.5" fill="#34d399">• Fast offline build: 8.6 s (35B) · 16.6 s (FN)   |   96.9% (&gt;1.01M tok) of 1M context left free</text>
+      <text x="16" y="124" class="mono" font-size="12" fill="#34d399">Build once: 14.7 s (Qwen4) · 15.4 s (Qwen3.6) · 23.3 s (Inkling-2) | 96.9% (&gt;1.01M tok) of 1M context free</text>
     </g>
 
-    <!-- Connector 1 -> 2 -->
-    <line x1="452" y1="190" x2="452" y2="210" stroke="#38bdf8" stroke-width="2.5"/>
-    <polygon points="445,206 452,216 459,206" fill="#38bdf8"/>
+    <line x1="452" y1="192" x2="452" y2="212" stroke="#38bdf8" stroke-width="2.5"/>
+    <polygon points="445,208 452,218 459,208" fill="#38bdf8"/>
 
     <!-- Stage 2 -->
-    <g transform="translate(20, 218)">
-      <rect width="864" height="200" rx="12" fill="#0d1424" stroke="#10b981" stroke-opacity="0.65" stroke-width="1.2"/>
-      <rect x="18.0" y="14.0" width="321" height="26" rx="13.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="178.5" y="31.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">2. PREFIX-INVARIANT CAUSAL CONTEXT</text>
-      <text x="844" y="32" text-anchor="end" class="sans" font-size="15" font-weight="800" fill="#f8fafc">Pinned Cortex + Causal Turn &amp; Tool Paging</text>
+    <g transform="translate(18, 220)">
+      <rect width="868" height="212" rx="12" fill="#0d1424" stroke="#10b981" stroke-opacity="0.65" stroke-width="1.2"/>
+      <rect x="16" y="13" width="332" height="25" rx="12.5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+      <text x="182" y="30" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#6ee7b7">2. CAUSAL MEMORY TURN COMPOSER</text>
+      <text x="850" y="30" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">Frozen History + Surgical Spans + Tail Delta</text>
 
-      <rect x="18" y="50" width="828" height="42" rx="8" fill="#063628" stroke="#10b981"/>
-      <text x="30" y="68" class="mono" font-size="13.5" font-weight="700" fill="#6ee7b7">[0 ..&lt; N_cortex] Pinned Resident Cortex (32.7K tok) · Immune to LRU eviction</text>
-      <text x="30" y="85" class="mono" font-size="13" fill="#a7f3d0">Concept Map + Stable Files · 0.12–0.24 s TTFT (54.4×–74.3× faster than cold prefill)</text>
+      <rect x="16" y="48" width="836" height="44" rx="8" fill="#063628" stroke="#10b981"/>
+      <text x="28" y="66" class="mono" font-size="12.5" font-weight="700" fill="#6ee7b7">[0 ..&lt; N_cortex] Pinned .qwcache (32.8K tok) · QLSADLT1 Pinned · prefixPolicyKey Matched</text>
+      <text x="28" y="84" class="mono" font-size="11.8" fill="#a7f3d0">Cross-MTP trunkHidden &amp; HyperStream restore · 8.3×–10.0× faster Warm TTFT (0.58–1.18 s HTTP / 0.53–1.17 s CLI)</text>
 
-      <rect x="18" y="98" width="828" height="42" rx="8" fill="#1e1538" stroke="#a855f7"/>
-      <text x="30" y="116" class="mono" font-size="13.5" font-weight="700" fill="#e9d5ff">[N_cortex ..&lt; N_hist] Frozen Multi-Turn &amp; Tool Recall · &lt;0.5 ms causal paging</text>
-      <text x="30" y="133" class="mono" font-size="13" fill="#d8b4fe">Historical snapshots frozen · 99.96% cache hit up to 179.2K tok (0.45 s TTFT · 395.9K tok/s)</text>
+      <rect x="16" y="100" width="836" height="44" rx="8" fill="#1e1538" stroke="#a855f7"/>
+      <text x="28" y="118" class="mono" font-size="12.5" font-weight="700" fill="#e9d5ff">[N_cortex ..&lt; N_hist] Frozen Vault v2 Surgical Spans + 1-Hop AST (&lt;=96 lines · &lt;=2,560 tok)</text>
+      <text x="28" y="136" class="mono" font-size="11.8" fill="#d8b4fe">Cuts turn recall tokens -68.8% to -70.4% vs v1 whole-file (2.79×–2.97× faster TTFT · 100% symbol recall)</text>
 
-      <rect x="18" y="146" width="828" height="42" rx="8" fill="#2e210b" stroke="#f59e0b"/>
-      <text x="30" y="164" class="mono" font-size="13.5" font-weight="700" fill="#fde68a">[N_hist ..&lt; N_tail] Active Turn Tail + Live Disk Delta</text>
-      <text x="30" y="181" class="mono" font-size="13" fill="#fcd34d">99.87% prior prefix hit immediately after disk edits (0.16 s TTFT · 0 s base rebuild)</text>
+      <rect x="16" y="152" width="836" height="44" rx="8" fill="#2e210b" stroke="#f59e0b"/>
+      <text x="28" y="170" class="mono" font-size="12.5" font-weight="700" fill="#fde68a">[N_hist ..&lt; N_tail] Active Turn Tail + Live &lt;memory_delta&gt; (Zero Base Rebuild)</text>
+      <text x="28" y="188" class="mono" font-size="11.8" fill="#fcd34d">100% external disk edit recall across all 3 packs · preserves 100% prior Cortex &amp; Turn-1 prefix hit</text>
     </g>
 
-    <!-- Connector 2 -> 3 -->
-    <line x1="452" y1="418" x2="452" y2="438" stroke="#10b981" stroke-width="2.5"/>
-    <polygon points="445,434 452,444 459,434" fill="#10b981"/>
+    <line x1="452" y1="432" x2="452" y2="452" stroke="#10b981" stroke-width="2.5"/>
+    <polygon points="445,448 452,458 459,448" fill="#10b981"/>
 
     <!-- Stage 3 -->
-    <g transform="translate(20, 446)">
-      <rect width="864" height="134" rx="12" fill="#0d1424" stroke="#c084fc" stroke-opacity="0.65" stroke-width="1.2"/>
-      <rect x="18.0" y="14.0" width="278" height="26" rx="13.0" fill="#2e1065" stroke="#a855f7" stroke-width="1.2"/>
-<text x="157.0" y="31.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">3. PER-TOKEN RADIX LSA SELECT</text>
-      <text x="844" y="32" text-anchor="end" class="sans" font-size="15" font-weight="800" fill="#f8fafc">Undiluted Hybrid Recurrence &amp; LSA</text>
+    <g transform="translate(18, 460)">
+      <rect width="868" height="138" rx="12" fill="#0d1424" stroke="#c084fc" stroke-opacity="0.65" stroke-width="1.2"/>
+      <rect x="16" y="13" width="356" height="25" rx="12.5" fill="#2e1065" stroke="#a855f7" stroke-width="1.2"/>
+      <text x="194" y="30" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#e9d5ff">3. ULSA + DFLASH-2 validStart DECOUPLING</text>
+      <text x="850" y="30" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">Drafter-less .qwcache × Lossless DFlash-2</text>
 
-      <text x="20" y="64" class="mono" font-size="13.5" fill="#e2e8f0">1. RoPE-free q_t^idx ∈ ℝ^64 projection · 2. Score 64 Ward centroids / 512-tok</text>
-      <text x="20" y="88" class="mono" font-size="13.5" fill="#34d399">3. 2-pass Radix expand · 4. Attend: Sink(4) + Top-k(2048) + Window(512) + Δ</text>
+      <text x="18" y="63" class="mono" font-size="12.2" fill="#e2e8f0">• Drafter-less .qwcache mounts directly onto DFlash-2 with QWDFlashSessionSlot.validStart = N_cortex</text>
+      <text x="18" y="86" class="mono" font-size="12.2" fill="#34d399">• All 4 DFlash Metal attention kernels attend strictly over [validStart ..&lt; cacheOffset] (100% Cortex hit)</text>
 
-      <rect x="18" y="98" width="828" height="28" rx="7" fill="#161f33" stroke="#334155"/>
-      <text x="432" y="117" text-anchor="middle" class="mono" font-size="13.5" font-weight="800" fill="#38bdf8">LSA Select: 0.039 ms · Decode: 149–164 tok/s · 93.5–99.2% MTP accept · 0 steady GPU allocs</text>
+      <rect x="16" y="99" width="836" height="28" rx="7" fill="#161f33" stroke="#334155"/>
+      <text x="434" y="117" text-anchor="middle" class="mono" font-size="12.2" font-weight="800" fill="#38bdf8">Qwen4 DFlash-2: 172.9 tok/s (60.1% acc) · Qwen3.6 MTP: 172.1 tok/s (88%) · Inkling-2 DF2: 60.3 tok/s (49.4%)</text>
     </g>
   </g>
 
   <!-- PANEL 2: PARADIGM COMPARISON -->
-  <g transform="translate(28, 750)">
-    <rect width="904" height="486" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="22" y="32" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">PARADIGM COMPARISON — VECTOR RAG vs. STANFORD MEMORILLA vs. QWEGN LSA MEMORY</text>
+  <g transform="translate(28, 760)">
+    <rect width="904" height="494" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="31" class="sans" font-size="15" font-weight="800" fill="#f8fafc">PARADIGM COMPARISON — RAG &amp; GREP vs. MEMORILLA vs. QWEGN MEMORY PACK v2</text>
 
-    <!-- Card 1: RAG -->
-    <g transform="translate(20, 48)">
-      <rect width="864" height="130" rx="12" fill="#0d1424" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.2"/>
-      <rect x="18.0" y="12.0" width="295" height="26" rx="13.0" fill="#361620" stroke="#e11d48" stroke-width="1.2"/>
-<text x="165.5" y="29.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#fda4af" letter-spacing="0.2">CHUNKED VECTOR RAG &amp; GREP LOOPS</text>
-      <text x="844" y="30" text-anchor="end" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Fragmented Chunks &amp; Tool Latency</text>
-      <text x="20" y="60" class="mono" font-size="13.5" fill="#fca5a5">✗ Severed Global Call Graphs: <tspan class="sans" fill="#cbd5e1">Top-K chunks miss cross-module conformances</tspan></text>
-      <text x="20" y="86" class="mono" font-size="13.5" fill="#fca5a5">✗ Cold-Start Exploration Tax (8–25 s): <tspan class="sans" fill="#cbd5e1">5–15 search/read turns before writing code</tspan></text>
-      <text x="20" y="112" class="mono" font-size="13.5" fill="#fca5a5">✗ Blind Autonomous Tool Loops: <tspan class="sans" fill="#cbd5e1">Repeated shell searches during multi-step edits</tspan></text>
+    <g transform="translate(18, 46)">
+      <rect width="868" height="132" rx="12" fill="#0d1424" stroke="#f87171" stroke-opacity="0.55" stroke-width="1.2"/>
+      <rect x="16" y="12" width="286" height="25" rx="12.5" fill="#361620" stroke="#e11d48" stroke-width="1.2"/>
+      <text x="159" y="29" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#fda4af">CHUNKED VECTOR RAG &amp; GREP LOOPS</text>
+      <text x="850" y="29" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">Fragmented Chunks &amp; Multi-Turn Search Tax</text>
+      <text x="18" y="60" class="mono" font-size="12.5" fill="#fca5a5">✗ Severed Call Graphs: <tspan class="sans" fill="#cbd5e1">Arbitrary chunk splits drop declaration signatures and 1-hop callers</tspan></text>
+      <text x="18" y="85" class="mono" font-size="12.5" fill="#fca5a5">✗ Cold Exploration Tax (8–25 s): <tspan class="sans" fill="#cbd5e1">5–15 grep/read turns before emitting the first edit</tspan></text>
+      <text x="18" y="110" class="mono" font-size="12.5" fill="#fca5a5">✗ Whole-File Token Bloat: <tspan class="sans" fill="#cbd5e1">8.5K–9.6K token file dumps saturate prefix budget and inflate TTFT</tspan></text>
     </g>
 
-    <!-- Card 2: Memorilla -->
-    <g transform="translate(20, 190)">
-      <rect width="864" height="130" rx="12" fill="#0d1424" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2"/>
-      <rect x="18.0" y="12.0" width="347" height="26" rx="13.0" fill="#33230c" stroke="#f59e0b" stroke-width="1.2"/>
-<text x="191.5" y="29.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#fde68a" letter-spacing="0.2">STANFORD MEMORILLA (arXiv:2610.21375)</text>
-      <text x="844" y="30" text-anchor="end" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Learned K=16 Soft-Token Bottleneck</text>
-      <text x="20" y="60" class="mono" font-size="13.5" fill="#fcd34d">✗ Decoder-Manifold Lock-In: <tspan class="sans" fill="#cbd5e1">~19h on 4× H100 SFT+RL required per frozen LLM</tspan></text>
-      <text x="20" y="86" class="mono" font-size="13.5" fill="#fcd34d">✗ 100:1 Lossy Bottleneck (16 vecs = 128 KB): <tspan class="sans" fill="#cbd5e1">Destroys verbatim syntax, types &amp; line numbers</tspan></text>
-      <text x="20" y="112" class="mono" font-size="13.5" fill="#fcd34d">✗ Static Query Conditioning (q₀ only): <tspan class="sans" fill="#cbd5e1">Injected once at Layer 0 before generation</tspan></text>
+    <g transform="translate(18, 190)">
+      <rect width="868" height="132" rx="12" fill="#0d1424" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2"/>
+      <rect x="16" y="12" width="332" height="25" rx="12.5" fill="#33230c" stroke="#f59e0b" stroke-width="1.2"/>
+      <text x="182" y="29" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#fde68a">STANFORD MEMORILLA (arXiv:2610.21375)</text>
+      <text x="850" y="29" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">Learned K=16 Soft-Token Bottleneck</text>
+      <text x="18" y="60" class="mono" font-size="12.5" fill="#fcd34d">✗ Per-Model SFT+RL Lock-In: <tspan class="sans" fill="#cbd5e1">~19h on 4× H100 required per frozen base LLM checkpoint</tspan></text>
+      <text x="18" y="85" class="mono" font-size="12.5" fill="#fcd34d">✗ 100:1 Lossy Compression: <tspan class="sans" fill="#cbd5e1">Destroys verbatim identifiers, struct layouts, and line numbers</tspan></text>
+      <text x="18" y="110" class="mono" font-size="12.5" fill="#fcd34d">✗ Static Layer-0 Conditioning: <tspan class="sans" fill="#cbd5e1">No live working-tree diff or per-turn speculative KV reuse</tspan></text>
     </g>
 
-    <!-- Card 3: Qwegn -->
-    <g transform="translate(20, 332)">
-      <rect width="864" height="134" rx="12" fill="#071f18" stroke="#10b981" stroke-width="1.6"/>
-      <rect x="18.0" y="12.0" width="407" height="26" rx="13.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="221.5" y="29.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">QWEGN TWO-TIER LSA MEMORY (arXiv:2610.42147)</text>
-      <text x="844" y="30" text-anchor="end" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">32.7K Cortex + &lt;0.5 ms Off-Context Vault</text>
-      <text x="20" y="62" class="mono" font-size="13.5" fill="#34d399">✓ Zero Training &amp; 96.9% Free 1M Context: <tspan class="sans" fill="#e2e8f0">100% workspace map · 265–464 MiB pack · 0 spill</tspan></text>
-      <text x="20" y="88" class="mono" font-size="13.5" fill="#34d399">✓ 100% Verbatim Recall &amp; 54–74× Faster TTFT: <tspan class="sans" fill="#e2e8f0">0.12–0.24 s TTFT · User + Tool-step Vault paging</tspan></text>
-      <text x="20" y="114" class="mono" font-size="13.5" fill="#34d399">✓ Prefix-Invariant up to 179.2K Tokens: <tspan class="sans" fill="#e2e8f0">99.96% cache hit (0.45 s TTFT · 395.9K tok/s)</tspan></text>
+    <g transform="translate(18, 334)">
+      <rect width="868" height="140" rx="12" fill="#071f18" stroke="#10b981" stroke-width="1.6"/>
+      <rect x="16" y="12" width="408" height="25" rx="12.5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+      <text x="220" y="29" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#6ee7b7">QWEGN TWO-TIER LSA + VAULT v2 + DFLASH-2</text>
+      <text x="850" y="29" text-anchor="end" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">32.8K Cortex + Surgical AST Spans + Spec Mount</text>
+      <text x="18" y="62" class="mono" font-size="12.5" fill="#34d399">✓ Training-Free &amp; 96.9% Free 1M Context: <tspan class="sans" fill="#e2e8f0">14.7–23.3 s local build · 266–433 MiB q4 .qwcache</tspan></text>
+      <text x="18" y="88" class="mono" font-size="12.5" fill="#34d399">✓ Surgical Vault v2 (-69% to -70% tok): <tspan class="sans" fill="#e2e8f0">2.79×–2.97× faster recall TTFT · 100% exact symbol hits</tspan></text>
+      <text x="18" y="114" class="mono" font-size="12.5" fill="#34d399">✓ Native DFlash-2 &amp; Live Disk Edits: <tspan class="sans" fill="#e2e8f0">100% Cortex hit @172.9 tok/s · 100% live delta recall · 0 allocs</tspan></text>
     </g>
   </g>
-
-  <g transform="translate(28, 1252)">
+  <g transform="translate(28, 1272)">
     <rect width="904" height="62" rx="11" fill="#0a101f" stroke="#334155" stroke-width="1.2"/>
-    <rect x="14" y="13" width="96" height="36" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
-    <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
-    <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
-    <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26+ · Qwegn v0.27.0 · .qwcache + 1M LSA · Temp 0 · 0 Steady Allocs</text>
+    <rect x="14" y="13" width="92" height="36" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="60" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
+    <text x="60" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
+    <text x="118" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
+    <text x="118" y="46" class="mono" font-size="11" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.53.0 · .qwcache + Vault v2 + DFlash-2 · Temp 0 · 0 Allocs</text>
   </g>
 </svg>

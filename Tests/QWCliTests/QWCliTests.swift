@@ -224,24 +224,29 @@ func resolveKVModeValidation() throws {
     }
 }
 
-@Test("QWCli.validateContextBudget: accepts up to 1M tokens, rejects <=0 or >1M")
+@Test("QWCli.validateContextBudget: accepts up to 16M tokens, rejects <=0 or >cap")
 func validateContextBudgetBounds() throws {
-    // Valid context budgets (powers of two and up to 1,048,576 tokens)
+    // Valid context budgets (powers of two through 1M and beyond-1M extrapolation up to 16M)
     try QWCli.validateContextBudget(tokens: 1)
     try QWCli.validateContextBudget(tokens: 4096)
     try QWCli.validateContextBudget(tokens: 32768)
     try QWCli.validateContextBudget(tokens: 262144)
-    try QWCli.validateContextBudget(tokens: 1048576)
+    try QWCli.validateContextBudget(tokens: 1_048_576)
+    try QWCli.validateContextBudget(tokens: 4_194_304)
+    try QWCli.validateContextBudget(tokens: 16_777_216)
 
-    // Invalid budgets: zero, negative, and over ceiling
-    #expect(throws: QWCli.CLIError.invalidContextBudget(0, max: 1048576)) {
+    // Invalid budgets: zero, negative, and over ceiling (default 16M and explicit 1M)
+    #expect(throws: QWCli.CLIError.invalidContextBudget(0, max: 16_777_216)) {
         try QWCli.validateContextBudget(tokens: 0)
     }
-    #expect(throws: QWCli.CLIError.invalidContextBudget(-100, max: 1048576)) {
+    #expect(throws: QWCli.CLIError.invalidContextBudget(-100, max: 16_777_216)) {
         try QWCli.validateContextBudget(tokens: -100)
     }
-    #expect(throws: QWCli.CLIError.invalidContextBudget(1048577, max: 1048576)) {
-        try QWCli.validateContextBudget(tokens: 1048577)
+    #expect(throws: QWCli.CLIError.invalidContextBudget(16_777_217, max: 16_777_216)) {
+        try QWCli.validateContextBudget(tokens: 16_777_217)
+    }
+    #expect(throws: QWCli.CLIError.invalidContextBudget(1_048_577, max: 1_048_576)) {
+        try QWCli.validateContextBudget(tokens: 1_048_577, maxTokens: 1_048_576)
     }
 }
 

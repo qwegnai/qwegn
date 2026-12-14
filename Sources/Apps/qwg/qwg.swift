@@ -180,7 +180,7 @@ struct Run: ParsableCommand {
         }
         var effectiveUserPrompt = userPrompt
         if let memPack = cliCfg.memoryPack {
-            let vaultRecall = QWMemoryVault.recallVaultContext(
+            let vaultRecall = QWMemoryVault.recallTurnContext(
                 query: userPrompt,
                 manifest: memPack.manifest
             )

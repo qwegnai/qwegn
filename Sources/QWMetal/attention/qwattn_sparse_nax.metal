@@ -114,36 +114,36 @@ kernel void qwg_attn_sparse_gated_nax_combine(device const float*  partO    [[bu
 #endif
 
 template <uint KV_MODE>
-static inline half2 qwg_fn_kv_meta_half(device const half* meta, uint seg, ushort dh) {
+static inline half2 qwg_fn_kv_meta_half(device const half* meta, uint64_t seg, ushort dh) {
     if constexpr (KV_MODE == 2u) {
         return half2(meta[seg], 0.0h);
     } else if constexpr (KV_MODE == 3u) {
-        return ((device const half2*)meta)[seg * 2u + uint(dh)];
+        return ((device const half2*)meta)[seg * 2ull + uint64_t(dh)];
     } else {
         return half2(1.0h, 0.0h);
     }
 }
 
 template <uint KV_MODE>
-static inline vec<half, 8> qwg_fn_kv_load_vec8(device const uchar* buf, uint seg, uint d0, half2 m) {
+static inline vec<half, 8> qwg_fn_kv_load_vec8(device const uchar* buf, uint64_t seg, uint d0, half2 m) {
     constexpr uint D = 256u;
     if constexpr (KV_MODE == 0u) {
-        device const float* row = ((device const float*)buf) + (uint64_t)seg * D + d0;
+        device const float* row = ((device const float*)buf) + seg * D + d0;
         const float4 lo = *(device const float4*)row;
         const float4 hi = *(device const float4*)(row + 4u);
         return vec<half, 8>(half(lo.x), half(lo.y), half(lo.z), half(lo.w),
                             half(hi.x), half(hi.y), half(hi.z), half(hi.w));
     } else if constexpr (KV_MODE == 1u) {
-        return *(device const vec<half, 8>*)(((device const half*)buf) + (uint64_t)seg * D + d0);
+        return *(device const vec<half, 8>*)(((device const half*)buf) + seg * D + d0);
     } else if constexpr (KV_MODE == 2u) {
-        device const char* row = ((device const char*)buf) + (uint64_t)seg * D + d0;
+        device const char* row = ((device const char*)buf) + seg * D + d0;
         const char4 c0 = *(device const char4*)row;
         const char4 c1 = *(device const char4*)(row + 4u);
         const half sc = m.x;
         return vec<half, 8>(half(c0.x) * sc, half(c0.y) * sc, half(c0.z) * sc, half(c0.w) * sc,
                             half(c1.x) * sc, half(c1.y) * sc, half(c1.z) * sc, half(c1.w) * sc);
     } else {
-        const uchar4 b4 = *(device const uchar4*)(buf + (uint64_t)seg * (D / 2u) + (d0 >> 1u));
+        const uchar4 b4 = *(device const uchar4*)(buf + seg * (D / 2u) + (d0 >> 1u));
         const half sc = m.x, mn = m.y;
         return vec<half, 8>(fma(half(b4.x & 0x0Fu), sc, mn),
                             fma(half(b4.x >> 4u),   sc, mn),
@@ -327,12 +327,12 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
     fetch(u0_start);
 
     for (int step = 0; step < nsteps; ++step) {
-        uint kseg[4];
+        uint64_t kseg[4];
         half2 km[4];
         #pragma unroll
         for (short r = 0; r < 4; ++r) {
             const uint krow = min(uint(nrow_b[r]) * 4u + uint(fm & 3), pq);
-            kseg[r] = krow * nkv + kvh;
+            kseg[r] = uint64_t(krow) * uint64_t(nkv) + uint64_t(kvh);
             km[r] = qwg_fn_kv_meta_half<KV_MODE>(kMeta, kseg[r], dh);
         }
         int nvis[2];

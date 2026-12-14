@@ -95,11 +95,22 @@ final class QWInkling2ConfigTests: XCTestCase {
             physicalMemoryBytes: uma128GiB
         )
         XCTAssertTrue(est1MLSA.fits, "1M q4 Inkling-2 with LSA must admit inside 128 GiB UMA")
-        XCTAssertEqual(est1MLSA.maxFittingContext, 1_048_576)
+        XCTAssertGreaterThanOrEqual(est1MLSA.maxFittingContext, 1_048_576)
         XCTAssertLessThan(est1MLSA.requiredBytes, est1MLSA.availableBytes)
         XCTAssertGreaterThan(est1MLSA.scratchAndStateBytes, est1MDefault.scratchAndStateBytes)
         // 8 global visits * (512 + 32) * 2 = 8704 B/tok (~8.5 GiB at 1M tokens)
         XCTAssertEqual(est1MLSA.kvBytes, 1_048_576 * 8 * 2 * (512 + 32))
+
+        // Beyond-1M Sink-Rel admission (2M and 4M q4 inside 128 GiB UMA).
+        let est4MLSA = QWInkling2Runtime.estimateContextMemory(
+            descriptor: desc, packPath: nil, contextTokens: 4_194_304, kvMode: .q4,
+            mtpDrafts: 0, prefillChunkSize: 8192,
+            lsaConfig: QWLSAConfig(mode: .auto, budget: 2048, clusterBlock: 512),
+            physicalMemoryBytes: uma128GiB
+        )
+        XCTAssertTrue(est4MLSA.fits, "4M q4 Inkling-2 with LSA must admit inside 128 GiB UMA")
+        XCTAssertEqual(est4MLSA.contextTokens, 4_194_304)
+        XCTAssertGreaterThanOrEqual(est4MLSA.maxFittingContext, 4_194_304)
 
         // DriverResidency / QWModuleRegistry must route .inkling2Loop through Inkling-2 sizing.
         let routed = QWEngineDriver.estimateDriverContextMemory(
@@ -123,5 +134,22 @@ final class QWInkling2ConfigTests: XCTestCase {
             totalPlannedBytes: sizing16K.totalPlannedBytes, availableBytes: avail
         )
         XCTAssertTrue(logMsg.contains("max_tokens=16384"), "Expected max_tokens=16384 in \(logMsg)")
+    }
+
+    func testResolveLSAAdmissionHintHonorsSVDAndOff() {
+        let (desc, _, _) = makeInkling2Descriptor()
+        let offHint = QWInkling2Runtime.resolveLSAAdmissionHint(
+            packPath: nil, descriptor: desc, lsaConfig: QWLSAConfig(mode: .off), requestedTokens: 131_072)
+        XCTAssertFalse(offHint.isMultiHeadDirect)
+        XCTAssertEqual(offHint.indexDim, QWLSAConfig.defaultIndexDim)
+
+        let svdHint = QWInkling2Runtime.resolveLSAAdmissionHint(
+            packPath: nil, descriptor: desc, lsaConfig: QWLSAConfig(mode: .svd), requestedTokens: 131_072)
+        XCTAssertFalse(svdHint.isMultiHeadDirect)
+        XCTAssertEqual(svdHint.indexDim, QWLSAConfig.defaultIndexDim)
+
+        let autoHint = QWInkling2Runtime.resolveLSAAdmissionHint(
+            packPath: nil, descriptor: desc, lsaConfig: QWLSAConfig(mode: .auto), requestedTokens: 131_072)
+        XCTAssertTrue(autoHint.isMultiHeadDirect)
     }
 }

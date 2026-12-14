@@ -296,9 +296,9 @@ final class QWWave2KernelParityTests: XCTestCase {
                                             n: n, k: k, bits: bits, group: group, rows: m, isSHVQ: false)
             }
             XCTAssertEqual(arena.read(ym16, as: UInt16.self, count: m * n), Array(ref16.prefix(m * n)),
-                           "apple9 AQ\(bits)_G\(group) dx_h16_t4 m=\(m)")
+                           "AQ\(bits)_G\(group) dx_h16_t4 m=\(m)")
         }
-        for m in [2, 3, 4] {
+        for m in [2, 3, 4, 5, 8] {
             for skipY in [false, true] {
                 let xm = xBuf.slice(byteOffset: 0, count: m * k, dtype: .f16)
                 let ym32 = try act.allocate(QWTensorShape([skipY ? n : m * n], .f32))
@@ -315,12 +315,13 @@ final class QWWave2KernelParityTests: XCTestCase {
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 }
                 XCTAssertEqual(arena.read(hiM, as: UInt32.self, count: m * slots), Array(refHi.prefix(m * slots)),
-                               "apple9 AQ\(bits)_G\(group) head hi m=\(m) skipY=\(skipY)")
+                               "AQ\(bits)_G\(group) head hi m=\(m) skipY=\(skipY)")
                 XCTAssertEqual(arena.read(loM, as: UInt32.self, count: m * slots), Array(refLo.prefix(m * slots)),
-                               "apple9 AQ\(bits)_G\(group) head lo m=\(m) skipY=\(skipY)")
+                               "AQ\(bits)_G\(group) head lo m=\(m) skipY=\(skipY)")
                 if !skipY {
-                    XCTAssertEqual(arena.read(ym32, as: Float.self, count: m * n), Array(ref32.prefix(m * n)),
-                                   "apple9 AQ\(bits)_G\(group) head logits m=\(m)")
+                    XCTAssertEqual(arena.read(ym32, as: UInt32.self, count: m * n),
+                                   ref32.prefix(m * n).map(\.bitPattern),
+                                   "AQ\(bits)_G\(group) head logits bitPattern m=\(m)")
                 }
             }
         }
@@ -380,9 +381,9 @@ final class QWWave2KernelParityTests: XCTestCase {
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             }
             XCTAssertEqual(arena.read(ym16, as: UInt16.self, count: m * totalN), Array(gdnRef16.prefix(m * totalN)),
-                           "apple9 AQ\(bits)_G\(group) GDN y16 m=\(m)")
+                           "AQ\(bits)_G\(group) GDN y16 m=\(m)")
             XCTAssertEqual(arena.read(ctrlM, as: Float.self, count: m * ctrlStride), Array(gdnRefCtrl.prefix(m * ctrlStride)),
-                           "apple9 AQ\(bits)_G\(group) GDN ctrl m=\(m)")
+                           "AQ\(bits)_G\(group) GDN ctrl m=\(m)")
         }
 
         let mlpPSO = try hal.pipeline(try XCTUnwrap(QWGemmAQ.siluPairKernelName(bits: bits, group: group, isSHVQ: false)))
@@ -414,8 +415,134 @@ final class QWWave2KernelParityTests: XCTestCase {
                                              threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
                 }
                 XCTAssertEqual(arena.read(hm, as: UInt16.self, count: m * inter), Array(mlpRef.prefix(m * inter)),
-                               "apple9 AQ\(bits)_G\(group) silu_pair m=\(m) fwht=\(fuseFwht)")
+                               "AQ\(bits)_G\(group) silu_pair m=\(m) fwht=\(fuseFwht)")
             }
+        }
+    }
+
+    private func verifyF32V4ArgmaxM8Parity(hal: QWHal, bits: Int, group: Int) throws {
+        let n = 35, k = 256, maxM = 8, slots = QWGemm.blockArgmaxSlots(n)
+        let bank = try makeAQBank(bits: bits, group: group, n: n, k: k, seedInit: 0x5500)
+        let arena = try QWArena(hal: hal, weights: bank.count + (1 << 20), activations: (4 << 20), kv: 0, gdnStates: 0)
+        let wBuf = try arena.weightsRegion().allocate(QWTensorShape([(bank.count + 1) / 2], .f16))
+        arena.copyIn(wBuf, from: bank)
+        guard let view = QWWeightView(blocks: wBuf, n: n, k: k, bits: bits, groupSize: group,
+                                      isRotated: false, isIncumbentContainer: false) else {
+            return XCTFail("invalid AQ\(bits)_G\(group) view")
+        }
+        let act = arena.activationsRegion()
+        let xBuf = try act.allocate(QWTensorShape([maxM * k], .f32))
+        let xVals = makeActivations(count: maxM * k, seedInit: UInt32(0x9900 + bits * 29 + group)).map(Float.init)
+        arena.write(xBuf, from: xVals)
+        let yRef = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let hiRef = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let loRef = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let tokRef = try act.allocate(QWTensorShape([maxM], .i32))
+        try step(hal) { enc in
+            for r in 0..<maxM {
+                let hiR = hiRef.slice(byteOffset: r * slots * 4, count: slots, dtype: .i32)
+                let loR = loRef.slice(byteOffset: r * slots * 4, count: slots, dtype: .i32)
+                try QWGemm.encodeHQ4F32V4Argmax(
+                    enc, hal: hal, weight: view,
+                    x: xBuf.slice(byteOffset: r * k * 4, count: k, dtype: .f32),
+                    y: yRef.slice(byteOffset: r * n * 4, count: n, dtype: .f32),
+                    keysHi: hiR, keysLo: loR, rows: 1, writeLogits: true
+                )
+                enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeArgmaxFin(
+                    enc, hal: hal, keysHi: hiR, keysLo: loR,
+                    token: tokRef.slice(byteOffset: r * 4, count: 1, dtype: .i32), slots: slots, rows: 1
+                )
+            }
+        }
+        let refY = arena.read(yRef, as: Float.self, count: maxM * n)
+        let refTok = arena.read(tokRef, as: UInt32.self, count: maxM)
+        for m in [3, 4, 5, 7, 8] {
+            for writeLogits in [true, false] {
+                let ym = try act.allocate(QWTensorShape([writeLogits ? m * n : n], .f32))
+                let hiM = try act.allocate(QWTensorShape([m * slots], .i32))
+                let loM = try act.allocate(QWTensorShape([m * slots], .i32))
+                let tokM = try act.allocate(QWTensorShape([m], .i32))
+                try step(hal) { enc in
+                    try QWGemm.encodeHQ4F32V4Argmax(
+                        enc, hal: hal, weight: view,
+                        x: xBuf.slice(byteOffset: 0, count: m * k, dtype: .f32),
+                        y: ym, keysHi: hiM, keysLo: loM, rows: m, writeLogits: writeLogits
+                    )
+                    enc.memoryBarrier(scope: .buffers)
+                    try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: hiM, keysLo: loM, token: tokM, slots: slots, rows: m)
+                }
+                XCTAssertEqual(arena.read(tokM, as: UInt32.self, count: m), Array(refTok.prefix(m)),
+                               "AQ\(bits)_G\(group) f32_v4_am tok m=\(m) writeLogits=\(writeLogits)")
+                if writeLogits {
+                    let gotY = arena.read(ym, as: Float.self, count: m * n)
+                    for i in 0..<(m * n) {
+                        XCTAssertEqual(gotY[i], refY[i], accuracy: 1e-4,
+                                       "AQ\(bits)_G\(group) f32_v4_am y m=\(m) idx=\(i)")
+                    }
+                }
+            }
+        }
+        try verifyF32V4Bucket4Parity(hal: hal, bits: bits, group: group)
+    }
+
+    private func verifyF32V4Bucket4Parity(hal: QWHal, bits: Int, group: Int) throws {
+        let name = try XCTUnwrap(QWGemmAQ.f32V4KernelName(bits: bits, group: group, isSHVQ: false))
+        let pso1 = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
+        let pso4 = try hal.pipeline(name, aqSingleRow: false, aqRowBucket: 4)
+        for (k, epi) in [(256, UInt32(0)), (512, UInt32(0)), (256, UInt32(3))] {
+            let n = 51, maxM = 4
+            let bank = try makeAQBank(bits: bits, group: group, n: n, k: k, seedInit: UInt32(0x6100 + k + Int(epi)))
+            let arena = try QWArena(hal: hal, weights: bank.count + (1 << 20), activations: (4 << 20), kv: 0, gdnStates: 0)
+            let wBuf = try arena.weightsRegion().allocate(QWTensorShape([(bank.count + 1) / 2], .f16))
+            arena.copyIn(wBuf, from: bank)
+            let act = arena.activationsRegion()
+            let xBuf = try act.allocate(QWTensorShape([maxM * k], .f32))
+            arena.write(xBuf, from: makeActivations(count: maxM * k, seedInit: UInt32(0x7100 + bits * 19 + k)).map(Float.init))
+            let yRef = try act.allocate(QWTensorShape([maxM * n], .f32))
+            let rowsPerTG = (epi == 3 || (k / 32) % 32 == 16) ? 32 : 16
+            let tgW = (n + rowsPerTG - 1) / rowsPerTG
+            try step(hal) { enc in
+                enc.setComputePipelineState(pso1)
+                for r in 0..<maxM {
+                    wBuf.bind(enc, index: 0)
+                    xBuf.slice(byteOffset: r * k * 4, count: k, dtype: .f32).bind(enc, index: 1)
+                    yRef.slice(byteOffset: r * n * 4, count: n, dtype: .f32).bind(enc, index: 2)
+                    enc.setUInt32s(n, k, Int(epi), startIndex: 3)
+                    enc.setPod(Float(1.0), index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: tgW, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+            }
+            let refY = arena.read(yRef, as: Float.self, count: maxM * n)
+            for m in [3, 4] {
+                let ym = try act.allocate(QWTensorShape([m * n], .f32))
+                try step(hal) { enc in
+                    enc.setComputePipelineState(pso4)
+                    wBuf.bind(enc, index: 0)
+                    xBuf.slice(byteOffset: 0, count: m * k, dtype: .f32).bind(enc, index: 1)
+                    ym.bind(enc, index: 2)
+                    enc.setUInt32s(n, k, Int(epi) | (m << 8), startIndex: 3)
+                    enc.setPod(Float(1.0), index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: tgW, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+                let gotY = arena.read(ym, as: Float.self, count: m * n)
+                for i in 0..<(m * n) {
+                    XCTAssertEqual(gotY[i], refY[i], accuracy: 1e-4,
+                                   "AQ\(bits)_G\(group) f32_v4#b4 k=\(k) epi=\(epi) m=\(m) idx=\(i)")
+                }
+            }
+        }
+    }
+
+    func testAQH16NativeHiGPRParityAcrossBitWidthsAndKernels() throws {
+        let hal = try Self.makeHal()
+        let specs: [(bits: Int, group: Int)] = [(2, 32), (3, 64), (4, 64), (6, 64), (8, 32), (8, 64)]
+        for (bits, group) in specs {
+            try verifyLowGPRDecodeAndHead(hal: hal, bits: bits, group: group)
+            try verifyLowGPRGDNAndSiLUPair(hal: hal, bits: bits, group: group)
+            try verifyF32V4ArgmaxM8Parity(hal: hal, bits: bits, group: group)
         }
     }
 
@@ -434,6 +561,7 @@ final class QWWave2KernelParityTests: XCTestCase {
         for (bits, group) in specs {
             try verifyLowGPRDecodeAndHead(hal: hal, bits: bits, group: group)
             try verifyLowGPRGDNAndSiLUPair(hal: hal, bits: bits, group: group)
+            try verifyF32V4ArgmaxM8Parity(hal: hal, bits: bits, group: group)
         }
     }
 }

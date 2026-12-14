@@ -438,7 +438,7 @@ kernel void qwg_dflash_mla_q_absorb_sub2(
 struct DFlashMLAAttnParams {
     uint qHeads, nopeDim, ropeDim, kvLoraRank, newOffset, M, maxCacheSize, isCausal;
     float softmaxScale;
-    uint pad0, pad1, pad2;
+    uint validStart, pad1, pad2;
 };
 
 // Matrix-absorbed MLA context + block attention -> uLat [M, qHeads, kvLoraRank].
@@ -482,7 +482,7 @@ kernel void qwg_dflash_mla_attn(
     float4 oAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     const uint absQ = p.newOffset + m;
-    const uint startK = (absQ > p.maxCacheSize) ? (absQ - p.maxCacheSize) : 0u;
+    const uint startK = max(p.validStart, (absQ > p.maxCacheSize) ? (absQ - p.maxCacheSize) : 0u);
     const uint ctxLen = (p.newOffset > startK) ? (p.newOffset - startK) : 0u;
 
     if (nSG == 1u) {

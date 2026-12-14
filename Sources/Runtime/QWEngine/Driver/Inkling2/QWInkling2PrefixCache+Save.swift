@@ -169,9 +169,7 @@ extension QWInkling2PrefixCache {
         }
         let dflashState = (flags & flagDFlash) != 0 ? try r.readBlob64() : nil
         totalBytes += dflashState?.count ?? 0
-        if hasDFlash && dflashState == nil {
-            throw QWEngineError.state("Inkling-2 .qwcache lacks required DFlash drafter state")
-        }
+        _ = hasDFlash
         let lsaData = (flags & flagLSA) != 0 ? try r.readBlob64() : nil
         totalBytes += lsaData?.count ?? 0
         if let lsa = lsaOperator {

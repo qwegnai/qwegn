@@ -298,23 +298,12 @@ public final class FNGPUPrefillStack {
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil || fusePLEInj) : true
                 let pleBuf = Self.resolvePLEBuffer(pleEmbed: slot.pleEmbed, pleEmbedAlt: slot.pleEmbedAlt, parity: pleParity)
                 let nextHasPLE = (i + 1 < slots.count) ? (slots[i + 1].weights.ple != nil) : false
-                let deferToNextMixed = (tapSink == nil) && dflash.map {
-                    dflashCapture != nil && FNGPUDFlash.shouldCaptureViaNextAttnMixed(
-                        config: $0.config, tapSink: $0.tapCaptureSink, layerIndex: i,
-                        nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count)
-                } ?? false
-                let onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
-                    (tapSink == nil && i > 0 && slot.weights.ple == nil)
-                    ? dflash.flatMap { df in
-                        guard FNGPUDFlash.usesNextAttnHCTap(config: df.config), let cap = dflashCapture else { return nil }
-                        return { enc, mixedA in
-                            FNGPUDFlash.encodeNextAttnMixedCapture(
-                                enc, config: df.config, tapSink: df.tapCaptureSink, layerIndex: i,
-                                layerHasPLE: false, mixedA: mixedA,
-                                srcRowOffset: cap.localStart, dstRowOffset: 0, rows: cap.captureRows)
-                        }
-                    }
-                    : nil
+                let activeCapSink: QWTapCaptureSink? = tapSink ?? (dflashCapture != nil ? dflash?.tapCaptureSink : nil)
+                let (deferToNextMixed, onAttnMixed) = FNGPUDFlash.layerCapturePlan(
+                    tapSink: activeCapSink, layerIndex: i, layerHasPLE: slot.weights.ple != nil,
+                    nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count,
+                    srcRowOffset: (tapSink != nil) ? 0 : (dflashCapture?.localStart ?? 0),
+                    rows: (tapSink != nil) ? rows : (dflashCapture?.captureRows ?? 0))
                 let dflashNeedsLast = (dflashCapture != nil) && (dflash.map { df in
                     df.tapCaptureSink.slot(forVirtualLayer: i, physicalLayer: i) >= 0
                         || df.tapCaptureSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count) >= 0
@@ -327,7 +316,7 @@ public final class FNGPUPrefillStack {
                                                   inInject: inInj, deferOutInject: deferOut, tailMode: tailMode,
                                                   onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
                 swap(&cur, &nxt)
-                if let tapSink {
+                if let tapSink, !deferToNextMixed {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, tapSink: tapSink, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,

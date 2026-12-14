@@ -109,4 +109,57 @@ enum QWTrunkRuntimeSupport {
             QWTelemetryRegistry.shared.record("gpu.busy_ratio", gpuSeconds / wallSeconds, provenance: .measured)
         }
     }
+
+    /// Parses opt-in `QW_ECHO_LOGPROBS_WINDOWS` (`"start:len,start:len,..."`) into sorted,
+    /// non-overlapping prediction-position ranges inside `0..<(promptCount - 1)`.
+    /// Returns `nil` when unset so default `/v1/completions` `echo: true` behavior is unchanged.
+    static func parseEchoLogprobWindows(
+        raw: String? = ProcessInfo.processInfo.environment["QW_ECHO_LOGPROBS_WINDOWS"],
+        promptCount: Int
+    ) -> [Range<Int>]? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let maxPred = max(0, promptCount - 1)
+        guard maxPred > 0 else { return [] }
+        var ranges: [Range<Int>] = []
+        for token in raw.split(separator: ",") {
+            let parts = token.split(separator: ":")
+            guard parts.count == 2,
+                  let start = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let len = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                  len > 0 else { continue }
+            let lo = max(0, min(start, maxPred))
+            let hi = max(lo, min(start + len, maxPred))
+            if hi > lo { ranges.append(lo..<hi) }
+        }
+        guard !ranges.isEmpty else { return [] }
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<Int>] = []
+        for r in ranges {
+            if let last = merged.last, r.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else {
+                merged.append(r)
+            }
+        }
+        return merged
+    }
+
+    /// Emits a structured JSON summary line to stderr for each windowed echo-PPL bucket.
+    static func emitEchoPPLBucketSummary(start: Int, logprobs: ArraySlice<QWTokenLogprob>) {
+        guard !logprobs.isEmpty else { return }
+        var nllSum = 0.0
+        for lp in logprobs {
+            nllSum -= Double(lp.logprob)
+        }
+        let count = logprobs.count
+        let meanNLL = nllSum / Double(count)
+        let ppl = Foundation.exp(min(meanNLL, 80.0))
+        let line = String(
+            format: "[qw-echo-ppl] {\"start\":%d,\"end\":%d,\"count\":%d,\"mean_nll\":%.6f,\"ppl\":%.4f}\n",
+            start, start + count, count, meanNLL, ppl
+        )
+        FileHandle.standardError.write(Data(line.utf8))
+    }
 }

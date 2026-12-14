@@ -126,7 +126,7 @@ the owner's private `docs/agent-retrospective-*.md`.
     All code must compile cleanly without warnings under `-Xswiftc -warnings-as-errors`.
     Avoid ambiguous standard library closures (such as `Data.withUnsafeBytes` without explicit buffer signatures or `DispatchData.copyBytes`); use explicit types or direct initializers (e.g. `Data(dispatchData)` or `replaceSubrange`) to prevent overload ambiguities across Swift minor versions.
     In Swift Testing (`import Testing`), use `#expect(Bool(true))` instead of `#expect(true)`, and never bind a result to a local variable with the same base name as a helper function called inside `#require(...)` (e.g. `let argument = try #require(argument(for: ...))` shadows `argument(for:)` inside the macro expansion; bind the optional first).
-    Keep Swift test and production functions concise (`<= 100` lines) and extract typed helpers instead of untyped chained `.map { ... }` arithmetic closures so `macos-26` Xcode 26 CI never hits type-checker timeouts that local Xcode 27 accepts.
+    Keep Swift test and production functions concise (`<= 100` lines) and extract typed `(Int) -> Float` / `(Int) -> Float16` helpers with explicit `Float(...)` literals instead of untyped `.map { ... }` multi-op arithmetic closures (even single-line ones) so `macos-26` Xcode 26 CI never hits type-checker timeouts that local Xcode 27 accepts.
     Use scoped `lock.withLock { ... }` (rather than separate `lock.lock()` / `lock.unlock()` calls) inside `async` functions and `@Sendable` closures so Swift 6 concurrency checks pass on all Apple SDKs.
     Always hoist `MTLBuffer.contents()` and `region.pointer` outside throwing or rethrowing `withRawPointer`, `withBytes`, and `withUnsafeBytes` closures under `withExtendedLifetime(buffer) { ... }` using `dst.copyMemory(from:byteCount:)` (never `memcpy(buf.contents(), ...)` inside a throwing closure), preventing Xcode 26.6 AArch64 `[UNSAVED_X21_TAIL]` `swifterror` ABI clobbers on `macos-26` release runners even when newer local toolchains compile cleanly. Also avoid `defer { try? fileHandle.close() }` (or throwing `try?` cleanups in `defer`) inside throwing functions — prefer non-throwing POSIX `open`/`write`/`close` to prevent Xcode 26.6 `[UNRESTORED_X21_TAIL]` `swifterror` ABI clobbers verified by `Scripts/check_swifterror_abi.py`.
 26. **CI transparency, pragmatic GitHub Actions gating & diagnostic preservation**:
@@ -223,13 +223,18 @@ the owner's private `docs/agent-retrospective-*.md`.
       repo or directory name.
 36. **ASD-STE100 release notes (`CHANGELOG.md` & GitHub Releases)**:
     Every release entry in `CHANGELOG.md` and every GitHub Release body must
-    use short ASD-STE100 format matching `v0.36.0`–`v0.48.2`:
-    - 2-sentence plain-text lead (no bold headline banner).
-    - Compact `### Speed Gains` section (when performance changed), followed by
-      compact `### Added` / `### Changed` / `### Fixed` bullets.
+    use short, scannable ASD-STE100 format matching `v0.36.0`–`v0.48.2`:
+    - 2-sentence plain-text lead (`<= 20` words each, no bold headline banner).
+    - Compact Markdown table for headline race/benchmark comparisons (never a
+      multi-sentence prose block).
+    - Compact `### Speed Gains` (sorted largest gain first) and `### Added` /
+      `### Changed` / `### Fixed` sections: one short sentence per bullet with a
+      bold topic/metric anchor (`**Topic (+X%):**`), zero comma-separated
+      filename-list dumps in bullet headers.
     - Active voice only, zero `-ing` participles in prose (keep proper model or
-      symbol names in backticks), plain approved verbs, sentences `<= 25`
-      words, and zero bare `@` contributor mentions.
+      symbol names in backticks), plain approved verbs, every rendered sentence
+      `<= 25` words (`<= 20` preferred, counting tokens inside backticks), and
+      zero bare `@` contributor mentions.
 
 Verification footer: when you finish and merge to `master`, do **not** bump the
 version and do **not** touch release artifacts (`QWVersion.swift`, `README.md`

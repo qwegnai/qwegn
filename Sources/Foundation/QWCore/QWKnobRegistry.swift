@@ -20,9 +20,9 @@ public enum QWKnobRegistry {
 
     private static let normalKnobs: [QWKnobDescriptor] = [
         QWKnobDescriptor(id: "contextTokens", tier: .normal, scope: .load,
-                         kind: .int(1...1_048_576), defaultValue: .int(4096), surfaces: normalSurfaces),
+                         kind: .int(1...16_777_216), defaultValue: .int(4096), surfaces: normalSurfaces),
         QWKnobDescriptor(id: "maxTokens", tier: .normal, scope: .request,
-                         kind: .int(1...1_048_576), defaultValue: .int(512), surfaces: normalSurfaces),
+                         kind: .int(1...16_777_216), defaultValue: .int(512), surfaces: normalSurfaces),
         QWKnobDescriptor(id: "temperature", tier: .normal, scope: .request,
                          kind: .double(0...2), defaultValue: .double(0.7), surfaces: normalSurfaces),
         QWKnobDescriptor(id: "topP", tier: .normal, scope: .request,

@@ -173,7 +173,7 @@ extension QWEngineDriver {
             try kvCache.validate(session.kv)
             if let mtpCache, let handle = session.mtpKV {
                 try mtpCache.validate(handle)
-                guard mtpCache.written(handle) == basePairs, basePairs >= 0, basePairs <= QWKVCache.maxTokensPerSeq - pairSlotsNeeded else {
+                guard mtpCache.written(handle) == basePairs, basePairs >= 0, basePairs <= mtpCache.maxTokensPerSeq - pairSlotsNeeded else {
                     throw QWEngineDriverError.state("greedy round cache or RoPE boundary mismatch")
                 }
             }
@@ -594,7 +594,7 @@ extension QWEngineDriver {
             throw QWEngineDriverError.state("greedy commit requires complete trunk and draft pair windows")
         }
         if let mtpCache, let mtpHandle = session.mtpKV {
-            guard basePairs >= 0, basePairs <= QWKVCache.maxTokensPerSeq - maxAddedPairs,
+            guard basePairs >= 0, basePairs <= mtpCache.maxTokensPerSeq - maxAddedPairs,
                   mtpCache.written(mtpHandle) == basePairs + draftedPairs else {
                 throw QWEngineDriverError.state("greedy commit requires complete trunk and draft pair windows")
             }

@@ -630,7 +630,7 @@ enum QWScratchArenaBuilder {
         physicalMemoryBytes: Int?,
         resolveFormat: (String?, QWModelDescriptor, QWModelGeometry, Int) -> (QWWeightFormat, Bool, QWWeightFormat?, Bool)
     ) -> QWContextMemoryEstimate {
-        let clampedContext = max(64, min(1_048_576, contextTokens))
+        let clampedContext = max(64, min(QWKVCache.hardMaxTokensPerSeq, contextTokens))
         let baseGeometry = QWModelGeometry(descriptor: descriptor)
         let rawGeometry = baseGeometry.numExperts > 0
             ? baseGeometry.withResidentExperts(tuning.residentExpertsPerLayer) : baseGeometry
@@ -741,7 +741,7 @@ enum QWScratchArenaBuilder {
         let requiredBytes = fixedBytes + kvBytes
         let effectiveFixedForMax = fixedBytes + kvSplit.swaFixedKVBytes
         let maxFitting = availBytes > effectiveFixedForMax
-            ? min(1_048_576, (availBytes - effectiveFixedForMax) / max(1, perTokBytes)) : 0
+            ? min(QWKVCache.hardMaxTokensPerSeq, (availBytes - effectiveFixedForMax) / max(1, perTokBytes)) : 0
         return QWContextMemoryEstimate(
             contextTokens: clampedContext, weightsBytes: weightsBytes, kvBytes: kvBytes,
             scratchAndStateBytes: scratchBytes, requiredBytes: requiredBytes,
@@ -764,7 +764,7 @@ enum QWScratchArenaBuilder {
             if w > 0 {
                 let cap = min(maxTokens, w + prefillChunk + 512)
                 swaBytes += QWEngineDriver.kvPagesPerPool(maxTokens: cap) * 2 * pageBytes
-                    + QWKVCache.tableSlotBytes * 2 * QWKVCache.maxSeqs
+                    + QWKVCache.tableSlotBytes(forMaxTokens: cap) * 2 * QWKVCache.maxSeqs
             } else {
                 fullCount += 1
             }

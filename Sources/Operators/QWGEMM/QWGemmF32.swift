@@ -148,12 +148,16 @@ extension QWGemm {
         return 0
     }
 
+    /// Maximum verify rows processed in one `encodeHQ4F32V4` pass before chunking.
+    public static func f32V4MaxPairRows(hal: QWHal, weight: QWWeightView) -> Int {
+        (hal.caps.registerBudgetTier == .gpr96Pro && !weight.isIncumbentContainer && !weight.isSHVQ) ? 2 : 4
+    }
+
     private static func encodeHQ4Gemv(_ enc: any MTLComputeCommandEncoder, hal: QWHal, kernel: String,
                                       weight: QWWeightView, x: QWTensorValue, y: QWTensorValue,
                                       rows: Int, rowsPerTG: Int, epi: UInt32, scale: Float,
                                       v4: Bool = false) throws {
-        let maxPairRows = (v4 && hal.caps.registerBudgetTier == .gpr96Pro
-            && !weight.isIncumbentContainer && !weight.isSHVQ) ? 2 : 4
+        let maxPairRows = v4 ? f32V4MaxPairRows(hal: hal, weight: weight) : 4
         if rows > maxPairRows && v4 {
             let xBytes = x.shape.dtype == .f16 ? 2 : 4
             let yBytes = y.shape.dtype == .f16 ? 2 : 4

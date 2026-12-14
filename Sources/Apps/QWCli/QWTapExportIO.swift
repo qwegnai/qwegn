@@ -432,6 +432,7 @@ public final class QWTapExportStreamWriter {
         vocabSize: Int,
         topK: Int,
         tokenizerSHA256: String,
+        hcTapReduction: String = "stream_mean",
         noCache: Bool = false
     ) throws {
         if !targetLayerIds.isEmpty, hiddenSize <= 0 {
@@ -470,6 +471,7 @@ public final class QWTapExportStreamWriter {
             "vocab_size": String(vocabSize),
             "num_rows": String(dataset.numRows),
             "topk": String(topK),
+            "hc_tap_reduction": hcTapReduction,
         ]
 
         self.writer = try QWSafeTensorsWriter(

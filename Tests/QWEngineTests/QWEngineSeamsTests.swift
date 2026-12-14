@@ -66,7 +66,7 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
 
     func exportPrefillTaps(
         sequences _: [[Int]], targetLayerIds _: [Int], virtualLayerCapture _: Bool,
-        topK _: Int, onChunk _: (Int, QWTapExportChunk) throws -> Void
+        topK _: Int, hcTapReduction _: String, onChunk _: (Int, QWTapExportChunk) throws -> Void
     ) throws {}
 
     func evaluateDecisionLogits(

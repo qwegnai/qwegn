@@ -287,10 +287,11 @@ extension QWEngineDriver {
         }
         if let maxTokens { return weightsFor(maxTokens, chunk: prefillChunk) }
         let pageBytes = QWKVCache.pageBytes(mode: kvMode, geometry: geometry)
-        let tablesTotal = QWKVCache.tableSlotBytes * 2 * attnLayers.count * QWKVCache.maxSeqs
+        let slotBytes = QWKVCache.tableSlotBytes(forMaxTokens: maxTokens ?? QWKVCache.maxTokensPerSeq)
+        let tablesTotal = slotBytes * 2 * attnLayers.count * QWKVCache.maxSeqs
         let targetPages = max(attnLayers.count, (trunkKVBytes - tablesTotal) / (2 * pageBytes))
         func solveMaxTokens(chunk: Int) -> (tok: Int, total: Int) {
-            var lo = 1, hi = max(geometry.maxPositionEmbeddings, 1_048_576), best = 1
+            var lo = 1, hi = max(geometry.maxPositionEmbeddings, QWKVCache.hardMaxTokensPerSeq), best = 1
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2
                 let sum = weightsFor(mid, chunk: chunk).reduce(0, +)
@@ -332,7 +333,7 @@ extension QWEngineDriver {
         guard mtpDrafts > 0 else {
             let kv = try QWKVCache(hal: hal, arena: arena, layers: attnLayers, mode: kvMode,
                                    geometry: geometry, layerSlidingWindows: trunkWindows,
-                                   layerPoolWeights: trunkWeights)
+                                   layerPoolWeights: trunkWeights, maxTokens: maxTokens)
             return (kv, nil)
         }
         func makeSplitOrSingle(layers: [Int], totalBytes: Int,
@@ -344,12 +345,14 @@ extension QWEngineDriver {
                 let vSub = try carveSub(kvV, bytes: vLen)
                 return try QWKVCache(hal: hal, subAllocator: kSub, vSubAllocator: vSub,
                                      layers: layers, mode: kvMode, arena: arena, geometry: geometry,
-                                     layerSlidingWindows: windows, layerPoolWeights: weights)
+                                     layerSlidingWindows: windows, layerPoolWeights: weights,
+                                     maxTokens: maxTokens)
             }
             let sub = try carveSub(arena.kvRegion(), bytes: totalBytes)
             return try QWKVCache(hal: hal, subAllocator: sub, layers: layers,
                                  mode: kvMode, arena: arena, geometry: geometry,
-                                 layerSlidingWindows: windows, layerPoolWeights: weights)
+                                 layerSlidingWindows: windows, layerPoolWeights: weights,
+                                 maxTokens: maxTokens)
         }
         let kv = try makeSplitOrSingle(layers: attnLayers, totalBytes: trunkKVBytes,
                                        windows: trunkWindows, weights: trunkWeights)

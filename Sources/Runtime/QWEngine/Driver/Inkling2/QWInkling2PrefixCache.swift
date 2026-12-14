@@ -348,10 +348,21 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             dsparkOk = true
         }
         var dflashOk = false
-        if slot.slotIndex == 0, let dflash, let dfState = entry.dflashState,
-           let slot0 = dflash.sessionSlots.first,
-           dflash.restorePrefixBlob(dfState, into: slot0, expectedTokens: pos) == pos {
-            dflashOk = true
+        if slot.slotIndex == 0, let dflash, let slot0 = dflash.sessionSlots.first {
+            if let dfState = entry.dflashState {
+                if dflash.restorePrefixBlob(dfState, into: slot0, expectedTokens: pos) == pos {
+                    dflashOk = true
+                }
+            } else {
+                let kDst = slot0.kSlab.region.pointer.advanced(by: slot0.kSlab.offset)
+                let vDst = slot0.vSlab.region.pointer.advanced(by: slot0.vSlab.offset)
+                withExtendedLifetime(slot0) {
+                    memset(kDst, 0, slot0.kSlab.bytes)
+                    memset(vDst, 0, slot0.vSlab.bytes)
+                }
+                slot0.validStart = pos
+                dflashOk = true
+            }
         }
         return (true, dsparkOk, dflashOk)
     }

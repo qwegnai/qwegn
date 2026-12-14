@@ -62,6 +62,7 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction: String,
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws
 }

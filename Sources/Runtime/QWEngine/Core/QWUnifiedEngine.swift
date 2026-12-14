@@ -159,6 +159,7 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         try underlying.exportPrefillTaps(
@@ -166,6 +167,7 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
             targetLayerIds: targetLayerIds,
             virtualLayerCapture: virtualLayerCapture,
             topK: topK,
+            hcTapReduction: hcTapReduction,
             onChunk: onChunk
         )
     }

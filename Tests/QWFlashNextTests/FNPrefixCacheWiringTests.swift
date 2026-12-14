@@ -135,14 +135,16 @@ final class FNPrefixCacheWiringTests: XCTestCase {
                        "FNPrefixHeader.version must be bumped to 2 for unified HyperStream runtime")
 
         let restoreSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNPrefixCache.swift")
-        XCTAssertTrue(restoreSource.contains("(!wantDFlash || fileHasDFlash)"),
-                      "serial mounts (wantDFlash == false) must accept DFlash-enabled .qwcache")
+        XCTAssertTrue(restoreSource.contains("return dflashPrefixMarker.map { [$0, nil] } ?? [nil]"),
+                      "DFlash engines must fall back to drafter-less .qwcache entries when no DFlash-tagged entry matches")
+        XCTAssertTrue(restoreSource.contains("dSlot.validStart = N"),
+                      "restoring a drafter-less .qwcache under DFlash must clamp validStart to N")
 
         let mountSource = try Self.read("Sources/Runtime/QWEngine/Driver/HyperStream/FNPrefixCache+Save.swift")
-        XCTAssertTrue(mountSource.contains("rebuild with qwg index --mtp-backend dflash2"),
-                      "DFlash mount failure should direct users to qwg index --mtp-backend dflash2")
         XCTAssertTrue(mountSource.contains("if fileHasDFlash, let dflash = self.dflash"),
                       "non-DFlash engines must skip DFlash payload check so --mtp-drafts 0 can mount a DFlash .qwcache")
+        XCTAssertFalse(mountSource.contains("rebuild with qwg index --mtp-backend dflash2"),
+                       "DFlash engines must accept drafter-less standalone .qwcache via validStart decoupling")
     }
 
     func testRestoreDefersWatermarkUntilAfterGPUFinalizationAndLogsFailures() throws {

@@ -110,6 +110,10 @@ struct ExportTaps: ParsableCommand {
           help: "Force disk-backed Tier B activation paging during layer-stream export.")
     var forceTierB: Bool = false
 
+    @Option(name: .customLong("hc-tap-reduction"),
+            help: "HyperConnections tap reduction mode: stream_mean or next_attn_hc (default: stream_mean).")
+    var hcTapReductionRaw: String = "stream_mean"
+
     func run() throws {
         final class RunBox: @unchecked Sendable {
             let cmd: ExportTaps
@@ -203,12 +207,20 @@ struct ExportTaps: ParsableCommand {
         let chunkSize = QWPrefillLimits.clampedRows(
             prefillChunkSize ?? QWServerSettings.recommendedPrefillChunkSize(for: desc))
 
+        let hcTapReduction = hcTapReductionRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard hcTapReduction == "stream_mean" || hcTapReduction == "next_attn_hc" else {
+            throw ValidationError("invalid --hc-tap-reduction '\(hcTapReductionRaw)' (expected stream_mean or next_attn_hc)")
+        }
+
         let autoStream = topKSupervisedNext || QWLayerStreamTapRunner.shouldAutoStream(
             packURL: packURL,
             layerTapDirRequested: layerTapDir != nil, osReserveGiB: osReserveGiB ?? tuning.osReserveGiB)
         let useStreamLayers = streamLayers ?? autoStream
         if !useStreamLayers && (layerTapDir != nil || sourceHF != nil || topKSupervisedNext) {
             throw ValidationError("--no-stream-layers is incompatible with --layer-tap-dir, --source-hf, or --topk-supervised-next")
+        }
+        if useStreamLayers && hcTapReduction == "next_attn_hc" {
+            throw ValidationError("--hc-tap-reduction next_attn_hc requires resident export (--no-stream-layers)")
         }
 
         try QWEngineInstanceLock.acquireEngineLock()
@@ -230,7 +242,7 @@ struct ExportTaps: ParsableCommand {
                 virtualLayerCapture: virtualLayerCapture, targetLayerIds: targetLayerIds,
                 dataset: &dataset, headerTokSHA: headerTokSHA,
                 effectiveKV: effectiveKV, effectiveContext: effectiveContext,
-                chunkSize: chunkSize, tuning: tuning, t0: t0)
+                chunkSize: chunkSize, tuning: tuning, hcTapReduction: hcTapReduction, t0: t0)
         }
     }
 
@@ -400,7 +412,7 @@ struct ExportTaps: ParsableCommand {
             outPath: outURL?.path, layerTapDir: layerTapDir.map { URL(fileURLWithPath: $0.expandingTildePath).standardizedFileURL.path },
             dataset: dataset, targetLayerIds: targetLayerIds, tapDirLayers: tapDirLayers,
             numVirtualLayers: numVirtualLayers, headerTokSHA: headerTokSHA,
-            streamLayers: true, activationTier: runSummary.activationTier.rawValue,
+            streamLayers: true, hcTapReduction: "stream_mean", activationTier: runSummary.activationTier.rawValue,
             peakWiredBytes: runSummary.peakWiredBytes,
             supervisedTokens: supData?.flatPositions.count, t0: t0)
     }
@@ -418,6 +430,7 @@ struct ExportTaps: ParsableCommand {
         effectiveContext: Int,
         chunkSize: Int,
         tuning: QWEngineTuning,
+        hcTapReduction: String,
         t0: UInt64
     ) throws {
         guard let outPath else {
@@ -436,12 +449,13 @@ struct ExportTaps: ParsableCommand {
             outputURL: outURL, dataset: dataset, targetLayerIds: targetLayerIds,
             virtualLayerCapture: virtualLayerCapture, numVirtualLayers: numVirtualLayers,
             hiddenSize: descriptor.hidden, vocabSize: headVocab, topK: topK,
-            tokenizerSHA256: headerTokSHA, noCache: true)
+            tokenizerSHA256: headerTokSHA, hcTapReduction: hcTapReduction, noCache: true)
         dataset.releasePaddedTensors()
 
         try engine.exportPrefillTaps(
             sequences: dataset.sequences, targetLayerIds: targetLayerIds,
-            virtualLayerCapture: virtualLayerCapture, topK: topK
+            virtualLayerCapture: virtualLayerCapture, topK: topK,
+            hcTapReduction: hcTapReduction
         ) { _, chunk in
             try writer.appendChunk(
                 tokenCount: chunk.tokenCount, tapsBF16U16: chunk.tapsBF16U16,
@@ -453,7 +467,8 @@ struct ExportTaps: ParsableCommand {
             outPath: outURL.path, layerTapDir: nil,
             dataset: dataset, targetLayerIds: targetLayerIds, tapDirLayers: [],
             numVirtualLayers: numVirtualLayers, headerTokSHA: headerTokSHA,
-            streamLayers: false, activationTier: nil, peakWiredBytes: nil, supervisedTokens: nil, t0: t0)
+            streamLayers: false, hcTapReduction: hcTapReduction,
+            activationTier: nil, peakWiredBytes: nil, supervisedTokens: nil, t0: t0)
     }
 
     private func resolveTokenizerSHA(
@@ -535,6 +550,7 @@ struct ExportTaps: ParsableCommand {
         numVirtualLayers: Int,
         headerTokSHA: String,
         streamLayers: Bool,
+        hcTapReduction: String,
         activationTier: String?,
         peakWiredBytes: Int?,
         supervisedTokens: Int?,
@@ -550,6 +566,7 @@ struct ExportTaps: ParsableCommand {
             "topk": topK,
             "topk_supervised_next": topKSupervisedNext,
             "stream_layers": streamLayers,
+            "hc_tap_reduction": hcTapReduction,
             "tokenizer_sha256": headerTokSHA,
             "elapsed_sec": elapsed,
             "tokens_per_sec": tokPerSec,

@@ -175,7 +175,7 @@ extension QWEngineLifecycleActor {
         ))
 
         let tokContext = try await resolveTokenizerContext()
-        let hardCeiling = QWKVCache.maxTokensPerSeq
+        let hardCeiling = QWKVCache.hardMaxTokensPerSeq
         let defaultBudgetCeiling = max(4096, hardCeiling - 8192)
         let scope = request.scope?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "cortex_vault"
         let effectiveMaxTokens: Int
@@ -225,7 +225,11 @@ extension QWEngineLifecycleActor {
             mode: resolvedLSAMode,
             budget: config.lsaConfig.budget,
             clusterBlock: clusterBlock,
-            sidecarPath: sidecarURL?.path ?? config.lsaConfig.sidecarPath
+            sidecarPath: sidecarURL?.path ?? config.lsaConfig.sidecarPath,
+            crossLoopReuse: config.lsaConfig.crossLoopReuse,
+            loopShareStride: config.lsaConfig.loopShareStride,
+            explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
+            explicitClusterBlock: true
         )
 
         let reqBackendRaw = request.mtpBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -246,7 +250,7 @@ extension QWEngineLifecycleActor {
         let savedPreConfig = config
         let needsConfigReload = config.kvMode != requestedKVMode
             || config.maxContext < requiredCapacity
-            || config.lsaConfig.mode != resolvedLSAMode
+            || config.lsaConfig != updatedLSA
             || targetBackend != config.mtpBackend
             || targetDraftPack != config.dflashDraftPackPath
             || targetSpecEnabled != config.speculativeDecodingEnabled
@@ -256,6 +260,7 @@ extension QWEngineLifecycleActor {
             if mountAfterIndex {
                 if preMountKVMode == nil { preMountKVMode = config.kvMode }
                 if preMountMaxContext == nil { preMountMaxContext = config.maxContext }
+                if preMountLSAConfig == nil { preMountLSAConfig = config.lsaConfig }
             }
             onProgress?(QWMemoryIndexProgressEvent(
                 phase: "loading_model",

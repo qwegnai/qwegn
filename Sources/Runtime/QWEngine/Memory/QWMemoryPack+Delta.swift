@@ -4,22 +4,29 @@ import Foundation
 import QWCore
 
 extension QWMemoryPack {
-    /// Computes `<|memory_delta|>` for files modified or deleted since `manifest` was indexed.
+    /// Computes `<|memory_delta|>` for files modified or deleted since `manifest` was indexed,
+    /// skipping files already emitted at the same disk digest in `knownDiskDigests`.
     public static func computeDelta(
         for manifest: QWMemoryManifest,
         excludingPaths: Set<String> = [],
+        knownDiskDigests: [String: String] = [:],
+        cortexOnly: Bool = false,
         fileManager: FileManager = .default
     ) -> DeltaOverlay {
         let rootURL = URL(fileURLWithPath: manifest.rootPath, isDirectory: true)
         var modified: [String] = []
         var deleted: [String] = []
         var sections: [String] = []
+        var diskDigests: [String: String] = [:]
 
         for entry in manifest.files {
+            if cortexOnly && !entry.inCortex { continue }
             if excludingPaths.contains(entry.relativePath) { continue }
             let fileURL = rootURL.appendingPathComponent(entry.relativePath, isDirectory: false)
             guard fileManager.fileExists(atPath: fileURL.path) else {
+                if knownDiskDigests[entry.relativePath] == "<deleted>" { continue }
                 deleted.append(entry.relativePath)
+                diskDigests[entry.relativePath] = "<deleted>"
                 sections.append("[DELETED FILE: \(entry.relativePath)]")
                 continue
             }
@@ -34,8 +41,9 @@ extension QWMemoryPack {
             }
             guard let data = try? Data(contentsOf: containedURL) else { continue }
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            if digest == entry.sha256 { continue }
+            if digest == entry.sha256 || knownDiskDigests[entry.relativePath] == digest { continue }
             modified.append(entry.relativePath)
+            diskDigests[entry.relativePath] = digest
             if let text = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL, fileManager: fileManager) {
                 let normalized = text.hasSuffix("\n") ? text : (text + "\n")
                 sections.append("[UPDATED FILE: \(entry.relativePath)]\n" + normalized)
@@ -43,14 +51,14 @@ extension QWMemoryPack {
         }
 
         guard !modified.isEmpty || !deleted.isEmpty else {
-            return DeltaOverlay(deltaBlock: "", modifiedFiles: [], deletedFiles: [])
+            return DeltaOverlay(deltaBlock: "", modifiedFiles: [], deletedFiles: [], diskDigests: [:])
         }
         var block = "\n<|memory_delta|>\n"
         block += "[LIVE WORKING-TREE DELTA: \(modified.count) updated, \(deleted.count) deleted since .qwcache snapshot]\n"
         block += sections.joined(separator: "\n")
         if !block.hasSuffix("\n") { block += "\n" }
         block += "</|memory_delta|>"
-        return DeltaOverlay(deltaBlock: block, modifiedFiles: modified, deletedFiles: deleted)
+        return DeltaOverlay(deltaBlock: block, modifiedFiles: modified, deletedFiles: deleted, diskDigests: diskDigests)
     }
 
     /// Generates the 1-line directive informing coding agents that the codebase is resident in LSA memory.

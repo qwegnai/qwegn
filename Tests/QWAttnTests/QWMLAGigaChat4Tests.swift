@@ -621,4 +621,45 @@ final class QWMLAGigaChat4Tests: XCTestCase {
             XCTAssertLessThan(maxBatchDiff, 2e-3, "encodeDecodeBatch B=\(B) vs serial B=1 diff \(maxBatchDiff)")
         }
     }
+
+    func testNextNMTPBlockListInheritanceAndRollbackInvariants() throws {
+        try skipUnlessMetal()
+        let geo = try Self.makeGC4LikeGeometry(idxTopK: 2048, window: 0)
+        let hal = try QWHal(geometry: geo, weightBasis: .standard)
+        let opMTP = try QWMLAAttnOperator(
+            hal: hal, geometry: geo, numAttnLayers: 2, maxContext: 8192, maxPrefillChunk: 16,
+            oGateInQKV: true, mtpDenseOnly: true
+        )
+        let mtpLayer = 1
+        XCTAssertNil(opMTP.inheritedMTPBlockListRow(forPos: 4096, fullAttnLayer: mtpLayer))
+
+        opMTP.lastIndexedSelectionPos0 = 4096
+        opMTP.lastIndexedSelectionRows = 4
+        opMTP.lastIndexedSelectionMinPos = 2048
+        XCTAssertNil(opMTP.inheritedMTPBlockListRow(forPos: 4096, fullAttnLayer: 0))
+        XCTAssertNil(opMTP.inheritedMTPBlockListRow(forPos: 4095, fullAttnLayer: mtpLayer))
+        XCTAssertEqual(opMTP.inheritedMTPBlockListRow(forPos: 4096, fullAttnLayer: mtpLayer), 0)
+        XCTAssertEqual(opMTP.inheritedMTPBlockListRow(forPos: 4099, fullAttnLayer: mtpLayer), 3)
+        XCTAssertEqual(opMTP.inheritedMTPBlockListRow(forPos: 4100, fullAttnLayer: mtpLayer), 3)
+        XCTAssertNil(opMTP.inheritedMTPBlockListRow(forPos: 4110, fullAttnLayer: mtpLayer))
+
+        // Rejected speculative draft rollback keeps only retained prefix rows.
+        opMTP.truncatePosition(4098)
+        XCTAssertEqual(opMTP.lastIndexedSelectionRows, 2)
+        XCTAssertEqual(opMTP.inheritedMTPBlockListRow(forPos: 4097, fullAttnLayer: mtpLayer), 1)
+        XCTAssertEqual(opMTP.inheritedMTPBlockListRow(forPos: 4098, fullAttnLayer: mtpLayer), 1)
+
+        // Session switch / cache restore clears inherited selection completely.
+        opMTP.resetCoarseWatermarks()
+        XCTAssertNil(opMTP.inheritedMTPBlockListRow(forPos: 4097, fullAttnLayer: mtpLayer))
+
+        let opTrunkOnly = try QWMLAAttnOperator(
+            hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 8192, maxPrefillChunk: 16,
+            oGateInQKV: true, mtpDenseOnly: false
+        )
+        opTrunkOnly.lastIndexedSelectionPos0 = 4096
+        opTrunkOnly.lastIndexedSelectionRows = 2
+        opTrunkOnly.lastIndexedSelectionMinPos = 2048
+        XCTAssertNil(opTrunkOnly.inheritedMTPBlockListRow(forPos: 4096, fullAttnLayer: 0))
+    }
 }

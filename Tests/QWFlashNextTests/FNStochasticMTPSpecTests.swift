@@ -187,4 +187,42 @@ final class FNStochasticMTPSpecTests: XCTestCase {
         XCTAssertEqual(head.argmaxTokens(count: res.tokens.count), res.tokens)
         XCTAssertEqual(head.readLogits(row: 1)[12], 5.0, accuracy: 1e-6)
     }
+
+    func testFNGPUHeadApple9StochasticLogitRoutingPolicy() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+                || MTLCreateSystemDefaultDevice() == nil,
+            "requires Apple Silicon Metal device"
+        )
+        let prior = getenv("QW_SIMULATE_GPU_FAMILY").map { String(cString: $0) }
+        setenv("QW_SIMULATE_GPU_FAMILY", "apple9", 1)
+        defer {
+            if let prior { setenv("QW_SIMULATE_GPU_FAMILY", prior, 1) } else { unsetenv("QW_SIMULATE_GPU_FAMILY") }
+        }
+        let a9Hal = try QWHal(geometry: .qwen38_27b)
+        let bufBytes = 32768 * (512 / 32) * 36
+        let dummy = try XCTUnwrap(a9Hal.device.makeBuffer(length: bufBytes, options: .storageModeShared))
+        let tv = QWTensorValue(region: QWMRegion(buffer: dummy, base: 0, length: bufBytes),
+                               offset: 0, shape: QWTensorShape([bufBytes / 2], .f16))
+        let aq4 = try XCTUnwrap(QWWeightView(blocks: tv, n: 32768, k: 512, bits: 4, groupSize: 64,
+                                             isRotated: true, isIncumbentContainer: false))
+        let aq8 = try XCTUnwrap(QWWeightView(blocks: tv, n: 32768, k: 512, bits: 8, groupSize: 32,
+                                             isRotated: true, isIncumbentContainer: false))
+        let inc = try XCTUnwrap(QWWeightView(blocks: tv, n: 32768, k: 512, bits: 4, groupSize: 32,
+                                             isRotated: true, isIncumbentContainer: true))
+        let shvq = try XCTUnwrap(QWWeightView(blocks: tv, n: 32768, k: 512, bits: 4, groupSize: 32,
+                                              isRotated: true, isIncumbentContainer: false, isSHVQ: true))
+
+        XCTAssertFalse(FNGPUHead.canUseNaxHead(hal: a9Hal, weight: aq4, rows: 4))
+        XCTAssertTrue(FNGPUHead.canUseNaxHead(hal: a9Hal, weight: aq4, rows: 5))
+        XCTAssertTrue(FNGPUHead.canUseNaxHead(hal: a9Hal, weight: aq8, rows: 8))
+        XCTAssertFalse(FNGPUHead.canUseNaxHead(hal: a9Hal, weight: shvq, rows: 8))
+
+        XCTAssertFalse(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: aq4, rows: 3, allowSinglePassArgmax: true))
+        XCTAssertFalse(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: aq4, rows: 4, allowSinglePassArgmax: true))
+        XCTAssertTrue(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: aq8, rows: 3, allowSinglePassArgmax: true))
+        XCTAssertTrue(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: aq8, rows: 4, allowSinglePassArgmax: true))
+        XCTAssertFalse(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: inc, rows: 4, allowSinglePassArgmax: true))
+        XCTAssertFalse(FNGPUHead.prefersSinglePassStochasticArgmax(hal: a9Hal, weight: aq8, rows: 4, allowSinglePassArgmax: false))
+    }
 }

@@ -69,6 +69,7 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction: String,
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws
 }
@@ -111,9 +112,27 @@ extension QWInferenceEngine {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction _: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         throw QWModuleError.notImplemented("exportPrefillTaps")
+    }
+
+    public func exportPrefillTaps(
+        sequences: [[Int]],
+        targetLayerIds: [Int],
+        virtualLayerCapture: Bool,
+        topK: Int,
+        onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
+    ) throws {
+        try exportPrefillTaps(
+            sequences: sequences,
+            targetLayerIds: targetLayerIds,
+            virtualLayerCapture: virtualLayerCapture,
+            topK: topK,
+            hcTapReduction: "stream_mean",
+            onChunk: onChunk
+        )
     }
 }
 

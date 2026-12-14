@@ -441,6 +441,7 @@ public actor QWEngineLifecycleActor {
     var activeMemoryPack: ActiveMemoryPackState? = nil
     var preMountKVMode: QWKVMode? = nil
     var preMountMaxContext: Int? = nil
+    var preMountLSAConfig: QWLSAConfig? = nil
     var inFlightRequests: Int = 0
     var inFlightDrainWaiters: [CheckedContinuation<Void, Never>] = []
 

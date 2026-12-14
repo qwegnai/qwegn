@@ -7,36 +7,36 @@
 using namespace metal;
 
 template <uint KV_MODE>
-METAL_FUNC half2 qwg_mma_kv_meta_half(device const half* meta, uint seg, uint dh) {
+METAL_FUNC half2 qwg_mma_kv_meta_half(device const half* meta, uint64_t seg, uint dh) {
     if constexpr (KV_MODE == 2u) {
         return half2(meta[seg], 0.0h);
     } else if constexpr (KV_MODE == 3u) {
-        return ((device const half2*)meta)[seg * 2u + dh];
+        return ((device const half2*)meta)[seg * 2ull + uint64_t(dh)];
     } else {
         return half2(1.0h, 0.0h);
     }
 }
 
 template <uint KV_MODE>
-METAL_FUNC vec<half, 8> qwg_mma_kv_load_vec8(device const uchar* buf, uint seg, uint d0, half2 m) {
+METAL_FUNC vec<half, 8> qwg_mma_kv_load_vec8(device const uchar* buf, uint64_t seg, uint d0, half2 m) {
     constexpr uint D = 256u;
     if constexpr (KV_MODE == 0u) {
-        device const float* row = ((device const float*)buf) + (uint64_t)seg * D + d0;
+        device const float* row = ((device const float*)buf) + seg * D + d0;
         const float4 lo = *(device const float4*)row;
         const float4 hi = *(device const float4*)(row + 4u);
         return vec<half, 8>(half(lo.x), half(lo.y), half(lo.z), half(lo.w),
                             half(hi.x), half(hi.y), half(hi.z), half(hi.w));
     } else if constexpr (KV_MODE == 1u) {
-        return *(device const vec<half, 8>*)(((device const half*)buf) + (uint64_t)seg * D + d0);
+        return *(device const vec<half, 8>*)(((device const half*)buf) + seg * D + d0);
     } else if constexpr (KV_MODE == 2u) {
-        device const char* row = ((device const char*)buf) + (uint64_t)seg * D + d0;
+        device const char* row = ((device const char*)buf) + seg * D + d0;
         const char4 c0 = *(device const char4*)row;
         const char4 c1 = *(device const char4*)(row + 4u);
         const half sc = m.x;
         return vec<half, 8>(half(c0.x) * sc, half(c0.y) * sc, half(c0.z) * sc, half(c0.w) * sc,
                             half(c1.x) * sc, half(c1.y) * sc, half(c1.z) * sc, half(c1.w) * sc);
     } else {
-        const uchar4 b4 = *(device const uchar4*)(buf + (uint64_t)seg * (D / 2u) + (d0 >> 1u));
+        const uchar4 b4 = *(device const uchar4*)(buf + seg * (D / 2u) + (d0 >> 1u));
         const half sc = m.x, mn = m.y;
         return vec<half, 8>(fma(half(b4.x & 0x0Fu), sc, mn), fma(half(b4.x >> 4u), sc, mn),
                             fma(half(b4.y & 0x0Fu), sc, mn), fma(half(b4.y >> 4u), sc, mn),
@@ -47,13 +47,13 @@ METAL_FUNC vec<half, 8> qwg_mma_kv_load_vec8(device const uchar* buf, uint seg, 
 
 template <uint KV_MODE>
 METAL_FUNC void qwg_mma_load_kv_half(device const uchar* buf, device const half* meta,
-                                     threadgroup const uint* tgSeg, uint s0, uint sEnd,
-                                     uint dh, uint tid, threadgroup half* kvTile) {
+                                     threadgroup const uint* tgRow, uint nkv, uint kvh,
+                                     uint s0, uint sEnd, uint dh, uint tid, threadgroup half* kvTile) {
     for (uint i = tid; i < 256u; i += 128u) {
         const uint r = i >> 4u, c8 = (i & 15u) * 8u;
         half4 h0 = half4(0.0h), h1 = half4(0.0h);
         if (s0 + r < sEnd) {
-            const uint seg = tgSeg[r];
+            const uint64_t seg = uint64_t(tgRow[r]) * uint64_t(nkv) + uint64_t(kvh);
             const half2 m = qwg_mma_kv_meta_half<KV_MODE>(meta, seg, dh);
             const vec<half, 8> v8 = qwg_mma_kv_load_vec8<KV_MODE>(buf, seg, dh * 128u + c8, m);
             h0 = half4(v8[0], v8[1], v8[2], v8[3]);
@@ -155,7 +155,7 @@ static inline void qwg_attn_sparse_gated_mma_impl(device const float* q,
                                                   threadgroup float*  mH,
                                                   threadgroup float*  lH,
                                                   threadgroup float*  corrH,
-                                                  threadgroup uint*   tgSeg,
+                                                  threadgroup uint*   tgRow,
                                                   uint3 tg, uint tid, uint sg, uint lane) {
     constexpr uint D = 256u;
     constexpr uint TOPK = 512u;
@@ -216,20 +216,20 @@ static inline void qwg_attn_sparse_gated_mma_impl(device const float* q,
     for (uint s0 = sBegin; s0 < sEnd; s0 += 16u) {
         if (tid < 16u) {
             const uint slot = s0 + tid;
-            uint seg = 0u;
+            uint row = 0u;
             if (slot < sEnd) {
                 const uint blkIdx = (slot < nsel * 4u)
                     ? ((!QW_QSA_ENABLED || complete <= TOPK) ? (slot >> 2u) : uint(blk[slot >> 2u])) : complete;
-                seg = min(blkIdx * 4u + (slot & 3u), pq) * nkv + kvh;
+                row = min(blkIdx * 4u + (slot & 3u), pq);
             }
-            tgSeg[tid] = seg;
+            tgRow[tid] = row;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 sacc = simdgroup_float8x8(0.0f);
         #pragma clang loop unroll(disable)
         for (uint dh = 0u; dh < 2u; ++dh) {
-            qwg_mma_load_kv_half<KV_MODE>(k, kMeta, tgSeg, s0, sEnd, dh, tid, kvTile);
+            qwg_mma_load_kv_half<KV_MODE>(k, kMeta, tgRow, nkv, kvh, s0, sEnd, dh, tid, kvTile);
             #pragma unroll
             for (uint kSub = 0u; kSub < 16u; ++kSub) {
                 simdgroup_half8x8 qf, kf;
@@ -273,12 +273,12 @@ static inline void qwg_attn_sparse_gated_mma_impl(device const float* q,
             simdgroup_load(pf10, pBuf + 8u * 16u, 16u);
             simdgroup_load(pf11, pBuf + 8u * 16u + 8u, 16u);
         }
-        qwg_mma_load_kv_half<KV_MODE>(v, vMeta, tgSeg, s0, sEnd, 0u, tid, kvTile);
+        qwg_mma_load_kv_half<KV_MODE>(v, vMeta, tgRow, nkv, kvh, s0, sEnd, 0u, tid, kvTile);
         qwg_mma_pv_dh(o0Lo, pf00, pf01, kvTile, sg, corr0);
         if (!gqa8) qwg_mma_pv_dh(o1Lo, pf10, pf11, kvTile, sg, corr1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        qwg_mma_load_kv_half<KV_MODE>(v, vMeta, tgSeg, s0, sEnd, 1u, tid, kvTile);
+        qwg_mma_load_kv_half<KV_MODE>(v, vMeta, tgRow, nkv, kvh, s0, sEnd, 1u, tid, kvTile);
         qwg_mma_pv_dh(o0Hi, pf00, pf01, kvTile, sg, corr0);
         if (!gqa8) qwg_mma_pv_dh(o1Hi, pf10, pf11, kvTile, sg, corr1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -327,10 +327,10 @@ kernel void NAME(device const float* q        [[buffer(0)]], \
     threadgroup float4 qBuf[16 * 33], kvBuf[16 * 17]; \
     threadgroup half pBuf[16 * 16]; \
     threadgroup float mH[16], lH[16], corrH[16]; \
-    threadgroup uint tgSeg[16]; \
+    threadgroup uint tgRow[16]; \
     qwg_attn_sparse_gated_mma_impl<MODE, false>(q, k, v, gate, list, out, T, nh, nkv, pos0, kMeta, vMeta, \
         out16, hasOut16, nullptr, nullptr, 1u, (threadgroup half*)qBuf, (threadgroup half*)kvBuf, \
-        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgSeg, uint3(tg.x, tg.y, 0u), tid, sg, lane); \
+        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgRow, uint3(tg.x, tg.y, 0u), tid, sg, lane); \
 }
 
 #define DEFINE_ATTN_SPARSE_GATED_MMA_SPLIT_KERNEL(NAME, MODE) \
@@ -352,10 +352,10 @@ kernel void NAME(device const float* q      [[buffer(0)]], \
     threadgroup float4 qBuf[16 * 33], kvBuf[16 * 17]; \
     threadgroup half pBuf[16 * 16]; \
     threadgroup float mH[16], lH[16], corrH[16]; \
-    threadgroup uint tgSeg[16]; \
+    threadgroup uint tgRow[16]; \
     qwg_attn_sparse_gated_mma_impl<MODE, true>(q, k, v, nullptr, list, nullptr, T, nh, nkv, pos0, kMeta, vMeta, \
         nullptr, 0u, partO, partML, splits, (threadgroup half*)qBuf, (threadgroup half*)kvBuf, \
-        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgSeg, tg, tid, sg, lane); \
+        (threadgroup float*)kvBuf, pBuf, mH, lH, corrH, tgRow, tg, tid, sg, lane); \
 }
 
 DEFINE_ATTN_SPARSE_GATED_MMA_KERNEL(qwg_attn_sparse_gated_mma_f32, 0u)

@@ -337,10 +337,13 @@ final class QWDFlashPrefixStateTests: XCTestCase {
         populateSlot(srcSlot, config: drafterA.config, seed: 37)
 
         let rowBytes = drafterA.config.numKeyValueHeads * drafterA.config.headDim * 2
-        for tokenCount in [0, 7, 40] {
+        for (idx, tokenCount) in [0, 7, 40].enumerated() {
+            srcSlot.validStart = idx == 2 ? 24 : 0
+            dstSlotA.validStart = 99
             let blob = drafterA.capturePrefixBlob(slot: srcSlot, tokenCount: tokenCount)
             XCTAssertEqual(blob.count, QWDFlashDrafter.prefixPayloadBytes(config: drafterA.config, tokenCount: tokenCount))
             XCTAssertEqual(drafterA.restorePrefixBlob(blob, into: dstSlotA, expectedTokens: tokenCount), tokenCount)
+            XCTAssertEqual(dstSlotA.validStart, srcSlot.validStart)
             XCTAssertNil(drafterA.restorePrefixBlob(blob, into: dstSlotA, expectedTokens: tokenCount + 1))
             XCTAssertNil(drafterB.restorePrefixBlob(blob, into: dstSlotB, expectedTokens: tokenCount))
 

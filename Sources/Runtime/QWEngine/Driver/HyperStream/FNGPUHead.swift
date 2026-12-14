@@ -242,12 +242,25 @@ public final class FNGPUHead {
         }
     }
 
-    private func canUseNaxHead(hal: QWHal, rows: Int) -> Bool {
-        rows >= 5 && hal.caps.isMetal4TensorCapable
-            && weight.k >= 512 && weight.k % 64 == 0 && weight.containerKind != .bf16
-            && (weight.isIncumbentContainer
-                || QWGemmAQ.naxF32KernelName(bits: weight.bits, group: weight.groupSize,
-                                             isSHVQ: weight.isSHVQ, useNAX: true) != nil)
+    internal static func canUseNaxHead(hal: QWHal, weight: QWWeightView, rows: Int) -> Bool {
+        guard rows >= 5, weight.k >= 512, weight.k % 64 == 0, weight.containerKind != .bf16 else {
+            return false
+        }
+        let useNAX = hal.caps.isMetal4TensorCapable
+        guard useNAX || (hal.caps.supportsSimdgroupMMA && !weight.isSHVQ && weight.n >= 32768) else {
+            return false
+        }
+        return weight.isIncumbentContainer
+            || QWGemmAQ.naxF32KernelName(bits: weight.bits, group: weight.groupSize,
+                                         isSHVQ: weight.isSHVQ, useNAX: useNAX) != nil
+    }
+
+    internal static func prefersSinglePassStochasticArgmax(
+        hal: QWHal, weight: QWWeightView, rows: Int, allowSinglePassArgmax: Bool
+    ) -> Bool {
+        let maxPair = QWGemm.f32V4MaxPairRows(hal: hal, weight: weight)
+        return allowSinglePassArgmax && !weight.isSHVQ && rows <= 8
+            && (rows >= 5 || (rows > maxPair && weight.bits >= 8))
     }
 
     private func encodeHeadLogitsNax(_ enc: any MTLComputeCommandEncoder, hal: QWHal, rows: Int) throws {
@@ -268,9 +281,11 @@ public final class FNGPUHead {
                 x: QWFPBufferSlice(mixed), y: QWFPBufferSlice(activeLogits),
                 m: rows, inDtype: .f32, outDtype: .f32
             )
-        } else if canUseNaxHead(hal: hal, rows: rows) {
+        } else if Self.canUseNaxHead(hal: hal, weight: weight, rows: rows) {
             try encodeHeadLogitsNax(enc, hal: hal, rows: rows)
-        } else if allowSinglePassArgmax && rows >= 5 && rows <= 8 && !weight.isSHVQ {
+        } else if Self.prefersSinglePassStochasticArgmax(
+            hal: hal, weight: weight, rows: rows, allowSinglePassArgmax: allowSinglePassArgmax
+        ) {
             try QWGemm.encodeHQ4F32V4Argmax(
                 enc, hal: hal, weight: weight, x: rotM, y: logits,
                 keysHi: keysHi, keysLo: keysLo, rows: rows, writeLogits: true)

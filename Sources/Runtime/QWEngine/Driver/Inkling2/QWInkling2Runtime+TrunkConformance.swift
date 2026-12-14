@@ -243,6 +243,9 @@ extension QWInkling2Runtime {
                 )
                 if pinAsSharedBase {
                     prefixCache.storeSharedBase(entry: entry)
+                    if let lsaData = entry.lsaIndexerData {
+                        lsaOperator?.setPinnedBaseState(lsaData, position: entry.key.tokens.count)
+                    }
                 }
                 return writtenBytes
             } catch {
@@ -266,12 +269,18 @@ extension QWInkling2Runtime {
                 hasDFlash: dflash != nil
             )
             prefixCache.storeSharedBase(entry: entry)
+            if let lsaData = entry.lsaIndexerData {
+                lsaOperator?.setPinnedBaseState(lsaData, position: entry.key.tokens.count)
+            }
             return (entry.key.tokens, entry.byteCount)
         }
     }
 
     func unmountSharedBasePrefixes() {
-        execLock.withLock { prefixCache.removeSharedBaseEntries() }
+        execLock.withLock {
+            prefixCache.removeSharedBaseEntries()
+            lsaOperator?.setPinnedBaseState(nil, position: 0)
+        }
     }
 
     func elapsedSeconds(_ duration: Duration) -> Double {
@@ -306,8 +315,8 @@ extension QWInkling2Runtime {
 
     func resetSharedAuxOperators() {
         dspark?.reset()
+        dflash?.sessionSlots.first?.validStart = 0
         if let lsa = lsaOperator {
-            lsa.setPinnedBaseState(nil, position: 0)
             _ = lsa.restoreIndexerState(Data(), position: 0)
             lsa.stateOwner = nil
         }
@@ -334,7 +343,7 @@ extension QWInkling2Runtime {
                limit: request.prompt.count, allowExact: true,
                requireLSA: allowAuxOperators && lsaOperator != nil,
                requireDSpark: allowAuxOperators && dspark != nil,
-               requireDFlash: allowAuxOperators && dflash != nil
+               requireDFlash: false
            ) {
             let outcome = QWInkling2PrefixCache.restore(
                 entry: entry, into: slot, kvModeRaw: session.kvModeRaw,

@@ -45,10 +45,39 @@ extension QWEngineDriver {
         guard let factor = Float(value) else {
             throw QWEngineDriverError.badYaRN("'\(value)' is not a number")
         }
-        guard factor.isFinite, factor > 0, factor <= 64 else {
-            throw QWEngineDriverError.badYaRN("factor \(value) outside (0, 64]")
+        guard factor.isFinite, factor > 0, factor <= 256 else {
+            throw QWEngineDriverError.badYaRN("factor \(value) outside (0, 256]")
         }
         return factor > 1 ? factor : nil
+    }
+
+    static func resolveMLAYaRNOverride(
+        geometry: QWModelGeometry,
+        effectiveMaxTokens: Int,
+        explicitFactor: Float?
+    ) -> QWModelDescriptor.YarnRopeConfig? {
+        let native = geometry.mlaConfig?.rope?.yarn ?? geometry.hybridMLAConfig?.yarn ?? geometry.yarnRopeConfig
+        let origMaxPos = native?.originalMaxPositionEmbeddings ?? geometry.originalMaxPositionEmbeddings
+        if let f = explicitFactor {
+            return QWModelDescriptor.YarnRopeConfig(
+                factor: Double(f),
+                originalMaxPositionEmbeddings: origMaxPos,
+                betaFast: native?.betaFast ?? 32.0,
+                betaSlow: native?.betaSlow ?? 1.0,
+                mscale: native?.mscale ?? 1.0,
+                mscaleAllDim: native?.mscaleAllDim ?? 0.0
+            )
+        }
+        guard effectiveMaxTokens > geometry.maxPositionEmbeddings else { return nil }
+        let extFactor = Double(effectiveMaxTokens) / Double(max(1, origMaxPos))
+        return QWModelDescriptor.YarnRopeConfig(
+            factor: max(extFactor, native?.factor ?? 1.0),
+            originalMaxPositionEmbeddings: origMaxPos,
+            betaFast: native?.betaFast ?? 32.0,
+            betaSlow: native?.betaSlow ?? 1.0,
+            mscale: native?.mscale ?? 1.0,
+            mscaleAllDim: native?.mscaleAllDim ?? 0.0
+        )
     }
 
     static func resolveMTPAdaptiveEntropyThreshold(_ value: String?) throws -> Double {
@@ -219,7 +248,8 @@ extension QWEngineDriver {
                               prefillChunk: Int = 4096) -> Int {
         let attnLayers = (0..<geometry.numVirtualLayers).filter { geometry.isVirtualLayerFullAttention($0) }
         let pageBytes = QWKVCache.pageBytes(mode: kvMode, geometry: geometry)
-        let trunkTables = QWKVCache.tableSlotBytes * 2 * attnLayers.count * QWKVCache.maxSeqs
+        let slotBytes = QWKVCache.tableSlotBytes(forMaxTokens: maxTokens)
+        let trunkTables = slotBytes * 2 * attnLayers.count * QWKVCache.maxSeqs
         let trunkPoolBytes: Int
         if geometry.hasAnySlidingWindow {
             let pagesSum = attnLayers.reduce(0) { acc, v in
@@ -233,7 +263,7 @@ extension QWEngineDriver {
         }
         let trunk = trunkPoolBytes + trunkTables
         let mtp = mtpDrafts > 0
-            ? (kvPagesPerPool(maxTokens: maxTokens) * 2 * pageBytes + QWKVCache.tableSlotBytes * 2 * QWKVCache.maxSeqs)
+            ? (kvPagesPerPool(maxTokens: maxTokens) * 2 * pageBytes + slotBytes * 2 * QWKVCache.maxSeqs)
             : 0
         return trunk + mtp
     }

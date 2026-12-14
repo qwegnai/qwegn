@@ -380,19 +380,55 @@ extension QWEngineDriver {
         let session = try makeSession(promptTokens: prompt.count)
         defer { finishSession(session) }
         return try requestGate.withRequest(flight: flight) { permit in
-            guard prompt.count < ropeRows else {
+            guard prompt.count <= ropeRows else {
                 throw QWEngineDriverError.posBeyondTable(prompt.count)
             }
             let topK = max(0, min(20, topLogprobsCount))
             let lpSampler = QWSampler(config: sampling)
             var out: [QWTokenLogprob] = []
-            out.reserveCapacity(prompt.count - 1)
             func recordLogprob(chosenToken: Int) {
                 let rawLogits = sc.logits.region.pointer.advanced(by: sc.logits.offset)
                     .assumingMemoryBound(to: Float.self)
                 let rowBuf = UnsafeBufferPointer(start: rawLogits, count: geometry.vocab)
                 out.append(lpSampler.computeTokenLogprob(logits: rowBuf, chosenToken: chosenToken, topK: topK))
             }
+            if let windows = QWTrunkRuntimeSupport.parseEchoLogprobWindows(promptCount: prompt.count) {
+                let totalEval = windows.reduce(0) { $0 + $1.count }
+                out.reserveCapacity(totalEval)
+                let savedCollectLP = activeCollectLogprobs
+                activeCollectLogprobs = true
+                defer { activeCollectLogprobs = savedCollectLP }
+                let maxStep = max(1, psc.maxChunk)
+                for window in windows {
+                    if shouldStop?() == true { break }
+                    while session.position < window.lowerBound {
+                        if shouldStop?() == true { break }
+                        let count = min(maxStep, window.lowerBound - session.position)
+                        _ = try prefillChunk(
+                            session, tokens: prompt, start: session.position, count: count,
+                            runsHead: false, mode: gdnPrefillMode, permit: permit
+                        )
+                    }
+                    let bucketStartOut = out.count
+                    for i in window {
+                        if shouldStop?() == true { break }
+                        if i == 0 {
+                            _ = try prefillChunk(
+                                session, tokens: prompt, start: 0, count: 1,
+                                runsHead: true, mode: gdnPrefillMode, permit: permit
+                            )
+                        } else {
+                            _ = try decodeStep(session, token: prompt[i], permit: permit)
+                        }
+                        recordLogprob(chosenToken: prompt[i + 1])
+                    }
+                    QWTrunkRuntimeSupport.emitEchoPPLBucketSummary(
+                        start: window.lowerBound, logprobs: out[bucketStartOut..<out.count]
+                    )
+                }
+                return out
+            }
+            out.reserveCapacity(prompt.count - 1)
             _ = try prefillChunk(
                 session, tokens: prompt, start: 0, count: 1,
                 runsHead: true, mode: gdnPrefillMode, permit: permit

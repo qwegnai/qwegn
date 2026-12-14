@@ -482,7 +482,8 @@ public final class QWEngineDriver: @unchecked Sendable {
         let caches = try Self.makeKVCaches(
             hal: prelimHal, arena: budget.arena, attnLayers: attnL, kvMode: kvMode,
             geometry: geometry, mtpDrafts: needsMTPCache ? startup.mtpDrafts : 0,
-            trunkKVBytes: budget.trunkKVBytes, mtpKVBytes: budget.mtpKVBytes)
+            trunkKVBytes: budget.trunkKVBytes, mtpKVBytes: budget.mtpKVBytes,
+            maxTokens: budget.effectiveMaxTokens, prefillChunk: chunkRows)
 
         let asub = budget.arena.activationsRegion(); let gsub = budget.arena.gdnRegion()
         let pOff = try gsub.allocate(bytes: budget.pCarveBytes)
@@ -523,15 +524,17 @@ public final class QWEngineDriver: @unchecked Sendable {
             mtpDrafts: startup.mtpDrafts, dflashDrafter: dflash, dsparkDrafter: dspark,
             slotCount: resolvedSlotCount)
 
-        let effectiveLSAConfig = (!geometry.usesAnyMLA && geometry.blockSparseGQAConfig == nil)
-            ? lsaConfig.resolvingAdaptiveBudget(forMaxContext: budget.effectiveMaxTokens)
-            : lsaConfig
-        self.lsaConfig = effectiveLSAConfig
         let lsaOp = try QWLSAOperator.makeIfEnabled(
-            hal: prelimHal, geometry: geometry, lsaConfig: effectiveLSAConfig, packPath: packPath,
+            hal: prelimHal, geometry: geometry, lsaConfig: lsaConfig, packPath: packPath,
             pack: startup.pack, safetensors: stContainer, attnLayers: attnL,
             maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)
+        self.lsaConfig = lsaOp?.config ?? lsaConfig
         let mlaCfg = geometry.mlaConfig
+        let mlaYarnOverride = Self.resolveMLAYaRNOverride(
+            geometry: geometry,
+            effectiveMaxTokens: budget.effectiveMaxTokens,
+            explicitFactor: yarnFactor
+        )
         let mlaOp = try QWMLAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, attnLayers: attnL,
             maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows,
@@ -542,7 +545,8 @@ public final class QWEngineDriver: @unchecked Sendable {
             oGateInQKV: decoder.layers.contains { $0.attn?.mla?.oGateInQKV == true }
                 || (geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
             mtpDenseOnly: needsMTPCache && (geometry.mtpConfig?.attentionIsSparse == false),
-            hasSub2KVBL: earlyPlan.profile.hasSub2SHVQ)
+            hasSub2KVBL: earlyPlan.profile.hasSub2SHVQ,
+            yarnOverride: mlaYarnOverride)
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, attnLayers: attnL,
             kvMode: kvMode, maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)

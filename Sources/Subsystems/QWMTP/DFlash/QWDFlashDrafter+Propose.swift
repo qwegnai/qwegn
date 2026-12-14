@@ -597,7 +597,8 @@ extension QWDFlashDrafter {
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                 bar()
 
-                let activeCtx = min(cacheOffset, config.maxCacheSize)
+                var validStartU = UInt32(max(0, min(slot.validStart, cacheOffset)))
+                let activeCtx = min(max(0, cacheOffset - Int(validStartU)), config.maxCacheSize)
                 let gqaRatio = max(1, config.numAttentionHeads / max(1, config.numKeyValueHeads))
                 let useNaxSplit = psoAttnNaxSplit != nil
                 let splitQTiles = useNaxSplit
@@ -625,6 +626,7 @@ extension QWDFlashDrafter {
                     enc.setBytes(&qHeadsU, length: 4, index: 9)
                     enc.setBytes(&kvHeadsU, length: 4, index: 10)
                     enc.setBytes(&splitsU, length: 4, index: 11)
+                    enc.setBytes(&validStartU, length: 4, index: 12)
                     enc.dispatchThreadgroups(
                         MTLSize(width: config.numKeyValueHeads, height: splitQTiles, depth: attnSplits),
                         threadsPerThreadgroup: MTLSize(width: useNaxSplit ? 32 : 128, height: 1, depth: 1))
@@ -652,6 +654,7 @@ extension QWDFlashDrafter {
                     enc.setBytes(&isCausalU, length: 4, index: 7)
                     enc.setBytes(&qHeadsU, length: 4, index: 8)
                     enc.setBytes(&kvHeadsU, length: 4, index: 9)
+                    enc.setBytes(&validStartU, length: 4, index: 10)
                     let qGroups = max(1, (gqaRatio * M + 3) / 4)
                     enc.dispatchThreadgroups(MTLSize(width: config.numKeyValueHeads, height: qGroups, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

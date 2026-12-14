@@ -12,39 +12,75 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
-## [0.53.0] - 2026-12-13 — Full throttle
+## [0.54.0] - 2026-12-14
 
-Full throttle unlocks zero-spill Apple M1–M5 decode, Split-KV and NAX `DFlash-2` attention, and GPU stochastic speculative verification across all three runtimes. This minor release wins `10/10` HTTP decode workloads against `MTPLX v3.0.1` (`9/9` full `q4`-KV sweep) with `294/294` `llmprobe` conformance.
+Qwegn v0.54.0 extends sparse attention to 16M tokens, upgrades Vault v2 recall, and speeds up Apple9 decode. This release passes 69/69 1M needle runs and cuts 6.58M-token repo TTFT 430×–2,090× vs 4M with Memory Packs.
+
+### Headline Results (Apple M5 Max & Simulated `Apple9`)
+
+| Area | Result | Highlight |
+| --- | --- | --- |
+| `1M` ULSA sweep (`69/69` needles) | **`6,033 / 120.9 tok/s`** `Qwen3.6` | **`+78.4%`** `Qwen4` dec · **`+26.1%`** `92K` |
+| Beyond-`1M` engine (`<= 16M` KV) | **`4.20M`** `Qwen4` · **`4.28M`** `Inkling-2` | **`82.9%`** `top-1` · **`8/8`** needles |
+| `.qwcache` + `Vault v2` (`6.58M` repo) | **`0.74–2.38 s`** TTFT · **`6/6`** recall | **`430×–2,090×`** vs `4M` · **`-99.45%`** prompt |
+| `Apple9` verify & `AQ*` unpack | **`+4.4–15.3%`** heads · **`+3.6–4.3%`** `AQ*` | **`0 B`** spill · greedy bit-exact |
+| `GigaChat4` MTP & `Sink-Rel` `fastT4` | **`+6.7%`** `98.6K` · **`+5.3%`** `99K` | **`-89%`** spill (`144 -> 16 B`) |
 
 ### Speed Gains
 
-- `MTPLX v3.0.1` Race Top Results (`Qwen4-35B-A3B` + `DFlash-2`, M5 Max, `73,728` context): Win all `9/9` true `q4`-KV workloads (`250.4 tok/s` code `+38.5%`, `179.7 tok/s` systems `+44.2%`, `234.7–246.8 tok/s` rewrite `+48.1%` to `+55.7%`). Reach `5,424.7 tok/s` on `16K` `q4` prefill (`+15.4%`) and `3.12 s` boot (`7.1×` faster). Win `5/5` matched `f16`-KV decode workloads (`234.7–246.0 tok/s` code `+31.6%` to `+37.9%`, `176.5 tok/s` systems `+39.1%`, `191.2–229.3 tok/s` math). Win all `4/4` warm prefix-cache hits (`7–8 ms` exact `32.6×–37.3×`, `122 ms` partial `4K` `6.64×`) and reach `614.6 tok/s` at `x8` (`2.27×`). Hold `362.4 tok/s` at `65.4K` (`212.8` vs `200.3` stochastic) and pass `294/294` `llmprobe` MUST checks (`rc=0`, `6m 11s`).
-- `QWHAL`, `QWGDN`, `QWVision`, and `QWEngine` (`qwgdn_f32.metal`, `qwgdn_f32_k4.metal`, `qw_ink2_loop_conv.metal`, `qwvision.metal`, `QWMLAAttnOperator+BatchDecodeNoPE`, `QWDecisionPackEngine+Inputs`, `DriverBatchDecode`, `QWInkling2Forward+MoE`, `QWInkling2Runtime+DFlash`, `QWRuntimeDoorPlanner+Runtimes`): Remove dead `16 KiB` `Inkling-2` loop-conv threadgroup memory, batch HQ4 MoE rows, and fuse DFlash pre-encode barriers. Add batched F32 GDN (`K4` and `1024`-thread) kernels, batched MLA NoPE decode, GPU decision input gathers, and `QW_LOW_GPR` vision FlashAttention. Lift `Inkling-2-Mini-QWP-Mixed-Fast` decode by `+5.25%` on M5 (`69.25 -> 72.38`), `+3.87%` on `Apple9` (`64.48 -> 68.09`), and `+3.42%` on DSpark. Lift `Inkling-2` DFlash-2 decode by `+3.00%` on `Apple9` and `+2.86%` on M5 Max. Lift `Qwen4-35B-A3B-QAT-QWP_4` prefill by `+3.56%` on `Apple9` and `+1.93%` on M5, and lift `B=4` `GigaChat4` by `+0.69%`.
-- `QWAttn`, `QWKV`, and `QWMetal` (`qwattn_mla_*.metal`, `qwattn_paged_nax.metal`, `qwattn_sink_rel_mma.metal`, `qwqsa.metal`, `qwlsa*.metal`, `qwemeans_coarse*.metal`, `QWAttnDecodeApply`, `QWAttnSplitPolicy`, `QWKVCache`): Cut MLA, QSA, and `hd128` paged NAX threadgroup SRAM, and remove LSA and Sink-Rel MMA register spills. Partition shared-prefix decode runs into zero-spill four-row chunks, and clear only shrunk KV page-table tails. Lift `4K` `Apple9` prefill by `+7.29%` on `Qwen3.8-Flash-Next-QWP-Mixed` (`585.3 -> 620.9 tok/s`) and `+6.44%` on `GigaChat4-37B-A4B-QWP_4` (`1040.6 -> 1104.1 tok/s`). Lift dense `4K` `Apple9` `Inkling-2-Mini-QWP-Mixed-Fast` prefill by `+3.98%` (`718.9 -> 761.7 tok/s`, wall `-2.81%`) with bit-exact SHAs.
-- `QWGEMM`, `QWMetal`, and `QWEngine` (`qw_moe_f32_common.metalh`, `qw_moe_compact_*.metal`, `qw_quant_traits_shvq.metalh`, `qwgemm_shvq_mlp_gdn.metal`, `QWGemmH16`, `QWGemmAQ`, `QWMoEOperator`): Remove stack spills across eight M1–M5 SHVQ, AQ, HQ4, and block-FP MoE and GEMM kernels. Unify FMA accumulation across decode paths. Lift `Apple9` `Qwen4-35B-A3B-QAT-QWP-Mixed` DFlash-2 decode by `+11.45%` (`154.72 -> 171.91 tok/s`), `GigaChat4` by `+2.26%` (`Apple9`) and `+1.10%` (M5), and `Qwen3.8-27B` `Apple9` by `+0.95%`.
-- `QWHead`, `QWMTP`, `QWMetal`, and `QWEngine` (`qwhead_spec_pure.metal`, `qw_dequant_multi_m8.metalh`, `qw_dspark_attn_sg.metal`, `qwdspine.metal`, `QWTokenSelector+PureTemp`, `FNGPUHead`): Add GPU pure-temperature Leviathan-Chen verify, on-device repetition penalty masks, GPU stochastic DSpine refinement, single-pass `row1_m8` heads for `.gpr96Pro`, and Metal 3.2 DSpark attention. Lift `Qwen4-35B-A3B-QAT-QWP_4` pure-temperature stochastic decode (`T=0.7, top_p=1, top_k=0`) by `+360.85%` to `+379.55%` (`23.61 -> 108.97–113.28 tok/s`, wall `-57.55%`). Lift `Qwen3.8-27B-QWP_4` `DSpine` by `+22.85%` (`54.10 -> 65.23 tok/s`) and `Qwen4` `Apple9` DFlash-2 by `+2.54%` (`185.31 -> 189.83 tok/s`) with bit-exact SHAs.
-- `QWMetal`, `QWGDN`, `QWHyperPLE`, `QWRope`, and `QWEngine` (`qwgdn_f32_k4.metal`, `qwkda_gates.metal`, `qwhc_shvq.metal`, `qwrouter.metal`, `qwple.metal`, `qw_shortconv.metal`, `qwrope_general.metal`): Add `512`-thread `K4` GDN F32 recurrence, multi-row KDA gates, SHVQ single-row HC kernels, zero-spill decode routers, and per-kind RoPE tables. Cut `Apple9` Metal 3.2 HC threadgroup SRAM by `75–98%` and lift `Qwen3.8-Flash-Next-QWP-Mixed` `Apple9` decode by `+15.34%` (`50.68 -> 58.55 tok/s`; `+14.85%` at `4K`). Lift `Qwen4-35B-A3B-QAT-QWP_4` `Apple9` decode by `+1.31%` to `+1.52%` and M5 Max `d=0` by `+0.62%` with bit-exact SHAs.
-- `QWEngine` (`FNPrefixCache+DeferredSave`, `FNPrefixCache+Save`, `FNGPUBatchScheduler`): Split large (`> 32 MiB` KV) single-stream prompt prefix saves into a small T0 mutable snapshot and post-response immutable KV assembly. Remove the `25 ms` decode stall at `32K–65K` context (`+6.4%` cold `56.7K`, `335.5 -> 356.9 tok/s`) with identical warm latency (`14.3 ms`).
-- `QWMetal`, `QWMTP`, and `QWGEMM` (`qwdflash_attn_split.metal`, `qw_gemm_nax.metalh`, `QWDFlashDrafter+Propose`, `QWGemmF32`): Add Split-KV and Metal 4 NAX attention (`maxAttnSplits = 32`, power-of-2 ring masks) for `DFlash 2` and `DSpine` drafters. Add `BN=32` NAX mode (`mode = 3`) for narrow `M <= 16` projections, and run non-MLA propose on a `.concurrent` encoder. Vectorize `qwg_dflash_f16_gemv_batched` with `half4`, and move `qwg_dflash_selector_stochastic` scratch to threadgroup SRAM.
-- `QWHead`, `QWAttn`, and `QWEngine` (`FNGPUHead`, `QWVerifyWindow`, `QWInkling2Forward+Loop`, `QWQSAEncoders`, `FNGPUDecodeStack`): Route `rows >= 5` Metal 4 stochastic verify heads through `QWGemm.encodeNaxF32` across all three runtimes (`-0.38 ms` verify at `rows = 8`). Extend `qwg_qsa_scores_tiled` to `subRows >= 2` above `16K` context and enable `part_radix` at `>= 4096` blocks (`0`-ULP parity). Lift `Qwen4-35B-A3B-QAT-QWP_4` (`f16` KV, `d=7`) by `+6.8%` to `+9.0%` greedy and `+6.3%` to `+11.7%` stochastic across `512–65K`.
-- `QWDFlashConfig` and `FNGPULayer`: Decode top-level `is_causal` into `draftBlockCausal` and add config-driven `HCTapReduction` (`.nextAttnHC` for `specforge_artifact.format == "sglang"`, default `.streamMean`). Capture post-attention `s.mixedA` (`hc=1`) taps on `QWHyperStreamRuntime` when `.nextAttnHC` is active. Lift `Qwen4-35B-A3B-QAT-QWP_4` (`f16` KV) greedy decode by `+44.2%` on code (`209.4 -> 301.9 tok/s`, `τ: 3.49 -> 5.80`). Lift `Qwen4` math by `+15.0%` (`224.5 -> 258.2 tok/s`) and `QAT-QWP-Mixed` (`q4` KV) code by `+15.3%` (`172.6 -> 199.0 tok/s`).
-- `QWMetal`, `QWHead`, `QWMTP`, and `QWEngine` (`qw_spec_common.metalh`, `qwg_dflash_selector_stochastic`, `QWSparseProposalBuffers`, `FNGPUHead`): Add GPU stochastic `DFlash-2` proposal selection and GPU Leviathan-Chen verification across `QWHyperStreamRuntime`, `QWEngineDriver`, and `QWInkling2Runtime`. Route `M=5..8` stochastic verify heads in `FNGPUHead` through single-pass `aqRowBucket: 8`. Lift `T=1.0, top_p=0.95, top_k=20` decode by `+65.5%` on `Qwen4-35B-A3B-QAT-QWP_4` (`153.5 -> 254.1 tok/s`) and `+64.4%` on `QAT-QWP-Mixed` (`139.5 -> 229.4 tok/s`). Lift `Flash-Next` by `+6.7%` code, `GigaChat4` by `+3.7%`, `Qwen3.8-27B` by `+1.2%`, and `Inkling-2` by `+4.3%`.
-- `QWAdaptiveDraftPolicy` and `MTPVerification+Rounds`: Seed block-diffusion cost ratios from `QWMoECostDraftPolicy` geometry and remove the `reach(5) < 0.65` depth cap. Preserve unobserved tail continuation and keep async overlapped DSpark, DFlash, and MTP runs active on `QWEngineDriver`. Lift `Qwen3.8-27B-QWP_4` greedy code by `+6.6%` (`103.0 -> 109.9 tok/s`) and `GigaChat4-37B-A4B-QWP_4` by `+0.9%` (`157.5 -> 158.9 tok/s`).
-- `QWQSAEncoders`, `FNGPULayer+Prefill`, and `FNGPUPrefillStack`: Route `subRows < 16` QSA selection below `16K` context to `qwg_qsa_scores` (`0`-ULP parity) and batch `encodeFnIndexPool` in `attentionDecodeRows`. Skip dead final-layer rows on HyperStream prefill via `.cacheOnly` and `.lastRowOnly`. Lift `Qwen4-35B-A3B-QAT-QWP_4` prefill by `+2.0%` to `+4.6%` across `4K–65K` (`5,676–5,718 tok/s` at `4K`) and decode by `+2.3%` to `+4.1%`.
-- `QWContextCopyDrafter`, `FNPrefixCache+Recurrent`, `FNGPUBatchScheduler`, and `QWHyperStreamRuntime+Seam`: Add evicted-window `4`-gram PLD fallback outside DFlash's `slidingWindow`. Plan one `64`-aligned near-tail recurrent-only prefix checkpoint (`~128..191` tokens before `firstVis`), and save clean post-EOS snapshots (`skipLogits: true`).
+- **`Vault v2` surgical recall (`2.97×` TTFT):** Gate AST spans by code intent to cut tokens `-70.4%` (`100%` symbol hit).
+- **Capability-routed LSA (`+26.1%`):** Route low-KV GQA to Rank-64 `e-means-4096` (`Qwen3.6-35B` `92K` `+26.1%`, `Qwen3.8-27B` `+13.7%`, `3/3` needles).
+- **Apple9 speculative verify (`+15.3%`):** Route Metal 3.2 stochastic heads and narrow `AQ` `DFlash-2` matmuls (`Qwen4-35B` `+4.4–15.3%` sim-`Apple9`).
+- **`GigaChat4` NextN MTP (`+6.7%`):** Inherit last-trunk sparse DSA blocks on dense-only drafts (`81.76 -> 87.22 tok/s`, accept `29% -> 38%`).
+- **`Sink-Rel` `fastT4` decode (`+5.3%`):** Specialize `bfloat4` Q loads and cut spill `-89%` (`Inkling-2` `99K` `51.45 -> 54.17 tok/s`, bit-exact).
+- **Multi-row `AQ*` GEMV unpack (`+4.3%`):** Replace `AQ*` unpack loops with word-outer `rows4_m2` (`Qwen4-35B` sim-`Apple9` `+3.6–4.3%`, `0 B` spill).
 
-### Changed
+### Added
 
-- `Scripts/verify_m_family.sh`: Add `QWHeadTests`, `QWMTPTests`, `QWEngineTests`, and simulated `gpuCores` (`10`, `20`, `80`) sweeps across Apple7–Apple9.
-- `README.md`, `docs/`, `assets/`, and `qwegnai/*` cards: Replace `qwegn_engine_bento.svg` with `qwegn_vs_mtplx_race.svg`, add `MTPLX v3.0.1` race tables, and refresh flagship infographics with Split-KV and pure-temperature gains.
+- **Beyond-`1M` context engine (`<= 16M`):** Add dynamic KV page tables, 64-bit Metal offsets, and MLA-DSA YaRN factors past `1M`.
+- **Exact-vs-ULSA probes:** Add opt-in `QW_ECHO_LOGPROBS_WINDOWS` bucketed PPL and `QW_LSA_MASS_PROBE` `1 - ε` checks with `0` overhead when unset.
+- **HyperStream tap export:** Add `--hc-tap-reduction next_attn_hc` to `qwg export-taps` for causal `DFlash-2` tap parity.
+- **Long-context whitepapers & charts:** Publish `docs/beyond-1m-ulsa-whitepaper.md`, `64K–1M` Memory Pack benchmarks, and thirteen CoreSVG 1.1 infographics.
 
 ### Fixed
 
-- `QWMTP` (`qwdflash.metal`): Type `qwg_dflash_rmsnorm` `buffer(3)` (`yRot`) as `device void*` so `mode == 4` scalar `bridgeRms` passes `MTL_DEBUG_LAYER=1` when `M < 4`.
-- `QWMetal` (`qw_dequant_multi_b.metalh`): Shuffle `up1` instead of `gate1` in non-lowGPR AQ `silu_pair_rows4_m`.
-- `QWAttn` (`qwattn_sink_rel_mma.metal`, `QWAttnSinkRel+Sparse`): Align row-indexed `tiled32` sparse block reads with `min(tile0 | 31u, p.T - 1u)` and add a single-simdgroup M1–M4 fallback. Fix unpopulated-row sparse prefill reads on Metal 3.2 `Inkling-2` layers.
-- `QWMTP` (`QWDFlashDrafter+Propose`, `QWDFlashDrafter+Stochastic`, `QWDFlashDrafter+MLA`, `QWDFlashDrafter+DSpine`): Derive Metal memory barriers directly from `enc.dispatchType == .concurrent` across GQA, MLA, and DSpine propose paths. Fix dropped barriers on fused 1-CB `.concurrent` proposals (`84.7 -> 216.3 tok/s`, `τ: 1.04 -> 3.18`, bit-exact against `.serial`).
-- `QWEngineLifecycleActor+Chat`: Preserve special `endThinkTokenId` (`</think>`) tokens inside open tool-call envelopes (Qwen XML, `<invoke>`, GCML, JSON) and open constrained JSON bodies even when `enable_thinking` is false.
+- **Cross-MTP `.qwcache` mounts:** Tolerate `trunkHidden` mismatches and restore `d=1` HyperStream packs on `DFlash-2` servers (`100%` Turn 1 hit).
+- **`.qwcache` × `DFlash-2` separation:** Persist `validStart` across `DFlash-2` kernels and pin standalone mounts under `prefixPolicyKey` (`100%` hits).
+- **Memory Pack prefix invariance:** Freeze per-turn `Vault v2` and `<|memory_delta|>` snapshots, pin `Inkling-2` `QLSADLT1`, and enforce pack `lsaMode`.
+- **Explicit `--lsa-mode svd`:** Honor explicit `svd` mode and cluster blocks instead of silent Multi-Head Direct overrides.
+- **`qwg index` drafter discovery:** Gate automatic `DFlash` lookup on explicit external backends.
+
+## [0.53.0] - 2026-12-13 — Full throttle
+
+Full throttle removes Apple M1–M5 decode bottlenecks and adds Split-KV `DFlash-2` attention and GPU stochastic verify. This release wins `10/10` HTTP decode races against `MTPLX v3.0.1` and passes `294/294` `llmprobe` checks.
+
+### `MTPLX v3.0.1` Race Top Results (`Qwen4-35B-A3B` + `DFlash-2`, M5 Max)
+
+| Workload | Qwegn `v0.53.0` | Delta vs `MTPLX` |
+| --- | --- | --- |
+| True `q4`-KV decode (`9/9` wins) | **`250.4 tok/s`** code · **`246.8`** rewrite | **`+38.5%` to `+55.7%`** |
+| Matched `f16`-KV decode (`5/5` wins) | **`246.0 tok/s`** code · **`176.5`** systems | **`+31.6%` to `+39.1%`** |
+| `16K` `q4` prefill & cold boot | **`5,424.7 tok/s`** · **`3.12 s`** boot | **`+15.4%`** · **`7.1×` faster** |
+| Warm prefix cache & `x8` scale | **`7–8 ms`** hit · **`614.6 tok/s`** `x8` | **`37.3×`** · **`2.27×`** |
+| `65.4K` context & `llmprobe` | **`362.4 tok/s`** · **`294/294`** MUST | **`212.8` vs `200.3`** stoch |
+
+### Speed Gains
+
+- **Pure-temperature verify (`+379.6%`):** Run Leviathan-Chen verify and repetition masks on GPU (`23.6 -> 113.3 tok/s`).
+- **GPU stochastic `DFlash-2` (`+65.5%`):** Select and verify `DFlash-2` proposals on GPU (`153.5 -> 254.1 tok/s` at `T=1.0`).
+- **Causal `.nextAttnHC` taps (`+44.2%`):** Match `sglang` `DFlash-2` tap layout (`209.4 -> 301.9 tok/s` CLI code).
+- **`DSpine` & Split-KV (`+22.9%`):** Add Split-KV, Metal 4 NAX attention, and GPU `DSpine` verify (`54.1 -> 65.2 tok/s`).
+- **Zero-spill M1–M4 decode (`+15.3%`):** Cut HC SRAM by `75–98%` and remove eight GEMM/MoE stack spills (`Flash-Next` `+15.3%`, `Qwen4-Mixed` `+11.5%`).
+- **`4K` `Apple9` prefill (`+7.3%`):** Cut MLA, QSA, and NAX SRAM (`Flash-Next` `+7.3%`, `GigaChat4` `+6.4%`, `Inkling-2` `+4.0%`).
+- **Deferred prefix saves (`+6.4%`):** Split large KV saves to remove the `25 ms` stall at `56.7K` (`335.5 -> 356.9 tok/s`).
+- **Batched GDN, MLA & `Inkling-2` (`+5.3%`):** Batch F32 GDN, MLA NoPE, and HQ4 MoE rows (`Inkling-2` `+5.3%` M5 / `+3.9%` `Apple9`).
+
+### Fixed
+
+- **Concurrent `DFlash-2` barriers:** Derive barriers from `.concurrent` encoders (`84.7 -> 216.3 tok/s`, bit-exact against `.serial`).
+- **Metal 3.2 sparse prefill:** Fix `tiled32` row bounds and add an M1–M4 fallback on `Inkling-2` layers.
+- **Tool-call `</think>` tokens:** Keep `endThinkTokenId` inside open tool-call and JSON envelopes when `enable_thinking` is false.
+- **Metal validation & AQ shuffle:** Fix `qwg_dflash_rmsnorm` `M < 4` buffer type and non-lowGPR AQ `up1` shuffle.
 
 ## [0.52.1] - 2026-12-12
 

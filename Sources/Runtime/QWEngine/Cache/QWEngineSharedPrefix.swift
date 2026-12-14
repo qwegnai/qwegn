@@ -15,6 +15,7 @@ struct QWEnginePrefixState: Sendable {
     let dflashKData: Data?
     let dflashVData: Data?
     let dflashCacheOffset: Int
+    let dflashValidStart: Int
     let dsparkRingData: Data?
     let dsparkCacheOffset: Int
     /// MLA indexer pools and open-block ring rows (operator-owned, not in the slabs).
@@ -24,6 +25,7 @@ struct QWEnginePrefixState: Sendable {
          shortConvRingData: Data? = nil,
          trunkHiddenData: Data?, trunkHiddenValid: Bool, stochastic: QWStochasticState? = nil,
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
+         dflashValidStart: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
          mlaIndexerData: Data? = nil) {
         self.position = position
@@ -38,6 +40,7 @@ struct QWEnginePrefixState: Sendable {
         self.dflashKData = dflashKData
         self.dflashVData = dflashVData
         self.dflashCacheOffset = dflashCacheOffset
+        self.dflashValidStart = dflashValidStart
         self.dsparkRingData = dsparkRingData
         self.dsparkCacheOffset = dsparkCacheOffset
         self.mlaIndexerData = mlaIndexerData
@@ -56,6 +59,7 @@ struct QWEnginePrefixState: Sendable {
         dflashKData = snapshot.dflashKData
         dflashVData = snapshot.dflashVData
         dflashCacheOffset = snapshot.dflashCacheOffset
+        dflashValidStart = snapshot.dflashValidStart
         dsparkRingData = snapshot.dsparkRingData
         dsparkCacheOffset = snapshot.dsparkCacheOffset
         self.mlaIndexerData = mlaIndexerData
@@ -67,11 +71,17 @@ struct QWEnginePrefixState: Sendable {
     }
 
     func validateDestination(_ session: QWEngineSession, requiresRoundMetadata: Bool) throws {
+        let trunkHiddenCompatible: Bool = {
+            guard let dstBytes = session.trunkHidden?.bytes, let srcData = trunkHiddenData else {
+                return true
+            }
+            return srcData.count == dstBytes
+        }()
         guard session.position == 0, session.generated == 0, session.stochastic == nil,
               position >= 0, generated >= 0,
               recData.count == session.recSlab.bytes, ringData.count == session.ringSlab.bytes,
               shortConvRingData?.count == session.shortConvRingSlab?.bytes,
-              trunkHiddenData?.count == session.trunkHidden?.bytes,
+              trunkHiddenCompatible,
               !trunkHiddenValid || trunkHiddenData != nil,
               !requiresRoundMetadata || (roundRecord.consumedCount == position &&
                   roundRecord.absolutePosition == position && roundRecord.outputCount == generated) else {
@@ -120,13 +130,19 @@ struct QWEnginePrefixState: Sendable {
                 }
             }
         }
-        if let hidden = session.trunkHidden, let data = trunkHiddenData, !data.isEmpty {
+        var restoredTrunkHiddenValid = false
+        if let hidden = session.trunkHidden {
             let hiddenDst = hidden.region.pointer.advanced(by: hidden.offset)
             withExtendedLifetime(hidden.region.buffer) {
-                data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                    if let base = raw.baseAddress {
-                        hiddenDst.copyMemory(from: base, byteCount: raw.count)
+                if let data = trunkHiddenData, !data.isEmpty, data.count == hidden.bytes {
+                    data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                        if let base = raw.baseAddress {
+                            hiddenDst.copyMemory(from: base, byteCount: raw.count)
+                        }
                     }
+                    restoredTrunkHiddenValid = trunkHiddenValid
+                } else {
+                    memset(hiddenDst, 0, hidden.bytes)
                 }
             }
         }
@@ -153,10 +169,13 @@ struct QWEnginePrefixState: Sendable {
                         }
                     }
                 }
+                dSlot.validStart = min(dflashValidStart, dflashCacheOffset)
                 restoredDFlashOffset = dflashCacheOffset
             } else {
                 memset(kDst, 0, dSlot.kSlab.bytes)
                 memset(vDst, 0, dSlot.vSlab.bytes)
+                dSlot.validStart = position
+                restoredDFlashOffset = position
             }
         }
         var restoredDSparkOffset = 0
@@ -170,7 +189,7 @@ struct QWEnginePrefixState: Sendable {
         session.position = position
         session.generated = generated
         session.roundRecord = roundRecord
-        session.trunkHiddenValid = trunkHiddenValid
+        session.trunkHiddenValid = restoredTrunkHiddenValid
         session.dflashCacheOffset = restoredDFlashOffset
         session.dsparkCacheOffset = restoredDSparkOffset
         session.stochastic = owner

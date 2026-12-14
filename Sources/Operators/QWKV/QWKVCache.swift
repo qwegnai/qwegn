@@ -65,10 +65,24 @@ public final class QWKVCache: @unchecked Sendable {
 
     var sharedPageRefs: [SharedPage: Int] = [:]
 
-    /// Device page-table slots: 16 KiB per (seq, layer, kind) = 1M token ceiling.
+    /// Default device page-table slot size: 16 KiB per (seq, layer, kind) = 1M token ceiling.
     public static let tableSlotBytes = 16384
     public static let maxSeqs = 64
     public static let maxTokensPerSeq = (tableSlotBytes / 4) * pageTokens
+    /// Hard upper ceiling supported by dynamically sized page-table slots (16M tokens, bounded by UMA).
+    public static let hardMaxTokensPerSeq = 16_777_216
+
+    /// Per-(seq, layer, kind) page-table slot size in bytes for `maxTokens`.
+    /// Returns exactly `16384` (0 B overhead) for `<= 1_048_576` tokens and rounds up to 4 KiB above 1M.
+    public static func tableSlotBytes(forMaxTokens maxTokens: Int) -> Int {
+        guard maxTokens > maxTokensPerSeq else { return tableSlotBytes }
+        let clamped = min(maxTokens, hardMaxTokensPerSeq)
+        let pages = (clamped + pageTokens - 1) / pageTokens
+        return ((pages * 4) + 4095) & ~4095
+    }
+
+    public let tableSlotBytes: Int
+    public let maxTokensPerSeq: Int
     let tableBuffer: any MTLBuffer
     let tableBase: Int
     private var uploadedCounts: [Int]
@@ -78,17 +92,19 @@ public final class QWKVCache: @unchecked Sendable {
 
     public convenience init(hal: QWHal, arena: QWArena, layers: [Int], mode: QWKVMode,
                             geometry: QWModelGeometry, layerSlidingWindows: [Int]? = nil,
-                            layerPoolWeights: [Int]? = nil) throws {
+                            layerPoolWeights: [Int]? = nil, maxTokens: Int? = nil) throws {
         try self.init(hal: hal, subAllocator: arena.kvRegion(), vSubAllocator: arena.kvVSub,
                       layers: layers, mode: mode, arena: arena, geometry: geometry,
-                      layerSlidingWindows: layerSlidingWindows, layerPoolWeights: layerPoolWeights)
+                      layerSlidingWindows: layerSlidingWindows, layerPoolWeights: layerPoolWeights,
+                      maxTokens: maxTokens)
     }
 
     public init(hal: QWHal, subAllocator: QWSubAllocator, vSubAllocator: QWSubAllocator? = nil,
                 auxSubAllocator: QWSubAllocator? = nil,
                 layers: [Int], mode: QWKVMode,
                 arena: QWArena? = nil, geometry: QWModelGeometry,
-                layerSlidingWindows: [Int]? = nil, layerPoolWeights: [Int]? = nil) throws {
+                layerSlidingWindows: [Int]? = nil, layerPoolWeights: [Int]? = nil,
+                maxTokens: Int? = nil) throws {
         guard !layers.isEmpty else { throw QWKVError.badArgument("no layers") }
         let resolvedWindows: [Int]
         if let layerSlidingWindows {
@@ -104,10 +120,13 @@ public final class QWKVCache: @unchecked Sendable {
         self.layers = layers
         self.layerSlidingWindows = resolvedWindows
         self.mode = mode
+        let slotBytes = Self.tableSlotBytes(forMaxTokens: maxTokens ?? Self.maxTokensPerSeq)
+        self.tableSlotBytes = slotBytes
+        self.maxTokensPerSeq = (slotBytes / 4) * Self.pageTokens
         let pageBytes = Self.pageBytes(mode: mode, geometry: geometry)
         self.bytesPerPage = pageBytes
         let kvAux = auxSubAllocator ?? ((subAllocator === arena?.kvSub) ? arena?.kvAuxSub : nil)
-        let tablesTotal = Self.tableSlotBytes * 2 * layers.count * Self.maxSeqs
+        let tablesTotal = slotBytes * 2 * layers.count * Self.maxSeqs
         let built = try QWKVHostCodec.buildPoolsAndTables(
             hal: hal, kv: subAllocator, vSubAllocator: vSubAllocator, kvAux: kvAux,
             layers: layers, pageBytes: pageBytes, tablesTotal: tablesTotal,
@@ -149,7 +168,7 @@ public final class QWKVCache: @unchecked Sendable {
         }
     }
     func slotBase(_ seq: QWKVSeqID, _ li: Int, _ kind: QWKVKind) -> Int {
-        tableBase + ((Int(seq) * layers.count + li) * 2 + (kind == .k ? 0 : 1)) * Self.tableSlotBytes
+        tableBase + ((Int(seq) * layers.count + li) * 2 + (kind == .k ? 0 : 1)) * tableSlotBytes
     }
 
     private func withPagePressure<T>(_ body: () throws -> T) throws -> T {
@@ -177,8 +196,8 @@ public final class QWKVCache: @unchecked Sendable {
         guard Int(id) < Self.maxSeqs else { throw QWKVError.badArgument("seq id ≥ maxSeqs") }
         guard seqs[id] == nil else { throw QWKVError.badArgument("seq \(id) exists") }
         let pagesNeeded = (max(promptTokens, 1) + Self.pageTokens - 1) / Self.pageTokens
-        guard pagesNeeded * 4 <= Self.tableSlotBytes else {
-            throw QWKVError.badArgument("prompt \(promptTokens) > \(Self.maxTokensPerSeq) ceiling")
+        guard pagesNeeded * 4 <= tableSlotBytes else {
+            throw QWKVError.badArgument("prompt \(promptTokens) > \(maxTokensPerSeq) ceiling")
         }
         let st = SeqState(layerCount: layers.count)
         var taken: [(Int, QWKVKind, Int32)] = []
@@ -225,12 +244,12 @@ public final class QWKVCache: @unchecked Sendable {
 
     private func allocateLocked(adopting prefix: QWKVSharedPrefix, promptTokens: Int) throws -> QWKVHandle {
         try validateSharedPrefixLocked(prefix)
-        guard promptTokens >= prefix.tokenCount, promptTokens <= Self.maxTokensPerSeq else {
+        guard promptTokens >= prefix.tokenCount, promptTokens <= maxTokensPerSeq else {
             throw QWKVError.badArgument("shared prefix prompt extent invalid")
         }
         let prefixPages = (prefix.tokenCount + Self.pageTokens - 1) / Self.pageTokens
         let pagesNeeded = max(1, (promptTokens + Self.pageTokens - 1) / Self.pageTokens)
-        guard pagesNeeded * 4 <= Self.tableSlotBytes, pagesNeeded >= prefixPages else {
+        guard pagesNeeded * 4 <= tableSlotBytes, pagesNeeded >= prefixPages else {
             throw QWKVError.badArgument("shared prefix prompt exceeds page-table ceiling")
         }
         let fromFreeList = !freeSeqs.isEmpty
@@ -298,8 +317,8 @@ public final class QWKVCache: @unchecked Sendable {
         let havePages = st.layerPairs.first?.k.pageCount ?? 0
         let needPages = (tokens + Self.pageTokens - 1) / Self.pageTokens
         guard needPages > havePages else { return }
-        guard needPages * 4 <= Self.tableSlotBytes else {
-            throw QWKVError.badArgument("tokens \(tokens) > \(Self.maxTokensPerSeq) ceiling")
+        guard needPages * 4 <= tableSlotBytes else {
+            throw QWKVError.badArgument("tokens \(tokens) > \(maxTokensPerSeq) ceiling")
         }
         let add = needPages - havePages
         var grabbed: [(Int, QWKVKind, [Int32])] = []
@@ -603,7 +622,7 @@ public final class QWKVCache: @unchecked Sendable {
     /// Rewrite a (seq, layer, kind) device slot in place and zero only newly shrunk tail entries.
     func uploadSlot(_ seq: QWKVSeqID, _ li: Int, _ kind: QWKVKind, _ ids: [Int32]) {
         let slotIdx = (Int(seq) * layers.count + li) * 2 + (kind == .k ? 0 : 1)
-        let base = tableBase + slotIdx * Self.tableSlotBytes
+        let base = tableBase + slotIdx * tableSlotBytes
         let count = ids.count
         let byteCount = count * 4
         let prevCount = uploadedCounts[slotIdx]
@@ -616,7 +635,7 @@ public final class QWKVCache: @unchecked Sendable {
                 }
             }
             if count < prevCount {
-                let clearBytes = min((prevCount - count) * 4, Self.tableSlotBytes - byteCount)
+                let clearBytes = min((prevCount - count) * 4, tableSlotBytes - byteCount)
                 if clearBytes > 0 {
                     _ = memset(dstBase.advanced(by: byteCount), 0, clearBytes)
                 }

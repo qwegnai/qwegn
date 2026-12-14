@@ -22,6 +22,7 @@ public struct QWEngineSessionSnapshot: Sendable {
     let dflashKData: Data?
     let dflashVData: Data?
     let dflashCacheOffset: Int
+    let dflashValidStart: Int
     let dsparkRingData: Data?
     let dsparkCacheOffset: Int
     let sparseStateData: Data?
@@ -34,6 +35,7 @@ public struct QWEngineSessionSnapshot: Sendable {
          shortConvRingData: Data? = nil,
          trunkHiddenData: Data?, trunkHiddenValid: Bool,
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
+         dflashValidStart: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
          sparseStateData: Data? = nil,
          stochastic: QWStochasticState? = nil,
@@ -55,6 +57,7 @@ public struct QWEngineSessionSnapshot: Sendable {
         self.dflashKData = dflashKData
         self.dflashVData = dflashVData
         self.dflashCacheOffset = dflashCacheOffset
+        self.dflashValidStart = dflashValidStart
         self.dsparkRingData = dsparkRingData
         self.dsparkCacheOffset = dsparkCacheOffset
         self.sparseStateData = sparseStateData
@@ -91,6 +94,7 @@ enum QWEngineSessionState {
                 Data(bytes: $0.vSlab.region.pointer.advanced(by: $0.vSlab.offset), count: $0.vSlab.bytes)
             },
             dflashCacheOffset: session.dflashCacheOffset,
+            dflashValidStart: session.dflashSlot?.validStart ?? 0,
             dsparkRingData: session.dsparkSlot?.snapshotData(),
             dsparkCacheOffset: session.dsparkCacheOffset,
             sparseStateData: sparseStateData,
@@ -185,6 +189,7 @@ enum QWEngineSessionState {
                 }
             }
         }
+        session.dflashSlot?.validStart = snapshot.dflashValidStart
         session.dflashCacheOffset = snapshot.dflashCacheOffset
         if let dsSlot = session.dsparkSlot, let rData = snapshot.dsparkRingData, dsSlot.restoreSnapshot(rData) {
             session.dsparkCacheOffset = snapshot.dsparkCacheOffset

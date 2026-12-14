@@ -62,6 +62,19 @@ public enum QWMemoryPack {
         public let deltaBlock: String
         public let modifiedFiles: [String]
         public let deletedFiles: [String]
+        public let diskDigests: [String: String]
+
+        public init(
+            deltaBlock: String,
+            modifiedFiles: [String],
+            deletedFiles: [String],
+            diskDigests: [String: String] = [:]
+        ) {
+            self.deltaBlock = deltaBlock
+            self.modifiedFiles = modifiedFiles
+            self.deletedFiles = deletedFiles
+            self.diskDigests = diskDigests
+        }
 
         public var hasChanges: Bool {
             !modifiedFiles.isEmpty || !deletedFiles.isEmpty

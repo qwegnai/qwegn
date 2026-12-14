@@ -49,8 +49,8 @@ public enum QWCli {
         }
     }
 
-    /// Validates context budget within valid positive range up to 1M tokens.
-    public static func validateContextBudget(tokens: Int, maxTokens: Int = QWKVCache.maxTokensPerSeq) throws {
+    /// Validates context budget within valid positive range up to the hard KV ceiling (16M tokens, UMA-bounded).
+    public static func validateContextBudget(tokens: Int, maxTokens: Int = QWKVCache.hardMaxTokensPerSeq) throws {
         guard tokens > 0 && tokens <= maxTokens else {
             throw CLIError.invalidContextBudget(tokens, max: maxTokens)
         }

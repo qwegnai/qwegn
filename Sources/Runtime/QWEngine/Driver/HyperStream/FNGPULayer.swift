@@ -399,6 +399,48 @@ public enum FNGPULayerPasses {
         barrier(enc)
     }
 
+    static func probeQSAMassIfNeeded(
+        slot: FNGPUDecodeStack.Slot,
+        layerIndex: Int,
+        totalLayers: Int,
+        pos: Int,
+        ctx: FNGPUContext,
+        cb: inout any MTLCommandBuffer,
+        enc: inout any MTLComputeCommandEncoder,
+        openEnc: inout (any MTLComputeCommandEncoder)?,
+        cbs: inout [any MTLCommandBuffer]
+    ) throws {
+        guard case .attention(let a) = slot.weights.mixer, let c = slot.attn,
+              a.hasQSA, ((pos + 1) / a.compress > a.blockTopK),
+              QWLSAExactMassProbe.shouldProbe(arch: "qsa", layerIndex: layerIndex, totalLayers: totalLayers, pos: pos) else {
+            return
+        }
+        openEnc = nil
+        ctx.hal.end(cb, enc)
+        cbs.append(cb)
+        cb.waitUntilCompleted()
+        if cb.status != .completed || cb.error != nil {
+            throw ctx.hal.annotatedCommandBufferError(cb, context: "qsa mass probe flush L\(layerIndex)")
+        }
+        let kvModeRaw: Int = switch c.kvMode {
+        case .f32: 0
+        case .f16: 1
+        case .q8:  2
+        case .q4:  3
+        }
+        QWLSAExactMassProbe.probeQSA(
+            layerIndex: layerIndex, pos: pos, qHeads: a.heads, kvHeads: a.kvHeads,
+            headDim: a.headDim, compress: a.compress, blockTopK: a.blockTopK,
+            kvModeRaw: kvModeRaw, q: c.q, k: c.k, kMeta: c.kMeta, list: c.list
+        )
+        guard let nextPair = ctx.hal.beginUnretained(.concurrent) else {
+            throw NSError(domain: "FNGPUDecodeStack", code: 2, userInfo: [NSLocalizedDescriptionKey: "no command buffer after qsa mass probe"])
+        }
+        cb = nextPair.0
+        enc = nextPair.1
+        openEnc = enc
+    }
+
     /// Verify rows of a full-attention layer: rows t = 0..<T sit at positions pos + t. Projections, K/V/index
     /// writes, sparse attention and o_proj run once for all rows; index pooling runs per completed block.
     static func attentionDecodeRows(_ enc: any MTLComputeCommandEncoder, ctx: FNGPUContext, a: FNGPUAttnMixer,

@@ -257,7 +257,7 @@ struct Index: ParsableCommand {
         let runtimeAssets = try QWModelRuntimeAssets.load(packPath: resolvedModelPack, assetsOverride: location.assets)
         let tok = try QWTokenizer(json: runtimeAssets.tokenizerJSON)
 
-        let hardCeiling = QWKVCache.maxTokensPerSeq
+        let hardCeiling = QWKVCache.hardMaxTokensPerSeq
         let defaultBudgetCeiling = max(4096, hardCeiling - 8192)
         let effectiveMaxTokens: Int
         if maxTokens > 0 {
@@ -321,7 +321,8 @@ struct Index: ParsableCommand {
             clusterBlock: clusterBlock,
             sidecarPath: sidecarURL?.path ?? effectivePair.settings.lsaSidecarPath,
             crossLoopReuse: crossLoopReuse,
-            loopShareStride: crossLoopReuse ? (envLoopShare?.stride ?? 0) : 0
+            loopShareStride: crossLoopReuse ? (envLoopShare?.stride ?? 0) : 0,
+            explicitClusterBlock: true
         )
 
         let modelSlug = QWMemoryPack.safeSlug(resolvedModelName)
@@ -333,7 +334,9 @@ struct Index: ParsableCommand {
             explicitBackend: explicitBackend,
             explicitDraftPack: explicitDraftPack,
             settings: effectivePair.settings,
-            descriptor: runtimeAssets.descriptor
+            descriptor: runtimeAssets.descriptor,
+            targetModelName: resolvedModelName,
+            ignoreProfile: noProfile
         )
         let requiredCapacity = min(hardCeiling, max(4096, ((memoryTokens.count + 4096 + 255) / 256) * 256))
         let configuredChunk = QWPrefillLimits.clampedRows(effectivePair.settings.prefillChunkSize)
@@ -529,9 +532,12 @@ struct Index: ParsableCommand {
         explicitBackend: String?,
         explicitDraftPack: String?,
         settings: QWServerSettings,
-        descriptor: QWModelDescriptor
+        descriptor: QWModelDescriptor,
+        targetModelName: String? = nil,
+        ignoreProfile: Bool = false
     ) throws -> IndexSpeculation {
         let nativeDrafts = descriptor.capabilities.contains(.mtp) ? 1 : 0
+        let configuredPack = settings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let backendName: String? = if let explicitBackend {
             explicitBackend
         } else if let explicitDraftPack {
@@ -546,9 +552,17 @@ struct Index: ParsableCommand {
         guard resolvedBackend == .dflash2 else {
             return IndexSpeculation(drafts: nativeDrafts, backend: resolvedBackend, dflashDraftPackPath: nil)
         }
-        let configuredPack = settings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let discoveredPack: String? = (explicitDraftPack == nil && configuredPack.isEmpty && !ignoreProfile)
+            ? QWServerSettings.effectiveDrafterPackPath(
+                configuredPath: nil,
+                for: descriptor,
+                preferredBackend: backendName,
+                targetModelName: targetModelName
+            )
+            : nil
         let candidatePack: String? = explicitDraftPack
             ?? (configuredPack.isEmpty ? nil : configuredPack)
+            ?? discoveredPack
             ?? (backendName == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : nil)
         let explicitRequest = explicitBackend != nil || explicitDraftPack != nil
         if explicitRequest {

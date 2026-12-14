@@ -669,7 +669,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
         enc.dispatchThreadgroups(MTLSize(width: M, height: qHeads + kvHeads, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-        var newOffU = UInt32(S), mU = UInt32(M), isCausalU = UInt32(0)
+        var newOffU = UInt32(S), mU = UInt32(M), isCausalU = UInt32(0), validStartU = UInt32(0)
         enc.setComputePipelineState(psoAttn)
         enc.setBuffer(qkvBuf, offset: 0, index: 0)
         enc.setBuffer(kCacheBuf, offset: 0, index: 1)
@@ -681,6 +681,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
         enc.setBytes(&isCausalU, length: 4, index: 7)
         enc.setBytes(&qHeadsU, length: 4, index: 8)
         enc.setBytes(&kvHeadsU, length: 4, index: 9)
+        enc.setBytes(&validStartU, length: 4, index: 10)
         let gqaRatio = max(1, qHeads / max(1, kvHeads))
         let qGroups = max(1, (gqaRatio * M + 3) / 4)
         enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: qGroups, depth: 1),

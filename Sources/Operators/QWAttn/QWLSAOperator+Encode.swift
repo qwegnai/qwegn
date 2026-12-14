@@ -626,10 +626,15 @@ extension QWLSAOperator {
     ) throws -> QWLSAOperator? {
         guard lsaConfig.isEnabled && !geometry.usesAnyMLA && geometry.blockSparseGQAConfig == nil
             && !attnLayers.isEmpty && geometry.lsaInputDim > 0 else { return nil }
-        let resolvedConfig = lsaConfig.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
-        let emeans = (resolvedConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-        let supportsFullMH = !emeans && QWLSAConfig.supportsFullSliceQ4Direct(
-            qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim)
+        let strategy = lsaConfig.resolvingRuntimeStrategy(
+            qHeads: geometry.qHeads,
+            kvHeads: geometry.kvHeads,
+            sliceDim: geometry.lsaHeadSliceDim,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil,
+            maxContext: maxContext
+        )
+        let resolvedConfig = strategy.config
+        let supportsFullMH = strategy.prefersMultiHeadDirect
         let sidecarURL = QWLSAConfig.resolveSidecarURL(packPath: packPath, explicitSidecarPath: lsaConfig.sidecarPath)
         let inDim = geometry.lsaInputDim
         var indexDim = QWLSAConfig.defaultIndexDim

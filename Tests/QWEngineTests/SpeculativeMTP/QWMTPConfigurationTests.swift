@@ -54,8 +54,10 @@ final class QWMTPConfigurationTests: XCTestCase {
         XCTAssertEqual(try QWEngineDriver.resolveYaRNFactor("0.5"), nil)
         XCTAssertEqual(try QWEngineDriver.resolveYaRNFactor("4"), 4)
         XCTAssertEqual(try QWEngineDriver.resolveYaRNFactor("4.0"), 4)
+        XCTAssertEqual(try QWEngineDriver.resolveYaRNFactor("128"), 128)
+        XCTAssertEqual(try QWEngineDriver.resolveYaRNFactor("256"), 256)
         // Fail-loud: every invalid form throws before load (no silent fallback).
-        for bad in ["", "true", " ", " 1", "1 ", "-4", "0", "inf", "nan", "65", "1e300"] {
+        for bad in ["", "true", " ", " 1", "1 ", "-4", "0", "inf", "nan", "257", "1e300"] {
             XCTAssertThrowsError(try QWEngineDriver.resolveYaRNFactor(bad)) { error in
                 XCTAssertTrue(String(describing: error).contains("QW_ROPE_YARN_FACTOR"),
                               "error must name the env var: \(error)")

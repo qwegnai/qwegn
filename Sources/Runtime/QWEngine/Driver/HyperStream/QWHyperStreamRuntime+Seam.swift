@@ -394,6 +394,7 @@ extension QWHyperStreamRuntime {
         } else {
             highWaterPos = max(highWaterPos, prevWater)
             wipeSessionState(overwriteTokens: history.count)
+            dflash?.sessionSlots.first?.validStart = 0
             session.dflashCacheOffset = 0
             session.dflashPendingCtxPos = 0
             session.dflashPendingCtxCount = 0

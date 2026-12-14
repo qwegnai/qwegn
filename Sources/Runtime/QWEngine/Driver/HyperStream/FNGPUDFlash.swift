@@ -64,8 +64,20 @@ public enum FNGPUDFlash {
         return QWDFlashConfig.HCTapReduction(rawValue: raw)
     }()
 
+    static func usesNextAttnHCTap(reduction: QWDFlashConfig.HCTapReduction) -> Bool {
+        (hcTapModeEnvOverride ?? reduction) == .nextAttnHC
+    }
+
     static func usesNextAttnHCTap(config: QWDFlashConfig) -> Bool {
-        (hcTapModeEnvOverride ?? config.hcTapReduction) == .nextAttnHC
+        usesNextAttnHCTap(reduction: config.hcTapReduction)
+    }
+
+    static func shouldCaptureViaNextAttnMixed(
+        tapSink: QWTapCaptureSink, layerIndex: Int,
+        nextLayerHasPLE: Bool, isLastLayer: Bool
+    ) -> Bool {
+        usesNextAttnHCTap(reduction: tapSink.hcTapReduction) && !isLastLayer && !nextLayerHasPLE
+            && tapSink.slot(forVirtualLayer: layerIndex, physicalLayer: layerIndex) >= 0
     }
 
     static func shouldCaptureViaNextAttnMixed(
@@ -74,6 +86,20 @@ public enum FNGPUDFlash {
     ) -> Bool {
         usesNextAttnHCTap(config: config) && !isLastLayer && !nextLayerHasPLE
             && tapSink.slot(forVirtualLayer: layerIndex, physicalLayer: layerIndex) >= 0
+    }
+
+    static func encodeNextAttnMixedCapture(
+        _ enc: any MTLComputeCommandEncoder, tapSink: QWTapCaptureSink,
+        layerIndex: Int, layerHasPLE: Bool, mixedA: QWTensorValue,
+        srcRowOffset: Int, dstRowOffset: Int, rows: Int
+    ) {
+        guard usesNextAttnHCTap(reduction: tapSink.hcTapReduction),
+              layerIndex > 0, !layerHasPLE, rows > 0 else { return }
+        let prevSlot = tapSink.slot(forVirtualLayer: layerIndex - 1, physicalLayer: layerIndex - 1)
+        guard prevSlot >= 0 else { return }
+        tapSink.encodeCaptureHCTargetHidden(
+            enc, base: mixedA, srcRowOffset: srcRowOffset, dstRowOffset: dstRowOffset,
+            rows: rows, slot: prevSlot, hc: 1, deferredInject: nil)
     }
 
     static func encodeNextAttnMixedCapture(
@@ -87,6 +113,24 @@ public enum FNGPUDFlash {
         tapSink.encodeCaptureHCTargetHidden(
             enc, base: mixedA, srcRowOffset: srcRowOffset, dstRowOffset: dstRowOffset,
             rows: rows, slot: prevSlot, hc: 1, deferredInject: nil)
+    }
+
+    static func layerCapturePlan(
+        tapSink: QWTapCaptureSink?, layerIndex: Int, layerHasPLE: Bool,
+        nextLayerHasPLE: Bool, isLastLayer: Bool, srcRowOffset: Int, rows: Int
+    ) -> (deferToNextMixed: Bool, onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)?) {
+        guard let sink = tapSink, rows > 0 else { return (false, nil) }
+        let deferNext = shouldCaptureViaNextAttnMixed(
+            tapSink: sink, layerIndex: layerIndex,
+            nextLayerHasPLE: nextLayerHasPLE, isLastLayer: isLastLayer)
+        let callback: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
+            (layerIndex > 0 && !layerHasPLE && usesNextAttnHCTap(reduction: sink.hcTapReduction))
+            ? { enc, mixedA in
+                encodeNextAttnMixedCapture(
+                    enc, tapSink: sink, layerIndex: layerIndex, layerHasPLE: false,
+                    mixedA: mixedA, srcRowOffset: srcRowOffset, dstRowOffset: 0, rows: rows)
+            } : nil
+        return (deferNext, callback)
     }
 
     static func encodeLayerCapture(

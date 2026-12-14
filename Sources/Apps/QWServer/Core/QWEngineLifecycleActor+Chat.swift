@@ -411,6 +411,7 @@ extension QWEngineLifecycleActor {
             descriptor: loaded.descriptor,
             supportsTokenConstraints: loaded.modelBackend.supportsTokenConstraints,
             memoryManifest: memState.manifest,
+            mountedVaultSet: vaultSetBox.snapshot(),
             effectiveMaxNewTokens: request.maxTokens ?? request.maxCompletionTokens ?? config.maxTokens
         )
         let cacheSalt = request.effectiveCacheSalt

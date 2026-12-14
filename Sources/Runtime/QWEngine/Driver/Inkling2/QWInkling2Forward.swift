@@ -277,7 +277,8 @@ final class QWInkling2Forward: @unchecked Sendable {
         cb: any MTLCommandBuffer,
         moeSpecBudget: Int = 0,
         beginEncoder: (Ink2Stage?) throws -> any MTLComputeCommandEncoder,
-        setEncoder: ((any MTLComputeCommandEncoder)?) -> Void
+        setEncoder: ((any MTLComputeCommandEncoder)?) -> Void,
+        waitForDiagnosticFlush: (() throws -> Void)? = nil
     ) throws {
         let d = session.descriptor
         let ink = session.ink2
@@ -340,6 +341,28 @@ final class QWInkling2Forward: @unchecked Sendable {
             faEnc, visit: visit, lw: lw, kv: kv, proj: proj, t: t, posOffset: posOffset,
             useLSA: useSlotLSA, forceDenseAttention: forceDenseAttention, treePlan: treePlan
         )
+        if QWLSAExactMassProbe.isEnabled, t == 1, useSlotLSA, !lw.isSliding, !forceDenseAttention,
+           let lsa = lsaOperator, let fullAttnIdx = globalVisitToAttnIndex[visit],
+           posOffset >= lsa.config.denseBypassThreshold,
+           QWLSAExactMassProbe.shouldProbe(
+               arch: "sink-rel", layerIndex: fullAttnIdx, totalLayers: globalVisitToAttnIndex.count, pos: posOffset
+           ),
+           let waitFlush = waitForDiagnosticFlush {
+            try waitFlush()
+            let cfg = session.globalAttnConfig
+            let qTV = session.qPrepTV.slice(byteOffset: 0, count: cfg.nH * cfg.headDim, dtype: .bf16)
+            let rTV = session.rPrepTV.slice(byteOffset: 0, count: cfg.nH * cfg.dRel, dtype: .bf16)
+            let sinkTV = QWTensorValue(
+                region: QWMRegion(buffer: proj.sinkBuf, base: 0, length: proj.sinkBuf.length),
+                offset: proj.sinkOff, shape: QWTensorShape([cfg.nH], .bf16)
+            )
+            QWLSAExactMassProbe.probeSinkRel(
+                layerIndex: fullAttnIdx, pos: posOffset, config: cfg,
+                q: qTV, r: rTV, relProj: lw.relProjTV, sink: sinkTV, kv: kv.kvCacheView,
+                blockList: lsa.blockList(forFullAttnLayer: fullAttnIdx),
+                blockCount: lsa.blockCount(forFullAttnLayer: fullAttnIdx)
+            )
+        }
 
         let oEnc = try beginEncoder(.denseAttnProj)
         try encodeLinear(oEnc, weight: lw.oProjW, xBuf: session.attnOutBuf, yBuf: session.oOutBuf, m: t)
@@ -578,7 +601,16 @@ final class QWInkling2Forward: @unchecked Sendable {
                 cb: cb,
                 moeSpecBudget: moeSpecBudget,
                 beginEncoder: encoder,
-                setEncoder: { encOpt = $0 }
+                setEncoder: { encOpt = $0 },
+                waitForDiagnosticFlush: QWLSAExactMassProbe.isEnabled ? {
+                    try flushCommandBufferSlice()
+                    if let doneCB = pendingCBs.last {
+                        doneCB.waitUntilCompleted()
+                        if doneCB.error != nil || doneCB.status == .error {
+                            throw self.hal.annotatedCommandBufferError(doneCB, context: "Inkling-2 mass probe flush at visit \(visit)")
+                        }
+                    }
+                } : nil
             )
             if let step = inkTraceStep, tracer.config.isActive(step: step, layer: visit) {
                 try flushCommandBufferSlice()

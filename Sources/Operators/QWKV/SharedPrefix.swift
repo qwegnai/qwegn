@@ -42,7 +42,7 @@ extension QWKVCache {
                 throw QWKVError.badArgument("shared prefix needs a live sequence in this cache")
             }
             let count = st.writtenTokens
-            guard count >= 0, count <= h.tokenCapacity, count <= Self.maxTokensPerSeq else {
+            guard count >= 0, count <= h.tokenCapacity, count <= maxTokensPerSeq else {
                 throw QWKVError.badArgument("shared prefix token extent invalid")
             }
             let required = (count + Self.pageTokens - 1) / Self.pageTokens
@@ -359,7 +359,7 @@ extension QWKVCache {
     func validateSharedPrefixLocked(_ prefix: QWKVSharedPrefix) throws {
         guard prefix.cache === self, prefix.epoch == cacheEpoch,
               !prefix.released, prefix.tokenCount >= 0,
-              prefix.tokenCount <= Self.maxTokensPerSeq,
+              prefix.tokenCount <= maxTokensPerSeq,
               prefix.pages.count == layers.count * 2 else {
             throw QWKVError.badArgument("shared prefix identity, epoch, mode or extent invalid")
         }

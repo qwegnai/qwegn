@@ -69,7 +69,7 @@ enum QWMTPPromptSeeder {
         guard disjoint(embeddings), disjoint(trunkHidden) else {
             throw QWEngineDriverError.state("MTP previous hidden must not alias chunk inputs")
         }
-        guard cacheRows <= QWKVCache.maxTokensPerSeq - pairs else {
+        guard cacheRows <= QWKVCache.hardMaxTokensPerSeq - pairs else {
             throw QWEngineDriverError.state("MTP prompt pair capacity exceeded")
         }
         if pairs > 0 {

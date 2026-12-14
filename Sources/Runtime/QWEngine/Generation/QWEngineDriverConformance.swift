@@ -69,6 +69,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         try trunkExecutor.exportPrefillTaps(
@@ -76,6 +77,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             targetLayerIds: targetLayerIds,
             virtualLayerCapture: virtualLayerCapture,
             topK: topK,
+            hcTapReduction: hcTapReduction,
             onChunk: onChunk
         )
     }

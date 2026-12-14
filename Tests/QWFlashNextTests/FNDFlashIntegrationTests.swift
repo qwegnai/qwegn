@@ -2,8 +2,10 @@
 // residency/KV footprint estimation, prefix header flags, and hybrid PLD/recycler bypass.
 import XCTest
 import Foundation
+import Metal
 import QWAttn
 import QWCore
+import QWHAL
 import QWHead
 import QWMTP
 @testable import QWEngine
@@ -321,5 +323,39 @@ final class FNDFlashIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(seenTokens, Set([5, 22]))
         XCTAssertGreaterThan(try stream.frozenState().drawsConsumed, 0)
+    }
+
+    func testOfflineTapSinkCapturePlanRespectsHCTapReduction() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal GPU")
+        let geom = Self.makeFlashNextDescriptor(hidden: 2560, numLayers: 8)
+        let modelGeom = QWModelGeometry(descriptor: geom)
+        let hal = try QWHal(geometry: modelGeom, weightBasis: .rotated)
+        let (sinkNext, _) = try QWTapCaptureSink.makeUnrotated(
+            hal: hal, geometry: modelGeom, targetLayerIds: [3, 7],
+            virtualLayerCapture: false, maxRows: 8, hcTapReduction: .nextAttnHC)
+        let planMid = FNGPUDFlash.layerCapturePlan(
+            tapSink: sinkNext, layerIndex: 3, layerHasPLE: false,
+            nextLayerHasPLE: false, isLastLayer: false, srcRowOffset: 0, rows: 4)
+        XCTAssertTrue(planMid.deferToNextMixed)
+        let planNext = FNGPUDFlash.layerCapturePlan(
+            tapSink: sinkNext, layerIndex: 4, layerHasPLE: false,
+            nextLayerHasPLE: false, isLastLayer: false, srcRowOffset: 0, rows: 4)
+        XCTAssertNotNil(planNext.onAttnMixed)
+        let planLast = FNGPUDFlash.layerCapturePlan(
+            tapSink: sinkNext, layerIndex: 7, layerHasPLE: false,
+            nextLayerHasPLE: false, isLastLayer: true, srcRowOffset: 0, rows: 4)
+        XCTAssertFalse(planLast.deferToNextMixed)
+
+        let (sinkMean, _) = try QWTapCaptureSink.makeUnrotated(
+            hal: hal, geometry: modelGeom, targetLayerIds: [3, 7],
+            virtualLayerCapture: false, maxRows: 8, hcTapReduction: .streamMean)
+        let meanMid = FNGPUDFlash.layerCapturePlan(
+            tapSink: sinkMean, layerIndex: 3, layerHasPLE: false,
+            nextLayerHasPLE: false, isLastLayer: false, srcRowOffset: 0, rows: 4)
+        XCTAssertFalse(meanMid.deferToNextMixed)
+        let meanNext = FNGPUDFlash.layerCapturePlan(
+            tapSink: sinkMean, layerIndex: 4, layerHasPLE: false,
+            nextLayerHasPLE: false, isLastLayer: false, srcRowOffset: 0, rows: 4)
+        XCTAssertNil(meanNext.onAttnMixed)
     }
 }

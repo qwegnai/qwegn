@@ -372,62 +372,37 @@ kernel void qwg_head_argmax_fin_variational(
             if (!QW_AQ_SINGLE_ROW && mRows >= 2u && mRows <= 8u) {          \
                 const uint realN = N & 0x00FFFFFFu;                         \
                 const uint row0 = (tg * QW_HEAD_C + sg) * 4u;               \
-                if (QW_LOW_GPR || mRows > 4u || BITS == 8) {                \
-                    if (lane == 0u) {                                       \
-                        for (uint m = 0u; m < mRows; ++m) {                 \
-                            sh[m * QW_HEAD_C + sg] = qw_sortable(-INFINITY);\
-                            sl[m * QW_HEAD_C + sg] = 0u;                    \
-                        }                                                   \
-                    }                                                       \
-                    _Pragma("clang loop unroll(disable)")                   \
-                    for (uint r = 0u; r < 4u; ++r) {                        \
-                        const uint row = row0 + r;                          \
-                        if (row >= realN) break;                            \
-                        float4 accLo, accHi;                                \
-                        qwg_gemv_aq_row1_m8_f16<BITS, GROUP>(               \
-                            blocks, x, row, K, mRows, lane, accLo, accHi);  \
-                        if (lane == 0u) {                                   \
-                            _Pragma("unroll")                               \
-                            for (uint m = 0u; m < 8u; ++m) {                \
-                                if (m >= mRows) break;                      \
-                                const float v = (m < 4u)                    \
-                                    ? ((m == 0u) ? accLo.x : (m == 1u) ? accLo.y : (m == 2u) ? accLo.z : accLo.w) \
-                                    : ((m == 4u) ? accHi.x : (m == 5u) ? accHi.y : (m == 6u) ? accHi.z : accHi.w); \
-                                if (!skipY) y[size_t(m) * realN + row] = v; \
-                                const uint idx = m * QW_HEAD_C + sg;        \
-                                uint bh = sh[idx], bl = sl[idx];            \
-                                qw_head_argmax_step(v, row, bh, bl);        \
-                                sh[idx] = bh;                               \
-                                sl[idx] = bl;                               \
-                            }                                               \
-                        }                                                   \
-                    }                                                       \
-                } else {                                                    \
-                    float4 acc[4];                                          \
+                for (uint mBase = 0u; mBase < mRows; mBase += 2u) {         \
+                    const bool hasSecond = (mBase + 1u) < mRows;            \
+                    float4 acc0 = float4(-INFINITY), acc1 = float4(-INFINITY); \
                     if (row0 < realN) {                                     \
-                        qwg_gemv_aq_rows4_m4_acc<BITS, GROUP>(              \
-                            blocks, x, row0, realN, K, mRows, lane, acc);   \
-                    } else {                                                \
-                        _Pragma("unroll")                                   \
-                        for (uint m = 0u; m < 4u; ++m) acc[m] = float4(-INFINITY); \
+                        if (hasSecond) {                                    \
+                            qwg_gemv_aq_rows4_m2_acc<BITS, GROUP>(          \
+                                blocks, x + size_t(mBase) * K, row0, realN, K, \
+                                lane, acc0, acc1);                          \
+                        } else {                                            \
+                            acc0 = qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(      \
+                                blocks, x + size_t(mBase) * K, row0, realN, K, lane); \
+                        }                                                   \
                     }                                                       \
                     if (lane == 0u) {                                       \
-                        for (uint m = 0u; m < 4u; ++m) {                    \
-                            if (m >= mRows) break;                          \
+                        const uint cnt = hasSecond ? 2u : 1u;               \
+                        for (uint m = 0u; m < cnt; ++m) {                   \
+                            const uint gm = mBase + m;                      \
                             uint bh = qw_sortable(-INFINITY), bl = 0u;      \
-                            const float4 am = acc[m];                       \
+                            const float4 am = (m == 0u) ? acc0 : acc1;      \
                             const float vals[4] = { am.x, am.y, am.z, am.w }; \
                             _Pragma("unroll")                               \
                             for (uint r = 0u; r < 4u; ++r) {                \
                                 const uint row = row0 + r;                  \
                                 if (row < realN) {                          \
                                     const float v = vals[r];                \
-                                    if (!skipY) y[size_t(m) * realN + row] = v; \
+                                    if (!skipY) y[size_t(gm) * realN + row] = v; \
                                     qw_head_argmax_step(v, row, bh, bl);    \
                                 }                                           \
                             }                                               \
-                            sh[m * QW_HEAD_C + sg] = bh;                    \
-                            sl[m * QW_HEAD_C + sg] = bl;                    \
+                            sh[gm * QW_HEAD_C + sg] = bh;                   \
+                            sl[gm * QW_HEAD_C + sg] = bl;                   \
                         }                                                   \
                     }                                                       \
                 }                                                           \

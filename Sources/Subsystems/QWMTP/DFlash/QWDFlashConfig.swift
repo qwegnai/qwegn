@@ -754,10 +754,22 @@ public struct QWDFlashConfig: Sendable, Equatable {
 }
 
 public struct QWDFlashSessionSlot: Sendable {
+    private final class ValidStartBox: @unchecked Sendable {
+        let lock = NSLock()
+        var value: Int = 0
+    }
+
     public let kSlab: QWTensorValue
     public let vSlab: QWTensorValue
     public let kLayers: [QWTensorValue]
     public let vLayers: [QWTensorValue]
+    private let validStartBox = ValidStartBox()
+
+    /// Earliest absolute token position populated in `kSlab`/`vSlab` (e.g., mounted `.qwcache` length).
+    public var validStart: Int {
+        get { validStartBox.lock.withLock { validStartBox.value } }
+        nonmutating set { validStartBox.lock.withLock { validStartBox.value = max(0, newValue) } }
+    }
 
     public init(kSlab: QWTensorValue, vSlab: QWTensorValue,
                 kLayers: [QWTensorValue], vLayers: [QWTensorValue]) {

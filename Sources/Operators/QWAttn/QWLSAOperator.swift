@@ -146,13 +146,33 @@ public final class QWLSAOperator: @unchecked Sendable {
                 isMultiHeadDirect: Bool? = nil) throws {
         self.hal = hal
         self.geometry = geometry
-        let resolvedConfig = config.resolvingAdaptiveBudget(forMaxContext: maxContext)
-        self.config = resolvedConfig
-        let emeans = (resolvedConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-        self.isEmeansCoarse = emeans
-        let supportsFullMH = !emeans && QWLSAConfig.supportsFullSliceQ4Direct(
+        let strategy = config.resolvingRuntimeStrategy(
+            qHeads: geometry.qHeads,
+            kvHeads: geometry.kvHeads,
+            sliceDim: geometry.lsaHeadSliceDim,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil,
+            maxContext: maxContext
+        )
+        let supportsGeoMH = QWLSAConfig.supportsFullSliceQ4Direct(
             qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim)
-        let mhDirect = supportsFullMH && (isMultiHeadDirect ?? (!layerWeights.isEmpty && layerWeights.allSatisfy(\.isHeadFactorized)))
+        let cfgEmeans = (config.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+        let resolvedConfig: QWLSAConfig
+        let mhDirect: Bool
+        if let forcedMH = isMultiHeadDirect {
+            mhDirect = forcedMH && !cfgEmeans && supportsGeoMH
+            resolvedConfig = mhDirect
+                ? config.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
+                : (forcedMH ? config.resolvingLoopShareEnvironment() : strategy.config)
+        } else {
+            let inferredMH = !layerWeights.isEmpty && layerWeights.allSatisfy(\.isHeadFactorized)
+            mhDirect = (strategy.prefersMultiHeadDirect || inferredMH) && !cfgEmeans && supportsGeoMH
+            resolvedConfig = mhDirect
+                ? config.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
+                : strategy.config
+        }
+        let emeans = !mhDirect && (resolvedConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+        self.config = resolvedConfig
+        self.isEmeansCoarse = emeans
         let qIdxStride = mhDirect ? (geometry.qHeads * geometry.lsaHeadSliceDim) : indexDim
         self.isMultiHeadDirect = mhDirect
         self.qIndexStride = qIdxStride
@@ -521,11 +541,30 @@ public final class QWLSAOperator: @unchecked Sendable {
         isMultiHeadDirect: Bool? = nil
     ) -> Int {
         guard lsaConfig.isEnabled, !attnLayers.isEmpty else { return 0 }
-        let effCfg = lsaConfig.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
-        let emeans = (effCfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-        let supportsMH = !emeans && QWLSAConfig.supportsFullSliceQ4Direct(
+        let strategy = lsaConfig.resolvingRuntimeStrategy(
+            qHeads: geometry.qHeads,
+            kvHeads: geometry.kvHeads,
+            sliceDim: geometry.lsaHeadSliceDim,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil,
+            maxContext: maxContext
+        )
+        let supportsGeoMH = QWLSAConfig.supportsFullSliceQ4Direct(
             qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim)
-        let mhDirect = (isMultiHeadDirect ?? false) && supportsMH
+        let effCfg: QWLSAConfig
+        let emeans: Bool
+        let mhDirect: Bool
+        if let forcedMH = isMultiHeadDirect {
+            let cfgEmeans = (lsaConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+            mhDirect = forcedMH && !cfgEmeans && supportsGeoMH
+            effCfg = mhDirect
+                ? lsaConfig.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
+                : (forcedMH ? lsaConfig.resolvingLoopShareEnvironment() : strategy.config)
+            emeans = !mhDirect && (effCfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+        } else {
+            effCfg = strategy.config
+            emeans = (effCfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+            mhDirect = strategy.prefersMultiHeadDirect && !emeans && supportsGeoMH
+        }
         let qIdxStride = mhDirect ? (geometry.qHeads * geometry.lsaHeadSliceDim) : indexDim
         let clampedCtx = max(512, maxContext)
         let chunk = max(32, maxPrefillChunk)

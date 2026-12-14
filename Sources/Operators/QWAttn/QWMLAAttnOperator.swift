@@ -124,6 +124,9 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     internal let psoHeadGateProj: any MTLComputePipelineState
     internal let coarsePipeline: QWCoarseSelectionPipeline?
     private var emptyClusteredMacros: [Int]
+    internal var lastIndexedSelectionPos0: Int = 0
+    internal var lastIndexedSelectionRows: Int = 0
+    internal var lastIndexedSelectionMinPos: Int = 0
     internal var coarsePipelines: QWCoarsePoolIndex.Pipelines? { coarsePipeline?.pipelines }
     internal var psoEmeansCoarse: QWCoarseSelectionPipeline.EmeansPSOTuple? { coarsePipeline?.emeansTuple }
     internal var coarseScratch: QWCoarsePoolIndex.Scratch? { coarsePipeline?.scratch }
@@ -138,9 +141,20 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     public func resetCoarseWatermarks() {
         coarsePipeline?.resetWatermarks()
         for i in emptyClusteredMacros.indices { emptyClusteredMacros[i] = 0 }
+        lastIndexedSelectionPos0 = 0
+        lastIndexedSelectionRows = 0
+        lastIndexedSelectionMinPos = 0
     }
 
     public func truncatePosition(_ validPosition: Int) {
+        if lastIndexedSelectionRows > 0 {
+            let kept = max(0, min(lastIndexedSelectionRows, validPosition - lastIndexedSelectionPos0))
+            lastIndexedSelectionRows = kept
+            if kept == 0 {
+                lastIndexedSelectionPos0 = 0
+                lastIndexedSelectionMinPos = 0
+            }
+        }
         if let coarsePipeline {
             coarsePipeline.truncatePosition(validPosition, poolShift: poolShift)
             return
@@ -149,6 +163,19 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         for i in emptyClusteredMacros.indices where emptyClusteredMacros[i] > maxMacro {
             emptyClusteredMacros[i] = maxMacro
         }
+    }
+
+    /// Returns the `blockListScratch` row populated by the last indexed trunk DSA layer for `pos`,
+    /// allowing `mtpDenseOnly` NextN layers to inherit sparse top-K selection at zero indexer cost.
+    internal func inheritedMTPBlockListRow(forPos pos: Int, fullAttnLayer: Int) -> Int? {
+        guard mtpDenseOnly, fullAttnLayer == layers.count - 1, hasIndexer, isDecoupledDSA,
+              topKPools > 0, lastIndexedSelectionRows > 0 else {
+            return nil
+        }
+        let row = max(0, min(lastIndexedSelectionRows - 1, pos - lastIndexedSelectionPos0))
+        let rowPos = lastIndexedSelectionPos0 + row
+        guard rowPos >= lastIndexedSelectionMinPos, pos >= rowPos, pos - rowPos <= 4 else { return nil }
+        return row
     }
 
     internal struct LatentPrepParams {
@@ -231,7 +258,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                                      denseOnly: Bool = false,
                                      oGateInQKV: Bool = false,
                                      mtpDenseOnly: Bool = false,
-                                     hasSub2KVBL: Bool = true) throws -> QWMLAAttnOperator? {
+                                     hasSub2KVBL: Bool = true,
+                                     yarnOverride: QWModelDescriptor.YarnRopeConfig? = nil) throws -> QWMLAAttnOperator? {
         let hasMLA = geometry.usesAnyMLA && !attnLayers.isEmpty
         guard hasMLA else { return nil }
         return try QWMLAAttnOperator(
@@ -248,7 +276,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             denseOnly: denseOnly,
             oGateInQKV: oGateInQKV,
             mtpDenseOnly: mtpDenseOnly,
-            hasSub2KVBL: hasSub2KVBL
+            hasSub2KVBL: hasSub2KVBL,
+            yarnOverride: yarnOverride
         )
     }
 
@@ -265,7 +294,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 denseOnly: Bool = false,
                 oGateInQKV: Bool = false,
                 mtpDenseOnly: Bool = false,
-                hasSub2KVBL: Bool = true) throws {
+                hasSub2KVBL: Bool = true,
+                yarnOverride: QWModelDescriptor.YarnRopeConfig? = nil) throws {
         self.hal = hal
         self.geometry = geometry
         self.alphaQ = alphaQ
@@ -392,7 +422,7 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         }
 
         let resolvedRopeTheta = mla?.rope?.theta ?? geometry.ropeTheta
-        let resolvedRopeYarn = mla?.rope?.yarn ?? hmla?.yarn
+        let resolvedRopeYarn = yarnOverride ?? mla?.rope?.yarn ?? hmla?.yarn
         let (invFreqArr, mscale) = dsa && self.ropeDim > 0
             ? QWModelDescriptor.computeRopeInvFreq(
                 rotaryDim: self.ropeDim,

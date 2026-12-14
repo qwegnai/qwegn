@@ -4,8 +4,10 @@ import CryptoKit
 import Foundation
 import Metal
 import QWAlloc
+import QWAttn
 import QWCore
 import QWHAL
+import QWKV
 import QWQuant
 
 /// Parsed configuration for `QW_TRACE_ACTIVATIONS` (+ optional step/layer filters).
@@ -393,5 +395,89 @@ extension QWEngineDriver {
             step: step, phase: phase, pos: pos, vocab: geometry.vocab,
             selected: selected, top: top
         ))
+    }
+
+    @discardableResult
+    func flushActiveCommandBufferForDiagnostic(context: String) throws -> any MTLComputeCommandEncoder {
+        if let cb = activeCB, let enc = activeEnc {
+            activeEnc = nil
+            activeCB = nil
+            hal.end(cb, enc)
+            stepCBs?.append(cb)
+            cb.waitUntilCompleted()
+            if cb.status != .completed || cb.error != nil {
+                throw hal.annotatedCommandBufferError(cb, context: "diagnostic flush failure at \(context)")
+            }
+            guard let nextPair = hal.beginUnretained() else {
+                throw QWEngineDriverError.state("diagnostic cmdbuffer reopen failed at \(context)")
+            }
+            activeCB = nextPair.0
+            activeEnc = nextPair.1
+            return nextPair.1
+        }
+        guard let existing = activeEnc else {
+            throw QWEngineDriverError.state("no active compute encoder at \(context)")
+        }
+        return existing
+    }
+
+    func probeGQAMassIfNeeded(
+        enc: inout any MTLComputeCommandEncoder,
+        fullAttnIdx: Int,
+        pos: Int,
+        views: (k: QWKVLayerView, v: QWKVLayerView),
+        lsa: QWLSAOperator
+    ) throws {
+        guard QWLSAExactMassProbe.shouldProbe(
+            arch: "gqa", layerIndex: fullAttnIdx, totalLayers: attnLayers.count, pos: pos
+        ) else { return }
+        enc = try flushActiveCommandBufferForDiagnostic(context: "lsa_mass_gqa_L\(fullAttnIdx)")
+        QWLSAExactMassProbe.probeGQA(
+            layerIndex: fullAttnIdx,
+            pos: pos,
+            qHeads: geometry.qHeads,
+            kvHeads: geometry.kvHeads,
+            headDim: geometry.headDim,
+            qStrideUnits: geometry.attnOutputGate ? 2 : 1,
+            qgate: sc.qR,
+            kView: views.k,
+            knew: sc.kR,
+            blockList: lsa.blockList(forFullAttnLayer: fullAttnIdx),
+            blockCount: lsa.blockCount(forFullAttnLayer: fullAttnIdx)
+        )
+    }
+
+    func probeMLADSAMassIfNeeded(
+        enc: inout any MTLComputeCommandEncoder,
+        fullAttnIdx: Int,
+        pos: Int,
+        views: (k: QWKVLayerView, v: QWKVLayerView),
+        mla: QWMLAAttnOperator
+    ) throws {
+        let denseLim = mla.topKPools + mla.windowTokens
+        guard mla.isDecoupledDSA, mla.topKPools > 0, pos + 1 > denseLim,
+              fullAttnIdx < mla.layers.count,
+              let kPe = mla.layers[fullAttnIdx].kPeCache,
+              QWLSAExactMassProbe.shouldProbe(
+                  arch: "mla-dsa", layerIndex: fullAttnIdx, totalLayers: attnLayers.count, pos: pos
+              ) else { return }
+        enc = try flushActiveCommandBufferForDiagnostic(context: "lsa_mass_mladsa_L\(fullAttnIdx)")
+        let scale = mla.softmaxScaleOverride ?? (1.0 / Float(mla.nopeDim + mla.ropeDim).squareRoot())
+        QWLSAExactMassProbe.probeMLADSA(
+            layerIndex: fullAttnIdx,
+            pos: pos,
+            qHeads: mla.qHeads,
+            kvLoraRank: mla.kvLoraRank,
+            ropeDim: mla.ropeDim,
+            softmaxScale: scale,
+            qRopeOffset: mla.qRopeOffset,
+            qAbs: mla.qAbsScratch,
+            mlaQFull: mla.mlaQFullScratch,
+            kView: views.k,
+            vView: views.v,
+            kPeCache: kPe,
+            blockList: mla.blockListScratch,
+            slots: min(pos + 1, min(denseLim, 2560))
+        )
     }
 }

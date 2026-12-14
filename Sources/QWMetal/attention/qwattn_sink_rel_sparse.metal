@@ -137,18 +137,6 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_nax_body(
         qwg_sr_load_q_frag(qBF16, rowBase, head, p.nH, p.T, uint(id) * QW_SRS_KU, sc, qf[id].frag_at(0, 0));
     }
 
-    bfloat rReg[2][16];
-    if (p.hasRelBias != 0u && p.dRel > 0u && p.dRel <= 16u) {
-        STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < 2; i++) {
-            const uint qLoc = rowBase + uint(sm) + uint(i) * 8u;
-            const device bfloat* rPtr = (qLoc < p.T) ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
-            for (uint dr = 0u; dr < 16u; ++dr) {
-                rReg[i][dr] = (rPtr != nullptr && dr < p.dRel) ? rPtr[dr] : bfloat(0.0f);
-            }
-        }
-    }
-
     NAXTile<float, 1, 8> otile;
     otile.clear();
     float mrow[2], lrow[2];
@@ -213,11 +201,9 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_nax_body(
             && (stepMaxKey < p.kvLen) && (p.sliding == 0u || maxRowPlus1 <= stepMinKey + p.sliding);
 
         if (!isUnmasked || stepHasRel) {
-            STEEL_PRAGMA_UNROLL
             for (short ik = 0; ik < 2; ik++) {
                 thread auto& fg = stile.frag_at(0, ik);
                 const uint colLocal = uint(ik * QW_SRS_KU) + uint(sn);
-                STEEL_PRAGMA_UNROLL
                 for (short loc = 0; loc < BaseNAXFrag::kElemsPerFrag; loc++) {
                     const uint i = uint(loc >> 2), j = uint(loc & 3);
                     const uint qLoc = rowBase + uint(sm) + i * 8u, slotC = s0 + colLocal + j;
@@ -228,11 +214,9 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_nax_body(
                         if (stepHasRel && (absRR - absCC) < p.relExtent) {
                             const uint dist = absRR - absCC;
                             float bias = 0.0f;
-                            const device bfloat* rPtr = (p.dRel > 16u)
-                                ? (rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel) : nullptr;
+                            const device bfloat* rPtr = rBF16 + (size_t(qLoc) * p.nH + head) * p.dRel;
                             for (uint dr = 0u; dr < p.dRel; ++dr) {
-                                const float rv = (p.dRel <= 16u) ? float(rReg[i][dr]) : float(rPtr[dr]);
-                                bias = fma(rv, float(relProj[size_t(dr) * p.relExtent + dist]), bias);
+                                bias = fma(float(rPtr[dr]), float(relProj[size_t(dr) * p.relExtent + dist]), bias);
                             }
                             fg[loc] += bias * log2e;
                         }
@@ -319,11 +303,12 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_sparse_nax_body(
 }
 #endif // !defined(QW_DISABLE_NAX)
 
+template <uint MAX_G>
 METAL_FUNC void qwg_sr_dec_score_tok(
     uint dist, uint gCount, bool mayRel, float qkScale,
     float4 kf, float4 vf, device const bfloat* relProj,
     constant QWSinkRelAttnParams& p, uint lane,
-    const thread float4* q4, const thread float* rLane,
+    const thread bfloat4* qBF, const thread float* rLane,
     thread float* m, thread float* l, thread float4* acc
 ) {
     #pragma clang fp contract(off) reassociate(off)
@@ -331,9 +316,9 @@ METAL_FUNC void qwg_sr_dec_score_tok(
     const float relW = (inRel && lane < p.dRel)
         ? float(relProj[size_t(lane) * p.relExtent + dist]) : 0.0f;
     #pragma unroll
-    for (uint g = 0u; g < 4u; ++g) {
+    for (uint g = 0u; g < MAX_G; ++g) {
         if (g < gCount) {
-            float score = simd_sum(qwg_sink_rel_dot4(q4[g], kf)) * qkScale;
+            float score = simd_sum(qwg_sink_rel_dot4(float4(qBF[g]), kf)) * qkScale;
             if (inRel) score += simd_sum(rLane[g] * relW);
             const float mNew = max(m[g], score);
             const float a = (m[g] > -1e29f) ? exp(m[g] - mNew) : 0.0f;
@@ -345,68 +330,74 @@ METAL_FUNC void qwg_sr_dec_score_tok(
     }
 }
 
-template <uint MODE>
-METAL_FUNC void qwg_attn_decode_sink_rel_sparse_gqa_body(
+METAL_FUNC bool qwg_sr_dec_tok_vis(
+    uint j, uint tok, uint qPos, uint tokMin, constant QWSinkRelAttnParams& p,
+    constant QWSinkRelTreeMeta& tree, thread uint& dist
+) {
+    if (j < p.posOffset) {
+        if (j < tokMin) return false;
+        dist = qPos - j;
+        return true;
+    }
+    const uint kRel = j - p.posOffset;
+    if (tree.isTree == 0u) {
+        if (j < tokMin || j > qPos) return false;
+        dist = qPos - j;
+        return true;
+    }
+    if (tok >= 16u || kRel >= 16u || ((tree.ancMask[tok] & (1u << kRel)) == 0u)) return false;
+    dist = tree.depths[tok] - tree.depths[kRel];
+    return (p.sliding == 0u || dist < p.sliding);
+}
+
+template <uint MODE, uint MAX_U, uint MAX_G>
+METAL_FUNC void qwg_sr_dec_loop(
     device const bfloat* qBF16, device const bfloat* rBF16, device const bfloat* relProj,
     device const bfloat* sinkBF16, device const bfloat* gateBF16,
     device const uchar* kCache, device const uchar* vCache,
     device const uchar* kMeta, device const uchar* vMeta,
     device bfloat* outBF16, device float* partO, device float2* partML,
     constant QWSinkRelAttnParams& p, constant QWSinkRelTreeMeta& tree,
-    device const int* blockList, device const uint* blockCount,
-    uint3 tg, uint sgi, uint lane,
+    device const int* blockList, uint spSplit, uint kvh, uint headBaseLocal,
+    uint myGCount, uint tBase, uint bBegin, uint uCount, uint tailStart,
+    uint totalKeys, uint sStart, uint sEnd, uint globalMin, uint batchEnd,
+    uint sgi, uint lane,
     threadgroup half4 (*kSh)[33], threadgroup half4 (*vSh)[33], threadgroup uint* jSh
 ) {
     #pragma clang fp contract(off) reassociate(off)
-    const uint gqa = p.nH / p.nKV, gChunks = (gqa + 3u) >> 2u;
-    const uint spSplit = tg.x, kvh = tg.y / gChunks, g0 = (tg.y - kvh * gChunks) * 4u, tGrpBase = tg.z * 16u;
-    if (spSplit >= p.splits || kvh >= p.nKV || g0 >= gqa || tGrpBase >= p.T) return;
-
-    const uint gCount = min(4u, gqa - g0), headBase = kvh * gqa + g0, dBase = lane * 4u;
+    const uint dBase = lane * 4u;
     const bool activeD = (dBase < p.headDim);
     const float qkScale = rsqrt(float(p.headDim));
-    const bool fastT4 = (p.T <= 4u && tGrpBase == 0u);
-    const uint gSub = fastT4 ? ((sgi & 1u) * 2u) : 0u;
-    const uint myGCount = (gSub < gCount) ? min(fastT4 ? 2u : 4u, gCount - gSub) : 0u;
-    const uint headBaseLocal = headBase + gSub, uEnd = fastT4 ? 1u : 2u;
-
-    const uint batchEnd = min(p.kvLen, p.posOffset + p.T);
-    const uint tailStart = p.posOffset & ~3u;
-    const uint globalMin = (p.sliding > 0u && p.posOffset + 1u > p.sliding) ? (p.posOffset + 1u - p.sliding) : 0u;
-    const uint2 range = qwg_sr_sparse_range(blockList, blockCount[0], globalMin, p.posOffset >> 2u);
-    const uint bBegin = range.x, uCount = range.y - range.x;
-    const uint totalKeys = uCount * 4u + ((batchEnd > tailStart) ? (batchEnd - tailStart) : 0u);
-    const uint chunk = (totalKeys > 0u) ? ((totalKeys + p.splits - 1u) / p.splits) : 0u;
-    const uint sStart = min(spSplit * chunk, totalKeys), sEnd = min(sStart + chunk, totalKeys);
-
-    const uint t0 = tGrpBase + sgi * 2u;
-    bool tokValid[2];
-    uint tokIdx[2], qPos[2], tokMin[2];
-    float4 q4[2][4], acc[2][4];
-    float rLane[2][4], m[2][4], l[2][4];
     const bool hasSinkHere = (spSplit == 0u) && (p.hasSink != 0u);
+    const bool mayRel = (p.hasRelBias != 0u) && (p.dRel > 0u) && (p.relExtent > 0u);
 
-    #pragma unroll
-    for (uint u = 0u; u < 2u; ++u) {
-        const uint tok = fastT4 ? (sgi >> 1u) : (t0 + u);
+    bool tokValid[MAX_U];
+    uint tokIdx[MAX_U], qPos[MAX_U], tokMin[MAX_U];
+    bfloat4 qBF[MAX_U][MAX_G];
+    float4 acc[MAX_U][MAX_G];
+    float rLane[MAX_U][MAX_G], m[MAX_U][MAX_G], l[MAX_U][MAX_G];
+
+    for (uint u = 0u; u < MAX_U; ++u) {
+        const uint tok = tBase + u;
         tokIdx[u] = tok;
-        tokValid[u] = (u < uEnd) && (tok < p.T) && (myGCount > 0u);
+        tokValid[u] = (tok < p.T) && (myGCount > 0u);
         qPos[u] = (tokValid[u] && tree.isTree != 0u && tok < 16u)
             ? (p.posOffset + tree.depths[tok]) : (p.posOffset + tok);
         tokMin[u] = (p.sliding > 0u && qPos[u] + 1u > p.sliding) ? (qPos[u] + 1u - p.sliding) : 0u;
-        #pragma unroll
-        for (uint g = 0u; g < 4u; ++g) {
+        for (uint g = 0u; g < MAX_G; ++g) {
             const uint h = headBaseLocal + g;
             const bool ok = tokValid[u] && g < myGCount;
-            q4[u][g] = (ok && activeD) ? float4(*(device const bfloat4*)(qBF16 + (size_t(tok) * p.nH + h) * p.headDim + dBase)) : float4(0.0f);
-            rLane[u][g] = (ok && p.hasRelBias != 0u && lane < p.dRel) ? float(rBF16[(size_t(tok) * p.nH + h) * p.dRel + lane]) : 0.0f;
+            qBF[u][g] = (ok && activeD)
+                ? *(device const bfloat4*)(qBF16 + (size_t(tok) * p.nH + h) * p.headDim + dBase)
+                : bfloat4(bfloat(0.0f));
+            rLane[u][g] = (ok && p.hasRelBias != 0u && lane < p.dRel)
+                ? float(rBF16[(size_t(tok) * p.nH + h) * p.dRel + lane]) : 0.0f;
             m[u][g] = (ok && hasSinkHere) ? float(sinkBF16[size_t(tok) * p.nH + h]) : -1e30f;
             l[u][g] = (ok && hasSinkHere) ? 1.0f : 0.0f;
             acc[u][g] = float4(0.0f);
         }
     }
 
-    const bool mayRel = (p.hasRelBias != 0u) && (p.dRel > 0u) && (p.relExtent > 0u);
     for (uint s0 = sStart; s0 < sEnd; s0 += 8u) {
         const uint slotLoad = s0 + sgi;
         if (slotLoad < sEnd) {
@@ -426,40 +417,23 @@ METAL_FUNC void qwg_attn_decode_sink_rel_sparse_gqa_body(
             if (j < globalMin || j >= batchEnd) continue;
             const float4 kf = activeD ? float4(kSh[b][lane]) : float4(0.0f);
             const float4 vf = activeD ? float4(vSh[b][lane]) : float4(0.0f);
-            #pragma unroll
-            for (uint u = 0u; u < 2u; ++u) {
-                if (u >= uEnd || !tokValid[u]) continue;
-                const uint tok = tokIdx[u];
-                bool vis = false;
+            for (uint u = 0u; u < MAX_U; ++u) {
+                if (!tokValid[u]) continue;
                 uint dist = 0u;
-                if (j < p.posOffset) {
-                    vis = (j >= tokMin[u]);
-                    if (vis) dist = qPos[u] - j;
-                } else {
-                    const uint kRel = j - p.posOffset;
-                    if (tree.isTree == 0u) {
-                        vis = (j >= tokMin[u]) && (j <= qPos[u]);
-                        if (vis) dist = qPos[u] - j;
-                    } else {
-                        vis = (tok < 16u && kRel < 16u) && ((tree.ancMask[tok] & (1u << kRel)) != 0u);
-                        if (vis) {
-                            dist = tree.depths[tok] - tree.depths[kRel];
-                            vis = (p.sliding == 0u || dist < p.sliding);
-                        }
-                    }
+                if (qwg_sr_dec_tok_vis(j, tokIdx[u], qPos[u], tokMin[u], p, tree, dist)) {
+                    qwg_sr_dec_score_tok<MAX_G>(
+                        dist, myGCount, mayRel, qkScale, kf, vf, relProj, p, lane,
+                        qBF[u], rLane[u], m[u], l[u], acc[u]);
                 }
-                if (vis) qwg_sr_dec_score_tok(dist, myGCount, mayRel, qkScale, kf, vf, relProj, p, lane, q4[u], rLane[u], m[u], l[u], acc[u]);
             }
         }
         if (s0 + 8u < sEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    #pragma unroll
-    for (uint u = 0u; u < 2u; ++u) {
-        if (u >= uEnd || !tokValid[u]) continue;
+    for (uint u = 0u; u < MAX_U; ++u) {
+        if (!tokValid[u]) continue;
         const uint tok = tokIdx[u];
-        #pragma unroll
-        for (uint g = 0u; g < 4u; ++g) {
+        for (uint g = 0u; g < MAX_G; ++g) {
             if (g >= myGCount) continue;
             const uint h = headBaseLocal + g;
             if (p.splits == 1u) {
@@ -472,6 +446,49 @@ METAL_FUNC void qwg_attn_decode_sink_rel_sparse_gqa_body(
                 if (lane == 0u) partML[mlIdx] = float2(m[u][g], l[u][g]);
             }
         }
+    }
+}
+
+template <uint MODE>
+METAL_FUNC void qwg_attn_decode_sink_rel_sparse_gqa_body(
+    device const bfloat* qBF16, device const bfloat* rBF16, device const bfloat* relProj,
+    device const bfloat* sinkBF16, device const bfloat* gateBF16,
+    device const uchar* kCache, device const uchar* vCache,
+    device const uchar* kMeta, device const uchar* vMeta,
+    device bfloat* outBF16, device float* partO, device float2* partML,
+    constant QWSinkRelAttnParams& p, constant QWSinkRelTreeMeta& tree,
+    device const int* blockList, device const uint* blockCount,
+    uint3 tg, uint sgi, uint lane,
+    threadgroup half4 (*kSh)[33], threadgroup half4 (*vSh)[33], threadgroup uint* jSh
+) {
+    const uint gqa = p.nH / p.nKV, gChunks = (gqa + 3u) >> 2u;
+    const uint spSplit = tg.x, kvh = tg.y / gChunks, g0 = (tg.y - kvh * gChunks) * 4u, tGrpBase = tg.z * 16u;
+    if (spSplit >= p.splits || kvh >= p.nKV || g0 >= gqa || tGrpBase >= p.T) return;
+
+    const uint gCount = min(4u, gqa - g0), headBase = kvh * gqa + g0;
+    const uint batchEnd = min(p.kvLen, p.posOffset + p.T);
+    const uint tailStart = p.posOffset & ~3u;
+    const uint globalMin = (p.sliding > 0u && p.posOffset + 1u > p.sliding) ? (p.posOffset + 1u - p.sliding) : 0u;
+    const uint2 range = qwg_sr_sparse_range(blockList, blockCount[0], globalMin, p.posOffset >> 2u);
+    const uint bBegin = range.x, uCount = range.y - range.x;
+    const uint totalKeys = uCount * 4u + ((batchEnd > tailStart) ? (batchEnd - tailStart) : 0u);
+    const uint chunk = (totalKeys > 0u) ? ((totalKeys + p.splits - 1u) / p.splits) : 0u;
+    const uint sStart = min(spSplit * chunk, totalKeys), sEnd = min(sStart + chunk, totalKeys);
+
+    if (p.T <= 4u && tGrpBase == 0u) {
+        const uint gSub = (sgi & 1u) * 2u;
+        const uint myGCount = (gSub < gCount) ? min(2u, gCount - gSub) : 0u;
+        qwg_sr_dec_loop<MODE, 1u, 2u>(
+            qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta,
+            outBF16, partO, partML, p, tree, blockList, spSplit, kvh, headBase + gSub,
+            myGCount, sgi >> 1u, bBegin, uCount, tailStart, totalKeys, sStart, sEnd,
+            globalMin, batchEnd, sgi, lane, kSh, vSh, jSh);
+    } else {
+        qwg_sr_dec_loop<MODE, 2u, 4u>(
+            qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta,
+            outBF16, partO, partML, p, tree, blockList, spSplit, kvh, headBase,
+            gCount, tGrpBase + sgi * 2u, bBegin, uCount, tailStart, totalKeys, sStart, sEnd,
+            globalMin, batchEnd, sgi, lane, kSh, vSh, jSh);
     }
 }
 

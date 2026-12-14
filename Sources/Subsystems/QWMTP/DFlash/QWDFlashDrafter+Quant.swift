@@ -206,6 +206,10 @@ extension QWDFlashDrafter {
         (2 * i) % 64 == 0 && h % 64 == 0 && draftLogits.bytes >= rows * 2 * i * 2
     }
 
+    internal static func aqMatmulMinSimdRows(isMetal4TensorCapable: Bool) -> Int {
+        isMetal4TensorCapable ? 4 : 9
+    }
+
     func encodeAQMatmul(
         _ enc: any MTLComputeCommandEncoder,
         weight: QWWeightView,
@@ -218,7 +222,7 @@ extension QWDFlashDrafter {
             throw QWDFlashError.state("QWDFlashDrafter: missing quant pipelines for \(weight.formatName)")
         }
         let n = weight.n, k = weight.k
-        let minSimdRows = isMetal4TensorCapable ? 4 : 8
+        let minSimdRows = Self.aqMatmulMinSimdRows(isMetal4TensorCapable: isMetal4TensorCapable)
         let useNaxSmall = supportsSimdgroupGemm && rows >= minSimdRows && n % 64 == 0 && k % 64 == 0
         if weight.isSHVQ && !useNaxSmall {
             var r0 = 0
@@ -298,8 +302,9 @@ extension QWDFlashDrafter {
             )
             return
         }
+        let minMatmulSimdRows = Self.aqMatmulMinSimdRows(isMetal4TensorCapable: isMetal4TensorCapable)
         if (config.swigluLimit > 0 && draftLogits.bytes >= rows * 2 * I * 2)
-            || (supportsSimdgroupGemm && rows >= minSimdRows && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
+            || (supportsSimdgroupGemm && rows >= minMatmulSimdRows && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
             let guScratch = QWTensorValue(region: draftLogits.region, offset: draftLogits.offset,
                                           shape: QWTensorShape([rows * 2 * I], .f16))
             try encodeAQMatmul(enc, weight: weight, input: input, output: guScratch, rows: rows)

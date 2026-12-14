@@ -555,9 +555,6 @@ extension QWHyperStreamRuntime {
                 throw NSError(domain: "QWEngine", code: 3,
                               userInfo: [NSLocalizedDescriptionKey: "HyperStream .qwcache DFlash state or drafter geometry mismatch"])
             }
-        } else if !fileHasDFlash, self.dflash != nil {
-            throw NSError(domain: "QWEngine", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "HyperStream .qwcache lacks DFlash state; rebuild with qwg index --mtp-backend dflash2"])
         }
         let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
                                       dflashMarker: fileHasDFlash ? dflashPrefixMarker : nil)

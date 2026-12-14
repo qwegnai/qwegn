@@ -349,6 +349,9 @@ struct QWResolvedCliEngineConfig {
             ?? effectivePair.settings.lsaCrossLoopReuse
         let resolvedLoopShareStride = resolvedCrossLoopReuse ? (envLoopShare?.stride ?? 0) : 0
         let explicitBudget = (knobs.lsaBudget != nil) || (effectivePair.settings.lsaBudget != QWLSAConfig.defaultBudget)
+        let explicitClusterBlock = (knobs.lsaClusterBlock != nil)
+            || (memoryPack?.manifest.clusterBlockTokens != nil)
+            || (effectivePair.settings.lsaClusterBlock != QWLSAConfig.defaultClusterBlock)
         let lsaConfig = QWLSAConfig(
             mode: resolvedLSAMode,
             budget: knobs.lsaBudget ?? effectivePair.settings.lsaBudget,
@@ -356,7 +359,8 @@ struct QWResolvedCliEngineConfig {
             sidecarPath: knobs.lsaSidecarPath ?? effectivePair.settings.lsaSidecarPath,
             crossLoopReuse: resolvedCrossLoopReuse,
             loopShareStride: resolvedLoopShareStride,
-            explicitBudget: explicitBudget
+            explicitBudget: explicitBudget,
+            explicitClusterBlock: explicitClusterBlock
         )
         let tok = try runtimeAssets.makeTokenizer()
         let specialTokens = tok.resolveSpecialTokens(fallback: runtimeAssets.descriptor.specialTokens)

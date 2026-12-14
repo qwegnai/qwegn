@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 856" width="960" height="856">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070a12"/><stop offset="0.5" stop-color="#0d1323"/><stop offset="1" stop-color="#090d18"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#131c31" stop-opacity="0.96"/><stop offset="1" stop-color="#0b1120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="emH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#059669"/><stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0284c7"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="puH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="amH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d97706"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="roH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#e11d48"/><stop offset="1" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+  <style>
+    svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
+  </style>
+
+  <rect width="960" height="856" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="960" height="5" fill="url(#mark)" opacity="0.94"/>
+  <g transform="translate(28, 20)">
+    <rect x="0" y="0" width="476" height="26" rx="13" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="238.0" y="17.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc" letter-spacing="0.3">BEYOND-1M DECISION MAP · ULSA EXTRAPOLATION vs MEMORY PACKS</text>
+    <text x="0" y="57" class="sans" font-size="24" font-weight="800" fill="#f8fafc">Scaling Map: Dense → ULSA → 4M → Memory Packs</text>
+    <text x="0" y="81" class="mono" font-size="11.5" fill="#cbd5e1">Head-to-Head on Exact 1,528-File (~6.58M-Token) Codebase: Raw 4M ULSA vs .qwcache + Vault v2</text>
+  </g>
+  <g transform="translate(744, 18)">
+    <rect width="188" height="54" rx="12" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="10" width="34" height="34" rx="8.5" fill="url(#mark)"/>
+    <text x="27" y="34" text-anchor="middle" class="sans" font-size="20" font-weight="900" fill="#04110c">Q</text>
+    <text x="53" y="28" class="sans" font-size="20" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="53" y="45" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  </g>
+  <g transform="translate(28, 118)">
+    <rect width="904" height="220" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="29" class="sans" font-size="13.5" font-weight="800" fill="#f8fafc">OPERATING REGIME DECISION MAP (APPLE SILICON 128 GB UMA)</text>
+    <text x="884" y="29" text-anchor="end" class="mono" font-size="10.5" fill="#94a3b8">choose the right tier</text>
+    <rect x="18" y="44" width="206" height="158" rx="10" fill="#0d1526" stroke="#94a3b8" stroke-width="1.3"/>
+    <rect x="28" y="54" width="186" height="20" rx="10" fill="#1e293b" stroke="#94a3b8" stroke-width="0.9"/>
+    <text x="121.0" y="67.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#94a3b8">ZONE 1 · &lt;= 64K</text>
+    <text x="121.0" y="94" text-anchor="middle" class="sans" font-size="13" font-weight="800" fill="#f8fafc">Dense / Flat QSA</text>
+    <text x="30" y="116" class="mono" font-size="9.2" fill="#cbd5e1">• --lsa-mode auto bypass</text>
+    <text x="30" y="135" class="mono" font-size="9.2" fill="#cbd5e1">• Exact global counting</text>
+    <text x="30" y="154" class="mono" font-size="9.2" fill="#cbd5e1">• Peak DFlash-2: 250+ tok/s</text>
+    <text x="30" y="173" class="mono" font-size="9.2" fill="#cbd5e1">• Cliff: quadratic &gt;64K</text>
+    <polygon points="229,118 237,123 229,128" fill="#64748b"/>
+    <rect x="239" y="44" width="206" height="158" rx="10" fill="#0d1526" stroke="#38bdf8" stroke-width="1.3"/>
+    <rect x="249" y="54" width="186" height="20" rx="10" fill="#0c2a3a" stroke="#38bdf8" stroke-width="0.9"/>
+    <text x="342.0" y="67.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#38bdf8">ZONE 2 · 64K–1M</text>
+    <text x="342.0" y="94" text-anchor="middle" class="sans" font-size="13" font-weight="800" fill="#f8fafc">Native Sublinear ULSA</text>
+    <text x="251" y="116" class="mono" font-size="9.2" fill="#cbd5e1">• Ward-512 / e-means / MH</text>
+    <text x="251" y="135" class="mono" font-size="9.2" fill="#cbd5e1">• 100% 3-needle &amp; VT/OW</text>
+    <text x="251" y="154" class="mono" font-size="9.2" fill="#cbd5e1">• 6,033–3,190 tok/s prefill</text>
+    <text x="251" y="173" class="mono" font-size="9.2" fill="#cbd5e1">• Zero extrapolation drift</text>
+    <polygon points="450,118 458,123 450,128" fill="#64748b"/>
+    <rect x="460" y="44" width="206" height="158" rx="10" fill="#0d1526" stroke="#fbbf24" stroke-width="1.3"/>
+    <rect x="470" y="54" width="186" height="20" rx="10" fill="#451a03" stroke="#fbbf24" stroke-width="0.9"/>
+    <text x="563.0" y="67.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fbbf24">ZONE 3 · 1M–4M</text>
+    <text x="563.0" y="94" text-anchor="middle" class="sans" font-size="13" font-weight="800" fill="#f8fafc">ULSA Extrapolation</text>
+    <text x="472" y="116" class="mono" font-size="9.2" fill="#cbd5e1">• Qwen4 &lt;=2M exact / 4M VT</text>
+    <text x="472" y="135" class="mono" font-size="9.2" fill="#cbd5e1">• Inkling-2 RoPE-free 4M MK</text>
+    <text x="472" y="154" class="mono" font-size="9.2" fill="#cbd5e1">• Opaque monolithic streams</text>
+    <text x="472" y="173" class="mono" font-size="9.2" fill="#cbd5e1">• 12–41m cold TTFT; k-cap</text>
+    <polygon points="671,118 679,123 671,128" fill="#64748b"/>
+    <rect x="681" y="44" width="206" height="158" rx="10" fill="#0d1526" stroke="#34d399" stroke-width="1.3"/>
+    <rect x="691" y="54" width="186" height="20" rx="10" fill="#064e3b" stroke="#34d399" stroke-width="0.9"/>
+    <text x="784.0" y="67.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#34d399">ZONE 4 · 2M–10M+</text>
+    <text x="784.0" y="94" text-anchor="middle" class="sans" font-size="13" font-weight="800" fill="#f8fafc">.qwcache + Vault v2</text>
+    <text x="693" y="116" class="mono" font-size="9.2" fill="#cbd5e1">• 32.8K Cortex + AST spans</text>
+    <text x="693" y="135" class="mono" font-size="9.2" fill="#cbd5e1">• 0.74–2.38 s warm TTFT!</text>
+    <text x="693" y="154" class="mono" font-size="9.2" fill="#cbd5e1">• 6/6 recall + live delta</text>
+    <text x="693" y="173" class="mono" font-size="9.2" fill="#cbd5e1">• Best for repos &amp; docs</text>
+  </g>
+  <g transform="translate(28, 354)">
+    <rect width="444" height="408" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="29" class="sans" font-size="13.5" font-weight="800" fill="#f8fafc">TTFT: RAW 4M ULSA vs MEMORY PACK</text>
+    <text x="426" y="29" text-anchor="end" class="mono" font-size="10.5" fill="#94a3b8">lower = better (seconds)</text>
+    <text x="18" y="47" class="mono" font-size="10" fill="#94a3b8">Same ~6.58M-token repo: 4M cold prefill vs warm .qwcache + Vault v2</text>
+    <text x="18" y="72" class="sans" font-size="12" font-weight="800" fill="#f8fafc">Qwen3.6-35B-A3B</text>
+    <rect x="304" y="59" width="122" height="18" rx="9" fill="#064e3b" stroke="#10b981" stroke-width="0.9"/>
+    <text x="365" y="71.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">430×–1,012×</text>
+    <text x="18" y="92" class="mono" font-size="9.0" fill="#94a3b8">Raw 4M TTFT</text>
+    <rect x="108" y="80" width="178.5" height="16" rx="4" fill="url(#roH)"/>
+    <text x="292.5" y="91.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">749.2 s (12.5m)</text>
+    <text x="292.5" y="91.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fda4af">749.2 s (12.5m)</text>
+    <text x="18" y="113" class="mono" font-size="9.0" fill="#94a3b8">1× Cold Index</text>
+    <rect x="108" y="101" width="78.4" height="16" rx="4" fill="url(#amH)"/>
+    <text x="192.4" y="112.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">17.3 s (once)</text>
+    <text x="192.4" y="112.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fde68a">17.3 s (once)</text>
+    <text x="18" y="134" class="mono" font-size="9.0" fill="#94a3b8">Warm Vault Q1</text>
+    <rect x="108" y="122" width="27.2" height="16" rx="4" fill="url(#cyH)"/>
+    <text x="141.2" y="133.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">1.74 s</text>
+    <text x="141.2" y="133.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#7dd3fc">1.74 s</text>
+    <text x="18" y="155" class="mono" font-size="9.0" fill="#94a3b8">Live Delta Q2</text>
+    <rect x="108" y="143" width="14.9" height="16" rx="4" fill="url(#emH)"/>
+    <text x="128.9" y="154.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">0.74 s</text>
+    <text x="128.9" y="154.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#6ee7b7">0.74 s</text>
+    <text x="18" y="182" class="sans" font-size="12" font-weight="800" fill="#f8fafc">Qwen4-35B-A3B-QAT</text>
+    <rect x="304" y="169" width="122" height="18" rx="9" fill="#064e3b" stroke="#10b981" stroke-width="0.9"/>
+    <text x="365" y="181.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">921×–2,090×</text>
+    <text x="18" y="202" class="mono" font-size="9.0" fill="#94a3b8">Raw 4M TTFT</text>
+    <rect x="108" y="190" width="200.8" height="16" rx="4" fill="url(#roH)"/>
+    <text x="314.8" y="201.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">1,713.9 s (28.6m)</text>
+    <text x="314.8" y="201.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fda4af">1,713.9 s (28.6m)</text>
+    <text x="18" y="223" class="mono" font-size="9.0" fill="#94a3b8">1× Cold Index</text>
+    <rect x="108" y="211" width="77.8" height="16" rx="4" fill="url(#amH)"/>
+    <text x="191.8" y="222.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">16.9 s (once)</text>
+    <text x="191.8" y="222.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fde68a">16.9 s (once)</text>
+    <text x="18" y="244" class="mono" font-size="9.0" fill="#94a3b8">Warm Vault Q1</text>
+    <rect x="108" y="232" width="28.3" height="16" rx="4" fill="url(#cyH)"/>
+    <text x="142.3" y="243.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">1.86 s</text>
+    <text x="142.3" y="243.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#7dd3fc">1.86 s</text>
+    <text x="18" y="265" class="mono" font-size="9.0" fill="#94a3b8">Live Delta Q2</text>
+    <rect x="108" y="253" width="16.1" height="16" rx="4" fill="url(#emH)"/>
+    <text x="130.1" y="264.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">0.82 s</text>
+    <text x="130.1" y="264.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#6ee7b7">0.82 s</text>
+    <text x="18" y="292" class="sans" font-size="12" font-weight="800" fill="#f8fafc">Inkling-2-Mini</text>
+    <rect x="304" y="279" width="122" height="18" rx="9" fill="#064e3b" stroke="#10b981" stroke-width="0.9"/>
+    <text x="365" y="291.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">1,033×–1,921×</text>
+    <text x="18" y="312" class="mono" font-size="9.0" fill="#94a3b8">Raw 4M TTFT</text>
+    <rect x="108" y="300" width="210.5" height="16" rx="4" fill="url(#roH)"/>
+    <text x="324.5" y="311.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">2,459.0 s (41.0m)</text>
+    <text x="324.5" y="311.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fda4af">2,459.0 s (41.0m)</text>
+    <text x="18" y="333" class="mono" font-size="9.0" fill="#94a3b8">1× Cold Index</text>
+    <rect x="108" y="321" width="84.3" height="16" rx="4" fill="url(#amH)"/>
+    <text x="198.3" y="332.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">21.8 s (once)</text>
+    <text x="198.3" y="332.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#fde68a">21.8 s (once)</text>
+    <text x="18" y="354" class="mono" font-size="9.0" fill="#94a3b8">Warm Vault Q1</text>
+    <rect x="108" y="342" width="32.8" height="16" rx="4" fill="url(#cyH)"/>
+    <text x="146.8" y="353.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">2.38 s</text>
+    <text x="146.8" y="353.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#7dd3fc">2.38 s</text>
+    <text x="18" y="375" class="mono" font-size="9.0" fill="#94a3b8">Live Delta Q2</text>
+    <rect x="108" y="363" width="22.2" height="16" rx="4" fill="url(#emH)"/>
+    <text x="136.2" y="374.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">1.28 s</text>
+    <text x="136.2" y="374.5" text-anchor="start" class="mono" font-size="9.4" font-weight="700" fill="#6ee7b7">1.28 s</text>
+    <text x="18" y="397" class="mono" font-size="9.0" fill="#94a3b8">Log10 bar scale; warm Vault queries hit 100% of 32.8K [warm_ram] Cortex.</text>
+  </g>
+  <g transform="translate(488, 354)">
+    <rect width="444" height="408" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="29" class="sans" font-size="13.5" font-weight="800" fill="#f8fafc">HEAD-TO-HEAD SCORECARD (~6.58M REPO)</text>
+    <text x="426" y="29" text-anchor="end" class="mono" font-size="10.5" fill="#94a3b8">Raw 4M vs Pack</text>
+    <rect x="16" y="44" width="412" height="26" rx="6" fill="#0f172a"/>
+    <text x="26" y="61" class="mono" font-size="10" font-weight="700" fill="#cbd5e1">METRIC</text>
+    <text x="206" y="61" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#fda4af">RAW 4M ULSA</text>
+    <text x="348" y="61" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#6ee7b7">MEMORY PACK v2</text>
+    <rect x="16" y="76" width="412" height="30" rx="5" fill="#0d1526"/>
+    <text x="24" y="95" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Corpus Covered</text>
+    <text x="206" y="95" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">4.20M–4.28M tok</text>
+    <text x="348" y="95" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">~6.58M (1,528 files)</text>
+    <rect x="16" y="108" width="412" height="30" rx="5" fill="#0a101e"/>
+    <text x="24" y="127" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Prompt Tokens / Turn</text>
+    <text x="206" y="127" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">4,197,724 tok</text>
+    <text x="348" y="127" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">35,565–35,959 (-99.5%)</text>
+    <rect x="16" y="140" width="412" height="30" rx="5" fill="#0d1526"/>
+    <text x="24" y="159" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Artifact / KV RAM</text>
+    <text x="206" y="159" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">47.3–52.4 GiB RSS</text>
+    <text x="348" y="159" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">243–433 MiB .qwcache</text>
+    <rect x="16" y="172" width="412" height="30" rx="5" fill="#0a101e"/>
+    <text x="24" y="191" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Qwen3.6 Decode d=0</text>
+    <text x="206" y="191" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">73.8 tok/s</text>
+    <text x="348" y="191" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">129.2 tok/s (+75%)</text>
+    <rect x="16" y="204" width="412" height="30" rx="5" fill="#0d1526"/>
+    <text x="24" y="223" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Qwen4 Decode d=0</text>
+    <text x="206" y="223" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">65.2 tok/s</text>
+    <text x="348" y="223" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">117.1 tok/s (+80%)</text>
+    <rect x="16" y="236" width="412" height="30" rx="5" fill="#0a101e"/>
+    <text x="24" y="255" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Inkling-2 Decode d=0</text>
+    <text x="206" y="255" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">28.2 tok/s</text>
+    <text x="348" y="255" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">56.6 tok/s (+100%)</text>
+    <rect x="16" y="268" width="412" height="30" rx="5" fill="#0d1526"/>
+    <text x="24" y="287" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">MK + 1-Hop AST Hit</text>
+    <text x="206" y="287" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">1/8–6/8 · VT 0–2/2</text>
+    <text x="348" y="287" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">6/6 (100% all 3!)</text>
+    <rect x="16" y="300" width="412" height="30" rx="5" fill="#0a101e"/>
+    <text x="24" y="319" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">Live Overwrite</text>
+    <text x="206" y="319" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">0/2–1/2 (STALE)</text>
+    <text x="348" y="319" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">Exact &lt;memory_delta&gt;</text>
+    <rect x="16" y="332" width="412" height="30" rx="5" fill="#0d1526"/>
+    <text x="24" y="351" class="sans" font-size="10.8" font-weight="700" fill="#e2e8f0">YaRN Phase Drift</text>
+    <text x="206" y="351" text-anchor="middle" class="mono" font-size="9.5" fill="#cbd5e1">4×–16× RoPE warp</text>
+    <text x="348" y="351" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">0× (35K native ctx)</text>
+    <rect x="16" y="368" width="412" height="28" rx="6" fill="#064e3b" fill-opacity="0.5" stroke="#10b981" stroke-width="0.9"/>
+    <text x="222" y="386" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#a7f3d0">Use ULSA 1M–4M for raw streams · Memory Packs for 2M–10M+ codebases</text>
+  </g>
+  <g transform="translate(28, 780)">
+    <rect width="904" height="62" rx="12" fill="#0b1222" stroke="#1e293b" stroke-width="1.3"/>
+    <rect x="14" y="14" width="6" height="34" rx="3" fill="url(#mark)"/>
+    <text x="30" y="29" class="mono" font-size="10.4" font-weight="700" fill="#e2e8f0">APPLE M5 MAX (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX · 128 GB UMA · 585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+</text>
+    <text x="30" y="48" class="mono" font-size="10.2" fill="#94a3b8">qwg index --kv-mode q4 --lsa-mode auto --include-tests · qwg serve --repo (65,536 ctx, 100% Cortex warm_ram hit)</text>
+  </g>
+</svg>

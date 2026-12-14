@@ -114,6 +114,7 @@ extension QWEngineDriver {
                     s.trunkHiddenValid = s.trunkHidden != nil && s.position > 0
                 }
             } else {
+                s.dflashSlot?.validStart = 0
                 s.dflashCacheOffset = 0
                 s.dsparkCacheOffset = 0
             }

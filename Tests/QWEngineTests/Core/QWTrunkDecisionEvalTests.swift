@@ -53,7 +53,7 @@ private final class MinimalStubTrunk: QWTrunkExecutor, @unchecked Sendable {
     ) throws -> [QWTokenLogprob] { [] }
     func exportPrefillTaps(
         sequences _: [[Int]], targetLayerIds _: [Int], virtualLayerCapture _: Bool,
-        topK _: Int, onChunk _: (Int, QWTapExportChunk) throws -> Void
+        topK _: Int, hcTapReduction _: String, onChunk _: (Int, QWTapExportChunk) throws -> Void
     ) throws {}
 
     func evaluateDecisionLogits(

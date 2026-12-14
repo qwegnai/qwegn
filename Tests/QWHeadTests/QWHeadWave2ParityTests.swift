@@ -225,4 +225,36 @@ final class QWHeadWave2ParityTests: XCTestCase {
         XCTAssertEqual(gpuRes.acceptedCount, cpu.accepted)
         XCTAssertEqual(gpuRes.tokens, cpu.tokens)
     }
+
+    func testApple9F32V4MaxPairRowsPolicy() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "requires Apple Silicon GPU")
+        guard let dev = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let prior = getenv("QW_SIMULATE_GPU_FAMILY").map { String(cString: $0) }
+        setenv("QW_SIMULATE_GPU_FAMILY", "apple9", 1)
+        defer {
+            if let prior { setenv("QW_SIMULATE_GPU_FAMILY", prior, 1) } else { unsetenv("QW_SIMULATE_GPU_FAMILY") }
+        }
+        let a9Hal = try QWHal(geometry: .qwen38_27b)
+        XCTAssertEqual(a9Hal.caps.registerBudgetTier, .gpr96Pro)
+        XCTAssertFalse(a9Hal.caps.isMetal4TensorCapable)
+
+        let k = 512, nLarge = 32768
+        let bufBytes = nLarge * (k / 32) * 36
+        let dummy = try XCTUnwrap(dev.makeBuffer(length: bufBytes, options: .storageModeShared))
+        let tv = QWTensorValue(region: QWMRegion(buffer: dummy, base: 0, length: bufBytes),
+                               offset: 0, shape: QWTensorShape([bufBytes / 2], .f16))
+        let aq4Large = try XCTUnwrap(QWWeightView(blocks: tv, n: nLarge, k: k, bits: 4, groupSize: 64,
+                                                  isRotated: true, isIncumbentContainer: false))
+        let aq8Large = try XCTUnwrap(QWWeightView(blocks: tv, n: nLarge, k: k, bits: 8, groupSize: 32,
+                                                  isRotated: true, isIncumbentContainer: false))
+        let incLarge = try XCTUnwrap(QWWeightView(blocks: tv, n: nLarge, k: k, bits: 4, groupSize: 32,
+                                                  isRotated: true, isIncumbentContainer: true))
+        let shvqLarge = try XCTUnwrap(QWWeightView(blocks: tv, n: nLarge, k: k, bits: 4, groupSize: 32,
+                                                   isRotated: true, isIncumbentContainer: false, isSHVQ: true))
+
+        XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: aq4Large), 2)
+        XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: aq8Large), 2)
+        XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: incLarge), 4)
+        XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: shvqLarge), 4)
+    }
 }

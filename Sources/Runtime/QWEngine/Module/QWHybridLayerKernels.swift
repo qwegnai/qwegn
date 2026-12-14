@@ -406,6 +406,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 mropePositions: mropePos,
                 stage: QWEngineDriver.decodeProfileEnabled
                     ? { name in driver.profileStage(name); return driver.activeEnc } : nil)
+            if QWLSAExactMassProbe.isEnabled { try driver.probeMLADSAMassIfNeeded(enc: &enc, fullAttnIdx: fullAttnIdx, pos: pos, views: views, mla: mla) }
             mark("mla.o_proj")
             try driver.gemvH16T4(enc, n: H, k: geometry.qHeads * geometry.vHeadDim,
                           x: sc.attOut, gs: sc.gs48, wQ4: w.o, y16: sc.o16)
@@ -500,6 +501,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                     blockCount: lsa.blockCount(forFullAttnLayer: fullAttnIdx),
                     C: pos, splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
                     listStride: lsa.listStride)
+                if QWLSAExactMassProbe.isEnabled { try driver.probeGQAMassIfNeeded(enc: &enc, fullAttnIdx: fullAttnIdx, pos: pos, views: views, lsa: lsa) }
             } else {
                 try attnDecode.encode(enc, qgate: sc.qR, kv: views,
                                       knew: sc.kR, vnew: sc.v16,

@@ -53,7 +53,8 @@ final class QWDFlashAttnParityTests: XCTestCase {
     private func assertAttnParity(
         hal: QWHal, pso: any MTLComputePipelineState,
         qHeads: Int, kvHeads: Int, headDim: Int = 128,
-        maxCache: Int, newOffset: Int, M: Int, causal: Int, rotated: Bool = false
+        maxCache: Int, newOffset: Int, M: Int, causal: Int,
+        rotated: Bool = false, validStart: Int = 0
     ) throws {
         let qDim = qHeads * headDim, kvDim = kvHeads * headDim, qkvStride = qDim + 2 * kvDim
         var rng = UInt64(qHeads * 100 + headDim * 7 + newOffset * 17 + M)
@@ -73,12 +74,14 @@ final class QWDFlashAttnParityTests: XCTestCase {
         let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
         var nOff = UInt32(newOffset), mU = UInt32(M), mcU = UInt32(maxCache)
         var causU = UInt32(causal), qhU = UInt32(qHeads), kvhU = UInt32(kvHeads)
+        var validStartU = UInt32(validStart)
         enc.setComputePipelineState(pso)
         enc.setBuffer(qkvBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
         enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(outBuf, offset: 0, index: 3)
         enc.setBytes(&nOff, length: 4, index: 4); enc.setBytes(&mU, length: 4, index: 5)
         enc.setBytes(&mcU, length: 4, index: 6); enc.setBytes(&causU, length: 4, index: 7)
         enc.setBytes(&qhU, length: 4, index: 8); enc.setBytes(&kvhU, length: 4, index: 9)
+        enc.setBytes(&validStartU, length: 4, index: 10)
         let gqaRatio = max(1, qHeads / kvHeads)
         enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: (gqaRatio * M + 3) / 4, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -90,18 +93,20 @@ final class QWDFlashAttnParityTests: XCTestCase {
         let outPtr = outBuf.contents().assumingMemoryBound(to: UInt16.self)
         let invScale = 1.0 / sqrt(Double(headDim))
         for m in 0..<M {
-            let startK = max(0, newOffset + m - maxCache)
+            let startK = max(validStart, max(0, newOffset + m - maxCache))
             let pLimit = (causal != 0) ? (m + 1) : M
             for qh in 0..<qHeads {
                 let kvh = qh / gqaRatio
                 var logits: [(vBase: Int, isProp: Bool, score: Double)] = []
-                for absK in startK..<newOffset {
-                    let slot = absK % maxCache
-                    let dot = (0..<headDim).reduce(0.0) { s, d in
-                        s + Double(Float16(bitPattern: qkv[m * qkvStride + qh * headDim + d]))
-                            * Double(Float16(bitPattern: kCache[slot * kvDim + kvh * headDim + d]))
+                if startK < newOffset {
+                    for absK in startK..<newOffset {
+                        let slot = absK % maxCache
+                        let dot = (0..<headDim).reduce(0.0) { s, d in
+                            s + Double(Float16(bitPattern: qkv[m * qkvStride + qh * headDim + d]))
+                                * Double(Float16(bitPattern: kCache[slot * kvDim + kvh * headDim + d]))
+                        }
+                        logits.append((slot * kvDim + kvh * headDim, false, dot * invScale))
                     }
-                    logits.append((slot * kvDim + kvh * headDim, false, dot * invScale))
                 }
                 for pIdx in 0..<pLimit {
                     let dot = (0..<headDim).reduce(0.0) { s, d in
@@ -132,7 +137,7 @@ final class QWDFlashAttnParityTests: XCTestCase {
     private func assertSplitAttnParity(
         hal: QWHal, splitPSO: any MTLComputePipelineState, combinePSO: any MTLComputePipelineState,
         qHeads: Int, kvHeads: Int, headDim: Int, maxCache: Int, newOffset: Int,
-        M: Int, causal: Int, splits: Int, useNax: Bool, rotated: Bool
+        M: Int, causal: Int, splits: Int, useNax: Bool, rotated: Bool, validStart: Int = 0
     ) throws {
         let qDim = qHeads * headDim, kvDim = kvHeads * headDim, qkvStride = qDim + 2 * kvDim
         var rng = UInt64(qHeads * 131 + headDim * 11 + newOffset * 19 + M * 7 + splits * 3 + (rotated ? 5 : 0))
@@ -154,7 +159,7 @@ final class QWDFlashAttnParityTests: XCTestCase {
         let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
         var nOff = UInt32(newOffset), mU = UInt32(M), mcU = UInt32(maxCache)
         var causU = UInt32(causal), qhU = UInt32(qHeads), kvhU = UInt32(kvHeads)
-        var splitsU = UInt32(splits), headDimU = UInt32(headDim)
+        var splitsU = UInt32(splits), headDimU = UInt32(headDim), validStartU = UInt32(validStart)
         enc.setComputePipelineState(splitPSO)
         enc.setBuffer(qkvBuf, offset: 0, index: 0); enc.setBuffer(kBuf, offset: 0, index: 1)
         enc.setBuffer(vBuf, offset: 0, index: 2); enc.setBuffer(partOBuf, offset: 0, index: 3)
@@ -162,6 +167,7 @@ final class QWDFlashAttnParityTests: XCTestCase {
         enc.setBytes(&mU, length: 4, index: 6); enc.setBytes(&mcU, length: 4, index: 7)
         enc.setBytes(&causU, length: 4, index: 8); enc.setBytes(&qhU, length: 4, index: 9)
         enc.setBytes(&kvhU, length: 4, index: 10); enc.setBytes(&splitsU, length: 4, index: 11)
+        enc.setBytes(&validStartU, length: 4, index: 12)
         let gqaRatio = max(1, qHeads / kvHeads)
         let qTiles = useNax ? ((gqaRatio * M + 15) / 16) : ((gqaRatio * M + 3) / 4)
         enc.dispatchThreadgroups(MTLSize(width: kvHeads, height: qTiles, depth: splits),
@@ -183,18 +189,20 @@ final class QWDFlashAttnParityTests: XCTestCase {
         let invScale = 1.0 / sqrt(Double(headDim))
         let tol = useNax ? (rotated ? 8e-3 : 4e-3) : (rotated ? 4e-3 : 2e-3)
         for m in 0..<M {
-            let startK = max(0, newOffset + m - maxCache)
+            let startK = max(validStart, max(0, newOffset + m - maxCache))
             let pLimit = (causal != 0) ? (m + 1) : M
             for qh in 0..<qHeads {
                 let kvh = qh / gqaRatio
                 var logits: [(vBase: Int, isProp: Bool, score: Double)] = []
-                for absK in startK..<newOffset {
-                    let slot = absK % maxCache
-                    let dot = (0..<headDim).reduce(0.0) { s, d in
-                        s + Double(Float16(bitPattern: qkv[m * qkvStride + qh * headDim + d]))
-                            * Double(Float16(bitPattern: kCache[slot * kvDim + kvh * headDim + d]))
+                if startK < newOffset {
+                    for absK in startK..<newOffset {
+                        let slot = absK % maxCache
+                        let dot = (0..<headDim).reduce(0.0) { s, d in
+                            s + Double(Float16(bitPattern: qkv[m * qkvStride + qh * headDim + d]))
+                                * Double(Float16(bitPattern: kCache[slot * kvDim + kvh * headDim + d]))
+                        }
+                        logits.append((slot * kvDim + kvh * headDim, false, dot * invScale))
                     }
-                    logits.append((slot * kvDim + kvh * headDim, false, dot * invScale))
                 }
                 for pIdx in 0..<pLimit {
                     let dot = (0..<headDim).reduce(0.0) { s, d in
@@ -262,6 +270,34 @@ final class QWDFlashAttnParityTests: XCTestCase {
         for c in [(4, 4, 16, 5, 1, 0), (8, 2, 10, 13, 5, 1), (12, 2, 12, 9, 8, 0)] {
             try assertAttnParity(hal: hal, pso: pso, qHeads: c.0, kvHeads: c.1,
                                  maxCache: c.2, newOffset: c.3, M: c.4, causal: c.5)
+        }
+    }
+
+    func testDFlashAttnValidStartMaskingParity() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        let pso128 = try hal.pipeline("qwg_dflash_attn", fcDrafterRotated: false, fcHeadRotated: false)
+        let pso256 = try hal.pipeline("qwg_dflash_attn_d256", fcDrafterRotated: false, fcHeadRotated: false)
+        let psoSplit128 = try hal.pipeline("qwg_dflash_attn_split")
+        let psoSplit256 = try hal.pipeline("qwg_dflash_attn_split_d256")
+        let psoNax128 = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_dflash_attn_nax_split_d128") : nil
+        let psoCombine = try hal.pipeline("qwg_dflash_attn_combine", fcDrafterRotated: false, fcHeadRotated: false)
+
+        for validStart in [100, 120] {
+            try assertAttnParity(hal: hal, pso: pso128, qHeads: 8, kvHeads: 2, headDim: 128,
+                                 maxCache: 64, newOffset: 120, M: 5, causal: 0, validStart: validStart)
+            try assertAttnParity(hal: hal, pso: pso256, qHeads: 8, kvHeads: 2, headDim: 256,
+                                 maxCache: 64, newOffset: 120, M: 5, causal: 1, validStart: validStart)
+            try assertSplitAttnParity(hal: hal, splitPSO: psoSplit128, combinePSO: psoCombine,
+                                      qHeads: 8, kvHeads: 2, headDim: 128, maxCache: 64, newOffset: 120,
+                                      M: 5, causal: 0, splits: 3, useNax: false, rotated: false, validStart: validStart)
+            try assertSplitAttnParity(hal: hal, splitPSO: psoSplit256, combinePSO: psoCombine,
+                                      qHeads: 8, kvHeads: 2, headDim: 256, maxCache: 64, newOffset: 120,
+                                      M: 5, causal: 1, splits: 3, useNax: false, rotated: false, validStart: validStart)
+            if let psoNax128 {
+                try assertSplitAttnParity(hal: hal, splitPSO: psoNax128, combinePSO: psoCombine,
+                                          qHeads: 8, kvHeads: 2, headDim: 128, maxCache: 64, newOffset: 120,
+                                          M: 5, causal: 0, splits: 3, useNax: true, rotated: false, validStart: validStart)
+            }
         }
     }
 

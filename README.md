@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.53.0-green.svg" alt="Release v0.53.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.0-green.svg" alt="Release v0.54.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -34,7 +34,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.53.0 ("Full throttle"):** Wins **`10/10` HTTP decode workloads** against `MTPLX v3.0.1` (`5/5` matched `f16` KV at `234.7–246.0 tok/s`; **`9/9` full sweep** on true `q4` KV up to **`250.4 tok/s`** decode and **`5,424.7 tok/s`** `16K` prefill, **`614.6 tok/s`** at `x8` concurrency `2.27×`, **`7–8 ms`** warm cache `32.6×–37.3×`, **`294/294`** `llmprobe` conformance). Unlocks Split-KV & Metal 4 NAX `DFlash-2`/`DSpine` attention, causal `.nextAttnHC` tap fidelity (`+44.2%` to **`301.9 tok/s`** CLI), GPU stochastic & pure-temperature Leviathan-Chen verify (`+65.5%` at `T=1.0` to **`254.1 tok/s`**; **`+360.9%–379.6%`** at `T=0.7`), deferred prefix-cache saves (`+6.4%` at `56.7K`), and 5 cross-M-family (`M1`–`M5`) zero-spill kernel waves (**`+22.85%`** `Qwen3.8-27B+DSpine`, **`+15.34%`** `Apple9` `FlashNext`, **`+11.45%`** `Apple9` `Qwen4-Mixed`, **`+7.29%` / `+6.44%`** 4K `Apple9` prefill, **`+5.25%`** `Inkling-2`, bit-exact across `28/28` flagship arms). See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.54.0:** Scales sparse attention beyond `1M` up to **`16M` tokens** (dynamic KV page tables, 64-bit Metal offsets, MLA-DSA YaRN propagation, `QW_ECHO_LOGPROBS_WINDOWS` / `QW_LSA_MASS_PROBE` exact-vs-ULSA probes, `4.20M–4.28M` study & 3 CoreSVG charts) and passes **`69/69` `1M` 3-needle runs** (`6,033.3 / 120.87 tok/s` `Qwen3.6`, `+58.7%` pre / `+78.4%` dec `Qwen4`, `+26.1%` capability-routed LSA at `92K`, plus 10 `64K–1M` & Memory Pack CoreSVG charts). Ships surgical `Vault v2` AST recall (**`2.97×` TTFT**, **`-70.4%`** tokens, `430×–2,090×` faster TTFT vs raw `4M` on a `6.58M`-token repo), `.qwcache` × `DFlash-2` `validStart` decoupling (`100%` hits), `GigaChat4` NextN MTP sparse inheritance (**`+6.7%`**), `Sink-Rel` `fastT4` (**`+5.3%`**, `-89%` spill), and Apple9 verify-head (**`+4.4–15.3%`** step-ms) + unified multi-row `AQ*` GEMV unpack (**`+3.6–4.3%`**, `0 B` spill, greedy bit-exact). See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -111,7 +111,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ## Why Qwegn?
 
 - **Zero-Allocation Metal 4 Core**: Direct Metal command encoding, Apple10 NAX cooperative-tensor prefill (up to **`6,462 tok/s`**), up to **98% DRAM GEMV bandwidth**, and **0 heap / Metal-buffer allocations** in steady-state decode.
-- **1M-Token Context Without Retraining**: Training-free Latent Sparse Attention (`Ward-512` & `e-means-4096`) delivers up to **`5,491 / 100.9 tok/s` at 1M tokens** with `3/3` multi-hop needle recall (`16K–1M`). [LSA guide](docs/lsa.md)
+- **1M-Token Context Without Retraining**: Training-free Latent Sparse Attention (`Ward-512` & `e-means-4096`) delivers up to **`6,033 / 120.9 tok/s` at 1M tokens** with `69/69` `3/3` multi-hop needle recall (`16K–1M`) and scales KV admission up to `16M` tokens. [LSA guide](docs/lsa.md)
 - **Up to 321B MoE on One Mac**: Mixed `HQ` / `AQ` / spherical `SHVQ{1..4}` (`2.52–3.84 bpw`) plus `VQ2`/`VQ4` PLE tables fit `321B` (`100.6 GiB`), `280B` (`81.6 GiB`), and `124B` (`52.2 GiB`) packs 100% UMA-resident, with lock-free NVMe expert streaming for oversized packs. [Quantization guide](docs/quantization.md)
 - **Lossless Multi-Engine Speculative Decoding**: Zero-bubble async NextN, MTP, Variational, Split-KV/NAX `DFlash 2`, `DSpine` (`B=2..16`), `DSpark`, `ECHO`, prompt lookup (`up to 433.0 tok/s` serve spec · `301.9 tok/s` lossless CLI `DFlash 2` · `250.4 tok/s` HTTP · `254.1 tok/s` exact GPU stochastic), and grammar-accelerated JSON & tool-call speculation (`1.27×–3.18×` speedup). [Tuning & knobs](docs/tuning.md)
 - **Multimodal Vision/Video & Instant Repo Memory (`.qwcache`)**: On-demand FP16 Metal ViT (`0.43–0.85 s` `AVFoundation` video, `0.81 s` image, 3D `MRoPE`/`VideoRoPE`, `0 B` idle RAM via `--load-vision`), `256`-token paged Radix KV cache (`1.72×–2.43×` faster 8-subagent waves), and COW repo memory (`qwg index`, up to `74.3×` faster TTFT). [Whitepaper](docs/lsa-codebase-memory-whitepaper.md)
@@ -187,14 +187,14 @@ Official packs are listed with architecture cards and `llmprobe` fidelity suites
 
 | Model Pack (`qwegnai/*`) | Architecture | Quant & Size | Prefill Peak | Speculative Decode | Max Context / 1M | Details |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| [`Qwen3.6-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen3.6-35B-A3B-QWP_4) | 40L MoE (`10` QSA + `30` GDN, `256` exp) | `HQ4_G32` | **6,462 tok/s** | **382.8 tok/s** (`324.3` CLI `d=5`) | `1M` (`2,317 / 105.6 tok/s`) | [Card](docs/models.md#qwen36-35b-a3b) |
+| [`Qwen3.6-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen3.6-35B-A3B-QWP_4) | 40L MoE (`10` QSA + `30` GDN, `256` exp) | `HQ4_G32` | **6,462 tok/s** | **382.8 tok/s** (`324.3` CLI `d=5`) | `1M` (`6,033 / 120.9 tok/s`) | [Card](docs/models.md#qwen36-35b-a3b) |
 | [`Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4) | 40L MoE (`30` GDN + `10` QSA, `256` exp, `4×` HC, PLE, ViT) | `HQ4_G64 + VQ2` (`31.25 GiB`) | **5,068 tok/s** (`5,136` `@4K`) | **304.3 tok/s** pred (`193.0` DF2 · `195.1` srv) | `1M` QSA (`e-means` `@>2K`) | [Card](docs/models.md#qwen4-35b-a3b) |
 | [`Qwen4-35B-A3B-QAT-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QAT-QWP_4) *(QAT v2)* | 40L MoE (`Qwegn-Gym` Pure-KL QAT v2, `-48.8%` KL) | `HQ4_G32 + HQ8 head + VQ2` (`31.63 GiB`) | **5,676 tok/s** (`7–8 ms` warm) | **433.0 tok/s** pred (`301.9` CLI · `250.4` HTTP · `362.4` `@65K`) | `1M` QSA (`294/294` API · `614.6` `x8` · `76/100` Code) | [Card](docs/models.md#qwen4-35b-a3b) |
 | [`Qwen4-35B-A3B-QAT-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QAT-QWP-Mixed) *(QAT)* | 40L MoE (Pure Stage-1 3D-Exp QAT, `-62.1%` KL) | `HQ8_G32 + HQ4_G64 + VQ2` (`32.48 GiB`) | **4,728 tok/s** (`+1.6%` CLI) | **369.5 tok/s** pred (`229.4` `T=1` · `199.0` CLI · `175.2` `@4K`) | `1M` QSA (`289/372` · `83.0%` MMLU-Pro · `94.5%` HE) | [Card](docs/models.md#qwen4-35b-a3b) |
 | [`Apex-35B-V1.0-QWP_4`](https://huggingface.co/qwegnai/Apex-35B-V1.0-QWP_4) | 40L MoE (`35.95B`/`3B`, ViT) | `HQ4_G32_M5` (`22.2 GiB`) | **6,416 tok/s** | **261.1 tok/s** (`178.0` srv) | `1M` (**`5,491 / 100.9 tok/s`**) | [Card](docs/models.md#apex-35b-v10) |
 | `Maxwell-V1-Flash-QWP-Mixed` | 45L all-MBSA + `4×` mHC (`36.8B`/`3.2B`) | `HQ8 + SHVQ3/4` (`17.2 GiB`) | **5,324 tok/s** | **210.5 tok/s** (`104.0` srv) | `524K` (`1,620 / 20.8` `@64K`) | [Card](docs/models.md#maxwell-v1-flash) |
 | [`GigaChat4-37B-A4B-QWP_4`](https://huggingface.co/qwegnai/GigaChat4-37B-A4B-QWP_4) | 32L MoE (`24` GDN + `8` MLA-DSA, `192` exp) | `SHVQ4_G32` (`20.8 GiB` w/ `DF2`) | **4,770 tok/s** | **323.8 tok/s** (`164.4` srv · `158.9` CLI · `126.1` `T=1`) | `1M` (`3/3` `@300K` · `<27 GiB`) | [Card](docs/models.md#gigachat4-37b-a4b) |
-| [`Inkling-2-Mini-QWP-Mixed-Fast`](https://huggingface.co/qwegnai/Inkling-2-Mini-QWP-Mixed-Fast) | 48-visit looped MoE + `DFlash2`/`DSpark` + ViT | `SHVQ4/2/3` (`10.2 GiB`) | **3,638 tok/s** | **187.4 tok/s** DF2 (`171.4` `T=1` srv · `90.7` CLI · `100.6` `B=4`) | `1M` (`2,017 / 33.9` · `512K` `55.0`) | [Card](docs/models.md#inkling-2-mini) |
+| [`Inkling-2-Mini-QWP-Mixed-Fast`](https://huggingface.co/qwegnai/Inkling-2-Mini-QWP-Mixed-Fast) | 48-visit looped MoE + `DFlash2`/`DSpark` + ViT | `SHVQ4/2/3` (`10.2 GiB`) | **3,638 tok/s** | **187.4 tok/s** DF2 (`171.4` `T=1` srv · `90.7` CLI · `100.6` `B=4`) | `1M` (`2,298 / 40.9` · `512K` `55.0`) | [Card](docs/models.md#inkling-2-mini) |
 | [`Qwen3.8-Flash-Next-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen3.8-Flash-Next-QWP-Mixed) | 48L MoE (`12` QSA + `36` GDN, PLE, ViT) | `HQ8 + HQ4 + VQ2` (`98.4 GiB`) | **3,035 tok/s** | **177.2 tok/s** DF2 (`121.4` CLI · `125.9` `T=1` · `10/10` Code-10) | `1M` `e-means` (`1,888 / 63.7 tok/s`) | [Card](docs/models.md#qwen38-flash-next) |
 | [`Ling-3.2-air-QWP-Mixed`](https://huggingface.co/qwegnai/Ling-3.2-air-QWP-Mixed) | 42L `bailing_moe_v3_vl` (`35` KDA + `7` MLA, ViT) | `HQ8 + SHVQ3` (`52.2 GiB`) | **3,204 tok/s** (`3,128` `@4K`) | **118.5 tok/s** (`105.4` srv · `103.1` NextN) | `262K` (`3/3` needle `16.9K–137.4K`) | [Card](docs/models.md#ling-32-air) |
 | [`Edge0-145B-QWP-Mixed`](https://huggingface.co/qwegnai/Edge0-145B-QWP-Mixed) | 48L `145B` MoE + `VQ2` PLE | `HQ8 + HQ4 + VQ2` (`83.1 GiB`) | **2,413 tok/s** (`2,202` srv) | **142.3 tok/s** (`73.1` srv · `83/100` Code) | `1M` UMA (`1,612` `@358.7K` `3/3`) | [Card](docs/models.md#edge0-145b) |
@@ -262,7 +262,7 @@ qwg serve ~/.qwg/models/Ling-3.2-air-QWP-Mixed --host 127.0.0.1 --port 8080 --kv
 | `qwg decide` / `calibrate` / `mcp` | Evaluate System-1 decisions, fit calibration tables, or run stdio MCP server |
 | `qwg bench` / `telemetry` / `update` | Run kernel regression suites, inspect hardware telemetry, or update `qwg` |
 
-Key runtime flags: `--context-tokens` (`4096` up to `1048576`), `--kv-mode` (`q4` default, `q8`, `f16`), `--lsa-mode` (`auto`), `--lsa-cross-loop-reuse`, `--mtp-drafts` (`0...15`), `--moe-spec-budget` (`0...64`), `--memory-policy` (`maxResident` / `safe`), `--load-vision`, `--stream-ngrams`, `--dflash-draft-pack`, `--decision-model`, `--pin-model`, `--repo`, and `--docs`.
+Key runtime flags: `--context-tokens` (`4096` up to `16777216`, UMA-bounded), `--kv-mode` (`q4` default, `q8`, `f16`), `--lsa-mode` (`auto`), `--lsa-cross-loop-reuse`, `--mtp-drafts` (`0...15`), `--moe-spec-budget` (`0...64`), `--memory-policy` (`maxResident` / `safe`), `--load-vision`, `--stream-ngrams`, `--dflash-draft-pack`, `--decision-model`, `--pin-model`, `--repo`, and `--docs`.
 
 | Guide | Covers |
 | :--- | :--- |
@@ -271,7 +271,7 @@ Key runtime flags: `--context-tokens` (`4096` up to `1048576`), `--kv-mode` (`q4
 | [`docs/settings-reference.md`](docs/settings-reference.md) | Copy-paste recipes, knob precedence, and full CLI/env/settings reference |
 | [`docs/tuning.md`](docs/tuning.md) | Memory residency, cold-expert streaming, and kernel tuning ledger |
 | [`docs/quantization.md`](docs/quantization.md) | `HQ`, `AQ`, spherical `SHVQ{1,15,2,3,4}`, and `VQ2`/`VQ4` PLE formats |
-| [`docs/lsa.md`](docs/lsa.md) & [Whitepaper](docs/lsa-codebase-memory-whitepaper.md) | Latent Sparse Attention (`Ward-512`, `e-means`) and `QWMemoryPack` |
+| [`docs/lsa.md`](docs/lsa.md) · [Memory Packs](docs/lsa-codebase-memory-whitepaper.md) · [Beyond-1M](docs/beyond-1m-ulsa-whitepaper.md) | Latent Sparse Attention (`Ward-512`, `e-means`), `.qwcache`, and `> 1M` scaling |
 | [`docs/menu-bar-app.md`](docs/menu-bar-app.md) & [`skills/README.md`](skills/README.md) | `Qwegn.app` (`qwg-menu`) controls and Qwegn MCP agent skills |
 | [`docs/reporting-bugs.md`](docs/reporting-bugs.md) & [`skills/qwegn-bug-report`](skills/qwegn-bug-report/SKILL.md) | User & AI-agent bug reporting, `QW_DUMP_PSOS=1`, and `QW_TRACE_ACTIVATIONS=1` tracing |
 
@@ -285,7 +285,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.53.0},
+  version = {0.54.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

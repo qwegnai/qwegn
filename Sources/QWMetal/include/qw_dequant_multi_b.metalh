@@ -44,73 +44,103 @@ METAL_FUNC float qwg_aq_load_prescaled32_f32(device const float* xg,
 }
 
 template <int BITS>
-METAL_FUNC void qwg_aq_unpack_word8_codes(device const uint* pw,
-                                          uint w,
-                                          thread float4 &cLo,
-                                          thread float4 &cHi) {
+METAL_FUNC half4 qwg_aq_unpack_word4_half(device const uint* pw, uint w, bool hiHalf) {
+#pragma clang fp contract(off) reassociate(off)
     if constexpr (BITS == 2) {
         const uint u16 = (pw[w >> 1u] >> ((w & 1u) * 16u)) & 0xFFFFu;
-        const ushort2 raw = ushort2(ushort(u16 & 0xFFu), ushort(u16 >> 8u));
-        const half2 c0 = as_type<half2>((raw & ushort2(0x0003u)) | ushort2(0x6400u));
-        const half2 c1 = as_type<half2>(((raw >> 2u) & ushort2(0x0003u)) | ushort2(0x6400u));
-        const half2 c2 = as_type<half2>(((raw >> 4u) & ushort2(0x0003u)) | ushort2(0x6400u));
-        const half2 c3 = as_type<half2>(((raw >> 6u) & ushort2(0x0003u)) | ushort2(0x6400u));
-        cLo = float4(float(c0.x), float(c1.x), float(c2.x), float(c3.x));
-        cHi = float4(float(c0.y), float(c1.y), float(c2.y), float(c3.y));
+        const ushort raw = ushort(hiHalf ? (u16 >> 8u) : (u16 & 0xFFu));
+        return half4(
+            as_type<half>(ushort((raw & 0x0003u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 2u) & 0x0003u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 4u) & 0x0003u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 6u) & 0x0003u) | 0x6400u)));
     } else if constexpr (BITS == 3) {
         uint v;
         if (w == 0u)      { v = pw[0]; }
         else if (w == 1u) { v = (pw[0] >> 24u) | (pw[1] << 8u); }
         else if (w == 2u) { v = (pw[1] >> 16u) | (pw[2] << 16u); }
         else              { v = pw[2] >> 8u; }
-        const ushort2 raw = ushort2(ushort(v), ushort(v >> 12u));
-        const half2 c0 = as_type<half2>((raw & ushort2(0x0007u)) | ushort2(0x6400u));
-        const half2 c1 = as_type<half2>(((raw >> 3u) & ushort2(0x0007u)) | ushort2(0x6400u));
-        const half2 c2 = as_type<half2>(((raw >> 6u) & ushort2(0x0007u)) | ushort2(0x6400u));
-        const half2 c3 = as_type<half2>(((raw >> 9u) & ushort2(0x0007u)) | ushort2(0x6400u));
-        cLo = float4(float(c0.x), float(c1.x), float(c2.x), float(c3.x));
-        cHi = float4(float(c0.y), float(c1.y), float(c2.y), float(c3.y));
+        const ushort raw = ushort(hiHalf ? (v >> 12u) : v);
+        return half4(
+            as_type<half>(ushort((raw & 0x0007u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 3u) & 0x0007u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 6u) & 0x0007u) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 9u) & 0x0007u) | 0x6400u)));
     } else if constexpr (BITS == 4) {
-        const ushort2 raw = as_type<ushort2>(pw[w]);
-        const half2 c0 = as_type<half2>((raw & ushort2(0x000Fu)) | ushort2(0x6400u));
-        const half2 c1 = as_type<half2>(((raw >> 4u) & ushort2(0x000Fu)) | ushort2(0x6400u));
-        const half2 c2 = as_type<half2>(((raw >> 8u) & ushort2(0x000Fu)) | ushort2(0x6400u));
-        const half2 c3 = as_type<half2>((raw >> 12u) | ushort2(0x6400u));
-        cLo = float4(float(c0.x), float(c1.x), float(c2.x), float(c3.x));
-        cHi = float4(float(c0.y), float(c1.y), float(c2.y), float(c3.y));
+        const ushort raw = ((device const ushort*)pw)[2u * w + uint(hiHalf)];
+        return half4(
+            as_type<half>(ushort((raw & 0x000Fu) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 4u) & 0x000Fu) | 0x6400u)),
+            as_type<half>(ushort(((raw >> 8u) & 0x000Fu) | 0x6400u)),
+            as_type<half>(ushort((raw >> 12u) | 0x6400u)));
     } else if constexpr (BITS == 6) {
         const uint h = w >> 1u;
-        uint uA, uB;
+        uint u;
         if ((w & 1u) == 0u) {
-            const uint w0 = pw[3u * h], w1 = pw[3u * h + 1u];
-            uA = w0;
-            uB = (w0 >> 24u) | (w1 << 8u);
+            u = hiHalf ? ((pw[3u * h] >> 24u) | (pw[3u * h + 1u] << 8u)) : pw[3u * h];
         } else {
-            const uint w1 = pw[3u * h + 1u], w2 = pw[3u * h + 2u];
-            uA = (w1 >> 16u) | (w2 << 16u);
-            uB = w2 >> 8u;
+            u = hiHalf ? (pw[3u * h + 2u] >> 8u) : ((pw[3u * h + 1u] >> 16u) | (pw[3u * h + 2u] << 16u));
         }
-        const ushort2 r01 = ushort2(ushort(uA), ushort(uB));
-        const ushort2 r23 = ushort2(ushort(uA >> 12u), ushort(uB >> 12u));
-        const half2 c0 = as_type<half2>((r01 & ushort2(0x003Fu)) | ushort2(0x6400u));
-        const half2 c1 = as_type<half2>(((r01 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
-        const half2 c2 = as_type<half2>((r23 & ushort2(0x003Fu)) | ushort2(0x6400u));
-        const half2 c3 = as_type<half2>(((r23 >> 6u) & ushort2(0x003Fu)) | ushort2(0x6400u));
-        cLo = float4(float(c0.x), float(c1.x), float(c2.x), float(c3.x));
-        cHi = float4(float(c0.y), float(c1.y), float(c2.y), float(c3.y));
+        const ushort r01 = ushort(u), r23 = ushort(u >> 12u);
+        return half4(
+            as_type<half>(ushort((r01 & 0x003Fu) | 0x6400u)),
+            as_type<half>(ushort(((r01 >> 6u) & 0x003Fu) | 0x6400u)),
+            as_type<half>(ushort((r23 & 0x003Fu) | 0x6400u)),
+            as_type<half>(ushort(((r23 >> 6u) & 0x003Fu) | 0x6400u)));
     } else {
-        const ushort2 rLo = as_type<ushort2>(pw[2u * w]);
-        const ushort2 rHi = as_type<ushort2>(pw[2u * w + 1u]);
-        const half2 cLoXZ = as_type<half2>((rLo & ushort2(0x00FFu)) | ushort2(0x6400u));
-        const half2 cLoYW = as_type<half2>((rLo >> 8u) | ushort2(0x6400u));
-        const half2 cHiXZ = as_type<half2>((rHi & ushort2(0x00FFu)) | ushort2(0x6400u));
-        const half2 cHiYW = as_type<half2>((rHi >> 8u) | ushort2(0x6400u));
-        cLo = float4(float(cLoXZ.x), float(cLoYW.x), float(cLoXZ.y), float(cLoYW.y));
-        cHi = float4(float(cHiXZ.x), float(cHiYW.x), float(cHiXZ.y), float(cHiYW.y));
+        const ushort2 r = as_type<ushort2>(pw[2u * w + uint(hiHalf)]);
+        const half2 cXZ = as_type<half2>((r & ushort2(0x00FFu)) | ushort2(0x6400u));
+        const half2 cYW = as_type<half2>((r >> 8u) | ushort2(0x6400u));
+        return half4(cXZ.x, cYW.x, cXZ.y, cYW.y);
     }
 }
 
-template <int BITS, int GROUP, uint LS = 32u>
+template <int BITS>
+METAL_FUNC half4 qwg_aq_unpack_word4_half_exact(device const uint* pw, uint w, bool hiHalf) {
+#pragma clang fp contract(off) reassociate(off)
+    if constexpr (BITS == 2) {
+        const uint u16 = (pw[w >> 1u] >> ((w & 1u) * 16u)) & 0xFFFFu;
+        const uchar b = uchar(hiHalf ? (u16 >> 8u) : (u16 & 0xFFu));
+        const half kBias = -1024.0h;
+        return half4(
+            as_type<half>(ushort((b & 0x03u) | 0x6400u)) + kBias,
+            as_type<half>(ushort((b & 0x0Cu) | 0x6400u)) + kBias,
+            as_type<half>(ushort((b & 0x30u) | 0x6400u)) + kBias,
+            as_type<half>(ushort((b & 0xC0u) | 0x6400u)) + kBias);
+    } else {
+        return qwg_aq_unpack_word4_half<BITS>(pw, w, hiHalf);
+    }
+}
+
+METAL_FUNC void qwg_aq_accum2_f16(half4 c, half4 x0, half4 x1, thread float2& a) {
+#pragma clang fp contract(off) reassociate(off)
+    a = fma(float2(float(c.x)), float2(float(x0.x), float(x1.x)), a);
+    a = fma(float2(float(c.y)), float2(float(x0.y), float(x1.y)), a);
+    a = fma(float2(float(c.z)), float2(float(x0.z), float(x1.z)), a);
+    a = fma(float2(float(c.w)), float2(float(x0.w), float(x1.w)), a);
+}
+
+template <int BITS>
+METAL_FUNC float2 qwg_aq_finalize2_f32(device const char* gp, float2 a0, float2 a1, float2 sumX) {
+#pragma clang fp contract(off) reassociate(off)
+    const half2 sb = *(device const half2*)gp;
+    if constexpr (BITS == 2) {
+        return fma(a0 + a1, float2(float(sb.x)), float2(float(sb.y)) * sumX);
+    } else {
+        return fma(fma(float2(-1024.0f), sumX, a0 + a1), float2(float(sb.x)), float2(float(sb.y)) * sumX);
+    }
+}
+
+template <int BITS>
+METAL_FUNC void qwg_aq_unpack_word8_codes(device const uint* pw,
+                                          uint w,
+                                          thread float4 &cLo,
+                                          thread float4 &cHi) {
+    cLo = float4(qwg_aq_unpack_word4_half<BITS>(pw, w, false));
+    cHi = float4(qwg_aq_unpack_word4_half<BITS>(pw, w, true));
+}
+
+template <int BITS, int GROUP, uint LS = 32u, bool UNROLL2 = false, bool COMPACT = false>
 METAL_FUNC void qwg_gemv_aq_rows4_m2_f32(device const char* blocks,
                                          device const float* x0,
                                          device const float* x1,
@@ -126,59 +156,117 @@ METAL_FUNC void qwg_gemv_aq_rows4_m2_f32(device const char* blocks,
     constexpr uint slicePayloadBytes = 4u * uint(BITS);
     const uint rowBytes = (K / GROUP) * groupBytes;
     device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    device const char* r1 = (row0 + 1u < N) ? (r0 + rowBytes) : r0;
-    device const char* r2 = (row0 + 2u < N) ? (r0 + 2u * rowBytes) : r0;
-    device const char* r3 = (row0 + 3u < N) ? (r0 + 3u * rowBytes) : r0;
     acc0 = float4(0.0f);
     acc1 = float4(0.0f);
-    for (uint g = lane; g < nBlocks; g += LS) {
-        const uint col = g << 5u;
-        const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
-        const uint byteInGroup = (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
-        device const char* gp0 = r0 + groupOff;
-        device const char* gp1 = r1 + groupOff;
-        device const char* gp2 = r2 + groupOff;
-        device const char* gp3 = r3 + groupOff;
-        device const uint* pw0 = (device const uint*)(gp0 + 4u + byteInGroup);
-        device const uint* pw1 = (device const uint*)(gp1 + 4u + byteInGroup);
-        device const uint* pw2 = (device const uint*)(gp2 + 4u + byteInGroup);
-        device const uint* pw3 = (device const uint*)(gp3 + 4u + byteInGroup);
-        float2 raw0 = float2(0.0f), raw1 = float2(0.0f), raw2 = float2(0.0f), raw3 = float2(0.0f);
-        float2 sumX = float2(0.0f);
-        #pragma unroll
-        for (uint w = 0u; w < 4u; ++w) {
-            device const float4* p0 = (device const float4*)(x0 + col + w * 8u);
-            device const float4* p1 = (device const float4*)(x1 + col + w * 8u);
-            const float4 xlo0 = p0[0], xhi0 = p0[1];
-            const float4 xlo1 = p1[0], xhi1 = p1[1];
-            const float4 s0 = xlo0 + xhi0;
-            const float4 s1 = xlo1 + xhi1;
-            sumX.x += (s0.x + s0.y) + (s0.z + s0.w);
-            sumX.y += (s1.x + s1.y) + (s1.z + s1.w);
-            float4 cLo, cHi;
-            qwg_aq_unpack_word8_codes<BITS>(pw0, w, cLo, cHi);
-            raw0.x += dot(cLo, xlo0) + dot(cHi, xhi0);
-            raw0.y += dot(cLo, xlo1) + dot(cHi, xhi1);
-            qwg_aq_unpack_word8_codes<BITS>(pw1, w, cLo, cHi);
-            raw1.x += dot(cLo, xlo0) + dot(cHi, xhi0);
-            raw1.y += dot(cLo, xlo1) + dot(cHi, xhi1);
-            qwg_aq_unpack_word8_codes<BITS>(pw2, w, cLo, cHi);
-            raw2.x += dot(cLo, xlo0) + dot(cHi, xhi0);
-            raw2.y += dot(cLo, xlo1) + dot(cHi, xhi1);
-            qwg_aq_unpack_word8_codes<BITS>(pw3, w, cLo, cHi);
-            raw3.x += dot(cLo, xlo0) + dot(cHi, xhi0);
-            raw3.y += dot(cLo, xlo1) + dot(cHi, xhi1);
+    if constexpr (COMPACT) {
+        const uint st1 = (row0 + 1u < N) ? rowBytes : 0u;
+        const uint st2 = (row0 + 2u < N) ? 2u * rowBytes : 0u;
+        const uint st3 = (row0 + 3u < N) ? 3u * rowBytes : 0u;
+        for (uint g = lane; g < nBlocks; g += LS) {
+            const uint col = g << 5u;
+            const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
+            const uint pOff = 4u + (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
+            device const char* gp0 = r0 + groupOff;
+            device const char* p0 = gp0 + pOff;
+            device const float4* px0 = (device const float4*)(x0 + col);
+            device const float4* px1 = (device const float4*)(x1 + col);
+            float2 raw0 = float2(0.0f), raw1 = float2(0.0f), raw2 = float2(0.0f), raw3 = float2(0.0f);
+            float2 sumX = float2(0.0f);
+            if constexpr (UNROLL2) {
+                #pragma unroll(2)
+                for (uint h = 0u; h < 8u; ++h) {
+                    const uint w = h >> 1u;
+                    const bool hi = (h & 1u) != 0u;
+                    const float4 a0 = px0[h];
+                    const float4 a1 = px1[h];
+                    sumX.x += (a0.x + a0.y) + (a0.z + a0.w);
+                    sumX.y += (a1.x + a1.y) + (a1.z + a1.w);
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)p0, w, hi));
+                      raw0.x += dot(c, a0); raw0.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st1), w, hi));
+                      raw1.x += dot(c, a0); raw1.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st2), w, hi));
+                      raw2.x += dot(c, a0); raw2.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st3), w, hi));
+                      raw3.x += dot(c, a0); raw3.y += dot(c, a1); }
+                }
+            } else {
+                #pragma clang loop unroll(disable)
+                for (uint h = 0u; h < 8u; ++h) {
+                    const uint w = h >> 1u;
+                    const bool hi = (h & 1u) != 0u;
+                    const float4 a0 = px0[h];
+                    const float4 a1 = px1[h];
+                    sumX.x += (a0.x + a0.y) + (a0.z + a0.w);
+                    sumX.y += (a1.x + a1.y) + (a1.z + a1.w);
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)p0, w, hi));
+                      raw0.x += dot(c, a0); raw0.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st1), w, hi));
+                      raw1.x += dot(c, a0); raw1.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st2), w, hi));
+                      raw2.x += dot(c, a0); raw2.y += dot(c, a1); }
+                    { const float4 c = float4(qwg_aq_unpack_word4_half<BITS>((device const uint*)(p0 + st3), w, hi));
+                      raw3.x += dot(c, a0); raw3.y += dot(c, a1); }
+                }
+            }
+            { const half2 sb = *(device const half2*)gp0; const float2 d = fma(fma(float2(-1024.0f), sumX, raw0), float2(float(sb.x)), float2(float(sb.y)) * sumX); acc0.x += d.x; acc1.x += d.y; }
+            { const half2 sb = *(device const half2*)(gp0 + st1); const float2 d = fma(fma(float2(-1024.0f), sumX, raw1), float2(float(sb.x)), float2(float(sb.y)) * sumX); acc0.y += d.x; acc1.y += d.y; }
+            { const half2 sb = *(device const half2*)(gp0 + st2); const float2 d = fma(fma(float2(-1024.0f), sumX, raw2), float2(float(sb.x)), float2(float(sb.y)) * sumX); acc0.z += d.x; acc1.z += d.y; }
+            { const half2 sb = *(device const half2*)(gp0 + st3); const float2 d = fma(fma(float2(-1024.0f), sumX, raw3), float2(float(sb.x)), float2(float(sb.y)) * sumX); acc0.w += d.x; acc1.w += d.y; }
         }
-        const half2 sb0 = *(device const half2*)gp0;
-        const half2 sb1 = *(device const half2*)gp1;
-        const half2 sb2 = *(device const half2*)gp2;
-        const half2 sb3 = *(device const half2*)gp3;
-        const float2 d0 = fma(fma(float2(-1024.0f), sumX, raw0), float2(float(sb0.x)), float2(float(sb0.y)) * sumX);
-        const float2 d1 = fma(fma(float2(-1024.0f), sumX, raw1), float2(float(sb1.x)), float2(float(sb1.y)) * sumX);
-        const float2 d2 = fma(fma(float2(-1024.0f), sumX, raw2), float2(float(sb2.x)), float2(float(sb2.y)) * sumX);
-        const float2 d3 = fma(fma(float2(-1024.0f), sumX, raw3), float2(float(sb3.x)), float2(float(sb3.y)) * sumX);
-        acc0 += float4(d0.x, d1.x, d2.x, d3.x);
-        acc1 += float4(d0.y, d1.y, d2.y, d3.y);
+    } else {
+        device const char* r1 = (row0 + 1u < N) ? (r0 + rowBytes) : r0;
+        device const char* r2 = (row0 + 2u < N) ? (r0 + 2u * rowBytes) : r0;
+        device const char* r3 = (row0 + 3u < N) ? (r0 + 3u * rowBytes) : r0;
+        for (uint g = lane; g < nBlocks; g += LS) {
+            const uint col = g << 5u;
+            const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
+            const uint byteInGroup = (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
+            device const char* gp0 = r0 + groupOff;
+            device const char* gp1 = r1 + groupOff;
+            device const char* gp2 = r2 + groupOff;
+            device const char* gp3 = r3 + groupOff;
+            device const uint* pw0 = (device const uint*)(gp0 + 4u + byteInGroup);
+            device const uint* pw1 = (device const uint*)(gp1 + 4u + byteInGroup);
+            device const uint* pw2 = (device const uint*)(gp2 + 4u + byteInGroup);
+            device const uint* pw3 = (device const uint*)(gp3 + 4u + byteInGroup);
+            float2 raw0 = float2(0.0f), raw1 = float2(0.0f), raw2 = float2(0.0f), raw3 = float2(0.0f);
+            float2 sumX = float2(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                device const float4* p0 = (device const float4*)(x0 + col + w * 8u);
+                device const float4* p1 = (device const float4*)(x1 + col + w * 8u);
+                const float4 xlo0 = p0[0], xhi0 = p0[1];
+                const float4 xlo1 = p1[0], xhi1 = p1[1];
+                const float4 s0 = xlo0 + xhi0;
+                const float4 s1 = xlo1 + xhi1;
+                sumX.x += (s0.x + s0.y) + (s0.z + s0.w);
+                sumX.y += (s1.x + s1.y) + (s1.z + s1.w);
+                float4 cLo, cHi;
+                qwg_aq_unpack_word8_codes<BITS>(pw0, w, cLo, cHi);
+                raw0.x += dot(cLo, xlo0) + dot(cHi, xhi0);
+                raw0.y += dot(cLo, xlo1) + dot(cHi, xhi1);
+                qwg_aq_unpack_word8_codes<BITS>(pw1, w, cLo, cHi);
+                raw1.x += dot(cLo, xlo0) + dot(cHi, xhi0);
+                raw1.y += dot(cLo, xlo1) + dot(cHi, xhi1);
+                qwg_aq_unpack_word8_codes<BITS>(pw2, w, cLo, cHi);
+                raw2.x += dot(cLo, xlo0) + dot(cHi, xhi0);
+                raw2.y += dot(cLo, xlo1) + dot(cHi, xhi1);
+                qwg_aq_unpack_word8_codes<BITS>(pw3, w, cLo, cHi);
+                raw3.x += dot(cLo, xlo0) + dot(cHi, xhi0);
+                raw3.y += dot(cLo, xlo1) + dot(cHi, xhi1);
+            }
+            const half2 sb0 = *(device const half2*)gp0;
+            const half2 sb1 = *(device const half2*)gp1;
+            const half2 sb2 = *(device const half2*)gp2;
+            const half2 sb3 = *(device const half2*)gp3;
+            const float2 d0 = fma(fma(float2(-1024.0f), sumX, raw0), float2(float(sb0.x)), float2(float(sb0.y)) * sumX);
+            const float2 d1 = fma(fma(float2(-1024.0f), sumX, raw1), float2(float(sb1.x)), float2(float(sb1.y)) * sumX);
+            const float2 d2 = fma(fma(float2(-1024.0f), sumX, raw2), float2(float(sb2.x)), float2(float(sb2.y)) * sumX);
+            const float2 d3 = fma(fma(float2(-1024.0f), sumX, raw3), float2(float(sb3.x)), float2(float(sb3.y)) * sumX);
+            acc0 += float4(d0.x, d1.x, d2.x, d3.x);
+            acc1 += float4(d0.y, d1.y, d2.y, d3.y);
+        }
     }
     if (LS == 32u) { acc0 += simd_shuffle_down(acc0, 16); acc1 += simd_shuffle_down(acc1, 16); }
     acc0 += simd_shuffle_down(acc0, 8);  acc1 += simd_shuffle_down(acc1, 8);
@@ -253,55 +341,11 @@ METAL_FUNC void qwg_gemv_aq_rows4_m4_f32(device const char* blocks,
             { const half2 sb = *(device const half2*)(gp0 + st3); const float4 d = fma(fma(float4(-1024.0f), sumX, raw3), float4(float(sb.x)), float4(float(sb.y)) * sumX); acc[0].w += d.x; acc[1].w += d.y; acc[2].w += d.z; acc[3].w += d.w; }
         }
     } else {
-        for (uint g = lane; g < nBlocks; g += LS) {
-            const uint col = g << 5u;
-            const size_t groupOff = size_t(g / slicesPerGroup) * groupBytes;
-            const uint byteInGroup = (g & (slicesPerGroup - 1u)) * slicePayloadBytes;
-            device const char* gp0 = r0 + groupOff;
-            const size_t st1 = (row0 + 1u < N) ? rowBytes : 0u;
-            const size_t st2 = (row0 + 2u < N) ? 2u * rowBytes : 0u;
-            const size_t st3 = (row0 + 3u < N) ? 3u * rowBytes : 0u;
-            float4 sumX = float4(0.0f);
-            #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) {
-                if (m < M) {
-                    device const float* xm = x + size_t(m) * K + col;
-                    float4 sx = float4(0.0f);
-                    #pragma unroll
-                    for (uint w = 0u; w < 4u; ++w) {
-                        device const float4* pm = (device const float4*)(xm + w * 8u);
-                        const float4 s = pm[0] + pm[1];
-                        sx[w] = (s.x + s.y) + (s.z + s.w);
-                    }
-                    sumX[m] = (sx.x + sx.y) + (sx.z + sx.w);
-                }
-            }
-            const size_t steps[4] = { 0u, st1, st2, st3 };
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) {
-                device const char* gp = gp0 + steps[r];
-                device const uint* pw = (device const uint*)(gp + 4u + byteInGroup);
-                float4 raw = float4(0.0f);
-                #pragma unroll
-                for (uint w = 0u; w < 4u; ++w) {
-                    float4 cLo, cHi;
-                    qwg_aq_unpack_word8_codes<BITS>(pw, w, cLo, cHi);
-                    #pragma unroll
-                    for (uint m = 0u; m < 4u; ++m) {
-                        if (m < M) {
-                            device const float4* pm = (device const float4*)(x + size_t(m) * K + col + w * 8u);
-                            raw[m] += dot(cLo, pm[0]) + dot(cHi, pm[1]);
-                        }
-                    }
-                }
-                const half2 sb = *(device const half2*)gp;
-                const float4 dr = fma(fma(float4(-1024.0f), sumX, raw), float4(float(sb.x)), float4(float(sb.y)) * sumX);
-                if (r == 0u)      { acc[0].x += dr.x; acc[1].x += dr.y; acc[2].x += dr.z; acc[3].x += dr.w; }
-                else if (r == 1u) { acc[0].y += dr.x; acc[1].y += dr.y; acc[2].y += dr.z; acc[3].y += dr.w; }
-                else if (r == 2u) { acc[0].z += dr.x; acc[1].z += dr.y; acc[2].z += dr.z; acc[3].z += dr.w; }
-                else              { acc[0].w += dr.x; acc[1].w += dr.y; acc[2].w += dr.z; acc[3].w += dr.w; }
-            }
+        qwg_gemv_aq_rows4_m2_f32<BITS, GROUP, LS>(blocks, x, x + (size_t)min(1u, M - 1u) * K, row0, N, K, lane, acc[0], acc[1]);
+        if (M > 2u) {
+            qwg_gemv_aq_rows4_m2_f32<BITS, GROUP, LS>(blocks, x + (size_t)2u * K, x + (size_t)min(3u, M - 1u) * K, row0, N, K, lane, acc[2], acc[3]);
         }
+        return;
     }
     #pragma unroll
     for (uint m = 0u; m < 4u; ++m) {
@@ -492,300 +536,7 @@ METAL_FUNC float4 qwg_gemv_aq_rowsN(device const char* blocks,
     return acc;
 }
 
-/// Multi-row (M = 2..4) GEMV into caller accumulators over 4 output rows per simdgroup.
-template <int BITS, int GROUP>
-METAL_FUNC void qwg_gemv_aq_rows4_m4_acc(device const char* blocks,
-                                         device const half* x,
-                                         uint row0,
-                                         uint realN,
-                                         uint K,
-                                         uint mRows,
-                                         uint lane,
-                                         thread float4 acc[4]) {
-#pragma clang fp contract(off) reassociate(off)
-    const uint nBlocks = K >> 5u;
-    const uint groupBytes = GROUP * BITS / 8 + 4u;
-    const uint rowBytes = (K / GROUP) * groupBytes;
-    device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
-    const uint st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
-    const uint st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
-    #pragma unroll
-    for (uint m = 0u; m < 4u; ++m) acc[m] = float4(0.0f);
-    for (uint g = lane; g < nBlocks; g += 32u) {
-        const uint col = g << 5u;
-        const size_t groupOff = size_t(col / GROUP) * groupBytes;
-        const uint byteInGroup = (col % GROUP) * BITS / 8u;
-        device const char* gp0 = r0 + groupOff;
-        if (QW_LOW_GPR || BITS == 8) {
-            #pragma unroll
-            for (uint p = 0u; p < 4u; ++p) {
-                if (p < mRows) {
-                    half4 xlo0[4], xhi0[4];
-                    const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)p * K + col, xlo0, xhi0);
-                    acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint p = 0u; p < 4u; p += 2u) {
-                if (p + 1u < mRows) {
-                    half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                    const float2 sumX = float2(
-                        qwg_aq_load_prescaled32<BITS>(x + (size_t)p * K + col, xlo0, xhi0),
-                        qwg_aq_load_prescaled32<BITS>(x + (size_t)(p + 1u) * K + col, xlo1, xhi1));
-                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].x += d.x; acc[p + 1u].x += d.y; }
-                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].y += d.x; acc[p + 1u].y += d.y; }
-                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].z += d.x; acc[p + 1u].z += d.y; }
-                    { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].w += d.x; acc[p + 1u].w += d.y; }
-                } else if (p < mRows) {
-                    half4 xlo0[4], xhi0[4];
-                    const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)p * K + col, xlo0, xhi0);
-                    acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                    acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                }
-            }
-        }
-    }
-    #pragma unroll
-    for (uint m = 0u; m < 4u; ++m) {
-        if (m < mRows) {
-            acc[m] += simd_shuffle_down(acc[m], 16);
-            acc[m] += simd_shuffle_down(acc[m], 8);
-            acc[m] += simd_shuffle_down(acc[m], 4);
-            acc[m] += simd_shuffle_down(acc[m], 2);
-            acc[m] += simd_shuffle_down(acc[m], 1);
-        }
-    }
-}
-
-/// Low-GPR 2-row FP16 GEMV over 4 output rows per simdgroup (bit-exact with M=1).
-template <int BITS, int GROUP>
-METAL_FUNC void qwg_gemv_aq_rows4_m2_lowgpr_f16(device const char* blocks,
-                                                device const half* x,
-                                                uint row0,
-                                                uint realN,
-                                                uint K,
-                                                uint mBase,
-                                                bool hasSecond,
-                                                uint lane,
-                                                thread float4& acc0,
-                                                thread float4& acc1) {
-#pragma clang fp contract(off) reassociate(off)
-    const uint nBlocks = K >> 5u;
-    const uint groupBytes = GROUP * BITS / 8 + 4u;
-    const uint rowBytes = (K / GROUP) * groupBytes;
-    device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    acc0 = float4(0.0f);
-    acc1 = float4(0.0f);
-    if constexpr (BITS < 8 || GROUP == 32) {
-        if (hasSecond) {
-            for (uint g = lane; g < nBlocks; g += 32u) {
-                const uint col = g << 5u;
-                const size_t groupOff = size_t(col / GROUP) * groupBytes;
-                const uint byteInGroup = (col % GROUP) * BITS / 8u;
-                device const char* gp0 = r0 + groupOff;
-                half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                const float2 sumX = float2(
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)mBase * K + col, xlo0, xhi0),
-                    qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + 1u) * K + col, xlo1, xhi1));
-                #pragma clang loop unroll(disable)
-                for (uint r = 0u; r < 4u; ++r) {
-                    const size_t step = (row0 + r < realN) ? (size_t)r * rowBytes : 0u;
-                    const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + step, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX);
-                    if (r == 0u)      { acc0.x += d.x; acc1.x += d.y; }
-                    else if (r == 1u) { acc0.y += d.x; acc1.y += d.y; }
-                    else if (r == 2u) { acc0.z += d.x; acc1.z += d.y; }
-                    else              { acc0.w += d.x; acc1.w += d.y; }
-                }
-            }
-        } else {
-            for (uint g = lane; g < nBlocks; g += 32u) {
-                const uint col = g << 5u;
-                const size_t groupOff = size_t(col / GROUP) * groupBytes;
-                const uint byteInGroup = (col % GROUP) * BITS / 8u;
-                device const char* gp0 = r0 + groupOff;
-                half4 xlo0[4], xhi0[4];
-                const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)mBase * K + col, xlo0, xhi0);
-                #pragma clang loop unroll(disable)
-                for (uint r = 0u; r < 4u; ++r) {
-                    const size_t step = (row0 + r < realN) ? (size_t)r * rowBytes : 0u;
-                    const float d = qwg_aq_slice_dot<BITS>(gp0 + step, byteInGroup, xlo0, xhi0, sumX);
-                    if (r == 0u)      acc0.x += d;
-                    else if (r == 1u) acc0.y += d;
-                    else if (r == 2u) acc0.z += d;
-                    else              acc0.w += d;
-                }
-            }
-        }
-    } else {
-        const uint mCount = hasSecond ? 2u : 1u;
-        #pragma clang loop unroll(disable)
-        for (uint m = 0u; m < mCount; ++m) {
-            float4 acc = float4(0.0f);
-            for (uint g = lane; g < nBlocks; g += 32u) {
-                const uint col = g << 5u;
-                const size_t groupOff = size_t(col / GROUP) * groupBytes;
-                const uint byteInGroup = (col % GROUP) * BITS / 8u;
-                device const char* gp0 = r0 + groupOff;
-                half4 xlo0[4], xhi0[4];
-                const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + m) * K + col, xlo0, xhi0);
-                #pragma clang loop unroll(disable)
-                for (uint r = 0u; r < 4u; ++r) {
-                    const size_t step = (row0 + r < realN) ? (size_t)r * rowBytes : 0u;
-                    const float d = qwg_aq_slice_dot<BITS>(gp0 + step, byteInGroup, xlo0, xhi0, sumX);
-                    if (r == 0u)      acc.x += d;
-                    else if (r == 1u) acc.y += d;
-                    else if (r == 2u) acc.z += d;
-                    else              acc.w += d;
-                }
-            }
-            if (m == 0u) acc0 = acc;
-            else         acc1 = acc;
-        }
-    }
-    acc0 += simd_shuffle_down(acc0, 16);
-    acc0 += simd_shuffle_down(acc0, 8);
-    acc0 += simd_shuffle_down(acc0, 4);
-    acc0 += simd_shuffle_down(acc0, 2);
-    acc0 += simd_shuffle_down(acc0, 1);
-    if (hasSecond) {
-        acc1 += simd_shuffle_down(acc1, 16);
-        acc1 += simd_shuffle_down(acc1, 8);
-        acc1 += simd_shuffle_down(acc1, 4);
-        acc1 += simd_shuffle_down(acc1, 2);
-        acc1 += simd_shuffle_down(acc1, 1);
-    }
-}
-
 #include "qw_dequant_multi_m8.metalh"
-
-/// Multi-row (M = 2..8) GEMV over 4 output rows per simdgroup, loading each weight block once across all M activation rows.
-template <int BITS, int GROUP, typename OutT = float>
-METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
-                                    device const half* x,
-                                    device OutT* y,
-                                    uint row0,
-                                    uint realN,
-                                    uint K,
-                                    uint mRows,
-                                    uint lane) {
-#pragma clang fp contract(off) reassociate(off)
-    if ((mRows >= 3u && mRows <= 8u && QW_LOW_GPR) || (mRows >= 5u && mRows <= 8u)) {
-        #pragma clang loop unroll(disable)
-        for (uint r = 0u; r < 4u; ++r) {
-            const uint row = row0 + r;
-            if (row >= realN) break;
-            float4 accLo, accHi;
-            qwg_gemv_aq_row1_m8_f16<BITS, GROUP>(blocks, x, row, K, mRows, lane, accLo, accHi);
-            if (lane == 0u) {
-                #pragma unroll
-                for (uint m = 0u; m < 8u; ++m) {
-                    if (m >= mRows) break;
-                    const float v = (m < 4u)
-                        ? ((m == 0u) ? accLo.x : (m == 1u) ? accLo.y : (m == 2u) ? accLo.z : accLo.w)
-                        : ((m == 4u) ? accHi.x : (m == 5u) ? accHi.y : (m == 6u) ? accHi.z : accHi.w);
-                    y[(size_t)m * realN + row] = OutT(v);
-                }
-            }
-        }
-        return;
-    }
-    if (QW_LOW_GPR) {
-        for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
-            const bool hasSecond = (mBase + 1u) < mRows;
-            float4 acc0, acc1;
-            qwg_gemv_aq_rows4_m2_lowgpr_f16<BITS, GROUP>(blocks, x, row0, realN, K, mBase, hasSecond, lane, acc0, acc1);
-            if (lane == 0u) {
-                device OutT* y0 = y + (size_t)mBase * realN;
-                if (row0 < realN)      y0[row0]      = OutT(acc0.x);
-                if (row0 + 1u < realN) y0[row0 + 1u] = OutT(acc0.y);
-                if (row0 + 2u < realN) y0[row0 + 2u] = OutT(acc0.z);
-                if (row0 + 3u < realN) y0[row0 + 3u] = OutT(acc0.w);
-                if (hasSecond) {
-                    device OutT* y1 = y + (size_t)(mBase + 1u) * realN;
-                    if (row0 < realN)      y1[row0]      = OutT(acc1.x);
-                    if (row0 + 1u < realN) y1[row0 + 1u] = OutT(acc1.y);
-                    if (row0 + 2u < realN) y1[row0 + 2u] = OutT(acc1.z);
-                    if (row0 + 3u < realN) y1[row0 + 3u] = OutT(acc1.w);
-                }
-            }
-        }
-        return;
-    }
-    const uint nBlocks = K >> 5u;
-    const uint groupBytes = GROUP * BITS / 8 + 4u;
-    const uint rowBytes = (K / GROUP) * groupBytes;
-    device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
-    const uint st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
-    const uint st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
-    for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
-        const uint chunkM = min(4u, mRows - mBase);
-        float4 acc[4];
-        #pragma unroll
-        for (uint m = 0u; m < 4u; ++m) acc[m] = float4(0.0f);
-        for (uint g = lane; g < nBlocks; g += 32u) {
-            const uint col = g << 5u;
-            const size_t groupOff = size_t(col / GROUP) * groupBytes;
-            const uint byteInGroup = (col % GROUP) * BITS / 8u;
-            device const char* gp0 = r0 + groupOff;
-            if (QW_LOW_GPR || BITS == 8) {
-                #pragma unroll
-                for (uint p = 0u; p < 4u; ++p) {
-                    if (p < chunkM) {
-                        half4 xlo0[4], xhi0[4];
-                        const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * K + col, xlo0, xhi0);
-                        acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (uint p = 0u; p < 4u; p += 2u) {
-                    if (p + 1u < chunkM) {
-                        half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                        const float2 sumX = float2(
-                            qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * K + col, xlo0, xhi0),
-                            qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p + 1u) * K + col, xlo1, xhi1));
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].x += d.x; acc[p + 1u].x += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].y += d.x; acc[p + 1u].y += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].z += d.x; acc[p + 1u].z += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].w += d.x; acc[p + 1u].w += d.y; }
-                    } else if (p < chunkM) {
-                        half4 xlo0[4], xhi0[4];
-                        const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * K + col, xlo0, xhi0);
-                        acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                    }
-                }
-            }
-        }
-        #pragma unroll
-        for (uint m = 0u; m < 4u; ++m) if (m < chunkM) {
-            acc[m] += simd_shuffle_down(acc[m], 16); acc[m] += simd_shuffle_down(acc[m], 8);
-            acc[m] += simd_shuffle_down(acc[m], 4); acc[m] += simd_shuffle_down(acc[m], 2);
-            acc[m] += simd_shuffle_down(acc[m], 1);
-        }
-        if (lane == 0u) {
-            #pragma unroll
-            for (uint m = 0u; m < 4u; ++m) if (m < chunkM) {
-                device OutT* ym = y + (size_t)(mBase + m) * realN;
-                #pragma unroll
-                for (uint r = 0u; r < 4u; ++r) if (row0 + r < realN) ym[row0 + r] = OutT(acc[m][r]);
-            }
-        }
-    }
-}
 
 /// One row's dot, f16 activations, backed by the vectorized `qwg_aq_slice_dot` path.
 template <int BITS, int GROUP>

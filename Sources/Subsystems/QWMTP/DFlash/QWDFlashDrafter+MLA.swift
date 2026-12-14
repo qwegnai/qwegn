@@ -163,7 +163,7 @@ private struct DFlashMLAAttnMetalParams {
     var maxCacheSize: UInt32
     var isCausal: UInt32
     var softmaxScale: Float
-    var pad0: UInt32 = 0
+    var validStart: UInt32 = 0
     var pad1: UInt32 = 0
     var pad2: UInt32 = 0
 }
@@ -541,7 +541,8 @@ extension QWDFlashDrafter {
             mRows: UInt32(M),
             maxCacheSize: UInt32(config.maxCacheSize),
             isCausal: config.draftBlockCausal ? 1 : 0,
-            softmaxScale: config.softmaxScale
+            softmaxScale: config.softmaxScale,
+            validStart: UInt32(max(0, min(slot.validStart, cacheOffset)))
         )
 
         for l in 0..<config.numLayers {

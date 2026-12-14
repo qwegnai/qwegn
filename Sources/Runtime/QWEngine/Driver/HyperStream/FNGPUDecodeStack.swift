@@ -458,7 +458,7 @@ public final class FNGPUDecodeStack {
             guard let pair = ctx.hal.beginUnretained(.concurrent) else {
                 throw NSError(domain: "FNGPUDecodeStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
             }
-            let cb = pair.0
+            var cb = pair.0
             var enc = pair.1
             if ctx.hal.commandBufferDiagnosticsEnabled {
                 enc.label = "fn-decode-\(lo)..\(hi)"
@@ -496,28 +496,16 @@ public final class FNGPUDecodeStack {
                 let deferLast = verifyAllRows || !readStream || k == 1
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil) : deferLast
                 let nextHasPLE = (i + 1 < slots.count) ? (slots[i + 1].weights.ple != nil) : false
-                let deferToNextMixed = (tapSink == nil) && dflash.map {
-                    FNGPUDFlash.shouldCaptureViaNextAttnMixed(
-                        config: $0.config, tapSink: $0.tapCaptureSink, layerIndex: i,
-                        nextLayerHasPLE: nextHasPLE, isLastLayer: i + 1 == slots.count)
-                } ?? false
-                let onAttnMixed: ((any MTLComputeCommandEncoder, QWTensorValue) -> Void)? =
-                    (tapSink == nil && i > 0 && slot.weights.ple == nil)
-                    ? dflash.flatMap { df in
-                        guard FNGPUDFlash.usesNextAttnHCTap(config: df.config) else { return nil }
-                        return { enc, mixedA in
-                            FNGPUDFlash.encodeNextAttnMixedCapture(
-                                enc, config: df.config, tapSink: df.tapCaptureSink, layerIndex: i,
-                                layerHasPLE: false, mixedA: mixedA,
-                                srcRowOffset: 0, dstRowOffset: 0, rows: k)
-                        }
-                    }
-                    : nil
+                let (deferToNextMixed, onAttnMixed) = FNGPUDFlash.layerCapturePlan(
+                    tapSink: tapSink ?? dflash?.tapCaptureSink, layerIndex: i,
+                    layerHasPLE: slot.weights.ple != nil, nextLayerHasPLE: nextHasPLE,
+                    isLastLayer: i + 1 == slots.count, srcRowOffset: 0, rows: k)
                 try FNGPULayerPasses.layer(enc, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
                                            attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut,
                                            onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
+                if QWLSAExactMassProbe.isEnabled, k == 1 { try FNGPULayerPasses.probeQSAMassIfNeeded(slot: slot, layerIndex: i, totalLayers: slots.count, pos: pos, ctx: ctx, cb: &cb, enc: &enc, openEnc: &openEnc, cbs: &cbs) }
                 swap(&cur, &nxt)
-                if let tapSink {
+                if let tapSink, !deferToNextMixed {
                     FNGPUDFlash.encodeLayerCapture(
                         enc, tapSink: tapSink, layerIndex: i, deferOut: deferOut,
                         base: slot.scratch.h2, src: slot.scratch.moeOut, inj: slot.scratch.injB,

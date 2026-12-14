@@ -3,9 +3,9 @@
 **Hardware-Accelerated Repository Knowledge & Sub-Millisecond Causal Vault Paging on Apple Silicon**
 
 **Authors:** Qwegn Systems Architecture Team  
-**Engine Version:** `Qwegn v0.17.1` (Pure Swift 6.2 & Metal 4)  
-**Evaluation Platform:** Apple M5 Max (`Mac17,6`, 18-core CPU, 40-core Apple10 NAX GPU, 128 GB Unified Memory, 585 GB/s DRAM, 950 GB/s SLC, macOS 26+)  
-**Evaluated Models:** `Qwen3.6-35B-A3B-QWP_4` (35B Hybrid GDN + GQA MoE), `Qwen3.8-Flash-Next-QWP-Mixed` (`+ VQ2_G32` PLE, 48L Hybrid QSA + GDN MoE), `Qwen3.8-27B-QWP_4` (64L Dense Hybrid GQA + GDN), & `GLM-5.3-Flash-QWP-Mixed` (321B Hybrid NoPE MLA + KDA MoE, 100.6 GiB UMA)
+**Engine Version:** `Qwegn v0.53.0` (Pure Swift 6.2 & Metal 4)  
+**Evaluation Platform:** Apple M5 Max (`Mac17,6`, 18-core CPU, 40-core Apple10 NAX GPU, 128 GB Unified Memory, 585 GB/s DRAM, 950 GB/s SLC, macOS 26.2+)  
+**Evaluated Models:** `Qwen3.6-35B-A3B-QWP_4` (GQA + GDN MoE), `Qwen4-35B-A3B-QAT-QWP_4` (+ `DFlash-2`, QSA + GDN + `VQ2` PLE), `Inkling-2-Mini-QWP-Mixed-Fast` (+ `DFlash-2`, 48-visit Looped Sink-Rel GQA), `Qwen3.8-Flash-Next-QWP-Mixed` (48L QSA + GDN + `VQ2` PLE), `Qwen3.8-27B-QWP_4` (64L Dense Hybrid), `GigaChat4-37B-A4B-QWP_4` (MLA-DSA + NextN MTP), & `GLM-5.3-Flash-QWP-Mixed` (321B NoPE MLA + KDA)
 
 ![Two-Tier LSA Codebase Memory Architecture](../assets/qwegn_memory_pack_architecture.svg)
 
@@ -18,10 +18,10 @@ Long-horizon coding and research agents must simultaneously reason over **global
 We present **Two-Tier Latent Sparse Attention (LSA) Codebase Memory Packs (`.qwcache`)**, a training-free memory hierarchy for hybrid recurrent-attention models ([arXiv:2610.42147]) that decouples **pinned global structural awareness** from **causal on-demand source paging**:
 
 1. **Tier 1 — Pinned Resident LSA Cortex (`~32.7K` Tokens, `3.1%` of 1M Window):** A pre-computed, pinned GPU KV and recurrent-state snapshot combining a **Bounded Full-Workspace Structural & Concept Map** (`~10.4K` tokens indexing 100% of workspace files, digests, and extracted declarations) with verbatim shallow, temporally stable files (`~22.3K` tokens). The Cortex occupies only **`3.1%` of the 1,048,576-token window** (`264.6 MiB`–`464.2 MiB` in Q4 KV), leaving **`96.9%` (`>1.01M` tokens)** free for multi-turn reasoning and tool execution.
-2. **Tier 2 — Off-Context Source Vault (`< 0.5 ms` Causal Paging):** All remaining workspace files reside in an indexed off-context vault with pre-extracted symbol tables. On both **user queries** and **autonomous agent tool-call steps**, a bounded-window (`4 KB`) lexical and compound-identifier router pages matching source bodies (`<= 8,192` tokens) into the turn suffix in under `0.5 ms` on CPU—with zero extra model round-trips.
-3. **Prefix-Invariant Multi-Turn State & Tail Workspace Delta:** Recalled Vault snapshots are frozen at the historical turn where they enter the dialogue, and live working-tree edits are attached strictly at the active turn tail. Combined with byte-level UTF-8 incremental prefix matching and copy-on-write (COW) GPU KV slots, **100% of prior conversation and Cortex KV state remains valid across multi-turn sessions, autonomous tool loops, live file edits on disk (`99.87%` cache hit), and `179.2K`-token large-volume contexts (`99.96%` cache hit)**.
+2. **Tier 2 — Surgical Off-Context Source Vault v2 (`< 0.5 ms` Span + 1-Hop AST Recall):** All remaining workspace files reside in an indexed off-context vault (`span_index.qidx` BM25 spans + `symbol_graph.json` 1-hop AST graph, with v1 bounded-window `4 KB` whole-file fallback). On turns with explicit code or path intent, `QWMemoryVault+TurnRecall` excludes already-resident Cortex files and pages surgical symbol spans (`<= 96` lines, `<= 896` tokens/span, `<= 2,560` tokens total including 1-hop AST) into `<|memory_vault_recall|>` in under `0.5 ms` on CPU—cutting turn recall tokens by **`-68.8%` to `-70.4%`** and speeding up Vault TTFT by **`2.79×–2.97×`** vs v1 whole-file paging with `100%` exact symbol recall.
+3. **Causal Memory Turn Composer, `DFlash-2` `validStart` Decoupling & Tail Workspace Delta:** Recalled Vault snapshots are frozen per historical turn via the **Causal Memory Turn Composer** (`QWMemoryVault+TurnRecall.swift`, `QWChatTurnPreparer.swift`, `qwg.swift`), while live working-tree edits attach strictly at the active turn tail (`<|memory_delta|>`). Mounting `.qwcache` enforces the pack's `kvMode` and `lsaConfig`, pins `QLSADLT1` bases uniformly on both `QWEngineDriver` and `QWInkling2Runtime`, tolerates cross-MTP `trunkHidden` presence mismatches (`QWEngineSharedPrefix`) and `d=1` HyperStream `.qwcache` restores on `DFlash-2` servers (`FNPrefixCache`), and admits drafter-less `.qwcache` mounts directly onto `DFlash-2`-enabled runtimes via persisted `QWDFlashSessionSlot.validStart = N_cortex` across all 4 DFlash Metal kernels plus `prefixPolicyKey` pinning (`100%` Turn 1–N Cortex hits).
 
-Across paired interleaved A/B benchmarks and multi-turn stress evaluations on `Qwen3.6-35B-A3B` and `Qwen3.8-Flash-Next`, Two-Tier `.qwcache` packs build offline in **`8.6 s`–`16.6 s`**, accelerate Time-To-First-Token (TTFT) by **`54.4×` (`6.53 s → 0.12 s`, `290.6K tok/s`)** and **`74.3×` (`17.84 s → 0.24 s`, `138.4K tok/s`)**, achieve **100% (`4/4`) cross-tier verbatim recall**, preserve **`99.87%` prefix hits (`0.16 s` TTFT, `307.0K tok/s`) immediately after live disk edits**, sustain **`2,041.0 tok/s` raw GPU chunked prefill** across `+130.2K`-token bursts, and deliver **`0.45 s` TTFT (`395.9K tok/s` effective prefill, `99.96%` hit) at `179,173` tokens**. Extending the evaluation across `64K` to `1,048,576` (`1M`) tokens under both `Ward-512` ([arXiv:2610.42147]) and capacity-balanced spherical `e-means` macro-clustering ($C_{\text{macro}} = 4096$, [arXiv:2611.09501]) confirms **100% (`3/3`) 3-needle passkey recall at every sparse context rung up to `1M` tokens**, with **`13.88×` prefill / `4.48×` decode speedup over dense at `524K` (`105.6 tok/s` @1M) on `Qwen3.6-35B-A3B`**, **`+39.8%` prefill (`1,887.6 tok/s`) and `+55.3%` decode (`63.74 tok/s`) at `1M` on `Qwen3.8-Flash-Next`**, **`+3.2%–9.0%` prefill (`830.6–914.3 tok/s`) across `64K–1M` on `Qwen3.8-27B`**, and **`743.0 tok/s` prefill / `44.98 tok/s` decode at `242.5K` (`+3.0%` prefill / `+2.2%` decode vs `exactFlat`, `1M`-ready `102.3 GiB` UMA) on the `321B` UMA-resident `GLM-5.3-Flash` SHVQ pack**.
+Across matched quiet-GPU sweeps on a `1,055`-file repository snapshot (`Qwen3.6-35B-A3B-QWP_4`, `Qwen4-35B-A3B-QAT-QWP_4` + `DFlash-2`, and `Inkling-2-Mini-QWP-Mixed-Fast` + `DFlash-2`, `v0.53.0`), Two-Tier `.qwcache` packs build in **`14.7 s`–`23.3 s`** (`266.2–432.8 MiB` `q4`), accelerate Warm TTFT by **`8.3×–10.0×`** (`0.58–1.18 s` HTTP / `0.53–1.17 s` CLI `--repo` with `~2.5K` turn suffix; **`54.4×–74.3×`** on pure `+48`-token Cortex queries), cut Vault recall tokens **`-68.8%` to `-70.4%`** (`2.79×–2.97×` TTFT), recall **`100%` (`3/3`)** live external disk edits via `<|memory_delta|>`, and sustain **`172.9 tok/s`** (`60.1%` accept) on `Qwen4-QAT` + `DFlash-2`, **`172.1 tok/s`** (`88.0%`) on `Qwen3.6` MTP, and **`60.3 tok/s`** (`49.4%–53.3%`) on `Inkling-2` + `DFlash-2` with `0` HTTP errors and `0` steady GPU allocs. Extending the evaluation across `69` quiet-GPU `64K → 1M` 3-needle runs confirms **`100%` (`69/69`, `3/3`) passkey recall** with **`6,033.3 / 120.87 tok/s` at `1M` on `Qwen3.6-35B-A3B` (`20.8×` pre / `3.41×` dec vs dense @524K)**, **`3,190.3 / 88.81 tok/s` at `1M` on `Qwen4-35B-A3B-QAT` (`+58.7%` pre / `+78.4%` dec over flat QSA)**, **`2,005.9 / 49.20 tok/s` at `1M` on `Qwen3.8-Flash-Next` (`+31.3%` pre / `+55.3%` dec)**, **`877.4 / 29.01 tok/s` at `1M` on `Qwen3.8-27B`**, **`92.88 / 85.89 tok/s` NextN MTP `d=1` (`+110.2%` vs flat @262K) on `GigaChat4-37B-A4B`**, and **`2,298.0 / 40.87 tok/s` at `1M` (`fastT4` `-89%` spill) on `Inkling-2-Mini`**.
 
 ---
 
@@ -97,14 +97,14 @@ $$\text{Score}(f, q) = w_{\text{path}} \cdot \mathbb{I}[\text{path}(f) \in q] + 
 - **Compound-Identifier Filtering:** Single-symbol matches ($w_{\text{sym}} = 30\text{–}45$) require a compound identifier (`camelCase`, `PascalCase`, or `snake_case` of length $\ge 5$) or multiple co-occurring symbols, preventing false-positive recalls on common English words (`build`, `test`, `lint`, `init`).
 - **Dual-Surface Causal Triggering (User Queries + Autonomous Tool Loops):** The router operates on both **user messages** and **autonomous agent tool-call steps** (`assistant -> tool` transitions). When an agent invokes a search or shell inspection tool referencing a file stem or symbol, the engine automatically pages matching Vault files (`<= 8,192` tokens) into the tool response while excluding files the agent has already read or modified directly.
 
-### 2.4 Prefix-Invariant Multi-Turn State & Tail Workspace Delta
+### 2.4 Causal Memory Turn Composer, `DFlash-2` `validStart` Decoupling & Tail Delta
 
-To guarantee that multi-turn conversations never suffer mid-prefix cache invalidation:
+To guarantee prefix invariance across multi-turn conversations, live edits, and speculative drafters:
 
-1. **Historical Vault Snapshot Freezing:** Once a Vault block is paged into turn $t$, its rendered text is memoized by turn signature. Even if the underlying file is edited on disk during turn $t + k$, historical turns $0 \dots t + k - 1$ emit byte-identical token sequences.
-2. **Monotonic Tool-Turn Retention:** Vault blocks attached to completed `tool` turns remain stationary when subsequent `user` turns are appended, preserving a strictly monotonic token prefix across alternating user and agent-tool phases.
-3. **Tail-Only Workspace Delta:** Live working-tree modifications detected via timestamp and SHA-256 comparison against the manifest (`< 4 ms`) are attached exclusively to the **active turn tail** rather than spliced ahead of the conversation history, keeping 100% of the pinned Cortex and prior dialogue cached in GPU memory.
-4. **Byte-Level UTF-8 Prefix Matching & Elastic Budget Guard:** Incremental prompt preparation slices contiguous UTF-8 byte views in $\mathcal{O}(1)$ time, while an elastic budget guard reserves space for the active turn and generation budget before attaching optional context.
+1. **Historical Vault Snapshot Freezing & Surgical Vault v2 Gating:** Once a Vault v2 span (`span_index.qidx` BM25 + `symbol_graph.json` 1-hop AST, gated on explicit code/path intent with Cortex-file exclusion and bounded to `<= 96` lines, `<= 896` tokens/span, `<= 2,560` tokens total) is paged into turn $t$, its rendered text is memoized by turn signature in `QWMemoryVault+TurnRecall.swift`. Historical turns $0 \dots t + k - 1$ emit byte-identical token sequences even after disk edits.
+2. **Monotonic Tool-Turn Retention & Mount Hygiene:** Vault blocks attached to completed `tool` turns stay stationary as new turns append; `mountMemoryPack` enforces the pack's `kvMode` and `lsaConfig` (`preMountLSAConfig` restored on unmount), pins `QLSADLT1` bases uniformly on `QWEngineDriver` and `QWInkling2Runtime`, and clears turn-recall caches cleanly on mount switch.
+3. **Drafter-Less `.qwcache` × `DFlash-2` Decoupling (`validStart`):** Drafter-less `.qwcache` packs mount directly onto `DFlash-2`-enabled runtimes with `QWDFlashSessionSlot.validStart = N_cortex` (persisted in `QWDFlashPrefixState.reserved`), restricting all 4 DFlash Metal attention kernels (`qwdflash.metal`, `qwdflash_d256.metal`, `qwdflash_attn_split.metal`, `qwdflash_mla.metal`) to `[validStart ..< cacheOffset]`. Combined with `prefixPolicyKey` pinning, cross-MTP `trunkHidden` tolerance (`QWEngineSharedPrefix`), and `FNPrefixCache` `candidateMTPFlags = [false, true]` restore, Turn 1 hits `100%` of mounted Cortex tokens on `Qwen3.6` (`MTP d=1`), `Qwen4-35B-QAT` (`DFlash-2 d=7`), and `Inkling-2-Mini` (`DFlash-2 d=7`).
+4. **Tail-Only Workspace Delta & Elastic Budget Guard:** Live working-tree modifications detected via timestamp and SHA-256 comparison against the manifest (`< 4 ms`) attach exclusively to the **active turn tail** (`<|memory_delta|>`), keeping 100% of the pinned Cortex and prior dialogue cached in GPU memory.
 
 ### 2.5 Hybrid GDN + GQA + LSA State Restoration
 
@@ -128,27 +128,27 @@ Qwegn addresses both index-scoring bandwidth and 128 GB unified-memory capacity 
 
 ## 3. Empirical Evaluation
 
-All benchmarks were executed on an idle **Apple M5 Max (`Mac17,6`, 40-core Apple10 NAX GPU, 128 GB Unified Memory)** using release builds (`Qwegn v0.11.3–v0.17.1`) with quiet-GPU admission (`0% / 0%` baseline utilization), paired interleaved A/B rounds where applicable, and greedy (`temp=0`) decoding.
+All benchmarks were executed on an idle **Apple M5 Max (`Mac17,6`, 40-core Apple10 NAX GPU, 128 GB Unified Memory)** using fresh release builds (`Qwegn v0.53.0` for §3.1 and §3.6; retained `v0.17.1` baselines for §3.2–§3.5) with quiet-GPU admission (`0% / 0%` baseline utilization), paired interleaved A/B rounds where applicable, and greedy (`temp=0`) decoding.
 
 ![Empirical Evaluation Summary](../assets/qwegn_memory_pack_experiments.svg)
 
-### 3.1 Offline Indexing & Memory Footprint
+### 3.1 Matched `v0.53.0` 3-Pack Memory Pack, Vault v2 & `DFlash-2` Sweep (`1,055`-File Repo)
 
-| Metric | `Qwen3.6-35B-A3B-QWP_4` (`kv=q4`) | `Qwen3.8-Flash-Next-QWP-Mixed` (`kv=q4`) | Architectural Property |
-| :--- | :---: | :---: | :--- |
-| **Workspace Coverage** | `100%` (`294` non-test / `506` total files) | `100%` (`294` non-test / `506` total files) | Complete concept map + off-context source vault |
-| **Pinned GPU Cortex Tokens** | `32,742` tokens (`3.1%` of 1M) | `32,711`–`32,742` tokens (`3.1%` of 1M) | Bounded `10,415`-token map + verbatim stable files |
-| **Free Context Remaining** | **`1,015,834` tokens (`96.9%`)** | **`1,015,834`–`1,015,865` tokens (`96.9%`)** | Full headroom for long agent trajectories |
-| **`.qwcache` Disk & Warm-RAM Size** | **`264.61 MiB` (`277.5 MB`)** | **`464.21 MiB` (`486.8 MB`)** | Fits inside `4.0 GiB` Warm-RAM tier with `0 MB` SSD spill |
-| **Offline Index Build Time** | **`8.6 s`** | **`16.6 s`** | Single-pass NAX GPU prefill + `QLSA` centroid capture |
+Evaluated on an idle Apple M5 Max (`Mac17,6`, 128 GB UMA, `Qwegn v0.53.0`, `kv=q4`, `--lsa-mode auto`, `--temperature 0`, `0` server errors, `0` CLI steady GPU allocs) against an isolated `1,055`-file snapshot of this repository (`16–18` Cortex files + `1,037–1,039` Vault v2 files):
+
+| Model Pack | `.qwcache` (`Build`) | Cold vs Warm HTTP TTFT (`CLI --repo`) | Vault v1 → v2 Delta Tokens & TTFT | Live `<memory_delta>` TTFT (`Recall`) | Mounted `.qwcache` + Spec (`T1 → T2`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3.6-35B-A3B-QWP_4`** | `266.2 MiB` (`15.4 s`) · `32,792` tok | `4.78 s →` **`0.58 s` (`8.3×`)** · CLI `0.53 s` (`124.6 tok/s`) | `8,511 →` **`2,645` (`-68.9%`)** · `1.71 →` **`0.57 s` (`2.97×`)** | **`2.25 s`** (`100%` hit) | **MTP `d=1`:** **`172.1` / `166.4 tok/s`** (`88%` / `84%`) |
+| **`Qwen4-35B-A3B-QAT-QWP_4`** | `361.7 MiB` (`14.7 s`) · `32,805` tok | `5.97 s →` **`0.68 s` (`8.8×`)** · CLI `0.72 s` (`109.1 tok/s`) | `8,522 →` **`2,656` (`-68.8%`)** · `2.16 →` **`0.77 s` (`2.81×`)** | **`2.09 s`** (`100%` hit, `35.6K` T1) | **`DFlash-2 d=7`:** `134.9` (`40.7%`) → **`172.9 tok/s` (`60.1%`)** |
+| **`Inkling-2-Mini-QWP-Mixed-Fast`** | `432.8 MiB` (`23.3 s`) · `32,769` tok | `11.85 s →` **`1.18 s` (`10.0×`)** · CLI `1.17 s` (`55.6 tok/s`) | `9,617 →` **`2,842` (`-70.4%`)** · `3.47 →` **`1.24 s` (`2.79×`)** | **`3.35 s`** (`100%` hit, `36.0K` T1) | **`DFlash-2 d=7`:** **`60.3`** (`49.4%`) → `59.6 tok/s` (`53.3%`) |
+
+![Paired A/B TTFT Across 3 Flagship Packs](../assets/qwegn_memory_pack_ttft_ab_chart.svg)
 
 ---
 
-### 3.2 Experiment 1 — Paired Interleaved A/B Prefill & TTFT (`32,790` Tokens)
+### 3.2 Pure-Cortex `+48`-Token Paired Interleaved A/B Baseline (`32,790` Tokens, `294`-File Repo)
 
-We compared **Condition A (Cold Full-Prefix Prefill)** against **Condition B (Mounted Two-Tier `.qwcache` Hit)** across two alternating interleaved rounds (`A1 → B1 → A2 → B2`) on an identical `32,790`-token prompt (`32,742` Cortex tokens + `48` query tokens, `64` generated tokens).
-
-![Paired A/B TTFT and Prefill Speedup](../assets/qwegn_memory_pack_ttft_ab_chart.svg)
+To isolate pure `.qwcache` restore overhead without multi-turn Vault suffixes, we also retain the original paired interleaved A/B baseline (`A1 → B1 → A2 → B2`, `32,742` Cortex + `48` query tokens, `64` generated tokens, bit-exact `sha256` output parity across all rounds):
 
 | Model | Condition & Interleaved Rounds (`A1, A2` vs `B1, B2`) | Prefix Cache Hit | Prefill Time (min) | TTFT (min) | **TTFT Speedup** | Effective Prefill `tok/s` | **Prefill Speedup** | Decode `tok/s` | Steady GPU Allocs |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -209,48 +209,45 @@ To validate server behavior under realistic autonomous coding workloads and extr
 
 ---
 
-### 3.6 Experiment 5 — Long-Context Scaling (`64K → 1M` Tokens): Without LSA vs LSA (`Ward-512`) vs Capacity-Balanced `e-means`
+### 3.6 Experiment 5 — Long-Context Scaling (`64K → 1M` Tokens) Across All 4 Attention Paradigms
 
-To characterize raw prefill throughput ("performance profile"), decode throughput, unified-memory footprint, and multi-needle retrieval fidelity beyond resident `.qwcache` hits, we evaluated 44 quiet-GPU (`0% / 0%` idle admission, `0` steady-state GPU allocations) runs from `16K` / `64K` up to `1,039,928` (`1M`) tokens across all four flagship architectures (`--kv-mode q4 --temperature 0 --no-profile --no-load-vision`, 3 hidden passkeys at `10%`, `50%`, and `90%` depth):
+To characterize raw prefill throughput, decode throughput, unified-memory footprint, and multi-needle retrieval fidelity beyond resident `.qwcache` hits, we executed **`69` quiet-GPU (`0% / 0%` idle admission, `0` steady-state GPU allocations)** runs from `64K` to `1M` tokens across all six `v0.53.0` flagship architectures (`--kv-mode q4 --temperature 0 --no-profile --no-load-vision`, matched serial `--mtp-drafts 0` plus explicit `MTP d=1` on `GigaChat4` and `DSpark d=3` on `Inkling-2`, 3 hidden passkeys at `10%`, `50%`, and `90%` depth):
 
 ![Qwegn 64K to 1M Long-Context Scaling Overview](../assets/qwegn_lsa_emeans_overview.svg)
 
-| Model Pack | Context (`tok`) | Without LSA (Prefill / Decode) | LSA `Ward-512` (Prefill / Decode · TTFT) | **LSA + `e-means-4096` (Prefill / Decode · TTFT)** | RSS / Dynamic Arena | 3-Needle Recall (No LSA / Ward / `e-means`) |
+| Model Pack | Context (`tok`) | Without LSA (Prefill / Decode) | `Ward-512` / `MH-Q4` (Prefill / Decode · TTFT) | **`e-means-4096` / Spec (Prefill / Decode · TTFT)** | Memory (`RSS` / `UMA`) | 3-Needle Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen3.6-35B-A3B-QWP_4`** | `64K` (`63,959`) | `2,538 / 99.2 tok/s` | **`6,141.7`** / `126.18 tok/s` (`10.41 s`) | `5,716.5` / **`136.84 tok/s`** (`11.19 s`) | `23.94 GiB` | `0/3` · **`3/3`** · **`3/3`** |
-| *(40L MoE: 10 GQA + 30 GDN,* | `160K` (`159,956`) | `1,128.6 / 67.20 tok/s` | **`4,913.8 / 131.13 tok/s`** (`32.55 s`) | `4,283.0 / 122.52 tok/s` (`37.35 s`) | `24.59 GiB` | `2/3` · **`3/3`** · **`3/3`** |
-| *`d_idx=64`, `mtp=1`)* | `262K` (`257,953`) | `581 / 50.1 tok/s` | **`3,805.2 / 118.26 tok/s`** (`67.79 s`) | `3,526.3 / 102.12 tok/s` (`73.15 s`) | `25.25 GiB` | `0/3` · **`3/3`** · **`3/3`** |
-| | `524K` (`517,944`) | `231 / 23.2 tok/s` | **`3,207.1 / 103.92 tok/s`** (`161.50 s`) | `3,126.1 / 93.44 tok/s` (`165.68 s`) | `26.99 GiB` | `0/3` · **`3/3`** · **`3/3`** |
-| | **`1M` (`1,039,928`)** | — | **`2,317.0 / 105.56 tok/s`** (`448.83 s`) | `2,315.1 / 88.47 tok/s` (`449.20 s`) | **`30.53 GiB`** (`-180 MiB`) | — · **`3/3`** · **`3/3`** |
-| **`Qwen3.8-Flash-Next-QWP-Mixed`** | `64K` (`63,959`) | **`2,279.9 / 72.67 tok/s`** *(QSA)* | `2,155.4 / 56.66 tok/s` (`29.67 s`) | `2,183.8 / 72.45 tok/s` (`29.29 s`) | `109.7 GiB` *(GPU PLE)* | **`3/3` · `3/3` · `3/3`** |
-| *(48L MoE: 12 QSA + 36 GDN,* | `160K` (`159,956`) | **`2,157.6`** / `66.78 tok/s` *(QSA)* | `1,741.2 / 40.41 tok/s` (`91.87 s`) | `2,041.0` / **`70.93 tok/s`** (`78.37 s`) | `110.9 GiB` *(GPU PLE)* | **`3/3` · `3/3` · `3/3`** |
-| *`d_idx=128`, `VQ2` PLE)* | `262K` (`257,953`) | `2,051.8` / **`68.57 tok/s`** *(QSA)* | `1,522.1 / 32.38 tok/s` (`169.47 s`) | **`2,057.6`** / `63.54 tok/s` (`125.36 s`) | `112.2 GiB` / `13.8 GiB`† | **`3/3` · `3/3` · `3/3`** |
-| | `524K` (`517,944`†) | `1,721.9 / 54.49 tok/s` *(QSA)* | `976.2 / 18.70 tok/s` (`530.55 s`) | **`1,969.6 / 68.10 tok/s`** (`262.97 s`) | `16.85 GiB`† | **`3/3` · `3/3` · `3/3`** |
-| | **`1M` (`1,039,928`†)** | `1,350.3 / 41.05 tok/s` (`770.1 s`) | — | **`1,887.6 / 63.74 tok/s`** (`550.93 s`) | `23.00 GiB`† | **`3/3`** · — · **`3/3`** |
-| **`Qwen3.8-27B-QWP_4`** | `64K` (`63,959`) | `672 / 42.1 tok/s` | `884.8 / 53.97 tok/s` (`72.28 s`) | **`914.3 / 56.18 tok/s`** (`69.95 s`) | `18.15 GiB` | `3/3` · **`3/3`** · **`3/3`** |
-| *(64L Dense Hybrid: 16 GQA +* | `160K` (`159,956`) | `467.4 / 25.91 tok/s` | `831.9` / **`47.11 tok/s`** (`192.28 s`) | **`907.0`** / `40.70 tok/s` (`176.36 s`) | `19.98 GiB` | `3/3` · **`3/3`** · **`3/3`** |
-| *48 GDN, `mtp=3`)* | `262K` (`257,953`) | `351.0 / 25.30 tok/s` | `830.2` / **`43.11 tok/s`** (`310.72 s`) | **`896.5`** / `42.09 tok/s` (`287.72 s`) | `21.82 GiB` | `3/3` · **`3/3`** · **`3/3`** |
-| | `524K` (`517,944`) | — | `831.2` / **`41.07 tok/s`** (`623.13 s`) | **`891.0`** / `36.08 tok/s` (`581.32 s`) | `26.66 GiB` | — · **`3/3`** · **`3/3`** |
-| | **`1M` (`1,039,928`)** | — | `804.6` / **`36.49 tok/s`** (`1,292.5 s`) | **`830.6`** / `35.56 tok/s` (`1,252.0 s`) | **`36.35 GiB`** (`-270 MiB`) | — · **`3/3`** · **`3/3`** |
-| **`GLM-5.3-Flash-QWP-Mixed`** | `15K` (`15,076`) | **`834.2 / 46.54 tok/s`** *(`exactFlat`)* | — | **`834.2 / 46.54 tok/s`** *(`<41K` bypass)* | `101.40 GiB` | **`3/3`** · — · **`3/3`** |
-| *(321B SHVQ `100.63 GiB`,* | `60K` (`60,061`) | `706.7 / 32.38 tok/s` *(`exactFlat`)* | — | **`706.7 / 32.38 tok/s`** (`84.99 s`) | `102.30 GiB` | **`3/3`** · — · **`3/3`** |
-| *11 NoPE MLA + 34 KDA)* | `242.5K` (`242,469`) | `721.4 / 44.00 tok/s` *(`exactFlat`)* | — | **`743.0 / 44.98 tok/s`** (`326.3 s`) | `106.54 GiB` | **`3/3`** · — · **`3/3`** |
-| | **`1M` (`1,048,576`)** | `102.27 GiB` plan / `107.18 GiB` RSS | — | **100% UMA resident (`3,696 B/tok` KV)** | `107.18 GiB` | `0` SSD misses · `0` swap |
+| **`Qwen3.6-35B-A3B-QWP_4`** | `524K` (`482.2K`) | `290.6 / 36.46 tok/s` | **`6,035.1 / 124.22 tok/s`** (`79.9 s`) | `5,809.4 / 110.12 tok/s` (`83.0 s`) | `24.72 GiB` | **`3/3` (100%)** |
+| *(GQA 2-KV, `d=0`)* | **`1M` (`968.2K`)** | — | **`6,033.3 / 120.87 tok/s`** (`160.5 s`) | `5,772.8 / 105.19 tok/s` (`167.7 s`) | **`28.02 / 27.83 GiB`** | **`3/3` (100%)** |
+| **`Qwen3.8-27B-QWP_4`** | `262K` (`240.3K`) | `354.9 / 18.72 tok/s` | **`880.1 / 29.47 tok/s`** (`273.0 s`) | `871.8 / 28.45 tok/s` (`275.6 s`) | `22.08 GiB` | **`3/3` (100%)** |
+| *(64L Dense Hybrid, `d=0`)* | **`1M` (`968.2K`)** | — | **`877.4 / 29.01 tok/s`** (`1,103.5 s`) | `864.5 / 26.79 tok/s` (`1,120.0 s`) | **`36.02 / 35.79 GiB`** | **`3/3` (100%)** |
+| **`Qwen4-35B-A3B-QAT-QWP_4`** | `262K` (`240.3K`) | `3,028.8 / 61.44 tok/s` | — | **`3,416.0 / 101.64 tok/s`** (`70.4 s`) | `39.52 GiB` UMA | **`3/3` (100%)** |
+| *(QSA + GPU `VQ2` PLE, `d=0`)* | **`1M` (`968.2K`)** | `2,010.5 / 49.79 tok/s` | — | **`3,190.3 / 88.81 tok/s`** (`303.5 s`) | **`47.21 GiB`** (`19.1` dyn) | **`3/3` (100%)** |
+| **`Qwen3.8-Flash-Next-QWP-Mixed`** | `524K` (`482.2K`†) | `1,942.6 / 41.84 tok/s` | — | **`2,116.5 / 51.33 tok/s`** (`227.8 s`) | `79.16 GiB` arena† | **`3/3` (100%)** |
+| *(QSA + NVMe `VQ2` PLE, `d=0`)* | **`1M` (`968.2K`†)** | `1,527.7 / 31.69 tok/s` | — | **`2,005.9 / 49.20 tok/s`** (`482.7 s`) | **`84.97 GiB`**† (`22.5` dyn) | **`3/3` (100%)** |
+| **`GigaChat4-37B-A4B-QWP_4`** | `160K` (`159.5K`) | `883.3 / 52.78 tok/s` | **`2,275.9`** `/ 84.62` *(`e-means d=0`)* | `2,113.1 /` **`92.88`** *(`MTP d=1`)* | `22.55 GiB` | **`3/3` (100%)** |
+| *(MLA-DSA + NextN MTP)* | `262K` (`256.9K`) | `594.3 / 40.86 tok/s` | **`1,316.3`** `/ 81.32` *(`e-means d=0`)* | `1,228.6 /` **`85.89`** *(`MTP d=1`)* | `23.09 GiB` | **`3/3` (100%)** |
+| **`Inkling-2-Mini-QWP-Mixed-Fast`** | `262K` (`256.8K`) | `1,395.1 / 23.99 tok/s` | **`2,567.3`** `/ 52.82` *(`Q4 MH d=0`)* | `2,504.7 /` **`55.17`** *(`DSpark d=3`)* | `15.78 / 18.11 GiB` | **`3/3` (100%)** |
+| *(Looped Sink-Rel `fastT4`)* | **`1M` (`1,034.9K`)** | — | **`2,298.0 / 40.87 tok/s`** (`450.4 s`) | — | **`21.79 GiB`** | **`3/3` (100%)** |
 
-*†At `524K` and `1M` on `Qwen3.8-Flash-Next`, `--stream-ngrams` streams `VQ2_G32` PLE from NVMe (`-27.30 GiB` GPU RAM saved; dynamic KV + index arena reported).*
+*†At `524K` and `1M` on `Qwen3.8-Flash-Next`, `--stream-ngrams` streams `VQ2_G32` PLE from NVMe (`-27.30 GiB` GPU RAM saved; `84.97 GiB` arena / `22.49 GiB` non-mmap dynamic RSS at `1M`). Full rung-by-rung tables (`64K–1M`) are in [docs/lsa.md](lsa.md).*
 
 ![Qwen3.6-35B-A3B 64K-1M Scaling](../assets/qwegn_lsa_scaling_qwen36_35b_a3b.svg)
+
+![Qwen4-35B-A3B-QAT 64K-1M Scaling](../assets/qwegn_lsa_scaling_qwen4_35b_a3b.svg)
 
 ![Qwen3.8-Flash-Next 64K-1M Scaling](../assets/qwegn_lsa_scaling_flash_next.svg)
 
 ![Qwen3.8-27B 64K-1M Scaling](../assets/qwegn_lsa_scaling_qwen38_27b.svg)
 
-![GLM-5.3-Flash 321B SHVQ 16K-1M Scaling](../assets/qwegn_lsa_scaling_glm53_flash.svg)
+![GigaChat4-37B-A4B 64K-524K Scaling](../assets/qwegn_lsa_scaling_gigachat4_37b_a4b.svg)
+
+![Inkling-2-Mini 64K-1M Scaling](../assets/qwegn_lsa_scaling_inkling2_mini.svg)
 
 #### Key Findings from `64K → 1M` Scaling
-- **100% (`3/3`) Multi-Needle Fidelity Across All Sparse Regimes:** Every `Ward-512` and `e-means-4096` run from `64K` to `1M` tokens recovered **`3/3` (`100%`)** exact passkeys, whereas dense softmax under YaRN RoPE degraded to `0/3` (`64K`, `262K`, `524K`) and `2/3` (`160K`) on `Qwen3.6-35B-A3B`.
-- **`e-means-4096` Accelerates Bandwidth-Bound Indexers by up to `+55.3%`:** On `Qwen3.8-Flash-Next` ($d_{\text{idx}}=128$), reducing `1M` Stage-1 candidates from `262,144` raw QSA blocks (`131,072` `Ward-512` buckets) to `16,384` balanced `e-means` macro-centroids cuts `1M` TTFT by **`3.65 minutes` (`770.1 s → 550.9 s`, `+39.8%` prefill)** and boosts decode by **`+55.3%` (`41.05 → 63.74 tok/s`)** (`3.64×` faster decode than `Ward-512` at `524K`). On `GLM-5.3-Flash` (`64` 128D MLA index heads, `4,096`-row Apple10 NAX `q4`/`SHVQ` sparse MLA chunks), `QW_MLA_EMEANS=1` reaches **`743.0 tok/s` prefill and `44.98 tok/s` decode at `242.5K` (`+3.0%` prefill / `+2.2%` decode over `721.4 / 44.00 tok/s` `exactFlat`, `3/3` needle)**. On `Qwen3.8-27B`, `e-means-4096` lifts prefill across every rung from `64K` (`914.3 tok/s`) to `1M` (`830.6 tok/s`, `-40.5 s` TTFT, `-270 MiB` RSS).
-- **Hardware-Proportional Default Selection:** On `Qwen3.6-35B-A3B` ($d_{\text{idx}}=64$, 10 GQA layers, 2 KV heads), `Ward-512`'s `0.062 ms` 4-stage Radix selector remains optimal above `128K` (**`2,317.0 tok/s` prefill / `105.56 tok/s` decode at `1M`**, **`13.88×` prefill / `4.48×` decode vs dense at `524K`**), validating Qwegn's descriptor-driven defaults (`512` on `QWLSAOperator`, `4096` on `qsa-cluster`, `<41K` flat bypass).
+- **100% (`69/69`, `3/3`) Multi-Needle Fidelity Across All 4 Attention Paradigms:** Every GQA (`Ward-512` & `e-means-4096`), QSA (`Flat` & `e-means-4096`), MLA-DSA (`Flat`, `e-means`, `MTP d=1`), and Looped Sink-Rel (`Full-Slice Q4 MH Direct + fastT4`, `d=0` & `DSpark d=3`) run recovered **`3/3` (`100%`)** exact passkeys with `0` steady-state GPU allocations.
+- **Flat `6,033 tok/s` Prefill to `1M` on `Qwen3.6-35B-A3B` & `+58.7% / +78.4%` QSA Gains on `Qwen4-35B-QAT`:** `Ward-512` holds `6,033.3 / 120.87 tok/s` at `1M` on `Qwen3.6-35B-A3B` (`2.67 min` TTFT, `20.8×` prefill / `3.41×` decode over dense at `524K`) and `877.4 / 29.01 tok/s` flat across `64K–1M` on 64L dense `Qwen3.8-27B`. On high-bandwidth QSA indexers, `e-means-4096` wins from `262K` to `1M`, lifting `Qwen4-35B-QAT` by **`+58.7%` prefill (`-3.0m` TTFT) / `+78.4%` decode (`88.81 tok/s`)** and `Qwen3.8-Flash-Next` by **`+31.3%` prefill / `+55.3%` decode (`49.20 tok/s`)**.
+- **MLA-DSA Trunk-to-MTP Inheritance & `Sink-Rel` `fastT4`:** On `GigaChat4-37B-A4B`, `QW_MLA_EMEANS=1` + NextN MTP `d=1` block inheritance reaches **`92.88 tok/s` at `160K` (`+9.8%` over `d=0`) and `85.89 tok/s` at `262K` (`+110.2%` over flat)**, while `Inkling-2-Mini` `fastT4` (`-89%` stack spill) reaches **`2,298.0 / 40.87 tok/s` at `1M`** (`21.79 GiB`).
 
 ---
 

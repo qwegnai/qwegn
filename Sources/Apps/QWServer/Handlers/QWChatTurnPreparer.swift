@@ -44,6 +44,7 @@ public enum QWChatTurnPreparer {
         descriptor: QWModelDescriptor,
         supportsTokenConstraints: Bool,
         memoryManifest: QWMemoryManifest? = nil,
+        mountedVaultSet: QWMountedVaultSet? = nil,
         effectiveMaxNewTokens: Int? = nil
     ) throws -> QWPreparedChatPrompt {
         try preparePrompt(
@@ -55,6 +56,7 @@ public enum QWChatTurnPreparer {
             vocabularySize: descriptor.vocab,
             supportsTokenConstraints: supportsTokenConstraints,
             memoryManifest: memoryManifest,
+            mountedVaultSet: mountedVaultSet,
             effectiveMaxNewTokens: effectiveMaxNewTokens,
             descriptor: descriptor
         )
@@ -71,6 +73,7 @@ public enum QWChatTurnPreparer {
         vocabularySize: Int,
         supportsTokenConstraints: Bool,
         memoryManifest: QWMemoryManifest? = nil,
+        mountedVaultSet: QWMountedVaultSet? = nil,
         effectiveMaxNewTokens: Int? = nil,
         descriptor: QWModelDescriptor? = nil
     ) throws -> QWPreparedChatPrompt {
@@ -163,6 +166,7 @@ public enum QWChatTurnPreparer {
             Self.applyMemoryVaultAndTailDelta(
                 to: &msgs,
                 manifest: manifest,
+                mountedVaultSet: mountedVaultSet,
                 isAssistantPrefill: isAssistantPrefill
             )
         }
@@ -340,16 +344,30 @@ public enum QWChatTurnPreparer {
     private static func applyMemoryVaultAndTailDelta(
         to msgs: inout [QWJson],
         manifest: QWMemoryManifest,
+        mountedVaultSet: QWMountedVaultSet?,
         isAssistantPrefill: Bool
     ) {
         let hasVaultFiles = manifest.files.contains(where: { !$0.inCortex })
+            || (mountedVaultSet.map { $0.packs.count > 1 } ?? false)
         var seenVaultPaths: Set<String> = []
         var agentModifiedPaths: Set<String> = []
+        var priorDeltaDigests: [String: String] = [:]
         var lastAssistantToolQuery = ""
+        var transcriptPrefix = ""
+
+        let lastEligibleTailIdx: Int? = {
+            guard !isAssistantPrefill else { return nil }
+            for i in msgs.indices.reversed() {
+                let r = role(of: msgs[i])
+                if r == "user" || r == "tool" { return i }
+            }
+            return nil
+        }()
 
         for idx in msgs.indices {
             let msgRole = role(of: msgs[idx])
             let msgText = textContent(of: msgs[idx])
+            transcriptPrefix += "\u{1F}\(idx):\(msgRole):\(msgText)"
             if msgRole == "assistant" {
                 lastAssistantToolQuery = extractAssistantToolStepContext(
                     from: msgs[idx],
@@ -359,11 +377,21 @@ public enum QWChatTurnPreparer {
                 )
                 continue
             }
-            guard hasVaultFiles, !msgText.contains("<|memory_vault_recall|>") else { continue }
-            if msgRole == "user" {
-                let recall = QWMemoryVault.recallVaultContext(
-                    query: msgText,
+            let isLastToolOfStep = (msgRole == "tool")
+                && ((idx == msgs.count - 1) || (role(of: msgs[idx + 1]) != "tool"))
+            let isRecallTurn = (msgRole == "user") || isLastToolOfStep
+            guard isRecallTurn else { continue }
+
+            let isHistoricalTurn = (lastEligibleTailIdx == nil) || (idx < lastEligibleTailIdx!)
+            if hasVaultFiles && !msgText.contains("<|memory_vault_recall|>") {
+                let queryText = (msgRole == "user")
+                    ? msgText
+                    : (lastAssistantToolQuery + "\n" + String(msgText.prefix(1500)))
+                if msgRole == "tool" { lastAssistantToolQuery = "" }
+                let recall = QWMemoryVault.recallTurnContext(
+                    query: queryText,
                     manifest: manifest,
+                    vaultSet: mountedVaultSet,
                     excludedPaths: seenVaultPaths,
                     preserveHistoricalSnapshot: idx < msgs.count - 1
                 )
@@ -372,19 +400,23 @@ public enum QWChatTurnPreparer {
                     msgs[idx] = appendingContent(recall.recallBlock, to: msgs[idx])
                 }
             } else if msgRole == "tool" {
-                let isLastToolOfStep = (idx == msgs.count - 1) || (role(of: msgs[idx + 1]) != "tool")
-                guard isLastToolOfStep else { continue }
-                let combinedQuery = lastAssistantToolQuery + "\n" + String(msgText.prefix(1500))
                 lastAssistantToolQuery = ""
-                let recall = QWMemoryVault.recallVaultContext(
-                    query: combinedQuery,
+            }
+
+            if !msgText.contains("<|memory_delta|>") {
+                let turnKey = QWMemoryVault.turnFingerprint(transcriptPrefix)
+                let tailDelta = QWMemoryVault.resolveTurnTailDelta(
                     manifest: manifest,
-                    excludedPaths: seenVaultPaths,
-                    preserveHistoricalSnapshot: idx < msgs.count - 1
+                    turnKey: turnKey,
+                    excludingPaths: agentModifiedPaths.union(seenVaultPaths),
+                    priorDiskDigests: priorDeltaDigests,
+                    isHistorical: isHistoricalTurn
                 )
-                if !recall.isEmpty {
-                    seenVaultPaths.formUnion(recall.recalledFiles)
-                    msgs[idx] = appendingContent(recall.recallBlock, to: msgs[idx])
+                if !tailDelta.deltaBlock.isEmpty {
+                    msgs[idx] = appendingContent(tailDelta.deltaBlock, to: msgs[idx])
+                }
+                for (path, digest) in tailDelta.diskDigests {
+                    priorDeltaDigests[path] = digest
                 }
             }
         }

@@ -317,7 +317,7 @@ final class QWLSAMultiHeadTests: XCTestCase {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal device required")
         let hal = QWLSATests.hal
         let geom = try Self.makeMHGeometry(qHeads: 24, kvHeads: 8, headDim: 128, inklingClip: 22.627417)
-        let cfg = QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512)
         let op1 = try XCTUnwrap(QWLSAOperator.makeIfEnabled(
             hal: hal, geometry: geom, lsaConfig: cfg, packPath: "", pack: nil,
             attnLayers: [0], maxContext: 8192, maxPrefillChunk: 512))
@@ -587,7 +587,7 @@ final class QWLSAMultiHeadTests: XCTestCase {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal device required")
         let hal = QWLSATests.hal
         let geom = try Self.makeMHGeometry(qHeads: 24, kvHeads: 8, headDim: 128, inklingClip: 22.627417)
-        let cfg = QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512)
         let op = try QWLSAOperator(
             hal: hal, geometry: geom, config: cfg, indexDim: 64,
             layerWeights: [.init(physicalLayer: 5, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: true)],

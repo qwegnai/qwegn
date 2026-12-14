@@ -97,6 +97,19 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         return qHeads * sliceDim <= 12288
     }
 
+    /// Context threshold above which Rank-64 SVD LSA automatically promotes `Ward-512` to `e-means-4096`.
+    public static let autoEmeansContextThresholdTokens: Int = 65_536
+
+    /// True when geometry prefers Full-Slice Q4 Multi-Head Direct over Rank-64 Weight-SVD + e-means.
+    public static func prefersFullSliceQ4Direct(
+        qHeads: Int, kvHeads: Int, sliceDim: Int, hasSinkRel: Bool
+    ) -> Bool {
+        guard supportsFullSliceQ4Direct(qHeads: qHeads, kvHeads: kvHeads, sliceDim: sliceDim) else {
+            return false
+        }
+        return kvHeads > 4 || hasSinkRel
+    }
+
     public var mode: QWLSAMode
     public var budget: Int
     public var clusterBlock: Int
@@ -109,6 +122,8 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     public var hasExplicitLoopShareOverride: Bool
     /// Whether `budget` was explicitly pinned rather than defaulting to `defaultBudget`.
     public var hasExplicitBudgetOverride: Bool
+    /// Whether `clusterBlock` was explicitly pinned rather than defaulting to `defaultClusterBlock`.
+    public var hasExplicitClusterBlockOverride: Bool
 
     public static let loopShareEnvKey = "QW_LSA_LOOP_SHARE"
 
@@ -121,7 +136,8 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         sidecarPath: String = "",
         crossLoopReuse: Bool? = nil,
         loopShareStride: Int = 0,
-        explicitBudget: Bool? = nil
+        explicitBudget: Bool? = nil,
+        explicitClusterBlock: Bool? = nil
     ) {
         self.mode = mode
         self.budget = budget
@@ -131,12 +147,16 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         self.loopShareStride = max(0, loopShareStride)
         self.hasExplicitLoopShareOverride = (crossLoopReuse != nil)
         self.hasExplicitBudgetOverride = explicitBudget ?? (budget != Self.defaultBudget)
+        self.hasExplicitClusterBlockOverride = explicitClusterBlock ?? (clusterBlock != Self.defaultClusterBlock)
     }
 
     public static func == (lhs: QWLSAConfig, rhs: QWLSAConfig) -> Bool {
         lhs.mode == rhs.mode && lhs.budget == rhs.budget
             && lhs.clusterBlock == rhs.clusterBlock && lhs.sidecarPath == rhs.sidecarPath
             && lhs.crossLoopReuse == rhs.crossLoopReuse && lhs.loopShareStride == rhs.loopShareStride
+            && lhs.hasExplicitLoopShareOverride == rhs.hasExplicitLoopShareOverride
+            && lhs.hasExplicitBudgetOverride == rhs.hasExplicitBudgetOverride
+            && lhs.hasExplicitClusterBlockOverride == rhs.hasExplicitClusterBlockOverride
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -146,6 +166,9 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         hasher.combine(sidecarPath)
         hasher.combine(crossLoopReuse)
         hasher.combine(loopShareStride)
+        hasher.combine(hasExplicitLoopShareOverride)
+        hasher.combine(hasExplicitBudgetOverride)
+        hasher.combine(hasExplicitClusterBlockOverride)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -157,13 +180,42 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         self.mode = try c.decodeIfPresent(QWLSAMode.self, forKey: .mode) ?? .off
         let decodedBudget = try c.decodeIfPresent(Int.self, forKey: .budget)
         self.budget = decodedBudget ?? Self.defaultBudget
-        self.clusterBlock = try c.decodeIfPresent(Int.self, forKey: .clusterBlock) ?? Self.defaultClusterBlock
+        let decodedClusterBlock = try c.decodeIfPresent(Int.self, forKey: .clusterBlock)
+        self.clusterBlock = decodedClusterBlock ?? Self.defaultClusterBlock
         self.sidecarPath = try c.decodeIfPresent(String.self, forKey: .sidecarPath) ?? ""
         let decodedReuse = try c.decodeIfPresent(Bool.self, forKey: .crossLoopReuse)
         self.crossLoopReuse = decodedReuse ?? false
         self.loopShareStride = max(0, try c.decodeIfPresent(Int.self, forKey: .loopShareStride) ?? 0)
         self.hasExplicitLoopShareOverride = (decodedReuse != nil)
         self.hasExplicitBudgetOverride = (decodedBudget != nil && decodedBudget != Self.defaultBudget)
+        self.hasExplicitClusterBlockOverride = (decodedClusterBlock != nil && decodedClusterBlock != Self.defaultClusterBlock)
+    }
+
+    /// Resolves effective LSA config and Multi-Head Direct routing strictly from model capabilities.
+    public func resolvingRuntimeStrategy(
+        qHeads: Int,
+        kvHeads: Int,
+        sliceDim: Int,
+        hasSinkRel: Bool,
+        maxContext: Int,
+        env: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (config: QWLSAConfig, prefersMultiHeadDirect: Bool) {
+        var cfg = resolvingLoopShareEnvironment(env)
+        guard cfg.isEnabled else { return (cfg, false) }
+        let forceMH = env["QW_LSA_FORCE_MH"] == "1"
+        let eligibleMH = cfg.mode != .svd
+            && cfg.alignedClusterBlock != Self.emeansClusterBlock
+            && Self.supportsFullSliceQ4Direct(qHeads: qHeads, kvHeads: kvHeads, sliceDim: sliceDim)
+        let wantsMH = eligibleMH && (forceMH || Self.prefersFullSliceQ4Direct(
+            qHeads: qHeads, kvHeads: kvHeads, sliceDim: sliceDim, hasSinkRel: hasSinkRel
+        ))
+        if wantsMH {
+            return (cfg.resolvingAdaptiveBudget(forMaxContext: maxContext), true)
+        }
+        if cfg.mode == .auto && !cfg.hasExplicitClusterBlockOverride && maxContext >= Self.autoEmeansContextThresholdTokens {
+            cfg.clusterBlock = Self.emeansClusterBlock
+        }
+        return (cfg, false)
     }
 
     /// Context-scaled default budget maintaining >= 3.1% floor up to 256K and >= 1.56% at 512K..1M.

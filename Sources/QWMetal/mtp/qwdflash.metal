@@ -351,6 +351,7 @@ kernel void qwg_dflash_attn(
         constant uint& isCausal      [[buffer(7)]],
         constant uint& qHeads        [[buffer(8)]],
         constant uint& kvHeads       [[buffer(9)]],
+        constant uint& validStart    [[buffer(10)]],
         uint2 tg [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half shK[4][128];
@@ -378,9 +379,9 @@ kernel void qwg_dflash_attn(
     float maxLogit = -3.4e38f, lsum = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     bool hasLogit = false;
     const uint absQ = newOffset + m;
-    const uint myStartK = (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u;
+    const uint myStartK = max(validStart, (absQ > maxCacheSize) ? (absQ - maxCacheSize) : 0u);
     const uint mMin = min(M > 0u ? (M - 1u) : 0u, qIdxBase / gqaRatio);
-    const uint tgStartK = ((newOffset + mMin) > maxCacheSize) ? (newOffset + mMin - maxCacheSize) : 0u;
+    const uint tgStartK = max(validStart, ((newOffset + mMin) > maxCacheSize) ? (newOffset + mMin - maxCacheSize) : 0u);
 
     uint tileSlot = (maxCacheSize > 0u) ? (tgStartK % maxCacheSize) : 0u;
     for (uint t0 = tgStartK; t0 < newOffset; t0 += 4u) {

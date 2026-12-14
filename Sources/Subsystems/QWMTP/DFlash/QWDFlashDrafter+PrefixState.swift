@@ -102,7 +102,8 @@ extension QWDFlashDrafter {
         at writeOffset: inout Int,
         config: QWDFlashConfig,
         marker: String,
-        tokenCount: Int
+        tokenCount: Int,
+        validStart: Int = 0
     ) {
         let clampedTokens = max(0, tokenCount)
         let activeRows = min(clampedTokens, config.maxCacheSize)
@@ -112,7 +113,8 @@ extension QWDFlashDrafter {
             activeRows: UInt32(activeRows),
             geometryHash: prefixGeometryHash(marker),
             cacheOffset: UInt64(clampedTokens),
-            rowBytes: UInt32(rb.headerRowBytes)
+            rowBytes: UInt32(rb.headerRowBytes),
+            reserved: UInt32(min(max(0, validStart), clampedTokens))
         )
         withUnsafeBytes(of: &hdr) { (buf: UnsafeRawBufferPointer) in
             if let src = buf.baseAddress {
@@ -163,7 +165,8 @@ extension QWDFlashDrafter {
         dstLayers: [(UnsafeMutableRawPointer, any MTLBuffer, Int)],
         config: QWDFlashConfig,
         expectedMarker: String,
-        expectedTokens: Int
+        expectedTokens: Int,
+        slot: QWDFlashSessionSlot? = nil
     ) -> Int? {
         let hdrSize = MemoryLayout<QWDFlashPrefixState>.size
         guard expectedTokens >= 0, offset >= 0, offset + hdrSize <= dataCount else { return nil }
@@ -190,6 +193,7 @@ extension QWDFlashDrafter {
                 offset += copyBytes
             }
         }
+        slot?.validStart = min(Int(hdr.reserved), Int(hdr.cacheOffset))
         return Int(hdr.cacheOffset)
     }
 
@@ -205,7 +209,10 @@ extension QWDFlashDrafter {
         let rb = slotRowBytes(config: config)
         let kLayerBytes = activeRows * rb.k
         let vLayerBytes = activeRows * rb.v
-        writePrefixHeader(to: dstBase, at: &writeOffset, config: config, marker: marker, tokenCount: tokenCount)
+        writePrefixHeader(
+            to: dstBase, at: &writeOffset, config: config, marker: marker,
+            tokenCount: tokenCount, validStart: slot?.validStart ?? 0
+        )
         guard kLayerBytes + vLayerBytes > 0, let slot else { return }
         let srcLayers = hoistSourcePointers(slot: slot, numLayers: config.numLayers, kBytes: kLayerBytes, vBytes: vLayerBytes)
         guard srcLayers.count == 2 * config.numLayers else { return }
@@ -242,7 +249,8 @@ extension QWDFlashDrafter {
                 dstLayers: dstLayers,
                 config: config,
                 expectedMarker: expectedMarker,
-                expectedTokens: expectedTokens
+                expectedTokens: expectedTokens,
+                slot: slot
             )
         }
     }
@@ -313,7 +321,8 @@ extension QWDFlashDrafter {
                     at: &writeOffset,
                     config: config,
                     marker: marker,
-                    tokenCount: tokenCount
+                    tokenCount: tokenCount,
+                    validStart: slot.validStart
                 )
                 guard kLayerBytes + vLayerBytes > 0, srcLayers.count == 2 * config.numLayers else { return }
                 for (src, buf, copyBytes) in srcLayers where copyBytes > 0 {
@@ -349,7 +358,8 @@ extension QWDFlashDrafter {
                     dstLayers: dstLayers,
                     config: config,
                     expectedMarker: marker,
-                    expectedTokens: expectedTokens
+                    expectedTokens: expectedTokens,
+                    slot: slot
                 ), offset == raw.count else {
                     return nil
                 }

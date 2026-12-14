@@ -16,6 +16,7 @@ extension QWHyperStreamRuntime {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         guard !sequences.isEmpty else { return }
@@ -32,6 +33,7 @@ extension QWHyperStreamRuntime {
             }
         }
 
+        let hcMode = QWDFlashConfig.HCTapReduction(rawValue: hcTapReduction) ?? .streamMean
         try batchScheduler.runExclusive {
             wipeSessionState()
             defer {
@@ -46,7 +48,8 @@ extension QWHyperStreamRuntime {
                 geometry: geometry,
                 targetLayerIds: targetLayerIds,
                 virtualLayerCapture: virtualLayerCapture,
-                maxRows: desiredMaxRows
+                maxRows: desiredMaxRows,
+                hcTapReduction: hcMode
             )
             let kTaps = targetLayerIds.count
             var tapsBF16 = [UInt16](repeating: 0, count: effectiveCap * kTaps * hidden)

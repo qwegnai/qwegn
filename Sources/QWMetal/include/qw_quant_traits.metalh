@@ -75,7 +75,7 @@ struct QWQuantHQ4 {
     METAL_FUNC static constexpr bool has_streamed_rows4() { return false; }
     METAL_FUNC static constexpr bool has_streamed_down() { return true; }
     METAL_FUNC static constexpr bool prefer_streamed_srow() { return false; }
-    METAL_FUNC static constexpr bool has_row1_m8() { return true; }
+    METAL_FUNC static constexpr bool prefer_m2_low_gpr() { return false; }
 
     METAL_FUNC static size_t row_stride(uint K) {
         return size_t(K >> 5u);
@@ -183,7 +183,7 @@ struct QWQuantHQ4 {
         return qwg_gemv_hq4_rows4_f32<LS>(w, x, row0, N, K, lane);
     }
 
-    template <uint LS = 32u>
+    template <uint LS = 32u, bool UNROLL2 = false, bool COMPACT = false>
     METAL_FUNC static void rows4_m2_f32(WeightPtr w, device const float* x0, device const float* x1,
                                         uint row0, uint N, uint K, uint lane,
                                         thread float4& acc0, thread float4& acc1,
@@ -196,13 +196,6 @@ struct QWQuantHQ4 {
                                         uint row0, uint N, uint K, uint lane,
                                         thread float4 (&acc)[4], threadgroup const TgLut&) {
         qwg_gemv_hq4_rows4_m4_f32<LS>(w, x, M, row0, N, K, lane, acc);
-    }
-
-    METAL_FUNC static void row1_m8_f32(WeightPtr w, device const float* x, uint M,
-                                       uint row, uint K, uint lane,
-                                       thread float4& accLo, thread float4& accHi,
-                                       threadgroup const TgLut&) {
-        qwg_gemv_hq4_row1_m8_f32(w, x, row, K, M, lane, accLo, accHi);
     }
 
     METAL_FUNC static float row_f32(WeightPtr w, device const float* x, size_t row, uint K,
@@ -230,7 +223,7 @@ struct QWQuantAQ {
     METAL_FUNC static constexpr bool has_streamed_rows4() { return true; }
     METAL_FUNC static constexpr bool has_streamed_down() { return true; }
     METAL_FUNC static constexpr bool prefer_streamed_srow() { return false; }
-    METAL_FUNC static constexpr bool has_row1_m8() { return true; }
+    METAL_FUNC static constexpr bool prefer_m2_low_gpr() { return true; }
     METAL_FUNC static constexpr uint group_bytes() { return 4u + ((uint(GROUP) * uint(BITS)) >> 3u); }
     METAL_FUNC static constexpr uint slices_per_group() { return uint(GROUP) >> 5u; }
     METAL_FUNC static constexpr uint slice_payload_bytes() { return 4u * uint(BITS); }
@@ -289,12 +282,12 @@ struct QWQuantAQ {
         return qwg_gemv_aq_rows4_f32<BITS, GROUP, LS>(w, x, row0, N, K, lane);
     }
 
-    template <uint LS = 32u>
+    template <uint LS = 32u, bool UNROLL2 = false, bool COMPACT = false>
     METAL_FUNC static void rows4_m2_f32(WeightPtr w, device const float* x0, device const float* x1,
                                         uint row0, uint N, uint K, uint lane,
                                         thread float4& acc0, thread float4& acc1,
                                         threadgroup const TgLut&) {
-        qwg_gemv_aq_rows4_m2_f32<BITS, GROUP, LS>(w, x0, x1, row0, N, K, lane, acc0, acc1);
+        qwg_gemv_aq_rows4_m2_f32<BITS, GROUP, LS, UNROLL2, COMPACT>(w, x0, x1, row0, N, K, lane, acc0, acc1);
     }
 
     template <uint LS = 32u>
@@ -302,13 +295,6 @@ struct QWQuantAQ {
                                         uint row0, uint N, uint K, uint lane,
                                         thread float4 (&acc)[4], threadgroup const TgLut&) {
         qwg_gemv_aq_rows4_m4_f32<BITS, GROUP, LS>(w, x, M, row0, N, K, lane, acc);
-    }
-
-    METAL_FUNC static void row1_m8_f32(WeightPtr w, device const float* x, uint M,
-                                       uint row, uint K, uint lane,
-                                       thread float4& accLo, thread float4& accHi,
-                                       threadgroup const TgLut&) {
-        qwg_gemv_aq_row1_m8_f32<BITS, GROUP>(w, x, row, K, M, lane, accLo, accHi);
     }
 
     METAL_FUNC static void slice_dot_rows4_m1_acc(

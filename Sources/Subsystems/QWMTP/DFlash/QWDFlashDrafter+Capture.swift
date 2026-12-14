@@ -17,6 +17,7 @@ public struct QWTapCaptureSink: @unchecked Sendable {
     public let maxRows: Int
     public let buffer: QWTensorValue
     public let requiresUseResource: Bool
+    public let hcTapReduction: QWDFlashConfig.HCTapReduction
     let psoCaptureTarget: any MTLComputePipelineState
     let psoCaptureHC: any MTLComputePipelineState
 
@@ -28,6 +29,7 @@ public struct QWTapCaptureSink: @unchecked Sendable {
         maxRows: Int,
         buffer: QWTensorValue,
         requiresUseResource: Bool,
+        hcTapReduction: QWDFlashConfig.HCTapReduction = .streamMean,
         psoCaptureTarget: any MTLComputePipelineState,
         psoCaptureHC: any MTLComputePipelineState
     ) {
@@ -38,6 +40,7 @@ public struct QWTapCaptureSink: @unchecked Sendable {
         self.maxRows = maxRows
         self.buffer = buffer
         self.requiresUseResource = requiresUseResource
+        self.hcTapReduction = hcTapReduction
         self.psoCaptureTarget = psoCaptureTarget
         self.psoCaptureHC = psoCaptureHC
     }
@@ -48,6 +51,7 @@ public struct QWTapCaptureSink: @unchecked Sendable {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         maxRows: Int,
+        hcTapReduction: QWDFlashConfig.HCTapReduction = .streamMean,
         maxBufferBytes: Int = 256 << 20
     ) throws -> (sink: QWTapCaptureSink, effectiveMaxRows: Int) {
         guard geometry.hidden > 0, geometry.hidden % 8 == 0 else {
@@ -94,6 +98,7 @@ public struct QWTapCaptureSink: @unchecked Sendable {
             maxRows: effectiveRows,
             buffer: tv,
             requiresUseResource: true,
+            hcTapReduction: hcTapReduction,
             psoCaptureTarget: psoTarget,
             psoCaptureHC: psoHC
         )
@@ -192,6 +197,7 @@ extension QWDFlashDrafter {
             maxRows: config.maxCacheSize,
             buffer: targetHidden,
             requiresUseResource: false,
+            hcTapReduction: config.hcTapReduction,
             psoCaptureTarget: psoCaptureTarget,
             psoCaptureHC: psoCaptureHC
         )

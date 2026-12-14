@@ -455,9 +455,12 @@ extension QWMLAAttnOperator {
         let hasMRoPE = stageMRoPEPositions(mropePositions, rows: rows)
         let ropeFlags: UInt32 = (ropeInterleave ? 1 : 0) | (hasMRoPE ? 2 : 0)
         let effDense = isLayerDenseOnly(mlaW, state: ls)
+        let inheritedMTPRow: Int? = (effDense && rows == 1 && pos0 + 1 > topKPools + windowTokens)
+            ? inheritedMTPBlockListRow(forPos: pos0, fullAttnLayer: fullAttnLayer)
+            : nil
         let effIdxHeads = effDense ? 0 : idxHeads
         let effIdxDim = effDense ? 0 : idxDim
-        let effTopK = effDense ? 0 : topKPools
+        let effTopK = (effDense && inheritedMTPRow == nil) ? 0 : topKPools
         let callQChannels = qChannels(for: mlaW)
         let callQFullStride = qFullStride(for: mlaW, state: ls)
         let effOGateInQKV = oGateInQKV || mlaW.oGateInQKV
@@ -570,6 +573,13 @@ extension QWMLAAttnOperator {
                                        activeIdxHeads: effIdxHeads,
                                        activeQChannels: callQChannels)
             }
+            lastIndexedSelectionPos0 = pos0
+            lastIndexedSelectionRows = rows
+            lastIndexedSelectionMinPos = topKPools + windowTokens
+        } else if !effDense {
+            lastIndexedSelectionPos0 = 0
+            lastIndexedSelectionRows = 0
+            lastIndexedSelectionMinPos = 0
         }
 
         // 2. Absorb W_{UK, h} into q_nope -> qAbs [rows, qHeads, kvLoraRank]
@@ -631,12 +641,17 @@ extension QWMLAAttnOperator {
         let dsaFallbackPSO = useMMA ? (naxAvail ? dsaNaxPSO : psoDSASparseAttnMMA) : psoDSASparseAttn
         guard let activeAttnPSO = split?.attend ?? dsaFallbackPSO else { return }
         enc.setComputePipelineState(activeAttnPSO)
+        let activeBlockList: QWTensorValue = if let inheritedMTPRow {
+            blockListScratch.slice(byteOffset: inheritedMTPRow * listStride * 4, count: listStride, dtype: .i32)
+        } else {
+            blockListScratch
+        }
         qAbsScratch.bind(enc, index: 0)
         kv.k.pool.bindTo(enc, index: 1)
         kv.v.pool.bindTo(enc, index: 2)
         kv.k.table.bind(enc, index: 3)
         kv.v.table.bind(enc, index: 4)
-        blockListScratch.bind(enc, index: 5)
+        activeBlockList.bind(enc, index: 5)
         (split != nil ? partOScratch : uLatScratch).bind(enc, index: 6)
         enc.setBytes(&attnP, length: MemoryLayout<DSASparseAttnParams>.stride, index: 7)
         if let split {

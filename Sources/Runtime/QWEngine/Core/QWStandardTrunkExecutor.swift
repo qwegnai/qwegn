@@ -78,6 +78,7 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         targetLayerIds: [Int],
         virtualLayerCapture: Bool,
         topK: Int,
+        hcTapReduction _: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         do {

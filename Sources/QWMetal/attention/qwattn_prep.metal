@@ -148,9 +148,9 @@ inline void qwg_attn_prep_impl(device const float* src,
             kOut[seg * (D / 2u) + (d >> 1u)] = (uchar)(q | (qOdd << 4u));
         }
         if ((d & 127u) == 0u) {
-            const uint mIdx = (seg * 2u + (d >> 7u)) * 2u;
+            const size_t mIdx = (seg * 2ul + size_t(d >> 7u)) * 2ul;
             kMeta[mIdx] = sc16;
-            kMeta[mIdx + 1u] = mn16;
+            kMeta[mIdx + 1ul] = mn16;
         }
     }
 }

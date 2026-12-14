@@ -101,16 +101,16 @@ extension QWInkling2Runtime {
         let sconvSlots = max(1, ink2.sconvKernelSize - 1)
         let slidingCap = ink2.slidingWindowSize + maxChunkPlan
         let convBytes = numVisits * sconvSlots * (2 * desc.hidden + 2 * elemsPerRow) * 4
-        let targetCtxForFixed = min(desc.maxPositionEmbeddings, max(1, requestedTokens ?? desc.maxPositionEmbeddings))
+        let hardCap = QWKVCache.hardMaxTokensPerSeq
+        let targetCtxForFixed = min(hardCap, max(1, requestedTokens ?? desc.maxPositionEmbeddings))
         let dsparkFixedEst: Int = (activeMtpDrafts > 0 && dsparkCfg != nil)
             ? (QWInkling2DSpark.estimateKVBytes(
                 config: dsparkCfg!, capacity: targetCtxForFixed, maxPrefillChunk: maxChunkPlan) + (32 << 20))
             : 0
         let globalVisitIndices = desc.executionPlan.indices.filter { !ink2.isSlidingLayer(desc.executionPlan[$0]) }
-        let effectiveLSA = lsaConfig.resolvingAdaptiveBudget(forMaxContext: targetCtxForFixed)
         let lsaBytes = QWLSAOperator.estimateRegionBytes(
             geometry: QWModelGeometry(descriptor: desc),
-            lsaConfig: effectiveLSA,
+            lsaConfig: lsaConfig,
             attnLayers: globalVisitIndices,
             maxContext: targetCtxForFixed,
             maxPrefillChunk: QWInkling2Session.resolveMaxChunk(prefillChunkSize: maxChunkPlan, capacity: targetCtxForFixed),
@@ -126,7 +126,7 @@ extension QWInkling2Runtime {
             perTokenBytes: perTokBytes,
             fixedBytes: weightsEst + fixedScratchEst,
             availableBytes: availableBytes,
-            yarnAllowed: false
+            yarnAllowed: true
         )
         let alignedCap = QWCapacityPlan.steppedCapacity(capPlan.context)
         let resolvedCap = QWCapacityBudget.resolveKVCapacity(
@@ -135,7 +135,8 @@ extension QWInkling2Runtime {
             perTokenBytes: perTokBytes,
             availableBytes: availableBytes
         )
-        let finalCap = min(desc.maxPositionEmbeddings, max(capPlan.context, resolvedCap))
+        let capCeiling = capPlan.context <= desc.maxPositionEmbeddings ? desc.maxPositionEmbeddings : hardCap
+        let finalCap = min(capCeiling, max(capPlan.context, resolvedCap))
         let totalPlanned = weightsEst + fixedScratchEst + finalCap * perTokBytes
         return AdmissionSizing(
             payRowBytes: payRowBytes,
@@ -168,7 +169,7 @@ extension QWInkling2Runtime {
         tuning: QWEngineTuning = .default,
         physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
     ) -> QWContextMemoryEstimate {
-        let clampedCtx = max(1, min(contextTokens, descriptor.maxPositionEmbeddings))
+        let clampedCtx = max(1, min(contextTokens, QWKVCache.hardMaxTokensPerSeq))
         let reserve = tuning.osReserveGiB.map { max(0, Int(($0 * Double(1 << 30)).rounded())) }
             ?? QWCapacityBudget.defaultOSReserveBytes(physicalBytes: physicalMemoryBytes)
         let availBytes = max(0, (physicalMemoryBytes ?? 0) - reserve)
@@ -200,7 +201,8 @@ extension QWInkling2Runtime {
             ? QWInkling2DSpark.estimateWeightBytes(
                 mtpURL: dsparkURL!, config: dsparkCfg!, unpaddedVocab: ink2.unpaddedVocabSize)
             : 0
-        let lsaHint = resolveLSAAdmissionHint(packPath: packPath, descriptor: descriptor, lsaConfig: lsaConfig)
+        let lsaHint = resolveLSAAdmissionHint(
+            packPath: packPath, descriptor: descriptor, lsaConfig: lsaConfig, requestedTokens: clampedCtx)
         guard let sizing = try? computeAdmissionSizing(
             descriptor: descriptor,
             ink2: ink2,
@@ -238,14 +240,24 @@ extension QWInkling2Runtime {
     static func resolveLSAAdmissionHint(
         packPath: String?,
         descriptor: QWModelDescriptor,
-        lsaConfig: QWLSAConfig
+        lsaConfig: QWLSAConfig,
+        requestedTokens: Int? = nil
     ) -> (indexDim: Int, isMultiHeadDirect: Bool) {
-        let emeans = (lsaConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-        let supportsFullMH = !emeans && descriptor.kvHeads * descriptor.lsaHeadSliceDim > 0
-            && QWLSAConfig.supportsFullSliceQ4Direct(
-                qHeads: descriptor.qHeads, kvHeads: descriptor.kvHeads, sliceDim: descriptor.lsaHeadSliceDim)
-        guard lsaConfig.isEnabled, lsaConfig.mode != .svd, let packPath, !packPath.isEmpty,
-              let url = QWLSAConfig.resolveSidecarURL(packPath: packPath, explicitSidecarPath: lsaConfig.sidecarPath),
+        let contextHint = requestedTokens ?? descriptor.maxPositionEmbeddings
+        let strategy = lsaConfig.resolvingRuntimeStrategy(
+            qHeads: descriptor.qHeads,
+            kvHeads: descriptor.kvHeads,
+            sliceDim: descriptor.lsaHeadSliceDim,
+            hasSinkRel: descriptor.attentionSinkRelConfig != nil,
+            maxContext: contextHint
+        )
+        let effectiveCfg = strategy.config
+        guard effectiveCfg.isEnabled, effectiveCfg.mode != .svd else {
+            return (QWLSAConfig.defaultIndexDim, false)
+        }
+        let supportsFullMH = strategy.prefersMultiHeadDirect
+        guard let packPath, !packPath.isEmpty,
+              let url = QWLSAConfig.resolveSidecarURL(packPath: packPath, explicitSidecarPath: effectiveCfg.sidecarPath),
               let info = try? QWLSASidecar.peekInfo(url: url, descriptor: descriptor),
               info.geometryMatches, info.indexDim > 0 else {
             return (QWLSAConfig.defaultIndexDim, supportsFullMH)

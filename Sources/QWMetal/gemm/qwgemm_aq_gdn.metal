@@ -121,91 +121,20 @@ static inline void qwg_gemv_aq_gdn_inproj_rows4_m_body(device const char* blocks
     const uint row0 = (tgEff * simd_per_tg + simd_id) * 4u;
     if (row0 >= realN) return;
     const uint ctrlStride = 2u * QW_GDN_V_HEADS;
-    if (QW_LOW_GPR) {
-        for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
-            const bool hasSecond = (mBase + 1u) < mRows;
-            float4 acc0, acc1;
-            qwg_gemv_aq_rows4_m2_lowgpr_f16<BITS, GROUP>(blocks, x, row0, realN, realK, mBase, hasSecond, lane, acc0, acc1);
-            if (lane == 0u) {
-                const uint mCount = hasSecond ? 2u : 1u;
-                #pragma clang loop unroll(disable)
-                for (uint m = 0u; m < mCount; ++m) {
-                    const float4 am = (m == 0u) ? acc0 : acc1;
-                    device half* ym = y16 + (size_t)(mBase + m) * realN;
-                    device float* bm = controls + (size_t)(mBase + m) * ctrlStride;
-                    device float* gm = bm + QW_GDN_V_HEADS;
-                    qwg_aq_gdn_inproj_store_row(row0, am.x, ym, nullptr, aLog, dtBias, bm, gm);
-                    if (row0 + 1u < realN) qwg_aq_gdn_inproj_store_row(row0 + 1u, am.y, ym, nullptr, aLog, dtBias, bm, gm);
-                    if (row0 + 2u < realN) qwg_aq_gdn_inproj_store_row(row0 + 2u, am.z, ym, nullptr, aLog, dtBias, bm, gm);
-                    if (row0 + 3u < realN) qwg_aq_gdn_inproj_store_row(row0 + 3u, am.w, ym, nullptr, aLog, dtBias, bm, gm);
-                }
-            }
-        }
-        return;
-    }
-    const uint nBlocks = realK >> 5u;
-    const uint groupBytes = GROUP * BITS / 8 + 4u;
-    const uint rowBytes = (realK / GROUP) * groupBytes;
-    device const char* r0 = blocks + (size_t)row0 * rowBytes;
-    const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
-    const uint st2 = (row0 + 2u < realN) ? 2u * rowBytes : 0u;
-    const uint st3 = (row0 + 3u < realN) ? 3u * rowBytes : 0u;
-    for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
-        const uint mLim = min(4u, mRows - mBase);
-        float4 acc[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
-        for (uint g = lane; g < nBlocks; g += 32u) {
-            const uint col = g << 5u;
-            const size_t groupOff = size_t(col / GROUP) * groupBytes;
-            const uint byteInGroup = (col % GROUP) * BITS / 8u;
-            device const char* gp0 = r0 + groupOff;
-            if (QW_LOW_GPR) {
-                #pragma unroll
-                for (uint p = 0u; p < 4u; ++p) {
-                    if (p < mLim) {
-                        half4 xlo0[4], xhi0[4];
-                        const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * realK + col, xlo0, xhi0);
-                        acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (uint p = 0u; p < 4u; p += 2u) {
-                    if (p + 1u < mLim) {
-                        half4 xlo0[4], xhi0[4], xlo1[4], xhi1[4];
-                        const float2 sumX = float2(
-                            qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * realK + col, xlo0, xhi0),
-                            qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p + 1u) * realK + col, xlo1, xhi1));
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].x += d.x; acc[p + 1u].x += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].y += d.x; acc[p + 1u].y += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].z += d.x; acc[p + 1u].z += d.y; }
-                        { const float2 d = qwg_aq_slice_dot2<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, xlo1, xhi1, sumX); acc[p].w += d.x; acc[p + 1u].w += d.y; }
-                    } else if (p < mLim) {
-                        half4 xlo0[4], xhi0[4];
-                        const float sumX = qwg_aq_load_prescaled32<BITS>(x + (size_t)(mBase + p) * realK + col, xlo0, xhi0);
-                        acc[p].x += qwg_aq_slice_dot<BITS>(gp0, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].y += qwg_aq_slice_dot<BITS>(gp0 + st1, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].z += qwg_aq_slice_dot<BITS>(gp0 + st2, byteInGroup, xlo0, xhi0, sumX);
-                        acc[p].w += qwg_aq_slice_dot<BITS>(gp0 + st3, byteInGroup, xlo0, xhi0, sumX);
-                    }
-                }
-            }
-        }
-        #pragma unroll
-        for (uint m = 0u; m < 4u; ++m) if (m < mLim) {
-            acc[m] += simd_shuffle_down(acc[m], 16);
-            acc[m] += simd_shuffle_down(acc[m], 8);
-            acc[m] += simd_shuffle_down(acc[m], 4);
-            acc[m] += simd_shuffle_down(acc[m], 2);
-            acc[m] += simd_shuffle_down(acc[m], 1);
+    for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
+        const bool hasSecond = (mBase + 1u) < mRows;
+        float4 acc0, acc1;
+        if (hasSecond) {
+            qwg_gemv_aq_rows4_m2_acc<BITS, GROUP>(blocks, x + (size_t)mBase * realK, row0, realN, realK, lane, acc0, acc1);
+        } else {
+            acc0 = qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(blocks, x + (size_t)mBase * realK, row0, realN, realK, lane);
+            acc1 = float4(0.0f);
         }
         if (lane == 0u) {
-            const float4 a0 = acc[0], a1 = acc[1], a2 = acc[2], a3 = acc[3];
+            const uint mCount = hasSecond ? 2u : 1u;
             #pragma clang loop unroll(disable)
-            for (uint m = 0u; m < mLim; ++m) {
-                const float4 am = (m == 0u) ? a0 : ((m == 1u) ? a1 : ((m == 2u) ? a2 : a3));
+            for (uint m = 0u; m < mCount; ++m) {
+                const float4 am = (m == 0u) ? acc0 : acc1;
                 device half* ym = y16 + (size_t)(mBase + m) * realN;
                 device float* bm = controls + (size_t)(mBase + m) * ctrlStride;
                 device float* gm = bm + QW_GDN_V_HEADS;

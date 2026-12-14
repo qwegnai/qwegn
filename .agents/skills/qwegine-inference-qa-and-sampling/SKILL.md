@@ -41,9 +41,9 @@ Follow these five steps whenever modifying runtime inference, sampling, prefix c
      9. **`S9` Concurrent `B=4` streaming:** 4 parallel `cache_prompt: false` requests with distinct answers (`0` bleed).
 4. **Run Two-Phase `llmprobe` & External Harness Qualification (`qwg serve`):**
    - Separate fast 6-pack `Code-10` regression sweeps from full new-model/milestone qualification (`Code-100` + `llmprobe --full` + `EvalPlus` / `Inspect AI` / `lm-eval` / `Promptfoo` with `--no-thinking` and `15s` cooldowns between packs).
-   - On an idle GPU, bind `qwg serve` to an ephemeral/isolated port (never `:8080` or `:18080` targeted by background agent daemons) with `--context-tokens >= 73728` (so `llmprobe`'s `~32.9k` and `~65.5k` scaling rungs both succeed; run via `node ../llmprobe/bin/dist/llmprobe.mjs` if `llmprobe` is not on `PATH`) and preserve outputs in `out/llmprobe/`:
+   - On an idle GPU, bind `qwg serve` to an ephemeral/isolated port (never `:8080` or `:18080` targeted by background agent daemons) with `--context-tokens >= 73728` (so `llmprobe`'s `~32.9k` and `~65.5k` scaling rungs both succeed; run via `node ../llmprobe/bin/dist/llmprobe.mjs` if `llmprobe` is not on `PATH`), always pass `-m <model_id>`, assert `report["target"]["model"] == expected_model`, and preserve outputs in `out/llmprobe/`:
      ```bash
-     llmprobe http://127.0.0.1:18299 --full --eval --eval-suite code --reasoning off
+     llmprobe http://127.0.0.1:18299 -m <model_id> --full --eval --eval-suite code --reasoning off
      ```
    - Verify `0` HTTP/transport errors across `conformance`, `capability`, `agentic`, `fidelity`, and `bench`, steady `20m+` `loadDrift` (`0` UMA paging dips), deduplicated `"special": false` tool IDs, and clean parallel `<tool_call>` splitting.
 5. **Run `1M`-Context & Long-NIAH Budget Qualification:**
@@ -67,3 +67,4 @@ Follow these five steps whenever modifying runtime inference, sampling, prefix c
 | SSE stream returns `HTTP 200` and `[DONE]` despite GPU command-buffer error | Route headers through `QWSSESession.armDeferredBegin` / `cancelPreStartIfUnstarted` and preserve Metal error domains across fallback guards. |
 | Mid-context (`4K–16K`) decode drops ~2× on low-KV-byte dense/looped models (`q4` KV, `<= 8` KV heads) | Profile `QW_DECODE_PROFILE=1` across `4K/8K/16K/32K` with `--lsa-mode off` vs `--lsa-mode auto` (`denseBypassThreshold`) and document the crossover point in the model card `README.md`. |
 | `q4` KV greedy `d=0` vs `d=5` (`--mtp-relaxed-margin 0`) differs on open-ended phrasing while `f16`/`q8` match | Verify `d=5` vs `d=5` determinism and diff the first diverging token to separate FP16 GEMV-vs-GEMM near-tie flips from correctness bugs. |
+| Multi-pack `llmprobe` sweep silently tests the same default model across runs | Always pass `-m <model_id>` to `llmprobe` (otherwise it picks `/v1/models[0]`, e.g., `Nanbeige4.3-3B-QAT-QWP_4`) and assert `report["target"]["model"] == expected_model` on every saved JSON. |

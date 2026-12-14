@@ -1,5 +1,6 @@
 // QWCacheDiskManager+IO.swift — Standalone DispatchIO file serialization for QWCacheDiskManager.
 
+import Darwin
 import Foundation
 import QWCore
 import QWHAL
@@ -21,6 +22,7 @@ extension QWCacheDiskManager {
         let dflashK = dflashActive ? state.dflashKData : nil
         let dflashV = dflashActive ? state.dflashVData : nil
         let dflashOffset = dflashActive ? state.dflashCacheOffset : nil
+        let dflashValidStart = (dflashActive && state.dflashValidStart > 0) ? state.dflashValidStart : nil
         let dsparkActive = state.dsparkCacheOffset > 0 && state.dsparkRingData != nil
         let dsparkRing = dsparkActive ? state.dsparkRingData : nil
         let dsparkOffset = dsparkActive ? state.dsparkCacheOffset : nil
@@ -48,6 +50,7 @@ extension QWCacheDiskManager {
             dflashKBytes: dflashK?.count,
             dflashVBytes: dflashV?.count,
             dflashCacheOffset: dflashOffset,
+            dflashValidStart: dflashValidStart,
             dsparkRingBytes: dsparkRing?.count,
             dsparkCacheOffset: dsparkOffset
         )
@@ -136,6 +139,7 @@ extension QWCacheDiskManager {
             dflashKData: restoredDFlashValid ? dflashKData : nil,
             dflashVData: restoredDFlashValid ? dflashVData : nil,
             dflashCacheOffset: restoredDFlashValid ? (meta.dflashCacheOffset ?? 0) : 0,
+            dflashValidStart: restoredDFlashValid ? (meta.dflashValidStart ?? 0) : 0,
             dsparkRingData: restoredDSparkValid ? dsparkRingData : nil,
             dsparkCacheOffset: restoredDSparkValid ? (meta.dsparkCacheOffset ?? 0) : 0,
             mlaIndexerData: mlaIndexerData
@@ -221,7 +225,7 @@ extension QWCacheDiskManager {
         let filename = "entry_\(key).qwcache"
         let fileURL = config.cacheDirectory.appendingPathComponent(filename)
         let tempURL = config.cacheDirectory.appendingPathComponent("\(filename).tmp.\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
+        defer { _ = Darwin.unlink(tempURL.path) }
 
         guard let written = try Self.writeStandaloneFile(
             to: tempURL,

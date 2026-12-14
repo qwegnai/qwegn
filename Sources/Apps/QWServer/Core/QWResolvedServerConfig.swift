@@ -125,9 +125,12 @@ public struct QWResolvedServerConfig: Sendable, Equatable {
         let explicitBudget = sourceSummary["lsaBudget"] == "cli"
             || sourceSummary["lsaBudget"] == "env"
             || lsaBudget != QWLSAConfig.defaultBudget
+        let explicitClusterBlock = sourceSummary["lsaClusterBlock"] == "cli"
+            || sourceSummary["lsaClusterBlock"] == "env"
+            || lsaClusterBlock != QWLSAConfig.defaultClusterBlock
         return QWLSAConfig(mode: QWLSAMode.resolve(lsaMode) ?? .off, budget: lsaBudget,
                            clusterBlock: lsaClusterBlock, sidecarPath: lsaSidecarPath,
                            crossLoopReuse: lsaCrossLoopReuse, loopShareStride: lsaLoopShareStride,
-                           explicitBudget: explicitBudget)
+                           explicitBudget: explicitBudget, explicitClusterBlock: explicitClusterBlock)
     }
 }

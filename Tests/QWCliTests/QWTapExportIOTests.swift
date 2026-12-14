@@ -246,10 +246,45 @@ func tapExportStreamWriterRoundTrip() throws {
     #expect(meta["vocab_size"] == "16")
     #expect(meta["num_rows"] == "2")
     #expect(meta["topk"] == "2")
+    #expect(meta["hc_tap_reduction"] == "stream_mean")
 
     var readTaps = [UInt16]()
     try st.withBytes(of: "taps_bf16_u16") { raw in
         readTaps = Array(raw.bindMemory(to: UInt16.self))
     }
     #expect(readTaps == tapsChunk1 + tapsChunk2)
+
+    let outNextURL = dir.appendingPathComponent("taps_next.safetensors")
+    let nextWriter = try QWTapExportStreamWriter(
+        outputURL: outNextURL,
+        dataset: ds,
+        targetLayerIds: [1, 3],
+        virtualLayerCapture: false,
+        numVirtualLayers: 4,
+        hiddenSize: 2,
+        vocabSize: 16,
+        topK: 0,
+        tokenizerSHA256: "toksha_v1",
+        hcTapReduction: "next_attn_hc"
+    )
+    try tapsChunk1.withUnsafeBufferPointer { t1 in
+        try nextWriter.appendChunk(
+            tokenCount: 3, tapsBF16U16: t1,
+            topKIndices: UnsafeBufferPointer(start: nil, count: 0),
+            topKLogprobsF16Bits: UnsafeBufferPointer(start: nil, count: 0))
+    }
+    try tapsChunk2.withUnsafeBufferPointer { t2 in
+        try nextWriter.appendChunk(
+            tokenCount: 2, tapsBF16U16: t2,
+            topKIndices: UnsafeBufferPointer(start: nil, count: 0),
+            topKLogprobsF16Bits: UnsafeBufferPointer(start: nil, count: 0))
+    }
+    try nextWriter.finish()
+    let nextRaw = try Data(contentsOf: outNextURL)
+    let nextLen = nextRaw.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
+    let nextHdr = try #require(
+        try JSONSerialization.jsonObject(with: nextRaw.subdata(in: 8..<(8 + Int(nextLen)))) as? [String: Any]
+    )
+    let nextMeta = try #require(nextHdr["__metadata__"] as? [String: String])
+    #expect(nextMeta["hc_tap_reduction"] == "next_attn_hc")
 }

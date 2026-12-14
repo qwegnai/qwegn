@@ -13,6 +13,7 @@ extension QWInkling2Runtime {
         targetLayerIds: [Int],
         virtualLayerCapture _: Bool,
         topK: Int,
+        hcTapReduction _: String = "stream_mean",
         onChunk: (_ rowIndex: Int, _ chunk: QWTapExportChunk) throws -> Void
     ) throws {
         guard !sequences.isEmpty else { return }

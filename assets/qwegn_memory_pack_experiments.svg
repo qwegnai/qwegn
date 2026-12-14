@@ -1,10 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1504" width="960" height="1504">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1368" width="960" height="1368">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#070a12"/><stop offset="0.5" stop-color="#0d1323"/><stop offset="1" stop-color="#090d18"/>
     </linearGradient>
     <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#131c31" stop-opacity="0.96"/><stop offset="1" stop-color="#0b101d" stop-opacity="0.98"/>
+      <stop offset="0" stop-color="#131c31" stop-opacity="0.96"/><stop offset="1" stop-color="#0b1120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="aEm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#10b981" stop-opacity="0.24"/><stop offset="1" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aCy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.24"/><stop offset="1" stop-color="#38bdf8" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aPu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a855f7" stop-opacity="0.24"/><stop offset="1" stop-color="#a855f7" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aAmb" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f59e0b" stop-opacity="0.22"/><stop offset="1" stop-color="#f59e0b" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="aRo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f43f5e" stop-opacity="0.22"/><stop offset="1" stop-color="#f43f5e" stop-opacity="0.02"/>
     </linearGradient>
     <linearGradient id="emGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#34d399"/>
@@ -15,227 +30,206 @@
     <linearGradient id="coGrad" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#e11d48"/><stop offset="1" stop-color="#f87171"/>
     </linearGradient>
+    <linearGradient id="ambGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d97706"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="puGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="coV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f87171"/><stop offset="1" stop-color="#be123c"/>
+    </linearGradient>
+    <linearGradient id="emV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="cyV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="ambV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#d97706"/>
+    </linearGradient>
     <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#38bdf8"/>
     </linearGradient>
   </defs>
   <style>
     svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
-    .title { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; font-weight: 800; }
-    .subtitle { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; font-weight: 500; }
     .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
     .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
   </style>
 
-  <rect width="960" height="1504" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
-  <rect x="0" y="0" width="960" height="5" fill="url(#emGrad)" opacity="0.9"/>
-
-  <g transform="translate(28, 24)">
-    <rect x="0.0" y="0.0" width="525" height="28" rx="14.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="262.5" y="18.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.3">TWO-TIER LSA MEMORY PACK · LIVE EXPERIMENTAL VERIFICATION</text>
-    <text x="0" y="64" class="sans" font-size="24.5" font-weight="800" fill="#f8fafc">Two-Tier Repository Memory (.qwcache) — Live Benchmarks</text>
-    <text x="0" y="90" class="mono" font-size="13.5" fill="#cbd5e1">32.7K Resident Cortex + Off-Context Vault · Paired Interleaved A/B · Multi-Turn &amp; 179.2K Stress</text>
+  <rect width="960" height="1368" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="960" height="5" fill="url(#emGrad)" opacity="0.94"/>
+  <g transform="translate(28, 20)">
+    <rect x="0" y="0" width="530" height="26" rx="13" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <text x="265" y="17.5" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#6ee7b7" letter-spacing="0.25">MATCHED 3-MODEL MEMORY PACK SWEEP · HTTP + CLI + DFLASH-2</text>
+    <text x="0" y="58" class="sans" font-size="24.5" font-weight="800" fill="#f8fafc">LSA Memory Pack (.qwcache) — Live 3-Pack Benchmarks</text>
+    <text x="0" y="84" class="mono" font-size="12" fill="#cbd5e1">1,055-File Repo · Cold vs Warm .qwcache · Vault v1 vs v2 Surgical Spans · Live Delta · DFlash-2 / MTP</text>
   </g>
-  <g transform="translate(748, 20)">
-    <rect width="184" height="54" rx="12" fill="#0b1222" stroke="#334155" stroke-width="1.2"/>
-    <rect x="11" y="10" width="34" height="34" rx="9" fill="url(#mark)"/>
-    <text x="28" y="34" text-anchor="middle" class="sans" font-size="20" font-weight="900" fill="#04110c">Q</text>
-    <text x="55" y="29" class="sans" font-size="21" font-weight="800" fill="#f8fafc">Qwegn</text>
-    <text x="55" y="46" class="mono" font-size="11.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  <g transform="translate(744, 18)">
+    <rect width="188" height="54" rx="12" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="10" y="10" width="34" height="34" rx="8.5" fill="url(#mark)"/>
+    <text x="27" y="34" text-anchor="middle" class="sans" font-size="20" font-weight="900" fill="#04110c">Q</text>
+    <text x="53" y="28" class="sans" font-size="20" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="53" y="45" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
   </g>
-
-  <!-- 2x2 KPI GRID -->
-  <g transform="translate(28, 134)">
-    <rect width="442" height="72" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="20" y="34" class="sans" font-size="26" font-weight="800" fill="#6ee7b7">74.3×</text>
-    <text x="422" y="32" text-anchor="end" class="sans" font-size="15" font-weight="700" fill="#f8fafc">Faster Repo TTFT</text>
-    <text x="20" y="57" class="mono" font-size="13.5" fill="#cbd5e1">0.24 s Warm TTFT (vs 17.84 s cold · FN q4)</text>
+  <g transform="translate(28, 122)">
+    <rect width="444" height="72" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="18" y="34" class="sans" font-size="25" font-weight="800" fill="#6ee7b7">8.3× – 10.0×</text>
+    <text x="426" y="31" text-anchor="end" class="sans" font-size="14.5" font-weight="700" fill="#f8fafc">Faster Warm TTFT</text>
+    <text x="18" y="56" class="mono" font-size="12" fill="#cbd5e1">0.58 s Qwen3.6 · 0.68 s Qwen4 · 1.18 s Inkling-2</text>
   </g>
-  <g transform="translate(490, 134)">
-    <rect width="442" height="72" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="20" y="34" class="sans" font-size="26" font-weight="800" fill="#38bdf8">395.9K</text>
-    <text x="422" y="32" text-anchor="end" class="sans" font-size="15" font-weight="700" fill="#f8fafc">Peak Eff. Prefill (tok/s)</text>
-    <text x="20" y="57" class="mono" font-size="13.5" fill="#cbd5e1">99.96% hit @179.2K tok (0.45 s TTFT)</text>
+  <g transform="translate(488, 122)">
+    <rect width="444" height="72" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="18" y="34" class="sans" font-size="25" font-weight="800" fill="#38bdf8">-68.8% to -70.4%</text>
+    <text x="426" y="31" text-anchor="end" class="sans" font-size="14.5" font-weight="700" fill="#f8fafc">Vault v2 Turn Tokens</text>
+    <text x="18" y="56" class="mono" font-size="12" fill="#cbd5e1">2.79×–2.97× faster recall TTFT · 100% symbol hit</text>
   </g>
-  <g transform="translate(28, 218)">
-    <rect width="442" height="72" rx="12" fill="#0f172a" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="20" y="34" class="sans" font-size="26" font-weight="800" fill="#c084fc">96.9%</text>
-    <text x="422" y="32" text-anchor="end" class="sans" font-size="15" font-weight="700" fill="#f8fafc">Free 1M Context</text>
-    <text x="20" y="57" class="mono" font-size="13.5" fill="#cbd5e1">32.7K Cortex (265–464 MiB · 0 spill)</text>
+  <g transform="translate(28, 206)">
+    <rect width="444" height="72" rx="12" fill="#0f172a" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="18" y="34" class="sans" font-size="25" font-weight="800" fill="#c084fc">172.9 tok/s</text>
+    <text x="426" y="31" text-anchor="end" class="sans" font-size="14.5" font-weight="700" fill="#f8fafc">.qwcache + DFlash-2</text>
+    <text x="18" y="56" class="mono" font-size="12" fill="#cbd5e1">Qwen4 DF2 60.1% acc · Qwen3.6 MTP 172.1 (88%)</text>
   </g>
-  <g transform="translate(490, 218)">
-    <rect width="442" height="72" rx="12" fill="#0f172a" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2"/>
-    <text x="20" y="34" class="sans" font-size="26" font-weight="800" fill="#fbbf24">99.87%</text>
-    <text x="422" y="32" text-anchor="end" class="sans" font-size="15" font-weight="700" fill="#f8fafc">Post-Edit Prefix Hit</text>
-    <text x="20" y="57" class="mono" font-size="13.5" fill="#cbd5e1">0.16 s TTFT · 307.0K tok/s after edit</text>
+  <g transform="translate(488, 206)">
+    <rect width="444" height="72" rx="12" fill="#0f172a" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2"/>
+    <text x="18" y="34" class="sans" font-size="25" font-weight="800" fill="#fbbf24">100% (3/3)</text>
+    <text x="426" y="31" text-anchor="end" class="sans" font-size="14.5" font-weight="700" fill="#f8fafc">Live Disk Delta Recall</text>
+    <text x="18" y="56" class="mono" font-size="12" fill="#cbd5e1">0 s rebuild · 0 HTTP errors · 0 CLI steady allocs</text>
   </g>
-
-  <!-- PANEL A: FULL-WIDTH TTFT HORIZONTAL BAR CHART -->
-  <g transform="translate(28, 308)">
-    <rect width="904" height="316" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="22" y="32" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">PAIRED INTERLEAVED A/B TTFT (32.8K TOKENS)</text>
-    <text x="882" y="32" text-anchor="end" class="mono" font-size="13" fill="#cbd5e1">seconds (lower is better)</text>
-
-    <!-- x=240 (0s) to x=760 (20s) -> 26 px/s -->
-    <line x1="240" y1="54" x2="240" y2="262" stroke="#475569" stroke-width="1.4"/>
-    <line x1="370" y1="54" x2="370" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-    <line x1="500" y1="54" x2="500" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-    <line x1="630" y1="54" x2="630" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-    <line x1="760" y1="54" x2="760" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-
-    <text x="240" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">0 s</text>
-    <text x="370" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">5.0 s</text>
-    <text x="500" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">10.0 s</text>
-    <text x="630" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">15.0 s</text>
-    <text x="760" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">20.0 s</text>
-
-    <!-- Group 1: Qwen3.6-35B-A3B -->
-    <text x="22" y="84" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Qwen3.6-35B-A3B</text>
-    <text x="22" y="106" class="mono" font-size="13" fill="#94a3b8">kv=q4 · 264.6 MiB cache</text>
-    <text x="22" y="126" class="mono" font-size="13" fill="#94a3b8">32.7K Cortex tokens</text>
-
-    <rect x="240" y="66" width="169.8" height="22" rx="4" fill="url(#coGrad)"/>
-    <text x="420" y="82" class="mono" font-size="13.5" font-weight="700" fill="#fca5a5">6.53 s (Cold 32.8K prefill)</text>
-
-    <rect x="240" y="96" width="8" height="22" rx="3" fill="url(#emGrad)"/>
-    <text x="258" y="112" class="mono" font-size="14" font-weight="800" fill="#34d399">0.12 s (Mounted .qwcache)</text>
-    <rect x="560.0" y="96.0" width="128" height="24" rx="12.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="624.0" y="112.5" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">54.4× FASTER</text>
-
-    <rect x="240" y="126" width="12" height="22" rx="3" fill="url(#cyGrad)"/>
-    <text x="262" y="142" class="mono" font-size="13.5" font-weight="700" fill="#38bdf8">0.40 s (+1,464-tok live delta · 16.3×)</text>
-
-    <line x1="22" y1="162" x2="882" y2="162" stroke="#1e293b" stroke-width="1"/>
-
-    <!-- Group 2: Qwen3.8-Flash-Next -->
-    <text x="22" y="194" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Qwen3.8-Flash-Next</text>
-    <text x="22" y="216" class="mono" font-size="13" fill="#94a3b8">kv=q4 · 464.2 MiB cache</text>
-    <text x="22" y="236" class="mono" font-size="13" fill="#94a3b8">32.7K Cortex tokens</text>
-
-    <rect x="240" y="176" width="463.8" height="22" rx="4" fill="url(#coGrad)"/>
-    <text x="714" y="192" class="mono" font-size="13.5" font-weight="700" fill="#fca5a5">17.84 s (Cold)</text>
-
-    <rect x="240" y="206" width="8" height="22" rx="3" fill="url(#emGrad)"/>
-    <text x="258" y="222" class="mono" font-size="14" font-weight="800" fill="#34d399">0.24 s (Mounted .qwcache)</text>
-    <rect x="560.0" y="206.0" width="128" height="24" rx="12.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="624.0" y="222.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">74.3× FASTER</text>
-
-    <rect x="240" y="236" width="12" height="22" rx="3" fill="url(#cyGrad)"/>
-    <text x="262" y="252" class="mono" font-size="13.5" font-weight="700" fill="#38bdf8">0.45 s (@179.2K tok · 99.96% hit)</text>
-
-    <text x="22" y="304" class="mono" font-size="13" fill="#94a3b8">Offline index build once: 8.6 s (Qwen3.6-35B-A3B q4) · 16.6 s (Qwen3.8-Flash-Next q4)</text>
+  <g transform="translate(28, 294)">
+    <rect width="904" height="308" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="31" class="sans" font-size="15" font-weight="800" fill="#f8fafc">VAULT v1 WHOLE-FILE vs VAULT v2 SURGICAL SPAN + 1-HOP AST RECALL</text>
+    <text x="884" y="31" text-anchor="end" class="mono" font-size="11.5" fill="#cbd5e1">delta tokens &amp; TTFT (lower is better)</text>
+    <line x1="240" y1="54" x2="240" y2="254" stroke="#475569" stroke-width="1.4"/>
+    <line x1="360.0" y1="54" x2="360.0" y2="254" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="360.0" y="274" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">2.5K tok</text>
+    <line x1="480.0" y1="54" x2="480.0" y2="254" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="480.0" y="274" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">5K tok</text>
+    <line x1="600.0" y1="54" x2="600.0" y2="254" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="600.0" y="274" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">7.5K tok</text>
+    <line x1="720.0" y1="54" x2="720.0" y2="254" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="720.0" y="274" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">10K tok</text>
+    <text x="240" y="274" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">0</text>
+    <text x="20" y="80" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Qwen3.6-35B-A3B</text>
+    <text x="20" y="99" class="mono" font-size="11.2" fill="#94a3b8">GQA · 266.2 MiB</text>
+    <rect x="240" y="66" width="408.5" height="18" rx="4" fill="url(#coGrad)"/>
+    <text x="656.5" y="79" class="mono" font-size="11.5" font-weight="700" fill="#fca5a5">v1: 8,511 tok · 1.71 s</text>
+    <rect x="240" y="90" width="127.0" height="18" rx="4" fill="url(#cyGrad)"/>
+    <text x="375.0" y="103" class="mono" font-size="12" font-weight="800" fill="#7dd3fc">v2: 2,645 tok (-68.9%) · 0.57 s</text>
+    <rect x="742" y="86" width="136" height="23" rx="11.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+    <text x="810" y="101.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">2.97× TTFT · 100%</text>
+    <line x1="20" y1="120" x2="884" y2="120" stroke="#1e293b" stroke-width="1"/>
+    <text x="20" y="144" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Qwen4-35B-A3B-QAT</text>
+    <text x="20" y="163" class="mono" font-size="11.2" fill="#94a3b8">QSA · 361.7 MiB</text>
+    <rect x="240" y="130" width="409.1" height="18" rx="4" fill="url(#coGrad)"/>
+    <text x="657.1" y="143" class="mono" font-size="11.5" font-weight="700" fill="#fca5a5">v1: 8,522 tok · 2.16 s</text>
+    <rect x="240" y="154" width="127.5" height="18" rx="4" fill="url(#cyGrad)"/>
+    <text x="375.5" y="167" class="mono" font-size="12" font-weight="800" fill="#7dd3fc">v2: 2,656 tok (-68.8%) · 0.77 s</text>
+    <rect x="742" y="150" width="136" height="23" rx="11.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+    <text x="810" y="165.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">2.81× TTFT · 100%</text>
+    <line x1="20" y1="184" x2="884" y2="184" stroke="#1e293b" stroke-width="1"/>
+    <text x="20" y="208" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Inkling-2-Mini</text>
+    <text x="20" y="227" class="mono" font-size="11.2" fill="#94a3b8">Sink-Rel · 432.8 MiB</text>
+    <rect x="240" y="194" width="461.6" height="18" rx="4" fill="url(#coGrad)"/>
+    <text x="709.6" y="207" class="mono" font-size="11.5" font-weight="700" fill="#fca5a5">v1: 9,617 tok · 3.47 s</text>
+    <rect x="240" y="218" width="136.4" height="18" rx="4" fill="url(#cyGrad)"/>
+    <text x="384.4" y="231" class="mono" font-size="12" font-weight="800" fill="#7dd3fc">v2: 2,842 tok (-70.4%) · 1.24 s</text>
+    <rect x="742" y="214" width="136" height="23" rx="11.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+    <text x="810" y="229.5" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">2.79× TTFT · 100%</text>
+    <text x="20" y="295" class="mono" font-size="11.2" fill="#94a3b8">Target query: off-context QWHal.swift / QWRegisterBudgetTier · 100% Cortex prefix hit preserved on all turns.</text>
   </g>
-
-  <!-- PANEL B: FULL-WIDTH LOG10 PREFILL THROUGHPUT -->
-  <g transform="translate(28, 640)">
-    <rect width="904" height="316" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="22" y="32" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">EFFECTIVE PREFILL THROUGHPUT (LOG₁₀) &amp; DECODE</text>
-    <text x="882" y="32" text-anchor="end" class="mono" font-size="13" fill="#cbd5e1">tok/s (higher is better)</text>
-
-    <!-- Log10 scale from 10^3 at x=240 to 10^6 at x=720 -> 160 px/decade -->
-    <line x1="240" y1="54" x2="240" y2="262" stroke="#475569" stroke-width="1.4"/>
-    <line x1="400" y1="54" x2="400" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-    <line x1="560" y1="54" x2="560" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-    <line x1="720" y1="54" x2="720" y2="262" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
-
-    <text x="240" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">1K tok/s</text>
-    <text x="400" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">10K tok/s</text>
-    <text x="560" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">100K tok/s</text>
-    <text x="720" y="282" text-anchor="middle" class="mono" font-size="13" fill="#cbd5e1">1M tok/s</text>
-
-    <!-- Group 1: 35B -->
-    <text x="22" y="84" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Qwen3.6-35B-A3B</text>
-    <text x="22" y="106" class="mono" font-size="13" fill="#34d399">Decode: 148.9–163.9 tok/s</text>
-    <text x="22" y="126" class="mono" font-size="13" fill="#94a3b8">0 heap/GPU allocs</text>
-
-    <rect x="240" y="66" width="112.1" height="22" rx="4" fill="url(#coGrad)"/>
-    <text x="362" y="82" class="mono" font-size="13.5" font-weight="700" fill="#fca5a5">5,020 tok/s (Cold 32.8K)</text>
-
-    <rect x="240" y="96" width="394.1" height="22" rx="4" fill="url(#emGrad)"/>
-    <text x="644" y="112" class="mono" font-size="14" font-weight="800" fill="#6ee7b7">290.6K tok/s (57.9×)</text>
-
-    <rect x="240" y="126" width="398.8" height="22" rx="4" fill="url(#cyGrad)"/>
-    <text x="649" y="142" class="mono" font-size="13.5" font-weight="700" fill="#38bdf8">310.8K tok/s (Turn 2)</text>
-
-    <line x1="22" y1="162" x2="882" y2="162" stroke="#1e293b" stroke-width="1"/>
-
-    <!-- Group 2: Flash-Next -->
-    <text x="22" y="194" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">Qwen3.8-Flash-Next</text>
-    <text x="22" y="216" class="mono" font-size="13" fill="#34d399">Decode: 75.8–149.2 tok/s</text>
-    <text x="22" y="236" class="mono" font-size="13" fill="#94a3b8">0 heap/GPU allocs</text>
-
-    <rect x="240" y="176" width="42.3" height="22" rx="4" fill="url(#coGrad)"/>
-    <text x="292" y="192" class="mono" font-size="13.5" font-weight="700" fill="#fca5a5">1,838 tok/s (Cold 32.8K)</text>
-
-    <rect x="240" y="206" width="342.6" height="22" rx="4" fill="url(#emGrad)"/>
-    <text x="592" y="222" class="mono" font-size="14" font-weight="800" fill="#6ee7b7">138.4K tok/s (75.3×)</text>
-
-    <rect x="240" y="236" width="415.6" height="22" rx="4" fill="url(#cyGrad)"/>
-    <text x="666" y="252" class="mono" font-size="13.5" font-weight="700" fill="#38bdf8">395.9K tok/s (@179K)</text>
-
-    <text x="22" y="304" class="mono" font-size="13" fill="#94a3b8">Sustained raw GPU chunked prefill on +130.2K new tokens: 2,041.0 tok/s (Flash-Next q4)</text>
+  <g transform="translate(28, 618)">
+    <rect width="904" height="300" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="31" class="sans" font-size="15" font-weight="800" fill="#f8fafc">MOUNTED .qwcache + SPECULATIVE DECODE (validStart DECOUPLING &amp; MTP)</text>
+    <text x="884" y="31" text-anchor="end" class="mono" font-size="11.5" fill="#cbd5e1">decode tok/s (higher is better)</text>
+    <line x1="240" y1="54" x2="240" y2="248" stroke="#475569" stroke-width="1.4"/>
+    <line x1="360.0" y1="54" x2="360.0" y2="248" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="360.0" y="268" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">50 tok/s</text>
+    <line x1="480.0" y1="54" x2="480.0" y2="248" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="480.0" y="268" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">100 tok/s</text>
+    <line x1="600.0" y1="54" x2="600.0" y2="248" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="600.0" y="268" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">150 tok/s</text>
+    <line x1="720.0" y1="54" x2="720.0" y2="248" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="720.0" y="268" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">200 tok/s</text>
+    <text x="240" y="268" text-anchor="middle" class="mono" font-size="11.5" fill="#94a3b8">0</text>
+    <text x="20" y="80" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Qwen3.6-35B-A3B</text>
+    <text x="20" y="98" class="mono" font-size="11.2" fill="#94a3b8">Native MTP d=1</text>
+    <rect x="240" y="66" width="298.9" height="17" rx="4" fill="#334155" stroke="#64748b" stroke-width="1"/>
+    <text x="546.9" y="78.5" class="mono" font-size="11.2" fill="#cbd5e1">CLI --repo (d=0): 124.5 tok/s</text>
+    <rect x="240" y="89" width="413.0" height="18" rx="4" fill="url(#emGrad)"/>
+    <text x="661.0" y="102" class="mono" font-size="11.8" font-weight="800" fill="#6ee7b7">172.1 tok/s · 88.0% (1.88/rnd)</text>
+    <line x1="20" y1="119" x2="884" y2="119" stroke="#1e293b" stroke-width="1"/>
+    <text x="20" y="142" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Qwen4-35B-A3B-QAT</text>
+    <text x="20" y="160" class="mono" font-size="11.2" fill="#94a3b8">DFlash-2 d=7 (validStart)</text>
+    <rect x="240" y="128" width="261.8" height="17" rx="4" fill="#334155" stroke="#64748b" stroke-width="1"/>
+    <text x="509.8" y="140.5" class="mono" font-size="11.2" fill="#cbd5e1">CLI --repo (d=0): 109.1 tok/s</text>
+    <rect x="240" y="151" width="415.0" height="18" rx="4" fill="url(#emGrad)"/>
+    <text x="663.0" y="164" class="mono" font-size="11.8" font-weight="800" fill="#6ee7b7">172.9 tok/s · 60.1% (2.93/rnd)</text>
+    <line x1="20" y1="181" x2="884" y2="181" stroke="#1e293b" stroke-width="1"/>
+    <text x="20" y="204" class="sans" font-size="14" font-weight="800" fill="#f8fafc">Inkling-2-Mini</text>
+    <text x="20" y="222" class="mono" font-size="11.2" fill="#94a3b8">DFlash-2 d=7 (QLSADLT1)</text>
+    <rect x="240" y="190" width="133.5" height="17" rx="4" fill="#334155" stroke="#64748b" stroke-width="1"/>
+    <text x="381.5" y="202.5" class="mono" font-size="11.2" fill="#cbd5e1">CLI --repo (d=0): 55.6 tok/s</text>
+    <rect x="240" y="213" width="144.7" height="18" rx="4" fill="url(#emGrad)"/>
+    <text x="392.7" y="226" class="mono" font-size="11.8" font-weight="800" fill="#6ee7b7">60.3 tok/s · 49.4% (2.47/rnd)</text>
+    <text x="20" y="288" class="mono" font-size="11.2" fill="#94a3b8">100% Cortex hit on Turn 1 (all 3 packs); 100% Turn-1 prefix hit on Turn 2 on both DFlash-2 packs (Qwen4 &amp; Inkling-2).</text>
   </g>
-
-  <!-- PANEL C: 2x2 END-TO-END SCENARIO MATRIX -->
-  <g transform="translate(28, 972)">
-    <rect width="904" height="432" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="22" y="32" class="sans" font-size="15.5" font-weight="800" fill="#f8fafc">END-TO-END VERIFICATION MATRIX (CORTEX + VAULT · REPL · TOOL LOOPS · 179.2K STRESS)</text>
-
-    <!-- S1 -->
-    <g transform="translate(20, 48)">
-      <rect width="422" height="172" rx="10" fill="#0d1424" stroke="#334155"/>
-      <rect x="16.0" y="14.0" width="214" height="24" rx="12.0" fill="#2e1065" stroke="#a855f7" stroke-width="1.2"/>
-<text x="123.0" y="30.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e9d5ff" letter-spacing="0.2">EXP 1 · CORTEX + VAULT</text>
-      <text x="16" y="60" class="sans" font-size="16" font-weight="800" fill="#f8fafc">Cross-Tier Exact Recall</text>
-      <text x="16" y="85" class="mono" font-size="13.5" fill="#fca5a5">• Cold (No Memory): 0/4 (0%)</text>
-      <text x="26" y="106" class="sans" font-size="13.5" fill="#94a3b8">No access to workspace invariants</text>
-      <text x="16" y="131" class="mono" font-size="13.5" fill="#34d399">• Mounted Two-Tier: 4/4 (100%)</text>
-      <text x="26" y="152" class="sans" font-size="13.5" fill="#cbd5e1">3 Cortex + 1 Vault paged in &lt;0.5 ms (0.47 s TTFT)</text>
+  <g transform="translate(28, 934)">
+    <rect width="904" height="336" rx="16" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="20" y="31" class="sans" font-size="15" font-weight="800" fill="#f8fafc">END-TO-END VERIFICATION SCORECARD (HTTP qwg serve &amp; CLI qwg run --repo)</text>
+    <g transform="translate(18, 46)">
+      <rect width="280" height="272" rx="11" fill="#0d1424" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
+      <rect x="14" y="14" width="252" height="25" rx="12.5" fill="#064e3b" stroke="#10b981" stroke-width="1.1"/>
+      <text x="140" y="31" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#6ee7b7">Qwen3.6-35B-A3B</text>
+      <text x="16" y="62" class="mono" font-size="11.5" fill="#94a3b8">Index &amp; .qwcache</text>
+      <text x="16" y="80" class="mono" font-size="12" font-weight="700" fill="#f8fafc">32,792 tok · 266.2 MiB (15.4 s)</text>
+      <text x="16" y="106" class="mono" font-size="11.5" fill="#94a3b8">Cold -&gt; Warm HTTP / CLI</text>
+      <text x="16" y="124" class="mono" font-size="12" font-weight="700" fill="#34d399">4.78 s -&gt; 0.58 s (8.3×) · CLI 0.53 s</text>
+      <text x="16" y="150" class="mono" font-size="11.5" fill="#94a3b8">Vault v1 -&gt; v2 Span Recall</text>
+      <text x="16" y="168" class="mono" font-size="12" font-weight="700" fill="#7dd3fc">8,511 -&gt; 2,645 tok · 1.71 -&gt; 0.57 s</text>
+      <text x="16" y="194" class="mono" font-size="11.5" fill="#94a3b8">Live &lt;memory_delta&gt; Edit</text>
+      <text x="16" y="212" class="mono" font-size="12" font-weight="700" fill="#fde68a">2.25 s TTFT · 100% sentinel hit</text>
+      <text x="16" y="238" class="mono" font-size="11.5" fill="#94a3b8">MTP d=1 Mount (T1/T2)</text>
+      <text x="16" y="256" class="mono" font-size="12" font-weight="700" fill="#c084fc">172.1 / 166.4 tok/s · 0 errs</text>
     </g>
-
-    <!-- S2 -->
-    <g transform="translate(462, 48)">
-      <rect width="422" height="172" rx="10" fill="#0d1424" stroke="#334155"/>
-      <rect x="16.0" y="14.0" width="231" height="24" rx="12.0" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
-<text x="131.5" y="30.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#6ee7b7" letter-spacing="0.2">EXP 2 · INTERACTIVE REPL</text>
-      <text x="16" y="60" class="sans" font-size="16" font-weight="800" fill="#f8fafc">Multi-Turn Prefix Reuse</text>
-      <text x="16" y="85" class="mono" font-size="13.5" fill="#34d399">• Pinned 32.7K Cortex in Warm RAM</text>
-      <text x="16" y="108" class="mono" font-size="13.5" fill="#38bdf8">• 100% prior turn prefix preserved</text>
-      <text x="16" y="131" class="mono" font-size="13.5" fill="#c084fc">• Follow-up TTFT: 0.12–0.17 s (310.8K–332.0K/s)</text>
-      <text x="16" y="154" class="mono" font-size="13.5" fill="#6ee7b7">• 155.9 tok/s decode · 0 SSD spill</text>
+    <g transform="translate(312, 46)">
+      <rect width="280" height="272" rx="11" fill="#0d1424" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
+      <rect x="14" y="14" width="252" height="25" rx="12.5" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.1"/>
+      <text x="140" y="31" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#7dd3fc">Qwen4-35B-A3B-QAT</text>
+      <text x="16" y="62" class="mono" font-size="11.5" fill="#94a3b8">Index &amp; .qwcache</text>
+      <text x="16" y="80" class="mono" font-size="12" font-weight="700" fill="#f8fafc">32,805 tok · 361.7 MiB (14.7 s)</text>
+      <text x="16" y="106" class="mono" font-size="11.5" fill="#94a3b8">Cold -&gt; Warm HTTP / CLI</text>
+      <text x="16" y="124" class="mono" font-size="12" font-weight="700" fill="#34d399">5.97 s -&gt; 0.68 s (8.8×) · CLI 0.72 s</text>
+      <text x="16" y="150" class="mono" font-size="11.5" fill="#94a3b8">Vault v1 -&gt; v2 Span Recall</text>
+      <text x="16" y="168" class="mono" font-size="12" font-weight="700" fill="#7dd3fc">8,522 -&gt; 2,656 tok · 2.16 -&gt; 0.77 s</text>
+      <text x="16" y="194" class="mono" font-size="11.5" fill="#94a3b8">Live &lt;memory_delta&gt; Edit</text>
+      <text x="16" y="212" class="mono" font-size="12" font-weight="700" fill="#fde68a">2.09 s TTFT · 100% sentinel hit</text>
+      <text x="16" y="238" class="mono" font-size="11.5" fill="#94a3b8">DFlash-2 d=7 Mount (T1/T2)</text>
+      <text x="16" y="256" class="mono" font-size="12" font-weight="700" fill="#c084fc">134.9 / 172.9 tok/s · 0 errs</text>
     </g>
-
-    <!-- S3 -->
-    <g transform="translate(20, 236)">
-      <rect width="422" height="172" rx="10" fill="#0d1424" stroke="#334155"/>
-      <rect x="16.0" y="14.0" width="240" height="24" rx="12.0" fill="#33230c" stroke="#f59e0b" stroke-width="1.2"/>
-<text x="136.0" y="30.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#fde68a" letter-spacing="0.2">EXP 3 · TOOL &amp; EDIT GUARD</text>
-      <text x="16" y="60" class="sans" font-size="16" font-weight="800" fill="#f8fafc">Tool Loops &amp; Live Disk Edits</text>
-      <text x="16" y="85" class="mono" font-size="13.5" fill="#34d399">• User + Tool Vault paging · history frozen</text>
-      <text x="16" y="108" class="mono" font-size="13.5" fill="#fbbf24">• Post-Edit Hit: 48,842 / 48,908 (99.87%)</text>
-      <text x="16" y="131" class="mono" font-size="13.5" fill="#38bdf8">• 0.16 s TTFT · 307.0K tok/s after edit</text>
-      <text x="16" y="154" class="mono" font-size="13.5" fill="#cbd5e1">• 149.2 tok/s decode · 0 s base rebuild</text>
-    </g>
-
-    <!-- S4 -->
-    <g transform="translate(462, 236)">
-      <rect width="422" height="172" rx="10" fill="#0d1424" stroke="#334155"/>
-      <rect x="16.0" y="14.0" width="205" height="24" rx="12.0" fill="#0c2a3a" stroke="#0ea5e9" stroke-width="1.2"/>
-<text x="118.5" y="30.6" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#7dd3fc" letter-spacing="0.2">EXP 4 · 179.2K VOLUME</text>
-      <text x="16" y="60" class="sans" font-size="16" font-weight="800" fill="#f8fafc">Large-Volume Stress &amp; Hit</text>
-      <text x="16" y="85" class="mono" font-size="13.5" fill="#34d399">• +130,191-tok suffix @ 2,041.0 tok/s raw GPU</text>
-      <text x="16" y="108" class="mono" font-size="13.5" fill="#c084fc">• Next Turn: 179,099 / 179,173 hit (99.96%)</text>
-      <text x="16" y="131" class="mono" font-size="13.5" fill="#38bdf8">• 0.45 s Warm-RAM TTFT at 179.2K tokens</text>
-      <text x="16" y="154" class="mono" font-size="13.5" fill="#6ee7b7">• 395,874.9 tok/s effective prefill</text>
+    <g transform="translate(606, 46)">
+      <rect width="280" height="272" rx="11" fill="#0d1424" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.2"/>
+      <rect x="14" y="14" width="252" height="25" rx="12.5" fill="#33230c" stroke="#f59e0b" stroke-width="1.1"/>
+      <text x="140" y="31" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#fde68a">Inkling-2-Mini</text>
+      <text x="16" y="62" class="mono" font-size="11.5" fill="#94a3b8">Index &amp; .qwcache</text>
+      <text x="16" y="80" class="mono" font-size="12" font-weight="700" fill="#f8fafc">32,769 tok · 432.8 MiB (23.3 s)</text>
+      <text x="16" y="106" class="mono" font-size="11.5" fill="#94a3b8">Cold -&gt; Warm HTTP / CLI</text>
+      <text x="16" y="124" class="mono" font-size="12" font-weight="700" fill="#34d399">11.85 s -&gt; 1.18 s (10.0×) · CLI 1.17 s</text>
+      <text x="16" y="150" class="mono" font-size="11.5" fill="#94a3b8">Vault v1 -&gt; v2 Span Recall</text>
+      <text x="16" y="168" class="mono" font-size="12" font-weight="700" fill="#7dd3fc">9,617 -&gt; 2,842 tok · 3.47 -&gt; 1.24 s</text>
+      <text x="16" y="194" class="mono" font-size="11.5" fill="#94a3b8">Live &lt;memory_delta&gt; Edit</text>
+      <text x="16" y="212" class="mono" font-size="12" font-weight="700" fill="#fde68a">3.35 s TTFT · 100% sentinel hit</text>
+      <text x="16" y="238" class="mono" font-size="11.5" fill="#94a3b8">DFlash-2 d=7 Mount (T1/T2)</text>
+      <text x="16" y="256" class="mono" font-size="12" font-weight="700" fill="#c084fc">60.3 / 59.6 tok/s · 0 errs</text>
     </g>
   </g>
-
-  <g transform="translate(28, 1420)">
+  <g transform="translate(28, 1286)">
     <rect width="904" height="62" rx="11" fill="#0a101f" stroke="#334155" stroke-width="1.2"/>
-    <rect x="14" y="13" width="96" height="36" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
-    <text x="62" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
-    <text x="62" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
-    <text x="122" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="122" y="46" class="mono" font-size="11.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26+ · Qwegn v0.27.0 · .qwcache Paired A/B · Temp 0 · 0 Steady Allocs</text>
+    <rect x="14" y="13" width="92" height="36" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="60" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="800" fill="#7dd3fc">M5 MAX</text>
+    <text x="60" y="43" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">128 GB UMA</text>
+    <text x="118" y="27" class="mono" font-size="11.5" font-weight="700" fill="#e2e8f0">Apple M5 Max (Mac17,6) · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
+    <text x="118" y="46" class="mono" font-size="11" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.53.0 · 1,055-File Repo · q4 KV · Temp 0 · 0 Steady Allocs</text>
   </g>
 </svg>

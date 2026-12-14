@@ -114,6 +114,7 @@ extension QWHyperStreamRuntime {
         let isRecurrentOnly: Bool
         let isIntermediate: Bool
         let wantDFlash: Bool
+        let fileHasDFlash: Bool
         let logitsSrcOff: Int
         let h2Src: UnsafeRawPointer
         let moeSrc: UnsafeRawPointer
@@ -211,9 +212,11 @@ extension QWHyperStreamRuntime {
         let primaryHasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
         let candidateMTPFlags: [Bool] = (useSpec && mtp != nil)
             ? [true]
-            : (mtp != nil ? (primaryHasMTP ? [true, false] : [false, true]) : [false])
+            : (mtp != nil ? (primaryHasMTP ? [true, false] : [false, true]) : [false, true])
         let candidateMarkers: [String?] = {
-            if isSingleStreamDFlashSlot { return [dflashPrefixMarker] }
+            if isSingleStreamDFlashSlot {
+                return dflashPrefixMarker.map { [$0, nil] } ?? [nil]
+            }
             if let marker = dflashPrefixMarker { return [nil, marker] }
             return [nil]
         }()
@@ -409,11 +412,9 @@ extension QWHyperStreamRuntime {
         _ hdr: FNPrefixHeader,
         expectedCount: Int,
         hasMTP: Bool,
-        isExact: Bool,
-        wantDFlash: Bool
+        isExact: Bool
     ) -> FNRestoreRejection? {
         let isNoLogits = (hdr.hasMTP & FNPrefixHeader.noLogitsBit) != 0
-        let fileHasDFlash = (hdr.hasMTP & FNPrefixHeader.dflashBit) != 0
         if isExact && isNoLogits { return FNRestoreRejection("exact match has no logits (periodic checkpoint)", isBenign: true) }
         guard hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version else {
             return FNRestoreRejection("invalid prefix cache header magic or version")
@@ -426,7 +427,6 @@ extension QWHyperStreamRuntime {
               (hdr.hasMTP & 1) == (hasMTP ? 1 : 0) else {
             return FNRestoreRejection("kvMode or MTP flag mismatch")
         }
-        guard (!wantDFlash || fileHasDFlash) else { return FNRestoreRejection("DFlash state required but absent") }
         guard Int(hdr.vocabCount) == vocab, Int(hdr.hiddenSize) == hidden,
               Int(hdr.widthSize) == width, Int(hdr.hcSize) == hc else {
             return FNRestoreRejection("model geometry mismatch")
@@ -470,7 +470,7 @@ extension QWHyperStreamRuntime {
         let isIntermediate = (hdr.hasMTP & FNPrefixHeader.intermediateBit) != 0
         let wantDFlash = (isSingleStreamDFlashSlot && dflash != nil && dflashPrefixMarker != nil)
         if let hdrRej = validateRestoreHeader(
-            hdr, expectedCount: expectedTokens.count, hasMTP: hasMTP, isExact: isExact, wantDFlash: wantDFlash
+            hdr, expectedCount: expectedTokens.count, hasMTP: hasMTP, isExact: isExact
         ) {
             rejection = hdrRej
             return nil
@@ -516,15 +516,23 @@ extension QWHyperStreamRuntime {
             rejection = FNRestoreRejection("truncated KV payload (\(dataCount) < \(offset) bytes)")
             return nil
         }
+        let fileHasDFlash = (hdr.hasMTP & FNPrefixHeader.dflashBit) != 0
         let dflashOffset = offset
-        if wantDFlash {
+        if wantDFlash && fileHasDFlash {
+            guard !(hasMTP && self.mtp == nil) else {
+                rejection = FNRestoreRejection("MTP layout unavailable for DFlash offset")
+                return nil
+            }
             guard let dflash = self.dflash, let marker = dflashPrefixMarker,
                   FNGPUDFlash.validatePrefixPayload(
                       from: base, dataCount: dataCount, offset: dflashOffset,
                       dflash: dflash, expectedMarker: marker, expectedTokens: N
                   ) else { rejection = FNRestoreRejection("DFlash payload mismatch or truncation"); return nil }
         }
-        let inPlaceKV = residentKVWatermark.canReuseInPlace(expectedTokens: expectedTokens, hasMTP: hasMTP || wantDFlash)
+        let inPlaceKV = residentKVWatermark.canReuseInPlace(
+            expectedTokens: expectedTokens,
+            hasMTP: (hasMTP && self.mtp != nil) || (wantDFlash && fileHasDFlash)
+        )
         if isLegacyCompact && !inPlaceKV {
             rejection = FNRestoreRejection("legacy compact entry lacks resident in-place KV")
             return nil
@@ -541,7 +549,8 @@ extension QWHyperStreamRuntime {
         }
         return FNValidatedRestorePlan(
             hdr: hdr, tokenCount: N, isLegacyCompact: isLegacyCompact, isRecurrentOnly: isRecurrentOnly,
-            isIntermediate: isIntermediate, wantDFlash: wantDFlash, logitsSrcOff: logitsSrcOff,
+            isIntermediate: isIntermediate, wantDFlash: wantDFlash, fileHasDFlash: fileHasDFlash,
+            logitsSrcOff: logitsSrcOff,
             h2Src: h2Src, moeSrc: moeSrc, injSrc: injSrc, layerOffsets: layerOffsets,
             mtpSrcOffset: mtpSrcOffset, dflashOffset: dflashOffset, inPlaceKV: inPlaceKV, descendant: descendant
         )
@@ -638,21 +647,32 @@ extension QWHyperStreamRuntime {
             }
             var restoredDFlashOffset = 0
             if plan.wantDFlash, let dflash = self.dflash, let marker = dflashPrefixMarker {
-                var dfOff = plan.dflashOffset
-                guard let off = FNGPUDFlash.restorePrefixPayload(
-                    from: base, dataCount: data.count, offset: &dfOff,
-                    dflash: dflash, expectedMarker: marker, expectedTokens: N
-                ) else {
-                    highWaterPos = max(highWaterPos, prevWater)
-                    residentKVHistory.removeAll(keepingCapacity: true)
-                    residentKVHasMTP = false
-                    rejection = FNRestoreRejection("DFlash payload restore failed")
-                    return nil
+                if plan.fileHasDFlash {
+                    var dfOff = plan.dflashOffset
+                    guard let off = FNGPUDFlash.restorePrefixPayload(
+                        from: base, dataCount: data.count, offset: &dfOff,
+                        dflash: dflash, expectedMarker: marker, expectedTokens: N
+                    ) else {
+                        highWaterPos = max(highWaterPos, prevWater)
+                        residentKVHistory.removeAll(keepingCapacity: true)
+                        residentKVHasMTP = false
+                        rejection = FNRestoreRejection("DFlash payload restore failed")
+                        return nil
+                    }
+                    restoredDFlashOffset = off
+                } else if let dSlot = dflash.sessionSlots.first {
+                    let kDst = dSlot.kSlab.region.pointer.advanced(by: dSlot.kSlab.offset)
+                    let vDst = dSlot.vSlab.region.pointer.advanced(by: dSlot.vSlab.offset)
+                    withExtendedLifetime(dSlot) {
+                        memset(kDst, 0, dSlot.kSlab.bytes)
+                        memset(vDst, 0, dSlot.vSlab.bytes)
+                    }
+                    dSlot.validStart = N
+                    restoredDFlashOffset = N
                 }
-                restoredDFlashOffset = off
             }
             pendingInPlaceKV = plan.inPlaceKV
-            pendingHasMTPWatermark = hasMTP || plan.wantDFlash
+            pendingHasMTPWatermark = (hasMTP && self.mtp != nil) || (plan.wantDFlash && plan.fileHasDFlash)
             pendingPrevHighWater = prevWater
             pendingN = N
             return FNRestoredPrefix(matched: N, lastArgmax: Int(plan.hdr.lastArgmax),
@@ -661,7 +681,7 @@ extension QWHyperStreamRuntime {
         guard let initialHit = restored else { return nil }
         let hit = try finalizeRestoredGPUState(
             hit: initialHit, inPlaceKV: pendingInPlaceKV, tokenCount: pendingN,
-            prevHighWater: pendingPrevHighWater, hasMTP: hasMTP,
+            prevHighWater: pendingPrevHighWater, hasMTP: hasMTP && self.mtp != nil,
             mtpSeedToken: pendingMTPSeedToken, projectLast: pendingMTPProjectLast, gpuSec: &gpuSec
         )
         residentKVWatermark.recordRestored(expectedTokens: expectedTokens,

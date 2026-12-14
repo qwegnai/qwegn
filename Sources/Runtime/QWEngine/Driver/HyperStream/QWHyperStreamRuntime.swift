@@ -265,13 +265,13 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             ? max(512 << 20, rawPackDiskBytes - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
             : rawPackDiskBytes
         let hasNativeMTP = !useDFlash && FNGPUMTP.isAvailable(in: loader)
-        let estCap = min(maxTokens, desc.maxPositionEmbeddings)
+        let estCap = max(64, maxTokens)
         let fnFixedScratchEstimate = Self.fixedRuntimeScratchBytes(
             descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash,
             dflashScratchBytes: dflashFootprint.dflashScratchBytes, capacity: estCap)
         let maxPrefillCapBytes = Self.prefillActivationBytes(descriptor: desc, maxRows: resolvedChunk, capacity: estCap)
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
-        let minKVBytes = min(maxTokens, desc.maxPositionEmbeddings) * perTokBytes
+        let minKVBytes = estCap * perTokBytes
         let resolvedPLE = try FNGPUPLETable.resolveBacking(
             assetsURL: location.assets, weightsURL: location.weights, packDiskBytes: packDiskBytes,
             hasPLE: !desc.pleModuleIndices.isEmpty,
@@ -319,8 +319,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             availableBytes: admission.availableBytes
         )
         let resolvedYarn = ProcessInfo.processInfo.environment["QW_ROPE_YARN_FACTOR"].flatMap(Double.init) ?? ropeYarnFactor
+        let origMaxPos = desc.yarnRopeConfig?.originalMaxPositionEmbeddings ?? desc.maxPositionEmbeddings
         let yarnFactor: Float? = resolvedYarn.map { Float($0) }
-            ?? (alignedCap > desc.maxPositionEmbeddings ? Float(alignedCap) / Float(desc.maxPositionEmbeddings) : nil)
+            ?? (alignedCap > desc.maxPositionEmbeddings ? Float(alignedCap) / Float(max(1, origMaxPos)) : nil)
         self.capacity = kvCap
         // The plan freezes what this engine actually runs: its geometry, its
         // KV mode and its prefill chunk. The digest binds all of it.
@@ -403,7 +404,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         if weightsArenaBytes + combinedActBytes <= maxBuf {
             arena = try QWArena(hal: hal, weights: weightsArenaBytes, activations: combinedActBytes, kv: 0, gdnStates: 0)
         } else {
-            let sharedScratchBytes = baseScratchBytes + kvCap * 704
+            let sharedScratchBytes = baseScratchBytes + kvCap * max(704, desc.rotaryDims * 10 + 64)
             let kvBytes = kvCap * perTokBytes
             arena = try QWArena(hal: hal, weights: weightsArenaBytes, activations: sharedScratchBytes, kv: kvBytes, gdnStates: 0)
         }
@@ -565,7 +566,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 if let st = rec.attnState { allStates.append((st, self.verifyStack?.slots[slotIdx].attn)) }
             }
             if let mtp = self.mtp { allStates.append((mtp.attnState1, mtp.attnState2)) }
-            let fnClusterBlock = (lsaConfig.clusterBlock == QWLSAConfig.defaultClusterBlock)
+            let fnClusterBlock = (!lsaConfig.hasExplicitClusterBlockOverride
+                && lsaConfig.clusterBlock == QWLSAConfig.defaultClusterBlock)
                 ? QWLSAConfig.emeansClusterBlock
                 : lsaConfig.alignedClusterBlock
             self.lsaClusterRegion = try FNGPUAttnDecodeState.allocateLSAClusters(
@@ -628,154 +630,4 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         Self.drainSSDWriteQueue()
         if let b = gpuPLETable?.buffer { hal.evictResident([b]) }
     }
-
-    /// Evaluates log-probabilities for prompt tokens `[1..<count]` in a single incremental pass.
-    public func computeEchoPromptLogprobs(
-        promptTokens: [Int],
-        sampling: QWSamplerConfig,
-        topLogprobsCount: Int,
-        shouldStop: (@Sendable () -> Bool)? = nil
-    ) throws -> [QWTokenLogprob] {
-        guard promptTokens.count >= 2 else { return [] }
-        return try batchScheduler.runExclusive {
-            do {
-                let activeCap = activeCapacity
-                guard promptTokens.count < activeCap else {
-                    throw FNGPUError.contextDoesNotFit(
-                        requested: promptTokens.count + 1,
-                        maxFitting: FNGPUDFlash.maxFittingContext(activeCapacity: activeCap)
-                    )
-                }
-                wipeSessionState()
-                defer { wipeSessionState() }
-                var session = FNGPUSessionData(
-                    history: [Int64(promptTokens[0])],
-                    sampler: QWSampler(config: sampling),
-                    useSpec: false,
-                    collectLogprobs: true,
-                    topLogprobsCount: max(0, min(20, topLogprobsCount)),
-                    usePrefixCache: false
-                )
-                beginSession(&session, maxNew: 0)
-                _ = try encodePrefillChunk(&session, chunk: 0..<1, runsHead: true)
-                var out: [QWTokenLogprob] = []
-                out.reserveCapacity(promptTokens.count - 1)
-                recordTokenLogprob(&session, token: promptTokens[1], row: 0)
-                if let lp = session.tokenLogprobs.last { out.append(lp) }
-                for i in 1..<(promptTokens.count - 1) {
-                    if shouldStop?() == true { break }
-                    _ = try encodeDecodeToken(&session, token: promptTokens[i], position: i)
-                    recordTokenLogprob(&session, token: promptTokens[i + 1], row: 0)
-                    if let lp = session.tokenLogprobs.last { out.append(lp) }
-                }
-                return out
-            } catch {
-                recoverFromCommandQueueFault(error)
-                throw error
-            }
-        }
-    }
-
-    /// Validates decision evaluation inputs and returns an early output when no GPU work is needed.
-    static func prepareDecisionEvaluation(
-        tokens: [Int],
-        positions: [Int],
-        candidateTokenIds: [Int],
-        vocab: Int,
-        activeCapacity: Int
-    ) throws -> [QWDecisionSlotOutput]? {
-        guard !tokens.isEmpty else {
-            throw QWDecisionError.invalidQuestion("decision sequence must contain at least one token")
-        }
-        if positions.isEmpty { return [] }
-        let maxTokensLimit = FNGPUDFlash.maxFittingContext(activeCapacity: activeCapacity)
-        guard tokens.count <= maxTokensLimit else {
-            throw QWDecisionError.contextOverflow(tokens: tokens.count, limit: maxTokensLimit)
-        }
-        for tok in tokens where tok < 0 || tok >= vocab {
-            throw QWEngineDriverError.badToken(tok)
-        }
-        for pos in positions where pos < 0 || pos >= tokens.count {
-            throw QWDecisionError.invalidQuestion("slot position \(pos) outside sequence 0..<\(tokens.count)")
-        }
-        if !candidateTokenIds.isEmpty,
-           !candidateTokenIds.contains(where: { (0..<vocab).contains($0) }) {
-            return positions.map { _ in QWDecisionSlotOutput(tokenLogits: [:]) }
-        }
-        return nil
-    }
-
-    /// Evaluates single-pass decision logits at `positions` inside `tokens` using an ephemeral session.
-    public func evaluateDecisionLogits(
-        tokens: [Int],
-        positions: [Int],
-        candidateTokenIds: [Int],
-        visualSpans: [QWVisualSpan] = []
-    ) throws -> [QWDecisionSlotOutput] {
-        try batchScheduler.runExclusive {
-            if let early = try Self.prepareDecisionEvaluation(
-                tokens: tokens,
-                positions: positions,
-                candidateTokenIds: candidateTokenIds,
-                vocab: vocab,
-                activeCapacity: activeCapacity
-            ) {
-                return early
-            }
-            wipeSessionState()
-            defer {
-                wipeSessionState()
-                evictPrefillScratchIfNeeded()
-            }
-
-            let sortedPositions = Array(Set(positions)).sorted()
-            let prefixTokens = tokens.map(Int64.init)
-            var session = FNGPUSessionData(
-                history: [],
-                sampler: QWSampler(config: .greedy),
-                useSpec: false,
-                collectLogprobs: false,
-                visualSpans: visualSpans,
-                usePrefixCache: false
-            )
-            beginSession(&session, maxNew: 0)
-            try preparePrefill(forTokenCount: tokens.count)
-
-            var capturedByPosition: [Int: QWDecisionSlotOutput] = [:]
-            capturedByPosition.reserveCapacity(sortedPositions.count)
-
-            for targetPos in sortedPositions {
-                let targetEnd = targetPos + 1
-                session.history.append(contentsOf: prefixTokens[session.history.count..<targetEnd])
-                session.prefillStepChunk = 0
-                var cur = session.prefillPos
-                let chunkCap = dynamicPrefillChunkRows(forTotalTokens: targetEnd - cur)
-                while cur < targetEnd {
-                    let end = min(targetEnd, cur + chunkCap)
-                    do {
-                        _ = try encodePrefillChunk(
-                            &session,
-                            chunk: cur..<end,
-                            runsHead: end == targetEnd
-                        )
-                    } catch {
-                        recoverFromCommandQueueFault(error)
-                        throw error
-                    }
-                    cur = end
-                }
-                let logitsPtr = arena.cpuPointer(of: head.logits).assumingMemoryBound(to: Float.self)
-                let slotOut = withExtendedLifetime(arena) {
-                    QWTrunkRuntimeSupport.extractDecisionSlotOutput(
-                        logitsRow: logitsPtr,
-                        vocab: vocab,
-                        candidateTokenIds: candidateTokenIds
-                    )
-                }
-                capturedByPosition[targetPos] = slotOut
-            }
-            return positions.map { capturedByPosition[$0] ?? QWDecisionSlotOutput() }
-        }
-    }
-
 }

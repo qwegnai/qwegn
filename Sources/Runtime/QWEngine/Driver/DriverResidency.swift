@@ -262,7 +262,7 @@ extension QWEngineDriver {
         tuning: QWEngineTuning,
         physicalMemoryBytes: Int?
     ) -> QWContextMemoryEstimate {
-        let clampedContext = max(64, min(1_048_576, contextTokens))
+        let clampedContext = max(64, min(QWKVCache.hardMaxTokensPerSeq, contextTokens))
         let isDFlash = mtpDrafts > 0 && QWDFlashFootprint.isDFlashName(mtpBackend)
         let qsaBaseLayers = max(1, descriptor.numLayers - descriptor.linearAttentionLayers.count)
         let qsaLayers = qsaBaseLayers + max(1, descriptor.mtpLayers)
@@ -336,7 +336,7 @@ extension QWEngineDriver {
             : (alignedCap >= 4096 ? (alignedCap + 1024) : alignedCap)
         let kvBytes = kvCap * perTokBytes
         let requiredBytes = fixedBytes + kvBytes
-        let maxFitting = availBytes > fixedBytes ? min(1_048_576, (availBytes - fixedBytes) / perTokBytes) : 0
+        let maxFitting = availBytes > fixedBytes ? min(QWKVCache.hardMaxTokensPerSeq, (availBytes - fixedBytes) / perTokBytes) : 0
         return QWContextMemoryEstimate(
             contextTokens: clampedContext, weightsBytes: weightsBytes, kvBytes: kvBytes,
             scratchAndStateBytes: scratchBytes, requiredBytes: requiredBytes,
