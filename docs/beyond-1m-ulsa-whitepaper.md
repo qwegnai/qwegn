@@ -1,8 +1,8 @@
 # Beyond 1 Million Tokens on Apple Silicon: Context Extrapolation, Accuracy Cliffs, and Sublinear ULSA vs Memory Packs
 
-> **Experimental Study & Engineering Report — Qwegn Engine (`Swift 6.2 · Metal 4 NAX`)**  
+> **Experimental Study & Engineering Report — Qwegn Engine `v0.54.1` (`Swift 6.2 · Metal 4 NAX`)**  
 > **Hardware:** Apple M5 Max (`Mac17,6`, 18-core CPU, 40-core Apple10 NAX GPU, 128 GB Unified Memory, 585 GB/s DRAM, macOS 26.2+)  
-> **Scope:** Empirical investigation of `512K → 1M → 1.5M → 2M → 3M → 4M+` token context scaling and physical unified-memory ceilings (`8M–16M` tokens) across four distinct attention families, evaluated across throughput, UMA memory, **six accuracy & fidelity indicators**, and head-to-head `.qwcache` + Cognitive Vault v2 Memory Pack recall.
+> **Scope:** Empirical investigation of `512K → 1M → 1.5M → 2M → 3M → 4M+` token context scaling, `4K → 2.14M` bit-exact speculative verification (`DFlash-2` + `G=2` Shared-KV NAX + `O(1)` Committed PLD), and physical unified-memory ceilings (`8M–16M` tokens) across four distinct attention families, evaluated across throughput, UMA memory, **six independent accuracy & fidelity proof indicators**, and head-to-head `.qwcache` + Cognitive Vault v2 Memory Pack recall.
 
 ---
 
@@ -17,6 +17,7 @@ Across **four fundamentally different attention architectures** evaluated on a s
 3. **Untrained Rank-64 Weight-SVD ULSA + `262K` Partial-RoPE 25% (`Qwen3.6-35B-A3B-QWP_4`, `e-means-4096`):** Fastest raw engine throughput through `4.20M` — flat **`5,500 → 5,604 tok/s`** prefill (`0.058 ms/tok` coarse scan across all 10 layers!) and **`73.8 tok/s`** serial decode at `4.20M` (`47.28 GiB` RSS, `0` allocs). However, because its `d_idx = 64` selector is training-free SVD and its base context is `262K` (`16×` YaRN at `4M`), `L9` exact peak capture drops to `top-1 = 57.5%` / `top-10 = 39.3%` at `3.98M`, collapsing `MK-NIAH` to `1/8` (`+2` swapped-key collisions) and `VT` to `0/2` past `512K`. Crucially, raising `--lsa-budget` from `2,048 → 8,192` at `1M` and `1.5M` rescues `MK-NIAH` to **`8/8`** (`1M`) / **`7/8`** (`1.5M`) and lifts `VT` (`0/2 → 1/2`) at only `-4.7%` to `-6.3%` decode cost — proving **selector peak recall**, not just RoPE, governs training-free ULSA past `1M`.
 4. **Pre-Compressed `32K → 32×` YaRN MLA-DSA (`GigaChat4-37B-A4B-QWP_4`, `e-means` + NextN MTP):** Strong inside its native `1M` window (`2/2` VT, `2/2` overwrite, `7/7` cobalt count, and **`+8.9%` NextN MTP `d=1` decode speedup** `60.96 → 66.40 tok/s` via Trunk-to-MTP block inheritance), with the highest physical UMA capacity (`16M` tokens at `5,248 B/tok`). Immediately above `1M` (`1.5M`, **`48×` YaRN** on `base = 100,000`), **`L7` exact `top-1` plunges `-58.9 pp` (`99.3% → 40.4%` at `@520K`)** and generation collapses into repetition loops — **even though local code PPL stays deceptively flat (`1.05–1.83`) because 24 GDN recurrence layers mask attention failure**. Additionally, its 1-token `poolShift = 0` indexer generates `4×` denser centroids (`131K` at `2M`), driving `-53.6%` prefill drop (`1,879 → 872 tok/s`).
 5. **`.qwcache` + Cognitive Vault v2 Memory Packs Win Overwhelmingly on Repository / Corpus Scale (`6.58M` Tokens):** Indexing the exact same `1,528`-file (`~6.58M`-token) codebase into a `32.8K`-token pinned Cortex `.qwcache` + Vault v2 (`span_index.qidx` + 1-hop AST `symbol_graph.json`) takes **`16.9–21.8 s`** once, cuts per-turn prompt size by **`-99.45%`** (`35.6K–36.0K` tokens), accelerates TTFT **`430×–2,090×`** (`0.74–2.38 s` vs `749–2,459 s` at `4M`), runs **`+75%–100%`** faster decode, achieves **`6/6` (`100%`)** exact multi-key + 1-hop cross-file recall across all three tested packs, and preserves live-edit overwrite via `<|memory_delta|>` without re-indexing (`2/3` bare exact on `Qwen4` and `Inkling-2-Mini`; `Qwen3.6` read `CURRENT-4260` from the delta before hitting the `200`-token cap mid-explanation).
+6. **Bit-Exact Speculative Decoding Scales Past `2M` Tokens (`v0.54.1` `Qwen4-35B-A3B-QAT` + `DFlash-2` + `O(1)` PLD):** Combining `1×`-read `M`-row tiled QSA selectors, Apple10 NAX pairwise (`G=2`) exact masked shared-KV Split-K verify (`pos0 >= 16,384`, 64-bit offsets), and an `O(1)` committed-only 4-gram `QWSuffixCopyIndex` sustains **`205.3 tok/s`** (`2.68×` vs serial `d=0`, `+39.9%` vs `v0.54.0`, `3/3` SHA-256 exact) at **`2.14M` tokens**, **`356.2 / 328.5 tok/s`** (`+99.6%` / `+92.7%`, `3.41×` / `3.69×` vs `d=0`, `100%` SHA-256 exact) on long-range verbatim extraction at `262K`/`1M`, and **`+5.1%–6.1%`** faster `e-means` prefill (`-40.8 s` TTFT at `2.14M`) with `0` steady-state allocations.
 
 <p align="center">
   <img src="../assets/qwegn_beyond_1m_accuracy_matrix.svg" alt="Qwegn Beyond-1M 6-Indicator Accuracy Cliff Matrix across GQA, QSA, MLA-DSA, and Looped Sink-Rel" width="100%">
@@ -38,6 +39,20 @@ All measurements follow `AGENTS.md` Laws 6–12 and preserve raw logs, JSON outp
   4. **Indicator 4 — Temporal Ordering & Overwrite Fidelity ("Latest Value Wins"):** Identical semantic state keys (`EPOCH_TOKEN`, `ROUTE_SECTOR`) written with an initial value at `15%` and explicitly overwritten at `85%`, classifying every answer as `LATEST`, `STALE_EARLY`, `BOTH_AMBIGUOUS`, or `MISS` to isolate positional-order collapse from RoPE-free content retrieval.
   5. **Indicator 5 — Distributed Aggregation / Counting (`RULER CWE/FWE`):** `7` `COBALT-9`, `5` `AMBER-4`, and `6` `QUARTZ-2` distractor audit beacons scattered across `8%–94%` depth, paired with a budget ablation (`--lsa-budget 2048 → 4096 → 8192`) on `Qwen3.6` at `1M` and `1.5M`.
   6. **Indicator 6 — Direct Exact-vs-ULSA Softmax Mass Retention (`1 - ε`) & Divergence (`QW_LSA_MASS_PROBE=1`):** Single-pass $O(1)$-memory exact online softmax over all $1\text{M}\text{–}4\text{M}$ dequantized KV entries on sampled decode queries, logging `1 - ε`, worst-head `min_h(1 - ε)`, exact reverse KL $D_{\mathrm{KL}}(p_S \| p)$, Jensen-Shannon divergence $\mathrm{JSD}(p \| p_S)$, `top-1` exact argmax hit rate, and `top-10` recall.
+
+### 1.1 Falsifiable Capability-Preservation Proof Protocol
+
+Single-needle passkeys and raw perplexity both produce false positives past `1M` tokens: a trivial 1-needle lookup hides cluster collisions, and on hybrid `75%` GDN models local next-token perplexity stays flat even after global attention collapses (`GigaChat4` at `1.5M`: `PPL = 1.826` while `L7` `top-1` drops `-58.9 pp`). To **prove** a model preserves genuine capabilities under LSA past `1M`, Qwegn requires simultaneous passage across seven orthogonal falsification tests:
+
+| Proof Pillar | Failure Mode Isolated | Falsifiable Metric & Threshold | What Passes Beyond `1M` |
+| :--- | :--- | :--- | :--- |
+| **1. Same-Bucket PPL Drift** | YaRN angular distortion vs corpus variance | Identical prefix offsets (`@262K..980K`) under `1M → 2M → 4M` (`<= 5%` drift) | `Inkling-2` (`0.0000` drift `1M→2M`); `Qwen4` (`+0.6–1.4%` to `4M`) |
+| **2. Adversarial 12-Key MK/MV-NIAH** | Semantic cluster false positives & swapped-key collisions | Strict line-bound `8`-field exact match + swapped-key detector | `Qwen4` `8/8` to `2.09M` (`6/8` at `4.20M`); `Inkling-2` `8/8` at `4.28M` |
+| **3. 3-Hop Variable Tracking (`VT`)** | Cross-span compositional reasoning collapse | Independent `10% → 45% → 80% → 100%` hop trace + literal value | `Qwen4` **`2/2` through `4.20M`**; `Inkling-2` `2/2` trace at `1.41M` |
+| **4. Temporal Overwrite (`15% → 85%`)** | RoPE positional-order blur vs RoPE-free content lookup | `LATEST` vs `STALE_EARLY` vs `BOTH_AMBIGUOUS` classification | `Qwen4` **`2/2` `LATEST` through `2.84M`** (`1/2` at `4.20M`) |
+| **5. Distributed Counting + `k`-Ablation** | Fixed top-`k` budget saturation on diffuse aggregation | Count recall across `8%–94%` + `--lsa-budget 2K → 8K` sensitivity | Exposes hard `k = 2,048` ceiling (`4–5/7` `Qwen4`; `k=8K` rescues `Qwen3.6` MK/VT) |
+| **6. Exact-vs-ULSA `1 - ε` & `top-1` Probe** | Separates **RoPE collapse** from **selector mass loss** | Exact dense online softmax vs sparse $S$ (`top-1`, `top-10`, `1 - ε`, `revKL`) | `Inkling-2` `95.2%` `top-1` (`1.81M`); `Qwen4` `82.9%` `top-1` (`4M`); catches `GigaChat4` `-58.9 pp` cliff |
+| **7. Bit-Exact Speculative Verify Parity** | Silent approximation drift in multi-row sparse verify | `100%` `SHA-256` output identity `serial d=0 ≡ baseline ≡ G=2 NAX + PLD` | `Qwen4 + DFlash-2` **`100%` SHA-256 exact** on `3/3` `needle3` (`4K–2.14M`) & `verbatim` (`262K`, `1M`) |
 
 ---
 
@@ -193,6 +208,34 @@ Bucketed cross-entropy (`128` contiguous tokens/bucket; `@16K` is prose `CHANGEL
 
 **Critical Takeaway on Hybrid GDN Perplexity:** On hybrid models where `75%` of layers are linear GDN recurrence (`Qwen3.6`, `Qwen4`, `GigaChat4`), local next-token PPL stays deceptively low even after global attention collapses (`GigaChat4` at `1.5M`: `PPL = 1.826` at `@520K` despite `-58.9 pp` MLA-DSA `top-1` failure and `0/8` MK-NIAH). Evaluating long-context validity **requires** pairing PPL with direct `top-1`/`1 - ε` mass probes and multi-hop/overwrite tasks.
 
+### 4.5 Pass E — Bit-Exact Speculative Verification Beyond `1M` (`4K → 2.14M`, `v0.54.1`)
+
+Serial decode (`d=0`) proves capability retention, but production long-context interactive use also demands speculative decode speed past `1M` without sacrificing bit-exact greedy parity (`Law 11`). In `v0.54.1`, Qwegn eliminates the three long-context speculative verification bottlenecks on `Qwen4-35B-A3B-QAT-QWP_4 + DFlash-2`:
+
+1. **`1×`-Read `M`-Row Tiled QSA Selectors (`0`-ULP):** `qwg_qsa_scores_tiled`, `qwg_emeans_qsa_score_coarse_fp32_tiled` (`8 KiB` TG = `6` TGs/core, `0 B` spill), and `heads == 4` `1×`-load `emeans_qsa_relu_dot` stream pooled keys and `e-means` centroids once across all `M` draft query rows, accelerating both decode selection and `e-means` prefill (`+5.13%–6.12%`, cutting `2.14M` TTFT by **`-40.8 s`**).
+2. **Apple10 NAX Pairwise (`G=2`) Exact Masked Shared-KV Split-K Verify:** `qwg_qsa_union_merge_g2` merges adjacent draft rows' `512` selected blocks (`30`-bit block IDs supporting up to `4.29B` tokens + `2`-bit row mask, `8,240 B` TG, `0 B` spill) and `qwg_attn_sparse_gated_nax_union_g2_split_{f32,f16,q8,q4}` (`10,240 B` TG, `uint64_t` offsets) loads each union KV block once per pair while preserving exact per-row masking (`0`-ULP identical to per-row verify). Capability-gated at `pos0 >= 16,384` so `4K` remains `100%` bit-exact within `-0.42%` noise.
+3. **`O(1)` Committed-Only Long-Context PLD (`QWSuffixCopyIndex`) + Active-`e-means` Policy:** A `262,144`-bucket 4-gram hash chain pre-ingested on prefill/prefix-sync/rollback (`0` steady allocations, bounded `maxTotalWalkSteps = 256`) proposes verbatim spans located millions of tokens outside `DFlash-2`'s `2,048`-token window, while `QWMoECostDraftPolicy` accounts for `1×`-read `e-means` + `G=2` verify bandwidth strictly when `e-means` is actively pruning (`>= 69,632` tokens).
+
+<p align="center">
+  <img src="../assets/qwegn_qsa_spec_verify_qwen4.svg" alt="Qwegn Qwen4-35B-A3B-QAT + DFlash-2 Long-Context Speculative Verification Scaling (4K to 2.14M Tokens)" width="100%">
+</p>
+
+Quiet-GPU 2-round alternating paired A/B (`master v0.54.0 a467d198` vs `v0.54.1 d7e032b3` / code-identical measured `08ed575f`, `--kv-mode q4 --temperature 0 --no-profile --no-load-vision --mtp-backend dflash2 --mtp-drafts 7 --mtp-relaxed-margin 0`, `0` steady allocations, `0` post-freeze PSOs, raw JSON in `out/long-ctx-spec/summary_ab_final_08ed_all.json`):
+
+| Rung (`Prompt Tok`) | Workload | Prefill (`v0.54.0 → v0.54.1`, TTFT) | Serial `d=0` | `DFlash-2` Decode (`v0.54.0 → v0.54.1`, `vs d=0`) | UMA Plan / Dyn RSS | Fidelity & Parity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`4K`** (`3.7K–3.8K`) | `code512` / `needle3` | `5,807.6 → 5,826.1` (`0.6 s`) | `123.3` / `119.7` | `200.5 → 199.7` (`-0.42%`, `1.62×`) / `274.9 → 274.2` (`-0.28%`, `2.29×`) | `36.9 / 8.9 GiB` | **`100%` SHA-256 exact** vs `v0.54.0`, **`3/3`** |
+| **`64K`** (`82.1K`) | `code512` / `needle3` | `4,201.1 → 4,252.8` (`19.3 s`, `+1.2%`) | `117.2` / `106.0` | `168.1 → 162.4` (`-3.40%`*, `1.39×`) / `205.8 →` **`206.7`** (`+0.41%`, `1.95×`) | `37.8 / 9.9 GiB` | `needle3` **`3/3` SHA-256 exact**; `T=0.6` seeded exact |
+| **`262K`** (`295.5K`) | `code512` / `needle3` | `3,777.0 →` **`3,976.1`** (`74.3 s`, `+5.3%`) | `105.7` / `103.8` | `165.6 →` **`180.3`** (`+8.91%`, `1.71×`) / `210.9 →` **`236.0`** (`+11.87%`, `2.27×`) | `39.7 / 11.8 GiB` | `needle3` **`3/3` SHA-256 exact** (`serial ≡ base ≡ cand`) |
+| | `verbatim` (`O(1)` PLD) | `3,679.5 →` **`3,868.4`** (`76.4 s`, `+5.1%`) | `104.4` | `178.4 →` **`356.2`** (**`+99.64%` / `2.00×`**, **`3.41×`**, `8.00/rnd`) | `39.7 / 11.8 GiB` | **`100%` exact verbatim SHA-256** |
+| **`524K`** (`585.6K`) | `code512` / `needle3` | `3,489.7 →` **`3,703.1`** (`158.1 s`, `+6.1%`) | `96.2` / `95.4` | `130.8 →` **`137.8`** (`+5.34%`, `1.43×`) / `202.6 →` **`230.5`** (`+13.77%`, `2.42×`) | `42.3 / 14.4 GiB` | `needle3` **`3/3` SHA-256 exact** (`5.50/rnd`) |
+| **`1M`** (`1.08M`) | `code512` / `needle3` | `3,244.5 →` **`3,442.6`** (`312.4 s`, `+6.1%`, `-19.1 s`) | `90.4` / `86.6` | `137.4 → 134.4` (`-2.13%`*, `19.5→19.1 ms/rnd`) / `189.2 →` **`228.7`** (`+20.87%`, `2.64×`) | `46.9 / 19.0 GiB` | `needle3` **`3/3` SHA-256 exact** (`5.50/rnd`) |
+| | `verbatim` (`O(1)` PLD) | `3,298.9 →` **`3,480.5`** (`309.0 s`, `+5.5%`, `-17.0 s`) | `88.9` | `170.5 →` **`328.5`** (**`+92.69%` / `1.93×`**, **`3.69×`**, `7.47/rnd`) | `46.9 / 19.0 GiB` | **`100%` exact verbatim SHA-256** |
+| **`1.5M`** (`1.53M`) | `code512` / `needle3` | `3,128.5 →` **`3,318.0`** (`461.5 s`, `+6.1%`, `-28.0 s`) | `83.4` / `82.0` | `125.4 → 108.7` (`-13.31%`*, `1.30×`) / `170.6 →` **`219.1`** (`+28.44%`, `2.67×`) | `51.8 / 24.0 GiB` | `needle3` **`3/3` SHA-256 exact** (`5.50/rnd`) |
+| **`2M`** (`2.14M`) | `code512` / `needle3` | `2,955.2 →` **`3,131.6`** (`682.8 s`, `+6.0%`, **`-40.8 s`**) | `80.2` / `76.6` | `131.7 → 124.6` (`-5.39%`*, `21.1→21.0 ms/rnd`) / `146.7 →` **`205.3`** (**`+39.92%`**, **`2.68×`**) | `56.7 / 28.9 GiB` | `needle3` **`3/3` SHA-256 exact** (`5.50 vs 3.67/rnd`) |
+
+*\*At `>= 64K`, open-ended 512-token `code512` prose/code continuation experiences near-tie floating-point logit flips across Split-K reduction orders, shifting accepted phrasing length (`rounds` and `tok/rnd`) while GPU round latency improves or holds flat (`19.5 → 19.1 ms/rnd` at `1M`, `21.1 → 21.0 ms/rnd` at `2.14M`). Exact-hash `needle3` (`3/3`) and `verbatim` (`serial ≡ base ≡ cand`) isolate pure kernel speedups. Live `QWServer` `Law 28` QA (`S1–S9`, `context=90,112`): **`9/9 PASS`** (`0` server errors). `llmprobe Code-10`: **`10/10 (100%)`** (`HumanEval 5/5`, `MBPP 5/5`, `201.9–275.1 tok/s` e2e HTTP).*
+
 ---
 
 ## 5. Pass D — Raw `> 1M` Extrapolation vs `.qwcache` + Cognitive Vault v2 Memory Packs
@@ -210,6 +253,15 @@ To test practical repository-scale engineering (`1,528` files, `23.69 MB`, **`~6
 <p align="center">
   <img src="../assets/qwegn_beyond_1m_ulsa_vs_memory_pack.svg" alt="Practical Scaling Decision Map: Dense <= 64K vs ULSA 64K-1M vs ULSA Extrapolation 1M-4M vs Memory Packs 10M+" width="100%">
 </p>
+
+### Local Development & Research Applications of LSA Memory Packs
+
+Beyond raw speedups, `.qwcache` + Cognitive Vault v2 fundamentally changes what a single developer or researcher can run locally on one Apple Silicon Mac:
+
+- **Sub-Second Full-Repository Reasoning Without Cloud Uploads:** Instead of burning `12–41 minutes` prefilling a multi-million-token monorepo (or uploading proprietary source code, financial data, or pre-publication manuscripts to third-party APIs), a single `17–22 s` `qwg index` produces a reusable `243–433 MiB` `.qwcache` Cortex snapshot plus a structural Vault v2 (`span_index.qidx` + 1-hop AST `symbol_graph.json`). Every subsequent question mounts in **`0.74–2.38 s`** (`430×–2,090×` faster TTFT than raw `4M`) and decodes **`+75%–100%` faster** because active KV stays inside `35.6K–36.0K` tokens (`-99.45%` prompt reduction).
+- **Zero-Reindex Live Coding Loops (`<|memory_delta|>`):** Traditional RAG or static KV snapshots go stale the moment a developer edits a file. Qwegn diffs modified files on disk against the mounted `.qwcache` manifest and injects compact `<|memory_delta|>` overrides cleanly after the pinned Cortex prefix — achieving **`100%` Cortex prefix reuse** while letting the model immediately pick up fresh edits (`CURRENT-4260` overriding `LEGACY-7821`) in `0.74–1.28 s`.
+- **Zero Extrapolation Cliff for Multi-Million-Token Research Archives:** By keeping the active inference window at `35K–64K` tokens (`0×` YaRN compression) while indexing `6.58M–10M+` tokens of source code, papers, experiment logs, and specs in Vault v2, researchers recover **`6/6` (`100%`)** cross-file multi-key and 1-hop AST facts even on models whose raw `> 1M` RoPE accuracy would otherwise degrade (`Qwen3.6` jumps from `1/8` at raw `4M` to `6/6` with Memory Pack v2).
+- **Persistent Multi-Agent & Offline Workbench Memory:** Mounting the same `.qwcache` + Vault v2 across `qwg serve` (`/v1/chat/completions`, `/v1/messages`, `/mcp`) lets coding agents query exact identifier occurrences, AST declaration slices, and PDF/Markdown specifications locally offline on airplanes or air-gapped workstations with zero per-token API cost.
 
 ### Honest Cliff Analysis & Practical Scaling Guidance
 
@@ -255,6 +307,14 @@ QW_LSA_MASS_PROBE=1 \
   --kv-mode q4 --lsa-mode auto --cluster-block 4096 --include-tests --no-profile --no-dense-vectors
 .build/release/qwg serve ~/.qwg/models/Qwen4-35B-A3B-QAT-QWP_4 --port 8080 --repo /path/to/repo \
   --context-tokens 65536 --kv-mode q4 --lsa-mode auto --lsa-cluster-block 4096 --no-profile --no-load-vision
+
+# 6. Bit-exact speculative verification at 2.14M tokens (205.3 tok/s needle3, 2.68x vs d=0, SHA-256 exact)
+.build/release/qwg run ~/.qwg/models/Qwen4-35B-A3B-QAT-QWP_4 \
+  --dflash-draft-pack ~/.qwg/models/Qwen4-35B-A3B-DFlash2-QWP_4 \
+  --context-tokens 2162688 --kv-mode q4 --lsa-mode auto --lsa-cluster-block 4096 \
+  --mtp-backend dflash2 --mtp-drafts 7 --mtp-relaxed-margin 0 --temperature 0 \
+  --no-profile --no-load-vision --no-memory-pack --no-thinking \
+  --prompt-file <prompt_2.14m.txt> --verbose
 ```
 
 ---

@@ -125,9 +125,8 @@ kernel void qwg_qsa_scores(device const float* idxQ        [[buffer(0)]],
     scores[(size_t)t * scoreStride + b] = as_type<uint>((score / sqrt(float(DI))) + 0.0f);
 }
 
-// Stage 1B — qwg_qsa_scores_tiled: 2D grid (blockChunks, ceil(T / 8)).
-// Each TG of 256 threads stages pooled[b_0..b_255, 128] (64 KiB f16 -> loaded into registers per thread)
-// and computes exact scores for 8 consecutive query rows t_0..t_7, reducing pooled DRAM traffic by 8x in prefill.
+// Stage 1B — qwg_qsa_scores_tiled: 2D grid (blockChunks, ceil(T / 8)), 8 KiB TG SRAM (6 TGs/core).
+// Streams pooled[b] once across 64-dim chunks for 8 rows x 4 heads (0-ULP exact to qwg_qsa_scores).
 kernel void qwg_qsa_scores_tiled(device const float* idxQ        [[buffer(0)]],
                                  device const half*  pooled      [[buffer(1)]],
                                  device uint*        scores      [[buffer(2)]],
@@ -137,9 +136,9 @@ kernel void qwg_qsa_scores_tiled(device const float* idxQ        [[buffer(0)]],
                                  constant uint&      scoreStride [[buffer(6)]],
                                  uint2 tg  [[threadgroup_position_in_grid]],
                                  uint  tid [[thread_index_in_threadgroup]]) {
+    constexpr uint BM = 8u;
     const uint DI = QW_INDEX_HEAD_DIM, NI = QW_INDEX_HEADS;
-    const uint BM = (NI * DI <= 512u) ? 8u : 1u;
-    threadgroup float qs[4096];
+    threadgroup float qs[BM * 256u];
     const uint s = tg.x;
     const uint tBase = tg.y * BM;
     if (tBase >= T) return;
@@ -148,37 +147,89 @@ kernel void qwg_qsa_scores_tiled(device const float* idxQ        [[buffer(0)]],
     const uint maxN = (maxT - 1u + pos0 + 1u) / 4u;
     if ((s << 8u) >= maxN) return;
     const uint numRows = maxT - tBase;
-    for (uint i = tid; i < numRows * NI * DI; i += 256u) {
-        qs[i] = idxQ[(size_t)tBase * NI * DI + i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (b >= maxN) return;
-    device const half4* pb = (device const half4*)(pooled + (size_t)b * DI);
-    half4 pv[64];
-    for (uint d4 = 0u; d4 < DI / 4u; d4++) {
-        pv[d4] = pb[d4];
-    }
-    const float invSqrtD = 1.0f / sqrt(float(DI));
-    for (uint r = 0u; r < numRows; r++) {
-        const uint t = tBase + r;
-        const uint n = (t + pos0 + 1u) / 4u;
-        if (n <= topK || b >= n) continue;
-        float score = 0.0f;
-        for (uint h = 0u; h < NI; h++) {
-            threadgroup const float4* qh = (threadgroup const float4*)(qs + (r * NI + h) * DI);
-            float dot = 0.0f;
-            #pragma unroll
-            for (uint d4 = 0u; d4 < DI / 4u; d4++) {
-                const float4 qv = qh[d4];
-                const float4 pvf = float4(pv[d4]);
-                dot += qv.x * pvf.x;
-                dot += qv.y * pvf.y;
-                dot += qv.z * pvf.z;
-                dot += qv.w * pvf.w;
+    float score[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (NI == 4u && (DI & 63u) == 0u) {
+        float dot0[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float dot1[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float dot2[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float dot3[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const uint totalElems = numRows * 256u;
+        for (uint dOff = 0u; dOff < DI; dOff += 64u) {
+            for (uint i = tid; i < totalElems; i += 256u) {
+                const uint rh = i >> 6u;
+                const uint d  = i & 63u;
+                const uint r  = rh >> 2u;
+                const uint h  = rh & 3u;
+                qs[i] = idxQ[(uint64_t(tBase + r) * 4u + h) * DI + dOff + d];
             }
-            score += max(dot, 0.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (b < maxN) {
+                device const half4* pb = (device const half4*)(pooled + uint64_t(b) * DI + dOff);
+                for (uint d4 = 0u; d4 < 16u; d4++) {
+                    const float4 pvf = float4(pb[d4]);
+                    #pragma unroll
+                    for (uint r = 0u; r < BM; r++) {
+                        if (r < numRows) {
+                            const threadgroup float4* qr = (threadgroup const float4*)(qs + (r << 8u));
+                            const float4 q0 = qr[d4];
+                            const float4 q1 = qr[16u + d4];
+                            const float4 q2 = qr[32u + d4];
+                            const float4 q3 = qr[48u + d4];
+                            dot0[r] += q0.x * pvf.x; dot0[r] += q0.y * pvf.y; dot0[r] += q0.z * pvf.z; dot0[r] += q0.w * pvf.w;
+                            dot1[r] += q1.x * pvf.x; dot1[r] += q1.y * pvf.y; dot1[r] += q1.z * pvf.z; dot1[r] += q1.w * pvf.w;
+                            dot2[r] += q2.x * pvf.x; dot2[r] += q2.y * pvf.y; dot2[r] += q2.z * pvf.z; dot2[r] += q2.w * pvf.w;
+                            dot3[r] += q3.x * pvf.x; dot3[r] += q3.y * pvf.y; dot3[r] += q3.z * pvf.z; dot3[r] += q3.w * pvf.w;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        scores[(size_t)t * scoreStride + b] = as_type<uint>((score * invSqrtD) + 0.0f);
+        #pragma unroll
+        for (uint r = 0u; r < BM; r++) {
+            score[r] = max(dot0[r], 0.0f) + max(dot1[r], 0.0f) + max(dot2[r], 0.0f) + max(dot3[r], 0.0f);
+        }
+    } else {
+        const uint dim4 = DI >> 2u;
+        for (uint h = 0u; h < NI; h++) {
+            for (uint i = tid; i < numRows * DI; i += 256u) {
+                const uint r = i / DI;
+                const uint d = i - r * DI;
+                qs[i] = idxQ[(uint64_t(tBase + r) * NI + h) * DI + d];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (b < maxN) {
+                device const half4* pb = (device const half4*)(pooled + uint64_t(b) * DI);
+                float dot[BM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint d4 = 0u; d4 < dim4; d4++) {
+                    const float4 pvf = float4(pb[d4]);
+                    #pragma unroll
+                    for (uint r = 0u; r < BM; r++) {
+                        if (r < numRows) {
+                            const float4 qv = ((threadgroup const float4*)(qs + r * DI))[d4];
+                            dot[r] += qv.x * pvf.x; dot[r] += qv.y * pvf.y; dot[r] += qv.z * pvf.z; dot[r] += qv.w * pvf.w;
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint r = 0u; r < BM; r++) {
+                    score[r] += max(dot[r], 0.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (b >= maxN) return;
+    const float sqrtD = sqrt(float(DI));
+    #pragma unroll
+    for (uint r = 0u; r < BM; r++) {
+        if (r < numRows) {
+            const uint t = tBase + r;
+            const uint n = (t + pos0 + 1u) / 4u;
+            if (n > topK && b < n) {
+                scores[uint64_t(t) * scoreStride + b] = as_type<uint>((score[r] / sqrtD) + 0.0f);
+            }
+        }
     }
 }
 

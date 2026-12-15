@@ -283,12 +283,14 @@ public enum QWContextCopyDrafter {
         mode: QWDraftStrategy,
         maxDrafts: Int,
         recycler: QWTokenRecycler,
-        dflashContextWindow: Int? = nil
+        dflashContextWindow: Int? = nil,
+        suffixIndex: QWSuffixCopyIndex? = nil
     ) -> [Int] {
         selectHybridPLDDraftsCore(
             history: history, extraToken: extraToken, previousToken: previousToken,
             pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts,
-            recycler: recycler, dflashContextWindow: dflashContextWindow
+            recycler: recycler, dflashContextWindow: dflashContextWindow,
+            suffixIndex: suffixIndex
         )
     }
 
@@ -300,12 +302,14 @@ public enum QWContextCopyDrafter {
         mode: QWDraftStrategy,
         maxDrafts: Int,
         recycler: QWTokenRecycler,
-        dflashContextWindow: Int? = nil
+        dflashContextWindow: Int? = nil,
+        suffixIndex: QWSuffixCopyIndex? = nil
     ) -> [Int] {
         selectHybridPLDDraftsCore(
             history: history, extraToken: extraToken, previousToken: previousToken,
             pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts,
-            recycler: recycler, dflashContextWindow: dflashContextWindow
+            recycler: recycler, dflashContextWindow: dflashContextWindow,
+            suffixIndex: suffixIndex
         )
     }
 
@@ -317,7 +321,8 @@ public enum QWContextCopyDrafter {
         mode: QWDraftStrategy,
         maxDrafts: Int,
         recycler: QWTokenRecycler,
-        dflashContextWindow: Int?
+        dflashContextWindow: Int?,
+        suffixIndex: QWSuffixCopyIndex?
     ) -> [Int] {
         guard maxDrafts > 0, mode != .mtp else { return [] }
         let minPld = (mode == .ngram) ? min(4, maxDrafts) : min(7, maxDrafts)
@@ -332,12 +337,24 @@ public enum QWContextCopyDrafter {
         if let pld = periodic, pld.count >= minPld {
             return Array(pld.prefix(maxDrafts))
         }
+        let useIndexed = suffixIndex != nil && history.count >= QWSuffixCopyIndex.minIndexedLength
+        if useIndexed {
+            suffixIndex?.ingestCommitted(history)
+        }
         var drafts: [Int] = []
-        let match = history.withUnsafeBufferPointer { base in
-            [].withUnsafeBufferPointer { empty in
-                draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
-                           maxCount: maxDrafts, minMatchLen: 6, maxMatchLen: 20,
-                           maxSearchWindow: searchWindow)
+        let match: (tokens: [Int], matchLen: Int)?
+        if useIndexed, let idx = suffixIndex {
+            match = idx.matchSuffix(
+                history: history, extraToken: extraToken,
+                maxCount: maxDrafts, minMatchLen: 6, maxMatchLen: 20
+            )
+        } else {
+            match = history.withUnsafeBufferPointer { base in
+                [].withUnsafeBufferPointer { empty in
+                    draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
+                               maxCount: maxDrafts, minMatchLen: 6, maxMatchLen: 20,
+                               maxSearchWindow: searchWindow)
+                }
             }
         }
         if let match, !match.tokens.isEmpty {
@@ -355,11 +372,20 @@ public enum QWContextCopyDrafter {
         // accept exact 4-gram copy matches strictly inside the evicted prefix (< seqCount - ctxWin).
         if let ctxWin = dflashContextWindow, ctxWin > 0, seqCount > ctxWin {
             let evictedLimit = seqCount - 1 - ctxWin
-            let evictedMatch = history.withUnsafeBufferPointer { base in
-                [].withUnsafeBufferPointer { empty in
-                    draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
-                               maxCount: maxDrafts, minMatchLen: 4, maxMatchLen: 20,
-                               maxEndPos: evictedLimit, maxSearchWindow: searchWindow)
+            let evictedMatch: (tokens: [Int], matchLen: Int)?
+            if useIndexed, let idx = suffixIndex {
+                evictedMatch = idx.matchSuffix(
+                    history: history, extraToken: extraToken,
+                    maxCount: maxDrafts, minMatchLen: 4, maxMatchLen: 20,
+                    maxEndPos: evictedLimit
+                )
+            } else {
+                evictedMatch = history.withUnsafeBufferPointer { base in
+                    [].withUnsafeBufferPointer { empty in
+                        draftsCore(VirtualIntSequence(base: base, extraFirst: extraToken, trailing: empty),
+                                   maxCount: maxDrafts, minMatchLen: 4, maxMatchLen: 20,
+                                   maxEndPos: evictedLimit, maxSearchWindow: searchWindow)
+                    }
                 }
             }
             if let evictedMatch, evictedMatch.tokens.count >= min(4, maxDrafts) {

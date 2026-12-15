@@ -134,7 +134,11 @@ extension QWEngineDriver {
         session.tokenHistory = tokens
         session.promptTokenCount = promptCount
         session.tokenRecycler.reset()
+        session.suffixCopyIndex.reset()
         session.tokenRecycler.ingestSequence(tokens)
+        if dflashDrafter != nil {
+            session.suffixCopyIndex.ingestCommitted(session.tokenHistory)
+        }
     }
 
     func prepareSuffixProgressAndWrites(

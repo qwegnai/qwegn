@@ -430,16 +430,21 @@ extension QWEngineDriver {
         defer { session.clearTurnMRoPE() }
         if session.position == 0 {
             session.tokenRecycler.reset()
+            session.suffixCopyIndex.reset()
             session.tokenHistory = tokens
         } else {
             if session.tokenHistory.count > session.position {
                 session.tokenHistory.removeSubrange(session.position..<session.tokenHistory.count)
+                session.suffixCopyIndex.reset()
             }
             session.tokenHistory.append(contentsOf: tokens)
         }
         session.promptTokenCount = session.tokenHistory.count
         let naivePromptHistory = session.tokenHistory
         session.tokenRecycler.ingestSequence(tokens)
+        if dflashDrafter != nil {
+            session.suffixCopyIndex.ingestCommitted(session.tokenHistory)
+        }
         emitPrefillProgress(session, done: 0, promptCount: tokens.count)
         let effectiveMode = mode ?? gdnPrefillMode
         switch effectiveMode {

@@ -32,7 +32,8 @@ extension QWRuntimeDoorPlanner {
         let hasAQ8G32 = containers.contains { !$0.isSHVQ && $0.bits == 8 && $0.groupSize == 32 }
 
         for name in QWKernelInventory.hyper_only {
-            if !halCaps.isMetal4TensorCapable && QWNaxKernelRegistry.names.contains(name) { continue }
+            if !halCaps.isMetal4TensorCapable
+                && (QWNaxKernelRegistry.names.contains(name) || name == "qwg_qsa_union_merge_g2") { continue }
             if (halCaps.isMetal4TensorCapable || !halCaps.supportsSimdgroupMMA)
                 && Self.hasKernelPrefix(name, "attn_sparse_gated_mma_") {
                 continue

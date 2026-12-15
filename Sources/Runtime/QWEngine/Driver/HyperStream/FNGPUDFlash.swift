@@ -229,12 +229,14 @@ public enum FNGPUDFlash {
 
     static func selectHybridBypassDrafts(
         history: [Int64], pendingToken: Int, mode: QWDraftStrategy, maxDrafts: Int,
-        recycler: QWTokenRecycler, dflashContextWindow: Int? = nil
+        recycler: QWTokenRecycler, dflashContextWindow: Int? = nil,
+        suffixIndex: QWSuffixCopyIndex? = nil
     ) -> [Int] {
         QWContextCopyDrafter.selectHybridPLDDrafts(
             history: history, extraToken: Int64(pendingToken), previousToken: history.last.map(Int.init),
             pendingToken: pendingToken, mode: mode, maxDrafts: maxDrafts,
-            recycler: recycler, dflashContextWindow: dflashContextWindow)
+            recycler: recycler, dflashContextWindow: dflashContextWindow,
+            suffixIndex: suffixIndex)
     }
 
     static func maxFittingContext(activeCapacity: Int) -> Int { QWDFlashFootprint.maxFittingContext(activeCapacity: activeCapacity) }
@@ -251,6 +253,15 @@ public enum FNGPUDFlash {
         _ session: inout FNGPUSessionData, slot: QWDFlashSessionSlot?
     ) -> (slot: QWDFlashSessionSlot, startPosition: Int, totalCount: Int)? {
         consumePendingContextUpdate(pos: session.dflashPendingCtxPos, count: &session.dflashPendingCtxCount, slot: slot)
+    }
+
+    private static func kvBytesPerElement(_ mode: FNKVStorageMode) -> Double {
+        switch mode {
+        case .f32: return 4.0
+        case .f16: return 2.0
+        case .q8:  return 1.0
+        case .q4:  return 0.5
+        }
     }
 
     static func step(
@@ -278,7 +289,8 @@ public enum FNGPUDFlash {
             ? selectHybridBypassDrafts(history: session.history, pendingToken: token,
                                        mode: session.draftMode, maxDrafts: maxCap,
                                        recycler: session.tokenRecycler,
-                                       dflashContextWindow: dflashWindow) : [])
+                                       dflashContextWindow: dflashWindow,
+                                       suffixIndex: session.suffixCopyIndex) : [])
         let usedPLD = !drafts.isEmpty
         var proposals: [QWMTPGumbelProposal] = []
         var sparseProposals: [QWSpeculativeRoundResolver.DraftProposal] = []
@@ -355,7 +367,12 @@ public enum FNGPUDFlash {
                 } catch { draftStream?.cancelActiveRound(); throw error }
                 if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
                     dflash.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
-                    let kOpt = policy.optimalDraftCount(draftProbs: session.moeDraftProbs, minDrafts: 1)
+                    let kOpt = policy.optimalDraftCount(
+                        draftProbs: session.moeDraftProbs, minDrafts: 1,
+                        contextPosition: prevCount,
+                        kvBytesPerElem: kvBytesPerElement(engine.kvMode),
+                        qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
+                        qsaClusterActive: engine.lsaClusterRegion != nil)
                     if kOpt < drafts.count {
                         drafts.removeLast(drafts.count - kOpt)
                         if proposals.count > kOpt {
@@ -535,7 +552,12 @@ public enum FNGPUDFlash {
             completed: { cb in draftGPUMs = max(0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0) })
         if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
             dflash.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
-            let kOpt = policy.optimalDraftCount(draftProbs: session.moeDraftProbs, minDrafts: 1)
+            let kOpt = policy.optimalDraftCount(
+                draftProbs: session.moeDraftProbs, minDrafts: 1,
+                contextPosition: prevCount,
+                kvBytesPerElem: kvBytesPerElement(engine.kvMode),
+                qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
+                qsaClusterActive: engine.lsaClusterRegion != nil)
             if kOpt < drafts.count {
                 drafts.removeLast(drafts.count - kOpt)
             }

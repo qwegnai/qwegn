@@ -167,6 +167,8 @@ public struct FNGPUSessionData {
     var dflashStreamState: QWMTPRandomStream.State? = nil
     /// Online bigram/trigram recycler used alongside PLD context-copy bypass.
     let tokenRecycler = QWTokenRecycler()
+    /// Committed-only intrusive 4-gram hash-chain for O(1) 64K-2M+ PLD lookup.
+    let suffixCopyIndex = QWSuffixCopyIndex()
 
     public init(history: [Int64], sampler: QWSampler, useSpec: Bool = false,
                 collectLogprobs: Bool = false, topLogprobsCount: Int = 0,
@@ -380,8 +382,10 @@ extension QWHyperStreamRuntime {
         session.ensureMoECostPolicy(geometry: geometry)
         session.resetMoECostState()
         session.tokenRecycler.reset()
+        session.suffixCopyIndex.reset()
         if dflash != nil, !session.history.isEmpty {
             session.tokenRecycler.ingestSequence(session.history)
+            session.suffixCopyIndex.ingestCommitted(session.history)
         }
         let tok = try sampleFromHead(argmaxToken: session.lastArgmax,
                                      seenTokens: session.seenTokens,

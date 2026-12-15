@@ -210,8 +210,12 @@ extension QWEngineDriver {
             hcaOperator?.truncatePosition(snapshot.position)
         }
         session.tokenRecycler.reset()
+        session.suffixCopyIndex.reset()
         if !session.tokenHistory.isEmpty {
             session.tokenRecycler.ingestSequence(session.tokenHistory)
+            if dflashDrafter != nil {
+                session.suffixCopyIndex.ingestCommitted(session.tokenHistory)
+            }
         }
     }
 

@@ -101,7 +101,8 @@ extension QWEngineDriver {
             mode: resolvedStrategy,
             maxDrafts: count,
             recycler: session.tokenRecycler,
-            dflashContextWindow: dflashWindow
+            dflashContextWindow: dflashWindow,
+            suffixIndex: session.suffixCopyIndex
         )
         if cand.count > 7 && cand.count < 12 {
             cand = Array(cand.prefix(7))

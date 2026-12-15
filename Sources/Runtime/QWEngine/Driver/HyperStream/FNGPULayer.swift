@@ -504,7 +504,11 @@ public enum FNGPULayerPasses {
                                               kvMode: c.kvMode, kMeta: c.kMeta, vMeta: c.vMeta,
                                               splitPartO: useSplitBuf ? c.splitPartO : nil,
                                               splitPartML: useSplitBuf ? c.splitPartML : nil,
-                                              maxSplits: c.maxSplits)
+                                              maxSplits: c.maxSplits,
+                                              unionPacked: useSplitBuf ? c.qsaUnionPacked : nil,
+                                              unionCnt: useSplitBuf ? c.qsaUnionCnt : nil,
+                                              blockTopK: a.blockTopK,
+                                              compress: a.compress)
         barrier(enc)
         try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: a.oProj, x: c.attnOut, y: out, rows: T)
         barrier(enc)

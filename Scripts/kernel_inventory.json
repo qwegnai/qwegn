@@ -676,6 +676,10 @@
     "qwg_attn_sparse_gated_nax_split_f32",
     "qwg_attn_sparse_gated_nax_split_q4",
     "qwg_attn_sparse_gated_nax_split_q8",
+    "qwg_attn_sparse_gated_nax_union_g2_split_f16",
+    "qwg_attn_sparse_gated_nax_union_g2_split_f32",
+    "qwg_attn_sparse_gated_nax_union_g2_split_q4",
+    "qwg_attn_sparse_gated_nax_union_g2_split_q8",
     "qwg_attn_sparse_gated_q4",
     "qwg_attn_sparse_gated_q8",
     "qwg_attn_sparse_gated_split_f16",
@@ -685,6 +689,7 @@
     "qwg_emeans_qsa_flat_fallback",
     "qwg_emeans_qsa_score_cands",
     "qwg_emeans_qsa_score_coarse",
+    "qwg_emeans_qsa_score_coarse_fp32_tiled",
     "qwg_emeans_qsa_score_coarse_tiled",
     "qwg_gemm_aq4_g64_nax_f32",
     "qwg_gemm_aq4_g64_sg_f32",
@@ -733,6 +738,7 @@
     "qwg_qsa_topk_merge_radix",
     "qwg_qsa_topk_part_radix",
     "qwg_qsa_topk_radix",
+    "qwg_qsa_union_merge_g2",
     "qwg_repack_mlx_affine_switch_gate_up_to_aq_m5"
   ],
   "inkling2_only": [

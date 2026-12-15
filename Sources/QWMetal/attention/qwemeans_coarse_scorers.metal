@@ -202,6 +202,19 @@ kernel void qwg_emeans_lsa_flat_fallback(device const half*        qIdx       [[
 
 template <typename QPtr>
 static inline float emeans_qsa_relu_dot(QPtr qBase, device const half4* kb, uint heads, uint dim4) {
+    if (heads == 4u) {
+        QPtr q0 = qBase, q1 = qBase + dim4, q2 = qBase + 2u * dim4, q3 = qBase + 3u * dim4;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (uint d4 = 0u; d4 < dim4; d4++) {
+            const float4 cv = float4(kb[d4]);
+            const float4 v0 = q0[d4], v1 = q1[d4], v2 = q2[d4], v3 = q3[d4];
+            d0 += v0.x * cv.x + v0.y * cv.y + v0.z * cv.z + v0.w * cv.w;
+            d1 += v1.x * cv.x + v1.y * cv.y + v1.z * cv.z + v1.w * cv.w;
+            d2 += v2.x * cv.x + v2.y * cv.y + v2.z * cv.z + v2.w * cv.w;
+            d3 += v3.x * cv.x + v3.y * cv.y + v3.z * cv.z + v3.w * cv.w;
+        }
+        return max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f);
+    }
     float sumReLU = 0.0f;
     for (uint h = 0u; h < heads; h++) {
         QPtr qh = qBase + h * dim4;

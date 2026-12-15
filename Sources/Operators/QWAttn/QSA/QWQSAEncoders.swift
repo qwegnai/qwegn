@@ -117,6 +117,7 @@ public enum QWQSAEncoders {
                 let pipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
                 let psoCoarse = try hal.pipeline("qwg_emeans_qsa_score_coarse")
                 let psoCoarseTiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_tiled")
+                let psoCoarseFP32Tiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_fp32_tiled")
                 let psoCands = try hal.pipeline("qwg_emeans_qsa_score_cands")
                 let psoFallback = try hal.pipeline("qwg_emeans_qsa_flat_fallback")
                 let csr = QWCoarsePoolIndex.LayerCSR(
@@ -131,24 +132,30 @@ public enum QWQSAEncoders {
                         windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
                     let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
                     let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
+                    let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
                     var ePrm = QWCoarsePoolIndex.SelectParams(
                         T: subRows, pos0: pos0 + r0, indexDim: idxD, budgetBlocks: blockTopK,
                         windowBlocks: 0, hasSink: false, writeCount: false, listStride: blockTopK,
                         rowStep: 1, maxRow: subRows, clusterStride: cScratch.clusterStride,
                         probeClusters: probe, candCap: cScratch.candCap, idxHeads: idxH)
-                    let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
                     if subBg.numClusters > 0 {
-                        let useCoarseTiled = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 4 && (idxD % 128 == 0)
-                        enc.setComputePipelineState(useCoarseTiled ? psoCoarseTiled : psoCoarse)
+                        let useCoarseMat = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 16 && (idxD % 128 == 0)
+                        let useCoarseFP32Tiled = !useCoarseMat && subRows >= 2 && idxD <= 256
+                        let coarsePSO = useCoarseMat ? psoCoarseTiled : (useCoarseFP32Tiled ? psoCoarseFP32Tiled : psoCoarse)
+                        enc.setComputePipelineState(coarsePSO)
                         qSlice.bind(enc, index: 0)
                         csr.centroids.bind(enc, index: 1)
                         csr.clusterSpans.bind(enc, index: 2)
                         cScratch.cScore.bind(enc, index: 3)
                         cScratch.uHist.bind(enc, index: 4)
                         enc.setBytes(&ePrm, length: plen, index: 5)
-                        let grid = useCoarseTiled
-                            ? MTLSize(width: (subBg.numClusters + 31) / 32, height: (subRows + 7) / 8, depth: 1)
-                            : MTLSize(width: (subBg.numClusters + 255) / 256, height: subRows, depth: 1)
+                        let grid: MTLSize = if useCoarseMat {
+                            MTLSize(width: (subBg.numClusters + 31) / 32, height: (subRows + 7) / 8, depth: 1)
+                        } else if useCoarseFP32Tiled {
+                            MTLSize(width: (subBg.numClusters + 255) / 256, height: (subRows + 7) / 8, depth: 1)
+                        } else {
+                            MTLSize(width: (subBg.numClusters + 255) / 256, height: subRows, depth: 1)
+                        }
                         enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tpg)
                     }
                     QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
@@ -221,7 +228,7 @@ public enum QWQSAEncoders {
         }
         let useMatCandidate = QWQSAEnvironmentToggles.qsaMatEnabled
             && tileRows >= 16 && idxD >= 64 && idxD <= 128 && (idxD % 64 == 0)
-        let useTiledScores = tileRows >= 2 && idxRowElems <= 512
+        let useTiledScores = tileRows >= 2 && idxD <= 256
         let bn = 32
         let rawMatPso = useMatCandidate ? try hal.pipeline("qwg_qsa_scores_mat") : nil
         let matFitsTG = rawMatPso.map { $0.effectiveMaxThreadsPerThreadgroup(simulatedMax: hal.caps.threadsPerTG) >= 256 } ?? false
@@ -356,7 +363,11 @@ public enum QWQSAEncoders {
                                                 splitPartO: QWTensorValue? = nil,
                                                 splitPartML: QWTensorValue? = nil,
                                                 maxSplits: Int = 32,
-                                                splits: Int? = nil) throws {
+                                                splits: Int? = nil,
+                                                unionPacked: QWTensorValue? = nil,
+                                                unionCnt: QWTensorValue? = nil,
+                                                blockTopK: Int = 512,
+                                                compress: Int = 4) throws {
         let gqaRatio = heads / max(1, kvHeads)
         let dHead = hal.geometry.headDim > 0 ? hal.geometry.headDim : 256
         let hasQSA = hal.geometry.qsaAttentionEnabled
@@ -369,15 +380,37 @@ public enum QWQSAEncoders {
             && pos0 >= minSplitPos && maxSplits >= 1
             && ((!hal.caps.isMetal4TensorCapable && !useMMA) ? gqaRatio >= 1 : gqaRatio <= 16)
         if useSplitK, let partO = splitPartO, let partML = splitPartML {
+            let pairs = (rows + 1) / 2
+            let useUnionG2 = hal.caps.isMetal4TensorCapable && hasQSA && dHead == 256 && gqaRatio <= 8
+                && rows >= 2 && rows <= 8 && blockTopK == 512 && compress == 4
+                && pos0 >= 16_384 && ((pos0 + 1) / compress > blockTopK)
+                && (unionPacked?.shape.elementCount ?? 0) >= pairs * 1026
+                && (unionCnt?.shape.elementCount ?? 0) >= pairs
             let resolvedSplits = max(1, min(maxSplits, splits ?? recommendedNAXSplits(
-                rows: rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits,
+                rows: useUnionG2 ? pairs : rows, kvHeads: kvHeads, pos0: pos0, maxSplits: maxSplits,
                 gpuCores: hal.caps.gpuCores, hasQSA: hasQSA)))
             let d = dHead
             let minPartOElems = rows * heads * resolvedSplits * d
             let minPartMLElems = rows * heads * resolvedSplits * 2
             if (resolvedSplits > 1 || hal.caps.isMetal4TensorCapable)
                 && partO.shape.elementCount >= minPartOElems && partML.shape.elementCount >= minPartMLElems {
-                if hal.caps.isMetal4TensorCapable {
+                if useUnionG2, let uPacked = unionPacked, let uCnt = unionCnt {
+                    enc.setComputePipelineState(try hal.pipeline(FNKVStorageMode.qsaUnionMergeG2KernelName))
+                    enc.bindTensors(list, uPacked, uCnt, startIndex: 0)
+                    enc.setUInt32s(rows, pos0, startIndex: 3)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: pairs, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    enc.memoryBarrier(scope: .buffers)
+                    enc.setComputePipelineState(try hal.pipeline(kvMode.sparseGatedNAXUnionG2SplitKernelName))
+                    enc.bindTensors(q, k, v, uPacked, uCnt, partO, partML, startIndex: 0)
+                    enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 7)
+                    (kMeta ?? k).bind(enc, index: 12)
+                    (vMeta ?? v).bind(enc, index: 13)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: pairs, height: kvHeads, depth: resolvedSplits),
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                } else if hal.caps.isMetal4TensorCapable {
                     enc.setComputePipelineState(try hal.pipeline(kvMode.sparseGatedNAXSplitKernelName))
                     enc.bindTensors(q, k, v, list, partO, partML, startIndex: 0)
                     enc.setUInt32s(rows, heads, kvHeads, pos0, resolvedSplits, startIndex: 6)
@@ -584,11 +617,17 @@ extension QWGemm {
                                                   splitPartO: QWTensorValue? = nil,
                                                   splitPartML: QWTensorValue? = nil,
                                                   maxSplits: Int = 32,
-                                                  splits: Int? = nil) throws {
+                                                  splits: Int? = nil,
+                                                  unionPacked: QWTensorValue? = nil,
+                                                  unionCnt: QWTensorValue? = nil,
+                                                  blockTopK: Int = 512,
+                                                  compress: Int = 4) throws {
         try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: hal, q: q, k: k, v: v, gate: gate, list: list, out: out,
                                                    rows: rows, heads: heads, kvHeads: kvHeads, pos0: pos0,
                                                    kvMode: kvMode, kMeta: kMeta, vMeta: vMeta, out16: out16,
                                                    splitPartO: splitPartO, splitPartML: splitPartML,
-                                                   maxSplits: maxSplits, splits: splits)
+                                                   maxSplits: maxSplits, splits: splits,
+                                                   unionPacked: unionPacked, unionCnt: unionCnt,
+                                                   blockTopK: blockTopK, compress: compress)
     }
 }

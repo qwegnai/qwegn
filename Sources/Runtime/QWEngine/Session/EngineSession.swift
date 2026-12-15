@@ -26,6 +26,7 @@ public final class QWEngineSession: @unchecked Sendable {
     public internal(set) var roundRecord: QWRoundRecord
     public var tokenHistory: [Int] = []
     public let tokenRecycler = QWTokenRecycler()
+    public let suffixCopyIndex = QWSuffixCopyIndex()
     let kv: QWKVHandle
     let mtpKV: QWKVHandle?
     var rec: [QWTensorValue]                  // [gdnLayer] → [48·128·128] f32 (zeroed)

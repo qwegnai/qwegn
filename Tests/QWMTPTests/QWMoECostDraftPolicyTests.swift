@@ -300,6 +300,97 @@ final class QWMoECostDraftPolicyTests: XCTestCase {
         XCTAssertGreaterThan(policy.confidenceCalibration, 1.0)
     }
 
+    func testLongContextQSACostModelAndPairwiseSharedPreference() throws {
+        var text: [String: Any] = [
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 2048,
+            "vocab_size": 248_320,
+            "num_hidden_layers": 40,
+            "full_attention_interval": 4,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1_048_576,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10_000_000.0,
+            "output_gate_type": "sigmoid",
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "eos_token_id": 248_044,
+        ]
+        text["layer_types"] = (0..<40).map { ($0 + 1) % 4 == 0 ? "full_attention" : "linear_attention" }
+        let geo = try decodeGeometry(["model_type": "qwen4_exp", "text_config": text])
+        let policy = QWMoECostDraftPolicy(geometry: geo, routingCorrelation: 0.55, envDisabled: false, fixedWindow: false)
+        XCTAssertTrue(policy.hasQSAIndexer)
+        XCTAssertTrue(policy.qsaPairwiseCapable)
+
+        // Short context (<= 2048) is an exact no-op.
+        XCTAssertEqual(
+            policy.verifyCostBytes(verifyRows: 4, contextPosition: 2048, kvBytesPerElem: 0.5, qsaPairwiseShared: true),
+            policy.verifyCostBytes(verifyRows: 4),
+            accuracy: 1e-9
+        )
+
+        // Pairwise G=2 shared-KV strictly reduces verify cost vs unshared at 524K.
+        let unshared8 = policy.verifyCostBytes(verifyRows: 8, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: false)
+        let shared8 = policy.verifyCostBytes(verifyRows: 8, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: true)
+        XCTAssertLessThan(shared8, unshared8)
+
+        // Even row completion (M=3->4) has lower marginal cost than opening a new pair (M=2->3).
+        let c2 = policy.verifyCostBytes(verifyRows: 2, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: true)
+        let c3 = policy.verifyCostBytes(verifyRows: 3, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: true)
+        let c4 = policy.verifyCostBytes(verifyRows: 4, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: true)
+        XCTAssertLessThan(c4 - c3, c3 - c2)
+
+        // Amortized selector overhead at 1M favors keeping >= as many drafts as at 0 context on moderate probabilities.
+        let modProbs: [Float] = [0.85, 0.72, 0.62, 0.48, 0.35, 0.25, 0.15]
+        let kShort = policy.optimalDraftCount(draftProbs: modProbs, minDrafts: 1, contextPosition: 1024, qsaPairwiseShared: true)
+        let kLong = policy.optimalDraftCount(draftProbs: modProbs, minDrafts: 1, contextPosition: 1_048_576, qsaPairwiseShared: true)
+        XCTAssertGreaterThanOrEqual(kLong, kShort)
+
+        // Low-confidence tokens still truncate cleanly to minDrafts=1 even at 2M.
+        let lowProbs: [Float] = [0.15, 0.10, 0.08, 0.05, 0.05, 0.05, 0.05]
+        XCTAssertEqual(
+            policy.optimalDraftCount(draftProbs: lowProbs, minDrafts: 1, contextPosition: 2_097_152, qsaPairwiseShared: true),
+            1
+        )
+
+        // rows > 8 falls back to unshared KV cost (matching QWQSAEncoders rows <= 8 gate).
+        let unshared9 = policy.verifyCostBytes(verifyRows: 9, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: false)
+        let shared9 = policy.verifyCostBytes(verifyRows: 9, contextPosition: 524_288, kvBytesPerElem: 0.5, qsaPairwiseShared: true)
+        XCTAssertEqual(shared9, unshared9, accuracy: 1e-9)
+
+        // Explicit qsaClusterActive=false stays exact base cost (flat QSA), while true engages e-means cost.
+        let base4 = policy.verifyCostBytes(verifyRows: 4)
+        let flat1M = policy.verifyCostBytes(
+            verifyRows: 4, contextPosition: 1_048_576, kvBytesPerElem: 0.5,
+            qsaPairwiseShared: true, qsaClusterActive: false)
+        let cluster1M = policy.verifyCostBytes(
+            verifyRows: 4, contextPosition: 1_048_576, kvBytesPerElem: 0.5,
+            qsaPairwiseShared: true, qsaClusterActive: true)
+        XCTAssertEqual(flat1M, base4, accuracy: 1e-9)
+        XCTAssertGreaterThan(cluster1M, base4)
+
+        // Below the e-means pruning floor (< 69,632 tokens), qsaClusterActive=true stays an exact no-op.
+        let shortClusterFlag = policy.verifyCostBytes(
+            verifyRows: 4, contextPosition: 16_384, kvBytesPerElem: 0.5,
+            qsaPairwiseShared: true, qsaClusterActive: true)
+        XCTAssertEqual(shortClusterFlag, base4, accuracy: 1e-9)
+    }
+
     func testReadDraftTop1ProbabilitiesReusesCapacityAndMatchesSoftmax() throws {
         if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
             throw XCTSkip("Metal drafter allocation skipped on CI virtual GPU")

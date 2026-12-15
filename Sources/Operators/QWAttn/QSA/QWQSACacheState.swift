@@ -101,6 +101,17 @@ public enum QWQSAKVStorageMode: String, Sendable {
         }
     }
 
+    public var sparseGatedNAXUnionG2SplitKernelName: String {
+        switch self {
+        case .f32: return "qwg_attn_sparse_gated_nax_union_g2_split_f32"
+        case .f16: return "qwg_attn_sparse_gated_nax_union_g2_split_f16"
+        case .q8:  return "qwg_attn_sparse_gated_nax_union_g2_split_q8"
+        case .q4:  return "qwg_attn_sparse_gated_nax_union_g2_split_q4"
+        }
+    }
+
+    public static let qsaUnionMergeG2KernelName = "qwg_qsa_union_merge_g2"
+
     public var sparseGatedSplitKernelName: String {
         switch self {
         case .f32: return "qwg_attn_sparse_gated_split_f32"
@@ -216,6 +227,8 @@ public final class QWQSACacheState: @unchecked Sendable {
     public let attnOut: QWTensorValue
     public let splitPartO: QWTensorValue
     public let splitPartML: QWTensorValue
+    public let qsaUnionPacked: QWTensorValue?
+    public let qsaUnionCnt: QWTensorValue?
 
     public init(arena: QWArena, mixer a: any QWQSAMixerSpec, hidden: Int, capacity: Int,
                 kvMode: QWQSAKVStorageMode = .f16,
@@ -314,6 +327,8 @@ public final class QWQSACacheState: @unchecked Sendable {
         attnOut = try f32(a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([1, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([1, a.heads, maxSplits, 2], .f32))
+        qsaUnionPacked = nil
+        qsaUnionCnt = nil
     }
 
     /// Row-tiled state for a verify pass of `rows` tokens sharing `base`'s K/V and index caches.
@@ -358,6 +373,14 @@ public final class QWQSACacheState: @unchecked Sendable {
         attnOut = try f32(rows * a.heads * a.headDim)
         splitPartO = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, a.headDim], .f32))
         splitPartML = try act.allocate(QWTensorShape([splitRows, a.heads, maxSplits, 2], .f32))
+        if hasIndexCache && rows >= 2 {
+            let maxPairs = (splitRows + 1) / 2
+            qsaUnionPacked = try act.allocate(QWTensorShape([maxPairs, 1026], .i32))
+            qsaUnionCnt = try act.allocate(QWTensorShape([maxPairs], .i32))
+        } else {
+            qsaUnionPacked = nil
+            qsaUnionCnt = nil
+        }
     }
 
     /// Selects a contiguous KV/indexK/pooled partition `slot` out of `totalSlots`, or restores full capacity when `totalSlots <= 1`.

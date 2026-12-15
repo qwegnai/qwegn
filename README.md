@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.0-green.svg" alt="Release v0.54.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.1-green.svg" alt="Release v0.54.1"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -34,7 +34,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.54.0:** Scales sparse attention beyond `1M` up to **`16M` tokens** (dynamic KV page tables, 64-bit Metal offsets, MLA-DSA YaRN propagation, `QW_ECHO_LOGPROBS_WINDOWS` / `QW_LSA_MASS_PROBE` exact-vs-ULSA probes, `4.20M–4.28M` study & 3 CoreSVG charts) and passes **`69/69` `1M` 3-needle runs** (`6,033.3 / 120.87 tok/s` `Qwen3.6`, `+58.7%` pre / `+78.4%` dec `Qwen4`, `+26.1%` capability-routed LSA at `92K`, plus 10 `64K–1M` & Memory Pack CoreSVG charts). Ships surgical `Vault v2` AST recall (**`2.97×` TTFT**, **`-70.4%`** tokens, `430×–2,090×` faster TTFT vs raw `4M` on a `6.58M`-token repo), `.qwcache` × `DFlash-2` `validStart` decoupling (`100%` hits), `GigaChat4` NextN MTP sparse inheritance (**`+6.7%`**), `Sink-Rel` `fastT4` (**`+5.3%`**, `-89%` spill), and Apple9 verify-head (**`+4.4–15.3%`** step-ms) + unified multi-row `AQ*` GEMV unpack (**`+3.6–4.3%`**, `0 B` spill, greedy bit-exact). See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.54.1:** Unlocks bit-exact speculative verification from `262K` to **`2.14M` tokens** (`Qwen4-35B-A3B-QAT` + `DFlash-2` + `G=2` NAX shared-KV verify: **`205.3 tok/s`** at `2.14M`, **`+39.9%`** vs `v0.54.0`, **`2.68×`** vs serial `d=0`, `3/3` SHA-256 exact; **`+5.1–6.1%`** faster `1×`-load `e-means` prefill, **`-40.8 s`** TTFT at `2.14M`), adds **`O(1)` committed 4-gram PLD** across `2M+` tokens (**`356.2 tok/s`** `+99.6%` at `262K`, **`328.5 tok/s`** `+92.7%` at `1M`, SHA-256 exact), calibrates active-`e-means` `QWMoECostDraftPolicy` (`4K` bit-exact within `-0.42%`, `9/9` `QWServer` QA, `10/10` `Code-10`), and publishes the complete [Beyond-1M Capability Proof White Paper](docs/beyond-1m-ulsa-whitepaper.md) + evergreen `4K–2.14M` infographic. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -285,7 +285,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.54.0},
+  version = {0.54.1},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

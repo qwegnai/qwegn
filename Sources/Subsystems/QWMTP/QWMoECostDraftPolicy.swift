@@ -11,6 +11,14 @@ public struct QWMoECostDraftPolicy: Sendable {
     public let expertBytesPerUnique: Double
     public let draftOverheadBytes: Double
     public let routingCorrelation: Double
+    public let fullAttnLayers: Double
+    public let hasQSAIndexer: Bool
+    public let indexerDim: Int
+    public let indexerCompress: Int
+    public let qsaBudgetTokens: Int
+    public let kvHeads: Int
+    public let headDim: Int
+    public let qsaPairwiseCapable: Bool
     public private(set) var confidenceCalibration: Double = 1.0
     private let envDisabled: Bool
     private let fixedWindow: Bool
@@ -55,6 +63,21 @@ public struct QWMoECostDraftPolicy: Sendable {
         let (trunkParams, moeLayers) = Self.accumulateTrunkAndMoELayers(
             geometry: geometry, trunkBytesPerParam: tB
         )
+        let fullAttnCount = geometry.executionPlan.reduce(0) { $0 + (geometry.isFullAttention($1) ? 1 : 0) }
+        self.fullAttnLayers = Double(fullAttnCount) * visitScale
+        let hasQSA = geometry.indexerHeads > 0 && !geometry.usesAnyMLA
+        self.hasQSAIndexer = hasQSA
+        self.indexerDim = max(0, geometry.indexerHeadDim)
+        self.indexerCompress = max(1, geometry.indexerCompressRatio)
+        self.qsaBudgetTokens = geometry.indexerBudget > 0 ? geometry.indexerBudget : 2048
+        let kvH = max(1, geometry.kvHeads)
+        self.kvHeads = kvH
+        self.headDim = max(1, geometry.headDim)
+        self.qsaPairwiseCapable = hasQSA && geometry.headDim == 256
+            && geometry.kvHeads > 0 && geometry.qHeads % kvH == 0
+            && (geometry.qHeads / kvH) <= 8
+            && self.indexerCompress == 4
+            && (self.qsaBudgetTokens / self.indexerCompress) == 512
         let headBytes = Double(max(0, geometry.vocab)) * Double(max(1, geometry.hidden)) * tB
         self.denseBytesPerStep = trunkParams * visitScale * tB + headBytes
         if moeLayers > 0 && rawE > 0 && rawK > 0 && geometry.moeIntermediate > 0 {
@@ -126,10 +149,41 @@ public struct QWMoECostDraftPolicy: Sendable {
     }
 
     /// Total estimated memory-traffic cost (bytes) for verifying `verifyRows = 1 + k` tokens.
-    public func verifyCostBytes(verifyRows m: Int) -> Double {
+    /// When `e-means` coarse clustering is actively pruning (`useCluster == true`), adds amortized
+    /// `1x`-read selector traffic and sparse KV verify traffic (`ceil(rows / 2)` pairs under `G=2` NAX).
+    public func verifyCostBytes(
+        verifyRows m: Int,
+        contextPosition: Int = 0,
+        kvBytesPerElem: Double = 0.5,
+        qsaPairwiseShared: Bool = false,
+        qsaClusterActive: Bool? = nil
+    ) -> Double {
         let rows = max(1, m)
         let rowScale = 1.0 + 0.015 * Double(rows - 1)
-        return denseBytesPerStep * rowScale + expertBytesPerUnique * expectedUniqueExperts(verifyRows: rows)
+        let base = denseBytesPerStep * rowScale + expertBytesPerUnique * expectedUniqueExperts(verifyRows: rows)
+        guard hasQSAIndexer, fullAttnLayers > 0, contextPosition > qsaBudgetTokens else {
+            return base
+        }
+        let blockTopK = qsaBudgetTokens / indexerCompress
+        let totalBlocks = (contextPosition + rows) / indexerCompress
+        let numClusters = (totalBlocks >> 10) * 64
+        let canPrune = blockTopK <= 2048 && numClusters >= 2 * max(544, blockTopK + 32)
+        let useCluster = (qsaClusterActive ?? (contextPosition > QWLSAConfig.qsaAutoClusterThresholdTokens)) && canPrune
+        guard useCluster else { return base }
+        let idxElemBytes = Double(max(1, indexerDim) * 2)
+        let coarseBytes = fullAttnLayers * Double(contextPosition / 64) * idxElemBytes
+        let candBytes = fullAttnLayers * 8704.0 * idxElemBytes * (1.0 + 0.35 * Double(rows - 1))
+        let selectorRaw = coarseBytes + candBytes
+        let kvTokBytes = 2.0 * Double(kvHeads * headDim) * max(0.5, kvBytesPerElem)
+        let pairwiseActive = qsaPairwiseShared && qsaPairwiseCapable
+            && rows >= 2 && rows <= 8
+            && contextPosition >= 16_384 && ((contextPosition + 1) / indexerCompress > blockTopK)
+        let kvRowUnits = pairwiseActive
+            ? (Double((rows + 1) / 2) * 1.15)
+            : Double(rows)
+        let kvRaw = fullAttnLayers * kvRowUnits * Double(qsaBudgetTokens) * kvTokBytes
+        // Scatter-gather & multi-stage dispatch amplification (~4x vs contiguous GEMM weights).
+        return base + 4.0 * (selectorRaw + kvRaw)
     }
 
     /// Picks lossless prefix length `k` in `minDrafts...draftProbs.count` maximizing
@@ -137,7 +191,11 @@ public struct QWMoECostDraftPolicy: Sendable {
     public func optimalDraftCount(
         draftProbs: [Float],
         minDrafts: Int = 1,
-        includeDraftOverhead: Bool = true
+        includeDraftOverhead: Bool = true,
+        contextPosition: Int = 0,
+        kvBytesPerElem: Double = 0.5,
+        qsaPairwiseShared: Bool = false,
+        qsaClusterActive: Bool? = nil
     ) -> Int {
         let maxD = draftProbs.count
         guard maxD > 0 else { return 0 }
@@ -158,7 +216,12 @@ public struct QWMoECostDraftPolicy: Sendable {
                 expectedTokens += survival
             }
             if k >= kLo {
-                let cost = max(1.0, baseOverhead + verifyCostBytes(verifyRows: 1 + k))
+                let cost = max(1.0, baseOverhead + verifyCostBytes(
+                    verifyRows: 1 + k,
+                    contextPosition: contextPosition,
+                    kvBytesPerElem: kvBytesPerElem,
+                    qsaPairwiseShared: qsaPairwiseShared,
+                    qsaClusterActive: qsaClusterActive))
                 let score = expectedTokens / cost
                 if score > bestScore {
                     bestScore = score

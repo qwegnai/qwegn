@@ -95,6 +95,30 @@ For a full 6-indicator scientific evaluation past `1M` tokens — position-bucke
 - **Accuracy Cliffs Past `1M`:** `Qwen4-QAT` sustains `8/8` MK-NIAH, `2/2` 3-hop VT, and `2/2` overwrite through `2.09M` (`2×` YaRN) and `2/2` VT / `6/8` MK / `82.9%` `top-1` / `PPL = 1.322` at `4.20M` (`65.2 tok/s`); RoPE-free `Inkling-2-Mini` shows `0.0000` NLL drift (`1M → 2M`), `95.2%` `top-1` at `1.81M`, and `8/8` MK-NIAH at `4.28M`; `Qwen3.6` holds flat `5,604 tok/s` prefill at `4.20M` and rescues `1M`/`1.5M` retrieval via `--lsa-budget 8192`; `GigaChat4` accelerates `+8.9%` at `1M` via NextN MTP `d=1` (`66.4 tok/s`) before hitting a `-58.9 pp` `top-1` cliff at `1.5M` (`48×` YaRN, masked in local PPL by 24 GDN layers).
 - **ULSA Extrapolation vs Memory Packs (`~6.58M`-Token Codebase):** `.qwcache` + Vault v2 cuts per-turn tokens `-99.45%` (`35.6K` vs `4.20M`), accelerates TTFT **`430×–2,090×`** (`0.74–2.38 s` vs `749–2,459 s`), achieves `6/6` (`100%`) recall + live `<|memory_delta|>` overwrites (`2/3` bare exact on `Qwen4` and `Inkling-2`; `Qwen3.6` read `CURRENT-4260` before hitting the `200`-token cap), and runs `+75%–100%` faster serial decode.
 
+### Long-Context Speculative Verification (`4K → 2.14M`, `Qwen4-35B-A3B-QAT` + `DFlash-2`)
+
+To keep speculative verification fast across `64K–2.14M` contexts, Qwegn combines **`1×`-read `M`-row tiled QSA selectors** (`qwg_qsa_scores_tiled`, `qwg_emeans_qsa_score_coarse_fp32_tiled`, `heads == 4` `emeans_qsa_relu_dot`), **Apple10 NAX pairwise (`G=2`) exact masked shared-KV Split-K QSA verify** (`qwg_qsa_union_merge_g2` + `qwg_attn_sparse_gated_nax_union_g2_split_{f32,f16,q8,q4}`, capability-gated at `pos0 >= 16,384` with 64-bit offsets), **`O(1)` committed-only 4-gram `QWSuffixCopyIndex` PLD** across `64K–2M+`, and active-`e-means` `QWMoECostDraftPolicy` calibration (see [specs/08](../specs/08-agentic-speculation-and-radix-scheduling.md) and [specs/10](../specs/10-unified-latent-sparse-attention.md)).
+
+<p align="center">
+  <img src="../assets/qwegn_qsa_spec_verify_qwen4.svg" alt="Qwegn Qwen4-35B-A3B-QAT + DFlash-2 Long-Context Speculative Verification Scaling (4K to 2.14M Tokens)" width="100%">
+</p>
+
+Quiet-GPU 2-round alternating paired A/B (`--kv-mode q4 --temperature 0 --no-profile --no-load-vision --mtp-backend dflash2 --mtp-drafts 7 --mtp-relaxed-margin 0`, `0` steady-state GPU allocations, `0` post-freeze PSOs) on Apple M5 Max (`Mac17,6`):
+
+| Rung (`Prompt Tok`) | Workload | Prefill (`tok/s`, TTFT) | Serial `d=0` | **`DFlash-2` Decode (`tok/s`, `vs d=0`)** | UMA Plan / Dyn RSS | Fidelity & Parity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`4K`** (`3.7K–3.8K`) | `code512` / `needle3` | `5,826.1` (`0.6 s`) / `5,709.0` | `123.3` / `119.7` | **`199.7`** (`1.62×`) / **`274.2`** (`2.29×`, `5.50/rnd`) | `36.9 / 8.9 GiB` | `100%` SHA-256 vs `v0.54.0` (`-0.42% / -0.28%`), **`3/3`** |
+| **`64K`** (`82.1K`) | `code512` / `needle3` | `4,252.8` (`19.3 s`) / `4,254.9` | `117.2` / `106.0` | `162.4` (`1.39×`) / **`206.7`** (`1.95×`, `5.00/rnd`) | `37.8 / 9.9 GiB` | `needle3` **`3/3`** & `100%` SHA-256; `T=0.6` seeded exact |
+| **`262K`** (`295.5K`) | `code512` / `needle3` | **`3,976.1`** (`74.3 s`) | `105.7` / `103.8` | **`180.3`** (`1.71×`) / **`236.0`** (`2.27×`, `5.00/rnd`) | `39.7 / 11.8 GiB` | **`3/3`** & `100%` SHA-256 (`needle3`) |
+| | `verbatim` (`O(1)` PLD) | **`3,868.4`** (`76.4 s`) | `104.4` | **`356.2`** (**`3.41×`** · **`8.00/rnd`**) | `39.7 / 11.8 GiB` | **`100%`** exact verbatim SHA-256 |
+| **`524K`** (`585.6K`) | `code512` / `needle3` | **`3,703.1`** (`158.1 s`) | `96.2` / `95.4` | **`137.8`** (`1.43×`) / **`230.5`** (`2.42×`, `5.50/rnd`) | `42.3 / 14.4 GiB` | **`3/3`** & `100%` SHA-256 (`needle3`) |
+| **`1M`** (`1.08M`) | `code512` / `needle3` | **`3,442.6`** (`312.4 s`) | `90.4` / `86.6` | `134.4` (`1.49×`) / **`228.7`** (`2.64×`, `5.50/rnd`) | `46.9 / 19.0 GiB` | **`3/3`** & `100%` SHA-256 (`needle3`) |
+| | `verbatim` (`O(1)` PLD) | **`3,480.5`** (`309.0 s`) | `88.9` | **`328.5`** (**`3.69×`** · **`7.47/rnd`**) | `46.9 / 19.0 GiB` | **`100%`** exact verbatim SHA-256 |
+| **`1.5M`** (`1.53M`) | `code512` / `needle3` | **`3,318.0`** (`461.5 s`) | `83.4` / `82.0` | `108.7` (`1.30×`) / **`219.1`** (`2.67×`, `5.50/rnd`) | `51.8 / 24.0 GiB` | **`3/3`** & `100%` SHA-256 (`needle3`) |
+| **`2M`** (`2.14M`) | `code512` / `needle3` | **`3,131.6`** (`682.8 s`) | `80.2` / `76.6` | `124.6` (`1.55×`) / **`205.3`** (**`2.68×`**, `5.50/rnd`) | `56.7 / 28.9 GiB` | **`3/3`** & `100%` SHA-256 (`needle3`) |
+
+*Paired A/B vs `v0.54.0` (`a467d198`):* `needle3` **`+11.9%` (`262K`) → `+39.9%` (`2.14M`)** and `verbatim` **`+99.6%` (`262K`) / `+92.7%` (`1M`)** (`100%` SHA-256 exact); `e-means` prefill **`+5.1%` to `+6.1%`** (`-19.1 s` @`1M`, `-40.8 s` @`2.14M`); open-ended `code512` (`master → cand`): `4K` `-0.42%`, `64K` `168.1 → 162.4` (`-3.40%`), `262K` `165.6 → 180.3` (`+8.91%`), `524K` `130.8 → 137.8` (`+5.34%`), `1M` `137.4 → 134.4` (`-2.13%`, faster `19.5 → 19.1 ms/rnd`), `1.5M` `125.4 → 108.7` (`-13.31%`, non-det phrasing), `2.14M` `131.7 → 124.6` (`-5.39%`, matched `21.1 → 21.0 ms/rnd`). Live `QWServer` `Law 28` QA (`S1–S9`, `context=90,112`): `9/9 PASS` (`0` server errors). `llmprobe Code-10`: **`10/10 (100%)`** (`HumanEval 5/5`, `MBPP 5/5`, `201.9–275.1 tok/s` e2e HTTP).
+
 ## LSA Usage Manual
 
 ### 1. Zero-Config CLI Usage (`run`, `repl`, `serve`)

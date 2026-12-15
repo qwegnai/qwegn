@@ -12,6 +12,30 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.54.1] - 2026-12-15
+
+Qwegn v0.54.1 speeds up speculative verification from 262K to 2.14M tokens and indexes 2M+ verbatim repeats in O(1) time. This release doubles verbatim decode speed, lifts 2.14M needle decode +39.9%, and cuts 2.14M prefill TTFT by 40.8 seconds.
+
+### Headline Results (`Qwen4-35B-A3B-QAT` + `DFlash-2`, M5 Max, `q4` KV)
+
+| Workload | `v0.54.1` Speed | Gain vs `v0.54.0` | Parity & QA |
+| --- | --- | --- | --- |
+| `verbatim` `O(1)` PLD (`262K` / `1M`) | **`356.2`** / **`328.5 tok/s`** | **`+99.6%`** (`2.00×`) / **`+92.7%`** | **`100%`** SHA-256 exact |
+| `needle3` `G=2` NAX (`1M` / `2.14M`) | **`228.7`** / **`205.3 tok/s`** | **`+20.9%`** / **`+39.9%`** (`2.68×` `d=0`) | **`3/3`** SHA-256 exact |
+| `1×`-load `e-means` prefill (`1M` / `2.14M`) | **`3,443`** / **`3,132 tok/s`** | **`+6.1%`** (`-19.1 s`) / **`+6.0%`** (`-40.8 s`) | **`0`** steady allocs |
+| `4K` non-regression & live QA | **`199.7`** `code` · **`274.2`** `needle` | **`-0.42%`** / **`-0.28%`** (noise) | **`9/9`** Server · **`10/10`** Code |
+
+### Speed Gains
+
+- **Long-context `O(1)` PLD (`+99.6%`):** Index committed 4-grams across `2M+` tokens (`356.2 tok/s` at `262K`, `328.5` at `1M`, bit-exact).
+- **Long-context QSA verify (`+39.9%`):** Add `G=2` NAX shared-KV verify (`205.3 tok/s` at `2.14M`, `228.7` at `1M`, `3/3` bit-exact).
+- **`1×`-load `e-means` QSA prefill (`+6.1%`):** Specialize `heads == 4` coarse score loads (`+5.1–6.1%` across `262K–2.14M`, `-40.8 s` TTFT at `2.14M`).
+
+### Added
+
+- **Long-context QSA cost policy:** Model active `e-means` and `G=2` verify in `QWMoECostDraftPolicy` (`>= 16K` gate keeps `4K` bit-exact).
+- **Beyond-`1M` proof white paper:** Add `4K–2.14M` speculative verification proof, seven-pillar rubric, and CoreSVG chart to `docs/beyond-1m-ulsa-whitepaper.md`.
+
 ## [0.54.0] - 2026-12-14
 
 Qwegn v0.54.0 extends sparse attention to 16M tokens, upgrades Vault v2 recall, and speeds up Apple9 decode. This release passes 69/69 1M needle runs and cuts 6.58M-token repo TTFT 430×–2,090× vs 4M with Memory Packs.
