@@ -64,7 +64,7 @@ extension SettingsView {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if !isExternalDrafterSelected {
+                if !isExternalDrafterSelected && !isDSparkSelected {
                     formRow(label: "Draft Strategy:", key: "mtpDraftStrategy") {
                         Picker("", selection: $draftSettings.mtpDraftStrategy) {
                             Text("Hybrid (MTP + N-Gram)").tag("hybrid")
@@ -75,6 +75,16 @@ extension SettingsView {
                         .pickerStyle(.menu)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                }
+
+                if isDSparkSelected {
+                    Divider()
+
+                    settingsToggleRow(
+                        "DSpark Confidence Schedule",
+                        key: "dsparkConfidenceSchedule",
+                        isOn: $draftSettings.dsparkConfidenceSchedule
+                    )
                 }
 
                 if draftSettings.mtpBackend == "variational" {
@@ -106,7 +116,7 @@ extension SettingsView {
                     )
                 }
 
-                if !isExternalDrafterSelected {
+                if !isExternalDrafterSelected && !isDSparkSelected {
                     Divider()
 
                     settingsToggleRow(
@@ -170,7 +180,11 @@ extension SettingsView {
                     }
 
                     formRow(label: "Selector Top-K:", key: "dflashSelectorTopK") {
+                        let topKPresets = [1, 4, 8, 16]
                         Picker("", selection: $draftSettings.dflashSelectorTopK) {
+                            if !topKPresets.contains(draftSettings.dflashSelectorTopK) {
+                                Text("\(draftSettings.dflashSelectorTopK) (Custom)").tag(draftSettings.dflashSelectorTopK)
+                            }
                             Text("1 (Argmax)").tag(1)
                             Text("4").tag(4)
                             Text("8").tag(8)

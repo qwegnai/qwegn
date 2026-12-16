@@ -147,7 +147,11 @@ public final class QWEngineSession: @unchecked Sendable {
 
     @discardableResult
     func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
-        if moeCostPolicy == nil {
+        if let existing = moeCostPolicy {
+            if let bytes = drafterWeightBytes, abs(existing.draftOverheadBytes - max(0.0, bytes)) > 1.0 {
+                moeCostPolicy = existing.withDraftOverheadBytes(bytes)
+            }
+        } else {
             moeCostPolicy = QWMoECostDraftPolicy(
                 geometry: geometry, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
             )

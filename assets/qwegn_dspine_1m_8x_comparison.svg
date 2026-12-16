@@ -1,0 +1,292 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 936" width="960" height="936">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b14"/><stop offset="0.5" stop-color="#0d1424"/><stop offset="1" stop-color="#080c17"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#131d33" stop-opacity="0.96"/><stop offset="1" stop-color="#0b1120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="aEm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.22"/><stop offset="1" stop-color="#34d399" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="emV" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <style>
+    svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
+  </style>
+
+  <rect width="960" height="936" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="960" height="5" fill="url(#mark)" opacity="0.95"/>
+
+  <!-- Header -->
+  <g transform="translate(28, 20)">
+    <rect x="0" y="0" width="244" height="27" rx="13.5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <circle cx="15" cy="13.5" r="4.2" fill="#34d399"/>
+    <text x="28" y="18" class="mono" font-size="11.5" font-weight="700" fill="#a7f3d0">QWEGN v0.54.2 · DSPINE 1M &amp; 8×</text>
+    <rect x="254" y="0" width="428" height="27" rx="13.5" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="468" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc">455.7 PEAK · 309.6 / 187.2 @ 1M · 627.2 @ 8×</text>
+    <text x="0" y="59" class="sans" font-size="23.5" font-weight="800" fill="#f8fafc">Qwen4-35B-A3B-QAT + DSpine vs DFlash-2 &amp; Serial</text>
+    <text x="0" y="84" class="sans" font-size="13.2" font-weight="500" fill="#cbd5e1">Full llmprobe Qualification · 512 → 1M (1,048,727-tok) Scaling · 1× → 8× Concurrency · q4 KV</text>
+    <text x="0" y="105" class="mono" font-size="11.8" fill="#94a3b8">Overlapped Context Update · 1-CB MoE Fusion · Embedded 98K SHVQ4 Pass-1 Head · G=2 Shared-KV NAX</text>
+  </g>
+
+  <!-- Qwegn Brand Pill -->
+  <g transform="translate(728, 18)">
+    <rect width="204" height="58" rx="13" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="11" y="11" width="36" height="36" rx="9" fill="url(#mark)"/>
+    <text x="29" y="36" text-anchor="middle" class="sans" font-size="21" font-weight="900" fill="#04110c">Q</text>
+    <text x="56" y="29" class="sans" font-size="20.5" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="56" y="46" class="mono" font-size="11" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  </g>
+
+  <!-- 4 Hero Cards -->
+  <g transform="translate(28, 140)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="32" class="mono" font-size="20" font-weight="800" fill="#6ee7b7">455.7 / 309.6</text>
+    <text x="14" y="52" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Spec peak / 1M pred tok/s</text>
+    <text x="14" y="68" class="mono" font-size="11" fill="#34d399">187.2 @ 1M novel (+39.3% vs DF2)</text>
+  </g>
+  <g transform="translate(257, 140)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="32" class="mono" font-size="20" font-weight="800" fill="#7dd3fc">627.2 tok/s</text>
+    <text x="14" y="52" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">8× concurrency (3.06× 1×)</text>
+    <text x="14" y="68" class="mono" font-size="11" fill="#38bdf8">205.0 1× med (+15.6%) · -41% TTFT</text>
+  </g>
+  <g transform="translate(486, 140)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#fbbf24" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="32" class="mono" font-size="20" font-weight="800" fill="#fde68a">291/291 · 0.0000</text>
+    <text x="14" y="52" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">100% MUST API · nats KLD</text>
+    <text x="14" y="68" class="mono" font-size="11" fill="#fbbf24">100% top-1 · 8 ms cache (247×)</text>
+  </g>
+  <g transform="translate(715, 140)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#34d399" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="32" class="mono" font-size="20" font-weight="800" fill="#6ee7b7">83/100 · 70/92</text>
+    <text x="14" y="52" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Code-100 (med) · Core-92 (off)</text>
+    <text x="14" y="68" class="mono" font-size="11" fill="#34d399">36/50 Hard-50 · 3/3 @ 1.05M needle</text>
+  </g>
+
+  <!-- Left Panel: 512 -> 1M Context Scaling -->
+  <g transform="translate(28, 232)">
+    <rect width="482" height="392" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="28" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">512 → 1M SPECULATIVE DECODE SCALING (q4 KV)</text>
+    <rect x="412" y="11" width="54" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
+    <text x="439" y="26" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">tok/s</text>
+
+    <!-- Dedicated 2-row Legend (>= 14px below title) -->
+    <polygon points="24,48 29,53 24,58 19,53" fill="#34d399"/>
+    <text x="35" y="57" class="sans" font-size="12" font-weight="600" fill="#a7f3d0">v0.54.2 DSpine Pred</text>
+    <circle cx="182" cy="53" r="4" fill="#38bdf8"/>
+    <text x="192" y="57" class="sans" font-size="12" font-weight="600" fill="#bae6fd">v0.54.2 DSpine Novel</text>
+    <circle cx="348" cy="53" r="3.8" fill="#fbbf24"/>
+    <text x="358" y="57" class="sans" font-size="12" font-weight="600" fill="#fde68a">Prev DFlash-2</text>
+    <line x1="19" y1="71" x2="31" y2="71" stroke="#64748b" stroke-width="2.2" stroke-dasharray="4 3"/>
+    <text x="36" y="75" class="sans" font-size="11.5" font-weight="600" fill="#94a3b8">Serial d=0 (90.4 @ 1M) · DSpine 1M = 2.07× novel / 3.42× pred</text>
+
+    <line x1="54.0" y1="324.0" x2="456.0" y2="324.0" stroke="#475569" stroke-width="1.4"/>
+    <line x1="54.0" y1="88.0" x2="54.0" y2="324.0" stroke="#475569" stroke-width="1.4"/>
+    <text x="46.0" y="328.0" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">0</text>
+    <line x1="54.0" y1="267.8" x2="456.0" y2="267.8" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="46.0" y="271.8" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">100</text>
+    <line x1="54.0" y1="211.6" x2="456.0" y2="211.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="46.0" y="215.6" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">200</text>
+    <line x1="54.0" y1="155.4" x2="456.0" y2="155.4" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="46.0" y="159.4" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">300</text>
+    <line x1="54.0" y1="99.2" x2="456.0" y2="99.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="46.0" y="103.2" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">400</text>
+    <line x1="54.0" y1="324.0" x2="54.0" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="54.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">512</text>
+    <line x1="163.6" y1="324.0" x2="163.6" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="163.6" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">4K</text>
+    <line x1="236.7" y1="324.0" x2="236.7" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="236.7" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">16K</text>
+    <line x1="309.8" y1="324.0" x2="309.8" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="309.8" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">64K</text>
+    <line x1="382.9" y1="324.0" x2="382.9" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="382.9" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">256K</text>
+    <line x1="419.5" y1="324.0" x2="419.5" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="419.5" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">512K</text>
+    <line x1="456.0" y1="324.0" x2="456.0" y2="329.0" stroke="#475569" stroke-width="1.2"/>
+    <text x="456.0" y="345.0" text-anchor="middle" class="mono" font-size="11.5" fill="#cbd5e1">1M</text>
+    <polygon points="54.0,108.1 163.6,109.8 200.2,113.2 236.7,114.4 273.3,108.9 309.8,111.9 346.4,123.4 382.9,128.5 419.5,136.7 456.0,150.0 456.0,324.0 54.0,324.0" fill="url(#aEm)"/>
+    <polyline points="54.0,253.2 163.6,254.7 309.8,258.9 382.9,264.6 419.5,269.9 456.0,273.2" fill="none" stroke="#64748b" stroke-width="2.2" stroke-dasharray="4 3"/>
+    <polyline points="54.0,226.5 163.6,233.7 236.7,235.2 273.3,213.6 309.8,210.4 382.9,222.7 419.5,246.6 456.0,248.5" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 3"/>
+    <polyline points="54.0,192.1 163.6,188.2 200.2,208.0 236.7,207.3 273.3,199.6 309.8,202.4 346.4,202.2 382.9,187.9 419.5,220.4 456.0,218.8" fill="none" stroke="#38bdf8" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="54.0,108.1 163.6,109.8 200.2,113.2 236.7,114.4 273.3,108.9 309.8,111.9 346.4,123.4 382.9,128.5 419.5,136.7 456.0,150.0" fill="none" stroke="#34d399" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="54.0" cy="253.2" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="163.6" cy="254.7" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="309.8" cy="258.9" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="382.9" cy="264.6" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="419.5" cy="269.9" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="456.0" cy="273.2" r="3.4" fill="#64748b" stroke="#0b1120" stroke-width="1"/>
+    <circle cx="54.0" cy="226.5" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="163.6" cy="233.7" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="236.7" cy="235.2" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="273.3" cy="213.6" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="309.8" cy="210.4" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="382.9" cy="222.7" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="419.5" cy="246.6" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="456.0" cy="248.5" r="3.8" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="54.0" cy="192.1" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="163.6" cy="188.2" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="200.2" cy="208.0" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="236.7" cy="207.3" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="273.3" cy="199.6" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="309.8" cy="202.4" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="346.4" cy="202.2" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="382.9" cy="187.9" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="419.5" cy="220.4" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <circle cx="456.0" cy="218.8" r="4.2" fill="#38bdf8" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="54.0,103.1 59.0,108.1 54.0,113.1 49.0,108.1" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="163.6,104.8 168.6,109.8 163.6,114.8 158.6,109.8" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="200.2,108.2 205.2,113.2 200.2,118.2 195.2,113.2" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="236.7,109.4 241.7,114.4 236.7,119.4 231.7,114.4" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="273.3,103.9 278.3,108.9 273.3,113.9 268.3,108.9" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="309.8,106.9 314.8,111.9 309.8,116.9 304.8,111.9" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="346.4,118.4 351.4,123.4 346.4,128.4 341.4,123.4" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="382.9,123.5 387.9,128.5 382.9,133.5 377.9,128.5" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="419.5,131.7 424.5,136.7 419.5,141.7 414.5,136.7" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <polygon points="456.0,145.0 461.0,150.0 456.0,155.0 451.0,150.0" fill="#34d399" stroke="#0b1120" stroke-width="1.2"/>
+    <text x="58.0" y="98.1" text-anchor="start" class="mono" font-size="11.2" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">384.3</text>
+    <text x="58.0" y="98.1" text-anchor="start" class="mono" font-size="11.2" font-weight="800" fill="#6ee7b7">384.3</text>
+    <text x="309.8" y="101.9" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">377.5</text>
+    <text x="309.8" y="101.9" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="#6ee7b7">377.5</text>
+    <text x="382.9" y="118.5" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">347.9</text>
+    <text x="382.9" y="118.5" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="#6ee7b7">347.9</text>
+    <text x="460.0" y="136.0" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">309.6</text>
+    <text x="460.0" y="136.0" text-anchor="end" class="mono" font-size="11.5" font-weight="800" fill="#6ee7b7">309.6</text>
+    <text x="58.0" y="183.1" text-anchor="start" class="mono" font-size="11.0" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">234.8</text>
+    <text x="58.0" y="183.1" text-anchor="start" class="mono" font-size="11.0" font-weight="800" fill="#7dd3fc">234.8</text>
+    <text x="382.9" y="177.9" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">242.2</text>
+    <text x="382.9" y="177.9" text-anchor="middle" class="mono" font-size="11.2" font-weight="800" fill="#7dd3fc">242.2</text>
+    <text x="462.0" y="205.8" text-anchor="end" class="mono" font-size="11.0" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">187.2 (+39%)</text>
+    <text x="462.0" y="205.8" text-anchor="end" class="mono" font-size="11.0" font-weight="800" fill="#7dd3fc">187.2 (+39%)</text>
+    <text x="58.0" y="242.5" text-anchor="start" class="mono" font-size="10.6" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">173.5</text>
+    <text x="58.0" y="242.5" text-anchor="start" class="mono" font-size="10.6" font-weight="800" fill="#fde68a">173.5</text>
+    <text x="382.9" y="238.7" text-anchor="middle" class="mono" font-size="10.6" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">180.3</text>
+    <text x="382.9" y="238.7" text-anchor="middle" class="mono" font-size="10.6" font-weight="800" fill="#fde68a">180.3</text>
+    <text x="454.0" y="263.5" text-anchor="end" class="mono" font-size="10.6" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">134.4</text>
+    <text x="454.0" y="263.5" text-anchor="end" class="mono" font-size="10.6" font-weight="800" fill="#fde68a">134.4</text>
+    <text x="58.0" y="268.2" text-anchor="start" class="mono" font-size="10.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">126.0</text>
+    <text x="58.0" y="268.2" text-anchor="start" class="mono" font-size="10.5" font-weight="800" fill="#94a3b8">126.0</text>
+    <text x="454.0" y="288.2" text-anchor="end" class="mono" font-size="10.5" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">90.4</text>
+    <text x="454.0" y="288.2" text-anchor="end" class="mono" font-size="10.5" font-weight="800" fill="#94a3b8">90.4</text>
+    <text x="255" y="374" text-anchor="middle" class="mono" font-size="11" fill="#94a3b8">CONTEXT TOKENS (LOG2 SCALE: 512 TO 1,048,727 TOKENS · 3/3 @ 1.05M NEEDLE)</text>
+  </g>
+
+  <!-- Right Panel: 1x -> 8x Concurrency Scaling -->
+  <g transform="translate(524, 232)">
+    <rect width="408" height="392" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="28" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">1× → 8× CONCURRENCY SCALING</text>
+    <rect x="338" y="11" width="54" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
+    <text x="365" y="26" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">tok/s</text>
+
+    <!-- Dedicated Legend (>= 14px below title) -->
+    <rect x="18" y="46" width="11" height="11" rx="3" fill="#10b981"/>
+    <text x="34" y="56" class="sans" font-size="12" font-weight="600" fill="#a7f3d0">v0.54.2 DSpine</text>
+    <rect x="146" y="46" width="11" height="11" rx="3" fill="#38bdf8" fill-opacity="0.8"/>
+    <text x="162" y="56" class="sans" font-size="12" font-weight="600" fill="#bae6fd">Prev DFlash-2</text>
+    <circle cx="274" cy="51.5" r="3.6" fill="#fbbf24"/>
+    <text x="283" y="56" class="sans" font-size="12" font-weight="600" fill="#fde68a">Uncached Wall</text>
+    <text x="18" y="74" class="mono" font-size="11" fill="#94a3b8">Decode Sum tok/s (maxSessions=8 · 1× TTFT 86.5 vs 145.9 ms)</text>
+
+    <line x1="52.0" y1="324.0" x2="386.0" y2="324.0" stroke="#475569" stroke-width="1.4"/>
+    <line x1="52.0" y1="88.0" x2="52.0" y2="324.0" stroke="#475569" stroke-width="1.4"/>
+    <text x="44.0" y="328.0" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">0</text>
+    <line x1="52.0" y1="256.6" x2="386.0" y2="256.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="44.0" y="260.6" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">200</text>
+    <line x1="52.0" y1="189.1" x2="386.0" y2="189.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="44.0" y="193.1" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">400</text>
+    <line x1="52.0" y1="121.7" x2="386.0" y2="121.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="44.0" y="125.7" text-anchor="end" class="mono" font-size="11.5" fill="#94a3b8">600</text>
+    <rect x="64.9" y="264.2" width="19.0" height="59.8" rx="4" fill="#38bdf8" fill-opacity="0.78"/>
+    <rect x="86.9" y="254.9" width="19.0" height="69.1" rx="4" fill="url(#emV)"/>
+    <text x="85.4" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">1×</text>
+    <text x="96.4" y="246.9" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">205.0</text>
+    <text x="96.4" y="246.9" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="#6ee7b7">205.0</text>
+    <rect x="131.7" y="253.0" width="19.0" height="71.0" rx="4" fill="#38bdf8" fill-opacity="0.78"/>
+    <rect x="153.7" y="251.5" width="19.0" height="72.5" rx="4" fill="url(#emV)"/>
+    <text x="152.2" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">2×</text>
+    <text x="163.2" y="243.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">215.1</text>
+    <text x="163.2" y="243.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="#6ee7b7">215.1</text>
+    <rect x="198.5" y="218.5" width="19.0" height="105.5" rx="4" fill="#38bdf8" fill-opacity="0.78"/>
+    <rect x="220.5" y="218.2" width="19.0" height="105.8" rx="4" fill="url(#emV)"/>
+    <text x="219.0" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">4×</text>
+    <text x="230.0" y="210.2" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">313.9</text>
+    <text x="230.0" y="210.2" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="#6ee7b7">313.9</text>
+    <rect x="265.3" y="148.4" width="19.0" height="175.6" rx="4" fill="#38bdf8" fill-opacity="0.78"/>
+    <rect x="287.3" y="145.5" width="19.0" height="178.5" rx="4" fill="url(#emV)"/>
+    <text x="285.8" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">6×</text>
+    <text x="296.8" y="137.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">529.4</text>
+    <text x="296.8" y="137.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="#6ee7b7">529.4</text>
+    <rect x="332.1" y="116.8" width="19.0" height="207.2" rx="4" fill="#38bdf8" fill-opacity="0.78"/>
+    <rect x="354.1" y="112.5" width="19.0" height="211.5" rx="4" fill="url(#emV)"/>
+    <text x="352.6" y="345.0" text-anchor="middle" class="mono" font-size="12" fill="#cbd5e1">8×</text>
+    <text x="363.6" y="104.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">627.2</text>
+    <text x="363.6" y="104.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="800" fill="#6ee7b7">627.2</text>
+    <polyline points="85.4,268.0 152.2,257.6 219.0,228.6 285.8,241.3 352.6,230.8" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="5 3"/>
+    <circle cx="85.4" cy="268.0" r="3.6" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="152.2" cy="257.6" r="3.6" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="219.0" cy="228.6" r="3.6" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="285.8" cy="241.3" r="3.6" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <circle cx="352.6" cy="230.8" r="3.6" fill="#fbbf24" stroke="#0b1120" stroke-width="1.1"/>
+    <text x="219.0" y="245.6" text-anchor="middle" class="mono" font-size="10.3" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">283 wall</text>
+    <text x="219.0" y="245.6" text-anchor="middle" class="mono" font-size="10.3" font-weight="800" fill="#fde68a">283 wall</text>
+    <text x="352.6" y="247.8" text-anchor="middle" class="mono" font-size="10.3" font-weight="800" fill="none" stroke="#0b1120" stroke-width="3.8" stroke-linejoin="round">277 wall</text>
+    <text x="352.6" y="247.8" text-anchor="middle" class="mono" font-size="10.3" font-weight="800" fill="#fde68a">277 wall</text>
+    <text x="219" y="374" text-anchor="middle" class="mono" font-size="11" fill="#94a3b8">CONCURRENT HTTP STREAMS (1× TO 8× · 627.2 PEAK SUM)</text>
+  </g>
+
+  <!-- Bottom Panel: Full llmprobe Scorecard, Evals & Cortex Comparison -->
+  <g transform="translate(28, 638)">
+    <rect width="904" height="202" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="29" class="sans" font-size="15" font-weight="800" fill="#f8fafc">FULL LLMPROBE SCORECARD, TASK EVALUATIONS &amp; LONG-CONTEXT COMPARISON (v0.54.2 vs PREVIOUS)</text>
+    <line x1="18" y1="41" x2="886" y2="41" stroke="#1e293b" stroke-width="1.2"/>
+
+    <!-- Column 1 -->
+    <g transform="translate(18, 63)">
+      <text x="0" y="0" class="sans" font-size="13.5" font-weight="700" fill="#6ee7b7">llmprobe --full Engine &amp; Cache</text>
+      <text x="0" y="24" class="mono" font-size="12.5" fill="#e2e8f0">• MUST API: 291/291 (100.0%, 0 500s)</text>
+      <text x="0" y="46" class="mono" font-size="12.5" fill="#e2e8f0">• Fidelity: 100.0% · 0.0000 nats KLD</text>
+      <text x="0" y="68" class="mono" font-size="12.5" fill="#e2e8f0">• Capability &amp; Agentic: 37/37 · 71/88</text>
+      <text x="0" y="90" class="mono" font-size="12.5" fill="#cbd5e1">• Prefix Cache: 8 ms (246.9×) · 58 ms T2</text>
+      <text x="0" y="112" class="mono" font-size="12.5" fill="#34d399">• 3-Min Load Drift: -0.1% (205.0 steady)</text>
+    </g>
+
+    <!-- Column 2 -->
+    <g transform="translate(316, 63)">
+      <text x="0" y="0" class="sans" font-size="13.5" font-weight="700" fill="#7dd3fc">Task Evals (DSpine vs Prev DFlash-2)</text>
+      <text x="0" y="24" class="mono" font-size="12.5" fill="#e2e8f0">• Code-100 (med): 83/100 (168.8s vs 217.1s)</text>
+      <text x="0" y="46" class="mono" font-size="12.5" fill="#e2e8f0">• Code-100 (off): 74/100 in 52.4s (-3.1%)</text>
+      <text x="0" y="68" class="mono" font-size="12.5" fill="#e2e8f0">• Core-92 (off): 70/92 (+6 vs 64/92 v0.53)</text>
+      <text x="0" y="90" class="mono" font-size="12.5" fill="#cbd5e1">• Hard-50 (off): 36/50 in 162.5s (72.0%)</text>
+      <text x="0" y="112" class="mono" font-size="12.5" fill="#38bdf8">• Forced-192 Med: 205.0 vs 177.4 (+15.6%)</text>
+    </g>
+
+    <!-- Column 3 -->
+    <g transform="translate(618, 63)">
+      <text x="0" y="0" class="sans" font-size="13.5" font-weight="700" fill="#fde68a">1M Context, Needle &amp; .qwcache Cortex</text>
+      <text x="0" y="24" class="mono" font-size="12.5" fill="#e2e8f0">• 1M Prefill: 3,439 tok/s (1,048,727 tok)</text>
+      <text x="0" y="46" class="mono" font-size="12.5" fill="#e2e8f0">• 1M Decode: 187.2 nov / 309.6 pred tok/s</text>
+      <text x="0" y="68" class="mono" font-size="12.5" fill="#e2e8f0">• 1.05M 3-Needle: 3/3 (92.6 tok/s)</text>
+      <text x="0" y="90" class="mono" font-size="12.5" fill="#cbd5e1">• Cortex 46.3K: 188.4 tok/s (+31.7%)</text>
+      <text x="0" y="112" class="mono" font-size="12.5" fill="#fbbf24">• Cortex 53.7K: 160.0 tok/s (+41.1%)</text>
+    </g>
+  </g>
+
+  <!-- Machine Specification Card -->
+  <g transform="translate(28, 854)">
+    <rect width="904" height="64" rx="11" fill="#0a101f" stroke="#334155" stroke-width="1.2"/>
+    <rect x="14" y="13" width="102" height="38" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="65" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#7dd3fc">M5 MAX</text>
+    <text x="65" y="45" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">128 GB</text>
+    <text x="128" y="27" class="mono" font-size="13" font-weight="700" fill="#e2e8f0">Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
+    <text x="128" y="47" class="mono" font-size="12.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwen4-35B-A3B-QAT-QWP_4 + DSpine-QWP_4 · 0 Steady Allocs</text>
+  </g>
+</svg>

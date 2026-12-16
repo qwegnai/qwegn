@@ -229,4 +229,69 @@ final class QWQSAUnionSelectorTests: XCTestCase {
         // Crosses 4096-token macro boundary across rows -> native per-row cluster count with zero duplicates.
         try verifyEmeansUnionParity(rows: 8, posOffsetFromMacroEnd: -4)
     }
+
+    func testLegacyWardSub68KUsesExactMultiTGFlatSelector() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal GPU")
+        let hal = try Self.makeHal(idxHeads: 4, idxDim: 128)
+        let rows = 8, heads = 4, dim = 128, blockTopK = 512, pos0 = 49_152
+        let totalPools = (pos0 + rows + 4) / 4
+        let numSuper = (pos0 + rows) / 512 + 1
+        let maxBuckets = numSuper * 64
+        let bufLen = 32 << 20
+        guard let buf = hal.device.makeBuffer(length: bufLen, options: .storageModeShared) else {
+            return XCTFail("buffer allocation failed")
+        }
+        memset(buf.contents(), 0, bufLen)
+        let reg = QWMRegion(buffer: buf, base: 0, length: bufLen)
+        var cursor = 0
+        func alloc(_ shape: [Int], _ dtype: QWDType) -> QWTensorValue {
+            let tv = QWTensorValue(region: reg, offset: cursor, shape: QWTensorShape(shape, dtype))
+            cursor = (cursor + max(256, tv.bytes) + 255) & ~255
+            return tv
+        }
+        let pooled = alloc([totalPools, dim], .f16)
+        let idxQ = alloc([rows, heads, dim], .f32)
+        let scores = alloc([rows * totalPools], .i32)
+        let partS = alloc([rows * 4096], .i32)
+        let partI = alloc([rows * 4096], .i32)
+        let centroids = alloc([maxBuckets * dim], .f16)
+        let members = alloc([maxBuckets], .i32)
+        let sizes = alloc([max(1, maxBuckets / 4)], .i32)
+        let listExact = alloc([rows, blockTopK], .i32)
+        let listWard = alloc([rows, blockTopK], .i32)
+
+        Self.fillSynthetic(
+            pooledPtr: reg.pointer.advanced(by: pooled.offset).assumingMemoryBound(to: UInt16.self),
+            qPtr: reg.pointer.advanced(by: idxQ.offset).assumingMemoryBound(to: Float.self),
+            numPools: totalPools, rows: rows, heads: heads, dim: dim, seed: 0x46A0_C0DE
+        )
+        let wardClusters = QWQSACacheState.LSAClusterState(
+            centroids: centroids, bucketMembers: members, bucketSizes: sizes, emeansScratch: nil, maxUnits: numSuper
+        )
+        guard let (cb, enc) = hal.begin() else { return XCTFail("begin failed") }
+        _ = try QWQSAEncoders.encodeLSAClusterRange(
+            enc, hal: hal, pooled: pooled, clusters: wardClusters, pos0: 0, count: pos0, indexDim: dim
+        )
+        enc.memoryBarrier(scope: .buffers)
+        try QWQSAEncoders.encodeQSASelect(
+            enc, hal: hal, idxQ: idxQ, pooled: pooled, list: listExact,
+            rows: rows, blockTopK: blockTopK, pos0: pos0, scores: scores,
+            lsaClusters: nil, partScores: partS, partIdx: partI
+        )
+        enc.memoryBarrier(scope: .buffers)
+        try QWQSAEncoders.encodeQSASelect(
+            enc, hal: hal, idxQ: idxQ, pooled: pooled, list: listWard,
+            rows: rows, blockTopK: blockTopK, pos0: pos0, scores: scores,
+            lsaClusters: wardClusters, partScores: partS, partIdx: partI
+        )
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+
+        let ePtr = reg.pointer.advanced(by: listExact.offset).assumingMemoryBound(to: Int32.self)
+        let wPtr = reg.pointer.advanced(by: listWard.offset).assumingMemoryBound(to: Int32.self)
+        for i in 0..<(rows * blockTopK) {
+            XCTAssertEqual(wPtr[i], ePtr[i], "sub-68K Ward verify must match exact multi-TG flat 0-ULP at index \(i)")
+        }
+    }
 }

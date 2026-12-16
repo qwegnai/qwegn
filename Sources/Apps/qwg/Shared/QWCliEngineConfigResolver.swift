@@ -216,9 +216,14 @@ struct QWResolvedCliEngineConfig {
         }
         let maxDrafts = 15
         if resolvedBackend == .dflash2, knobs.mtpDrafts == nil, dflashWindow == nil {
+            let preferDSpine = QWDFlashFootprint.isDSpineName(effectiveMtpBackend)
+            let autoPack = knobs.dflashDraftPack ?? QWDFlashConfig.defaultPackPath(
+                for: QWServerSettings.loadPrimaryDescriptor(packPath: resolvedPack),
+                targetPackPath: resolvedPack,
+                preferDSpine: preferDSpine
+            )
             let inferred = QWDFlashConfig.inferBackendAndMaxDrafts(
-                packPath: knobs.dflashDraftPack
-                    ?? (effectiveMtpBackend?.lowercased() == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : nil)
+                packPath: autoPack.isEmpty ? nil : autoPack
             )
             effectiveMtpDrafts = inferred.maxDrafts
         }
@@ -290,9 +295,9 @@ struct QWResolvedCliEngineConfig {
         if resolvedBackend == .dflash2, knobs.mtpDrafts == nil, dflashWindow == nil {
             let autoPack = QWDFlashFootprint.resolveDrafterPackPath(
                 targetDescriptor: runtimeAssets.descriptor,
-                explicitPath: knobs.dflashDraftPack
-                    ?? (effectiveMtpBackend?.lowercased() == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : nil),
-                targetPackPath: resolvedPack
+                explicitPath: knobs.dflashDraftPack,
+                targetPackPath: resolvedPack,
+                preferDSpine: QWDFlashFootprint.isDSpineName(effectiveMtpBackend)
             )
             effectiveMtpDrafts = QWDFlashConfig.inferBackendAndMaxDrafts(packPath: autoPack).maxDrafts
         } else if knobs.mtpDrafts == nil && dflashWindow == nil && resolvedBackend != .dflash2 {
@@ -441,14 +446,13 @@ struct QWResolvedCliEngineConfig {
             mtpDraftStrategy: knobs.mtpDraftStrategy ?? effectiveSettings.mtpDraftStrategy,
             mtpQuadraticSeeding: knobs.mtpQuadraticSeeding ?? true,
             dflashDraftPackPath: knobs.dflashDraftPack
-                ?? (effectiveMtpBackend?.lowercased() == "dspine"
-                    ? QWDFlashConfig.defaultDSpinePackPath
-                    : (resolvedBackend == .dflash2
-                        ? QWDFlashFootprint.resolveDrafterPackPath(
-                            targetDescriptor: runtimeAssets.descriptor,
-                            explicitPath: nil,
-                            targetPackPath: resolvedPack)
-                        : nil)),
+                ?? (resolvedBackend == .dflash2
+                    ? QWDFlashFootprint.resolveDrafterPackPath(
+                        targetDescriptor: runtimeAssets.descriptor,
+                        explicitPath: nil,
+                        targetPackPath: resolvedPack,
+                        preferDSpine: QWDFlashFootprint.isDSpineName(effectiveMtpBackend))
+                    : nil),
             dflashSelectorTopK: knobs.dflashTopK,
             dsparkConfidenceSchedule: dsparkConfidenceSchedule,
             gdnPrefill: gdnPrefill,

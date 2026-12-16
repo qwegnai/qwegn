@@ -250,11 +250,13 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                             weightBasis: useStandardBasis ? .standard : .rotated)
         self.hal = hal
         let useDFlash = FNGPUDFlash.isDFlashName(mtpBackend) && mtpDrafts > 0
+        let preferDSpine = QWDFlashFootprint.isDSpineName(mtpBackend)
         let perTokBytes = FNGPUDFlash.adjustedPerTokenKVBytes(
             resolvedKVMode.perTokenBytes(descriptor: desc), usesDFlash: useDFlash, descriptor: desc)
         let dflashFootprint = FNGPUDFlash.estimateFootprint(
             targetDescriptor: desc, targetPackPath: expanded,
-            dflashPackPath: dflashDraftPackPath, isDFlash: useDFlash)
+            dflashPackPath: dflashDraftPackPath, isDFlash: useDFlash,
+            preferDSpine: preferDSpine)
         let rawWeightsEstimate = Self.estimateWeightBytes(loader: loader, useStandardBasis: useStandardBasis)
         let fnWeightsEstimate = useDFlash
             ? max(512 << 20, rawWeightsEstimate - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
@@ -348,7 +350,12 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             availableBytes: admission.availableBytes, osReserveGiB: osReserveGiB)
 
         let resolvedDFlashPackPath = useDFlash
-            ? FNGPUDFlash.resolveDrafterPackPath(targetDescriptor: desc, explicitPath: dflashDraftPackPath)
+            ? FNGPUDFlash.resolveDrafterPackPath(
+                targetDescriptor: desc,
+                explicitPath: dflashDraftPackPath,
+                targetPackPath: expanded,
+                preferDSpine: preferDSpine
+            )
             : ""
         let preparedDFlash = QWRuntimeDoorPlanner.prepareDFlash(
             geometry: modelGeometry,

@@ -330,6 +330,7 @@ extension QWDFlashDrafter {
         rows: Int,
         rowMap: [Int]? = nil
     ) {
+        invalidatePreprojectedContext()
         let totalSlots = config.targetLayerIds.count
         guard rows > 0, totalSlots > 0 else { return }
         if let rowMap {

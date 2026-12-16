@@ -69,7 +69,7 @@ struct VariationalFloorRow: View {
     }
 }
 
-/// Power-of-2 Context Limit slider (64 to 1,048,576 tokens) with live UMA memory bar and inline clamp.
+/// Power-of-2 Context Limit slider (64 to 16,777,216 tokens) with live UMA memory bar and inline clamp.
 struct ContextLimitSliderRow: View {
     @Binding var maxContext: Int
     let estimate: QWContextMemoryEstimate?
@@ -114,13 +114,17 @@ struct ContextLimitSliderRow: View {
             HStack {
                 Text("64")
                 Spacer()
-                Text("1k")
+                Text("512")
                 Spacer()
-                Text("16k")
+                Text("4k")
+                Spacer()
+                Text("32k")
                 Spacer()
                 Text("256k")
                 Spacer()
-                Text("1M")
+                Text("2M")
+                Spacer()
+                Text("16M")
             }
             .font(TelemetryTheme.numeric(10))
             .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))

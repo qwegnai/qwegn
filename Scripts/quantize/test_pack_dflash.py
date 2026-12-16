@@ -13,13 +13,14 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
+from pack import pack_file
 from pack_dflash import (
     derive_dflash_model_id,
     is_dflash_mlp_proj,
     is_dflash_raw_plane,
     quantize_dflash_model,
 )
-from shvq import dequant_shvq_blocks
+from shvq import dequant_shvq_blocks, parse_any_quant_spec
 from verify import audit_pack, read_header
 
 
@@ -300,6 +301,70 @@ class TestPackDFlash(unittest.TestCase):
                 quantize_dflash_model(src, dst, quant="hq4_g32_m5")
             with self.assertRaisesRegex(ValueError, "not a .qwp file"):
                 quantize_dflash_model(src, root / "bad.qwp", quant="hq4_g32_m5")
+
+    def test_pack_with_shvq4_draft_lm_head_slice(self):
+        import torch
+        from safetensors.torch import save_file
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = _make_dflash2_checkpoint(root / "Qwen4-DSpine", dspine=True)
+            cfg = json.loads((src / "config.json").read_text())
+            h = int(cfg["hidden_size"])
+            v = int(cfg["vocab_size"])
+            target_dir = root / "target-bf16"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            g = torch.Generator().manual_seed(99)
+            head_bf16 = (torch.randn((v, h), generator=g, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+            save_file({"language_model.lm_head.weight": head_bf16}, str(target_dir / "model.safetensors"))
+
+            dst = root / "out-with-head"
+            draft_v = max(32, v // 2)
+            stats = quantize_dflash_model(
+                src,
+                dst,
+                quant="shvq4_g32",
+                target_head_source=target_dir,
+                draft_vocab_size=draft_v,
+                draft_head_quant="shvq4_g32",
+            )
+            self.assertEqual(stats["shvq4_g32"], 9)
+            hdr, _ = _assert_pack_integrity(self, dst)
+            self.assertIn("draft_lm_head.weight", hdr["tensors"])
+            self.assertEqual(hdr["tensors"]["draft_lm_head.weight"]["shape"], [draft_v, h])
+            self.assertEqual(
+                hdr["tensors"]["draft_lm_head.weight"]["hq"],
+                {"bits": 4, "group": 32, "vq": "shvq1"},
+            )
+            out_cfg = json.loads((dst / "config.json").read_text())
+            self.assertEqual(out_cfg["dflash_config"]["draft_vocab_size"], draft_v)
+
+            # Also verify >=8-bit QWP1 target lm_head succeeds while <8-bit QWP1 target lm_head is refused.
+            qwp_hq8_dir = root / "target-qwp-hq8"
+            qwp_hq8_dir.mkdir(parents=True, exist_ok=True)
+            pack_file(
+                iter([("lm_head.weight", head_bf16, parse_any_quant_spec("hq8_g32"))]),
+                qwp_hq8_dir / "model.qwp",
+                {"model_id": "test", "geometry_hash": "0" * 64, "source": "test"},
+            )
+            dst_qwp = root / "out-from-qwp-hq8"
+            quantize_dflash_model(
+                src, dst_qwp, quant="shvq4_g32", target_head_source=qwp_hq8_dir, draft_vocab_size=draft_v
+            )
+            hdr_qwp, _ = _assert_pack_integrity(self, dst_qwp)
+            self.assertEqual(hdr_qwp["tensors"]["draft_lm_head.weight"]["shape"], [draft_v, h])
+
+            qwp_hq4_dir = root / "target-qwp-hq4"
+            qwp_hq4_dir.mkdir(parents=True, exist_ok=True)
+            pack_file(
+                iter([("lm_head.weight", head_bf16, parse_any_quant_spec("hq4_g32_m5"))]),
+                qwp_hq4_dir / "model.qwp",
+                {"model_id": "test", "geometry_hash": "0" * 64, "source": "test"},
+            )
+            with self.assertRaisesRegex(ValueError, "refusing lossy <8-bit QWP"):
+                quantize_dflash_model(
+                    src, root / "out-bad-hq4", quant="shvq4_g32", target_head_source=qwp_hq4_dir
+                )
 
 
 if __name__ == "__main__":

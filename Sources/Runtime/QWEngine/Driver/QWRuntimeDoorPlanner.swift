@@ -62,6 +62,7 @@ public enum QWRuntimeDoorPlanner {
         var openedPack: QWQuant.Pack?
         var containers = Set<QWWeightView.ContainerKind>()
         var drafterRotated = !isSafeTensors
+        var effectiveHeadRotated = headRotated
         if !isSafeTensors, let cfgURL = root.configURL, let cfgData = try? Data(contentsOf: cfgURL),
            let dDesc = try? QWDFlashConfig.decodeDrafterDescriptorOrFallback(
                configData: cfgData, packURL: effective, fallback: geometry.descriptor),
@@ -69,6 +70,10 @@ public enum QWRuntimeDoorPlanner {
             openedPack = pack
             if let fcEntry = try? pack.entry("fc.weight") {
                 drafterRotated = (fcEntry.rawOff == nil) && (fcEntry.hq?.vq != "aq")
+            }
+            if let dhEntry = (try? pack.entry("draft_lm_head.weight")) ?? (try? pack.entry("lm_head.weight")) {
+                let dhRotated = (dhEntry.rawOff == nil) && (dhEntry.hq?.vq != "aq")
+                effectiveHeadRotated = effectiveHeadRotated || dhRotated
             }
             for entry in pack.tensors.values {
                 if let kind = ActiveQuantProfile.containerKind(for: entry) {
@@ -82,7 +87,7 @@ public enum QWRuntimeDoorPlanner {
             halCaps: halCaps,
             drafterContainers: containers,
             drafterRotated: drafterRotated,
-            headRotated: headRotated
+            headRotated: effectiveHeadRotated
         )
         return PreparedDFlash(specs: specs, pack: openedPack, config: config)
     }

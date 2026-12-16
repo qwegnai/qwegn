@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.1-green.svg" alt="Release v0.54.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.2-green.svg" alt="Release v0.54.2"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -34,7 +34,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.54.1:** Unlocks bit-exact speculative verification from `262K` to **`2.14M` tokens** (`Qwen4-35B-A3B-QAT` + `DFlash-2` + `G=2` NAX shared-KV verify: **`205.3 tok/s`** at `2.14M`, **`+39.9%`** vs `v0.54.0`, **`2.68×`** vs serial `d=0`, `3/3` SHA-256 exact; **`+5.1–6.1%`** faster `1×`-load `e-means` prefill, **`-40.8 s`** TTFT at `2.14M`), adds **`O(1)` committed 4-gram PLD** across `2M+` tokens (**`356.2 tok/s`** `+99.6%` at `262K`, **`328.5 tok/s`** `+92.7%` at `1M`, SHA-256 exact), calibrates active-`e-means` `QWMoECostDraftPolicy` (`4K` bit-exact within `-0.42%`, `9/9` `QWServer` QA, `10/10` `Code-10`), and publishes the complete [Beyond-1M Capability Proof White Paper](docs/beyond-1m-ulsa-whitepaper.md) + evergreen `4K–2.14M` infographic. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.54.2:** Ships **`Qwen4-35B-A3B-QAT-DSpine-QWP_4`** (`397.86 MiB`, overlapped context updates, `1-CB` MoE verify fusion, embedded `98K` `SHVQ4_G32` Pass-1 head, `0.0000` nats KLD) with **`455.7 tok/s`** speculative peak, **`205.0 tok/s`** median decode (**`+15.6%`** vs `DFlash-2`), **`187.2 tok/s`** novel / **`309.6 tok/s`** predictable at **`1M` (`1,048,727`) tokens** (**`+39.3%`** vs `v0.54.1` `DFlash-2`, **`2.07×`** serial `d=0`, **`3/3`** at `1.05M` 3-Needle, `3,439 tok/s` `1M` prefill), **`188.4 / 160.0 tok/s`** `.qwcache` Cortex (`46.3K / 53.7K`, **`+41.1%`**), **`627.2 tok/s`** at **`8×` concurrency**, **`291/291` (`100%`)** `llmprobe` MUST, **`83/100`** `Code-100` (`-22.2%` wall), **`70/92`** `Core-92`, and **`36/50`** `Hard-50`, plus `16M`-token settings parity across `Qwegn.app` and `/ui`. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -189,7 +189,7 @@ Official packs are listed with architecture cards and `llmprobe` fidelity suites
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
 | [`Qwen3.6-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen3.6-35B-A3B-QWP_4) | 40L MoE (`10` QSA + `30` GDN, `256` exp) | `HQ4_G32` | **6,462 tok/s** | **382.8 tok/s** (`324.3` CLI `d=5`) | `1M` (`6,033 / 120.9 tok/s`) | [Card](docs/models.md#qwen36-35b-a3b) |
 | [`Qwen4-35B-A3B-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QWP_4) | 40L MoE (`30` GDN + `10` QSA, `256` exp, `4×` HC, PLE, ViT) | `HQ4_G64 + VQ2` (`31.25 GiB`) | **5,068 tok/s** (`5,136` `@4K`) | **304.3 tok/s** pred (`193.0` DF2 · `195.1` srv) | `1M` QSA (`e-means` `@>2K`) | [Card](docs/models.md#qwen4-35b-a3b) |
-| [`Qwen4-35B-A3B-QAT-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QAT-QWP_4) *(QAT v2)* | 40L MoE (`Qwegn-Gym` Pure-KL QAT v2, `-48.8%` KL) | `HQ4_G32 + HQ8 head + VQ2` (`31.63 GiB`) | **5,676 tok/s** (`7–8 ms` warm) | **433.0 tok/s** pred (`301.9` CLI · `250.4` HTTP · `362.4` `@65K`) | `1M` QSA (`294/294` API · `614.6` `x8` · `76/100` Code) | [Card](docs/models.md#qwen4-35b-a3b) |
+| [`Qwen4-35B-A3B-QAT-QWP_4`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QAT-QWP_4) *(QAT v2)* | 40L MoE (`Qwegn-Gym` Pure-KL QAT v2, `-48.8%` KL) | `HQ4_G32 + HQ8 head + VQ2` (`31.63 GiB`) | **5,676 tok/s** (`7–8 ms` warm) | **455.7 tok/s** `DSpine` (`205.0` med · `187.2 / 309.6` `@1M`) | `1M` QSA (`291/291` API · `627.2` `x8` · `83/100` Code · `70/92` Core) | [Card](docs/models.md#qwen4-35b-a3b) |
 | [`Qwen4-35B-A3B-QAT-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen4-35B-A3B-QAT-QWP-Mixed) *(QAT)* | 40L MoE (Pure Stage-1 3D-Exp QAT, `-62.1%` KL) | `HQ8_G32 + HQ4_G64 + VQ2` (`32.48 GiB`) | **4,728 tok/s** (`+1.6%` CLI) | **369.5 tok/s** pred (`229.4` `T=1` · `199.0` CLI · `175.2` `@4K`) | `1M` QSA (`289/372` · `83.0%` MMLU-Pro · `94.5%` HE) | [Card](docs/models.md#qwen4-35b-a3b) |
 | [`Apex-35B-V1.0-QWP_4`](https://huggingface.co/qwegnai/Apex-35B-V1.0-QWP_4) | 40L MoE (`35.95B`/`3B`, ViT) | `HQ4_G32_M5` (`22.2 GiB`) | **6,416 tok/s** | **261.1 tok/s** (`178.0` srv) | `1M` (**`5,491 / 100.9 tok/s`**) | [Card](docs/models.md#apex-35b-v10) |
 | `Maxwell-V1-Flash-QWP-Mixed` | 45L all-MBSA + `4×` mHC (`36.8B`/`3.2B`) | `HQ8 + SHVQ3/4` (`17.2 GiB`) | **5,324 tok/s** | **210.5 tok/s** (`104.0` srv) | `524K` (`1,620 / 20.8` `@64K`) | [Card](docs/models.md#maxwell-v1-flash) |
@@ -215,6 +215,10 @@ qwg plan --config ~/.qwg/models/Qwen3.8-27B-QWP_4/config.json --context-tokens 2
 ## Benchmarks
 
 All numbers are measured on an idle Apple M5 Max (`Mac17,6`, 40-core Apple10 NAX GPU, 128 GB unified memory, macOS 26.2+) with `llmprobe v0.6.16–v0.6.18` and `0` steady-state allocations. In matched sequential solo-server races on `Qwen4-35B-A3B` + lossless Split-KV/NAX `DFlash-2` (`73,728` context, GPU PLE) against `MTPLX v3.0.1`, Qwegn wins **`10/10` HTTP decode workloads** (`+1.7%` to `+39.1%` on `f16` KV up to **`234.7–246.0 tok/s`**, and a **`9/9` full sweep** on true `q4` KV up to **`250.4 tok/s`** decode and **`5,424.7 tok/s`** `16K` prefill), holds `65.4K` predictable decode within `-3.2%` of `512` (`374.5 -> 362.4 tok/s`) while beating MTPLX on `65.4K` stochastic decode (`212.8` vs `200.3 tok/s`), sweeps **`4/4` warm prefix-cache probes** (`7–8 ms` exact `32.6×–37.3×`, `57 ms` turn-2 `2.28×`, `107 ms` suffix `1.61×`, `122 ms` partial `4K` `6.64×`), scales **`2.27×` higher at `x8` concurrency** (`614.6` vs `270.5 tok/s`), and passes **`294/294 (100%)` `llmprobe` MUST conformance** in `6m 11s` (`rc=0`, `0` HTTP 500s).
+
+<p align="center">
+  <img src="assets/qwegn_dspine_1m_8x_comparison.svg" alt="Qwegn v0.54.2 Qwen4-35B-A3B-QAT + DSpine 512 to 1M Context Scaling and 1x to 8x Concurrency Comparison" width="100%">
+</p>
 
 <p align="center">
   <img src="assets/qwegn_lsa_emeans_overview.svg" alt="Qwegn 64K to 1M Long-Context Scaling Overview" width="100%">
@@ -285,7 +289,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.54.1},
+  version = {0.54.2},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

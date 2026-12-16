@@ -19,9 +19,18 @@ public struct QWMoECostDraftPolicy: Sendable {
     public let kvHeads: Int
     public let headDim: Int
     public let qsaPairwiseCapable: Bool
-    public private(set) var confidenceCalibration: Double = 1.0
+    public let confidenceCalibration: Double
+    public private(set) var emaAcceptFraction: Double = 0.45
+    public private(set) var emaFullWindowRate: Double = 0.0
+    private let emaSuccesses: Double
+    private let emaTrials: Double
     private let envDisabled: Bool
     private let fixedWindow: Bool
+
+    /// Unbiased right-censored geometric per-step survival rate (`E[accepted] / E[min(accepted + 1, k)] == p`).
+    public var emaStepSurvival: Double {
+        min(0.99, max(0.05, emaSuccesses / max(1e-6, emaTrials)))
+    }
 
     public static var isEnvDisabled: Bool {
         ProcessInfo.processInfo.environment["QWG_MOE_COST_TRUNC"] == "0"
@@ -88,6 +97,11 @@ public struct QWMoECostDraftPolicy: Sendable {
             self.expertBytesPerUnique = 0.0
         }
         self.draftOverheadBytes = max(0.0, draftOverheadBytes)
+        self.confidenceCalibration = 1.0
+        self.emaAcceptFraction = 0.45
+        self.emaFullWindowRate = 0.0
+        self.emaSuccesses = 0.72
+        self.emaTrials = 1.00
         let rawRho = routingCorrelation ?? Self.defaultRoutingCorrelation
         self.routingCorrelation = (rawRho.isFinite && rawRho > 0.0 && rawRho <= 1.0) ? rawRho : 0.55
         self.envDisabled = envDisabled ?? Self.isEnvDisabled
@@ -259,18 +273,149 @@ public struct QWMoECostDraftPolicy: Sendable {
         return min(0.99, max(0.01, (1.0 / sumExp) * 0.92))
     }
 
-    /// Updates online calibration scalar using observed first-token acceptance vs predicted probability.
+    /// Updates online calibration scalar and unbiased right-censored geometric survival rate.
     public mutating func observe(draftProbs: [Float], verifiedDrafts: Int, accepted: Int) {
-        guard verifiedDrafts > 0, !draftProbs.isEmpty else { return }
-        let rawFirst = Double(draftProbs[0])
-        let predFirst = max(0.05, rawFirst.isFinite ? rawFirst : 0.5)
-        let obsFirst = accepted > 0 ? 1.0 : 0.0
-        let targetScale = min(1.15, max(0.35, obsFirst / predFirst))
-        confidenceCalibration = 0.90 * confidenceCalibration + 0.10 * targetScale
+        guard verifiedDrafts > 0 else { return }
+        let clampedAcc = min(max(0, accepted), verifiedDrafts)
+        let trials = max(1, min(clampedAcc + 1, verifiedDrafts))
+        let nextSucc = 0.68 * emaSuccesses + 0.32 * Double(clampedAcc)
+        let nextTrials = 0.68 * emaTrials + 0.32 * Double(trials)
+        let frac = Double(clampedAcc) / Double(verifiedDrafts)
+        let nextFrac = 0.82 * emaAcceptFraction + 0.18 * frac
+        var nextCalib = confidenceCalibration
+        var nextFullRate = emaFullWindowRate
+        if !draftProbs.isEmpty {
+            let rawFirst = Double(draftProbs[0])
+            let predFirst = max(0.05, rawFirst.isFinite ? rawFirst : 0.5)
+            let obsFirst = clampedAcc > 0 ? 1.0 : 0.0
+            let targetScale = min(1.15, max(0.35, obsFirst / predFirst))
+            nextCalib = 0.90 * confidenceCalibration + 0.10 * targetScale
+            let kExact = optimalDraftCount(draftProbs: draftProbs, minDrafts: 1)
+            let wantedFull = (kExact >= verifiedDrafts && clampedAcc + 1 >= verifiedDrafts) ? 1.0 : 0.0
+            nextFullRate = 0.78 * emaFullWindowRate + 0.22 * wantedFull
+        } else {
+            let wantedFull = (clampedAcc == verifiedDrafts) ? 1.0 : 0.0
+            nextFullRate = 0.78 * emaFullWindowRate + 0.22 * wantedFull
+        }
+        self = Self(
+            copying: self,
+            draftOverheadBytes: draftOverheadBytes,
+            confidenceCalibration: nextCalib,
+            emaAcceptFraction: nextFrac,
+            emaFullWindowRate: nextFullRate,
+            emaSuccesses: nextSucc,
+            emaTrials: nextTrials
+        )
     }
 
-    /// Resets online calibration scalar to neutral (`1.0`).
+    /// Resets online calibration scalar and survival rate to neutral.
     public mutating func reset() {
-        confidenceCalibration = 1.0
+        self = Self(
+            copying: self,
+            draftOverheadBytes: draftOverheadBytes,
+            confidenceCalibration: 1.0,
+            emaAcceptFraction: 0.45,
+            emaFullWindowRate: 0.0,
+            emaSuccesses: 0.72,
+            emaTrials: 1.00
+        )
+    }
+
+    /// Predicts optimal verify draft count prior to proposing, enabling zero-drain 1-CB fusion across adaptive windows.
+    public func predictedOptimalDraftCount(
+        maxDrafts: Int,
+        minDrafts: Int = 2,
+        contextPosition: Int = 0,
+        kvBytesPerElem: Double = 0.5,
+        qsaPairwiseShared: Bool = false,
+        qsaClusterActive: Bool? = nil
+    ) -> Int {
+        guard maxDrafts > 0 else { return 0 }
+        guard isApplicable else { return maxDrafts }
+        let safeMin = min(maxDrafts, max(1, minDrafts))
+        let preCalibP = Float(min(0.98, max(0.08, emaStepSurvival / max(0.35, confidenceCalibration))))
+        let syntheticProbs = [Float](repeating: preCalibP, count: maxDrafts)
+        return optimalDraftCount(
+            draftProbs: syntheticProbs,
+            minDrafts: safeMin,
+            contextPosition: contextPosition,
+            kvBytesPerElem: kvBytesPerElem,
+            qsaPairwiseShared: qsaPairwiseShared,
+            qsaClusterActive: qsaClusterActive
+        )
+    }
+
+    /// True when single-CB fusion should execute without host drain (`high` default: sustained full-window regime; `always`: adaptive `kPred`).
+    public func shouldFuseFullWindow(
+        maxDrafts: Int,
+        isStochastic: Bool = false,
+        contextPosition: Int = 0,
+        kvBytesPerElem: Double = 0.5,
+        qsaPairwiseShared: Bool = false,
+        qsaClusterActive: Bool? = nil
+    ) -> Bool {
+        guard maxDrafts > 0 else { return false }
+        guard isApplicable else { return true }
+        _ = isStochastic
+        let mode = ProcessInfo.processInfo.environment["QW_MOE_FUSED_1CB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "high"
+        if mode == "0" || mode == "false" || mode == "off" { return false }
+        if mode == "always" || mode == "1" || mode == "adaptive" { return true }
+        guard emaFullWindowRate >= 0.72 else { return false }
+        let kPred = predictedOptimalDraftCount(
+            maxDrafts: maxDrafts,
+            minDrafts: 1,
+            contextPosition: contextPosition,
+            kvBytesPerElem: kvBytesPerElem,
+            qsaPairwiseShared: qsaPairwiseShared,
+            qsaClusterActive: qsaClusterActive
+        )
+        return kPred >= maxDrafts
+    }
+
+    /// Returns a copy with updated `draftOverheadBytes`, preserving geometry costs and online statistics.
+    public func withDraftOverheadBytes(_ bytes: Double) -> QWMoECostDraftPolicy {
+        Self(
+            copying: self,
+            draftOverheadBytes: max(0.0, bytes),
+            confidenceCalibration: confidenceCalibration,
+            emaAcceptFraction: emaAcceptFraction,
+            emaFullWindowRate: emaFullWindowRate,
+            emaSuccesses: emaSuccesses,
+            emaTrials: emaTrials
+        )
+    }
+
+    private init(
+        copying other: QWMoECostDraftPolicy,
+        draftOverheadBytes: Double,
+        confidenceCalibration: Double,
+        emaAcceptFraction: Double,
+        emaFullWindowRate: Double,
+        emaSuccesses: Double,
+        emaTrials: Double
+    ) {
+        self.numExperts = other.numExperts
+        self.expertsPerTok = other.expertsPerTok
+        self.rawExpertsPerTok = other.rawExpertsPerTok
+        self.denseBytesPerStep = other.denseBytesPerStep
+        self.expertBytesPerUnique = other.expertBytesPerUnique
+        self.draftOverheadBytes = draftOverheadBytes
+        self.routingCorrelation = other.routingCorrelation
+        self.fullAttnLayers = other.fullAttnLayers
+        self.hasQSAIndexer = other.hasQSAIndexer
+        self.indexerDim = other.indexerDim
+        self.indexerCompress = other.indexerCompress
+        self.qsaBudgetTokens = other.qsaBudgetTokens
+        self.kvHeads = other.kvHeads
+        self.headDim = other.headDim
+        self.qsaPairwiseCapable = other.qsaPairwiseCapable
+        self.confidenceCalibration = confidenceCalibration
+        self.emaAcceptFraction = emaAcceptFraction
+        self.emaFullWindowRate = emaFullWindowRate
+        self.emaSuccesses = emaSuccesses
+        self.emaTrials = emaTrials
+        self.envDisabled = other.envDisabled
+        self.fixedWindow = other.fixedWindow
     }
 }

@@ -59,7 +59,7 @@ static inline uint4 dflash_cond_fwht32_u4(thread float4& f0, thread float4& f1, 
 }
 
 // Standard Qwen3RMSNorm (multiplies by gamma directly, NO +1).
-// mode 0/1/2: RMSNorm; mode 3: x+=y -> yRot; mode 4: bridge; mode 5: y + yRot + yRot32.
+// mode 0/1/2: RMSNorm; mode 3: x+=y -> yRot; mode 4/7: bridge; mode 5/6: y + headRot (+ yRot32 on 5).
 kernel void qwg_dflash_rmsnorm(
         device void* x               [[buffer(0)]],
         device const uint4* gamma    [[buffer(1)]],
@@ -104,7 +104,7 @@ kernel void qwg_dflash_rmsnorm(
     const float meanSq = simd_sum(acc) * (1.0f / float(hidden));
     device uint4* yr = y + (size_t)tg * hiddenU4;
     device uint4* yrr = (device uint4*)yRot + (size_t)tg * hiddenU4;
-    if (mode == 4u) {
+    if (mode == 4u || mode == 7u) {
         const float rms = sqrt(max(meanSq, 1.17549435e-38f));
         if (ti == 0u) ((device float*)yRot)[tg] = rms;
         const float invDenom = 1.0f / (rms + eps);
@@ -142,6 +142,9 @@ kernel void qwg_dflash_rmsnorm(
                 yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_HEAD_ROTATED);
                 y32r[u * 2u + 0u] = f0;
                 y32r[u * 2u + 1u] = f1;
+            } else if (mode == 6u) {
+                yr[u] = ovU;
+                yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_HEAD_ROTATED);
             } else {
                 yr[u] = ovU;
                 yrr[u] = dflash_cond_fwht32_u4(f0, f1, ti, FC_DRAFTER_ROTATED);

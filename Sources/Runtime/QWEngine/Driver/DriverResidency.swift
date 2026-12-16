@@ -144,7 +144,11 @@ extension QWEngineDriver {
             return (max(256 << 20, fileBytes), (96 << 20) + slots * (4 << 20))
         }
         let rawPath = QWDFlashFootprint.resolveDrafterPackPath(
-            targetDescriptor: descriptor, explicitPath: draftPackPath, targetPackPath: targetPackPath)
+            targetDescriptor: descriptor,
+            explicitPath: draftPackPath,
+            targetPackPath: targetPackPath,
+            preferDSpine: isDSpineBackend
+        )
         let url = URL(fileURLWithPath: rawPath)
         if !rawPath.isEmpty, FileManager.default.fileExists(atPath: url.path) {
             let dCfg = QWDFlashConfig.load(from: url, topKOverride: selectorTopK, target: descriptor)

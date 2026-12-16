@@ -234,7 +234,11 @@ extension QWEngineDriver {
             if let envPath = environment["QW_DFLASH_DRAFT_PACK"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPath.isEmpty {
                 return envPath
             }
-            return QWDFlashConfig.defaultPackPath(for: targetDescriptor, targetPackPath: packPath)
+            return QWDFlashConfig.defaultPackPath(
+                for: targetDescriptor,
+                targetPackPath: packPath,
+                preferDSpine: QWDFlashFootprint.isDSpineName(environment["QWG_MTP_BACKEND"])
+            )
         }()
         let hasExplicitDFlash = (explicitDFlashPack.map { !$0.isEmpty && !$0.hasSuffix("dspark.qwp") } ?? false)
             || ((environment["QW_DFLASH_DRAFT_PACK"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)

@@ -166,7 +166,7 @@ extension QWEngineDriver {
         session.dflashRoundStartNs = canAdapt ? DispatchTime.now().uptimeNanoseconds : nil
         let tokPtr = table.tokens.contents().assumingMemoryBound(to: Int32.self)
         withExtendedLifetime(table.tokens) { tokPtr[0] = Int32(pending) }
-        let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
+        let resolvedDraftVocab = dflashDrafter.effectiveDraftVocab(fullVocab: geometry.vocab)
         let draftCB: any MTLCommandBuffer
         do {
             if let owner, !owner.config.isGreedy {
@@ -224,15 +224,19 @@ extension QWEngineDriver {
             session.moeDraftProbs.removeAll(keepingCapacity: true)
             return MTPRoundProposal(drafts: cand, proposals: [], draftedPairs: cand.count)
         }
+        let resolvedDraftVocab = dflashDrafter.effectiveDraftVocab(fullVocab: geometry.vocab)
+        let proposalBytes = dflashDrafter.streamedProposalBytes(
+            headStorage: headStorage,
+            draftVocab: resolvedDraftVocab
+        )
         let isGreedyRound = (owner == nil || owner?.config.isGreedy == true)
-        let useMoECost = isGreedyRound && !dflashDrafter.config.isDSpine && canAdapt
-            && session.ensureMoECostPolicy(geometry: geometry)
+        let useMoECost = isGreedyRound && canAdapt
+            && session.ensureMoECostPolicy(geometry: geometry, drafterWeightBytes: proposalBytes)
         let activeCount = useMoECost
             ? count
             : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count)
         session.dflashRoundStartNs = (!useMoECost && canAdapt) ? DispatchTime.now().uptimeNanoseconds : nil
         session.moeDraftProbs.removeAll(keepingCapacity: true)
-        let resolvedDraftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: geometry.vocab)
         if let owner, !owner.config.isGreedy,
            dflashDrafter.stochasticProposalBuffers != nil {
             let draftBase = try owner.stream.reserveDraws(UInt64(activeCount))

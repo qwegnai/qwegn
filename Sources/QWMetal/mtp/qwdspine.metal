@@ -5,6 +5,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "include/qw_dequant.metalh"
+#include "include/qw_dequant_multi.metalh"
 #include "include/qw_dequant_shvq4.metalh"
 #include "include/qw_fastmath_safe.metalh"
 #include "include/qw_spec_common.metalh"
@@ -219,8 +220,41 @@ kernel void qwg_dspine_refine_write(
     }
 }
 
-// Kernel 5: Fused 16-state indexed target LM head scorer (HQ4 / AQ4 / SHVQ / F16).
+// Kernel 5: Fused 16-state indexed target LM head scorer (HQ* / AQ* / SHVQ* / F16 / BF16).
 // Grid = (16, D, 1), threadsPerThreadgroup = (32, 1, 1).
+template <int BITS>
+METAL_FUNC void qwg_dspine_refine_aq_scores(
+        device const void* headWeights,
+        device const half* xBase,
+        device float* refineTable,
+        uint cand,
+        uint H,
+        uint group,
+        uint kLimit,
+        uint d,
+        uint kCurr,
+        uint lane) {
+    const uint groupBytes = 4u + ((group * uint(BITS)) >> 3u);
+    const uint sliceBytes = uint(BITS) << 2u;
+    const uint rowBytes = (H / group) * groupBytes;
+    device const char* wRow = (device const char*)headWeights + (size_t)cand * rowBytes;
+    const uint nSlices = H >> 5u;
+    #pragma clang loop unroll(disable)
+    for (uint kp = 0u; kp < kLimit; ++kp) {
+        float acc = 0.0f;
+        for (uint g = lane; g < nSlices; g += 32u) {
+            const uint col = g << 5u;
+            device const char* gp = wRow + size_t(col / group) * groupBytes;
+            const uint byteInGroup = ((col % group) >> 5u) * sliceBytes;
+            half4 lo[4], hi[4];
+            const float sumX = qwg_aq_load_prescaled32<BITS>(xBase + (size_t)kp * H + col, lo, hi);
+            acc += qwg_aq_slice_dot<BITS>(gp, byteInGroup, lo, hi, sumX);
+        }
+        const float val = simd_sum(acc);
+        if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
+    }
+}
+
 template <bool SUB2>
 static inline void qwg_dspine_refine_scores_impl(
         device const void* headWeights,
@@ -308,6 +342,46 @@ static inline void qwg_dspine_refine_scores_impl(
         for (uint kp = 0u; kp < 16u; ++kp) {
             if (kp >= kLimit) break;
             const float val = simd_sum(acc[kp]);
+            if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
+        }
+    } else if ((headMode & 0x40000000u) != 0u) {
+        const uint bits = headMode & 0xFFu;
+        const uint group = max(32u, (headMode >> 8u) & 0xFFFFu);
+        const uint kLimit = (d == 0u) ? (safeTopK > 0u ? 1u : 0u) : safeTopK;
+        if (bits == 8u) {
+            qwg_dspine_refine_aq_scores<8>(headWeights, xBase, refineTable, cand, H, group, kLimit, d, kCurr, lane);
+        } else if (bits == 6u) {
+            qwg_dspine_refine_aq_scores<6>(headWeights, xBase, refineTable, cand, H, group, kLimit, d, kCurr, lane);
+        } else if (bits == 4u) {
+            qwg_dspine_refine_aq_scores<4>(headWeights, xBase, refineTable, cand, H, group, kLimit, d, kCurr, lane);
+        } else if (bits == 3u) {
+            qwg_dspine_refine_aq_scores<3>(headWeights, xBase, refineTable, cand, H, group, kLimit, d, kCurr, lane);
+        } else if (bits == 2u) {
+            qwg_dspine_refine_aq_scores<2>(headWeights, xBase, refineTable, cand, H, group, kLimit, d, kCurr, lane);
+        }
+    } else if (headMode == 3u) {
+        const uint chunks = H >> 3u;
+        const uint kLimit = (d == 0u) ? (safeTopK > 0u ? 1u : 0u) : safeTopK;
+        device const uint4* wr = (device const uint4*)headWeights + (size_t)cand * chunks;
+        device const uint4* x4 = (device const uint4*)xBase;
+        #pragma clang loop unroll(disable)
+        for (uint kp = 0u; kp < kLimit; ++kp) {
+            float acc = 0.0f;
+            for (uint c = lane; c < chunks; c += 32u) {
+                const uint4 wRaw = wr[c];
+                const DSpineH8 xv = asDSpineH8(x4[(size_t)kp * chunks + c]);
+                const ushort wb[8] = {
+                    ushort(wRaw.x & 0xffffu), ushort(wRaw.x >> 16u),
+                    ushort(wRaw.y & 0xffffu), ushort(wRaw.y >> 16u),
+                    ushort(wRaw.z & 0xffffu), ushort(wRaw.z >> 16u),
+                    ushort(wRaw.w & 0xffffu), ushort(wRaw.w >> 16u)
+                };
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc = fma(dspine_bf16_to_f32(wb[i]), float(xv.v[i]), acc);
+                }
+            }
+            const float val = simd_sum(acc);
             if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
         }
     } else if (d == 0u) {

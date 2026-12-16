@@ -264,13 +264,13 @@ final class QWSettingsCoherenceTests: XCTestCase {
         XCTAssertEqual(reloaded.modelName, "Another-Model")
     }
 
-    // MARK: - 6. Context slider (64 to 1M) and model memory prediction
+    // MARK: - 6. Context slider (64 to 16M) and model memory prediction
 
-    func testContextSliderStepsSpan64To1MWithoutNativeOrYaRNLabels() {
+    func testContextSliderStepsSpan64To16MWithoutNativeOrYaRNLabels() {
         let steps = QWSettingsCoherence.contextSliderSteps
         XCTAssertEqual(steps.first, 64)
-        XCTAssertEqual(steps.last, 1_048_576)
-        XCTAssertEqual(steps.count, 15)
+        XCTAssertEqual(steps.last, 16_777_216)
+        XCTAssertEqual(steps.count, 19)
         for (idx, tok) in steps.enumerated() {
             XCTAssertEqual(QWSettingsCoherence.nearestContextStepIndex(for: tok), idx)
             XCTAssertEqual(QWSettingsCoherence.contextTokens(forStepIndex: idx), tok)
@@ -282,6 +282,8 @@ final class QWSettingsCoherenceTests: XCTestCase {
         XCTAssertEqual(QWSettingsCoherence.formatContextTokens(262_144), "256k (262,144 tokens)")
         XCTAssertEqual(QWSettingsCoherence.formatContextTokens(524_288), "512k (524,288 tokens)")
         XCTAssertEqual(QWSettingsCoherence.formatContextTokens(1_048_576), "1M (1,048,576 tokens)")
+        XCTAssertEqual(QWSettingsCoherence.formatContextTokens(2_097_152), "2M (2,097,152 tokens)")
+        XCTAssertEqual(QWSettingsCoherence.formatContextTokens(16_777_216), "16M (16,777,216 tokens)")
     }
 
     func testSettingsWindowUsesContextLimitSliderAndAlertsWhenExceedingMemory() throws {

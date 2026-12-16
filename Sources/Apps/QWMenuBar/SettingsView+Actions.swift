@@ -243,6 +243,10 @@ extension SettingsView {
         return lower == "dflash2" || lower == "dspine"
     }
 
+    var isDSparkSelected: Bool {
+        draftSettings.mtpBackend.lowercased() == "dspark"
+    }
+
     var selectedModelMaxDrafts: Int {
         if isExternalDrafterSelected {
             let effPath = QWServerSettings.effectiveDrafterPackPath(
@@ -253,9 +257,20 @@ extension SettingsView {
                 targetModelName: draftSettings.modelName
             ) ?? draftSettings.dflashDraftPackPath
             if let cached = telemetry.cachedMaxDrafts(forDrafterPackPath: effPath) {
-                return draftSettings.mtpBackend.lowercased() == "dspine" ? max(15, cached) : cached
+                return cached
             }
-            return draftSettings.mtpBackend.lowercased() == "dspine" ? 15 : 7
+            if !effPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: effPath).maxDrafts
+            }
+            return 7
+        }
+        if isDSparkSelected {
+            if let dsCfg = selectedPrimaryDescriptor?.dsparkConfig {
+                return min(15, max(1, dsCfg.maxDrafts))
+            }
+            if let dsCfg = selectedPrimaryDescriptor?.inkling2Config?.dspark {
+                return min(15, max(1, dsCfg.blockSize - 1))
+            }
         }
         if let desc = selectedPrimaryDescriptor,
            desc.maxSpeculativeDrafts > 0 {
@@ -382,6 +397,7 @@ extension SettingsView {
         draftSettings.mtpEntropyThreshold = baseline.mtpEntropyThreshold
         draftSettings.dflashDraftPackPath = baseline.dflashDraftPackPath
         draftSettings.dflashSelectorTopK = baseline.dflashSelectorTopK
+        draftSettings.dsparkConfidenceSchedule = baseline.dsparkConfidenceSchedule
         validationErrorMessage = nil
         showTimedConfirmation("Staged speculative defaults — click Save to apply")
     }
@@ -469,9 +485,17 @@ extension SettingsView {
             ) ?? draftSettings.dflashDraftPackPath
             let maxD: Int
             if isExternalDrafterSelected {
-                let fallbackExt = draftSettings.mtpBackend.lowercased() == "dspine" ? 15 : 7
-                let cached = telemetry.cachedMaxDrafts(forDrafterPackPath: effPath) ?? fallbackExt
-                maxD = draftSettings.mtpBackend.lowercased() == "dspine" ? max(15, cached) : cached
+                if let cached = telemetry.cachedMaxDrafts(forDrafterPackPath: effPath) {
+                    maxD = cached
+                } else if !effPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    maxD = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: effPath).maxDrafts
+                } else {
+                    maxD = 7
+                }
+            } else if isDSparkSelected, let dsCfg = desc.dsparkConfig {
+                maxD = min(15, max(1, dsCfg.maxDrafts))
+            } else if isDSparkSelected, let dsCfg = desc.inkling2Config?.dspark {
+                maxD = min(15, max(1, dsCfg.blockSize - 1))
             } else {
                 maxD = max(1, desc.maxSpeculativeDrafts)
             }

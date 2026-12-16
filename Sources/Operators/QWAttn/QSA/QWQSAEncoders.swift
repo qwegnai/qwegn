@@ -107,91 +107,13 @@ public enum QWQSAEncoders {
         let idxD = hal.geometry.indexerHeadDim > 0 ? hal.geometry.indexerHeadDim : 128
         let idxRowElems = idxH * idxD
         let canEmeans = idxH > 0 && idxD > 0 && idxD <= 256 && (idxD % 4 == 0)
-        let canLegacyWard = idxH == 4 && idxD == 128
         if canEmeans, let clusters = lsaClusters, let cScratch = clusters.emeansScratch {
-            let probe = max(544, blockTopK + 32)
-            let bg = QWCoarsePoolIndex.batchGeometry(
-                pos0: pos0, units: rows, budgetBlocks: blockTopK,
-                windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
-            if bg.shouldPrune {
-                let pipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
-                let psoCoarse = try hal.pipeline("qwg_emeans_qsa_score_coarse")
-                let psoCoarseTiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_tiled")
-                let psoCoarseFP32Tiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_fp32_tiled")
-                let psoCands = try hal.pipeline("qwg_emeans_qsa_score_cands")
-                let psoFallback = try hal.pipeline("qwg_emeans_qsa_flat_fallback")
-                let csr = QWCoarsePoolIndex.LayerCSR(
-                    centroids: clusters.centroids, memberPools: clusters.bucketMembers,
-                    clusterSpans: clusters.bucketSizes, maxMacros: max(bg.numMacros, clusters.maxUnits))
-                let tpg = MTLSize(width: 256, height: 1, depth: 1)
-                var r0 = 0
-                while r0 < rows {
-                    let subRows = min(cScratch.maxBatchRows, rows - r0)
-                    let subBg = QWCoarsePoolIndex.batchGeometry(
-                        pos0: pos0 + r0, units: subRows, budgetBlocks: blockTopK,
-                        windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
-                    let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
-                    let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
-                    let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
-                    var ePrm = QWCoarsePoolIndex.SelectParams(
-                        T: subRows, pos0: pos0 + r0, indexDim: idxD, budgetBlocks: blockTopK,
-                        windowBlocks: 0, hasSink: false, writeCount: false, listStride: blockTopK,
-                        rowStep: 1, maxRow: subRows, clusterStride: cScratch.clusterStride,
-                        probeClusters: probe, candCap: cScratch.candCap, idxHeads: idxH)
-                    if subBg.numClusters > 0 {
-                        let useCoarseMat = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 16 && (idxD % 128 == 0)
-                        let useCoarseFP32Tiled = !useCoarseMat && subRows >= 2 && idxD <= 256
-                        let coarsePSO = useCoarseMat ? psoCoarseTiled : (useCoarseFP32Tiled ? psoCoarseFP32Tiled : psoCoarse)
-                        enc.setComputePipelineState(coarsePSO)
-                        qSlice.bind(enc, index: 0)
-                        csr.centroids.bind(enc, index: 1)
-                        csr.clusterSpans.bind(enc, index: 2)
-                        cScratch.cScore.bind(enc, index: 3)
-                        cScratch.uHist.bind(enc, index: 4)
-                        enc.setBytes(&ePrm, length: plen, index: 5)
-                        let grid: MTLSize = if useCoarseMat {
-                            MTLSize(width: (subBg.numClusters + 31) / 32, height: (subRows + 7) / 8, depth: 1)
-                        } else if useCoarseFP32Tiled {
-                            MTLSize(width: (subBg.numClusters + 255) / 256, height: (subRows + 7) / 8, depth: 1)
-                        } else {
-                            MTLSize(width: (subBg.numClusters + 255) / 256, height: subRows, depth: 1)
-                        }
-                        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tpg)
-                    }
-                    QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
-                        enc, pipelines: pipes, csr: csr, scratch: cScratch,
-                        blockList: listSlice, blockCount: listSlice, params: &ePrm,
-                        numClusters: subBg.numClusters, maxMiddlePools: subBg.middleEnd,
-                        encodeScoreCands: { enc, maxCand, prm in
-                            enc.setComputePipelineState(psoCands)
-                            qSlice.bind(enc, index: 0)
-                            pooled.bind(enc, index: 1)
-                            cScratch.candState.bind(enc, index: 2)
-                            cScratch.candPools.bind(enc, index: 3)
-                            cScratch.candU.bind(enc, index: 4)
-                            enc.setBytes(&prm, length: plen, index: 5)
-                            enc.dispatchThreadgroups(
-                                MTLSize(width: (maxCand + 255) / 256, height: subRows, depth: 1),
-                                threadsPerThreadgroup: tpg)
-                        },
-                        encodeFlatFallback: { enc, prm in
-                            enc.setComputePipelineState(psoFallback)
-                            qSlice.bind(enc, index: 0)
-                            pooled.bind(enc, index: 1)
-                            cScratch.candState.bind(enc, index: 2)
-                            listSlice.bind(enc, index: 3)
-                            listSlice.bind(enc, index: 4)
-                            enc.setBytes(&prm, length: plen, index: 5)
-                            enc.dispatchThreadgroups(
-                                MTLSize(width: subRows, height: 1, depth: 1),
-                                threadsPerThreadgroup: tpg)
-                        }
-                    )
-                    if r0 + subRows < rows {
-                        QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                    }
-                    r0 += subRows
-                }
+            if try encodeEmeansQSASelect(
+                enc, hal: hal, idxQ: idxQ, pooled: pooled, list: list,
+                rows: rows, blockTopK: blockTopK, pos0: pos0,
+                idxH: idxH, idxD: idxD, idxRowElems: idxRowElems,
+                clusters: clusters, cScratch: cScratch
+            ) {
                 return
             }
         }
@@ -203,29 +125,134 @@ public enum QWQSAEncoders {
         guard tileRows >= 1 && maxBlocks <= totalScoreElems else {
             throw QWQSAError.selectionLimitExceeded(positions: pos0 + rows, limit: totalScoreElems * 4)
         }
-        if canLegacyWard, let clusters = lsaClusters, !clusters.isEmeans, (pos0 + rows) / 512 > 0 {
-            let lsaPso = try hal.pipeline("qwg_lsa_qsa_select")
-            var r0 = 0
-            while r0 < rows {
-                let subRows = min(tileRows, rows - r0)
-                let subPos0 = pos0 + r0
-                let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
-                let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
-                enc.setComputePipelineState(lsaPso)
-                enc.bindTensors(
-                    qSlice, pooled, clusters.centroids, clusters.bucketMembers,
-                    clusters.bucketSizes, scores, listSlice, startIndex: 0)
-                enc.setUInt32s(subRows, blockTopK, subPos0, maxBlocks, startIndex: 7)
-                enc.dispatchCheckedThreadgroups(MTLSize(width: subRows, height: 1, depth: 1),
-                                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                                                pipeline: lsaPso)
-                if r0 + subRows < rows {
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                r0 += subRows
-            }
+        let canLegacyWard = idxH == 4 && idxD == 128
+        let useExactMultiTG = rows <= 8 && blockTopK == 512 && (pos0 + rows) <= 69_632
+            && partScores != nil && partIdx != nil
+        if canLegacyWard, let clusters = lsaClusters, !clusters.isEmeans,
+           (pos0 + rows) / 512 > 0, !useExactMultiTG {
+            try encodeLegacyWardQSASelect(
+                enc, hal: hal, idxQ: idxQ, pooled: pooled, list: list, scores: scores,
+                clusters: clusters, rows: rows, tileRows: tileRows,
+                blockTopK: blockTopK, pos0: pos0, maxBlocks: maxBlocks, idxRowElems: idxRowElems
+            )
             return
         }
+        try encodeExactFlatQSASelect(
+            enc, hal: hal, idxQ: idxQ, pooled: pooled, list: list, scores: scores,
+            rows: rows, tileRows: tileRows, blockTopK: blockTopK, pos0: pos0,
+            idxD: idxD, idxRowElems: idxRowElems, partScores: partScores, partIdx: partIdx
+        )
+    }
+
+    private static func encodeEmeansQSASelect(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        idxQ: QWTensorValue, pooled: QWTensorValue, list: QWTensorValue,
+        rows: Int, blockTopK: Int, pos0: Int,
+        idxH: Int, idxD: Int, idxRowElems: Int,
+        clusters: QWQSACacheState.LSAClusterState,
+        cScratch: QWCoarsePoolIndex.Scratch
+    ) throws -> Bool {
+        let probe = max(544, blockTopK + 32)
+        let bg = QWCoarsePoolIndex.batchGeometry(
+            pos0: pos0, units: rows, budgetBlocks: blockTopK,
+            windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
+        guard bg.shouldPrune else { return false }
+        let pipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
+        let psoCoarse = try hal.pipeline("qwg_emeans_qsa_score_coarse")
+        let psoCoarseTiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_tiled")
+        let psoCoarseFP32Tiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_fp32_tiled")
+        let psoCands = try hal.pipeline("qwg_emeans_qsa_score_cands")
+        let psoFallback = try hal.pipeline("qwg_emeans_qsa_flat_fallback")
+        let csr = QWCoarsePoolIndex.LayerCSR(
+            centroids: clusters.centroids, memberPools: clusters.bucketMembers,
+            clusterSpans: clusters.bucketSizes, maxMacros: max(bg.numMacros, clusters.maxUnits))
+        let tpg = MTLSize(width: 256, height: 1, depth: 1)
+        let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
+        var r0 = 0
+        while r0 < rows {
+            let subRows = min(cScratch.maxBatchRows, rows - r0)
+            let subBg = QWCoarsePoolIndex.batchGeometry(
+                pos0: pos0 + r0, units: subRows, budgetBlocks: blockTopK,
+                windowBlocks: 0, hasSink: false, writeCount: false, probeClusters: probe)
+            let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
+            let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
+            var ePrm = QWCoarsePoolIndex.SelectParams(
+                T: subRows, pos0: pos0 + r0, indexDim: idxD, budgetBlocks: blockTopK,
+                windowBlocks: 0, hasSink: false, writeCount: false, listStride: blockTopK,
+                rowStep: 1, maxRow: subRows, clusterStride: cScratch.clusterStride,
+                probeClusters: probe, candCap: cScratch.candCap, idxHeads: idxH)
+            if subBg.numClusters > 0 {
+                let useCoarseMat = QWQSAEnvironmentToggles.qsaMatEnabled && subRows >= 16 && (idxD % 128 == 0)
+                let useCoarseFP32Tiled = !useCoarseMat && subRows >= 2 && idxD <= 256
+                let coarsePSO = useCoarseMat ? psoCoarseTiled : (useCoarseFP32Tiled ? psoCoarseFP32Tiled : psoCoarse)
+                enc.setComputePipelineState(coarsePSO)
+                qSlice.bind(enc, index: 0); csr.centroids.bind(enc, index: 1); csr.clusterSpans.bind(enc, index: 2)
+                cScratch.cScore.bind(enc, index: 3); cScratch.uHist.bind(enc, index: 4)
+                enc.setBytes(&ePrm, length: plen, index: 5)
+                let grid: MTLSize = useCoarseMat
+                    ? MTLSize(width: (subBg.numClusters + 31) / 32, height: (subRows + 7) / 8, depth: 1)
+                    : (useCoarseFP32Tiled
+                       ? MTLSize(width: (subBg.numClusters + 255) / 256, height: (subRows + 7) / 8, depth: 1)
+                       : MTLSize(width: (subBg.numClusters + 255) / 256, height: subRows, depth: 1))
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tpg)
+            }
+            QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
+                enc, pipelines: pipes, csr: csr, scratch: cScratch,
+                blockList: listSlice, blockCount: listSlice, params: &ePrm,
+                numClusters: subBg.numClusters, maxMiddlePools: subBg.middleEnd,
+                encodeScoreCands: { enc, maxCand, prm in
+                    enc.setComputePipelineState(psoCands)
+                    qSlice.bind(enc, index: 0); pooled.bind(enc, index: 1); cScratch.candState.bind(enc, index: 2)
+                    cScratch.candPools.bind(enc, index: 3); cScratch.candU.bind(enc, index: 4)
+                    enc.setBytes(&prm, length: plen, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: (maxCand + 255) / 256, height: subRows, depth: 1), threadsPerThreadgroup: tpg)
+                },
+                encodeFlatFallback: { enc, prm in
+                    enc.setComputePipelineState(psoFallback)
+                    qSlice.bind(enc, index: 0); pooled.bind(enc, index: 1); cScratch.candState.bind(enc, index: 2)
+                    listSlice.bind(enc, index: 3); listSlice.bind(enc, index: 4)
+                    enc.setBytes(&prm, length: plen, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: subRows, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+                }
+            )
+            if r0 + subRows < rows { QWCoarsePoolIndex.barrierIfConcurrent(enc) }
+            r0 += subRows
+        }
+        return true
+    }
+
+    private static func encodeLegacyWardQSASelect(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        idxQ: QWTensorValue, pooled: QWTensorValue, list: QWTensorValue, scores: QWTensorValue,
+        clusters: QWQSACacheState.LSAClusterState, rows: Int, tileRows: Int,
+        blockTopK: Int, pos0: Int, maxBlocks: Int, idxRowElems: Int
+    ) throws {
+        let lsaPso = try hal.pipeline("qwg_lsa_qsa_select")
+        var r0 = 0
+        while r0 < rows {
+            let subRows = min(tileRows, rows - r0)
+            let subPos0 = pos0 + r0
+            let qSlice = idxQ.slice(byteOffset: r0 * idxRowElems * 4, count: subRows * idxRowElems, dtype: .f32)
+            let listSlice = list.slice(byteOffset: r0 * blockTopK * 4, count: subRows * blockTopK, dtype: .i32)
+            enc.setComputePipelineState(lsaPso)
+            enc.bindTensors(
+                qSlice, pooled, clusters.centroids, clusters.bucketMembers,
+                clusters.bucketSizes, scores, listSlice, startIndex: 0)
+            enc.setUInt32s(subRows, blockTopK, subPos0, maxBlocks, startIndex: 7)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: subRows, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: lsaPso)
+            if r0 + subRows < rows { enc.memoryBarrier(scope: .buffers) }
+            r0 += subRows
+        }
+    }
+
+    private static func encodeExactFlatQSASelect(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        idxQ: QWTensorValue, pooled: QWTensorValue, list: QWTensorValue, scores: QWTensorValue,
+        rows: Int, tileRows: Int, blockTopK: Int, pos0: Int,
+        idxD: Int, idxRowElems: Int, partScores: QWTensorValue?, partIdx: QWTensorValue?
+    ) throws {
         let useMatCandidate = QWQSAEnvironmentToggles.qsaMatEnabled
             && tileRows >= 16 && idxD >= 64 && idxD <= 128 && (idxD % 64 == 0)
         let useTiledScores = tileRows >= 2 && idxD <= 256
@@ -304,9 +331,7 @@ public enum QWQSAEncoders {
                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                     pipeline: radixPso, simulatedMax: simMax)
             }
-            if r0 + subRows < rows {
-                enc.memoryBarrier(scope: .buffers)
-            }
+            if r0 + subRows < rows { enc.memoryBarrier(scope: .buffers) }
             r0 += subRows
         }
     }

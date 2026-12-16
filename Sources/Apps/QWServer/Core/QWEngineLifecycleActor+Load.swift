@@ -241,7 +241,7 @@ extension QWEngineLifecycleActor {
             return resolved
         }
         return QWServerSettings.normalizeExternalDrafterBackend(config.mtpBackend) == "dspine"
-            ? QWDFlashConfig.defaultDSpinePackPath
+            ? QWDFlashConfig.defaultPackPath(for: targetDescriptor, targetPackPath: config.packPath, preferDSpine: true)
             : nil
     }
 

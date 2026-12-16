@@ -8,9 +8,10 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from hq_blocks import dequant_hq_blocks, hq_block_bytes
 from pack import GROUP, pack_file, resolve_snapshot_dir, sha256
 from shvq import format_any_quant_spec, parse_any_quant_spec
-from verify import audit_pack
+from verify import audit_pack, read_header
 
 DFLASH_RAW_EXACT = {
     "hidden_norm.weight",
@@ -106,11 +107,126 @@ def derive_dflash_model_id(config: dict, source: Path, is_dspine: bool) -> str:
     return f"{prefix}{slug}"
 
 
+def _load_target_head_slice(
+    target_head_source: Path,
+    draft_vocab_size: int | None,
+    hidden_size: int,
+    full_vocab: int,
+):
+    """Slice BF16 safetensors or >=8-bit/raw QWP1 target lm_head[:rows, :hidden] (refuses <8-bit QWP)."""
+    import numpy as np
+    import torch
+    from safetensors import safe_open
+
+    src_dir = resolve_snapshot_dir(target_head_source).resolve(strict=True)
+    head_keys = (
+        "lm_head.weight",
+        "language_model.lm_head.weight",
+        "model.language_model.lm_head.weight",
+    )
+    tie_keys = (
+        "model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "embed_tokens.weight",
+    )
+    qwp_path = src_dir / "model.qwp"
+    if qwp_path.is_file():
+        hdr, _ = read_header(qwp_path)
+        tensors = hdr.get("tensors") or {}
+        key = next((k for k in head_keys + tie_keys if k in tensors), None)
+        if key is None:
+            raise ValueError(f"target lm_head not found in {qwp_path}")
+        entry = tensors[key]
+        shape = list(entry.get("shape") or [])
+        if len(shape) != 2 or int(shape[1]) != hidden_size:
+            raise ValueError(
+                f"target {key} shape {shape} incompatible with hidden_size={hidden_size}"
+            )
+        max_rows = min(int(shape[0]), full_vocab)
+        rows = (
+            max_rows
+            if not draft_vocab_size or draft_vocab_size <= 0
+            else min(int(draft_vocab_size), max_rows)
+        )
+        if rows < GROUP:
+            raise ValueError(f"draft_vocab_size {rows} must be >= {GROUP}")
+        if entry.get("raw_off") is not None:
+            with qwp_path.open("rb") as fp:
+                fp.seek(int(entry["raw_off"]))
+                raw_u16 = np.frombuffer(
+                    fp.read(rows * hidden_size * 2), dtype=np.uint16
+                ).copy()
+            tensor = torch.from_numpy(raw_u16).view(torch.bfloat16).reshape(rows, hidden_size)
+            return tensor, rows, str(qwp_path)
+        hq = entry.get("hq") or {}
+        bits = int(hq.get("bits") or 0)
+        grp = int(hq.get("group") or 32)
+        if bits < 8 or hq.get("vq") == "shvq1":
+            raise ValueError(
+                f"refusing lossy <8-bit QWP target lm_head ({bits}-bit) for draft_lm_head packing"
+            )
+        bbytes = hq_block_bytes(bits, grp)
+        nb = hidden_size // grp
+        with qwp_path.open("rb") as fp:
+            fp.seek(int(entry["hq4_off"]))
+            raw_blks = np.frombuffer(
+                fp.read(rows * nb * bbytes), dtype=np.uint8
+            ).reshape(rows, nb, bbytes)
+        w_f32 = dequant_hq_blocks(raw_blks, bits=bits, group=grp)
+        return torch.from_numpy(w_f32), rows, str(qwp_path)
+
+    shards = sorted(src_dir.glob("*.safetensors"))
+    if not shards:
+        raise ValueError(f"no .safetensors found in target_head_source {src_dir}")
+    idx_path = src_dir / "model.safetensors.index.json"
+    weight_map = {}
+    if idx_path.is_file():
+        weight_map = json.loads(idx_path.read_text()).get("weight_map") or {}
+
+    found_path = None
+    found_key = None
+    for cand in head_keys + tie_keys:
+        if cand in weight_map:
+            p = src_dir / weight_map[cand]
+            if p.is_file():
+                found_path, found_key = p, cand
+                break
+    if found_path is None:
+        for cand in head_keys + tie_keys:
+            for p in shards:
+                with safe_open(p, framework="pt") as sf:
+                    if cand in sf.keys():
+                        found_path, found_key = p, cand
+                        break
+            if found_path is not None:
+                break
+    if found_path is None or found_key is None:
+        raise ValueError(f"target lm_head not found in {src_dir}")
+
+    with safe_open(found_path, framework="pt") as sf:
+        sl = sf.get_slice(found_key)
+        shape = list(sl.get_shape())
+        if len(shape) != 2 or shape[1] != hidden_size:
+            raise ValueError(
+                f"target {found_key} shape {shape} incompatible with hidden_size={hidden_size}"
+            )
+        max_rows = min(int(shape[0]), full_vocab)
+        rows = max_rows if not draft_vocab_size or draft_vocab_size <= 0 else min(int(draft_vocab_size), max_rows)
+        if rows < GROUP:
+            raise ValueError(f"draft_vocab_size {rows} must be >= {GROUP}")
+        tensor = sl[:rows, :].contiguous()
+    return tensor, rows, str(found_path)
+
+
 def quantize_dflash_model(
     source: Path,
     destination: Path,
     quant: str = "hq4_g32_m5",
     mlp_quant: str | None = None,
+    target_head_source: Path | None = None,
+    draft_vocab_size: int | None = None,
+    draft_head_quant: str = "shvq4_g32",
     flat_root: bool = True,
 ) -> dict:
     """Pack a DFlash 2 or DSpine safetensors checkpoint into a QWP1 directory."""
@@ -122,11 +238,15 @@ def quantize_dflash_model(
     quant_canonical = format_any_quant_spec(*spec)
     mlp_spec = parse_any_quant_spec(mlp_quant) if mlp_quant is not None else spec
     mlp_canonical = format_any_quant_spec(*mlp_spec)
+    head_spec = parse_any_quant_spec(draft_head_quant) if target_head_source is not None else None
+    head_canonical = format_any_quant_spec(*head_spec) if head_spec is not None else None
     quant_recorded = (
         quant_canonical
         if mlp_canonical == quant_canonical
         else f"{quant_canonical}__mlp_{mlp_canonical}"
     )
+    if head_canonical is not None:
+        quant_recorded = f"{quant_recorded}__head_{head_canonical}"
     torch.set_num_threads(min(os.cpu_count() or 8, 16))
     source = resolve_snapshot_dir(source).resolve(strict=True)
     destination = destination.expanduser().absolute()
@@ -180,6 +300,22 @@ def quantize_dflash_model(
                 else:
                     expected_shapes[name] = list(sf.get_slice(name).get_shape())
 
+    draft_head_tensor = None
+    resolved_draft_vocab = None
+    if target_head_source is not None:
+        if "draft_lm_head.weight" in seen_sources or "lm_head.weight" in seen_sources:
+            raise ValueError("checkpoint already embeds draft_lm_head.weight / lm_head.weight")
+        draft_head_tensor, resolved_draft_vocab, _ = _load_target_head_slice(
+            Path(target_head_source),
+            draft_vocab_size=draft_vocab_size,
+            hidden_size=int(config["hidden_size"]),
+            full_vocab=int(config["vocab_size"]),
+        )
+        expected_shapes["draft_lm_head.weight"] = [resolved_draft_vocab, int(config["hidden_size"])]
+        dcfg_mut = dict(config.get("dflash_config") or {})
+        dcfg_mut["draft_vocab_size"] = resolved_draft_vocab
+        config["dflash_config"] = dcfg_mut
+
     h = hashlib.sha256()
     for path in files:
         with path.open("rb") as f:
@@ -190,8 +326,16 @@ def quantize_dflash_model(
     stats = {quant_canonical: 0, "bf16": 0}
     if mlp_canonical != quant_canonical:
         stats[mlp_canonical] = 0
+    if head_canonical is not None and head_canonical not in stats:
+        stats[head_canonical] = 0
 
     def stream():
+        nonlocal draft_head_tensor
+        if draft_head_tensor is not None and head_spec is not None and head_canonical is not None:
+            arr_head = draft_head_tensor
+            draft_head_tensor = None
+            stats[head_canonical] += 1
+            yield "draft_lm_head.weight", arr_head, head_spec
         for path in files:
             tensors = load_file(path)
             for name in shard_names[path]:
@@ -263,8 +407,12 @@ def quantize_dflash_model(
                 or src.name.endswith((".safetensors", ".index.json"))
             ):
                 continue
-            shutil.copyfile(src, assets / src.name)
-            manifest[src.name] = {"sha256": sha256(src), "bytes": src.stat().st_size}
+            dst_asset = assets / src.name
+            if src.name == "config.json" and resolved_draft_vocab is not None:
+                dst_asset.write_text(json.dumps(config, indent=2) + "\n")
+            else:
+                shutil.copyfile(src, dst_asset)
+            manifest[src.name] = {"sha256": sha256(dst_asset), "bytes": dst_asset.stat().st_size}
         manifest_path = assets / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
         weights = staging / "model.qwp"
@@ -295,6 +443,9 @@ if __name__ == "__main__":
     ap.add_argument("--out", required=True, metavar="DIR")
     ap.add_argument("--quant", default="hq4_g32_m5", metavar="SPEC")
     ap.add_argument("--mlp-quant", default=None, metavar="SPEC")
+    ap.add_argument("--target-head-source", default=None, metavar="DIR")
+    ap.add_argument("--draft-vocab-size", type=int, default=None, metavar="ROWS")
+    ap.add_argument("--draft-head-quant", default="shvq4_g32", metavar="SPEC")
     ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
     ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     args = ap.parse_args()
@@ -303,6 +454,9 @@ if __name__ == "__main__":
         Path(args.out),
         quant=args.quant,
         mlp_quant=args.mlp_quant,
+        target_head_source=Path(args.target_head_source) if args.target_head_source else None,
+        draft_vocab_size=args.draft_vocab_size,
+        draft_head_quant=args.draft_head_quant,
         flat_root=args.flat_root,
     )
     q_parts = [f"{v} {k.upper()}" for k, v in res.items() if k != "bf16"]

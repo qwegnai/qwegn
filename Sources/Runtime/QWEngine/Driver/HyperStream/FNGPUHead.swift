@@ -141,7 +141,8 @@ public final class FNGPUHead {
         stream: QWTensorValue,
         inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
         rows: Int = 1,
-        selectRowFrom: (verified: QWTensorValue, draft: QWTensorValue, totalRows: Int)? = nil
+        selectRowFrom: (verified: QWTensorValue, draft: QWTensorValue, totalRows: Int)? = nil,
+        onDownComplete: ((any MTLComputeCommandEncoder) throws -> Void)? = nil
     ) throws {
         precondition(rows >= 1 && rows <= maxRows)
         let scale = Float(hc)
@@ -170,6 +171,7 @@ public final class FNGPUHead {
                 x: QWFPBufferSlice(low), y: QWFPBufferSlice(rotW),
                 m: rows, inDtype: .f32, outDtype: .f32)
             enc.memoryBarrier(scope: .buffers)
+            try onDownComplete?(enc)
             try QWGemm.encodeFnHCMixRot(enc, hal: hal, gate: rotW, xn: xn, mixed: mixed, rotMixed: rotM,
                                         rows: rows, hidden: hidden, hc: hc,
                                         applySigmoid: true, skipRot32: false)
@@ -204,6 +206,7 @@ public final class FNGPUHead {
             try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: mixerDown, x: rotW, y: low, rows: rows, epi: 1, scale: scale)
         }
         enc.memoryBarrier(scope: .buffers)
+        try onDownComplete?(enc)
         try QWGemm.encodeFnHCUpMixRot(enc, hal: hal, upWeight: mixerUp, hcLow: low, xn: xn,
                                       mixed: mixed, rotMixed: rotM, rows: rows, hidden: hidden, hc: hc)
         enc.memoryBarrier(scope: .buffers)
@@ -302,10 +305,16 @@ public final class FNGPUHead {
                        variational: QWVariationalAcceptance? = nil,
                        stochasticVerify: FNGPUStochasticVerifyRequest? = nil,
                        stochasticDraft: FNGPUStochasticDraftRequest? = nil,
-                       writeLogits: Bool = true) throws {
+                       writeLogits: Bool = true,
+                       onDownComplete: ((any MTLComputeCommandEncoder) throws -> Void)? = nil,
+                       onMixerComplete: ((any MTLComputeCommandEncoder) throws -> Void)? = nil) throws {
         precondition(rows >= 1 && rows <= maxRows)
         lastRows = rows
-        try encodeMixerOnly(enc, hal: hal, stream: stream, inInject: inInject, rows: rows, selectRowFrom: selectRowFrom)
+        try encodeMixerOnly(
+            enc, hal: hal, stream: stream, inInject: inInject, rows: rows,
+            selectRowFrom: selectRowFrom, onDownComplete: onDownComplete
+        )
+        try onMixerComplete?(enc)
         let activeLogits = logits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
         if let sv = stochasticVerify {
             try encodeStochasticLogits(enc, hal: hal, activeLogits: activeLogits, rows: rows, allowSinglePassArgmax: true)

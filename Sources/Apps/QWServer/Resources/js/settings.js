@@ -165,9 +165,11 @@ function handleWebMTPDraftsInput() {
 function handleWebMTPBackendChange(selectEl) {
   const newBackend = String(selectEl && selectEl.value ? selectEl.value : "").toLowerCase();
   const isExt = isExternalDrafterBackend(newBackend);
+  const isDSpark = newBackend === "dspark";
   const isVar = newBackend === "variational";
-  document.querySelectorAll(".spec-native-only").forEach((el) => { el.hidden = isExt; });
+  document.querySelectorAll(".spec-native-only").forEach((el) => { el.hidden = isExt || isDSpark; });
   document.querySelectorAll(".spec-dflash-only").forEach((el) => { el.hidden = !isExt; });
+  document.querySelectorAll(".spec-dspark-only").forEach((el) => { el.hidden = !isDSpark; });
   document.querySelectorAll(".mtp-variational-only").forEach((el) => { el.hidden = !isVar; });
 
   const modelInput = document.querySelector("[data-setting='modelName']");
@@ -261,17 +263,23 @@ function renderSettingsForm(s) {
     ? `Mounted: ${mountedMem.mountedMemoryPack}${mountedMem.mountedMemoryPackRoot ? " · " + mountedMem.mountedMemoryPackRoot : ""}`
     : "No .qwcache mounted. Enter a repo root or auto-discover via agent system prompts.";
   const isExt = isExternalDrafterBackend(s.mtpBackend);
-  const isVar = String(s.mtpBackend || "").toLowerCase() === "variational";
+  const lowerBackend = String(s.mtpBackend || "").toLowerCase();
+  const isDSpark = lowerBackend === "dspark";
+  const isVar = lowerBackend === "variational";
   const isLsaOff = String(s.lsaMode || "auto").toLowerCase() === "off";
   const compatDrafters = compatibleDraftersForModel(s.modelName);
   const dflashAvail = compatDrafters.some((d) => d.backend === "dflash2");
   const dspineAvail = compatDrafters.some((d) => d.backend === "dspine");
   const curPack = typeof s.dflashDraftPackPath === "string" ? s.dflashDraftPackPath.trim() : "";
-  const matchedDrafter = compatDrafters.find((d) => d.packPath === curPack) || null;
+  const matchedDrafter = (curPack && compatDrafters.find((d) => d.packPath === curPack))
+    || compatDrafters.find((d) => d.backend === lowerBackend)
+    || compatDrafters[0]
+    || null;
   const nativeCap = nativeMaxDraftsForModel(s.modelName);
   const maxDraftsLimit = isExt
-    ? (matchedDrafter && typeof matchedDrafter.maxDrafts === "number" ? matchedDrafter.maxDrafts : (String(s.mtpBackend || "").toLowerCase() === "dspine" ? 15 : 7))
+    ? (matchedDrafter && typeof matchedDrafter.maxDrafts === "number" ? matchedDrafter.maxDrafts : 7)
     : nativeCap;
+  const dsparkScheduleVal = Boolean(s.dsparkConfidenceSchedule);
   const draftTokensVal = (typeof s.mtpDrafts === "number" && Number.isFinite(s.mtpDrafts)) ? s.mtpDrafts : 3;
   const strategyVal = s.mtpDraftStrategy || "hybrid";
   const topKVal = (typeof s.dflashSelectorTopK === "number" && Number.isFinite(s.dflashSelectorTopK)) ? s.dflashSelectorTopK : 16;
@@ -341,7 +349,7 @@ function renderSettingsForm(s) {
           <option value="false" ${!s.loadVision ? "selected" : ""}>Disabled</option>
         </select>
       </div>
-      <div class="form-field"><label>Max Context Tokens <span class="restart-tag">[restart]</span></label><input class="input mono" type="number" min="64" max="1048576" data-setting-int="maxContext" value="${s.maxContext}" /></div>
+      <div class="form-field"><label>Max Context Tokens <span class="restart-tag">[restart]</span></label><input class="input mono" type="number" min="64" max="16777216" data-setting-int="maxContext" value="${s.maxContext}" /></div>
       <div class="form-field"><label>KV Mode <span class="restart-tag">${kvEnforced ? "[memory-pack]" : "[restart]"}</span></label>
         <select class="select" data-setting="kvMode" ${kvEnforced ? "disabled" : ""}>
           <option value="f16" ${activeKV === "f16" ? "selected" : ""}>FP16</option>
@@ -393,7 +401,7 @@ function renderSettingsForm(s) {
       <div class="form-field"><label>Temperature</label><input class="input mono" type="number" step="0.05" min="0" max="2" data-setting-float="temperature" value="${s.temperature}" /></div>
       <div class="form-field"><label>Top-P</label><input class="input mono" type="number" step="0.05" min="0" max="1" data-setting-float="topP" value="${s.topP}" /></div>
       <div class="form-field"><label>Top-K</label><input class="input mono" type="number" min="0" max="2048" data-setting-int="topK" value="${s.topK}" /></div>
-      <div class="form-field"><label>Max Tokens</label><input class="input mono" type="number" min="1" max="1048576" data-setting-int="maxTokens" value="${s.maxTokens}" /></div>
+      <div class="form-field"><label>Max Tokens</label><input class="input mono" type="number" min="1" max="16777216" data-setting-int="maxTokens" value="${s.maxTokens}" /></div>
       <div class="form-field"><label>Repetition Penalty</label><input class="input mono" type="number" step="0.01" min="1" max="2" data-setting-float="repetitionPenalty" value="${s.repetitionPenalty !== undefined && s.repetitionPenalty !== null ? s.repetitionPenalty : ""}" placeholder="1.0" /></div>
       <div class="form-field"><label>Seed</label><input class="input mono" type="number" step="1" data-setting-int="seed" value="${s.seed !== undefined && s.seed !== null ? s.seed : ""}" placeholder="-1" /></div>
       <div class="form-field"><label>Thinking Mode</label>
@@ -437,18 +445,24 @@ function renderSettingsForm(s) {
         <input id="settings-mtp-drafts" class="input mono" type="number" min="0" max="${maxDraftsLimit}" step="1" data-setting-int="mtpDrafts" value="${draftTokensVal}" oninput="handleWebMTPDraftsInput()" />
         <div id="settings-mtp-drafts-note" class="panel-sub" style="margin-top:2px;" ${(isExt && draftTokensVal > 0) ? "" : "hidden"}>${(isExt && draftTokensVal > 0) ? `Block size B = ${draftTokensVal + 1}; sparse-MoE adaptive window trims automatically on high entropy.` : ""}</div>
       </div>
-      <div class="form-field spec-native-only" ${isExt ? "hidden" : ""}><label>Draft Strategy <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>Draft Strategy <span class="restart-tag">[restart]</span></label>
         <select class="select" data-setting="mtpDraftStrategy">
           <option value="hybrid" ${strategyVal === "hybrid" ? "selected" : ""}>Hybrid (MTP + N-Gram)</option>
           <option value="neural" ${strategyVal === "neural" ? "selected" : ""}>MTP Only</option>
           <option value="ngram" ${strategyVal === "ngram" ? "selected" : ""}>N-Gram Only</option>
         </select>
       </div>
+      <div class="form-field spec-dspark-only" ${isDSpark ? "" : "hidden"}><label>DSpark Confidence Schedule <span class="restart-tag">[restart]</span></label>
+        <select class="select" data-setting-bool="dsparkConfidenceSchedule">
+          <option value="false" ${!dsparkScheduleVal ? "selected" : ""}>Disabled</option>
+          <option value="true" ${dsparkScheduleVal ? "selected" : ""}>Enabled</option>
+        </select>
+      </div>
       <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Relaxed Margin (ε nats) <span class="restart-tag">[restart]</span></label>
-        <input class="input mono" type="number" step="0.1" min="0" max="5" data-setting-float="mtpRelaxedMargin" value="${relaxedMarginVal}" />
+        <input class="input mono" type="number" step="0.1" min="0" max="10" data-setting-float="mtpRelaxedMargin" value="${relaxedMarginVal}" />
       </div>
       <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Fidelity Floor (τ) <span class="restart-tag">[restart]</span></label>
-        <input class="input mono" type="number" step="0.05" min="0" max="0.5" data-setting-float="mtpRelaxedMinProb" value="${relaxedFloorVal}" />
+        <input class="input mono" type="number" step="0.05" min="0" max="1" data-setting-float="mtpRelaxedMinProb" value="${relaxedFloorVal}" />
       </div>
       <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Quadratic Prefix Seeding <span class="restart-tag">[restart]</span></label>
         <select class="select" data-setting-bool="mtpQuadraticSeeding">
@@ -456,13 +470,13 @@ function renderSettingsForm(s) {
           <option value="false" ${!quadraticVal ? "selected" : ""}>Disabled</option>
         </select>
       </div>
-      <div class="form-field spec-native-only" ${isExt ? "hidden" : ""}><label>Adaptive Draft Depth (Entropy Stop) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>Adaptive Draft Depth (Entropy Stop) <span class="restart-tag">[restart]</span></label>
         <select id="settings-mtp-adaptive" class="select" data-setting-bool="mtpAdaptiveDepth" onchange="handleWebMTPAdaptiveChange(this)">
           <option value="false" ${!adaptiveDepthVal ? "selected" : ""}>Disabled</option>
           <option value="true" ${adaptiveDepthVal ? "selected" : ""}>Enabled</option>
         </select>
       </div>
-      <div class="form-field spec-native-only" ${isExt ? "hidden" : ""}><label>MTP Entropy Threshold <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>MTP Entropy Threshold <span class="restart-tag">[restart]</span></label>
         <input id="settings-mtp-entropy" class="input mono" type="number" step="0.05" min="0.05" max="1" data-setting-float="mtpEntropyThreshold" value="${entropyThresholdVal}" ${adaptiveDepthVal ? "" : "disabled"} />
       </div>
       <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Drafter Model <span class="restart-tag">[restart]</span></label>
@@ -560,7 +574,7 @@ function renderSettingsForm(s) {
         </select>
       </div>
       <div class="form-field"><label>Resident Experts / Layer (0 = Auto) <span class="restart-tag">[restart]</span></label>
-        <input class="input mono" type="number" step="1" min="0" max="512" data-tuning-int="residentExpertsPerLayer" data-tuning-default="0" value="${residentExpertsVal}" />
+        <input class="input mono" type="number" step="1" min="0" max="4096" data-tuning-int="residentExpertsPerLayer" data-tuning-default="0" value="${residentExpertsVal}" />
       </div>
       <div class="form-field"><label>MoE-Spec Verify Budget (0 = Lossless) <span class="restart-tag">[restart]</span></label>
         <input class="input mono" type="number" step="1" min="0" max="64" data-tuning-int="moeSpecBudget" data-tuning-default="0" value="${moeSpecBudgetVal}" />

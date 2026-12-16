@@ -50,9 +50,15 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     public let usesVirtualLayerCapture: Bool
     public let isRotatedDrafter: Bool
     public let isRotatedHead: Bool
+    public let ownDraftHeadWeight: QWWeightView?
+    public let ownDraftHeadStorage: QWHeadStorage?
+    public let ownDraftHeadRows: Int
     public let targetLayerSlotMap: [Int]
     public let sessionSlots: [QWDFlashSessionSlot]
     public let targetHidden: QWTensorValue
+    let preprojLock = NSLock()
+    var nextPreprojGeneration: UInt64 = 0
+    var preprojectedContext: PreprojectedContextState? = nil
 
     let hal: QWHal
     let weightBuffer: any MTLBuffer
@@ -205,12 +211,19 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         }
         let resolvedHeadRotated = headRotated ?? hal.weightBasis.rotatesActivations
         self.isRotatedDrafter = drafterRotated
-        self.isRotatedHead = resolvedHeadRotated
         guard let wBuf = hal.device.makeBuffer(length: wCapacity, options: .storageModeShared) else {
             throw QWDFlashError.state("QWDFlashDrafter: failed to allocate weight buffer")
         }
         self.weightBuffer = wBuf
         let wSub = QWSubAllocator(region: QWMRegion(buffer: wBuf, base: 0, length: wCapacity))
+        let loadedDraftHead = try Self.loadOptionalDraftHead(
+            pack: qwpPack, io: qwpIO, wSub: wSub, hal: hal, hiddenSize: self.config.hiddenSize
+        )
+        self.ownDraftHeadWeight = loadedDraftHead
+        self.ownDraftHeadStorage = loadedDraftHead.map(QWHeadStorage.q4g)
+        self.ownDraftHeadRows = loadedDraftHead?.n ?? 0
+        let effectiveHeadRotated = resolvedHeadRotated || (loadedDraftHead?.isRotated ?? false)
+        self.isRotatedHead = effectiveHeadRotated
 
         let psoBf16F16 = try hal.pipeline("qwg_bf16_to_f16")
         guard let cvtTmp = hal.device.makeBuffer(length: 16 * 1024 * 1024, options: .storageModeShared) else {
@@ -514,7 +527,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
 
         if let mlaLoaded, let mlaScratch {
             let mlaPSO = try DFlashMLAPipelines(
-                hal: hal, drafterRotated: drafterRotated, headRotated: resolvedHeadRotated
+                hal: hal, drafterRotated: drafterRotated, headRotated: effectiveHeadRotated
             )
             self.mlaState = DFlashMLAState(
                 hiddenNorm: mlaLoaded.hiddenNorm,
@@ -527,7 +540,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             self.mlaState = nil
         }
 
-        var allQuantViews: [QWWeightView] = [self.fc.quantView].compactMap { $0 }
+        var allQuantViews: [QWWeightView] = [self.fc.quantView, loadedDraftHead].compactMap { $0 }
         for lw in loadedLayers {
             allQuantViews.append(contentsOf: [
                 lw.qkvProj.quantView, lw.kvProj.quantView, lw.oProj.quantView,
@@ -544,36 +557,36 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             halCaps: hal.caps,
             drafterContainers: Set(allQuantViews.map(\.containerKind)),
             drafterRotated: drafterRotated,
-            headRotated: resolvedHeadRotated
+            headRotated: effectiveHeadRotated
         )
         _ = try? hal.prewarm(specs: specs)
 
         self.psoCaptureTarget = try hal.pipeline(
             "qwg_dflash_capture_target_hidden",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         self.psoCaptureHC = try hal.pipeline(
             "qwg_dflash_capture_hc_hidden",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         self.psoStagePropBF16 = try hal.pipeline("qwg_dflash_stage_prop_bf16")
         self.psoPackBF16Taps = try hal.pipeline(
             "qwg_dflash_pack_bf16_taps",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         self.psoRMSNorm = try hal.pipeline(
             "qwg_dflash_rmsnorm",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         self.psoF16GemvBatched = try hal.pipeline("qwg_dflash_f16_gemv_batched")
         self.psoConvApply = try hal.pipeline(
             "qwg_dflash_conv_apply",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         let isD256 = !config.isMLA && config.headDim == 256
         self.psoRopeKVCtx = try hal.pipeline(isD256 ? "qwg_dflash_rope_kv_ctx_d256" : "qwg_dflash_rope_kv_ctx")
@@ -581,7 +594,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.psoAttn = try hal.pipeline(
             isD256 ? "qwg_dflash_attn_d256" : "qwg_dflash_attn",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         if config.isMLA {
             self.psoAttnSplit = nil
@@ -595,7 +608,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             self.psoAttnCombine = try hal.pipeline(
                 "qwg_dflash_attn_combine",
                 fcDrafterRotated: drafterRotated,
-                fcHeadRotated: resolvedHeadRotated
+                fcHeadRotated: effectiveHeadRotated
             )
         }
         self.psoTop16Stage1 = try hal.pipeline("qwg_dflash_top16_stage1")
@@ -609,7 +622,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.psoSiluMulF16 = try hal.pipeline(
             "qwg_dflash_silu_mul_f16",
             fcDrafterRotated: drafterRotated,
-            fcHeadRotated: resolvedHeadRotated
+            fcHeadRotated: effectiveHeadRotated
         )
         self.isMetal4TensorCapable = hal.caps.isMetal4TensorCapable
         self.supportsSimdgroupGemm = canSG
@@ -663,14 +676,56 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         hal.makeResident(self.residentBuffers)
     }
 
-    /// Reads per-row top-1 draft probabilities from `unaryOut` into `out` with zero steady-state allocations.
+    /// Reads per-row top-1 draft probabilities from `refineTable` (`DSpine`) or `unaryOut` (`DFlash-2`) with zero allocations.
     public func readDraftTop1Probabilities(count: Int, into out: inout [Float]) {
         out.removeAll(keepingCapacity: true)
+        let topK = max(1, min(16, config.selectorTopK))
+        let softcap = config.finalLogitSoftcapping
+        if let bs = dspineScratch {
+            let maxRows = min(bs.refineTable.shape.elementCount / 256, candidatesOut.shape.elementCount / 16)
+            let n = min(max(0, count), min(maxRows, draftTokensOut.shape.elementCount))
+            guard n > 0 else { return }
+            if out.capacity < n { out.reserveCapacity(n) }
+            let tBuf = bs.refineTable.region.buffer
+            let cBuf = candidatesOut.region.buffer
+            let dBuf = draftTokensOut.region.buffer
+            let tBase = tBuf.contents()
+                .advanced(by: bs.refineTable.region.base + bs.refineTable.offset)
+                .assumingMemoryBound(to: Float.self)
+            let cBase = cBuf.contents()
+                .advanced(by: candidatesOut.region.base + candidatesOut.offset)
+                .assumingMemoryBound(to: Int32.self)
+            let dBase = dBuf.contents()
+                .advanced(by: draftTokensOut.region.base + draftTokensOut.offset)
+                .assumingMemoryBound(to: Int32.self)
+            withExtendedLifetime((tBuf, cBuf, dBuf)) {
+                var senderIdx = 0
+                for r in 0..<n {
+                    var validCount = topK
+                    while validCount > 1 && cBase[r * 16 + validCount - 1] == 0x7fff_ffff {
+                        validCount -= 1
+                    }
+                    out.append(
+                        QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(
+                            tBase.advanced(by: (r * 16 + senderIdx) * 16),
+                            count: validCount,
+                            softcap: softcap
+                        )
+                    )
+                    let emitted = dBase[r]
+                    var nextSender = 0
+                    for k in 0..<topK where cBase[r * 16 + k] == emitted {
+                        nextSender = k
+                        break
+                    }
+                    senderIdx = nextSender
+                }
+            }
+            return
+        }
         let n = min(max(0, count), unaryOut.shape.elementCount / 16)
         guard n > 0 else { return }
         if out.capacity < n { out.reserveCapacity(n) }
-        let topK = max(1, min(16, config.selectorTopK))
-        let softcap = config.finalLogitSoftcapping
         let buf = unaryOut.region.buffer
         let base = buf.contents()
             .advanced(by: unaryOut.region.base + unaryOut.offset)

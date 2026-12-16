@@ -322,28 +322,64 @@ extension QWDFlashDrafter {
             codebookVocab: config.vocabSize, draftVocab: validVocab, targetVocab: nil
         )
         let pred = Self.clampToken(predecessorToken, vocab: vocabs.codebookVocab)
-        let uBuf = unaryOut.region.buffer
         let cBuf = candidatesOut.region.buffer
-        let uPtr = uBuf.contents().advanced(by: unaryOut.region.base + unaryOut.offset)
-            .assumingMemoryBound(to: Float.self)
         let cPtr = cBuf.contents().advanced(by: candidatesOut.region.base + candidatesOut.offset)
             .assumingMemoryBound(to: Int32.self)
-        let hPtr = hiddenProjOut.map {
-            $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: Float.self)
-        }
-        let pBook = predecessorCodebook.map {
-            $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: UInt16.self)
-        }
-        let sBook = successorCodebook.map {
-            $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: UInt16.self)
-        }
-        withExtendedLifetime((uBuf, cBuf, hiddenProjOut?.region.buffer, predecessorCodebook?.region.buffer, successorCodebook?.region.buffer)) {
-            Self.scoreSelectorRow(
-                pos: pos, pred: pred, rank: R, topK: topK, scoreVocab: vocabs.scoreVocab,
-                cap: config.finalLogitSoftcapping, softcapMode: config.selectorSoftcapMode,
-                hPtr: hPtr, pBook: pBook, sBook: sBook, uPtr: uPtr, cPtr: cPtr,
-                rankScratch: &rankScratch, out: &scoreScratch
-            )
+        let probDiscount: Double
+        if let bs = dspineScratch {
+            let maxDSpinePos = min(bs.refineTable.shape.elementCount / 256, candidatesOut.shape.elementCount / 16)
+            guard pos < maxDSpinePos else { return false }
+            probDiscount = 1.0
+            let softcap = Double(config.finalLogitSoftcapping)
+            let tBuf = bs.refineTable.region.buffer
+            let tPtr = tBuf.contents().advanced(by: bs.refineTable.region.base + bs.refineTable.offset)
+                .assumingMemoryBound(to: Float.self)
+            scoreScratch.removeAll(keepingCapacity: true)
+            let foundSender: Bool = withExtendedLifetime((tBuf, cBuf)) {
+                let senderIdx: Int
+                if pos == 0 {
+                    senderIdx = 0
+                } else {
+                    let prevBase = (pos - 1) * 16
+                    guard let hit = (0..<topK).first(where: { Int(cPtr[prevBase + $0]) == pred }) else {
+                        return false
+                    }
+                    senderIdx = hit
+                }
+                let rowBase = (pos * 16 + senderIdx) * 16
+                for k in 0..<topK {
+                    let cand = Int(cPtr[pos * 16 + k])
+                    guard (0..<vocabs.scoreVocab).contains(cand), cand != 0x7fff_ffff else { continue }
+                    var s = Double(tPtr[rowBase + k])
+                    guard s.isFinite else { continue }
+                    if softcap > 0 { s = softcap * tanh(max(-15.0, min(15.0, s / softcap))) }
+                    scoreScratch.append((cand, s))
+                }
+                return !scoreScratch.isEmpty
+            }
+            guard foundSender else { return false }
+        } else {
+            probDiscount = 0.92
+            let uBuf = unaryOut.region.buffer
+            let uPtr = uBuf.contents().advanced(by: unaryOut.region.base + unaryOut.offset)
+                .assumingMemoryBound(to: Float.self)
+            let hPtr = hiddenProjOut.map {
+                $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: Float.self)
+            }
+            let pBook = predecessorCodebook.map {
+                $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: UInt16.self)
+            }
+            let sBook = successorCodebook.map {
+                $0.region.buffer.contents().advanced(by: $0.region.base + $0.offset).assumingMemoryBound(to: UInt16.self)
+            }
+            withExtendedLifetime((uBuf, cBuf, hiddenProjOut?.region.buffer, predecessorCodebook?.region.buffer, successorCodebook?.region.buffer)) {
+                Self.scoreSelectorRow(
+                    pos: pos, pred: pred, rank: R, topK: topK, scoreVocab: vocabs.scoreVocab,
+                    cap: config.finalLogitSoftcapping, softcapMode: config.selectorSoftcapMode,
+                    hPtr: hPtr, pBook: pBook, sBook: sBook, uPtr: uPtr, cPtr: cPtr,
+                    rankScratch: &rankScratch, out: &scoreScratch
+                )
+            }
         }
         guard !scoreScratch.isEmpty else { return false }
         var maxScore = -Double.greatestFiniteMagnitude
@@ -361,7 +397,7 @@ extension QWDFlashDrafter {
             guard out.count < maxCandidates else { break }
             if out.contains(where: { $0.token == entry.id }) { continue }
             let rawP = entry.score.isFinite ? (exp(entry.score - maxScore) / sumExp) : 0.0
-            let p = Float(min(0.99, max(0.005, rawP * 0.92)))
+            let p = Float(min(0.99, max(0.005, rawP * probDiscount)))
             out.append((entry.id, p))
         }
         return !out.isEmpty

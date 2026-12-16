@@ -244,10 +244,15 @@ extension QWInkling2Runtime {
             ? nil
             : QWMTPRandomStream(seed: dflashSeed, drawIndex: sampler.drawsConsumed)
 
+        let defaultDraftVocab = dflash.effectiveDraftVocab(fullVocab: V, defaultCap: nil) ?? V
         var stats = SpeculativeStats(label: "dflash")
         var moeCostPolicy = QWMoECostDraftPolicy(
             geometry: geometry,
-            effectiveLayerVisits: session.executionPlan.count
+            effectiveLayerVisits: session.executionPlan.count,
+            draftOverheadBytes: dflash.streamedProposalBytes(
+                headStorage: self.weights.lmHeadStorage,
+                draftVocab: defaultDraftVocab
+            )
         )
         var moeDraftProbs: [Float] = []
         moeDraftProbs.reserveCapacity(16)
@@ -321,7 +326,7 @@ extension QWInkling2Runtime {
                 }
             }
             let preCtx = pendingIngest.map { (slot: dSlot, startPosition: $0.oldPos, totalCount: $0.keptNodes.count) }
-            let draftVocab = QWDFlashDrafter.resolveDraftVocab(fullVocab: V, defaultCap: nil) ?? V
+            let draftVocab = dflash.effectiveDraftVocab(fullVocab: V, defaultCap: nil) ?? V
             if let s = stream, !isGreedy, dflash.stochasticProposalBuffers != nil {
                 let draftBase = try s.reserveDraws(UInt64(cnt))
                 let selection = QWDFlashStochasticSelection(
@@ -419,7 +424,7 @@ extension QWInkling2Runtime {
             verifyTokens.removeAll(keepingCapacity: true)
             if esTreeEnabled,
                isGreedy, constraint == nil, (!usePenalty || penaltyHistory.isEmpty),
-               !dflash.config.isDSpine, moeCostPolicy.isApplicable, !usedPLD, !drafts.isEmpty {
+               moeCostPolicy.isApplicable, !usedPLD, !drafts.isEmpty {
                 let remB = effectiveMaxNew - generated.count
                 let remC = (capacity - pos) - 2
                 let maxNodesBudget = min(esTreeMaxNodes, 16, remC)
@@ -462,7 +467,7 @@ extension QWInkling2Runtime {
                 }
             }
             if verifyTokens.isEmpty {
-                if !dflash.config.isDSpine && moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
+                if moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
                     dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
                     let kOpt = moeCostPolicy.optimalDraftCount(draftProbs: moeDraftProbs, minDrafts: 1)
                     if kOpt < drafts.count {

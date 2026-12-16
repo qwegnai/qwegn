@@ -208,8 +208,11 @@ final class QWCliGuiWebParityTests: XCTestCase {
             "data-setting-float=\"mtpRelaxedMargin\"",
             "data-setting-float=\"mtpRelaxedMinProb\"",
             "data-setting-bool=\"mtpQuadraticSeeding\"",
+            "data-setting-bool=\"dsparkConfidenceSchedule\"",
             "data-setting-bool=\"mtpAdaptiveDepth\"",
             "data-setting-float=\"mtpEntropyThreshold\"",
+            "max=\"16777216\" data-setting-int=\"maxContext\"",
+            "max=\"16777216\" data-setting-int=\"maxTokens\"",
             "data-tuning-string=\"memoryPolicy\"",
             "data-tuning-double=\"osReserveGiB\"",
             "data-tuning-int=\"residentExpertsPerLayer\"",
@@ -290,5 +293,27 @@ final class QWCliGuiWebParityTests: XCTestCase {
             lsaConfig: QWLSAConfig(mode: .sidecar, budget: 8192, clusterBlock: 512, crossLoopReuse: true)
         )
         XCTAssertEqual(cfg.knobValues["lsaCrossLoopReuse"], .bool(true))
+
+        // Verify auto-discovered DSpine with block_size = 8 (maxDrafts = 7) sets max="7" when dflashDraftPackPath is empty.
+        let dspineMax = ctx.evaluateScript("""
+        (function() {
+          discoveredDraftersList = [{
+            name: "Qwen4-35B-A3B-QAT-DSpine-QWP_4",
+            packPath: "/tmp/qwen4-dspine-b8",
+            backend: "dspine",
+            maxDrafts: 7,
+            compatibleModels: ["Qwen4-35B-A3B-QAT-QWP_4"]
+          }];
+          var s = JSON.parse(seedSettingsJson);
+          s.modelName = "Qwen4-35B-A3B-QAT-QWP_4";
+          s.mtpBackend = "dspine";
+          s.dflashDraftPackPath = "";
+          s.mtpDrafts = 7;
+          renderSettingsForm(s);
+          return elements["settings-form-host"].innerHTML;
+        })();
+        """)?.toString() ?? ""
+        XCTAssertNil(jsError)
+        XCTAssertTrue(dspineMax.contains("id=\"settings-mtp-drafts\" class=\"input mono\" type=\"number\" min=\"0\" max=\"7\""))
     }
 }

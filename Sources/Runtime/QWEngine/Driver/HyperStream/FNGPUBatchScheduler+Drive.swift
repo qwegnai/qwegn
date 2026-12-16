@@ -62,6 +62,7 @@ extension FNGPUBatchScheduler {
                     || allActiveSlots.contains(where: { $0 > 0 })
                     || (coordinator.job(at: allActiveSlots[0])?.inBatchMode == true)
                 if useMultiSlot {
+                    flushSingleSlot0IfNeeded()
                     do {
                         try ensureBatchResources()
                     } catch {
@@ -106,6 +107,7 @@ extension FNGPUBatchScheduler {
             let activeSlots = coordinator.activeSlotIndices()
             if activeSlots.isEmpty {
                 let parked = coordinator.tryParkDriverIfIdle {
+                    flushSingleSlot0IfNeeded()
                     cleanupExtraSlotsBeforeSingleMode()
                     activateSlot(0, totalSlots: 1)
                 }
@@ -187,7 +189,9 @@ extension FNGPUBatchScheduler {
     }
 
     private func stepSingleStreamJob(_ job: FNBatchJob) {
-        activateSlot(0, totalSlots: 1)
+        if currentActiveSlot != 0 || currentTotalSlots != 1 {
+            activateSlot(0, totalSlots: 1)
+        }
         let activeCap = engine.activeCapacity
         let capLimit = max(0, activeCap - job.prompt.count)
         if (job.session.pendingTokens.isEmpty && job.session.history.count + 1 >= activeCap)
@@ -215,7 +219,8 @@ extension FNGPUBatchScheduler {
             } else {
                 job.stepTokenCounts.append(1)
             }
-            syncSlotFromEngine(0)
+            singleSlot0Dirty = true
+            slotStates[0].highWaterPos = max(slotStates[0].highWaterPos, engine.highWaterPos)
             let done = emitAndCheckDone(token: nextTok, slot: 0, job: job)
             if !done && job.generatedTokens.count >= capLimit {
                 finishJob(slot: 0, job: job)
@@ -227,6 +232,9 @@ extension FNGPUBatchScheduler {
     }
 
     private func stepMultiSlotBatch(activeSlots: [Int], sCap4: Int) {
+        flushSingleSlot0IfNeeded()
+        currentActiveSlot = -1
+        currentTotalSlots = Self.maxSlots
         var validSlots: [Int] = []
         var histories: [[Int64]] = []
         let slotCap = min(sCap4, engine.activeCapacity)

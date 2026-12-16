@@ -231,7 +231,11 @@ extension SettingsView {
                     Divider()
 
                     formRow(label: "Key Budget (k):", key: "lsaBudget") {
+                        let budgetPresets = [512, 1024, 2048, 4096, 8192, 16384]
                         Picker("", selection: $draftSettings.lsaBudget) {
+                            if !budgetPresets.contains(draftSettings.lsaBudget) {
+                                Text("\(draftSettings.lsaBudget.formatted()) tokens (Custom)").tag(draftSettings.lsaBudget)
+                            }
                             Text("512 tokens").tag(512)
                             Text("1,024 tokens").tag(1024)
                             Text("Auto / 2,048 (Adaptive ≤16K)").tag(2048)
@@ -245,7 +249,11 @@ extension SettingsView {
                     }
 
                     formRow(label: "Cluster Block (L):", key: "lsaClusterBlock") {
+                        let blockPresets = [256, 512, 1024, 4096]
                         Picker("", selection: $draftSettings.lsaClusterBlock) {
+                            if !blockPresets.contains(draftSettings.lsaClusterBlock) {
+                                Text("\(draftSettings.lsaClusterBlock) tokens (Custom)").tag(draftSettings.lsaClusterBlock)
+                            }
                             Text("256 tokens").tag(256)
                             Text("512 tokens (Default)").tag(512)
                             Text("1,024 tokens").tag(1024)

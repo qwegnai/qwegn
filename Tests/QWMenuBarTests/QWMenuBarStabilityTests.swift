@@ -171,6 +171,57 @@ final class QWMenuBarStabilityTests: XCTestCase {
         XCTAssertFalse(TelemetryObservable.isVerifiedQWGProcess(pid: 0))
         XCTAssertFalse(TelemetryObservable.isVerifiedQWGProcess(pid: -1))
     }
+
+    @MainActor
+    func testSelectedModelMaxDraftsHonorsDSpineBlockSize8And16() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg-menubar-dspine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func writeDrafter(name: String, blockSize: Int) throws -> URL {
+            let dir = tmp.appendingPathComponent(name, isDirectory: true)
+            let assets = dir.appendingPathComponent("assets", isDirectory: true)
+            try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+            let cfg: [String: Any] = [
+                "architectures": ["DFlashDraftModel"],
+                "model_type": "qwen3",
+                "hidden_size": 2048,
+                "intermediate_size": 6144,
+                "num_hidden_layers": 5,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 248_320,
+                "block_size": blockSize,
+                "dflash_config": [
+                    "block_size": blockSize,
+                    "mask_token_id": 248_077,
+                    "target_layer_ids": [19, 23, 27, 31, 35],
+                    "selected_prefix_code_bridge": ["code_size": 256, "rank": 256],
+                ],
+            ]
+            try JSONSerialization.data(withJSONObject: cfg).write(to: assets.appendingPathComponent("config.json"))
+            return dir
+        }
+
+        let dspineB8 = try writeDrafter(name: "Qwen4-35B-A3B-QAT-DSpine-QWP_4", blockSize: 8)
+        let dspineB16 = try writeDrafter(name: "Qwen3.8-27B-DSpine-b16-QWP_4", blockSize: 16)
+
+        var s8 = QWServerSettings()
+        s8.mtpBackend = "dspine"
+        s8.dflashDraftPackPath = dspineB8.path
+        let t8 = TelemetryObservable(startServices: false, enableAutoLifecycle: false, initialSettings: s8)
+        let v8 = SettingsView(telemetry: t8, initialTab: .speculative)
+        XCTAssertEqual(v8.selectedModelMaxDrafts, 7, "block_size = 8 DSpine pack must cap Menu Bar slider at 7 drafts")
+
+        var s16 = QWServerSettings()
+        s16.mtpBackend = "dspine"
+        s16.dflashDraftPackPath = dspineB16.path
+        let t16 = TelemetryObservable(startServices: false, enableAutoLifecycle: false, initialSettings: s16)
+        let v16 = SettingsView(telemetry: t16, initialTab: .speculative)
+        XCTAssertEqual(v16.selectedModelMaxDrafts, 15, "block_size = 16 DSpine pack must allow 15 drafts")
+    }
 }
 
 private extension ChildPipeLineBuffer {

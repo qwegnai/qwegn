@@ -100,6 +100,7 @@ extension QWInferenceModule {
         QWDFlashFootprint.resolveDrafterPackPath(
             targetDescriptor: descriptor,
             explicitPath: parameters.dflashDraftPackPath,
+            preferDSpine: QWDFlashFootprint.isDSpineName(parameters.mtpBackend),
             environment: environment
         )
     }

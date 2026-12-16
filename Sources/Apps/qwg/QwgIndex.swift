@@ -336,6 +336,7 @@ struct Index: ParsableCommand {
             settings: effectivePair.settings,
             descriptor: runtimeAssets.descriptor,
             targetModelName: resolvedModelName,
+            targetPackPath: resolvedModelPack,
             ignoreProfile: noProfile
         )
         let requiredCapacity = min(hardCeiling, max(4096, ((memoryTokens.count + 4096 + 255) / 256) * 256))
@@ -534,7 +535,9 @@ struct Index: ParsableCommand {
         settings: QWServerSettings,
         descriptor: QWModelDescriptor,
         targetModelName: String? = nil,
-        ignoreProfile: Bool = false
+        targetPackPath: String? = nil,
+        ignoreProfile: Bool = false,
+        drafters: [QWServerSettings.DiscoveredModel]? = nil
     ) throws -> IndexSpeculation {
         let nativeDrafts = descriptor.capabilities.contains(.mtp) ? 1 : 0
         let configuredPack = settings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -552,27 +555,51 @@ struct Index: ParsableCommand {
         guard resolvedBackend == .dflash2 else {
             return IndexSpeculation(drafts: nativeDrafts, backend: resolvedBackend, dflashDraftPackPath: nil)
         }
-        let discoveredPack: String? = (explicitDraftPack == nil && configuredPack.isEmpty && !ignoreProfile)
+        let preferDSpine = QWDFlashFootprint.isDSpineName(backendName)
+        let explicitRequest = explicitBackend != nil || explicitDraftPack != nil
+        let availableDrafters = drafters ?? QWServerSettings.scanDrafterModelsDirectory()
+        let discoveredPack: String? = (explicitDraftPack == nil && configuredPack.isEmpty && (!ignoreProfile || explicitBackend != nil))
             ? QWServerSettings.effectiveDrafterPackPath(
                 configuredPath: nil,
                 for: descriptor,
                 preferredBackend: backendName,
+                drafters: availableDrafters,
                 targetModelName: targetModelName
             )
             : nil
+        let targetFallbackPack: String? = {
+            guard drafters == nil && (!ignoreProfile || explicitBackend != nil) else { return nil }
+            let auto = QWDFlashConfig.defaultPackPath(
+                for: descriptor,
+                targetPackPath: targetPackPath,
+                preferDSpine: preferDSpine
+            )
+            return auto.isEmpty ? nil : auto
+        }()
         let candidatePack: String? = explicitDraftPack
             ?? (configuredPack.isEmpty ? nil : configuredPack)
             ?? discoveredPack
-            ?? (backendName == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : nil)
-        let explicitRequest = explicitBackend != nil || explicitDraftPack != nil
+            ?? targetFallbackPack
         if explicitRequest {
             do {
-                try QWDFlashConfig.validateDrafter(targetDescriptor: descriptor, packPath: candidatePack, drafts: 1)
+                try QWDFlashConfig.validateDrafter(
+                    targetDescriptor: descriptor,
+                    packPath: candidatePack,
+                    drafts: 1,
+                    targetPackPath: targetPackPath,
+                    preferDSpine: preferDSpine
+                )
             } catch {
                 FileHandle.standardError.write("qwg index: error: \(error)\n".data(using: .utf8)!)
                 throw ExitCode(2)
             }
-        } else if (try? QWDFlashConfig.validateDrafter(targetDescriptor: descriptor, packPath: candidatePack, drafts: 1)) == nil {
+        } else if (try? QWDFlashConfig.validateDrafter(
+            targetDescriptor: descriptor,
+            packPath: candidatePack,
+            drafts: 1,
+            targetPackPath: targetPackPath,
+            preferDSpine: preferDSpine
+        )) == nil {
             return IndexSpeculation(drafts: nativeDrafts, backend: nil, dflashDraftPackPath: nil)
         }
         let inferred = QWDFlashConfig.inferBackendAndMaxDrafts(packPath: candidatePack)

@@ -82,6 +82,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
     public let softmaxScale: Float
     public let contextInputNorm: String
     public let hcTapReduction: HCTapReduction
+    public let draftVocabSize: Int?
 
     public var isMLA: Bool { attentionMode == .mla }
 
@@ -127,7 +128,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
         ropeInterleave: Bool? = nil,
         softmaxScale: Float? = nil,
         contextInputNorm: String = "none",
-        hcTapReduction: HCTapReduction = .streamMean
+        hcTapReduction: HCTapReduction = .streamMean,
+        draftVocabSize: Int? = nil
     ) {
         self.hiddenSize = hiddenSize; self.numLayers = numLayers
         self.numAttentionHeads = numAttentionHeads; self.numKeyValueHeads = numKeyValueHeads
@@ -173,6 +175,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         }
         self.contextInputNorm = contextInputNorm
         self.hcTapReduction = hcTapReduction
+        self.draftVocabSize = draftVocabSize.flatMap { $0 > 0 ? $0 : nil }
     }
 
     public struct PrefillCaptureSlice: Sendable, Equatable {
@@ -209,178 +212,6 @@ public struct QWDFlashConfig: Sendable, Equatable {
             && targetLayerIds.contains { $0 >= target.numLayers })
     }
 
-    private static func discoverInstalledDrafterPath(
-        in modelsDirectory: URL = URL(fileURLWithPath: QWPaths.modelsDirectoryPath),
-        dspineOnly: Bool
-    ) -> String {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: modelsDirectory.path),
-              let entries = try? fm.contentsOfDirectory(
-                  at: modelsDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-              ) else {
-            return ""
-        }
-        var dflashMatches: [String] = []
-        var dspineMatches: [String] = []
-        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDir || url.pathExtension == "qwp", isDrafterPack(at: url) else { continue }
-            let cfg = load(from: url)
-            if cfg.isDSpine {
-                dspineMatches.append(url.path)
-            } else if !dspineOnly {
-                dflashMatches.append(url.path)
-            }
-        }
-        if dspineOnly { return dspineMatches.first ?? "" }
-        if let first = dflashMatches.sorted(by: { lhs, rhs in
-            let lr = Self.drafterQuantPreferenceRank(lhs)
-            let rr = Self.drafterQuantPreferenceRank(rhs)
-            return lr != rr ? lr > rr : lhs < rhs
-        }).first {
-            return first
-        }
-        return dspineMatches.first ?? ""
-    }
-
-    public static let defaultDSpinePackPath: String =
-        discoverInstalledDrafterPath(dspineOnly: true)
-
-    public static let defaultPackPath: String =
-        discoverInstalledDrafterPath(dspineOnly: false)
-
-    /// Scans `<target>/`, sibling `<targetPrefix>-DFlash2-*`, and `~/.qwg/models` for a compatible drafter pack.
-    public static func defaultPackPath(for target: QWModelDescriptor?, targetPackPath: String? = nil) -> String {
-        resolveAutoDrafterPath(
-            for: target,
-            targetPackPath: targetPackPath,
-            modelsDirectory: URL(fileURLWithPath: QWPaths.modelsDirectoryPath)
-        )
-    }
-
-    private static func isCompatibleConfig(_ cfg: QWDFlashConfig, target: QWModelDescriptor) -> Bool {
-        let layerBound = cfg.usesVirtualCapture(for: target)
-            ? max(target.numLayers, target.executionPlan.count)
-            : target.numLayers
-        return cfg.hiddenSize == target.hidden
-            && cfg.vocabSize == target.vocab
-            && !cfg.targetLayerIds.isEmpty
-            && cfg.targetLayerIds.allSatisfy { (0...layerBound).contains($0) }
-    }
-
-    private static func stripQuantSuffixTokens(_ dirName: String) -> String {
-        let quantPrefixes = ["qwp", "fast", "shvq", "hq", "aq", "vq", "q4", "q8", "fp16", "bf16", "mxfp", "mixed", "nvfp"]
-        var parts = dirName.split(separator: "-").map(String.init)
-        while let last = parts.last?.lowercased(),
-              parts.count > 1,
-              quantPrefixes.contains(where: { last.hasPrefix($0) }) {
-            parts.removeLast()
-        }
-        return parts.joined(separator: "-")
-    }
-
-    public static func defaultPackPath(
-        for target: QWModelDescriptor?,
-        modelsDirectory: URL,
-        targetPackPath: String? = nil
-    ) -> String {
-        resolveAutoDrafterPath(for: target, targetPackPath: targetPackPath, modelsDirectory: modelsDirectory)
-    }
-
-    /// Resolves nested (`dflash_draft/`, `dflash.qwp`) or sibling (`<prefix>-DFlash2-*`) drafter packs without name hardcoding.
-    public static func resolveAutoDrafterPath(
-        for target: QWModelDescriptor?,
-        targetPackPath: String? = nil,
-        modelsDirectory: URL = URL(fileURLWithPath: QWPaths.modelsDirectoryPath)
-    ) -> String {
-        let fm = FileManager.default
-        var targetPrefixLower: String?
-        var searchRoots: [URL] = []
-
-        if let rawTarget = targetPackPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty {
-            let tURL = rawTarget.expandingTildePath.canonicalFileURL
-            var isDirObj: ObjCBool = false
-            let exists = fm.fileExists(atPath: tURL.path, isDirectory: &isDirObj)
-            let tDir = ((exists && !isDirObj.boolValue) || tURL.pathExtension == "qwp")
-                ? tURL.deletingLastPathComponent()
-                : tURL
-            let localCandidates = [
-                tDir.appendingPathComponent("dflash.qwp"),
-                tDir.appendingPathComponent("assets/dflash.qwp"),
-                tDir.appendingPathComponent("dflash_draft"),
-                tDir.appendingPathComponent("assets/dflash_draft"),
-                tDir.appendingPathComponent("drafter")
-            ]
-            for url in localCandidates where fm.fileExists(atPath: url.path) && isDrafterPack(at: url) {
-                let cfg = load(from: url, target: target)
-                if let target {
-                    if !cfg.isDSpine && Self.isCompatibleConfig(cfg, target: target) {
-                        return url.path
-                    }
-                } else if !cfg.isDSpine {
-                    return url.path
-                }
-            }
-            let stripped = stripQuantSuffixTokens(tDir.lastPathComponent).lowercased()
-            if !stripped.isEmpty {
-                targetPrefixLower = stripped
-            }
-            let parentDir = tDir.deletingLastPathComponent()
-            if fm.fileExists(atPath: parentDir.path) {
-                searchRoots.append(parentDir)
-            }
-        }
-
-        guard let target else { return defaultPackPath }
-        if fm.fileExists(atPath: modelsDirectory.path),
-           !searchRoots.contains(where: { $0.standardizedFileURL == modelsDirectory.standardizedFileURL }) {
-            searchRoots.append(modelsDirectory)
-        }
-
-        var prefixDFlash: [String] = []
-        var dflashMatches: [String] = []
-        var dspineMatches: [String] = []
-        var seenPaths = Set<String>()
-        for rootDir in searchRoots {
-            guard let entries = try? fm.contentsOfDirectory(
-                at: rootDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-            ) else { continue }
-            for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let stdPath = url.standardizedFileURL.path
-                guard seenPaths.insert(stdPath).inserted else { continue }
-                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                guard isDir || url.pathExtension == "qwp", isDrafterPack(at: url) else { continue }
-                let cfg = load(from: url, target: target)
-                guard Self.isCompatibleConfig(cfg, target: target) else { continue }
-                if cfg.isDSpine {
-                    dspineMatches.append(url.path)
-                } else if let pfx = targetPrefixLower,
-                          url.lastPathComponent.lowercased().hasPrefix(pfx + "-dflash2") {
-                    prefixDFlash.append(url.path)
-                } else {
-                    dflashMatches.append(url.path)
-                }
-            }
-        }
-        let rankSort: (String, String) -> Bool = { lhs, rhs in
-            let lr = Self.drafterQuantPreferenceRank(lhs)
-            let rr = Self.drafterQuantPreferenceRank(rhs)
-            return lr != rr ? lr > rr : lhs < rhs
-        }
-        if let first = prefixDFlash.sorted(by: rankSort).first { return first }
-        if let first = dflashMatches.sorted(by: rankSort).first { return first }
-        if let first = dspineMatches.first { return first }
-        return ""
-    }
-
-    /// Ranks compatible drafter packs so pure 4-bit SHVQ precedes HQ4 and mixed sub-4-bit packs.
-    public static func drafterQuantPreferenceRank(_ packPath: String) -> Int {
-        let lower = URL(fileURLWithPath: packPath).lastPathComponent.lowercased()
-        let hasSub4Bit = lower.contains("shvq3") || lower.contains("shvq2") || lower.contains("shvq15")
-        if lower.contains("shvq4") && !hasSub4Bit { return 2 }
-        return hasSub4Bit ? 0 : 1
-    }
-
     public static func decodeDrafterDescriptorOrFallback(
         configData: Data,
         packURL: URL,
@@ -406,10 +237,14 @@ public struct QWDFlashConfig: Sendable, Equatable {
         targetDescriptor: QWModelDescriptor,
         packPath: String?,
         drafts: Int = 7,
-        selectorTopK: Int? = nil
+        selectorTopK: Int? = nil,
+        targetPackPath: String? = nil,
+        preferDSpine: Bool = false
     ) throws {
         let rawPath = (packPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectivePath = (rawPath.isEmpty ? Self.defaultPackPath(for: targetDescriptor) : rawPath).expandingTildePath
+        let effectivePath = (rawPath.isEmpty
+            ? Self.defaultPackPath(for: targetDescriptor, targetPackPath: targetPackPath, preferDSpine: preferDSpine)
+            : rawPath).expandingTildePath
         guard !effectivePath.isEmpty else {
             throw QWDFlashError.packMissing("no compatible drafter pack found for target")
         }
@@ -748,7 +583,8 @@ public struct QWDFlashConfig: Sendable, Equatable {
             ropeInterleave: ropeInterleave,
             contextInputNorm: (dflash["context_input_norm"] as? String)
                 ?? (json["context_input_norm"] as? String) ?? "none",
-            hcTapReduction: hcTapReduction
+            hcTapReduction: hcTapReduction,
+            draftVocabSize: (dflash["draft_vocab_size"] as? Int) ?? (json["draft_vocab_size"] as? Int)
         )
     }
 }

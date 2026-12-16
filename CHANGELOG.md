@@ -12,6 +12,39 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.54.2] - 2026-12-16
+
+Qwegn v0.54.2 speeds up DSpine and Cortex decode from 512 to 1M tokens and aligns 16M settings. This release reaches 455.7 tok/s peak, 187.2 tok/s novel at 1M, and 627.2 tok/s across eight streams.
+
+### Headline Results (`Qwen4-35B-A3B-QAT` + `DSpine-QWP_4`, M5 Max, `q4` KV)
+
+| Workload | `v0.54.2` `DSpine` | Gain vs `DFlash-2` / `v0.54.1` | Parity & QA |
+| --- | --- | --- | --- |
+| `512–64K` decode (`llmprobe`) | **`455.7`** peak · **`205.0 tok/s`** med | **`+15.6%`** med · **`-40.7%`** `1×` TTFT | **`0.0000` nats KLD** · **`100%`** `top-1` |
+| `128K–1M` decode (`1,048,727` tok) | **`187.2`** nov · **`309.6 tok/s`** pred | **`+39.3%`** at `1M` (`2.07×` `d=0`) | **`3/3`** at `1.05M` · **`3,439`** prefill |
+| `.qwcache` Cortex & `8×` scale | **`188.4`** `46K` · **`627.2 tok/s`** `8×` | **`+41.1%`** `53.7K` (`160.0`) · **`+2.1%`** `8×` | **`8 ms`** warm (`246.9×`) · **`-0.1%`** drift |
+| Full `llmprobe` & task evals | **`83/100`** Code · **`70/92`** Core | **`-22.2%`** Code wall · **`+6`** Core pts | **`291/291`** MUST · **`36/50`** Hard-50 |
+
+### Speed Gains
+
+- **Long-context Cortex decode (`+41.1%`):** Elide single-slot GDN replay flushes and dispatch multi-TG QSA below `69.6K` (`160.0 tok/s` at `53.7K`, `188.4` at `46.3K`).
+- **`1M` `DSpine` decode (`+39.3%`):** Reach `187.2 tok/s` novel and `309.6 tok/s` predictable at `1M` tokens (`242.2` at `256K`, `3/3` passkeys at `1.05M`).
+- **`DSpine` & `DFlash-2` decode (`+15.6%`):** Overlap context updates with `FNGPUHead`, pack `SHVQ4_G32` `draft_lm_head.weight`, and fuse `1-CB` MoE verify rounds (`205.0 tok/s` median).
+- **Right-censored MoE draft policy (`+8.5%`):** Estimate right-censored survival in `QWMoECostDraftPolicy` (`Qwen3.8-Flash-Next` `+8.5%`, `GigaChat4` `+7.1%`, `Inkling-2-Mini` `+4.2%`).
+
+### Added
+
+- **`DSpine` multi-quant & `k=2` conv:** Score `HQ*`, `AQ*`, and `BF16` heads in `qwdspine.metal` (`0 B` spill) and support `k=2` dynamic convolutions.
+- **`DSpine` MoE truncation & `ES-Tree`:** Track `senderIdx` across `refineTable`, size `streamedProposalBytes`, and extend `readConditionalCandidates` to `DSpine` on `QWInkling2Runtime`.
+- **Embedded `SHVQ4_G32` draft head:** Pack sliced Pass-1 heads in `pack_dflash.py` (`-50%` Pass-1 DRAM, `0.0000` nats KLD) and prewarm `Q4G` head PSOs.
+- **`1M` & `8×` `DSpine` infographic:** Add CoreSVG 1.1 comparison chart (`assets/qwegn_dspine_1m_8x_comparison.svg`) and `16M` context controls across Menu Bar and WebUI.
+
+### Fixed
+
+- **Target-aware `--mtp-backend dspine` discovery:** Match `<target>-dspine*` packs across CLI, `qwg index --no-profile`, `QWServer`, and `QWHyperStreamRuntime` without cross-model fallback.
+- **Menu Bar & WebUI knob bounds:** Honor per-pack `DSpine` `block_size` (`7` vs `15` drafts), expose `dsparkConfidenceSchedule`, and extend context limits to `16,777,216`.
+- **Pre-projected context tickets:** Arm `QWDFlashDrafter` context tickets across `savePostDecodePrefixCache` and single-token `QWHyperStreamRuntime` fallbacks.
+
 ## [0.54.1] - 2026-12-15
 
 Qwegn v0.54.1 speeds up speculative verification from 262K to 2.14M tokens and indexes 2M+ verbatim repeats in O(1) time. This release doubles verbatim decode speed, lifts 2.14M needle decode +39.9%, and cuts 2.14M prefill TTFT by 40.8 seconds.

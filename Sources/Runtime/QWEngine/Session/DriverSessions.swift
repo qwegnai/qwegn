@@ -90,6 +90,12 @@ extension QWEngineDriver {
                 mtpH = try mtpCache?.allocate(promptTokens: promptTokens)
             }
             mtpHandle = mtpH
+            let drafterBytes = dflashDrafter.map { df in
+                df.streamedProposalBytes(
+                    headStorage: headStorage,
+                    draftVocab: df.effectiveDraftVocab(fullVocab: geometry.vocab)
+                )
+            }
             let s = QWEngineSession(kv: h, mtpKV: mtpH, rec: slot.rec, ring: slot.ring,
                                     recSlab: slot.recSlab, ringSlab: slot.ringSlab,
                                     trunkHidden: slot.trunkHidden, dflashSlot: slot.dflashSlot,
@@ -97,7 +103,8 @@ extension QWEngineDriver {
                                     shortConvRingSlab: slot.shortConvRingSlab,
                                     shortConvRing: slot.shortConvRing,
                                     isSparseMoE: geometry.numExperts > 1,
-                                    geometry: geometry)
+                                    geometry: geometry,
+                                    drafterWeightBytes: drafterBytes)
             s.attnKVViews = try kvCache.layerViewsAll(h, layers: attnLayers)
             if let mtpCache, let mtpH {
                 s.mtpKVViews = [try mtpCache.layerViews(mtpH, layer: 0)]

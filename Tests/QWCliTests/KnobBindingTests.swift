@@ -435,4 +435,64 @@ func qwgIndexSpeculationParsingAndResolution() throws {
     #expect(fallbackSpec.backend == nil)
     #expect(fallbackSpec.drafts == 1)
     #expect(fallbackSpec.dflashDraftPackPath == nil)
+
+    // Explicit `--mtp-backend dspine --no-profile` must discover the target-compatible DSpine pack (`block_size = 8` -> `7` drafts).
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwg-idx-dspine-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let bad27B = tmpDir.appendingPathComponent("Qwen3.8-27B-DSpine-b16-QWP_4", isDirectory: true)
+    let matchedFN = tmpDir.appendingPathComponent("Qwen3.8-Flash-Next-DSpine-QWP_4", isDirectory: true)
+    try FileManager.default.createDirectory(at: bad27B.appendingPathComponent("assets"), withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: matchedFN.appendingPathComponent("assets"), withIntermediateDirectories: true)
+    let badCfg: [String: Any] = [
+        "architectures": ["DFlashDraftModel"], "model_type": "qwen3", "hidden_size": 5120,
+        "intermediate_size": 15_360, "num_hidden_layers": 5, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 248_320, "block_size": 16,
+        "num_target_layers": 64,
+        "dflash_config": [
+            "block_size": 16, "mask_token_id": 248_077, "target_layer_ids": [1, 16, 31, 46, 61],
+            "selected_prefix_code_bridge": ["code_size": 256, "rank": 256]
+        ]
+    ]
+    let matchedCfg: [String: Any] = [
+        "architectures": ["DFlashDraftModel"], "model_type": "qwen3", "hidden_size": 2560,
+        "intermediate_size": 7680, "num_hidden_layers": 5, "num_attention_heads": 16,
+        "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 248_320, "block_size": 8,
+        "num_target_layers": 48,
+        "dflash_config": [
+            "block_size": 8, "mask_token_id": 248_077, "target_layer_ids": [5, 15, 25, 35, 45],
+            "selected_prefix_code_bridge": ["code_size": 256, "rank": 256]
+        ]
+    ]
+    try JSONSerialization.data(withJSONObject: badCfg).write(to: bad27B.appendingPathComponent("assets/config.json"))
+    try JSONSerialization.data(withJSONObject: matchedCfg).write(to: matchedFN.appendingPathComponent("assets/config.json"))
+    let stTensors = [
+        "fc.weight", "hidden_norm.weight", "norm.weight", "layers.0.self_attn.q_proj.weight",
+        "selected_prefix_bridge.codebook", "selected_prefix_bridge.read_weight",
+        "selected_prefix_bridge.feature_write_weights"
+    ]
+    var stHeaderObj: [String: Any] = [:]
+    for (idx, name) in stTensors.sorted().enumerated() {
+        stHeaderObj[name] = ["dtype": "BF16", "shape": [1], "data_offsets": [idx * 2, (idx + 1) * 2]]
+    }
+    let stHeader = try JSONSerialization.data(withJSONObject: stHeaderObj, options: [.sortedKeys])
+    var stData = Data()
+    var hdrLen = UInt64(stHeader.count).littleEndian
+    withUnsafeBytes(of: &hdrLen) { stData.append(contentsOf: $0) }
+    stData.append(stHeader)
+    stData.append(contentsOf: [UInt8](repeating: 0, count: stTensors.count * 2))
+    try stData.write(to: matchedFN.appendingPathComponent("model.safetensors"))
+    let syntheticDrafters: [QWServerSettings.DiscoveredModel] = [
+        .init(name: bad27B.lastPathComponent, packPath: bad27B.path),
+        .init(name: matchedFN.lastPathComponent, packPath: matchedFN.path),
+    ]
+    let dspineNoProfile = try Index.resolveIndexSpeculation(
+        explicitBackend: "dspine", explicitDraftPack: nil,
+        settings: QWServerSettings(), descriptor: fxDesc,
+        targetModelName: "Qwen3.8-Flash-Next-QWP-Mixed",
+        ignoreProfile: true, drafters: syntheticDrafters
+    )
+    #expect(dspineNoProfile.backend == .dflash2)
+    #expect(dspineNoProfile.drafts == 7)
+    #expect(dspineNoProfile.dflashDraftPackPath == matchedFN.path)
 }

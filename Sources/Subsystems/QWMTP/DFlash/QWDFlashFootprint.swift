@@ -21,6 +21,10 @@ public enum QWDFlashFootprint {
         return lower == "dflash2" || lower == "dflash" || lower == "dspine"
     }
 
+    public static func isDSpineName(_ raw: String?) -> Bool {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "dspine"
+    }
+
     public static func adjustedPerTokenKVBytes(
         _ perTokenBytes: Int,
         usesDFlash: Bool,
@@ -62,6 +66,7 @@ public enum QWDFlashFootprint {
         targetDescriptor: QWModelDescriptor?,
         explicitPath: String?,
         targetPackPath: String? = nil,
+        preferDSpine: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
         let trimmed = (explicitPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -69,7 +74,11 @@ public enum QWDFlashFootprint {
         let env = (environment["QW_DFLASH_DRAFT_PACK"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !env.isEmpty { return env.expandingTildePath }
-        return QWDFlashConfig.defaultPackPath(for: targetDescriptor, targetPackPath: targetPackPath)
+        return QWDFlashConfig.defaultPackPath(
+            for: targetDescriptor,
+            targetPackPath: targetPackPath,
+            preferDSpine: preferDSpine
+        )
     }
 
     public static func drafterWeightBytes(packPath: String?, isDSpine: Bool) -> Int {
@@ -154,6 +163,7 @@ public enum QWDFlashFootprint {
         targetPackPath: String?,
         dflashPackPath: String?,
         isDFlash: Bool,
+        preferDSpine: Bool = false,
         sessionSlotCount: Int = 2
     ) -> (nativeMTPWeightBytes: Int, dflashWeightBytes: Int, dflashScratchBytes: Int) {
         guard isDFlash else { return (0, 0, 0) }
@@ -171,7 +181,11 @@ public enum QWDFlashFootprint {
             }
         }
         let resolved = resolveDrafterPackPath(
-            targetDescriptor: targetDescriptor, explicitPath: dflashPackPath, targetPackPath: targetPackPath)
+            targetDescriptor: targetDescriptor,
+            explicitPath: dflashPackPath,
+            targetPackPath: targetPackPath,
+            preferDSpine: preferDSpine
+        )
         guard !resolved.isEmpty, FileManager.default.fileExists(atPath: resolved.canonicalFileURL.path) else {
             return (nativeMTP, defaultDFlashWeightBytes, defaultDFlashScratchBytes)
         }

@@ -210,12 +210,12 @@ public enum QWSettingsCoherence {
         return String(describing: value)
     }
 
-    /// Power-of-2 context stops from 64 tokens (2^6) up to 1M tokens (2^20 = 1,048,576).
-    public static let contextSliderSteps: [Int] = (6...20).map { 1 << $0 }
+    /// Power-of-2 context stops from 64 tokens (2^6) up to 16M tokens (2^24 = 16,777,216).
+    public static let contextSliderSteps: [Int] = (6...24).map { 1 << $0 }
 
     /// Maps an arbitrary token count to the nearest index in `contextSliderSteps`.
     public static func nearestContextStepIndex(for tokens: Int) -> Int {
-        let clamped = max(contextSliderSteps.first ?? 64, min(contextSliderSteps.last ?? 1_048_576, tokens))
+        let clamped = max(contextSliderSteps.first ?? 64, min(contextSliderSteps.last ?? 16_777_216, tokens))
         var bestIdx = 0
         var bestDist = Double.greatestFiniteMagnitude
         let logVal = Foundation.log2(Double(clamped))

@@ -163,6 +163,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
     var batchStack: FNGPUDecodeStack?
     var currentActiveSlot: Int = 0
     var currentTotalSlots: Int = 1
+    var singleSlot0Dirty: Bool = false
     var externalPollBlocked: Bool = false
 
     /// Optional callback invoked on any slot's prefix cache hit/miss evaluation.
@@ -350,8 +351,29 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
                                                gpuPLETable: engine.gpuPLETable)
     }
 
+    func flushSingleSlot0IfNeeded(skipGPU: Bool = false) {
+        guard singleSlot0Dirty else { return }
+        singleSlot0Dirty = false
+        if !skipGPU {
+            syncSlotFromEngine(0)
+        } else {
+            for (i, rec) in engine.layerRecords.enumerated() {
+                rec.gdn?.clearDeferredReplay()
+                if let g = rec.gdn {
+                    slotStates[0].gdnStateParity[i] = g.stateParity
+                    slotStates[0].gdnConvParity[i] = g.convParity
+                }
+                if let p = rec.weights.ple {
+                    slotStates[0].pleParity[i] = p.parity
+                }
+            }
+            slotStates[0].highWaterPos = max(slotStates[0].highWaterPos, engine.highWaterPos)
+        }
+    }
+
     func syncSlotFromEngine(_ slotIdx: Int) {
         guard slotIdx >= 0 && slotIdx < slotStates.count else { return }
+        if slotIdx == 0 { singleSlot0Dirty = false }
         engine.materializeDeferredGDNStates()
         for (i, rec) in engine.layerRecords.enumerated() {
             if let g = rec.gdn {
@@ -367,6 +389,9 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     func activateSlot(_ slotIdx: Int, totalSlots: Int) {
         guard slotIdx >= 0 && slotIdx < slotStates.count else { return }
+        if singleSlot0Dirty {
+            flushSingleSlot0IfNeeded()
+        }
         for (i, rec) in engine.layerRecords.enumerated() {
             if let g = rec.gdn {
                 g.states = slotStates[slotIdx].gdnStates[i]
@@ -454,6 +479,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
                     mtp.attnState1.selectPartition(slot: s, totalSlots: Self.maxSlots, mixer: m)
                     mtp.resetState(usedPositions: used)
                 }
+                currentActiveSlot = -1
             }
             engine.residentKVHistoryBySlot[s]?.removeAll(keepingCapacity: true)
             slotStates[s].highWaterPos = 0
@@ -461,6 +487,9 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
     }
 
     func finishJob(slot: Int, job: FNBatchJob, error: (any Error)? = nil) {
+        if slot == 0 {
+            flushSingleSlot0IfNeeded(skipGPU: error.map(QWHal.isCommandQueuePoisonError) ?? false)
+        }
         coordinator.setJob(nil, at: slot)
         externalPollBlocked = false
         if let error {

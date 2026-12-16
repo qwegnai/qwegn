@@ -344,7 +344,7 @@ extension QWHyperStreamRuntime {
               session.history.count >= 256 else { return }
         if isSingleStreamDFlashSlot, let dflash, let slot = dflash.sessionSlots.first {
             guard session.dflashCacheOffset == session.history.count else { return }
-            if let pending = FNGPUDFlash.consumePendingContextUpdate(&session, slot: slot) {
+            if let pending = FNGPUDFlash.consumePendingContextUpdate(&session, slot: slot, dflash: dflash) {
                 guard let pair = ctx.hal.beginUnretained(.concurrent) else { return }
                 let (cb, enc) = pair
                 do {
@@ -556,7 +556,7 @@ extension QWHyperStreamRuntime {
         }
         let activeDFlash = isSingleStreamDFlashSlot ? dflash : nil
         let dflashSlot = activeDFlash?.sessionSlots.first
-        let preContextUpdate = FNGPUDFlash.consumePendingContextUpdate(&session, slot: dflashSlot)
+        let preContextUpdate = FNGPUDFlash.consumePendingContextUpdate(&session, slot: dflashSlot, dflash: activeDFlash)
         // The gather reads the token from the device, so the token to feed is
         // staged before the step runs.
         if session.headToken != token {

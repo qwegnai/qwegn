@@ -555,7 +555,10 @@ extension QWServerSettings {
     /// Validates the DFlash 2 / DSpine drafter model configuration against the selected primary model.
     public func validateDFlashConfiguration() throws {
         let descriptor = try validatePrimaryModel()
-        let fallbackPath = mtpBackend.lowercased() == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : dflashDraftPackPath
+        let preferDSpine = QWDFlashFootprint.isDSpineName(mtpBackend)
+        let fallbackPath = preferDSpine
+            ? QWDFlashConfig.defaultPackPath(for: descriptor, targetPackPath: modelPackPath, preferDSpine: true)
+            : dflashDraftPackPath
         let effPath = Self.effectiveDrafterPackPath(
             configuredPath: dflashDraftPackPath,
             for: descriptor,
@@ -568,7 +571,9 @@ extension QWServerSettings {
             targetDescriptor: descriptor,
             packPath: effPath,
             drafts: drafts,
-            selectorTopK: dflashSelectorTopK
+            selectorTopK: dflashSelectorTopK,
+            targetPackPath: modelPackPath,
+            preferDSpine: preferDSpine
         )
     }
 
@@ -581,15 +586,24 @@ extension QWServerSettings {
         let descriptor = try validatePrimaryModel()
         let isExternalDrafter = ["dflash2", "dflash", "dspine"].contains(mtpBackend.lowercased())
         if speculativeDecodingEnabled && isExternalDrafter && mtpDrafts > 0 {
-            let fallbackPath = mtpBackend.lowercased() == "dspine" ? QWDFlashConfig.defaultDSpinePackPath : dflashDraftPackPath
+            let preferDSpine = QWDFlashFootprint.isDSpineName(mtpBackend)
+            let fallbackPath = preferDSpine
+                ? QWDFlashConfig.defaultPackPath(for: descriptor, targetPackPath: modelPackPath, preferDSpine: true)
+                : dflashDraftPackPath
             let effPath = Self.effectiveDrafterPackPath(
                 configuredPath: dflashDraftPackPath,
                 for: descriptor,
                 preferredBackend: mtpBackend,
                 targetModelName: modelName
             ) ?? fallbackPath
-            try QWDFlashConfig.validateDrafter(targetDescriptor: descriptor, packPath: effPath,
-                                               drafts: mtpDrafts, selectorTopK: dflashSelectorTopK)
+            try QWDFlashConfig.validateDrafter(
+                targetDescriptor: descriptor,
+                packPath: effPath,
+                drafts: mtpDrafts,
+                selectorTopK: dflashSelectorTopK,
+                targetPackPath: modelPackPath,
+                preferDSpine: preferDSpine
+            )
         }
         guard QWLSAMode.resolve(lsaMode) != nil else {
             throw QWEngineError.state("Unknown LSA mode '\(lsaMode)' (expected off, auto, sidecar, svd, or qsa-cluster)")

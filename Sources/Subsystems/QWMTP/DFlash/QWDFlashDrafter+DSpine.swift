@@ -148,7 +148,8 @@ extension QWDFlashDrafter {
         anchorToken: Int,
         rows M: Int,
         bw: DSpineBridgeWeights,
-        bs: DSpineBridgeScratch
+        bs: DSpineBridgeScratch,
+        useConv: Bool = false
     ) {
         guard let dspinePSO = self.dspinePSO else { return }
         let needsBarriers = enc.dispatchType == .concurrent
@@ -160,7 +161,7 @@ extension QWDFlashDrafter {
 
         encodeRMSNorm(
             enc, x: propX, gamma: propDown, y: propNorm, yRot: bs.bridgeRms,
-            rows: M, mode: 4, epsOverride: config.bridgeEps
+            rows: M, mode: useConv ? 7 : 4, epsOverride: config.bridgeEps
         )
         bar()
 
@@ -224,7 +225,7 @@ extension QWDFlashDrafter {
         enc.dispatchThreadgroups(MTLSize(width: (H + 3) / 4, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-        if !isLast {
+        if !isLast && !useConv {
             bar()
             encodeRMSNorm(enc, x: propX, gamma: layers[layer + 1].ln1, y: propNorm, yRot: propRot, rows: M, mode: 2)
         }
@@ -308,7 +309,7 @@ extension QWDFlashDrafter {
         let H = config.hiddenSize
         let C = config.bridgeCodeSize
         let R = config.bridgeRank
-        var hU = UInt32(H), rU = UInt32(R), cU = UInt32(C), topKU = UInt32(topK), dU = UInt32(D)
+        var hU = UInt32(H), rU = UInt32(R), cU = UInt32(C), topKU = UInt32(topK)
 
         enc.setComputePipelineState(dspinePSO.psoRefineCodeToMsg)
         bw.packedGatePrev.bind(enc, index: 0)
@@ -347,7 +348,7 @@ extension QWDFlashDrafter {
 
         encodeRMSNorm(
             enc, x: bs.refineStates, gamma: finalNorm,
-            y: bs.refineNorm, yRot: bs.refineRot, rows: D * 16, mode: 2
+            y: bs.refineNorm, yRot: bs.refineRot, rows: D * 16, mode: 6
         )
         bar()
 
@@ -359,29 +360,51 @@ extension QWDFlashDrafter {
             enc.setComputePipelineState(dspinePSO.psoRefineScores)
             hTensor.bind(enc, index: 0)
             bs.refineNorm.bind(enc, index: 1)
-        case .bf16:
-            throw QWDFlashError.state("DSpine refine scores do not support raw .bf16 headStorage")
+        case .bf16(let hTensor):
+            headMode = 3
+            enc.setComputePipelineState(dspinePSO.psoRefineScores)
+            hTensor.bind(enc, index: 0)
+            bs.refineNorm.bind(enc, index: 1)
         case .q4g(let hw):
             if hw.isSHVQ {
                 headMode = 0x8000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
                 useSub2Refine = hw.bits == 1 || hw.bits == 15
-            } else {
+            } else if hw.bits == 4 && hw.groupSize == 32 {
                 headMode = hw.isIncumbentContainer ? 1 : 2
+            } else {
+                headMode = 0x4000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
             }
             enc.setComputePipelineState(useSub2Refine ? dspinePSO.psoRefineScoresSub2 : dspinePSO.psoRefineScores)
             hw.blocks.bind(enc, index: 0)
-            bs.refineRot.bind(enc, index: 1)
+            (hw.isRotated ? bs.refineRot : bs.refineNorm).bind(enc, index: 1)
         }
         candidatesOut.bind(enc, index: 2)
         bs.refineTable.bind(enc, index: 3)
         enc.setBytes(&hU, length: 4, index: 4)
         enc.setBytes(&topKU, length: 4, index: 5)
         enc.setBytes(&headMode, length: 4, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: 16, height: D, depth: 1),
+        enc.dispatchThreadgroups(MTLSize(width: max(1, min(16, topK)), height: D, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
+        encodeDSpineRefineChainDispatch(
+            enc, dspinePSO: dspinePSO, bs: bs, draftCount: D, topK: topK,
+            vocabRows: vocabRows, stochastic: stochastic, stochasticGPU: stochasticGPU
+        )
+    }
+
+    private func encodeDSpineRefineChainDispatch(
+        _ enc: any MTLComputeCommandEncoder,
+        dspinePSO: DSpinePipelines,
+        bs: DSpineBridgeScratch,
+        draftCount D: Int,
+        topK: Int,
+        vocabRows: Int,
+        stochastic: Bool,
+        stochasticGPU: QWDFlashStochasticSelection?
+    ) {
+        let needsBarriers = enc.dispatchType == .concurrent
         if let sel = stochasticGPU, let propBufs = stochasticProposalBuffers {
-            bar()
+            if needsBarriers { enc.memoryBarrier(scope: .buffers) }
             var sp = DSpineStochasticChainP(
                 draftCount: UInt32(D),
                 topK: UInt32(topK),
@@ -406,7 +429,8 @@ extension QWDFlashDrafter {
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else if !stochastic {
-            bar()
+            if needsBarriers { enc.memoryBarrier(scope: .buffers) }
+            var dU = UInt32(D), topKU = UInt32(topK)
             enc.setComputePipelineState(dspinePSO.psoRefineChain)
             bs.refineTable.bind(enc, index: 0)
             candidatesOut.bind(enc, index: 1)
@@ -434,11 +458,15 @@ extension QWDFlashDrafter {
         let scoreVocab = vocabs.scoreVocab
         let tBuf = bs.refineTable.region.buffer
         let cBuf = candidatesOut.region.buffer
+        let dBuf = draftTokensOut.region.buffer
         let tablePtr = tBuf.contents()
             .advanced(by: bs.refineTable.region.base + bs.refineTable.offset)
             .assumingMemoryBound(to: Float.self)
         let cPtr = cBuf.contents()
             .advanced(by: candidatesOut.region.base + candidatesOut.offset)
+            .assumingMemoryBound(to: Int32.self)
+        let dPtr = dBuf.contents()
+            .advanced(by: draftTokensOut.region.base + draftTokensOut.offset)
             .assumingMemoryBound(to: Int32.self)
 
         var senderIdx = 0
@@ -465,9 +493,123 @@ extension QWDFlashDrafter {
             if let chosenK {
                 senderIdx = chosenK
             }
+            withExtendedLifetime(dBuf) {
+                if pos < draftTokensOut.shape.elementCount {
+                    dPtr[pos] = Int32(tok)
+                }
+            }
             drafts.append(tok)
             proposals.append(proposal)
         }
         return (drafts, proposals)
+    }
+
+    private static func linearStreamedBytes(_ weight: DFlashLinearWeight) -> Int {
+        switch weight {
+        case .quant(let view): return view.n * view.rowBytes
+        case .bf16(let bank): return bank.n * bank.k * 2
+        }
+    }
+
+    /// True per-round UMA weight bytes streamed during one context update + draft proposal round
+    /// (excluding row-gathered selector/bridge codebooks and honoring sliced `draftVocab`).
+    public func streamedProposalBytes(headWeight: QWWeightView?, draftVocab: Int? = nil) -> Double {
+        streamedProposalBytes(headStorage: headWeight.map(QWHeadStorage.q4g), draftVocab: draftVocab)
+    }
+
+    /// True per-round UMA weight bytes streamed during one context update + draft proposal round.
+    public func streamedProposalBytes(headStorage: QWHeadStorage?, draftVocab: Int? = nil) -> Double {
+        var bytes = Self.linearStreamedBytes(fc) + hiddenNorm.bytes + finalNorm.bytes
+        if let mla = mlaState {
+            for lw in mla.layers {
+                bytes += Self.linearStreamedBytes(lw.qkvGateProj) + Self.linearStreamedBytes(lw.kvAProj)
+                bytes += Self.linearStreamedBytes(lw.qbProj) + Self.linearStreamedBytes(lw.kvBProj)
+                bytes += Self.linearStreamedBytes(lw.oProj) + Self.linearStreamedBytes(lw.gateUpProj)
+                bytes += Self.linearStreamedBytes(lw.downProj)
+                bytes += (lw.attnConvBase?.bytes ?? 0) + (lw.attnConvProj?.bytes ?? 0)
+                bytes += (lw.mlpConvBase?.bytes ?? 0) + (lw.mlpConvProj?.bytes ?? 0)
+            }
+        } else {
+            for lw in layers {
+                bytes += Self.linearStreamedBytes(lw.qkvProj) + Self.linearStreamedBytes(lw.kvProj)
+                bytes += Self.linearStreamedBytes(lw.oProj) + Self.linearStreamedBytes(lw.gateUpProj)
+                bytes += Self.linearStreamedBytes(lw.downProj)
+                bytes += lw.ln1.bytes + lw.ln2.bytes + lw.qNorm.bytes + lw.kNorm.bytes
+                bytes += (lw.attnConvBase?.bytes ?? 0) + (lw.attnConvProj?.bytes ?? 0)
+                bytes += (lw.mlpConvBase?.bytes ?? 0) + (lw.mlpConvProj?.bytes ?? 0)
+            }
+        }
+        if let bw = dspineBridge {
+            bytes += bw.readWeights.reduce(0) { $0 + $1.bytes }
+            bytes += bw.writeWeights.reduce(0) { $0 + $1.bytes } + (bw.writeWeights.last?.bytes ?? 0)
+            bytes += bw.packedGatePrev.bytes + bw.gateBias.bytes
+        } else if let selProj = selectorHiddenProj {
+            bytes += selProj.bytes
+        }
+        let effVocab = Self.resolveProposalVocabs(
+            codebookVocab: config.vocabSize,
+            draftVocab: draftVocab ?? effectiveDraftVocab(fullVocab: geometry.vocab),
+            targetVocab: geometry.vocab
+        ).scoreVocab
+        let pass1Storage = (ownDraftHeadStorage != nil && effVocab <= ownDraftHeadRows)
+            ? ownDraftHeadStorage
+            : headStorage
+        let pass1RowBytes: Int = switch pass1Storage {
+        case .q4g(let hw): hw.rowBytes
+        case .f16, .bf16: geometry.hidden * 2
+        case nil: 0
+        }
+        if pass1RowBytes > 0 {
+            bytes += effVocab * pass1RowBytes
+        }
+        if config.isDSpine {
+            let pass2RowBytes: Int = switch headStorage ?? ownDraftHeadStorage {
+            case .q4g(let hw): hw.rowBytes
+            case .f16, .bf16: geometry.hidden * 2
+            case nil: 0
+            }
+            if pass2RowBytes > 0 {
+                let maxD = max(1, config.blockSize - 1)
+                let topK = min(16, max(1, config.selectorTopK))
+                bytes += maxD * topK * pass2RowBytes
+            }
+        }
+        return Double(bytes)
+    }
+
+    func encodeGreedyPairwiseSelector(
+        _ enc: any MTLComputeCommandEncoder,
+        hProjOut: QWTensorValue,
+        pBook: QWTensorValue,
+        sBook: QWTensorValue,
+        safeAnchor: Int,
+        draftCount D: Int,
+        topK: Int,
+        vocabRows: Int,
+        codebookVocab V: Int,
+        rank R: Int
+    ) {
+        var anchorI = Int32(safeAnchor), draftCountU = UInt32(D), selectorVocabU = UInt32(vocabRows)
+        var topKU = UInt32(topK)
+        var softcapF = config.finalLogitSoftcapping
+        var softcapModeU = config.selectorSoftcapMode.rawValue
+        var rankU = UInt32(R), codebookVocabU = UInt32(V)
+        enc.setComputePipelineState(psoSelectorGreedy)
+        hProjOut.bind(enc, index: 0)
+        unaryOut.bind(enc, index: 1)
+        candidatesOut.bind(enc, index: 2)
+        pBook.bind(enc, index: 3)
+        sBook.bind(enc, index: 4)
+        draftTokensOut.bind(enc, index: 5)
+        enc.setBytes(&anchorI, length: 4, index: 6)
+        enc.setBytes(&draftCountU, length: 4, index: 7)
+        enc.setBytes(&topKU, length: 4, index: 8)
+        enc.setBytes(&selectorVocabU, length: 4, index: 9)
+        enc.setBytes(&softcapF, length: 4, index: 10)
+        enc.setBytes(&softcapModeU, length: 4, index: 11)
+        enc.setBytes(&rankU, length: 4, index: 12)
+        enc.setBytes(&codebookVocabU, length: 4, index: 13)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 }

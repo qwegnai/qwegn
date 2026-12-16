@@ -163,6 +163,8 @@ public struct FNGPUSessionData {
     var dflashPendingCtxPos: Int = 0
     /// Deferred verify-row context update count (`1 + accepted`).
     var dflashPendingCtxCount: Int = 0
+    /// Generation ticket matching pre-projected `dflash` context scratch from the previous verify round.
+    var dflashPreprojGen: UInt64 = 0
     /// Persistent random stream state for stochastic DFlash Gumbel coupling rounds.
     var dflashStreamState: QWMTPRandomStream.State? = nil
     /// Online bigram/trigram recycler used alongside PLD context-copy bypass.
@@ -204,7 +206,11 @@ public struct FNGPUSessionData {
 
     @discardableResult
     mutating func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
-        if moeCostPolicy == nil {
+        if let existing = moeCostPolicy {
+            if let bytes = drafterWeightBytes, abs(existing.draftOverheadBytes - max(0.0, bytes)) > 1.0 {
+                moeCostPolicy = existing.withDraftOverheadBytes(bytes)
+            }
+        } else {
             moeCostPolicy = QWMoECostDraftPolicy(
                 geometry: geometry,
                 draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
@@ -357,11 +363,13 @@ extension QWHyperStreamRuntime {
         }
         highWaterPos = 0
         residentKVHistory.removeAll(keepingCapacity: true)
+        dflash?.invalidatePreprojectedContext()
     }
 
     /// Zeroes only the attention indexK and pooled block tail from `startPos` up to `highWaterPos`,
     /// preserving the already-resident KV and index prefix in `0..<startPos`.
     func wipeSessionTail(from startPos: Int) {
+        dflash?.invalidatePreprojectedContext()
         let activeCap = activeCapacity
         let used = min(activeCap, highWaterPos)
         let s = min(activeCap, max(0, startPos))
@@ -379,7 +387,15 @@ extension QWHyperStreamRuntime {
     /// chunked, and the token must not be drawn twice.
     func drawFirstToken(_ session: inout FNGPUSessionData) throws -> Int {
         session.hasFirstToken = true
-        session.ensureMoECostPolicy(geometry: geometry)
+        let drafterBytes = dflash.map { df in
+            df.invalidatePreprojectedContext()
+            return df.streamedProposalBytes(
+                headWeight: head.weight,
+                draftVocab: FNGPUDFlash.resolveDraftVocab(dflash: df, fullVocab: vocab)
+            )
+        }
+        session.dflashPreprojGen = 0
+        session.ensureMoECostPolicy(geometry: geometry, drafterWeightBytes: drafterBytes)
         session.resetMoECostState()
         session.tokenRecycler.reset()
         session.suffixCopyIndex.reset()
