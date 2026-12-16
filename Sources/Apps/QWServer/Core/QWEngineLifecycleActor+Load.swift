@@ -229,7 +229,8 @@ extension QWEngineLifecycleActor {
     static func resolveEffectiveDrafterPackPath(
         for config: Config,
         targetDescriptor: QWModelDescriptor,
-        drafters: [DiscoveredModel] = QWServerSettings.scanDrafterModelsDirectory()
+        drafters: [DiscoveredModel] = QWServerSettings.scanDrafterModelsDirectory(),
+        modelsDirectory: URL = URL(fileURLWithPath: QWPaths.modelsDirectoryPath)
     ) -> String? {
         if let resolved = QWServerSettings.effectiveDrafterPackPath(
             configuredPath: config.dflashDraftPackPath,
@@ -241,7 +242,12 @@ extension QWEngineLifecycleActor {
             return resolved
         }
         return QWServerSettings.normalizeExternalDrafterBackend(config.mtpBackend) == "dspine"
-            ? QWDFlashConfig.defaultPackPath(for: targetDescriptor, targetPackPath: config.packPath, preferDSpine: true)
+            ? QWDFlashConfig.resolveAutoDrafterPath(
+                for: targetDescriptor,
+                targetPackPath: config.packPath,
+                modelsDirectory: modelsDirectory,
+                preferDSpine: true
+            )
             : nil
     }
 

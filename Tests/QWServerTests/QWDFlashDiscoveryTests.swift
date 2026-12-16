@@ -331,13 +331,30 @@ final class QWDFlashDiscoveryTests: XCTestCase {
             QWEngineLifecycleActor.resolveEffectiveDrafterPackPath(for: q27DSpineLoadCfg, targetDescriptor: q27Desc, drafters: drafters),
             s27.path
         )
+        let emptyModels = root.appendingPathComponent("empty-models")
         let emptyDSpineLoadCfg = QWEngineLifecycleActor.Config(
             packPath: q27Primary.path, modelName: "Qwen3.8-27B",
             mtpDrafts: 15, mtpBackend: "dspine", dflashDraftPackPath: nil
         )
+        let emptySiblingPath = try XCTUnwrap(
+            QWEngineLifecycleActor.resolveEffectiveDrafterPackPath(
+                for: emptyDSpineLoadCfg, targetDescriptor: q27Desc, drafters: [], modelsDirectory: emptyModels
+            )
+        )
         XCTAssertEqual(
-            QWEngineLifecycleActor.resolveEffectiveDrafterPackPath(for: emptyDSpineLoadCfg, targetDescriptor: q27Desc, drafters: []),
-            QWDFlashConfig.defaultDSpinePackPath
+            URL(fileURLWithPath: emptySiblingPath).resolvingSymlinksInPath().path,
+            s27.resolvingSymlinksInPath().path
+        )
+        let llamaDesc = try XCTUnwrap(QWServerSettings.loadPrimaryDescriptor(packPath: llamaPrimary.path))
+        let llamaDSpineLoadCfg = QWEngineLifecycleActor.Config(
+            packPath: llamaPrimary.path, modelName: "Llama-3-8B",
+            mtpDrafts: 7, mtpBackend: "dspine", dflashDraftPackPath: nil
+        )
+        XCTAssertEqual(
+            QWEngineLifecycleActor.resolveEffectiveDrafterPackPath(
+                for: llamaDSpineLoadCfg, targetDescriptor: llamaDesc, drafters: [], modelsDirectory: emptyModels
+            ),
+            ""
         )
     }
 
