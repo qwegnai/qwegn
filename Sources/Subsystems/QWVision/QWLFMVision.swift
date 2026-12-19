@@ -299,9 +299,15 @@ public final class QWLFM3VisionWeights: @unchecked Sendable {
     public let outDim: Int
 
     public var residentBytes: Int {
-        let top = patchW.count + (patchB?.count ?? 0) + (embeddingNormW?.count ?? 0)
-            + (projNormG?.count ?? 0) + (projNormB?.count ?? 0)
-            + fc1W.count + (fc1B?.count ?? 0) + fc2W.count + (fc2B?.count ?? 0)
+        var top: Int = patchW.count
+        top += patchB?.count ?? 0
+        top += embeddingNormW?.count ?? 0
+        top += projNormG?.count ?? 0
+        top += projNormB?.count ?? 0
+        top += fc1W.count
+        top += fc1B?.count ?? 0
+        top += fc2W.count
+        top += fc2B?.count ?? 0
         return top * MemoryLayout<Float>.stride + blocks.reduce(0) { $0 + $1.residentBytes }
     }
 

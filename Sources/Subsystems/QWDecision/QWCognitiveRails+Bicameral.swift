@@ -426,7 +426,13 @@ extension QWCognitiveRails {
                 latencyMs: max(scored.latencyMs, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
             )
         }
-        var keptSet = Set(input.tools.filter { (scored.scores[$0.name] ?? 0.0) >= input.selectThreshold }.map(\.name))
+        var keptSet: Set<String> = []
+        for tool in input.tools {
+            let score = scored.scores[tool.name] ?? 0.0
+            if score >= input.selectThreshold {
+                keptSet.insert(tool.name)
+            }
+        }
         let floorCount = min(input.tools.count, max(1, input.safetyFloorCount))
         if keptSet.count < floorCount {
             let ranked = input.tools.sorted { (scored.scores[$0.name] ?? 0.0) > (scored.scores[$1.name] ?? 0.0) }

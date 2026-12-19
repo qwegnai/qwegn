@@ -471,10 +471,14 @@ extension QWCognitiveRails {
         let conflict = Self.yesProbability(confAns, fallbackBool: confAns?.noul ?? false) >= 0.50
         var orderedProposed = deduped
         if !rankedPool.isEmpty {
-            let scoredCands = rankedPool.enumerated().map { idx, q -> (String, Double, Int) in
+            var scored: [(query: String, prob: Double, idx: Int)] = []
+            scored.reserveCapacity(rankedPool.count)
+            for (idx, q) in rankedPool.enumerated() {
                 let cAns = resp.answers.first(where: { $0.name == "cand_\(idx)" })
-                return (q, Self.yesProbability(cAns, fallbackBool: false), idx)
-            }.sorted { a, b in abs(a.1 - b.1) > 1e-6 ? a.1 > b.1 : a.2 < b.2 }.map(\.0)
+                scored.append((q, Self.yesProbability(cAns, fallbackBool: false), idx))
+            }
+            scored.sort { a, b in abs(a.prob - b.prob) > 1e-6 ? a.prob > b.prob : a.idx < b.idx }
+            let scoredCands: [String] = scored.map { $0.query }
             orderedProposed = scoredCands + Array(deduped.dropFirst(rankedPool.count))
         }
         let action: QWSearchSufficiencyAction = (yesProb >= rail && !conflict)

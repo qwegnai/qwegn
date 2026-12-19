@@ -40,14 +40,18 @@ extension QWVisionBackend {
 extension QWVisionWeights {
     /// Total bytes occupied by the widened fp32 vision tower arrays in RAM.
     public var residentBytes: Int {
-        let blockFloats = blocks.reduce(0) { acc, b in
-            acc + b.norm1G.count + b.norm1B.count + b.norm2G.count + b.norm2B.count
-                + b.qkvW.count + b.qkvB.count + b.projW.count + b.projB.count
-                + b.l1W.count + b.l1B.count + b.l2W.count + b.l2B.count
+        var blockFloats: Int = 0
+        for b in blocks {
+            blockFloats += b.norm1G.count + b.norm1B.count
+            blockFloats += b.norm2G.count + b.norm2B.count
+            blockFloats += b.qkvW.count + b.qkvB.count
+            blockFloats += b.projW.count + b.projB.count
+            blockFloats += b.l1W.count + b.l1B.count
+            blockFloats += b.l2W.count + b.l2B.count
         }
-        let topFloats = posEmbed.count + patchW.count + patchB.count
-            + mergerGamma.count + mergerBeta.count
-            + fc1W.count + fc1B.count + fc2W.count + fc2B.count + invFreq.count
+        var topFloats: Int = posEmbed.count + patchW.count + patchB.count
+        topFloats += mergerGamma.count + mergerBeta.count
+        topFloats += fc1W.count + fc1B.count + fc2W.count + fc2B.count + invFreq.count
         return (blockFloats + topFloats) * MemoryLayout<Float>.stride
     }
 }

@@ -57,10 +57,14 @@ extension QWCacheDiskManager {
 
         let metaData = try JSONEncoder().encode(meta)
         var metaLen = UInt64(metaData.count)
-        let headerRawLen = MemoryLayout<UInt64>.size + metaData.count
-            + state.recData.count + state.ringData.count + (state.trunkHiddenData?.count ?? 0)
-            + (state.mlaIndexerData?.count ?? 0) + (dflashK?.count ?? 0) + (dflashV?.count ?? 0)
-            + (dsparkRing?.count ?? 0) + logits.count
+        var headerRawLen: Int = MemoryLayout<UInt64>.size + metaData.count
+        headerRawLen += state.recData.count + state.ringData.count
+        headerRawLen += state.trunkHiddenData?.count ?? 0
+        headerRawLen += state.mlaIndexerData?.count ?? 0
+        headerRawLen += dflashK?.count ?? 0
+        headerRawLen += dflashV?.count ?? 0
+        headerRawLen += dsparkRing?.count ?? 0
+        headerRawLen += logits.count
         let alignedHeaderLen = Self.alignUp(headerRawLen)
         let kvPayloadBytes = trunkPlaneSizes.reduce(0, +) + mtpPlaneSizes.reduce(0, +)
         let totalPayloadBytes = alignedHeaderLen + kvPayloadBytes

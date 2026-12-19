@@ -36,9 +36,13 @@ extension QWWideResidualRuntime {
         let perTokBytes = max(1, smqaCount * (kvRowTotal + idxDim * 2))
 
         let gdpCount = (0..<desc.numLayers).filter { desc.isLinearAttention($0) }.count
-        let gdpBytes = desc.gdpConfig.map {
-            gdpCount * ($0.nVHeads * $0.vHeadDim * $0.qkHeadDim * 4 + max(1, $0.convKernelSize - 1) * $0.qkvChannels * 2)
-        } ?? 0
+        var gdpBytes: Int = 0
+        if let gdp = desc.gdpConfig {
+            let statePerLayer: Int = gdp.nVHeads * gdp.vHeadDim * gdp.qkHeadDim * 4
+            let convRows: Int = max(1, gdp.convKernelSize - 1)
+            let convPerLayer: Int = convRows * gdp.qkvChannels * 2
+            gdpBytes = gdpCount * (statePerLayer + convPerLayer)
+        }
         let snapMultiplier = (hasMTP && mtpDrafts > 0) ? QWWideResidualSession.maxVerifySteps : 0
         let snapBytes = snapMultiplier * gdpBytes
         let maxChunk = min(max(32, min(8192, prefillChunkSize)), QWKVCache.hardMaxTokensPerSeq)
