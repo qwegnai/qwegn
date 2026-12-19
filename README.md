@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.55.1-green.svg" alt="Release v0.55.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.55.2-green.svg" alt="Release v0.55.2"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -35,10 +35,10 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.55.1 (Qwegn Agent Launch):** Bundles **`qwg-agent`** (`ADR-026`) directly inside **`Qwegn.app`** with a lazy `/ui?tab=agent` workbench, Seatbelt + `os.Root` workspace jail, hash-checked Undo, parallel tool execution, live `SKILL.md` hot reload, Plan/Autopilot/DAG worktrees, Web/MCP presets, and fail-closed `qwg_guard` integration. Adds **`NemoChonk-Nano-95B-A7B-Preview-QWP_4`** (`+97.4%` prefill at **`2,627.9 tok/s`**, `+37.7%` decode at **`106.4 tok/s`**), **`Nemotron-3.5-Decision-8B-QWP_8`** (`128K`, **`-60.6%` / `37.8×`** warm `16K` State-KV at **`208.6 ms`**), compact MoE kernel wins (**`+89%–138%`** MXFP4/BF16, **`+42%–122%`** MXFP8/NVFP4, `0 B` spill), `15/16` MCP `qwg_verify_claims`, incremental Vault v2 refresh, and idle-gated `.qvec` builds. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.55.2 (Qwegn Agent Launch):** Bundles **`qwg-agent`** (`ADR-026`) directly inside **`Qwegn.app`** with a lazy `/ui?tab=agent` workbench, Seatbelt + `os.Root` workspace jail, hash-checked Undo, parallel tool execution, live `SKILL.md` hot reload, Plan/Autopilot/DAG worktrees, Web/MCP presets, and fail-closed `qwg_guard` integration. Adds **`NemoChonk-Nano-95B-A7B-Preview-QWP_4`** (`+97.4%` prefill at **`2,627.9 tok/s`**, `+37.7%` decode at **`106.4 tok/s`**), **`Nemotron-3.5-Decision-8B-QWP_8`** (`128K`, **`-60.6%` / `37.8×`** warm `16K` State-KV at **`208.6 ms`**), compact MoE kernel wins (**`+89%–138%`** MXFP4/BF16, **`+42%–122%`** MXFP8/NVFP4, `0 B` spill), `15/16` MCP `qwg_verify_claims`, incremental Vault v2 refresh, and idle-gated `.qvec` builds. See [CHANGELOG.md](CHANGELOG.md).
 
 <p align="center">
-  <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.1 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
+  <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.2 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
 </p>
 
 ## Quick Start
@@ -266,17 +266,17 @@ qwg serve ~/.qwg/models/Ling-3.2-air-QWP-Mixed --host 127.0.0.1 --port 8080 --kv
 | **Memory & Telemetry** | `/v1/memory/{inspect,index,mount,unmount,query}` · `/v1/sessions/*` · `/v1/engine/info` · `/ui` · `/metrics` | Streaming `.qwcache` indexing (`#modal-memory-pack`), built-in web workbench (`/ui`), and Prometheus telemetry |
 
 <p align="center">
-  <img src="assets/qwegn_agent.png" alt="Qwegn v0.55.1 /ui?tab=agent workspace-jailed local coding agent showing Seatbelt run_shell, edit_file diff with Undo Edit, offline Mermaid architecture diagram, and syntax-highlighted Swift code" width="100%">
+  <img src="assets/qwegn_agent.png" alt="Qwegn v0.55.2 /ui?tab=agent workspace-jailed local coding agent showing Seatbelt run_shell, edit_file diff with Undo Edit, offline Mermaid architecture diagram, and syntax-highlighted Swift code" width="100%">
 </p>
 
 <table>
   <tr>
-    <td width="64%"><img src="assets/qwegn_dashboard.png" alt="Qwegn v0.55.1 /ui Monitor dashboard showing co-resident Qwen4-35B-A3B-QAT-QWP_4, d1-2B-bf16 Decision Sidecar, and unified memory telemetry" width="100%"></td>
-    <td width="36%" align="center"><img src="assets/qwegn_menubar.png" alt="Qwegn.app v0.55.1 menu bar control panel showing co-resident primary LLM, single-line Decision Model pills, and UMA memory" width="100%"></td>
+    <td width="64%"><img src="assets/qwegn_dashboard.png" alt="Qwegn v0.55.2 /ui Monitor dashboard showing co-resident Qwen4-35B-A3B-QAT-QWP_4, d1-2B-bf16 Decision Sidecar, and unified memory telemetry" width="100%"></td>
+    <td width="36%" align="center"><img src="assets/qwegn_menubar.png" alt="Qwegn.app v0.55.2 menu bar control panel showing co-resident primary LLM, single-line Decision Model pills, and UMA memory" width="100%"></td>
   </tr>
   <tr>
-    <td width="55%"><img src="assets/qwegn_decisions.png" alt="Qwegn v0.55.1 /ui Decisions workbench evaluating Qwegn Ask (/v1/qwegn) calibrated System-1 probabilities" width="100%"></td>
-    <td width="45%"><img src="assets/qwegn_chat_decision.png" alt="Qwegn v0.55.1 /ui Plain Chat with live d1-2B-bf16 Decision Sidecar, Auto effort badge, Mermaid diagram, and Claim Audit" width="100%"></td>
+    <td width="55%"><img src="assets/qwegn_decisions.png" alt="Qwegn v0.55.2 /ui Decisions workbench evaluating Qwegn Ask (/v1/qwegn) calibrated System-1 probabilities" width="100%"></td>
+    <td width="45%"><img src="assets/qwegn_chat_decision.png" alt="Qwegn v0.55.2 /ui Plain Chat with live d1-2B-bf16 Decision Sidecar, Auto effort badge, Mermaid diagram, and Claim Audit" width="100%"></td>
   </tr>
 </table>
 
@@ -315,7 +315,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.55.1},
+  version = {0.55.2},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

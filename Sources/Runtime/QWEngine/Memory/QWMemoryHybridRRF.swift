@@ -244,17 +244,23 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
     }
 
     public static func normalizeAndTruncate(_ raw: [Float], dim: Int) -> [Float] {
-        var sliced = Array(raw.prefix(dim))
-        if sliced.count < dim {
-            sliced.append(contentsOf: [Float](repeating: 0, count: dim - sliced.count))
-        }
+        guard dim > 0 else { return [] }
+        let copyCount = min(raw.count, dim)
         var normSq: Float = 0
-        vDSP_dotpr(sliced, 1, sliced, 1, &normSq, vDSP_Length(dim))
-        if normSq > 1e-12 {
-            var inv = 1.0 / sqrt(normSq)
-            vDSP_vsmul(sliced, 1, &inv, &sliced, 1, vDSP_Length(dim))
+        for i in 0..<copyCount {
+            let v = raw[i]
+            normSq += v * v
         }
-        return sliced
+        let scale: Float = normSq > 1e-12 ? (1.0 / sqrt(normSq)) : 1.0
+        return [Float](unsafeUninitializedCapacity: dim) { buf, initializedCount in
+            for i in 0..<copyCount {
+                buf[i] = raw[i] * scale
+            }
+            for i in copyCount..<dim {
+                buf[i] = 0
+            }
+            initializedCount = dim
+        }
     }
 
     private static func appendUInt32LE(_ val: UInt32, to data: inout Data) {

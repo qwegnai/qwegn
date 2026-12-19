@@ -32,10 +32,10 @@
   <g transform="translate(28, 20)">
     <rect x="0" y="0" width="250" height="27" rx="13.5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
     <circle cx="15" cy="13.5" r="4.2" fill="#34d399"/>
-    <text x="28" y="18" class="mono" font-size="11.5" font-weight="700" fill="#a7f3d0">QWEGN v0.55.1 · AGENT LAUNCH</text>
+    <text x="28" y="18" class="mono" font-size="11.5" font-weight="700" fill="#a7f3d0">QWEGN v0.55.2 · AGENT LAUNCH</text>
     <rect x="260" y="0" width="420" height="27" rx="13.5" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
     <text x="470" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc">qwg-agent · MoE +138% · NemoChonk +97.4% · 37.8× KV</text>
-    <text x="0" y="59" class="sans" font-size="23" font-weight="800" fill="#f8fafc">Qwegn Agent Sidecar &amp; v0.55.1 Performance Gains</text>
+    <text x="0" y="59" class="sans" font-size="23" font-weight="800" fill="#f8fafc">Qwegn Agent Sidecar &amp; v0.55.2 Performance Gains</text>
     <text x="0" y="83" class="sans" font-size="13.2" font-weight="500" fill="#cbd5e1">Bundled Seatbelt Local Agent · Dual-Slot System-1 Guardrails · Compact MoE &amp; SparseMQA Kernels</text>
     <text x="0" y="103" class="mono" font-size="11.5" fill="#94a3b8">Qwegn.app /ui?tab=agent · Parallel Tools · Live SKILL.md · 0600 UDS Proxy · Quiet-GPU A/B</text>
   </g>
@@ -140,10 +140,10 @@
     </g>
   </g>
 
-  <!-- Panel 2: v0.55.1 Verified Performance Gains -->
+  <!-- Panel 2: v0.55.2 Verified Performance Gains -->
   <g transform="translate(28, 432)">
     <rect width="904" height="230" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
-    <text x="18" y="27" class="sans" font-size="14" font-weight="800" fill="#f8fafc">v0.55.1 VERIFIED SPEEDUPS (PAIRED A/B · APPLE M5 MAX)</text>
+    <text x="18" y="27" class="sans" font-size="14" font-weight="800" fill="#f8fafc">v0.55.2 VERIFIED SPEEDUPS (PAIRED A/B · APPLE M5 MAX)</text>
     <rect x="722" y="10" width="164" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
     <text x="804" y="25" text-anchor="middle" class="mono" font-size="10.5" fill="#6ee7b7">QUIET GPU · 0 ALLOCS</text>
 
@@ -197,6 +197,6 @@
     <text x="65" y="26" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="65" y="42" text-anchor="middle" class="mono" font-size="12.5" fill="#94a3b8">128 GB</text>
     <text x="128" y="25" class="mono" font-size="13" font-weight="700" fill="#e2e8f0">Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="128" y="44" class="mono" font-size="12.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.55.1 · 0 Steady Allocs</text>
+    <text x="128" y="44" class="mono" font-size="12.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.55.2 · 0 Steady Allocs</text>
   </g>
 </svg>
