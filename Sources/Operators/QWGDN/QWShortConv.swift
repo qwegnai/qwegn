@@ -23,6 +23,7 @@ private struct QWShortConvMetalParams {
     var mediaPrefixLen: UInt32
     var hasStateIn: UInt32
     var hasStateOut: UInt32
+    var tTile: UInt32
 }
 
 private struct QWShortConvGatedMetalParams {
@@ -32,6 +33,7 @@ private struct QWShortConvGatedMetalParams {
     var hasBias: UInt32
     var hasStateIn: UInt32
     var hasStateOut: UInt32
+    var tTile: UInt32
 }
 
 /// Depthwise 1D convolution encoder for LFM ShortConv blocks (`k=3..7`).
@@ -52,6 +54,15 @@ public final class QWShortConv: @unchecked Sendable {
         }
         memset(slab.contents(), 0, 64)
         self.dummySlab = slab
+    }
+
+    private static func statesOverlap(_ a: QWTensorValue?, _ b: QWTensorValue?) -> Bool {
+        guard let a, let b, a.region.buffer === b.region.buffer else { return false }
+        let aLo = a.offset
+        let aHi = aLo + a.shape.elementCount * 2
+        let bLo = b.offset
+        let bHi = bLo + b.shape.elementCount * 2
+        return aLo < bHi && bLo < aHi
     }
 
     /// Causal depthwise 1D ShortConv (`x [T, D]`, `weight [D, K]`, optional `bias [D]`, optional `stateIn/Out [K-1, D]`).
@@ -93,6 +104,8 @@ public final class QWShortConv: @unchecked Sendable {
             }
         }
 
+        let aliased = Self.statesOverlap(stateIn, stateOut)
+        let tTile = (aliased && seqLen > 64) ? seqLen : 64
         var params = QWShortConvMetalParams(
             seqLen: UInt32(seqLen),
             channels: UInt32(channels),
@@ -100,7 +113,8 @@ public final class QWShortConv: @unchecked Sendable {
             hasBias: bias != nil ? 1 : 0,
             mediaPrefixLen: 0,
             hasStateIn: stateIn != nil ? 1 : 0,
-            hasStateOut: stateOut != nil ? 1 : 0
+            hasStateOut: stateOut != nil ? 1 : 0,
+            tTile: UInt32(tTile)
         )
         enc.setComputePipelineState(psoCausal)
         x.bind(enc, index: 0)
@@ -111,8 +125,9 @@ public final class QWShortConv: @unchecked Sendable {
         if let stateOut { stateOut.bind(enc, index: 5) } else { enc.setBuffer(dummySlab, offset: 0, index: 5) }
         enc.setBytes(&params, length: MemoryLayout<QWShortConvMetalParams>.stride, index: 6)
         let tgW = min(channels, 128)
+        let tTiles = max(1, (seqLen + tTile - 1) / tTile)
         enc.dispatchThreads(
-            MTLSize(width: channels, height: 1, depth: 1),
+            MTLSize(width: channels, height: tTiles, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
         )
     }
@@ -152,7 +167,8 @@ public final class QWShortConv: @unchecked Sendable {
             hasBias: bias != nil ? 1 : 0,
             mediaPrefixLen: UInt32(mediaPrefixLen),
             hasStateIn: 0,
-            hasStateOut: 0
+            hasStateOut: 0,
+            tTile: 64
         )
         enc.setComputePipelineState(psoCentered)
         x.bind(enc, index: 0)
@@ -206,13 +222,16 @@ public final class QWShortConv: @unchecked Sendable {
                 throw QWShortConvError.badShape("gated ShortConv stateOut must be [\(stateRows), \(channels)] f16")
             }
         }
+        let aliased = Self.statesOverlap(stateIn, stateOut)
+        let tTile = (aliased && seqLen > 64) ? seqLen : 64
         var params = QWShortConvGatedMetalParams(
             seqLen: UInt32(seqLen),
             channels: UInt32(channels),
             kernelSize: UInt32(kernelSize),
             hasBias: bias != nil ? 1 : 0,
             hasStateIn: stateIn != nil ? 1 : 0,
-            hasStateOut: stateOut != nil ? 1 : 0
+            hasStateOut: stateOut != nil ? 1 : 0,
+            tTile: UInt32(tTile)
         )
         enc.setComputePipelineState(psoGatedCausal)
         bcx.bind(enc, index: 0)
@@ -223,8 +242,9 @@ public final class QWShortConv: @unchecked Sendable {
         if let stateOut { stateOut.bind(enc, index: 5) } else { enc.setBuffer(dummySlab, offset: 0, index: 5) }
         enc.setBytes(&params, length: MemoryLayout<QWShortConvGatedMetalParams>.stride, index: 6)
         let tgW = min(channels, 128)
+        let tTiles = max(1, (seqLen + tTile - 1) / tTile)
         enc.dispatchThreads(
-            MTLSize(width: channels, height: 1, depth: 1),
+            MTLSize(width: channels, height: tTiles, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1)
         )
     }

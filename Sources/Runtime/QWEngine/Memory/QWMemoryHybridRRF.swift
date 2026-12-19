@@ -54,11 +54,40 @@ public struct QWMemoryDenseVectorStore: Sendable, Equatable {
         self.vectorsF16 = flatF16
     }
 
+    /// Initializes a dense store directly from pre-normalized `Float16` bit-pattern rows.
+    public init(
+        dimension: Int = Self.defaultDimension,
+        relativePaths: [String],
+        anchors: [String?],
+        rawVectorsF16: [UInt16]
+    ) {
+        let d = max(1, dimension)
+        let maxRows = rawVectorsF16.count / d
+        let n = min(relativePaths.count, maxRows)
+        self.dimension = d
+        self.relativePaths = Array(relativePaths.prefix(n))
+        let resolvedAnchors = Array(anchors.prefix(n))
+        self.anchors = resolvedAnchors.count < n
+            ? resolvedAnchors + Array(repeating: nil, count: n - resolvedAnchors.count)
+            : resolvedAnchors
+        self.vectorsF16 = Array(rawVectorsF16.prefix(n * d))
+    }
+
     private init(dimension: Int, relativePaths: [String], anchors: [String?], vectorsF16: [UInt16]) {
         self.dimension = dimension
         self.relativePaths = relativePaths
         self.anchors = anchors
         self.vectorsF16 = vectorsF16
+    }
+
+    /// Returns row indices grouped by `relativePath` in stored order for O(1) incremental reuse.
+    public func rowRangesByPath() -> [String: [Int]] {
+        var map: [String: [Int]] = [:]
+        map.reserveCapacity(relativePaths.count)
+        for (idx, path) in relativePaths.enumerated() {
+            map[path, default: []].append(idx)
+        }
+        return map
     }
 
     /// Writes `16`-byte-aligned `"QWGQVEC1"` binary header + contiguous `Float16` matrix + metadata footer.

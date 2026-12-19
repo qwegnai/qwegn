@@ -77,18 +77,30 @@ class DenseLayerKernel: @unchecked Sendable {
         let dn32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.x32 != nil)
             ? driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32) : nil
         if lw.gu.view.containerKind == .bf16 {
-            let guRaw = driver.prefixRows(psc.guRaw16, rows: T, cols: 2 * I, dt: .bf16)
             let actBF16 = driver.prefixRows(psc.gu16, rows: T, cols: I, dt: .bf16)
-            try driver.gemmBatchedH16(
-                enc, m: T, n: 2 * I, k: H,
-                x: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
-                wQ4: lw.gu.view, y16: guRaw)
-            try QWGemmFP.encodeSwiGLUSoftcap(
-                enc, hal: driver.hal,
-                gu: QWFPBufferSlice(guRaw), act: QWFPBufferSlice(actBF16),
-                rows: T, intermediate: I, gateCap: 0, upCap: 0,
-                inDtype: .bf16, outDtype: .bf16, rotateFwht32: false,
-                swigluClamp: clamp)
+            let ln2F16 = driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16)
+            if driver.hal.caps.isMetal4TensorCapable,
+               T >= 9, H % 32 == 0, lw.gu.view.n == 2 * I,
+               (lw.gu.view.blocks.offset & 7) == 0, (ln2F16.offset & 7) == 0 {
+                let bank = QWGemmFP.BF16Bank(weights: lw.gu.view.blocks, n: 2 * I, k: H)
+                try QWGemmFP.encodeBF16SwiGLUNAX(
+                    enc, hal: driver.hal, weight: bank,
+                    x: QWFPBufferSlice(ln2F16), y: QWFPBufferSlice(actBF16),
+                    m: T, intermediate: I, inDtype: .f16, outDtype: .bf16,
+                    swigluClamp: clamp)
+            } else {
+                let guRaw = driver.prefixRows(psc.guRaw16, rows: T, cols: 2 * I, dt: .bf16)
+                try driver.gemmBatchedH16(
+                    enc, m: T, n: 2 * I, k: H,
+                    x: ln2F16,
+                    wQ4: lw.gu.view, y16: guRaw)
+                try QWGemmFP.encodeSwiGLUSoftcap(
+                    enc, hal: driver.hal,
+                    gu: QWFPBufferSlice(guRaw), act: QWFPBufferSlice(actBF16),
+                    rows: T, intermediate: I, gateCap: 0, upCap: 0,
+                    inDtype: .bf16, outDtype: .bf16, rotateFwht32: false,
+                    swigluClamp: clamp)
+            }
             try driver.gemmBatchedH16(
                 enc, m: T, n: H, k: I,
                 x: actBF16, wQ4: lw.down,

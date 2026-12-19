@@ -23,9 +23,15 @@ public struct QWUpdateServerResponse: Codable, Sendable, Equatable {
 /// Errors specific to server-initiated update download or install handoff.
 public enum QWServerUpdateInstallError: Error, LocalizedError, Equatable, Sendable {
     case inferenceActive
+    case agentActive
 
     public var errorDescription: String? {
-        "Active inference or model transition is in progress; wait for completion or pass force=true."
+        switch self {
+        case .inferenceActive:
+            return "Active inference or model transition is in progress; wait for completion or pass force=true."
+        case .agentActive:
+            return "An agent turn is currently active; stop the agent run or pass force=true."
+        }
     }
 }
 
@@ -187,9 +193,12 @@ public actor QWServerUpdateService {
         phase = Self.derivedIdlePhase(currentVersion: currentVersion, state: state)
     }
 
-    public func installVerifiedPackage(inferenceActive: Bool, force: Bool) async throws -> QWUpdateStatusSnapshot {
+    public func installVerifiedPackage(inferenceActive: Bool, agentActive: Bool = false, force: Bool) async throws -> QWUpdateStatusSnapshot {
         if inferenceActive && !force {
             throw QWServerUpdateInstallError.inferenceActive
+        }
+        if agentActive && !force {
+            throw QWServerUpdateInstallError.agentActive
         }
         let state = QWUpdateStateStore.load(from: stateURL)
         guard let path = state.verifiedPkgPath,

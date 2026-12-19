@@ -14,6 +14,9 @@ public enum QWMemoryVault {
     /// Maximum tokens paged on-demand from the Off-Context Vault per turn.
     public static let defaultVaultRecallTokenBudget: Int = 8_192
 
+    /// Cumulative token budget for automatic Vault recall across an entire multi-turn conversation.
+    public static let defaultConversationVaultRecallTokenBudget: Int = 16_384
+
     public struct VaultRecallResult: Sendable, Equatable {
         public let recallBlock: String
         public let recalledFiles: [String]

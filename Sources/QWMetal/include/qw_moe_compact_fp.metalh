@@ -51,27 +51,26 @@ inline void qwg_moe_compact_gu_single(
     for (uint g = lane; g < groups; g += 32u) {
         if constexpr (IS_MXFP8) {
             const size_t kByte = size_t(g * 32u) * elemSz;
-            float4 xvL[4], xvH[4];
-            qwg_fp_load_x16(xTok + kByte, p.inDtype, xvL);
-            qwg_fp_load_x16(xTok + kByte + 16u * elemSz, p.inDtype, xvH);
-            #pragma unroll
+            float gd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float ud[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma clang loop unroll(disable)
+            for (uint wi = 0u; wi < 4u; ++wi) {
+                const float4 xvL = qwg_fp_read4(xTok + kByte, wi * 4u, p.inDtype);
+                const float4 xvH = qwg_fp_read4(xTok + kByte, 16u + wi * 4u, p.inDtype);
+                for (uint r = 0u; r < 4u; ++r) {
+                    if (row0 + r >= p.N) break;
+                    gd[r] = qwg_fp_dot8_fma(float4(qwg_fp8_e4m3_to_half4(gwR[r][g * 8u + wi])),
+                                            float4(qwg_fp8_e4m3_to_half4(gwR[r][g * 8u + 4u + wi])),
+                                            xvL, xvH, gd[r]);
+                    ud[r] = qwg_fp_dot8_fma(float4(qwg_fp8_e4m3_to_half4(uwR[r][g * 8u + wi])),
+                                            float4(qwg_fp8_e4m3_to_half4(uwR[r][g * 8u + 4u + wi])),
+                                            xvL, xvH, ud[r]);
+                }
+            }
             for (uint r = 0u; r < 4u; ++r) {
                 if (row0 + r >= p.N) break;
-                const uint4 gwL = *(device const uint4*)(gwR[r] + g * 8u), gwH = *(device const uint4*)(gwR[r] + g * 8u + 4u);
-                const uint4 uwL = *(device const uint4*)(uwR[r] + g * 8u), uwH = *(device const uint4*)(uwR[r] + g * 8u + 4u);
-                const float gsc = qwg_ue8m0_to_float(gsR[r][g]), usc = qwg_ue8m0_to_float(usR[r][g]);
-                float gd = 0.0f, ud = 0.0f;
-                #pragma unroll
-                for (uint wi = 0u; wi < 4u; ++wi) {
-                    gd = qwg_fp_dot8_fma(float4(qwg_fp8_e4m3_to_half4(gwL[wi])),
-                                         float4(qwg_fp8_e4m3_to_half4(gwH[wi])),
-                                         xvL[wi], xvH[wi], gd);
-                    ud = qwg_fp_dot8_fma(float4(qwg_fp8_e4m3_to_half4(uwL[wi])),
-                                         float4(qwg_fp8_e4m3_to_half4(uwH[wi])),
-                                         xvL[wi], xvH[wi], ud);
-                }
-                gAcc[r] = fma(gd, gsc, gAcc[r]);
-                uAcc[r] = fma(ud, usc, uAcc[r]);
+                gAcc[r] = fma(gd[r], qwg_ue8m0_to_float(gsR[r][g]), gAcc[r]);
+                uAcc[r] = fma(ud[r], qwg_ue8m0_to_float(usR[r][g]), uAcc[r]);
             }
         } else {
             float4 xv[4];
@@ -108,6 +107,7 @@ inline void qwg_moe_compact_gu_batch4(
     threadgroup const half2* tgFP4, threadgroup const float* tgFP8,
     device const int32_t* sortedTok, device const int32_t* sortedPairIdx,
     device char* actOut, uint row0, constant QWGemmFPCompactMoEParams& p, uint lane) {
+    static_assert(MAX_M <= 2u, "qwg_moe_compact_gu_batch4 specializes MAX_M <= 2");
     for (uint base = 0u; base < cnt; base += MAX_M) {
         const uint batch = min(MAX_M, cnt - base);
         uint tokIds[MAX_M], outSlots[MAX_M];
@@ -124,58 +124,63 @@ inline void qwg_moe_compact_gu_batch4(
         for (uint g = lane; g < groups; g += 32u) {
             if constexpr (IS_MXFP8) {
                 const size_t kByte = size_t(g * 32u) * elemSz;
-                #pragma unroll
+                device const char* xp0 = x + size_t(tokIds[0]) * p.K * elemSz + kByte;
+                device const char* xp1 = (batch > 1u) ? (x + size_t(tokIds[1]) * p.K * elemSz + kByte) : xp0;
+                float gd0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ud0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float gd1[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ud1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma clang loop unroll(disable)
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    const float4 x0L = qwg_fp_read4(xp0, wi * 4u, p.inDtype);
+                    const float4 x0H = qwg_fp_read4(xp0, 16u + wi * 4u, p.inDtype);
+                    const float4 x1L = (batch > 1u) ? qwg_fp_read4(xp1, wi * 4u, p.inDtype) : float4(0.0f);
+                    const float4 x1H = (batch > 1u) ? qwg_fp_read4(xp1, 16u + wi * 4u, p.inDtype) : float4(0.0f);
+                    for (uint r = 0u; r < 4u; ++r) {
+                        if (row0 + r >= p.N) break;
+                        const float4 gw0 = float4(qwg_fp8_e4m3_to_half4(gwR[r][g * 8u + wi]));
+                        const float4 gw1 = float4(qwg_fp8_e4m3_to_half4(gwR[r][g * 8u + 4u + wi]));
+                        const float4 uw0 = float4(qwg_fp8_e4m3_to_half4(uwR[r][g * 8u + wi]));
+                        const float4 uw1 = float4(qwg_fp8_e4m3_to_half4(uwR[r][g * 8u + 4u + wi]));
+                        gd0[r] = qwg_fp_dot8_fma(gw0, gw1, x0L, x0H, gd0[r]);
+                        ud0[r] = qwg_fp_dot8_fma(uw0, uw1, x0L, x0H, ud0[r]);
+                        if (batch > 1u) {
+                            gd1[r] = qwg_fp_dot8_fma(gw0, gw1, x1L, x1H, gd1[r]);
+                            ud1[r] = qwg_fp_dot8_fma(uw0, uw1, x1L, x1H, ud1[r]);
+                        }
+                    }
+                }
                 for (uint r = 0u; r < 4u; ++r) {
                     if (row0 + r >= p.N) break;
-                    const uint4 gwL = *(device const uint4*)(gwR[r] + g * 8u), gwH = *(device const uint4*)(gwR[r] + g * 8u + 4u);
-                    const uint4 uwL = *(device const uint4*)(uwR[r] + g * 8u), uwH = *(device const uint4*)(uwR[r] + g * 8u + 4u);
-                    const float gsc = qwg_ue8m0_to_float(gsR[r][g]), usc = qwg_ue8m0_to_float(usR[r][g]);
-                    half4 gq[8], uq[8];
-                    #pragma unroll
-                    for (uint wi = 0u; wi < 4u; ++wi) {
-                        gq[wi] = qwg_fp8_e4m3_to_half4(gwL[wi]); gq[4u + wi] = qwg_fp8_e4m3_to_half4(gwH[wi]);
-                        uq[wi] = qwg_fp8_e4m3_to_half4(uwL[wi]); uq[4u + wi] = qwg_fp8_e4m3_to_half4(uwH[wi]);
-                    }
-                    #pragma unroll
-                    for (uint m = 0u; m < MAX_M; ++m) {
-                        if (m < batch) {
-                            device const char* xp = x + size_t(tokIds[m]) * p.K * elemSz + kByte;
-                            float4 xvL[4], xvH[4];
-                            qwg_fp_load_x16(xp, p.inDtype, xvL);
-                            qwg_fp_load_x16(xp + 16u * elemSz, p.inDtype, xvH);
-                            float gd = 0.0f, ud = 0.0f;
-                            #pragma unroll
-                            for (uint wi = 0u; wi < 4u; ++wi) {
-                                gd = qwg_fp_dot8_fma(float4(gq[wi]), float4(gq[4u + wi]), xvL[wi], xvH[wi], gd);
-                                ud = qwg_fp_dot8_fma(float4(uq[wi]), float4(uq[4u + wi]), xvL[wi], xvH[wi], ud);
-                            }
-                            gAcc[m][r] = fma(gd, gsc, gAcc[m][r]);
-                            uAcc[m][r] = fma(ud, usc, uAcc[m][r]);
-                        }
+                    const float gsc = qwg_ue8m0_to_float(gsR[r][g]);
+                    const float usc = qwg_ue8m0_to_float(usR[r][g]);
+                    gAcc[0][r] = fma(gd0[r], gsc, gAcc[0][r]);
+                    uAcc[0][r] = fma(ud0[r], usc, uAcc[0][r]);
+                    if (batch > 1u) {
+                        gAcc[1][r] = fma(gd1[r], gsc, gAcc[1][r]);
+                        uAcc[1][r] = fma(ud1[r], usc, uAcc[1][r]);
                     }
                 }
             } else {
                 const size_t kByte = size_t(g * 16u) * elemSz;
+                float4 x0[4], x1[4];
+                qwg_fp_load_x16(x + size_t(tokIds[0]) * p.K * elemSz + kByte, p.inDtype, x0);
+                if (batch > 1u) {
+                    qwg_fp_load_x16(x + size_t(tokIds[1]) * p.K * elemSz + kByte, p.inDtype, x1);
+                }
                 #pragma unroll
                 for (uint r = 0u; r < 4u; ++r) {
                     if (row0 + r >= p.N) break;
-                    const uint2 gw2 = *(device const uint2*)(gwR[r] + g * 2u);
-                    const uint2 uw2 = *(device const uint2*)(uwR[r] + g * 2u);
+                    float4 wa[4];
+                    qwg_nvfp4_unpack16_tg(*(device const uint2*)(gwR[r] + g * 2u), tgFP4, wa);
                     const float gsc = tgFP8[gsR[r][g]];
+                    gAcc[0][r] = fma(qwg_fp_dot4_fma(wa[3], x0[3], qwg_fp_dot4_fma(wa[2], x0[2], qwg_fp_dot4_fma(wa[1], x0[1], qwg_fp_dot4_init(wa[0], x0[0])))), gsc, gAcc[0][r]);
+                    if (batch > 1u) {
+                        gAcc[1][r] = fma(qwg_fp_dot4_fma(wa[3], x1[3], qwg_fp_dot4_fma(wa[2], x1[2], qwg_fp_dot4_fma(wa[1], x1[1], qwg_fp_dot4_init(wa[0], x1[0])))), gsc, gAcc[1][r]);
+                    }
+                    qwg_nvfp4_unpack16_tg(*(device const uint2*)(uwR[r] + g * 2u), tgFP4, wa);
                     const float usc = tgFP8[usR[r][g]];
-                    float4 ga[4], ua[4];
-                    qwg_nvfp4_unpack16_tg(gw2, tgFP4, ga);
-                    qwg_nvfp4_unpack16_tg(uw2, tgFP4, ua);
-                    #pragma unroll
-                    for (uint m = 0u; m < MAX_M; ++m) {
-                        if (m < batch) {
-                            float4 xv[4];
-                            qwg_fp_load_x16(x + size_t(tokIds[m]) * p.K * elemSz + kByte, p.inDtype, xv);
-                            const float gd = qwg_fp_dot4_fma(ga[3], xv[3], qwg_fp_dot4_fma(ga[2], xv[2], qwg_fp_dot4_fma(ga[1], xv[1], qwg_fp_dot4_init(ga[0], xv[0]))));
-                            const float ud = qwg_fp_dot4_fma(ua[3], xv[3], qwg_fp_dot4_fma(ua[2], xv[2], qwg_fp_dot4_fma(ua[1], xv[1], qwg_fp_dot4_init(ua[0], xv[0]))));
-                            gAcc[m][r] = fma(gd, gsc, gAcc[m][r]);
-                            uAcc[m][r] = fma(ud, usc, uAcc[m][r]);
-                        }
+                    uAcc[0][r] = fma(qwg_fp_dot4_fma(wa[3], x0[3], qwg_fp_dot4_fma(wa[2], x0[2], qwg_fp_dot4_fma(wa[1], x0[1], qwg_fp_dot4_init(wa[0], x0[0])))), usc, uAcc[0][r]);
+                    if (batch > 1u) {
+                        uAcc[1][r] = fma(qwg_fp_dot4_fma(wa[3], x1[3], qwg_fp_dot4_fma(wa[2], x1[2], qwg_fp_dot4_fma(wa[1], x1[1], qwg_fp_dot4_init(wa[0], x1[0])))), usc, uAcc[1][r]);
                     }
                 }
             }
@@ -279,7 +284,7 @@ inline void qwg_moe_compact_gate_up_body(
             x, gwR, gsR, gs2, uwR, usR, us2, uint(sortedTok[off]), outSlot, groups, elemSz, tgFP4, tgFP8, actOut, row0, p, lane);
         return;
     }
-    qwg_moe_compact_gu_batch4<IS_MXFP8, 4u>(
+    qwg_moe_compact_gu_batch4<IS_MXFP8, 2u>(
         x, gwR, gsR, gs2, uwR, usR, us2, off, uint(cnt), groups, sortedOut, elemSz, tgFP4, tgFP8,
         sortedTok, sortedPairIdx, actOut, row0, p, lane);
 }
@@ -342,6 +347,7 @@ inline void qwg_moe_compact_dn_batch4(
     threadgroup const half2* tgFP4, threadgroup const float* tgFP8,
     device const int32_t* sortedPairIdx, device char* slotOut,
     uint row0, constant QWGemmFPCompactMoEParams& p, uint lane) {
+    static_assert(MAX_M <= 2u, "qwg_moe_compact_dn_batch4 specializes MAX_M <= 2");
     for (uint base = 0u; base < cnt; base += MAX_M) {
         const uint batch = min(MAX_M, cnt - base);
         uint ioSlots[MAX_M];
@@ -357,49 +363,50 @@ inline void qwg_moe_compact_dn_batch4(
         for (uint g = lane; g < groups; g += 32u) {
             if constexpr (IS_MXFP8) {
                 const size_t kByte = size_t(g * 32u) * elemSz;
-                #pragma unroll
+                device const char* xp0 = actIn + size_t(ioSlots[0]) * p.K * elemSz + kByte;
+                device const char* xp1 = (batch > 1u) ? (actIn + size_t(ioSlots[1]) * p.K * elemSz + kByte) : xp0;
+                float dd0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float dd1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma clang loop unroll(disable)
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    const float4 x0L = qwg_fp_read4(xp0, wi * 4u, p.inDtype);
+                    const float4 x0H = qwg_fp_read4(xp0, 16u + wi * 4u, p.inDtype);
+                    const float4 x1L = (batch > 1u) ? qwg_fp_read4(xp1, wi * 4u, p.inDtype) : float4(0.0f);
+                    const float4 x1H = (batch > 1u) ? qwg_fp_read4(xp1, 16u + wi * 4u, p.inDtype) : float4(0.0f);
+                    for (uint r = 0u; r < 4u; ++r) {
+                        if (row0 + r >= p.N) break;
+                        const float4 dw0 = float4(qwg_fp8_e4m3_to_half4(dwR[r][g * 8u + wi]));
+                        const float4 dw1 = float4(qwg_fp8_e4m3_to_half4(dwR[r][g * 8u + 4u + wi]));
+                        dd0[r] = qwg_fp_dot8_fma(dw0, dw1, x0L, x0H, dd0[r]);
+                        if (batch > 1u) {
+                            dd1[r] = qwg_fp_dot8_fma(dw0, dw1, x1L, x1H, dd1[r]);
+                        }
+                    }
+                }
                 for (uint r = 0u; r < 4u; ++r) {
                     if (row0 + r >= p.N) break;
-                    const uint4 gwL = *(device const uint4*)(dwR[r] + g * 8u), gwH = *(device const uint4*)(dwR[r] + g * 8u + 4u);
                     const float dsc = qwg_ue8m0_to_float(dsR[r][g]);
-                    half4 dq[8];
-                    #pragma unroll
-                    for (uint wi = 0u; wi < 4u; ++wi) {
-                        dq[wi] = qwg_fp8_e4m3_to_half4(gwL[wi]); dq[4u + wi] = qwg_fp8_e4m3_to_half4(gwH[wi]);
-                    }
-                    #pragma unroll
-                    for (uint m = 0u; m < MAX_M; ++m) {
-                        if (m < batch) {
-                            device const char* xp = actIn + size_t(ioSlots[m]) * p.K * elemSz + kByte;
-                            float4 xvL[4], xvH[4];
-                            qwg_fp_load_x16(xp, p.inDtype, xvL);
-                            qwg_fp_load_x16(xp + 16u * elemSz, p.inDtype, xvH);
-                            float dd = 0.0f;
-                            #pragma unroll
-                            for (uint wi = 0u; wi < 4u; ++wi) {
-                                dd = qwg_fp_dot8_fma(float4(dq[wi]), float4(dq[4u + wi]), xvL[wi], xvH[wi], dd);
-                            }
-                            acc[m][r] = fma(dd, dsc, acc[m][r]);
-                        }
+                    acc[0][r] = fma(dd0[r], dsc, acc[0][r]);
+                    if (batch > 1u) {
+                        acc[1][r] = fma(dd1[r], dsc, acc[1][r]);
                     }
                 }
             } else {
                 const size_t kByte = size_t(g * 16u) * elemSz;
+                float4 x0[4], x1[4];
+                qwg_fp_load_x16(actIn + size_t(ioSlots[0]) * p.K * elemSz + kByte, p.inDtype, x0);
+                if (batch > 1u) {
+                    qwg_fp_load_x16(actIn + size_t(ioSlots[1]) * p.K * elemSz + kByte, p.inDtype, x1);
+                }
                 #pragma unroll
                 for (uint r = 0u; r < 4u; ++r) {
                     if (row0 + r >= p.N) break;
-                    const uint2 dw2 = *(device const uint2*)(dwR[r] + g * 2u);
-                    const float dsc = tgFP8[dsR[r][g]];
                     float4 da[4];
-                    qwg_nvfp4_unpack16_tg(dw2, tgFP4, da);
-                    #pragma unroll
-                    for (uint m = 0u; m < MAX_M; ++m) {
-                        if (m < batch) {
-                            float4 xv[4];
-                            qwg_fp_load_x16(actIn + size_t(ioSlots[m]) * p.K * elemSz + kByte, p.inDtype, xv);
-                            const float dd = qwg_fp_dot4_fma(da[3], xv[3], qwg_fp_dot4_fma(da[2], xv[2], qwg_fp_dot4_fma(da[1], xv[1], qwg_fp_dot4_init(da[0], xv[0]))));
-                            acc[m][r] = fma(dd, dsc, acc[m][r]);
-                        }
+                    qwg_nvfp4_unpack16_tg(*(device const uint2*)(dwR[r] + g * 2u), tgFP4, da);
+                    const float dsc = tgFP8[dsR[r][g]];
+                    acc[0][r] = fma(qwg_fp_dot4_fma(da[3], x0[3], qwg_fp_dot4_fma(da[2], x0[2], qwg_fp_dot4_fma(da[1], x0[1], qwg_fp_dot4_init(da[0], x0[0])))), dsc, acc[0][r]);
+                    if (batch > 1u) {
+                        acc[1][r] = fma(qwg_fp_dot4_fma(da[3], x1[3], qwg_fp_dot4_fma(da[2], x1[2], qwg_fp_dot4_fma(da[1], x1[1], qwg_fp_dot4_init(da[0], x1[0])))), dsc, acc[1][r]);
                     }
                 }
             }
@@ -490,7 +497,7 @@ inline void qwg_moe_compact_down_body(
         qwg_moe_compact_dn_single<IS_MXFP8>(actIn, dwR, dsR, ds2, ioSlot, groups, elemSz, tgFP4, tgFP8, slotOut, row0, p, lane);
         return;
     }
-    qwg_moe_compact_dn_batch4<IS_MXFP8, 4u>(
+    qwg_moe_compact_dn_batch4<IS_MXFP8, 2u>(
         actIn, dwR, dsR, ds2, off, uint(cnt), groups, sortedOut, elemSz, tgFP4, tgFP8,
         sortedPairIdx, slotOut, row0, p, lane);
 }

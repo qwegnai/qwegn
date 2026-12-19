@@ -715,9 +715,21 @@ extension QWEngineDriver {
             ) else {
                 throw QWEngineDriverError.state("failed to write standalone prefix cache")
             }
-            if pinAsSharedBase, let store = prefixStore {
-                let cached = QWEngineCachedPrefix(prefix: prefix, nextToken: first, logits: logits)
-                _ = try? pinSharedBaseValue(store: store, tokens: tokens, mode: policyKey, value: cached)
+            if pinAsSharedBase {
+                if prefixStore == nil {
+                    let existingSSD = cacheDiskManager?.config
+                    try configurePrefixCacheLocked(config: QWCacheConfig(
+                        warmByteLimit: 512 << 20,
+                        ssdByteLimit: existingSSD?.ssdByteLimit ?? 0,
+                        entryLimit: max(32, existingSSD?.entryLimit ?? 32),
+                        cacheDirectory: existingSSD?.cacheDirectory ?? QWCacheConfig.defaultCacheDirectory,
+                        wipeOnStart: false
+                    ))
+                }
+                if let store = prefixStore {
+                    let cached = QWEngineCachedPrefix(prefix: prefix, nextToken: first, logits: logits)
+                    _ = try? pinSharedBaseValue(store: store, tokens: tokens, mode: policyKey, value: cached)
+                }
             }
             return written.totalBytes
         }

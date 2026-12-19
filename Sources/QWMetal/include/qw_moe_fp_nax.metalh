@@ -149,6 +149,46 @@ METAL_FUNC void qwg_moe_stage_b_k32(
     }
 }
 
+/// Direct-register MXFP4_G32 NAX B-tile dequantizer (eliminates bShU4 SRAM + K-loop barriers).
+template <short TN>
+METAL_FUNC void qwg_moe_nax_mxfp4_load_btile(
+    thread NAXTile<bfloat, TN, 2>& Btile,
+    device const uint32_t* wExp,
+    device const uchar* scExp,
+    threadgroup const half2* fp4Lut,
+    uint rowBase, int tn, int tgp_bn,
+    uint g, uint kGroups, uint wWordsPerRow, short2 sc) {
+    const uint uOff0 = uint(sc.x) >> 2u;
+    const uint wIdx = uOff0 >> 1u;
+    const uint sh = (uOff0 & 1u) * 16u;
+    const_for_loop<0, TN, 1>([&](auto idx_row) {
+        thread auto& f0 = Btile.template frag_at<idx_row.value, 0>();
+        thread auto& f1 = Btile.template frag_at<idx_row.value, 1>();
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 2; ++i) {
+            const int r_tile = tn + idx_row.value * 16 + int(sc.y) + int(i) * 8;
+            if (r_tile < tgp_bn) {
+                const size_t rIdx = size_t(rowBase) + size_t(r_tile);
+                const float scF = qwg_ue8m0_to_float(scExp[rIdx * kGroups + g]);
+                const device uint32_t* wp = wExp + rIdx * wWordsPerRow + g * 4u;
+                const ushort u0 = ushort(wp[wIdx] >> sh);
+                const ushort u1 = ushort(wp[2u + wIdx] >> sh);
+                const half2 p0 = fp4Lut[u0 & 0xFFu], p1 = fp4Lut[u0 >> 8u];
+                const half2 p2 = fp4Lut[u1 & 0xFFu], p3 = fp4Lut[u1 >> 8u];
+                const float4 q0 = float4(p0.x, p0.y, p1.x, p1.y) * scF;
+                const float4 q1 = float4(p2.x, p2.y, p3.x, p3.y) * scF;
+                f0[i * 4 + 0] = bfloat(q0.x); f0[i * 4 + 1] = bfloat(q0.y);
+                f0[i * 4 + 2] = bfloat(q0.z); f0[i * 4 + 3] = bfloat(q0.w);
+                f1[i * 4 + 0] = bfloat(q1.x); f1[i * 4 + 1] = bfloat(q1.y);
+                f1[i * 4 + 2] = bfloat(q1.z); f1[i * 4 + 3] = bfloat(q1.w);
+            } else {
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < 4; ++j) { f0[i * 4 + j] = bfloat(0); f1[i * 4 + j] = bfloat(0); }
+            }
+        }
+    });
+}
+
 /// Fast cooperative SRAM-staged BF16 NAX GEMM (BM=32/64, BK=32) for BF16 or F16 activations (K%32==0).
 template <int BM, bool IN_F16>
 METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
@@ -222,36 +262,18 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                 ushort4 s2 = ushort4(ushort(u1.x), ushort(u1.x >> 16u), ushort(u1.y), ushort(u1.y >> 16u));
                 ushort4 s3 = ushort4(ushort(u1.z), ushort(u1.z >> 16u), ushort(u1.w), ushort(u1.w >> 16u));
                 if constexpr (IN_F16) {
-                    s0 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.w)))));
-                    s1 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.w)))));
-                    s2 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s2.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s2.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s2.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s2.w)))));
-                    s3 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s3.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s3.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s3.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s3.w)))));
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                    s1 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s1))));
+                    s2 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s2))));
+                    s3 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s3))));
                 }
                 aDst[0] = s0; aDst[1] = s1; aDst[2] = s2; aDst[3] = s3;
             } else {
                 const device ushort4* xp = (device const ushort4*)(xStageRow + k0 + aColOff);
                 ushort4 s0 = xp[0], s1 = xp[1];
                 if constexpr (IN_F16) {
-                    s0 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s0.w)))));
-                    s1 = ushort4(as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.x)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.y)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.z)))),
-                                 as_type<ushort>(qwg_fp_bf16(float(as_type<half>(s1.w)))));
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                    s1 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s1))));
                 }
                 aDst[0] = s0; aDst[1] = s1;
             }
@@ -277,6 +299,10 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
         && ((p.strideY & 3u) == 0u) && ((size_t(yBF16) & 7u) == 0u);
     const bool fastStoreF16 = (p.addResidual == 0u) && (p.softcap == 0.0f) && (p.outIsF32 == 2u)
         && ((p.strideY & 3u) == 0u) && ((size_t(yBF16) & 7u) == 0u);
+    const bool fastStoreF32 = (p.addResidual == 0u) && (p.softcap == 0.0f) && (p.outIsF32 == 1u)
+        && ((p.strideY & 3u) == 0u) && ((size_t(yF32) & 15u) == 0u);
+    const bool fastAddResF32 = (p.addResidual != 0u) && (p.softcap == 0.0f) && (p.outIsF32 == 1u)
+        && ((p.strideY & 3u) == 0u) && ((size_t(yF32) & 15u) == 0u);
     const_for_loop<0, TM, 1>([&](auto mm) {
         const_for_loop<0, TN, 1>([&](auto nn) {
             thread const auto& df = Dtile.template frag_at<mm.value, nn.value>();
@@ -286,14 +312,17 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                 if (gr >= p.M) continue;
                 const uint gc0 = n0 + uint(nn.value * 16 + int(sc.x));
                 if (fastStoreBF && gc0 + 4u <= p.N) {
-                    *(device ushort4*)(yBF16 + size_t(gr) * p.strideY + gc0) = ushort4(
-                        as_type<ushort>(qwg_fp_bf16(df[i * 4 + 0])),
-                        as_type<ushort>(qwg_fp_bf16(df[i * 4 + 1])),
-                        as_type<ushort>(qwg_fp_bf16(df[i * 4 + 2])),
-                        as_type<ushort>(qwg_fp_bf16(df[i * 4 + 3])));
+                    *(device ushort4*)(yBF16 + size_t(gr) * p.strideY + gc0) = as_type<ushort4>(bfloat4(float4(
+                        df[i * 4 + 0], df[i * 4 + 1], df[i * 4 + 2], df[i * 4 + 3])));
                 } else if (fastStoreF16 && gc0 + 4u <= p.N) {
                     *(device ushort4*)(((device half*)yBF16) + size_t(gr) * p.strideY + gc0) = as_type<ushort4>(half4(
                         half(df[i * 4 + 0]), half(df[i * 4 + 1]), half(df[i * 4 + 2]), half(df[i * 4 + 3])));
+                } else if (fastStoreF32 && gc0 + 4u <= p.N) {
+                    *(device float4*)(yF32 + size_t(gr) * p.strideY + gc0) = float4(
+                        df[i * 4 + 0], df[i * 4 + 1], df[i * 4 + 2], df[i * 4 + 3]);
+                } else if (fastAddResF32 && gc0 + 4u <= p.N) {
+                    device float4* yp = (device float4*)(yF32 + size_t(gr) * p.strideY + gc0);
+                    *yp = *yp + float4(df[i * 4 + 0], df[i * 4 + 1], df[i * 4 + 2], df[i * 4 + 3]);
                 } else {
                     STEEL_PRAGMA_NO_UNROLL
                     for (short j = 0; j < 4; ++j) {
@@ -314,6 +343,159 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                 }
             }
         });
+    });
+}
+
+/// Fast cooperative SRAM-staged fused BF16 Gate+Up + SwiGLU NAX GEMM (BM=32/64, BI=32, BK=32).
+/// Expects W = [W_gate (I x K); W_up (I x K)] with p.N == I, K % 32 == 0, and aligned W/x pointers.
+template <int BM, bool IN_F16>
+METAL_FUNC void qwg_gemm_bf16_nax_swiglu_coop_fast(
+    device const bfloat* W, device const bfloat* xBF16,
+    device bfloat* yBF16, device float* yF32, constant QWGemmFPBF16Params& p,
+    threadgroup ushort4* aShU4, threadgroup ushort4* bShU4,
+    uint2 tg, uint lid, uint simd_gid) {
+    constexpr short BI = 32, SK = 32, WM = 2, WN = 2;
+    constexpr short SM = BM / WM, SN = BI / WN, TM = SM / 16, TK = SK / 16;
+    const uint tgM0 = tg.y * uint(BM), tgI0 = tg.x * uint(BI);
+    if (tgM0 >= p.M || tgI0 >= p.N) return;
+
+    const short sgM = short(simd_gid / WN), sgN = short(simd_gid % WN);
+    const uint m0 = tgM0 + uint(sgM * SM), i0 = tgI0 + uint(sgN * SN);
+    const short sgp_sm = short(min(int(SM), max(0, int(p.M) - int(m0))));
+    const short sgp_sn = short(min(int(SN), max(0, int(p.N) - int(i0))));
+    const bool sgActive = (sgp_sm > 0 && sgp_sn > 0);
+    const bool vec16W = ((p.K & 7u) == 0u) && ((size_t(W) & 15u) == 0u);
+    const bool vec16X = ((p.strideX & 7u) == 0u) && ((size_t(xBF16) & 15u) == 0u);
+
+    NAXTile<float, TM, 1> Gtile, Utile;
+    Gtile.clear();
+    Utile.clear();
+
+    const uint bLocal = lid >> 1u;
+    const uint bCol = bLocal & 31u;
+    const bool validBRow = (tgI0 + bCol < p.N);
+    const size_t bRow = ((bLocal >= 32u) ? size_t(p.N) : size_t(0))
+        + size_t(validBRow ? (tgI0 + bCol) : tgI0);
+    const uint bColOff = (lid & 1u) * 16u;
+    const device bfloat* wStageRow = W + bRow * size_t(p.K);
+    threadgroup ushort4* bDst = bShU4 + size_t(bLocal) * 9u + size_t(lid & 1u) * 4u;
+
+    const uint aLocalRow = (BM == 64) ? (lid >> 1u) : (lid >> 2u);
+    const uint aColOff = (BM == 64) ? ((lid & 1u) * 16u) : ((lid & 3u) * 8u);
+    const uint aRow = tgM0 + aLocalRow;
+    const bool validARow = (aRow < p.M);
+    const device ushort* xStageRow = ((device const ushort*)xBF16)
+        + size_t(validARow ? aRow : tgM0) * p.strideX;
+    threadgroup ushort4* aDst = aShU4 + size_t(aLocalRow) * 9u + size_t(aColOff >> 2u);
+
+    STEEL_PRAGMA_NO_UNROLL
+    for (uint k0 = 0u; k0 < p.K; k0 += uint(SK)) {
+        if (validBRow) {
+            if (vec16W) {
+                const uint4 u0 = *(device const uint4*)(wStageRow + k0 + bColOff);
+                const uint4 u1 = *(device const uint4*)(wStageRow + k0 + bColOff + 8u);
+                bDst[0] = ushort4(ushort(u0.x), ushort(u0.x >> 16u), ushort(u0.y), ushort(u0.y >> 16u));
+                bDst[1] = ushort4(ushort(u0.z), ushort(u0.z >> 16u), ushort(u0.w), ushort(u0.w >> 16u));
+                bDst[2] = ushort4(ushort(u1.x), ushort(u1.x >> 16u), ushort(u1.y), ushort(u1.y >> 16u));
+                bDst[3] = ushort4(ushort(u1.z), ushort(u1.z >> 16u), ushort(u1.w), ushort(u1.w >> 16u));
+            } else {
+                const device ushort4* wp = (device const ushort4*)(wStageRow + k0 + bColOff);
+                bDst[0] = wp[0]; bDst[1] = wp[1]; bDst[2] = wp[2]; bDst[3] = wp[3];
+            }
+        } else {
+            bDst[0] = ushort4(0); bDst[1] = ushort4(0); bDst[2] = ushort4(0); bDst[3] = ushort4(0);
+        }
+
+        if (validARow) {
+            if constexpr (BM == 64) {
+                const uint4 u0 = vec16X
+                    ? *(device const uint4*)(xStageRow + k0 + aColOff)
+                    : uint4(((device const uint*)(xStageRow + k0 + aColOff))[0],
+                            ((device const uint*)(xStageRow + k0 + aColOff))[1],
+                            ((device const uint*)(xStageRow + k0 + aColOff))[2],
+                            ((device const uint*)(xStageRow + k0 + aColOff))[3]);
+                const uint4 u1 = vec16X
+                    ? *(device const uint4*)(xStageRow + k0 + aColOff + 8u)
+                    : uint4(((device const uint*)(xStageRow + k0 + aColOff + 8u))[0],
+                            ((device const uint*)(xStageRow + k0 + aColOff + 8u))[1],
+                            ((device const uint*)(xStageRow + k0 + aColOff + 8u))[2],
+                            ((device const uint*)(xStageRow + k0 + aColOff + 8u))[3]);
+                ushort4 s0 = ushort4(ushort(u0.x), ushort(u0.x >> 16u), ushort(u0.y), ushort(u0.y >> 16u));
+                ushort4 s1 = ushort4(ushort(u0.z), ushort(u0.z >> 16u), ushort(u0.w), ushort(u0.w >> 16u));
+                ushort4 s2 = ushort4(ushort(u1.x), ushort(u1.x >> 16u), ushort(u1.y), ushort(u1.y >> 16u));
+                ushort4 s3 = ushort4(ushort(u1.z), ushort(u1.z >> 16u), ushort(u1.w), ushort(u1.w >> 16u));
+                if constexpr (IN_F16) {
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                    s1 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s1))));
+                    s2 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s2))));
+                    s3 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s3))));
+                }
+                aDst[0] = s0; aDst[1] = s1; aDst[2] = s2; aDst[3] = s3;
+            } else {
+                const device ushort4* xp = (device const ushort4*)(xStageRow + k0 + aColOff);
+                ushort4 s0 = xp[0], s1 = xp[1];
+                if constexpr (IN_F16) {
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                    s1 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s1))));
+                }
+                aDst[0] = s0; aDst[1] = s1;
+            }
+        } else {
+            aDst[0] = ushort4(0); aDst[1] = ushort4(0);
+            if constexpr (BM == 64) { aDst[2] = ushort4(0); aDst[3] = ushort4(0); }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgActive) {
+            NAXTile<bfloat, TM, TK> Atile;
+            NAXTile<bfloat, 1, TK> Btile;
+            Atile.template load<bfloat, 36, 1>((threadgroup const bfloat*)(aShU4 + size_t(sgM * SM) * 9u));
+            Btile.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(sgN * SN) * 9u));
+            tile_matmad_nax(Gtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+            Btile.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(32 + sgN * SN) * 9u));
+            tile_matmad_nax(Utile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!sgActive) return;
+    const short2 sc = BaseNAXFrag::get_coord();
+    const bool fastStoreBF = (p.outIsF32 == 0u) && ((p.strideY & 3u) == 0u) && ((size_t(yBF16) & 7u) == 0u);
+    const bool fastStoreF16 = (p.outIsF32 == 2u) && ((p.strideY & 3u) == 0u) && ((size_t(yBF16) & 7u) == 0u);
+    const bool fastStoreF32 = (p.outIsF32 == 1u) && ((p.strideY & 3u) == 0u) && ((size_t(yF32) & 15u) == 0u);
+    const_for_loop<0, TM, 1>([&](auto mm) {
+        thread const auto& gf = Gtile.template frag_at<mm.value, 0>();
+        thread const auto& uf = Utile.template frag_at<mm.value, 0>();
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 2; ++i) {
+            const uint gr = m0 + uint(mm.value * 16 + int(sc.y) + i * 8);
+            if (gr >= p.M) continue;
+            const uint gc0 = i0 + uint(int(sc.x));
+            const float v0 = qwg_swiglu_mul(gf[i * 4 + 0], uf[i * 4 + 0]);
+            const float v1 = qwg_swiglu_mul(gf[i * 4 + 1], uf[i * 4 + 1]);
+            const float v2 = qwg_swiglu_mul(gf[i * 4 + 2], uf[i * 4 + 2]);
+            const float v3 = qwg_swiglu_mul(gf[i * 4 + 3], uf[i * 4 + 3]);
+            if (fastStoreF16 && gc0 + 4u <= p.N) {
+                *(device ushort4*)(((device half*)yBF16) + size_t(gr) * p.strideY + gc0) =
+                    as_type<ushort4>(half4(half(v0), half(v1), half(v2), half(v3)));
+            } else if (fastStoreBF && gc0 + 4u <= p.N) {
+                *(device ushort4*)(yBF16 + size_t(gr) * p.strideY + gc0) =
+                    as_type<ushort4>(bfloat4(float4(v0, v1, v2, v3)));
+            } else if (fastStoreF32 && gc0 + 4u <= p.N) {
+                *(device float4*)(yF32 + size_t(gr) * p.strideY + gc0) = float4(v0, v1, v2, v3);
+            } else {
+                const float vals[4] = {v0, v1, v2, v3};
+                STEEL_PRAGMA_UNROLL
+                for (short j = 0; j < 4; ++j) {
+                    const uint gc = gc0 + uint(j);
+                    if (gc >= p.N) continue;
+                    const size_t yIdx = size_t(gr) * p.strideY + gc;
+                    if (p.outIsF32 == 1u) yF32[yIdx] = vals[j];
+                    else if (p.outIsF32 == 2u) ((device half*)yBF16)[yIdx] = half(vals[j]);
+                    else yBF16[yIdx] = qwg_fp_bf16(vals[j]);
+                }
+            }
+        }
     });
 }
 

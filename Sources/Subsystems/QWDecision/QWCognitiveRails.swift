@@ -244,12 +244,36 @@ public struct QWSuperviseResult: Codable, Sendable, Equatable {
     public let nextConsecutiveAlerts: Int
     public let factOverride: Bool
     public let latencyMs: Double
+    public let isLooping: Bool?
+    public let goalDrift: Bool?
 
     enum CodingKeys: String, CodingKey {
         case verdict, confidence, reason
         case nextConsecutiveAlerts = "next_consecutive_alerts"
         case factOverride = "fact_override"
         case latencyMs = "latency_ms"
+        case isLooping = "is_looping"
+        case goalDrift = "goal_drift"
+    }
+
+    public init(
+        verdict: QWSuperviseVerdict,
+        confidence: Double,
+        reason: String,
+        nextConsecutiveAlerts: Int,
+        factOverride: Bool,
+        latencyMs: Double,
+        isLooping: Bool? = nil,
+        goalDrift: Bool? = nil
+    ) {
+        self.verdict = verdict
+        self.confidence = confidence
+        self.reason = reason
+        self.nextConsecutiveAlerts = nextConsecutiveAlerts
+        self.factOverride = factOverride
+        self.latencyMs = latencyMs
+        self.isLooping = isLooping
+        self.goalDrift = goalDrift
     }
 }
 
@@ -347,11 +371,13 @@ public struct QWCognitiveRails: Sendable {
     let decideFn: DecideFn?
     let decideBatchFn: DecideBatchFn?
     let rerankFn: RerankFn?
+    public let capabilities: QWDecisionCapabilities?
 
     public init(runner: QWDecisionRunner?) {
         if let runner {
             self.decideFn = { req in try await runner.decide(req) }
             self.decideBatchFn = { reqs in try await runner.decideBatch(reqs) }
+            self.capabilities = runner.backend.capabilities
             let cfg = runner.backend.decisionConfig
             if case .sequencePair = cfg.framing, case .pooledClassifier = cfg.head {
                 self.rerankFn = { query, docs in try await runner.rerank(query: query, documents: docs).scores }
@@ -362,16 +388,19 @@ public struct QWCognitiveRails: Sendable {
             self.decideFn = nil
             self.decideBatchFn = nil
             self.rerankFn = nil
+            self.capabilities = nil
         }
     }
 
     public init(
         decideFn: DecideFn?,
         decideBatchFn: DecideBatchFn? = nil,
-        rerankFn: RerankFn? = nil
+        rerankFn: RerankFn? = nil,
+        capabilities: QWDecisionCapabilities? = nil
     ) {
         self.decideFn = decideFn
         self.rerankFn = rerankFn
+        self.capabilities = capabilities
         if let decideBatchFn {
             self.decideBatchFn = decideBatchFn
         } else if let decideFn {

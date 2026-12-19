@@ -68,16 +68,35 @@ jobs:
           BIN_DIR="$(swift build -c release --show-bin-path)"
           python3 Scripts/check_swifterror_abi.py "$BIN_DIR/qwg" "$BIN_DIR/qwg-menu" "$BIN_DIR/qwg-smc-helper"
 
+      - name: Clone qwegnai/qwegn-agent (main)
+        run: |
+          git clone --depth 1 --branch main https://github.com/qwegnai/qwegn-agent.git "$RUNNER_TEMP/qwegn-agent"
+
+      - name: Set up Go for qwg-agent
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ runner.temp }}/qwegn-agent/go.mod
+          cache: false
+
+      - name: Build qwg-agent from source
+        run: |
+          make -C "$RUNNER_TEMP/qwegn-agent" build
+          cp "$RUNNER_TEMP/qwegn-agent/bin/qwg-agent" "$RUNNER_TEMP/qwg-agent"
+          chmod 755 "$RUNNER_TEMP/qwg-agent"
+          "$RUNNER_TEMP/qwg-agent" version
+          echo "QWG_AGENT_BIN=$RUNNER_TEMP/qwg-agent" >> "$GITHUB_ENV"
+
       - name: Build macOS .dmg, .pkg installer, and portable .tar.gz
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          ./Scripts/build_dmg.sh --skip-build --version "$VERSION" --output .
-          ./Scripts/build_pkg.sh --skip-build --version "$VERSION" --output .
+          ./Scripts/build_dmg.sh --skip-build --version "$VERSION" --agent-bin "$QWG_AGENT_BIN" --output .
+          ./Scripts/build_pkg.sh --skip-build --version "$VERSION" --agent-bin "$QWG_AGENT_BIN" --output .
 
           STAGE="qwegn-${GITHUB_REF_NAME}-macos-arm64"
           mkdir -p "$STAGE"
-          ./Scripts/build_app.sh --skip-build --version "$VERSION" --output "$STAGE"
+          ./Scripts/build_app.sh --skip-build --version "$VERSION" --agent-bin "$QWG_AGENT_BIN" --output "$STAGE"
           cp "$STAGE/Qwegn.app/Contents/MacOS/qwg" "$STAGE/qwg"
+          cp "$STAGE/Qwegn.app/Contents/MacOS/qwg-agent" "$STAGE/qwg-agent"
           cp Sources/QWMetal/kernel.metallib Sources/QWMetal/kernel_std.metallib Sources/QWMetal/kernel_m3.metallib Sources/QWMetal/kernel_m3_std.metallib "$STAGE/"
           if [ -d "$STAGE/Qwegn.app/Contents/Resources/qwegine_QWServer.bundle" ]; then
             ditto "$STAGE/Qwegn.app/Contents/Resources/qwegine_QWServer.bundle" "$STAGE/qwegine_QWServer.bundle"

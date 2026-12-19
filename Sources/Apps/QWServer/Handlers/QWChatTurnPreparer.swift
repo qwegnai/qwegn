@@ -16,6 +16,7 @@ public struct QWPreparedChatPrompt: @unchecked Sendable {
     public let wire: String
     public let hasActiveTools: Bool
     public let shouldThink: Bool
+    public let startsInThinking: Bool
     public let isAssistantPrefill: Bool
     public let isConstrainedJson: Bool
     public let enforceJson: Bool
@@ -24,6 +25,7 @@ public struct QWPreparedChatPrompt: @unchecked Sendable {
     public let activeConstraint: (any QWTokenConstraint)?
     public let stops: Set<Int>
     public let imEndTokenId: Int
+    public let openThinkTokenId: Int?
     public let endThinkTokenId: Int
     public let endThinkCloseTag: String
     public let toolCallEnvelope: QWToolCallEnvelope
@@ -200,6 +202,8 @@ public enum QWChatTurnPreparer {
                 supportedEfforts: chatTemplate.supportedReasoningEfforts
             )
             tplOpts.reasoningEffort = .string(effort)
+        } else if chatTemplate.supportedReasoningEfforts?.contains("none") == true {
+            tplOpts.reasoningEffort = .string("none")
         }
         if hasActiveTools, let tools = request.tools {
             tplOpts.tools = .array(tools)
@@ -252,8 +256,11 @@ public enum QWChatTurnPreparer {
             stops.insert(endMsgId)
         }
         let imEndTokenId = specialTokens.imEndTokenId
+        let openThinkTokenId = chatTemplate.thinkOpenTag.flatMap { tok.tokenId(for: $0) }
         let endThinkTokenId = chatTemplate.thinkCloseTag.flatMap { tok.tokenId(for: $0) }
             ?? specialTokens.endThinkTokenId
+        let startsInThinking = shouldThink
+            && (chatTemplate.thinkOpenTag.map { wire.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix($0) } ?? false)
         let endThinkCloseTag: String = {
             if let piece = tok.piece(endThinkTokenId), piece.hasPrefix("</"), piece.hasSuffix(">") {
                 return piece
@@ -276,7 +283,7 @@ public enum QWChatTurnPreparer {
                 ?? endThinkTokenId
             let constraint = QWStructuredOutputConstraint(
                 grammar: grammar, table: table, stopTokens: constraintStops,
-                startsInThinking: shouldThink, endThinkToken: constraintEndThink,
+                startsInThinking: startsInThinking, endThinkToken: constraintEndThink,
                 toolCallOpenTokens: toolCallOpenTokens)
             if isAssistantPrefill, let lastMsg = request.messages.last {
                 try constraint.consumePrefix(lastMsg.extractTextContent())
@@ -286,7 +293,8 @@ public enum QWChatTurnPreparer {
         let jsonConstraint = builtConstraint
         var builtToolConstraint: QWToolCallConstraint?
         if jsonConstraint == nil, hasActiveTools, supportsTokenConstraints,
-           let tools = request.tools, !toolCallOpenTokens.isEmpty {
+           !toolCallEnvelope.closeTag.isEmpty,
+           let tools = request.allActiveTools, !toolCallOpenTokens.isEmpty {
             let table = QWStructuredOutput.tokenTable(for: tok, vocabulary: vocabularySize)
             builtToolConstraint = QWToolCallConstraint(
                 tools: tools, forcedToolName: request.forcedToolChoiceName,
@@ -295,7 +303,7 @@ public enum QWChatTurnPreparer {
                     ?? tok.tokenId(for: QWToolCallEnvelope.standard.closeTag),
                 toolCallCloseTag: toolCallEnvelope.closeTag,
                 requireToolCall: request.forcedToolChoiceName != nil,
-                startsInThinking: shouldThink, endThinkToken: endThinkTokenId,
+                startsInThinking: startsInThinking, endThinkToken: endThinkTokenId,
                 endThinkCloseTag: endThinkCloseTag)
         }
         let innerConstraint: (any QWTokenConstraint)? = jsonConstraint ?? builtToolConstraint
@@ -305,6 +313,8 @@ public enum QWChatTurnPreparer {
                 maxThinkingTokens: thinkingBudget,
                 endThinkTokenId: endThinkTokenId,
                 endThinkCloseTag: endThinkCloseTag,
+                startsInThinking: startsInThinking,
+                openThinkTokenId: openThinkTokenId,
                 vocabularySize: vocabularySize,
                 tokenizer: tok,
                 supportsTokenConstraints: supportsTokenConstraints,
@@ -323,6 +333,7 @@ public enum QWChatTurnPreparer {
             wire: wire,
             hasActiveTools: hasActiveTools,
             shouldThink: shouldThink,
+            startsInThinking: startsInThinking,
             isAssistantPrefill: isAssistantPrefill,
             isConstrainedJson: isConstrainedJson,
             enforceJson: enforceJson,
@@ -331,6 +342,7 @@ public enum QWChatTurnPreparer {
             activeConstraint: activeConstraint,
             stops: stops,
             imEndTokenId: imEndTokenId,
+            openThinkTokenId: openThinkTokenId,
             endThinkTokenId: endThinkTokenId,
             endThinkCloseTag: endThinkCloseTag,
             toolCallEnvelope: toolCallEnvelope,
@@ -354,6 +366,7 @@ public enum QWChatTurnPreparer {
         var priorDeltaDigests: [String: String] = [:]
         var lastAssistantToolQuery = ""
         var transcriptPrefix = ""
+        var cumulativeVaultRecallTokens = 0
 
         let lastEligibleTailIdx: Int? = {
             guard !isAssistantPrefill else { return nil }
@@ -388,16 +401,22 @@ public enum QWChatTurnPreparer {
                     ? msgText
                     : (lastAssistantToolQuery + "\n" + String(msgText.prefix(1500)))
                 if msgRole == "tool" { lastAssistantToolQuery = "" }
-                let recall = QWMemoryVault.recallTurnContext(
-                    query: queryText,
-                    manifest: manifest,
-                    vaultSet: mountedVaultSet,
-                    excludedPaths: seenVaultPaths,
-                    preserveHistoricalSnapshot: idx < msgs.count - 1
-                )
-                if !recall.isEmpty {
-                    seenVaultPaths.formUnion(recall.recalledFiles)
-                    msgs[idx] = appendingContent(recall.recallBlock, to: msgs[idx])
+                let remainingVaultBudget = QWMemoryVault.defaultConversationVaultRecallTokenBudget - cumulativeVaultRecallTokens
+                let turnRecallBudget = min(QWMemoryVault.defaultVaultRecallTokenBudget, remainingVaultBudget)
+                if turnRecallBudget >= 256 {
+                    let recall = QWMemoryVault.recallTurnContext(
+                        query: queryText,
+                        manifest: manifest,
+                        vaultSet: mountedVaultSet,
+                        excludedPaths: seenVaultPaths,
+                        maxTokens: turnRecallBudget,
+                        preserveHistoricalSnapshot: isHistoricalTurn
+                    )
+                    if !recall.isEmpty {
+                        seenVaultPaths.formUnion(recall.recalledFiles)
+                        cumulativeVaultRecallTokens += max(1, recall.estimatedTokens)
+                        msgs[idx] = appendingContent(recall.recallBlock, to: msgs[idx])
+                    }
                 }
             } else if msgRole == "tool" {
                 lastAssistantToolQuery = ""

@@ -654,7 +654,11 @@ public actor QWModelPullService {
 
         let isDrafter = lowerName.contains("dflash") || lowerName.contains("dspine")
             || lowerTags.contains("drafter")
-        let isDecision = lowerTags.contains("decision") || lowerName.hasPrefix("d1-")
+        let isDecision = lowerTags.contains("decision")
+            || lowerName.hasPrefix("d1-")
+            || lowerName.contains("-decision")
+            || lowerName.contains("_decision")
+            || paths.contains(where: { $0 == "decision.json" || $0.hasSuffix("/decision.json") })
         let role = isDrafter ? "drafter" : (isDecision ? "decision" : "primary")
         let hasVision = lowerTags.contains("vision")
             || lowerTags.contains("image-text-to-text")

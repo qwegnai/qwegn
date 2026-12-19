@@ -1,5 +1,6 @@
 // TelemetryObservable+MenuBar.swift — Customizable menu bar telemetry persistence and title
 
+import AppKit
 import Foundation
 import QWServer
 
@@ -60,20 +61,100 @@ extension TelemetryObservable {
         }
     }
 
-    public func unloadDecisionSidecar() {
-        guard let req = authorizedRequest(path: "/v1/decisions/model/unload", method: "POST", timeoutInterval: 15.0) else { return }
+    public func openWebDashboard(tab: String, filter: String? = nil) {
+        var path = "/ui?tab=\(tab)"
+        if let filter, !filter.isEmpty {
+            path += "&filter=\(filter)"
+        }
+        guard let url = serverURL(path: path) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func switchDecisionModel(to model: DiscoveredModel) {
+        let packRef = model.packPath.isEmpty ? model.name : model.packPath
+        let effectiveUnit = (settings.decisionComputeUnit.lowercased() == "ane" && !model.isCoreAIBundle)
+            ? "auto"
+            : settings.decisionComputeUnit
+        let effectiveVision = model.hasVision && settings.decisionLoadVision
+        loadDecisionSidecar(
+            packPath: packRef,
+            computeUnit: effectiveUnit,
+            loadVision: effectiveVision,
+            persist: true
+        )
+    }
+
+    public func loadConfiguredDecisionSidecar() {
+        loadDecisionSidecar(packPath: nil, computeUnit: nil, loadVision: nil, persist: false)
+    }
+
+    public func loadDecisionSidecar(
+        packPath: String?,
+        computeUnit: String? = nil,
+        loadVision: Bool? = nil,
+        persist: Bool = false
+    ) {
+        guard isConnected,
+              var req = authorizedRequest(path: "/v1/decisions/model/load", method: "POST", timeoutInterval: 120.0) else {
+            return
+        }
+        var payload: [String: Any] = ["persist": persist]
+        if let packPath, !packPath.isEmpty { payload["pack_path"] = packPath }
+        if let computeUnit, !computeUnit.isEmpty { payload["compute_unit"] = computeUnit }
+        if let loadVision { payload["load_vision"] = loadVision }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        let request = req
+        isDecisionTransitioning = true
         Task {
+            defer { self.isDecisionTransitioning = false }
             do {
-                let (data, res) = try await URLSession.shared.data(for: req)
+                let (data, res) = try await URLSession.shared.data(for: request)
                 guard let http = res as? HTTPURLResponse, http.statusCode == 200 else {
                     let code = (res as? HTTPURLResponse)?.statusCode ?? 0
-                    self.fail("Sidecar unload failed (HTTP \(code)): \(Self.responseDetail(data))")
+                    self.fail("Decision model load failed (HTTP \(code)): \(Self.responseDetail(data))")
                     return
+                }
+                if persist, let packPath, !packPath.isEmpty {
+                    self.settings.decisionModelPackPath = packPath
+                }
+                self.lastError = nil
+                self.lastErrorPhase = nil
+                self.fetchDashboard()
+                self.fetchHttpEngineInfo()
+                QWServerLogger.shared.log(.info, "Decision model loaded via API.")
+            } catch {
+                self.fail("Decision model load failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func unloadDecisionSidecar(clearDefault: Bool = false) {
+        guard var req = authorizedRequest(path: "/v1/decisions/model/unload", method: "POST", timeoutInterval: 15.0) else {
+            return
+        }
+        if clearDefault {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["clear_default": true])
+        }
+        let request = req
+        isDecisionTransitioning = true
+        Task {
+            defer { self.isDecisionTransitioning = false }
+            do {
+                let (data, res) = try await URLSession.shared.data(for: request)
+                guard let http = res as? HTTPURLResponse, http.statusCode == 200 else {
+                    let code = (res as? HTTPURLResponse)?.statusCode ?? 0
+                    self.fail("Decision model unload failed (HTTP \(code)): \(Self.responseDetail(data))")
+                    return
+                }
+                if clearDefault {
+                    self.settings.decisionModelPackPath = ""
                 }
                 self.fetchDashboard()
                 QWServerLogger.shared.log(.info, "Decision sidecar unloaded via API.")
             } catch {
-                self.fail("Sidecar unload failed: \(error.localizedDescription)")
+                self.fail("Decision model unload failed: \(error.localizedDescription)")
             }
         }
     }

@@ -14,6 +14,7 @@ public struct CupertinoTelemetryView: View {
     public var onOpenUpdates: (Bool) -> Void
 
     @State var switcherAnchor: NSView?
+    @State var decisionSwitcherAnchor: NSView?
 
     @Environment(\.accessibilityReduceTransparency) internal var reduceTransparency: Bool
     @Environment(\.accessibilityReduceMotion) internal var reduceMotion: Bool
@@ -45,7 +46,6 @@ public struct CupertinoTelemetryView: View {
                     headerSection
                     failureBanner
                     loadedWeightsCard
-                    decisionSidecarCard
                     inferenceTelemetryCard
                     memoryAndSystemCard
                     footerDock

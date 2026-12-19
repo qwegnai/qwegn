@@ -162,13 +162,18 @@ public enum QWModelCatalog {
         do {
             let cfgDir = QWModelRoot(url: URL(fileURLWithPath: path)).configURL?.deletingLastPathComponent()
                 ?? URL(fileURLWithPath: path)
-            let desc = try QWModelDescriptor.decode(configJSON: data).withInkling2HFQuantConfig(in: cfgDir)
+            let desc = try QWModelDescriptor.decode(configJSON: data)
+                .withInkling2HFQuantConfig(in: cfgDir)
+                .applyingDecisionCompanion(in: cfgDir)
             let sidecarURL = QWLSAConfig.resolveSidecarURL(packPath: path)
             let isDecision = (desc.decisionConfig != nil) || desc.capabilities.contains(.decision) || isCoreAI
             let archetype = describeDecisionArchetype(desc.decisionConfig, isCoreAI: isCoreAI)
+            let resolvedWindow = (desc.role == .decisionEncoder)
+                ? desc.effectiveDecisionContextLength
+                : desc.maxPositionEmbeddings
             guard QWModelFamilyRegistry.shared.isSupported(modelType: desc.modelType) else {
                 return QWModelCatalogEntry(name: name, path: path, modelType: desc.modelType,
-                                           family: desc.family, nativeWindow: desc.maxPositionEmbeddings,
+                                           family: desc.family, nativeWindow: resolvedWindow,
                                            reason: "model_type '\(desc.modelType)' is not officially supported yet",
                                            capabilities: desc.capabilities,
                                            maxSpeculativeDrafts: desc.maxSpeculativeDrafts,
@@ -179,7 +184,7 @@ public enum QWModelCatalog {
                                            decisionArchetype: archetype)
             }
             return QWModelCatalogEntry(name: name, path: path, modelType: desc.modelType,
-                                       family: desc.family, nativeWindow: desc.maxPositionEmbeddings,
+                                       family: desc.family, nativeWindow: resolvedWindow,
                                        reason: nil,
                                        capabilities: desc.capabilities,
                                        maxSpeculativeDrafts: desc.maxSpeculativeDrafts,
@@ -202,7 +207,9 @@ public enum QWModelCatalog {
         guard let data = readConfigData(at: packPath) else { return nil }
         let cfgDir = QWModelRoot(url: URL(fileURLWithPath: packPath)).configURL?.deletingLastPathComponent()
             ?? URL(fileURLWithPath: packPath)
-        return try? QWModelDescriptor.decode(configJSON: data).withInkling2HFQuantConfig(in: cfgDir)
+        return try? QWModelDescriptor.decode(configJSON: data)
+            .withInkling2HFQuantConfig(in: cfgDir)
+            .applyingDecisionCompanion(in: cfgDir)
     }
 
     /// Returns true when `packPath` holds a DFlash 2 or DSpine drafter `config.json`.
@@ -333,6 +340,9 @@ public enum QWModelCatalog {
         case .turnVerbalizer: return isCoreAI ? "verbalizer+CoreAI" : "verbalizer"
         case .optionMarkers: return isCoreAI ? "optionMarkers+CoreAI" : "optionMarkers"
         case .sequencePair: return isCoreAI ? "sequencePair+CoreAI" : "sequencePair"
+        case .jsonEnvelope(_, _, _, _, _, _, let stateEnd, _, _, _, _):
+            let base = (stateEnd != nil) ? "packedIsolated" : "jsonEnvelope"
+            return isCoreAI ? "\(base)+CoreAI" : base
         }
     }
 }

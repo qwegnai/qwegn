@@ -125,7 +125,8 @@ extension QWGemm {
 
     public static func requiredBF16DenseSpecs(
         halCaps: QWDeviceCaps,
-        includeRows4Large: Bool = false
+        includeRows4Large: Bool = false,
+        swigluClamps: [QWSwiGLUClampSpec] = []
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
@@ -136,6 +137,10 @@ extension QWGemm {
         if halCaps.supportsSimdgroupMMA {
             specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32"))
             specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64"))
+            if useNAX {
+                appendSpec(into: &specs, "qwg_gemm_bf16_nax_swiglu_bm32", useNAX: true, clamps: swigluClamps)
+                appendSpec(into: &specs, "qwg_gemm_bf16_nax_swiglu_bm64", useNAX: true, clamps: swigluClamps)
+            }
         }
         return specs
     }
@@ -150,6 +155,7 @@ extension QWGemm {
             "qwg_moe_compact_mxfp8_down", "qwg_moe_compact_mxfp8_down_t1",
             "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
             "qwg_moe_compact_mxfp4_down", "qwg_moe_compact_mxfp4_down_t1",
+            "qwg_moe_compact_mxfp4_down_relu2", "qwg_moe_compact_mxfp4_down_t1_relu2",
             "qwg_moe_compact_bf16_down", "qwg_moe_compact_bf16_down_t1",
             "qwg_moe_compact_nvfp4_down", "qwg_moe_compact_nvfp4_down_t1",
             "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
@@ -166,9 +172,9 @@ extension QWGemm {
         if halCaps.supportsSimdgroupMMA {
             let plainNames = useNAX
                 ? ["qwg_moe_nax_gemm_nvfp4_g16", "qwg_moe_nax_gemm_mxfp8_g32",
-                   "qwg_moe_nax_gemm_mxfp4_g32", "qwg_moe_nax_gemm_bf16"]
+                   "qwg_moe_nax_gemm_mxfp4_g32", "qwg_moe_nax_gemm_mxfp4_g32_relu2", "qwg_moe_nax_gemm_bf16"]
                 : ["qwg_moe_sg_gemm_nvfp4_g16", "qwg_moe_sg_gemm_mxfp8_g32",
-                   "qwg_moe_sg_gemm_mxfp4_g32", "qwg_moe_sg_gemm_bf16"]
+                   "qwg_moe_sg_gemm_mxfp4_g32", "qwg_moe_sg_gemm_mxfp4_g32_relu2", "qwg_moe_sg_gemm_bf16"]
             let swigluNames = useNAX
                 ? ["qwg_moe_nax_gemm_nvfp4_g16_swiglu", "qwg_moe_nax_gemm_mxfp8_g32_swiglu",
                    "qwg_moe_nax_gemm_mxfp4_g32_swiglu", "qwg_moe_nax_gemm_bf16_swiglu"]
@@ -246,7 +252,9 @@ extension QWGemm {
         }
 
         if needsBF16Dense {
-            specs.append(contentsOf: requiredBF16DenseSpecs(halCaps: halCaps, includeRows4Large: true))
+            specs.append(contentsOf: requiredBF16DenseSpecs(
+                halCaps: halCaps, includeRows4Large: true, swigluClamps: swigluClamps
+            ))
         }
 
         if hasMoE {

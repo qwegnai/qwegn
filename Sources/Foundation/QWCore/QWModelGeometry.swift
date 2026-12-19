@@ -23,8 +23,7 @@ public struct QWModelGeometry: Sendable, Equatable {
             throw QWModelRootError.missingConfig(
                 root.directory.appendingPathComponent("config.json").path)
         }
-        let decoded = try QWModelDescriptor.decode(configJSON: Data(contentsOf: configURL))
-        let desc = try decoded.withInkling2HFQuantConfig(in: configURL.deletingLastPathComponent())
+        let desc = try QWModelDescriptor.decode(configURL: configURL)
         return QWModelGeometry(descriptor: desc)
     }
 
@@ -65,6 +64,9 @@ public struct QWModelGeometry: Sendable, Equatable {
     public var swigluLimit: Float? { descriptor.swigluLimit }
     public var gatedNormConfig: GatedNormConfig? { descriptor.gatedNormConfig }
     public var gdnGatingConfig: GDNGatingConfig? { descriptor.gdnGatingConfig }
+    public var wideResidualConfig: QWModelDescriptor.WideResidualConfig? { descriptor.wideResidualConfig }
+    public var gdpConfig: QWModelDescriptor.GDPConfig? { descriptor.gdpConfig }
+    public var sparseMQAConfig: QWModelDescriptor.SparseMQAConfig? { descriptor.sparseMQAConfig }
     public var useSandwichNorm: Bool { descriptor.useSandwichNorm }
     public var finalLogitSoftcapping: Float? { descriptor.finalLogitSoftcapping }
     public var hasBiasCorrectedRouter: Bool { descriptor.hasBiasCorrectedRouter }

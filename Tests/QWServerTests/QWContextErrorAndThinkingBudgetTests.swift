@@ -594,4 +594,111 @@ final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
         XCTAssertTrue(pExplicitLarge.shouldThink)
         XCTAssertEqual(pExplicitLarge.thinkingBudget, 65280)
     }
+
+    private func makeGracefulTable() -> (table: QWJSONTokenTable, nl: Int, doubleNL: Int, endThink: Int, word: Int, dot: Int, brace: Int, eos: Int) {
+        let pieces: [String?] = ["\n", "\n\n", "</think>", "word", ".", "{", "}", "a", ":", "\"", "1", "<eos>"]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        return (table, 0, 1, 2, 3, 4, 5, 11)
+    }
+
+    func testThinkingBudgetGracefulCloseBoundaryAndNewlineSkip() throws {
+        let g = makeGracefulTable()
+        let c = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 2, endThinkTokenId: g.endThink, vocabularySize: g.table.vocabulary,
+            table: g.table, newlineTokenId: g.nl, postEndThinkTokenIds: [g.doubleNL], softCloseGraceTokens: 3
+        )
+        try c.accept(g.word)
+        try c.accept(g.word)
+        XCTAssertNil(try c.allowedTokens(), "waits inside grace window while mid-word")
+        try c.accept(g.dot)
+        XCTAssertEqual(try c.allowedTokens(), [g.nl], "triggers leading newline on sentence boundary")
+        XCTAssertFalse(c.isUnconstrainedNow)
+        try c.accept(g.nl)
+        XCTAssertEqual(try c.allowedTokens(), [g.endThink])
+        try c.accept(g.endThink)
+        XCTAssertEqual(try c.allowedTokens(), [g.doubleNL], "forces post-endThink blank line")
+        try c.accept(g.doubleNL)
+        XCTAssertNil(try c.allowedTokens())
+        XCTAssertTrue(c.isUnconstrainedNow)
+
+        let cSkipNL = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 2, endThinkTokenId: g.endThink, vocabularySize: g.table.vocabulary,
+            table: g.table, newlineTokenId: g.nl, postEndThinkTokenIds: [g.doubleNL], softCloseGraceTokens: 3
+        )
+        try cSkipNL.accept(g.word)
+        try cSkipNL.accept(g.nl)
+        XCTAssertEqual(try cSkipNL.allowedTokens(), [g.endThink], "skips duplicate newline when already at line break")
+    }
+
+    func testThinkingBudgetGracefulCloseHardCeilingAndNaturalClose() throws {
+        let g = makeGracefulTable()
+        let cHard = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 1, endThinkTokenId: g.endThink, vocabularySize: g.table.vocabulary,
+            table: g.table, newlineTokenId: g.nl, postEndThinkTokenIds: [g.doubleNL], softCloseGraceTokens: 2
+        )
+        try cHard.accept(g.word)
+        XCTAssertNil(try cHard.allowedTokens())
+        try cHard.accept(g.word)
+        XCTAssertNil(try cHard.allowedTokens())
+        try cHard.accept(g.word)
+        XCTAssertEqual(try cHard.allowedTokens(), [g.nl], "forces close at hard ceiling even without punctuation")
+        try cHard.accept(g.nl)
+        XCTAssertEqual(try cHard.allowedTokens(), [g.endThink])
+        try cHard.accept(g.endThink)
+        XCTAssertEqual(try cHard.allowedTokens(), [g.doubleNL])
+        try cHard.accept(g.doubleNL)
+        XCTAssertNil(try cHard.allowedTokens())
+
+        let cNatural = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 4, endThinkTokenId: g.endThink, vocabularySize: g.table.vocabulary,
+            table: g.table, newlineTokenId: g.nl, postEndThinkTokenIds: [g.doubleNL], softCloseGraceTokens: 2
+        )
+        try cNatural.accept(g.word)
+        try cNatural.accept(g.endThink)
+        XCTAssertNil(try cNatural.allowedTokens(), "natural </think> before budget must not force postEndThink tokens")
+    }
+
+    func testThinkingBudgetGracefulCloseComposesWithJSONAndCanonicalDrafts() throws {
+        let g = makeGracefulTable()
+        let schema = try QWJSONGrammar.compile(schema: try QWJson.parse(#"{"type":"object","additionalProperties":false}"#))
+        let inner = QWStructuredOutputConstraint(
+            grammar: schema, table: g.table, stopTokens: [g.eos], startsInThinking: true, endThinkToken: g.endThink
+        )
+        let c = QWThinkingBudgetConstraint(
+            maxThinkingTokens: 1, endThinkTokenId: g.endThink, vocabularySize: g.table.vocabulary,
+            table: g.table, inner: inner, newlineTokenId: g.nl, postEndThinkTokenIds: [g.doubleNL], softCloseGraceTokens: 1
+        )
+        try c.accept(g.word)
+        try c.accept(g.dot)
+        XCTAssertEqual(try c.allowedTokens(), [g.nl])
+        let drafts = c.proposeCanonicalDrafts(maxCount: 6)
+        XCTAssertEqual(Array(drafts.prefix(2)), [g.nl, g.endThink], "canonical drafts chain newline and </think>")
+        XCTAssertEqual(try c.allowedTokens(), [g.nl], "proposeCanonicalDrafts must not mutate state")
+        try c.accept(g.nl)
+        try c.accept(g.endThink)
+        XCTAssertEqual(try c.allowedTokens(), try inner.allowedTokens(), "inner JSON grammar takes over immediately without forcing \\n\\n")
+        XCTAssertEqual(try c.allowedTokens(), [g.nl, g.doubleNL, g.brace])
+    }
+
+    func testStreamParserStripsStrayEndThinkOutsideCodeAndPreservesCodeBlocks() throws {
+        let single = QWToolCallParser.parse(
+            text: "reason</think>leak</think>\n\nFinal answer.\n<tool_call>\n{\"name\":\"ping\",\"arguments\":{}}\n</tool_call>",
+            startsInThinking: true
+        )
+        XCTAssertEqual(single.reasoningContent, "reason")
+        XCTAssertEqual(single.content, "leak\n\nFinal answer.")
+        XCTAssertEqual(single.toolCalls?.first?.function.name, "ping")
+
+        let parser = QWChatStreamParser(startsInReasoning: true, allowToolCalls: true, allowReasoningTags: true)
+        var streamed = ""
+        for chunk in ["think", "</think>", "A", "</th", "ink>", " B `</think>`\n```\n</think>\n```\n", "C</think>D"] {
+            for delta in parser.feed(chunk) {
+                if case .content(let s) = delta { streamed += s }
+            }
+        }
+        for delta in parser.finish() {
+            if case .content(let s) = delta { streamed += s }
+        }
+        XCTAssertEqual(streamed, "A B `</think>`\n```\n</think>\n```\nCD")
+    }
 }

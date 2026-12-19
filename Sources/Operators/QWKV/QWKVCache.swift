@@ -171,16 +171,28 @@ public final class QWKVCache: @unchecked Sendable {
         tableBase + ((Int(seq) * layers.count + li) * 2 + (kind == .k ? 0 : 1)) * tableSlotBytes
     }
 
+    public static let maxStagnantPressureRetries = 64
+
     private func withPagePressure<T>(_ body: () throws -> T) throws -> T {
         let maxRetries = max(1024, poolPairs.reduce(0) { $0 + $1.totalPages })
         var attempts = 0
+        var stagnantAttempts = 0
         while true {
             do {
                 return try lock.withLock { try body() }
             } catch let error as QWKVError {
                 guard case .outOfPages = error, attempts < maxRetries else { throw error }
-                let pressure = lock.withLock { _onPagePressure }
+                let (pressure, freeBefore): ((@Sendable () -> Bool)?, Int) = lock.withLock {
+                    (_onPagePressure, poolPairs.reduce(0) { $0 + $1.freePages })
+                }
                 guard let pressure, pressure() else { throw error }
+                let freeAfter = lock.withLock { poolPairs.reduce(0) { $0 + $1.freePages } }
+                if freeAfter <= freeBefore {
+                    stagnantAttempts += 1
+                    if stagnantAttempts >= Self.maxStagnantPressureRetries { throw error }
+                } else {
+                    stagnantAttempts = 0
+                }
                 attempts += 1
             }
         }

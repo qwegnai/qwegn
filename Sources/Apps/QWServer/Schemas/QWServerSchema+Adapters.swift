@@ -33,6 +33,10 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
         }
     }
 
+    public struct OutputConfigInput: Decodable, Sendable {
+        public let effort: String?
+    }
+
     public struct ToolInput: Decodable, Sendable {
         public let name: String?
         public let description: String?
@@ -65,6 +69,8 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
     public let topK: QWJson?
     public let stopSequences: [String]?
     public let thinking: ThinkingInput?
+    public let outputConfig: OutputConfigInput?
+    public let reasoningEffort: String?
     public let metadata: [String: String]?
     public let user: String?
     public let sessionId: String?
@@ -81,6 +87,8 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
         case topP = "top_p"
         case topK = "top_k"
         case stopSequences = "stop_sequences"
+        case outputConfig = "output_config"
+        case reasoningEffort = "reasoning_effort"
         case sessionId = "session_id"
         case promptCacheKey = "prompt_cache_key"
         case cacheSalt = "cache_salt"
@@ -100,6 +108,8 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
         topK = try c.decodeIfPresent(QWJson.self, forKey: .topK)
         stopSequences = try c.decodeIfPresent([String].self, forKey: .stopSequences)
         thinking = try c.decodeIfPresent(ThinkingInput.self, forKey: .thinking)
+        outputConfig = try c.decodeIfPresent(OutputConfigInput.self, forKey: .outputConfig)
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
         metadata = try QWSchemaMetadataCoercion.decodeOptionalMetadata(from: c, forKey: .metadata)
         user = try c.decodeIfPresent(String.self, forKey: .user)
         sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
@@ -114,7 +124,8 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
     public func toChatCompletionRequest(
         replyModel: String,
         requireMaxTokens: Bool,
-        headers: [String: String]
+        headers: [String: String],
+        defaultReasoningEffort: String? = nil
     ) throws -> (request: ChatCompletionRequest, thinkingEnabled: Bool) {
         guard let messages, !messages.isEmpty else {
             throw AnthropicValidationError(message: "messages: expected required field present")
@@ -155,9 +166,26 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
             translated.append(contentsOf: Self.translateMessage(msg))
         }
 
-        let thinkingEnabled = thinking?.type?.lowercased() == "enabled"
+        let thinkingType = thinking?.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isExplicitDisabled = thinkingType == "disabled"
+        let isAdaptiveThinking = thinkingType == "adaptive" || thinkingType == "auto"
+        let thinkingEnabled = thinkingType == "enabled" || isAdaptiveThinking
         let budget = thinkingEnabled ? QWSchemaMetadataCoercion.strictInt(thinking?.budgetTokens) : nil
         let effectiveBudget = (budget ?? 0) > 0 ? budget : nil
+        let headerEffort = headers.first(where: { $0.key.caseInsensitiveCompare("x-qwegn-reasoning-effort") == .orderedSame })?.value
+        let explicitEffort = [reasoningEffort, outputConfig?.effort, metadata?["reasoning_effort"], headerEffort, isAdaptiveThinking ? "auto" : nil]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let serverDefaultIsAuto = !isExplicitDisabled && effectiveBudget == nil
+            && QWChatPolicyResolver.isAutoReasoningEffort(defaultReasoningEffort)
+        let resolvedEffort: String? = explicitEffort ?? (serverDefaultIsAuto ? "auto" : nil)
+        let mappedEnableThinking: Bool? = if isExplicitDisabled {
+            false
+        } else if resolvedEffort != nil {
+            thinkingEnabled ? true : nil
+        } else {
+            thinkingEnabled
+        }
         let requested = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let mappedTools: [QWJson]? = tools.flatMap { list in
@@ -209,7 +237,8 @@ public struct AnthropicMessagesRequest: Decodable, Sendable {
             topP: QWSchemaMetadataCoercion.strictDouble(topP),
             topK: QWSchemaMetadataCoercion.strictInt(topK),
             stop: (stopSequences?.isEmpty == false) ? stopSequences : nil,
-            enableThinking: thinkingEnabled,
+            enableThinking: mappedEnableThinking,
+            reasoningEffort: resolvedEffort,
             reasoningBudget: effectiveBudget,
             metadata: metadata,
             user: resolvedUser,

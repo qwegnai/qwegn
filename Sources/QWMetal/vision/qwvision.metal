@@ -125,12 +125,13 @@ static inline void vis_rope_qkv_body(
             c = metal::cos(angle);
             s = metal::sin(angle);
         } else if (i < 2u * invFreqCount) {
-            const float angle = wPos * invFreq[i - invFreqCount];
+            const uint wIdx = (mode == 2u) ? i : (i - invFreqCount);
+            const float angle = wPos * invFreq[wIdx];
             c = metal::cos(angle);
             s = metal::sin(angle);
         }
-        const uint e0 = (mode == 1u) ? (2u * i) : i;
-        const uint e1 = (mode == 1u) ? (2u * i + 1u) : (i + halfDim);
+        const uint e0 = (mode >= 1u) ? (2u * i) : i;
+        const uint e1 = (mode >= 1u) ? (2u * i + 1u) : (i + halfDim);
         for (uint h = 0u; h < heads; ++h) {
             const size_t qBase = rowBase + (size_t)h * headDim;
             const float q0 = float(qkv[qBase + e0]);
@@ -656,4 +657,28 @@ kernel void qwg_vis_gemm_f16(
             y[(size_t)gm * N + gn] = half(val);
         }
     }
+}
+
+// Spatial merge permute for Pixtral PatchMerger: [nPatch, D] -> [nToken, 4 * D] ordered as [d, sr, sc].
+kernel void qwg_vis_patch_merge_f16(
+    device const half* src     [[buffer(0)]],
+    device const int*  gather4 [[buffer(1)]],
+    device half*       dst     [[buffer(2)]],
+    constant uint&     nToken  [[buffer(3)]],
+    constant uint&     dim     [[buffer(4)]],
+    uint2              tg      [[threadgroup_position_in_grid]],
+    uint               tid     [[thread_index_in_threadgroup]]
+) {
+    const uint t = tg.y;
+    const uint d = tg.x * 256u + tid;
+    if (t >= nToken || d >= dim) return;
+    const int p0 = gather4[(size_t)t * 4u + 0u];
+    const int p1 = gather4[(size_t)t * 4u + 1u];
+    const int p2 = gather4[(size_t)t * 4u + 2u];
+    const int p3 = gather4[(size_t)t * 4u + 3u];
+    const size_t dstBase = (size_t)t * (4u * dim) + (size_t)d * 4u;
+    dst[dstBase + 0u] = src[(size_t)p0 * dim + d];
+    dst[dstBase + 1u] = src[(size_t)p1 * dim + d];
+    dst[dstBase + 2u] = src[(size_t)p2 * dim + d];
+    dst[dstBase + 3u] = src[(size_t)p3 * dim + d];
 }

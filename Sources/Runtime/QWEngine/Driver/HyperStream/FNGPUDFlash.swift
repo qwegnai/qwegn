@@ -303,7 +303,7 @@ public enum FNGPUDFlash {
         let dflashCap = min(maxDrafts, max(1, dflash.config.blockSize - 1))
         let budgetCap = remainingMaxNew == .max ? maxDrafts : max(1, remainingMaxNew - 1)
         let maxCap = max(1, min(min(session.maxDrafts, min(dflashCap, budgetCap)), engine.activeCapacity - prevCount - 2))
-        let stepT0 = Date(), trackRep = session.sampler.config.repetitionPenalty != 1.0
+        let stepT0Ns = DispatchTime.now().uptimeNanoseconds, trackRep = session.sampler.config.repetitionPenalty != 1.0
         let isUnconstrained = session.constraint?.isUnconstrainedNow ?? true, isGreedy = session.sampler.config.isGreedy
         let allowPLD = isUnconstrained && isGreedy && session.seenTokens.isEmpty && !session.sampler.config.hasExplicitSeed
         var pendingPreCtx = consumePendingContextUpdate(&session, slot: dSlot, dflash: dflash)
@@ -450,7 +450,8 @@ public enum FNGPUDFlash {
             if engine.residentKVHistory.count == prevCount + activeRows { engine.residentKVHistory.removeLast(rejected) }
             vStack.rollbackVerifyRows(rejectedCount: rejected)
         }
-        let roundMs = Date().timeIntervalSince(stepT0) * 1000.0
+        let stepNowNs = DispatchTime.now().uptimeNanoseconds
+        let roundMs = Double(stepNowNs >= stepT0Ns ? (stepNowNs - stepT0Ns) : 0) / 1_000_000.0
         let retainedAccepted = min(accepted, keptDraftRows)
         session.specAccepted += retainedAccepted
         if !usedPLD && dCount > 0 {

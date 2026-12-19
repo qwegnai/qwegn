@@ -730,6 +730,7 @@ class HomebrewCaskRendererTests(unittest.TestCase):
             self.assertIn("depends_on arch: :arm64", body)
             self.assertIn("depends_on macos: :tahoe", body)
             self.assertIn('binary "#{appdir}/Qwegn.app/Contents/MacOS/qwg"', body)
+            self.assertIn('binary "#{appdir}/Qwegn.app/Contents/MacOS/qwg-agent"', body)
             self.assertNotIn("verified:", body)
         with self.assertRaises(ValueError):
             render_homebrew_cask.render_cask("bad-version", digest)

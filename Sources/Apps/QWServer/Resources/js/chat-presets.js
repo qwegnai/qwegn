@@ -491,6 +491,7 @@ function buildChatRequestMetadata(session) {
   const ws = typeof s.workspacePath === "string" ? s.workspacePath.trim() : "";
   if (ws) meta.workspace_path = ws;
   if (p.exactSpeculation === "true" || p.exactSpeculation === "false") meta.exact_speculation = p.exactSpeculation;
+  if (typeof applyBicameralMetadata === "function") applyBicameralMetadata(meta, p);
   Object.assign(meta, parseCustomMetadataInput(p.customMetadata || ""));
   return meta;
 }
@@ -734,6 +735,7 @@ function openSmokeProbeInChat() {
   }
   chatState.sessions.unshift(s); chatState.activeSessionId = s.id; persistChatSessions(); renderChatWorkspace();
   if (!probeRaw && promptText && chatEl("chat-input")) { chatEl("chat-input").value = promptText; autoResizeChatInput(chatEl("chat-input")); }
+  if (typeof onSmokeProbeOpenedInChat === "function") onSmokeProbeOpenedInChat(promptText, probeRaw);
   if (typeof switchTab === "function") switchTab("chat");
   notifyChat("Opened Smoke Probe conversation in Chat.");
 }

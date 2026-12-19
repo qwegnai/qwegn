@@ -9,8 +9,15 @@ import QWLoad
 import QWQuant
 
 private extension QWSubAllocator {
-    func copyQWP(_ name: String, from pack: QWQuant.Pack) throws -> (slice: Ink2Slice, entry: QWQTensorEntry) {
+    func copyQWP(
+        _ name: String,
+        from pack: QWQuant.Pack,
+        zeroCopy: [String: PlaneIO.ZeroCopySlice] = [:]
+    ) throws -> (slice: Ink2Slice, entry: QWQTensorEntry) {
         let entry = try pack.entry(name)
+        if let mapped = zeroCopy[name] {
+            return (Ink2Slice(buffer: mapped.buffer, offset: mapped.offset, length: mapped.length), entry)
+        }
         guard let layout = PlaneLayout.resolve(entry),
               let off = layout.offset(entry),
               let bytes = layout.byteCount(entry) else {
@@ -46,9 +53,10 @@ private extension QWSubAllocator {
         _ name: String,
         n: Int,
         k: Int,
-        from pack: QWQuant.Pack
+        from pack: QWQuant.Pack,
+        zeroCopy: [String: PlaneIO.ZeroCopySlice] = [:]
     ) throws -> (linear: Ink2LinearW, slice: Ink2Slice, entry: QWQTensorEntry) {
-        let (slice, entry) = try copyQWP(name, from: pack)
+        let (slice, entry) = try copyQWP(name, from: pack, zeroCopy: zeroCopy)
         if entry.rawOff != nil {
             let needBytes = n * k * 2
             guard entry.kind != "f32", slice.length >= needBytes else {
@@ -352,13 +360,45 @@ private func buildQWPController(
     )
 }
 
+private func isVerbatimInkling2QWPTensor(_ name: String) -> Bool {
+    if name.contains("vision_tower.") || name.hasPrefix("visual.") || name.contains(".visual.") {
+        return false
+    }
+    if name.contains(".controllers.") { return false }
+    let attnProjSuffixes = [
+        ".self_attn.q_proj.weight", ".self_attn.gate_proj.weight",
+        ".self_attn.r_proj.weight", ".self_attn.sink_proj.weight",
+        ".self_attn.k_proj.weight", ".self_attn.v_proj.weight",
+    ]
+    if attnProjSuffixes.contains(where: { name.hasSuffix($0) }) { return false }
+    let switchInterleaveSuffixes = [
+        ".mlp.switch_mlp.gate_proj.weight", ".mlp.switch_mlp.up_proj.weight",
+        ".mlp.switch_mlp.gate_proj.scales", ".mlp.switch_mlp.up_proj.scales",
+    ]
+    if switchInterleaveSuffixes.contains(where: { name.hasSuffix($0) }) { return false }
+    return true
+}
+
+private func buildInkling2ZeroCopyPlan(pack: QWQuant.Pack, device: any MTLDevice) -> PlaneIO.ZeroCopyPlan {
+    var verbatim: [(name: String, offset: Int, byteCount: Int)] = []
+    verbatim.reserveCapacity(pack.tensors.count)
+    for (name, entry) in pack.tensors where isVerbatimInkling2QWPTensor(name) {
+        guard let layout = PlaneLayout.resolve(entry),
+              let off = layout.offset(entry),
+              let bytes = layout.byteCount(entry) else { continue }
+        verbatim.append((name: name, offset: off, byteCount: bytes))
+    }
+    return PlaneIO.mapCoalescedZeroCopyPlan(pack: pack, device: device, tensors: verbatim)
+}
+
 private func buildQWPExperts(
     bump: QWSubAllocator,
     lp: String,
     experts: Int,
     moeI: Int,
     hidden: Int,
-    from pack: QWQuant.Pack
+    from pack: QWQuant.Pack,
+    zeroCopy: [String: PlaneIO.ZeroCopySlice]
 ) throws -> QWInkling2Weights.ExpertsW {
     let sw = "\(lp)mlp.switch_mlp."
     if (try? pack.entry("\(sw)gate_proj.weight")) != nil {
@@ -374,16 +414,16 @@ private func buildQWPExperts(
             experts: experts, bytesPerExpert: expSBytes, label: "\(sw)gate_up.scales", from: pack
         )
         let guS2 = try bump.allocateBytes(2 * s2Bytes, label: "\(sw)gate_up.scales2")
-        let gs2 = try bump.copyQWP("\(sw)gate_proj.weight_scale_2", from: pack).slice
-        let us2 = try bump.copyQWP("\(sw)up_proj.weight_scale_2", from: pack).slice
+        let gs2 = try bump.copyQWP("\(sw)gate_proj.weight_scale_2", from: pack, zeroCopy: zeroCopy).slice
+        let us2 = try bump.copyQWP("\(sw)up_proj.weight_scale_2", from: pack, zeroCopy: zeroCopy).slice
         guard gs2.length == s2Bytes, us2.length == s2Bytes else {
             throw QWInkling2Error.badState("\(sw) scales2 size mismatch")
         }
         guS2.copyConcatenated([gs2, us2])
 
-        let (dw, _) = try bump.copyQWP("\(sw)down_proj.weight", from: pack)
-        let (ds, _) = try bump.copyQWP("\(sw)down_proj.scales", from: pack)
-        let (ds2, _) = try bump.copyQWP("\(sw)down_proj.weight_scale_2", from: pack)
+        let (dw, _) = try bump.copyQWP("\(sw)down_proj.weight", from: pack, zeroCopy: zeroCopy)
+        let (ds, _) = try bump.copyQWP("\(sw)down_proj.scales", from: pack, zeroCopy: zeroCopy)
+        let (ds2, _) = try bump.copyQWP("\(sw)down_proj.weight_scale_2", from: pack, zeroCopy: zeroCopy)
         return .nvfp4(
             gateUp: QWGemmFP.NVFP4Bank(
                 weights: guW.fpSlice, scales: guS.fpSlice, scales2: guS2.fpSlice,
@@ -398,8 +438,8 @@ private func buildQWPExperts(
 
     let guName = "\(lp)mlp.experts.gate_up_proj"
     let dnName = "\(lp)mlp.experts.down_proj"
-    let (guSlice, guEntry) = try bump.copyQWP(guName, from: pack)
-    let (dnSlice, dnEntry) = try bump.copyQWP(dnName, from: pack)
+    let (guSlice, guEntry) = try bump.copyQWP(guName, from: pack, zeroCopy: zeroCopy)
+    let (dnSlice, dnEntry) = try bump.copyQWP(dnName, from: pack, zeroCopy: zeroCopy)
     let guView = try bump.makeWeightView(slice: guSlice, n: experts * 2 * moeI, k: hidden, entry: guEntry, name: guName)
     let dnView = try bump.makeWeightView(slice: dnSlice, n: experts * hidden, k: moeI, entry: dnEntry, name: dnName)
     return .qwp(gateUp: guView, down: dnView)
@@ -412,11 +452,13 @@ extension QWInkling2Weights {
         descriptor: QWModelDescriptor,
         ink2: QWModelDescriptor.Inkling2Config
     ) throws {
+        let zcPlan = buildInkling2ZeroCopyPlan(pack: pack, device: device)
         func sumQWPBytes(forPrefix prefix: String?) throws -> Int {
             var total = 0
             for (name, entry) in pack.tensors {
                 if let prefix, !name.hasPrefix(prefix) { continue }
                 if name.contains("vision_tower.") || name.hasPrefix("visual.") || name.contains(".visual.") { continue }
+                if zcPlan.slices[name] != nil { continue }
                 guard let layout = PlaneLayout.resolve(entry),
                       let bytes = layout.byteCount(entry) else { continue }
                 let effBytes = (entry.rawOff == nil && name.contains(".controllers.") && entry.shape.count == 2)
@@ -434,20 +476,23 @@ extension QWInkling2Weights {
             "\(pfx)lm_head.weight", "\(mdl)norm.weight",
             "\(mdl)final_input.query", "\(mdl)message_queries"
         ]
-        var gCap = 65536
-        for name in globalNames {
+        var gFallbackBytes = 0
+        for name in globalNames where zcPlan.slices[name] == nil {
             let e = try pack.entry(name)
             guard let layout = PlaneLayout.resolve(e), let bytes = layout.byteCount(e) else {
                 throw QWInkling2Error.badState("invalid global QWP1 entry \(name)")
             }
-            gCap += ((bytes + 255) / 256) * 256
+            gFallbackBytes += ((bytes + 255) / 256) * 256
         }
-        let gBump = try QWSubAllocator.makeWeightAllocator(device: device, capacity: gCap)
-        let embedTokens = try gBump.copyQWP(globalNames[0], from: pack).slice
-        let embedNorm = try gBump.copyQWP(globalNames[1], from: pack).slice
+        let gBump = try QWSubAllocator.makeWeightAllocator(
+            device: device,
+            capacity: gFallbackBytes > 0 ? gFallbackBytes + 4096 : 4096
+        )
+        let embedTokens = try gBump.copyQWP(globalNames[0], from: pack, zeroCopy: zcPlan.slices).slice
+        let embedNorm = try gBump.copyQWP(globalNames[1], from: pack, zeroCopy: zcPlan.slices).slice
         let H = descriptor.hidden
         let headVocab = ink2.unpaddedVocabSize
-        let headLoaded = try gBump.loadQWPLinearW(globalNames[2], n: headVocab, k: H, from: pack)
+        let headLoaded = try gBump.loadQWPLinearW(globalNames[2], n: headVocab, k: H, from: pack, zeroCopy: zcPlan.slices)
         let lmHeadStorage: QWHeadStorage
         let lmHeadSlice: Ink2Slice?
         let lmHeadTV: QWTensorValue?
@@ -477,9 +522,9 @@ extension QWInkling2Weights {
             lmHeadBank = nil
         }
 
-        let finalNorm = try gBump.copyQWP(globalNames[3], from: pack).slice
-        let finalInputQuery = try gBump.copyQWP(globalNames[4], from: pack).slice
-        let messageQueries = try gBump.copyQWP(globalNames[5], from: pack).slice
+        let finalNorm = try gBump.copyQWP(globalNames[3], from: pack, zeroCopy: zcPlan.slices).slice
+        let finalInputQuery = try gBump.copyQWP(globalNames[4], from: pack, zeroCopy: zcPlan.slices).slice
+        let messageQueries = try gBump.copyQWP(globalNames[5], from: pack, zeroCopy: zcPlan.slices).slice
 
         let nH = descriptor.qHeads
         let nKV = descriptor.kvHeads
@@ -490,7 +535,8 @@ extension QWInkling2Weights {
         let moeI = descriptor.moeIntermediate ?? 1152
         let nExp = descriptor.numExperts ?? 128
 
-        var buffers: [any MTLBuffer] = [gBump.slabBuffer]
+        var buffers: [any MTLBuffer] = zcPlan.buffers
+        if gFallbackBytes > 0 { buffers.append(gBump.slabBuffer) }
         var builtLayers: [LayerWeights] = []
         builtLayers.reserveCapacity(descriptor.numLayers)
 
@@ -504,47 +550,47 @@ extension QWInkling2Weights {
             let layerCap = try sumQWPBytes(forPrefix: lPfx) + (nExp * 4 * 4)
             let lBump = try QWSubAllocator.makeWeightAllocator(device: device, capacity: layerCap)
             let isSliding = ink2.isSlidingLayer(l)
-            let attnQuery = (l > 0) ? try lBump.copyQWP("\(lPfx)attention_input.query", from: pack).slice : nil
-            let mlpQuery = try lBump.copyQWP("\(lPfx)mlp_input.query", from: pack).slice
+            let attnQuery = (l > 0) ? try lBump.copyQWP("\(lPfx)attention_input.query", from: pack, zeroCopy: zcPlan.slices).slice : nil
+            let mlpQuery = try lBump.copyQWP("\(lPfx)mlp_input.query", from: pack, zeroCopy: zcPlan.slices).slice
             let attnNorm: AttnNorm = isSliding
-                ? .sliding(inputNorm: try lBump.copyQWP("\(lPfx)input_layernorm.weight", from: pack).slice)
+                ? .sliding(inputNorm: try lBump.copyQWP("\(lPfx)input_layernorm.weight", from: pack, zeroCopy: zcPlan.slices).slice)
                 : .global(
-                    qNorm: try lBump.copyQWP("\(lPfx)q_input_layernorm.weight", from: pack).slice,
-                    kNorm: try lBump.copyQWP("\(lPfx)k_input_layernorm.weight", from: pack).slice,
-                    vNorm: try lBump.copyQWP("\(lPfx)v_input_layernorm.weight", from: pack).slice
+                    qNorm: try lBump.copyQWP("\(lPfx)q_input_layernorm.weight", from: pack, zeroCopy: zcPlan.slices).slice,
+                    kNorm: try lBump.copyQWP("\(lPfx)k_input_layernorm.weight", from: pack, zeroCopy: zcPlan.slices).slice,
+                    vNorm: try lBump.copyQWP("\(lPfx)v_input_layernorm.weight", from: pack, zeroCopy: zcPlan.slices).slice
                 )
-            let postAttnNorm = try lBump.copyQWP("\(lPfx)post_attention_layernorm.weight", from: pack).slice
-            let attnSConv = try lBump.copyQWP("\(lPfx)attn_sconv.conv.weight", from: pack).slice
-            let mlpSConv = try lBump.copyQWP("\(lPfx)mlp_sconv.conv.weight", from: pack).slice
+            let postAttnNorm = try lBump.copyQWP("\(lPfx)post_attention_layernorm.weight", from: pack, zeroCopy: zcPlan.slices).slice
+            let attnSConv = try lBump.copyQWP("\(lPfx)attn_sconv.conv.weight", from: pack, zeroCopy: zcPlan.slices).slice
+            let mlpSConv = try lBump.copyQWP("\(lPfx)mlp_sconv.conv.weight", from: pack, zeroCopy: zcPlan.slices).slice
             let sa = "\(lPfx)self_attn."
             let proj = try buildQWPAttnProj(
                 bump: lBump, sa: sa, isSliding: isSliding,
                 qDim: qDim, rDim: rDim, sinkDim: nH, kvDim: kvDim, hidden: H, from: pack
             )
-            let oLoaded = try lBump.loadQWPLinearW("\(sa)o_proj.weight", n: H, k: qDim, from: pack)
+            let oLoaded = try lBump.loadQWPLinearW("\(sa)o_proj.weight", n: H, k: qDim, from: pack, zeroCopy: zcPlan.slices)
             let oProjW = oLoaded.linear
             [proj.qProjW, proj.kProjW, proj.vProjW, oProjW, proj.gateProjW, proj.rProjW, proj.sinkProjW]
                 .forEach(trackRotated)
 
-            let qScale = try lBump.copyQWP("\(sa)q_scale", from: pack).slice
-            let relScale = try lBump.copyQWP("\(sa)rel_scale", from: pack).slice
-            let relProj = try lBump.copyQWP("\(sa)rel_proj", from: pack).slice
+            let qScale = try lBump.copyQWP("\(sa)q_scale", from: pack, zeroCopy: zcPlan.slices).slice
+            let relScale = try lBump.copyQWP("\(sa)rel_scale", from: pack, zeroCopy: zcPlan.slices).slice
+            let relProj = try lBump.copyQWP("\(sa)rel_proj", from: pack, zeroCopy: zcPlan.slices).slice
             let relProjTV = relProj.tv(count: relProj.length / 2, dtype: .bf16)
 
             let kvSConv: KVSConv
             if isSliding {
                 kvSConv = .staticConv(
-                    k: try lBump.copyQWP("\(sa)k_sconv.conv.weight", from: pack).slice,
-                    v: try lBump.copyQWP("\(sa)v_sconv.conv.weight", from: pack).slice
+                    k: try lBump.copyQWP("\(sa)k_sconv.conv.weight", from: pack, zeroCopy: zcPlan.slices).slice,
+                    v: try lBump.copyQWP("\(sa)v_sconv.conv.weight", from: pack, zeroCopy: zcPlan.slices).slice
                 )
             } else {
-                let kp = try lBump.loadQWPLinearW("\(sa)k_sconv.weight_proj.weight", n: nKV * 4, k: H, from: pack).linear
-                let vp = try lBump.loadQWPLinearW("\(sa)v_sconv.weight_proj.weight", n: nKV * 4, k: H, from: pack).linear
+                let kp = try lBump.loadQWPLinearW("\(sa)k_sconv.weight_proj.weight", n: nKV * 4, k: H, from: pack, zeroCopy: zcPlan.slices).linear
+                let vp = try lBump.loadQWPLinearW("\(sa)v_sconv.weight_proj.weight", n: nKV * 4, k: H, from: pack, zeroCopy: zcPlan.slices).linear
                 trackRotated(kp); trackRotated(vp)
                 kvSConv = .dynamicConv(
-                    kStatic: try lBump.copyQWP("\(sa)k_sconv.static_weight", from: pack).slice,
+                    kStatic: try lBump.copyQWP("\(sa)k_sconv.static_weight", from: pack, zeroCopy: zcPlan.slices).slice,
                     kProjW: kp,
-                    vStatic: try lBump.copyQWP("\(sa)v_sconv.static_weight", from: pack).slice,
+                    vStatic: try lBump.copyQWP("\(sa)v_sconv.static_weight", from: pack, zeroCopy: zcPlan.slices).slice,
                     vProjW: vp
                 )
             }
@@ -563,10 +609,10 @@ extension QWInkling2Weights {
                 ctrl = nil
             }
 
-            let routerGate = try lBump.copyQWP("\(lPfx)mlp.gate_weight", from: pack).slice
-            let routerBias = try lBump.copyQWP("\(lPfx)mlp.e_score_correction_bias", from: pack).slice
+            let routerGate = try lBump.copyQWP("\(lPfx)mlp.gate_weight", from: pack, zeroCopy: zcPlan.slices).slice
+            let routerBias = try lBump.copyQWP("\(lPfx)mlp.e_score_correction_bias", from: pack, zeroCopy: zcPlan.slices).slice
             let experts = try buildQWPExperts(
-                bump: lBump, lp: lPfx, experts: nExp, moeI: moeI, hidden: H, from: pack
+                bump: lBump, lp: lPfx, experts: nExp, moeI: moeI, hidden: H, from: pack, zeroCopy: zcPlan.slices
             )
             if case .qwp(let gu, let dn) = experts, gu.isRotated || dn.isRotated {
                 anyRotated = true
@@ -607,6 +653,6 @@ extension QWInkling2Weights {
             weightBasis: anyRotated ? .rotated : .standard,
             isQuantizedQWP: true
         )
-        pack.adviseDontNeed()
+        if zcPlan.buffers.isEmpty { pack.adviseDontNeed() }
     }
 }

@@ -150,6 +150,90 @@ public struct QWMemorySymbolGraph: Codable, Sendable, Equatable {
         return QWMemorySymbolGraph(declarations: decls, fileReferences: refsByFile)
     }
 
+    /// Incrementally updates an existing symbol graph by reusing declarations and references for `unchangedPaths`.
+    public static func updateIncremental(
+        existing: QWMemorySymbolGraph?,
+        files: [(relativePath: String, content: String)],
+        unchangedPaths: Set<String>
+    ) -> QWMemorySymbolGraph {
+        guard let existing, !unchangedPaths.isEmpty else {
+            return build(files: files)
+        }
+        var existingDeclsByPath: [String: [DeclarationSlice]] = [:]
+        var oldDeclPathsBySymbol: [String: Set<String>] = [:]
+        for d in existing.declarations {
+            existingDeclsByPath[d.relativePath, default: []].append(d)
+            oldDeclPathsBySymbol[d.symbol, default: []].insert(d.relativePath)
+        }
+
+        var decls: [DeclarationSlice] = []
+        var bySymbol: [String: Set<String>] = [:]
+        var codeFiles: [(relativePath: String, content: String)] = []
+        codeFiles.reserveCapacity(files.count)
+
+        for item in files where !isNonCodePath(item.relativePath) {
+            codeFiles.append(item)
+            let fileDecls: [DeclarationSlice]
+            if unchangedPaths.contains(item.relativePath) {
+                fileDecls = existingDeclsByPath[item.relativePath] ?? []
+            } else {
+                fileDecls = extractDeclarations(from: item.content, relativePath: item.relativePath)
+            }
+            for d in fileDecls {
+                decls.append(d)
+                bySymbol[d.symbol, default: []].insert(d.relativePath)
+            }
+        }
+
+        let knownSymbols = Set(bySymbol.keys)
+        guard !knownSymbols.isEmpty else {
+            return QWMemorySymbolGraph(declarations: decls, fileReferences: [:])
+        }
+
+        let oldKnownSymbols = Set(oldDeclPathsBySymbol.keys)
+        let addedSymbols = knownSymbols.subtracting(oldKnownSymbols)
+        var newlySharedBySelfOnlyPath: [String: Set<String>] = [:]
+        for (sym, newPaths) in bySymbol {
+            guard let oldPaths = oldDeclPathsBySymbol[sym], oldPaths.count == 1, let sole = oldPaths.first else {
+                continue
+            }
+            if newPaths.contains(where: { $0 != sole }) {
+                newlySharedBySelfOnlyPath[sole, default: []].insert(sym)
+            }
+        }
+
+        var refsByFile: [String: [String]] = [:]
+        for item in codeFiles {
+            let relPath = item.relativePath
+            if unchangedPaths.contains(relPath) {
+                let extraCandidates = addedSymbols.union(newlySharedBySelfOnlyPath[relPath] ?? [])
+                var kept = Set((existing.fileReferences[relPath] ?? []).filter { sym in
+                    bySymbol[sym]?.contains(where: { $0 != relPath }) == true
+                })
+                if !extraCandidates.isEmpty {
+                    let tokens = extractIdentifiers(from: item.content)
+                    for sym in tokens.intersection(extraCandidates) {
+                        if bySymbol[sym]?.contains(where: { $0 != relPath }) == true {
+                            kept.insert(sym)
+                        }
+                    }
+                }
+                if !kept.isEmpty {
+                    refsByFile[relPath] = kept.sorted()
+                }
+            } else {
+                let tokens = extractIdentifiers(from: item.content)
+                let matched = tokens.intersection(knownSymbols).filter { sym in
+                    bySymbol[sym]?.contains(where: { $0 != relPath }) == true
+                }
+                if !matched.isEmpty {
+                    refsByFile[relPath] = matched.sorted()
+                }
+            }
+        }
+        return QWMemorySymbolGraph(declarations: decls, fileReferences: refsByFile)
+    }
+
     public func save(to rootURL: URL, fileName: String = "symbol_graph.json") throws {
         let dir = QWMemoryManifest.qwgDirectoryURL(in: rootURL)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

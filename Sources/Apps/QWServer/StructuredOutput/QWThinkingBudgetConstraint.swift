@@ -12,6 +12,9 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     private let maxThinkingTokens: Int
     private let endThinkTokenId: Int
     private let forcedEndThinkAllowed: [Int]
+    private let newlineTokenId: Int?
+    private let postEndThinkTokenIds: [Int]
+    private let softCloseGraceTokens: Int
     private let vocabularySize: Int
     private let hasValidEndThink: Bool
     private let forwardEndThinkToInner: Bool
@@ -19,15 +22,22 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     private let tokenBytes: [[UInt8]?]?
     private let endThinkCloseBytesList: [[UInt8]]
     private let recentCap: Int
+    private let openThinkTokenId: Int?
     private let inner: (any QWTokenConstraint)?
 
-    private var inThinking: Bool = true
+    private var awaitingThinkOpen: Bool
+    private var inThinking: Bool
     private var thinkingTokens: Int = 0
     private var recentUTF8: [UInt8] = []
+    private var forceCloseTriggered: Bool = false
+    private var needsLeadingNewline: Bool = false
+    private var postEndThinkActive: Bool = false
+    private var postEndThinkIndex: Int = 0
 
     private enum AcceptAction {
         case none
         case single(Int)
+        case endThinkForced(emitEndThink: Bool, checkPost: Bool)
         case trailingAfterEndThink(emitEndThink: Bool, bytes: [UInt8])
     }
 
@@ -35,11 +45,16 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         maxThinkingTokens: Int,
         endThinkTokenId: Int,
         endThinkCloseTag: String? = nil,
+        startsInThinking: Bool = true,
+        openThinkTokenId: Int? = nil,
         vocabularySize: Int,
         table: QWJSONTokenTable? = nil,
         tokenBytes: [[UInt8]?]? = nil,
         inner: (any QWTokenConstraint)? = nil,
-        forwardEndThinkToInner: Bool = true
+        forwardEndThinkToInner: Bool = true,
+        newlineTokenId: Int? = nil,
+        postEndThinkTokenIds: [Int] = [],
+        softCloseGraceTokens: Int = 0
     ) {
         self.maxThinkingTokens = max(0, maxThinkingTokens)
         self.endThinkTokenId = endThinkTokenId
@@ -47,6 +62,13 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.vocabularySize = vocabularySize
         let validId = endThinkTokenId >= 0 && endThinkTokenId < vocabularySize
         self.hasValidEndThink = validId
+        self.newlineTokenId = newlineTokenId.flatMap {
+            ($0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId) ? $0 : nil
+        }
+        self.postEndThinkTokenIds = postEndThinkTokenIds.filter {
+            $0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId
+        }
+        self.softCloseGraceTokens = max(0, softCloseGraceTokens)
         self.forwardEndThinkToInner = forwardEndThinkToInner
         self.table = table
         let resolvedBytes = tokenBytes ?? table?.bytes
@@ -61,6 +83,12 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             targets.append(bytes)
         }
         self.endThinkCloseBytesList = targets
+        let resolvedOpenThinkId = openThinkTokenId.flatMap {
+            ($0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId) ? $0 : nil
+        }
+        self.openThinkTokenId = resolvedOpenThinkId
+        self.awaitingThinkOpen = !startsInThinking && resolvedOpenThinkId != nil
+        self.inThinking = startsInThinking
         let cap = max(64, targets.map(\.count).max() ?? 8)
         self.recentCap = cap
         self.inner = inner
@@ -69,14 +97,22 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
 
     private init(
         cloning other: QWThinkingBudgetConstraint,
+        awaitingThinkOpen: Bool,
         inThinking: Bool,
         thinkingTokens: Int,
         recentUTF8: [UInt8],
+        forceCloseTriggered: Bool,
+        needsLeadingNewline: Bool,
+        postEndThinkActive: Bool,
+        postEndThinkIndex: Int,
         innerClone: (any QWTokenConstraint)?
     ) {
         self.maxThinkingTokens = other.maxThinkingTokens
         self.endThinkTokenId = other.endThinkTokenId
         self.forcedEndThinkAllowed = other.forcedEndThinkAllowed
+        self.newlineTokenId = other.newlineTokenId
+        self.postEndThinkTokenIds = other.postEndThinkTokenIds
+        self.softCloseGraceTokens = other.softCloseGraceTokens
         self.vocabularySize = other.vocabularySize
         self.hasValidEndThink = other.hasValidEndThink
         self.forwardEndThinkToInner = other.forwardEndThinkToInner
@@ -84,25 +120,38 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.tokenBytes = other.tokenBytes
         self.endThinkCloseBytesList = other.endThinkCloseBytesList
         self.recentCap = other.recentCap
+        self.openThinkTokenId = other.openThinkTokenId
         self.inner = innerClone
+        self.awaitingThinkOpen = awaitingThinkOpen
         self.inThinking = inThinking
         self.thinkingTokens = thinkingTokens
         self.recentUTF8 = recentUTF8
+        self.forceCloseTriggered = forceCloseTriggered
+        self.needsLeadingNewline = needsLeadingNewline
+        self.postEndThinkActive = postEndThinkActive
+        self.postEndThinkIndex = postEndThinkIndex
     }
 
     public var allowsSpeculation: Bool {
         if QWConstrainedSpeculationGate.isEnabled {
             return inner?.allowsSpeculation ?? true
         }
-        let shouldBlock: Bool = lock.withLock {
-            inThinking && thinkingTokens >= maxThinkingTokens && hasValidEndThink
+        switch currentAllowedDecision() {
+        case .forceNewline, .forceEndThink, .forcePostEndThink:
+            return false
+        case .unconstrained, .forwardInner:
+            return inner?.allowsSpeculation ?? true
         }
-        if shouldBlock { return false }
-        return inner?.allowsSpeculation ?? true
     }
 
     public func makeSpeculativeProbe() -> (any QWTokenConstraint)? {
-        let snap = lock.withLock { (inThinking, thinkingTokens, recentUTF8) }
+        cloneConcrete()
+    }
+
+    private func cloneConcrete() -> QWThinkingBudgetConstraint? {
+        let snap = lock.withLock {
+            (awaitingThinkOpen, inThinking, thinkingTokens, recentUTF8, forceCloseTriggered, needsLeadingNewline, postEndThinkActive, postEndThinkIndex)
+        }
         let innerClone: (any QWTokenConstraint)?
         if let inner {
             guard let cloned = inner.makeSpeculativeProbe() else { return nil }
@@ -112,40 +161,63 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         }
         return QWThinkingBudgetConstraint(
             cloning: self,
-            inThinking: snap.0,
-            thinkingTokens: snap.1,
-            recentUTF8: snap.2,
+            awaitingThinkOpen: snap.0,
+            inThinking: snap.1,
+            thinkingTokens: snap.2,
+            recentUTF8: snap.3,
+            forceCloseTriggered: snap.4,
+            needsLeadingNewline: snap.5,
+            postEndThinkActive: snap.6,
+            postEndThinkIndex: snap.7,
             innerClone: innerClone
         )
     }
 
     public func proposeCanonicalDrafts(maxCount: Int) -> [Int] {
         guard QWConstrainedSpeculationGate.isEnabled, maxCount > 0 else { return [] }
-        let decision = currentAllowedDecision()
-        switch decision {
+        switch currentAllowedDecision() {
         case .unconstrained:
             return []
         case .forwardInner:
             return inner?.proposeCanonicalDrafts(maxCount: maxCount) ?? []
-        case .forceEndThink:
-            guard let probe = makeSpeculativeProbe(),
-                  (try? probe.accept(endThinkTokenId)) != nil else {
+        case .forceNewline, .forceEndThink, .forcePostEndThink:
+            guard let probe = cloneConcrete() else {
                 return [endThinkTokenId]
             }
-            var out = [endThinkTokenId]
-            if maxCount > 1 {
-                out.append(contentsOf: probe.proposeCanonicalDrafts(maxCount: maxCount - 1))
+            var out: [Int] = []
+            while out.count < maxCount {
+                let tok: Int
+                switch probe.currentAllowedDecision() {
+                case .forceNewline(let t): tok = t
+                case .forceEndThink: tok = endThinkTokenId
+                case .forcePostEndThink(let t): tok = t
+                case .unconstrained, .forwardInner:
+                    if out.count < maxCount {
+                        out.append(contentsOf: probe.proposeCanonicalDrafts(maxCount: maxCount - out.count))
+                    }
+                    return out
+                }
+                out.append(tok)
+                guard (try? probe.accept(tok)) != nil else { return out }
             }
             return out
         }
     }
 
     public var isUnconstrainedNow: Bool {
-        let state: (inThinking: Bool, allowSpec: Bool) = lock.withLock {
-            if !inThinking { return (false, true) }
-            if !hasValidEndThink { return (true, false) }
-            return (true, (maxThinkingTokens - thinkingTokens) > 16)
+        let state: (awaitingOpen: Bool, inThinking: Bool, allowSpec: Bool, forcingPost: Bool) = lock.withLock {
+            if awaitingThinkOpen {
+                return (true, false, true, false)
+            }
+            if !inThinking {
+                let forcingPost = postEndThinkActive && postEndThinkIndex < postEndThinkTokenIds.count
+                return (false, false, true, forcingPost)
+            }
+            if !hasValidEndThink || forceCloseTriggered { return (false, true, false, false) }
+            return (false, true, (maxThinkingTokens - thinkingTokens) > 16, false)
         }
+        if state.awaitingOpen { return true }
+        if state.forcingPost { return false }
         if state.inThinking { return state.allowSpec }
         return inner?.isUnconstrainedNow ?? true
     }
@@ -163,13 +235,33 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         return inner?.speculationBoundaryToken
     }
 
-    private enum AllowedDecision { case forceEndThink, unconstrained, forwardInner }
+    private enum AllowedDecision {
+        case forceNewline(Int)
+        case forceEndThink
+        case forcePostEndThink(Int)
+        case unconstrained
+        case forwardInner
+    }
 
     private func currentAllowedDecision() -> AllowedDecision {
         lock.withLock {
-            guard inThinking else { return .forwardInner }
-            if thinkingTokens >= maxThinkingTokens && hasValidEndThink {
-                return .forceEndThink
+            if awaitingThinkOpen {
+                return .unconstrained
+            }
+            if !inThinking {
+                if postEndThinkActive && postEndThinkIndex < postEndThinkTokenIds.count {
+                    return .forcePostEndThink(postEndThinkTokenIds[postEndThinkIndex])
+                }
+                return .forwardInner
+            }
+            if hasValidEndThink {
+                let hardCap = maxThinkingTokens + softCloseGraceTokens
+                if forceCloseTriggered || thinkingTokens >= hardCap {
+                    if needsLeadingNewline, let nl = newlineTokenId, thinkingTokens <= hardCap {
+                        return .forceNewline(nl)
+                    }
+                    return .forceEndThink
+                }
             }
             return .unconstrained
         }
@@ -177,8 +269,12 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
 
     public func allowedTokens() throws -> [Int]? {
         switch currentAllowedDecision() {
+        case .forceNewline(let nl):
+            return [nl]
         case .forceEndThink:
             return forcedEndThinkAllowed
+        case .forcePostEndThink(let tok):
+            return [tok]
         case .unconstrained:
             return nil
         case .forwardInner:
@@ -188,9 +284,17 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
 
     public func writeAllowedTokens(into scratch: inout [Int]) throws -> Bool {
         switch currentAllowedDecision() {
+        case .forceNewline(let nl):
+            scratch.removeAll(keepingCapacity: true)
+            scratch.append(nl)
+            return true
         case .forceEndThink:
             scratch.removeAll(keepingCapacity: true)
             scratch.append(endThinkTokenId)
+            return true
+        case .forcePostEndThink(let tok):
+            scratch.removeAll(keepingCapacity: true)
+            scratch.append(tok)
             return true
         case .unconstrained:
             return false
@@ -200,75 +304,159 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     }
 
     public func accept(_ token: Int) throws {
-        let action: AcceptAction = lock.withLock {
-            guard inThinking else {
-                return .single(token)
-            }
-            if hasValidEndThink && token == endThinkTokenId {
-                inThinking = false
-                recentUTF8.removeAll(keepingCapacity: false)
-                return forwardEndThinkToInner ? .single(token) : .none
-            }
-            thinkingTokens += 1
-            if let tokenBytes, token >= 0, token < tokenBytes.count, token < vocabularySize,
-               let bytes = tokenBytes[token], !bytes.isEmpty {
-                recentUTF8.append(contentsOf: bytes)
-                if recentUTF8.count > recentCap {
-                    let drop = recentUTF8.count - recentCap
-                    recentUTF8.withUnsafeMutableBufferPointer { buf in
-                        guard let base = buf.baseAddress else { return }
-                        memmove(base, base.advanced(by: drop), recentCap)
-                    }
-                    recentUTF8.removeLast(drop)
-                }
-                var matchEnd: Int?
-                for target in endThinkCloseBytesList {
-                    if let end = Self.endOfSubslice(recentUTF8, target), matchEnd.map({ end < $0 }) ?? true {
-                        matchEnd = end
-                    }
-                }
-                if let matchEnd {
-                    inThinking = false
-                    let trailingBytes = Array(recentUTF8[matchEnd...])
-                    recentUTF8.removeAll(keepingCapacity: false)
-                    let emitEndThink = hasValidEndThink && forwardEndThinkToInner
-                    if !emitEndThink && trailingBytes.isEmpty { return .none }
-                    if emitEndThink && trailingBytes.isEmpty { return .single(endThinkTokenId) }
-                    return .trailingAfterEndThink(emitEndThink: emitEndThink, bytes: trailingBytes)
-                }
-            }
-            return .none
-        }
+        let action: AcceptAction = lock.withLock { acceptLocked(token) }
         switch action {
         case .none:
             break
         case .single(let tok):
             try inner?.accept(tok)
-        case .trailingAfterEndThink(let emitEndThink, let trailingBytes):
+        case .endThinkForced(let emitEndThink, let checkPost):
             if emitEndThink {
                 try inner?.accept(endThinkTokenId)
             }
-            if !trailingBytes.isEmpty {
-                let toks: [Int]
-                if let table {
-                    let excluded: Set<Int> = hasValidEndThink ? [endThinkTokenId] : []
-                    let limit = vocabularySize
-                    toks = table.greedyTokenizePrefix(
-                        bytes: trailingBytes,
-                        maxTokens: trailingBytes.count,
-                        excludedTokens: excluded,
-                        acceptToken: { $0 < limit }
-                    ).tokens
-                } else if let tokenBytes {
-                    toks = decomposeBytes(trailingBytes, using: tokenBytes)
-                } else {
-                    toks = []
-                }
-                for tok in toks {
-                    try inner?.accept(tok)
+            if checkPost {
+                let innerUnconstrained = (try? inner?.allowedTokens()) == nil
+                if innerUnconstrained {
+                    lock.withLock {
+                        if !inThinking {
+                            postEndThinkActive = true
+                            postEndThinkIndex = 0
+                        }
+                    }
                 }
             }
+        case .trailingAfterEndThink(let emitEndThink, let trailingBytes):
+            try forwardTrailingAfterEndThink(emitEndThink: emitEndThink, trailingBytes: trailingBytes)
         }
+    }
+
+    private func acceptLocked(_ token: Int) -> AcceptAction {
+        if awaitingThinkOpen {
+            awaitingThinkOpen = false
+            if let openId = openThinkTokenId, token == openId {
+                inThinking = true
+                return .none
+            }
+            inThinking = false
+            return .single(token)
+        }
+        guard inThinking else {
+            if postEndThinkActive {
+                postEndThinkIndex += 1
+                if postEndThinkIndex >= postEndThinkTokenIds.count {
+                    postEndThinkActive = false
+                }
+            }
+            return .single(token)
+        }
+        if hasValidEndThink && token == endThinkTokenId {
+            let wasForced = forceCloseTriggered || thinkingTokens >= maxThinkingTokens
+            inThinking = false
+            forceCloseTriggered = false
+            needsLeadingNewline = false
+            recentUTF8.removeAll(keepingCapacity: false)
+            let checkPost = wasForced && !postEndThinkTokenIds.isEmpty
+            return .endThinkForced(emitEndThink: forwardEndThinkToInner, checkPost: checkPost)
+        }
+        if forceCloseTriggered && needsLeadingNewline && token == newlineTokenId {
+            thinkingTokens += 1
+            needsLeadingNewline = false
+            appendRecentBytesLocked([UInt8(ascii: "\n")])
+            return .none
+        }
+        thinkingTokens += 1
+        if let tokenBytes, token >= 0, token < tokenBytes.count, token < vocabularySize,
+           let bytes = tokenBytes[token], !bytes.isEmpty {
+            appendRecentBytesLocked(bytes)
+            if let action = checkMultiTokenEndThinkLocked() {
+                return action
+            }
+        }
+        if inThinking && hasValidEndThink && thinkingTokens >= maxThinkingTokens {
+            let hardCap = maxThinkingTokens + softCloseGraceTokens
+            if softCloseGraceTokens == 0 || thinkingTokens >= hardCap || Self.endsAtNaturalBoundary(recentUTF8) {
+                forceCloseTriggered = true
+                needsLeadingNewline = (newlineTokenId != nil) && (recentUTF8.last != UInt8(ascii: "\n"))
+            }
+        }
+        return .none
+    }
+
+    private func appendRecentBytesLocked(_ bytes: [UInt8]) {
+        recentUTF8.append(contentsOf: bytes)
+        if recentUTF8.count > recentCap {
+            let drop = recentUTF8.count - recentCap
+            recentUTF8.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                memmove(base, base.advanced(by: drop), recentCap)
+            }
+            recentUTF8.removeLast(drop)
+        }
+    }
+
+    private func checkMultiTokenEndThinkLocked() -> AcceptAction? {
+        var matchEnd: Int?
+        for target in endThinkCloseBytesList {
+            if let end = Self.endOfSubslice(recentUTF8, target), matchEnd.map({ end < $0 }) ?? true {
+                matchEnd = end
+            }
+        }
+        guard let matchEnd else { return nil }
+        inThinking = false
+        forceCloseTriggered = false
+        needsLeadingNewline = false
+        let trailingBytes = Array(recentUTF8[matchEnd...])
+        recentUTF8.removeAll(keepingCapacity: false)
+        let emitEndThink = hasValidEndThink && forwardEndThinkToInner
+        if !emitEndThink && trailingBytes.isEmpty { return AcceptAction.none }
+        if emitEndThink && trailingBytes.isEmpty { return .single(endThinkTokenId) }
+        return .trailingAfterEndThink(emitEndThink: emitEndThink, bytes: trailingBytes)
+    }
+
+    private func forwardTrailingAfterEndThink(emitEndThink: Bool, trailingBytes: [UInt8]) throws {
+        if emitEndThink {
+            try inner?.accept(endThinkTokenId)
+        }
+        if !trailingBytes.isEmpty {
+            let toks: [Int]
+            if let table {
+                let excluded: Set<Int> = hasValidEndThink ? [endThinkTokenId] : []
+                let limit = vocabularySize
+                toks = table.greedyTokenizePrefix(
+                    bytes: trailingBytes,
+                    maxTokens: trailingBytes.count,
+                    excludedTokens: excluded,
+                    acceptToken: { $0 < limit }
+                ).tokens
+            } else if let tokenBytes {
+                toks = decomposeBytes(trailingBytes, using: tokenBytes)
+            } else {
+                toks = []
+            }
+            for tok in toks {
+                try inner?.accept(tok)
+            }
+        }
+    }
+
+    private static func endsAtNaturalBoundary(_ utf8: [UInt8]) -> Bool {
+        guard let last = utf8.last else { return false }
+        if last == 0x0A || last == 0x0D { return true }
+        var idx = utf8.count - 1
+        var skipped = 0
+        while idx >= 0 && skipped < 2 {
+            let b = utf8[idx]
+            if b == 0x20 || b == 0x09 || b == UInt8(ascii: "\"") || b == UInt8(ascii: "'")
+                || b == UInt8(ascii: ")") || b == UInt8(ascii: "]") || b == UInt8(ascii: "*") {
+                idx -= 1
+                skipped += 1
+            } else {
+                break
+            }
+        }
+        guard idx >= 0 else { return false }
+        let b = utf8[idx]
+        return b == 0x2E || b == 0x21 || b == 0x3F || b == 0x3A
     }
 
     private func decomposeBytes(_ target: [UInt8], using table: [[UInt8]?]) -> [Int] {

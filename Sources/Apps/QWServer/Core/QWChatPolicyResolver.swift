@@ -132,16 +132,26 @@ public enum QWChatPolicyResolver {
         }
         let latestUser = messages[lastUserIdx].extractTextContent().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !latestUser.isEmpty else { return nil }
-        let priorTurns = messages[..<lastUserIdx].compactMap { msg -> String? in
+        let priorTurns: [(idx: Int, role: String, text: String)] = messages[..<lastUserIdx].enumerated().compactMap { idx, msg in
             let role = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard role != "system" else { return nil }
             let snippet = msg.extractTextContent().trimmingCharacters(in: .whitespacesAndNewlines)
             guard !snippet.isEmpty else { return nil }
-            return "\(role): \(String(snippet.prefix(240)))"
+            return (idx: idx, role: role, text: snippet)
         }
         if latestUser.count < 160, !priorTurns.isEmpty {
-            let tail = priorTurns.suffix(2).joined(separator: "\n")
-            return String("Prior context:\n\(tail)\n\nCurrent request:\n\(latestUser)".prefix(1200))
+            let tail = Array(priorTurns.suffix(2))
+            let anchorUser = priorTurns.last(where: { $0.role == "user" && $0.text.count >= 40 })
+                ?? priorTurns.first(where: { $0.role == "user" })
+            var priorLines: [String] = []
+            if let anchor = anchorUser, !tail.contains(where: { $0.idx == anchor.idx }) {
+                priorLines.append("user: \(String(anchor.text.prefix(480)))")
+            }
+            for item in tail {
+                priorLines.append("\(item.role): \(String(item.text.prefix(240)))")
+            }
+            let combined = priorLines.joined(separator: "\n")
+            return String("Prior context:\n\(combined)\n\nCurrent request:\n\(latestUser)".prefix(1200))
         }
         return String(latestUser.prefix(1200))
     }
@@ -149,7 +159,8 @@ public enum QWChatPolicyResolver {
     public static func resolveAutoDecisionRoute(
         from routeRes: QWRouteTurnResult,
         confidenceThreshold: Double = 0.70,
-        costlyRiskThreshold: Double = 0.70
+        costlyRiskThreshold: Double = 0.70,
+        fallbackEffort: String? = nil
     ) -> (effort: String, headerValue: String, reason: String, applyEffort: Bool) {
         let confStr = String(format: "%.2f", routeRes.confidence)
         let effort = routeRes.recommendedEffort
@@ -157,7 +168,16 @@ public enum QWChatPolicyResolver {
             return (effort, "sticky->\(effort) (\(confStr))", "sticky", false)
         }
         if routeRes.confidence < confidenceThreshold && routeRes.costlyRisk < costlyRiskThreshold {
-            return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr), fallback)", "fallback", true)
+            let chosenEffort: String
+            if let raw = fallbackEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !raw.isEmpty,
+               raw != "auto",
+               effortThinkingCaps[raw] != nil {
+                chosenEffort = raw
+            } else {
+                chosenEffort = effort
+            }
+            return (chosenEffort, "\(routeRes.difficulty)->\(chosenEffort) (\(confStr), fallback)", "fallback", true)
         }
         return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr))", "override", true)
     }
@@ -179,13 +199,13 @@ public enum QWChatPolicyResolver {
                     let preferences: [String]
                     switch trimmed {
                     case "xhigh", "max", "maximum", "deep":
-                        preferences = ["xhigh", "high", "medium", "low"]
+                        preferences = ["xhigh", "max", "high", "medium", "low"]
                     case "high":
-                        preferences = ["high", "xhigh", "medium", "low"]
+                        preferences = ["high", "max", "xhigh", "medium", "low"]
                     case "medium", "mid", "med", "normal", "auto", "default":
-                        preferences = ["medium", "high", "low", "xhigh"]
+                        preferences = ["medium", "high", "low", "max", "xhigh"]
                     case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "false", "disabled", "disable":
-                        preferences = ["low", "medium", "high", "xhigh"]
+                        preferences = ["low", "medium", "high", "max", "xhigh"]
                     default:
                         preferences = []
                     }
@@ -193,7 +213,7 @@ public enum QWChatPolicyResolver {
                 }
                 return pick(raw)
                     ?? pick(fallback)
-                    ?? ["xhigh", "high", "medium", "low"].first(where: { activeAllowed.contains($0) })
+                    ?? ["xhigh", "max", "high", "medium", "low"].first(where: { activeAllowed.contains($0) })
                     ?? activeAllowed.sorted().first
                     ?? "xhigh"
             }
@@ -292,7 +312,7 @@ public enum QWChatPolicyResolver {
         thinkingExplicitlyDisabled: Bool = false,
         overrideMaxNewTokens: Int? = nil
     ) -> QWChatStreamPolicy {
-        let hasActiveTools = !(request.tools?.isEmpty ?? true) && !request.isToolChoiceNone
+        let hasActiveTools = !(request.allActiveTools?.isEmpty ?? true) && !request.isToolChoiceNone
         let fmtType = request.responseFormatType
         let isJsonResponseFormat = (fmtType == "json_schema" || fmtType == "json_object") && !hasActiveTools
         let thinking = resolveThinkingPolicy(
@@ -360,6 +380,8 @@ public enum QWChatPolicyResolver {
         maxThinkingTokens: Int,
         endThinkTokenId: Int,
         endThinkCloseTag: String? = nil,
+        startsInThinking: Bool = true,
+        openThinkTokenId: Int? = nil,
         vocabularySize: Int,
         tokenizer: QWTokenizer,
         supportsTokenConstraints: Bool,
@@ -378,13 +400,45 @@ public enum QWChatPolicyResolver {
             return nil
         }
         let tokenBytes = QWStructuredOutput.tokenBytes(for: tokenizer, vocabulary: vocabularySize)
+        var newlineTokenId: Int? = nil
+        var postEndThinkTokenIds: [Int] = []
+        var softCloseGraceTokens = 0
+        if maxThinkingTokens >= 128 {
+            if let encodedNL = try? tokenizer.encode("\n", addSpecialTokens: false),
+               encodedNL.count == 1,
+               let nlId = encodedNL.first,
+               nlId >= 0, nlId < vocabularySize, nlId != endThinkTokenId,
+               nlId < tokenBytes.count, tokenBytes[nlId] == [0x0A] {
+                newlineTokenId = nlId
+            } else {
+                for (idx, bytes) in tokenBytes.prefix(vocabularySize).enumerated()
+                where idx != endThinkTokenId && bytes == [0x0A] {
+                    newlineTokenId = idx
+                    break
+                }
+            }
+            if let encodedDoubleNL = try? tokenizer.encode("\n\n", addSpecialTokens: false),
+               (1...2).contains(encodedDoubleNL.count),
+               encodedDoubleNL.allSatisfy({ $0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId && $0 < tokenBytes.count }),
+               encodedDoubleNL.flatMap({ tokenBytes[$0] ?? [] }) == [0x0A, 0x0A] {
+                postEndThinkTokenIds = encodedDoubleNL
+            } else if let nl = newlineTokenId {
+                postEndThinkTokenIds = [nl, nl]
+            }
+            softCloseGraceTokens = min(32, max(8, maxThinkingTokens / 16))
+        }
         return QWThinkingBudgetConstraint(
             maxThinkingTokens: maxThinkingTokens,
             endThinkTokenId: endThinkTokenId,
             endThinkCloseTag: endThinkCloseTag,
+            startsInThinking: startsInThinking,
+            openThinkTokenId: openThinkTokenId,
             vocabularySize: vocabularySize,
             tokenBytes: tokenBytes,
-            inner: inner
+            inner: inner,
+            newlineTokenId: newlineTokenId,
+            postEndThinkTokenIds: postEndThinkTokenIds,
+            softCloseGraceTokens: softCloseGraceTokens
         )
     }
 
@@ -408,6 +462,9 @@ public enum QWChatPolicyResolver {
            let constraint = makeThinkingBudgetConstraint(
                maxThinkingTokens: clampedBudget,
                endThinkTokenId: prepared.endThinkTokenId,
+               endThinkCloseTag: prepared.endThinkCloseTag,
+               startsInThinking: prepared.startsInThinking,
+               openThinkTokenId: prepared.openThinkTokenId,
                vocabularySize: vocabularySize,
                tokenizer: tokenizer,
                supportsTokenConstraints: supportsTokenConstraints,

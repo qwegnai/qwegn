@@ -37,6 +37,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
     var healedConsumedTokens = 0
     var hasReceivedPiece = false
     var ttftSec: Double?
+    let openThinkTokenId: Int?
     var inThinking: Bool
     var reasoningTokenCount = 0
     var matchedStopSequence: String?
@@ -63,6 +64,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
         initialPrefix: String,
         initialHealUTF8: Int,
         startsInThinking: Bool,
+        openThinkTokenId: Int?,
         customStops: [String],
         endThinkCloseTag: String,
         toolCallEnvelope: QWToolCallEnvelope,
@@ -94,17 +96,23 @@ private final class ChatStreamCapture: @unchecked Sendable {
         if hasActiveTools {
             for env in envs {
                 if let openId = tok.tokenId(for: env.openTag) { preserved.insert(openId) }
-                if let closeId = tok.tokenId(for: env.closeTag) { preserved.insert(closeId) }
+                if !env.closeTag.isEmpty, let closeId = tok.tokenId(for: env.closeTag) { preserved.insert(closeId) }
+            }
+            if envs.contains(.mistral) {
+                for marker in ["[ARGS]", "[CALL_ID]"] {
+                    if let mid = tok.tokenId(for: marker) { preserved.insert(mid) }
+                }
             }
         }
         self.preservedSpecialIds = preserved
-        self.toolOpenTargets = envs.map { Array($0.openTag.utf8) }
-        self.toolCloseTargets = envs.map { Array($0.closeTag.utf8) }
+        self.toolOpenTargets = envs.compactMap { $0.openTag.isEmpty ? nil : Array($0.openTag.utf8) }
+        self.toolCloseTargets = envs.compactMap { $0.closeTag.isEmpty ? nil : Array($0.closeTag.utf8) }
         self.streamDecoder = QWStreamDecoder(tok)
         let initialBytes = Array(initialPrefix.utf8)
         self.fullUTF8 = initialBytes
         self.jsonTracker.advance(utf8: initialBytes)
         self.remainingHealUTF8 = initialHealUTF8
+        self.openThinkTokenId = openThinkTokenId
         self.inThinking = startsInThinking
         self.onToken = onToken
         self.onTokenLogprob = onTokenLogprob
@@ -221,6 +229,8 @@ private final class ChatStreamCapture: @unchecked Sendable {
                 } else if inThinking {
                     reasoningTokenCount += 1
                 }
+            } else if !inThinking && !hasReceivedPiece, let openId = openThinkTokenId, id == openId {
+                inThinking = true
             } else if inThinking {
                 reasoningTokenCount += 1
                 if id == endThinkTokenId { inThinking = false }
@@ -411,7 +421,7 @@ extension QWEngineLifecycleActor {
             descriptor: loaded.descriptor,
             supportsTokenConstraints: loaded.modelBackend.supportsTokenConstraints,
             memoryManifest: memState.manifest,
-            mountedVaultSet: vaultSetBox.snapshot(),
+            mountedVaultSet: vaultSetBox.snapshot(refreshIncremental: true),
             effectiveMaxNewTokens: request.maxTokens ?? request.maxCompletionTokens ?? config.maxTokens
         )
         let cacheSalt = request.effectiveCacheSalt
@@ -479,7 +489,8 @@ extension QWEngineLifecycleActor {
             tok: tok, isInkling2: loaded.chatTemplate.isInkling2Template,
             hasActiveTools: prepared.hasActiveTools,
             initialPrefix: prepared.isConstrainedJson ? "{" : "",
-            initialHealUTF8: heal.stripUTF8Count, startsInThinking: prepared.shouldThink,
+            initialHealUTF8: heal.stripUTF8Count, startsInThinking: prepared.startsInThinking,
+            openThinkTokenId: prepared.openThinkTokenId,
             customStops: prepared.customStopStrings, endThinkCloseTag: prepared.endThinkCloseTag,
             toolCallEnvelope: prepared.toolCallEnvelope,
             onToken: onToken, onTokenLogprob: onTokenLogprob, modelBackend: loaded.modelBackend
@@ -701,7 +712,7 @@ extension QWEngineLifecycleActor {
             cachedTokens: metrics.cacheHitTokens,
             cacheActive: metrics.cacheActive,
             truncated: truncated,
-            startsInThinking: prepared.shouldThink,
+            startsInThinking: prepared.startsInThinking,
             matchedStopSequence: finalState.matchedStopSequence,
             logprobs: logprobEntries,
             prefillSec: metrics.prefillSec,

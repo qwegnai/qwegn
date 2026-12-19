@@ -1,4 +1,4 @@
-// QWDecisionPackEngine+Forward.swift — Coalesced single-CB Metal 4 forward pass across norms, activations, and heads.
+// QWDecisionPackEngine+Forward.swift — Coalesced & layer-chunked Metal 4 forward pass across norms, activations, and heads.
 
 import Foundation
 import Metal
@@ -15,8 +15,9 @@ import QWNorm
 import QWRope
 
 extension QWDecisionPackEngine {
-    struct PreparedDecisionSeq {
+    struct PreparedDecisionSeq: @unchecked Sendable {
         let tokens: [Int]
+        let positionIds: [Int]?
         let visualSpans: [QWVisualSpan]
         let encodedImages: [(grid: QWVisionGrid, features: [Float])]
         let topology: QWDecisionModelConfig.AttentionTopology
@@ -30,24 +31,55 @@ extension QWDecisionPackEngine {
         let slotTargets: [(slotIdx: Int, pos: Int, endPos: Int?, isPtr: Bool)]
     }
 
-    private struct ChunkPointerTarget {
-        let itemIndex: Int
-        let seqOffset: Int
-        let expandedStateLen: Int
-        let origToExpandedPtr: [Int?]
-        let slotIdx: Int
-        let pos: Int
-        let endPos: Int?
-        let startOut: QWTensorValue
-        let endOut: QWTensorValue
+    struct DecisionBackboneBuffers: @unchecked Sendable {
+        let x16: QWTensorValue
+        let residualF32: QWTensorValue?
+        let normedTile16: QWTensorValue
+        let branchTile16: QWTensorValue
+        let ffnGuTile16: QWTensorValue
+        let ffnActTile16: QWTensorValue
+        let qkvTile16: QWTensorValue
+        let qTile16: QWTensorValue
+        let qRotTile16: QWTensorValue
+        let kTile16: QWTensorValue
+        let kRot16: QWTensorValue
+        let vBuf16: QWTensorValue
+        let attnOutTile16: QWTensorValue
+        let convBcx16: QWTensorValue?
+        let convOut16: QWTensorValue?
+        let gateTile16: QWTensorValue?
+        let scratchTile32: QWTensorValue
+        let totalSeqLen: Int
+        let tileRows: Int
+        let paddedElems: Int
+        let isTiled: Bool
+        let isLayerNorm: Bool
     }
 
-    func executeBatchOnGPU(
+    func runOnEvalQueue<T: Sendable>(_ body: @Sendable @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.evalQueue.async {
+                do {
+                    continuation.resume(returning: try body())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func yieldIfSidecar() async {
+        if isSidecar, let arb = gpuTurnArbitrator {
+            await arb.yieldSidecarToWaitingPrimary()
+        }
+    }
+
+    func executeBatchAsync(
         _ items: [PreparedDecisionSeq],
         candidateIds: [Int]
-    ) throws -> [(slotIdx: Int, output: QWDecisionSlotOutput)] {
+    ) async throws -> [(slotIdx: Int, output: QWDecisionSlotOutput)] {
         guard !items.isEmpty else { return [] }
-        let maxTokensPerCB = 16_384
+        let coalesceCap = min(4096, resolvedTileRows(forSeqLen: 4096))
         var allResults: [(slotIdx: Int, output: QWDecisionSlotOutput)] = []
         allResults.reserveCapacity(items.reduce(0) { $0 + $1.slotTargets.count })
 
@@ -57,22 +89,25 @@ extension QWDecisionPackEngine {
             var tokenSum = 0
             while end < items.count {
                 let len = items[end].tokens.count
-                if end > start && tokenSum + len > maxTokensPerCB { break }
+                if end > start && tokenSum + len > coalesceCap { break }
                 tokenSum += len
                 end += 1
             }
             let chunk = Array(items[start..<end])
-            let chunkRes = try executeBatchChunkOnGPU(chunk, candidateIds: candidateIds)
+            let chunkRes = try await executeBatchChunkAsync(chunk, candidateIds: candidateIds)
             allResults.append(contentsOf: chunkRes)
             start = end
+            if start < items.count {
+                await yieldIfSidecar()
+            }
         }
         return allResults
     }
 
-    private func executeBatchChunkOnGPU(
+    private func executeBatchChunkAsync(
         _ items: [PreparedDecisionSeq],
         candidateIds: [Int]
-    ) throws -> [(slotIdx: Int, output: QWDecisionSlotOutput)] {
+    ) async throws -> [(slotIdx: Int, output: QWDecisionSlotOutput)] {
         var seqOffsets: [Int] = []
         seqOffsets.reserveCapacity(items.count)
         var totalSeqLen = 0
@@ -85,389 +120,393 @@ extension QWDecisionPackEngine {
         }
         guard totalSeqLen > 0 else { return [] }
 
-        guard let (cb, enc) = hal.begin() else {
-            throw QWDecisionError.backendFailed("failed to open Metal command buffer")
-        }
-        let final16 = try encodeBackbone(
-            enc: enc, items: items, seqOffsets: seqOffsets,
-            totalSeqLen: totalSeqLen, maxItemSeqLen: maxItemSeqLen
-        )
+        let tileRows = resolvedTileRows(forSeqLen: totalSeqLen)
+        let isTiled = (items.count == 1 && totalSeqLen > tileRows)
+        let layersPerCB = estimateLayersPerCB(totalSeqLen: totalSeqLen, maxItemSeqLen: maxItemSeqLen)
+        let useSingleCB = !isTiled && (layersPerCB >= weights.layers.count)
 
-        guard case .vocabVerbalizer(let lmHeadBF16) = weights.head else {
-            return try executeNonVocabHeads(
-                enc: enc, cb: cb, items: items, seqOffsets: seqOffsets,
-                final16: final16, totalSeqLen: totalSeqLen
-            )
-        }
-
-        let hidden = descriptor.hidden
-        var globalCodeTargets: [(slotIdx: Int, globalPos: Int)] = []
-        var ptrTargets: [ChunkPointerTarget] = []
-        for (idx, item) in items.enumerated() {
-            let off = seqOffsets[idx]
-            let sLen = item.tokens.count
-            for t in item.slotTargets {
-                if t.isPtr {
-                    if item.expandedStateLen > 0 {
-                        let ptrIdx = ptrTargets.count
-                        let oS = try scratchArena.tensor(key: "ptrS_\(ptrIdx)", shape: [item.expandedStateLen], dtype: .f32)
-                        let oE = try scratchArena.tensor(key: "ptrE_\(ptrIdx)", shape: [item.expandedStateLen], dtype: .f32)
-                        ptrTargets.append(ChunkPointerTarget(
-                            itemIndex: idx, seqOffset: off, expandedStateLen: item.expandedStateLen,
-                            origToExpandedPtr: item.origToExpandedPtr, slotIdx: t.slotIdx,
-                            pos: max(0, min(sLen - 1, t.pos)),
-                            endPos: t.endPos.map { max(0, min(sLen - 1, $0)) },
-                            startOut: oS, endOut: oE
-                        ))
+        var captureEntry: QWDecisionStateCache.Entry?
+        if items.count == 1, isStateCacheEligible(items[0]) {
+            let item0 = items[0]
+            let cacheKey = stateCacheKey(for: item0)
+            let kvDim = descriptor.kvHeads * descriptor.headDim
+            let lookupResult: (hit: QWDecisionStateCache.Entry?, stage: QWDecisionStateCache.Entry?) =
+                try await runOnEvalQueue { [self, cacheKey, stateLen = item0.stateEndPos, kvDim] in
+                    if let hit = self.stateCache.lookup(key: cacheKey) {
+                        return (hit, nil)
                     }
-                } else {
-                    globalCodeTargets.append((slotIdx: t.slotIdx, globalPos: off + t.pos))
+                    let stage = self.stateCache.allocateStagingEntry(
+                        key: cacheKey, stateLen: stateLen,
+                        numLayers: self.weights.layers.count, kvDim: kvDim, hal: self.hal
+                    )
+                    return (nil, stage)
                 }
+            if let hit = lookupResult.hit {
+                return try await executeStateCacheHitAsync(item: item0, entry: hit, candidateIds: candidateIds)
             }
+            captureEntry = lookupResult.stage
         }
 
-        let validCandIds = candidateIds.filter { $0 >= 0 && $0 < descriptor.vocab }
-        let uniquePosList = Array(Set(globalCodeTargets.map(\.globalPos))).sorted()
-        var codeOutTensor: QWTensorValue?
-        if !uniquePosList.isEmpty && !validCandIds.isEmpty, let lmHeadBF16 {
-            let codePosTensor = try scratchArena.tensorI32(key: "codePos", values: uniquePosList.map(Int32.init), shape: [uniquePosList.count])
-            let codeGathered16 = try scratchArena.tensor(key: "codeGath16", shape: [uniquePosList.count, hidden], dtype: .f16)
-            let codeCandTensor = try scratchArena.tensorI32(key: "codeCand", values: validCandIds.map(Int32.init), shape: [validCandIds.count])
-            let outT = try scratchArena.tensor(key: "codeOut32", shape: [uniquePosList.count, validCandIds.count], dtype: .f32)
-            codeOutTensor = outT
-            try headOp.encodeMarkerGather(
-                enc, hiddenState: final16, positions: codePosTensor, typeEmb: nil, out: codeGathered16,
-                seqLen: totalSeqLen, count: uniquePosList.count, hidden: hidden
-            )
-            enc.memoryBarrier(scope: .buffers)
-            try headOp.encodeSparseVocabRowsBF16(
-                enc, hiddenState: codeGathered16, lmHeadBF16: lmHeadBF16, candidateIds: codeCandTensor,
-                out: outT, rows: uniquePosList.count, candCount: validCandIds.count,
-                hidden: hidden, vocabSize: descriptor.vocab
-            )
-        }
-
-        for pt in ptrTargets {
-            let stateSlice = final16.slice(
-                byteOffset: pt.seqOffset * hidden * 2, count: pt.expandedStateLen * hidden, dtype: .f16
-            )
-            let sPos = pt.seqOffset + pt.pos
-            let ePos = pt.seqOffset + (pt.endPos ?? pt.pos)
-            let qStart = final16.slice(byteOffset: sPos * hidden * 2, count: hidden, dtype: .f16)
-            let qEnd = final16.slice(byteOffset: ePos * hidden * 2, count: hidden, dtype: .f16)
-            try headOp.encodePointerScores(
-                enc, stateHidden: stateSlice, qStart: qStart, qEnd: qEnd,
-                outStart: pt.startOut, outEnd: pt.endOut,
-                stateLen: pt.expandedStateLen, hidden: hidden
-            )
-        }
-
-        try finishAndCheck(cb: cb, enc: enc, label: "forward")
-        var results: [(slotIdx: Int, output: QWDecisionSlotOutput)] = []
-        if let codeOutTensor {
-            let posToRow = Dictionary(uniqueKeysWithValues: uniquePosList.enumerated().map { ($1, $0) })
-            let outPtr = codeOutTensor.region.pointer.advanced(by: codeOutTensor.offset).assumingMemoryBound(to: Float.self)
-            let stride = validCandIds.count
-            for ct in globalCodeTargets {
-                guard let rowIdx = posToRow[ct.globalPos] else { continue }
-                var map: [Int: Float] = [:]
-                map.reserveCapacity(stride)
-                let base = rowIdx * stride
-                for (cIdx, tid) in validCandIds.enumerated() { map[tid] = outPtr[base + cIdx] }
-                results.append((ct.slotIdx, QWDecisionSlotOutput(tokenLogits: map)))
-            }
-        } else {
-            for ct in globalCodeTargets { results.append((ct.slotIdx, QWDecisionSlotOutput())) }
-        }
-
-        for pt in ptrTargets {
-            let sRaw = pt.startOut.region.pointer.advanced(by: pt.startOut.offset).assumingMemoryBound(to: Float.self)
-            let eRaw = pt.endOut.region.pointer.advanced(by: pt.endOut.offset).assumingMemoryBound(to: Float.self)
-            let sArr: [Float]
-            let eArr: [Float]
-            if pt.origToExpandedPtr.isEmpty {
-                sArr = Array(UnsafeBufferPointer(start: sRaw, count: pt.expandedStateLen))
-                eArr = Array(UnsafeBufferPointer(start: eRaw, count: pt.expandedStateLen))
+        do {
+            let results: [(slotIdx: Int, output: QWDecisionSlotOutput)]
+            if useSingleCB {
+                results = try await runOnEvalQueue { [self, items, seqOffsets, totalSeqLen, maxItemSeqLen, candidateIds, captureEntry] in
+                    try self.executeSingleCBChunk(
+                        items: items, seqOffsets: seqOffsets, totalSeqLen: totalSeqLen,
+                        maxItemSeqLen: maxItemSeqLen, candidateIds: candidateIds,
+                        captureEntry: captureEntry
+                    )
+                }
             } else {
-                sArr = pt.origToExpandedPtr.map { expIdx in
-                    guard let expIdx, expIdx < pt.expandedStateLen else { return -Float.infinity }
-                    return sRaw[expIdx]
-                }
-                eArr = pt.origToExpandedPtr.map { expIdx in
-                    guard let expIdx, expIdx < pt.expandedStateLen else { return -Float.infinity }
-                    return eRaw[expIdx]
+                let final16 = try await executeMultiCBBackboneAsync(
+                    items: items, seqOffsets: seqOffsets, totalSeqLen: totalSeqLen,
+                    maxItemSeqLen: maxItemSeqLen, tileRows: tileRows,
+                    isTiled: isTiled, layersPerCB: layersPerCB,
+                    captureEntry: captureEntry
+                )
+                results = try await runOnEvalQueue { [self, items, seqOffsets, totalSeqLen, final16, candidateIds] in
+                    guard let (cb, enc) = self.hal.begin() else {
+                        throw QWDecisionError.backendFailed("failed to open Metal command buffer for readout")
+                    }
+                    return try self.encodeAndFinishReadoutHeads(
+                        enc: enc, cb: cb, items: items, seqOffsets: seqOffsets,
+                        final16: final16, totalSeqLen: totalSeqLen, candidateIds: candidateIds
+                    )
                 }
             }
-            results.append((pt.slotIdx, QWDecisionSlotOutput(pointerStartLogits: sArr, pointerEndLogits: eArr)))
+            if let cap = captureEntry {
+                try? await runOnEvalQueue { [self, cap] in self.stateCache.commit(cap) }
+            }
+            if isTiled || totalSeqLen > 4096 {
+                try? await runOnEvalQueue { [self] in self.scratchArena.releaseTransient() }
+            }
+            return results
+        } catch {
+            if isTiled || totalSeqLen > 4096 {
+                try? await runOnEvalQueue { [self] in self.scratchArena.releaseTransient() }
+            }
+            throw error
         }
-        return results
     }
 
-    func encodeBackbone(
-        enc: any MTLComputeCommandEncoder,
+    private func executeSingleCBChunk(
         items: [PreparedDecisionSeq],
         seqOffsets: [Int],
         totalSeqLen: Int,
-        maxItemSeqLen: Int
-    ) throws -> QWTensorValue {
+        maxItemSeqLen: Int,
+        candidateIds: [Int],
+        captureEntry: QWDecisionStateCache.Entry? = nil
+    ) throws -> [(slotIdx: Int, output: QWDecisionSlotOutput)] {
+        let bufs = try allocateBackboneBuffers(totalSeqLen: totalSeqLen, tileRows: totalSeqLen, isTiled: false)
+        guard let (cb, enc) = hal.begin() else {
+            throw QWDecisionError.backendFailed("failed to open Metal command buffer")
+        }
+        let (flatGroupIds, posMeta) = try encodeBackboneInputs(
+            enc: enc, items: items, seqOffsets: seqOffsets, totalSeqLen: totalSeqLen,
+            tileRows: bufs.tileRows, hidden: descriptor.hidden, paddedElems: bufs.paddedElems,
+            x16: bufs.x16, normedTile16: bufs.normedTile16,
+            scratchTile32: bufs.scratchTile32, residualF32: bufs.residualF32
+        )
+        let groupTensor = try scratchArena.tensorI32(key: "groupIds", values: flatGroupIds, shape: [totalSeqLen])
+        let posTensor: QWTensorValue? = posMeta.needsIndexedRoPE
+            ? (try scratchArena.tensorI32(key: "posIds", values: posMeta.flatPosIds, shape: [totalSeqLen]))
+            : nil
+        let maxPosNeeded = max(maxItemSeqLen, posMeta.maxPosId + 1)
+        let ropeTables = try scratchArena.ropeTables(for: descriptor, maxSeqLen: maxPosNeeded)
+
+        let useFused = supportsFusedRMSResidualStream && bufs.residualF32 != nil
+        var preNormReady = false
+        var didFinalNorm = false
+        for (layerIdx, layer) in weights.layers.enumerated() {
+            try encodeUntiledLayer(
+                enc: enc, layer: layer, items: items, seqOffsets: seqOffsets,
+                bufs: bufs, groupTensor: groupTensor, posTensor: posTensor, ropeTables: ropeTables,
+                captureEntry: captureEntry, layerIndex: layerIdx,
+                cbEndLayer: weights.layers.count, useFusedResidual: useFused,
+                preNormReady: &preNormReady, didFinalNorm: &didFinalNorm
+            )
+        }
+        if !didFinalNorm, let fn = weights.finalNorm {
+            try encodeInPlaceTiledNorm(
+                enc, x16: bufs.x16, norm: fn, tmpTile16: bufs.normedTile16,
+                totalRows: totalSeqLen, tileRows: bufs.tileRows, hidden: descriptor.hidden
+            )
+        }
+        return try encodeAndFinishReadoutHeads(
+            enc: enc, cb: cb, items: items, seqOffsets: seqOffsets,
+            final16: bufs.x16, totalSeqLen: totalSeqLen, candidateIds: candidateIds
+        )
+    }
+
+    func encodeUntiledLayer(
+        enc: any MTLComputeCommandEncoder,
+        layer: QWDecisionLoadedLayer,
+        items: [PreparedDecisionSeq],
+        seqOffsets: [Int],
+        bufs: DecisionBackboneBuffers,
+        groupTensor: QWTensorValue,
+        posTensor: QWTensorValue?,
+        ropeTables: [String: QWDecisionScratchArena.RopeTableEntry],
+        captureEntry: QWDecisionStateCache.Entry? = nil,
+        layerIndex: Int = 0,
+        cbEndLayer: Int = 0,
+        useFusedResidual: Bool = false,
+        preNormReady: inout Bool,
+        didFinalNorm: inout Bool
+    ) throws {
+        let totalSeqLen = bufs.totalSeqLen
         let hidden = descriptor.hidden
-        let ffnDim = descriptor.denseIntermediate ?? descriptor.hidden
         let qHeads = descriptor.qHeads
         let kvHeads = descriptor.kvHeads
         let headDim = descriptor.headDim
-        let convCh = hidden
+        let useFused = useFusedResidual && bufs.residualF32 != nil
+        let normedSlice = bufs.normedTile16.slice(byteOffset: 0, count: totalSeqLen * hidden, dtype: .f16)
+        let blockIn16: QWTensorValue
+        let preBlockAlreadyRotated: Bool
 
-        let paddedElems = max(8, qwAlignUp(totalSeqLen * hidden, 8))
-        var x16 = try scratchArena.tensor(key: "x16", shape: [paddedElems], dtype: .f16)
-        var normed16 = try scratchArena.tensor(key: "normed16", shape: [paddedElems], dtype: .f16)
-        let branch16 = try scratchArena.tensor(key: "branch16", shape: [paddedElems], dtype: .f16)
-        let ffnIn16 = try scratchArena.tensor(key: "ffnIn16", shape: [paddedElems], dtype: .f16)
-        let ffnGu16 = try scratchArena.tensor(key: "ffnGu16", shape: [totalSeqLen, 2 * ffnDim], dtype: .f16)
-        let ffnAct16 = try scratchArena.tensor(key: "ffnAct16", shape: [totalSeqLen, ffnDim], dtype: .f16)
-        let convBcx16 = try scratchArena.tensor(key: "convBcx16", shape: [totalSeqLen, 3 * convCh], dtype: .f16)
-        let convOut16 = try scratchArena.tensor(key: "convOut16", shape: [totalSeqLen, convCh], dtype: .f16)
-        let qBuf16 = try scratchArena.tensor(key: "qBuf16", shape: [totalSeqLen, qHeads * headDim], dtype: .f16)
-        let kBuf16 = try scratchArena.tensor(key: "kBuf16", shape: [totalSeqLen, kvHeads * headDim], dtype: .f16)
-        let vBuf16 = try scratchArena.tensor(key: "vBuf16", shape: [totalSeqLen, kvHeads * headDim], dtype: .f16)
-        let qRot16 = try scratchArena.tensor(key: "qRot16", shape: [totalSeqLen, qHeads * headDim], dtype: .f16)
-        let kRot16 = try scratchArena.tensor(key: "kRot16", shape: [totalSeqLen, kvHeads * headDim], dtype: .f16)
-        let attnOut16 = try scratchArena.tensor(key: "attnOut16", shape: [totalSeqLen, qHeads * headDim], dtype: .f16)
-        let gatePadCount = max(8, qwAlignUp(totalSeqLen * qHeads, 8))
-        let gateBuf16 = try scratchArena.tensor(key: "gateBuf16", shape: [gatePadCount], dtype: .f16)
-        let scratch32Count = max(totalSeqLen * 2 * ffnDim, max(totalSeqLen * 3 * convCh, max(totalSeqLen * qHeads * headDim, totalSeqLen * hidden)))
-        let scratch32 = try scratchArena.tensor(key: "scratch32", shape: [scratch32Count], dtype: .f32)
-
-        let isLayerNorm = {
-            if case .layerNorm = descriptor.normKind { return true }
-            return false
-        }()
-        let allSandwichRMS = !isLayerNorm && weights.layers.allSatisfy { $0.postBlockNorm != nil && $0.postFFNNorm != nil }
-        let residualF32 = !allSandwichRMS ? (try scratchArena.tensor(key: "residualF32", shape: [paddedElems], dtype: .f32)) : nil
-        let final16 = try scratchArena.tensor(key: "final16", shape: [totalSeqLen, hidden], dtype: .f16)
-
-        let flatGroupIds = try encodeBackboneInputs(
-            enc: enc, items: items, seqOffsets: seqOffsets, totalSeqLen: totalSeqLen,
-            hidden: hidden, paddedElems: paddedElems,
-            x16: &x16, normed16: &normed16, residualF32: residualF32
-        )
-
-        let groupTensor = try scratchArena.tensorI32(key: "groupIds", values: flatGroupIds, shape: [totalSeqLen])
-        let ropeTables = try scratchArena.ropeTables(for: descriptor, maxSeqLen: maxItemSeqLen)
-
-        for layer in weights.layers {
+        if useFused, let res32 = bufs.residualF32, let preNorm = layer.preBlockNorm {
+            let fusePreRot = preBlockFusesFwht(layer)
+            if !preNormReady {
+                try encodeFusedPreNormFromResidual(
+                    enc, residual32: res32, norm: preNorm, out16: normedSlice,
+                    rows: totalSeqLen, applyFwht32: fusePreRot
+                )
+            }
+            preNormReady = false
+            blockIn16 = normedSlice
+            preBlockAlreadyRotated = fusePreRot
+        } else {
             let preBlockMutates: Bool = switch layer.op {
             case .conv(let cw): (cw.inProj?.needsRotation ?? false) && hal.weightBasis.rotatesActivations
             case .attn(let aw): (aw.qProj.needsRotation || aw.kProj.needsRotation || aw.vProj.needsRotation) && hal.weightBasis.rotatesActivations
             }
-            let blockIn16 = try encodeOptionalNorm(
-                enc, x16: x16, norm: layer.preBlockNorm, out16: normed16,
-                rows: totalSeqLen, hidden: hidden, paddedElems: paddedElems, allowAlias: !preBlockMutates
+            blockIn16 = try encodeOptionalNorm(
+                enc, x16: bufs.x16, norm: layer.preBlockNorm, out16: bufs.normedTile16,
+                rows: totalSeqLen, hidden: hidden, paddedElems: bufs.paddedElems, allowAlias: !preBlockMutates
             )
+            preBlockAlreadyRotated = false
+        }
 
-            switch layer.op {
-            case .conv(let cw):
-                let convSrc16: QWTensorValue
-                if let inProj = cw.inProj {
-                    if inProj.needsRotation && hal.weightBasis.rotatesActivations {
-                        try QWGemm.encodeFwht32(enc, hal: hal, x: blockIn16, count: totalSeqLen * hidden)
-                        enc.memoryBarrier(scope: .buffers)
-                    }
-                    let projCount = cw.isGated ? (totalSeqLen * 3 * cw.channels) : (totalSeqLen * cw.channels)
-                    let projDst = convBcx16.slice(byteOffset: 0, count: projCount, dtype: .f16)
-                    try encodeLinear(enc, w: inProj, x16: blockIn16, y16: projDst, scratch32: scratch32, rows: totalSeqLen)
-                    enc.memoryBarrier(scope: .buffers)
-                    convSrc16 = projDst
-                } else {
-                    convSrc16 = blockIn16
-                }
-                for (idx, item) in items.enumerated() {
-                    let sLen = item.tokens.count
-                    let off = seqOffsets[idx]
-                    let outSlice = convOut16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
-                    if cw.isGated {
-                        let bcxSlice = convSrc16.slice(byteOffset: off * 3 * convCh * 2, count: sLen * 3 * convCh, dtype: .f16)
-                        try shortConv.encodeGatedCausal(
-                            enc, bcx: bcxSlice, weight: cw.convW, bias: cw.convB, out: outSlice,
-                            seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize
-                        )
-                    } else if cw.isCentered {
-                        let inSlice = convSrc16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
-                        let mediaLen = item.visualSpans.last.map { $0.tokenOffset + $0.tokenCount } ?? 0
-                        try shortConv.encodeCentered(
-                            enc, x: inSlice, weight: cw.convW, bias: cw.convB, out: outSlice,
-                            seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize, mediaPrefixLen: mediaLen
-                        )
-                    } else {
-                        let inSlice = convSrc16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
-                        try shortConv.encodeCausal(
-                            enc, x: inSlice, weight: cw.convW, bias: cw.convB,
-                            stateIn: nil, out: outSlice, stateOut: nil,
-                            seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize
-                        )
-                    }
-                }
+        let blockOutW: QWLinearWeight
+        let blockOutBias: QWTensorValue?
+        let blockOutIn16: QWTensorValue
+
+        switch layer.op {
+        case .conv(let cw):
+            blockOutIn16 = try encodeConvCore(
+                enc: enc, cw: cw, items: items, seqOffsets: seqOffsets,
+                blockIn16: blockIn16, bufs: bufs, preBlockAlreadyRotated: preBlockAlreadyRotated
+            )
+            blockOutW = cw.outProj
+            blockOutBias = nil
+        case .attn(let aw):
+            let g16 = bufs.gateTile16?.slice(byteOffset: 0, count: totalSeqLen * qHeads, dtype: .f16)
+            if let gateProj = aw.gateProj, let g16 {
+                try encodeLinear(enc, w: gateProj, x16: blockIn16, y16: g16, scratch32: bufs.scratchTile32, rows: totalSeqLen)
+            }
+            if !preBlockAlreadyRotated && (aw.qProj.needsRotation || aw.kProj.needsRotation || aw.vProj.needsRotation) && hal.weightBasis.rotatesActivations {
+                try QWGemm.encodeFwht32(enc, hal: hal, x: blockIn16, count: totalSeqLen * hidden)
                 enc.memoryBarrier(scope: .buffers)
-                if cw.outProj.needsRotation && hal.weightBasis.rotatesActivations {
-                    try QWGemm.encodeFwht32(enc, hal: hal, x: convOut16, count: totalSeqLen * cw.channels)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                try encodeOutAndResidual(
-                    enc: enc, w: cw.outProj, bias: nil, in16: convOut16, branch16: branch16,
-                    postNorm: layer.postBlockNorm, x16: x16, residualF32: residualF32,
-                    scratch32: scratch32, seqLen: totalSeqLen, hidden: hidden
+            }
+            let rt = ropeTables[aw.ropeKind] ?? ropeTables["default"]
+            let (qActiveAll, kActiveAll) = try encodeAttentionQKVProjection(
+                enc, aw: aw, blockIn16: blockIn16, bufs: bufs,
+                items: items, seqOffsets: seqOffsets, posTensor: posTensor, rt: rt, rows: totalSeqLen
+            )
+            if let cap = captureEntry, items.count == 1, cap.stateLen <= totalSeqLen {
+                let stateElems = cap.stateLen * kvHeads * headDim
+                try encodeCopyF16Slice(
+                    enc, src: kActiveAll.slice(byteOffset: 0, count: stateElems, dtype: .f16),
+                    dst: cap.kSlice(layer: layerIndex), elemCount: stateElems
                 )
-
-            case .attn(let aw):
-                let g16 = gateBuf16.slice(byteOffset: 0, count: totalSeqLen * qHeads, dtype: .f16)
-                if let gateProj = aw.gateProj {
-                    try encodeLinear(enc, w: gateProj, x16: blockIn16, y16: g16, scratch32: scratch32, rows: totalSeqLen)
-                }
-                if (aw.qProj.needsRotation || aw.kProj.needsRotation || aw.vProj.needsRotation) && hal.weightBasis.rotatesActivations {
-                    try QWGemm.encodeFwht32(enc, hal: hal, x: blockIn16, count: totalSeqLen * hidden)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                try encodeLinear(enc, w: aw.qProj, x16: blockIn16, y16: qBuf16, scratch32: scratch32, rows: totalSeqLen)
-                try encodeLinear(enc, w: aw.kProj, x16: blockIn16, y16: kBuf16, scratch32: scratch32, rows: totalSeqLen)
-                try encodeLinear(enc, w: aw.vProj, x16: blockIn16, y16: vBuf16, scratch32: scratch32, rows: totalSeqLen)
+                try encodeCopyF16Slice(
+                    enc, src: bufs.vBuf16.slice(byteOffset: 0, count: stateElems, dtype: .f16),
+                    dst: cap.vSlice(layer: layerIndex), elemCount: stateElems
+                )
+            }
+            for (idx, item) in items.enumerated() {
+                let sLen = item.tokens.count
+                let off = seqOffsets[idx]
+                let qSlice = qActiveAll.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
+                let kSlice = kActiveAll.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
+                let vSlice = bufs.vBuf16.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
+                let grpSlice = groupTensor.slice(byteOffset: off * 4, count: sLen, dtype: .i32)
+                let outSlice = bufs.attnOutTile16.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
+                let (attnTopo, mediaLen) = resolveAttentionTopology(aw: aw, item: item)
+                try topoAttn.encodePrefill(
+                    enc, q: qSlice, k: kSlice, v: vSlice, groupIds: grpSlice, out: outSlice,
+                    seqLen: sLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                    topology: attnTopo, stateEndPos: aw.isSliding ? 0 : item.stateEndPos,
+                    mediaPrefixLen: mediaLen, slidingWindow: aw.isSliding ? aw.slidingWindow : 0
+                )
+            }
+            if aw.gateProj != nil, let g16 {
                 enc.memoryBarrier(scope: .buffers)
-                if let qb = aw.qBias { try addBiasIfAligned(enc, x16: qBuf16, bias: qb, rows: totalSeqLen, cols: qHeads * headDim) }
-                if let kb = aw.kBias { try addBiasIfAligned(enc, x16: kBuf16, bias: kb, rows: totalSeqLen, cols: kvHeads * headDim) }
-                if let vb = aw.vBias { try addBiasIfAligned(enc, x16: vBuf16, bias: vb, rows: totalSeqLen, cols: kvHeads * headDim) }
-                if aw.qBias != nil || aw.kBias != nil || aw.vBias != nil { enc.memoryBarrier(scope: .buffers) }
-
-                let rmsEps = descriptor.rmsEps
-                if let qN = aw.qNorm {
-                    try QWNorm.encodeArbitraryRMSNorm(
-                        enc, hal: hal, x: qBuf16, gamma: qN, out: qBuf16,
-                        rows: totalSeqLen * qHeads, hidden: headDim, eps: rmsEps, hasUnitOffset: false
-                    )
-                }
-                if let kN = aw.kNorm {
-                    try QWNorm.encodeArbitraryRMSNorm(
-                        enc, hal: hal, x: kBuf16, gamma: kN, out: kBuf16,
-                        rows: totalSeqLen * kvHeads, hidden: headDim, eps: rmsEps, hasUnitOffset: false
-                    )
-                }
-                if aw.qNorm != nil || aw.kNorm != nil { enc.memoryBarrier(scope: .buffers) }
-
-                let rt = ropeTables[aw.ropeKind] ?? ropeTables["default"]
-                if let rt {
-                    for (idx, item) in items.enumerated() {
-                        let sLen = item.tokens.count
-                        let off = seqOffsets[idx]
-                        let qInSlice = qBuf16.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
-                        let qOutSlice = qRot16.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
-                        let kInSlice = kBuf16.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
-                        let kOutSlice = kRot16.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
-                        let rtSlice = rt.table.slice(byteOffset: 0, count: sLen * rt.rotaryDims, dtype: .f32)
-                        try QWRopeApply.encodeZeroTail(
-                            enc, hal: hal, x: qInSlice, out: qOutSlice, table: rtSlice,
-                            seqLen: sLen, numHeads: qHeads, headDim: headDim, rotaryDims: rt.rotaryDims,
-                            posOffset: 0, zeroTail: rt.zeroTailArg
-                        )
-                        try QWRopeApply.encodeZeroTail(
-                            enc, hal: hal, x: kInSlice, out: kOutSlice, table: rtSlice,
-                            seqLen: sLen, numHeads: kvHeads, headDim: headDim, rotaryDims: rt.rotaryDims,
-                            posOffset: 0, zeroTail: rt.zeroTailArg
-                        )
-                    }
-                    enc.memoryBarrier(scope: .buffers)
-                }
-
-                let qActiveAll = (rt != nil) ? qRot16 : qBuf16
-                let kActiveAll = (rt != nil) ? kRot16 : kBuf16
-                for (idx, item) in items.enumerated() {
-                    let sLen = item.tokens.count
-                    let off = seqOffsets[idx]
-                    let qSlice = qActiveAll.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
-                    let kSlice = kActiveAll.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
-                    let vSlice = vBuf16.slice(byteOffset: off * kvHeads * headDim * 2, count: sLen * kvHeads * headDim, dtype: .f16)
-                    let grpSlice = groupTensor.slice(byteOffset: off * 4, count: sLen, dtype: .i32)
-                    let outSlice = attnOut16.slice(byteOffset: off * qHeads * headDim * 2, count: sLen * qHeads * headDim, dtype: .f16)
-                    let attnTopo: QWDecisionModelConfig.AttentionTopology = aw.isBidirectional
-                        ? .bidirectionalEncoder(isolateMediaPrefix: false)
-                        : (aw.isSliding ? .causal(supportsPrefixCache: false) : item.topology)
-                    let mediaLen = {
-                        if case .bidirectionalEncoder(true) = attnTopo {
-                            return item.visualSpans.last.map { $0.tokenOffset + $0.tokenCount } ?? 0
-                        }
-                        return 0
-                    }()
-                    try topoAttn.encodePrefill(
-                        enc, q: qSlice, k: kSlice, v: vSlice, groupIds: grpSlice, out: outSlice,
-                        seqLen: sLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
-                        topology: attnTopo, stateEndPos: aw.isSliding ? 0 : item.stateEndPos,
-                        mediaPrefixLen: mediaLen, slidingWindow: aw.isSliding ? aw.slidingWindow : 0
-                    )
-                }
-                if aw.gateProj != nil {
-                    enc.memoryBarrier(scope: .buffers)
-                    try topoAttn.encodeHeadwiseSigmoidGate(
-                        enc, out: attnOut16, gate: g16, seqLen: totalSeqLen, qHeads: qHeads, headDim: headDim
-                    )
-                }
-                enc.memoryBarrier(scope: .buffers)
-                if aw.oProj.needsRotation && hal.weightBasis.rotatesActivations {
-                    try QWGemm.encodeFwht32(enc, hal: hal, x: attnOut16, count: totalSeqLen * qHeads * headDim)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                try encodeOutAndResidual(
-                    enc: enc, w: aw.oProj, bias: aw.oBias, in16: attnOut16, branch16: branch16,
-                    postNorm: layer.postBlockNorm, x16: x16, residualF32: residualF32,
-                    scratch32: scratch32, seqLen: totalSeqLen, hidden: hidden
+                try topoAttn.encodeHeadwiseSigmoidGate(
+                    enc, out: bufs.attnOutTile16, gate: g16, seqLen: totalSeqLen, qHeads: qHeads, headDim: headDim
                 )
             }
             enc.memoryBarrier(scope: .buffers)
+            if aw.oProj.needsRotation && hal.weightBasis.rotatesActivations {
+                try QWGemm.encodeFwht32(enc, hal: hal, x: bufs.attnOutTile16, count: totalSeqLen * qHeads * headDim)
+                enc.memoryBarrier(scope: .buffers)
+            }
+            blockOutIn16 = bufs.attnOutTile16
+            blockOutW = aw.oProj
+            blockOutBias = aw.oBias
+        }
 
-            let ffnMutates = ((layer.w13?.needsRotation ?? false) || (layer.w1?.needsRotation ?? false))
+        if useFused, let res32 = bufs.residualF32, let preFFN = layer.preFFNNorm {
+            let ffnRot = ((layer.w13?.needsRotation ?? false) || (layer.w1?.needsRotation ?? false))
                 && hal.weightBasis.rotatesActivations
-            let ffnSrc16 = try encodeOptionalNorm(
-                enc, x16: x16, norm: layer.preFFNNorm, out16: ffnIn16,
-                rows: totalSeqLen, hidden: hidden, paddedElems: paddedElems, allowAlias: !ffnMutates
+            try encodeFusedOutResidual(
+                enc, w: blockOutW, bias: blockOutBias, in16: blockOutIn16,
+                residual32: res32, branch16: bufs.branchTile16, scratch32: bufs.scratchTile32,
+                rows: totalSeqLen, nextNorm: preFFN, nextOut16: normedSlice, applyFwht32: ffnRot
             )
+            let xSlice = bufs.x16.slice(byteOffset: 0, count: totalSeqLen * hidden, dtype: .f16)
+            let target = fusedPostFFNTarget(
+                layerIndex: layerIndex, cbEndLayer: cbEndLayer, normedSlice: normedSlice, x16Slice: xSlice
+            )
+            try encodeFusedFFNBlock(
+                enc, layer: layer, rows: totalSeqLen, ffnSrc16: normedSlice,
+                residual32: res32, branch16: bufs.branchTile16,
+                ffnGu16: bufs.ffnGuTile16, ffnAct16: bufs.ffnActTile16, scratch32: bufs.scratchTile32,
+                nextNorm: target.nextNorm, nextOut16: target.nextOut16,
+                nextApplyFwht32: target.applyFwht32, castToX16: target.castToX16
+            )
+            if target.nextNorm != nil && !target.didFinalNorm { preNormReady = true }
+            if target.didFinalNorm { didFinalNorm = true }
+            return
+        }
 
-            if let w13 = layer.w13 {
-                if w13.needsRotation && hal.weightBasis.rotatesActivations {
-                    try QWGemm.encodeFwht32(enc, hal: hal, x: ffnSrc16, count: totalSeqLen * hidden)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                try encodeLinear(enc, w: w13, x16: ffnSrc16, y16: ffnGu16, scratch32: scratch32, rows: totalSeqLen)
+        try encodeOutAndResidual(
+            enc: enc, w: blockOutW, bias: blockOutBias, in16: blockOutIn16, branch16: bufs.branchTile16,
+            postNorm: layer.postBlockNorm, x16: bufs.x16, residualF32: bufs.residualF32,
+            scratch32: bufs.scratchTile32, seqLen: totalSeqLen, hidden: hidden
+        )
+        enc.memoryBarrier(scope: .buffers)
+        try encodeFFNBlock(
+            enc: enc, layer: layer, rows: totalSeqLen, paddedElems: bufs.paddedElems,
+            x16: bufs.x16, residualF32: bufs.residualF32,
+            normed16: bufs.normedTile16, branch16: bufs.branchTile16,
+            ffnGu16: bufs.ffnGuTile16, ffnAct16: bufs.ffnActTile16, scratch32: bufs.scratchTile32
+        )
+    }
+
+    func encodeConvCore(
+        enc: any MTLComputeCommandEncoder,
+        cw: QWDecisionConvWeights,
+        items: [PreparedDecisionSeq],
+        seqOffsets: [Int],
+        blockIn16: QWTensorValue,
+        bufs: DecisionBackboneBuffers,
+        preBlockAlreadyRotated: Bool
+    ) throws -> QWTensorValue {
+        guard let convBcx16 = bufs.convBcx16, let convOut16 = bufs.convOut16 else {
+            throw QWDecisionError.backendFailed("missing conv scratch buffers")
+        }
+        let totalSeqLen = bufs.totalSeqLen
+        let hidden = descriptor.hidden
+        let convCh = hidden
+        let convSrc16: QWTensorValue
+        if let inProj = cw.inProj {
+            if !preBlockAlreadyRotated && inProj.needsRotation && hal.weightBasis.rotatesActivations {
+                try QWGemm.encodeFwht32(enc, hal: hal, x: blockIn16, count: totalSeqLen * hidden)
                 enc.memoryBarrier(scope: .buffers)
-                let fuseActRot = layer.w2.needsRotation && hal.weightBasis.rotatesActivations
-                try QWGemmFP.encodeSwiGLUSoftcap(
-                    enc, hal: hal, gu: QWFPBufferSlice(ffnGu16), act: QWFPBufferSlice(ffnAct16),
-                    rows: totalSeqLen, intermediate: ffnDim, gateCap: 0, upCap: 0,
-                    inDtype: .f16, outDtype: .f16, rotateFwht32: fuseActRot
-                )
-            } else if let w1 = layer.w1 {
-                if w1.needsRotation && hal.weightBasis.rotatesActivations {
-                    try QWGemm.encodeFwht32(enc, hal: hal, x: ffnSrc16, count: totalSeqLen * hidden)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                try encodeLinear(enc, w: w1, x16: ffnSrc16, y16: ffnAct16, scratch32: scratch32, rows: totalSeqLen)
-                enc.memoryBarrier(scope: .buffers)
-                if let upB = layer.ffnUpBias {
-                    try addBiasIfAligned(enc, x16: ffnAct16, bias: upB, rows: totalSeqLen, cols: ffnDim)
-                    enc.memoryBarrier(scope: .buffers)
-                }
-                let tanhApprox = (descriptor.activationKind == .geluTanh)
-                try encodeGeluF16(enc, x: ffnAct16, count: totalSeqLen * ffnDim, tanhApprox: tanhApprox)
             }
+            let projCount = cw.isGated ? (totalSeqLen * 3 * cw.channels) : (totalSeqLen * cw.channels)
+            let projDst = convBcx16.slice(byteOffset: 0, count: projCount, dtype: .f16)
+            try encodeLinear(enc, w: inProj, x16: blockIn16, y16: projDst, scratch32: bufs.scratchTile32, rows: totalSeqLen)
             enc.memoryBarrier(scope: .buffers)
-            try encodeOutAndResidual(
-                enc: enc, w: layer.w2, bias: layer.ffnDownBias, in16: ffnAct16, branch16: branch16,
-                postNorm: layer.postFFNNorm, x16: x16, residualF32: residualF32,
-                scratch32: scratch32, seqLen: totalSeqLen, hidden: hidden
-            )
+            convSrc16 = projDst
+        } else {
+            convSrc16 = blockIn16
+        }
+        for (idx, item) in items.enumerated() {
+            let sLen = item.tokens.count
+            let off = seqOffsets[idx]
+            let outSlice = convOut16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
+            if cw.isGated {
+                let bcxSlice = convSrc16.slice(byteOffset: off * 3 * convCh * 2, count: sLen * 3 * convCh, dtype: .f16)
+                try shortConv.encodeGatedCausal(
+                    enc, bcx: bcxSlice, weight: cw.convW, bias: cw.convB, out: outSlice,
+                    seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize
+                )
+            } else if cw.isCentered {
+                let inSlice = convSrc16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
+                let mediaLen = item.visualSpans.last.map { $0.tokenOffset + $0.tokenCount } ?? 0
+                try shortConv.encodeCentered(
+                    enc, x: inSlice, weight: cw.convW, bias: cw.convB, out: outSlice,
+                    seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize, mediaPrefixLen: mediaLen
+                )
+            } else {
+                let inSlice = convSrc16.slice(byteOffset: off * convCh * 2, count: sLen * convCh, dtype: .f16)
+                try shortConv.encodeCausal(
+                    enc, x: inSlice, weight: cw.convW, bias: cw.convB,
+                    stateIn: nil, out: outSlice, stateOut: nil,
+                    seqLen: sLen, channels: cw.channels, kernelSize: cw.kernelSize
+                )
+            }
+        }
+        enc.memoryBarrier(scope: .buffers)
+        if cw.outProj.needsRotation && hal.weightBasis.rotatesActivations {
+            try QWGemm.encodeFwht32(enc, hal: hal, x: convOut16, count: totalSeqLen * cw.channels)
             enc.memoryBarrier(scope: .buffers)
         }
+        return convOut16
+    }
 
-        if let fn = weights.finalNorm {
-            try encodeNormTensor(enc, x16: x16, norm: fn, out16: final16, rows: totalSeqLen, hidden: hidden)
-            enc.memoryBarrier(scope: .buffers)
-            return final16
-        }
-        return x16
+    func encodeFFNBlock(
+        enc: any MTLComputeCommandEncoder,
+        layer: QWDecisionLoadedLayer,
+        rows: Int,
+        paddedElems: Int,
+        x16: QWTensorValue,
+        residualF32: QWTensorValue?,
+        normed16: QWTensorValue,
+        branch16: QWTensorValue,
+        ffnGu16: QWTensorValue,
+        ffnAct16: QWTensorValue,
+        scratch32: QWTensorValue
+    ) throws {
+        let hidden = descriptor.hidden
+        let ffnDim = descriptor.denseIntermediate ?? descriptor.hidden
+        let ffnMutates = ((layer.w13?.needsRotation ?? false) || (layer.w1?.needsRotation ?? false))
+            && hal.weightBasis.rotatesActivations
+        let ffnSrc16 = try encodeOptionalNorm(
+            enc, x16: x16, norm: layer.preFFNNorm, out16: normed16,
+            rows: rows, hidden: hidden, paddedElems: paddedElems, allowAlias: !ffnMutates
+        )
+        let actSlice = ffnAct16.slice(byteOffset: 0, count: rows * ffnDim, dtype: .f16)
+        try encodeFFNBody(
+            enc, layer: layer, rows: rows, ffnSrc16: ffnSrc16,
+            ffnGu16: ffnGu16, actSlice: actSlice, scratch32: scratch32,
+            srcAlreadyRotated: false
+        )
+        enc.memoryBarrier(scope: .buffers)
+        try encodeOutAndResidual(
+            enc: enc, w: layer.w2, bias: layer.ffnDownBias, in16: actSlice, branch16: branch16,
+            postNorm: layer.postFFNNorm, x16: x16, residualF32: residualF32,
+            scratch32: scratch32, seqLen: rows, hidden: hidden
+        )
+        enc.memoryBarrier(scope: .buffers)
+    }
+
+    func resolveAttentionTopology(
+        aw: QWDecisionAttnLayerWeights,
+        item: PreparedDecisionSeq
+    ) -> (topology: QWDecisionModelConfig.AttentionTopology, mediaPrefixLen: Int) {
+        let attnTopo: QWDecisionModelConfig.AttentionTopology = aw.isBidirectional
+            ? .bidirectionalEncoder(isolateMediaPrefix: false)
+            : (aw.isSliding ? .causal(supportsPrefixCache: false) : item.topology)
+        let mediaLen: Int = {
+            if case .bidirectionalEncoder(true) = attnTopo {
+                return item.visualSpans.last.map { $0.tokenOffset + $0.tokenCount } ?? 0
+            }
+            return 0
+        }()
+        return (attnTopo, mediaLen)
     }
 
     func encodeNormTensor(
@@ -498,7 +537,7 @@ extension QWDecisionPackEngine {
         enc.memoryBarrier(scope: .buffers)
     }
 
-    private func encodeOptionalNorm(
+    func encodeOptionalNorm(
         _ enc: any MTLComputeCommandEncoder,
         x16: QWTensorValue,
         norm: QWDecisionNormTensor?,
@@ -508,24 +547,25 @@ extension QWDecisionPackEngine {
         paddedElems: Int,
         allowAlias: Bool
     ) throws -> QWTensorValue {
+        let outSlice = out16.slice(byteOffset: 0, count: rows * hidden, dtype: .f16)
         if let norm {
-            try encodeNormTensor(enc, x16: x16, norm: norm, out16: out16, rows: rows, hidden: hidden)
-            return out16
+            try encodeNormTensor(enc, x16: x16, norm: norm, out16: outSlice, rows: rows, hidden: hidden)
+            return outSlice
         }
         if allowAlias { return x16 }
         let copyPSO = try hal.pipeline("qwg_verify_copy")
-        var wordsU = UInt32(paddedElems / 2)
+        var wordsU = UInt32(max(1, paddedElems / 2))
         enc.setComputePipelineState(copyPSO)
         x16.bind(enc, index: 0)
-        out16.bind(enc, index: 1)
+        outSlice.bind(enc, index: 1)
         enc.setBytes(&wordsU, length: 4, index: 2)
         enc.dispatchThreads(MTLSize(width: Int(wordsU), height: 1, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: min(256, Int(wordsU)), height: 1, depth: 1))
         enc.memoryBarrier(scope: .buffers)
-        return out16
+        return outSlice
     }
 
-    private func encodeGeluF16(
+    func encodeGeluF16(
         _ enc: any MTLComputeCommandEncoder,
         x: QWTensorValue,
         count: Int,
@@ -543,7 +583,7 @@ extension QWDecisionPackEngine {
         )
     }
 
-    private func addBiasIfAligned(
+    func addBiasIfAligned(
         _ enc: any MTLComputeCommandEncoder,
         x16: QWTensorValue,
         bias: QWTensorValue,
@@ -554,7 +594,7 @@ extension QWDecisionPackEngine {
         try QWNorm.encodeAddBiasF16(enc, hal: hal, x: x16, bias: bias, rows: rows, cols: cols)
     }
 
-    private func encodeLinearF32(
+    func encodeLinearF32(
         _ enc: any MTLComputeCommandEncoder,
         w: QWLinearWeight,
         x16: QWTensorValue,
@@ -581,7 +621,7 @@ extension QWDecisionPackEngine {
         }
     }
 
-    private func encodeLinear(
+    func encodeLinear(
         _ enc: any MTLComputeCommandEncoder,
         w: QWLinearWeight,
         x16: QWTensorValue,
@@ -611,7 +651,7 @@ extension QWDecisionPackEngine {
         }
     }
 
-    private func encodeOutAndResidual(
+    func encodeOutAndResidual(
         enc: any MTLComputeCommandEncoder,
         w: QWLinearWeight,
         bias: QWTensorValue?,
@@ -624,15 +664,16 @@ extension QWDecisionPackEngine {
         seqLen: Int,
         hidden: Int
     ) throws {
+        let branchSlice = branch16.slice(byteOffset: 0, count: seqLen * hidden, dtype: .f16)
         let isLayerNorm = {
             if case .layerNorm = descriptor.normKind { return true }
             return false
         }()
         if let postNorm, !isLayerNorm {
-            try encodeLinear(enc, w: w, x16: in16, y16: branch16, scratch32: scratch32, rows: seqLen)
+            try encodeLinear(enc, w: w, x16: in16, y16: branchSlice, scratch32: scratch32, rows: seqLen)
             enc.memoryBarrier(scope: .buffers)
             if let bias {
-                try addBiasIfAligned(enc, x16: branch16, bias: bias, rows: seqLen, cols: hidden)
+                try addBiasIfAligned(enc, x16: branchSlice, bias: bias, rows: seqLen, cols: hidden)
                 enc.memoryBarrier(scope: .buffers)
             }
             let eps = descriptor.normKind?.eps ?? descriptor.rmsEps
@@ -641,7 +682,7 @@ extension QWDecisionPackEngine {
                 return descriptor.usesPlusOneRMSNorm
             }()
             try QWNorm.encodePostRMSNormResidualAdd(
-                enc, hal: hal, residual: x16, branch: branch16, gamma: postNorm.weight,
+                enc, hal: hal, residual: x16, branch: branchSlice, gamma: postNorm.weight,
                 rows: seqLen, hidden: hidden, eps: eps, hasUnitOffset: unitOffset
             )
             return
@@ -649,21 +690,21 @@ extension QWDecisionPackEngine {
         guard let residualF32 else { return }
         let b32 = scratch32.slice(byteOffset: 0, count: seqLen * hidden, dtype: .f32)
         if let bias {
-            try encodeLinear(enc, w: w, x16: in16, y16: branch16, scratch32: scratch32, rows: seqLen)
+            try encodeLinear(enc, w: w, x16: in16, y16: branchSlice, scratch32: scratch32, rows: seqLen)
             enc.memoryBarrier(scope: .buffers)
-            try addBiasIfAligned(enc, x16: branch16, bias: bias, rows: seqLen, cols: hidden)
+            try addBiasIfAligned(enc, x16: branchSlice, bias: bias, rows: seqLen, cols: hidden)
             enc.memoryBarrier(scope: .buffers)
-            try QWGemm.encodeCastF16ToF32(enc, hal: hal, x16: branch16, y32: b32, count: seqLen * hidden)
+            try QWGemm.encodeCastF16ToF32(enc, hal: hal, x16: branchSlice, y32: b32, count: seqLen * hidden)
         } else {
             try encodeLinearF32(enc, w: w, x16: in16, y32: b32, rows: seqLen)
         }
         enc.memoryBarrier(scope: .buffers)
-        try QWGemm.encodeAddF32(enc, hal: hal, a: residualF32, b: b32, out: residualF32, count: seqLen * hidden)
+        try QWNorm.encodeAddResidualF32(enc, hal: hal, residual: residualF32, branch: b32, count: seqLen * hidden)
         enc.memoryBarrier(scope: .buffers)
         if let postNorm, isLayerNorm {
-            try QWGemm.encodeCast(enc, hal: hal, x32: residualF32, y16: branch16, count: seqLen * hidden)
+            try QWGemm.encodeCast(enc, hal: hal, x32: residualF32, y16: branchSlice, count: seqLen * hidden)
             enc.memoryBarrier(scope: .buffers)
-            try encodeNormTensor(enc, x16: branch16, norm: postNorm, out16: x16, rows: seqLen, hidden: hidden)
+            try encodeNormTensor(enc, x16: branchSlice, norm: postNorm, out16: x16, rows: seqLen, hidden: hidden)
             try QWGemm.encodeCastF16ToF32(enc, hal: hal, x16: x16, y32: residualF32, count: seqLen * hidden)
             enc.memoryBarrier(scope: .buffers)
         } else {

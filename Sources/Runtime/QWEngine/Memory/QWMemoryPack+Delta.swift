@@ -1,9 +1,50 @@
 // QWMemoryPack+Delta.swift — Delta overlay, git churn, and manifest root discovery.
 import CryptoKit
+import Darwin
 import Foundation
 import QWCore
 
 extension QWMemoryPack {
+    /// Counts indexable candidate files using metadata `lstat` without reading contents, hashing, or git-log churn.
+    public static func countCandidateFiles(
+        in rootURL: URL,
+        includeTests: Bool = false,
+        includePDFs: Bool = true,
+        maxFileBytes: Int = maxSingleFileBytes
+    ) -> Int {
+        let root = rootURL.standardizedFileURL
+        guard let canonicalPrefix = QWDocumentIngestor.canonicalRootPrefix(for: root) else {
+            return 0
+        }
+        let ignoreMatcher = QWMemoryIgnoreMatcher(rootURL: root)
+        let candidateRelPaths = listCandidateRelativePaths(in: root, ignoreMatcher: ignoreMatcher)
+        var count = 0
+        for relPath in candidateRelPaths {
+            if shouldIgnore(relativePath: relPath, ignoreMatcher: ignoreMatcher, includePDFs: includePDFs) { continue }
+            if !includeTests && isConventionalTestFile(relativePath: relPath) { continue }
+            let fileURL = root.appendingPathComponent(relPath, isDirectory: false)
+            var st = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK {
+                guard let resolved = QWDocumentIngestor.validateContainedURL(
+                    fileURL, insideCanonicalRootPrefix: canonicalPrefix
+                ) else {
+                    continue
+                }
+                guard Darwin.lstat(resolved.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            } else if mode != S_IFREG {
+                continue
+            }
+            let size = Int(st.st_size)
+            let limit = relPath.lowercased().hasSuffix(".pdf") ? QWDocumentIngestor.maxPDFFileBytes : maxFileBytes
+            if size > 0 && size <= limit {
+                count += 1
+            }
+        }
+        return count
+    }
+
     /// Computes `<|memory_delta|>` for files modified or deleted since `manifest` was indexed,
     /// skipping files already emitted at the same disk digest in `knownDiskDigests`.
     public static func computeDelta(
@@ -11,9 +52,11 @@ extension QWMemoryPack {
         excludingPaths: Set<String> = [],
         knownDiskDigests: [String: String] = [:],
         cortexOnly: Bool = false,
+        includeContent: Bool = true,
         fileManager: FileManager = .default
     ) -> DeltaOverlay {
         let rootURL = URL(fileURLWithPath: manifest.rootPath, isDirectory: true)
+        let canonicalPrefix = QWDocumentIngestor.canonicalRootPrefix(for: rootURL, fileManager: fileManager)
         var modified: [String] = []
         var deleted: [String] = []
         var sections: [String] = []
@@ -23,14 +66,29 @@ extension QWMemoryPack {
             if cortexOnly && !entry.inCortex { continue }
             if excludingPaths.contains(entry.relativePath) { continue }
             let fileURL = rootURL.appendingPathComponent(entry.relativePath, isDirectory: false)
-            guard fileManager.fileExists(atPath: fileURL.path) else {
+            var st = Darwin.stat()
+            if Darwin.lstat(fileURL.path, &st) != 0 {
                 if knownDiskDigests[entry.relativePath] == "<deleted>" { continue }
                 deleted.append(entry.relativePath)
                 diskDigests[entry.relativePath] = "<deleted>"
-                sections.append("[DELETED FILE: \(entry.relativePath)]")
+                if includeContent {
+                    sections.append("[DELETED FILE: \(entry.relativePath)]")
+                }
                 continue
             }
-            guard let containedURL = QWDocumentIngestor.validateContainedURL(fileURL, inside: rootURL, fileManager: fileManager),
+            if (st.st_mode & S_IFMT) == S_IFREG,
+               Int64(st.st_mtimespec.tv_sec) == entry.mtimeEpochSec,
+               Int(st.st_size) == entry.byteCount {
+                continue
+            }
+            let containedURL: URL? = if let canonicalPrefix {
+                QWDocumentIngestor.validateContainedURL(
+                    fileURL, insideCanonicalRootPrefix: canonicalPrefix, fileManager: fileManager
+                )
+            } else {
+                QWDocumentIngestor.validateContainedURL(fileURL, inside: rootURL, fileManager: fileManager)
+            }
+            guard let containedURL,
                   let attrs = try? fileManager.attributesOfItem(atPath: containedURL.path) else {
                 continue
             }
@@ -44,7 +102,8 @@ extension QWMemoryPack {
             if digest == entry.sha256 || knownDiskDigests[entry.relativePath] == digest { continue }
             modified.append(entry.relativePath)
             diskDigests[entry.relativePath] = digest
-            if let text = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL, fileManager: fileManager) {
+            if includeContent,
+               let text = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL, fileManager: fileManager) {
                 let normalized = text.hasSuffix("\n") ? text : (text + "\n")
                 sections.append("[UPDATED FILE: \(entry.relativePath)]\n" + normalized)
             }
@@ -52,6 +111,9 @@ extension QWMemoryPack {
 
         guard !modified.isEmpty || !deleted.isEmpty else {
             return DeltaOverlay(deltaBlock: "", modifiedFiles: [], deletedFiles: [], diskDigests: [:])
+        }
+        guard includeContent else {
+            return DeltaOverlay(deltaBlock: "", modifiedFiles: modified, deletedFiles: deleted, diskDigests: diskDigests)
         }
         var block = "\n<|memory_delta|>\n"
         block += "[LIVE WORKING-TREE DELTA: \(modified.count) updated, \(deleted.count) deleted since .qwcache snapshot]\n"

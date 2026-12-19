@@ -36,15 +36,17 @@ extension QWEngineLifecycleActor {
         let activeKV = String(describing: config.kvMode)
         let activeLSA = resolveDefaultLSAModeName()
         let includeTests = manifest?.includeTests ?? false
-        let discovered = (try? QWMemoryPack.discoverFiles(in: rootURL, includeTests: includeTests)) ?? []
+        let candidateFileCount = QWMemoryPack.countCandidateFiles(in: rootURL, includeTests: includeTests)
         let gitInfo = QWMemoryPack.evaluateGitStaleness(manifestSHA: manifest?.gitHeadSHA, in: rootURL)
 
         let discoveredModels = QWServerSettings.scanModelsDirectory().filter { $0.supported && !$0.packPath.isEmpty }
         let settings = QWSettingsManager.shared.loadSettings()
 
+        var seenCacheFileNames = Set<String>()
         var availability: [QWMemoryInspectResponse.ArtifactAvailability] = []
         if let manifest {
             for art in manifest.caches {
+                seenCacheFileNames.insert(art.cacheFileName)
                 let exists = FileManager.default.fileExists(atPath: manifest.cacheFileURL(for: art, rootURL: rootURL).path)
                 let matchesActive = artifactMatchesActiveModel(art, activeDigest: activeDigest)
                 let installedName = resolveInstalledModelName(
@@ -81,6 +83,7 @@ extension QWEngineLifecycleActor {
         let modifiedFiles = delta?.modifiedFiles ?? []
         let deletedFiles = delta?.deletedFiles ?? []
         let hasAnyExistingFile = availability.contains { $0.cacheFileExists }
+        availability.append(contentsOf: untrackedCacheArtifacts(in: rootURL, excluding: seenCacheFileNames))
         let isStale = gitInfo.commitsBehind > 0 || gitInfo.diverged || (delta?.hasChanges ?? false)
 
         let status: String
@@ -124,7 +127,7 @@ extension QWEngineLifecycleActor {
             gitDiverged: gitInfo.diverged,
             modifiedFiles: modifiedFiles,
             deletedFiles: deletedFiles,
-            candidateFileCount: discovered.count,
+            candidateFileCount: candidateFileCount,
             recommendedOptions: rec
         )
     }
@@ -139,6 +142,7 @@ extension QWEngineLifecycleActor {
         try await selectModelIfNeeded(request.model)
         return try await withExclusiveTransition {
             await waitForInFlightRequests()
+            vaultSetBox.cancelDenseBuildTask(forRootPath: rootURL.standardizedFileURL.path)
             defer { memoryDeltaCache.invalidate() }
 
         let existingManifest = try? QWMemoryManifest.load(from: rootURL)
@@ -165,7 +169,11 @@ extension QWEngineLifecycleActor {
             progressFraction: 0.02,
             message: "Scanning repository '\(resolvedPackName)'..."
         ))
-        let files = try QWMemoryPack.discoverFiles(in: rootURL, includeTests: includeTests)
+        let files = try QWMemoryPack.discoverFiles(
+            in: rootURL,
+            includeTests: includeTests,
+            previousManifest: existingManifest
+        )
         let gitSHA = QWMemoryPack.currentGitHeadSHA(in: rootURL)
         onProgress?(QWMemoryIndexProgressEvent(
             phase: "discovering",
@@ -187,6 +195,13 @@ extension QWEngineLifecycleActor {
             effectiveMaxTokens = min(QWMemoryVault.defaultCortexTokenBudget, defaultBudgetCeiling)
         }
 
+        let previousSymbolsByPath: [String: (sha256: String, symbols: [String])] = Dictionary(
+            (existingManifest?.files ?? []).compactMap { entry in
+                guard !entry.sha256.isEmpty else { return nil }
+                return (entry.relativePath, (sha256: entry.sha256, symbols: entry.symbols))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         let progressStep = files.count <= 500 ? 1 : max(1, files.count / 250)
         let prepared = try await prepareMemoryTokensOffActor(
             packName: resolvedPackName,
@@ -195,6 +210,7 @@ extension QWEngineLifecycleActor {
             clusterBlock: clusterBlock,
             kvModeName: kvModeName,
             maxTokens: effectiveMaxTokens,
+            previousSymbolsByPath: previousSymbolsByPath,
             tokenizer: tokContext.tokenizer,
             chatTemplate: tokContext.chatTemplate
         ) { update in
@@ -221,15 +237,18 @@ extension QWEngineLifecycleActor {
             packPath: config.packPath,
             explicitSidecarPath: config.lsaConfig.sidecarPath.isEmpty ? nil : config.lsaConfig.sidecarPath
         )
+        let pinClusterBlock = (clusterBlock != QWLSAConfig.defaultClusterBlock)
+            ? true
+            : config.lsaConfig.hasExplicitClusterBlockOverride
         let updatedLSA = QWLSAConfig(
             mode: resolvedLSAMode,
             budget: config.lsaConfig.budget,
             clusterBlock: clusterBlock,
             sidecarPath: sidecarURL?.path ?? config.lsaConfig.sidecarPath,
-            crossLoopReuse: config.lsaConfig.crossLoopReuse,
+            crossLoopReuse: config.lsaConfig.hasExplicitLoopShareOverride ? config.lsaConfig.crossLoopReuse : nil,
             loopShareStride: config.lsaConfig.loopShareStride,
             explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
-            explicitClusterBlock: true
+            explicitClusterBlock: pinClusterBlock
         )
 
         let reqBackendRaw = request.mtpBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -332,6 +351,9 @@ extension QWEngineLifecycleActor {
         let cortexCount = built.cortexFileCount
         let vaultCount = built.vaultFileCount
         let backend = loaded.modelBackend
+        if mountAfterIndex {
+            backend.unmountSharedBasePrefixes()
+        }
 
         let writtenBytes: Int = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -339,7 +361,7 @@ extension QWEngineLifecycleActor {
                     let bytes = try backend.buildStandalonePrefixCache(
                         tokens: memoryTokens,
                         outputURL: cacheFileURL,
-                        pinAsSharedBase: false
+                        pinAsSharedBase: mountAfterIndex
                     ) { done, total in
                         let effTotal = max(1, max(total, totalPrefillTokens))
                         telemetry.updatePrefillProgress(completedTokens: done, totalTokens: effTotal)
@@ -389,12 +411,31 @@ extension QWEngineLifecycleActor {
         manifest.semanticIndex = vaultEntries.isEmpty
             ? nil
             : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path, contentsByPath: contentsByPath)
-        try await Self.buildAndSaveVaultV2Artifacts(
+        let activeEmbedModelId = decisionSidecarStatus().modelName
+        let vaultOut = try await Self.buildAndSaveVaultV2Artifacts(
             rootURL: rootURL,
             discoveredFiles: files,
             manifest: &manifest,
             embedBatchFn: makeOptionalEmbedBatchClosure(),
-            enableDenseVectors: true
+            enableDenseVectors: true,
+            existingManifest: existingManifest,
+            embedModelId: activeEmbedModelId,
+            inlineDenseChunkThreshold: 128,
+            onDenseProgress: { done, total in
+                let frac = 0.95 + 0.02 * (Double(done) / Double(max(1, total)))
+                onProgress?(QWMemoryIndexProgressEvent(
+                    phase: "saving",
+                    processedFiles: builtFilesTotal,
+                    totalFiles: builtFilesTotal,
+                    cortexFiles: cortexCount,
+                    vaultFiles: vaultCount,
+                    cortexTokens: totalPrefillTokens,
+                    prefillProcessedTokens: totalPrefillTokens,
+                    prefillTotalTokens: totalPrefillTokens,
+                    progressFraction: frac,
+                    message: "Updating dense vectors (\(done)/\(total) chunks)..."
+                ))
+            }
         )
 
         let geometryDigest = tokContext.geometryDigest ?? loaded.descriptor.geometryDigestV3Hex
@@ -429,16 +470,31 @@ extension QWEngineLifecycleActor {
                 progressFraction: 0.97,
                 message: "Mounting .qwcache in warm RAM..."
             ))
+            let preloaded = PreloadedMountContext(
+                manifest: manifest,
+                artifact: artifact,
+                alreadyPinnedTokens: memoryTokens,
+                alreadyPinnedBytes: writtenBytes,
+                symbolGraph: vaultOut.symbolGraph,
+                denseVectors: vaultOut.denseVectors,
+                spanIndex: vaultOut.spanIndex,
+                knownModifiedCount: 0
+            )
             mountedInfo = try await mountMemoryPackHoldingTransition(
                 at: rootURL.path,
                 waitForInFlight: false,
-                skipIfAlreadyMounted: false
+                skipIfAlreadyMounted: false,
+                preloaded: preloaded
             )
         } else if needsConfigReload {
             _ = try? await unloadModel(waitForInFlight: false, forReconfigure: true)
             self.config = savedPreConfig
             self.configRevision &+= 1
             self.statusBox.updateConfig(savedPreConfig)
+        }
+
+        if let deferred = vaultOut.deferredDenseJob {
+            launchBackgroundDenseVectorBuild(deferred)
         }
 
         let elapsed = Date().timeIntervalSince(indexStart)
@@ -458,6 +514,9 @@ extension QWEngineLifecycleActor {
             mounted: mountedInfo
         )
         let mib = Double(writtenBytes) / 1_048_576.0
+        let completionSuffix = vaultOut.deferredDenseJob.map {
+            " (dense vectors updating \($0.dirtyChunks.count) chunks in background)"
+        } ?? ""
         onProgress?(QWMemoryIndexProgressEvent(
             phase: "completed",
             processedFiles: builtFilesTotal,
@@ -468,12 +527,140 @@ extension QWEngineLifecycleActor {
             prefillProcessedTokens: totalPrefillTokens,
             prefillTotalTokens: totalPrefillTokens,
             progressFraction: 1.0,
-            message: String(format: "Indexed %d files (%d tokens, %.2f MiB) in %.1fs",
-                            builtFilesTotal, totalPrefillTokens, mib, elapsed),
+            message: String(format: "Indexed %d files (%d tokens, %.2f MiB) in %.1fs%@",
+                            builtFilesTotal, totalPrefillTokens, mib, elapsed, completionSuffix),
                 result: result
             ))
             return result
         }
+    }
+
+    /// Deletes a `.qwcache` file (if present) and removes its entry from `.qwg/manifest.json`, unmounting it if active.
+    public func deleteMemoryPackArtifact(
+        at rawPath: String,
+        cacheFileName rawFileName: String
+    ) async throws -> QWMemoryDeleteArtifactResponse {
+        let cleanName = try Self.validateArtifactFileName(rawFileName)
+        let rootURL = try resolveInspectionRootURL(at: rawPath)
+        let qwgDir = QWMemoryManifest.qwgDirectoryURL(in: rootURL)
+        let targetURL = qwgDir.appendingPathComponent(cleanName, isDirectory: false)
+        guard targetURL.standardizedFileURL.deletingLastPathComponent().path == qwgDir.standardizedFileURL.path else {
+            throw QWMetadataValidationError("Invalid .qwcache artifact path '\(cleanName)'")
+        }
+
+        return try await withExclusiveTransition {
+            var unmountedActive = false
+            if let active = activeMemoryPack,
+               active.rootURL.standardizedFileURL.path == rootURL.standardizedFileURL.path,
+               (active.artifact.cacheFileName == cleanName || active.cacheFileURL.lastPathComponent == cleanName) {
+                await clearActiveMemoryPackLocked(unmountAllVaults: false)
+                unmountedActive = true
+            }
+
+            let (deletedFile, reclaimedBytes) = try Self.removeContainedCacheFileIfPresent(
+                targetURL: targetURL,
+                inside: qwgDir,
+                cleanName: cleanName
+            )
+
+            var removedFromManifest = false
+            if var manifest = try? QWMemoryManifest.load(from: rootURL) {
+                let before = manifest.caches.count
+                manifest.caches.removeAll { $0.cacheFileName == cleanName }
+                if manifest.caches.count != before {
+                    try manifest.save(to: rootURL)
+                    removedFromManifest = true
+                }
+            }
+
+            guard deletedFile || removedFromManifest else {
+                throw QWMemoryPackError.cacheFileMissing(cleanName)
+            }
+            memoryDeltaCache.invalidate()
+            let updatedInspect = try inspectMemoryPack(at: rootURL.path)
+            logger.log(.info, "[MemoryPack] Deleted artifact '\(cleanName)' (fileDeleted=\(deletedFile), manifestUpdated=\(removedFromManifest), reclaimedBytes=\(reclaimedBytes), unmounted=\(unmountedActive))")
+            return QWMemoryDeleteArtifactResponse(
+                status: "ok",
+                cacheFileName: cleanName,
+                removedFromManifest: removedFromManifest,
+                deletedFile: deletedFile,
+                reclaimedBytes: reclaimedBytes,
+                unmountedActive: unmountedActive,
+                inspect: updatedInspect
+            )
+        }
+    }
+
+    private static func validateArtifactFileName(_ rawFileName: String) throws -> String {
+        let clean = rawFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty,
+              clean.lowercased().hasSuffix(".qwcache"),
+              !clean.contains("/"),
+              !clean.contains("\\"),
+              !clean.contains("\0"),
+              !clean.contains(".."),
+              (clean as NSString).lastPathComponent == clean else {
+            throw QWMetadataValidationError("cacheFileName must be a single '.qwcache' basename within .qwg/")
+        }
+        return clean
+    }
+
+    private static func removeContainedCacheFileIfPresent(
+        targetURL: URL,
+        inside qwgDir: URL,
+        cleanName: String
+    ) throws -> (deleted: Bool, reclaimedBytes: Int) {
+        var st = stat()
+        guard Darwin.lstat(targetURL.path, &st) == 0 else { return (false, 0) }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+              QWHttpSecurity.canonicalDirectoryContainment(targetURL, inside: qwgDir) else {
+            throw QWMetadataValidationError("Refusing to delete non-regular or escaped .qwcache entry '\(cleanName)'")
+        }
+        let reclaimedBytes = Int(max(0, st.st_size))
+        try FileManager.default.removeItem(at: targetURL)
+        return (true, reclaimedBytes)
+    }
+
+    private func untrackedCacheArtifacts(
+        in rootURL: URL,
+        excluding seenCacheFileNames: Set<String>
+    ) -> [QWMemoryInspectResponse.ArtifactAvailability] {
+        let qwgDir = QWMemoryManifest.qwgDirectoryURL(in: rootURL)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: qwgDir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        let suffixLen = ".qwcache".count
+        return entries
+            .filter { $0.lastPathComponent.lowercased().hasSuffix(".qwcache") && !seenCacheFileNames.contains($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .compactMap { url in
+                var st = stat()
+                guard Darwin.lstat(url.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG,
+                      QWHttpSecurity.canonicalDirectoryContainment(url, inside: qwgDir) else { return nil }
+                let fileName = url.lastPathComponent
+                let stem = String(fileName.dropLast(suffixLen))
+                let artifact = QWMemoryManifest.CacheArtifact(
+                    modelName: stem.isEmpty ? fileName : stem,
+                    geometryDigest: "",
+                    kvMode: "untracked",
+                    lsaMode: "—",
+                    lsaSidecarDigest: nil,
+                    tokenCount: 0,
+                    cacheFileName: fileName,
+                    cacheFileBytes: Int(max(0, st.st_size)),
+                    createdAtEpochSec: 0
+                )
+                return QWMemoryInspectResponse.ArtifactAvailability(
+                    artifact: artifact,
+                    cacheFileExists: true,
+                    modelInstalled: false,
+                    installedModelName: nil,
+                    matchesActiveModel: false
+                )
+            }
     }
 
     private func resolveInspectionRootURL(at rawPath: String) throws -> URL {
@@ -568,6 +755,7 @@ extension QWEngineLifecycleActor {
         clusterBlock: Int,
         kvModeName: String,
         maxTokens: Int,
+        previousSymbolsByPath: [String: (sha256: String, symbols: [String])] = [:],
         tokenizer: QWTokenizer,
         chatTemplate: QWChatTemplate,
         onFileProgress: @escaping @Sendable (QWMemoryPack.FileProgressUpdate) -> Void
@@ -582,6 +770,7 @@ extension QWEngineLifecycleActor {
                         clusterBlockTokens: clusterBlock,
                         kvMode: kvModeName,
                         maxTokens: maxTokens,
+                        previousSymbolsByPath: previousSymbolsByPath,
                         onFileProgress: onFileProgress
                     ) { chunk in
                         try tokenizer.encode(chunk).count

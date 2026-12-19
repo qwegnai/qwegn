@@ -263,13 +263,15 @@ public enum QWGemmAQ {
         guard x.shape.elementCount >= rows * k else {
             throw QWGemmError.badWeights("activations hold \(x.shape.elementCount), \(rows * k) needed")
         }
-        guard y.shape.dtype == .f32 else {
-            throw QWGemmError.badWeights("output must be f32, got \(y.shape.dtype)")
+        let isBF16 = (y.shape.dtype == .bf16)
+        guard y.shape.dtype == .f32 || (isBF16 && !isSHVQ) else {
+            throw QWGemmError.badWeights("output must be f32 (or bf16 for non-SHVQ), got \(y.shape.dtype)")
         }
         guard y.shape.elementCount >= rows * n else {
             throw QWGemmError.badWeights("output holds \(y.shape.elementCount), \(rows * n) needed")
         }
-        guard n < (rows > 1 ? (1 << 24) : (1 << 30)) else {
+        let maxSingleRowN = isBF16 ? (1 << 29) : (1 << 30)
+        guard n < (rows > 1 ? (1 << 24) : maxSingleRowN) else {
             throw QWGemmError.badWeights("a bank of \(n) rows does not fit row-count flags")
         }
         let pso = try hal.pipeline(name, aqSingleRow: rows == 1)
@@ -277,6 +279,8 @@ public enum QWGemmAQ {
         blocks.bind(enc, index: 0)
         var k32 = UInt32(k)
         enc.setBytes(&k32, length: 4, index: 5)
+        let yElemBytes = isBF16 ? 2 : 4
+        let outFlag: UInt32 = isBF16 ? 0x2000_0000 : 0
         var rowOffset = 0
         while rowOffset < rows {
             let chunk = min(8, rows - rowOffset)
@@ -285,12 +289,12 @@ public enum QWGemmAQ {
                 : x.slice(byteOffset: rowOffset * k * 2, count: chunk * k, dtype: .f16)
             let yChunk = (rowOffset == 0 && chunk == rows)
                 ? y
-                : y.slice(byteOffset: rowOffset * n * 4, count: chunk * n, dtype: .f32)
+                : y.slice(byteOffset: rowOffset * n * yElemBytes, count: chunk * n, dtype: y.shape.dtype)
             xChunk.bind(enc, index: 1)
             yChunk.bind(enc, index: 3)
-            var n32 = chunk >= 2
+            var n32 = (chunk >= 2
                 ? (UInt32(n) | 0x8000_0000 | (UInt32(chunk) << 24))
-                : (UInt32(n) | 0x4000_0000)
+                : (UInt32(n) | 0x4000_0000)) | outFlag
             enc.setBytes(&n32, length: 4, index: 4)
             let groups = (n + decodeRowsPerThreadgroup - 1) / decodeRowsPerThreadgroup
             enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),

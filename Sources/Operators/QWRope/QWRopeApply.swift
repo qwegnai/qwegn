@@ -311,6 +311,7 @@ public final class QWRopeApply: @unchecked Sendable {
             "qwg_rope_qk_general",
             "qwg_rope_qk_general_override",
             "qwg_rope_zero_tail_f16",
+            "qwg_rope_indexed_f16",
         ].map { QWHalPipelineSpec(name: $0) }
     }
 }

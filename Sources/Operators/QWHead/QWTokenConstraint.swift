@@ -40,9 +40,8 @@ public protocol QWTokenConstraint: AnyObject, Sendable {
 
 public enum QWConstrainedSpeculationGate {
     /// Hermetic A/B gate (`QW_CONSTRAINED_SPEC=0` restores serial constrained fallback).
-    public static var isEnabled: Bool {
+    public static let isEnabled: Bool =
         ProcessInfo.processInfo.environment["QW_CONSTRAINED_SPEC"] != "0"
-    }
 }
 
 extension QWTokenConstraint {

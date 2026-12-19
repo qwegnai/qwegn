@@ -110,6 +110,8 @@ public enum QWGemmFP {
             "qwg_moe_compact_mxfp4_gate_up_swiglu_t1",
             "qwg_moe_compact_mxfp4_down",
             "qwg_moe_compact_mxfp4_down_t1",
+            "qwg_moe_compact_mxfp4_down_relu2",
+            "qwg_moe_compact_mxfp4_down_t1_relu2",
             "qwg_moe_compact_bf16_gate_up_swiglu",
             "qwg_moe_compact_bf16_gate_up_swiglu_t1",
             "qwg_moe_compact_bf16_down",
@@ -121,6 +123,8 @@ public enum QWGemmFP {
             names.append(contentsOf: [
                 "qwg_gemm_bf16_nax_bm32",
                 "qwg_gemm_bf16_nax_bm64",
+                "qwg_gemm_bf16_nax_swiglu_bm32",
+                "qwg_gemm_bf16_nax_swiglu_bm64",
                 "qwg_moe_gather_x",
                 "qwg_moe_nax_gemm_nvfp4_g16",
                 "qwg_moe_nax_gemm_nvfp4_g16_swiglu",
@@ -186,7 +190,7 @@ public enum QWGemmFP {
         while r0 < m {
             let r = min(chunk, m - r0)
             let useBM64 = (r >= 48) && (useNAX
-                ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles, caps: hal.caps) == 64
+                ? (nTiles * ((r + 63) / 64) >= max(1, hal.caps.gpuCores) * 2)
                 : QWGemm.selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps) == 64)
             let kName = useBM64
                 ? (useNAX ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64")
@@ -209,6 +213,61 @@ public enum QWGemmFP {
             ySlice.bind(enc, index: 3)
             ySlice.bind(enc, index: 4)
             enc.setPod(params, index: 5)
+            enc.dispatchThreadgroups(
+                MTLSize(width: nTiles, height: (r + bm - 1) / bm, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            r0 += r
+        }
+    }
+
+    /// Encodes fused BF16 Gate+Up + SwiGLU NAX GEMM (`BM=32/64, BI=32, BK=32`).
+    /// Expects `weight` laid out as `[W_gate (I x K); W_up (I x K)]` with `weight.n == 2 * intermediate`.
+    public static func encodeBF16SwiGLUNAX(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        weight: BF16Bank, x: QWFPBufferSlice, y: QWFPBufferSlice,
+        m: Int, intermediate: Int,
+        inDtype: QWFPElemDtype, outDtype: QWFPElemDtype,
+        strideX: Int? = nil, strideY: Int? = nil,
+        swigluClamp: QWSwiGLUClampSpec? = nil
+    ) throws {
+        guard hal.caps.isMetal4TensorCapable else {
+            throw QWGemmError.badShape("qwg_gemm_bf16_nax_swiglu requires Metal 4 NAX tensor support")
+        }
+        guard m > 0, intermediate > 0, weight.k > 0 else { return }
+        guard weight.n == 2 * intermediate, weight.k % 32 == 0,
+              inDtype == .bf16 || inDtype == .f16 else {
+            throw QWGemmError.badShape("qwg_gemm_bf16_nax_swiglu invalid shape/dtype n=\(weight.n) I=\(intermediate) k=\(weight.k)")
+        }
+        let sx = strideX ?? weight.k
+        let sy = strideY ?? intermediate
+        guard (weight.weights.offset & 7) == 0, (x.offset & 7) == 0, (sx & 3) == 0 else {
+            throw QWGemmError.badShape("qwg_gemm_bf16_nax_swiglu requires 8-byte aligned W/x and strideX%4==0")
+        }
+        let nTiles = (intermediate + 31) / 32
+        let chunk = QWGemm.naxRowChunk(rows: m, k: weight.k, gpuCores: hal.caps.gpuCores)
+        var lastKernel: String? = nil
+        var r0 = 0
+        while r0 < m {
+            let r = min(chunk, m - r0)
+            let useBM64 = (r >= 48) && (nTiles * ((r + 63) / 64) >= max(1, hal.caps.gpuCores) * 2)
+            let kName = useBM64 ? "qwg_gemm_bf16_nax_swiglu_bm64" : "qwg_gemm_bf16_nax_swiglu_bm32"
+            let bm = useBM64 ? 64 : 32
+            if kName != lastKernel {
+                enc.setComputePipelineState(try hal.pipeline(kName, swigluClamp: swigluClamp))
+                weight.weights.bind(enc, index: 0)
+                lastKernel = kName
+            }
+            let xSlice = r0 == 0 ? x : x.slice(byteOffset: r0 * sx * inDtype.byteSize)
+            let ySlice = r0 == 0 ? y : y.slice(byteOffset: r0 * sy * outDtype.byteSize)
+            let params = QWGemmFPBF16Params(
+                m: UInt32(r), n: UInt32(intermediate), k: UInt32(weight.k),
+                strideX: UInt32(sx), strideY: UInt32(sy),
+                inIsF32: inDtype.bf16KernelCode, outIsF32: outDtype.bf16KernelCode,
+                addResidual: 0, softcap: 0)
+            xSlice.bind(enc, index: 1)
+            ySlice.bind(enc, index: 2)
+            ySlice.bind(enc, index: 3)
+            enc.setPod(params, index: 4)
             enc.dispatchThreadgroups(
                 MTLSize(width: nTiles, height: (r + bm - 1) / bm, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

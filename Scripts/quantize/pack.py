@@ -99,6 +99,15 @@ def _as_f32(arr) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype="<f4")
 
 
+def _as_u8(arr) -> np.ndarray:
+    import torch as _t
+    return (arr.detach().to(_t.uint8).contiguous().cpu().numpy()
+            if isinstance(arr, _t.Tensor) else np.ascontiguousarray(arr, dtype=np.uint8))
+
+
+_RAW_KINDS = {True: ("bf16", _as_bf16_u16), "bf16": ("bf16", _as_bf16_u16), "f32": ("f32", _as_f32), "u8": ("u8", _as_u8)}
+
+
 def expert_stack(name: str, shape) -> bool:
     if len(shape) != 3 or ".experts." not in name:
         return False
@@ -146,21 +155,8 @@ def pack_file(tensors, out_path: Path, provenance: dict,
         def pad_q4g():
             pad_to(Q4G_ALIGNMENT)
 
-        for name, arr in raw:
-            if name in index:
-                raise ValueError(f"duplicate tensor: {name}")
-            u16 = _as_bf16_u16(arr)
-            entry = {
-                "shape": list(arr.shape if hasattr(arr, "shape") else np.asarray(arr).shape),
-                "kind": "bf16",
-            }
-            pad256()
-            entry["raw_off"] = off
-            f.write(memoryview(np.ascontiguousarray(u16)))
-            pad256()
-            index[name] = entry
-
-        for item in tensors:
+        from itertools import chain
+        for item in chain(((n, a, "bf16") for n, a in raw), tensors):
             name, arr, kind = (item if len(item) == 3 else (item[0], item[1], False))
             if name in index:
                 raise ValueError(f"duplicate tensor: {name}")
@@ -175,21 +171,13 @@ def pack_file(tensors, out_path: Path, provenance: dict,
                 index[name] = entry
                 continue
             shape = list(arr.shape if hasattr(arr, "shape") else np.asarray(arr).shape)
-            if kind is True or kind == "bf16":
-                u16 = _as_bf16_u16(arr)
-                entry = {"shape": shape, "kind": "bf16"}
+            if kind in _RAW_KINDS:
+                rkind, conv = _RAW_KINDS[kind]
+                raw_arr = np.ascontiguousarray(conv(arr))
+                entry = {"shape": shape, "kind": rkind}
                 pad256()
                 entry["raw_off"] = off
-                f.write(memoryview(np.ascontiguousarray(u16)))
-                pad256()
-                index[name] = entry
-                continue
-            if kind == "f32":
-                f32 = _as_f32(arr)
-                entry = {"shape": shape, "kind": "f32"}
-                pad256()
-                entry["raw_off"] = off
-                f.write(memoryview(f32))
+                f.write(memoryview(raw_arr))
                 pad256()
                 index[name] = entry
                 continue
@@ -418,21 +406,25 @@ def quantize_model(source: Path, destination: Path,
     files = sorted(source.glob("*.safetensors"))
     if not files:
         raise ValueError(f"no .safetensors under {source}")
+    adapter_kw = dict(source=source, destination=destination, flat_root=flat_root, quant=quant, group_size=group_size,
+                      dense_quant=dense_quant, expert_quant=expert_quant, expert_down_quant=expert_down_quant)
+    if not (source / "config.json").is_file() and (source / "params.json").is_file():
+        pr = json.loads((source / "params.json").read_text())
+        if "hybrid_layer_pattern" in pr and "gdp" in pr and "residual" in pr:
+            return getattr(__import__("nemochonk_adapter"), "quantize_nemochonk_model")(**adapter_kw, source_id=source_id)
     config = json.loads((source / "config.json").read_text())
     tc0 = config["text_config"] if "text_config" in config else config
     _ADAPTERS = {
         **dict.fromkeys(("ernie5_5_moe", "ernie5_5_moe_text"), ("ernie55_adapter", "quantize_ernie55_model")),
         "maxwell_moe": ("maxwell_adapter", "quantize_maxwell_model"),
         "gigachat4": ("gigachat4_adapter", "quantize_gigachat4_model"),
+        "mistral_large5": ("nemochonk_adapter", "quantize_nemochonk_model"),
         **dict.fromkeys(("bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text"), ("bailing_adapter", "quantize_bailing_model")),
         **dict.fromkeys(("lfm2", "lfm3", "lfm3_vl"), ("lfm_adapter", "quantize_lfm_model")),
-        **dict.fromkeys(("lfm2_encoder", "d1_omni", "modernbert", "deberta_v2"), ("decision_adapter", "quantize_decision_model")),
+        **dict.fromkeys(("lfm2_encoder", "d1_omni", "modernbert", "deberta_v2", "ministral3", "mistral3"), ("decision_adapter", "quantize_decision_model")),
     }
-    if (adapter := _ADAPTERS.get(tc0.get("model_type") or config.get("model_type"))):
-        fn = getattr(__import__(adapter[0]), adapter[1])
-        return fn(source=source, destination=destination, flat_root=flat_root,
-                  quant=quant, group_size=group_size, dense_quant=dense_quant,
-                  expert_quant=expert_quant, expert_down_quant=expert_down_quant)
+    if (adapter := _ADAPTERS.get(tc0.get("model_type") or config.get("model_type")) or (("decision_adapter", "quantize_decision_model") if (source / "decision.json").is_file() else None)):
+        return getattr(__import__(adapter[0]), adapter[1])(**adapter_kw)
     fp8_block_size = validate_source_quant_config(config)
     tok_dir = resolve_tokenizer_dir(source)
     embedded_chat_template = None

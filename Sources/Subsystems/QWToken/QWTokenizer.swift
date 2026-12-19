@@ -22,6 +22,7 @@ public final class QWTokenizer: @unchecked Sendable {
     enum Mode {
         case byteLevel
         case metaspaceByteFallback(replacement: String, prependScheme: String, splitWords: Bool)
+        case tekken(numSpecialTokens: Int)
     }
 
     struct AddedPattern: Sendable {
@@ -84,6 +85,7 @@ public final class QWTokenizer: @unchecked Sendable {
     let storedGenerationConfigJSON: Data?
     /// Striped persistent BPE word-merge cache across repeated encode calls.
     let mergeCacheStripes: [WordCacheStripe]
+    let tekkenTable: TekkenVocabTable?
 
     public enum Error: Swift.Error, CustomStringConvertible {
         case badJSON(String), unresolvedByte(String), regex(String)
@@ -108,6 +110,44 @@ public final class QWTokenizer: @unchecked Sendable {
         self.storedGenerationConfigJSON = generationConfigJSON
         guard let root = try JSONSerialization.jsonObject(with: json) as? [String: Any] else {
             throw Error.badJSON("not an object")
+        }
+        if root["model"] == nil,
+           root["config"] is [String: Any],
+           root["vocab"] is [[String: Any]] {
+            let parsed = try TekkenVocabTable.parse(root: root)
+            self.mode = .tekken(numSpecialTokens: parsed.table.numSpecialTokens)
+            self.usesNFC = false
+            self.stripLeadingSpace = false
+            self.ignoreMerges = false
+            self.byteMap = []
+            self.vocab = [:]
+            self.mergeRules = [:]
+            self.symId = [:]
+            self.syms = []
+            self.symTok = []
+            self.idToPiece = parsed.idToPiece
+            self.byteUnmapTable = [Int16](repeating: -1, count: 384)
+            self.byteUnmapOverflow = [:]
+            self.byteFallbackUnmap = [:]
+            self.added = parsed.addedList
+            self.addedById = Dictionary(
+                parsed.addedList.map { ($0.1, Array($0.0.utf8)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            self.specialIds = parsed.specialIds
+            self.cachedSpecialTokenStrings = parsed.cachedSpecialStrings
+            self.preSteps = []
+            self.byteToSymId = []
+            self.byteToTokId = []
+            self.rawAddedPats = parsed.rawAddedPats
+            self.rawAddedFirstByte = parsed.rawAddedFirstByte
+            self.normAddedPats = []
+            self.normAddedFirstByte = [Bool](repeating: false, count: 256)
+            self.postProcessorPrefixIds = []
+            self.postProcessorSuffixIds = []
+            self.mergeCacheStripes = (0..<16).map { _ in WordCacheStripe() }
+            self.tekkenTable = parsed.table
+            return
         }
         guard let model = root["model"] as? [String: Any],
               model["type"] as? String == "BPE",
@@ -246,6 +286,8 @@ public final class QWTokenizer: @unchecked Sendable {
                 }
                 bfUnmap[tid] = UInt8(b)
             }
+        case .tekken:
+            break
         }
         self.byteMap = map
         var unmapTbl = [Int16](repeating: -1, count: 384)
@@ -328,6 +370,8 @@ public final class QWTokenizer: @unchecked Sendable {
                 }
                 b2s[b] = sid
             }
+        case .tekken:
+            break
         }
         self.byteToSymId = b2s
         var b2t = [Int](repeating: -1, count: 256)
@@ -390,6 +434,7 @@ public final class QWTokenizer: @unchecked Sendable {
             idToPiece: ip
         )
         self.mergeCacheStripes = (0..<16).map { _ in WordCacheStripe() }
+        self.tekkenTable = nil
     }
 
     @inline(__always)

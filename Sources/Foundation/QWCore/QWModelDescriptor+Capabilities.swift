@@ -295,6 +295,9 @@ extension QWModelDescriptor {
         public let routedScalingFactor: Float
         public let routedScalingFactorLearnable: Bool
         public let normTopKProb: Bool
+        public let routerBiasSpace: String
+        public let latentNormEps: Float?
+        public let hasShortcutMoE: Bool
 
         public init(
             nGroup: Int = 1,
@@ -305,7 +308,10 @@ extension QWModelDescriptor {
             enableExpertBias: Bool = false,
             routedScalingFactor: Float = 1.0,
             routedScalingFactorLearnable: Bool = false,
-            normTopKProb: Bool = false
+            normTopKProb: Bool = false,
+            routerBiasSpace: String = "logit",
+            latentNormEps: Float? = nil,
+            hasShortcutMoE: Bool = false
         ) {
             self.nGroup = max(1, nGroup)
             self.topkGroup = max(1, min(self.nGroup, topkGroup))
@@ -316,6 +322,9 @@ extension QWModelDescriptor {
             self.routedScalingFactor = routedScalingFactor
             self.routedScalingFactorLearnable = routedScalingFactorLearnable
             self.normTopKProb = normTopKProb
+            self.routerBiasSpace = routerBiasSpace
+            self.latentNormEps = latentNormEps
+            self.hasShortcutMoE = hasShortcutMoE
         }
     }
 
@@ -388,6 +397,9 @@ extension QWModelDescriptor {
         public let attentionIsSparse: Bool
         public let attentionIsLinear: Bool
         public let sharedEmbedAndHead: Bool
+        public let normStrategy: String
+        public let shortcutMoE: Bool
+        public let depth: Int
 
         public init(
             layers: Int,
@@ -398,7 +410,10 @@ extension QWModelDescriptor {
             intermediateSize: Int? = nil,
             attentionIsSparse: Bool = false,
             attentionIsLinear: Bool = false,
-            sharedEmbedAndHead: Bool = true
+            sharedEmbedAndHead: Bool = true,
+            normStrategy: String = "eagle",
+            shortcutMoE: Bool = false,
+            depth: Int = 1
         ) {
             self.layers = layers
             self.fusionMode = fusionMode
@@ -409,6 +424,9 @@ extension QWModelDescriptor {
             self.attentionIsSparse = attentionIsSparse
             self.attentionIsLinear = attentionIsLinear
             self.sharedEmbedAndHead = sharedEmbedAndHead
+            self.normStrategy = normStrategy
+            self.shortcutMoE = shortcutMoE
+            self.depth = depth
         }
     }
 
@@ -419,6 +437,7 @@ extension QWModelDescriptor {
             case unfoldedPatchProj
             case lfmHybridConv
             case siglip2NaFlex
+            case pixtralConv2d
         }
 
         public let depth: Int
@@ -443,6 +462,10 @@ extension QWModelDescriptor {
         public let layerTypes: [String]?
         public let convKernelSize: Int?
         public let projectorNormEps: Float
+        public let imageBreakTokenId: Int?
+        public let imageEndTokenId: Int?
+        public let maxImageSize: Int?
+        public let projectorGeluTanh: Bool
 
         public init(
             depth: Int,
@@ -466,7 +489,11 @@ extension QWModelDescriptor {
             kvHeads: Int? = nil,
             layerTypes: [String]? = nil,
             convKernelSize: Int? = nil,
-            projectorNormEps: Float = 1e-6
+            projectorNormEps: Float = 1e-6,
+            imageBreakTokenId: Int? = nil,
+            imageEndTokenId: Int? = nil,
+            maxImageSize: Int? = nil,
+            projectorGeluTanh: Bool = false
         ) {
             self.depth = depth
             self.hidden = hidden
@@ -490,6 +517,10 @@ extension QWModelDescriptor {
             self.layerTypes = layerTypes
             self.convKernelSize = convKernelSize
             self.projectorNormEps = projectorNormEps
+            self.imageBreakTokenId = imageBreakTokenId
+            self.imageEndTokenId = imageEndTokenId
+            self.maxImageSize = maxImageSize
+            self.projectorGeluTanh = projectorGeluTanh
         }
     }
 
@@ -499,10 +530,14 @@ extension QWModelDescriptor {
         case sinkhornMHC(MHCConfig)
         case hyperStreamPLE(hcCount: Int, hcLowrank: Int?)
         case recurrentLoop(LoopSettings, inkling2: Inkling2Config?)
+        case wideResidual(WideResidualConfig)
     }
 
     /// Resolved execution topology inferred strictly from decoded traits.
     public var executionTopology: ExecutionTopology {
+        if let wr = wideResidualConfig {
+            return .wideResidual(wr)
+        }
         if let loop = loopSettings {
             return .recurrentLoop(loop, inkling2: inkling2Config)
         }
@@ -561,7 +596,11 @@ extension QWModelDescriptor {
             kvHeads: vt.kvHeads,
             layerTypes: vt.layerTypes,
             convKernelSize: vt.convKernelSize,
-            projectorNormEps: vt.projectorNormEps
+            projectorNormEps: vt.projectorNormEps,
+            imageBreakTokenId: vt.imageBreakTokenId,
+            imageEndTokenId: vt.imageEndTokenId,
+            maxImageSize: vt.maxImageSize,
+            projectorGeluTanh: vt.projectorGeluTanh
         )
         var copy = self
         copy.visionTowerConfig = updatedVT

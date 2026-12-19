@@ -41,6 +41,7 @@ NON_KERNEL_LITERALS = {
     "qwg_vault_mount",
     "qwg_vault_query",
     "qwg_vault_status",
+    "qwg_verify_claims",
 }
 # Names that are library objects rather than dispatch targets.
 AIR_NOISE = re.compile(r"(llvm\.|air\.|_Z|MTL_|__tensorops|metal18|cooperative)")

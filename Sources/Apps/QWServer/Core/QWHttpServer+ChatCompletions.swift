@@ -66,7 +66,8 @@ extension QWHttpServer {
         }
 
         let rawReq = req
-        let (effectiveReq, decisionRoute) = await resolveAutoReasoningEffortIfNeeded(rawReq, trace: baseTrace)
+        let preFlight = await prepareBicameralPreFlight(rawReq, trace: baseTrace)
+        let effectiveReq = preFlight.request
 
         let returnModelName = resolveReplyModelName(requested: effectiveReq.model, strictNotFound: false) ?? actor.getModelName()
         let reqId = effectiveReq.effectiveRequestId ?? "chatcmpl-\(UUID().uuidString.prefix(12))"
@@ -75,9 +76,7 @@ extension QWHttpServer {
         if let sid = effectiveReq.effectiveSessionId {
             resolvedHeaders.append("x-session-id: \(sid)")
         }
-        if let decisionRoute {
-            resolvedHeaders.append("X-Qwegn-Decision-Route: \(decisionRoute)")
-        }
+        resolvedHeaders.append(contentsOf: preFlight.extraHeaders)
         let extraHeaders = resolvedHeaders
 
         let serverConfig = actor.getConfig()
@@ -98,7 +97,7 @@ extension QWHttpServer {
             }
 
             let streamParser = QWChatStreamParser(
-                startsInReasoning: streamPolicy.shouldThink,
+                startsInReasoning: streamPolicy.shouldThink && actor.prefillsThinkingOpenTag(),
                 allowToolCalls: streamPolicy.allowToolCalls,
                 allowReasoningTags: streamPolicy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
@@ -137,7 +136,7 @@ extension QWHttpServer {
                             supportsThinkingTags: self.actor.supportsThinkingTags()
                         )
                         streamParser.setStartsInReasoning(
-                            readyPolicy.shouldThink,
+                            readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()
@@ -202,19 +201,41 @@ extension QWHttpServer {
             }
 
             let parsed = streamParser.result(
-                tools: streamPolicy.allowToolCalls ? effectiveReq.tools : nil,
+                tools: streamPolicy.allowToolCalls ? effectiveReq.allActiveTools : nil,
                 truncated: result.truncated
             )
-            let effectiveCalls = QWChatPolicyResolver.capToolCalls(
+            let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsed.toolCalls,
                 parallelToolCalls: effectiveReq.parallelToolCalls
             )
-            if let toolCalls = effectiveCalls {
+            var traceTags = preFlight.traceTags
+            let fwOutcome = await runToolFirewallIfOptedIn(
+                request: effectiveReq, toolCalls: cappedCalls, trace: effectiveTrace
+            )
+            if let fwTag = fwOutcome.traceTag { traceTags.append(fwTag) }
+            if let fwRes = fwOutcome.result {
+                session.sendSSENamedEvent(event: "qwegn.tool_firewall", object: fwRes)
+            }
+            var finalFinishReason = parsed.finishReason
+            if let refusal = fwOutcome.refusalText {
+                sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, content: refusal))
+                finalFinishReason = "stop"
+            } else if let toolCalls = fwOutcome.toolCalls {
                 for (idx, call) in toolCalls.enumerated() {
                     let fn = ToolCallChunk.FunctionChunk(name: call.function.name, arguments: call.function.arguments)
                     let callChunk = ToolCallChunk(index: idx, id: call.id, type: "function", function: fn)
                     sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, toolCall: callChunk))
                 }
+            }
+            let auditOutcome = await runPostFlightGroundingAudit(
+                request: effectiveReq, answerText: parsed.content, trace: effectiveTrace
+            )
+            if let auditTag = auditOutcome.traceTag { traceTags.append(auditTag) }
+            if let auditRes = auditOutcome.result {
+                session.sendSSENamedEvent(event: "qwegn.grounding_audit", object: auditRes)
+            }
+            if !traceTags.isEmpty {
+                QWRequestRecordStore.shared.annotateBicameralTrace(id: reqId, trace: traceTags.joined(separator: " | "))
             }
 
             let usage = ChatCompletionResponse.Usage(
@@ -224,7 +245,7 @@ extension QWHttpServer {
                 cachedTokens: result.cachedTokens,
                 reasoningTokens: result.reasoningTokens
             )
-            sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, finishReason: parsed.finishReason, usage: usage))
+            sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, finishReason: finalFinishReason, usage: usage))
             session.finish(doneMarker: true)
         } else {
             let result: ChatCompletionExecutionResult
@@ -240,7 +261,7 @@ extension QWHttpServer {
             guard !shouldStop() else { return }
             let parsed = QWToolCallParser.parse(
                 text: result.content,
-                tools: effectiveReq.tools,
+                tools: effectiveReq.allActiveTools,
                 startsInThinking: result.startsInThinking,
                 truncated: result.truncated,
                 allowToolCalls: streamPolicy.allowToolCalls,
@@ -248,60 +269,49 @@ extension QWHttpServer {
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
                 toolEnvelopes: actor.activeToolEnvelopes()
             )
-            let effectiveCalls = QWChatPolicyResolver.capToolCalls(
+            let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsed.toolCalls,
                 parallelToolCalls: effectiveReq.parallelToolCalls
             )
+            var traceTags = preFlight.traceTags
+            var responseHeaders = extraHeaders
+            let fwOutcome = await runToolFirewallIfOptedIn(
+                request: effectiveReq, toolCalls: cappedCalls, trace: effectiveTrace
+            )
+            if let fwTag = fwOutcome.traceTag { traceTags.append(fwTag) }
+            if let fwRes = fwOutcome.result {
+                responseHeaders.append("X-Qwegn-Tool-Firewall: \(Self.formatToolFirewallHeader(fwRes))")
+            }
+            let auditOutcome = await runPostFlightGroundingAudit(
+                request: effectiveReq, answerText: parsed.content, trace: effectiveTrace
+            )
+            if let auditTag = auditOutcome.traceTag { traceTags.append(auditTag) }
+            if let auditRes = auditOutcome.result {
+                responseHeaders.append("X-Qwegn-Grounding-Audit: \(Self.formatGroundingAuditHeader(auditRes))")
+            }
+            if !traceTags.isEmpty {
+                QWRequestRecordStore.shared.annotateBicameralTrace(id: reqId, trace: traceTags.joined(separator: " | "))
+            }
+            let finalCalls = fwOutcome.toolCalls
+            let finalContent = fwOutcome.refusalText ?? parsed.content ?? (finalCalls == nil ? "" : nil)
+            let finalFinish = fwOutcome.refusalText != nil ? "stop" : parsed.finishReason
             let resp = ChatCompletionResponse(
                 id: reqId,
                 model: returnModelName,
-                content: parsed.content ?? (effectiveCalls == nil ? "" : nil),
-                toolCalls: effectiveCalls,
+                content: finalContent,
+                toolCalls: finalCalls,
                 reasoningContent: parsed.reasoningContent,
                 logprobs: result.logprobs.map { ChoiceLogprobs(content: $0) },
                 promptTokens: result.promptTokens,
                 completionTokens: result.completionTokens,
                 cachedTokens: result.cachedTokens,
                 reasoningTokens: result.reasoningTokens,
-                finishReason: parsed.finishReason
+                finishReason: finalFinish,
+                xQwegnGroundingAudit: auditOutcome.result,
+                xQwegnToolFirewall: fwOutcome.result
             )
-            sendJsonResponse(connection, status: 200, object: resp, extraHeaders: extraHeaders)
+            sendJsonResponse(connection, status: 200, object: resp, extraHeaders: responseHeaders)
         }
-    }
-
-    private func resolveAutoReasoningEffortIfNeeded(
-        _ req: ChatCompletionRequest,
-        trace: QWRequestTraceContext
-    ) async -> (request: ChatCompletionRequest, decisionRoute: String?) {
-        guard QWChatPolicyResolver.isAutoReasoningEffort(req.rawReasoningEffort),
-              req.enableThinking != false,
-              req.reasoning?.enabled != false,
-              req.chatTemplateKwargs?.enableThinking != false,
-              req.chatTemplateKwargs?.reasoning != false else {
-            return (req, nil)
-        }
-        guard actor.isDecisionSidecarLoaded() else {
-            logger.log(.info, "Decision auto-effort skipped (sidecar not loaded) | \(trace.logTag)")
-            return (req, nil)
-        }
-        guard let routerPrompt = QWChatPolicyResolver.buildAutoEffortRouterPrompt(messages: req.messages) else {
-            return (req, nil)
-        }
-        let estTokens = max(1, req.messages.reduce(0) { $0 + $1.extractTextContent().utf8.count } / 4)
-        let routeRes = await makeCognitiveRails().routeTurn(QWRouteTurnInput(
-            prompt: routerPrompt,
-            contextTokens: estTokens,
-            currentTier: "balanced",
-            hasTools: !(req.tools?.isEmpty ?? true),
-            policy: QWRoutePolicy(mode: .on)
-        ))
-        let decision = QWChatPolicyResolver.resolveAutoDecisionRoute(from: routeRes)
-        logger.log(
-            .info,
-            "Decision auto-effort | \(trace.logTag) | diff=\(routeRes.difficulty) domain=\(routeRes.domain) conf=\(String(format: "%.2f", routeRes.confidence)) risk=\(String(format: "%.2f", routeRes.costlyRisk)) -> effort=\(decision.effort) (\(decision.reason)) | \(String(format: "%.1f", routeRes.latencyMs))ms"
-        )
-        let routedReq = decision.applyEffort ? req.withResolvedReasoningEffort(decision.effort) : req
-        return (routedReq, decision.headerValue)
     }
 
     func sendChatError(

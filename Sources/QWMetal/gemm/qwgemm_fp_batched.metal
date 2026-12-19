@@ -214,6 +214,40 @@ kernel void qwg_gemm_bf16_nax_bm64(device const bfloat* W [[buffer(0)]],
     }
     qwg_gemm_bf16_nax_body<64, 64, 32, 2, 2>(W, xBF16, xF32, yBF16, yF32, p, tg, simd_gid);
 }
+
+kernel void qwg_gemm_bf16_nax_swiglu_bm32(device const bfloat* W [[buffer(0)]],
+                                          device const bfloat* xBF16 [[buffer(1)]],
+                                          device bfloat* yBF16 [[buffer(2)]],
+                                          device float* yF32 [[buffer(3)]],
+                                          constant QWGemmFPBF16Params& p [[buffer(4)]],
+                                          uint2 tg [[threadgroup_position_in_grid]],
+                                          uint lid [[thread_index_in_threadgroup]],
+                                          uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup ushort4 aShU4[32 * 9];
+    threadgroup ushort4 bShU4[64 * 9];
+    if (p.inIsF32 == 2u) {
+        qwg_gemm_bf16_nax_swiglu_coop_fast<32, true>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+    } else {
+        qwg_gemm_bf16_nax_swiglu_coop_fast<32, false>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+    }
+}
+
+kernel void qwg_gemm_bf16_nax_swiglu_bm64(device const bfloat* W [[buffer(0)]],
+                                          device const bfloat* xBF16 [[buffer(1)]],
+                                          device bfloat* yBF16 [[buffer(2)]],
+                                          device float* yF32 [[buffer(3)]],
+                                          constant QWGemmFPBF16Params& p [[buffer(4)]],
+                                          uint2 tg [[threadgroup_position_in_grid]],
+                                          uint lid [[thread_index_in_threadgroup]],
+                                          uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup ushort4 aShU4[64 * 9];
+    threadgroup ushort4 bShU4[64 * 9];
+    if (p.inIsF32 == 2u) {
+        qwg_gemm_bf16_nax_swiglu_coop_fast<64, true>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+    } else {
+        qwg_gemm_bf16_nax_swiglu_coop_fast<64, false>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+    }
+}
 #endif // !defined(QW_DISABLE_NAX)
 
 #define QW_GEMV_BF16_INST(R, MVAL)                                                                \

@@ -36,12 +36,14 @@ public struct QWChatTemplate: Sendable {
     public let thinkOpenTag: String?
     public let thinkCloseTag: String?
     public let supportsThinkingTags: Bool
+    public let prefillsThinkingOpenTag: Bool
     public let supportedReasoningEfforts: Set<String>?
     public var usesStandardToolCallHint: Bool { !isInkling2Template && toolCallEnvelope == .standard }
 
     public init(source: String, tokenizerContext: [String: QWJson] = [:]) throws {
         let normalizedSource = Self.normalizePythonJinjaSyntax(source)
-        self.template = try Template(normalizedSource, with: Template.Options(lstripBlocks: true, trimBlocks: true))
+        let compiledTemplate = try Template(normalizedSource, with: Template.Options(lstripBlocks: true, trimBlocks: true))
+        self.template = compiledTemplate
         self.tokenizerContext = tokenizerContext
         self.rawSource = source
         self.isInkling2Template = source.contains("<|content_thinking|>") && source.contains("<|message_model|>")
@@ -51,7 +53,12 @@ public struct QWChatTemplate: Sendable {
         self.thinkOpenTag = detectedThink?.open
         self.thinkCloseTag = detectedThink?.close
         self.supportsThinkingTags = Self.supportsThinkingTags(inNormalizedSource: normalizedSource, detectedThink: detectedThink)
-        self.supportedReasoningEfforts = Self.detectSupportedReasoningEfforts(in: normalizedSource)
+        let efforts = Self.detectSupportedReasoningEfforts(in: normalizedSource)
+        self.supportedReasoningEfforts = efforts
+        self.prefillsThinkingOpenTag = Self.detectPrefillsThinkingOpenTag(
+            template: compiledTemplate, tokenizerContext: tokenizerContext,
+            openTag: detectedThink?.open, supportedEfforts: efforts
+        )
     }
 
     public static func supportsThinkingTags(inSource source: String) -> Bool {
@@ -100,13 +107,39 @@ public struct QWChatTemplate: Sendable {
     }
 
     private static func detectThinkTags(in source: String) -> (open: String, close: String)? {
-        guard let regex = try? NSRegularExpression(pattern: #"</?((?:[A-Za-z0-9_]+:)?think)>"#),
-              let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)),
-              let nameRange = Range(match.range(at: 1), in: source) else {
-            return nil
+        if let regex = try? NSRegularExpression(pattern: #"</?((?:[A-Za-z0-9_]+:)?think)>"#),
+           let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)),
+           let nameRange = Range(match.range(at: 1), in: source) {
+            let tagName = String(source[nameRange])
+            return ("<\(tagName)>", "</\(tagName)>")
         }
-        let tagName = String(source[nameRange])
-        return ("<\(tagName)>", "</\(tagName)>")
+        if source.contains("[THINK]") || source.contains("[/THINK]") {
+            return ("[THINK]", "[/THINK]")
+        }
+        return nil
+    }
+
+    private static func detectPrefillsThinkingOpenTag(
+        template: Template,
+        tokenizerContext: [String: QWJson],
+        openTag: String?,
+        supportedEfforts: Set<String>?
+    ) -> Bool {
+        guard let openTag, !openTag.isEmpty else { return false }
+        var ctx = tokenizerContext.mapValues(Self.value(from:))
+        ctx["__qw_dict"] = .function(Self.pythonCompatibleDict)
+        ctx["messages"] = .array([.object(["role": .string("user"), "content": .string("hi")])])
+        ctx["add_generation_prompt"] = .boolean(true)
+        ctx["tools"] = .undefined
+        ctx["enable_thinking"] = .boolean(true)
+        ctx["reasoning"] = .boolean(true)
+        ctx["reasoning_effort"] = .string(
+            QWChatPolicyResolver.normalizeReasoningEffort("high", fallback: "xhigh", supportedEfforts: supportedEfforts)
+        )
+        ctx["preserve_thinking"] = .undefined
+        ctx["add_vision_id"] = .boolean(false)
+        guard let rendered = try? template.render(ctx) else { return true }
+        return rendered.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(openTag)
     }
 
     private static func detectSupportedReasoningEfforts(in source: String) -> Set<String>? {

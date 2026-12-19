@@ -250,6 +250,31 @@ struct QWMemoryIgnoreMatcher: Sendable {
         in rootURL: URL,
         fileManager: FileManager
     ) -> (gitignoreRules: [Rule], qwgignoreRules: [Rule]) {
+        var gitNested: [(relDir: String, rules: [Rule])] = []
+        var qwgNested: [(relDir: String, rules: [Rule])] = []
+        if let gitOut = runGitCommand(
+            in: rootURL,
+            args: ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "**/.gitignore", "**/.qwgignore"]
+        ) {
+            for relSub in gitOut.split(separator: "\0") {
+                let rel = String(relSub)
+                guard !rel.isEmpty, rel != ".gitignore", rel != ".qwgignore" else { continue }
+                let last = (rel as NSString).lastPathComponent
+                let relDir = (rel as NSString).deletingLastPathComponent
+                let fileURL = rootURL.appendingPathComponent(rel, isDirectory: false)
+                if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
+                    let parsed = parseRules(content: content, basePrefix: relDir)
+                    if last == ".gitignore" {
+                        gitNested.append((relDir, parsed))
+                    } else {
+                        qwgNested.append((relDir, parsed))
+                    }
+                }
+            }
+            gitNested.sort { $0.relDir < $1.relDir }
+            qwgNested.sort { $0.relDir < $1.relDir }
+            return (gitNested.flatMap(\.rules), qwgNested.flatMap(\.rules))
+        }
         guard let enumerator = fileManager.enumerator(
             at: rootURL,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
@@ -259,8 +284,6 @@ struct QWMemoryIgnoreMatcher: Sendable {
         }
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : (rootURL.path + "/")
         let skipDirs: Set<String> = [".git", ".qwg", ".build", ".swiftpm", "node_modules", ".venv", ".venv-oracle", ".worktrees"]
-        var gitNested: [(relDir: String, rules: [Rule])] = []
-        var qwgNested: [(relDir: String, rules: [Rule])] = []
         for case let url as URL in enumerator {
             let last = url.lastPathComponent
             if skipDirs.contains(last) {

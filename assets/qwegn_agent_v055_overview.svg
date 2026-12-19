@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 748" width="960" height="748">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b14"/><stop offset="0.5" stop-color="#0d1424"/><stop offset="1" stop-color="#080c17"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#131d33" stop-opacity="0.96"/><stop offset="1" stop-color="#0b1120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="emH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#059669"/><stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="cyH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0284c7"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amH" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#d97706"/><stop offset="1" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <style>
+    svg { text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; font-weight: 600; }
+  </style>
+
+  <rect width="960" height="748" rx="20" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="960" height="5" fill="url(#mark)" opacity="0.95"/>
+
+  <!-- Header -->
+  <g transform="translate(28, 20)">
+    <rect x="0" y="0" width="250" height="27" rx="13.5" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+    <circle cx="15" cy="13.5" r="4.2" fill="#34d399"/>
+    <text x="28" y="18" class="mono" font-size="11.5" font-weight="700" fill="#a7f3d0">QWEGN v0.55.0 · AGENT LAUNCH</text>
+    <rect x="260" y="0" width="420" height="27" rx="13.5" fill="#0c2a3a" stroke="#38bdf8" stroke-width="1.2"/>
+    <text x="470" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc">qwg-agent · MoE +138% · NemoChonk +97.4% · 37.8× KV</text>
+    <text x="0" y="59" class="sans" font-size="23" font-weight="800" fill="#f8fafc">Qwegn Agent Sidecar &amp; v0.55.0 Performance Gains</text>
+    <text x="0" y="83" class="sans" font-size="13.2" font-weight="500" fill="#cbd5e1">Bundled Seatbelt Local Agent · Dual-Slot System-1 Guardrails · Compact MoE &amp; SparseMQA Kernels</text>
+    <text x="0" y="103" class="mono" font-size="11.5" fill="#94a3b8">Qwegn.app /ui?tab=agent · Parallel Tools · Live SKILL.md · 0600 UDS Proxy · Quiet-GPU A/B</text>
+  </g>
+
+  <!-- Top-Right Qwegn Brand Pill -->
+  <g transform="translate(728, 18)">
+    <rect width="204" height="58" rx="13" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
+    <rect x="11" y="11" width="36" height="36" rx="9" fill="url(#mark)"/>
+    <text x="29" y="36" text-anchor="middle" class="sans" font-size="21" font-weight="900" fill="#04110c">Q</text>
+    <text x="56" y="29" class="sans" font-size="20.5" font-weight="800" fill="#f8fafc">Qwegn</text>
+    <text x="56" y="46" class="mono" font-size="11" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
+  </g>
+
+  <!-- 4 Hero KPI Cards -->
+  <g transform="translate(28, 136)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="31" class="mono" font-size="19" font-weight="800" fill="#6ee7b7">qwg-agent</text>
+    <text x="14" y="51" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Bundled in Qwegn.app</text>
+    <text x="14" y="67" class="mono" font-size="11" fill="#34d399">Seatbelt · Parallel · Undo</text>
+  </g>
+  <g transform="translate(257, 136)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="31" class="mono" font-size="19" font-weight="800" fill="#7dd3fc">+138% / +97.4%</text>
+    <text x="14" y="51" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Compact MoE &amp; NemoChonk</text>
+    <text x="14" y="67" class="mono" font-size="11" fill="#38bdf8">2,628 prefill · 0 B spill</text>
+  </g>
+  <g transform="translate(486, 136)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#fbbf24" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="31" class="mono" font-size="19" font-weight="800" fill="#fde68a">-60.6% · 37.8×</text>
+    <text x="14" y="51" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Warm 16K State-KV reuse</text>
+    <text x="14" y="67" class="mono" font-size="11" fill="#fbbf24">208.6 ms · 100% Top-1 (8B)</text>
+  </g>
+  <g transform="translate(715, 136)">
+    <rect width="217" height="78" rx="12" fill="#0f172a" stroke="#34d399" stroke-opacity="0.6" stroke-width="1.2"/>
+    <text x="14" y="31" class="mono" font-size="19" font-weight="800" fill="#6ee7b7">69.2 ms TTFT</text>
+    <text x="14" y="51" class="sans" font-size="12.5" font-weight="600" fill="#e2e8f0">Dual-slot GPU preemption</text>
+    <text x="14" y="67" class="mono" font-size="11" fill="#34d399">71.1 ms max gap at 16K</text>
+  </g>
+
+  <!-- Panel 1: Local Agent & Bicameral Architecture -->
+  <g transform="translate(28, 228)">
+    <rect width="904" height="190" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="27" class="sans" font-size="14" font-weight="800" fill="#f8fafc">LOCAL AGENT &amp; BICAMERAL ENGINE ARCHITECTURE</text>
+    <rect x="722" y="10" width="164" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
+    <text x="804" y="25" text-anchor="middle" class="mono" font-size="10.5" fill="#7dd3fc">ZERO EXTERNAL DAEMON</text>
+
+    <!-- Column 1: Browser /ui -->
+    <g transform="translate(18, 46)">
+      <rect width="174" height="126" rx="10" fill="#0b1222" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="12" y="23" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc">WebUI /ui?tab=agent</text>
+      <text x="12" y="44" class="sans" font-size="12" fill="#e2e8f0">• Lazy JS subpackage mount</text>
+      <text x="12" y="63" class="sans" font-size="12" fill="#e2e8f0">• Offline Mermaid &amp; Code</text>
+      <text x="12" y="82" class="sans" font-size="12" fill="#e2e8f0">• SSE resume + pinned Ask</text>
+      <text x="12" y="101" class="sans" font-size="12" fill="#e2e8f0">• 1-click Undo &amp; Plan panel</text>
+      <text x="12" y="117" class="mono" font-size="10" fill="#94a3b8">Plain Chat toggle anytime</text>
+    </g>
+
+    <line x1="196" y1="109" x2="218" y2="109" stroke="#38bdf8" stroke-width="2"/>
+    <polygon points="218,104 226,109 218,114" fill="#38bdf8"/>
+
+    <!-- Column 2: qwg-agent -->
+    <g transform="translate(228, 46)">
+      <rect width="190" height="126" rx="10" fill="#0b1222" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="12" y="23" class="mono" font-size="11.5" font-weight="700" fill="#6ee7b7">qwg-agent (Go Static)</text>
+      <text x="12" y="44" class="sans" font-size="12" fill="#e2e8f0">• 0600 UDS · zero CORS</text>
+      <text x="12" y="63" class="sans" font-size="12" fill="#e2e8f0">• 7 presets + live SKILL.md</text>
+      <text x="12" y="82" class="sans" font-size="12" fill="#e2e8f0">• Parallel tools + DAG tree</text>
+      <text x="12" y="101" class="sans" font-size="12" fill="#e2e8f0">• SSRF-safe Web + MCP</text>
+      <text x="12" y="117" class="mono" font-size="10" fill="#94a3b8">SQLite WAL + artifact blobs</text>
+    </g>
+
+    <line x1="422" y1="80" x2="448" y2="80" stroke="#34d399" stroke-width="2"/>
+    <polygon points="448,75 456,80 448,85" fill="#34d399"/>
+    <line x1="422" y1="138" x2="448" y2="138" stroke="#fbbf24" stroke-width="2"/>
+    <polygon points="448,133 456,138 448,143" fill="#fbbf24"/>
+
+    <!-- Column 3: Sandbox & Sidecar -->
+    <g transform="translate(458, 46)">
+      <rect width="206" height="58" rx="10" fill="#0b1222" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="12" y="21" class="mono" font-size="11.5" font-weight="700" fill="#6ee7b7">Workspace Sandbox</text>
+      <text x="12" y="38" class="sans" font-size="11.8" fill="#e2e8f0">os.Root writes · SHA-256 Undo</text>
+      <text x="12" y="52" class="mono" font-size="10" fill="#94a3b8">sandbox-exec (deny network*)</text>
+
+      <rect y="68" width="206" height="58" rx="10" fill="#0b1222" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="12" y="89" class="mono" font-size="11.5" font-weight="700" fill="#fde68a">Decision Sidecar (Slot 2)</text>
+      <text x="12" y="106" class="sans" font-size="11.8" fill="#e2e8f0">d1-2B (3.6G) / Nemotron-8B (9.9G)</text>
+      <text x="12" y="120" class="mono" font-size="10" fill="#94a3b8">qwg_guard · batch screen · Auto</text>
+    </g>
+
+    <line x1="668" y1="109" x2="690" y2="109" stroke="#38bdf8" stroke-width="2"/>
+    <polygon points="690,104 698,109 690,114" fill="#38bdf8"/>
+
+    <!-- Column 4: Primary Metal 4 Engine -->
+    <g transform="translate(700, 46)">
+      <rect width="186" height="126" rx="10" fill="#0b1222" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="12" y="23" class="mono" font-size="11.5" font-weight="700" fill="#7dd3fc">Primary LLM (Slot 1)</text>
+      <text x="12" y="44" class="sans" font-size="12" fill="#e2e8f0">• Qwen4 / NemoChonk-95B</text>
+      <text x="12" y="63" class="sans" font-size="12" fill="#e2e8f0">• Metal 4 NAX + DSpine</text>
+      <text x="12" y="82" class="sans" font-size="12" fill="#e2e8f0">• Vault v2 + .qwcache COW</text>
+      <text x="12" y="101" class="sans" font-size="12" fill="#e2e8f0">• 15 MCP tools + Audit</text>
+      <text x="12" y="117" class="mono" font-size="10" fill="#94a3b8">75 ms preemption window</text>
+    </g>
+  </g>
+
+  <!-- Panel 2: v0.55.0 Verified Performance Gains -->
+  <g transform="translate(28, 432)">
+    <rect width="904" height="230" rx="14" fill="url(#card)" stroke="#1e293b" stroke-width="1.4"/>
+    <text x="18" y="27" class="sans" font-size="14" font-weight="800" fill="#f8fafc">v0.55.0 VERIFIED SPEEDUPS (PAIRED A/B · APPLE M5 MAX)</text>
+    <rect x="722" y="10" width="164" height="22" rx="6" fill="#0b1324" stroke="#334155" stroke-width="1"/>
+    <text x="804" y="25" text-anchor="middle" class="mono" font-size="10.5" fill="#6ee7b7">QUIET GPU · 0 ALLOCS</text>
+
+    <!-- Row 1: +89%-138% -->
+    <text x="314" y="62" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">MXFP4 &amp; BF16 Compact MoE</text>
+    <rect x="326" y="48" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="48" width="340" height="17" rx="4" fill="url(#emH)"/>
+    <text x="676" y="61" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">+89%–138% (0 ULP exact)</text>
+    <text x="676" y="61" class="mono" font-size="12.8" font-weight="700" fill="#6ee7b7">+89%–138% (0 ULP exact)</text>
+
+    <!-- Row 2: +42%-122% -->
+    <text x="314" y="90" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">MXFP8 &amp; NVFP4 Compact MoE</text>
+    <rect x="326" y="76" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="76" width="300" height="17" rx="4" fill="url(#emH)"/>
+    <text x="676" y="89" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">+42%–122% (0 B spill)</text>
+    <text x="676" y="89" class="mono" font-size="12.8" font-weight="700" fill="#6ee7b7">+42%–122% (0 B spill)</text>
+
+    <!-- Row 3: +97.4% -->
+    <text x="314" y="118" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">NemoChonk SparseMQA + WY Prefill</text>
+    <rect x="326" y="104" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="104" width="240" height="17" rx="4" fill="url(#emH)"/>
+    <text x="676" y="117" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">+97.4% (2,627.9 tok/s)</text>
+    <text x="676" y="117" class="mono" font-size="12.8" font-weight="700" fill="#6ee7b7">+97.4% (2,627.9 tok/s)</text>
+
+    <!-- Row 4: -60.6% (37.8x) -->
+    <text x="314" y="146" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">Nemotron-8B Warm 16K State-KV</text>
+    <rect x="326" y="132" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="132" width="149" height="17" rx="4" fill="url(#cyH)"/>
+    <text x="676" y="145" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">-60.6% (208.6 ms · 37.8×)</text>
+    <text x="676" y="145" class="mono" font-size="12.8" font-weight="700" fill="#7dd3fc">-60.6% (208.6 ms · 37.8×)</text>
+
+    <!-- Row 5: -38.8% -->
+    <text x="314" y="174" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">d1-2B BF16 SwiGLU NAX (8K ctx)</text>
+    <rect x="326" y="160" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="160" width="96" height="17" rx="4" fill="url(#amH)"/>
+    <text x="676" y="173" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">-38.8% (564.4 ms · 1.63×)</text>
+    <text x="676" y="173" class="mono" font-size="12.8" font-weight="700" fill="#fde68a">-38.8% (564.4 ms · 1.63×)</text>
+
+    <!-- Row 6: +37.7% -->
+    <text x="314" y="202" text-anchor="end" class="sans" font-size="13" font-weight="600" fill="#f8fafc">NemoChonk MXFP4 MoE Decode</text>
+    <rect x="326" y="188" width="340" height="17" rx="4" fill="#0f172a"/>
+    <rect x="326" y="188" width="93" height="17" rx="4" fill="url(#emH)"/>
+    <text x="676" y="201" class="mono" font-size="12.8" font-weight="700" fill="none" stroke="#0b1120" stroke-width="3.5" stroke-linejoin="round">+37.7% (106.4 tok/s srv)</text>
+    <text x="676" y="201" class="mono" font-size="12.8" font-weight="700" fill="#6ee7b7">+37.7% (106.4 tok/s srv)</text>
+  </g>
+
+  <!-- Machine Specification Footer Card -->
+  <g transform="translate(28, 674)">
+    <rect width="904" height="58" rx="11" fill="#0a101f" stroke="#334155" stroke-width="1.2"/>
+    <rect x="14" y="10" width="102" height="38" rx="8" fill="#111c33" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="65" y="26" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#7dd3fc">M5 MAX</text>
+    <text x="65" y="42" text-anchor="middle" class="mono" font-size="12.5" fill="#94a3b8">128 GB</text>
+    <text x="128" y="25" class="mono" font-size="13" font-weight="700" fill="#e2e8f0">Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
+    <text x="128" y="44" class="mono" font-size="12.5" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.55.0 · 0 Steady Allocs</text>
+  </g>
+</svg>

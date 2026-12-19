@@ -223,6 +223,74 @@ class DecisionAdapterTests(unittest.TestCase):
             self.assertIn("raw_off", h_hq4["tensors"]["model.language_model.layers.0.conv.conv.weight"])
             self.assertIn("raw_off", h_hq4["tensors"]["model.language_model.layers.1.self_attn.gate_proj.weight"])
 
+    def test_ministral3_companion_decision_json_packs_hq8_and_aq8_embed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, out_hq8 = root / "src", root / "pack_hq8"
+            src.mkdir()
+            h, v, inter = 64, 128, 128
+            cfg = {
+                "architectures": ["NemotronForDecision"],
+                "model_type": "ministral3",
+                "hidden_size": h,
+                "vocab_size": v,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "rms_norm_eps": 1e-5,
+                "max_position_embeddings": 262144,
+                "rope_parameters": {
+                    "rope_theta": 1000000.0,
+                    "rope_type": "yarn",
+                    "factor": 16.0,
+                    "original_max_position_embeddings": 16384,
+                    "beta_fast": 32.0,
+                    "beta_slow": 1.0,
+                    "mscale": 1.0,
+                    "mscale_all_dim": 1.0,
+                    "llama_4_scaling_beta": 0.1,
+                },
+            }
+            (src / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (src / "decision.json").write_text(json.dumps({
+                "labels": {"noul": ["A", "B"], "choice": ["A", "B", "C"]},
+                "temperature": {"noul": 1.0, "choice": 1.0},
+                "max_input_tokens": 131072,
+                "readout_token_id": 100,
+                "state_end_token_id": 101,
+                "decision_attention_layout": "state_sees_own_question",
+            }), encoding="utf-8")
+            _write_minimal_tokenizer(src)
+            torch.manual_seed(7)
+            tensors = {
+                "model.embed_tokens.weight": torch.randn(v, h, dtype=torch.bfloat16) * 0.02,
+                "model.norm.weight": torch.ones(h, dtype=torch.bfloat16),
+                "lm_head.weight": torch.randn(v, h, dtype=torch.bfloat16) * 0.02,
+            }
+            for li in range(2):
+                p = f"model.layers.{li}"
+                tensors[f"{p}.input_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+                tensors[f"{p}.post_attention_layernorm.weight"] = torch.ones(h, dtype=torch.bfloat16)
+                tensors[f"{p}.self_attn.q_proj.weight"] = torch.randn(h, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.self_attn.k_proj.weight"] = torch.randn(32, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.self_attn.v_proj.weight"] = torch.randn(32, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.self_attn.o_proj.weight"] = torch.randn(h, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.mlp.gate_proj.weight"] = torch.randn(inter, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.mlp.up_proj.weight"] = torch.randn(inter, h, dtype=torch.bfloat16) * 0.05
+                tensors[f"{p}.mlp.down_proj.weight"] = torch.randn(h, inter, dtype=torch.bfloat16) * 0.05
+            save_file(tensors, str(src / "model.safetensors"))
+
+            quantize_model(src, out_hq8, dense_quant="hq8_g32")
+
+            h_hq8, _ = read_header(out_hq8 / "model.qwp")
+            self.assertEqual(h_hq8["provenance"]["model_id"], "ministral3")
+            self.assertTrue((out_hq8 / "decision.json").is_file())
+            self.assertIn("raw_off", h_hq8["tensors"]["lm_head.weight"])
+            self.assertIn("raw_off", h_hq8["tensors"]["model.embed_tokens.weight"])
+            self.assertEqual(h_hq8["tensors"]["model.layers.0.self_attn.q_proj.weight"]["hq"]["bits"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

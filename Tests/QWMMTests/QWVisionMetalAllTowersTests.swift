@@ -279,6 +279,9 @@ final class QWVisionMetalAllTowersTests: XCTestCase {
         case .qwen3VL:
             expected = QWVisionRef(weights: try QWVisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
                 .encode(patches: patches, plan: grid.plan, bins: grid.interpBins, posIds: grid.ropePositions)
+        case .pixtral:
+            expected = QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
+                .encode(patches: patches, plan: grid.plan, posIds: grid.ropePositions)
         }
         let actual = try metal.encodeSync(patches: patches, grid: grid.plan, bins: grid.interpBins, posIds: grid.ropePositions)
         XCTAssertEqual(actual.count, expected.count)

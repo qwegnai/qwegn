@@ -9,6 +9,7 @@ OUT_DIR="$ROOT/.build/release"
 IDENTITY="${APPLE_DEVELOPER_ID_APP:-${QWG_SIGN_IDENTITY:--}}"
 SKIP_BUILD=0
 VERSION=""
+AGENT_BIN="${QWG_AGENT_BIN:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -31,8 +32,13 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --agent-bin)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "build_app.sh: --agent-bin needs a path" >&2; exit 2; }
+      AGENT_BIN="$2"
+      shift 2
+      ;;
     *)
-      echo "Usage: $0 [--output DIR] [--identity ID] [--version X.Y.Z] [--skip-build]" >&2
+      echo "Usage: $0 [--output DIR] [--identity ID] [--version X.Y.Z] [--agent-bin PATH] [--skip-build]" >&2
       exit 2
       ;;
   esac
@@ -90,7 +96,7 @@ PLIST
 /usr/bin/plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 ICON_WORK="$(mktemp -d)"
-trap 'rm -rf "$ICON_WORK"' EXIT
+trap 'rm -rf "$ICON_WORK" "${AGENT_WORK:-}"' EXIT
 swift "$ROOT/Scripts/gen_app_icon.swift" "$ICON_WORK/AppIcon.iconset"
 /usr/bin/iconutil -c icns "$ICON_WORK/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 
@@ -100,6 +106,24 @@ cp "$BIN_DIR/qwg" "$APP/Contents/MacOS/qwg"
 chmod 755 "$APP/Contents/MacOS/qwg"
 cp "$BIN_DIR/qwg-smc-helper" "$APP/Contents/MacOS/qwg-smc-helper"
 chmod 755 "$APP/Contents/MacOS/qwg-smc-helper"
+if [[ -z "$AGENT_BIN" ]]; then
+  if [[ -f "$ROOT/../qwegn-agent/Makefile" ]]; then
+    if [[ $SKIP_BUILD -eq 0 || ! -x "$ROOT/../qwegn-agent/bin/qwg-agent" ]]; then
+      make -C "$ROOT/../qwegn-agent" build >/dev/null
+    fi
+    AGENT_BIN="$ROOT/../qwegn-agent/bin/qwg-agent"
+  else
+    AGENT_WORK="$(mktemp -d)"
+    git clone --depth 1 --branch "${QWEGN_AGENT_REF:-main}" \
+      "${QWEGN_AGENT_REPO:-https://github.com/qwegnai/qwegn-agent.git}" \
+      "$AGENT_WORK/qwegn-agent" >/dev/null
+    make -C "$AGENT_WORK/qwegn-agent" build >/dev/null
+    AGENT_BIN="$AGENT_WORK/qwegn-agent/bin/qwg-agent"
+  fi
+fi
+[[ -n "$AGENT_BIN" && -x "$AGENT_BIN" ]] || { echo "build_app.sh: missing qwg-agent binary (pass --agent-bin PATH)" >&2; exit 1; }
+cp "$AGENT_BIN" "$APP/Contents/MacOS/qwg-agent"
+chmod 755 "$APP/Contents/MacOS/qwg-agent"
 cp "Sources/QWMetal/kernel.metallib" "Sources/QWMetal/kernel_std.metallib" \
   "Sources/QWMetal/kernel_m3.metallib" "Sources/QWMetal/kernel_m3_std.metallib" \
   "$APP/Contents/Resources/"
@@ -170,6 +194,7 @@ else
   SIGN_FLAGS+=(--options runtime --timestamp)
 fi
 /usr/bin/codesign "${SIGN_FLAGS[@]}" "$APP/Contents/MacOS/qwg"
+/usr/bin/codesign "${SIGN_FLAGS[@]}" "$APP/Contents/MacOS/qwg-agent"
 /usr/bin/codesign "${SIGN_FLAGS[@]}" "$APP/Contents/MacOS/qwg-smc-helper"
 if [[ -d "$APP/Contents/Resources/qwegine_QWServer.bundle" ]]; then
   /usr/bin/codesign "${SIGN_FLAGS[@]}" "$APP/Contents/Resources/qwegine_QWServer.bundle"

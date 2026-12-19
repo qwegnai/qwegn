@@ -99,7 +99,7 @@ public enum QWKnobRegistry {
                          kind: .bool, defaultValue: .bool(false), requiredCapability: .lsa,
                          surfaces: [.cli, .api, .menuBar, .dashboard, .profile]),
         QWKnobDescriptor(id: "lazyLoad", tier: .normal, scope: .process,
-                         kind: .bool, defaultValue: .bool(true), surfaces: [.cli, .menuBar, .dashboard]),
+                         kind: .bool, defaultValue: .bool(false), surfaces: [.cli, .menuBar, .dashboard]),
         QWKnobDescriptor(id: "loadVision", tier: .normal, scope: .session,
                          kind: .bool, defaultValue: .bool(false), requiredCapability: .vision,
                          surfaces: normalSurfaces),

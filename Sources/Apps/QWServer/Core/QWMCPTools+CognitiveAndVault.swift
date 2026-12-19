@@ -140,6 +140,28 @@ extension QWMCPDispatcher {
                 ],
                 required: []
             ),
+            toolSchema(
+                "qwg_verify_claims",
+                "Batch-verify explicit claims or auto-extracted prose claims (answer_text) against inline evidence or screened Cognitive Vault v2 spans in a packed pass with vault_citations and prompt-injection canary rail.",
+                properties: [
+                    ("claims", .object([("type", .string("array")), ("items", objProp("string"))])),
+                    ("answer_text", objProp("string")),
+                    ("max_claims", objProp("integer")),
+                    ("evidence", .object([("type", .array([.string("string"), .string("object")]))])),
+                    ("vault_query", objProp("string")),
+                    ("workspace_root", objProp("string")),
+                    ("vault_max_tokens", objProp("integer")),
+                    ("rubric", .object([
+                        ("type", .string("string")),
+                        ("enum", .array([.string("entailment"), .string("compliance"), .string("binary")])),
+                    ])),
+                    ("anti_bias", objProp("boolean")),
+                    ("abstain_below", objProp("number")),
+                    ("flagged_only", objProp("boolean")),
+                    ("model", objProp("string")),
+                ],
+                required: []
+            ),
         ]
     }
 
@@ -148,9 +170,20 @@ extension QWMCPDispatcher {
             return QWCognitiveRails(runner: nil)
         }
         let act = self.actor
+        let caps = act.decisionSidecarStatus().capabilities
+        let rerankFn: QWCognitiveRails.RerankFn?
+        if caps?.supportsSequencePairRerank == true {
+            rerankFn = { (queryStr: String, docs: [String]) -> [QWRerankPairScore] in
+                try await act.rerankDocuments(query: queryStr, documents: docs).scores
+            }
+        } else {
+            rerankFn = nil
+        }
         return QWCognitiveRails(
             decideFn: { req in try await act.decide(req).response },
-            decideBatchFn: { reqs in try await act.decideBatch(reqs).map(\.response) }
+            decideBatchFn: { reqs in try await act.decideBatch(reqs).map(\.response) },
+            rerankFn: rerankFn,
+            capabilities: caps
         )
     }
 
@@ -205,8 +238,11 @@ extension QWMCPDispatcher {
         case "qwg_episodic_recover":
             struct Args: Decodable { let session_id: String; let query: String; let limit: Int? }
             let a = try decoder.decode(Args.self, from: rawData)
-            let hits = try episodicStore.recover(sessionId: a.session_id, query: a.query, limit: a.limit ?? 5)
-            return try encode(hits)
+            let report = try episodicStore.recoverWithDiagnostics(sessionId: a.session_id, query: a.query, limit: a.limit ?? 5)
+            if report.corruptLineCount > 0 {
+                actor.logger.log(.warn, "[Episodic] session=\(a.session_id) skipped \(report.corruptLineCount) corrupt JSONL line(s)")
+            }
+            return try encode(report.turns)
 
         case "qwg_skill_select":
             struct Args: Decodable { let user_turn: String; let catalog: [QWSkillDescriptor]; let max_selected: Int? }
@@ -372,6 +408,9 @@ extension QWMCPDispatcher {
                 workspace: resolvedWorkspace,
                 manifest_file_count: manifestFiles
             ))
+
+        case "qwg_verify_claims":
+            return try await executeVerifyClaimsMCP(arguments: arguments)
 
         default:
             return nil

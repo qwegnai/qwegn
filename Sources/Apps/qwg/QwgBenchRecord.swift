@@ -117,7 +117,10 @@ enum QwgBenchRecorder {
                      Double(initRep.weightUsedBytes) / 1_073_741_824,
                      Double(initRep.weightReservedBytes) / 1_073_741_824))
 
-        let tokJSON = try Data(contentsOf: modelLocation.assets.appendingPathComponent("tokenizer.json"))
+        guard let tokURL = QWTokenizer.resolveTokenizerFile(in: modelLocation.assets) else {
+            throw NSError(domain: "QwgBenchRecord", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing tokenizer.json/tekken.json"])
+        }
+        let tokJSON = try Data(contentsOf: tokURL)
         let tokenizer = try QWTokenizer(json: tokJSON)
         let paragraph = try tokenizer.encode(corpusLine)
         var promptIds: [Int] = []

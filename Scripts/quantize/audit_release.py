@@ -110,9 +110,11 @@ def audit_release(release: Path, checkpoint: Path | None = None,
         or PLE_LOCATION_NAME in manifest
         or NGRAM_BIN_NAME in manifest
     )
+    tok_asset = "tekken.json" if "tekken.json" in manifest else "tokenizer.json"
+    base_reqs = ("config.json", tok_asset, "chat_template.jinja")
     req_assets = (
-        (*REQUIRED_ASSETS, PLE_LOCATION_NAME, NGRAM_BIN_NAME)
-        if has_ple else REQUIRED_ASSETS
+        (*base_reqs, PLE_LOCATION_NAME, NGRAM_BIN_NAME)
+        if has_ple else base_reqs
     )
     for req in req_assets:
         if req not in manifest:

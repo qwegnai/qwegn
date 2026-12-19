@@ -242,16 +242,18 @@ Every control below can be set in `~/.qwg/profiles/<model>.json` or via `/v1/eng
 | `lazyLoad` | `--lazy` / `--no-lazy` (`serve`) | General | `true` | `true`, `false` | Defers weight loading until the first HTTP request arrives (`--no-lazy` pre-warms immediately at startup). |
 | `logLevel` | `--log-level` (`serve`) | Logging | `"info"` | `debug`, `info`, `warn`, `error`, `none` | Server diagnostic verbosity written to `~/.qwg/logs/qwg.log`. |
 
-### 4.6 System-1 Decision Sidecar (`Dual-Slot` — `session` / `request` scope)
+### 4.6 Decision Sidecar (`Dual-Slot` — `session` / `request` scope)
+
+See [`docs/decision-models.md`](decision-models.md) for sidecar capability profiles (`d1-2B-bf16` vs `Nemotron-3.5-Decision-8B-QWP_8`), CLI streaming pipelines, and MCP verification recipes. In `Qwegn.app` (`Settings -> Model`) and `/ui?tab=settings`, the 5 secondary knobs below live inside **Advanced Sidecar Options** and automatically disable Vision, Box, or ANE controls when the selected pack lacks that capability.
 
 | Knob ID | CLI Flag (`serve`) | Menu Bar Tab | Default | Valid Values | When to Change |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `decisionModelPackPath` | `--decision-model` | Model | `""` | Pack path / name | Hot-loads a co-resident System-1 sidecar (`d1-2B-bf16`) for `/v1/decisions`, `/v1/qwegn`, `/mcp`, and `auto` effort routing. |
-| `decisionComputeUnit` | `--decision-compute-unit` | Model | `"auto"` | `auto`, `metal`, `ane` | Selects `auto`, Metal 4 GPU, or Apple Neural Engine execution for the sidecar. |
-| `decisionLoadVision` | `--decision-load-vision` / `--no-...` | Model | `true` | `true`, `false` | Controls whether the decision sidecar loads multimodal vision weights. |
-| `decisionDefaultScoreReadout` | `--decision-score-readout` | Model | `"mean"` | `mean`, `median`, `argmax` | Default score readout (`mean` calibrated probability, `argmax` MAP, or `median`). |
-| `decisionDefaultTruncation` | `--decision-truncation` | Model | `"error"` | `error`, `head`, `tail`, `middle`, `auto_state` | Default context truncation policy when decision requests omit `truncation`. |
-| `decisionAlwaysEmitBox` | `--decision-always-emit-box` / `--no-...` | Model | `false` | `true`, `false` | Emits best-effort bounding box coordinates even below the presence threshold. |
+| `decisionModelPackPath` | `--decision-model` | Model | `""` | Pack path / name | Hot-loads a co-resident decision sidecar (`d1-2B-bf16`, `Nemotron-3.5-Decision-8B-QWP_8`, or `.aimodel`) for `/v1/decisions`, `/v1/qwegn`, `/mcp`, and `auto` effort routing. |
+| `decisionComputeUnit` | `--decision-compute-unit` | Model *(Advanced)* | `"auto"` | `auto`, `metal`, `ane` | Selects `auto`, Metal 4 GPU, or Apple Neural Engine execution (`.aimodel` bundles only). |
+| `decisionLoadVision` | `--decision-load-vision` / `--no-...` | Model *(Advanced)* | `true` | `true`, `false` | Controls whether a vision-capable sidecar loads multimodal vision weights (ignored without reload on text-only packs). |
+| `decisionDefaultScoreReadout` | `--decision-score-readout` | Model *(Advanced)* | `"mean"` | `mean`, `median`, `argmax` | Default score readout (`mean` calibrated probability, `argmax` MAP, or `median`). |
+| `decisionDefaultTruncation` | `--decision-truncation` | Model *(Advanced)* | `"error"` | `error`, `head`, `tail`, `middle`, `auto_state` | Default context truncation policy when decision requests omit `truncation`. |
+| `decisionAlwaysEmitBox` | `--decision-always-emit-box` / `--no-...` | Model *(Advanced)* | `false` | `true`, `false` | Emits best-effort bounding box coordinates even below the presence threshold (vision packs only). |
 
 ---
 
@@ -269,6 +271,10 @@ Every control below can be set in `~/.qwg/profiles/<model>.json` or via `/v1/eng
 | `--show-thinking` / `--hide-thinking` | `run`, `repl` | Display or suppress `<think>` reasoning text on terminal stdout while keeping internal reasoning active. |
 | `--verbose` | `run`, `repl` | Print load time, prefill `tok/s`, TTFT, decode `tok/s`, prefix-cache hit tier, and arena footprint after generation. |
 | `--host <ip>` / `--port <n>` | `serve` | Network bind address and port (default `127.0.0.1:8080`). |
+| `-q, --question <text>` / `--rubric <json>` | `decide` | Repeatable question prompts or a reusable JSON rubric file (`questions`, `layout`, `anti_bias`, `abstain_below`). |
+| `--layout <auto\|accuracy\|throughput\|coupled>` | `decide` | Control packed multi-question attention layout on isolated/coupled-capable sidecars. |
+| `--anti-bias` / `--abstain-below <0..1>` | `decide` | Average option-order permutations or abstain below a calibrated confidence floor. |
+| `--state-file <path\|->` / `--stream-jsonl` / `--emit-logits` | `decide` | Read state from stdin (`-`) or stream JSONL records emitting one verdict line per record. |
 
 ### Interactive `qwg repl` Slash Commands
 

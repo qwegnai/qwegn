@@ -31,6 +31,7 @@ public struct QWPlainEscapedText: Sendable, Hashable, Equatable {
 
 public enum QWSlotBindingKind: Sendable, Equatable {
     case categorical(labels: [String])
+    case permutedCategorical(labels: [String], permutation: [Int])
     case noul
     case binaryOption(optionIndex: Int, key: String)
     case pairRelevance(optionIndex: Int, key: String, totalOptions: Int)
@@ -173,8 +174,16 @@ public enum QWSequenceFramingEngine {
         specials: [String],
         includeOffsetMaps: Bool = true
     ) -> QWPlainEscapedText {
-        let patterns = specials.filter { $0.unicodeScalars.count > 1 && !$0.contains("\u{200B}") }
-        let hasPatternMatch = !patterns.isEmpty && !text.isEmpty && containsAnyPattern(patterns, in: text)
+        escapeSpecialTokens(text, matcher: CompiledSpecialMatcher(specials: specials), includeOffsetMaps: includeOffsetMaps)
+    }
+
+    internal static func escapeSpecialTokens(
+        _ text: String,
+        matcher: CompiledSpecialMatcher,
+        includeOffsetMaps: Bool = true
+    ) -> QWPlainEscapedText {
+        let patterns = matcher.patterns
+        let hasPatternMatch = matcher.containsAny(in: text)
         guard hasPatternMatch else {
             if !includeOffsetMaps {
                 return QWPlainEscapedText(original: text, escaped: text, boundaryLo: [], boundaryHi: [])
@@ -251,30 +260,6 @@ public enum QWSequenceFramingEngine {
         )
     }
 
-    private static func containsAnyPattern(_ patterns: [String], in text: String) -> Bool {
-        var copy = text
-        return copy.withUTF8 { buf in
-            guard let base = buf.baseAddress, !buf.isEmpty else { return false }
-            var firstBytes = [Bool](repeating: false, count: 256)
-            var patBytes: [[UInt8]] = []
-            patBytes.reserveCapacity(patterns.count)
-            for p in patterns {
-                let pb = Array(p.utf8)
-                if let b0 = pb.first {
-                    firstBytes[Int(b0)] = true
-                    patBytes.append(pb)
-                }
-            }
-            let n = buf.count
-            for i in 0..<n where firstBytes[Int(base[i])] {
-                for pb in patBytes where i + pb.count <= n && memcmp(base.advanced(by: i), pb, pb.count) == 0 {
-                    return true
-                }
-            }
-            return false
-        }
-    }
-
     /// Rewrites `<|name|>` to `<¦name¦>` so untrusted text cannot forge option markers or delimiters.
     public static func escapeMarkerTags(_ text: String) -> String {
         guard text.contains("<|"), let regex = markerTagRegex else {
@@ -316,14 +301,14 @@ public enum QWSequenceFramingEngine {
         var primary: [(code: String, id: Int)] = []
         primary.reserveCapacity(codes.count)
         for code in codes {
-            if let tid = tokenizer.singleTokenId(forText: code), !used.contains(tid) {
+            if let tid = cachedSingleTokenId(forText: code, tokenizer: tokenizer), !used.contains(tid) {
                 used.insert(tid)
                 primary.append((code, tid))
                 continue
             }
             var found: (String, Int)?
             for candidate in fallbackAliasPool {
-                if let tid = tokenizer.singleTokenId(forText: candidate), !used.contains(tid) {
+                if let tid = cachedSingleTokenId(forText: candidate, tokenizer: tokenizer), !used.contains(tid) {
                     used.insert(tid)
                     found = (candidate, tid)
                     break
@@ -336,7 +321,7 @@ public enum QWSequenceFramingEngine {
         }
         return primary.map { entry in
             var forms = [entry.id]
-            if let spaced = tokenizer.singleTokenId(forText: " " + entry.code), !used.contains(spaced) {
+            if let spaced = cachedSingleTokenId(forText: " " + entry.code, tokenizer: tokenizer), !used.contains(spaced) {
                 forms.append(spaced)
             }
             return (entry.code, forms)
@@ -344,13 +329,17 @@ public enum QWSequenceFramingEngine {
     }
 
     public static func noulReadoutGroups(tokenizer: QWTokenizer) -> [[Int]] {
-        let primaryNo = ["no", "No", "NO"].compactMap { tokenizer.singleTokenId(forText: $0) }
-        let primaryYes = ["yes", "Yes", "YES"].compactMap { tokenizer.singleTokenId(forText: $0) }
+        cachedNoulReadoutGroups(tokenizer: tokenizer)
+    }
+
+    internal static func computeNoulReadoutGroups(tokenizer: QWTokenizer) -> [[Int]] {
+        let primaryNo = ["no", "No", "NO"].compactMap { cachedSingleTokenId(forText: $0, tokenizer: tokenizer) }
+        let primaryYes = ["yes", "Yes", "YES"].compactMap { cachedSingleTokenId(forText: $0, tokenizer: tokenizer) }
         if !primaryNo.isEmpty && !primaryYes.isEmpty {
             return [primaryNo, primaryYes]
         }
-        let noForms = ["no", "No", "NO", "false", "0"].compactMap { tokenizer.singleTokenId(forText: $0) }
-        let yesForms = ["yes", "Yes", "YES", "true", "1"].compactMap { tokenizer.singleTokenId(forText: $0) }
+        let noForms = ["no", "No", "NO", "false", "0"].compactMap { cachedSingleTokenId(forText: $0, tokenizer: tokenizer) }
+        let yesForms = ["yes", "Yes", "YES", "true", "1"].compactMap { cachedSingleTokenId(forText: $0, tokenizer: tokenizer) }
         if !noForms.isEmpty && !yesForms.isEmpty {
             return [noForms, yesForms]
         }
@@ -369,7 +358,7 @@ public enum QWSequenceFramingEngine {
             var forms: [Int] = []
             let candidates = includeSpaced ? [String(i), " " + String(i)] : [String(i)]
             for str in candidates {
-                if let tid = tokenizer.singleTokenId(forText: str), !used.contains(tid) {
+                if let tid = cachedSingleTokenId(forText: str, tokenizer: tokenizer), !used.contains(tid) {
                     used.insert(tid)
                     forms.append(tid)
                 }
@@ -454,43 +443,6 @@ public enum QWSequenceFramingEngine {
         return groups
     }
 
-    public static func buildBatch(
-        request: QWDecisionRequest,
-        config: QWDecisionModelConfig,
-        tokenizer: QWTokenizer,
-        maxContextLength: Int
-    ) throws -> QWBuiltDecisionBatch {
-        let budgetLimit = max(16, min(request.contextBudget ?? maxContextLength, maxContextLength))
-        let stateRaw = request.state.rendered(style: request.stateStyle)
-        let defaultReadout = QWScoreReadout(rawValue: config.defaultScoreReadout) ?? .mean
-        switch config.framing {
-        case .turnVerbalizer(let codesPerOption, _, let packSet, let maxSetSize, _, let sep, let lead, let chatML):
-            if chatML {
-                return try buildChatMLTurnVerbalizerBatch(
-                    request: request, stateRaw: stateRaw, config: config, tokenizer: tokenizer,
-                    budgetLimit: budgetLimit, scheme: codesPerOption, packSet: packSet,
-                    maxSetSize: maxSetSize, assistantLead: lead, defaultReadout: defaultReadout
-                )
-            }
-            return try buildTurnVerbalizerBatch(
-                request: request, stateRaw: stateRaw, config: config, tokenizer: tokenizer,
-                budgetLimit: budgetLimit, scheme: codesPerOption, packSet: packSet, separator: sep,
-                defaultReadout: defaultReadout
-            )
-        case .optionMarkers(let layout, let markerTok, let bosTok, let maxLen, _, _):
-            return try buildOptionMarkersBatch(
-                request: request, stateRaw: stateRaw, config: config, tokenizer: tokenizer,
-                budgetLimit: min(budgetLimit, maxLen), layout: layout, markerToken: markerTok,
-                bosToken: bosTok, defaultReadout: defaultReadout
-            )
-        case .sequencePair(let maxLen):
-            return try buildSequencePairBatch(
-                request: request, stateRaw: stateRaw, config: config, tokenizer: tokenizer,
-                budgetLimit: min(budgetLimit, maxLen), defaultReadout: defaultReadout
-            )
-        }
-    }
-
     internal static func buildTurnVerbalizerBatch(
         request: QWDecisionRequest,
         stateRaw: String,
@@ -505,7 +457,7 @@ public enum QWSequenceFramingEngine {
         let needsReadOffsets = request.questions.contains(where: { $0.kind == .read })
         let escaped = escapeSpecialTokens(
             stateRaw,
-            specials: tokenizer.allSpecialTokenStrings(),
+            matcher: cachedSpecialMatcher(tokenizer: tokenizer),
             includeOffsetMaps: needsReadOffsets
         )
         let stateEncoded: QWTokenizedSpanList

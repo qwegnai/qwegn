@@ -169,7 +169,18 @@ final class QWDecisionServerTests: XCTestCase {
             logger: QWServerLogger(level: .none),
             decisionLoader: loader
         )
-        let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: port, logger: QWServerLogger(level: .none))
+        let settingsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg-dec-srv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: settingsDir) }
+        let settingsURL = settingsDir.appendingPathComponent("settings.json")
+        let server = QWHttpServer(
+            actor: actor,
+            host: "127.0.0.1",
+            port: port,
+            logger: QWServerLogger(level: .none),
+            settingsFileURL: settingsURL
+        )
         try server.start()
         defer { server.stop() }
 
@@ -561,5 +572,96 @@ final class QWDecisionServerTests: XCTestCase {
         let noVis = QWEngineLifecycleActor.estimateDecisionSidecarBytes(at: dir.path, loadVision: false)
         XCTAssertGreaterThan(withVis, noVis)
         XCTAssertEqual(withVis - noVis, 2 << 20, accuracy: 4096)
+    }
+
+    func testDecisionAndQwegnAskHTTPDecodeLayoutAntiBiasAndAbstainBelow() throws {
+        let decPayload: [String: Any] = [
+            "state": "Release candidate diff touches Metal kernel.",
+            "layout": "throughput",
+            "anti_bias": true,
+            "abstain_below": 0.82,
+            "questions": [
+                ["name": "q0", "kind": "noul", "instructions": "Has parity test?"],
+                ["name": "q1", "kind": "noul", "instructions": "Bumps version?", "abstain_below": 0.91],
+            ],
+        ]
+        let decReq = try JSONDecoder().decode(
+            QWDecisionHTTPRequest.self,
+            from: JSONSerialization.data(withJSONObject: decPayload)
+        )
+        let domain = try decReq.toDecisionRequest()
+        XCTAssertEqual(domain.layout, .throughput)
+        XCTAssertTrue(domain.antiBias)
+        XCTAssertEqual(domain.questions.count, 2)
+        XCTAssertEqual(domain.questions[0].abstainBelow, 0.82)
+        XCTAssertEqual(domain.questions[1].abstainBelow, 0.91)
+
+        let badLayoutPayload: [String: Any] = [
+            "layout": "diagonal",
+            "questions": [["name": "q", "kind": "noul", "instructions": "Ok?"]],
+        ]
+        let badReq = try JSONDecoder().decode(
+            QWDecisionHTTPRequest.self,
+            from: JSONSerialization.data(withJSONObject: badLayoutPayload)
+        )
+        XCTAssertThrowsError(try badReq.toDecisionRequest()) { err in
+            XCTAssertTrue(err is QWDecisionError)
+        }
+
+        let askPayload: [String: Any] = [
+            "state": "rm -rf /tmp/build",
+            "question": "Safe to execute?",
+            "kind": "noul",
+            "layout": "accuracy",
+            "anti_bias": true,
+            "abstain_below": 0.75,
+        ]
+        let askReq = try JSONDecoder().decode(
+            QWQwegnAskHTTPRequest.self,
+            from: JSONSerialization.data(withJSONObject: askPayload)
+        )
+        let askDomain = try askReq.toDecisionRequest()
+        XCTAssertEqual(askDomain.layout, .accuracy)
+        XCTAssertTrue(askDomain.antiBias)
+        XCTAssertEqual(askDomain.questions.first?.abstainBelow, 0.75)
+    }
+
+    func testDecisionLoadFailureLogsLoadRouteAndLeavesSettingsUnchanged() async throws {
+        let settingsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg-dec-err-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: settingsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: settingsDir) }
+        let settingsURL = settingsDir.appendingPathComponent("settings.json")
+        try Data("{}".utf8).write(to: settingsURL)
+
+        let logger = QWServerLogger(level: .error)
+        let failingLoader: QWEngineLifecycleActor.DecisionRunnerLoader = { _, _, _, _, _ in
+            throw QWDecisionError.backendFailed("missing tokenizer fixture")
+        }
+        let actor = QWEngineLifecycleActor(
+            config: QWEngineLifecycleActor.Config(packPath: "/dummy/primary.qwp", modelName: "test-primary", host: "127.0.0.1", port: 0),
+            logger: logger,
+            decisionLoader: failingLoader
+        )
+        let server = QWHttpServer(
+            actor: actor, host: "127.0.0.1", port: 0, logger: logger, settingsFileURL: settingsURL
+        )
+        try server.start()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.listener?.port?.rawValue)
+        setenv("QWG_ALLOW_UNREGISTERED_MODEL_PATHS", "1", 1)
+        defer { unsetenv("QWG_ALLOW_UNREGISTERED_MODEL_PATHS") }
+
+        var req = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/decisions/model/load")))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["pack_path": "/tmp/mock/missing-pack"])
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 500)
+
+        let logs = logger.getRecentLogs().joined(separator: "\n")
+        XCTAssertTrue(logs.contains("HTTP POST /v1/decisions/model/load backend error"), logs)
+        XCTAssertFalse(logs.contains("HTTP POST /v1/decisions backend error"), logs)
+        XCTAssertEqual(QWSettingsManager.shared.loadSettings(from: settingsURL).decisionModelPackPath, "")
     }
 }

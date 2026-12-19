@@ -249,12 +249,17 @@ public struct QWQwegnAskHTTPRequest: Codable, Sendable {
     public let guardMode: Bool?
     public let scoreReadout: String?
     public let images: [String]?
+    public let layout: String?
+    public let antiBias: Bool?
+    public let abstainBelow: Double?
 
     enum CodingKeys: String, CodingKey {
         case model, context, state, question, instructions, kind, mode, command
-        case options, labels, criteria, questions, chain, images
+        case options, labels, criteria, questions, chain, images, layout
         case guardMode = "guard"
         case scoreReadout = "score_readout"
+        case antiBias = "anti_bias"
+        case abstainBelow = "abstain_below"
     }
 
     public func toDecisionRequest() throws -> QWDecisionRequest {
@@ -286,9 +291,23 @@ public struct QWQwegnAskHTTPRequest: Codable, Sendable {
             readout = .mean
         }
 
+        let parsedLayout: QWDecisionLayout?
+        if let rawL = layout?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawL.isEmpty {
+            guard let parsed = QWDecisionLayout(rawValue: rawL) else {
+                throw QWDecisionError.invalidQuestion("unsupported layout '\(rawL)' (supported: auto, accuracy, throughput, coupled)")
+            }
+            parsedLayout = parsed
+        } else {
+            parsedLayout = nil
+        }
+
         let qList: [QWDecisionQuestion]
         if let questions, !questions.isUndefined, questions != .null {
-            qList = try QWDecisionHTTPRequest.decodeQuestions(questions, defaultScoreReadout: readout)
+            qList = try QWDecisionHTTPRequest.decodeQuestions(
+                questions,
+                defaultScoreReadout: readout,
+                defaultAbstainBelow: abstainBelow
+            )
         } else if guardMode == true || mode?.lowercased() == "guard" || (command != nil && question == nil && instructions == nil) {
             let guardOptions = options ?? ["allow", "confirm", "deny"]
             let guardCriteria = [
@@ -305,6 +324,7 @@ public struct QWQwegnAskHTTPRequest: Codable, Sendable {
                 kind: .choice,
                 instructions: promptText,
                 criteria: criteria,
+                abstainBelow: abstainBelow,
                 chain: chain ?? "guardrail"
             )]
         } else {
@@ -319,6 +339,7 @@ public struct QWQwegnAskHTTPRequest: Codable, Sendable {
                 criteria: criteria,
                 options: options,
                 labels: labels,
+                abstainBelow: abstainBelow,
                 scoreReadout: scoreReadout,
                 chain: chain
             )
@@ -331,7 +352,9 @@ public struct QWQwegnAskHTTPRequest: Codable, Sendable {
             questions: qList,
             truncation: nil,
             chain: chain ?? "default",
-            images: decodedImages
+            images: decodedImages,
+            layout: parsedLayout,
+            antiBias: antiBias ?? false
         )
     }
 }
@@ -415,12 +438,21 @@ public struct QWDecisionLoadHTTPRequest: Codable, Sendable {
     public let model: String?
     public let computeUnit: String?
     public let loadVision: Bool?
+    public let persist: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case model
+        case model, persist
         case packPath = "pack_path"
         case computeUnit = "compute_unit"
         case loadVision = "load_vision"
+    }
+}
+
+public struct QWDecisionUnloadHTTPRequest: Codable, Sendable {
+    public let clearDefault: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case clearDefault = "clear_default"
     }
 }
 

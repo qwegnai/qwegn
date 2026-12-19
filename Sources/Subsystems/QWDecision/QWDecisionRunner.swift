@@ -18,6 +18,10 @@ public final class QWDecisionRunner: Sendable {
     public let backend: any QWDecisionExecutionBackend
     public let calibration: QWCalibrationProfile
 
+    public var stateCacheStats: QWDecisionStateCacheStats? {
+        backend.stateCacheStats
+    }
+
     public init(
         tokenizer: QWTokenizer,
         backend: any QWDecisionExecutionBackend,
@@ -36,7 +40,8 @@ public final class QWDecisionRunner: Sendable {
             request: request,
             config: backend.decisionConfig,
             tokenizer: tokenizer,
-            maxContextLength: backend.maxContextLength
+            maxContextLength: backend.maxContextLength,
+            capabilities: backend.capabilities
         )
         let backendOut = try await backend.evaluate(built.request)
         guard backendOut.slotOutputs.count == built.request.slots.count else {
@@ -83,7 +88,8 @@ public final class QWDecisionRunner: Sendable {
                 request: req,
                 config: backend.decisionConfig,
                 tokenizer: tokenizer,
-                maxContextLength: backend.maxContextLength
+                maxContextLength: backend.maxContextLength,
+                capabilities: backend.capabilities
             )
             let seqOffset = allSequences.count
             allSequences.append(contentsOf: built.request.sequences)
@@ -212,7 +218,7 @@ public final class QWDecisionRunner: Sendable {
             let firstAns = resp.answers.first
             let probs = firstAns?.probs ?? []
             let fallback: Double = (firstAns?.noul == true) ? (firstAns?.confidence ?? 0.5) : 0.0
-            let pYes = probs.first(where: { $0.key == "yes" })?.value ?? fallback
+            let pYes = probs.first(where: { $0.key == "yes" || $0.key == "true" })?.value ?? fallback
             return QWRerankPairScore(index: idx, relevanceScore: pYes)
         }
         return (scores, QWDecisionUsage(promptTokens: totalPrompt, outputTokens: 0, truncatedTokens: totalTrunc, latencyMs: maxLat))

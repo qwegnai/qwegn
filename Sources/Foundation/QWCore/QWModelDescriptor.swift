@@ -35,6 +35,8 @@ public struct QWModelDescriptor: Sendable, Hashable {
         case modernBert = "modernbert"
         case gigachat4 = "gigachat4"
         case nanbeige = "nanbeige"
+        case ministral3 = "ministral3"
+        case mistralLarge5 = "mistral_large5"
     }
 
     public enum Capability: String, Sendable, Hashable, CaseIterable, Codable {
@@ -117,10 +119,10 @@ public struct QWModelDescriptor: Sendable, Hashable {
     }
 
     public let family: Family
-    public let role: QWModelRole
+    public internal(set) var role: QWModelRole
     public let modelType: String                  // HF `model_type`
     public let envelopeModelType: String?         // Top-level `model_type` when wrapped (e.g. "sensenova_loop")
-    public let capabilities: Set<Capability>
+    public internal(set) var capabilities: Set<Capability>
     public let loopSettings: LoopSettings?
     public let mhcConfig: MHCConfig?
     public let hcaConfig: HCAConfig?
@@ -154,9 +156,13 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let useSandwichNorm: Bool
     public let perKindRoPEConfig: PerKindRoPEConfig?
     public let attnGateMode: AttnGateMode
-    public let decisionConfig: QWDecisionModelConfig?
+    public internal(set) var decisionConfig: QWDecisionModelConfig?
+    public internal(set) var queryPosScaling: QueryPosScalingConfig?
     public let gatedNormConfig: GatedNormConfig?
     public let gdnGatingConfig: GDNGatingConfig?
+    public let wideResidualConfig: WideResidualConfig?
+    public let gdpConfig: GDPConfig?
+    public let sparseMQAConfig: SparseMQAConfig?
     public let finalLogitSoftcapping: Float?
     public let qwegnCompanionQWP: String?
     public let qwegnPLESourceDir: String?
@@ -169,7 +175,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let layerTypes: [String]               // authoritative per-layer kind
     public let fullAttentionInterval: Int
     public let rmsEps: Float
-    public let maxPositionEmbeddings: Int
+    public internal(set) var maxPositionEmbeddings: Int
 
     // Sparse attention (QSA on Flash-Next; dense GQA on 27B; NoPE MLA + Key-Pool on GLM-5.3)
     public let qHeads: Int
@@ -365,8 +371,12 @@ public struct QWModelDescriptor: Sendable, Hashable {
                 perKindRoPEConfig: PerKindRoPEConfig? = nil,
                 attnGateMode: AttnGateMode? = nil,
                 decisionConfig: QWDecisionModelConfig? = nil,
+                queryPosScaling: QueryPosScalingConfig? = nil,
                 gatedNormConfig: GatedNormConfig? = nil,
                 gdnGatingConfig: GDNGatingConfig? = nil,
+                wideResidualConfig: WideResidualConfig? = nil,
+                gdpConfig: GDPConfig? = nil,
+                sparseMQAConfig: SparseMQAConfig? = nil,
                 finalLogitSoftcapping: Float? = nil,
                 v2DigestHeadDim: Int? = nil,
                 ngramSeed: Int? = nil,
@@ -383,8 +393,12 @@ public struct QWModelDescriptor: Sendable, Hashable {
         self.perKindRoPEConfig = perKindRoPEConfig
         self.attnGateMode = attnGateMode ?? (attnOutputGate ? .packedElementWiseQProj : .none)
         self.decisionConfig = decisionConfig
+        self.queryPosScaling = queryPosScaling
         self.gatedNormConfig = gatedNormConfig
         self.gdnGatingConfig = gdnGatingConfig
+        self.wideResidualConfig = wideResidualConfig
+        self.gdpConfig = gdpConfig
+        self.sparseMQAConfig = sparseMQAConfig
         self.finalLogitSoftcapping = finalLogitSoftcapping
         self.v2DigestHeadDim = v2DigestHeadDim ?? headDim
         self.inkling2Config = inkling2Config

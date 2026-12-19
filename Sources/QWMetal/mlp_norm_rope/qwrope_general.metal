@@ -349,3 +349,198 @@ kernel void qwg_rope_zero_tail_f16(device const half*          x      [[buffer(0
     }
 }
 
+struct QWRopeIndexedParams {
+    uint seqLen;
+    uint numHeads;
+    uint headDim;
+    uint rotaryDims;
+    uint zeroTail;
+    uint llama4OrigMaxPos;
+    float llama4Beta;
+    uint tableRows;
+};
+
+// Half-split RoPE indexed by explicit per-token `posIds`, with optional Q-only Llama-4 scaling.
+kernel void qwg_rope_indexed_f16(device const half*            x      [[buffer(0)]],
+                                 device half*                  out    [[buffer(1)]],
+                                 device const float*           table  [[buffer(2)]],
+                                 device const uint*            posIds [[buffer(3)]],
+                                 constant QWRopeIndexedParams& p      [[buffer(4)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint ti  [[thread_index_in_threadgroup]]) {
+    const uint hIdx = tg.x;
+    const uint s = tg.y;
+    if (hIdx >= p.numHeads || s >= p.seqLen) return;
+
+    const uint pos = min(posIds[s], (p.tableRows > 0u) ? (p.tableRows - 1u) : 0u);
+    const size_t base = ((size_t)s * p.numHeads + hIdx) * p.headDim;
+    device const float* cs = table + (size_t)pos * p.rotaryDims;
+    const uint halfR = p.rotaryDims / 2u;
+    const float qScale = (p.llama4Beta > 0.0f && p.llama4OrigMaxPos > 0u)
+        ? (1.0f + p.llama4Beta * log(1.0f + float(pos / p.llama4OrigMaxPos)))
+        : 1.0f;
+
+    for (uint d = ti; d < p.headDim; d += 32u) {
+        if (d < halfR) {
+            float x0 = float(x[base + d]);
+            float x1 = float(x[base + d + halfR]);
+            float c = cs[d];
+            float sn = cs[d + halfR];
+            out[base + d] = half((x0 * c - x1 * sn) * qScale);
+        } else if (d < p.rotaryDims) {
+            uint pair = d - halfR;
+            float x0 = float(x[base + pair]);
+            float x1 = float(x[base + d]);
+            float c = cs[pair];
+            float sn = cs[pair + halfR];
+            out[base + d] = half((x1 * c + x0 * sn) * qScale);
+        } else {
+            out[base + d] = (p.zeroTail != 0u) ? half(0.0h) : half(float(x[base + d]) * qScale);
+        }
+    }
+}
+
+struct QWDecisionSplitRopeQKVParams {
+    uint seqLen;
+    uint qHeads;
+    uint kvHeads;
+    uint headU4;
+    uint rotaryDims;
+    uint tableRows;
+    uint posOffset;
+    uint flags;
+    float eps;
+    float unitOffset;
+    float llama4Beta;
+    uint llama4OrigMaxPos;
+};
+
+// Fused QKV (or KV-only when qHeads == 0) split + optional bias + optional Q/K RMSNorm + optional half-split RoPE + V copy.
+// flags: bit0=hasBias, bit1=hasQNorm, bit2=hasKNorm, bit3=hasRoPE, bit4=hasPosIds, bit5=zeroTail.
+kernel void qwg_decision_split_rope_qkv_f16(device const uint4*                  qkvIn   [[buffer(0)]],
+                                            device uint4*                        qOut    [[buffer(1)]],
+                                            device uint4*                        kOut    [[buffer(2)]],
+                                            device uint4*                        vOut    [[buffer(3)]],
+                                            device const uint4*                  qkvBias [[buffer(4)]],
+                                            device const uint4*                  qNorm   [[buffer(5)]],
+                                            device const uint4*                  kNorm   [[buffer(6)]],
+                                            device const float*                  table   [[buffer(7)]],
+                                            device const uint*                   posIds  [[buffer(8)]],
+                                            constant QWDecisionSplitRopeQKVParams& p     [[buffer(9)]],
+                                            uint2 tg [[threadgroup_position_in_grid]],
+                                            uint ti  [[thread_index_in_threadgroup]]) {
+    const uint hIdx = tg.x;
+    const uint s = tg.y;
+    const uint totalHeads = p.qHeads + p.kvHeads;
+    if (s >= p.seqLen || hIdx >= totalHeads) return;
+
+    const bool isQ = (hIdx < p.qHeads);
+    const uint localH = isQ ? hIdx : (hIdx - p.qHeads);
+    const uint headU4 = p.headU4;
+    const uint qRowU4 = p.qHeads * headU4;
+    const uint kvRowU4 = p.kvHeads * headU4;
+    const uint inRowU4 = qRowU4 + 2u * kvRowU4;
+    const bool active = (ti < headU4);
+
+    const bool hasBias = (p.flags & 1u) != 0u;
+    const bool doNorm = isQ ? ((p.flags & 2u) != 0u) : ((p.flags & 4u) != 0u);
+    const bool hasRoPE = (p.flags & 8u) != 0u;
+    const bool hasPosIds = (p.flags & 16u) != 0u;
+    const bool zeroTail = (p.flags & 32u) != 0u;
+
+    const size_t headBiasOff = isQ ? ((size_t)localH * headU4) : ((size_t)qRowU4 + (size_t)localH * headU4);
+    const size_t inBase = (size_t)s * inRowU4 + headBiasOff;
+    const uint4 xw = active ? qkvIn[inBase + ti] : uint4(0u);
+    const H8 xv = asH8(xw);
+
+    float xf[8];
+    if (hasBias && active) {
+        const H8 bv = asH8(qkvBias[headBiasOff + ti]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xf[i] = float(xv.v[i]) + float(bv.v[i]);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xf[i] = float(xv.v[i]);
+    }
+
+    float xn[8];
+    if (doNorm) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc += xf[i] * xf[i];
+        const float rstd = rsqrt(simd_sum(acc) / float(headU4 * 8u) + p.eps);
+        device const uint4* nw = isQ ? qNorm : kNorm;
+        const H8 wv = active ? asH8(nw[ti]) : asH8(uint4(0u));
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xn[i] = xf[i] * rstd * (float(wv.v[i]) + p.unitOffset);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) xn[i] = xf[i];
+    }
+
+    uint4 outU4;
+    if (hasRoPE) {
+        const uint rawPos = hasPosIds ? posIds[s] : (p.posOffset + s);
+        const uint pos = min(rawPos, (p.tableRows > 0u) ? (p.tableRows - 1u) : 0u);
+        const float qScale = (isQ && p.llama4Beta > 0.0f && p.llama4OrigMaxPos > 0u)
+            ? (1.0f + p.llama4Beta * log(1.0f + float(pos / p.llama4OrigMaxPos)))
+            : 1.0f;
+        const uint ropeSlots = p.rotaryDims >> 3u;
+        const uint partnerHalf = ropeSlots >> 1u;
+        const bool firstHalf = (ti < partnerHalf);
+        const ushort srcLane = ushort((firstHalf ? (ti + partnerHalf) : (ti - partnerHalf)) & 31u);
+        float pfi[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) pfi[i] = simd_shuffle(xn[i], srcLane);
+
+        if (ti < ropeSlots) {
+            device const float* cs = table + (size_t)pos * p.rotaryDims;
+            const uint pBase = (firstHalf ? ti : (ti - partnerHalf)) * 8u;
+            const uint halfR = p.rotaryDims >> 1u;
+            H8 out8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint idx = pBase + uint(i);
+                const float c = cs[idx];
+                const float sn = cs[halfR + idx];
+                const float rv = firstHalf ? -pfi[i] : pfi[i];
+                out8.v[i] = half((xn[i] * c + rv * sn) * qScale);
+            }
+            outU4 = qwg_h8_to_u4(out8);
+        } else if (zeroTail) {
+            outU4 = uint4(0u);
+        } else {
+            H8 out8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) out8.v[i] = half(xn[i] * qScale);
+            outU4 = qwg_h8_to_u4(out8);
+        }
+    } else {
+        H8 out8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) out8.v[i] = half(xn[i]);
+        outU4 = qwg_h8_to_u4(out8);
+    }
+
+    if (active) {
+        if (isQ) {
+            qOut[(size_t)s * qRowU4 + (size_t)localH * headU4 + ti] = outU4;
+        } else {
+            kOut[(size_t)s * kvRowU4 + (size_t)localH * headU4 + ti] = outU4;
+            const size_t vBiasOff = (size_t)(qRowU4 + kvRowU4) + (size_t)localH * headU4;
+            const size_t vInOff = (size_t)s * inRowU4 + vBiasOff + ti;
+            const size_t vOutOff = (size_t)s * kvRowU4 + (size_t)localH * headU4 + ti;
+            if (hasBias) {
+                const H8 vx = asH8(qkvIn[vInOff]);
+                const H8 vb = asH8(qkvBias[vBiasOff + ti]);
+                H8 vo;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) vo.v[i] = half(float(vx.v[i]) + float(vb.v[i]));
+                vOut[vOutOff] = qwg_h8_to_u4(vo);
+            } else {
+                vOut[vOutOff] = qkvIn[vInOff];
+            }
+        }
+    }
+}
+

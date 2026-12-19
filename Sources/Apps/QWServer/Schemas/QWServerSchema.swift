@@ -1,5 +1,6 @@
 import Foundation
 import QWCore
+import QWDecision
 import QWToken
 
 public struct ChatCompletionRequest: Codable, Sendable {
@@ -66,6 +67,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
     public let cachePrompt: Bool?
     public let store: Bool?
     public var httpHeaders: [String: String]? = nil
+    public var lateExtensionTools: [QWJson]? = nil
 
     enum CodingKeys: String, CodingKey {
         case model, messages, tools, logprobs, n, stream, temperature, seed, stop, reasoning, metadata, user, store
@@ -127,7 +129,8 @@ public struct ChatCompletionRequest: Codable, Sendable {
         cacheSalt: String? = nil,
         cachePrompt: Bool? = nil,
         store: Bool? = nil,
-        httpHeaders: [String: String]? = nil
+        httpHeaders: [String: String]? = nil,
+        lateExtensionTools: [QWJson]? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -164,6 +167,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         self.cachePrompt = cachePrompt
         self.store = store
         self.httpHeaders = httpHeaders
+        self.lateExtensionTools = lateExtensionTools
     }
 
     public init(from decoder: Decoder) throws {
@@ -343,6 +347,46 @@ public struct ChatCompletionRequest: Codable, Sendable {
 
     public var effectiveExactSpeculation: Bool {
         Self.parseMetadataBool(metadataValue(for: "exact_speculation") ?? metadataValue(for: "lossless_speculation")) ?? false
+    }
+
+    public var effectiveGroundingAuditMode: QWGroundingAuditMode {
+        let raw = (metadataValue(for: "grounding_audit") ?? headerValue(for: "x-qwegn-grounding-audit") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "post_flight_nli", "post_flight", "on", "true", "1": return .postFlightNli
+        default: return .off
+        }
+    }
+
+    public var effectiveToolFirewallMode: QWToolFirewallMode {
+        let raw = (metadataValue(for: "tool_firewall") ?? headerValue(for: "x-qwegn-tool-firewall") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "strict", "block": return .strict
+        case "advisory", "warn", "on", "true", "1": return .advisory
+        default: return .off
+        }
+    }
+
+    public var effectiveToolSchemaPruneMode: QWToolSchemaPruneMode {
+        let raw = (metadataValue(for: "tool_schema_prune")
+            ?? metadataValue(for: "tool_prune")
+            ?? headerValue(for: "x-qwegn-tool-schema-prune")
+            ?? headerValue(for: "x-qwegn-tool-prune") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "session_sticky", "sticky": return .sessionSticky
+        case "turn1_safe", "turn1", "on", "true", "1": return .turn1Safe
+        default: return .off
+        }
+    }
+
+    /// Combines system-prompt `tools` with any Turn-2+ `session_sticky` late-extension tools for parsing & constraints.
+    public var allActiveTools: [QWJson]? {
+        let base = tools ?? []
+        let ext = lateExtensionTools ?? []
+        if base.isEmpty && ext.isEmpty { return tools }
+        return ext.isEmpty ? tools : (base + ext)
     }
 
     public var rawReasoningEffort: String? {
@@ -537,44 +581,53 @@ public struct ChatCompletionRequest: Codable, Sendable {
         return list
     }
 
-    /// Returns a copy of this request with an explicit resolved reasoning effort tier (`off|low|xhigh`).
-    public func withResolvedReasoningEffort(_ resolved: String) -> ChatCompletionRequest {
+    /// Returns a copy of this request with an explicit resolved reasoning effort tier (`off|low|xhigh`),
+    /// or a budget-only override (`budgetOnly: true`) that preserves PrefixCache on >= 32K contexts.
+    public func withResolvedReasoningEffort(_ resolved: String, budgetOnly: Bool = false) -> ChatCompletionRequest {
+        let nextEnable: Bool? = budgetOnly ? enableThinking : (resolved == "off" ? false : true)
+        let nextEffort: String? = budgetOnly ? reasoningEffort : resolved
+        let nextReasoning: ReasoningConfig? = budgetOnly ? reasoning : nil
+        let nextKwargs: ChatTemplateKwargs? = budgetOnly ? chatTemplateKwargs : nil
+        let nextBudget: Int? = if budgetOnly && reasoningBudget == nil {
+            QWChatPolicyResolver.thinkingCap(forEffort: resolved) ?? (resolved == "off" ? 128 : nil)
+        } else {
+            reasoningBudget
+        }
+        return ChatCompletionRequest(
+            model: model, messages: messages, tools: tools, toolChoice: toolChoice,
+            parallelToolCalls: parallelToolCalls, responseFormat: responseFormat,
+            logprobs: logprobs, topLogprobs: topLogprobs, n: n,
+            continueFinalMessage: continueFinalMessage, addGenerationPrompt: addGenerationPrompt,
+            stream: stream, maxTokens: maxTokens, maxCompletionTokens: maxCompletionTokens,
+            minTokens: minTokens, ignoreEos: ignoreEos, temperature: temperature,
+            topP: topP, topK: topK, repetitionPenalty: repetitionPenalty, seed: seed, stop: stop,
+            enableThinking: nextEnable, reasoningEffort: nextEffort, reasoning: nextReasoning,
+            reasoningBudget: nextBudget, chatTemplateKwargs: nextKwargs,
+            metadata: metadata, user: user, sessionId: sessionId,
+            promptCacheKey: promptCacheKey, cacheSalt: cacheSalt, cachePrompt: cachePrompt,
+            store: store, httpHeaders: httpHeaders, lateExtensionTools: lateExtensionTools
+        )
+    }
+
+    /// Returns a copy with pruned `tools`, optional trailing user-turn `<tool_extension>` messages, and constraint extensions.
+    public func withBicameralToolAdjustments(
+        tools nextTools: [QWJson]?,
+        messages nextMessages: [ChatMessage]? = nil,
+        lateExtensionTools nextLateTools: [QWJson]? = nil
+    ) -> ChatCompletionRequest {
         ChatCompletionRequest(
-            model: model,
-            messages: messages,
-            tools: tools,
-            toolChoice: toolChoice,
-            parallelToolCalls: parallelToolCalls,
-            responseFormat: responseFormat,
-            logprobs: logprobs,
-            topLogprobs: topLogprobs,
-            n: n,
-            continueFinalMessage: continueFinalMessage,
-            addGenerationPrompt: addGenerationPrompt,
-            stream: stream,
-            maxTokens: maxTokens,
-            maxCompletionTokens: maxCompletionTokens,
-            minTokens: minTokens,
-            ignoreEos: ignoreEos,
-            temperature: temperature,
-            topP: topP,
-            topK: topK,
-            repetitionPenalty: repetitionPenalty,
-            seed: seed,
-            stop: stop,
-            enableThinking: resolved == "off" ? false : true,
-            reasoningEffort: resolved,
-            reasoning: nil,
-            reasoningBudget: reasoningBudget,
-            chatTemplateKwargs: nil,
-            metadata: metadata,
-            user: user,
-            sessionId: sessionId,
-            promptCacheKey: promptCacheKey,
-            cacheSalt: cacheSalt,
-            cachePrompt: cachePrompt,
-            store: store,
-            httpHeaders: httpHeaders
+            model: model, messages: nextMessages ?? messages, tools: nextTools, toolChoice: toolChoice,
+            parallelToolCalls: parallelToolCalls, responseFormat: responseFormat,
+            logprobs: logprobs, topLogprobs: topLogprobs, n: n,
+            continueFinalMessage: continueFinalMessage, addGenerationPrompt: addGenerationPrompt,
+            stream: stream, maxTokens: maxTokens, maxCompletionTokens: maxCompletionTokens,
+            minTokens: minTokens, ignoreEos: ignoreEos, temperature: temperature,
+            topP: topP, topK: topK, repetitionPenalty: repetitionPenalty, seed: seed, stop: stop,
+            enableThinking: enableThinking, reasoningEffort: reasoningEffort, reasoning: reasoning,
+            reasoningBudget: reasoningBudget, chatTemplateKwargs: chatTemplateKwargs,
+            metadata: metadata, user: user, sessionId: sessionId,
+            promptCacheKey: promptCacheKey, cacheSalt: cacheSalt, cachePrompt: cachePrompt,
+            store: store, httpHeaders: httpHeaders, lateExtensionTools: nextLateTools
         )
     }
 }

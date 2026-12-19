@@ -18,9 +18,14 @@ extension QWDFlashDrafter {
         var armed: Bool
     }
 
+    private static let envDSpineSerial: Bool =
+        ProcessInfo.processInfo.environment["QW_DSPINE_SERIAL"] == "1"
+    private static let envDFlashPreprojEnabled: Bool =
+        ProcessInfo.processInfo.environment["QW_DFLASH_PREPROJ"] != "0"
+
     public var usesConcurrentProposeEncoder: Bool {
         guard mlaState == nil else { return false }
-        if config.isDSpine, ProcessInfo.processInfo.environment["QW_DSPINE_SERIAL"] == "1" {
+        if config.isDSpine, Self.envDSpineSerial {
             return false
         }
         return true
@@ -119,7 +124,7 @@ extension QWDFlashDrafter {
     }
 
     public func canPreprojectContext(rows: Int, finalSlotTapped: Bool) -> Bool {
-        guard ProcessInfo.processInfo.environment["QW_DFLASH_PREPROJ"] != "0",
+        guard Self.envDFlashPreprojEnabled,
               mlaState == nil,
               !finalSlotTapped,
               rows > 0,

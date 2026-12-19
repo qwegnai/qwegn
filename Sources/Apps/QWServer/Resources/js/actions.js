@@ -5,7 +5,10 @@ async function loadDiscoveredModels() {
     const data = await res.json();
     discoveredModelsList = Array.isArray(data.models) ? data.models : [];
     discoveredDraftersList = Array.isArray(data.drafters) ? data.drafters : [];
-    if (typeof modelsHubPayload !== "undefined" && modelsHubPayload && typeof renderModelsHubView === "function") {
+    if (typeof renderDecisionTelemetryCard === "function" && typeof publishedModel !== "undefined" && publishedModel) {
+      renderDecisionTelemetryCard(publishedModel);
+    }
+    if (typeof renderModelsHubView === "function") {
       renderModelsHubView();
     } else {
       renderModelsCards();
@@ -45,9 +48,9 @@ function renderModelsCards() {
               <div class="model-card-title">${escapeHtml(m.name)}</div>
               <div class="model-card-path mono" title="${escapeHtml(fullPath)}">${escapeHtml(middleTruncate(fullPath, 46))}</div>
             </div>
-            <span class="knob-pill mono ${isActive ? "ink-secondary" : ""}" style="width:auto;flex-shrink:0;border-radius:999px;">${isActive ? "Resident" : "Installed"}</span>
+            <span class="knob-pill mono model-status-pill ${isActive ? "is-resident ink-secondary" : "is-installed"}">${isActive ? "Resident" : "Installed"}</span>
           </div>
-          ${caps ? `<div class="model-card-caps">${caps}</div>` : ""}
+          <div class="model-card-caps">${caps}</div>
         </div>
         <div class="model-card-foot" style="gap:6px;flex-wrap:wrap;">
           ${loadSidecarBtn}
@@ -94,22 +97,97 @@ async function selectAndApplyModel(name, packPath) {
   }
 }
 
-function openSwitchModelModal() {
+function buildSwitchModelModalContent(role) {
+  const mode = role === "decision" ? "decision" : "primary";
+  const supported = discoveredModelsList.filter((m) => m && m.supported !== false);
+  const facts = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.facts : null;
+  const hostGiB = facts && typeof facts.physicalMemoryGB === "number" ? Math.round(facts.physicalMemoryGB) : null;
+  const activePrimary = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.modelId : null;
+  const activeDecision = facts && facts.decisionSidecarLoaded ? facts.decisionSidecarModel : null;
+  const configuredDecision = facts && facts.decisionSidecarConfiguredModel ? facts.decisionSidecarConfiguredModel : "";
+
+  if (mode === "decision") {
+    const decs = supported.filter((m) => m.isDecisionCapable);
+    const listHtml = decs.length
+      ? decs.map((m) => {
+          const isActive = Boolean(activeDecision && m.name === activeDecision);
+          const arch = m.decisionArchetype && typeof decisionArchetypeShortLabel === "function"
+            ? decisionArchetypeShortLabel(m.decisionArchetype)
+            : (m.decisionArchetype || "");
+          const ctx = m.nativeWindow > 0 && typeof formatCompactDecisionTokens === "function"
+            ? `${formatCompactDecisionTokens(m.nativeWindow)} ctx` : "";
+          const sizeStr = m.sizeBytes > 0 && typeof formatDecisionBytes === "function" ? formatDecisionBytes(m.sizeBytes) : "";
+          const fit = typeof computeDecisionUmaFit === "function" ? computeDecisionUmaFit(m.sizeBytes, publishedModel) : null;
+          return `
+            <button type="button" class="btn switch-modal-row ${isActive ? "is-active" : ""}" data-load-decision-path="${escapeHtml(m.packPath || "")}" data-load-decision-vision="${m.hasVision ? "true" : "false"}" data-persist-decision="true" data-close-switch-modal="true">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.name)}</div>
+                <div class="switch-modal-meta">
+                  ${arch ? `<span class="dec-pill mono">${escapeHtml(arch)}</span>` : ""}
+                  <span class="dec-pill mono">${m.hasVision ? "Vision" : "Text-Only"}</span>
+                  ${ctx ? `<span class="dec-pill mono">${escapeHtml(ctx)}</span>` : ""}
+                  ${sizeStr ? `<span class="dec-pill mono">${escapeHtml(sizeStr)}</span>` : ""}
+                  ${fit ? `<span class="dec-pill mono ${fit.cls}">${escapeHtml(fit.text)}</span>` : ""}
+                </div>
+              </div>
+              <span class="${isActive ? "ink-secondary" : "ink-primary"} mono" style="flex-shrink:0;">${isActive ? "Active" : "Load"}</span>
+            </button>`;
+        }).join("")
+      : `<div class="panel-sub" style="padding:18px;text-align:center;">No decision packs found in <code>~/.qwg/models</code>.</div>`;
+    const clearBtn = (activeDecision || configuredDecision)
+      ? `<button type="button" class="dec-hero-link" data-clear-decision-default="true">Clear Default</button>`
+      : `<span class="panel-sub">Persists to settings.json</span>`;
+    return {
+      title: "Select Decision Model (System-1)",
+      sub: `Hot-loads into Slot 2 without touching your Primary LLM${hostGiB ? ` (${hostGiB} GiB UMA)` : ""}.`,
+      listHtml,
+      footerHtml: `<button type="button" class="dec-hero-link ink-primary" onclick="closeSwitchModelModal();openDecisionModelsHub()">Browse Decision Models in Hub →</button>${clearBtn}`
+    };
+  }
+
+  const primaries = supported.filter((m) => !m.isDecisionCapable);
+  const listHtml = primaries.length
+    ? primaries.map((m) => {
+        const isActive = Boolean(activePrimary && m.name === activePrimary);
+        const ctx = m.nativeWindow > 0 && typeof formatCompactDecisionTokens === "function"
+          ? `${formatCompactDecisionTokens(m.nativeWindow)} ctx` : "";
+        const sizeStr = m.sizeBytes > 0 && typeof formatDecisionBytes === "function" ? formatDecisionBytes(m.sizeBytes) : "";
+        return `
+          <button type="button" class="btn switch-modal-row ${isActive ? "is-active" : ""}" data-select-model-name="${escapeHtml(m.name || "")}" data-select-model-path="${escapeHtml(m.packPath || "")}" data-close-switch-modal="true">
+            <div style="min-width:0;flex:1;">
+              <div style="font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.name)}</div>
+              <div class="switch-modal-meta">
+                ${sizeStr ? `<span class="dec-pill mono">${escapeHtml(sizeStr)}</span>` : ""}
+                ${ctx ? `<span class="dec-pill mono">${escapeHtml(ctx)}</span>` : ""}
+                ${m.hasVision ? `<span class="dec-pill mono">Vision</span>` : ""}
+              </div>
+            </div>
+            <span class="${isActive ? "ink-secondary" : "ink-primary"} mono" style="flex-shrink:0;">${isActive ? "Loaded" : "Select"}</span>
+          </button>`;
+      }).join("")
+    : `<div class="panel-sub" style="padding:18px;text-align:center;">No primary LLM packs found in <code>~/.qwg/models</code>.</div>`;
+  return {
+    title: "Switch Primary Model (System-2)",
+    sub: "Generative LLMs only — Decision packs live in the Decision slot.",
+    listHtml,
+    footerHtml: `<span class="panel-sub">Looking for a decision model?</span><button type="button" class="dec-hero-link ink-primary" onclick="openSwitchModelModal('decision')">Switch Decision Slot →</button>`
+  };
+}
+
+function openSwitchModelModal(role) {
   const dialog = document.getElementById("modal-switch-model");
   const list = document.getElementById("modal-model-options");
   if (!dialog || !list) return;
   loadDiscoveredModels().then(() => {
-    const supported = discoveredModelsList.filter((m) => m.supported !== false);
-    list.innerHTML = supported.map((m) => {
-      const modelName = String(m.name || "");
-      const packPath = String(m.packPath || "");
-      return `
-        <button type="button" class="btn" style="justify-content:space-between;width:100%;" data-select-model-name="${escapeHtml(modelName)}" data-select-model-path="${escapeHtml(packPath)}" data-close-switch-modal="true">
-          <span>${escapeHtml(m.name)}</span>
-          <span class="ink-primary mono">Select</span>
-        </button>`;
-    }).join("");
-    if (typeof dialog.showModal === "function") dialog.showModal();
+    const view = buildSwitchModelModalContent(role || "primary");
+    const titleEl = document.getElementById("switch-dialog-title");
+    const subEl = document.getElementById("switch-dialog-sub");
+    const footEl = document.getElementById("modal-model-footer");
+    if (titleEl) titleEl.textContent = view.title;
+    if (subEl) subEl.textContent = view.sub;
+    list.innerHTML = view.listHtml;
+    if (footEl) footEl.innerHTML = view.footerHtml;
+    if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
   });
 }
 
@@ -228,30 +306,56 @@ function setLogFilter(filterName) {
 function toggleLogWrap() {
   logWrap = !logWrap;
   const btn = document.getElementById("logs-wrap-btn");
-  if (btn) btn.textContent = `Wrap: ${logWrap ? "On" : "Off"}`;
+  if (btn) {
+    btn.textContent = `Wrap: ${logWrap ? "On" : "Off"}`;
+    btn.setAttribute("aria-pressed", String(logWrap));
+  }
   renderLogsView();
 }
 
 function toggleLogFollow() {
   logFollow = !logFollow;
   const btn = document.getElementById("logs-follow-btn");
-  if (btn) btn.textContent = `Follow: ${logFollow ? "On" : "Off"}`;
+  if (btn) {
+    btn.textContent = `Follow: ${logFollow ? "On" : "Off"}`;
+    btn.setAttribute("aria-pressed", String(logFollow));
+  }
   renderLogsView();
+}
+
+function classifyLogLine(line) {
+  const isHttp = line.includes(" -> ") || /\b(GET|POST|PUT|DELETE|PATCH)\s+\//.test(line);
+  if (isHttp) return "HTTP";
+  for (const lvl of ["ERROR", "WARN", "INFO", "DEBUG"]) {
+    if (line.includes(` ${lvl} `) || line.includes(`[${lvl}]`)) return lvl;
+  }
+  if (line.includes(" ERR ") || line.includes(" ERR |")) return "ERROR";
+  return "INFO";
+}
+
+function updateLogFilterCounts() {
+  const counts = { ALL: logBuffer.length, HTTP: 0, INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 };
+  for (const line of logBuffer) {
+    const cls = classifyLogLine(line);
+    if (counts[cls] !== undefined) counts[cls] += 1;
+  }
+  Object.keys(counts).forEach((k) => {
+    const el = document.querySelector(`[data-log-count="${k}"]`);
+    if (el) el.textContent = String(counts[k]);
+  });
 }
 
 function filteredLogLines() {
   const q = (document.getElementById("logs-search")?.value || "").trim().toLowerCase();
   return logBuffer.filter((line) => {
-    const isHttp = line.includes(" -> ") || /\b(GET|POST|PUT|DELETE|PATCH)\s+\//.test(line);
     let levelMatch = true;
-    if (activeLogFilter === "HTTP") levelMatch = isHttp;
-    else if (activeLogFilter !== "ALL") levelMatch = line.includes(` ${activeLogFilter} `) || line.includes(`[${activeLogFilter}]`);
+    if (activeLogFilter !== "ALL") levelMatch = classifyLogLine(line) === activeLogFilter;
     if (!levelMatch) return false;
     return !q || line.toLowerCase().includes(q);
   });
 }
 
-function formatLogEntryHtml(line) {
+function formatLogEntry(line) {
   const m = line.match(/^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\]?\s+(INFO|WARN|ERROR|ERR|DEBUG)\s*(?:\|\s*)?([\s\S]*)$/);
   const isHttp = line.includes(" -> ") || /\b(GET|POST|PUT|DELETE|PATCH)\s+\//.test(line);
   if (m) {
@@ -264,7 +368,7 @@ function formatLogEntryHtml(line) {
     const bodyCls = lvl === "ERROR" ? "ink-error"
       : lvl === "WARN" ? "ink-tertiary"
       : lvl === "DEBUG" ? "ink-muted" : "";
-    return `<span class="log-ts">${escapeHtml(ts)}</span><span class="log-badge ${badgeCls}">${escapeHtml(isHttp ? "HTTP" : lvl)}</span><span class="${bodyCls}">${escapeHtml(rest)}</span>`;
+    return { structured: true, html: `<span class="log-ts">${escapeHtml(ts)}</span><span class="log-badge ${badgeCls}">${escapeHtml(isHttp ? "HTTP" : lvl)}</span><span class="log-entry-msg ${bodyCls}">${escapeHtml(rest)}</span>` };
   }
   const httpMatch = line.match(/^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\]?\s+((?:GET|POST|PUT|DELETE|PATCH)\s+\/[\s\S]*)$/);
   if (httpMatch) {
@@ -272,16 +376,17 @@ function formatLogEntryHtml(line) {
     const isErrStatus = /\b[45]\d{2}\b/.test(rest);
     const badgeCls = isErrStatus ? "log-lvl-error" : "log-lvl-http";
     const bodyCls = isErrStatus ? "ink-error" : "";
-    return `<span class="log-ts">${escapeHtml(ts)}</span><span class="log-badge ${badgeCls}">HTTP</span><span class="${bodyCls}">${escapeHtml(rest)}</span>`;
+    return { structured: true, html: `<span class="log-ts">${escapeHtml(ts)}</span><span class="log-badge ${badgeCls}">HTTP</span><span class="log-entry-msg ${bodyCls}">${escapeHtml(rest)}</span>` };
   }
   const fallbackCls = (line.includes(" ERROR ") || line.includes(" ERR |")) ? "ink-error"
     : line.includes(" WARN ") ? "ink-tertiary"
     : line.includes(" DEBUG ") ? "ink-muted"
     : line.includes(" -> 200 OK") ? "ink-secondary" : "";
-  return `<span class="${fallbackCls}">${escapeHtml(line)}</span>`;
+  return { structured: false, html: `<span class="log-entry-msg ${fallbackCls}">${escapeHtml(line)}</span>` };
 }
 
 function renderLogsView() {
+  updateLogFilterCounts();
   const box = document.getElementById("logs-scroll");
   if (!box) return;
   const lines = filteredLogLines();
@@ -290,7 +395,8 @@ function renderLogsView() {
     return;
   }
   box.innerHTML = lines.map((line) => {
-    return `<div class="log-entry ${logWrap ? "" : "nowrap"}">${formatLogEntryHtml(line)}</div>`;
+    const entry = formatLogEntry(line);
+    return `<div class="log-entry${entry.structured ? " is-structured" : ""}${logWrap ? "" : " nowrap"}">${entry.html}</div>`;
   }).join("");
   if (logFollow) box.scrollTop = box.scrollHeight;
 }
@@ -325,11 +431,24 @@ function handleDelegatedActionClick(event) {
     unmountVaultPackFromModal(unmountVaultBtn.getAttribute("data-unmount-vault-pack") || "");
     return;
   }
+  const clearDecBtn = event.target && event.target.closest ? event.target.closest("[data-clear-decision-default]") : null;
+  if (clearDecBtn && typeof unloadDecisionSidecarFromWeb === "function") {
+    unloadDecisionSidecarFromWeb(true);
+    closeSwitchModelModal();
+    return;
+  }
+  const unloadDecBtn = event.target && event.target.closest ? event.target.closest("[data-unload-decision-sidecar]") : null;
+  if (unloadDecBtn && typeof unloadDecisionSidecarFromWeb === "function") {
+    unloadDecisionSidecarFromWeb(false);
+    return;
+  }
   const loadDecBtn = event.target && event.target.closest ? event.target.closest("[data-load-decision-path]") : null;
   if (loadDecBtn && typeof loadDecisionSidecarFromWeb === "function") {
     const p = loadDecBtn.getAttribute("data-load-decision-path") || "";
     const vis = loadDecBtn.getAttribute("data-load-decision-vision") !== "false";
-    loadDecisionSidecarFromWeb(p, "auto", vis);
+    const persist = loadDecBtn.getAttribute("data-persist-decision") === "true";
+    loadDecisionSidecarFromWeb(p, "auto", vis, persist);
+    if (loadDecBtn.getAttribute("data-close-switch-modal") === "true") closeSwitchModelModal();
     return;
   }
   const btn = event.target && event.target.closest ? event.target.closest("[data-select-model-name]") : null;
@@ -505,6 +624,17 @@ function initInterestTooltips() {
   }
 }
 
+function syncHeaderBrandTooltip() {
+  const brand = document.getElementById("header-brand");
+  const portEl = document.getElementById("header-port");
+  const ageEl = document.getElementById("model-age");
+  if (!brand) return;
+  const parts = ["Qwegn Engine"];
+  if (portEl?.textContent) parts.push(portEl.textContent);
+  if (ageEl?.textContent && ageEl.textContent !== "—") parts.push(ageEl.textContent);
+  brand.title = parts.join(" · ");
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     wireModernWebPlatformControls();
@@ -512,8 +642,12 @@ if (typeof window !== "undefined") {
     const port = new URL(API_BASE, window.location.href).port;
     const portEl = document.getElementById("header-port");
     if (portEl) portEl.textContent = port ? `Port ${port}` : "Port —";
+    syncHeaderBrandTooltip();
 
-    const tabParam = new URLSearchParams(window.location.search).get("tab");
+    const params = new URLSearchParams(window.location.search);
+    const filterParam = params.get("filter");
+    if (filterParam && typeof setModelsFilter === "function") setModelsFilter(filterParam);
+    const tabParam = params.get("tab");
     if (tabParam) switchTab(tabParam, false);
 
     if (typeof document !== "undefined") {
@@ -523,6 +657,7 @@ if (typeof window !== "undefined") {
     wireSparklineHover();
     window.addEventListener("resize", syncHeroTitleMarquee);
     fetchDashboard();
+    loadDiscoveredModels();
     initMetricsStream();
     fetchEngineInfo();
     if (typeof initWebUpdates === "function") initWebUpdates();

@@ -30,10 +30,13 @@ struct QWDecisionAttnLayerWeights: @unchecked Sendable {
     let qProj: QWLinearWeight
     let kProj: QWLinearWeight
     let vProj: QWLinearWeight
+    let qkvProj: QWLinearWeight?
+    let kvProj: QWLinearWeight?
     let oProj: QWLinearWeight
     let qBias: QWTensorValue?
     let kBias: QWTensorValue?
     let vBias: QWTensorValue?
+    let qkvBias: QWTensorValue?
     let oBias: QWTensorValue?
     let qNorm: QWTensorValue?
     let kNorm: QWTensorValue?
@@ -63,8 +66,18 @@ struct QWDecisionLoadedLayer: @unchecked Sendable {
     let ffnDownBias: QWTensorValue?
 }
 
+enum QWDecisionEmbedWeight: @unchecked Sendable {
+    case bf16(QWTensorValue)
+    case quant(QWWeightView)
+
+    var bf16Tensor: QWTensorValue? {
+        if case .bf16(let t) = self { return t }
+        return nil
+    }
+}
+
 struct QWDecisionPackWeights: @unchecked Sendable {
-    let embedTokens: QWTensorValue
+    let embedTokens: QWDecisionEmbedWeight
     let posEmbedBF16: QWTensorValue?
     let embedNorm: QWDecisionNormTensor?
     let finalNorm: QWDecisionNormTensor?
@@ -129,16 +142,6 @@ enum QWDecisionWeightLoader {
         let kvDim = descriptor.kvHeads * descriptor.headDim
         let prefix = resolvePrefix(source)
 
-        let embName = resolveName(source, [
-            prefix + "embed_tokens.weight",
-            prefix + "tok_embeddings.weight",
-            prefix + "embeddings.word_embeddings.weight",
-            prefix + "embeddings.tok_embeddings.weight",
-            "embed_tokens.weight",
-            "embeddings.word_embeddings.weight",
-        ]) ?? "\(prefix)embed_tokens.weight"
-        let embedTokens = try loadBF16Tensor(name: embName, rows: vocab, cols: hidden, source: source, hal: hal, buffers: &buffers)
-
         let posEmbedName = resolveName(source, [
             prefix + "embeddings.position_embeddings.weight",
             "embeddings.position_embeddings.weight",
@@ -147,6 +150,28 @@ enum QWDecisionWeightLoader {
             guard let dims = tensorShape(name: pName, source: source), dims.count == 2, dims[1] == hidden else { return nil }
             return try loadBF16Tensor(name: pName, rows: dims[0], cols: hidden, source: source, hal: hal, buffers: &buffers)
         }
+        let embName = resolveName(source, [
+            prefix + "embed_tokens.weight",
+            prefix + "tok_embeddings.weight",
+            prefix + "embeddings.word_embeddings.weight",
+            prefix + "embeddings.tok_embeddings.weight",
+            "embed_tokens.weight",
+            "embeddings.word_embeddings.weight",
+        ]) ?? "\(prefix)embed_tokens.weight"
+        let requireBF16Embed = descriptor.tieWordEmbeddings || posEmbedBF16 != nil
+        let embedTokens: QWDecisionEmbedWeight = try {
+            if !requireBF16Embed, case .qwp(let pack) = source,
+               let entry = pack.tensors[embName], entry.rawOff == nil,
+               let lin = try? loadLinear(name: embName, n: vocab, k: hidden, source: source, hal: hal, buffers: &buffers),
+               !lin.needsRotation,
+               case .quant(let view) = lin,
+               !view.containerKind.isSHVQ, view.containerKind.groupSize % 32 == 0,
+               hidden % view.containerKind.groupSize == 0 {
+                return .quant(view)
+            }
+            let bf16 = try loadBF16Tensor(name: embName, rows: vocab, cols: hidden, source: source, hal: hal, buffers: &buffers)
+            return .bf16(bf16)
+        }()
         let embedNorm = try loadOptionalNorm(
             weightCandidates: [prefix + "embeddings.LayerNorm.weight", prefix + "embeddings.norm.weight", "embeddings.LayerNorm.weight"],
             biasCandidates: [prefix + "embeddings.LayerNorm.bias", prefix + "embeddings.norm.bias", "embeddings.LayerNorm.bias"],
@@ -169,6 +194,11 @@ enum QWDecisionWeightLoader {
         var loadedLayers: [QWDecisionLoadedLayer] = []
         loadedLayers.reserveCapacity(descriptor.numLayers)
 
+        let isLayerNormNormKind: Bool = {
+            if case .layerNorm = descriptor.normKind { return true }
+            return false
+        }()
+        let allowPostAttnAsPostBlock = descriptor.useSandwichNorm || isLayerNormNormKind
         for l in 0..<descriptor.numLayers {
             let lp = resolveLayerPrefix(source: source, prefix: prefix, layer: l)
             let preBlock = try loadOptionalNorm(
@@ -176,14 +206,26 @@ enum QWDecisionWeightLoader {
                 biasCandidates: [lp + "operator_norm.bias", lp + "input_layernorm.bias", lp + "attn_norm.bias", lp + "attention_norm.bias"],
                 count: hidden, source: source, hal: hal, buffers: &buffers
             )
+            var postBlockWeights = [lp + "post_operator_norm.weight", lp + "attention.output.LayerNorm.weight"]
+            var postBlockBiases = [lp + "post_operator_norm.bias", lp + "attention.output.LayerNorm.bias"]
+            if allowPostAttnAsPostBlock {
+                postBlockWeights.append(lp + "post_attention_layernorm.weight")
+                postBlockBiases.append(lp + "post_attention_layernorm.bias")
+            }
             let postBlock = try loadOptionalNorm(
-                weightCandidates: [lp + "post_operator_norm.weight", lp + "attention.output.LayerNorm.weight", lp + "post_attention_layernorm.weight"],
-                biasCandidates: [lp + "post_operator_norm.bias", lp + "attention.output.LayerNorm.bias", lp + "post_attention_layernorm.bias"],
+                weightCandidates: postBlockWeights,
+                biasCandidates: postBlockBiases,
                 count: hidden, source: source, hal: hal, buffers: &buffers
             )
+            var preFFNWeights = [lp + "ffn_norm.weight", lp + "mlp_norm.weight", lp + "ffn.norm.weight"]
+            var preFFNBiases = [lp + "ffn_norm.bias", lp + "mlp_norm.bias", lp + "ffn.norm.bias"]
+            if !allowPostAttnAsPostBlock {
+                preFFNWeights.insert(lp + "post_attention_layernorm.weight", at: 2)
+                preFFNBiases.insert(lp + "post_attention_layernorm.bias", at: 2)
+            }
             let preFFN = try loadOptionalNorm(
-                weightCandidates: [lp + "ffn_norm.weight", lp + "mlp_norm.weight", lp + "post_attention_layernorm.weight", lp + "ffn.norm.weight"],
-                biasCandidates: [lp + "ffn_norm.bias", lp + "mlp_norm.bias", lp + "post_attention_layernorm.bias", lp + "ffn.norm.bias"],
+                weightCandidates: preFFNWeights,
+                biasCandidates: preFFNBiases,
                 count: hidden, source: source, hal: hal, buffers: &buffers
             )
             let postFFN = try loadOptionalNorm(
@@ -221,14 +263,20 @@ enum QWDecisionWeightLoader {
                 let vName = resolveName(source, [lp + "self_attn.v_proj.weight", lp + "attn.v_proj.weight", lp + "attention.self.value.weight"]) ?? (lp + "self_attn.v_proj.weight")
                 let oName = resolveName(source, [lp + "self_attn.o_proj.weight", lp + "attn.Wo.weight", lp + "attn.o_proj.weight", lp + "attention.output.dense.weight"]) ?? (lp + "self_attn.o_proj.weight")
 
-                let qW = try loadLinear(name: qName, n: qDim, k: hidden, source: source, hal: hal, buffers: &buffers)
-                let kW = try loadLinear(name: kName, n: kvDim, k: hidden, source: source, hal: hal, buffers: &buffers)
-                let vW = try loadLinear(name: vName, n: kvDim, k: hidden, source: source, hal: hal, buffers: &buffers)
+                let (qW, kW, vW, qkvW, kvW) = try loadAttentionQKV(
+                    qName: qName, kName: kName, vName: vName,
+                    qDim: qDim, kvDim: kvDim, k: hidden,
+                    source: source, hal: hal, buffers: &buffers
+                )
                 let oW = try loadLinear(name: oName, n: hidden, k: qDim, source: source, hal: hal, buffers: &buffers)
 
                 let qBias = try loadOptionalVector(candidates: [lp + "self_attn.q_proj.bias", lp + "attn.q_proj.bias", lp + "attention.self.query.bias"], count: qDim, source: source, hal: hal, buffers: &buffers)
                 let kBias = try loadOptionalVector(candidates: [lp + "self_attn.k_proj.bias", lp + "attn.k_proj.bias", lp + "attention.self.key.bias"], count: kvDim, source: source, hal: hal, buffers: &buffers)
                 let vBias = try loadOptionalVector(candidates: [lp + "self_attn.v_proj.bias", lp + "attn.v_proj.bias", lp + "attention.self.value.bias"], count: kvDim, source: source, hal: hal, buffers: &buffers)
+                let qkvBias = try packOptionalQKVBias(
+                    qBias: qBias, kBias: kBias, vBias: vBias,
+                    qDim: qDim, kvDim: kvDim, hal: hal, buffers: &buffers
+                )
                 let oBias = try loadOptionalVector(candidates: [lp + "self_attn.o_proj.bias", lp + "attn.Wo.bias", lp + "attn.o_proj.bias", lp + "attention.output.dense.bias"], count: hidden, source: source, hal: hal, buffers: &buffers)
 
                 let qNorm = try loadOptionalVector(candidates: [lp + "self_attn.q_norm.weight", lp + "self_attn.q_layernorm.weight"], count: descriptor.headDim, source: source, hal: hal, buffers: &buffers)
@@ -240,8 +288,8 @@ enum QWDecisionWeightLoader {
                     || oW.needsRotation || (gateW?.needsRotation ?? false)
                 let sw = descriptor.layerSlidingWindow(l)
                 op = .attn(QWDecisionAttnLayerWeights(
-                    qProj: qW, kProj: kW, vProj: vW, oProj: oW,
-                    qBias: qBias, kBias: kBias, vBias: vBias, oBias: oBias,
+                    qProj: qW, kProj: kW, vProj: vW, qkvProj: qkvW, kvProj: kvW, oProj: oW,
+                    qBias: qBias, kBias: kBias, vBias: vBias, qkvBias: qkvBias, oBias: oBias,
                     qNorm: qNorm, kNorm: kNorm, gateProj: gateW,
                     isSliding: (lKind == "sliding_attention") || (sw > 0),
                     isBidirectional: lKind == "encoder_attention" || lKind == "bidirectional_attention",
@@ -287,8 +335,8 @@ enum QWDecisionWeightLoader {
             ?? .vocabVerbalizer(vocabSize: vocab, tieEmbeddings: descriptor.tieWordEmbeddings, sparseGatherThreshold: 256)
         let headWeights = try loadHeadWeights(
             head: headKind, activationKind: descriptor.activationKind,
-            prefix: prefix, hidden: hidden, source: source, hal: hal,
-            buffers: &buffers, embedTokens: embedTokens
+            prefix: prefix, vocab: vocab, hidden: hidden, source: source, hal: hal,
+            buffers: &buffers, embedTokens: embedTokens.bf16Tensor
         )
 
         return QWDecisionPackWeights(
@@ -593,7 +641,17 @@ enum QWDecisionWeightLoader {
                 let isVis = isVisionOrMediaTensorName(name)
                 if isVis && !loadVision { continue }
                 guard let layout = PlaneLayout.resolve(entry), let rawBytes = layout.byteCount(entry) else { continue }
-                let loadedBytes = (entry.rawOff != nil && entry.kind == "f32") ? (rawBytes / 2) : rawBytes
+                let isLMHead = (name == "lm_head.weight" || name == "model.lm_head.weight")
+                let isEmbed = (name.hasSuffix("embed_tokens.weight") || name.hasSuffix("tok_embeddings.weight"))
+                let bf16Bytes = descriptor.vocab * descriptor.hidden * 2
+                let loadedBytes: Int
+                if isLMHead && entry.rawOff == nil {
+                    loadedBytes = bf16Bytes
+                } else if isEmbed && entry.rawOff == nil && (isTied || entry.hq != nil) {
+                    loadedBytes = bf16Bytes
+                } else {
+                    loadedBytes = (entry.rawOff != nil && entry.kind == "f32") ? (rawBytes / 2) : rawBytes
+                }
                 let aligned = max(64, qwAlignUp(loadedBytes, 64))
                 total += aligned
                 if isVis { visBytes += aligned }
@@ -621,10 +679,7 @@ enum QWDecisionWeightLoader {
 extension QWDecisionPackEngine {
     public static func estimateResidentBytes(at packPath: String, loadVision: Bool) -> Int? {
         let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
-        let desc: QWModelDescriptor? = {
-            guard let cfgURL = root.configURL, let data = try? Data(contentsOf: cfgURL) else { return nil }
-            return try? QWModelDescriptor.decode(configJSON: data)
-        }()
+        let desc: QWModelDescriptor? = root.configURL.flatMap { try? QWModelDescriptor.decode(configURL: $0) }
         return QWDecisionWeightLoader.estimateResidentBytes(root: root, descriptor: desc, loadVision: loadVision)
     }
 }

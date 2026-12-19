@@ -64,6 +64,11 @@ public enum QWModuleRegistry {
         familySpec(forPackModelId: modelId)?.isRecurrentLoopTrunk == true
     }
 
+    /// True when the pack's declared model id maps to a WideResidual trunk family.
+    public static func isWideResidualPackModelId(_ modelId: String) -> Bool {
+        familySpec(forPackModelId: modelId)?.isWideResidualTrunk == true
+    }
+
     /// The capabilities the module that serves a family offers.
     public static func capabilities(for family: QWModelDescriptor.Family) -> Set<QWKnobCapability> {
         moduleType(for: family)?.capabilities ?? []

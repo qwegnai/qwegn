@@ -21,15 +21,17 @@
 .models-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--gap-cell);
   flex-wrap: wrap;
-  flex: 1 1 260px;
+  flex: 1 1 240px;
+  min-width: 0;
   justify-content: flex-end;
 }
 
 .models-search-input {
-  min-width: 210px;
-  flex: 0 1 280px;
+  min-width: 180px;
+  max-width: 380px;
+  flex: 1 1 240px;
 }
 
 .models-dest-bar {
@@ -56,9 +58,12 @@
 }
 
 .models-hub-banner {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
   padding: 8px 11px;
   margin-bottom: 12px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--prefill-soft);
   border: 1px solid rgba(240, 180, 41, 0.35);
   color: var(--prefill);
@@ -181,10 +186,29 @@ article.model-card.has-update {
 .model-status-pill {
   width: auto;
   flex-shrink: 0;
+  min-height: var(--chip-h);
   border-radius: 999px;
-  padding: 2px 9px;
+  padding: 0 9px;
   font-size: 11px;
   font-weight: 600;
+}
+
+.model-status-pill.is-resident {
+  background: var(--active-soft);
+  border-color: rgba(52, 211, 153, 0.42);
+  color: var(--active);
+}
+
+.model-status-pill.is-installed {
+  background: var(--accent-soft);
+  border-color: rgba(103, 200, 255, 0.38);
+  color: var(--accent);
+}
+
+.model-status-pill.is-available {
+  background: rgba(103, 200, 255, 0.08);
+  border-color: rgba(103, 200, 255, 0.30);
+  color: #b7e4ff;
 }
 
 .model-status-pill.is-downloading {
@@ -313,11 +337,15 @@ progress.model-pull-progress:indeterminate::-moz-progress-bar {
 
 .model-hf-link {
   text-decoration: none;
-  color: var(--ink-secondary);
+  color: var(--ink);
+  background: transparent;
+  border-color: var(--border);
 }
 
 .model-hf-link:hover {
   color: var(--cool);
+  border-color: var(--border-strong);
+  background: var(--accent-soft);
 }
 
 @container (max-width: 280px) {

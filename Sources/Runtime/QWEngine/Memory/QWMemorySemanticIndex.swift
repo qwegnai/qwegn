@@ -165,6 +165,93 @@ public struct QWMemorySemanticIndex: Codable, Sendable, Equatable {
         )
     }
 
+    /// Reuses existing file vectors for unchanged paths without reading them from disk and refits centroids.
+    public static func updateIncremental(
+        existing: QWMemorySemanticIndex?,
+        entries: [QWMemoryManifest.FileEntry],
+        rootPath: String? = nil,
+        contentsByPath: [String: String]? = nil,
+        unchangedPaths: Set<String>,
+        epochs: Double = 2.0,
+        seed: UInt64 = 20261110
+    ) -> QWMemorySemanticIndex {
+        let d = embeddingDim
+        guard let existing, !unchangedPaths.isEmpty, existing.dim == d, !entries.isEmpty else {
+            return build(entries: entries, rootPath: rootPath, contentsByPath: contentsByPath, epochs: epochs, seed: seed)
+        }
+        var existingRowByPath: [String: Int] = [:]
+        existingRowByPath.reserveCapacity(existing.filePaths.count)
+        for (idx, path) in existing.filePaths.enumerated() {
+            existingRowByPath[path] = idx
+        }
+        let rootURL = rootPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let n = entries.count
+        var paths: [String] = []
+        paths.reserveCapacity(n)
+        var vectorsF32 = [Float](repeating: 0, count: n * d)
+
+        for (idx, entry) in entries.enumerated() {
+            paths.append(entry.relativePath)
+            if unchangedPaths.contains(entry.relativePath),
+               let oldRow = existingRowByPath[entry.relativePath],
+               (oldRow + 1) * d <= existing.fileVectorsF32.count {
+                let srcOff = oldRow * d
+                let dstOff = idx * d
+                for c in 0..<d {
+                    vectorsF32[dstOff + c] = existing.fileVectorsF32[srcOff + c]
+                }
+                continue
+            }
+            let anchorText = entry.relativePath + " " + entry.symbols.joined(separator: " ")
+            var bodyCode = ""
+            let rawBody = contentsByPath?[entry.relativePath]
+                ?? rootURL.flatMap { QWDocumentIngestor.readFormattedText(for: entry, rootURL: $0) }
+            if let body = rawBody, !body.isEmpty {
+                let sampled = Self.sampleDocumentText(body, maxBytes: 24_576)
+                var kept: [Substring] = []
+                for line in sampled.split(whereSeparator: \.isNewline) {
+                    let t = line.drop(while: { $0 == " " || $0 == "\t" })
+                    if t.hasPrefix("//") || t.hasPrefix("/*") || t.hasPrefix("*") || t.hasPrefix("--") {
+                        continue
+                    }
+                    kept.append(t)
+                }
+                bodyCode = kept.joined(separator: " ")
+            }
+            var weights = extractWeightedTerms(anchorText, scale: 3.0)
+            for (term, w) in extractWeightedTerms(bodyCode, scale: 1.0) {
+                weights[term, default: 0] += w
+            }
+            var vec = [Float](repeating: 0, count: d)
+            for (term, rawTF) in weights {
+                projectTerm(term, weight: 1.0 + log(max(1.0, rawTF)), into: &vec)
+            }
+            normalizeUnit(&vec)
+            let dstOff = idx * d
+            for c in 0..<d {
+                vectorsF32[dstOff + c] = vec[c]
+            }
+        }
+
+        let vecsF16 = vectorsF32.map { Float16($0).bitPattern }
+        guard n >= 16 else {
+            return QWMemorySemanticIndex(
+                dim: d, clusterCount: 0, filePaths: paths,
+                fileVectorsF16: vecsF16, centroidsF16: [], invertedLists: []
+            )
+        }
+        let k = min(64, max(2, n / 8))
+        let (centroidsF32, lists) = fitSphericalEmeansLastEpoch(
+            vectors: vectorsF32, count: n, dim: d, k: k, epochs: epochs, seed: seed
+        )
+        return QWMemorySemanticIndex(
+            dim: d, clusterCount: k, filePaths: paths,
+            fileVectorsF16: vecsF16,
+            centroidsF16: centroidsF32.map { Float16($0).bitPattern },
+            invertedLists: lists
+        )
+    }
+
     /// Queries the semantic index in `< 0.5 ms`, probing top `e-means` centroids and returning `(path, cosine)` hits.
     public func query(
         _ queryText: String,

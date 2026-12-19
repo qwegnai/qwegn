@@ -320,7 +320,7 @@ public enum OpenAIResponsesMapper {
         let effectiveAllowTags = allowReasoningTags || ((!isConstrainedJson || effectiveStartsInThinking) && !thinkingExplicitlyDisabled)
         let effectiveAllowInk2 = allowInk2Markers && (!isConstrainedJson || effectiveStartsInThinking)
         let parsed = QWToolCallParser.parse(
-            text: result.content, tools: chatReq.tools,
+            text: result.content, tools: chatReq.allActiveTools,
             startsInThinking: effectiveStartsInThinking,
             truncated: result.truncated, allowToolCalls: hasActiveTools,
             allowReasoningTags: effectiveAllowTags,

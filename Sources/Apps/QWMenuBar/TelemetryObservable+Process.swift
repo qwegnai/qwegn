@@ -149,7 +149,7 @@ extension TelemetryObservable {
                 return
             }
 
-            self.modelLoadedOnStart = !self.settings.lazyLoad
+            self.modelLoadedOnStart = false
             try? QWSettingsManager.shared.saveSettings(self.settings)
             let configPath = QWSettingsManager.defaultSettingsFileURL.path
             QWServerLogger.shared.log(.info, "Starting engine via \(binaryPath) --config \(configPath)…")
@@ -210,7 +210,7 @@ extension TelemetryObservable {
                     self.engineState = .serverUp(isLoaded: self.engineInfo?.parameters.isLoaded ?? false)
                     self.connection = .connected
                     self.isStartingProcess = false
-                    if !self.settings.lazyLoad { self.modelLoadedOnStart = true }
+                    self.modelLoadedOnStart = self.engineInfo?.parameters.isLoaded ?? false
                     self.syncStreamsToVisibility()
                     QWServerLogger.shared.log(.info, "Engine running at \(self.settings.host):\(self.settings.port)")
                 } else {

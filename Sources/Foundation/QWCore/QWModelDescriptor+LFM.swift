@@ -73,6 +73,8 @@ extension QWModelDescriptor {
         let perKindRoPE: PerKindRoPEConfig?
         let attnGateMode: AttnGateMode
         let decisionConfig: QWDecisionModelConfig?
+        let isDecisionEncoderArchitecture: Bool
+        let queryPosScaling: QueryPosScalingConfig?
     }
 
     internal static func decodeLFMAndDecisionTraits(
@@ -145,13 +147,26 @@ extension QWModelDescriptor {
             text: t, env: env, familySpec: familySpec,
             resolvedMaxPos: resolvedMaxPos, tieWordEmbeddings: tieWordEmbeddings
         )
+        let archs = t.architectures ?? env.architectures ?? []
+        let isDecArch = archs.contains(where: { $0.hasSuffix("ForDecision") })
+            || (t.is_causal == false || env.is_causal == false)
+        let qpsBeta = t.rope_parameters?.llama_4_scaling_beta
+        let qpsOrig = t.rope_parameters?.original_max_position_embeddings
+            ?? t.original_max_position_embeddings
+            ?? env.original_max_position_embeddings
+        let queryPosScaling: QueryPosScalingConfig? = {
+            guard let b = qpsBeta, b > 0, b.isFinite, let orig = qpsOrig, orig > 0 else { return nil }
+            return QueryPosScalingConfig(beta: Float(b), originalMaxPosition: orig)
+        }()
         return DecodedLFMTraits(
             shortConv: shortConv,
             normKind: normKind,
             useSandwichNorm: sandwich,
             perKindRoPE: perKindRoPE,
             attnGateMode: gateMode,
-            decisionConfig: decisionConfig
+            decisionConfig: decisionConfig,
+            isDecisionEncoderArchitecture: isDecArch,
+            queryPosScaling: queryPosScaling
         )
     }
 
@@ -213,8 +228,43 @@ extension QWModelDescriptor {
                 defaultScoreReadout: "mean"
             )
         }
-        let rawId2Label = t.id2label ?? env.id2label
         let archs = t.architectures ?? env.architectures ?? []
+        let isForDecision = archs.contains(where: { $0.hasSuffix("ForDecision") })
+        let isBidirectionalMaskDecision = (t.is_causal == false || env.is_causal == false)
+            && (t.mask_token_id != nil || env.mask_token_id != nil)
+        if isForDecision || isBidirectionalMaskDecision {
+            let readoutId = t.mask_token_id ?? env.mask_token_id ?? 100
+            let stateEndId = t.state_end_token_id ?? env.state_end_token_id
+            let modelMaxLen = t.model_max_length ?? env.model_max_length ?? resolvedMaxPos
+            let maxInput = max(1, min(resolvedMaxPos, modelMaxLen))
+            let defaultAZ = (65...90).map { String(UnicodeScalar($0)!) }
+            let topo: QWDecisionModelConfig.AttentionTopology = (stateEndId != nil)
+                ? .packedSharedStateIsolated(maxQuestions: 512)
+                : .bidirectionalEncoder(isolateMediaPrefix: false)
+            return QWDecisionModelConfig(
+                framing: .jsonEnvelope(
+                    systemPrompt: QWDecisionModelConfig.defaultJsonEnvelopeSystemPrompt,
+                    choiceLabels: defaultAZ,
+                    scoreLabels: defaultAZ,
+                    noulLabels: ["A", "B"],
+                    noulOptions: ["false", "true"],
+                    readoutTokenId: readoutId,
+                    stateEndTokenId: stateEndId,
+                    maxInputTokens: maxInput,
+                    maxQuestions: 512,
+                    maxCandidatesPerRead: 1024,
+                    defaultLayout: "state_sees_own_question"
+                ),
+                topology: topo,
+                head: .vocabVerbalizer(vocabSize: t.vocab_size, tieEmbeddings: tieWordEmbeddings, sparseGatherThreshold: 256),
+                hasStatePointer: false,
+                hasGridReadout: false,
+                usesNumbersThousandthsGrid: false,
+                inlineTemperatures: env.temperatures ?? [:],
+                defaultScoreReadout: "mean"
+            )
+        }
+        let rawId2Label = t.id2label ?? env.id2label
         let isSeqCls = archs.contains(where: { $0.hasSuffix("ForSequenceClassification") })
         let isGenerativeArch = archs.contains(where: {
             $0.hasSuffix("ForCausalLM") || $0.hasSuffix("ForConditionalGeneration")
@@ -239,5 +289,97 @@ extension QWModelDescriptor {
             )
         }
         return nil
+    }
+
+    /// Overlays a companion `decision.json` (when present beside `config.json`) onto this descriptor.
+    public func applyingDecisionCompanion(in directoryURL: URL) -> QWModelDescriptor {
+        let candidates = [
+            directoryURL.appendingPathComponent("decision.json"),
+            directoryURL.deletingLastPathComponent().appendingPathComponent("decision.json"),
+        ]
+        guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let data = try? Data(contentsOf: url),
+              let comp = try? JSONDecoder().decode(QWDecisionCompanionConfig.self, from: data) else {
+            return self
+        }
+        var copy = self
+        let existing = copy.decisionConfig
+        let baseAZ = (65...90).map { String(UnicodeScalar($0)!) }
+        let (sysPrompt, oldChoice, oldScore, oldNoul, oldNoulOpts, oldReadout, oldStateEnd, oldMaxIn, oldMaxQ, oldMaxCand, oldLayout):
+            (String, [String], [String], [String], [String], Int, Int?, Int, Int, Int, String)
+        if case .jsonEnvelope(let sp, let cl, let sl, let nl, let no, let rId, let seId, let mIn, let mQ, let mC, let dl) = existing?.framing {
+            (sysPrompt, oldChoice, oldScore, oldNoul, oldNoulOpts, oldReadout, oldStateEnd, oldMaxIn, oldMaxQ, oldMaxCand, oldLayout) =
+                (sp, cl, sl, nl, no, rId, seId, mIn, mQ, mC, dl)
+        } else {
+            (sysPrompt, oldChoice, oldScore, oldNoul, oldNoulOpts, oldReadout, oldStateEnd, oldMaxIn, oldMaxQ, oldMaxCand, oldLayout) =
+                (QWDecisionModelConfig.defaultJsonEnvelopeSystemPrompt, baseAZ, baseAZ, ["A", "B"], ["false", "true"], 100, nil, maxPositionEmbeddings, 512, 1024, "state_sees_own_question")
+        }
+        let choiceLabels = comp.labels?["choice"].flatMap { $0.isEmpty ? nil : $0 } ?? oldChoice
+        let scoreLabels = comp.labels?["score"].flatMap { $0.isEmpty ? nil : $0 } ?? oldScore
+        let noulLabels = comp.labels?["noul"].flatMap { $0.count >= 2 ? $0 : nil } ?? oldNoul
+        let noulOptions = comp.noulOptions.flatMap { $0.count >= 2 ? $0 : nil } ?? oldNoulOpts
+        let readoutId = comp.readoutTokenId ?? oldReadout
+        let stateEndId = comp.stateEndTokenId ?? oldStateEnd
+        let maxIn = max(1, min(copy.maxPositionEmbeddings, comp.maxInputTokens ?? oldMaxIn))
+        let maxQ = max(1, comp.maxQuestions ?? oldMaxQ)
+        let maxCand = max(2, comp.maxCandidatesPerRead ?? oldMaxCand)
+        let layout = comp.decisionAttentionLayout ?? oldLayout
+        var mergedTemps = existing?.inlineTemperatures ?? [:]
+        if let compTemps = comp.temperature {
+            for (k, v) in compTemps where v.isFinite && v > 0 { mergedTemps[k] = v }
+        }
+        let topo: QWDecisionModelConfig.AttentionTopology = (stateEndId != nil)
+            ? .packedSharedStateIsolated(maxQuestions: maxQ)
+            : .bidirectionalEncoder(isolateMediaPrefix: false)
+        copy.decisionConfig = QWDecisionModelConfig(
+            framing: .jsonEnvelope(
+                systemPrompt: sysPrompt,
+                choiceLabels: choiceLabels,
+                scoreLabels: scoreLabels,
+                noulLabels: noulLabels,
+                noulOptions: noulOptions,
+                readoutTokenId: readoutId,
+                stateEndTokenId: stateEndId,
+                maxInputTokens: maxIn,
+                maxQuestions: maxQ,
+                maxCandidatesPerRead: maxCand,
+                defaultLayout: layout
+            ),
+            topology: topo,
+            head: existing?.head ?? .vocabVerbalizer(vocabSize: vocab, tieEmbeddings: tieWordEmbeddings, sparseGatherThreshold: 256),
+            hasStatePointer: false,
+            hasGridReadout: false,
+            usesNumbersThousandthsGrid: false,
+            boxEdgesMode: existing?.boxEdgesMode ?? "median",
+            visionMaxPixels: existing?.visionMaxPixels,
+            inlineTemperatures: mergedTemps,
+            defaultScoreReadout: existing?.defaultScoreReadout ?? "mean"
+        )
+        copy.capabilities.insert(.decision)
+        copy.role = .decisionEncoder
+        return copy
+    }
+
+    /// Effective input context ceiling for decision evaluation (respects companion framing caps).
+    public var effectiveDecisionContextLength: Int {
+        switch decisionConfig?.framing {
+        case .jsonEnvelope(_, _, _, _, _, _, _, let maxInput, _, _, _):
+            return max(1, min(maxPositionEmbeddings, maxInput))
+        case .optionMarkers(_, _, _, let maxLen, _, _):
+            return max(1, min(maxPositionEmbeddings, maxLen))
+        case .sequencePair(let maxLen):
+            return max(1, min(maxPositionEmbeddings, maxLen))
+        case .turnVerbalizer, .none:
+            return max(1, maxPositionEmbeddings)
+        }
+    }
+
+    /// Decodes a `config.json` file and applies any companion `decision.json` or HF quant overlays.
+    public static func decode(configURL: URL) throws -> QWModelDescriptor {
+        let data = try Data(contentsOf: configURL)
+        let dir = configURL.deletingLastPathComponent()
+        return try decode(configJSON: data)
+            .withInkling2HFQuantConfig(in: dir)
+            .applyingDecisionCompanion(in: dir)
     }
 }

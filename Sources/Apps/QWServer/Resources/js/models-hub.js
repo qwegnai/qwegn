@@ -5,6 +5,7 @@ let activeModelsFilter = "all";
 let modelsHubPollTimer = null;
 let modelsHubLastPhaseByRepo = {};
 let modelsHubPullModeByRepo = {};
+let lastModelsActiveSig = "";
 
 function formatModelBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "—";
@@ -129,6 +130,7 @@ function filteredModelsHubItems(items) {
     if (activeModelsFilter === "installed" && !item.installed) return false;
     if (activeModelsFilter === "updates" && !(item.installed && item.updateAvailable)) return false;
     if (activeModelsFilter === "available" && item.installed) return false;
+    if (activeModelsFilter === "decision" && !(item.role === "decision" || item.isDecisionCapable)) return false;
     if (activeModelsFilter === "drafters" && item.role !== "drafter") return false;
     if (!q) return true;
     const hay = [
@@ -166,13 +168,14 @@ function renderModelsHubMeta(payload) {
   const destEl = document.getElementById("models-dest-path");
   const freeEl = document.getElementById("models-free-disk");
   const syncEl = document.getElementById("models-hub-banner");
-  const counts = { all: 0, installed: 0, updates: 0, available: 0, drafters: 0 };
+  const counts = { all: 0, installed: 0, updates: 0, available: 0, decision: 0, drafters: 0 };
   const items = Array.isArray(payload.items) ? payload.items : [];
   items.forEach((m) => {
     counts.all += 1;
     if (m.installed) counts.installed += 1;
     else counts.available += 1;
     if (m.installed && m.updateAvailable) counts.updates += 1;
+    if (m.role === "decision" || m.isDecisionCapable) counts.decision += 1;
     if (m.role === "drafter") counts.drafters += 1;
   });
   Object.keys(counts).forEach((k) => {
@@ -284,31 +287,46 @@ function modelStickerHtml(item, activePull) {
 
 function renderModelHubCard(item, idx, payload) {
   const activeName = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.modelId : null;
+  const activeSidecarName = typeof publishedModel !== "undefined" && publishedModel && publishedModel.facts && publishedModel.facts.decisionSidecarLoaded
+    ? publishedModel.facts.decisionSidecarModel
+    : null;
   const isResident = Boolean(item.active || (activeName && item.name === activeName));
+  const isActiveSidecar = Boolean(activeSidecarName && item.name === activeSidecarName);
+  const isDecisionRole = Boolean(item.role === "decision" || item.isDecisionCapable);
   const pull = item.pullProgress;
   const activePull = isPullInFlight(pull);
   const pullError = Boolean(pull && pull.phase === "error");
   const hasUpdate = Boolean(item.installed && item.updateAvailable);
 
   let statusText = "Available";
-  let statusClass = "";
+  let statusClass = "is-available";
   if (activePull) {
     statusText = pull.phase === "queueing" ? "Queued" : "Downloading";
     statusClass = "is-downloading";
   } else if (pullError) {
     statusText = "Pull Failed";
     statusClass = "is-error";
+  } else if (isActiveSidecar) {
+    statusText = "Active Sidecar";
+    statusClass = "is-resident ink-secondary";
   } else if (isResident) {
     statusText = "Resident";
-    statusClass = "ink-secondary";
+    statusClass = "is-resident ink-secondary";
   } else if (item.installed && item.role === "drafter") {
     statusText = "Drafter";
     statusClass = "is-drafter";
+  } else if (item.installed && isDecisionRole) {
+    statusText = "Decision";
+    statusClass = "is-installed";
   } else if (item.installed) {
     statusText = "Installed";
+    statusClass = "is-installed";
   } else if (item.role === "drafter") {
     statusText = "Drafter · HF";
     statusClass = "is-drafter";
+  } else if (isDecisionRole) {
+    statusText = "Decision · HF";
+    statusClass = "is-available";
   }
 
   const subText = item.installed && item.packPath
@@ -348,10 +366,16 @@ function renderModelHubCard(item, idx, payload) {
     }
     if (item.role === "drafter") {
       actions.push(`<button type="button" class="btn btn-sm" data-configure-drafter-path="${escapeHtml(item.packPath || "")}" aria-label="Configure drafter ${escapeHtml(item.name)} in Settings">Configure Drafter →</button>`);
-    } else {
-      if (item.isDecisionCapable) {
-        actions.push(`<button type="button" class="btn btn-sm" data-load-decision-path="${escapeHtml(item.packPath || "")}" data-load-decision-vision="${item.hasVision ? "true" : "false"}">Load Sidecar</button>`);
+    } else if (isDecisionRole) {
+      if (isActiveSidecar) {
+        actions.push(`<button type="button" class="btn btn-danger btn-sm" data-unload-decision-sidecar="true">Unload Sidecar</button>`);
+      } else {
+        actions.push(`<button type="button" class="btn ${hasUpdate ? "" : "btn-primary"} btn-sm" data-load-decision-path="${escapeHtml(item.packPath || "")}" data-load-decision-vision="${item.hasVision ? "true" : "false"}">Load Sidecar</button>`);
       }
+      if (isResident) {
+        actions.push(`<button type="button" class="btn btn-sm" data-select-model-name="${escapeHtml(item.name)}" data-select-model-path="${escapeHtml(item.packPath || "")}" aria-label="Reload ${escapeHtml(item.name)}">Reload Model</button>`);
+      }
+    } else {
       actions.push(`<button type="button" class="btn ${isResident || hasUpdate ? "" : "btn-primary"} btn-sm" data-select-model-name="${escapeHtml(item.name)}" data-select-model-path="${escapeHtml(item.packPath || "")}" aria-label="${isResident ? "Reload" : "Activate"} ${escapeHtml(item.name)}">${isResident ? "Reload Model" : "Activate"}</button>`);
     }
   }
@@ -373,7 +397,7 @@ function renderModelHubCard(item, idx, payload) {
           <span class="model-size-pill mono num" title="Pack size">${escapeHtml(sizeLabel)}</span>
           ${fitPill}
         </div>
-        ${caps ? `<div class="model-card-caps">${caps}</div>` : ""}
+        <div class="model-card-caps">${caps}</div>
         ${modelPullProgressHtml(item, idx)}
       </div>
       <footer class="model-card-foot">
@@ -383,17 +407,64 @@ function renderModelHubCard(item, idx, payload) {
     </article>`;
 }
 
+function buildLocalModelsHubFallback() {
+  const models = typeof discoveredModelsList !== "undefined" && Array.isArray(discoveredModelsList) ? discoveredModelsList : [];
+  const drafters = typeof discoveredDraftersList !== "undefined" && Array.isArray(discoveredDraftersList) ? discoveredDraftersList : [];
+  const facts = typeof publishedModel !== "undefined" && publishedModel && publishedModel.facts ? publishedModel.facts : null;
+  const hostBytes = facts && typeof facts.physicalMemoryGB === "number" ? facts.physicalMemoryGB * 1073741824 : 0;
+  const toFit = (sz) => {
+    if (!hostBytes || !sz) return null;
+    return sz <= hostBytes * 0.78 ? "fits" : (sz <= hostBytes * 1.15 ? "streamed" : "exceeds");
+  };
+  const items = models.filter((m) => m && m.supported !== false).map((m) => ({
+    name: m.name,
+    packPath: m.packPath || "",
+    installed: true,
+    role: m.isDecisionCapable ? "decision" : "primary",
+    isDecisionCapable: Boolean(m.isDecisionCapable),
+    hasVision: Boolean(m.hasVision),
+    sizeBytes: typeof m.sizeBytes === "number" ? m.sizeBytes : null,
+    umaFit: toFit(m.sizeBytes),
+    capabilities: Array.isArray(m.capabilities) ? m.capabilities : []
+  })).concat(drafters.map((d) => ({
+    name: d.name,
+    packPath: d.packPath || "",
+    installed: true,
+    role: "drafter",
+    isDecisionCapable: false,
+    hasVision: false,
+    sizeBytes: typeof d.sizeBytes === "number" ? d.sizeBytes : null,
+    umaFit: toFit(d.sizeBytes),
+    capabilities: Array.isArray(d.capabilities) ? d.capabilities : ["drafter"]
+  })));
+  return { modelsDir: "~/.qwg/models", freeDiskBytes: null, physicalMemoryBytes: hostBytes, items };
+}
+
+function syncModelsHubActiveState(model) {
+  const facts = model && model.facts ? model.facts : null;
+  const sig = [
+    model ? model.modelId : "",
+    model && model.lifecycle ? model.lifecycle.phase : "",
+    Boolean(facts && facts.decisionSidecarLoaded),
+    facts ? facts.decisionSidecarModel : ""
+  ].join("|");
+  if (sig === lastModelsActiveSig) return;
+  lastModelsActiveSig = sig;
+  renderModelsHubView();
+}
+
 function renderModelsHubView() {
   const container = document.getElementById("models-cards-grid");
-  if (!container || !modelsHubPayload) return;
-  renderModelsHubMeta(modelsHubPayload);
-  const allItems = Array.isArray(modelsHubPayload.items) ? modelsHubPayload.items : [];
-  const visible = filteredModelsHubItems(allItems);
+  if (!container) return;
+  const payload = modelsHubPayload || buildLocalModelsHubFallback();
+  if (!payload || !Array.isArray(payload.items)) return;
+  renderModelsHubMeta(payload);
+  const visible = filteredModelsHubItems(payload.items);
   if (visible.length === 0) {
     container.innerHTML = `<div class="panel-sub" style="padding:24px;text-align:center;">No models match the active filter.</div>`;
     return;
   }
-  container.innerHTML = visible.map((item, idx) => renderModelHubCard(item, idx, modelsHubPayload)).join("");
+  container.innerHTML = visible.map((item, idx) => renderModelHubCard(item, idx, payload)).join("");
 }
 
 async function startModelPullFromHub(repoId, mode = "install") {

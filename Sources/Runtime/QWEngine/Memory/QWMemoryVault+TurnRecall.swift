@@ -16,9 +16,68 @@ extension QWMemoryVault {
     }
 
     private final class TurnRecallCacheStore: @unchecked Sendable {
+        static let maxRecallEntries = 2_048
+        static let recallEvictBatch = 512
+        static let maxTailDeltaEntries = 1_024
+        static let tailDeltaEvictBatch = 256
+
         let lock = NSLock()
         var v2RecallCache: [String: VaultRecallResult] = [:]
+        var v2RecallOrder: [String] = []
         var tailDeltaCache: [String: FrozenTurnDelta] = [:]
+        var tailDeltaOrder: [String] = []
+
+        func readRecall(forKey key: String) -> VaultRecallResult? {
+            guard let value = v2RecallCache[key] else { return nil }
+            promote(&v2RecallOrder, key: key)
+            return value
+        }
+
+        func readTailDelta(forKey key: String) -> FrozenTurnDelta? {
+            guard let value = tailDeltaCache[key] else { return nil }
+            promote(&tailDeltaOrder, key: key)
+            return value
+        }
+
+        func storeRecall(_ value: VaultRecallResult, forKey key: String) {
+            if v2RecallCache[key] == nil {
+                if v2RecallCache.count >= Self.maxRecallEntries {
+                    let dropCount = min(Self.recallEvictBatch, v2RecallOrder.count)
+                    for oldKey in v2RecallOrder.prefix(dropCount) {
+                        v2RecallCache.removeValue(forKey: oldKey)
+                    }
+                    v2RecallOrder.removeFirst(dropCount)
+                }
+                v2RecallOrder.append(key)
+            } else {
+                promote(&v2RecallOrder, key: key)
+            }
+            v2RecallCache[key] = value
+        }
+
+        func storeTailDelta(_ value: FrozenTurnDelta, forKey key: String) {
+            if tailDeltaCache[key] == nil {
+                if tailDeltaCache.count >= Self.maxTailDeltaEntries {
+                    let dropCount = min(Self.tailDeltaEvictBatch, tailDeltaOrder.count)
+                    for oldKey in tailDeltaOrder.prefix(dropCount) {
+                        tailDeltaCache.removeValue(forKey: oldKey)
+                    }
+                    tailDeltaOrder.removeFirst(dropCount)
+                }
+                tailDeltaOrder.append(key)
+            } else {
+                promote(&tailDeltaOrder, key: key)
+            }
+            tailDeltaCache[key] = value
+        }
+
+        private func promote(_ order: inout [String], key: String) {
+            if order.last == key { return }
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+            order.append(key)
+        }
     }
 
     private static let turnCacheStore = TurnRecallCacheStore()
@@ -27,7 +86,9 @@ extension QWMemoryVault {
     public static func clearTurnRecallCaches() {
         turnCacheStore.lock.withLock {
             turnCacheStore.v2RecallCache.removeAll(keepingCapacity: false)
+            turnCacheStore.v2RecallOrder.removeAll(keepingCapacity: false)
             turnCacheStore.tailDeltaCache.removeAll(keepingCapacity: false)
+            turnCacheStore.tailDeltaOrder.removeAll(keepingCapacity: false)
         }
     }
 
@@ -58,12 +119,11 @@ extension QWMemoryVault {
         fileManager: FileManager = .default
     ) -> FrozenTurnDelta {
         let key = "\(manifestStamp(manifest))|\(turnKey)"
-        let cached: FrozenTurnDelta? = turnCacheStore.lock.withLock { turnCacheStore.tailDeltaCache[key] }
-        if let cached {
-            return cached
-        }
         if isHistorical {
-            return FrozenTurnDelta()
+            let cached: FrozenTurnDelta? = turnCacheStore.lock.withLock {
+                turnCacheStore.readTailDelta(forKey: key)
+            }
+            return cached ?? FrozenTurnDelta()
         }
         let overlay = QWMemoryPack.computeDelta(
             for: manifest,
@@ -74,10 +134,7 @@ extension QWMemoryVault {
         )
         let frozen = FrozenTurnDelta(deltaBlock: overlay.deltaBlock, diskDigests: overlay.diskDigests)
         turnCacheStore.lock.withLock {
-            if turnCacheStore.tailDeltaCache.count >= 256 {
-                turnCacheStore.tailDeltaCache.removeAll(keepingCapacity: true)
-            }
-            turnCacheStore.tailDeltaCache[key] = frozen
+            turnCacheStore.storeTailDelta(frozen, forKey: key)
         }
         return frozen
     }
@@ -101,39 +158,37 @@ extension QWMemoryVault {
         let activePacks = resolveTurnPacks(manifest: manifest, vaultSet: vaultSet, fileManager: fileManager)
         let hasV2Index = activePacks.contains { $0.spanIndex != nil || $0.manifest.spanIndexFile != nil }
             || activePacks.count > 1
-        guard hasV2Index else {
-            return recallVaultContext(
-                query: trimmed, manifest: manifest,
-                includeCortexFiles: includeCortexFiles, excludedPaths: excludedPaths,
-                maxFiles: maxFiles, maxTokens: maxTokens,
-                preserveHistoricalSnapshot: preserveHistoricalSnapshot,
-                fileManager: fileManager
-            )
-        }
-
         let exclKey = excludedPaths.sorted().joined(separator: ",")
-        let packKey = activePacks.map { manifestStamp($0.manifest) }.joined(separator: ";")
+        let packKey = activePacks.isEmpty
+            ? manifestStamp(manifest)
+            : activePacks.map(\.cacheIdentityStamp).joined(separator: ";")
         let cacheKey = "\(packKey)|\(includeCortexFiles)|\(maxFiles)|\(maxTokens)|\(turnFingerprint(trimmed + "|" + exclKey))"
+
         if preserveHistoricalSnapshot {
-            let cached: VaultRecallResult? = turnCacheStore.lock.withLock { turnCacheStore.v2RecallCache[cacheKey] }
-            if let cached { return cached }
-            return recallVaultContext(
-                query: trimmed, manifest: manifest,
-                includeCortexFiles: includeCortexFiles, excludedPaths: excludedPaths,
-                maxFiles: maxFiles, maxTokens: maxTokens,
-                preserveHistoricalSnapshot: true,
-                fileManager: fileManager
-            )
+            let cached: VaultRecallResult? = turnCacheStore.lock.withLock {
+                turnCacheStore.readRecall(forKey: cacheKey)
+            }
+            return cached ?? VaultRecallResult()
         }
 
-        let v2Result = runLocalVaultV2SpanRecall(
-            query: trimmed, activePacks: activePacks, excludedPaths: excludedPaths,
-            maxFiles: maxFiles, maxTokens: maxTokens,
-            includeCortexFiles: includeCortexFiles, fileManager: fileManager
-        )
         let resolved: VaultRecallResult
-        if !v2Result.isEmpty || activePacks.contains(where: { $0.spanIndex != nil || $0.manifest.spanIndexFile != nil }) {
-            resolved = v2Result
+        if hasV2Index {
+            let v2Result = runLocalVaultV2SpanRecall(
+                query: trimmed, activePacks: activePacks, excludedPaths: excludedPaths,
+                maxFiles: maxFiles, maxTokens: maxTokens,
+                includeCortexFiles: includeCortexFiles, fileManager: fileManager
+            )
+            if !v2Result.isEmpty || activePacks.contains(where: { $0.spanIndex != nil || $0.manifest.spanIndexFile != nil }) {
+                resolved = v2Result
+            } else {
+                resolved = recallVaultContext(
+                    query: trimmed, manifest: manifest,
+                    includeCortexFiles: includeCortexFiles, excludedPaths: excludedPaths,
+                    maxFiles: maxFiles, maxTokens: maxTokens,
+                    preserveHistoricalSnapshot: false,
+                    fileManager: fileManager
+                )
+            }
         } else {
             resolved = recallVaultContext(
                 query: trimmed, manifest: manifest,
@@ -144,10 +199,7 @@ extension QWMemoryVault {
             )
         }
         turnCacheStore.lock.withLock {
-            if turnCacheStore.v2RecallCache.count >= 512 {
-                turnCacheStore.v2RecallCache.removeAll(keepingCapacity: true)
-            }
-            turnCacheStore.v2RecallCache[cacheKey] = resolved
+            turnCacheStore.storeRecall(resolved, forKey: cacheKey)
         }
         return resolved
     }

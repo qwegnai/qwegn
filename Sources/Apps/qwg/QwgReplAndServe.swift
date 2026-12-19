@@ -511,6 +511,7 @@ struct Serve: AsyncParsableCommand {
     }
     @Option(name: .customLong("parent-pid"), help: "Parent process PID to monitor for automatic termination.") var parentPid: Int32? = nil
     @Flag(name: .customLong("no-profile"), help: "Bypass ~/.qwg/settings.json and per-model knob profiles.") var noProfile: Bool = false
+    @Flag(name: .customLong("no-agent"), help: "Disable local qwg-agent sidecar supervisor.") var noAgent: Bool = false
 
     /// A knob the user set that this command cannot honour is refused here,
     /// where the error can name the flag, instead of being ignored later.
@@ -587,7 +588,12 @@ struct Serve: AsyncParsableCommand {
             throw ExitCode(2)
         }
 
-        if !resolved.modelPackPath.isEmpty {
+        let shouldValidatePackPreBind = !resolved.modelPackPath.isEmpty && (
+            FileManager.default.fileExists(atPath: resolved.modelPackPath)
+                || resolved.sourceSummary["pack"] == "cli"
+                || resolved.sourceSummary["pack"] == "env"
+        )
+        if shouldValidatePackPreBind {
             do {
                 let runtimeAssets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(packPath: resolved.modelPackPath)
                 if resolved.speculativeDecodingEnabled && isDFlash2 && resolved.mtpDrafts > 0 {
@@ -705,32 +711,12 @@ struct Serve: AsyncParsableCommand {
                 logger.log(.warn, "Failed to mount --docs '\(docDir)': \(error)")
             }
         }
-        if cleanRepos.isEmpty && resolved.modelPackPath.isEmpty && resolved.decisionModelPackPath.isEmpty {
-            logger.log(.warn, "No model pack specified. Starting server in idle lifecycle mode (select model via settings or API).")
-        } else if !resolved.lazy {
-            do {
-                if !resolved.modelPackPath.isEmpty && !actor.isLoaded() {
-                    logger.log(.info, "Eager loading enabled: preloading primary model...")
-                    _ = try await actor.loadExplicit()
-                }
-                if !resolved.decisionModelPackPath.isEmpty && !actor.isDecisionSidecarLoaded() {
-                    logger.log(.info, "Eager loading enabled: preloading decision model '\(resolved.decisionModelPackPath)'...")
-                    let unit = QWDecisionComputeUnit(rawValue: resolved.decisionComputeUnit.lowercased()) ?? .auto
-                    _ = try await actor.loadDecisionSidecar(
-                        packPath: resolved.decisionModelPackPath,
-                        computeUnit: unit,
-                        loadVision: resolved.decisionLoadVision
-                    )
-                }
-            } catch {
-                QWEngineInstanceLock.releaseEngineLock()
-                FileHandle.standardError.write("qwg serve: failed to eager load model: \(error)\n".data(using: .utf8)!)
-                throw ExitCode(1)
-            }
-        } else if cleanRepos.isEmpty {
-            let label = resolved.modelPackPath.isEmpty ? resolved.decisionModelPackPath : resolved.modelName
-            logger.log(.info, "Lazy loading active: model '\(label)' will load on first request.")
-        }
+        let shouldScheduleBackgroundRestore = try await QwgServeRestore.prepareStartupRestore(
+            resolved: resolved,
+            actor: actor,
+            logger: logger,
+            cleanReposEmpty: cleanRepos.isEmpty
+        )
 
         let server = QWHttpServer(
             actor: actor,
@@ -739,7 +725,9 @@ struct Serve: AsyncParsableCommand {
             logger: logger,
             apiKey: resolved.apiKey,
             corsAllowedOrigins: resolved.corsAllowedOrigins,
-            enableAutoUpdateChecks: !noProfile
+            settingsFileURL: config?.canonicalFileURL,
+            enableAutoUpdateChecks: !noProfile,
+            enableAgent: !noAgent
         )
         do {
             try server.start()
@@ -747,6 +735,9 @@ struct Serve: AsyncParsableCommand {
             QWEngineInstanceLock.releaseEngineLock()
             FileHandle.standardError.write("qwg serve: failed to start HTTP listener on \(resolved.host):\(resolved.port): \(error)\n".data(using: .utf8)!)
             throw ExitCode(1)
+        }
+        if shouldScheduleBackgroundRestore {
+            QwgServeRestore.scheduleBackgroundRestore(resolved: resolved, actor: actor, logger: logger)
         }
 
         let pidPath = QWPaths.pidFilePath
@@ -757,6 +748,7 @@ struct Serve: AsyncParsableCommand {
             let src = DispatchSource.makeProcessSource(identifier: ppid, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
             src.setEventHandler {
                 logger.log(.info, "Parent process (PID \(ppid)) exited. Shutting down qwg serve gracefully...")
+                server.stop()
                 QWEngineInstanceLock.releaseEngineLock()
                 Darwin.exit(0)
             }

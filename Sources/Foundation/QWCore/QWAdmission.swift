@@ -117,6 +117,9 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         if case .recurrentLoop(_, let ink) = d.executionTopology, ink != nil {
             return inkling2ModelResidentBytes(descriptor: d)
         }
+        if let wr = d.wideResidualConfig {
+            return wideResidualModelResidentBytes(descriptor: d, wr: wr)
+        }
         let hcaLayers = d.compressedAttentionLayers.count
         if hcaLayers > 0 || d.moeLatentSize != nil || d.hybridMLAConfig != nil
             || (d.mlaConfig != nil && !d.mlaUseNoPE) {
@@ -324,6 +327,40 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         return total
     }
 
+    private static func wideResidualModelResidentBytes(descriptor d: QWModelDescriptor, wr: QWModelDescriptor.WideResidualConfig) -> Int {
+        let h = d.hidden
+        let hq8 = { (elems: Int) in (elems / 32) * 36 }
+        var total = d.vocab * h * 2 + hq8(d.vocab * h)
+        let gdpCount = (0..<d.numLayers).filter { d.isLinearAttention($0) }.count
+        let smqaCount = d.numLayers - gdpCount
+        if let gdp = d.gdpConfig {
+            let perGDP = (gdp.qkvChannels + gdp.zChannels) * h + gdp.zChannels * h
+            let dbRows = gdp.nVHeads + gdp.nVHeads * gdp.numHouseholder
+            total += gdpCount * (hq8(perGDP) + (dbRows * h + gdp.qkvChannels * gdp.convKernelSize + gdp.zChannels) * 2)
+        }
+        if let smqa = d.sparseMQAConfig {
+            let qDim = d.qHeads * d.headDim, kvDim = d.kvHeads * d.headDim
+            let perSMQA = (qDim + 2 * kvDim) * h + h * qDim + smqa.indexNHeads * smqa.indexHeadDim * h
+            let bf16SMQA = (smqa.indexHeadDim + smqa.indexNHeads) * h
+            total += smqaCount * (hq8(perSMQA) + bf16SMQA * 2)
+        }
+        let denseCount = wr.ffnLayerTypes.filter { $0 == "dense" }.count
+        let moeCount = wr.ffnLayerTypes.filter { $0 == "moe" }.count
+        let denseI = d.denseIntermediate ?? h * 4
+        total += denseCount * hq8(2 * denseI * h)
+        let nExp = d.numExperts ?? 0, moeI = d.moeIntermediate ?? 0
+        let latent = d.moeLatentSize ?? h, sharedI = d.sharedExpertIntermediate ?? moeI
+        let perMoETrunk = hq8(2 * latent * h + 2 * sharedI * h) + (nExp * h) * 2
+        let mxfp4Exp = (nExp * 2 * moeI * latent / 32) * 17
+        total += moeCount * (perMoETrunk + mxfp4Exp)
+        if d.mtpLayers > 0 {
+            let idxElems = d.sparseMQAConfig.map { $0.indexNHeads * $0.indexHeadDim * h } ?? 0
+            total += hq8(2 * h * h + (d.qHeads + 2 * d.kvHeads) * d.headDim * h + h * d.qHeads * d.headDim + idxElems)
+                + perMoETrunk + mxfp4Exp
+        }
+        return total
+    }
+
     private static func effectiveGQAKeyTokens(descriptor d: QWModelDescriptor,
                                               contextTokens: Int,
                                               prefillChunk: Int) -> Int {
@@ -341,6 +378,17 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                                              scratchPerSeq: Int,
                                              prefillChunk: Int = 4096)
         -> (kv: Int, gdn: Int, scratch: Int) {
+        if d.wideResidualConfig != nil {
+            let gdpLayers = (0..<d.numLayers).filter { d.isLinearAttention($0) }.count
+            let smqaLayers = (d.numLayers - gdpLayers) + (d.mtpLayers > 0 ? 1 : 0)
+            let kvElems = 2 * smqaLayers * contextTokens * d.kvHeads * d.headDim
+            let idxDim = d.sparseMQAConfig?.indexHeadDim ?? 128
+            let kv = kvDtype.kvBytes(elements: kvElems) + smqaLayers * contextTokens * idxDim * 2
+            let gdpBytes = d.gdpConfig.map {
+                gdpLayers * ($0.nVHeads * $0.vHeadDim * $0.qkHeadDim * 4 + max(1, $0.convKernelSize - 1) * $0.qkvChannels * 2)
+            } ?? 0
+            return (kv, gdpBytes, scratchPerSeq)
+        }
         let execPlan = d.executionPlan
         let attnLayers = execPlan.filter { d.isFullAttention($0) }.count
         let hcaLayers = execPlan.filter { d.isCompressedAttention($0) }.count

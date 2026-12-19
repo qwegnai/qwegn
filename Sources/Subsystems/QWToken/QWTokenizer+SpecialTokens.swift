@@ -5,18 +5,21 @@ import QWCore
 
 extension QWTokenizer {
     public func piece(_ id: Int) -> String? {
-        idToPiece[id] ?? added.first(where: { $0.id == id })?.s
+        idToPiece[id] ?? tekkenTable?.pieceString(forId: id) ?? added.first(where: { $0.id == id })?.s
     }
 
     public func tokenId(for token: String) -> Int? {
-        vocab[token] ?? added.first(where: { $0.s == token })?.id
+        vocab[token] ?? added.first(where: { $0.s == token })?.id ?? tekkenTable?.tokenId(forText: token)
     }
 
     /// Returns true iff splitting a rendered wire string at `marker` preserves exact `encode(a) + encode(b) == encode(a + b)` parity.
     public func isIncrementalBoundarySafe(marker: String, afterEnd: Bool) -> Bool {
         let markerUTF8 = Array(marker.utf8)
-        guard !markerUTF8.isEmpty,
-              let pat = rawAddedPats.first(where: { $0.pat == markerUTF8 }),
+        guard !markerUTF8.isEmpty else { return false }
+        if case .tekken = mode, tekkenTable?.tokenId(forText: marker) != nil {
+            return true
+        }
+        guard let pat = rawAddedPats.first(where: { $0.pat == markerUTF8 }),
               !pat.lstrip, !pat.rstrip, !pat.singleWord else {
             return false
         }
@@ -59,7 +62,7 @@ extension QWTokenizer {
         let genObj = (generationConfigJSON ?? storedGenerationConfigJSON)
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
 
-        let maxKnownVocab = max(vocab.values.max() ?? -1, added.map(\.id).max() ?? -1) + 1
+        let maxKnownVocab = max(vocab.values.max() ?? -1, added.map(\.id).max() ?? -1, (tekkenTable?.totalVocabCount ?? 0) - 1) + 1
         let upperBound = max(fallback.eosTokenId + 1, maxKnownVocab)
         func valid(_ id: Int?) -> Int? {
             guard let id, id >= 0, id < upperBound else { return nil }
@@ -88,10 +91,12 @@ extension QWTokenizer {
         let think = valid(
             tokenId(for: "<think>")
             ?? tokenId(for: "<ernie:think>")
+            ?? tokenId(for: "[THINK]")
         ) ?? fallback.thinkTokenId
         let endThink = valid(
             tokenId(for: "</think>")
             ?? tokenId(for: "</ernie:think>")
+            ?? tokenId(for: "[/THINK]")
         ) ?? fallback.endThinkTokenId
 
         var extra = fallback.extraStopTokenIds

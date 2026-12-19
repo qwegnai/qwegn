@@ -149,6 +149,9 @@ extension QWTokenizer {
     private func rawTokenBytes(for tid: Int) -> [UInt8] {
         if let special = addedById[tid] { return special }
         if specialIds.contains(tid), let p = idToPiece[tid] { return Array(p.utf8) }
+        if case .tekken = mode, let slice = tekkenTable?.tokenBytes(forId: tid) {
+            return Array(slice)
+        }
         guard let piece = idToPiece[tid] else { return [] }
         switch mode {
         case .byteLevel:
@@ -165,6 +168,8 @@ extension QWTokenizer {
         case .metaspaceByteFallback(let rep, _, _):
             if let fb = byteFallbackUnmap[tid] { return [fb] }
             return Array(piece.replacingOccurrences(of: rep, with: " ").utf8)
+        case .tekken:
+            return Array(piece.utf8)
         }
     }
 

@@ -293,4 +293,99 @@ public final class PlaneIO: @unchecked Sendable {
         QWResidencyRegistry.note(buf)
         return (buf, subOffset, length)
     }
+
+    public struct ZeroCopySlice: @unchecked Sendable {
+        public let buffer: any MTLBuffer
+        public let offset: Int
+        public let length: Int
+    }
+
+    public struct ZeroCopyPlan: @unchecked Sendable {
+        public let slices: [String: ZeroCopySlice]
+        public let buffers: [any MTLBuffer]
+    }
+
+    private static func mappedWindowByteLength(startOffset: Int, endOffset: Int, page: Int) -> Int? {
+        guard page > 0, startOffset >= 0, endOffset >= startOffset else { return nil }
+        let alignedStart = startOffset - (startOffset % page)
+        let span = endOffset - alignedStart
+        let (padded, ov) = span.addingReportingOverflow(page - 1)
+        if ov { return nil }
+        return (padded / page) * page
+    }
+
+    /// Coalesces sorted QWP1 tensors into page-aligned `bytesNoCopy` Metal windows.
+    public static func mapCoalescedZeroCopyPlan(
+        pack: QWQuant.Pack,
+        device: any MTLDevice,
+        tensors: [(name: String, offset: Int, byteCount: Int)],
+        maxWindowBytes: Int = 4 << 30,
+        maxGapBytes: Int = 1 << 20,
+        requiredAlignment: Int = 256
+    ) -> ZeroCopyPlan {
+        let page = pageSize
+        let maxBufRaw = Int(min(UInt64(device.maxBufferLength), UInt64(Int.max)))
+        let maxBuf = (page > 0) ? (maxBufRaw / page) * page : 0
+        guard page > 0, maxBuf >= page else {
+            return ZeroCopyPlan(slices: [:], buffers: [])
+        }
+        let reqWindow = max(page, maxWindowBytes)
+        let windowCap = max(page, min(maxBuf, (reqWindow / page) * page))
+        let align = max(1, requiredAlignment)
+        let gapLimit = max(0, maxGapBytes)
+
+        typealias SpanItem = (name: String, offset: Int, end: Int, byteCount: Int)
+        var eligible: [SpanItem] = []
+        eligible.reserveCapacity(tensors.count)
+        for t in tensors {
+            guard t.byteCount > 0, t.offset >= 0, (t.offset % align) == 0 else { continue }
+            let (endOff, ov) = t.offset.addingReportingOverflow(t.byteCount)
+            guard !ov,
+                  let singleLen = mappedWindowByteLength(startOffset: t.offset, endOffset: endOff, page: page),
+                  singleLen <= maxBuf else {
+                continue
+            }
+            eligible.append((name: t.name, offset: t.offset, end: endOff, byteCount: t.byteCount))
+        }
+        eligible.sort {
+            $0.offset != $1.offset ? $0.offset < $1.offset : $0.byteCount < $1.byteCount
+        }
+
+        var windows: [(start: Int, end: Int, items: [SpanItem])] = []
+        for item in eligible {
+            if let last = windows.last {
+                let gap = item.offset > last.end ? (item.offset - last.end) : 0
+                let nextEnd = max(last.end, item.end)
+                if gap <= gapLimit,
+                   let nextLen = mappedWindowByteLength(startOffset: last.start, endOffset: nextEnd, page: page),
+                   nextLen <= windowCap {
+                    windows[windows.count - 1].end = nextEnd
+                    windows[windows.count - 1].items.append(item)
+                    continue
+                }
+            }
+            windows.append((start: item.offset, end: item.end, items: [item]))
+        }
+
+        var slices: [String: ZeroCopySlice] = [:]
+        slices.reserveCapacity(eligible.count)
+        var buffers: [any MTLBuffer] = []
+        buffers.reserveCapacity(windows.count)
+        for win in windows {
+            guard let mapped = mapZeroCopyRange(
+                pack: pack, device: device, offset: win.start, byteCount: win.end - win.start
+            ) else {
+                continue
+            }
+            buffers.append(mapped.buffer)
+            for item in win.items {
+                slices[item.name] = ZeroCopySlice(
+                    buffer: mapped.buffer,
+                    offset: mapped.subOffset + (item.offset - win.start),
+                    length: item.byteCount
+                )
+            }
+        }
+        return ZeroCopyPlan(slices: slices, buffers: buffers)
+    }
 }

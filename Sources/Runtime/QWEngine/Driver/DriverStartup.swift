@@ -41,6 +41,7 @@ extension QWEngineDriver {
         let environment: [String: String]
         let isHyperStream: Bool
         let isInkling2: Bool
+        let isWideResidual: Bool
         let targetDescriptor: QWModelDescriptor?
 
         func resolvingHead(isQ4g: Bool, format: QWWeightFormat?, moeRouterIsBF16: Bool = false) throws -> StartupConfig {
@@ -76,6 +77,7 @@ extension QWEngineDriver {
                 environment: environment,
                 isHyperStream: isHyperStream,
                 isInkling2: isInkling2,
+                isWideResidual: isWideResidual,
                 targetDescriptor: targetDescriptor
             )
         }
@@ -116,6 +118,7 @@ extension QWEngineDriver {
         var targetDescriptor: QWModelDescriptor?
         var resolvedPackIsHyperStream = false
         var resolvedPackIsRecurrentLoop = false
+        var resolvedPackIsWideResidual = false
         if isSafetensors {
             guard let cfgURL = root.configURL else {
                 throw QWEngineDriverError.packMissing(packPath)
@@ -136,13 +139,14 @@ extension QWEngineDriver {
                     }
                     resolvedPackIsHyperStream = QWModuleRegistry.isHyperStreamPackModelId(mid)
                     resolvedPackIsRecurrentLoop = QWModuleRegistry.isRecurrentLoopPackModelId(mid)
+                    resolvedPackIsWideResidual = QWModuleRegistry.isWideResidualPackModelId(mid)
                 }
             }
         }
         let isHyperStream = ((targetDescriptor?.hcCount ?? 0) > 1) || resolvedPackIsHyperStream
         if !isHyperStream, let td = targetDescriptor,
            (!td.pleModuleIndices.isEmpty
-            || (td.indexerHeads != nil && td.mlaConfig == nil && td.blockSparseGQAConfig == nil)) {
+            || (td.indexerHeads != nil && td.mlaConfig == nil && td.blockSparseGQAConfig == nil && td.wideResidualConfig == nil)) {
             throw QWEngineDriverError.unsupportedModel(
                 "\(td.modelType): QSA/HyperPLE requires hc_count > 1 (HyperStream runtime)"
             )
@@ -153,6 +157,7 @@ extension QWEngineDriver {
             }
             return resolvedPackIsRecurrentLoop
         }()
+        let isWideResidual = (targetDescriptor?.wideResidualConfig != nil) || resolvedPackIsWideResidual
         let normRawKV = rawKVMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveKVString = normRawKV ?? String(describing: kvMode)
         if let desc = targetDescriptor {
@@ -323,6 +328,7 @@ extension QWEngineDriver {
             environment: environment,
             isHyperStream: isHyperStream,
             isInkling2: isInkling2,
+            isWideResidual: isWideResidual,
             targetDescriptor: targetDescriptor)
     }
 

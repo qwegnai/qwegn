@@ -18,7 +18,7 @@ struct Mcp: AsyncParsableCommand {
     var model: String?
 
     @Option(name: .customLong("compute-unit"), help: "Decision compute unit: auto, metal, or ane.")
-    var computeUnit: String = "auto"
+    var computeUnit: String?
 
     @Option(name: .customLong("server"), help: "Optional running QWServer base URL to proxy /mcp requests over stdio.")
     var serverURL: String?
@@ -30,19 +30,24 @@ struct Mcp: AsyncParsableCommand {
         }
 
         let settings = QWSettingsManager.shared.loadSettings()
+        let effectiveComputeUnit = computeUnit ?? settings.decisionComputeUnit
         let actorConfig = QWEngineLifecycleActor.Config(
             packPath: settings.modelPackPath,
             modelName: settings.modelName,
             decisionModelPackPath: model ?? settings.decisionModelPackPath,
-            decisionComputeUnit: computeUnit,
-            decisionLoadVision: settings.decisionLoadVision
+            decisionComputeUnit: effectiveComputeUnit,
+            decisionLoadVision: settings.decisionLoadVision,
+            decisionDefaultScoreReadout: settings.decisionDefaultScoreReadout,
+            decisionDefaultTruncation: settings.decisionDefaultTruncation,
+            decisionAlwaysEmitBox: settings.decisionAlwaysEmitBox
         )
         let actor = QWEngineLifecycleActor(config: actorConfig, logger: QWServerLogger(level: .none))
+        actor.configureSettingsWorkspaceRoots(settings.allowedWorkspaceRoots)
         let resolvedSidecarPath = model ?? settings.decisionModelPackPath
         if !resolvedSidecarPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let ref = settings.resolveModelReference(resolvedSidecarPath, allowArbitraryFilesystemPaths: true)
             let path = ref.packPath.isEmpty ? resolvedSidecarPath.expandingTildePath : ref.packPath
-            let unit = QWDecisionComputeUnit(rawValue: computeUnit.lowercased()) ?? .auto
+            let unit = QWDecisionComputeUnit(rawValue: effectiveComputeUnit.lowercased()) ?? .auto
             _ = try await actor.loadDecisionSidecar(
                 packPath: path,
                 computeUnit: unit,

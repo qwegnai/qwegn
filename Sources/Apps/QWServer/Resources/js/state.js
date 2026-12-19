@@ -56,7 +56,11 @@ function escapeHtml(raw) {
 
 function switchTab(tabId, updateUrl = true) {
   const validTabs = ["monitor", "chat", "decisions", "models", "logs", "settings"];
-  const resolved = validTabs.includes(tabId) ? tabId : "monitor";
+  const normalizedTab = tabId === "agent" ? "chat" : tabId;
+  const resolved = validTabs.includes(normalizedTab) ? normalizedTab : "monitor";
+  if (typeof document !== "undefined" && document.body) {
+    document.body.classList.toggle("is-chat-tab", resolved === "chat");
+  }
   document.querySelectorAll(".tab-pane").forEach((el) => el.classList.add("hidden"));
   const target = document.getElementById(`view-${resolved}`);
   if (target) target.classList.remove("hidden");
@@ -88,7 +92,14 @@ function switchTab(tabId, updateUrl = true) {
   if (resolved === "logs") initLogStream();
   else closeLogStream();
   if (resolved === "settings") loadLiveSettings();
-  if (resolved === "chat" && typeof onChatTabActivated === "function") onChatTabActivated();
+  if (resolved === "chat") {
+    if (typeof onAgentTabActivated === "function") onAgentTabActivated();
+    if (typeof onChatTabActivated === "function" && !(typeof isAgentTabMounted === "function" && isAgentTabMounted())) {
+      onChatTabActivated();
+    }
+  } else if (typeof onAgentTabDeactivated === "function") {
+    onAgentTabDeactivated();
+  }
   if (resolved === "decisions" && typeof onDecisionsTabActivated === "function") onDecisionsTabActivated();
 }
 
@@ -377,20 +388,33 @@ function openMemoryPackModalWithInspection(info, fromSettings = false) {
       const a = entry.artifact || {};
       const mib = a.cacheFileBytes ? `${(a.cacheFileBytes / 1048576).toFixed(1)} MiB` : "—";
       const targetModel = entry.installedModelName || a.modelName || "";
+      const isUntracked = a.kvMode === "untracked";
       let actionHtml = `<span class="panel-sub mono">Not installed</span>`;
       if (!entry.cacheFileExists) {
         actionHtml = `<span class="panel-sub mono">File missing</span>`;
+      } else if (isUntracked) {
+        actionHtml = `<span class="panel-sub mono">Untracked</span>`;
       } else if (entry.matchesActiveModel) {
         actionHtml = `<span class="panel-sub mono">Active model</span>`;
       } else if (entry.modelInstalled && targetModel) {
         actionHtml = `<button type="button" class="btn btn-sm" data-mempack-switch-model="${escapeHtml(targetModel)}">Switch &amp; Mount</button>`;
       }
+      const metaSub = isUntracked
+        ? `untracked · ${mib}`
+        : `kv=${escapeHtml(a.kvMode || "?")} · lsa=${escapeHtml(a.lsaMode || "?")} · ${a.tokenCount || 0} tok · ${mib}`;
+      const rawFileName = String(a.cacheFileName || "");
+      const deleteTitle = entry.cacheFileExists
+        ? "Delete .qwcache file and manifest entry"
+        : "Remove missing artifact entry from manifest";
+      const deleteHtml = rawFileName
+        ? `<button type="button" class="btn btn-sm btn-danger" data-mempack-delete-artifact="${escapeHtml(rawFileName)}" title="${deleteTitle}">Delete</button>`
+        : "";
       return `<div class="mempack-artifact-row">
         <div class="mempack-artifact-meta">
           <strong class="mono" style="font-size:12px;">${escapeHtml(a.modelName || "model")}</strong>
-          <span class="panel-sub mono">kv=${escapeHtml(a.kvMode || "?")} · lsa=${escapeHtml(a.lsaMode || "?")} · ${a.tokenCount || 0} tok · ${mib}</span>
+          <span class="panel-sub mono">${metaSub}</span>
         </div>
-        <div>${actionHtml}</div>
+        <div class="mempack-artifact-actions">${actionHtml}${deleteHtml}</div>
       </div>`;
     }).join("");
   }
@@ -497,6 +521,45 @@ async function switchModelAndMountMemoryPack(rawModelName) {
     mempackModalState.indexing = false;
     setMemoryPackControlsDisabled(false);
     notifyMemoryPackStatus("Switch model failed: " + err.message, true);
+  }
+}
+
+async function deleteMemoryPackArtifact(rawCacheFileName) {
+  const info = mempackModalState.info;
+  if (!info || !info.rootPath || mempackModalState.indexing) return;
+  const cacheFileName = String(rawCacheFileName || "").trim();
+  if (!cacheFileName) return;
+  mempackModalState.indexing = true;
+  setMemoryPackControlsDisabled(true);
+  try {
+    const res = await fetch(`${API_BASE}/v1/memory/artifact/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: info.rootPath, cacheFileName })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
+    mempackModalState.indexing = false;
+    if (data.inspect) {
+      openMemoryPackModalWithInspection(data.inspect, mempackModalState.fromSettings);
+    } else {
+      setMemoryPackControlsDisabled(false);
+    }
+    if (data.unmountedActive) {
+      if (typeof fetchDashboard === "function") await fetchDashboard();
+      if (typeof fetchEngineInfo === "function") await fetchEngineInfo();
+    }
+    if (data.deletedFile) {
+      const reclaimed = `${((data.reclaimedBytes || 0) / 1048576).toFixed(1)} MiB`;
+      const suffix = data.unmountedActive ? " and unmounted active pack" : "";
+      notifyMemoryPackStatus(`Deleted '${cacheFileName}' (${reclaimed} reclaimed)${suffix}.`);
+    } else {
+      notifyMemoryPackStatus(`Removed missing artifact '${cacheFileName}' from manifest.`);
+    }
+  } catch (err) {
+    mempackModalState.indexing = false;
+    setMemoryPackControlsDisabled(false);
+    notifyMemoryPackStatus("Delete artifact failed: " + err.message, true);
   }
 }
 
@@ -624,7 +687,12 @@ async function startMemoryPackIndexing() {
 
 if (typeof document !== "undefined") {
   document.addEventListener("click", (event) => {
-    const btn = event.target && event.target.closest ? event.target.closest("[data-mempack-switch-model]") : null;
-    if (btn) switchModelAndMountMemoryPack(btn.getAttribute("data-mempack-switch-model") || "");
+    const switchBtn = event.target && event.target.closest ? event.target.closest("[data-mempack-switch-model]") : null;
+    if (switchBtn) {
+      switchModelAndMountMemoryPack(switchBtn.getAttribute("data-mempack-switch-model") || "");
+      return;
+    }
+    const delBtn = event.target && event.target.closest ? event.target.closest("[data-mempack-delete-artifact]") : null;
+    if (delBtn) deleteMemoryPackArtifact(delBtn.getAttribute("data-mempack-delete-artifact") || "");
   });
 }

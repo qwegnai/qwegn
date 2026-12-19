@@ -553,42 +553,45 @@ struct ReleaseMarkdownView: View {
     }
 
     private func tableView(headers: [String], alignments: [ReleaseMarkdownAlignment], rows: [[String]]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { col, cell in
-                        tableCell(cell, alignment: alignments[col], isHeader: true)
-                    }
+        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(Array(headers.enumerated()), id: \.offset) { col, cell in
+                    tableCell(cell, alignment: alignments[col], isHeader: true)
                 }
-                .background(TelemetryTheme.rowSubstrate)
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    Rectangle()
-                        .fill(TelemetryTheme.hairline(increasedContrast: increasedContrast))
-                        .frame(height: 0.5)
-                        .gridCellUnsizedAxes(.horizontal)
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            tableCell(cell, alignment: alignments[col], isHeader: false)
-                        }
+            }
+            .background(TelemetryTheme.rowSubstrate)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                Rectangle()
+                    .fill(TelemetryTheme.hairline(increasedContrast: increasedContrast))
+                    .frame(height: 0.5)
+                    .gridCellUnsizedAxes(.horizontal)
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                        tableCell(cell, alignment: alignments[col], isHeader: false)
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: TelemetryTheme.Radius.small))
-            .overlay(
-                RoundedRectangle(cornerRadius: TelemetryTheme.Radius.small)
-                    .strokeBorder(TelemetryTheme.hairline(increasedContrast: increasedContrast), lineWidth: 0.75)
-            )
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipShape(RoundedRectangle(cornerRadius: TelemetryTheme.Radius.small))
+        .overlay(
+            RoundedRectangle(cornerRadius: TelemetryTheme.Radius.small)
+                .strokeBorder(TelemetryTheme.hairline(increasedContrast: increasedContrast), lineWidth: 0.75)
+        )
     }
 
     private func tableCell(_ text: String, alignment: ReleaseMarkdownAlignment, isHeader: Bool) -> some View {
         let colAlign: HorizontalAlignment = alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading)
+        let frameAlign: Alignment = alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading)
         let weight: Font.Weight = isHeader ? .semibold : .regular
-        return Text(ReleaseMarkdownInline.attributedString(for: text, baseSize: 10.5, baseWeight: weight, increasedContrast: increasedContrast))
-            .font(TelemetryTheme.ui(10.5, weight))
+        return Text(ReleaseMarkdownInline.attributedString(for: text, baseSize: 10, baseWeight: weight, increasedContrast: increasedContrast))
+            .font(TelemetryTheme.ui(10, weight))
             .foregroundStyle(TelemetryTheme.primary(increasedContrast: increasedContrast))
-            .padding(.horizontal, 10)
+            .fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading))
+            .padding(.horizontal, 7)
             .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: frameAlign)
             .gridColumnAlignment(colAlign)
     }
 }

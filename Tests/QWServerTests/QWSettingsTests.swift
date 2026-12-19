@@ -247,7 +247,7 @@ final class QWSettingsTests: XCTestCase {
         XCTAssertTrue(defaults.enableThinking)
         XCTAssertEqual(defaults.reasoningEffort, "xhigh")
         XCTAssertEqual(defaults.systemPrompt, "")
-        XCTAssertTrue(defaults.lazyLoad)
+        XCTAssertFalse(defaults.lazyLoad)
 
         // 2. Backward compatibility with older settings.json without sampling keys
         let legacyJson = """
@@ -278,7 +278,7 @@ final class QWSettingsTests: XCTestCase {
         custom.enableThinking = false
         custom.reasoningEffort = "low"
         custom.systemPrompt = "You are a code specialist."
-        custom.lazyLoad = false
+        custom.lazyLoad = true
 
         let encoded = try JSONEncoder().encode(custom)
         let reloaded = try JSONDecoder().decode(QWServerSettings.self, from: encoded)
@@ -291,7 +291,7 @@ final class QWSettingsTests: XCTestCase {
         XCTAssertFalse(reloaded.enableThinking)
         XCTAssertEqual(reloaded.reasoningEffort, "low")
         XCTAssertEqual(reloaded.systemPrompt, "You are a code specialist.")
-        XCTAssertFalse(reloaded.lazyLoad)
+        XCTAssertTrue(reloaded.lazyLoad)
 
         // 4. Configuration resolver precedence for sampling parameters
         let resolved = try QWServerConfigurationResolver.resolve(

@@ -107,6 +107,17 @@ public enum QWToolCallParser {
         var rest = Substring(text)
         while let hit = earliestToolSegmentOpen(in: rest, envelopes: envelopes) {
             let afterOpen = rest[hit.range.upperBound...]
+            if hit.envelope.closeTag.isEmpty {
+                let (mCalls, trailing, mIncomplete) = parseMistralSegments(
+                    afterFirstOpen: afterOpen,
+                    schemas: schemas,
+                    dropIncomplete: dropIncomplete
+                )
+                calls.append(contentsOf: mCalls)
+                if mIncomplete { incomplete = true }
+                rest = trailing
+                continue
+            }
             let inner: Substring
             let closed: Bool
             if let close = matchingToolCallClose(in: afterOpen, envelope: hit.envelope) {
@@ -466,6 +477,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
     public static let defaultThinkTags: [(open: String, close: String)] = [
         ("<think>", "</think>"),
         ("<ernie:think>", "</ernie:think>"),
+        ("[THINK]", "[/THINK]"),
     ]
 
     private let lock = NSLock()
@@ -480,6 +492,8 @@ public final class QWChatStreamParser: @unchecked Sendable {
     var buffer = ""
     private var leadingPending = true
     private var contentEmitted = false
+    private var sawReasoningClose = false
+    private var insideCodeFence = false
     var ink2Mode = false
     var ink2State: Ink2ChannelState = .awaitingChannel
     var ink2ToolPayloads: [String] = []
@@ -570,6 +584,11 @@ public final class QWChatStreamParser: @unchecked Sendable {
             _reasoning += s
             out.append(.reasoning(s))
         } else {
+            var searchStart = s.startIndex
+            while let fence = s.range(of: "```", range: searchStart..<s.endIndex) {
+                insideCodeFence.toggle()
+                searchStart = fence.upperBound
+            }
             _content += s
             contentEmitted = true
             out.append(.content(s))
@@ -607,18 +626,20 @@ public final class QWChatStreamParser: @unchecked Sendable {
             switch mode {
             case .toolCall:
                 if let env = toolEnvelopes.first(where: { buffer.hasPrefix($0.openTag) }) {
-                    let afterOpen = buffer.dropFirst(env.openTag.count)
-                    if let close = QWToolCallParser.matchingToolCallClose(in: afterOpen, envelope: env) {
-                        let inner = afterOpen[..<close.lowerBound]
-                        let balanced = QWToolCallParser.isBalancedToolPayload(inner)
-                        let unclosed = QWToolCallParser.hasUnclosedLiteralContainer(inner)
-                        let hasTail = !afterOpen[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if balanced || (!unclosed && (final || hasTail)) {
-                            _toolText += String(buffer[..<close.upperBound])
-                            buffer = String(afterOpen[close.upperBound...])
-                            mode = .content
-                            leadingPending = false
-                            continue
+                    if !env.closeTag.isEmpty {
+                        let afterOpen = buffer.dropFirst(env.openTag.count)
+                        if let close = QWToolCallParser.matchingToolCallClose(in: afterOpen, envelope: env) {
+                            let inner = afterOpen[..<close.lowerBound]
+                            let balanced = QWToolCallParser.isBalancedToolPayload(inner)
+                            let unclosed = QWToolCallParser.hasUnclosedLiteralContainer(inner)
+                            let hasTail = !afterOpen[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            if balanced || (!unclosed && (final || hasTail)) {
+                                _toolText += String(buffer[..<close.upperBound])
+                                buffer = String(afterOpen[close.upperBound...])
+                                mode = .content
+                                leadingPending = false
+                                continue
+                            }
                         }
                     }
                 }
@@ -647,6 +668,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
                     buffer = String(buffer[close.upperBound...])
                     mode = .content
                     leadingPending = false
+                    sawReasoningClose = true
                     continue
                 }
                 if let tool {
@@ -687,13 +709,28 @@ public final class QWChatStreamParser: @unchecked Sendable {
                         leadingPending = false
                     }
                 }
-                if allowToolCalls, let tool = Self.earliestTagRange(in: buffer, tags: toolOpenTags) {
+                let tool = allowToolCalls ? Self.earliestTagRange(in: buffer, tags: toolOpenTags) : nil
+                if allowReasoningTags && sawReasoningClose,
+                   let strayClose = Self.earliestTagRange(in: buffer, tags: thinkCloseTags),
+                   tool.map({ strayClose.lowerBound < $0.lowerBound }) ?? true {
+                    emit(buffer[..<strayClose.lowerBound], as: .content, into: &out)
+                    let isProtected = insideCodeFence
+                        || _content.last == "`"
+                        || buffer[strayClose.upperBound...].first == "`"
+                    if isProtected {
+                        emit(buffer[strayClose], as: .content, into: &out)
+                    }
+                    buffer = String(buffer[strayClose.upperBound...])
+                    continue
+                }
+                if let tool {
                     emit(buffer[..<tool.lowerBound], as: .content, into: &out)
                     buffer = String(buffer[tool.lowerBound...])
                     mode = .toolCall
                     continue
                 }
-                let activeTags = (allowToolCalls ? toolOpenTags : []) + inkTags
+                let strayThinkTags = (allowReasoningTags && sawReasoningClose) ? thinkCloseTags : []
+                let activeTags = (allowToolCalls ? toolOpenTags : []) + strayThinkTags + inkTags
                 let hold = final ? 0 : Self.heldSuffix(buffer, tags: activeTags)
                 let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
                 emit(buffer[..<cut], as: .content, into: &out)

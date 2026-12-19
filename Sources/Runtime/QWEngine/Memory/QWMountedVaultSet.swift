@@ -37,6 +37,31 @@ public struct QWVaultV2QuarantinedItem: Codable, Sendable, Equatable {
     }
 }
 
+public struct QWVaultV2EvidenceSpan: Sendable, Equatable {
+    public let citation: String
+    public let packName: String
+    public let relativePath: String
+    public let startLine: Int
+    public let endLine: Int
+    public let text: String
+
+    public init(
+        citation: String,
+        packName: String,
+        relativePath: String,
+        startLine: Int,
+        endLine: Int,
+        text: String
+    ) {
+        self.citation = citation
+        self.packName = packName
+        self.relativePath = relativePath
+        self.startLine = startLine
+        self.endLine = endLine
+        self.text = text
+    }
+}
+
 public struct QWVaultV2RecallOutcome: Codable, Sendable, Equatable {
     public let mountedPacks: [String]
     public let recalledFiles: [String]
@@ -48,6 +73,7 @@ public struct QWVaultV2RecallOutcome: Codable, Sendable, Equatable {
     public let screenMode: String
     public let latencyMs: Double
     public let recallBlock: String
+    public let evidenceSpans: [QWVaultV2EvidenceSpan]
 
     enum CodingKeys: String, CodingKey {
         case mountedPacks = "mounted_packs"
@@ -61,6 +87,47 @@ public struct QWVaultV2RecallOutcome: Codable, Sendable, Equatable {
         case latencyMs = "latency_ms"
         case recallBlock = "recall_block"
     }
+
+    public init(
+        mountedPacks: [String],
+        recalledFiles: [String],
+        recalledItems: [QWVaultV2RecalledItem],
+        astSlices: [QWMemorySymbolGraph.DeclarationSlice],
+        quarantinedCount: Int,
+        quarantinedItems: [QWVaultV2QuarantinedItem],
+        estimatedTokens: Int,
+        screenMode: String,
+        latencyMs: Double,
+        recallBlock: String,
+        evidenceSpans: [QWVaultV2EvidenceSpan] = []
+    ) {
+        self.mountedPacks = mountedPacks
+        self.recalledFiles = recalledFiles
+        self.recalledItems = recalledItems
+        self.astSlices = astSlices
+        self.quarantinedCount = quarantinedCount
+        self.quarantinedItems = quarantinedItems
+        self.estimatedTokens = estimatedTokens
+        self.screenMode = screenMode
+        self.latencyMs = latencyMs
+        self.recallBlock = recallBlock
+        self.evidenceSpans = evidenceSpans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mountedPacks = try c.decode([String].self, forKey: .mountedPacks)
+        self.recalledFiles = try c.decode([String].self, forKey: .recalledFiles)
+        self.recalledItems = try c.decode([QWVaultV2RecalledItem].self, forKey: .recalledItems)
+        self.astSlices = try c.decode([QWMemorySymbolGraph.DeclarationSlice].self, forKey: .astSlices)
+        self.quarantinedCount = try c.decode(Int.self, forKey: .quarantinedCount)
+        self.quarantinedItems = try c.decode([QWVaultV2QuarantinedItem].self, forKey: .quarantinedItems)
+        self.estimatedTokens = try c.decode(Int.self, forKey: .estimatedTokens)
+        self.screenMode = try c.decode(String.self, forKey: .screenMode)
+        self.latencyMs = try c.decode(Double.self, forKey: .latencyMs)
+        self.recallBlock = try c.decode(String.self, forKey: .recallBlock)
+        self.evidenceSpans = []
+    }
 }
 
 public struct QWMountedVaultSet: Sendable {
@@ -70,6 +137,16 @@ public struct QWMountedVaultSet: Sendable {
     }
 
     public struct PackMount: Sendable {
+        public static func isDenseModelCompatible(packModel: String?, activeModel: String?) -> Bool {
+            guard let req = activeModel?.trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty else {
+                return true
+            }
+            guard let stored = packModel?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty else {
+                return false
+            }
+            return stored.caseInsensitiveCompare(req) == .orderedSame
+        }
+
         public let packName: String
         public let rootURL: URL
         public let manifest: QWMemoryManifest
@@ -77,6 +154,7 @@ public struct QWMountedVaultSet: Sendable {
         public let symbolGraph: QWMemorySymbolGraph?
         public let denseVectors: QWMemoryDenseVectorStore?
         public let spanIndex: QWMemoryInvertedIndex?
+        public let cacheIdentityStamp: String
 
         public init(
             packName: String? = nil,
@@ -85,7 +163,8 @@ public struct QWMountedVaultSet: Sendable {
             isPrimaryCortex: Bool = false,
             symbolGraph: QWMemorySymbolGraph? = nil,
             denseVectors: QWMemoryDenseVectorStore? = nil,
-            spanIndex: QWMemoryInvertedIndex? = nil
+            spanIndex: QWMemoryInvertedIndex? = nil,
+            cacheIdentityStamp: String? = nil
         ) {
             let stdRoot = rootURL.standardizedFileURL
             self.packName = packName ?? manifest.packName
@@ -97,10 +176,13 @@ public struct QWMountedVaultSet: Sendable {
             } ?? QWMemorySymbolGraph.load(from: stdRoot)
             self.denseVectors = denseVectors ?? manifest.denseVectorFile.flatMap {
                 QWMemoryDenseVectorStore.load(from: QWMemoryManifest.denseVectorsURL(in: stdRoot, fileName: $0))
-            } ?? QWMemoryDenseVectorStore.load(from: QWMemoryManifest.denseVectorsURL(in: stdRoot))
+            }
             self.spanIndex = spanIndex ?? manifest.spanIndexFile.flatMap {
                 QWMemoryInvertedIndex.load(from: QWMemoryManifest.spanIndexURL(in: stdRoot, fileName: $0))
             } ?? QWMemoryInvertedIndex.load(from: QWMemoryManifest.spanIndexURL(in: stdRoot))
+            let ts = manifest.caches.first?.createdAtEpochSec ?? 0
+            self.cacheIdentityStamp = cacheIdentityStamp
+                ?? "\(stdRoot.path)|\(ts)|\(manifest.files.count)|\(manifest.gitHeadSHA ?? "")"
         }
     }
 
@@ -116,6 +198,7 @@ public struct QWMountedVaultSet: Sendable {
         public var excludePathPrefixes: [String]?
         public var mode: RecallMode
         public var rerank: Bool?
+        public var activeDenseModelId: String?
 
         public init(
             maxFiles: Int = 4,
@@ -128,7 +211,8 @@ public struct QWMountedVaultSet: Sendable {
             pathPrefixes: [String]? = nil,
             excludePathPrefixes: [String]? = nil,
             mode: RecallMode = .hybrid,
-            rerank: Bool? = nil
+            rerank: Bool? = nil,
+            activeDenseModelId: String? = nil
         ) {
             self.maxFiles = maxFiles
             self.maxTokens = maxTokens
@@ -141,6 +225,7 @@ public struct QWMountedVaultSet: Sendable {
             self.excludePathPrefixes = excludePathPrefixes
             self.mode = mode
             self.rerank = rerank
+            self.activeDenseModelId = activeDenseModelId
         }
     }
 
@@ -206,7 +291,11 @@ public struct QWMountedVaultSet: Sendable {
             return recallOccurrences(query: trimmedQuery, activePacks: activePacks, options: options, t0: t0)
         }
 
-        let hasAnyDense = activePacks.contains { $0.denseVectors != nil }
+        let hasAnyDense = activePacks.contains { p in
+            p.denseVectors != nil && PackMount.isDenseModelCompatible(
+                packModel: p.manifest.denseVectorModel, activeModel: options.activeDenseModelId
+            )
+        }
         let queryVec: [Float]? = hasAnyDense ? await embedFn?(trimmedQuery) : nil
         let emeansQueryVec = QWMemorySemanticIndex.embedText(trimmedQuery)
 
@@ -312,7 +401,10 @@ public struct QWMountedVaultSet: Sendable {
                     }
                 }
             }
-            if let qVec = queryVec, let dv = p.denseVectors {
+            let denseCompatible = PackMount.isDenseModelCompatible(
+                packModel: p.manifest.denseVectorModel, activeModel: options.activeDenseModelId
+            )
+            if denseCompatible, let qVec = queryVec, let dv = p.denseVectors {
                 for hit in dv.query(vector: qVec, excludedPaths: options.excludedPaths, topK: max(12, options.maxFiles * 4), minCosine: 0.14) {
                     guard allowedPathPred(hit.relativePath), let entry = entryByPath[hit.relativePath] else { continue }
                     let spanMatch = hit.anchor.flatMap { a in entry.spanAnchors.first { $0.label == a } }
@@ -466,6 +558,7 @@ public struct QWMountedVaultSet: Sendable {
         var spanIndexEntries: [String] = []
         var recalledFiles: [String] = []
         var recalledItems: [QWVaultV2RecalledItem] = []
+        var evidenceSpans: [QWVaultV2EvidenceSpan] = []
         var primaryForAST: [(packName: String, relativePath: String, content: String)] = []
         var queryOnlyPaths: Set<String> = []
         var recalledKeySet: Set<String> = []
@@ -485,6 +578,7 @@ public struct QWMountedVaultSet: Sendable {
             let truncTag = cand.truncated ? " truncated" : ""
             let normalized = cand.windowText.hasSuffix("\n") ? cand.windowText : (cand.windowText + "\n")
             var resolvedEndLine = cand.endLine
+            var spanBody = normalized
             var section = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix) sha256:\(shortSHA)\(truncTag)]\n" + normalized
             var est = max(1, (section.utf8.count + 3) / 4)
             if usedTokens + est > primaryBudget {
@@ -493,12 +587,22 @@ public struct QWMountedVaultSet: Sendable {
                 let clipped = Self.clipLinesToUTF8Budget(normalized, maxUTF8: max(512, remTokens * 3))
                 let clipBody = clipped.text.hasSuffix("\n") ? clipped.text : (clipped.text + "\n")
                 resolvedEndLine = cand.startLine + clipped.lineCount - 1
+                spanBody = clipBody
                 section = "[VAULT SPAN: \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix) sha256:\(shortSHA) truncated]\n" + clipBody
                 est = max(1, (section.utf8.count + 3) / 4)
             }
             spansPerDocCount[docKey, default: 0] += 1
             spanSections.append(section)
-            spanIndexEntries.append("- \(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)\(anchorSuffix)")
+            let citation = "\(displayPath)#L\(cand.startLine)-L\(resolvedEndLine)"
+            evidenceSpans.append(QWVaultV2EvidenceSpan(
+                citation: citation,
+                packName: cand.pack.packName,
+                relativePath: cand.entry.relativePath,
+                startLine: cand.startLine,
+                endLine: resolvedEndLine,
+                text: spanBody
+            ))
+            spanIndexEntries.append("- \(citation)\(anchorSuffix)")
             if !recalledFiles.contains(displayPath) {
                 recalledFiles.append(displayPath)
             }
@@ -598,7 +702,8 @@ public struct QWMountedVaultSet: Sendable {
             estimatedTokens: usedTokens,
             screenMode: screenMode,
             latencyMs: latencyMs,
-            recallBlock: block
+            recallBlock: block,
+            evidenceSpans: evidenceSpans
         )
     }
 

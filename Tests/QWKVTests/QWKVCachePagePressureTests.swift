@@ -149,17 +149,25 @@ final class QWKVCachePagePressureTests: XCTestCase {
     func testOnPagePressureBoundedWhenHandlerNeverFreesPages() throws {
         let (cache, arena) = try makeTightCache(pagesPerPool: 1)
         let live = try cache.allocate(promptTokens: 256)
-        let holder = SharedPrefixHolder()
-        cache.onPagePressure = { holder.incrementAndReturnTrue() }
+        let allocHolder = SharedPrefixHolder()
+        cache.onPagePressure = { allocHolder.incrementAndReturnTrue() }
         XCTAssertThrowsError(try cache.allocate(promptTokens: 256)) { error in
             guard case QWKVError.outOfPages = error else {
                 return XCTFail("expected outOfPages, got \(error)")
             }
         }
-        let calls = holder.callCount()
-        XCTAssertGreaterThanOrEqual(calls, 1024)
-        XCTAssertLessThanOrEqual(calls, max(1024, cache.totalPages) + 1)
+        XCTAssertEqual(allocHolder.callCount(), QWKVCache.maxStagnantPressureRetries)
+
+        let growHolder = SharedPrefixHolder()
+        cache.onPagePressure = { growHolder.incrementAndReturnTrue() }
+        XCTAssertThrowsError(try cache.grow(live, to: 512)) { error in
+            guard case QWKVError.outOfPages = error else {
+                return XCTFail("expected outOfPages, got \(error)")
+            }
+        }
+        XCTAssertEqual(growHolder.callCount(), QWKVCache.maxStagnantPressureRetries)
         cache.finish(live)
+        XCTAssertEqual(cache.freePageCount, cache.totalPages)
         _ = arena
     }
 }

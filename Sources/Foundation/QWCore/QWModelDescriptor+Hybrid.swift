@@ -194,6 +194,7 @@ extension QWModelDescriptor {
         case silu
         case gelu
         case geluTanh
+        case clampedReLU2(scale: Float)
         case situ(beta: Float, linearBeta: Float)
     }
 
@@ -307,6 +308,9 @@ extension QWModelDescriptor {
             f.append("act=gelu")
         case .geluTanh:
             f.append("act=gelu_tanh")
+        case .clampedReLU2(let scale):
+            let sHex = String(scale.bitPattern, radix: 16, uppercase: false)
+            f.append("act=clamped_relu2,0x\(sHex)")
         case .situ(let beta, let linearBeta):
             let bHex = String(beta.bitPattern, radix: 16, uppercase: false)
             let lbHex = String(linearBeta.bitPattern, radix: 16, uppercase: false)
@@ -339,6 +343,9 @@ extension QWModelDescriptor {
         } else if case .dynamic(let factor, let orig) = d.ropeScaling {
             f.append("rope_scale=dynamic,0x\(String(factor.bitPattern, radix: 16, uppercase: false)),\(orig ?? 0)")
         }
+        if let qps = d.queryPosScaling, qps.beta > 0, qps.originalMaxPosition > 0 {
+            f.append("qscale=0x\(String(qps.beta.bitPattern, radix: 16, uppercase: false)),\(qps.originalMaxPosition)")
+        }
         if let sw = d.slidingWindow, sw > 0 { f.append("sw=\(sw)") }
         if let swL = d.layerSlidingWindows { f.append("sw_layers=\(swL.map(String.init).joined(separator: ","))") }
         if !d.mlpOnlyLayers.isEmpty { f.append("mlp_only=\(d.mlpOnlyLayers.sorted().map(String.init).joined(separator: ","))") }
@@ -352,6 +359,7 @@ extension QWModelDescriptor {
         appendCapabilityV3DigestFields(d, into: &f)
         appendLFMAndDecisionDigestFields(d, into: &f)
         appendGigaChat4V3DigestFields(d, into: &f)
+        appendWideResidualDigestFields(d, into: &f)
         if d.hasPLE, let seed = d.ngramSeed, seed != 1234 {
             f.append("ngram_seed=\(seed)")
         }
@@ -392,8 +400,13 @@ extension QWModelDescriptor {
         if !linearAttentionLayers.isEmpty, (gdnQKHeads <= 0 || gdnVHeads <= 0 || gdnHeadDim <= 0) {
             bad.append("gdnDims")
         }
-        if gdnQKVChannels != (2 * gdnQKHeads + gdnVHeads) * gdnHeadDim { bad.append("gdnQKVChannels") }
-        if gdnZChannels != gdnVHeads * gdnHeadDim { bad.append("gdnZChannels") }
+        if let gdp = gdpConfig {
+            if gdnQKVChannels != gdp.qkvChannels { bad.append("gdpQKVChannels") }
+            if gdnZChannels != gdp.zChannels { bad.append("gdpZChannels") }
+        } else {
+            if gdnQKVChannels != (2 * gdnQKHeads + gdnVHeads) * gdnHeadDim { bad.append("gdnQKVChannels") }
+            if gdnZChannels != gdnVHeads * gdnHeadDim { bad.append("gdnZChannels") }
+        }
         if fullAttentionInterval > 0, layerTypes.count == numLayers,
            layerTypes.contains("linear_attention") || layerTypes.contains("compressed_attention") {
             let every = fullAttentionLayers.allSatisfy { ($0 + 1) % fullAttentionInterval == 0 }
@@ -583,5 +596,97 @@ extension QWModelDescriptor {
         copy.hasQKVBias = nextQKV
         copy.hasAttnOutputBias = nextOutput
         return copy
+    }
+
+    internal struct ResolvedLinearAttention {
+        let hasLinearLayers: Bool
+        let qkHeads: Int
+        let vHeads: Int
+        let headDim: Int
+        let convKernel: Int
+        let qkvChannels: Int
+        let zChannels: Int
+        let isKDA: Bool
+        let gdnLowRank: Int?
+        let kdaLower: Float?
+        let kdaConfig: KDAConfig?
+    }
+
+    internal static func validateAndResolveLinearAttention(
+        text t: ConfigEnvelope.Text,
+        normalizedLayerTypes: [String],
+        familySpec: QWModelFamilySpec,
+        inv: (Bool, String) throws -> Void
+    ) throws -> ResolvedLinearAttention {
+        let hasLinearLayers = normalizedLayerTypes.contains("linear_attention")
+        let linCfg = t.linear_attn_config
+        let rawLinKV = t.num_kv_heads_for_linear_attn
+        let defaultLinQK = ((rawLinKV ?? 0) > 0 ? rawLinKV! : t.num_attention_heads)
+        let qkHeads = hasLinearLayers ? (t.linear_num_key_heads ?? linCfg?.num_heads ?? defaultLinQK) : 0
+        let vHeads = hasLinearLayers ? (t.linear_num_value_heads ?? linCfg?.num_heads ?? t.num_attention_heads) : 0
+        let gHeadDim = hasLinearLayers ? (t.linear_key_head_dim ?? linCfg?.head_dim ?? t.head_dim ?? 0) : 0
+        let gConv = hasLinearLayers ? (t.linear_conv_kernel_dim ?? linCfg?.short_conv_kernel_size ?? t.short_conv_kernel_size ?? 0) : 0
+        let isLinearGDP = (t.linear_attention_type?.lowercased() == "gdp") || familySpec.isWideResidualTrunk
+        if hasLinearLayers {
+            try inv(qkHeads > 0 && vHeads > 0 && gHeadDim > 0, "GDN heads/dim missing")
+            if !isLinearGDP {
+                try inv((t.linear_value_head_dim ?? gHeadDim) == gHeadDim, "GDN v-head dim != qk head dim")
+            }
+        }
+        let gVHeadDim = t.linear_value_head_dim ?? gHeadDim
+        let gHouseholder = max(1, t.linear_num_householder ?? 1)
+        let qkv = isLinearGDP
+            ? (qkHeads * gHeadDim + gHouseholder * (qkHeads * gHeadDim + vHeads * gVHeadDim))
+            : ((2 * qkHeads + vHeads) * gHeadDim)
+        let z = vHeads * gVHeadDim
+
+        let linType = (linCfg?.Linear_type ?? linCfg?.linear_type ?? "").lowercased()
+        let noKDALora = (t.no_kda_lora == true) || (t.use_kda_lora == false)
+        let isKDA = hasLinearLayers && (linType == "kda" || linCfg?.gate_lower_bound != nil
+            || t.kda_safe_gate != nil || t.kda_lower_bound != nil || t.no_kda_lora != nil || t.use_kda_lora != nil)
+        let gdnLowRank = noKDALora ? nil : (linCfg?.low_rank_dim ?? (isKDA ? gHeadDim : nil))
+        let kdaLower = linCfg?.gate_lower_bound ?? t.kda_lower_bound
+        let kdaConfig: KDAConfig? = isKDA ? KDAConfig(
+            qkHeads: qkHeads, vHeads: vHeads, headDim: gHeadDim, convKernel: gConv,
+            gateProjection: noKDALora ? .fullRank : .lowRank(dim: gdnLowRank ?? gHeadDim),
+            safeGate: t.kda_safe_gate ?? false,
+            gateLowerBound: kdaLower,
+            outputNormAct: .sigmoid,
+            separateConv: true
+        ) : nil
+        return ResolvedLinearAttention(
+            hasLinearLayers: hasLinearLayers, qkHeads: qkHeads, vHeads: vHeads, headDim: gHeadDim, convKernel: gConv,
+            qkvChannels: qkv, zChannels: z, isKDA: isKDA,
+            gdnLowRank: gdnLowRank, kdaLower: kdaLower, kdaConfig: kdaConfig
+        )
+    }
+
+    internal struct ResolvedIndexerConfig {
+        let heads: Int?
+        let headDim: Int?
+        let budget: Int?
+        let kvHeads: Int?
+        let compressRatio: Int?
+    }
+
+    internal static func validateAndResolveIndexer(
+        text t: ConfigEnvelope.Text,
+        inv: (Bool, String) throws -> Void
+    ) throws -> ResolvedIndexerConfig {
+        let heads = t.indexer_n_heads ?? t.index_n_heads
+        let headDim = t.indexer_head_dim ?? t.index_head_dim
+        let budget = t.indexer_budget ?? t.index_topk
+        let kvHeads = t.indexer_kv_heads ?? (heads != nil ? 1 : nil)
+        let compressRatio = t.indexer_compress_ratio
+            ?? t.index_kpool
+            ?? (t.index_kpool_compress == true ? 4 : (heads != nil ? 1 : nil))
+        if heads != nil {
+            try inv(kvHeads != nil && headDim != nil && budget != nil && compressRatio != nil,
+                    "indexer partially specified")
+        }
+        return ResolvedIndexerConfig(
+            heads: heads, headDim: headDim, budget: budget,
+            kvHeads: kvHeads, compressRatio: compressRatio
+        )
     }
 }

@@ -1,0 +1,75 @@
+// QWWideResidualRuntime+Admission.swift — Memory sizing and 1M admission planner for WideResidual trunks.
+import Foundation
+import QWCore
+import QWKV
+
+extension QWWideResidualRuntime {
+    struct AdmissionSizing {
+        let weightsEst: Int
+        let fixedScratchEst: Int
+        let perTokBytes: Int
+        let availableBytes: Int
+        let capacityPlan: QWCapacityPlan
+        let finalCap: Int
+        let totalPlannedBytes: Int
+    }
+
+    static func computeAdmissionSizing(
+        descriptor desc: QWModelDescriptor,
+        baseModelBytes: Int,
+        rawKVMode: String,
+        requestedTokens: Int?,
+        prefillChunkSize: Int,
+        hasMTP: Bool,
+        mtpDrafts: Int,
+        availableBytes: Int
+    ) throws -> AdmissionSizing {
+        let kvDim = desc.kvHeads * desc.headDim
+        let kvPageB = QWWideResidualSession.kvPageBytes(
+            kvModeRaw: rawKVMode == "f16" ? 0 : (rawKVMode == "q8" ? 1 : 2),
+            kvDim: kvDim, kvHeads: desc.kvHeads
+        )
+        let kvRowTotal = (kvPageB * 2) / WRKVPool.pageSize
+        let idxDim = desc.sparseMQAConfig?.indexHeadDim ?? 128
+        let smqaCount = (0..<desc.numLayers).filter { !desc.isLinearAttention($0) }.count
+            + (hasMTP ? 1 : 0)
+        let perTokBytes = max(1, smqaCount * (kvRowTotal + idxDim * 2))
+
+        let gdpCount = (0..<desc.numLayers).filter { desc.isLinearAttention($0) }.count
+        let gdpBytes = desc.gdpConfig.map {
+            gdpCount * ($0.nVHeads * $0.vHeadDim * $0.qkHeadDim * 4 + max(1, $0.convKernelSize - 1) * $0.qkvChannels * 2)
+        } ?? 0
+        let snapMultiplier = (hasMTP && mtpDrafts > 0) ? QWWideResidualSession.maxVerifySteps : 0
+        let snapBytes = snapMultiplier * gdpBytes
+        let maxChunk = min(max(32, min(8192, prefillChunkSize)), QWKVCache.hardMaxTokensPerSeq)
+        let fixedScratchEst = gdpBytes + snapBytes + maxChunk * desc.hidden * 24 + (96 << 20)
+
+        let hardCap = QWKVCache.hardMaxTokensPerSeq
+        let capPlan = try QWCapacityPlan.plan(
+            nativeWindow: desc.maxPositionEmbeddings,
+            requested: requestedTokens,
+            perTokenBytes: perTokBytes,
+            fixedBytes: baseModelBytes + fixedScratchEst,
+            availableBytes: availableBytes,
+            yarnAllowed: true
+        )
+        let alignedCap = QWCapacityPlan.steppedCapacity(capPlan.context)
+        let resolvedCap = QWCapacityBudget.resolveKVCapacity(
+            alignedCap: alignedCap,
+            fixedBytes: baseModelBytes + fixedScratchEst,
+            perTokenBytes: perTokBytes,
+            availableBytes: availableBytes
+        )
+        let capCeiling = capPlan.context <= desc.maxPositionEmbeddings ? desc.maxPositionEmbeddings : hardCap
+        let finalCap = max(256, (min(capCeiling, max(capPlan.context, resolvedCap)) + 255) & ~255)
+        return AdmissionSizing(
+            weightsEst: baseModelBytes,
+            fixedScratchEst: fixedScratchEst,
+            perTokBytes: perTokBytes,
+            availableBytes: availableBytes,
+            capacityPlan: capPlan,
+            finalCap: finalCap,
+            totalPlannedBytes: baseModelBytes + fixedScratchEst + finalCap * perTokBytes
+        )
+    }
+}

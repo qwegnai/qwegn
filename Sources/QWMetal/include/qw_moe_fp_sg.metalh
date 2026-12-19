@@ -272,7 +272,7 @@ METAL_FUNC void qwg_gemm_bf16_sg_body(
     }
 }
 
-template <int FP_KIND, int BM, int WM, int WN>
+template <int FP_KIND, int BM, int WM, int WN, bool CLAMPED_RELU2 = false>
 METAL_FUNC void qwg_moe_sg_fp_tile(
     device const uint32_t* wExp, device const uchar* scExp, float s2Gate, float s2Up,
     bool splitS2, device const char* xBase, device char* yBase, int rowCount, uint yCol,
@@ -342,18 +342,18 @@ METAL_FUNC void qwg_moe_sg_fp_tile(
                 const auto e = D[m][n].thread_elements();
                 const uint gc0 = yCol + uint(cc);
                 const float s2_0 = (splitS2 && gc0 >= halfN) ? s2Up : s2Gate;
-                qwg_fp_write(yBase, rowBaseY + size_t(gc0), float(e[0]) * s2_0, p.outDtype);
+                qwg_fp_write(yBase, rowBaseY + size_t(gc0), qwg_fp_maybe_clamped_relu2<CLAMPED_RELU2>(float(e[0]) * s2_0), p.outDtype);
                 if (cc + 1 < tgp_bn) {
                     const uint gc1 = gc0 + 1u;
                     const float s2_1 = (splitS2 && gc1 >= halfN) ? s2Up : s2Gate;
-                    qwg_fp_write(yBase, rowBaseY + size_t(gc1), float(e[1]) * s2_1, p.outDtype);
+                    qwg_fp_write(yBase, rowBaseY + size_t(gc1), qwg_fp_maybe_clamped_relu2<CLAMPED_RELU2>(float(e[1]) * s2_1), p.outDtype);
                 }
             }
         }
     }
 }
 
-template <int FP_KIND>
+template <int FP_KIND, bool CLAMPED_RELU2 = false>
 METAL_FUNC void qwg_moe_sg_fp_dispatch(
     device const uint32_t* w, device const uchar* sc, device const float* s2,
     device const char* x, device char* y,
@@ -394,9 +394,21 @@ METAL_FUNC void qwg_moe_sg_fp_dispatch(
     int bm; uint tidY;
     qw_moe_decode_tile(tileR[t], rowCount, int(tileBlock & 0x3Fu), bm, tidY);
     const uint yCol = tgPos.x * 64u;
-    if (bm == 16) qwg_moe_sg_fp_tile<FP_KIND, 16, 1, 4>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else if (bm == 32) qwg_moe_sg_fp_tile<FP_KIND, 32, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
-    else qwg_moe_sg_fp_tile<FP_KIND, 64, 2, 2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    if (bm == 16) qwg_moe_sg_fp_tile<FP_KIND, 16, 1, 4, CLAMPED_RELU2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else if (bm == 32) qwg_moe_sg_fp_tile<FP_KIND, 32, 2, 2, CLAMPED_RELU2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+    else qwg_moe_sg_fp_tile<FP_KIND, 64, 2, 2, CLAMPED_RELU2>(wExp, scExp, s2Gate, s2Up, useSplitS2, xPtr, yExp, rowCount, yCol, p, st, tgLut, tg, tidY, lid, simd_gid);
+}
+
+template <int FP_KIND>
+METAL_FUNC void qwg_moe_sg_fp_relu2_dispatch(
+    device const uint32_t* w, device const uchar* sc, device const float* s2,
+    device const char* x, device char* y,
+    device const int32_t* expertOff, device const int32_t* tileE,
+    device const int32_t* tileR, device const int32_t* tileCount,
+    constant QWGemmFPSgMoEParams& p, uint tileBlock,
+    device const int32_t* sortedTok, threadgroup QWGFPSgTgLut* tgLut,
+    threadgroup QWGFPSgMoETileMem& tg, uint3 tgPos, uint lid, uint simd_gid) {
+    qwg_moe_sg_fp_dispatch<FP_KIND, true>(w, sc, s2, x, y, expertOff, tileE, tileR, tileCount, p, tileBlock, sortedTok, tgLut, tg, tgPos, lid, simd_gid);
 }
 
 template <int FP_KIND, int BM, int WM, int WN>

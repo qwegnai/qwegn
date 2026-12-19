@@ -9,6 +9,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         case inkling2
         case lfm3VL
         case siglip2
+        case pixtral
     }
 
     public let dim: Int
@@ -37,6 +38,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
     public let disableInternalMergerProj: Bool
     public let visionLayerTypes: [String]
     public let convKernelSize: Int
+    public let projectorGeluTanh: Bool
 
     public var effectiveMergerIntermediateDim: Int {
         if projectionHiddenDim > 0 { return projectionHiddenDim }
@@ -81,7 +83,8 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         disableInternalMergerProj: Bool = false,
         kvHeads: Int? = nil,
         visionLayerTypes: [String] = [],
-        convKernelSize: Int = 3
+        convKernelSize: Int = 3,
+        projectorGeluTanh: Bool = false
     ) {
         self.dim = dim
         self.heads = heads
@@ -109,6 +112,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         self.disableInternalMergerProj = disableInternalMergerProj
         self.visionLayerTypes = visionLayerTypes
         self.convKernelSize = convKernelSize
+        self.projectorGeluTanh = projectorGeluTanh
     }
 
     public init(descriptor: QWModelDescriptor) {
@@ -119,8 +123,9 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
             case .lfmHybridConv: .lfm3VL
             case .siglip2NaFlex: .siglip2
             case .conv3d: .qwen3VL
+            case .pixtralConv2d: .pixtral
             }
-            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex)
+            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d)
             let projH = vt.mergerIntermediateDim ?? (vt.merge * vt.merge * vt.hidden)
             self.init(
                 dim: vt.hidden,
@@ -148,7 +153,8 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
                 disableInternalMergerProj: vt.disableInternalMergerProj,
                 kvHeads: vt.kvHeads ?? vt.heads,
                 visionLayerTypes: vt.layerTypes ?? [],
-                convKernelSize: vt.convKernelSize ?? 3
+                convKernelSize: vt.convKernelSize ?? 3,
+                projectorGeluTanh: vt.projectorGeluTanh
             )
             return
         }

@@ -2,17 +2,22 @@
 
 let decisionWorkbenchState = {
   initialized: false,
+  settingsLoaded: false,
   sidecarStatus: null,
+  lastCapsSig: "",
   dialect: "native",
   threshold: 0.7,
   alwaysEmitBox: false,
+  layout: "auto",
+  antiBias: false,
   selectedPackPath: "",
+  userPickedPackPath: false,
   selectedComputeUnit: "auto",
   selectedLoadVision: true,
   stateMode: "text",
   stateText: "Patient reports mild fever (38.1 C) for 2 days without chest pain.",
   chain: "default",
-  truncation: "auto_state",
+  truncation: "error",
   scoreReadout: "mean",
   images: [],
   questions: [
@@ -28,6 +33,43 @@ let decisionWorkbenchState = {
   lastResponse: null,
   lastEndpoint: "/v1/decisions"
 };
+
+function getActiveDecisionCapabilities() {
+  const status = decisionWorkbenchState.sidecarStatus;
+  const facts = typeof publishedModel !== "undefined" && publishedModel ? publishedModel.facts : null;
+  if (status && status.loaded && status.capabilities) {
+    const c = status.capabilities;
+    return {
+      loaded: true,
+      supportedKinds: Array.isArray(c.supportedKinds) ? c.supportedKinds : (Array.isArray(status.supported_kinds) ? status.supported_kinds : null),
+      supportsPacked: Boolean(c.supportsIsolatedPacking || c.supportsCoupledPacking),
+      hasVision: Boolean(c.hasVision),
+      hasGridReadout: Boolean(c.hasGridReadout),
+      isCoreAIBundle: Boolean(c.isCoreAIBundle),
+      maxInputTokens: Number(c.maxInputTokens || status.max_context_length || 0)
+    };
+  }
+  if (facts && facts.decisionSidecarLoaded) {
+    return {
+      loaded: true,
+      supportedKinds: Array.isArray(facts.decisionSidecarSupportedKinds) ? facts.decisionSidecarSupportedKinds : null,
+      supportsPacked: Boolean(facts.decisionSidecarSupportsPacked),
+      hasVision: facts.decisionSidecarVision !== false,
+      hasGridReadout: facts.decisionSidecarVision !== false,
+      isCoreAIBundle: String(facts.decisionSidecarBackend || "").includes("coreai"),
+      maxInputTokens: Number(facts.decisionSidecarMaxContext || 0)
+    };
+  }
+  return {
+    loaded: false,
+    supportedKinds: null,
+    supportsPacked: false,
+    hasVision: true,
+    hasGridReadout: true,
+    isCoreAIBundle: false,
+    maxInputTokens: 0
+  };
+}
 
 function formatDecisionBytes(bytes) {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
@@ -204,9 +246,11 @@ function buildDecisionRequestPayload(st) {
   const body = {
     state: parsedState,
     questions: questions,
-    truncation: s.truncation || "auto_state",
+    truncation: s.truncation || "error",
     chain: s.chain || "default"
   };
+  if (s.layout && s.layout !== "auto") body.layout = s.layout;
+  if (s.antiBias) body.anti_bias = true;
   if (Array.isArray(s.images) && s.images.length > 0) {
     body.images = s.images;
   }
@@ -222,8 +266,15 @@ function buildDecisionSnippets(payload, endpointUrl) {
   const jsonStr = JSON.stringify(safePayload, null, 2);
   const curlDecisions = `curl -sS ${base}/v1/decisions \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonStr}'`;
   const curlSystemOne = `curl -sS ${base}/v1/systemone \\\n  -H "Content-Type: application/json" \\\n  -d '${jsonStr}'`;
+  const q0 = Array.isArray(safePayload.questions) && safePayload.questions[0] ? safePayload.questions[0] : null;
+  const cliParts = [`qwg decide --server ${base}`];
+  if (safePayload.layout) cliParts.push(`--layout ${safePayload.layout}`);
+  if (safePayload.anti_bias) cliParts.push(`--anti-bias`);
+  if (q0 && q0.instructions) cliParts.push(`-q ${JSON.stringify(q0.instructions)}`);
+  if (typeof safePayload.state === "string" && safePayload.state) cliParts.push(`--state ${JSON.stringify(safePayload.state.slice(0, 120))}`);
+  const cliDecide = cliParts.join(" ");
   const hermesMcp = `hermes mcp add qwegine --transport http --url ${base}/mcp`;
-  return { curlDecisions, curlSystemOne, hermesMcp };
+  return { curlDecisions, curlSystemOne, cliDecide, hermesMcp };
 }
 
 function updateDecisionSidecarPanel(model) {
@@ -238,9 +289,12 @@ function updateDecisionSidecarPanel(model) {
   const latVal = (facts && facts.decisionSidecarMeanLatencyMs !== undefined) ? facts.decisionSidecarMeanLatencyMs : (status ? status.mean_latency_ms : null);
   const reqVal = (facts && facts.decisionSidecarTotalRequests !== undefined) ? facts.decisionSidecarTotalRequests : (status ? status.total_requests : null);
   const visVal = (facts && facts.decisionSidecarVision !== undefined) ? facts.decisionSidecarVision : (status ? status.vision_enabled : undefined);
+  const ctxVal = (facts && facts.decisionSidecarMaxContext) || (status && status.max_context_length) || 0;
+  const caps = getActiveDecisionCapabilities();
   const latStr = typeof latVal === "number" && Number.isFinite(latVal) ? `${latVal.toFixed(1)} ms` : "—";
   const reqStr = typeof reqVal === "number" && Number.isFinite(reqVal) ? String(reqVal) : "—";
   const visStr = visVal === true ? "Vision" : (visVal === false ? "Text-Only" : "");
+  const ctxStr = ctxVal > 0 && typeof formatCompactDecisionTokens === "function" ? `${formatCompactDecisionTokens(ctxVal)} ctx` : "";
   const modelsList = typeof discoveredModelsList !== "undefined" ? discoveredModelsList : [];
   const loaderHtml = typeof renderDecisionLoaderControlsHTML === "function"
     ? renderDecisionLoaderControlsHTML(decisionWorkbenchState, modelsList)
@@ -251,6 +305,8 @@ function updateDecisionSidecarPanel(model) {
       <span class="dot ${loaded ? "dot-active" : "dot-idle"}"></span>
       <strong class="mono">${escapeHtml(loaded ? modelName : "Decision Sidecar Unloaded (select a pack to hot-load)")}</strong>
       ${loaded ? `<span class="dec-pill mono">${escapeHtml(backend)}</span>` : ""}
+      ${loaded && caps.supportsPacked ? `<span class="dec-pill mono">Packed</span>` : ""}
+      ${loaded && ctxStr ? `<span class="dec-pill mono">${escapeHtml(ctxStr)}</span>` : ""}
       ${loaded && visStr ? `<span class="dec-pill mono">${escapeHtml(visStr)}</span>` : ""}
       ${loaded ? `<span class="dec-pill mono">Mem: ${escapeHtml(formatDecisionBytes(bytesVal))}</span>` : ""}
       ${loaded ? `<span class="dec-pill mono">Mean: ${escapeHtml(latStr)}</span>` : ""}
@@ -263,38 +319,61 @@ function updateDecisionSidecarPanel(model) {
     </div>`;
 }
 
-async function loadDecisionSidecarFromWeb(packPath, computeUnit, loadVision) {
+async function loadDecisionSidecarFromWeb(packPath, computeUnit, loadVision, persist) {
   const pathVal = String(packPath || "").trim();
   if (!pathVal) {
     showToast("Select or enter a decision pack path first.", true);
     return;
   }
   try {
+    const payload = {
+      pack_path: pathVal,
+      compute_unit: computeUnit || decisionWorkbenchState.selectedComputeUnit || "auto",
+      load_vision: loadVision !== undefined ? Boolean(loadVision) : Boolean(decisionWorkbenchState.selectedLoadVision),
+      persist: Boolean(persist)
+    };
     const res = await fetch(`${API_BASE}/v1/decisions/model/load`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Qwegn-Client": "webui" },
-      body: JSON.stringify({
-        pack_path: pathVal,
-        compute_unit: computeUnit || decisionWorkbenchState.selectedComputeUnit || "auto",
-        load_vision: loadVision !== undefined ? Boolean(loadVision) : Boolean(decisionWorkbenchState.selectedLoadVision)
-      })
+      body: JSON.stringify(payload)
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((data.error && data.error.message) || data.message || `HTTP ${res.status}`);
     decisionWorkbenchState.sidecarStatus = data;
     decisionWorkbenchState.selectedPackPath = pathVal;
-    showToast(`Loaded decision sidecar: ${data.model_name || pathVal}.`);
+    showToast(`Loaded decision model: ${data.model_name || pathVal}.`);
+    updateDecisionSidecarPanel(typeof publishedModel !== "undefined" ? publishedModel : null);
+    if (typeof fetchDashboard === "function") fetchDashboard();
+    if (persist && typeof loadLiveSettings === "function" && document.getElementById("settings-form-host")) loadLiveSettings();
+    if (typeof loadModelsHub === "function" && typeof modelsHubPayload !== "undefined" && modelsHubPayload) loadModelsHub(false, true);
+  } catch (err) {
+    showToast("Decision model load failed: " + err.message, true);
+  }
+}
+
+async function loadConfiguredDecisionSidecarFromWeb() {
+  try {
+    const res = await fetch(`${API_BASE}/v1/decisions/model/load`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Qwegn-Client": "webui" },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || data.message || `HTTP ${res.status}`);
+    decisionWorkbenchState.sidecarStatus = data;
+    if (data.pack_path) decisionWorkbenchState.selectedPackPath = data.pack_path;
+    showToast(`Loaded decision model: ${data.model_name || "Decision Sidecar"}.`);
     updateDecisionSidecarPanel(typeof publishedModel !== "undefined" ? publishedModel : null);
     if (typeof fetchDashboard === "function") fetchDashboard();
   } catch (err) {
-    showToast("Sidecar load failed: " + err.message, true);
+    showToast("Decision model load failed: " + err.message, true);
   }
 }
 
 function loadDecisionSidecarFromSelect() {
   const sel = document.getElementById("dec-loader-pack");
   const p = (sel && sel.value) || decisionWorkbenchState.selectedPackPath;
-  loadDecisionSidecarFromWeb(p, decisionWorkbenchState.selectedComputeUnit, decisionWorkbenchState.selectedLoadVision);
+  loadDecisionSidecarFromWeb(p, decisionWorkbenchState.selectedComputeUnit, decisionWorkbenchState.selectedLoadVision, true);
 }
 
 async function refreshDecisionSidecarStatus() {
@@ -302,19 +381,38 @@ async function refreshDecisionSidecarStatus() {
     const res = await fetch(`${API_BASE}/v1/decisions/status`);
     if (res.ok) {
       decisionWorkbenchState.sidecarStatus = await res.json();
+      const livePath = decisionWorkbenchState.sidecarStatus && decisionWorkbenchState.sidecarStatus.loaded
+        ? decisionWorkbenchState.sidecarStatus.pack_path
+        : "";
+      if (livePath && !decisionWorkbenchState.userPickedPackPath) {
+        decisionWorkbenchState.selectedPackPath = livePath;
+      }
     }
   } catch (_) {}
+  const caps = getActiveDecisionCapabilities();
+  const capsSig = JSON.stringify([caps.loaded, caps.supportedKinds, caps.supportsPacked, caps.hasVision]);
+  if (decisionWorkbenchState.initialized && capsSig !== decisionWorkbenchState.lastCapsSig) {
+    decisionWorkbenchState.lastCapsSig = capsSig;
+    renderDecisionWorkbench();
+    return;
+  }
   updateDecisionSidecarPanel(typeof publishedModel !== "undefined" ? publishedModel : null);
 }
 
-async function unloadDecisionSidecarFromWeb() {
+async function unloadDecisionSidecarFromWeb(clearDefault) {
   try {
-    const res = await fetch(`${API_BASE}/v1/decisions/model/unload`, { method: "POST" });
+    const opts = clearDefault
+      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clear_default: true }) }
+      : { method: "POST" };
+    const res = await fetch(`${API_BASE}/v1/decisions/model/unload`, opts);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     decisionWorkbenchState.sidecarStatus = await res.json();
-    showToast("Decision sidecar unloaded.");
+    if (clearDefault) decisionWorkbenchState.selectedPackPath = "";
+    showToast(clearDefault ? "Decision model unloaded and default cleared." : "Decision model unloaded.");
     updateDecisionSidecarPanel(typeof publishedModel !== "undefined" ? publishedModel : null);
     if (typeof fetchDashboard === "function") fetchDashboard();
+    if (clearDefault && typeof loadLiveSettings === "function" && document.getElementById("settings-form-host")) loadLiveSettings();
+    if (typeof loadModelsHub === "function" && typeof modelsHubPayload !== "undefined" && modelsHubPayload) loadModelsHub(false, true);
   } catch (err) {
     showToast("Unload failed: " + err.message, true);
   }
@@ -374,13 +472,10 @@ function refreshDecisionSnippetsDOM() {
   const activeCurl = `curl -sS ${API_BASE}${reqObj.endpoint} \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(reqObj.body, null, 2)}'`;
   decisionWorkbenchState.lastCurlSnippet = activeCurl;
   host.innerHTML = `
-    <div class="dec-status-strip" style="margin-bottom:6px;">
-      <span class="panel-sub mono">POST ${escapeHtml(reqObj.endpoint)} (${escapeHtml(decisionWorkbenchState.dialect || "native")})</span>
-      <button type="button" class="btn btn-sm dec-ctrl-btn" onclick="copyDecisionText(decisionWorkbenchState.lastCurlSnippet, 'curl request')">Copy curl</button>
-    </div>
+    <div class="panel-sub mono" style="margin-bottom:4px;">POST ${escapeHtml(reqObj.endpoint)} (${escapeHtml(decisionWorkbenchState.dialect || "native")})</div>
     <pre class="dec-snippet-pre">${escapeHtml(activeCurl)}</pre>
-    <div class="panel-sub mono" style="margin-top:8px;">OpenAI/System-1 Alias &amp; Hermes MCP</div>
-    <pre class="dec-snippet-pre">${escapeHtml(sn.curlSystemOne)}\n\n# Register MCP server:\n${escapeHtml(sn.hermesMcp)}</pre>`;
+    <div class="panel-sub mono" style="margin-top:8px;">CLI, System-1 Alias &amp; Hermes MCP</div>
+    <pre class="dec-snippet-pre">${escapeHtml(sn.cliDecide)}\n\n${escapeHtml(sn.curlSystemOne)}\n\n# Register MCP server:\n${escapeHtml(sn.hermesMcp)}</pre>`;
 }
 
 function applyDecisionPreset(presetId) {
@@ -391,6 +486,8 @@ function applyDecisionPreset(presetId) {
   decisionWorkbenchState.stateText = found.stateText;
   decisionWorkbenchState.images = (found.images || []).slice();
   decisionWorkbenchState.threshold = typeof found.threshold === "number" ? found.threshold : 0.7;
+  decisionWorkbenchState.layout = found.layout || "auto";
+  decisionWorkbenchState.antiBias = Boolean(found.antiBias);
   decisionWorkbenchState.alwaysEmitBox = Boolean(found.alwaysEmitBox);
   decisionWorkbenchState.questions = found.questions.map((q) => Object.assign({}, q));
   decisionWorkbenchState.lastResponse = null;
@@ -441,6 +538,8 @@ function renderDecisionWorkbench() {
   const host = document.getElementById("decisions-workbench-host");
   if (!host) return;
   const st = decisionWorkbenchState;
+  const caps = getActiveDecisionCapabilities();
+  const kindSupported = (k) => !caps.supportedKinds || caps.supportedKinds.includes(k);
   const qCards = st.questions.map((q, idx) => {
     const showOpts = ["choice", "multiple", "score"].includes(q.kind);
     const showEst = q.kind === "estimate";
@@ -448,9 +547,10 @@ function renderDecisionWorkbench() {
       <div class="dec-q-row">
         <input class="input mono select-sm" aria-label="Question name" value="${escapeHtml(q.name)}" placeholder="name" oninput="handleDecisionQuestionField(${idx}, 'name', this.value)" />
         <select class="select select-sm" aria-label="Question kind" onchange="handleDecisionQuestionField(${idx}, 'kind', this.value)">
-          ${["noul", "choice", "multiple", "score", "read", "estimate", "box", "boxes"].map((k) =>
-            `<option value="${k}" ${q.kind === k ? "selected" : ""}>${k}</option>`
-          ).join("")}
+          ${["noul", "choice", "multiple", "score", "read", "estimate", "box", "boxes"].map((k) => {
+            const ok = kindSupported(k);
+            return `<option value="${k}" ${q.kind === k ? "selected" : ""} ${ok ? "" : "disabled"}>${k}${ok ? "" : " (unsupported)"}</option>`;
+          }).join("")}
         </select>
         ${st.questions.length > 1 ? `<button type="button" class="btn btn-sm dec-ctrl-btn" onclick="removeDecisionQuestionRow(${idx})">Remove</button>` : ""}
       </div>
@@ -463,22 +563,27 @@ function renderDecisionWorkbench() {
     </div>`;
   }).join("");
 
-  const presetsHtml = typeof DECISION_WORKBENCH_PRESETS !== "undefined"
-    ? DECISION_WORKBENCH_PRESETS.map((p) => `<button type="button" class="chip-btn dec-ctrl-btn" onclick="applyDecisionPreset('${escapeHtml(p.id)}')">${escapeHtml(p.label)}</button>`).join("")
-    : "";
+  const renderPresetBtn = (p) => {
+    const unsupported = caps.loaded && Array.isArray(p.questions) && p.questions.some((q) => !kindSupported(q.kind));
+    const tip = unsupported ? ` title="Requires question kind not supported by active sidecar"` : "";
+    return `<button type="button" class="chip-btn dec-ctrl-btn${unsupported ? " is-unsupported" : ""}"${tip} onclick="applyDecisionPreset('${escapeHtml(p.id)}')">${escapeHtml(p.label)}</button>`;
+  };
+  const allPresets = typeof DECISION_WORKBENCH_PRESETS !== "undefined" ? DECISION_WORKBENCH_PRESETS : [];
+  const auditIds = new Set(["pr_invariant", "paper_audit", "contract_xray"]);
+  const corePresetsHtml = allPresets.filter((p) => !auditIds.has(p.id)).map(renderPresetBtn).join("");
+  const auditPresetsHtml = allPresets.filter((p) => auditIds.has(p.id)).map(renderPresetBtn).join("");
   const dialects = [
-    ["native", "Qwegn (/v1/decisions)"],
-    ["systemone", "SystemOne (/v1/systemone)"],
-    ["openai", "OpenAI Dialect"],
-    ["qwegn_ask", "Qwegn Ask (/v1/qwegn)"]
+    ["native", "Qwegn", "/v1/decisions"],
+    ["systemone", "SystemOne", "/v1/systemone"],
+    ["openai", "OpenAI", "/v1/decisions (OpenAI)"],
+    ["qwegn_ask", "Qwegn Ask", "/v1/qwegn"]
   ];
-  const dialectBtns = dialects.map(([id, lbl]) =>
-    `<button type="button" class="chip-btn dec-ctrl-btn ${st.dialect === id ? "is-active" : ""}" onclick="decisionWorkbenchState.dialect='${id}';renderDecisionWorkbench()">${escapeHtml(lbl)}</button>`
+  const dialectBtns = dialects.map(([id, lbl, ep]) =>
+    `<button type="button" class="chip-btn dec-ctrl-btn ${st.dialect === id ? "is-active" : ""}" title="${escapeHtml(ep)}" onclick="decisionWorkbenchState.dialect='${id}';renderDecisionWorkbench()">${escapeHtml(lbl)}</button>`
   ).join("");
   const thumbs = st.images.map((uri) => `<img class="dec-thumb" width="64" height="64" src="${escapeHtml(uri)}" alt="Attached image" />`).join("");
-  const runLabel = st.dialect === "systemone" ? "Evaluate (/v1/systemone)"
-    : (st.dialect === "qwegn_ask" ? "Ask Qwegn (/v1/qwegn)"
-    : (st.dialect === "openai" ? "Evaluate (OpenAI Dialect)" : "Evaluate (/v1/decisions)"));
+  const activeEp = st.dialect === "systemone" ? "/v1/systemone" : (st.dialect === "qwegn_ask" ? "/v1/qwegn" : "/v1/decisions");
+  const runLabel = st.dialect === "qwegn_ask" ? "Ask Qwegn" : "Evaluate";
 
   host.innerHTML = `<div class="dec-shell">
     <article class="card-panel"><div id="dec-sidecar-banner" class="dec-status-strip"></div></article>
@@ -487,8 +592,9 @@ function renderDecisionWorkbench() {
         <div class="panel-head"><h2 class="panel-title">State, Images &amp; Questions</h2>
           <button type="button" class="btn btn-sm dec-ctrl-btn" onclick="addDecisionQuestionRow()">+ Question</button>
         </div>
-        ${presetsHtml ? `<div class="dec-preset-row" aria-label="Decision presets">${presetsHtml}</div>` : ""}
-        <div class="dec-dialect-row" aria-label="Wire API dialect">${dialectBtns}</div>
+        ${corePresetsHtml ? `<div class="dec-group"><div class="dec-group-label">Presets</div><div class="dec-preset-grid" aria-label="Decision presets">${corePresetsHtml}</div></div>` : ""}
+        ${auditPresetsHtml ? `<div class="dec-group"><div class="dec-group-label">Matrix &amp; Audit</div><div class="dec-preset-grid" aria-label="Audit presets">${auditPresetsHtml}</div></div>` : ""}
+        <div class="dec-group"><div class="dec-group-label">Wire Dialect</div><div class="dec-dialect-row" aria-label="Wire API dialect">${dialectBtns}</div></div>
         <div class="dec-q-row">
           <select class="select select-sm" aria-label="State mode" onchange="decisionWorkbenchState.stateMode=this.value;refreshDecisionSnippetsDOM()">
             <option value="text" ${st.stateMode === "text" ? "selected" : ""}>State: Text</option>
@@ -497,30 +603,38 @@ function renderDecisionWorkbench() {
           <select class="select select-sm" aria-label="Score readout" onchange="decisionWorkbenchState.scoreReadout=this.value;refreshDecisionSnippetsDOM()">
             ${["mean", "argmax", "median"].map((r) => `<option value="${r}" ${st.scoreReadout === r ? "selected" : ""}>Readout: ${r}</option>`).join("")}
           </select>
-          <input class="input mono select-sm" aria-label="Decision chain" value="${escapeHtml(st.chain)}" placeholder="chain (default)" oninput="decisionWorkbenchState.chain=this.value;refreshDecisionSnippetsDOM()" />
+          <input class="input mono select-sm" aria-label="Decision chain" value="${escapeHtml(st.chain)}" placeholder="Chain: default" title="Decision chain name" oninput="decisionWorkbenchState.chain=this.value;refreshDecisionSnippetsDOM()" />
           <select class="select select-sm" aria-label="Truncation policy" onchange="decisionWorkbenchState.truncation=this.value;refreshDecisionSnippetsDOM()">
-            ${["auto_state", "error", "head", "tail", "middle"].map((p) => `<option value="${p}" ${st.truncation === p ? "selected" : ""}>${p}</option>`).join("")}
+            ${["error", "auto_state", "head", "tail", "middle"].map((p) => `<option value="${p}" ${st.truncation === p ? "selected" : ""}>Truncate: ${p}</option>`).join("")}
           </select>
         </div>
         <div class="dec-q-row">
           <label class="chat-inline-check"><span class="panel-sub mono">Fail-Open ≥</span>
             <input id="dec-threshold-input" class="input mono select-sm" type="number" step="0.05" min="0.05" max="0.99" aria-label="Confidence threshold" value="${Number(st.threshold || 0.7).toFixed(2)}" oninput="decisionWorkbenchState.threshold=parseFloat(this.value)||0.7;renderDecisionWorkbench()" />
           </label>
-          <label class="chat-inline-check">
-            <input type="checkbox" ${st.alwaysEmitBox ? "checked" : ""} onchange="decisionWorkbenchState.alwaysEmitBox=this.checked;refreshDecisionSnippetsDOM()" />
+          ${caps.supportsPacked ? `<select class="select select-sm" aria-label="Packing layout" onchange="decisionWorkbenchState.layout=this.value;refreshDecisionSnippetsDOM()">
+            ${[["auto", "Layout: Auto"], ["accuracy", "Layout: Accuracy"], ["throughput", "Layout: Throughput"], ["coupled", "Layout: Coupled"]].map(([v, l]) => `<option value="${v}" ${(st.layout || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+          <label class="chat-inline-check" title="Average probabilities across option-order permutations">
+            <input type="checkbox" ${st.antiBias ? "checked" : ""} onchange="decisionWorkbenchState.antiBias=this.checked;refreshDecisionSnippetsDOM()" />
+            <span class="panel-sub">anti_bias</span>
+          </label>` : ""}
+          <label class="chat-inline-check" ${caps.hasVision ? "" : `title="Active decision sidecar does not support vision boxes"`}>
+            <input type="checkbox" ${st.alwaysEmitBox && caps.hasVision ? "checked" : ""} ${caps.hasVision ? "" : "disabled"} onchange="decisionWorkbenchState.alwaysEmitBox=this.checked;refreshDecisionSnippetsDOM()" />
             <span class="panel-sub">always_emit_box</span>
           </label>
         </div>
         <textarea class="input mono" rows="4" aria-label="Decision state text" oninput="decisionWorkbenchState.stateText=this.value;refreshDecisionSnippetsDOM()">${escapeHtml(st.stateText)}</textarea>
         <div class="dec-q-row">
           <input id="dec-image-input" type="file" accept="image/*" multiple hidden onchange="handleDecisionImagesChange(event)" />
-          <button type="button" class="btn btn-sm dec-ctrl-btn" onclick="document.getElementById('dec-image-input')?.click()">Attach Image</button>
-          ${st.images.length ? `<button type="button" class="btn btn-sm dec-ctrl-btn" onclick="clearDecisionImages()">Clear Images (${st.images.length})</button>` : `<span class="panel-sub">Optional vision input (LFM3-VL / SigLIP2 / Qwen-VL)</span>`}
+          <button type="button" class="btn btn-sm dec-ctrl-btn" ${caps.hasVision ? "" : `disabled title="Active decision sidecar is text-only"`} onclick="document.getElementById('dec-image-input')?.click()">Attach Image</button>
+          ${st.images.length ? `<button type="button" class="btn btn-sm dec-ctrl-btn" onclick="clearDecisionImages()">Clear Images (${st.images.length})</button>` : `<span class="panel-sub">${caps.hasVision ? "Optional vision input (multimodal decision pack)" : "Active sidecar is text-only (vision disabled)"}</span>`}
         </div>
         ${thumbs ? `<div class="dec-img-thumbs">${thumbs}</div>` : ""}
         ${qCards}
         <div class="dec-q-row">
           <button id="dec-evaluate-btn" type="button" class="btn btn-primary btn-sm dec-ctrl-btn" onclick="runDecisionWorkbench('${escapeHtml(st.dialect || "native")}')">${escapeHtml(runLabel)}</button>
+          <span class="panel-sub mono">POST ${escapeHtml(activeEp)}</span>
         </div>
       </article>
       <div class="dec-col">
@@ -531,7 +645,9 @@ function renderDecisionWorkbench() {
           <div id="dec-results-host">${renderDecisionResultsHTML(st.lastResponse, st.stateText, st.images)}</div>
         </article>
         <article class="card-panel">
-          <div class="panel-head"><h2 class="panel-title">API &amp; Hermes MCP Snippets</h2></div>
+          <div class="panel-head"><h2 class="panel-title">API &amp; Hermes MCP Snippets</h2>
+            <button type="button" class="btn btn-sm dec-ctrl-btn" onclick="copyDecisionText(decisionWorkbenchState.lastCurlSnippet, 'curl request')">Copy curl</button>
+          </div>
           <div id="dec-snippets-host"></div>
         </article>
       </div>
@@ -545,6 +661,24 @@ function onDecisionsTabActivated() {
   if (!decisionWorkbenchState.initialized) {
     decisionWorkbenchState.initialized = true;
     renderDecisionWorkbench();
+  }
+  if (!decisionWorkbenchState.settingsLoaded && typeof fetch === "function") {
+    decisionWorkbenchState.settingsLoaded = true;
+    fetch(`${API_BASE}/v1/settings`).then((r) => (r.ok ? r.json() : null)).then((s) => {
+      if (!s) return;
+      if (s.decisionDefaultTruncation) decisionWorkbenchState.truncation = s.decisionDefaultTruncation;
+      if (s.decisionDefaultScoreReadout) decisionWorkbenchState.scoreReadout = s.decisionDefaultScoreReadout;
+      if (typeof s.decisionAlwaysEmitBox === "boolean") decisionWorkbenchState.alwaysEmitBox = s.decisionAlwaysEmitBox;
+      const livePath = decisionWorkbenchState.sidecarStatus && decisionWorkbenchState.sidecarStatus.loaded
+        ? decisionWorkbenchState.sidecarStatus.pack_path
+        : "";
+      if (!decisionWorkbenchState.userPickedPackPath && !decisionWorkbenchState.selectedPackPath) {
+        decisionWorkbenchState.selectedPackPath = livePath || s.decisionModelPackPath || "";
+      }
+      if (s.decisionComputeUnit) decisionWorkbenchState.selectedComputeUnit = s.decisionComputeUnit;
+      if (typeof s.decisionLoadVision === "boolean") decisionWorkbenchState.selectedLoadVision = s.decisionLoadVision;
+      renderDecisionWorkbench();
+    }).catch(() => {});
   }
   if (typeof loadDiscoveredModels === "function" && (typeof discoveredModelsList === "undefined" || !discoveredModelsList || !discoveredModelsList.length)) {
     const p = loadDiscoveredModels();

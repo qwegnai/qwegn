@@ -1,4 +1,4 @@
-// QWDecisionScratchArena.swift — Reusable Metal scratch buffers and cached RoPE tables for decision inference.
+// QWDecisionScratchArena.swift — Reusable Metal scratch buffers, transient slab release, and YaRN-aware RoPE tables.
 
 import Foundation
 import Metal
@@ -25,12 +25,27 @@ final class QWDecisionScratchArena: @unchecked Sendable {
             capacity = aligned
             return fresh
         }
+
+        func releaseIfAbove(_ capBytes: Int) {
+            if capacity > capBytes {
+                buffer = nil
+                capacity = 0
+            }
+        }
+    }
+
+    struct RopeTableEntry {
+        let table: QWTensorValue
+        let rows: Int
+        let rotaryDims: Int
+        let zeroTailArg: Bool
     }
 
     private let hal: QWHal
     private var slots: [String: BufferSlot] = [:]
+    private var transientBuffers: [any MTLBuffer] = []
     private var ropeCapacitySeqLen: Int = 0
-    private var cachedRopeTables: [String: (table: QWTensorValue, rotaryDims: Int, zeroTailArg: Bool)] = [:]
+    private var cachedRopeTables: [String: RopeTableEntry] = [:]
     private var retainedRopeBuffers: [any MTLBuffer] = []
 
     init(hal: QWHal) {
@@ -49,6 +64,28 @@ final class QWDecisionScratchArena: @unchecked Sendable {
             memset(buf.contents(), 0, tShape.totalBytes)
         }
         return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: tShape)
+    }
+
+    /// Allocates a one-call transient GPU buffer freed by `releaseTransient()` after the forward pass.
+    func transientTensor(shape: [Int], dtype: QWDType, zeroFill: Bool = false) throws -> QWTensorValue {
+        let tShape = QWTensorShape(shape, dtype)
+        let aligned = max(64, qwAlignUp(tShape.totalBytes, 4096))
+        guard let buf = hal.device.makeBuffer(length: aligned, options: .storageModeShared) else {
+            throw QWDecisionError.backendFailed("failed to allocate transient Metal scratch buffer of \(aligned) bytes")
+        }
+        if zeroFill && tShape.totalBytes > 0 {
+            memset(buf.contents(), 0, tShape.totalBytes)
+        }
+        transientBuffers.append(buf)
+        return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: tShape)
+    }
+
+    /// Frees transient large slabs and trims retained slots above `persistentCapBytes` (4K-token budget).
+    func releaseTransient(persistentCapBytes: Int = 256 * 1024 * 1024) {
+        transientBuffers.removeAll(keepingCapacity: false)
+        for slot in slots.values {
+            slot.releaseIfAbove(persistentCapBytes)
+        }
     }
 
     func tensorI32(key: String, values: [Int32], shape: [Int]) throws -> QWTensorValue {
@@ -70,14 +107,14 @@ final class QWDecisionScratchArena: @unchecked Sendable {
     func ropeTables(
         for descriptor: QWModelDescriptor,
         maxSeqLen: Int
-    ) throws -> [String: (table: QWTensorValue, rotaryDims: Int, zeroTailArg: Bool)] {
+    ) throws -> [String: RopeTableEntry] {
         let targetRows = max(1, maxSeqLen)
         if targetRows <= ropeCapacitySeqLen && !cachedRopeTables.isEmpty {
             return cachedRopeTables
         }
         let allocRows = max(targetRows, 256)
         let hd = descriptor.headDim
-        var out: [String: (table: QWTensorValue, rotaryDims: Int, zeroTailArg: Bool)] = [:]
+        var out: [String: RopeTableEntry] = [:]
         var bufs: [any MTLBuffer] = []
 
         func makeTableBuffer(_ values: [Float], shape: [Int]) throws -> QWTensorValue {
@@ -109,15 +146,37 @@ final class QWDecisionScratchArena: @unchecked Sendable {
                     rows: allocRows, headDim: hd, entry: entry, zeroTailFreqs: zeroTail
                 )
                 let t = try makeTableBuffer(built.cosSin, shape: [allocRows, built.rotaryDims])
-                out[kind] = (t, built.rotaryDims, false)
+                out[kind] = RopeTableEntry(table: t, rows: allocRows, rotaryDims: built.rotaryDims, zeroTailArg: false)
             }
+        } else if let yarn = descriptor.yarnRopeConfig {
+            let rotDim = max(2, min(hd, Int((Double(hd) * descriptor.partialRotaryFactor).rounded()) & ~1))
+            let (invFreq, amp) = QWModelDescriptor.computeRopeInvFreq(
+                rotaryDim: rotDim, base: descriptor.ropeTheta, yarn: yarn
+            )
+            let pairs = invFreq.count
+            var tableVals = [Float](repeating: 0, count: allocRows * rotDim)
+            for r in 0..<allocRows {
+                let base = r * rotDim
+                let pos = Float(r)
+                for p in 0..<pairs {
+                    let ang = pos * invFreq[p]
+                    tableVals[base + p] = cosf(ang) * amp
+                    tableVals[base + pairs + p] = sinf(ang) * amp
+                }
+            }
+            let t = try makeTableBuffer(tableVals, shape: [allocRows, rotDim])
+            out["default"] = RopeTableEntry(table: t, rows: allocRows, rotaryDims: rotDim, zeroTailArg: false)
         } else {
-            let entry = PerKindRoPEEntry(ropeTheta: descriptor.ropeTheta, partialRotaryFactor: 1.0, ropeType: "default")
+            let entry = PerKindRoPEEntry(
+                ropeTheta: descriptor.ropeTheta,
+                partialRotaryFactor: descriptor.partialRotaryFactor,
+                ropeType: "default"
+            )
             let built = try QWRopeTables.makePerKindTable(
                 rows: allocRows, headDim: hd, entry: entry, zeroTailFreqs: false
             )
             let t = try makeTableBuffer(built.cosSin, shape: [allocRows, built.rotaryDims])
-            out["default"] = (t, built.rotaryDims, false)
+            out["default"] = RopeTableEntry(table: t, rows: allocRows, rotaryDims: built.rotaryDims, zeroTailArg: false)
         }
 
         retainedRopeBuffers = bufs

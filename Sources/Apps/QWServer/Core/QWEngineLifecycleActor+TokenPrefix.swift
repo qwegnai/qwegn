@@ -187,6 +187,7 @@ extension QWEngineLifecycleActor {
             ["<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"],
             ["<|im_system|>", "<|im_user|>", "<|im_assistant|>"],
             ["<｜User｜>", "<｜Assistant｜>"],
+            ["[SYSTEM_PROMPT]", "[INST]", "[TOOL_RESULTS]"],
         ]
         for family in multiStartFamilies {
             let safe = family.filter { tok.isIncrementalBoundarySafe(marker: $0, afterEnd: false) }
@@ -256,7 +257,7 @@ extension QWEngineLifecycleActor {
             }
             let isSysFirst = body.hasPrefix("system") || body.hasPrefix("developer")
                 || body.hasPrefix("<|message_system|>") || body.hasPrefix("<|system|>")
-                || body.hasPrefix("<|im_system|>")
+                || body.hasPrefix("<|im_system|>") || body.hasPrefix("[SYSTEM_PROMPT]")
                 || spec.tokens.contains { m in
                     body.hasPrefix("\(m)system") || body.hasPrefix("\(m)developer")
                 }

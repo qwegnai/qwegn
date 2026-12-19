@@ -222,7 +222,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
             "qwen4_exp", "qwen4_exp_text", "glm5_next", "glm5_next_text",
             "ernie5_5_moe", "ernie5_5_moe_text", "maxwell_moe",
             "bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text",
-            "gigachat4",
+            "gigachat4", "mistral_large5",
         ) else "-"
     )
     num_exp = tc.get("num_experts") if tc.get("num_experts") is not None else (tc.get("n_routed_experts") or 0)
@@ -291,6 +291,8 @@ MODEL_ID = {
     "deberta_v2": "deberta_v2",
     "gigachat4": "gigachat4",
     "nanbeige": "nanbeige",
+    "ministral3": "ministral3",
+    "mistral_large5": "mistral_large5",
 }
 
 def main() -> int:

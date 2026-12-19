@@ -79,7 +79,7 @@ function commitChatWorkspace(session) {
   persistChatSessions();
   renderChatWorkspace();
 }
-function initChatWorkspace() { if (!chatState.initialized) { loadChatPersistence(); chatState.initialized = true; } bindChatTranscriptListeners(); renderChatWorkspace(); }
+function initChatWorkspace() { if (!chatState.initialized) { loadChatPersistence(); chatState.initialized = true; } bindChatTranscriptListeners(); if (typeof bindChatSidebarResponsiveListeners === "function") bindChatSidebarResponsiveListeners(); renderChatWorkspace(); }
 function onChatTabActivated() {
   initChatWorkspace();
   if (typeof loadedSettingsObj !== "undefined" && !loadedSettingsObj && typeof loadLiveSettings === "function") loadLiveSettings();
@@ -98,10 +98,14 @@ function renderChatWorkspace() {
   renderChatComposerState();
 }
 function applyChatSidebarState() {
+  if (typeof syncChatResponsiveSidebarState === "function") { syncChatResponsiveSidebarState(); return; }
   if (chatEl("chat-layout")) chatEl("chat-layout").classList.toggle("sidebar-collapsed", chatState.sidebarCollapsed);
   if (chatEl("chat-expand-sidebar-btn")) chatEl("chat-expand-sidebar-btn").hidden = !chatState.sidebarCollapsed;
 }
-function toggleChatSidebar() { chatState.sidebarCollapsed = !chatState.sidebarCollapsed; persistChatSessions(); applyChatSidebarState(); }
+function toggleChatSidebar() {
+  if (typeof toggleChatResponsiveSidebar === "function") { toggleChatResponsiveSidebar(); return; }
+  chatState.sidebarCollapsed = !chatState.sidebarCollapsed; persistChatSessions(); applyChatSidebarState();
+}
 function toggleChatDrawer(drawerName) { chatState.openDrawer = chatState.openDrawer === drawerName ? null : drawerName; syncChatDrawerVisibility(); }
 function syncChatDrawerVisibility() {
   const showSys = chatState.openDrawer === "system";
@@ -133,7 +137,9 @@ function renderChatSessionList() {
 }
 function activateFreshSessionState(session) {
   chatState.activeSessionId = session.id; chatState.pendingImages = []; chatState.pendingVideos = []; chatState.editingMsgId = null;
-  chatState.autoFollowScroll = true; chatState.lastTranscriptScrollTop = 0; commitChatWorkspace(null);
+  chatState.autoFollowScroll = true; chatState.lastTranscriptScrollTop = 0;
+  if (typeof closeChatSidebarDrawer === "function") closeChatSidebarDrawer();
+  commitChatWorkspace(null);
 }
 function createNewChatSession() {
   const a = getActiveChatSession();
@@ -191,22 +197,16 @@ function syncChatHeaderWithDashboard() {
   if (typeof document === "undefined") return;
   const connected = typeof isConnected !== "undefined" && isConnected;
   const modelObj = typeof publishedModel !== "undefined" ? publishedModel : null;
-  if (chatEl("chat-model-badge")) chatEl("chat-model-badge").textContent = connected && modelObj && modelObj.modelId ? modelObj.modelId : "—";
+  const modelEl = chatEl("chat-model-badge");
+  if (modelEl) {
+    const mTxt = connected && modelObj && modelObj.modelId ? modelObj.modelId : "—";
+    modelEl.textContent = mTxt; modelEl.title = mTxt === "—" ? "Resident model" : `Resident model: ${mTxt}`;
+  }
   if (chatEl("chat-vision-badge")) {
     const caps = modelObj && Array.isArray(modelObj.capabilities) ? modelObj.capabilities : [];
     chatEl("chat-vision-badge").textContent = (!connected || !modelObj) ? "Vision: —" : (caps.includes("vision") ? "Vision: Ready" : "Text-Only");
   }
-  const sidecarEl = chatEl("chat-sidecar-badge");
-  if (sidecarEl) {
-    const facts = modelObj && modelObj.facts ? modelObj.facts : null;
-    if (connected && facts && facts.decisionSidecarLoaded) {
-      const lat = typeof facts.decisionSidecarMeanLatencyMs === "number" ? ` · ${facts.decisionSidecarMeanLatencyMs.toFixed(1)}ms` : "";
-      sidecarEl.hidden = false;
-      sidecarEl.textContent = `Sidecar: ${facts.decisionSidecarModel || "Ready"}${lat}`;
-    } else {
-      sidecarEl.hidden = true;
-    }
-  }
+  if (typeof syncChatSidecarBadge === "function") syncChatSidecarBadge(connected, modelObj);
   const session = getActiveChatSession();
   if (chatEl("chat-preset-badge")) {
     const matched = getAllSystemPresets().find((p) => p.id === session.presetId);
@@ -215,6 +215,7 @@ function syncChatHeaderWithDashboard() {
   if (typeof renderChatMemoryPackAndHarnessUI === "function") renderChatMemoryPackAndHarnessUI(session);
   if (typeof renderChatAttachments === "function") renderChatAttachments();
   if (typeof syncChatEffortWarning === "function") syncChatEffortWarning(session);
+  if (typeof renderChatBicameralControls === "function") renderChatBicameralControls(session);
 }
 function syncChatWithServerSettings(_) { if (typeof document !== "undefined") { renderChatSystemDrawer(); if (typeof syncChatEffortWarning === "function") syncChatEffortWarning(); } }
 function renderChatSystemDrawer() {
@@ -319,6 +320,7 @@ function renderChatParamsDrawer() {
   if (chatEl("chat-json-schema-wrap")) chatEl("chat-json-schema-wrap").hidden = (p.responseFormat || "text") !== "json_schema";
   validateChatToolsJson(p.toolsJson || "");
   syncChatEffortWarning();
+  if (typeof renderChatBicameralControls === "function") renderChatBicameralControls();
 }
 function validateChatToolsJson(raw) {
   const errEl = chatEl("chat-tools-error");
@@ -443,6 +445,7 @@ function renderSingleChatTurnHtml(msg, idx, totalCount, answeredToolCallIds) {
     if (!msg.isStreaming && msg.content && isJsonMode) btns.push(`<button type="button" class="chat-turn-btn" data-chat-action="format-json-turn" data-msg-id="${escapeHtml(msg.id)}">Format JSON</button>`);
     btns.push(`<button type="button" class="chat-turn-btn" data-chat-action="toggle-raw-turn" data-msg-id="${escapeHtml(msg.id)}">${msg.isRaw ? "Rendered" : "Raw"}</button>`);
   }
+  if (isAssistant && !msg.isStreaming && msg.content && typeof buildChatAuditButtonHtml === "function") btns.push(buildChatAuditButtonHtml(msg));
   if (!msg.isStreaming && msg.content) btns.push(`<button type="button" class="chat-turn-btn" data-chat-action="send-to-decisions" data-msg-id="${escapeHtml(msg.id)}">Decisions →</button>`);
   btns.push(`<button type="button" class="chat-turn-btn" data-chat-action="copy-turn" data-msg-id="${escapeHtml(msg.id)}">Copy</button>`);
   btns.push(`<button type="button" class="chat-turn-btn" data-chat-action="delete-turn" data-msg-id="${escapeHtml(msg.id)}" aria-label="Delete turn">×</button>`);
@@ -472,6 +475,7 @@ function renderSingleChatTurnHtml(msg, idx, totalCount, answeredToolCallIds) {
     if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
       bodyHtml += `<div class="chat-turn-tools">${msg.toolCalls.map((tc) => renderToolCallCardHtml(msg.id, tc, answeredToolCallIds)).join("")}</div>`;
     }
+    if (isAssistant && typeof buildChatBicameralTurnHtml === "function") bodyHtml += buildChatBicameralTurnHtml(msg);
     if (msg.error) bodyHtml += `<div class="chat-turn-error">${escapeHtml(msg.error)}</div>`;
   }
   const roleClass = isUser ? "chat-turn-user" : (isTool ? "chat-turn-tool" : "chat-turn-assistant");
@@ -666,12 +670,13 @@ async function submitToolResultForCall(msgId, toolCallId, toolName, runContinue)
   commitChatWorkspace(session); scrollChatTranscriptToBottom(true); if (runContinue) await executeChatCompletion(session, {});
 }
 async function readChatSSEStream(res, assistantMsg, startedAt, acc) {
-  const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ""; let sawDone = false;
+  const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ""; let sawDone = false; const sseState = { event: "" };
   while (!sawDone) {
     const chunk = await reader.read(); if (chunk.done) break;
     buffer += decoder.decode(chunk.value, { stream: true });
     const lines = buffer.split("\n"); buffer = lines.pop() || "";
     for (let i = 0; i < lines.length; i += 1) {
+      if (typeof handleBicameralSSELine === "function" && handleBicameralSSELine(lines[i], sseState, assistantMsg)) continue;
       const parsed = parseChatSSELine(lines[i]); if (!parsed) continue;
       if (parsed.done) { sawDone = true; break; } if (parsed.error) throw new Error(parsed.error);
       if (parsed.data && parsed.data.usage) assistantMsg.usage = parsed.data.usage;
@@ -720,6 +725,8 @@ async function executeChatCompletion(session, opts) {
     if (payload.stream && res.body && typeof res.body.getReader === "function") await readChatSSEStream(res, assistantMsg, startedAt, acc);
     else {
       const json = await res.json(); if (json.usage) assistantMsg.usage = json.usage;
+      if (json.x_qwegn_grounding_audit) assistantMsg.groundingAudit = json.x_qwegn_grounding_audit;
+      if (json.x_qwegn_tool_firewall) assistantMsg.toolFirewall = json.x_qwegn_tool_firewall;
       const msg = Array.isArray(json.choices) && json.choices[0] ? json.choices[0].message : null;
       const split = splitInlineThinkTags(basePrefix + (msg && typeof msg.content === "string" ? msg.content : ""), acc.reasoning + (msg && typeof msg.reasoning_content === "string" ? msg.reasoning_content : ""), false);
       assistantMsg.content = split.answer; assistantMsg.reasoning = split.reasoning;
@@ -753,6 +760,7 @@ function handleChatActionClick(e) {
     "format-json-turn": () => formatJsonChatTurn(id),
     "toggle-raw-turn": () => toggleChatTurnRaw(id),
     "copy-turn": () => copyChatTurnContent(id),
+    "audit-claims": () => { if (typeof runOnDemandClaimAudit === "function") runOnDemandClaimAudit(id); },
     "send-to-decisions": () => {
       const m = getActiveChatSession().messages.find((x) => x.id === id);
       if (m && typeof openDecisionsWithPrefill === "function") {

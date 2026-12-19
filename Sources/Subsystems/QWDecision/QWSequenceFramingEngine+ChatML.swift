@@ -25,7 +25,7 @@ extension QWSequenceFramingEngine {
         assistantLead: String,
         defaultReadout: QWScoreReadout
     ) throws -> QWBuiltDecisionBatch {
-        let specials = tokenizer.allSpecialTokenStrings()
+        let matcher = cachedSpecialMatcher(tokenizer: tokenizer)
         let bosStr = resolveBosString(tokenizer: tokenizer)
         let systemTurn = resolveSystemTurn(request.systemPrompt)
         let mediaPrefix = buildChatMLMediaPrefix(imageCount: request.images.count, tokenizer: tokenizer)
@@ -35,28 +35,34 @@ extension QWSequenceFramingEngine {
         }()
 
         let needsReadOffsets = request.questions.contains(where: { $0.kind == .read })
-        let stateBlockRaw = isEmptyState ? "" : (stateRaw + "\n\n")
         let escapedStateOnly = escapeSpecialTokens(
             isEmptyState ? "" : stateRaw,
-            specials: specials,
+            matcher: matcher,
             includeOffsetMaps: needsReadOffsets
         )
-        let escapedStateBlock = escapeSpecialTokens(
-            stateBlockRaw,
-            specials: specials,
-            includeOffsetMaps: false
-        )
+        let escapedStateBlockText: String
+        if isEmptyState {
+            escapedStateBlockText = ""
+        } else if !matcher.containsNewline {
+            escapedStateBlockText = escapedStateOnly.escaped + "\n\n"
+        } else {
+            escapedStateBlockText = escapeSpecialTokens(
+                stateRaw + "\n\n",
+                matcher: matcher,
+                includeOffsetMaps: false
+            ).escaped
+        }
         let questionHeader = isEmptyState ? "" : "QUESTION:\n"
         let headPrefix = "\(bosStr)\(systemTurn)<|im_start|>user\n\(mediaPrefix)"
         let fullPrefix = isEmptyState
             ? headPrefix
-            : "\(headPrefix)\(escapedStateBlock.escaped)\n\(questionHeader)"
+            : "\(headPrefix)\(escapedStateBlockText)\n\(questionHeader)"
 
         var rendered: [ChatMLRenderedQuestion] = []
         rendered.reserveCapacity(request.questions.count)
         for q in request.questions {
             rendered.append(try renderChatMLQuestion(
-                q: q, scheme: scheme, tokenizer: tokenizer, specials: specials,
+                q: q, scheme: scheme, tokenizer: tokenizer, matcher: matcher,
                 numbersThousandths: config.usesNumbersThousandthsGrid, assistantLead: assistantLead
             ))
         }
@@ -127,15 +133,17 @@ extension QWSequenceFramingEngine {
                 workingStateRaw = (try? tokenizer.decode(keptIds, skipSpecialTokens: false)) ?? ""
                 workingEscapedState = escapeSpecialTokens(
                     workingStateRaw,
-                    specials: specials,
+                    matcher: matcher,
                     includeOffsetMaps: chunkNeedsRead
                 )
-                let rebuiltBlock = escapeSpecialTokens(
-                    workingStateRaw + "\n\n",
-                    specials: specials,
-                    includeOffsetMaps: false
-                )
-                workingPrefix = "\(headPrefix)\(rebuiltBlock.escaped)\n\(questionHeader)"
+                let rebuiltBlockEscaped = !matcher.containsNewline
+                    ? (workingEscapedState.escaped + "\n\n")
+                    : escapeSpecialTokens(
+                        workingStateRaw + "\n\n",
+                        matcher: matcher,
+                        includeOffsetMaps: false
+                    ).escaped
+                workingPrefix = "\(headPrefix)\(rebuiltBlockEscaped)\n\(questionHeader)"
                 let rebuiltFull = workingPrefix + chunk[0].suffix
                 firstEncoded = chunkNeedsRead
                     ? try tokenizer.encodeWithOffsets(rebuiltFull, addSpecialTokens: false)
@@ -313,11 +321,11 @@ extension QWSequenceFramingEngine {
         q: QWDecisionQuestion,
         scheme: Int,
         tokenizer: QWTokenizer,
-        specials: [String],
+        matcher: CompiledSpecialMatcher,
         numbersThousandths: Bool,
         assistantLead: String
     ) throws -> ChatMLRenderedQuestion {
-        let said = escapeSpecialTokens(q.instructions, specials: specials).escaped
+        let said = escapeSpecialTokens(q.instructions, matcher: matcher, includeOffsetMaps: false).escaped
         switch q.kind {
         case .noul:
             var extra = ""
@@ -337,7 +345,10 @@ extension QWSequenceFramingEngine {
             var lines: [String] = []
             lines.reserveCapacity(q.criteria.count)
             for (idx, c) in q.criteria.enumerated() {
-                let desc = escapeSpecialTokens(c.description ?? c.key.replacingOccurrences(of: "_", with: " "), specials: specials).escaped
+                let desc = escapeSpecialTokens(
+                    c.description ?? c.key.replacingOccurrences(of: "_", with: " "),
+                    matcher: matcher, includeOffsetMaps: false
+                ).escaped
                 lines.append("\(aliases[idx].code) \(desc)")
             }
             let body = "\(said)\n\nOptions:\n\(lines.joined(separator: "\n"))\n\nReply with the option code only."
@@ -349,14 +360,14 @@ extension QWSequenceFramingEngine {
         case .multiChoice:
             let lines = q.criteria.map { c -> String in
                 let nameJSON = jsonEncodedString(c.key)
-                let desc = escapeSpecialTokens(c.description ?? c.key, specials: specials).escaped
+                let desc = escapeSpecialTokens(c.description ?? c.key, matcher: matcher, includeOffsetMaps: false).escaped
                 return "\(nameJSON): \(desc)"
             }.joined(separator: "\n")
             let body = "\(said)\n\nOptions:\n\(lines)\n\nReply with yes or no for each option."
             let names = q.criteria.map { jsonEncodedString($0.key) }
             let (text, relOffsets) = try renderMarkedSuffix(
                 escapedBody: body, markerNames: names, lead: assistantLead,
-                after: "", specials: specials, tokenizer: tokenizer
+                after: "", matcher: matcher, tokenizer: tokenizer
             )
             let yesNo = noulReadoutGroups(tokenizer: tokenizer)
             let kinds = q.criteria.enumerated().map { QWSlotBindingKind.binaryOption(optionIndex: $0.offset, key: $0.element.key) }
@@ -368,7 +379,7 @@ extension QWSequenceFramingEngine {
             let labels = q.criteria.enumerated().map { String($0.offset) }
             let groups = try scoreReadoutGroups(count: labels.count, tokenizer: tokenizer, includeSpaced: false)
             let legend = q.criteria.enumerated().map { idx, c in
-                let name = escapeSpecialTokens(c.description ?? c.key, specials: specials).escaped
+                let name = escapeSpecialTokens(c.description ?? c.key, matcher: matcher, includeOffsetMaps: false).escaped
                 return "\(idx) \(name)"
             }.joined(separator: "\n")
             let body = "\(said)\n\n\(legend)\n\nReply with a single digit 0-\(labels.count - 1) only."
@@ -382,7 +393,7 @@ extension QWSequenceFramingEngine {
             let body = "\(said)\n\nRead the \(q.readKind.rawValue)\(unitNote) from the state, or nothing if it is absent."
             let (text, relOffsets) = try renderMarkedSuffix(
                 escapedBody: body, markerNames: ["start", "end"], lead: assistantLead,
-                after: "", specials: specials, tokenizer: tokenizer
+                after: "", matcher: matcher, tokenizer: tokenizer
             )
             return ChatMLRenderedQuestion(
                 suffix: text, groups: [[], []], relOffsets: relOffsets,
@@ -423,7 +434,7 @@ extension QWSequenceFramingEngine {
         case .box, .boxes:
             return try renderChatMLBoxQuestion(
                 q: q, said: said, scheme: scheme, numbersThousandths: numbersThousandths,
-                assistantLead: assistantLead, specials: specials, tokenizer: tokenizer
+                assistantLead: assistantLead, matcher: matcher, tokenizer: tokenizer
             )
         }
     }
@@ -434,7 +445,7 @@ extension QWSequenceFramingEngine {
         scheme: Int,
         numbersThousandths: Bool,
         assistantLead: String,
-        specials: [String],
+        matcher: CompiledSpecialMatcher,
         tokenizer: QWTokenizer
     ) throws -> ChatMLRenderedQuestion {
         let isMany = (q.kind == .boxes)
@@ -467,7 +478,7 @@ extension QWSequenceFramingEngine {
         }
         let (text, relOffsets) = try renderMarkedSuffix(
             escapedBody: body, markerNames: markerNames, lead: assistantLead,
-            after: after, specials: specials, tokenizer: tokenizer
+            after: after, matcher: matcher, tokenizer: tokenizer
         )
         let presenceG = noulReadoutGroups(tokenizer: tokenizer)
         var groups: [[[Int]]] = []
@@ -493,14 +504,14 @@ extension QWSequenceFramingEngine {
         markerNames: [String],
         lead: String,
         after: String,
-        specials: [String],
+        matcher: CompiledSpecialMatcher,
         tokenizer: QWTokenizer
     ) throws -> (text: String, relOffsets: [Int]) {
         var text = "\(escapedBody)<|im_end|>\n<|im_start|>assistant\n\(lead)"
         var endBytes: [Int] = []
         endBytes.reserveCapacity(markerNames.count)
         for (i, name) in markerNames.enumerated() {
-            let escapedName = escapeSpecialTokens(name, specials: specials).escaped
+            let escapedName = escapeSpecialTokens(name, matcher: matcher, includeOffsetMaps: false).escaped
             text += (i == 0 ? "" : "\n") + escapedName + ":"
             endBytes.append(text.utf8.count)
         }

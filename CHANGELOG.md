@@ -12,6 +12,108 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.55.0] - 2026-12-19
+
+Qwegn v0.55.0 ships the built-in `qwg-agent` sidecar in `Qwegn.app` with `NemoChonk-Nano-95B` and `Nemotron-3.5-Decision-8B`. Compact MoE jumps +138%, prefill rises +97.4%, and warm 16K decisions drop 60.6%.
+
+### Headline Gains (M5 Max, Quiet GPU)
+
+| Area | `v0.55.0` Result | Measured Gain | Parity & QA |
+| :--- | :--- | :--- | :--- |
+| **`qwg-agent` in `Qwegn.app`** | Seatbelt + `os.Root` + Undo | **Zero-config** `/ui?tab=agent` | Static Go · parallel tools · live `SKILL.md` |
+| **Compact MoE & Sparse** | `0 B` spill · 32-bit PLE | **`+89%–138%`** MXFP4/BF16 | **`+42%–122%`** MXFP8/NVFP4 · `0 ULP` |
+| **`NemoChonk-Nano-95B` (`QWP_4`)** | **`2,627.9`** prefill · **`106.4 tok/s`** | **`+97.4%`** prefill · **`+37.7%`** decode | `76/100` Code · `3/3` NIAH · `1M` KV |
+| **`Nemotron-3.5-Decision-8B`** | **`208.6 ms`** warm `16K` · **`7.89 s`** cold | **`-60.6%`** (`37.8×`) · **`-43.7%`** cold | `100%` Top-1 (`120/120`) · `9.89 GiB` |
+| **`d1-2B-bf16` & Bicameral** | **`564.4 ms`** `8K` · **`69.2 ms`** TTFT | **`-38.8%`** FFN · `9.4×–68.4×` guard | `15/16` MCP · `Auto` effort · `grounding_audit` |
+
+### Speed Gains
+
+- **Idle-gated Vault dense builds (`+262%–412%` decode, `9.4×–68.4×` guard):** Park background `.qvec` builds off foreground turns (`119.9–154.7` vs `27.3–42.4 tok/s`, `36–45 ms` guard).
+- **MXFP4 & BF16 compact MoE (`+89%–138%`):** Hoist activation loads across four rows in `qwg_moe_compact_{mxfp4,bf16}` at zero ULP error.
+- **MXFP8 & NVFP4 compact MoE (`+42%–122%`):** Pair two tokens across weights with shared activations in `qw_moe_compact_fp` (`0 B` spill).
+- **Sparse sort & PLE gather (`+24%–115%`):** Bound bitonic stages to powers of two and use 32-bit division in `qwg_ple_vq{2,4}_gather`.
+- **SparseMQA & WY GDP prefill (`+97.4%`):** Add 4-SG NAX SparseMQA, `QT=4` DSA indexer, and WY GDP prefill (`2,627.9 tok/s` `QWP_4`).
+- **Warm `16K` decision reuse (`-60.6%`):** Read cached `(K_S, V_S)` via Split-K INT8 NAX attention (`208.6 ms`, `37.8×` vs cold).
+- **Cold `16K` decision prefill (`-43.7%`):** Run GQA-grouped INT8 NAX attention and zero-copy fused QKV (`7.89 s`, `1.78×`; `4K` `1.34×`).
+- **`BF16` decision & dense FFN (`-38.8%`):** Fuse `BF16` SwiGLU NAX, 2D `ShortConv`, and FP32 residual RMSNorm (`d1-2B` `8K` `564.4 ms`).
+- **MXFP4 MoE & `QWP_4` decode (`+37.7%` / `+22.6%`):** Fuse direct MXFP4 NAX tiles, 8-lane decode, and stream norms (`106.4 tok/s` server).
+- **Packed & short-context decisions (`-26.3%`):** Cache verbalizer tokens and state BPE (`d1-2B` `8Q` `22.5 ms`; `Nemotron` `1Q` `67.1 ms`).
+- **WideResidual vSplit GDP prefill (`+13.6%`):** Split `vDim` rows across `96` threadgroups without loop barriers and separate `oNorm` plus `FWHT32` (`1,363.3 tok/s`).
+- **HQ4 MoE & `Inkling-2` `AttnRes` (`+1.2%–3.4%`):** Stream `rows4` dots (`0 B` spill) and cut `AttnRes` Pass-1 barriers (`17` to `2`).
+- **WideResidual decode & chained MTP (`+3.15%`):** Chain GPU MTP drafts in one buffer, broadcast MoE `row0`, and skip unused indexers.
+- **Dual-slot GPU preemption (`71.1 ms` gap):** Gate `75 ms` sidecar chunks on resident primary state (`69.2 ms` TTFT at `16K`).
+
+### Added
+
+- **Built-in `qwg-agent` sidecar (`ADR-026`):** Bundle `qwg-agent` in `Qwegn.app` with Seatbelt, `os.Root`, Undo, parallel tools, live `SKILL.md` reload, and `--no-agent`.
+- **Lazy `/ui` `Agent` tab mount:** Rename `Chat` to `Agent`, keep `?tab=chat`, mount `/ui/agent/*` on demand, and toggle Plain Chat.
+- **Memory Pack artifact deletion:** Delete present, absent, or untracked `.qwcache` files and manifest entries from `#modal-memory-pack`.
+- **Menu Bar Support & Feedback:** Add bug report, feature email, and redacted diagnostic copy actions to Settings -> General (`support@qwegn.app`).
+- **`NemoChonk-Nano-95B-A7B-Preview-QWP_4` pack:** Ship `53.40 GiB` `MXFP4_G32` + `HQ4_G32` pack with `76/100` Code-100, `16K/64K` NIAH `3/3`, and `1M` KV.
+- **`mistral_large5` (`NemoChonk-Nano-95B`) support:** Add 3-stream `WideResidual`, Gated DeltaProduct (`H_hh=3`), `SparseMQA`, Latent MoE (`512` experts), and `MTP-1..3`.
+- **Tekken v15 & Pixtral 30L vision:** Decode `tekken.json` BPE with Mistral v15 think/tool parsers, pack `QWP-Mixed`, and run lazy Pixtral vision.
+- **Multi-arch oracle & `1M` admission:** Verify PyTorch parity on `M5`, `Apple9`, and `Apple8`, and `100%` `llmprobe` conformance (`79/100` Code, `94%` HE).
+- **`ministral3` & `NemotronForDecision` support:** Decode `ministral3`, `QueryPosScalingConfig`, and `decision.json` (`128K` context, `9.89 GiB` RSS, `100%` Top-1).
+- **Packed isolated Metal 4 prefill:** Add `qwg_rope_indexed_f16`, `.packedSharedStateIsolated`, tiled prefill (`2.14×` 8-Q, `2.18×` 16-Q), and `75 ms` preemption.
+- **Transparent RAM state-KV cache:** Reuse isolated `(K_S, V_S)` tensors across question waves (`37.8×` at `16K`, `9.97×` at `4K`, `4.5 GiB` LRU).
+- **`JSON` envelope & anti-bias decode:** Add `.jsonEnvelope`, `layout` modes, wave chunks, control-token neutralization, and option permutation averages.
+- **`15/16` MCP `qwg_verify_claims` tool:** Verify claims against inline evidence or Vault spans with `vault_citations` and an injection canary rail.
+- **Neural `jq` `qwg decide` CLI:** Add `-q`, `--rubric`, `--layout`, `--anti-bias`, `--abstain-below`, `--state-file -`, `--stream-jsonl`, and `--emit-logits`.
+- **Decision Models guide & specs:** Add `docs/decision-models.md` with UMA tiers and nine recipes; sync `specs/02`, `specs/06`, `specs/07`, and `skills/`.
+- **Bicameral Menu Bar & Monitor slots:** Unify Primary and Decision slots in one `440pt` card and a `1.45:1` Monitor spine.
+- **Atomic decision load & default clear:** Support configured-pack fallback, `persist: true`, and `clear_default: true` on `/v1/decisions/model/{load,unload}`.
+- **Startup model auto-restore:** Default `lazyLoad` to `false`, persist active models on load, and restore packs after `/health` binds.
+- **Multi-protocol `Auto` effort parity:** Route `Auto` effort on chat, messages, and responses, overlap Vault refresh, and enforce `>= 32K` caps.
+- **2-tier claim audit (`grounding_audit`):** Add `POST /v1/cognitive/audit-claims`, opt-in `grounding_audit`, `answer_text` extraction, and WebUI `Audit Claims`.
+- **Semantic tool firewall & sticky pruner:** Add opt-in `tool_firewall`, `qwg_guard` `tool_name` checks, and `turn1_safe` / `session_sticky` `tool_schema_prune`.
+- **State-KV & bicameral telemetry:** Expose real `state_cache` and `bicameral` counters across status, `qwg_status`, `Qwegn.app`, Monitor, and Ledger.
+
+### Changed
+
+- **Coalesced zero-copy `QWP1` load:** Map verbatim `WideResidual` and `Inkling-2` `QWP1` weights via `PlaneIO.mapCoalescedZeroCopyPlan` instead of heap copies.
+- **Single-line Decision Model pills:** Align `DECISION MODEL` traits on one row, right-align live latency, move extra stats to tooltips, and omit `—`.
+- **Incremental Vault v2 & `.qvec` refresh:** Reuse unchanged file SHA-256 metadata, symbols, `.qidx` postings, `symbol_graph.json`, and `dense_vectors.qvec` rows.
+- **Off-lock dense vectors & zero-copy mount:** Run dense builds above `128` dirty chunks off lock, pin prefixes in RAM, and compact `manifest.json`.
+- **Lightweight `inspect` & git ignore scan:** Count candidate files via `lstat` and query nested ignores with `git ls-files` without file reads.
+- **Capability-dispatched cognitive rails:** Pack `QWCognitiveRails` checks on isolated sidecars, use binary waves in `selectSkills`, and scan chunks above `12K`.
+- **Calm capability-gated UI surfaces:** Collapse secondary sidecar options, add a `Decision` Hub filter, and disable unsupported Vision/Box/ANE controls.
+- **Flush Monitor grid & role-aware modal:** Pair `Context Window` beside `Prefill Progress`, span the 13th hardware tile, and filter model switches by role.
+
+### Fixed
+
+- **Mistral v15 tool & effort route:** Emit `[MODEL_SETTINGS]` without `[CALL_ID]` or prefilled `[THINK]`; map `max` effort and JSON/bare `[TOOL_CALLS]`.
+- **Lifecycle load-publication livelock:** Park concurrent `ensureLoaded` waiters on `CheckedContinuation` and yield inside `beginAdmittedRequest` so loads complete.
+- **`WideResidual` `16 GiB` scratch waste:** Bound `smqaPartOBuf` and `smqaPartMLBuf` to `16` split rows and `smqaMaxSplits` (`8.06 MiB` vs `16.12 GiB`).
+- **WebUI shell layout & readability:** Lock `100dvh` chrome grid, raise muted contrast, highlight active tab, center footer, and bound markdown overflow.
+- **WebUI design system & cross-tab parity:** Unify `28px`/`24px` controls, `15px` headings, `8px`/`16px` grids, Monitor, Decisions, Models, Logs, and Settings.
+- **WebUI input hygiene & drift guard:** Add `touch-action` rules, marquee hover pause, and design-system checks in `QWModernWebPlatformParityTests`.
+- **Memory Pack mid-session recall cap:** Skip uncached historical turn recalls and cap cumulative Vault injection at `16,384` tokens per conversation.
+- **Cross-session tail delta freshness:** Consult `tailDeltaCache` only on historical turns so new sessions read in-place Cortex edits.
+- **Chat Vault v2 incremental refresh:** Refresh Vault v2 indexes on chat turns while `cacheIdentityStamp` keeps historical prefixes intact.
+- **Turn recall LRU eviction:** Promote cache hits to the tail in `TurnRecallCacheStore` and evict cold keys from the head.
+- **Episodic archive durability:** Flush JSONL appends with `fsync` and expose `corrupt_lines` in recovery diagnostics.
+- **KV page-pressure retry bound:** Stop `withPagePressure` after `64` stagnant retries with no newly freed pages.
+- **Decode hot-path env cache:** Cache `QW_MOE_FUSED_1CB`, `QW_CONSTRAINED_SPEC`, `QW_DSPINE_SERIAL`, and `QW_DFLASH_PREPROJ` once per process.
+- **Monotonic decode step clock:** Replace wall-clock `Date()` intervals with `DispatchTime` nanoseconds in `DriverDecode` and `FNGPUDFlash`.
+- **Vault dense build decode stall:** Park background `.qvec` builds on `QWGPUTurnArbitrator` until foreground work drains plus `2.0 s`.
+- **Vault dense build starvation & drift:** Split background `.qvec` work into `4`-chunk batches on a separate gate queue and cancel on sidecar switch.
+- **Incremental Vault overlay rebuild:** Reuse unchanged `span_index.qidx` and `semanticIndex` rows off lock and guard `denseVectorModel`.
+- **Decision test settings isolation:** Pass temporary `settingsFileURL` in `QWDecisionServerTests` and `QWDecisionsWebUIParityTests`; tag load errors clearly.
+- **Spurious LSA model reload:** Preserve `QWLSAConfig` override flags on index and mount so active models skip full reload.
+- **`QWMemoryInvertedIndex.load` `nil`-anchor bug:** Distinguish `UInt16.max` `nil` anchors from truncated reads so `.qidx` files load cleanly.
+- **Router >512 experts & `GQA=16` sparse decode:** Chunk `qwg_ink2_router_topk` across `512`-expert blocks and clamp `lsa_decode_sparse_core` loads to `16` keys.
+- **Mixed-container head PSO pre-plan:** Pre-plan every linear-head container format in `QWRuntimeDoorPlanner` to remove post-freeze PSOs.
+- **Tekken & WideResidual multi-turn cache:** Register Tekken boundary markers, checkpoint `retainPrefixLength` and end auto-retains, and guard snapshots (`24×`).
+- **Tekken BPE & MTP scratch safety:** Check BPE merge spans against stale heap items, size MTP buffers for `512` tokens, and separate SMQA buffers.
+- **Pre-RMSNorm attention residual bug:** Bind `post_attention_layernorm.weight` to `postBlock` only for sandwich-norm and LayerNorm models.
+- **Full-kind confidence abstention:** Apply `abstain_below` across `noul`, `choice`, and `score` answers in `QWTypedAnswerDecoder`.
+- **Decision status & reload parity:** Expose `capabilities` on `/v1/decisions/status`, honor `modelsDir`, skip text-only reloads, and fix `"error"` fallback.
+- **WebUI & Menu Bar QA polish:** Fix offline Hub filters, decimal `128K` context labels, unconfigured Load guards, and view alignment.
+- **WebUI responsive boundaries:** Hide `#chat-sidebar` in a left drawer below `900 px`, ellipsize header pills, and align `.chat-route-badge`.
+- **Menu Bar layout bounds:** Fit `ReleaseMarkdownView` tables inside `500 pt`, stretch the `Decode | Prefill` hairline, and fit `660 pt` Settings.
+- **Fail-fast `workspace_root` guard:** Reject out-of-root `workspace_root` with `HTTP 403` in claim audits when `vault_query` is empty.
+- **Graceful `</think>` closure & auto-effort:** Force `\n</think>\n\n` at sentence ends, keep `fallbackEffort` on low confidence, and strip stray `</think>`.
+
 ## [0.54.2] - 2026-12-16
 
 Qwegn v0.54.2 speeds up DSpine and Cortex decode from 512 to 1M tokens and aligns 16M settings. This release reaches 455.7 tok/s peak, 187.2 tok/s novel at 1M, and 627.2 tok/s across eight streams.

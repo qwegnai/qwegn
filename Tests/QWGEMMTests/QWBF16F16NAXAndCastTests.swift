@@ -102,4 +102,110 @@ final class QWBF16F16NAXAndCastTests: XCTestCase {
             XCTAssertLessThan(maxDiff, 2e-2, "BF16 NAX f16->f16 M=\(m) N=\(n) K=\(k) maxDiff=\(maxDiff)")
         }
     }
+
+    private static func cpuSwiGLURef(
+        wBF16: [UInt16], xBF16: [UInt16], m: Int, intermediate: Int, k: Int
+    ) -> [Float] {
+        var out = [Float](repeating: 0, count: m * intermediate)
+        for row in 0..<m {
+            for col in 0..<intermediate {
+                var accG: Float = 0
+                var accU: Float = 0
+                let gBase = col * k
+                let uBase = (intermediate + col) * k
+                let xBase = row * k
+                for kk in 0..<k {
+                    let xv = bf16ToF32(xBF16[xBase + kk])
+                    accG += xv * bf16ToF32(wBF16[gBase + kk])
+                    accU += xv * bf16ToF32(wBF16[uBase + kk])
+                }
+                let sig: Float = 1.0 / (1.0 + exp(-accG))
+                out[row * intermediate + col] = (accG * sig) * accU
+            }
+        }
+        return out
+    }
+
+    func testBF16SwiGLUNAXParity() throws {
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "BF16 SwiGLU NAX requires Metal 4 tensor hardware")
+        var rng = SplitMix64(state: 1337)
+        let cases: [(Int, Int, Int, QWFPElemDtype, QWFPElemDtype)] = [
+            (9, 64, 64, .f16, .f16),
+            (32, 96, 128, .f16, .bf16),
+            (48, 128, 128, .bf16, .f16),
+            (65, 160, 256, .f16, .f16),
+            (101, 128, 64, .f16, .f32),
+        ]
+        for (m, inter, k, inDt, outDt) in cases {
+            let nTotal = 2 * inter
+            var wBF16 = [UInt16]()
+            wBF16.reserveCapacity(nTotal * k)
+            for _ in 0..<(nTotal * k) { wBF16.append(Self.f32ToBF16(rng.nextSigned(0.25))) }
+            var xF16 = [Float16]()
+            var xBF16 = [UInt16]()
+            xF16.reserveCapacity(m * k)
+            xBF16.reserveCapacity(m * k)
+            for _ in 0..<(m * k) {
+                let v = rng.nextSigned(0.5)
+                let h = Float16(v)
+                xF16.append(h)
+                xBF16.append(Self.f32ToBF16(inDt == .f16 ? Float(h) : v))
+            }
+
+            let wBytes = max(64, qwAlignUp(nTotal * k * 2, 64))
+            let xBytes = max(64, qwAlignUp(m * k * 2, 64))
+            let yBytes = max(64, qwAlignUp(m * inter * outDt.byteSize, 64))
+            let wBuf = try XCTUnwrap(Self.hal.device.makeBuffer(length: wBytes, options: .storageModeShared))
+            let xBuf = try XCTUnwrap(Self.hal.device.makeBuffer(length: xBytes, options: .storageModeShared))
+            let yBuf = try XCTUnwrap(Self.hal.device.makeBuffer(length: yBytes, options: .storageModeShared))
+            withExtendedLifetime(wBuf) {
+                let dst = wBuf.contents()
+                wBF16.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { dst.copyMemory(from: base, byteCount: nTotal * k * 2) }
+                }
+            }
+            withExtendedLifetime(xBuf) {
+                let dst = xBuf.contents()
+                if inDt == .f16 {
+                    xF16.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress { dst.copyMemory(from: base, byteCount: m * k * 2) }
+                    }
+                } else {
+                    xBF16.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress { dst.copyMemory(from: base, byteCount: m * k * 2) }
+                    }
+                }
+            }
+
+            let bank = QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: wBuf, offset: 0, bytes: nTotal * k * 2), n: nTotal, k: k)
+            let xSlice = QWFPBufferSlice(buffer: xBuf, offset: 0, bytes: m * k * 2)
+            let ySlice = QWFPBufferSlice(buffer: yBuf, offset: 0, bytes: m * inter * outDt.byteSize)
+            let (cb, enc) = try XCTUnwrap(Self.hal.begin())
+            try QWGemmFP.encodeBF16SwiGLUNAX(
+                enc, hal: Self.hal, weight: bank, x: xSlice, y: ySlice,
+                m: m, intermediate: inter, inDtype: inDt, outDtype: outDt
+            )
+            Self.hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+
+            let expected = Self.cpuSwiGLURef(wBF16: wBF16, xBF16: xBF16, m: m, intermediate: inter, k: k)
+            var maxDiff: Float = 0
+            withExtendedLifetime(yBuf) {
+                let raw = yBuf.contents()
+                for idx in 0..<(m * inter) {
+                    let got: Float
+                    switch outDt {
+                    case .f16: got = Float(raw.assumingMemoryBound(to: Float16.self)[idx])
+                    case .bf16: got = Self.bf16ToF32(raw.assumingMemoryBound(to: UInt16.self)[idx])
+                    case .f32: got = raw.assumingMemoryBound(to: Float.self)[idx]
+                    }
+                    let expVal = expected[idx]
+                    maxDiff = max(maxDiff, abs(got - expVal))
+                }
+            }
+            let tol: Float = (outDt == .bf16) ? 3e-2 : 2e-2
+            XCTAssertLessThan(maxDiff, tol, "BF16 SwiGLU NAX M=\(m) I=\(inter) K=\(k) in=\(inDt) out=\(outDt) maxDiff=\(maxDiff)")
+        }
+    }
 }

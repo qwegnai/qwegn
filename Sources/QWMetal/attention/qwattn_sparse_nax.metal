@@ -6,41 +6,6 @@
 #include "include/qw_weight_basis.metalh"
 using namespace metal;
 
-METAL_FUNC void qwg_fwht32_vec8_f32(thread float (&w)[8], ushort lane) {
-    if (!QW_FWHT_ROTATED) return;
-    #pragma unroll
-    for (short k = 0; k < 8; k += 2) {
-        const float a = w[k], b = w[k + 1];
-        w[k] = a + b;
-        w[k + 1] = a - b;
-    }
-    #pragma unroll
-    for (short k = 0; k < 8; k += 4) {
-        const float a0 = w[k], b0 = w[k + 2];
-        const float a1 = w[k + 1], b1 = w[k + 3];
-        w[k] = a0 + b0;     w[k + 2] = a0 - b0;
-        w[k + 1] = a1 + b1; w[k + 3] = a1 - b1;
-    }
-    #pragma unroll
-    for (short k = 0; k < 4; ++k) {
-        const float a = w[k], b = w[k + 4];
-        w[k] = a + b;
-        w[k + 4] = a - b;
-    }
-    const bool hi8 = (lane & 1u) != 0u;
-    #pragma unroll
-    for (short k = 0; k < 8; ++k) {
-        const float p = simd_shuffle_xor(w[k], ushort(1));
-        w[k] = hi8 ? (p - w[k]) : (w[k] + p);
-    }
-    const bool hi16 = (lane & 8u) != 0u;
-    #pragma unroll
-    for (short k = 0; k < 8; ++k) {
-        const float p = simd_shuffle_xor(w[k], ushort(8));
-        w[k] = (hi16 ? (p - w[k]) : (w[k] + p)) * 0.17677669529663689f;
-    }
-}
-
 kernel void qwg_attn_sparse_gated_nax_combine(device const float*  partO    [[buffer(0)]],
                                               device const float2* partML   [[buffer(1)]],
                                               device const float*  gate     [[buffer(2)]],

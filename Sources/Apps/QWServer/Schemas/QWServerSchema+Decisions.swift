@@ -186,6 +186,7 @@ public struct QWDecisionHTTPQuestion: Codable, Sendable {
         fallbackName: String,
         defaultScoreReadout: QWScoreReadout,
         defaultAlwaysEmitBox: Bool = false,
+        defaultAbstainBelow: Double? = nil,
         assetPlaceholders: [String] = []
     ) throws -> (QWDecisionQuestion, QWDecisionQuestionWireMeta) {
         let resolvedName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackName
@@ -206,7 +207,7 @@ public struct QWDecisionHTTPQuestion: Codable, Sendable {
             kind: mappedKind,
             instructions: resolvedPrompt,
             criteria: parsedCriteria,
-            abstainBelow: abstainBelow,
+            abstainBelow: abstainBelow ?? defaultAbstainBelow,
             selectThreshold: selectThreshold,
             scoreReadout: resolvedReadout,
             readKind: explicitRead ?? inferredReadKind,
@@ -359,14 +360,19 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
     public let scoreReadout: String?
     public let images: [String]?
     public let alwaysEmitBox: Bool?
+    public let layout: String?
+    public let antiBias: Bool?
+    public let abstainBelow: Double?
 
     enum CodingKeys: String, CodingKey {
-        case model, state, context, input, questions, assets, truncation, chain, images
+        case model, state, context, input, questions, assets, truncation, chain, images, layout
         case contextBudget = "context_budget"
         case systemPrompt = "system_prompt"
         case stateStyle = "state_style"
         case scoreReadout = "score_readout"
         case alwaysEmitBox = "always_emit_box"
+        case antiBias = "anti_bias"
+        case abstainBelow = "abstain_below"
     }
 
     public func toDecisionRequest() throws -> QWDecisionRequest {
@@ -408,11 +414,23 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
             multipartParts: multipartParts,
             into: &collectedImages
         )
+        let parsedLayout: QWDecisionLayout?
+        if let rawLayout = layout?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawLayout.isEmpty {
+            guard let parsed = QWDecisionLayout(rawValue: rawLayout) else {
+                throw QWDecisionError.invalidQuestion("unsupported layout '\(rawLayout)' (supported: auto, accuracy, throughput, coupled)")
+            }
+            parsedLayout = parsed
+        } else {
+            parsedLayout = nil
+        }
+
         let defaultBoxEmit = alwaysEmitBox ?? defaults.alwaysEmitBox
         let (parsedQuestions, questionMeta, questionUsesOpenAI) = try Self.decodeQuestionsWithMeta(
             questions,
             defaultScoreReadout: defaultReadout,
             defaultAlwaysEmitBox: defaultBoxEmit,
+            defaultAbstainBelow: abstainBelow,
             assetPlaceholders: orderedAssetKeys
         )
         let parsedState = try Self.decodeState(
@@ -435,7 +453,9 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
             systemPrompt: systemPrompt,
             stateStyle: stateStyle ?? "json_only",
             chain: chain ?? "default",
-            images: collectedImages
+            images: collectedImages,
+            layout: parsedLayout,
+            antiBias: antiBias ?? false
         )
         return QWDecisionPreparedHTTPInput(
             request: domainReq,
@@ -657,14 +677,32 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
         return chunks.isEmpty ? .empty : .text(chunks.joined(separator: "\n"))
     }
 
+    public static func decodeQuestions(
+        from data: Data,
+        defaultScoreReadout: QWScoreReadout = .mean,
+        defaultAlwaysEmitBox: Bool = false,
+        defaultAbstainBelow: Double? = nil
+    ) throws -> [QWDecisionQuestion] {
+        let raw = try QWServerRequestDecoder.decode(QWJson.self, from: data)
+        return try decodeQuestionsWithMeta(
+            raw,
+            defaultScoreReadout: defaultScoreReadout,
+            defaultAlwaysEmitBox: defaultAlwaysEmitBox,
+            defaultAbstainBelow: defaultAbstainBelow,
+            assetPlaceholders: []
+        ).0
+    }
+
     static func decodeQuestions(
         _ raw: QWJson,
-        defaultScoreReadout: QWScoreReadout
+        defaultScoreReadout: QWScoreReadout,
+        defaultAbstainBelow: Double? = nil
     ) throws -> [QWDecisionQuestion] {
         try decodeQuestionsWithMeta(
             raw,
             defaultScoreReadout: defaultScoreReadout,
             defaultAlwaysEmitBox: false,
+            defaultAbstainBelow: defaultAbstainBelow,
             assetPlaceholders: []
         ).0
     }
@@ -673,6 +711,7 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
         _ raw: QWJson,
         defaultScoreReadout: QWScoreReadout,
         defaultAlwaysEmitBox: Bool,
+        defaultAbstainBelow: Double? = nil,
         assetPlaceholders: [String]
     ) throws -> ([QWDecisionQuestion], [QWDecisionQuestionWireMeta], Bool) {
         switch raw {
@@ -687,6 +726,7 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
                     fallbackName: "q\(idx)",
                     defaultScoreReadout: defaultScoreReadout,
                     defaultAlwaysEmitBox: defaultAlwaysEmitBox,
+                    defaultAbstainBelow: defaultAbstainBelow,
                     assetPlaceholders: assetPlaceholders
                 )
                 questions.append(q)
@@ -704,6 +744,7 @@ public struct QWDecisionHTTPRequest: Codable, Sendable {
                     fallbackName: key,
                     defaultScoreReadout: defaultScoreReadout,
                     defaultAlwaysEmitBox: defaultAlwaysEmitBox,
+                    defaultAbstainBelow: defaultAbstainBelow,
                     assetPlaceholders: assetPlaceholders
                 )
                 questions.append(q)

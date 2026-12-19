@@ -189,6 +189,13 @@ extension QWDecisionTopologyAttn {
         if halCaps.isMetal4TensorCapable {
             names.append("qwg_attn_topology_prefill_nax_d64")
             names.append("qwg_attn_topology_prefill_nax_d128")
+            names.append("qwg_attn_topology_prefill_i8_nax_d64")
+            names.append("qwg_attn_topology_prefill_i8_nax_d128")
+            names.append("qwg_attn_topology_prefill_splitk_nax_d64")
+            names.append("qwg_attn_topology_prefill_splitk_nax_d128")
+            names.append("qwg_attn_topology_prefill_splitk_i8_nax_d64")
+            names.append("qwg_attn_topology_prefill_splitk_i8_nax_d128")
+            names.append("qwg_attn_topology_splitk_combine_f16")
         } else if halCaps.supportsSimdgroupMMA {
             names.append("qwg_attn_topology_prefill_mma_d64")
             names.append("qwg_attn_topology_prefill_mma_d128")

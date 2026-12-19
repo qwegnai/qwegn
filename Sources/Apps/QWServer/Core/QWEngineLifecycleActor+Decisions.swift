@@ -8,241 +8,6 @@ import QWEngine
 import QWToken
 import QWVision
 
-/// Public snapshot describing the resident or unloaded System-1 decision sidecar slot.
-public struct QWDecisionSidecarStatus: Codable, Sendable, Equatable {
-    public let status: String
-    public let loaded: Bool
-    public let modelName: String?
-    public let packPath: String?
-    public let backendKind: String?
-    public let computeUnit: String?
-    public let maxContextLength: Int?
-    public let estimatedBytes: UInt64?
-    public let totalRequests: Int
-    public let meanLatencyMs: Double?
-    public let lastLatencyMs: Double?
-    public let supportedKinds: [String]
-    public let allowedLabels: [String]?
-    public let failureDetail: String?
-    public let visionEnabled: Bool?
-    public let archetype: String?
-    public let totalPromptTokens: Int
-
-    enum CodingKeys: String, CodingKey {
-        case status, loaded
-        case modelName = "model_name"
-        case packPath = "pack_path"
-        case backendKind = "backend_kind"
-        case computeUnit = "compute_unit"
-        case maxContextLength = "max_context_length"
-        case estimatedBytes = "estimated_bytes"
-        case totalRequests = "total_requests"
-        case meanLatencyMs = "mean_latency_ms"
-        case lastLatencyMs = "last_latency_ms"
-        case supportedKinds = "supported_kinds"
-        case allowedLabels = "allowed_labels"
-        case failureDetail = "failure_detail"
-        case visionEnabled = "vision_enabled"
-        case archetype
-        case totalPromptTokens = "total_prompt_tokens"
-    }
-
-    public init(
-        status: String = "unloaded",
-        loaded: Bool = false,
-        modelName: String? = nil,
-        packPath: String? = nil,
-        backendKind: String? = nil,
-        computeUnit: String? = nil,
-        maxContextLength: Int? = nil,
-        estimatedBytes: UInt64? = nil,
-        totalRequests: Int = 0,
-        meanLatencyMs: Double? = nil,
-        lastLatencyMs: Double? = nil,
-        supportedKinds: [String] = [],
-        allowedLabels: [String]? = nil,
-        failureDetail: String? = nil,
-        visionEnabled: Bool? = nil,
-        archetype: String? = nil,
-        totalPromptTokens: Int = 0
-    ) {
-        self.status = status
-        self.loaded = loaded
-        self.modelName = modelName
-        self.packPath = packPath
-        self.backendKind = backendKind
-        self.computeUnit = computeUnit
-        self.maxContextLength = maxContextLength
-        self.estimatedBytes = estimatedBytes
-        self.totalRequests = totalRequests
-        self.meanLatencyMs = meanLatencyMs
-        self.lastLatencyMs = lastLatencyMs
-        self.supportedKinds = supportedKinds
-        self.allowedLabels = allowedLabels
-        self.failureDetail = failureDetail
-        self.visionEnabled = visionEnabled
-        self.archetype = archetype
-        self.totalPromptTokens = totalPromptTokens
-    }
-}
-
-/// Loaded decision runner paired with provenance metadata.
-public struct QWLoadedDecisionSidecar: Sendable {
-    public let runner: QWDecisionRunner
-    public let modelName: String
-    public let packPath: String
-    public let backendKind: String
-    public let computeUnit: String
-    public let estimatedBytes: UInt64
-    public let supportedKinds: [String]
-    public let allowedLabels: [String]?
-    public let visionEnabled: Bool?
-    public let archetype: String?
-
-    public init(
-        runner: QWDecisionRunner,
-        modelName: String,
-        packPath: String,
-        backendKind: String,
-        computeUnit: String,
-        estimatedBytes: UInt64,
-        supportedKinds: [String] = QWDecisionKind.allCases.map(\.rawValue),
-        allowedLabels: [String]? = nil,
-        visionEnabled: Bool? = nil,
-        archetype: String? = nil
-    ) {
-        self.runner = runner
-        self.modelName = modelName
-        self.packPath = packPath
-        self.backendKind = backendKind
-        self.computeUnit = computeUnit
-        self.estimatedBytes = estimatedBytes
-        self.supportedKinds = supportedKinds
-        self.allowedLabels = allowedLabels
-        self.visionEnabled = visionEnabled
-        self.archetype = archetype
-    }
-}
-
-/// Decision execution result plus which slot/model served it.
-public struct QWDecisionExecutionEnvelope: Sendable, Equatable {
-    public let response: QWDecisionResponse
-    public let modelName: String
-    public let backendKind: String
-
-    public init(response: QWDecisionResponse, modelName: String, backendKind: String) {
-        self.response = response
-        self.modelName = modelName
-        self.backendKind = backendKind
-    }
-}
-
-/// Thread-safe snapshot box for nonisolated `/v1/decisions/status` and UI polling.
-final class QWDecisionSidecarStatusBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var snapshot = QWDecisionSidecarStatus()
-    private var cumulativeLatencyMs: Double = 0
-
-    func get() -> QWDecisionSidecarStatus {
-        lock.withLock { snapshot }
-    }
-
-    func isLoaded() -> Bool {
-        lock.withLock { snapshot.loaded }
-    }
-
-    func setLoading(modelName: String, packPath: String, computeUnit: String) {
-        lock.withLock {
-            snapshot = QWDecisionSidecarStatus(
-                status: "loading",
-                loaded: false,
-                modelName: modelName,
-                packPath: packPath,
-                computeUnit: computeUnit
-            )
-            cumulativeLatencyMs = 0
-        }
-    }
-
-    func setLoaded(_ sidecar: QWLoadedDecisionSidecar) {
-        lock.withLock {
-            let resolvedArchetype = sidecar.archetype
-                ?? QWModelCatalog.describeDecisionArchetype(
-                    sidecar.runner.backend.decisionConfig,
-                    isCoreAI: sidecar.backendKind.hasPrefix("coreai")
-                )
-            snapshot = QWDecisionSidecarStatus(
-                status: "loaded",
-                loaded: true,
-                modelName: sidecar.modelName,
-                packPath: sidecar.packPath,
-                backendKind: sidecar.backendKind,
-                computeUnit: sidecar.computeUnit,
-                maxContextLength: sidecar.runner.backend.maxContextLength,
-                estimatedBytes: sidecar.estimatedBytes,
-                totalRequests: 0,
-                meanLatencyMs: nil,
-                lastLatencyMs: nil,
-                supportedKinds: sidecar.supportedKinds,
-                allowedLabels: sidecar.allowedLabels,
-                failureDetail: nil,
-                visionEnabled: sidecar.visionEnabled,
-                archetype: resolvedArchetype,
-                totalPromptTokens: 0
-            )
-            cumulativeLatencyMs = 0
-        }
-    }
-
-    func setFailed(_ message: String, modelName: String?, packPath: String?) {
-        lock.withLock {
-            snapshot = QWDecisionSidecarStatus(
-                status: "failed",
-                loaded: false,
-                modelName: modelName,
-                packPath: packPath,
-                failureDetail: message
-            )
-        }
-    }
-
-    func setUnloaded() {
-        lock.withLock {
-            snapshot = QWDecisionSidecarStatus()
-            cumulativeLatencyMs = 0
-        }
-    }
-
-    func recordSuccess(latencyMs: Double, promptTokens: Int = 0) {
-        lock.withLock {
-            guard snapshot.loaded else { return }
-            let count = snapshot.totalRequests + 1
-            cumulativeLatencyMs += max(0, latencyMs)
-            let mean = (cumulativeLatencyMs / Double(count) * 100.0).rounded() / 100.0
-            let roundedLast = (max(0, latencyMs) * 100.0).rounded() / 100.0
-            snapshot = QWDecisionSidecarStatus(
-                status: snapshot.status,
-                loaded: true,
-                modelName: snapshot.modelName,
-                packPath: snapshot.packPath,
-                backendKind: snapshot.backendKind,
-                computeUnit: snapshot.computeUnit,
-                maxContextLength: snapshot.maxContextLength,
-                estimatedBytes: snapshot.estimatedBytes,
-                totalRequests: count,
-                meanLatencyMs: mean,
-                lastLatencyMs: roundedLast,
-                supportedKinds: snapshot.supportedKinds,
-                allowedLabels: snapshot.allowedLabels,
-                failureDetail: nil,
-                visionEnabled: snapshot.visionEnabled,
-                archetype: snapshot.archetype,
-                totalPromptTokens: snapshot.totalPromptTokens + max(0, promptTokens)
-            )
-        }
-    }
-}
-
 extension QWEngineLifecycleActor {
     public typealias DecisionRunnerLoader = @Sendable (
         String,
@@ -258,6 +23,26 @@ extension QWEngineLifecycleActor {
 
     nonisolated public func isDecisionSidecarLoaded() -> Bool {
         decisionStatusBox.isLoaded()
+    }
+
+    nonisolated public func recordBicameralAutoRoute() {
+        decisionStatusBox.recordBicameralAutoRoute()
+    }
+
+    nonisolated public func recordBicameralAudit(flagged: Bool) {
+        decisionStatusBox.recordBicameralAudit(flagged: flagged)
+    }
+
+    nonisolated public func recordBicameralToolCheck(blocked: Bool) {
+        decisionStatusBox.recordBicameralToolCheck(blocked: blocked)
+    }
+
+    nonisolated public func recordBicameralToolsPruned(_ count: Int) {
+        decisionStatusBox.recordBicameralToolsPruned(count)
+    }
+
+    nonisolated public func mountedVaultSnapshot(refreshIncremental: Bool = false) -> QWMountedVaultSet {
+        vaultSetBox.snapshot(refreshIncremental: refreshIncremental)
     }
 
     /// Hot-loads a decision sidecar alongside the primary model after UMA admission checks.
@@ -298,6 +83,7 @@ extension QWEngineLifecycleActor {
         let logger = self.logger
         do {
             let loadedSidecar = try await loader(expanded, computeUnit, loadVision, arbitrator, logger)
+            vaultSetBox.cancelAllDenseBuildTasks()
             self.decisionSidecar = loadedSidecar
             await residencyPool.commitLease(QWResidencyLease(
                 slot: .decisionSidecar,
@@ -326,9 +112,15 @@ extension QWEngineLifecycleActor {
         config.decisionAlwaysEmitBox = alwaysEmitBox
     }
 
+    /// Updates the configured default decision model pack path in actor config without triggering a reload.
+    public func updateDecisionConfiguredPackPath(_ packPath: String) {
+        config.decisionModelPackPath = packPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Unloads the decision sidecar without restarting or resetting the primary LLM.
     @discardableResult
     public func unloadDecisionSidecar() async -> QWDecisionSidecarStatus {
+        vaultSetBox.cancelAllDenseBuildTasks()
         decisionSidecar = nil
         _ = await residencyPool.releaseLease(for: .decisionSidecar)
         decisionStatusBox.setUnloaded()
@@ -340,6 +132,7 @@ extension QWEngineLifecycleActor {
         _ request: QWDecisionRequest,
         preferredModel: String? = nil
     ) async throws -> QWDecisionExecutionEnvelope {
+        gpuTurnArbitrator.recordForegroundActivity()
         if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
             _ = try await loadDecisionSidecar(
@@ -385,6 +178,7 @@ extension QWEngineLifecycleActor {
         preferredModel: String? = nil
     ) async throws -> [QWDecisionExecutionEnvelope] {
         guard !requests.isEmpty else { return [] }
+        gpuTurnArbitrator.recordForegroundActivity()
         if requests.count == 1 {
             return [try await decide(requests[0], preferredModel: preferredModel)]
         }
@@ -437,6 +231,7 @@ extension QWEngineLifecycleActor {
         documents: [String],
         preferredModel: String? = nil
     ) async throws -> (scores: [QWRerankPairScore], modelName: String, backendKind: String, usage: QWDecisionUsage) {
+        gpuTurnArbitrator.recordForegroundActivity()
         if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
             _ = try await loadDecisionSidecar(
@@ -472,15 +267,21 @@ extension QWEngineLifecycleActor {
         preferredModel: String? = nil,
         pooling: QWDecisionModelConfig.PoolingKind? = nil,
         normalize: Bool = true,
-        dimensions: Int? = nil
+        dimensions: Int? = nil,
+        priority: QWGPUTurnPriority = .foreground
     ) async throws -> (embeddings: [[Float]], modelName: String, promptTokens: Int) {
-        if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
-            _ = try await loadDecisionSidecar(
-                packPath: config.decisionModelPackPath,
-                computeUnit: unit,
-                loadVision: config.decisionLoadVision
-            )
+        if priority == .foreground {
+            gpuTurnArbitrator.recordForegroundActivity()
+            if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
+                _ = try await loadDecisionSidecar(
+                    packPath: config.decisionModelPackPath,
+                    computeUnit: unit,
+                    loadVision: config.decisionLoadVision
+                )
+            }
+        } else if decisionSidecar == nil {
+            throw QWDecisionError.backendFailed("no decision sidecar loaded for background embedding")
         }
         let requested = preferredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let sidecar = decisionSidecar, Self.matchesSidecar(requested: requested, sidecar: sidecar),
@@ -506,7 +307,8 @@ extension QWEngineLifecycleActor {
             tokenBatches: tokenBatches,
             pooling: resolvedPooling,
             normalize: normalize,
-            truncateDimensions: dimensions
+            truncateDimensions: dimensions,
+            priority: priority
         )
         decisionStatusBox.recordSuccess(latencyMs: out.latencyMs, promptTokens: out.promptTokens)
         return (out.embeddings, sidecar.modelName, out.promptTokens)
@@ -518,7 +320,7 @@ extension QWEngineLifecycleActor {
         if low == "decision" || low == "sidecar" || low == "qwegn" || low == "systemone" {
             return true
         }
-        return requested == sidecar.modelName || requested == sidecar.packPath
+        return requested.caseInsensitiveCompare(sidecar.modelName) == .orderedSame || requested == sidecar.packPath
     }
 
     /// Default production sidecar loader supporting CoreAI `.aimodel` bundles and QWP1/Safetensors Metal packs.
@@ -530,8 +332,8 @@ extension QWEngineLifecycleActor {
         let tokenizer = try loadDecisionTokenizer(root: root, bundleURL: url)
 
         var desc: QWModelDescriptor? = nil
-        if let cfgURL = root.configURL, let cfgData = try? Data(contentsOf: cfgURL) {
-            desc = try? QWModelDescriptor.decode(configJSON: cfgData)
+        if let cfgURL = root.configURL {
+            desc = try? QWModelDescriptor.decode(configURL: cfgURL)
         }
         let allowedLabels: [String]? = {
             if case .pooledClassifier(_, _, let id2label) = desc?.decisionConfig?.head, id2label.count >= 3 {
@@ -632,16 +434,16 @@ extension QWEngineLifecycleActor {
 
     private static func loadDecisionTokenizer(root: QWModelRoot, bundleURL: URL) throws -> QWTokenizer {
         let fm = FileManager.default
-        let candidates = [
-            root.assets.appendingPathComponent("tokenizer.json"),
-            root.directory.appendingPathComponent("tokenizer.json"),
-            root.directory.appendingPathComponent("tokenizer/tokenizer.json"),
-            bundleURL.deletingLastPathComponent().appendingPathComponent("tokenizer/tokenizer.json"),
-            bundleURL.deletingLastPathComponent().appendingPathComponent("tokenizer.json"),
+        let candidateDirs = [
+            root.assets,
+            root.directory,
+            root.directory.appendingPathComponent("tokenizer", isDirectory: true),
+            bundleURL.deletingLastPathComponent().appendingPathComponent("tokenizer", isDirectory: true),
+            bundleURL.deletingLastPathComponent(),
         ]
-        guard let tokURL = candidates.first(where: { fm.fileExists(atPath: $0.path) }),
+        guard let tokURL = candidateDirs.compactMap({ QWTokenizer.resolveTokenizerFile(in: $0, fileManager: fm) }).first,
               let tokJSON = fm.contents(atPath: tokURL.path) else {
-            throw QWDecisionError.backendFailed("tokenizer.json not found for decision pack at \(bundleURL.path)")
+            throw QWDecisionError.backendFailed("tokenizer.json/tekken.json not found for decision pack at \(bundleURL.path)")
         }
         let dir = tokURL.deletingLastPathComponent()
         return try QWTokenizer(
@@ -683,8 +485,7 @@ extension QWEngineLifecycleActor {
         let root = QWModelRoot(url: url)
         if (isDir.boolValue || root.kind != nil),
            let cfgURL = root.configURL,
-           let cfgData = try? Data(contentsOf: cfgURL),
-           let desc = try? QWModelDescriptor.decode(configJSON: cfgData) {
+           let desc = try? QWModelDescriptor.decode(configURL: cfgURL) {
             let est = QWEngine.estimateContextMemory(
                 descriptor: desc,
                 packPath: packPath,

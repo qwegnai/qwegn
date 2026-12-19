@@ -570,11 +570,13 @@ extension QWModelDescriptor {
         let pos: Int
         if let explicit = vc.num_position_embeddings ?? vc.num_patches {
             pos = explicit
-        } else if let img = vc.image_size, patch > 0 {
+        } else if let img = vc.image_size ?? vc.max_image_size, patch > 0 {
             let side = max(1, img / patch)
             pos = side * side
-        } else if (rawVision?["rope_parameters"] as? [String: Any]) != nil || vc.model_type == "lfm3_vl_vision" {
-            // 2D Axial RoPE vision towers (e.g., LFM3-VL) do not use learned absolute pos embeddings.
+        } else if (rawVision?["rope_parameters"] as? [String: Any]) != nil
+                    || vc.model_type == "lfm3_vl_vision"
+                    || vc.model_type == "pixtral" {
+            // 2D RoPE vision towers (e.g., LFM3-VL, Pixtral) do not use learned absolute pos embeddings.
             pos = 0
         } else {
             throw DescriptorError.invariant("vision_config missing num_position_embeddings and image_size")
@@ -582,7 +584,8 @@ extension QWModelDescriptor {
         let defaultMerge = (vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model") ? 1 : 2
         let merge = vc.spatial_merge_size ?? vc.downsample_factor ?? defaultMerge
         let temporalDefault = (vc.model_type == "lfm3_vl_vision" || vc.model_type == "lfm2_vl_vision"
-                               || vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model") ? 1 : 2
+                               || vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model"
+                               || vc.model_type == "pixtral") ? 1 : 2
         return (vc.depth ?? vc.num_hidden_layers ?? 0,
                 vc.hidden_size ?? 0,
                 vc.num_heads ?? vc.num_attention_heads ?? 0,

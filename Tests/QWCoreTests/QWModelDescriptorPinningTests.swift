@@ -13,7 +13,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAll14FamiliesKeepBitIdenticalGeometryDigestV2AndTraitDefaults() throws {
-        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 22)
+        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 24)
         XCTAssertEqual(
             QWModelDescriptor.qwen38_27b.geometryDigestV2Hex,
             "9d6adc557a95b06707e353ac6379c9daa0ab1e597a86d779fbe4a0cd9e1b2a36"
@@ -243,8 +243,8 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     func testAllTwelveFamiliesSpecPredicatesHaveConsistentTraits() {
         for fnName in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "sensenova_loop",
                        "glm5_next", "ernie5_5_moe", "maxwell_moe", "inkling2_loop", "bailing_moe_v3",
-                       "gigachat4", "nanbeige", "qwen3", "qwen3_moe", "qwen2", "llama", "mistral",
-                       "lfm2", "lfm3", "d1_omni", "modernbert"] {
+                       "gigachat4", "nanbeige", "qwen3", "qwen3_moe", "qwen2", "llama", "mistral", "ministral3",
+                       "lfm2", "lfm3", "d1_omni", "modernbert", "mistral_large5"] {
             XCTAssertNotNil(QWModelFamilyRegistry.shared.spec(forModelType: fnName), fnName)
         }
         let fnSpec = QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")
@@ -497,5 +497,75 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         }
         """
         XCTAssertThrowsError(try decodeString(badLength))
+    }
+
+    func testMistralLarge5ConfigPinningAndDigestParity() throws {
+        let json = """
+        {
+          "model_type": "mistral_large5",
+          "hidden_size": 3072,
+          "vocab_size": 262144,
+          "num_hidden_layers": 4,
+          "layer_types": ["linear_attention", "linear_attention", "indexed_attention", "linear_attention"],
+          "num_attention_heads": 16,
+          "num_key_value_heads": 1,
+          "head_dim": 256,
+          "rms_norm_eps": 1e-5,
+          "max_position_embeddings": 1048576,
+          "eos_token_id": 2,
+          "hidden_act": "clamped_relu2",
+          "squared_relu_tanh_clamp_scale": 16.0,
+          "num_residual_streams": 3,
+          "wide_residual_max_forget": 0.1,
+          "ffn_layer_types": ["dense", "moe", "moe", "none"],
+          "shortcut_moe_pos1": true,
+          "linear_num_key_heads": 24,
+          "linear_num_value_heads": 24,
+          "linear_key_head_dim": 128,
+          "linear_value_head_dim": 64,
+          "linear_conv_kernel_dim": 4,
+          "linear_num_householder": 3,
+          "index_topk": 2048,
+          "index_n_heads": 4,
+          "index_head_dim": 128,
+          "nope": "nope",
+          "num_experts": 512,
+          "num_experts_per_tok": 10,
+          "moe_intermediate_size": 768,
+          "shared_expert_intermediate_size": 2048,
+          "routed_scaling_factor": 3.16,
+          "router_bias_space": "score",
+          "moe_latent_size": 768,
+          "latent_moe_use_norm": true,
+          "mtp": {"num_hidden_layers": 1, "depth": 3, "norm_strategy": "split", "shortcut_moe": true, "layer_types": ["indexed_attention"]},
+          "vision_config": {"model_type": "pixtral", "hidden_size": 2048, "num_hidden_layers": 30, "num_attention_heads": 16, "intermediate_size": 6144, "patch_size": 14, "image_size": 1540, "max_image_size": 1540, "spatial_merge_size": 2, "rope_theta": 10000.0, "projector_gelu_tanh_approximate": true}
+        }
+        """
+        let d = try decodeString(json)
+        XCTAssertEqual(d.family, .mistralLarge5)
+        XCTAssertEqual(d.activationKind, .clampedReLU2(scale: 16.0))
+        XCTAssertEqual(d.wideResidualConfig?.numStreams, 3)
+        XCTAssertEqual(d.wideResidualConfig?.ffnLayerTypes, ["dense", "moe", "moe", "none"])
+        XCTAssertEqual(d.wideResidualConfig?.shortcutMoE, true)
+        XCTAssertEqual(d.gdpConfig?.nQKHeads, 24)
+        XCTAssertEqual(d.gdpConfig?.nVHeads, 24)
+        XCTAssertEqual(d.gdpConfig?.qkHeadDim, 128)
+        XCTAssertEqual(d.gdpConfig?.vHeadDim, 64)
+        XCTAssertEqual(d.gdpConfig?.numHouseholder, 3)
+        XCTAssertEqual(d.sparseMQAConfig?.indexTopK, 2048)
+        XCTAssertEqual(d.sparseMQAConfig?.indexNHeads, 4)
+        XCTAssertEqual(d.sparseMQAConfig?.indexHeadDim, 128)
+        XCTAssertEqual(d.sparseMQAConfig?.isNoPE, true)
+        XCTAssertEqual(d.moeRoutingConfig?.routerBiasSpace, "score")
+        XCTAssertEqual(d.moeRoutingConfig?.hasShortcutMoE, true)
+        XCTAssertEqual(d.mtpConfig?.depth, 3)
+        XCTAssertEqual(d.mtpConfig?.normStrategy, "split")
+        XCTAssertEqual(d.mtpConfig?.shortcutMoE, true)
+        XCTAssertEqual(d.visionTowerConfig?.patchEmbedKind, .pixtralConv2d)
+        XCTAssertTrue(d.verifyInternalConsistency().isEmpty)
+        XCTAssertEqual(
+            d.geometryDigestV2Hex,
+            "e74901966da017fe728c33cad2b22b1ad0a17e982af6b32dfd9d4223e387e517"
+        )
     }
 }

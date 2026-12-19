@@ -19,6 +19,11 @@ public enum QWModelCapabilities {
             if hasVisionWeights { caps.insert(.vision) }
             return caps
         }
+        if descriptor.wideResidualConfig != nil {
+            var caps: Set<QWKnobCapability> = [.prefixCache, .kvQuantQ8, .kvQuantQ4, .speculative]
+            if hasVisionWeights { caps.insert(.vision) }
+            return caps
+        }
         let usesMultiStreamHC = (descriptor.hcCount ?? 0) > 1
         var caps: Set<QWKnobCapability> = [
             .prefixCache,

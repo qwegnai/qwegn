@@ -228,11 +228,14 @@ public enum QWTypedAnswerDecoder {
         let renorm = try QWCalibrationEngine.renormalize(questionName: bound.question.name, keys: ["no", "yes"], rawProbs: rawProbs)
         let pNo = renorm[0].value
         let pYes = renorm[1].value
+        let conf = max(pNo, pYes)
+        let abstained = bound.question.abstainBelow.map { conf < $0 } ?? false
         return QWDecisionAnswer(
             name: bound.question.name,
             kind: .noul,
-            noul: pYes >= 0.5,
-            confidence: max(pNo, pYes),
+            abstained: abstained,
+            noul: abstained ? nil : (pYes >= 0.5),
+            confidence: conf,
             entropyConfidence: normalizedEntropy([pNo, pYes]),
             probs: renorm
         )
@@ -249,11 +252,30 @@ public enum QWTypedAnswerDecoder {
         guard !keys.isEmpty else {
             throw QWDecisionError.invalidQuestion("choice question '\(bound.question.name)' requires criteria")
         }
-        var logits = resolveLogits(bound: bound, built: built, output: output)
-        if logits.count < keys.count { logits += [Double](repeating: -1e4, count: keys.count - logits.count) }
-        logits = Array(logits.prefix(keys.count))
         let temp = QWCalibrationEngine.temperature(profile: calibration, kind: .choice, cardinality: keys.count, chain: chain)
-        let rawProbs = QWCalibrationEngine.calibratedSoftmax(logits: logits, temperature: temp)
+        let rawProbs: [Double]
+        if bound.slotBindings.count > 1,
+           bound.slotBindings.allSatisfy({ if case .permutedCategorical = $0.kind { return true }; return false }) {
+            var accum = [Double](repeating: 0.0, count: keys.count)
+            for sb in bound.slotBindings {
+                guard case .permutedCategorical(_, let perm) = sb.kind, perm.count == keys.count else { continue }
+                let target = built.request.slots[sb.slotIndex]
+                let so = output.slotOutputs[sb.slotIndex]
+                var slotLogits = so.groupScores(for: target.candidateTokenGroups)
+                if slotLogits.count < keys.count { slotLogits += [Double](repeating: -1e4, count: keys.count - slotLogits.count) }
+                let pPerm = QWCalibrationEngine.calibratedSoftmax(logits: Array(slotLogits.prefix(keys.count)), temperature: temp)
+                for (posIdx, origIdx) in perm.enumerated() where origIdx >= 0 && origIdx < keys.count {
+                    accum[origIdx] += pPerm[posIdx]
+                }
+            }
+            let inv = 1.0 / Double(bound.slotBindings.count)
+            rawProbs = accum.map { $0 * inv }
+        } else {
+            var logits = resolveLogits(bound: bound, built: built, output: output)
+            if logits.count < keys.count { logits += [Double](repeating: -1e4, count: keys.count - logits.count) }
+            logits = Array(logits.prefix(keys.count))
+            rawProbs = QWCalibrationEngine.calibratedSoftmax(logits: logits, temperature: temp)
+        }
         let renorm = try QWCalibrationEngine.renormalize(questionName: bound.question.name, keys: keys, rawProbs: rawProbs)
         let vals = renorm.map(\.value)
         let bestIdx = QWCalibrationEngine.argmaxIndex(vals)
@@ -360,13 +382,16 @@ public enum QWTypedAnswerDecoder {
             }
             readoutVal = med
         }
+        let conf = vals[bestIdx]
+        let abstained = bound.question.abstainBelow.map { conf < $0 } ?? false
         return QWDecisionAnswer(
             name: bound.question.name,
             kind: .score,
-            confidence: vals[bestIdx],
+            abstained: abstained,
+            confidence: conf,
             entropyConfidence: normalizedEntropy(vals),
             probs: renorm,
-            score: readoutVal,
+            score: abstained ? nil : readoutVal,
             sigma: sigma,
             spreadReported: mode != .argmax
         )

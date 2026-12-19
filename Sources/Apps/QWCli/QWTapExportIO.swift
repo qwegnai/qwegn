@@ -336,15 +336,20 @@ extension QWCli {
             resolved.appendingPathComponent("tokenizer-compat", isDirectory: true),
             resolved,
         ]
-        guard let assetsDir = candidates.first(where: {
-            isRegularFile($0.appendingPathComponent("tokenizer.json", isDirectory: false), fileManager: fm)
-        }) else {
+        var resolvedTok: (dir: URL, file: URL)?
+        for dir in candidates {
+            if let file = QWModelRoot.resolveTokenizerFile(in: dir, fileManager: fm) {
+                resolvedTok = (dir, file)
+                break
+            }
+        }
+        guard let (assetsDir, tokenizerFile) = resolvedTok else {
             throw QWTapExportIOError.tokenizerAssetError(
-                "missing tokenizer.json under '\(resolved.path)', assets/, or tokenizer-compat/"
+                "missing tokenizer.json or tekken.json under '\(resolved.path)', assets/, or tokenizer-compat/"
             )
         }
 
-        let tokData = try Data(contentsOf: assetsDir.appendingPathComponent("tokenizer.json", isDirectory: false))
+        let tokData = try Data(contentsOf: tokenizerFile)
         var (templateBytes, foundTemplateSource) = try readTemplateBytes(in: assetsDir, fileManager: fm)
 
         if templateBytes.isEmpty, let companion = companionQWP?.standardizedFileURL {

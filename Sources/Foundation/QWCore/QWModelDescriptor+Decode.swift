@@ -249,49 +249,20 @@ extension QWModelDescriptor {
                 try inv(isGQAKind(normalizedLayerTypes[l]) == want, "layer \(l) cadence")
             }
         }
-        let hasLinearLayers = normalizedLayerTypes.contains("linear_attention")
-        let linCfg = t.linear_attn_config
-        let rawLinKV = t.num_kv_heads_for_linear_attn
-        let defaultLinQK = ((rawLinKV ?? 0) > 0 ? rawLinKV! : t.num_attention_heads)
-        let qkHeads = hasLinearLayers ? (t.linear_num_key_heads ?? linCfg?.num_heads ?? defaultLinQK) : 0
-        let vHeads = hasLinearLayers ? (t.linear_num_value_heads ?? linCfg?.num_heads ?? t.num_attention_heads) : 0
-        let gHeadDim = hasLinearLayers ? (t.linear_key_head_dim ?? linCfg?.head_dim ?? t.head_dim ?? 0) : 0
-        let gConv = hasLinearLayers ? (t.linear_conv_kernel_dim ?? linCfg?.short_conv_kernel_size ?? t.short_conv_kernel_size ?? 0) : 0
-        if hasLinearLayers {
-            try inv(qkHeads > 0 && vHeads > 0 && gHeadDim > 0, "GDN heads/dim missing")
-            try inv((t.linear_value_head_dim ?? gHeadDim) == gHeadDim, "GDN v-head dim != qk head dim")
-        }
-        let qkv = (2 * qkHeads + vHeads) * gHeadDim
-        let z = vHeads * gHeadDim
-
-        let linType = (linCfg?.Linear_type ?? linCfg?.linear_type ?? "").lowercased()
-        let noKDALora = (t.no_kda_lora == true) || (t.use_kda_lora == false)
-        let isKDA = hasLinearLayers && (linType == "kda" || linCfg?.gate_lower_bound != nil
-            || t.kda_safe_gate != nil || t.kda_lower_bound != nil || t.no_kda_lora != nil || t.use_kda_lora != nil)
-        let gdnLowRank = noKDALora ? nil : (linCfg?.low_rank_dim ?? (isKDA ? gHeadDim : nil))
-        let kdaLower = linCfg?.gate_lower_bound ?? t.kda_lower_bound
-        let parsedKDAConfig: KDAConfig? = isKDA ? KDAConfig(
-            qkHeads: qkHeads, vHeads: vHeads, headDim: gHeadDim, convKernel: gConv,
-            gateProjection: noKDALora ? .fullRank : .lowRank(dim: gdnLowRank ?? gHeadDim),
-            safeGate: t.kda_safe_gate ?? false,
-            gateLowerBound: kdaLower,
-            outputNormAct: .sigmoid,
-            separateConv: true
-        ) : nil
-
-        let resolvedIdxHeads = t.indexer_n_heads ?? t.index_n_heads
-        let resolvedIdxHeadDim = t.indexer_head_dim ?? t.index_head_dim
-        let resolvedIdxBudget = t.indexer_budget ?? t.index_topk
-        let resolvedIdxKvHeads = t.indexer_kv_heads ?? (resolvedIdxHeads != nil ? 1 : nil)
-        let resolvedIdxCompress = t.indexer_compress_ratio
-            ?? t.index_kpool
-            ?? (t.index_kpool_compress == true ? 4 : (resolvedIdxHeads != nil ? 1 : nil))
-        if let idx = resolvedIdxHeads {
-            try inv(resolvedIdxKvHeads != nil && resolvedIdxHeadDim != nil
-                    && resolvedIdxBudget != nil && resolvedIdxCompress != nil,
-                    "indexer partially specified")
-            _ = idx
-        }
+        let linRes = try validateAndResolveLinearAttention(
+            text: t, normalizedLayerTypes: normalizedLayerTypes, familySpec: familySpec, inv: inv
+        )
+        let hasLinearLayers = linRes.hasLinearLayers
+        let (qkHeads, vHeads, gHeadDim, gConv, qkv, z) = (
+            linRes.qkHeads, linRes.vHeads, linRes.headDim, linRes.convKernel, linRes.qkvChannels, linRes.zChannels
+        )
+        let (isKDA, gdnLowRank, kdaLower, parsedKDAConfig) = (
+            linRes.isKDA, linRes.gdnLowRank, linRes.kdaLower, linRes.kdaConfig
+        )
+        let idxRes = try validateAndResolveIndexer(text: t, inv: inv)
+        let (resolvedIdxHeads, resolvedIdxHeadDim, resolvedIdxBudget, resolvedIdxKvHeads, resolvedIdxCompress) = (
+            idxRes.heads, idxRes.headDim, idxRes.budget, idxRes.kvHeads, idxRes.compressRatio
+        )
         if let hc = t.hc_count { try inv(hc >= 2, "hc_count \(hc) < 2") }
         if let pleIds = t.ple_layer_ids, !pleIds.isEmpty {
             try inv((t.ngram_size ?? 0) >= 2, "PLE without ngram_size")
@@ -525,6 +496,9 @@ extension QWModelDescriptor {
                                   linearBeta: t.activation_situ_linear_beta ?? 25.0)
             } else if act == "silu" {
                 parsedAct = .silu
+            } else if act == "clamped_relu2" || act == "squared_relu" {
+                let scale = t.activation_tanh_clamp_scale ?? t.squared_relu_tanh_clamp_scale ?? 16.0
+                parsedAct = .clampedReLU2(scale: scale)
             } else if allowsGelu && (act == "gelu" || act == "gelu_erf") {
                 parsedAct = .gelu
             } else if allowsGelu && (act == "gelu_new" || act == "gelu_pytorch_tanh" || act == "gelu_fast" || act == "quick_gelu") {
@@ -606,33 +580,45 @@ extension QWModelDescriptor {
         let resolvedRouteScale = t.routed_scaling_factor ?? dictFloat(rawText, "route_scale") ?? 1.0
         let resolvedNormTopK = t.norm_topk_prob ?? (resolvedNumExperts != nil ? familySpec.defaultNormTopKProb : false)
         let resolvedEnableExpertBias = t.moe_router_enable_expert_bias
+            ?? t.use_load_balancing_bias
             ?? (dictBool(rawText, "use_gate_bias") ?? familySpec.moeRouterEnableExpertBias)
         let resolvedNGroup = max(1, t.n_group ?? 1)
         let resolvedTopkGroup = min(resolvedNGroup, max(1, t.topk_group ?? resolvedNGroup))
         let resolvedGroupTopM = (resolvedGateType == "sigmoid" || t.topk_method == "noaux_tc" || resolvedNGroup > 1) ? 2 : 1
+        let wideResidualTraits = try decodeWideResidualTraits(
+            text: t, env: env, familySpec: familySpec,
+            normalizedLayerTypes: normalizedLayerTypes, activationKind: parsedAct, inv: inv
+        )
         let parsedMoERouting: MoERoutingConfig? = resolvedNumExperts != nil ? MoERoutingConfig(
             nGroup: resolvedNGroup, topkGroup: resolvedTopkGroup, groupTopM: resolvedGroupTopM,
             sharedExpertHasGate: resolvedSharedGate, scoreFunction: resolvedGateType ?? "softmax",
             enableExpertBias: t.topk_method == "noaux_tc" || resolvedEnableExpertBias,
             routedScalingFactor: resolvedRouteScale,
             routedScalingFactorLearnable: t.routed_scaling_factor_learnable ?? false,
-            normTopKProb: resolvedNormTopK
+            normTopKProb: resolvedNormTopK,
+            routerBiasSpace: t.router_bias_space ?? "logit",
+            latentNormEps: (t.latent_moe_use_norm == true) ? Float(resolvedNormEps) : nil,
+            hasShortcutMoE: wideResidualTraits.wideResidual?.shortcutMoE ?? false
         ) : nil
         let resolvedDenseInter = parsedInk2 != nil ? nil : resolveAdjustedIntermediate(text: t)
         let mtpDedicatedEmb = t.mtp_use_dedicated_embeddings ?? false
-        let mtpIsMoE = (resolvedNumExperts != nil) && !familySpec.defaultMTPIsDense
+        let mtpIsMoE = t.mtp?.is_moe ?? ((resolvedNumExperts != nil) && !familySpec.defaultMTPIsDense)
         let mtpHasIndexer = parsedUnifiedMLA?.hasIndexer ?? (resolvedIdxHeads != nil)
         let parsedMTP: MTPConfig? = resolvedMtpLayers > 0 ? MTPConfig(
             layers: resolvedMtpLayers,
             fusionMode: (t.mtp_shared_last_layer == true) ? .sharedLastLayerEcho
                 : ((parsedMHC != nil && familySpec.defaultMTPSplitEProjHProj) ? .splitEProjHProj : .concatEHProj),
             useDedicatedEmbeddings: mtpDedicatedEmb,
-            hasFinalNorm: t.num_nextn_predict_layers != nil && !familySpec.defaultMTPSplitEProjHProj,
+            hasFinalNorm: (t.num_nextn_predict_layers != nil && !familySpec.defaultMTPSplitEProjHProj)
+                || (t.mtp?.norm_strategy == "megatron"),
             isMoE: mtpIsMoE,
             intermediateSize: mtpIsMoE ? t.moe_intermediate_size : resolvedDenseInter,
             attentionIsSparse: t.nextn_is_sparse ?? familySpec.defaultMTPAttentionIsSparse ?? mtpHasIndexer,
             attentionIsLinear: resolvedMtpLinear,
-            sharedEmbedAndHead: !mtpDedicatedEmb
+            sharedEmbedAndHead: !mtpDedicatedEmb,
+            normStrategy: t.mtp?.norm_strategy ?? "eagle",
+            shortcutMoE: t.mtp?.shortcut_moe ?? false,
+            depth: max(1, t.mtp?.depth ?? 1)
         ) : nil
         let parsedDSpark = try decodeDSparkConfig(
             text: t, rawRoot: rawRoot, rawText: rawText,
@@ -642,14 +628,16 @@ extension QWModelDescriptor {
         let patchEmbedKind: VisionTowerConfig.PatchEmbedKind = switch visType {
         case "lfm3_vl_vision", "lfm2_vl_vision": .lfmHybridConv
         case "siglip2_vision_model", "siglip_vision_model": .siglip2NaFlex
+        case "pixtral": .pixtralConv2d
         default: parsedInk2?.vision != nil ? .unfoldedPatchProj : .conv3d
         }
+        let visDefaultEps = (visType == "pixtral") ? 1e-5 : 1e-6
         let visNormEps = Float(
             env.vision_config?.norm_eps
                 ?? env.vision_config?.layer_norm_eps
                 ?? env.vision_config?.rms_norm_eps
                 ?? parsedInk2?.vision?.layerNormEps
-                ?? 1e-6
+                ?? visDefaultEps
         )
         let visRopeTheta = env.vision_config?.rope_theta
             ?? env.vision_config?.rope_parameters?.rope_theta
@@ -659,7 +647,7 @@ extension QWModelDescriptor {
                 ?? env.vision_config?.norm_eps
                 ?? env.vision_config?.layer_norm_eps
                 ?? parsedInk2?.vision?.layerNormEps
-                ?? 1e-6
+                ?? visDefaultEps
         )
         let parsedVisionTower: VisionTowerConfig? = hasVis ? VisionTowerConfig(
             depth: vd.depth, hidden: vd.hidden, heads: vd.heads, intermediate: vd.inter,
@@ -677,7 +665,11 @@ extension QWModelDescriptor {
             kvHeads: env.vision_config?.num_key_value_heads,
             layerTypes: env.vision_config?.layer_types,
             convKernelSize: env.vision_config?.conv_kernel_size,
-            projectorNormEps: projNormEps
+            projectorNormEps: projNormEps,
+            imageBreakTokenId: env.image_break_token_id,
+            imageEndTokenId: env.image_end_token_id,
+            maxImageSize: env.vision_config?.max_image_size ?? env.vision_config?.image_size,
+            projectorGeluTanh: env.vision_config?.projector_gelu_tanh_approximate ?? false
         ) : nil
         let tieEmb = t.tie_word_embeddings ?? env.tie_word_embeddings ?? false
         let lfmTraits = decodeLFMAndDecisionTraits(
@@ -691,7 +683,7 @@ extension QWModelDescriptor {
         )
         var resolvedCaps = caps
         if lfmTraits.decisionConfig != nil { resolvedCaps.insert(.decision) }
-        let resolvedRole: QWModelRole = familySpec.defaultRole == .decisionEncoder
+        let resolvedRole: QWModelRole = (familySpec.defaultRole == .decisionEncoder || lfmTraits.isDecisionEncoderArchitecture)
             ? .decisionEncoder
             : (resolvedCaps.contains(.vision) ? .multimodalConditionalLM : .causalLM)
         let descriptor = QWModelDescriptor(
@@ -787,8 +779,12 @@ extension QWModelDescriptor {
             perKindRoPEConfig: lfmTraits.perKindRoPE,
             attnGateMode: lfmTraits.attnGateMode,
             decisionConfig: lfmTraits.decisionConfig,
+            queryPosScaling: lfmTraits.queryPosScaling,
             gatedNormConfig: parsedGatedNorm,
             gdnGatingConfig: parsedGDNGating,
+            wideResidualConfig: wideResidualTraits.wideResidual,
+            gdpConfig: wideResidualTraits.gdp,
+            sparseMQAConfig: wideResidualTraits.sparseMQA,
             finalLogitSoftcapping: parsedSoftcap, v2DigestHeadDim: resolvedV2DigestHeadDim,
             ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil,
             qwegnCompanionQWP: env.qwegn_companion_qwp, qwegnPLESourceDir: env.qwegn_ple_source_dir)

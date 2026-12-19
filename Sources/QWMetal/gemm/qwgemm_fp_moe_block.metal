@@ -63,7 +63,7 @@ METAL_FUNC void qwg_moe_nax_load_a_unified(
     });
 }
 
-template <int FP_KIND, int BM, int WM, int WN>
+template <int FP_KIND, int BM, int WM, int WN, bool CLAMPED_RELU2 = false>
 METAL_FUNC void qwg_moe_nax_blk_tile_impl(
     device const uint32_t* wExp, device const uchar* scExp,
     device const bfloat* xBase, device char* yBase, int rowCount, uint yCol,
@@ -88,17 +88,27 @@ METAL_FUNC void qwg_moe_nax_blk_tile_impl(
     qwg_moe_nax_init_x_rows<TM>(x_rows, xBase, sortedTok, y_row, tm, rowCount, p.k, sc, hasGather, sgActive);
     STEEL_PRAGMA_NO_UNROLL
     for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-        qwg_moe_stage_b_k32<FP_KIND, bfloat, false>(
-            bShU4, fp4Lut, nullptr, wExp, scExp, size_t(yCol), 0u, k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
-        NAXTile<bfloat, TM, 2> Atile;
-        if (sgActive) qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgActive) {
-            NAXTile<bfloat, TN, 2> Btile;
-            Btile.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(tn) * 9u));
-            tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        if constexpr (FP_KIND == 2) {
+            if (sgActive) {
+                NAXTile<bfloat, TM, 2> Atile;
+                qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
+                NAXTile<bfloat, TN, 2> Btile;
+                qwg_moe_nax_mxfp4_load_btile<TN>(Btile, wExp, scExp, fp4Lut, yCol, int(tn), tgp_bn, k0 >> 5u, kGroups, wWordsPerRow, sc);
+                tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+            }
+        } else {
+            qwg_moe_stage_b_k32<FP_KIND, bfloat, false>(
+                bShU4, fp4Lut, nullptr, wExp, scExp, size_t(yCol), 0u, k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
+            NAXTile<bfloat, TM, 2> Atile;
+            if (sgActive) qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgActive) {
+                NAXTile<bfloat, TN, 2> Btile;
+                Btile.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(tn) * 9u));
+                tile_matmad_nax(Dtile, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (!sgActive) return;
     const uint yStr = (p.yStride > 0u) ? p.yStride : p.n;
@@ -112,11 +122,19 @@ METAL_FUNC void qwg_moe_nax_blk_tile_impl(
                 if (gr >= rowCount) continue;
                 const uint gc0 = yCol + uint(tn) + uint(nn.value * 16 + int(sc.x));
                 const size_t baseIdx = size_t(gr) * size_t(yStr) + size_t(p.yColOff + gc0);
+                float4 v4(df[i*4], df[i*4+1], df[i*4+2], df[i*4+3]);
+                if constexpr (CLAMPED_RELU2) {
+                    v4 = float4(
+                        qwg_fp_clamped_relu2_noinline(v4.x), qwg_fp_clamped_relu2_noinline(v4.y),
+                        qwg_fp_clamped_relu2_noinline(v4.z), qwg_fp_clamped_relu2_noinline(v4.w));
+                }
                 if (gc0 + 4u <= p.n && (baseIdx & 3u) == 0u && ((size_t(yBase) & yAlign) == 0u)) {
-                    qwg_fp_write4(yBase, baseIdx, float4(df[i*4], df[i*4+1], df[i*4+2], df[i*4+3]), p.outDtype);
+                    qwg_fp_write4(yBase, baseIdx, v4, p.outDtype);
                 } else {
                     STEEL_PRAGMA_NO_UNROLL
-                    for (short j = 0; j < 4; ++j) if (gc0 + uint(j) < p.n) qwg_fp_write(yBase, baseIdx + uint(j), df[i*4+j], p.outDtype);
+                    for (short j = 0; j < 4; ++j) if (gc0 + uint(j) < p.n) {
+                        qwg_fp_write(yBase, baseIdx + uint(j), v4[j], p.outDtype);
+                    }
                 }
             }
         });
@@ -150,19 +168,31 @@ METAL_FUNC void qwg_moe_nax_blk_swiglu_tile_impl(
     qwg_moe_nax_init_x_rows<TM>(x_rows, xBase, sortedTok, y_row, tm, rowCount, p.k, sc, hasGather, sgActive);
     STEEL_PRAGMA_NO_UNROLL
     for (uint k0 = 0u; k0 < p.k; k0 += uint(SK)) {
-        qwg_moe_stage_b_k32<FP_KIND, bfloat, true>(
-            bShU4, fp4Lut, nullptr, wExp, scExp, gateRowBase, upRowBase, k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
-        NAXTile<bfloat, TM, 2> Atile;
-        if (sgActive) qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgActive) {
-            NAXTile<bfloat, TN, 2> Bgate, Bup;
-            Bgate.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(tn) * 9u));
-            tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
-            Bup.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(32 + tn) * 9u));
-            tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
+        if constexpr (FP_KIND == 2) {
+            if (sgActive) {
+                NAXTile<bfloat, TM, 2> Atile;
+                qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
+                NAXTile<bfloat, TN, 2> Bgate, Bup;
+                qwg_moe_nax_mxfp4_load_btile<TN>(Bgate, wExp, scExp, fp4Lut, uint(gateRowBase), int(tn), tgp_bn, k0 >> 5u, kGroups, wWordsPerRow, sc);
+                tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
+                qwg_moe_nax_mxfp4_load_btile<TN>(Bup, wExp, scExp, fp4Lut, uint(upRowBase), int(tn), tgp_bn, k0 >> 5u, kGroups, wWordsPerRow, sc);
+                tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
+            }
+        } else {
+            qwg_moe_stage_b_k32<FP_KIND, bfloat, true>(
+                bShU4, fp4Lut, nullptr, wExp, scExp, gateRowBase, upRowBase, k0, p.k, kGroups, wWordsPerRow, tgp_bn, alignedW, lid);
+            NAXTile<bfloat, TM, 2> Atile;
+            if (sgActive) qwg_moe_nax_load_a_unified<TM>(Atile, x_rows, k0, p.k, uint(sc.x), alignedX);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgActive) {
+                NAXTile<bfloat, TN, 2> Bgate, Bup;
+                Bgate.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(tn) * 9u));
+                tile_matmad_nax(Dgate, Atile, metal::bool_constant<false>{}, Bgate, metal::bool_constant<true>{});
+                Bup.template load<bfloat, 36, 1>((threadgroup const bfloat*)(bShU4 + size_t(32 + tn) * 9u));
+                tile_matmad_nax(Dup, Atile, metal::bool_constant<false>{}, Bup, metal::bool_constant<true>{});
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (!sgActive) return;
     const size_t yAlign = (p.outDtype == 2u) ? 15u : 7u;
@@ -190,7 +220,7 @@ METAL_FUNC void qwg_moe_nax_blk_swiglu_tile_impl(
     });
 }
 
-template <int FP_KIND>
+template <int FP_KIND, bool CLAMPED_RELU2 = false>
 METAL_FUNC void qwg_moe_nax_blk_dispatch(
     device const uint32_t* w, device const uchar* sc, device const char* x, device char* y,
     device const int32_t* expertOff, device const int32_t* tileE, device const int32_t* tileR,
@@ -217,9 +247,19 @@ METAL_FUNC void qwg_moe_nax_blk_dispatch(
     int bm; uint tidY;
     qw_moe_decode_tile(tileR[t], rowCount, int(tileBlock & 0x3Fu), bm, tidY);
     const uint yCol = tg.x * 64u;
-    if (bm == 16) qwg_moe_nax_blk_tile_impl<FP_KIND, 16, 1, 4>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
-    else if (bm == 32) qwg_moe_nax_blk_tile_impl<FP_KIND, 32, 2, 2>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
-    else qwg_moe_nax_blk_tile_impl<FP_KIND, 64, 2, 2>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
+    if (bm == 16) qwg_moe_nax_blk_tile_impl<FP_KIND, 16, 1, 4, CLAMPED_RELU2>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
+    else if (bm == 32) qwg_moe_nax_blk_tile_impl<FP_KIND, 32, 2, 2, CLAMPED_RELU2>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
+    else qwg_moe_nax_blk_tile_impl<FP_KIND, 64, 2, 2, CLAMPED_RELU2>(wExp, scExp, xb, yExp, rowCount, yCol, p, sortedTok + rowBase, fp4Lut, bShU4, tidY, lid, simd_gid);
+}
+
+template <int FP_KIND>
+METAL_FUNC void qwg_moe_nax_blk_relu2_dispatch(
+    device const uint32_t* w, device const uchar* sc, device const char* x, device char* y,
+    device const int32_t* expertOff, device const int32_t* tileE, device const int32_t* tileR,
+    device const int32_t* tileCount, constant QWGemmFPSgMoEParams& p, uint tileBlock,
+    device const int32_t* sortedTok, threadgroup QWGFPTgFP4Lut* tgLut, threadgroup ushort4* bShU4,
+    uint3 tg, uint lid, uint simd_gid) {
+    qwg_moe_nax_blk_dispatch<FP_KIND, true>(w, sc, x, y, expertOff, tileE, tileR, tileCount, p, tileBlock, sortedTok, tgLut, bShU4, tg, lid, simd_gid);
 }
 
 template <int FP_KIND>
@@ -262,8 +302,8 @@ kernel void NAME( \
     constant PTYPE& p [[buffer(8)]], constant uint& tileBlock [[buffer(9)]], \
     device const int32_t* sortedTok [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]], \
     uint lid [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup QWGFPTgFP4Lut tgLut; threadgroup ushort4 bShU4[64 * 9]; \
-    FN<2>(w, sc, x, y, expertOff, tileE, tileR, tileCount, p, tileBlock, sortedTok, &tgLut, bShU4, tg, lid, simd_gid); \
+    threadgroup QWGFPTgFP4Lut tgLut; \
+    FN<2>(w, sc, x, y, expertOff, tileE, tileR, tileCount, p, tileBlock, sortedTok, &tgLut, nullptr, tg, lid, simd_gid); \
 }
 
 #define QWG_MOE_NAX_BF16_KERNEL(NAME, PTYPE, FN) \
@@ -280,6 +320,7 @@ kernel void NAME( \
 }
 
 QWG_MOE_NAX_MXFP4_KERNEL(qwg_moe_nax_gemm_mxfp4_g32, QWGemmFPSgMoEParams, qwg_moe_nax_blk_dispatch)
+QWG_MOE_NAX_MXFP4_KERNEL(qwg_moe_nax_gemm_mxfp4_g32_relu2, QWGemmFPSgMoEParams, qwg_moe_nax_blk_relu2_dispatch)
 QWG_MOE_NAX_MXFP4_KERNEL(qwg_moe_nax_gemm_mxfp4_g32_swiglu, QWGemmFPSgMoESwigluParams, qwg_moe_nax_blk_swiglu_dispatch)
 QWG_MOE_NAX_BF16_KERNEL(qwg_moe_nax_gemm_bf16, QWGemmFPSgMoEParams, qwg_moe_nax_blk_dispatch)
 QWG_MOE_NAX_BF16_KERNEL(qwg_moe_nax_gemm_bf16_swiglu, QWGemmFPSgMoESwigluParams, qwg_moe_nax_blk_swiglu_dispatch)
@@ -312,6 +353,7 @@ kernel void NAME( \
 }
 
 QWG_MOE_SG_MXFP4_KERNEL(qwg_moe_sg_gemm_mxfp4_g32, QWGemmFPSgMoEParams, QWGFPSgMoETileMem, qwg_moe_sg_fp_dispatch)
+QWG_MOE_SG_MXFP4_KERNEL(qwg_moe_sg_gemm_mxfp4_g32_relu2, QWGemmFPSgMoEParams, QWGFPSgMoETileMem, qwg_moe_sg_fp_relu2_dispatch)
 QWG_MOE_SG_MXFP4_KERNEL(qwg_moe_sg_gemm_mxfp4_g32_swiglu, QWGemmFPSgMoESwigluParams, QWGFPSgSwigluMem, qwg_moe_sg_fp_swiglu_dispatch)
 QWG_MOE_SG_BF16_KERNEL(qwg_moe_sg_gemm_bf16, QWGemmFPSgMoEParams, QWGFPSgMoETileMem, qwg_moe_sg_fp_dispatch)
 QWG_MOE_SG_BF16_KERNEL(qwg_moe_sg_gemm_bf16_swiglu, QWGemmFPSgMoESwigluParams, QWGFPSgSwigluMem, qwg_moe_sg_fp_swiglu_dispatch)
@@ -323,10 +365,9 @@ kernel void qwg_moe_compact_mxfp4_gate_up_swiglu(
     device const int32_t* activeExperts [[buffer(6)]], device const uint* activeArgs [[buffer(7)]],
     device const int32_t* sortedTok [[buffer(8)]], device const int32_t* sortedPairIdx [[buffer(9)]],
     device char* actOut [[buffer(10)]], constant QWGemmFPCompactMoEParams& p [[buffer(11)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 tgFP4[256];
-    qwg_moe_cb_gu_entry<false, false>(x, gateW, gateSc, upW, upSc, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, tgFP4, tg, tid, simd_id, lane);
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_gu_entry<false, false>(x, gateW, gateSc, upW, upSc, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_mxfp4_gate_up_swiglu_t1(
@@ -334,10 +375,9 @@ kernel void qwg_moe_compact_mxfp4_gate_up_swiglu_t1(
     device const uchar* gateSc [[buffer(2)]], device const uint32_t* upW [[buffer(3)]],
     device const uchar* upSc [[buffer(4)]], device const int32_t* activeExperts [[buffer(6)]],
     device char* actOut [[buffer(10)]], constant QWGemmFPCompactMoEParams& p [[buffer(11)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 tgFP4[256];
-    qwg_moe_cb_gu_entry<false, true>(x, gateW, gateSc, upW, upSc, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, tgFP4, tg, tid, simd_id, lane);
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_gu_entry<false, true>(x, gateW, gateSc, upW, upSc, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_mxfp4_down(
@@ -346,20 +386,40 @@ kernel void qwg_moe_compact_mxfp4_down(
     device const int32_t* activeExperts [[buffer(4)]], device const uint* activeArgs [[buffer(5)]],
     device const int32_t* sortedPairIdx [[buffer(6)]], device char* slotOut [[buffer(7)]],
     constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 tgFP4[256];
-    qwg_moe_cb_dn_entry<false, false>(actIn, downW, downSc, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, tgFP4, tg, tid, simd_id, lane);
+    device const int32_t* sortedTok [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<false, false>(actIn, downW, downSc, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, sortedTok, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_mxfp4_down_t1(
     device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
     device const uchar* downSc [[buffer(2)]], device const int32_t* activeExperts [[buffer(4)]],
     device char* slotOut [[buffer(7)]], constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 tgFP4[256];
-    qwg_moe_cb_dn_entry<false, true>(actIn, downW, downSc, nullptr, activeExperts, nullptr, nullptr, slotOut, p, tgFP4, tg, tid, simd_id, lane);
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<false, true>(actIn, downW, downSc, nullptr, activeExperts, nullptr, nullptr, slotOut, p, nullptr, tg, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_mxfp4_down_relu2(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const uchar* downSc [[buffer(2)]], device const int32_t* expertOff [[buffer(3)]],
+    device const int32_t* activeExperts [[buffer(4)]], device const uint* activeArgs [[buffer(5)]],
+    device const int32_t* sortedPairIdx [[buffer(6)]], device char* slotOut [[buffer(7)]],
+    constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
+    device const int32_t* sortedTok [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<false, false, true>(actIn, downW, downSc, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, sortedTok, tg, simd_id, lane);
+}
+
+kernel void qwg_moe_compact_mxfp4_down_t1_relu2(
+    device const char* actIn [[buffer(0)]], device const uint32_t* downW [[buffer(1)]],
+    device const uchar* downSc [[buffer(2)]], device const int32_t* activeExperts [[buffer(4)]],
+    device char* slotOut [[buffer(7)]], constant QWGemmFPCompactMoEParams& p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwg_moe_cb_dn_entry<false, true, true>(actIn, downW, downSc, nullptr, activeExperts, nullptr, nullptr, slotOut, p, nullptr, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_bf16_gate_up_swiglu(
@@ -370,7 +430,7 @@ kernel void qwg_moe_compact_bf16_gate_up_swiglu(
     device char* actOut [[buffer(8)]], constant QWGemmFPCompactMoEParams& p [[buffer(9)]],
     uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    qwg_moe_cb_gu_entry<true, false>(x, gateW, nullptr, upW, nullptr, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, nullptr, tg, 0u, simd_id, lane);
+    qwg_moe_cb_gu_entry<true, false>(x, gateW, nullptr, upW, nullptr, expertOff, activeExperts, activeArgs, sortedTok, sortedPairIdx, actOut, p, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_bf16_gate_up_swiglu_t1(
@@ -379,7 +439,7 @@ kernel void qwg_moe_compact_bf16_gate_up_swiglu_t1(
     device char* actOut [[buffer(8)]], constant QWGemmFPCompactMoEParams& p [[buffer(9)]],
     uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    qwg_moe_cb_gu_entry<true, true>(x, gateW, nullptr, upW, nullptr, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, nullptr, tg, 0u, simd_id, lane);
+    qwg_moe_cb_gu_entry<true, true>(x, gateW, nullptr, upW, nullptr, nullptr, activeExperts, nullptr, nullptr, nullptr, actOut, p, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_bf16_down(
@@ -389,7 +449,7 @@ kernel void qwg_moe_compact_bf16_down(
     device char* slotOut [[buffer(6)]], constant QWGemmFPCompactMoEParams& p [[buffer(7)]],
     uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    qwg_moe_cb_dn_entry<true, false>(actIn, downW, nullptr, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, nullptr, tg, 0u, simd_id, lane);
+    qwg_moe_cb_dn_entry<true, false>(actIn, downW, nullptr, expertOff, activeExperts, activeArgs, sortedPairIdx, slotOut, p, nullptr, tg, simd_id, lane);
 }
 
 kernel void qwg_moe_compact_bf16_down_t1(
@@ -398,5 +458,5 @@ kernel void qwg_moe_compact_bf16_down_t1(
     constant QWGemmFPCompactMoEParams& p [[buffer(7)]],
     uint2 tg [[threadgroup_position_in_grid]], uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    qwg_moe_cb_dn_entry<true, true>(actIn, downW, nullptr, nullptr, activeExperts, nullptr, nullptr, slotOut, p, nullptr, tg, 0u, simd_id, lane);
+    qwg_moe_cb_dn_entry<true, true>(actIn, downW, nullptr, nullptr, activeExperts, nullptr, nullptr, slotOut, p, nullptr, tg, simd_id, lane);
 }

@@ -420,24 +420,24 @@ extension QWGemmFP {
         pipeline pso: any MTLComputePipelineState,
         name: String,
         activeArgs: QWFPBufferSlice, indirectOffset: Int,
-        gridX: Int, maxActive: Int, useIndirect: Bool
+        gridX: Int, maxActive: Int, useIndirect: Bool,
+        threadsPerTG: Int = 256
     ) throws {
         let limit = pso.effectiveMaxThreadsPerThreadgroup
-        guard limit >= 256 else {
-            throw QWGemmError.badShape("\(name) requires >= 256 threads/TG, limit=\(limit)")
+        guard limit >= threadsPerTG else {
+            throw QWGemmError.badShape("\(name) requires >= \(threadsPerTG) threads/TG, limit=\(limit)")
         }
-        let tpg = MTLSize(width: 256, height: 1, depth: 1)
         if useIndirect {
             enc.dispatchCheckedThreadgroups(
                 indirectBuffer: activeArgs.buffer,
                 indirectBufferOffset: activeArgs.offset + indirectOffset,
-                threadsPerThreadgroup: tpg,
+                threadsPerThreadgroup: MTLSize(width: min(threadsPerTG, pso.effectiveMaxThreadsPerThreadgroup), height: 1, depth: 1),
                 pipeline: pso
             )
         } else {
             enc.dispatchCheckedThreadgroups(
                 MTLSize(width: max(1, gridX), height: max(1, maxActive), depth: 1),
-                threadsPerThreadgroup: tpg,
+                threadsPerThreadgroup: MTLSize(width: min(threadsPerTG, pso.effectiveMaxThreadsPerThreadgroup), height: 1, depth: 1),
                 pipeline: pso
             )
         }

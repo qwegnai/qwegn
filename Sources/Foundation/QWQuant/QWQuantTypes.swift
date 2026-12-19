@@ -126,7 +126,7 @@ public struct QWQTensorEntry: Decodable, Sendable {
     public var kCols: Int? { shape.count == 2 ? shape[1] : nil }
     public var groups: Int? { shape.count == 2 ? shape[1] / hqGroup : nil }
     public var isRawBf16: Bool { rawOff != nil }
-    public var rawElemBytes: Int { kind == "f32" ? 4 : 2 }
+    public var rawElemBytes: Int { kind == "f32" ? 4 : (kind == "u8" ? 1 : 2) }
     public var quantized: Bool { rawOff == nil && hq4Off != nil }
     public var hq8Quantized: Bool { rawOff == nil && hq8Off != nil && hq4Off == nil }
 

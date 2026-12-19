@@ -167,13 +167,14 @@ final class QWCognitiveVaultV2ServerTests: XCTestCase {
 
         let (_, listRPC) = try await postJSON("/mcp", ["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
         let tools = ((listRPC["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
-        XCTAssertEqual(tools.count, 14)
+        XCTAssertEqual(tools.count, 15)
         XCTAssertLessThanOrEqual(tools.count, 16, "Law 31 MCP tool cap must stay <= 16")
         XCTAssertTrue(tools.contains { ($0["name"] as? String) == "qwg_vault_mount" })
+        XCTAssertTrue(tools.contains { ($0["name"] as? String) == "qwg_verify_claims" })
         let readOnlyTools = tools.filter {
             (($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool) == true
         }
-        XCTAssertEqual(readOnlyTools.count, 12, "All 12 non-mutating MCP tools must advertise readOnlyHint: true")
+        XCTAssertEqual(readOnlyTools.count, 13, "All 13 non-mutating MCP tools must advertise readOnlyHint: true")
         let mountTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "qwg_vault_mount" })
         XCTAssertNil((mountTool["annotations"] as? [String: Any])?["readOnlyHint"])
         let searchEnoughTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "qwg_search_enough" })

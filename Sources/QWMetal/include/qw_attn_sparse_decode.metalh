@@ -146,7 +146,7 @@ METAL_FUNC void lsa_decode_sparse_core(
 
     const uint poolKeyLimit = uCount * 4u + nTailPool;
     const uint cEnd = min(s1, poolKeyLimit);
-    const uint keysPerPhase = 2u * QW_GQA_RATIO;
+    const uint keysPerPhase = min(16u, 2u * QW_GQA_RATIO);
     const uint safeBlockEnd = (uCount > 0u) ? (uCount * 4u - (((C & 3u) == 3u) ? 1u : 0u)) : 0u;
     const uint stageEnd = min(cEnd, safeBlockEnd);
 
@@ -154,26 +154,30 @@ METAL_FUNC void lsa_decode_sparse_core(
     for (; sIdx + keysPerPhase <= stageEnd; sIdx += keysPerPhase) {
         if (QW_HEAD_DIM <= 128u) {
             const uint keyIdx = tid >> 4u, col = (tid & 15u) << 3u;
+            const bool keyInRange = keyIdx < keysPerPhase;
             const uint slot = sIdx + keyIdx;
-            const uint r = uint(bList[slot >> 2u]) * 4u + (slot & 3u);
-            const uint pk = (uint)ktab[r >> 8u], pv = (uint)vtab[r >> 8u];
+            const uint r = keyInRange ? (uint(bList[slot >> 2u]) * 4u + (slot & 3u)) : 0u;
+            const uint pk = keyInRange ? (uint)ktab[r >> 8u] : 0u;
+            const uint pv = keyInRange ? (uint)vtab[r >> 8u] : 0u;
             const uint e = keyIdx * QW_LSA_HEAD_DIM_MAX + col;
             threadgroup half* dk = &stageK[e];
             threadgroup half* dv = &stageV[e];
-            const bool liveCol = col < QW_HEAD_DIM;
-            if (BATCHED && writeKV && r >= cBase) {
+            const bool liveCol = keyInRange && (col < QW_HEAD_DIM);
+            if (BATCHED && writeKV && keyInRange && r >= cBase) {
                 half ka[8], va[8];
                 lsa_load_window_kv8<MODE>(knew + uint64_t(r - cBase) * QW_ROW,
                                           vnew + uint64_t(r - cBase) * QW_ROW,
                                           kvh, col, liveCol, 8u, ka, va);
                 if (liveCol) for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
-            } else if (liveCol) {
-                if (MODE == 0u) {
+            } else if (MODE == 0u) {
+                if (liveCol) {
                     const uint off = (r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + col;
                     *(threadgroup uint4*)dk = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + off);
                     *(threadgroup uint4*)dv = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + off);
-                } else {
-                    half ka[8], va[8];
+                }
+            } else if (keyInRange) {
+                half ka[8], va[8];
+                if (liveCol) {
                     QW_KV_LOAD8(ka, kpool, pk, r & 255u, kvh, col, MODE)
                     QW_KV_LOAD8(va, vpool, pv, r & 255u, kvh, col, MODE)
                     for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
@@ -183,7 +187,9 @@ METAL_FUNC void lsa_decode_sparse_core(
             #pragma unroll
             for (uint s = 0u; s < 2u; ++s) {
                 const uint e = s * (QW_GQA_RATIO * 32u * 8u) + tid * 8u;
-                const uint slot = sIdx + (e >> 8u);
+                const uint keyIdx = e >> 8u;
+                if (keyIdx >= keysPerPhase) continue;
+                const uint slot = sIdx + keyIdx;
                 const uint r = uint(bList[slot >> 2u]) * 4u + (slot & 3u);
                 const uint pk = (uint)ktab[r >> 8u], pv = (uint)vtab[r >> 8u];
                 threadgroup half* dk = &stageK[e];

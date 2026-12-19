@@ -46,9 +46,16 @@ extension QWHttpServer {
         ) else {
             return
         }
-        let req = parsedReq.req
+        let preFlight = await prepareBicameralPreFlight(parsedReq.req, trace: baseTrace)
+        let req = preFlight.request
         let replyModel = parsedReq.replyModel
-        let thinkingEnabled = parsedReq.thinkingEnabled
+        let thinkingEnabled: Bool = if preFlight.disabledThinkingByAuto {
+            false
+        } else if preFlight.appliedAutoEffort {
+            true
+        } else {
+            parsedReq.thinkingEnabled
+        }
 
         let msgId = req.effectiveRequestId ?? ("msg_" + UUID().uuidString.replacingOccurrences(of: "-", with: ""))
         let effectiveTrace = baseTrace.withRequestId(msgId)
@@ -56,6 +63,7 @@ extension QWHttpServer {
         if let sid = req.effectiveSessionId {
             hdrs.append("x-session-id: \(sid)")
         }
+        hdrs.append(contentsOf: preFlight.extraHeaders)
         let extraHeaders = hdrs
         let serverConfig = actor.getConfig()
         let streamPolicy = QWChatPolicyResolver.resolveStreamPolicy(
@@ -83,7 +91,7 @@ extension QWHttpServer {
             }
 
             let streamParser = QWChatStreamParser(
-                startsInReasoning: streamPolicy.shouldThink,
+                startsInReasoning: streamPolicy.shouldThink && actor.prefillsThinkingOpenTag(),
                 allowToolCalls: streamPolicy.allowToolCalls,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
                 toolEnvelopes: actor.activeToolEnvelopes()
@@ -189,7 +197,7 @@ extension QWHttpServer {
                             supportsThinkingTags: self.actor.supportsThinkingTags()
                         )
                         streamParser.setStartsInReasoning(
-                            readyPolicy.shouldThink,
+                            readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()
                         )
@@ -236,15 +244,32 @@ extension QWHttpServer {
             closeCurrentBlockIfOpen()
 
             let parsedResult = streamParser.result(
-                tools: streamPolicy.allowToolCalls ? req.tools : nil,
+                tools: streamPolicy.allowToolCalls ? req.allActiveTools : nil,
                 truncated: result.truncated
             )
-            let effectiveCalls = QWChatPolicyResolver.capToolCalls(
+            let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsedResult.toolCalls,
                 parallelToolCalls: req.parallelToolCalls
             )
+            var traceTags = preFlight.traceTags
+            let fwOutcome = await runToolFirewallIfOptedIn(
+                request: req, toolCalls: cappedCalls, trace: effectiveTrace
+            )
+            if let fwTag = fwOutcome.traceTag { traceTags.append(fwTag) }
+            let effectiveCalls = fwOutcome.toolCalls
 
-            if let calls = effectiveCalls {
+            if let refusal = fwOutcome.refusalText {
+                let idx = blockState.allocateBlockIndex()
+                sendEvent("content_block_start", [
+                    "type": "content_block_start", "index": idx,
+                    "content_block": ["type": "text", "text": ""] as [String: Any],
+                ])
+                sendEvent("content_block_delta", [
+                    "type": "content_block_delta", "index": idx,
+                    "delta": ["type": "text_delta", "text": refusal] as [String: Any],
+                ])
+                sendEvent("content_block_stop", ["type": "content_block_stop", "index": idx])
+            } else if let calls = effectiveCalls {
                 for call in calls {
                     let idx = blockState.allocateBlockIndex()
                     sendEvent("content_block_start", [
@@ -266,6 +291,9 @@ extension QWHttpServer {
                     "content_block": ["type": "text", "text": ""] as [String: Any],
                 ])
                 sendEvent("content_block_stop", ["type": "content_block_stop", "index": 0])
+            }
+            if !traceTags.isEmpty {
+                QWRequestRecordStore.shared.annotateBicameralTrace(id: msgId, trace: traceTags.joined(separator: " | "))
             }
 
             let (stopReason, stopSeq) = Self.resolveStopReason(
@@ -298,23 +326,38 @@ extension QWHttpServer {
             guard !shouldStop() else { return }
             let parsedResult = QWToolCallParser.parse(
                 text: result.content,
-                tools: req.tools,
+                tools: req.allActiveTools,
                 startsInThinking: result.startsInThinking,
                 truncated: result.truncated,
                 allowToolCalls: streamPolicy.allowToolCalls,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
                 toolEnvelopes: actor.activeToolEnvelopes()
             )
-            let effectiveCalls = QWChatPolicyResolver.capToolCalls(
+            let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsedResult.toolCalls,
                 parallelToolCalls: req.parallelToolCalls
             )
+            var traceTags = preFlight.traceTags
+            var responseHeaders = extraHeaders
+            let fwOutcome = await runToolFirewallIfOptedIn(
+                request: req, toolCalls: cappedCalls, trace: effectiveTrace
+            )
+            if let fwTag = fwOutcome.traceTag { traceTags.append(fwTag) }
+            if let fwRes = fwOutcome.result {
+                responseHeaders.append("X-Qwegn-Tool-Firewall: \(Self.formatToolFirewallHeader(fwRes))")
+            }
+            if !traceTags.isEmpty {
+                QWRequestRecordStore.shared.annotateBicameralTrace(id: msgId, trace: traceTags.joined(separator: " | "))
+            }
+            let effectiveCalls = fwOutcome.toolCalls
 
             var contentBlocks: [[String: Any]] = []
             if thinkingEnabled, let reasoning = parsedResult.reasoningContent, !reasoning.isEmpty {
                 contentBlocks.append(["type": "thinking", "thinking": reasoning, "signature": ""])
             }
-            if let text = parsedResult.content, !text.isEmpty {
+            if let refusal = fwOutcome.refusalText {
+                contentBlocks.append(["type": "text", "text": refusal])
+            } else if let text = parsedResult.content, !text.isEmpty {
                 contentBlocks.append(["type": "text", "text": text])
             }
             if let calls = effectiveCalls {
@@ -358,7 +401,7 @@ extension QWHttpServer {
                 "usage": usageDict,
             ]
             if let data = try? JSONSerialization.data(withJSONObject: response) {
-                sendRawData(connection, status: 200, contentType: "application/json", data: data, extraHeaders: extraHeaders)
+                sendRawData(connection, status: 200, contentType: "application/json", data: data, extraHeaders: responseHeaders)
             } else {
                 sendAnthropicError(connection, status: 500, type: "api_error",
                                    message: "the answer could not be encoded")
@@ -503,7 +546,8 @@ extension QWHttpServer {
             mapped = try parsed.toChatCompletionRequest(
                 replyModel: replyModel,
                 requireMaxTokens: requireMaxTokens,
-                headers: headers
+                headers: headers,
+                defaultReasoningEffort: actor.getConfig().reasoningEffort
             )
             try mapped.request.validateMetadata()
             try actor.validateRequestCapabilities(mapped.request)

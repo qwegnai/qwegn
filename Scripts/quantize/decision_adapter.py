@@ -132,7 +132,12 @@ def pack_decision_or_lfm_model(
     reader = ShardReader(source, files, fp8_block_size=fp8_block_size)
     est_params = estimate_param_count(reader.shapes)
     force_hq4 = os.environ.get("QW_DECISION_FORCE_HQ4") == "1"
-    decision_flagged = is_decision_hint or ("decision_config" in config) or ("decision_config" in tc)
+    decision_flagged = (
+        is_decision_hint
+        or ("decision_config" in config)
+        or ("decision_config" in tc)
+        or (source / "decision.json").is_file()
+    )
     preserve_small_bf16 = (
         decision_flagged and (est_params <= 8_000_000_000) and not force_hq4 and dense_quant is None
     )

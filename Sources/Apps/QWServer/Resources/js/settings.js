@@ -1,5 +1,33 @@
 // settings.js — WebUI Settings tab rendering, knob parity, and /v1/settings persistence.
 
+function readBoolControl(el) {
+  return Boolean(el && (el.type === "checkbox" ? el.checked : el.value === "true"));
+}
+
+function restartPillHtml(text) {
+  return `<span class="restart-tag">${escapeHtml(text || "Restart")}</span>`;
+}
+
+function switchFieldHtml(opts) {
+  const cls = ["form-field", opts.extraClass || ""].filter(Boolean).join(" ");
+  const idAttr = opts.id ? ` id="${opts.id}"` : "";
+  const disAttr = opts.disabled ? " disabled" : "";
+  const chkAttr = opts.checked ? " checked" : "";
+  const onAttr = opts.onchange ? ` onchange="${opts.onchange}"` : "";
+  const defAttr = opts.defaultVal !== undefined ? ` data-tuning-default="${opts.defaultVal}"` : "";
+  const hidAttr = opts.hidden ? " hidden" : "";
+  const tag = opts.restart ? ` ${restartPillHtml(opts.restart)}` : "";
+  return `<div class="${cls}"${hidAttr}><label class="setting-switch-row"><span class="setting-switch-copy"><span>${opts.label}</span>${tag}</span><input${idAttr} type="checkbox" class="qwg-switch" ${opts.attr}${defAttr}${chkAttr}${disAttr}${onAttr} /></label></div>`;
+}
+
+function scrollToSettingsSection(secId) {
+  document.querySelectorAll("#settings-subnav [data-settings-sec]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.getAttribute("data-settings-sec") === secId);
+  });
+  const el = document.getElementById(`settings-sec-${secId}`);
+  if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 function readTuningVal(s, id, fallback) {
   const raw = s && s.engineTuning && typeof s.engineTuning === "object" ? s.engineTuning[id] : null;
   if (!raw || typeof raw !== "object") return fallback;
@@ -53,7 +81,9 @@ function collectSettingsDraftPayload() {
   });
   document.querySelectorAll("[data-setting-bool]").forEach((el) => {
     const key = el.getAttribute("data-setting-bool");
-    if (el.value === "") {
+    if (el.type === "checkbox") {
+      payload[key] = Boolean(el.checked);
+    } else if (el.value === "") {
       if (loadedSettingsObj[key] === undefined) delete payload[key];
       else payload[key] = null;
     } else {
@@ -92,7 +122,7 @@ function collectSettingsDraftPayload() {
   document.querySelectorAll("[data-tuning-bool]").forEach((el) => {
     const id = el.getAttribute("data-tuning-bool");
     const def = el.getAttribute("data-tuning-default") === "true";
-    const val = el.value === "true";
+    const val = readBoolControl(el);
     if (val === def) delete tuning[id];
     else if (!(existingTuning[id] && existingTuning[id].bool === val)) tuning[id] = { bool: val };
   });
@@ -232,18 +262,18 @@ function handleWebLsaModeChange(selectEl) {
 
 function handleWebMTPAdaptiveChange(selectEl) {
   const thrEl = document.getElementById("settings-mtp-entropy");
-  if (thrEl) thrEl.disabled = !(selectEl && selectEl.value === "true");
+  if (thrEl) thrEl.disabled = !readBoolControl(selectEl);
   updateSettingsDirtyState();
 }
 
 function handleWebColdEventsChange(selectEl) {
   const overlapEl = document.getElementById("settings-cold-overlap");
-  if (overlapEl) overlapEl.disabled = !(selectEl && selectEl.value === "true");
+  if (overlapEl) overlapEl.disabled = !readBoolControl(selectEl);
   updateSettingsDirtyState();
 }
 
 function handleWebSsdCacheToggle(selectEl) {
-  const enabled = Boolean(selectEl && selectEl.value === "true");
+  const enabled = readBoolControl(selectEl);
   const limitEl = document.getElementById("settings-ssd-limit");
   const dirEl = document.getElementById("settings-cache-dir");
   if (limitEl) limitEl.disabled = !enabled;
@@ -288,7 +318,7 @@ function renderSettingsForm(s) {
   const quadraticVal = s.mtpQuadraticSeeding !== false;
   const adaptiveDepthVal = Boolean(s.mtpAdaptiveDepth);
   const entropyThresholdVal = (typeof s.mtpEntropyThreshold === "number" && Number.isFinite(s.mtpEntropyThreshold)) ? s.mtpEntropyThreshold : 0.7;
-  const lazyLoadVal = s.lazyLoad !== false;
+  const lazyLoadVal = s.lazyLoad === true;
 
   const lsaBudgetVal = (typeof s.lsaBudget === "number" && Number.isFinite(s.lsaBudget)) ? s.lsaBudget : 2048;
   const lsaBudgetPresets = [512, 1024, 2048, 4096, 8192, 16384];
@@ -330,74 +360,72 @@ function renderSettingsForm(s) {
   const customTopKOpt = !topKPresets.includes(topKVal)
     ? `<option value="${topKVal}" selected>${topKVal} (Custom)</option>`
     : "";
+  const allDisc = typeof discoveredModelsList !== "undefined" && Array.isArray(discoveredModelsList) ? discoveredModelsList : [];
+  const decModels = allDisc.filter((m) => m && m.isDecisionCapable && m.supported !== false);
+  const decCurPath = String(s.decisionModelPackPath || "").trim();
+  const selDec = decModels.find((m) => m.packPath === decCurPath || m.name === decCurPath) || null;
+  const scHasVis = selDec ? Boolean(selDec.hasVision) : true;
+  const scIsCoreAI = selDec ? Boolean(selDec.isCoreAIBundle) : decCurPath.toLowerCase().endsWith(".aimodel");
+  const scHint = selDec
+    ? `${selDec.hasVision ? "Vision" : "Text-Only"}${selDec.nativeWindow ? ` · ${Math.round(selDec.nativeWindow / 1024)}K ctx` : ""}${selDec.decisionArchetype ? ` · ${typeof decisionArchetypeShortLabel === "function" ? decisionArchetypeShortLabel(selDec.decisionArchetype) : selDec.decisionArchetype}` : ""} · ${scIsCoreAI ? "ANE CoreAI" : "Metal 4"}`
+    : "";
+  const decSelectOpts = [`<option value="">Custom / Disabled</option>`].concat(
+    decModels.map((m) => `<option value="${escapeHtml(m.packPath)}" ${decCurPath === m.packPath ? "selected" : ""}>${escapeHtml(m.name)}</option>`)
+  ).join("");
 
   host.innerHTML = `
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Model, Loading &amp; Context</h3>
+    <section id="settings-sec-model" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Model, Loading &amp; Context</h3>
       <div class="form-field"><label>Models Directory</label><input class="input mono" data-setting="modelsDir" value="${escapeHtml(s.modelsDir || "~/.qwg/models")}" placeholder="~/.qwg/models" /></div>
       <div class="form-field"><label>Allowed Workspace Roots <span class="panel-sub">(comma-separated)</span></label><input class="input mono" data-setting-list="allowedWorkspaceRoots" value="${escapeHtml(Array.isArray(s.allowedWorkspaceRoots) ? s.allowedWorkspaceRoots.join(", ") : "")}" placeholder="~/Developer, ~/Projects" /></div>
       <div class="form-field"><label>Active Model</label><input class="input mono" data-setting="modelName" value="${escapeHtml(s.modelName)}" readonly /></div>
-      <div class="form-field"><label>Lazy Load on First Request <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="lazyLoad">
-          <option value="true" ${lazyLoadVal ? "selected" : ""}>Enabled (Load on demand)</option>
-          <option value="false" ${!lazyLoadVal ? "selected" : ""}>Disabled (Eager startup)</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Load Vision Tower</label>
-        <select class="select" data-setting-bool="loadVision">
-          <option value="true" ${s.loadVision ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!s.loadVision ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Max Context Tokens <span class="restart-tag">[restart]</span></label><input class="input mono" type="number" min="64" max="16777216" data-setting-int="maxContext" value="${s.maxContext}" /></div>
-      <div class="form-field"><label>KV Mode <span class="restart-tag">${kvEnforced ? "[memory-pack]" : "[restart]"}</span></label>
+      ${switchFieldHtml({ label: "Lazy Load on First Request", attr: `data-setting-bool="lazyLoad"`, checked: lazyLoadVal, restart: "Restart" })}
+      ${switchFieldHtml({ label: "Load Vision Tower", attr: `data-setting-bool="loadVision"`, checked: Boolean(s.loadVision) })}
+      <div class="form-field"><label>Max Context Tokens ${restartPillHtml("Restart")}</label><input class="input mono" type="number" min="64" max="16777216" data-setting-int="maxContext" value="${s.maxContext}" /></div>
+      <div class="form-field"><label>KV Mode ${restartPillHtml(kvEnforced ? "Memory Pack" : "Restart")}</label>
         <select class="select" data-setting="kvMode" ${kvEnforced ? "disabled" : ""}>
           <option value="f16" ${activeKV === "f16" ? "selected" : ""}>FP16</option>
           <option value="q8" ${activeKV === "q8" ? "selected" : ""}>Q8_0</option>
           <option value="q4" ${activeKV === "q4" ? "selected" : ""}>Q4_0</option>
         </select>
       </div>
+      ${decModels.length ? `<div class="form-field"><label for="settings-decision-select">Installed Decision Sidecar</label>
+        <select id="settings-decision-select" class="select" onchange="const i=document.getElementById('settings-decision-pack');if(i){i.value=this.value;i.dispatchEvent(new Event('input',{bubbles:true}));}">${decSelectOpts}</select>
+      </div>` : ""}
       <div class="form-field"><label for="settings-decision-pack">Decision Sidecar Model Pack (Dual-Slot)</label>
         <input id="settings-decision-pack" class="input mono" data-setting="decisionModelPackPath" value="${escapeHtml(s.decisionModelPackPath || "")}" placeholder="~/.qwg/models/&lt;decision-pack&gt; or .aimodel (empty = disabled)" />
+        ${scHint ? `<div class="panel-sub mono" style="margin-top:3px;">Capabilities: ${escapeHtml(scHint)}</div>` : ""}
       </div>
-      <div class="form-field"><label for="settings-decision-unit">Decision Sidecar Compute Unit</label>
-        <select id="settings-decision-unit" class="select" data-setting="decisionComputeUnit">
-          <option value="auto" ${(s.decisionComputeUnit || "auto") === "auto" ? "selected" : ""}>Auto (ANE / Metal 4)</option>
-          <option value="metal" ${s.decisionComputeUnit === "metal" ? "selected" : ""}>Metal 4 GPU</option>
-          <option value="ane" ${s.decisionComputeUnit === "ane" ? "selected" : ""}>Apple Neural Engine (ANE)</option>
-        </select>
-      </div>
-      <div class="form-field"><label for="settings-decision-vision">Load Decision Vision Tower</label>
-        <select id="settings-decision-vision" class="select" data-setting-bool="decisionLoadVision">
-          <option value="true" ${s.decisionLoadVision !== false ? "selected" : ""}>Enabled</option>
-          <option value="false" ${s.decisionLoadVision === false ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label for="settings-decision-readout">Decision Score Readout</label>
-        <select id="settings-decision-readout" class="select" data-setting="decisionDefaultScoreReadout">
-          <option value="mean" ${(s.decisionDefaultScoreReadout || "mean") === "mean" ? "selected" : ""}>Mean (Calibrated)</option>
-          <option value="argmax" ${s.decisionDefaultScoreReadout === "argmax" ? "selected" : ""}>Argmax (MAP)</option>
-          <option value="median" ${s.decisionDefaultScoreReadout === "median" ? "selected" : ""}>Median</option>
-        </select>
-      </div>
-      <div class="form-field"><label for="settings-decision-truncation">Decision Truncation Policy</label>
-        <select id="settings-decision-truncation" class="select" data-setting="decisionDefaultTruncation">
-          <option value="auto_state" ${(s.decisionDefaultTruncation || "auto_state") === "auto_state" ? "selected" : ""}>Auto State (Preserve Question)</option>
-          <option value="error" ${s.decisionDefaultTruncation === "error" ? "selected" : ""}>Strict Error</option>
-          <option value="head" ${s.decisionDefaultTruncation === "head" ? "selected" : ""}>Keep Head</option>
-          <option value="tail" ${s.decisionDefaultTruncation === "tail" ? "selected" : ""}>Keep Tail</option>
-          <option value="middle" ${s.decisionDefaultTruncation === "middle" ? "selected" : ""}>Keep Head &amp; Tail</option>
-        </select>
-      </div>
-      <div class="form-field"><label for="settings-decision-always-box">Always Emit Best-Effort Box</label>
-        <select id="settings-decision-always-box" class="select" data-setting-bool="decisionAlwaysEmitBox">
-          <option value="false" ${s.decisionAlwaysEmitBox !== true ? "selected" : ""}>Confidence-Gated (Default)</option>
-          <option value="true" ${s.decisionAlwaysEmitBox === true ? "selected" : ""}>Always Emit Box Coordinates</option>
-        </select>
-      </div>
-    </div>
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Sampling &amp; Reasoning</h3>
+      <details class="dec-adv-disclosure"><summary>Advanced Sidecar Options</summary>
+        <div class="form-field"><label for="settings-decision-unit">Decision Sidecar Compute Unit</label>
+          <select id="settings-decision-unit" class="select" data-setting="decisionComputeUnit">
+            <option value="auto" ${(s.decisionComputeUnit || "auto") === "auto" ? "selected" : ""}>Auto (ANE / Metal 4)</option>
+            <option value="metal" ${s.decisionComputeUnit === "metal" ? "selected" : ""}>Metal 4 GPU</option>
+            <option value="ane" ${s.decisionComputeUnit === "ane" ? "selected" : ""} ${(!scIsCoreAI && decCurPath && s.decisionComputeUnit !== "ane") ? "disabled" : ""}>Apple Neural Engine (ANE)${(!scIsCoreAI && decCurPath) ? " (.aimodel only)" : ""}</option>
+          </select>
+        </div>
+        ${switchFieldHtml({ id: "settings-decision-vision", label: `Load Decision Vision Tower${scHasVis ? "" : " (Text-Only Pack)"}`, attr: `data-setting-bool="decisionLoadVision"`, checked: s.decisionLoadVision !== false, disabled: !scHasVis })}
+        <div class="form-field"><label for="settings-decision-readout">Decision Score Readout</label>
+          <select id="settings-decision-readout" class="select" data-setting="decisionDefaultScoreReadout">
+            <option value="mean" ${(s.decisionDefaultScoreReadout || "mean") === "mean" ? "selected" : ""}>Mean (Calibrated)</option>
+            <option value="argmax" ${s.decisionDefaultScoreReadout === "argmax" ? "selected" : ""}>Argmax (MAP)</option>
+            <option value="median" ${s.decisionDefaultScoreReadout === "median" ? "selected" : ""}>Median</option>
+          </select>
+        </div>
+        <div class="form-field"><label for="settings-decision-truncation">Decision Truncation Policy</label>
+          <select id="settings-decision-truncation" class="select" data-setting="decisionDefaultTruncation">
+            <option value="error" ${(s.decisionDefaultTruncation || "error") === "error" ? "selected" : ""}>Strict Error</option>
+            <option value="auto_state" ${s.decisionDefaultTruncation === "auto_state" ? "selected" : ""}>Auto State (Preserve Question)</option>
+            <option value="head" ${s.decisionDefaultTruncation === "head" ? "selected" : ""}>Keep Head</option>
+            <option value="tail" ${s.decisionDefaultTruncation === "tail" ? "selected" : ""}>Keep Tail</option>
+            <option value="middle" ${s.decisionDefaultTruncation === "middle" ? "selected" : ""}>Keep Head &amp; Tail</option>
+          </select>
+        </div>
+        ${switchFieldHtml({ id: "settings-decision-always-box", label: `Always Emit Best-Effort Box${scHasVis ? "" : " (Requires Vision)"}`, attr: `data-setting-bool="decisionAlwaysEmitBox"`, checked: s.decisionAlwaysEmitBox === true, disabled: !scHasVis })}
+      </details>
+    </section>
+    <section id="settings-sec-sampling" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Sampling &amp; Reasoning</h3>
       <div class="form-field"><label>Temperature</label><input class="input mono" type="number" step="0.05" min="0" max="2" data-setting-float="temperature" value="${s.temperature}" /></div>
       <div class="form-field"><label>Top-P</label><input class="input mono" type="number" step="0.05" min="0" max="1" data-setting-float="topP" value="${s.topP}" /></div>
       <div class="form-field"><label>Top-K</label><input class="input mono" type="number" min="0" max="2048" data-setting-int="topK" value="${s.topK}" /></div>
@@ -423,16 +451,11 @@ function renderSettingsForm(s) {
         </select>
       </div>
       <div class="form-field"><label>Default System Prompt</label><textarea class="input mono" rows="3" style="min-height:68px;resize:vertical;font-size:12px;" data-setting="systemPrompt" data-setting-nullable="true" placeholder="Default system prompt for requests without a system turn…">${escapeHtml(s.systemPrompt !== undefined && s.systemPrompt !== null ? s.systemPrompt : "")}</textarea></div>
-    </div>
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Speculative Decoding</h3>
-      <div class="form-field"><label>Speculative Decoding <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="speculativeDecodingEnabled">
-          <option value="true" ${s.speculativeDecodingEnabled ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!s.speculativeDecodingEnabled ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>MTP Backend <span class="restart-tag">[restart]</span></label>
+    </section>
+    <section id="settings-sec-speculative" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Speculative Decoding</h3>
+      ${switchFieldHtml({ label: "Speculative Decoding", attr: `data-setting-bool="speculativeDecodingEnabled"`, checked: Boolean(s.speculativeDecodingEnabled), restart: "Restart" })}
+      <div class="form-field"><label>MTP Backend ${restartPillHtml("Restart")}</label>
         <select id="settings-mtp-backend" class="select" data-setting="mtpBackend" onchange="handleWebMTPBackendChange(this)">
           <option value="standard" ${s.mtpBackend === "standard" ? "selected" : ""}>Standard</option>
           <option value="variational" ${s.mtpBackend === "variational" ? "selected" : ""}>Variational</option>
@@ -441,53 +464,38 @@ function renderSettingsForm(s) {
           <option value="dspark" ${s.mtpBackend === "dspark" ? "selected" : ""}>DSpark</option>
         </select>
       </div>
-      <div class="form-field"><label>MTP Draft Tokens <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>MTP Draft Tokens ${restartPillHtml("Restart")}</label>
         <input id="settings-mtp-drafts" class="input mono" type="number" min="0" max="${maxDraftsLimit}" step="1" data-setting-int="mtpDrafts" value="${draftTokensVal}" oninput="handleWebMTPDraftsInput()" />
         <div id="settings-mtp-drafts-note" class="panel-sub" style="margin-top:2px;" ${(isExt && draftTokensVal > 0) ? "" : "hidden"}>${(isExt && draftTokensVal > 0) ? `Block size B = ${draftTokensVal + 1}; sparse-MoE adaptive window trims automatically on high entropy.` : ""}</div>
       </div>
-      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>Draft Strategy <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>Draft Strategy ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting="mtpDraftStrategy">
           <option value="hybrid" ${strategyVal === "hybrid" ? "selected" : ""}>Hybrid (MTP + N-Gram)</option>
           <option value="neural" ${strategyVal === "neural" ? "selected" : ""}>MTP Only</option>
           <option value="ngram" ${strategyVal === "ngram" ? "selected" : ""}>N-Gram Only</option>
         </select>
       </div>
-      <div class="form-field spec-dspark-only" ${isDSpark ? "" : "hidden"}><label>DSpark Confidence Schedule <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="dsparkConfidenceSchedule">
-          <option value="false" ${!dsparkScheduleVal ? "selected" : ""}>Disabled</option>
-          <option value="true" ${dsparkScheduleVal ? "selected" : ""}>Enabled</option>
-        </select>
-      </div>
-      <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Relaxed Margin (ε nats) <span class="restart-tag">[restart]</span></label>
+      ${switchFieldHtml({ label: "DSpark Confidence Schedule", attr: `data-setting-bool="dsparkConfidenceSchedule"`, checked: dsparkScheduleVal, restart: "Restart", extraClass: "spec-dspark-only", hidden: !isDSpark })}
+      <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Relaxed Margin (ε nats) ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="0.1" min="0" max="10" data-setting-float="mtpRelaxedMargin" value="${relaxedMarginVal}" />
       </div>
-      <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Fidelity Floor (τ) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Fidelity Floor (τ) ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="0.05" min="0" max="1" data-setting-float="mtpRelaxedMinProb" value="${relaxedFloorVal}" />
       </div>
-      <div class="form-field mtp-variational-only" ${isVar ? "" : "hidden"}><label>Quadratic Prefix Seeding <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="mtpQuadraticSeeding">
-          <option value="true" ${quadraticVal ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!quadraticVal ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>Adaptive Draft Depth (Entropy Stop) <span class="restart-tag">[restart]</span></label>
-        <select id="settings-mtp-adaptive" class="select" data-setting-bool="mtpAdaptiveDepth" onchange="handleWebMTPAdaptiveChange(this)">
-          <option value="false" ${!adaptiveDepthVal ? "selected" : ""}>Disabled</option>
-          <option value="true" ${adaptiveDepthVal ? "selected" : ""}>Enabled</option>
-        </select>
-      </div>
-      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>MTP Entropy Threshold <span class="restart-tag">[restart]</span></label>
+      ${switchFieldHtml({ label: "Quadratic Prefix Seeding", attr: `data-setting-bool="mtpQuadraticSeeding"`, checked: quadraticVal, restart: "Restart", extraClass: "mtp-variational-only", hidden: !isVar })}
+      ${switchFieldHtml({ id: "settings-mtp-adaptive", label: "Adaptive Draft Depth (Entropy Stop)", attr: `data-setting-bool="mtpAdaptiveDepth"`, checked: adaptiveDepthVal, restart: "Restart", extraClass: "spec-native-only", hidden: isExt || isDSpark, onchange: "handleWebMTPAdaptiveChange(this)" })}
+      <div class="form-field spec-native-only" ${(isExt || isDSpark) ? "hidden" : ""}><label>MTP Entropy Threshold ${restartPillHtml("Restart")}</label>
         <input id="settings-mtp-entropy" class="input mono" type="number" step="0.05" min="0.05" max="1" data-setting-float="mtpEntropyThreshold" value="${entropyThresholdVal}" ${adaptiveDepthVal ? "" : "disabled"} />
       </div>
-      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Drafter Model <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Drafter Model ${restartPillHtml("Restart")}</label>
         <select id="settings-drafter-select" class="select" onchange="handleWebDrafterSelectChange(this)">
           ${drafterOptions.join("")}
         </select>
       </div>
-      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Drafter Pack Path <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Drafter Pack Path ${restartPillHtml("Restart")}</label>
         <input id="settings-drafter-pack-path" class="input mono" data-setting="dflashDraftPackPath" value="${escapeHtml(curPack)}" placeholder="~/.qwg/models/&lt;drafter-pack&gt;" />
       </div>
-      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Selector Top-K <span class="restart-tag">[restart]</span></label>
+      <div class="form-field spec-dflash-only" ${isExt ? "" : "hidden"}><label>Selector Top-K ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting-int="dflashSelectorTopK">
           ${customTopKOpt}
           <option value="1" ${topKVal === 1 ? "selected" : ""}>1 (Argmax)</option>
@@ -496,10 +504,10 @@ function renderSettingsForm(s) {
           <option value="16" ${topKVal === 16 ? "selected" : ""}>16 (Default)</option>
         </select>
       </div>
-    </div>
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Latent Sparse Attention (LSA)</h3>
-      <div class="form-field"><label>LSA Mode <span class="restart-tag">[restart]</span></label>
+    </section>
+    <section id="settings-sec-lsa" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Latent Sparse Attention (LSA)</h3>
+      <div class="form-field"><label>LSA Mode ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting="lsaMode" onchange="handleWebLsaModeChange(this)">
           <option value="off" ${s.lsaMode === "off" ? "selected" : ""}>Off</option>
           <option value="auto" ${s.lsaMode === "auto" ? "selected" : ""}>Auto</option>
@@ -508,7 +516,7 @@ function renderSettingsForm(s) {
           <option value="qsa-cluster" ${s.lsaMode === "qsa-cluster" ? "selected" : ""}>QSA-Cluster</option>
         </select>
       </div>
-      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Key Budget (k) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Key Budget (k) ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting-int="lsaBudget">
           ${customLsaBudgetOpt}
           <option value="512" ${lsaBudgetVal === 512 ? "selected" : ""}>512 tokens</option>
@@ -519,7 +527,7 @@ function renderSettingsForm(s) {
           <option value="16384" ${lsaBudgetVal === 16384 ? "selected" : ""}>16,384 tokens</option>
         </select>
       </div>
-      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Cluster Block (L) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Cluster Block (L) ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting-int="lsaClusterBlock">
           ${customLsaBlockOpt}
           <option value="256" ${lsaBlockVal === 256 ? "selected" : ""}>256 tokens</option>
@@ -528,79 +536,38 @@ function renderSettingsForm(s) {
           <option value="4096" ${lsaBlockVal === 4096 ? "selected" : ""}>4,096 (e-means)</option>
         </select>
       </div>
-      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Custom .qlsa Sidecar Path <span class="restart-tag">[restart]</span></label>
+      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Custom .qlsa Sidecar Path ${restartPillHtml("Restart")}</label>
         <input class="input mono" data-setting="lsaSidecarPath" value="${escapeHtml(s.lsaSidecarPath || "")}" placeholder="Auto-detected from &lt;model_dir&gt;/model.qlsa" />
       </div>
-      <div class="form-field lsa-active-only" ${isLsaOff ? "hidden" : ""}><label>Cross-Loop Block Reuse (Looped Attention) <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="lsaCrossLoopReuse">
-          <option value="false" ${!lsaCrossLoopVal ? "selected" : ""}>Disabled (Full-Slice Recall)</option>
-          <option value="true" ${lsaCrossLoopVal ? "selected" : ""}>Enabled (Cross-Loop Reuse)</option>
-        </select>
-      </div>
+      ${switchFieldHtml({ label: "Cross-Loop Block Reuse", attr: `data-setting-bool="lsaCrossLoopReuse"`, checked: lsaCrossLoopVal, restart: "Restart", extraClass: "lsa-active-only", hidden: isLsaOff })}
       <div class="panel-sub" style="margin-top:4px;line-height:1.45;">GQA ≤ k+516 runs dense; k=2,048 scales adaptively (4K at 98K+, 8K at 196K+, 16K at 786K+). Keep Cross-Loop Reuse off for full-slice recall.</div>
-    </div>
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Memory, Prefill &amp; MoE Tuning</h3>
-      <div class="form-field"><label>Memory Policy <span class="restart-tag">[restart]</span></label>
+    </section>
+    <section id="settings-sec-memory" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Memory, Prefill &amp; MoE Tuning</h3>
+      <div class="form-field"><label>Memory Policy ${restartPillHtml("Restart")}</label>
         <select class="select" data-tuning-string="memoryPolicy" data-tuning-default="maxResident">
           <option value="maxResident" ${memoryPolicyVal === "maxResident" ? "selected" : ""}>Max Resident (Fastest)</option>
           <option value="safe" ${memoryPolicyVal === "safe" ? "selected" : ""}>Safe (No Swap)</option>
         </select>
       </div>
-      <div class="form-field"><label>OS Reserve (GiB) <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>OS Reserve (GiB) ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="1" min="0" max="256" data-tuning-double="osReserveGiB" data-tuning-default="8" value="${osReserveVal}" />
       </div>
-      <div class="form-field"><label>Scratch Eviction <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Scratch Eviction ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting="evictPrefillScratch">
           <option value="auto" ${(s.evictPrefillScratch || "auto") === "auto" ? "selected" : ""}>Auto</option>
           <option value="always" ${s.evictPrefillScratch === "always" ? "selected" : ""}>Always</option>
           <option value="never" ${s.evictPrefillScratch === "never" ? "selected" : ""}>Never</option>
         </select>
       </div>
-      <div class="form-field"><label>Prefill Chunk Rows <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Prefill Chunk Rows ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="32" min="32" max="8192" data-setting-int="prefillChunkSize" value="${prefillChunkVal}" />
       </div>
-      <div class="form-field"><label>GDN Prefill <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>GDN Prefill ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting="gdnPrefill">
           <option value="chunked" ${(s.gdnPrefill || "chunked") === "chunked" ? "selected" : ""}>Chunked (Default)</option>
           <option value="regres" ${s.gdnPrefill === "regres" ? "selected" : ""}>Regression (Parallel)</option>
           <option value="naive" ${s.gdnPrefill === "naive" ? "selected" : ""}>Naive (Stepwise)</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Stream PLE N-grams from SSD <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-tuning-bool="streamNgrams" data-tuning-default="false">
-          <option value="false" ${!streamNgramsVal ? "selected" : ""}>Disabled (Resident RAM)</option>
-          <option value="true" ${streamNgramsVal ? "selected" : ""}>Enabled (Stream ngram.bin)</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Resident Experts / Layer (0 = Auto) <span class="restart-tag">[restart]</span></label>
-        <input class="input mono" type="number" step="1" min="0" max="4096" data-tuning-int="residentExpertsPerLayer" data-tuning-default="0" value="${residentExpertsVal}" />
-      </div>
-      <div class="form-field"><label>MoE-Spec Verify Budget (0 = Lossless) <span class="restart-tag">[restart]</span></label>
-        <input class="input mono" type="number" step="1" min="0" max="64" data-tuning-int="moeSpecBudget" data-tuning-default="0" value="${moeSpecBudgetVal}" />
-      </div>
-      <div class="form-field"><label>Cross-Token Expert Cache <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-tuning-bool="expertCache" data-tuning-default="true">
-          <option value="true" ${expertCacheVal ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!expertCacheVal ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Event-Pipelined Cold Expert Staging <span class="restart-tag">[restart]</span></label>
-        <select id="settings-cold-events" class="select" data-tuning-bool="coldEvents" data-tuning-default="true" onchange="handleWebColdEventsChange(this)">
-          <option value="true" ${coldEventsVal ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!coldEventsVal ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Overlap Resident &amp; Cold Experts <span class="restart-tag">[restart]</span></label>
-        <select id="settings-cold-overlap" class="select" data-tuning-bool="coldEventOverlap" data-tuning-default="true" ${coldEventsVal ? "" : "disabled"}>
-          <option value="true" ${coldEventOverlapVal ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!coldEventOverlapVal ? "selected" : ""}>Disabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Mapped Expert Spans per Prefill Chunk <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-tuning-bool="prefillSpanMap" data-tuning-default="true">
-          <option value="true" ${prefillSpanMapVal ? "selected" : ""}>Enabled</option>
-          <option value="false" ${!prefillSpanMapVal ? "selected" : ""}>Disabled</option>
         </select>
       </div>
       <div class="form-field"><label>Cooling &amp; Fan Policy</label>
@@ -611,38 +578,46 @@ function renderSettingsForm(s) {
         </select>
         ${fanStatusText ? `<div class="panel-sub mono" style="margin-top:4px;">Status: ${escapeHtml(fanStatusText)}</div>` : ""}
       </div>
-    </div>
-    <div class="metric-cell" style="padding:14px;">
-      <h3 style="margin:0 0 10px;font-size:13px;">Prefix Cache, Logging &amp; Updates</h3>
-      <div class="form-field"><label>Warm RAM Cache Limit (GiB; &gt;0 enables prefix cache) <span class="restart-tag">[restart]</span></label>
+      <details class="dec-adv-disclosure"><summary>Advanced MoE &amp; Streaming Tuning</summary>
+        ${switchFieldHtml({ label: "Stream PLE N-grams from SSD", attr: `data-tuning-bool="streamNgrams"`, defaultVal: "false", checked: streamNgramsVal, restart: "Restart" })}
+        <div class="form-field"><label>Resident Experts / Layer (0 = Auto) ${restartPillHtml("Restart")}</label>
+          <input class="input mono" type="number" step="1" min="0" max="4096" data-tuning-int="residentExpertsPerLayer" data-tuning-default="0" value="${residentExpertsVal}" />
+        </div>
+        <div class="form-field"><label>MoE-Spec Verify Budget (0 = Lossless) ${restartPillHtml("Restart")}</label>
+          <input class="input mono" type="number" step="1" min="0" max="64" data-tuning-int="moeSpecBudget" data-tuning-default="0" value="${moeSpecBudgetVal}" />
+        </div>
+        ${switchFieldHtml({ label: "Cross-Token Expert Cache", attr: `data-tuning-bool="expertCache"`, defaultVal: "true", checked: expertCacheVal, restart: "Restart" })}
+        ${switchFieldHtml({ id: "settings-cold-events", label: "Event-Pipelined Cold Expert Staging", attr: `data-tuning-bool="coldEvents"`, defaultVal: "true", checked: coldEventsVal, restart: "Restart", onchange: "handleWebColdEventsChange(this)" })}
+        ${switchFieldHtml({ id: "settings-cold-overlap", label: "Overlap Resident &amp; Cold Experts", attr: `data-tuning-bool="coldEventOverlap"`, defaultVal: "true", checked: coldEventOverlapVal, disabled: !coldEventsVal, restart: "Restart" })}
+        ${switchFieldHtml({ label: "Mapped Expert Spans per Prefill Chunk", attr: `data-tuning-bool="prefillSpanMap"`, defaultVal: "true", checked: prefillSpanMapVal, restart: "Restart" })}
+      </details>
+    </section>
+    <section id="settings-sec-cache" class="metric-cell settings-section-card">
+      <h3 class="panel-title settings-section-title">Prefix Cache, Logging &amp; Updates</h3>
+      <div class="form-field"><label>Warm RAM Cache Limit (GiB; &gt;0 enables prefix cache) ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="0.5" min="0" data-setting-float="warmRAMLimitGB" value="${s.warmRAMLimitGB}" />
       </div>
-      <div class="form-field"><label>Concurrent Session Slots <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Concurrent Session Slots ${restartPillHtml("Restart")}</label>
         <input class="input mono" type="number" step="1" min="1" max="16" data-setting-int="maxConcurrentSessions" value="${maxSessionsVal}" />
       </div>
-      <div class="form-field"><label>Persist Prefix Cache to Cold SSD <span class="restart-tag">[restart]</span></label>
-        <select class="select" data-setting-bool="ssdCacheEnabled" onchange="handleWebSsdCacheToggle(this)">
-          <option value="false" ${!ssdEnabledVal ? "selected" : ""}>Disabled</option>
-          <option value="true" ${ssdEnabledVal ? "selected" : ""}>Enabled</option>
-        </select>
-      </div>
-      <div class="form-field"><label>Cold SSD Limit (GiB) <span class="restart-tag">[restart]</span></label>
+      ${switchFieldHtml({ label: "Persist Prefix Cache to Cold SSD", attr: `data-setting-bool="ssdCacheEnabled"`, checked: ssdEnabledVal, restart: "Restart", onchange: "handleWebSsdCacheToggle(this)" })}
+      <div class="form-field"><label>Cold SSD Limit (GiB) ${restartPillHtml("Restart")}</label>
         <input id="settings-ssd-limit" class="input mono" type="number" step="0.5" min="0" data-setting-float="ssdCacheLimitGB" value="${ssdLimitVal}" ${ssdEnabledVal ? "" : "disabled"} />
       </div>
-      <div class="form-field"><label>Cache Directory <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Cache Directory ${restartPillHtml("Restart")}</label>
         <input id="settings-cache-dir" class="input mono" data-setting="cacheDir" value="${escapeHtml(s.cacheDir || "~/.qwg/cache")}" placeholder="~/.qwg/cache" ${ssdEnabledVal ? "" : "disabled"} />
       </div>
       <div class="form-field">
         <label>Codebase &amp; Knowledge Memory Pack (.qwg)</label>
         <div id="settings-mempack-status" class="panel-sub mono" style="margin-bottom:6px;">${escapeHtml(memStatusText)}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <input id="settings-mempack-path" autocomplete="off" class="input mono select-sm" style="flex:1;min-width:160px;" value="${escapeHtml(mountedMem && mountedMem.mountedMemoryPackRoot ? mountedMem.mountedMemoryPackRoot : "")}" placeholder="/Users/.../repo" />
+          <input id="settings-mempack-path" autocomplete="off" class="input mono select-sm" value="${escapeHtml(mountedMem && mountedMem.mountedMemoryPackRoot ? mountedMem.mountedMemoryPackRoot : "")}" placeholder="/Users/.../repo" />
           <button type="button" class="btn btn-sm" onclick="mountMemoryPackFromSettings()">Mount .qwcache</button>
           <button type="button" class="btn btn-sm" onclick="openSettingsMemoryPackModal()">Index / Update…</button>
           <button type="button" class="btn btn-sm" onclick="unmountMemoryPackFromSettings()" ${mountedMem ? "" : "hidden"}>Unmount</button>
         </div>
       </div>
-      <div class="form-field"><label>Log Level <span class="restart-tag">[restart]</span></label>
+      <div class="form-field"><label>Log Level ${restartPillHtml("Restart")}</label>
         <select class="select" data-setting="logLevel">
           <option value="debug" ${s.logLevel === "debug" ? "selected" : ""}>Debug</option>
           <option value="info" ${s.logLevel === "info" ? "selected" : ""}>Info</option>
@@ -662,7 +637,7 @@ function renderSettingsForm(s) {
         </select>
       </div>
       <div id="settings-updates-host" class="update-settings-status"></div>
-    </div>`;
+    </section>`;
   host.oninput = updateSettingsDirtyState;
   host.onchange = updateSettingsDirtyState;
   if (typeof renderWebUpdateSettingsCard === "function") renderWebUpdateSettingsCard();

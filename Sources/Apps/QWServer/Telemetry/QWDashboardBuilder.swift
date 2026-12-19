@@ -73,7 +73,7 @@ extension QWDashboardViewModel {
             generation: generation,
             facts: facts,
             cards: cards,
-            actions: dashboardActions(lifecycle: lifecycle, capabilities: capabilities, knobs: knobs),
+            actions: dashboardActions(lifecycle: lifecycle, capabilities: capabilities, knobs: knobs, facts: facts),
             knobs: knobs,
             knobSources: knobSources,
             requests: requests)

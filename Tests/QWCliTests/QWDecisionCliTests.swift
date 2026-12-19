@@ -6,22 +6,42 @@ import Testing
 import QWDecision
 @testable import qwg
 
-@Test("qwg decide parses decision flags with mean score readout default")
+@Test("qwg decide parses repeatable questions, rubric, layout, anti-bias, and stream-jsonl flags")
 func decideParsesFlags() throws {
     let cmd = try Decide.parse([
         "--model", "/tmp/d1-2b",
         "--state", "Server returned 503 under load.",
-        "--question", "Should we alert on-call?",
+        "-q", "Should we alert on-call?",
+        "-q", "Is this customer-facing?",
         "--kind", "choice",
         "--options", "ignore",
         "--options", "page",
+        "--layout", "throughput",
+        "--anti-bias",
+        "--abstain-below", "0.75",
+        "--stream-jsonl",
+        "--emit-logits",
         "--compute-unit", "metal",
     ])
     #expect(cmd.model == "/tmp/d1-2b")
+    #expect(cmd.questions == ["Should we alert on-call?", "Is this customer-facing?"])
     #expect(cmd.kind == "choice")
     #expect(cmd.options == ["ignore", "page"])
-    #expect(cmd.scoreReadout == "mean")
+    #expect(cmd.scoreReadout == nil)
     #expect(cmd.computeUnit == "metal")
+    #expect(cmd.layout == "throughput")
+    #expect(cmd.antiBias == true)
+    #expect(cmd.abstainBelow == 0.75)
+    #expect(cmd.streamJsonl == true)
+    #expect(cmd.emitLogits == true)
+
+    let rubricCmd = try Decide.parse([
+        "--server", "http://127.0.0.1:8080",
+        "--rubric", "/tmp/pr_rubric.json",
+        "--state-file", "-",
+    ])
+    #expect(rubricCmd.rubricPath == "/tmp/pr_rubric.json")
+    #expect(rubricCmd.stateFile == "-")
 }
 
 @Test("qwg mcp parses model, compute-unit, and server proxy flags")

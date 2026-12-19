@@ -187,7 +187,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         enableThinking: Bool = true,
         reasoningEffort: String = "xhigh",
         systemPrompt: String = "",
-        lazyLoad: Bool = true,
+        lazyLoad: Bool = false,
         loadVision: Bool = false,
         speculativeDecodingEnabled: Bool = true,
         mtpDrafts: Int = 3,
@@ -347,7 +347,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         self.enableThinking = try c.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? true
         self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "xhigh"
         self.systemPrompt = try c.decodeIfPresent(String.self, forKey: .systemPrompt) ?? ""
-        self.lazyLoad = try c.decodeIfPresent(Bool.self, forKey: .lazyLoad) ?? true
+        self.lazyLoad = try c.decodeIfPresent(Bool.self, forKey: .lazyLoad) ?? false
         self.loadVision = try c.decodeIfPresent(Bool.self, forKey: .loadVision) ?? false
 
         self.speculativeDecodingEnabled = try c.decodeIfPresent(Bool.self, forKey: .speculativeDecodingEnabled) ?? true

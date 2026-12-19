@@ -169,10 +169,14 @@ public struct QWMemoryIncrementalTracker: Sendable {
         }
 
         let sortedEntries = entriesByPath.values.sorted { $0.relativePath < $1.relativePath }
-        let updatedSem = sortedEntries.isEmpty ? nil : QWMemorySemanticIndex.build(
+        let changedOrDeleted = dirtyPaths.union(deletedPaths)
+        let unchangedPaths = Set(sortedEntries.map(\.relativePath)).subtracting(changedOrDeleted)
+        let updatedSem = sortedEntries.isEmpty ? nil : QWMemorySemanticIndex.updateIncremental(
+            existing: mount.manifest.semanticIndex,
             entries: sortedEntries,
             rootPath: rootURL.path,
-            contentsByPath: updatedContents
+            contentsByPath: updatedContents,
+            unchangedPaths: unchangedPaths
         )
         var updatedManifest = mount.manifest
         updatedManifest.files = sortedEntries
@@ -185,16 +189,13 @@ public struct QWMemoryIncrementalTracker: Sendable {
             deletedPaths: deletedPaths,
             rootURL: rootURL
         )
-        var allContents: [String: String] = updatedContents
-        for entry in sortedEntries where allContents[entry.relativePath] == nil {
-            if let c = QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL) {
-                allContents[entry.relativePath] = c
-            }
-        }
-        let updatedSpanIndex = QWMemoryInvertedIndex.build(
+        let existingSpan = mount.spanIndex ?? QWMemoryInvertedIndex.resolve(rootURL: rootURL, manifest: mount.manifest)
+        let updatedSpanIndex = QWMemoryInvertedIndex.updateIncremental(
+            existing: existingSpan,
             entries: sortedEntries,
             rootURL: rootURL,
-            contentsByPath: allContents
+            contentsByPath: updatedContents,
+            unchangedPaths: unchangedPaths
         )
         return QWMountedVaultSet.PackMount(
             packName: mount.packName,
@@ -203,7 +204,8 @@ public struct QWMemoryIncrementalTracker: Sendable {
             isPrimaryCortex: mount.isPrimaryCortex,
             symbolGraph: patchedGraph,
             denseVectors: mount.denseVectors,
-            spanIndex: updatedSpanIndex
+            spanIndex: updatedSpanIndex,
+            cacheIdentityStamp: mount.cacheIdentityStamp
         )
     }
 

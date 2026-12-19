@@ -199,8 +199,17 @@ Official speculative drafters on Hugging Face:
   <img src="../assets/qwegn_memory_pack_experiments.svg" alt="QWMemoryPack Live Benchmarks" width="100%">
 </p>
 
+## Decision Sidecar Models
+
+Qwegn runs System-1 and System-1.5 decision sidecars strictly from loaded `QWDecisionCapabilities` (see [`docs/decision-models.md`](decision-models.md)):
+
+| Model Pack | `model_type` | Context & Footprint | Capabilities |
+| :--- | :--- | :--- | :--- |
+| **`d1-2B-bf16`** | `lfm3_vl` | `32K` · `3.69 GiB` RSS (BF16) | Multimodal Vision (`box`/`boxes`), `read` spans, `multiple`, `estimate`, `15.7 ms` 1-Q · `22.5 ms` 8-Q · `264.5 ms` 4K · `564.4 ms` 8K |
+| **`Nemotron-3.5-Decision-8B-QWP_8`** | `ministral3` + `decision.json` | `128K` · `9.8 GiB` disk / `9.89 GiB` RSS (`0.24%` est err) | Bidirectional `JSON` envelope, packed isolated/coupled `noul`/`choice`/`score`, `anti_bias`, tiled INT8 `Q·K^T` NAX prefill + zero-copy state-KV LRU (`67.1 ms` 1-Q · `214.3 ms` 8-Q · `404.9 ms` 16-Q · `147.8 ms` warm `4K` · `208.6 ms` warm `16K` · `100%` Top-1 `120/120`, `ΔBrier 0.00008`, `3/3` needle `4K–32K`) |
+
 ## Standard Checkpoint Support
 
 All standard Hugging Face and MLX-compatible architectures registered in `QWModelFamilyRegistry` run on the unified runtime and save per-model tuning profiles in `~/.qwg/profiles/`:
 
-`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`.
+`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`, `ministral3`, `mistral3`, `lfm2`, `lfm3`, `lfm3_vl`, `lfm2_encoder`, `d1_omni`, `modernbert`, `deberta-v2`.

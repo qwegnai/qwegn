@@ -229,7 +229,8 @@ extension QWDashboardViewModel {
     /// perform is not published at all: a renderer must not offer it.
     static func dashboardActions(lifecycle: QWEngineLifecycleInfo,
                                   capabilities: [QWKnobCapability],
-                                  knobs: [String: QWKnobValue]) -> [QWDashboardAction] {
+                                  knobs: [String: QWKnobValue],
+                                  facts: QWDashboardFacts? = nil) -> [QWDashboardAction] {
         var actions: [QWDashboardAction] = []
         let phase = lifecycle.phase
 
@@ -239,20 +240,20 @@ extension QWDashboardViewModel {
         // pressed and leaves the reader to work out which one is real.
         switch phase {
         case .loaded:
-            actions.append(QWDashboardAction(id: "unload", title: "Unload model", knobId: nil,
+            actions.append(QWDashboardAction(id: "unload", title: "Unload", knobId: nil,
                                              isEnabled: true, reason: nil))
         case .loading:
-            actions.append(QWDashboardAction(id: "load", title: "Load model", knobId: nil,
+            actions.append(QWDashboardAction(id: "load", title: "Load", knobId: nil,
                                              isEnabled: false, reason: "a load is under way"))
         default:
-            actions.append(QWDashboardAction(id: "load", title: "Load model", knobId: nil,
+            actions.append(QWDashboardAction(id: "load", title: "Load", knobId: nil,
                                              isEnabled: true, reason: nil))
         }
 
         // A restart is only offered where it does something: with a
         // model up, or with a failed one to try again.
         if phase == .loaded || phase == .failed {
-            actions.append(QWDashboardAction(id: "restart", title: "Restart model", knobId: nil,
+            actions.append(QWDashboardAction(id: "restart", title: "Restart", knobId: nil,
                                              isEnabled: true, reason: nil))
         }
 
@@ -265,6 +266,26 @@ extension QWDashboardViewModel {
                     id: "enablePrefixCache", title: "Enable prefix cache",
                     knobId: "prefixCacheEnabled",
                     isEnabled: true, reason: nil))
+            }
+        }
+
+        if let facts {
+            let status = (facts.decisionSidecarStatus ?? "").lowercased()
+            let loaded = facts.decisionSidecarLoaded == true || status == "loaded"
+            let configured = !(facts.decisionSidecarConfiguredModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if loaded {
+                actions.append(QWDashboardAction(
+                    id: "decisionUnload", title: "Unload", knobId: nil,
+                    isEnabled: true, reason: nil))
+            } else if status == "loading" {
+                actions.append(QWDashboardAction(
+                    id: "decisionLoad", title: "Loading…", knobId: "decisionModelPackPath",
+                    isEnabled: false, reason: "a decision model load is under way"))
+            } else {
+                actions.append(QWDashboardAction(
+                    id: "decisionLoad", title: "Load", knobId: "decisionModelPackPath",
+                    isEnabled: configured,
+                    reason: configured ? nil : "Select a decision model pack first"))
             }
         }
         return actions

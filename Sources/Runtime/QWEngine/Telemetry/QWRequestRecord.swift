@@ -39,13 +39,16 @@ public struct QWRequestRecord: Sendable, Codable, Equatable {
     public var config: [String: String]
     /// How the request ended: "ok", or the reason it did not.
     public var outcome: String
+    /// Optional compact M6 bicameral trace summary (e.g. `effort:auto->low | nli:4/4`).
+    public var bicameralTrace: String?
 
     public init(id: String, time: Date, modelId: String, promptTokens: Int,
                 generatedTokens: Int, cachedTokens: Int = 0,
                 cacheHitTier: String? = nil, ttftMs: Double? = nil,
                 prefillMs: Double? = nil, decodeMs: Double? = nil,
                 decodeTps: Double? = nil, stageGPU: [String: Double] = [:],
-                config: [String: String] = [:], outcome: String = "ok") {
+                config: [String: String] = [:], outcome: String = "ok",
+                bicameralTrace: String? = nil) {
         self.id = id
         self.time = time
         self.modelId = modelId
@@ -60,6 +63,7 @@ public struct QWRequestRecord: Sendable, Codable, Equatable {
         self.stageGPU = stageGPU
         self.config = config
         self.outcome = outcome
+        self.bicameralTrace = bicameralTrace
     }
 }
 
@@ -102,6 +106,20 @@ public final class QWRequestRecordStore: @unchecked Sendable {
         defer { lock.unlock() }
         counter += 1
         return "req-\(counter)"
+    }
+
+    /// Attaches or appends a compact bicameral trace string to the most recent matching record.
+    public func annotateBicameralTrace(id: String, trace: String) {
+        let trimmed = trace.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !trimmed.isEmpty else { return }
+        lock.withLock {
+            guard let idx = records.lastIndex(where: { $0.id == id }) else { return }
+            if let existing = records[idx].bicameralTrace, !existing.isEmpty {
+                records[idx].bicameralTrace = "\(existing) | \(trimmed)"
+            } else {
+                records[idx].bicameralTrace = trimmed
+            }
+        }
     }
 
     public func clear() {

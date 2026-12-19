@@ -156,6 +156,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
     public var semanticIndex: QWMemorySemanticIndex?
     public var denseVectorFile: String?
     public var denseVectorDim: Int?
+    public var denseVectorModel: String?
     public var symbolGraphFile: String?
     public var spanIndexFile: String?
 
@@ -171,6 +172,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         semanticIndex: QWMemorySemanticIndex? = nil,
         denseVectorFile: String? = nil,
         denseVectorDim: Int? = nil,
+        denseVectorModel: String? = nil,
         symbolGraphFile: String? = nil,
         spanIndexFile: String? = nil
     ) {
@@ -185,6 +187,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         self.semanticIndex = semanticIndex
         self.denseVectorFile = denseVectorFile
         self.denseVectorDim = denseVectorDim
+        self.denseVectorModel = denseVectorModel
         self.symbolGraphFile = symbolGraphFile
         self.spanIndexFile = spanIndexFile
     }
@@ -219,7 +222,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         let dir = Self.qwgDirectoryURL(in: rootURL)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(self)
         try data.write(to: Self.manifestURL(in: rootURL), options: .atomic)
     }

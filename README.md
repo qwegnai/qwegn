@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.54.2-green.svg" alt="Release v0.54.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.55.0-green.svg" alt="Release v0.55.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -27,6 +27,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 
 - [Quick Start](#quick-start)
 - [Why Qwegn?](#why-qwegn)
+- [Local Agent (`qwg-agent`)](#built-in-local-coding-agent-qwg-agent)
 - [Qwegn MCP & Agent Skills](#qwegn-mcp--agent-skills)
 - [Supported Models & Quantization](#supported-models--quantization)
 - [Benchmarks](#benchmarks)
@@ -34,7 +35,11 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.54.2:** Ships **`Qwen4-35B-A3B-QAT-DSpine-QWP_4`** (`397.86 MiB`, overlapped context updates, `1-CB` MoE verify fusion, embedded `98K` `SHVQ4_G32` Pass-1 head, `0.0000` nats KLD) with **`455.7 tok/s`** speculative peak, **`205.0 tok/s`** median decode (**`+15.6%`** vs `DFlash-2`), **`187.2 tok/s`** novel / **`309.6 tok/s`** predictable at **`1M` (`1,048,727`) tokens** (**`+39.3%`** vs `v0.54.1` `DFlash-2`, **`2.07×`** serial `d=0`, **`3/3`** at `1.05M` 3-Needle, `3,439 tok/s` `1M` prefill), **`188.4 / 160.0 tok/s`** `.qwcache` Cortex (`46.3K / 53.7K`, **`+41.1%`**), **`627.2 tok/s`** at **`8×` concurrency**, **`291/291` (`100%`)** `llmprobe` MUST, **`83/100`** `Code-100` (`-22.2%` wall), **`70/92`** `Core-92`, and **`36/50`** `Hard-50`, plus `16M`-token settings parity across `Qwegn.app` and `/ui`. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.55.0 (Qwegn Agent Launch):** Bundles **`qwg-agent`** (`ADR-026`) directly inside **`Qwegn.app`** with a lazy `/ui?tab=agent` workbench, Seatbelt + `os.Root` workspace jail, hash-checked Undo, parallel tool execution, live `SKILL.md` hot reload, Plan/Autopilot/DAG worktrees, Web/MCP presets, and fail-closed `qwg_guard` integration. Adds **`NemoChonk-Nano-95B-A7B-Preview-QWP_4`** (`+97.4%` prefill at **`2,627.9 tok/s`**, `+37.7%` decode at **`106.4 tok/s`**), **`Nemotron-3.5-Decision-8B-QWP_8`** (`128K`, **`-60.6%` / `37.8×`** warm `16K` State-KV at **`208.6 ms`**), compact MoE kernel wins (**`+89%–138%`** MXFP4/BF16, **`+42%–122%`** MXFP8/NVFP4, `0 B` spill), `15/16` MCP `qwg_verify_claims`, incremental Vault v2 refresh, and idle-gated `.qvec` builds. See [CHANGELOG.md](CHANGELOG.md).
+
+<p align="center">
+  <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.0 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
+</p>
 
 ## Quick Start
 
@@ -115,7 +120,22 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Up to 321B MoE on One Mac**: Mixed `HQ` / `AQ` / spherical `SHVQ{1..4}` (`2.52–3.84 bpw`) plus `VQ2`/`VQ4` PLE tables fit `321B` (`100.6 GiB`), `280B` (`81.6 GiB`), and `124B` (`52.2 GiB`) packs 100% UMA-resident, with lock-free NVMe expert streaming for oversized packs. [Quantization guide](docs/quantization.md)
 - **Lossless Multi-Engine Speculative Decoding**: Zero-bubble async NextN, MTP, Variational, Split-KV/NAX `DFlash 2`, `DSpine` (`B=2..16`), `DSpark`, `ECHO`, prompt lookup (`up to 433.0 tok/s` serve spec · `301.9 tok/s` lossless CLI `DFlash 2` · `250.4 tok/s` HTTP · `254.1 tok/s` exact GPU stochastic), and grammar-accelerated JSON & tool-call speculation (`1.27×–3.18×` speedup). [Tuning & knobs](docs/tuning.md)
 - **Multimodal Vision/Video & Instant Repo Memory (`.qwcache`)**: On-demand FP16 Metal ViT (`0.43–0.85 s` `AVFoundation` video, `0.81 s` image, 3D `MRoPE`/`VideoRoPE`, `0 B` idle RAM via `--load-vision`), `256`-token paged Radix KV cache (`1.72×–2.43×` faster 8-subagent waves), and COW repo memory (`qwg index`, up to `74.3×` faster TTFT). [Whitepaper](docs/lsa-codebase-memory-whitepaper.md)
-- **Bicameral System-1 Sidecar & MCP Substrate**: Co-locate a lightweight decision model (`d1-2B-bf16`) alongside your main LLM to power `< 15 ms` Cognitive Vault search, shell safety gates, lossless compaction, and worker orchestration for external coding agents.
+- **Bicameral Decision Sidecar & `15`-Tool MCP Substrate**: Co-locate a capability-matched decision model (`d1-2B-bf16` or `128K` `Nemotron-3.5-Decision-8B-QWP_8`) alongside your main LLM for calibrated rubrics, zero-copy Vault claim verification (`qwg_verify_claims`), shell safety gates, lossless compaction, and worker orchestration. [Decision models guide](docs/decision-models.md)
+
+## Built-In Local Coding Agent (`qwg-agent`)
+
+`Qwegn.app` ships a static Go coding agent (`qwg-agent`) — zero external daemons, zero CORS headers, launched lazily by `qwg serve` over a private `0600` Unix domain socket when you open **`http://127.0.0.1:8080/ui?tab=agent`**.
+
+- **Workspace-Jailed Security:** Every file write runs through Go `os.Root` with pre/post SHA-256 **Undo Edit** (`409 UNDO_DRIFT_CONFLICT` if modified externally). Every `run_shell` executes inside macOS `sandbox-exec` Seatbelt with `(deny network*)`, scrubbed environment, and credential-tree denies.
+- **Tools, Parallelism & Planning:** Built-in `read_file`, `search_files`, `edit_file`, `run_shell`, `manage_process`, `update_plan`, `ask_user`, `delegate_task` (`research` / `verifier` / `coder` DAG + git worktrees), SSRF-safe `web_search` / `web_fetch` / `download_file`, live `SKILL.md` hot reload, and curated Vault v2 + Browser MCP presets.
+- **4 Approval Modes & 7 Presets:** Switch between `read-only`, `ask`, `sandbox-auto` (powered by `qwg_guard`; fails closed to `ask` when no sidecar is loaded), and `auto`, plus `Coding Agent`, `Architect / Planner`, `Orchestrator`, `Debugger`, `Code Reviewer`, `Concise Operator`, and `Research Analyst` presets.
+- **Bicameral Decision Sidecar & Offline Workbench:** Co-locate `d1-2B-bf16` (`3.57 GiB`) or `Nemotron-3.5-Decision-8B-QWP_8` (`9.89 GiB`, `128K`) for batch tool screening, `Auto` reasoning effort, and 2-tier `grounding_audit`, with offline Mermaid diagrams (`QWGMermaid`) and syntax highlighting (`QWGHighlight`). Disable anytime via `--no-agent` or toggle **Plain Chat**.
+
+```bash
+# Start primary LLM + Decision Sidecar + bundled qwg-agent, then verify health
+qwg serve Qwen4-35B-A3B-QAT-QWP_4 --stream-ngrams --mtp-backend dspine --decision-model d1-2B-bf16 --kv-mode q4 --no-lazy
+qwg-agent doctor --engine-url http://127.0.0.1:8080 --json
+```
 
 ## Qwegn MCP & Agent Skills
 
@@ -198,6 +218,7 @@ Official packs are listed with architecture cards and `llmprobe` fidelity suites
 | [`Qwen3.8-Flash-Next-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen3.8-Flash-Next-QWP-Mixed) | 48L MoE (`12` QSA + `36` GDN, PLE, ViT) | `HQ8 + HQ4 + VQ2` (`98.4 GiB`) | **3,035 tok/s** | **177.2 tok/s** DF2 (`121.4` CLI · `125.9` `T=1` · `10/10` Code-10) | `1M` `e-means` (`1,888 / 63.7 tok/s`) | [Card](docs/models.md#qwen38-flash-next) |
 | [`Ling-3.2-air-QWP-Mixed`](https://huggingface.co/qwegnai/Ling-3.2-air-QWP-Mixed) | 42L `bailing_moe_v3_vl` (`35` KDA + `7` MLA, ViT) | `HQ8 + SHVQ3` (`52.2 GiB`) | **3,204 tok/s** (`3,128` `@4K`) | **118.5 tok/s** (`105.4` srv · `103.1` NextN) | `262K` (`3/3` needle `16.9K–137.4K`) | [Card](docs/models.md#ling-32-air) |
 | [`Edge0-145B-QWP-Mixed`](https://huggingface.co/qwegnai/Edge0-145B-QWP-Mixed) | 48L `145B` MoE + `VQ2` PLE | `HQ8 + HQ4 + VQ2` (`83.1 GiB`) | **2,413 tok/s** (`2,202` srv) | **142.3 tok/s** (`73.1` srv · `83/100` Code) | `1M` UMA (`1,612` `@358.7K` `3/3`) | [Card](docs/models.md#edge0-145b) |
+| `NemoChonk-Nano-95B-A7B-Preview-QWP_4` | `mistral_large5` (`WideResidual`, GDP, `SparseMQA`, `512` exp, Pixtral) | `MXFP4_G32 + HQ4_G32` (`53.40 GiB`) | **2,627.9 tok/s** (`+97.4%`) | **106.4 tok/s** srv (`+37.7%` · `76/100` Code) | `1M` `q4` KV (`16K/64K` `3/3` NIAH) | [Card](docs/models.md) |
 | [`SenseNova-Loop-9B-QWP_4`](https://huggingface.co/qwegnai/SenseNova-Loop-9B-QWP_4) | 56L `2×` looped `F32` mHC + ViT | `HQ4_G32` (`7.4 GiB`) | **2,045 tok/s** | **165.7 tok/s** (`153.0` `B=4`) | `524K` YaRN (`49.4 tok/s` `@1M`) | [Card](docs/models.md#sensenova-loop-9b) |
 | [`Qwen3.8-27B-QWP_4`](https://huggingface.co/qwegnai/Qwen3.8-27B-QWP_4) | 64L dense (`16` GQA + `48` GDN, ViT) | `HQ4_G32` (+ `DSpine`/`DF2`) | **1,043 tok/s** | **154.2 tok/s** DF2 (`109.9` CLI) / **148.0** DSpine (`106.2` CLI) | `1M` `e-means` (`831 / 36.5 tok/s`) | [Card](docs/models.md#qwen38-27b) |
 | [`ERNIE-5.5-Flash-Base-QWP-Mixed`](https://huggingface.co/qwegnai/ERNIE-5.5-Flash-Base-QWP-Mixed) | 43L `280B`/`14B` (`37` HCA + `6` MLA-DSA) | `HQ8 + SHVQ15/3` (`81.6 GiB`) | **1,421 tok/s** (`1,203` srv) | **54.5 tok/s** (`53.6` srv · `52.6` ECHO) | `1M` UMA (`480` `@296K` `3/3`, `85.1 GiB`) | [Card](docs/models.md#ernie-55-flash-base) |
@@ -244,14 +265,18 @@ qwg serve ~/.qwg/models/Ling-3.2-air-QWP-Mixed --host 127.0.0.1 --port 8080 --kv
 | **Decisions, Embeddings & MCP** | `/v1/decisions[/batch]` · `/v1/systemone[/batch]` · `/v1/qwegn` · `/v1/embeddings` · `/v1/rerank` · `/mcp` | Calibrated System-1 sidecar (`d1-2B`, cross-encoder `.sequencePair` rerank, RFC 7578 vision, `X-Qwegn-Decision-Route`) |
 | **Memory & Telemetry** | `/v1/memory/{inspect,index,mount,unmount,query}` · `/v1/sessions/*` · `/v1/engine/info` · `/ui` · `/metrics` | Streaming `.qwcache` indexing (`#modal-memory-pack`), built-in web workbench (`/ui`), and Prometheus telemetry |
 
+<p align="center">
+  <img src="assets/qwegn_agent.png" alt="Qwegn v0.55.0 /ui?tab=agent workspace-jailed local coding agent showing Seatbelt run_shell, edit_file diff with Undo Edit, offline Mermaid architecture diagram, and syntax-highlighted Swift code" width="100%">
+</p>
+
 <table>
   <tr>
-    <td width="64%"><img src="assets/qwegn_dashboard.png" alt="Qwegn /ui Monitor dashboard showing co-resident Qwen4-35B-A3B-QAT-QWP_4, d1-2B-bf16 Decision Sidecar, and unified memory telemetry" width="100%"></td>
-    <td width="36%" align="center"><img src="assets/qwegn_menubar.png" alt="Qwegn.app menu bar control panel showing co-resident Qwen4-35B-A3B-QAT-QWP_4, d1-2B-bf16 Decision Sidecar, and UMA memory" width="100%"></td>
+    <td width="64%"><img src="assets/qwegn_dashboard.png" alt="Qwegn v0.55.0 /ui Monitor dashboard showing co-resident Qwen4-35B-A3B-QAT-QWP_4, d1-2B-bf16 Decision Sidecar, and unified memory telemetry" width="100%"></td>
+    <td width="36%" align="center"><img src="assets/qwegn_menubar.png" alt="Qwegn.app v0.55.0 menu bar control panel showing co-resident primary LLM, single-line Decision Model pills, and UMA memory" width="100%"></td>
   </tr>
   <tr>
-    <td width="55%"><img src="assets/qwegn_decisions.png" alt="Qwegn /ui Decisions workbench evaluating Qwegn Ask (/v1/qwegn) calibrated System-1 probabilities" width="100%"></td>
-    <td width="45%"><img src="assets/qwegn_chat_decision.png" alt="Qwegn /ui Chat with live d1-2B-bf16 Decision Sidecar pill, Auto effort badge, and syntax-highlighted Swift output" width="100%"></td>
+    <td width="55%"><img src="assets/qwegn_decisions.png" alt="Qwegn v0.55.0 /ui Decisions workbench evaluating Qwegn Ask (/v1/qwegn) calibrated System-1 probabilities" width="100%"></td>
+    <td width="45%"><img src="assets/qwegn_chat_decision.png" alt="Qwegn v0.55.0 /ui Plain Chat with live d1-2B-bf16 Decision Sidecar, Auto effort badge, Mermaid diagram, and Claim Audit" width="100%"></td>
   </tr>
 </table>
 
@@ -271,6 +296,7 @@ Key runtime flags: `--context-tokens` (`4096` up to `16777216`, UMA-bounded), `-
 | Guide | Covers |
 | :--- | :--- |
 | [`docs/models.md`](docs/models.md) | Official model catalog, SVG infographics, and supported HF `model_type` matrix |
+| [`docs/decision-models.md`](docs/decision-models.md) | Generalized decision sidecars (`d1-2B`, `Nemotron-3.5-Decision-8B`), `qwg decide` JSONL pipelines, and `qwg_verify_claims` MCP recipes |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Complete `512 → 1M` benchmarks and paired A/B protocol |
 | [`docs/settings-reference.md`](docs/settings-reference.md) | Copy-paste recipes, knob precedence, and full CLI/env/settings reference |
 | [`docs/tuning.md`](docs/tuning.md) | Memory residency, cold-expert streaming, and kernel tuning ledger |
@@ -289,7 +315,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.54.2},
+  version = {0.55.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

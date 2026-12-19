@@ -1,0 +1,221 @@
+/* settings.css — Engine Settings layout, section headings, switches, sub-nav, and sticky save bar. */
+
+.settings-shell-card {
+  position: relative;
+}
+
+.settings-subnav {
+  position: sticky;
+  top: 0;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: var(--gap-cell);
+  flex-wrap: wrap;
+  padding: 6px 0 12px;
+  margin-bottom: 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap-card);
+  align-items: start;
+}
+
+.settings-section-card {
+  padding: 16px;
+  scroll-margin-top: 56px;
+}
+
+.settings-section-title {
+  margin: 0 0 12px;
+  font-size: var(--text-section);
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.settings-grid .metric-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: auto;
+}
+
+.settings-grid input.input:not([type="number"]),
+.settings-grid textarea.input {
+  width: 100%;
+  max-width: 420px;
+  box-sizing: border-box;
+}
+
+.settings-grid input[type="number"].input,
+.settings-grid select.select {
+  width: 100%;
+  max-width: 220px;
+  min-height: 30px;
+  box-sizing: border-box;
+}
+
+.settings-grid #settings-mempack-path {
+  flex: 1 1 180px;
+  min-width: 160px;
+  max-width: 320px;
+}
+
+@media (max-width: 780px) {
+  .settings-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dirty-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--chip-h);
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--prefill-soft);
+  border: 1px solid rgba(240, 180, 41, 0.42);
+  color: var(--prefill);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.form-field:last-child {
+  margin-bottom: 0;
+}
+
+.form-field[hidden] {
+  display: none;
+}
+
+.form-field label {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  max-width: 420px;
+}
+
+.setting-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 420px;
+  min-height: var(--control-h);
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.setting-switch-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+input[type="checkbox"].qwg-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.12);
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+input[type="checkbox"].qwg-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--ink);
+  transform: translateX(0);
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+input[type="checkbox"].qwg-switch:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type="checkbox"].qwg-switch:checked::after {
+  transform: translateX(16px);
+  background: #08090b;
+}
+
+input[type="checkbox"].qwg-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.restart-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--prefill-soft);
+  border: 1px solid rgba(240, 180, 41, 0.35);
+  color: var(--prefill);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.settings-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 16px -16px -16px;
+  padding: 12px 16px;
+  background: rgba(14, 16, 20, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.settings-sticky-meta,
+.settings-sticky-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--gap-cell);
+  flex-wrap: wrap;
+}

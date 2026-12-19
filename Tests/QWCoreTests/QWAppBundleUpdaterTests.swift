@@ -30,10 +30,13 @@ final class QWAppBundleUpdaterTests: XCTestCase {
         try Data(plist.utf8).write(to: appURL.appendingPathComponent("Contents/Info.plist"))
         let menuBin = macOSDir.appendingPathComponent("qwg-menu")
         let cliBin = macOSDir.appendingPathComponent("qwg")
+        let agentBin = macOSDir.appendingPathComponent("qwg-agent")
         try Data("#!/bin/sh\necho menu-\(version)\n".utf8).write(to: menuBin)
         try Data("#!/bin/sh\necho cli-\(version)\n".utf8).write(to: cliBin)
+        try Data("#!/bin/sh\necho agent-\(version)\n".utf8).write(to: agentBin)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: menuBin.path)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliBin.path)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agentBin.path)
 
         let sign = Process()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -118,5 +121,38 @@ final class QWAppBundleUpdaterTests: XCTestCase {
         let cliText = try String(contentsOf: cliLink.resolvingSymlinksInPath(), encoding: .utf8)
         XCTAssertTrue(cliText.contains("cli-0.51.0"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.stagingRootURL.path))
+    }
+
+    func testStageFromDmgFailsWhenAgentBinaryMissing() throws {
+        if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" {
+            throw XCTSkip("Skip hdiutil disk-image mount test on virtualized GitHub Actions runners")
+        }
+        let root = try makeTempDir()
+        let targetApp = root.appendingPathComponent("Target/Qwegn.app", isDirectory: true)
+        try buildAdHocAppBundle(at: targetApp, version: "0.50.0")
+
+        let dmgStage = root.appendingPathComponent("dmg-no-agent", isDirectory: true)
+        let badApp = dmgStage.appendingPathComponent("Qwegn.app", isDirectory: true)
+        try buildAdHocAppBundle(at: badApp, version: "0.51.0")
+        try FileManager.default.removeItem(at: badApp.appendingPathComponent("Contents/MacOS/qwg-agent"))
+        let dmgURL = root.appendingPathComponent("Qwegn-bad.dmg")
+
+        let hdi = Process()
+        hdi.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        hdi.arguments = ["create", "-volname", "Qwegn Bad", "-srcfolder", dmgStage.path, "-ov", "-format", "UDZO", dmgURL.path]
+        hdi.standardOutput = FileHandle.nullDevice
+        hdi.standardError = FileHandle.nullDevice
+        try hdi.run()
+        hdi.waitUntilExit()
+        XCTAssertEqual(hdi.terminationStatus, 0)
+
+        let dmgHash = try QWUpdateDownloader.sha256Hex(ofFileAt: dmgURL)
+        XCTAssertThrowsError(
+            try QWAppBundleUpdater.stageAppBundleFromVerifiedDmg(
+                dmgURL: dmgURL,
+                expectedSHA256: dmgHash,
+                targetAppURL: targetApp
+            )
+        )
     }
 }

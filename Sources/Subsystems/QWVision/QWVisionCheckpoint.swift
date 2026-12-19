@@ -82,6 +82,7 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
         "model.visual.",
         "vision.",
         "vision_tower.",
+        "vision_encoder.",
     ]
 
     private static let externalMergerAliases: [(logical: String, candidates: [String])] = [
@@ -91,6 +92,10 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
         ("merger.linear_fc1.bias", ["model.multi_modal_projector.linear_1.bias", "linear_proj.0.bias", "multi_modal_projector.linear_1.bias", "multi_modal_projector.fc1.bias", "projector.fc1.bias", "mm_projector.0.bias"]),
         ("merger.linear_fc2.weight", ["model.multi_modal_projector.linear_2.weight", "linear_proj.2.weight", "multi_modal_projector.linear_2.weight", "multi_modal_projector.fc2.weight", "projector.fc2.weight", "mm_projector.2.weight"]),
         ("merger.linear_fc2.bias", ["model.multi_modal_projector.linear_2.bias", "linear_proj.2.bias", "multi_modal_projector.linear_2.bias", "multi_modal_projector.fc2.bias", "projector.fc2.bias", "mm_projector.2.bias"]),
+        ("pre_mm_projector_norm.weight", ["pre_mm_projector_norm.weight"]),
+        ("patch_merger.merging_layer.weight", ["patch_merger.merging_layer.weight"]),
+        ("vision_language_adapter.w_in.weight", ["vision_language_adapter.w_in.weight"]),
+        ("vision_language_adapter.w_out.weight", ["vision_language_adapter.w_out.weight"]),
     ]
 
     private static func detectPrefix(in keys: some Sequence<String>) -> String {

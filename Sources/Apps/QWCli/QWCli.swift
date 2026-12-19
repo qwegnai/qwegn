@@ -163,7 +163,7 @@ public enum QWCli {
         case "q4":  kv = .q4
         default: throw CLIError.unpriceableKVMode(kvMode)
         }
-        let descriptor = try QWModelDescriptor.decode(configJSON: try Data(contentsOf: configURL))
+        let descriptor = try QWModelDescriptor.decode(configURL: configURL)
         let ram = QWAdmission.physicalMemoryBytes()
         let cap = capGB.map { Int64(($0 * 1_073_741_824).rounded()) } ?? Int64(ram ?? 0)
         guard cap > 0 else {

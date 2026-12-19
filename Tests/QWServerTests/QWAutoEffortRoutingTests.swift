@@ -119,4 +119,46 @@ final class QWAutoEffortRoutingTests: XCTestCase {
         XCTAssertTrue(logText.contains("POST /v1/cognitive/route -> 200 OK"), "Expected HTTP log entry, got:\n\(logText)")
         XCTAssertTrue(logText.contains("effort="), "Expected effort detail in log entry, got:\n\(logText)")
     }
+
+    func testBuildAutoEffortRouterPromptPreservesInitialSubstantiveTaskAcrossToolLoop() {
+        let messages = [
+            ChatMessage(role: "user", text: "Solve this 7-part reasoning, math, lipogram, and programming evaluation in full."),
+            ChatMessage(role: "assistant", text: "Running tool checks."),
+            ChatMessage(role: "tool", text: "[TIMEOUT exit_code=-1]"),
+            ChatMessage(role: "assistant", text: "Retrying computation."),
+            ChatMessage(role: "tool", text: "[TIMEOUT exit_code=-1]"),
+            ChatMessage(role: "user", text: "resume"),
+        ]
+        let routed = QWChatPolicyResolver.buildAutoEffortRouterPrompt(messages: messages)
+        XCTAssertNotNil(routed)
+        XCTAssertTrue(routed?.contains("Prior context:") == true)
+        XCTAssertTrue(routed?.contains("7-part reasoning, math, lipogram") == true)
+        XCTAssertTrue(routed?.contains("[TIMEOUT exit_code=-1]") == true)
+        XCTAssertTrue(routed?.contains("Current request:\nresume") == true)
+    }
+
+    func testResolveAutoDecisionRoutePreservesFallbackEffortOnLowConfidence() throws {
+        let json = """
+        {"recommended_tier":"balanced","recommended_effort":"medium","difficulty":"moderate","domain":"tool","costly_risk":0.31,"confidence":0.48,"sticky_guard_applied":false,"mode":"on","would_switch":false,"latency_ms":10.0}
+        """
+        let lowConf = try JSONDecoder().decode(QWRouteTurnResult.self, from: Data(json.utf8))
+
+        let preserved = QWChatPolicyResolver.resolveAutoDecisionRoute(from: lowConf, fallbackEffort: "xhigh")
+        XCTAssertEqual(preserved.effort, "xhigh")
+        XCTAssertEqual(preserved.reason, "fallback")
+        XCTAssertEqual(preserved.headerValue, "moderate->xhigh (0.48, fallback)")
+        XCTAssertTrue(preserved.applyEffort)
+
+        let autoDefault = QWChatPolicyResolver.resolveAutoDecisionRoute(from: lowConf, fallbackEffort: "auto")
+        XCTAssertEqual(autoDefault.effort, "medium")
+        XCTAssertEqual(autoDefault.reason, "fallback")
+
+        let highJson = """
+        {"recommended_tier":"fast","recommended_effort":"low","difficulty":"moderate","domain":"general","costly_risk":0.1,"confidence":0.92,"sticky_guard_applied":false,"mode":"on","would_switch":true,"latency_ms":10.0}
+        """
+        let highConf = try JSONDecoder().decode(QWRouteTurnResult.self, from: Data(highJson.utf8))
+        let overridden = QWChatPolicyResolver.resolveAutoDecisionRoute(from: highConf, fallbackEffort: "xhigh")
+        XCTAssertEqual(overridden.effort, "low")
+        XCTAssertEqual(overridden.reason, "override")
+    }
 }

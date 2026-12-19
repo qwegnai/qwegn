@@ -5,6 +5,7 @@ import Metal
 import QWAlloc
 import QWCore
 import QWDecision
+import QWGEMM
 import QWHAL
 import QWHead
 import QWLoad
@@ -57,14 +58,15 @@ extension QWDecisionWeightLoader {
         head: QWDecisionModelConfig.HeadKind,
         activationKind: QWModelDescriptor.ActivationKind,
         prefix: String,
+        vocab: Int,
         hidden: Int,
         source: QWDecisionWeightSource,
         hal: QWHal,
         buffers: inout [any MTLBuffer],
-        embedTokens: QWTensorValue
+        embedTokens: QWTensorValue?
     ) throws -> QWDecisionPackHeadWeights {
         let headAct: QWDecisionHeadActivation = switch activationKind {
-        case .silu, .situ: .silu
+        case .silu, .situ, .clampedReLU2: .silu
         case .gelu, .geluTanh: .gelu
         }
         switch head {
@@ -74,7 +76,7 @@ extension QWDecisionWeightLoader {
                 lmHeadBF16 = embedTokens
             } else if let lmName = resolveName(source, ["lm_head.weight", prefix + "lm_head.weight"]) {
                 lmHeadBF16 = try loadBF16Tensor(
-                    name: lmName, rows: embedTokens.shape.dims[0], cols: hidden,
+                    name: lmName, rows: vocab, cols: hidden,
                     source: source, hal: hal, buffers: &buffers
                 )
             } else {
@@ -273,5 +275,133 @@ extension QWDecisionWeightLoader {
             }
         }
         return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: QWTensorShape([rows, cols], .f16))
+    }
+
+    static func loadAttentionQKV(
+        qName: String, kName: String, vName: String,
+        qDim: Int, kvDim: Int, k: Int,
+        source: QWDecisionWeightSource, hal: QWHal, buffers: inout [any MTLBuffer]
+    ) throws -> (q: QWLinearWeight, k: QWLinearWeight, v: QWLinearWeight, qkv: QWLinearWeight?, kv: QWLinearWeight?) {
+        if let packed = try tryLoadPackedAttentionQKV(
+            qName: qName, kName: kName, vName: vName, qDim: qDim, kvDim: kvDim, k: k,
+            source: source, hal: hal, buffers: &buffers
+        ) {
+            return packed
+        }
+        let qW = try loadLinear(name: qName, n: qDim, k: k, source: source, hal: hal, buffers: &buffers)
+        let kW = try loadLinear(name: kName, n: kvDim, k: k, source: source, hal: hal, buffers: &buffers)
+        let vW = try loadLinear(name: vName, n: kvDim, k: k, source: source, hal: hal, buffers: &buffers)
+        return (qW, kW, vW, nil, nil)
+    }
+
+    private static func tryLoadPackedAttentionQKV(
+        qName: String, kName: String, vName: String,
+        qDim: Int, kvDim: Int, k: Int,
+        source: QWDecisionWeightSource, hal: QWHal, buffers: inout [any MTLBuffer]
+    ) throws -> (q: QWLinearWeight, k: QWLinearWeight, v: QWLinearWeight, qkv: QWLinearWeight?, kv: QWLinearWeight?)? {
+        switch source {
+        case .safetensors(let st):
+            guard let tq = st.tensor(qName), let tk = st.tensor(kName), let tv = st.tensor(vName),
+                  tq.dtype == .bf16, tk.dtype == .bf16, tv.dtype == .bf16 else { return nil }
+            let bQ = qDim * k * 2, bK = kvDim * k * 2, bV = kvDim * k * 2
+            guard tq.byteLength == bQ, tk.byteLength == bK, tv.byteLength == bV,
+                  bQ % 16 == 0, bK % 16 == 0 else { return nil }
+            let total = bQ + bK + bV
+            let buf = try allocSharedBuffer(bytes: total, hal: hal, buffers: &buffers)
+            let dst = buf.contents()
+            try withExtendedLifetime(buf) {
+                try st.withBytes(of: qName) { (r: UnsafeRawBufferPointer) in
+                    if let p = r.baseAddress { dst.copyMemory(from: p, byteCount: bQ) }
+                }
+                try st.withBytes(of: kName) { (r: UnsafeRawBufferPointer) in
+                    if let p = r.baseAddress { dst.advanced(by: bQ).copyMemory(from: p, byteCount: bK) }
+                }
+                try st.withBytes(of: vName) { (r: UnsafeRawBufferPointer) in
+                    if let p = r.baseAddress { dst.advanced(by: bQ + bK).copyMemory(from: p, byteCount: bV) }
+                }
+            }
+            return makeBF16QKVTuple(buf: buf, bQ: bQ, bK: bK, bV: bV, qDim: qDim, kvDim: kvDim, k: k)
+        case .qwp(let pack):
+            let eq = try pack.entry(qName), ek = try pack.entry(kName), ev = try pack.entry(vName)
+            guard let lq = PlaneLayout.resolve(eq), let oq = lq.offset(eq), let bQ = lq.byteCount(eq),
+                  let lk = PlaneLayout.resolve(ek), let ok = lk.offset(ek), let bK = lk.byteCount(ek),
+                  let lv = PlaneLayout.resolve(ev), let ov = lv.offset(ev), let bV = lv.byteCount(ev),
+                  bQ % 16 == 0, bK % 16 == 0, bK == bV else { return nil }
+            let total = bQ + bK + bV
+            if eq.rawOff != nil && ek.rawOff != nil && ev.rawOff != nil {
+                guard eq.kind != "f32", ek.kind != "f32", ev.kind != "f32",
+                      eq.kind != "f16", ek.kind != "f16", ev.kind != "f16",
+                      bQ == qDim * k * 2, bK == kvDim * k * 2 else { return nil }
+                let buf = try allocSharedBuffer(bytes: total, hal: hal, buffers: &buffers)
+                let dst = buf.contents()
+                try withExtendedLifetime(buf) {
+                    try pack.withRawPointer(at: oq, byteCount: bQ) { (p: UnsafeRawPointer) in dst.copyMemory(from: p, byteCount: bQ) }
+                    try pack.withRawPointer(at: ok, byteCount: bK) { (p: UnsafeRawPointer) in dst.advanced(by: bQ).copyMemory(from: p, byteCount: bK) }
+                    try pack.withRawPointer(at: ov, byteCount: bV) { (p: UnsafeRawPointer) in dst.advanced(by: bQ + bK).copyMemory(from: p, byteCount: bV) }
+                }
+                return makeBF16QKVTuple(buf: buf, bQ: bQ, bK: bK, bV: bV, qDim: qDim, kvDim: kvDim, k: k)
+            }
+            guard lq == .hq4, lk == .hq4, lv == .hq4,
+                  let kq = QWCheckpointTensorLoader.containerKind(from: eq),
+                  let kk = QWCheckpointTensorLoader.containerKind(from: ek),
+                  let kv = QWCheckpointTensorLoader.containerKind(from: ev),
+                  kq == kk, kk == kv else { return nil }
+            let buf = try allocSharedBuffer(bytes: total, hal: hal, buffers: &buffers)
+            let dst = buf.contents()
+            try withExtendedLifetime(buf) {
+                try pack.withRawPointer(at: oq, byteCount: bQ) { (p: UnsafeRawPointer) in dst.copyMemory(from: p, byteCount: bQ) }
+                try pack.withRawPointer(at: ok, byteCount: bK) { (p: UnsafeRawPointer) in dst.advanced(by: bQ).copyMemory(from: p, byteCount: bK) }
+                try pack.withRawPointer(at: ov, byteCount: bV) { (p: UnsafeRawPointer) in dst.advanced(by: bQ + bK).copyMemory(from: p, byteCount: bV) }
+            }
+            let reg = QWMRegion(buffer: buf, base: 0, length: buf.length)
+            guard let qV = QWWeightView(blocks: QWTensorValue(region: reg, offset: 0, shape: QWTensorShape([bQ / 2], .f16)), n: qDim, k: k, containerKind: kq),
+                  let kV = QWWeightView(blocks: QWTensorValue(region: reg, offset: bQ, shape: QWTensorShape([bK / 2], .f16)), n: kvDim, k: k, containerKind: kk),
+                  let vV = QWWeightView(blocks: QWTensorValue(region: reg, offset: bQ + bK, shape: QWTensorShape([bV / 2], .f16)), n: kvDim, k: k, containerKind: kv),
+                  let qkvV = QWWeightView(blocks: QWTensorValue(region: reg, offset: 0, shape: QWTensorShape([total / 2], .f16)), n: qDim + 2 * kvDim, k: k, containerKind: kq),
+                  let kvV = QWWeightView(blocks: QWTensorValue(region: reg, offset: bQ, shape: QWTensorShape([(bK + bV) / 2], .f16)), n: 2 * kvDim, k: k, containerKind: kk) else {
+                return nil
+            }
+            return (.quant(qV), .quant(kV), .quant(vV), .quant(qkvV), .quant(kvV))
+        }
+    }
+
+    private static func makeBF16QKVTuple(
+        buf: any MTLBuffer, bQ: Int, bK: Int, bV: Int, qDim: Int, kvDim: Int, k: Int
+    ) -> (q: QWLinearWeight, k: QWLinearWeight, v: QWLinearWeight, qkv: QWLinearWeight?, kv: QWLinearWeight?) {
+        let qW = QWLinearWeight.bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: 0, bytes: bQ), n: qDim, k: k))
+        let kW = QWLinearWeight.bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: bQ, bytes: bK), n: kvDim, k: k))
+        let vW = QWLinearWeight.bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: bQ + bK, bytes: bV), n: kvDim, k: k))
+        let qkvW = QWLinearWeight.bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: 0, bytes: bQ + bK + bV), n: qDim + 2 * kvDim, k: k))
+        let kvW = QWLinearWeight.bf16(QWGemmFP.BF16Bank(weights: QWFPBufferSlice(buffer: buf, offset: bQ, bytes: bK + bV), n: 2 * kvDim, k: k))
+        return (qW, kW, vW, qkvW, kvW)
+    }
+
+    static func packOptionalQKVBias(
+        qBias: QWTensorValue?, kBias: QWTensorValue?, vBias: QWTensorValue?,
+        qDim: Int, kvDim: Int, hal: QWHal, buffers: inout [any MTLBuffer]
+    ) throws -> QWTensorValue? {
+        guard qBias != nil || kBias != nil || vBias != nil else { return nil }
+        let total = qDim + 2 * kvDim
+        let buf = try allocSharedBuffer(bytes: total * 2, hal: hal, buffers: &buffers)
+        let dst = buf.contents()
+        memset(dst, 0, total * 2)
+        withExtendedLifetime(buf) {
+            if let qBias {
+                withExtendedLifetime(qBias.region.buffer) {
+                    dst.copyMemory(from: qBias.region.pointer.advanced(by: qBias.offset), byteCount: qDim * 2)
+                }
+            }
+            if let kBias {
+                withExtendedLifetime(kBias.region.buffer) {
+                    dst.advanced(by: qDim * 2).copyMemory(from: kBias.region.pointer.advanced(by: kBias.offset), byteCount: kvDim * 2)
+                }
+            }
+            if let vBias {
+                withExtendedLifetime(vBias.region.buffer) {
+                    dst.advanced(by: (qDim + kvDim) * 2).copyMemory(from: vBias.region.pointer.advanced(by: vBias.offset), byteCount: kvDim * 2)
+                }
+            }
+        }
+        return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: buf.length), offset: 0, shape: QWTensorShape([total], .f16))
     }
 }

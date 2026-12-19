@@ -151,6 +151,21 @@ public struct QWModelRoot: Sendable {
         return url
     }
 
+    /// Resolves `tokenizer.json` or `tekken.json` inside `directory`, preferring `tokenizer.json`.
+    public static func resolveTokenizerFile(
+        in directory: URL,
+        fileManager fm: FileManager = .default
+    ) -> URL? {
+        for name in ["tokenizer.json", "tekken.json"] {
+            let candidate = directory.appendingPathComponent(name, isDirectory: false)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     /// Derives a human-readable canonical model name from a model root URL or
     /// HuggingFace snapshot path (avoiding 40-char snapshot commit hashes).
     public static func canonicalModelName(for url: URL) -> String {

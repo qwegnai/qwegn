@@ -48,7 +48,7 @@ public enum QWQuant {
             guard FileManager.default.fileExists(atPath: cfgURL.path) else {
                 throw QWModelRootError.missingConfig(cfgURL.path)
             }
-            let desc = try QWModelDescriptor.decode(configJSON: Data(contentsOf: cfgURL))
+            let desc = try QWModelDescriptor.decode(configURL: cfgURL)
             try self.init(url: url, descriptor: desc)
         }
 

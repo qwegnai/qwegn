@@ -45,6 +45,16 @@ public enum QWCLIInstaller {
         return URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
+    public static func bundledAgentCLIPath(
+        bundledCLIPath: String,
+        fileManager: FileManager = .default
+    ) -> String? {
+        let dir = URL(fileURLWithPath: bundledCLIPath).deletingLastPathComponent()
+        let candidate = dir.appendingPathComponent("qwg-agent").path
+        guard fileManager.isExecutableFile(atPath: candidate) else { return nil }
+        return URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     public static func status(
         linkPaths: [String] = defaultLinkPaths,
         bundledCLIPath: String?,
@@ -133,10 +143,21 @@ public enum QWCLIInstaller {
                 try fileManager.removeItem(atPath: linkPath)
             }
             try fileManager.createSymbolicLink(atPath: linkPath, withDestinationPath: canonicalCLI)
+            if let agentBin = bundledAgentCLIPath(bundledCLIPath: canonicalCLI, fileManager: fileManager) {
+                let agentLink = parentURL.appendingPathComponent("qwg-agent").path
+                if (try? fileManager.attributesOfItem(atPath: agentLink)) != nil {
+                    try? fileManager.removeItem(atPath: agentLink)
+                }
+                try? fileManager.createSymbolicLink(atPath: agentLink, withDestinationPath: agentBin)
+            }
             return
         }
 
-        let shellCmd = "mkdir -p \(shellSingleQuoted(parentURL.path)) && ln -sfn \(shellSingleQuoted(canonicalCLI)) \(shellSingleQuoted(linkPath))"
+        var shellCmd = "mkdir -p \(shellSingleQuoted(parentURL.path)) && ln -sfn \(shellSingleQuoted(canonicalCLI)) \(shellSingleQuoted(linkPath))"
+        if let agentBin = bundledAgentCLIPath(bundledCLIPath: canonicalCLI, fileManager: fileManager) {
+            let agentLink = parentURL.appendingPathComponent("qwg-agent").path
+            shellCmd += " && ln -sfn \(shellSingleQuoted(agentBin)) \(shellSingleQuoted(agentLink))"
+        }
         let runner = privilegedShellRunner ?? defaultPrivilegedShellRunner
         try runner(shellCmd)
     }

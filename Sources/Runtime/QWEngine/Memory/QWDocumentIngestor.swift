@@ -22,26 +22,49 @@ public enum QWDocumentIngestor {
     private static let pdfTextCacheLock = NSLock()
     nonisolated(unsafe) private static var pdfTextCache: [String: String] = [:]
 
+    /// Resolves and caches the canonical trailing-slash prefix for `rootURL` once per scan.
+    public static func canonicalRootPrefix(
+        for rootURL: URL,
+        fileManager: FileManager = .default
+    ) -> String? {
+        var rootIsDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
+            return nil
+        }
+        let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        return canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
+    }
+
+    /// Validates that `candidateURL` resolves strictly inside a precomputed `canonicalRootPrefix`.
+    public static func validateContainedURL(
+        _ candidateURL: URL,
+        insideCanonicalRootPrefix rootPrefix: String,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(candidateURL.path, &st) == 0 else {
+            return nil
+        }
+        let canonicalRoot = rootPrefix.count > 1 && rootPrefix.hasSuffix("/")
+            ? String(rootPrefix.dropLast())
+            : rootPrefix
+        let canonicalCand = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonicalCand == canonicalRoot || canonicalCand.hasPrefix(rootPrefix) else {
+            return nil
+        }
+        return URL(fileURLWithPath: canonicalCand, isDirectory: false)
+    }
+
     /// Validates that `rootURL` exists as a directory (Law 26) and `candidateURL` resolves strictly inside it.
     public static func validateContainedURL(
         _ candidateURL: URL,
         inside rootURL: URL,
         fileManager: FileManager = .default
     ) -> URL? {
-        var rootIsDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: rootURL.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
+        guard let rootPrefix = canonicalRootPrefix(for: rootURL, fileManager: fileManager) else {
             return nil
         }
-        guard fileManager.fileExists(atPath: candidateURL.path) else {
-            return nil
-        }
-        let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let canonicalCand = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
-        guard canonicalCand == canonicalRoot || canonicalCand.hasPrefix(rootPrefix) else {
-            return nil
-        }
-        return URL(fileURLWithPath: canonicalCand, isDirectory: false)
+        return validateContainedURL(candidateURL, insideCanonicalRootPrefix: rootPrefix, fileManager: fileManager)
     }
 
     /// Extracts 1-based `[PDF: <relativePath>#p<N>]` page spans from an unlocked PDF inside `rootURL`.
@@ -122,6 +145,10 @@ public enum QWDocumentIngestor {
     /// Extracts ATX heading line-range anchors (`#`, `##`, `###`) from Markdown/text documents.
     public static func extractMarkdownSpans(content: String) -> [QWMemoryManifest.SpanAnchor] {
         let lines = content.components(separatedBy: .newlines)
+        return extractMarkdownSpans(lines: lines)
+    }
+
+    private static func extractMarkdownSpans(lines: [String]) -> [QWMemoryManifest.SpanAnchor] {
         guard !lines.isEmpty else { return [] }
         var headings: [(title: String, line: Int)] = []
         var inFence = false
@@ -157,7 +184,7 @@ public enum QWDocumentIngestor {
     ) -> [QWMemoryManifest.SpanAnchor] {
         let lines = content.components(separatedBy: .newlines)
         guard !lines.isEmpty else { return [] }
-        let atx = extractMarkdownSpans(content: content)
+        let atx = extractMarkdownSpans(lines: lines)
         let hasSubheadings = atx.contains { $0.label.hasPrefix("## ") || $0.label.hasPrefix("### ") }
         let looksLikeHeadingDoc = !atx.isEmpty && (
             hasSubheadings || atx.count <= max(4, lines.count / 12)

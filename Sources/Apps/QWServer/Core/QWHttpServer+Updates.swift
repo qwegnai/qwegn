@@ -112,15 +112,27 @@ extension QWHttpServer {
             return
         }
         let req = body.isEmpty ? nil : try? JSONDecoder().decode(QWUpdateInstallRequest.self, from: body)
+        let force = req?.force ?? false
+        let agentBusy = agentSupervisor?.hasActiveRun() ?? false
+        if force && agentBusy {
+            agentSupervisor?.stopSynchronously(timeoutSeconds: 3.0)
+        }
         do {
             let snapshot = try await updateService.installVerifiedPackage(
                 inferenceActive: isInferenceCurrentlyActive(),
-                force: req?.force ?? false
+                agentActive: agentBusy,
+                force: force
             )
             sendIsoJsonResponse(connection, status: 200, object: makeUpdateResponse(snapshot: snapshot))
         } catch let activeErr as QWServerUpdateInstallError {
-            let err = ServerErrorPayload(message: activeErr.localizedDescription, code: 409)
-            sendJsonResponse(connection, status: 409, object: err)
+            if activeErr == .agentActive {
+                let err: [String: Any] = ["error": ["code": "ACTIVE_RUN_CONFLICT", "type": "conflict_error", "message": activeErr.localizedDescription]]
+                let data = (try? JSONSerialization.data(withJSONObject: err)) ?? Data()
+                sendRawData(connection, status: 409, contentType: "application/json", data: data)
+            } else {
+                let err = ServerErrorPayload(message: activeErr.localizedDescription, code: 409)
+                sendJsonResponse(connection, status: 409, object: err)
+            }
         } catch let updateErr as QWUpdateError {
             let err = ServerErrorPayload(message: updateErr.localizedDescription, code: 400)
             sendJsonResponse(connection, status: 400, object: err)

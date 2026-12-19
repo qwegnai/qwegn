@@ -12,6 +12,7 @@ public struct QWDecisionSequenceInput: Sendable, Hashable, Equatable {
     public let chain: String
     public let images: [Data]
     public let pointerValidMask: [Bool]
+    public let positionIds: [Int]?
 
     public init(
         tokenIds: [Int],
@@ -22,7 +23,8 @@ public struct QWDecisionSequenceInput: Sendable, Hashable, Equatable {
         pairIndex: Int? = nil,
         chain: String = "default",
         images: [Data] = [],
-        pointerValidMask: [Bool] = []
+        pointerValidMask: [Bool] = [],
+        positionIds: [Int]? = nil
     ) {
         self.tokenIds = tokenIds
         self.topology = topology
@@ -33,6 +35,7 @@ public struct QWDecisionSequenceInput: Sendable, Hashable, Equatable {
         self.chain = chain
         self.images = images
         self.pointerValidMask = pointerValidMask
+        self.positionIds = positionIds
     }
 }
 
@@ -124,11 +127,47 @@ public struct QWDecisionBackendOutput: Sendable, Equatable {
     }
 }
 
+public struct QWDecisionStateCacheStats: Codable, Sendable, Equatable {
+    public let hits: Int
+    public let misses: Int
+    public let entryCount: Int
+    public let usedBytes: Int
+    public let budgetBytes: Int
+
+    enum CodingKeys: String, CodingKey {
+        case hits, misses
+        case entryCount = "entry_count"
+        case usedBytes = "used_bytes"
+        case budgetBytes = "budget_bytes"
+    }
+
+    public init(hits: Int, misses: Int, entryCount: Int, usedBytes: Int, budgetBytes: Int) {
+        self.hits = hits
+        self.misses = misses
+        self.entryCount = entryCount
+        self.usedBytes = usedBytes
+        self.budgetBytes = budgetBytes
+    }
+}
+
 /// Abstract hardware/model backend executing single-pass decision batches (`ADR-004`).
 public protocol QWDecisionExecutionBackend: Sendable {
     var decisionConfig: QWDecisionModelConfig { get }
     var maxContextLength: Int { get }
+    var capabilities: QWDecisionCapabilities { get }
+    var stateCacheStats: QWDecisionStateCacheStats? { get }
     func evaluate(_ request: QWDecisionBackendBatchRequest) async throws -> QWDecisionBackendOutput
+}
+
+extension QWDecisionExecutionBackend {
+    public var capabilities: QWDecisionCapabilities {
+        decisionConfig.capabilities(
+            maxContextLength: maxContextLength,
+            hasVision: decisionConfig.hasGridReadout || decisionConfig.usesNumbersThousandthsGrid
+        )
+    }
+
+    public var stateCacheStats: QWDecisionStateCacheStats? { nil }
 }
 
 /// Pure-host dense embedding backend seam sharing the decision engine's Metal 4 backbone.
@@ -141,6 +180,30 @@ public protocol QWEmbeddingExecutionBackend: Sendable {
         normalize: Bool,
         truncateDimensions: Int?
     ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double)
+    func embedBatch(
+        tokenBatches: [[Int]],
+        pooling: QWDecisionModelConfig.PoolingKind,
+        normalize: Bool,
+        truncateDimensions: Int?,
+        priority: QWGPUTurnPriority
+    ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double)
+}
+
+extension QWEmbeddingExecutionBackend {
+    public func embedBatch(
+        tokenBatches: [[Int]],
+        pooling: QWDecisionModelConfig.PoolingKind,
+        normalize: Bool,
+        truncateDimensions: Int?,
+        priority: QWGPUTurnPriority
+    ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double) {
+        try await embedBatch(
+            tokenBatches: tokenBatches,
+            pooling: pooling,
+            normalize: normalize,
+            truncateDimensions: truncateDimensions
+        )
+    }
 }
 
 /// Shared Matryoshka truncation, L2 normalization, and IEEE-754 base64 helpers.

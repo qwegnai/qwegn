@@ -19,6 +19,7 @@ APPLE_TEAM_ID="${APPLE_TEAM_ID:-}"
 APPLE_APP_PASSWORD="${APPLE_APP_SPECIFIC_PASSWORD:-}"
 SKIP_BUILD=0
 VERSION=""
+AGENT_BIN="${QWG_AGENT_BIN:-}"
 PKG_ID="ai.qwegn.pkg"
 
 while [[ $# -gt 0 ]]; do
@@ -52,8 +53,13 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --agent-bin)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "build_pkg.sh: --agent-bin needs a path" >&2; exit 2; }
+      AGENT_BIN="$2"
+      shift 2
+      ;;
     *)
-      echo "Usage: $0 [--output DIR] [--app-identity ID] [--installer-identity ID] [--notary-profile PROFILE] [--version X.Y.Z] [--skip-build]" >&2
+      echo "Usage: $0 [--output DIR] [--app-identity ID] [--installer-identity ID] [--notary-profile PROFILE] [--version X.Y.Z] [--agent-bin PATH] [--skip-build]" >&2
       exit 2
       ;;
   esac
@@ -95,10 +101,14 @@ mkdir -p \
   "$SCRIPTS_DIR" \
   "$RES_DIR"
 
-# 1. /Applications/Qwegn.app (with Info.plist, AppIcon.icns, and kernel*.metallib)
-./Scripts/build_app.sh --skip-build --version "$VERSION" --identity "$APP_IDENTITY" --output "$PKGROOT/Applications" >/dev/null
+# 1. /Applications/Qwegn.app (with Info.plist, AppIcon.icns, qwg-agent, and kernel*.metallib)
+BUILD_APP_ARGS=(--skip-build --version "$VERSION" --identity "$APP_IDENTITY" --output "$PKGROOT/Applications")
+if [[ -n "$AGENT_BIN" ]]; then
+  BUILD_APP_ARGS+=(--agent-bin "$AGENT_BIN")
+fi
+./Scripts/build_app.sh "${BUILD_APP_ARGS[@]}" >/dev/null
 
-# 2. /usr/local/bin/qwg and /usr/local/libexec/qwg-smc-helper + LaunchDaemon
+# 2. /usr/local/bin/qwg, /usr/local/bin/qwg-agent, and /usr/local/libexec/qwg-smc-helper + LaunchDaemon
 cp "$BIN_DIR/qwg" "$PKGROOT/usr/local/bin/qwg"
 chmod 755 "$PKGROOT/usr/local/bin/qwg"
 CLI_SIGN_FLAGS=(--force --sign "$APP_IDENTITY")
@@ -108,6 +118,9 @@ else
   CLI_SIGN_FLAGS+=(--options runtime --timestamp)
 fi
 /usr/bin/codesign "${CLI_SIGN_FLAGS[@]}" "$PKGROOT/usr/local/bin/qwg"
+cp "$PKGROOT/Applications/Qwegn.app/Contents/MacOS/qwg-agent" "$PKGROOT/usr/local/bin/qwg-agent"
+chmod 755 "$PKGROOT/usr/local/bin/qwg-agent"
+/usr/bin/codesign "${CLI_SIGN_FLAGS[@]}" "$PKGROOT/usr/local/bin/qwg-agent"
 
 cp "$BIN_DIR/qwg-smc-helper" "$PKGROOT/usr/local/libexec/qwg-smc-helper"
 chmod 755 "$PKGROOT/usr/local/libexec/qwg-smc-helper"
@@ -159,13 +172,14 @@ fi
 cat > "$SCRIPTS_DIR/preinstall" <<'SH'
 #!/bin/sh
 pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg-menu" >/dev/null 2>&1 || true
+pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg-agent" >/dev/null 2>&1 || true
 /bin/launchctl bootout system/ai.qwegn.smc-helper >/dev/null 2>&1 || true
 exit 0
 SH
 
 cat > "$SCRIPTS_DIR/postinstall" <<'SH'
 #!/bin/sh
-chmod 755 "/usr/local/bin/qwg" "/usr/local/libexec/qwg-smc-helper" "/usr/local/share/qwegn/uninstall.sh" 2>/dev/null || true
+chmod 755 "/usr/local/bin/qwg" "/usr/local/bin/qwg-agent" "/usr/local/libexec/qwg-smc-helper" "/usr/local/share/qwegn/uninstall.sh" 2>/dev/null || true
 chown root:wheel "/usr/local/libexec/qwg-smc-helper" "/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" 2>/dev/null || true
 chmod 644 "/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" 2>/dev/null || true
 /bin/launchctl bootstrap system "/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" >/dev/null 2>&1 || true
@@ -203,7 +217,7 @@ cat > "$RES_DIR/welcome.html" <<HTML
 <h3>Qwegn ${VERSION}</h3>
 <p>This installer places the following components on your Mac:</p>
 <ul>
-  <li><code>/usr/local/bin/qwg</code>: command-line engine and server</li>
+  <li><code>/usr/local/bin/qwg</code> and <code>/usr/local/bin/qwg-agent</code>: command-line engine, server, and local agent sidecar</li>
   <li><code>/Applications/Qwegn.app</code>: menu bar controller and bundled Metal 4 kernels</li>
   <li><code>/usr/local/libexec/qwg-smc-helper</code> and <code>/Library/LaunchDaemons/ai.qwegn.smc-helper.plist</code>: bounded fan control helper</li>
   <li><code>/usr/local/share/qwegn/</code>: quantizer support files and uninstaller</li>
@@ -223,7 +237,7 @@ cat > "$RES_DIR/conclusion.html" <<HTML
 <h3>Qwegn ${VERSION} is installed</h3>
 <ul>
   <li>Menu bar app: <code>/Applications/Qwegn.app</code></li>
-  <li>CLI: <code>/usr/local/bin/qwg</code></li>
+  <li>CLI: <code>/usr/local/bin/qwg</code> and <code>/usr/local/bin/qwg-agent</code></li>
   <li>Fan control helper: <code>/usr/local/libexec/qwg-smc-helper</code></li>
   <li>Python quantizer environment is created automatically on first <code>qwg quantize</code> in <code>~/Library/Application Support/Qwegn/venv/</code> (rebuild anytime with <code>qwg init --python</code>).</li>
 </ul>

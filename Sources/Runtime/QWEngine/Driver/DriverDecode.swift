@@ -45,13 +45,18 @@ extension QWEngineDriver {
         }
     }
 
+    private static func elapsedMicros(since startNs: UInt64) -> Double {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        return Double(nowNs >= startNs ? (nowNs - startNs) : 0) / 1_000.0
+    }
+
     /// Ordinary single-token forward pass across the 64-layer trunk.
     func forwardStep(_ session: QWEngineSession, token: Int) throws -> Int? {
         lastStepGPUStochastic = nil
         let arb = gpuTurnArbitrator
         arb?.acquirePrimaryStepSync()
         defer { arb?.releasePrimaryStep() }
-        let tStep0 = Date()
+        let tStep0Ns = DispatchTime.now().uptimeNanoseconds
         if let prevCB = session.lastCommitCB {
             session.lastCommitCB = nil
             prevCB.waitUntilCompleted()
@@ -83,7 +88,7 @@ extension QWEngineDriver {
         if let traceStep {
             emitActivationTraceEnvIfNeeded(step: traceStep, gdnMode: String(describing: gdnPrefillMode))
         }
-        let tEncode0 = Date()
+        let tEncode0Ns = DispatchTime.now().uptimeNanoseconds
         try copyEmbedRow(token, to: sc.x)
         if session.generated == 0 && !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: 1, to: sc.x)
@@ -197,7 +202,7 @@ extension QWEngineDriver {
             hal.end(cb, enc)
         }
         stepCBs?.append(cb)
-        let encodeUs = Date().timeIntervalSince(tEncode0) * 1e6
+        let encodeUs = Self.elapsedMicros(since: tEncode0Ns)
         cpuEncodeLedger.record(micros: encodeUs)
         let allCbs = stepCBs ?? [cb]
         for stepCb in allCbs {
@@ -245,7 +250,7 @@ extension QWEngineDriver {
         // The engine's own GPU busy ratio: the step's GPU busy time over the
         // wall time the step took. A ratio, not a percentage the host had to
         // guess at.
-        let wallUs = Date().timeIntervalSince(tStep0) * 1e6
+        let wallUs = Self.elapsedMicros(since: tStep0Ns)
         QWTrunkRuntimeSupport.recordGPUBusy(gpuSeconds: gpuUs, wallSeconds: wallUs)
         if let n = stepCBs?.count, n > 1 {
             QWTelemetryRegistry.shared.record("decode.cb_per_step", Double(n), provenance: .measured)
@@ -407,8 +412,8 @@ extension QWEngineDriver {
     ) throws -> (nextRow: Int, stagedCount: Int) {
         guard let streamer = moe.coldStreamer,
               let curCB = activeCB, let curEnc = activeEnc else { return (totalRows, 0) }
-        let tStage0 = Date()
-        defer { decodeTel.coldStageUs += Date().timeIntervalSince(tStage0) * 1e6 }
+        let tStage0Ns = DispatchTime.now().uptimeNanoseconds
+        defer { decodeTel.coldStageUs += Self.elapsedMicros(since: tStage0Ns) }
         activeEnc = nil
         activeCB = nil
         hal.end(curCB, curEnc)
@@ -428,9 +433,9 @@ extension QWEngineDriver {
             hal.end(resPair.0, resEnc)
             stepCBs?.append(resPair.0)
         }
-        let tWait0 = Date()
+        let tWait0Ns = DispatchTime.now().uptimeNanoseconds
         curCB.waitUntilCompleted()
-        decodeTel.coldWaitUs += Date().timeIntervalSince(tWait0) * 1e6
+        decodeTel.coldWaitUs += Self.elapsedMicros(since: tWait0Ns)
         if curCB.error != nil || curCB.status == .error {
             commandBufferErrors += 1
             throw hal.annotatedCommandBufferError(curCB, context: "cold expert route cb")
@@ -461,8 +466,8 @@ extension QWEngineDriver {
             stepCBs?.append(resPair.0)
         }
         decodeTel.coldStaged += prep.stagedCount
-        let tIO0 = Date()
-        defer { decodeTel.coldIOUs += Date().timeIntervalSince(tIO0) * 1e6 }
+        let tIO0Ns = DispatchTime.now().uptimeNanoseconds
+        defer { decodeTel.coldIOUs += Self.elapsedMicros(since: tIO0Ns) }
         if prep.stagedCount > 0 {
             if let onAfterGateUpIO {
                 guard let guPair = hal.begin() else {
@@ -524,8 +529,8 @@ extension QWEngineDriver {
               let slotMap = streamer.attachGPUSlotMap(device: hal.device) else {
             throw QWEngineDriverError.state("span map staging without a dynamic streamer or active CB")
         }
-        let tStage0 = Date()
-        defer { decodeTel.coldStageUs += Date().timeIntervalSince(tStage0) * 1e6 }
+        let tStage0Ns = DispatchTime.now().uptimeNanoseconds
+        defer { decodeTel.coldStageUs += Self.elapsedMicros(since: tStage0Ns) }
         let routes = moe.expertsPerTok
         let count = rows * routes
         if (spanMapIds?.length ?? 0) < 4 * count {
@@ -555,9 +560,9 @@ extension QWEngineDriver {
         hal.end(resCB, resEnc)
         stepCBs?.append(resCB)
 
-        let tWait0 = Date()
+        let tWait0Ns = DispatchTime.now().uptimeNanoseconds
         curCB.waitUntilCompleted()
-        decodeTel.coldWaitUs += Date().timeIntervalSince(tWait0) * 1e6
+        decodeTel.coldWaitUs += Self.elapsedMicros(since: tWait0Ns)
         if curCB.error != nil || curCB.status == .error {
             commandBufferErrors += 1
             throw hal.annotatedCommandBufferError(curCB, context: "cold expert route cb")
@@ -574,8 +579,8 @@ extension QWEngineDriver {
             ids: idxPtr, mapped: mapBuf.contents().assumingMemoryBound(to: Int32.self), count: count)
         decodeTel.coldStaged += prep.stagedCount
 
-        let tIO0 = Date()
-        defer { decodeTel.coldIOUs += Date().timeIntervalSince(tIO0) * 1e6 }
+        let tIO0Ns = DispatchTime.now().uptimeNanoseconds
+        defer { decodeTel.coldIOUs += Self.elapsedMicros(since: tIO0Ns) }
         if prep.stagedCount > 0 {
             guard let (guCB, guEnc) = hal.begin() else {
                 throw QWEngineDriverError.state("span map cold gateup cmdbuffer")

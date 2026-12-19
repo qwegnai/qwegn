@@ -36,6 +36,16 @@ public struct QWEpisodicRecoveredTurn: Codable, Sendable, Equatable {
     }
 }
 
+public struct QWEpisodicRecoveryReport: Sendable, Equatable {
+    public let turns: [QWEpisodicRecoveredTurn]
+    public let corruptLineCount: Int
+
+    public init(turns: [QWEpisodicRecoveredTurn], corruptLineCount: Int) {
+        self.turns = turns
+        self.corruptLineCount = corruptLineCount
+    }
+}
+
 public enum QWEpisodicStoreError: Error, Sendable, CustomStringConvertible {
     case invalidSessionId(String)
     case ioFailed(String)
@@ -127,6 +137,7 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
                 }
                 _ = Darwin.fchmod(fd, mode_t(0o600))
                 try Self.writeAll(fd: fd, data: payload)
+                try Self.fsyncFile(fd: fd)
             } else {
                 guard errno == ENOENT else {
                     throw QWEpisodicStoreError.ioFailed("lstat failed with errno \(errno)")
@@ -141,12 +152,13 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
                 defer { Darwin.close(fd) }
                 _ = Darwin.fchmod(fd, mode_t(0o600))
                 try Self.writeAll(fd: fd, data: payload)
+                try Self.fsyncFile(fd: fd)
             }
             return turns.count
         }
     }
 
-    public func recover(sessionId: String, query: String, limit: Int = 5) throws -> [QWEpisodicRecoveredTurn] {
+    public func recoverWithDiagnostics(sessionId: String, query: String, limit: Int = 5) throws -> QWEpisodicRecoveryReport {
         let clampedLimit = max(1, min(Self.maxRecoverLimit, limit))
         let target = try fileURL(for: sessionId)
         let rawData: Data? = try lock.withLock {
@@ -193,22 +205,31 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
             }
             return data
         }
-        guard let rawData, !rawData.isEmpty else { return [] }
+        guard let rawData, !rawData.isEmpty else {
+            return QWEpisodicRecoveryReport(turns: [], corruptLineCount: 0)
+        }
         let text = String(decoding: rawData, as: UTF8.self)
         var turns: [QWEpisodicTurn] = []
+        var corruptLineCount = 0
         for line in text.split(whereSeparator: \.isNewline) {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             if let turn = try? decoder.decode(QWEpisodicTurn.self, from: Data(line.utf8)) {
                 turns.append(turn)
+            } else {
+                corruptLineCount += 1
             }
         }
-        guard !turns.isEmpty else { return [] }
+        guard !turns.isEmpty else {
+            return QWEpisodicRecoveryReport(turns: [], corruptLineCount: corruptLineCount)
+        }
 
         let qTrim = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let qTokens = Self.tokenize(qTrim)
         if qTokens.isEmpty && qTrim.isEmpty {
-            return Array(turns.suffix(clampedLimit).reversed().map {
+            let recent = Array(turns.suffix(clampedLimit).reversed().map {
                 QWEpisodicRecoveredTurn(index: $0.index, role: $0.role, text: $0.text, timestampEpochMs: $0.timestampEpochMs, score: 1.0)
             })
+            return QWEpisodicRecoveryReport(turns: recent, corruptLineCount: corruptLineCount)
         }
 
         // BM25-inspired TF-IDF scoring over archived turns + substring bonus.
@@ -245,10 +266,19 @@ public final class QWEpisodicTranscriptStore: @unchecked Sendable {
                 timestampEpochMs: turn.timestampEpochMs, score: bm25
             ))
         }
-        return Array(scored.sorted {
+        let top = Array(scored.sorted {
             if $0.score != $1.score { return $0.score > $1.score }
             return $0.index > $1.index
         }.prefix(clampedLimit))
+        return QWEpisodicRecoveryReport(turns: top, corruptLineCount: corruptLineCount)
+    }
+
+    private static func fsyncFile(fd: Int32) throws {
+        while true {
+            if Darwin.fsync(fd) == 0 { return }
+            if errno == EINTR { continue }
+            throw QWEpisodicStoreError.ioFailed("fsync failed with errno \(errno)")
+        }
     }
 
     private static func writeAll(fd: Int32, data: Data) throws {

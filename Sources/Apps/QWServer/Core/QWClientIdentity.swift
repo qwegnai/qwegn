@@ -90,6 +90,7 @@ public enum QWClientIdentity {
         (["omp/", "omp-", "oh-my-pi", "pi-coding-agent"], "omp"),
         (["hermes"], "hermes"),
         (["llmprobe"], "llmprobe"),
+        (["qwg-agent"], "qwg-agent"),
         (["qwg-cli", "qwegine", "qwg/"], "qwg-cli"),
         (["cursor"], "cursor"),
         (["zed/"], "zed"),

@@ -692,6 +692,11 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
         var apple7Covered = Set<String>()
         for caps in [Self.naxCaps, apple7Caps] {
             for kv in QWKVMode.allCases {
+                let wrNames = QWRuntimeDoorPlanner.planWideResidual(
+                    geometry: geometries[0], halCaps: caps, kvMode: kv, pack: nil, hasMTP: true
+                ).map(\.name)
+                covered.formUnion(wrNames)
+                if !caps.isMetal4TensorCapable { apple7Covered.formUnion(wrNames) }
                 for geo in geometries {
                     for profile in profiles {
                         let names = QWRuntimeDoorPlanner.planStandard(
@@ -715,13 +720,20 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
         XCTAssertTrue(decisionApple7.contains("qwg_attn_topology_prefill_mma_d64"))
         XCTAssertTrue(decisionApple7.contains("qwg_attn_topology_prefill_mma_d128"))
 
+        let decisionNax = Set(QWRuntimeDoorPlanner.planDecision(
+            halCaps: Self.naxCaps, hasShortConv: false, hasAttn: true,
+            activationKind: .silu, isRotated: true, containerKinds: [.nativeAffine(bits: 4, group: 32)]
+        ).map(\.name))
+        XCTAssertTrue(decisionNax.contains("qwg_attn_topology_splitk_combine_f16"))
+        XCTAssertTrue(decisionNax.contains("qwg_decision_split_rope_qkv_f16"))
+
         let excluded: Set<String> = Set(QWKernelInventory.dense.filter { name in
             QWRuntimeDoorPlanner.hasKernelPrefix(name, "decision_")
                 || QWRuntimeDoorPlanner.hasKernelPrefix(name, "shortconv_")
                 || QWRuntimeDoorPlanner.hasKernelPrefix(name, "vis_")
                 || QWRuntimeDoorPlanner.hasKernelPrefix(name, "dflash_")
                 || QWRuntimeDoorPlanner.hasKernelPrefix(name, "dspine_")
-                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "attn_topology_prefill_")
+                || QWRuntimeDoorPlanner.hasKernelPrefix(name, "attn_topology_")
                 || [
                     "qwg_layernorm_f16", "qwg_post_rmsnorm_residual_add_f16", "qwg_head_sparse_vocab_rows_bf16",
                     "qwg_hf_f32_to_bf16_tap", "qwg_attn_headwise_sigmoid_gate_f16",

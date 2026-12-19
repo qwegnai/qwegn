@@ -108,17 +108,21 @@ public enum QWMemoryPack {
         in rootURL: URL,
         includeTests: Bool = false,
         includePDFs: Bool = true,
-        maxFileBytes: Int = maxSingleFileBytes
+        maxFileBytes: Int = maxSingleFileBytes,
+        previousManifest: QWMemoryManifest? = nil
     ) throws -> [DiscoveredFile] {
         let root = rootURL.standardizedFileURL
-        var rootIsDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &rootIsDir), rootIsDir.boolValue else {
+        guard let canonicalPrefix = QWDocumentIngestor.canonicalRootPrefix(for: root) else {
             return []
         }
         let ignoreMatcher = QWMemoryIgnoreMatcher(rootURL: root)
         let candidateRelPaths = listCandidateRelativePaths(in: root, ignoreMatcher: ignoreMatcher)
         let churnEpochByPath = queryGitLastCommitEpochs(in: root)
         let fm = FileManager.default
+        let prevByPath: [String: QWMemoryManifest.FileEntry] = Dictionary(
+            (previousManifest?.files ?? []).map { ($0.relativePath, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         var rawItems: [(file: DiscoveredFile, commitEpoch: Int64)] = []
         for relPath in candidateRelPaths {
@@ -126,7 +130,9 @@ public enum QWMemoryPack {
             if !includeTests && isConventionalTestFile(relativePath: relPath) { continue }
             let depth = structuralDepth(relativePath: relPath)
             let fileURL = root.appendingPathComponent(relPath, isDirectory: false)
-            guard let containedURL = QWDocumentIngestor.validateContainedURL(fileURL, inside: root, fileManager: fm) else {
+            guard let containedURL = QWDocumentIngestor.validateContainedURL(
+                fileURL, insideCanonicalRootPrefix: canonicalPrefix, fileManager: fm
+            ) else {
                 continue
             }
             if relPath.lowercased().hasSuffix(".pdf") {
@@ -162,9 +168,20 @@ public enum QWMemoryPack {
                 continue
             }
             let mtime = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-            let digest = Self.sha256Hex(data)
             let kind = QWMemoryManifest.SourceKind.infer(from: relPath)
-            let spans = QWDocumentIngestor.extractStructuralSpans(content: text)
+            let digest: String
+            let spans: [QWMemoryManifest.SpanAnchor]
+            if let prev = prevByPath[relPath],
+               prev.mtimeEpochSec == mtime,
+               prev.byteCount == size,
+               prev.sourceKind == kind,
+               !prev.sha256.isEmpty {
+                digest = prev.sha256
+                spans = prev.spanAnchors
+            } else {
+                digest = Self.sha256Hex(data)
+                spans = QWDocumentIngestor.extractStructuralSpans(content: text)
+            }
             let discovered = DiscoveredFile(
                 relativePath: relPath,
                 tier: depth,
@@ -242,6 +259,7 @@ public enum QWMemoryPack {
         clusterBlockTokens: Int = 512,
         kvMode: String = "q4",
         maxTokens: Int? = nil,
+        previousSymbolsByPath: [String: (sha256: String, symbols: [String])] = [:],
         onFileProgress: ((FileProgressUpdate) -> Void)?,
         tokenCounter: (String) throws -> Int
     ) rethrows -> BuiltEnvelope {
@@ -266,7 +284,14 @@ public enum QWMemoryPack {
         var totalRawTokens = runningTokens
         var exceededCap = false
         for (index, file) in files.enumerated() {
-            let symbols = QWMemoryVault.extractSymbols(from: file.content, relativePath: file.relativePath)
+            let symbols: [String]
+            if let cached = previousSymbolsByPath[file.relativePath],
+               !file.sha256.isEmpty,
+               cached.sha256 == file.sha256 {
+                symbols = cached.symbols
+            } else {
+                symbols = QWMemoryVault.extractSymbols(from: file.content, relativePath: file.relativePath)
+            }
             let normalizedBody = file.content.hasSuffix("\n") ? file.content : (file.content + "\n")
             let section = "\n[FILE: \(file.relativePath)]\n" + normalizedBody
             let heuristicTokens = max(1, (section.utf8.count + 3) / 4)

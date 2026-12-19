@@ -22,11 +22,14 @@ final class QWCLIInstallerTests: XCTestCase {
     func testStatusAndSymlinkInstallAndRelink() throws {
         let root = try makeTempDir()
         let bundledCLI = root.appendingPathComponent("Qwegn.app/Contents/MacOS/qwg")
+        let bundledAgent = root.appendingPathComponent("Qwegn.app/Contents/MacOS/qwg-agent")
         let otherCLI = root.appendingPathComponent("OldQwegn/qwg")
         try makeExecutable(at: bundledCLI)
+        try makeExecutable(at: bundledAgent)
         try makeExecutable(at: otherCLI)
 
         let linkURL = root.appendingPathComponent("bin/qwg")
+        let agentLinkURL = root.appendingPathComponent("bin/qwg-agent")
 
         XCTAssertEqual(
             QWCLIInstaller.status(linkPath: linkURL.path, bundledCLIPath: nil),
@@ -45,6 +48,9 @@ final class QWCLIInstallerTests: XCTestCase {
                 linkPath: linkURL.path,
                 targetPath: bundledCLI.resolvingSymlinksInPath().standardizedFileURL.path
             )
+        )
+        XCTAssertTrue(
+            QWCLIInstaller.status(linkPath: agentLinkURL.path, bundledCLIPath: bundledAgent.path).isLinkedToCurrentApp
         )
 
         // Replace symlink pointing elsewhere and verify relink.

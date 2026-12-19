@@ -32,6 +32,7 @@ done
 
 APP_PATH="${ROOT_PREFIX}/Applications/Qwegn.app"
 CLI_PATH="${ROOT_PREFIX}/usr/local/bin/qwg"
+AGENT_CLI_PATH="${ROOT_PREFIX}/usr/local/bin/qwg-agent"
 HELPER_BIN="${ROOT_PREFIX}/usr/local/libexec/qwg-smc-helper"
 HELPER_PLIST="${ROOT_PREFIX}/Library/LaunchDaemons/ai.qwegn.smc-helper.plist"
 HELPER_SOCK="${ROOT_PREFIX}/var/run/qwg-smc.sock"
@@ -44,6 +45,7 @@ fi
 
 if [[ -z "$ROOT_PREFIX" ]]; then
   pkill -TERM -f "${APP_PATH}/Contents/MacOS/qwg-menu" >/dev/null 2>&1 || true
+  pkill -TERM -f "${APP_PATH}/Contents/MacOS/qwg-agent" >/dev/null 2>&1 || true
 fi
 
 run_priv() {
@@ -54,13 +56,15 @@ run_priv() {
   fi
 }
 
-if [[ -e "$CLI_PATH" || -L "$CLI_PATH" ]]; then
-  if [[ -w "$(dirname "$CLI_PATH")" ]]; then
-    /bin/rm -f "$CLI_PATH"
-  else
-    run_priv /bin/rm -f "$CLI_PATH"
+for bin_link in "$CLI_PATH" "$AGENT_CLI_PATH"; do
+  if [[ -e "$bin_link" || -L "$bin_link" ]]; then
+    if [[ -w "$(dirname "$bin_link")" ]]; then
+      /bin/rm -f "$bin_link"
+    else
+      run_priv /bin/rm -f "$bin_link"
+    fi
   fi
-fi
+done
 
 if [[ -z "$ROOT_PREFIX" && ( -e "$HELPER_PLIST" || -e "$HELPER_BIN" ) ]]; then
   run_priv /bin/launchctl bootout system/ai.qwegn.smc-helper >/dev/null 2>&1 || true

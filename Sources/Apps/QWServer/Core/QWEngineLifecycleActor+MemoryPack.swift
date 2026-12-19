@@ -413,10 +413,22 @@ extension QWEngineLifecycleActor {
         }
     }
 
+    struct PreloadedMountContext: Sendable {
+        let manifest: QWMemoryManifest
+        let artifact: QWMemoryManifest.CacheArtifact
+        let alreadyPinnedTokens: [Int]?
+        let alreadyPinnedBytes: Int?
+        let symbolGraph: QWMemorySymbolGraph?
+        let denseVectors: QWMemoryDenseVectorStore?
+        let spanIndex: QWMemoryInvertedIndex?
+        let knownModifiedCount: Int?
+    }
+
     func mountMemoryPackHoldingTransition(
         at rawPath: String,
         waitForInFlight: Bool,
-        skipIfAlreadyMounted: Bool
+        skipIfAlreadyMounted: Bool,
+        preloaded: PreloadedMountContext? = nil
     ) async throws -> QWEngineInfoResponse.MountedMemoryPackInfo {
         let rootURL = try resolveValidatedMemoryRootURL(at: rawPath)
         if skipIfAlreadyMounted,
@@ -425,23 +437,29 @@ extension QWEngineLifecycleActor {
            let curInfo = statusBox.getMountedMemoryPackInfo() {
             return curInfo
         }
-        let manifest = try QWMemoryManifest.load(from: rootURL)
+        let manifest = try preloaded?.manifest ?? QWMemoryManifest.load(from: rootURL)
 
-        var geometryDigest: String? = nil
-        if case .loaded(let loaded) = state {
-            geometryDigest = loaded.descriptor.geometryDigestV3Hex
-        } else if !config.packPath.isEmpty,
-                  let assets = try? QWModelRuntimeAssets.load(packPath: config.packPath) {
-            geometryDigest = assets.descriptor.geometryDigestV3Hex
-        }
+        let artifact: QWMemoryManifest.CacheArtifact
+        if let pre = preloaded {
+            artifact = pre.artifact
+        } else {
+            var geometryDigest: String? = nil
+            if case .loaded(let loaded) = state {
+                geometryDigest = loaded.descriptor.geometryDigestV3Hex
+            } else if !config.packPath.isEmpty,
+                      let assets = try? QWModelRuntimeAssets.load(packPath: config.packPath) {
+                geometryDigest = assets.descriptor.geometryDigestV3Hex
+            }
 
-        guard let artifact = manifest.matchingCache(
-            modelName: config.modelName,
-            geometryDigest: geometryDigest,
-            kvMode: nil,
-            allowFallbackToAnyModel: false
-        ) else {
-            throw QWMemoryPackError.noMatchingCacheArtifact(modelName: config.modelName, kvMode: nil)
+            guard let matched = manifest.matchingCache(
+                modelName: config.modelName,
+                geometryDigest: geometryDigest,
+                kvMode: nil,
+                allowFallbackToAnyModel: false
+            ) else {
+                throw QWMemoryPackError.noMatchingCacheArtifact(modelName: config.modelName, kvMode: nil)
+            }
+            artifact = matched
         }
         let cacheURL = manifest.cacheFileURL(for: artifact, rootURL: rootURL)
         guard FileManager.default.fileExists(atPath: cacheURL.path) else {
@@ -458,15 +476,18 @@ extension QWEngineLifecycleActor {
         if waitForInFlight {
             await waitForInFlightRequests()
         }
+        let pinClusterBlock = (manifest.clusterBlockTokens != QWLSAConfig.defaultClusterBlock)
+            ? true
+            : config.lsaConfig.hasExplicitClusterBlockOverride
         let updatedLSA = QWLSAConfig(
             mode: QWLSAMode.resolve(artifact.lsaMode) ?? config.lsaConfig.mode,
             budget: config.lsaConfig.budget,
             clusterBlock: manifest.clusterBlockTokens,
             sidecarPath: config.lsaConfig.sidecarPath,
-            crossLoopReuse: config.lsaConfig.crossLoopReuse,
+            crossLoopReuse: config.lsaConfig.hasExplicitLoopShareOverride ? config.lsaConfig.crossLoopReuse : nil,
             loopShareStride: config.lsaConfig.loopShareStride,
             explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
-            explicitClusterBlock: true
+            explicitClusterBlock: pinClusterBlock
         )
         let lsaChanged = config.lsaConfig != updatedLSA
         if config.kvMode != enforcedKVMode || config.maxContext < requiredContext || lsaChanged {
@@ -490,16 +511,23 @@ extension QWEngineLifecycleActor {
         }
 
         let loaded = try await ensureLoaded()
-        loaded.modelBackend.unmountSharedBasePrefixes()
-        let mounted = try loaded.modelBackend.mountStandalonePrefixCache(from: cacheURL)
         let effectiveTokens: [Int]
         let effectiveBytes: Int
-        if !mounted.tokens.isEmpty {
-            effectiveTokens = mounted.tokens
-            effectiveBytes = mounted.byteCount
+        if let pinnedTokens = preloaded?.alreadyPinnedTokens,
+           !pinnedTokens.isEmpty,
+           (loaded.modelBackend.prefixCache.warmBytes ?? 0) > 0 {
+            effectiveTokens = pinnedTokens
+            effectiveBytes = preloaded?.alreadyPinnedBytes ?? artifact.cacheFileBytes
         } else {
-            effectiveTokens = Array(repeating: 1, count: max(1, artifact.tokenCount))
-            effectiveBytes = artifact.cacheFileBytes
+            loaded.modelBackend.unmountSharedBasePrefixes()
+            let mounted = try loaded.modelBackend.mountStandalonePrefixCache(from: cacheURL)
+            if !mounted.tokens.isEmpty {
+                effectiveTokens = mounted.tokens
+                effectiveBytes = mounted.byteCount
+            } else {
+                effectiveTokens = Array(repeating: 1, count: max(1, artifact.tokenCount))
+                effectiveBytes = artifact.cacheFileBytes
+            }
         }
 
         let cacheState = loaded.modelBackend.prefixCache
@@ -512,11 +540,18 @@ extension QWEngineLifecycleActor {
 
         let deltaCache = self.memoryDeltaCache
         let rootPath = rootURL.path
-        let modCount = await Task.detached(priority: .utility) {
-            deltaCache.invalidate()
+        let modCount: Int
+        if let knownMod = preloaded?.knownModifiedCount {
+            deltaCache.store(rootPath: rootPath, manifest: manifest, modifiedFileCount: knownMod)
             QWMemoryVault.clearTurnRecallCaches()
-            return deltaCache.cachedOrCompute(for: manifest, rootPath: rootPath)
-        }.value
+            modCount = knownMod
+        } else {
+            modCount = await Task.detached(priority: .utility) {
+                deltaCache.invalidate()
+                QWMemoryVault.clearTurnRecallCaches()
+                return deltaCache.cachedOrCompute(for: manifest, rootPath: rootPath)
+            }.value
+        }
         let info = QWEngineInfoResponse.MountedMemoryPackInfo(
             packName: manifest.packName,
             rootPath: rootPath,
@@ -540,7 +575,10 @@ extension QWEngineLifecycleActor {
             packName: manifest.packName,
             rootURL: rootURL,
             manifest: manifest,
-            isPrimaryCortex: true
+            isPrimaryCortex: true,
+            symbolGraph: preloaded?.symbolGraph,
+            denseVectors: preloaded?.denseVectors,
+            spanIndex: preloaded?.spanIndex
         ))
         self.statusBox.updateMountedMemoryPack(info)
         logger.log(.info, String(
@@ -567,50 +605,57 @@ extension QWEngineLifecycleActor {
             }
         }
         await withExclusiveTransition {
-            await waitForInFlightRequests()
-            memoryDeltaCache.invalidate()
-            QWMemoryVault.clearTurnRecallCaches()
-            if case .loaded(let loaded) = state {
-                loaded.modelBackend.unmountSharedBasePrefixes()
-                let cacheState = loaded.modelBackend.prefixCache
-                QWEngineTelemetryRegistry.shared.updateCacheUsage(
-                    warmBytes: cacheState.warmBytes,
-                    warmLimit: cacheState.isConfigured ? (cacheState.warmLimitBytes ?? 0) : 0,
-                    ssdBytes: cacheState.ssdBytes,
-                    ssdLimit: cacheState.isConfigured ? (cacheState.ssdLimitBytes ?? 0) : 0
-                )
-            }
-            let oldName = activeMemoryPack?.manifest.packName
-            activeMemoryPack = nil
-            if packIdentifier == nil || packIdentifier?.lowercased() == "all" {
-                vaultSetBox.unmountAll()
-            } else {
-                vaultSetBox.unmountPrimaryOnly()
-            }
-            statusBox.updateMountedMemoryPack(nil)
-            if preMountKVMode != nil || preMountMaxContext != nil || preMountLSAConfig != nil {
-                let savedKV = preMountKVMode ?? config.kvMode
-                let savedCtx = preMountMaxContext ?? config.maxContext
-                let savedLSA = preMountLSAConfig ?? config.lsaConfig
-                preMountKVMode = nil
-                preMountMaxContext = nil
-                preMountLSAConfig = nil
-                var updatedSources = config.sourceSummary
-                updatedSources.removeValue(forKey: "kvMode")
-                updatedSources.removeValue(forKey: "lsaMode")
-                let restored = config.updating(
-                    maxContext: savedCtx,
-                    kvMode: savedKV,
-                    lsaConfig: savedLSA,
-                    sourceSummary: updatedSources
-                )
-                self.config = restored
-                self.configRevision &+= 1
-                self.statusBox.updateConfig(restored)
-            }
-            if let oldName {
-                logger.log(.info, "[MemoryPack] Unmounted '\(oldName)' and unlocked kvMode")
-            }
+            await clearActiveMemoryPackLocked(
+                unmountAllVaults: packIdentifier == nil || packIdentifier?.lowercased() == "all"
+            )
+        }
+    }
+
+    /// Clears the primary mounted memory pack and restores pre-mount config; caller must hold `withExclusiveTransition`.
+    func clearActiveMemoryPackLocked(unmountAllVaults: Bool) async {
+        await waitForInFlightRequests()
+        memoryDeltaCache.invalidate()
+        QWMemoryVault.clearTurnRecallCaches()
+        if case .loaded(let loaded) = state {
+            loaded.modelBackend.unmountSharedBasePrefixes()
+            let cacheState = loaded.modelBackend.prefixCache
+            QWEngineTelemetryRegistry.shared.updateCacheUsage(
+                warmBytes: cacheState.warmBytes,
+                warmLimit: cacheState.isConfigured ? (cacheState.warmLimitBytes ?? 0) : 0,
+                ssdBytes: cacheState.ssdBytes,
+                ssdLimit: cacheState.isConfigured ? (cacheState.ssdLimitBytes ?? 0) : 0
+            )
+        }
+        let oldName = activeMemoryPack?.manifest.packName
+        activeMemoryPack = nil
+        if unmountAllVaults {
+            vaultSetBox.unmountAll()
+        } else {
+            vaultSetBox.unmountPrimaryOnly()
+        }
+        statusBox.updateMountedMemoryPack(nil)
+        if preMountKVMode != nil || preMountMaxContext != nil || preMountLSAConfig != nil {
+            let savedKV = preMountKVMode ?? config.kvMode
+            let savedCtx = preMountMaxContext ?? config.maxContext
+            let savedLSA = preMountLSAConfig ?? config.lsaConfig
+            preMountKVMode = nil
+            preMountMaxContext = nil
+            preMountLSAConfig = nil
+            var updatedSources = config.sourceSummary
+            updatedSources.removeValue(forKey: "kvMode")
+            updatedSources.removeValue(forKey: "lsaMode")
+            let restored = config.updating(
+                maxContext: savedCtx,
+                kvMode: savedKV,
+                lsaConfig: savedLSA,
+                sourceSummary: updatedSources
+            )
+            self.config = restored
+            self.configRevision &+= 1
+            self.statusBox.updateConfig(restored)
+        }
+        if let oldName {
+            logger.log(.info, "[MemoryPack] Unmounted '\(oldName)' and unlocked kvMode")
         }
     }
 

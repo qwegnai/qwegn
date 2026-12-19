@@ -660,7 +660,21 @@ extension QWEngineDriver {
         prefixCacheDirectory: URL?, prefixCacheSSDByteLimit: Int, mtpRelaxedMinProb: Double
     ) throws -> SpecializedTrunk {
         if cfg.isHyperStream {
+            if cfg.isWideResidual {
             let runtime = try autoreleasepool {
+                try QWWideResidualRuntime(
+                    packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
+                    osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
+                    prewarmDoors: [], prefixCacheWarmByteLimit: warmLimit,
+                    maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts,
+                    prefillChunkSize: prefillChunkSize, mtpRelaxedMinProb: mtpRelaxedMinProb
+                )
+            }
+            return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
+                    runtime.hal, runtime.hasVisionWeights, runtime.activeMtpDrafts,
+                    runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, lsaConfig)
+        }
+        let runtime = try autoreleasepool {
                 try QWHyperStreamRuntime(
                     packPath: packPath, maxTokens: maxTokens, kvMode: resolvedRawKV,
                     osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
@@ -686,6 +700,20 @@ extension QWEngineDriver {
             return (runtime, runtime.geometry, runtime.plan, choice.format, choice.declineReason,
                     runtime.hal, runtime.hasVisionWeights, mtpDrafts,
                     runtime.capacityPlan, runtime.capacityLogMessage, runtime.maxPrefillRows, lsaConfig)
+        }
+        if cfg.isWideResidual {
+            let runtime = try autoreleasepool {
+                try QWWideResidualRuntime(
+                    packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
+                    osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
+                    prewarmDoors: [], prefixCacheWarmByteLimit: warmLimit,
+                    maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts,
+                    prefillChunkSize: prefillChunkSize, mtpRelaxedMinProb: mtpRelaxedMinProb
+                )
+            }
+            return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
+                    runtime.hal, runtime.hasVisionWeights, runtime.activeMtpDrafts,
+                    runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, lsaConfig)
         }
         let runtime = try autoreleasepool {
             try QWInkling2Runtime(

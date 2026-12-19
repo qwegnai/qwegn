@@ -18,6 +18,14 @@ public final class QWEngineDecisionAdapter: QWDecisionExecutionBackend, @uncheck
     public let visionBackend: (any QWVisionBackend)?
     public let loadVision: Bool
 
+    public var capabilities: QWDecisionCapabilities {
+        decisionConfig.capabilities(
+            maxContextLength: maxContextLength,
+            hasVision: loadVision && (visionBackend?.isVisionEnabled ?? false),
+            isCoreAIBundle: false
+        )
+    }
+
     private static let evalQueue = DispatchQueue(
         label: "qwegn.decision.metal.eval",
         qos: .userInteractive

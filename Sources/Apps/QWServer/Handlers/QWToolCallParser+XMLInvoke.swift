@@ -12,10 +12,12 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
     public static let standard = QWToolCallEnvelope(openTag: "<tool_call>", closeTag: "</tool_call>")
     public static let ernie = QWToolCallEnvelope(openTag: "<ernie:tool_call>", closeTag: "</ernie:tool_call>")
     public static let gcml = QWToolCallEnvelope(openTag: "<｜GCML｜tool_calls>", closeTag: "</｜GCML｜tool_calls>")
+    public static let mistral = QWToolCallEnvelope(openTag: "[TOOL_CALLS]", closeTag: "")
     public static let knownEnvelopes: [QWToolCallEnvelope] = [
         .standard,
         .ernie,
         .gcml,
+        .mistral,
     ]
 
     public init(openTag: String, closeTag: String) {
@@ -44,6 +46,9 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
     public static func detect(in templateSource: String) -> QWToolCallEnvelope {
         if templateSource.contains(gcml.openTag) {
             return .gcml
+        }
+        if templateSource.contains(mistral.openTag) {
+            return .mistral
         }
         if let regex = try? NSRegularExpression(pattern: #"<｜[A-Za-z0-9_]+｜tool_calls?>"#),
            let m = regex.firstMatch(
@@ -193,6 +198,7 @@ extension QWToolCallParser {
         in afterOpen: Substring,
         envelope: QWToolCallEnvelope = .standard
     ) -> Range<String.Index>? {
+        guard !envelope.closeTag.isEmpty else { return nil }
         var searchFrom = afterOpen.startIndex
         while let close = afterOpen[searchFrom...].range(of: envelope.closeTag) {
             let prefix = afterOpen[..<close.lowerBound]

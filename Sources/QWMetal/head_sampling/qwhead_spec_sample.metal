@@ -29,18 +29,29 @@ static inline bool qw_cand_desc_before(float aVal, uint aId, float bVal, uint bI
     return (aVal != bVal) ? (aVal > bVal) : (aId < bId);
 }
 
-static inline void qw_bitonic_sort_512(threadgroup float* sVal, threadgroup uint* sId, uint tid, bool byIdAsc) {
-    for (uint k = 2u; k <= QW_SPEC_MAX_CAND; k <<= 1u) {
+static inline uint qw_next_pow2_512(uint count) {
+    if (count <= 1u) return 1u;
+    uint p = 2u;
+    while (p < count && p < QW_SPEC_MAX_CAND) p <<= 1u;
+    return min(p, QW_SPEC_MAX_CAND);
+}
+
+static inline void qw_bitonic_sort_pow2(
+        threadgroup float* sVal, threadgroup uint* sId, uint tid, bool byIdAsc, uint pow2) {
+    const uint active = pow2 >> 1u;
+    for (uint k = 2u; k <= pow2; k <<= 1u) {
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            uint low = tid & (j - 1u);
-            uint i = ((tid - low) << 1u) + low, ixj = i | j;
-            bool dir = ((i & k) == 0u);
-            float va = sVal[i], vb = sVal[ixj];
-            uint ia = sId[i], ib = sId[ixj];
-            bool firstBefore = byIdAsc ? (ia < ib) : qw_cand_desc_before(va, ia, vb, ib);
-            if (firstBefore != dir) {
-                sVal[i] = vb; sVal[ixj] = va;
-                sId[i] = ib; sId[ixj] = ia;
+            if (tid < active) {
+                uint low = tid & (j - 1u);
+                uint i = ((tid - low) << 1u) + low, ixj = i | j;
+                bool dir = ((i & k) == 0u);
+                float va = sVal[i], vb = sVal[ixj];
+                uint ia = sId[i], ib = sId[ixj];
+                bool firstBefore = byIdAsc ? (ia < ib) : qw_cand_desc_before(va, ia, vb, ib);
+                if (firstBefore != dir) {
+                    sVal[i] = vb; sVal[ixj] = va;
+                    sId[i] = ib; sId[ixj] = ia;
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -67,16 +78,17 @@ static inline bool qw_build_sparse_dist(
         QWSpecHeader hdr, uint vocab, float invT, uint effK, float topP, uint tid,
         threadgroup float* sVal, threadgroup uint* sId,
         threadgroup float* sTmp, threadgroup uint* sCtrl, thread uint& outKeepN) {
-    for (uint i = tid; i < QW_SPEC_MAX_CAND; i += 256u) {
+    const uint sortPow1 = qw_next_pow2_512(rawCount);
+    for (uint i = tid; i < sortPow1; i += 256u) {
         sVal[i] = (i < rawCount) ? inLogits[i] : -3.4028234e38f;
         sId[i] = (i < rawCount) ? inIds[i] : QW_SPEC_EMPTY_ID;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qw_bitonic_sort_512(sVal, sId, tid, false);
+    qw_bitonic_sort_pow2(sVal, sId, tid, false, sortPow1);
 
     float localSum = 0.0f;
-    for (uint i = tid; i < QW_SPEC_MAX_CAND; i += 256u) {
-        float w = (i < rawCount) ? qw_safe_exp((sVal[i] - hdr.maxLogit) * invT) : 0.0f;
+    for (uint i = tid; i < rawCount; i += 256u) {
+        float w = qw_safe_exp((sVal[i] - hdr.maxLogit) * invT);
         sVal[i] = w;
         localSum += w;
     }
@@ -111,12 +123,13 @@ static inline bool qw_build_sparse_dist(
 
     const uint keepN = sCtrl[1];
     const float keptMass = sTmp[0];
-    for (uint i = tid; i < QW_SPEC_MAX_CAND; i += 256u) {
+    const uint sortPow2 = qw_next_pow2_512(keepN);
+    for (uint i = tid; i < sortPow2; i += 256u) {
         if (i < keepN) { sVal[i] = sVal[i] / keptMass; }
         else { sVal[i] = 0.0f; sId[i] = QW_SPEC_EMPTY_ID; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qw_bitonic_sort_512(sVal, sId, tid, true);
+    qw_bitonic_sort_pow2(sVal, sId, tid, true, sortPow2);
     outKeepN = keepN;
     return true;
 }

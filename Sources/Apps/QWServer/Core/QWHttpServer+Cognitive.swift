@@ -75,10 +75,12 @@ private struct QWEpisodicRecoverHTTPRequest: Codable {
 private struct QWEpisodicRecoverHTTPResponse: Codable {
     let sessionId: String
     let turns: [QWEpisodicRecoveredTurn]
+    let corruptLines: Int
 
     enum CodingKeys: String, CodingKey {
         case turns
         case sessionId = "session_id"
+        case corruptLines = "corrupt_lines"
     }
 }
 
@@ -119,9 +121,20 @@ extension QWHttpServer {
             return QWCognitiveRails(runner: nil)
         }
         let act = self.actor
+        let caps = act.decisionSidecarStatus().capabilities
+        let rerankFn: QWCognitiveRails.RerankFn?
+        if caps?.supportsSequencePairRerank == true {
+            rerankFn = { (queryStr: String, docs: [String]) -> [QWRerankPairScore] in
+                try await act.rerankDocuments(query: queryStr, documents: docs).scores
+            }
+        } else {
+            rerankFn = nil
+        }
         return QWCognitiveRails(
             decideFn: { req in try await act.decide(req).response },
-            decideBatchFn: { reqs in try await act.decideBatch(reqs).map(\.response) }
+            decideBatchFn: { reqs in try await act.decideBatch(reqs).map(\.response) },
+            rerankFn: rerankFn,
+            capabilities: caps
         )
     }
 
@@ -185,11 +198,17 @@ extension QWHttpServer {
 
             case "/v1/cognitive/episodic/recover":
                 let req = try QWServerRequestDecoder.decode(QWEpisodicRecoverHTTPRequest.self, from: body)
-                let hits = try episodicStore.recover(sessionId: req.sessionId, query: req.query, limit: req.limit ?? 5)
-                logCognitive(200, detail: "hits=\(hits.count)")
+                let report = try episodicStore.recoverWithDiagnostics(sessionId: req.sessionId, query: req.query, limit: req.limit ?? 5)
+                if report.corruptLineCount > 0 {
+                    logger.log(.warn, "[Episodic] session=\(req.sessionId) skipped \(report.corruptLineCount) corrupt JSONL line(s)")
+                    logCognitive(200, detail: "hits=\(report.turns.count) corrupt=\(report.corruptLineCount)")
+                } else {
+                    logCognitive(200, detail: "hits=\(report.turns.count)")
+                }
                 sendJsonResponse(connection, status: 200, object: QWEpisodicRecoverHTTPResponse(
                     sessionId: req.sessionId,
-                    turns: hits
+                    turns: report.turns,
+                    corruptLines: report.corruptLineCount
                 ))
 
             case "/v1/cognitive/skills":
@@ -230,6 +249,9 @@ extension QWHttpServer {
                 }
                 logCognitive(200, detail: "diff=\(res.difficulty) effort=\(res.recommendedEffort) conf=\(String(format: "%.2f", res.confidence)) sticky=\(res.stickyGuardApplied) mode=\(res.mode.rawValue)")
                 sendJsonResponse(connection, status: 200, object: res)
+
+            case "/v1/cognitive/audit-claims":
+                await handleAuditClaimsRoute(connection: connection, body: body, trace: trace)
 
             default:
                 let err = ServerErrorPayload(message: "Not found: POST \(path)", type: "invalid_request_error", code: 404)

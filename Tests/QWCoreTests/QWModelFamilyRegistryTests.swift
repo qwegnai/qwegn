@@ -76,11 +76,13 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "modernbert")?.family, .modernBert)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "gigachat4")?.family, .gigachat4)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "nanbeige")?.family, .nanbeige)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "ministral3")?.family, .ministral3)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "mistral_large5")?.family, .mistralLarge5)
 
         let expected: Set<QWModelDescriptor.Family> = [
             .qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop, .glm5Next,
-            .ernie55MoE, .maxwellMoE, .qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense,
-            .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4, .nanbeige,
+            .ernie55MoE, .maxwellMoE, .qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .ministral3,
+            .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4, .nanbeige, .mistralLarge5,
         ]
         XCTAssertEqual(Set(QWModelDescriptor.Family.allCases), expected)
     }

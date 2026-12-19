@@ -74,6 +74,7 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
     public let usesLayerNormByDefault: Bool
     public let isHyperStreamTrunk: Bool
     public let isRecurrentLoopTrunk: Bool
+    public let isWideResidualTrunk: Bool
     public let moeRouterEnableExpertBias: Bool
     public let defaultMTPIsDense: Bool
     public let defaultMTPAttentionIsSparse: Bool?
@@ -111,6 +112,7 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         usesLayerNormByDefault: Bool = false,
         isHyperStreamTrunk: Bool? = nil,
         isRecurrentLoopTrunk: Bool? = nil,
+        isWideResidualTrunk: Bool? = nil,
         moeRouterEnableExpertBias: Bool = false,
         defaultMTPIsDense: Bool = false,
         defaultMTPAttentionIsSparse: Bool? = nil,
@@ -123,14 +125,14 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.usesPlusOneRMSNorm = usesPlusOneRMSNorm ?? [.qwen38Dense, .qwen38MoE, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
         self.usesQwenChatTemplateIds = usesQwenChatTemplateIds
             ?? [.qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop].contains(family)
-        self.defaultHasQKNorm = defaultHasQKNorm ?? ![.qwen2Dense, .llamaDense, .mistralDense, .gigachat4, .nanbeige].contains(family)
+        self.defaultHasQKNorm = defaultHasQKNorm ?? ![.qwen2Dense, .llamaDense, .mistralDense, .ministral3, .gigachat4, .nanbeige].contains(family)
         self.defaultAllFullAttention = defaultAllFullAttention
-            ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .nanbeige].contains(family)
+            ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .ministral3, .nanbeige].contains(family)
         self.defaultNormTopKProb = defaultNormTopKProb
             ?? [.qwen38MoE, .qwen38FlashNext, .qwen4MoE, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4].contains(family)
         self.requiresSparseMoEConfig = requiresSparseMoEConfig ?? (family == .qwen3MoE)
         self.disallowsMoEConfig = disallowsMoEConfig
-            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .qwen38Dense, .qwen4Dense, .senseNovaLoop, .nanbeige].contains(family)
+            ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .ministral3, .qwen38Dense, .qwen4Dense, .senseNovaLoop, .nanbeige].contains(family)
         self.maxSpeculativeDrafts = maxSpeculativeDrafts ?? 15
         self.supportsExpertStreaming = supportsExpertStreaming ?? true
         self.isOfficialSupported = isOfficialSupported
@@ -151,6 +153,7 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.usesLayerNormByDefault = usesLayerNormByDefault
         self.isHyperStreamTrunk = isHyperStreamTrunk ?? [.qwen38FlashNext, .qwen4Dense, .qwen4MoE].contains(family)
         self.isRecurrentLoopTrunk = isRecurrentLoopTrunk ?? (family == .inkling2Loop)
+        self.isWideResidualTrunk = isWideResidualTrunk ?? (family == .mistralLarge5)
         self.moeRouterEnableExpertBias = moeRouterEnableExpertBias
         self.defaultMTPIsDense = defaultMTPIsDense
         self.defaultMTPAttentionIsSparse = defaultMTPAttentionIsSparse
@@ -427,6 +430,14 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             defaultHasQKNorm: false, defaultAllFullAttention: true, defaultNormTopKProb: false,
             isOfficialSupported: true
         ),
+        QWModelFamilySpec(
+            modelType: "ministral3", family: .ministral3, defaultAttnOutputGate: false,
+            usesPlusOneRMSNorm: false, usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: false, defaultAllFullAttention: true, defaultNormTopKProb: false,
+            disallowsMoEConfig: true, isOfficialSupported: true,
+            defaultRole: .causalLM, defaultHeadDimFromHidden: true,
+            defaultPartialRotaryOne: true, allowsAutoMap: true
+        ),
         // LFM2 / LFM3 / LFM2-Encoder / ModernBERT decision & hybrid encoder families.
         QWModelFamilySpec(
             modelType: "lfm2", family: .lfm2, defaultAttnOutputGate: false,
@@ -601,6 +612,35 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             defaultHeadDimFromHidden: true,
             defaultPartialRotaryOne: true,
             allowsAutoMap: true
+        ),
+        QWModelFamilySpec(
+            modelType: "mistral_large5",
+            family: .mistralLarge5,
+            defaultAttnOutputGate: false,
+            defaultExpertGateType: "sigmoid",
+            usesPlusOneRMSNorm: false,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: false,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: true,
+            maxSpeculativeDrafts: 3,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultSharedExpertHasGate: false,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 2,
+                imStartTokenId: 3,
+                imEndTokenId: 4,
+                thinkTokenId: 34,
+                endThinkTokenId: 35,
+                extraStopTokenIds: [2],
+                usesChatTemplateIds: false
+            ),
+            defaultVisionMean: [0.48145466, 0.4578275, 0.40821073],
+            defaultVisionStd: [0.26862954, 0.26130258, 0.27577711],
+            defaultPartialRotaryOne: true,
+            isWideResidualTrunk: true,
+            moeRouterEnableExpertBias: true
         ),
     ]
 

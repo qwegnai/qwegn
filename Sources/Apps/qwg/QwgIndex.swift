@@ -143,10 +143,12 @@ struct Index: ParsableCommand {
         }
         let kvModeName = String(describing: validatedKVMode)
 
+        let existingManifest = try? QWMemoryManifest.load(from: rootURL)
         let files = try QWMemoryPack.discoverFiles(
             in: rootURL,
             includeTests: includeTests,
-            maxFileBytes: max(1, maxFileKB) * 1024
+            maxFileBytes: max(1, maxFileKB) * 1024,
+            previousManifest: existingManifest
         )
         guard !files.isEmpty else {
             FileHandle.standardError.write("qwg index: error: no indexable source files found in '\(rootURL.path)'\n".data(using: .utf8)!)
@@ -160,15 +162,25 @@ struct Index: ParsableCommand {
             let requestedBudget = maxTokens > 0
                 ? maxTokens
                 : (fullPrefix ? nil : QWMemoryVault.defaultCortexTokenBudget)
+            let previousSymbols: [String: (sha256: String, symbols: [String])] = Dictionary(
+                (existingManifest?.files ?? []).compactMap { entry in
+                    guard !entry.sha256.isEmpty else { return nil }
+                    return (entry.relativePath, (sha256: entry.sha256, symbols: entry.symbols))
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
             let built = QWMemoryPack.buildEnvelope(
                 packName: resolvedPackName,
                 rootPath: rootURL.path,
                 files: files,
                 clusterBlockTokens: clusterBlock,
                 kvMode: kvModeName,
-                maxTokens: requestedBudget
+                maxTokens: requestedBudget,
+                previousSymbolsByPath: previousSymbols,
+                onFileProgress: nil,
+                tokenCounter: { max(1, ($0.utf8.count + 3) / 4) }
             )
-            var manifest = (try? QWMemoryManifest.load(from: rootURL)) ?? QWMemoryManifest(
+            var manifest = existingManifest ?? QWMemoryManifest(
                 packName: resolvedPackName,
                 rootPath: rootURL.path
             )
@@ -185,6 +197,7 @@ struct Index: ParsableCommand {
                 : QWMemorySemanticIndex.build(entries: vaultOnly, rootPath: rootURL.path, contentsByPath: contentsByPath)
             Self.saveVaultV2ArtifactsSync(
                 rootURL: rootURL, files: files, manifest: &manifest,
+                existingManifest: existingManifest,
                 embedModel: embedModel, settings: settings, noDenseVectors: noDenseVectors
             )
             try manifest.save(to: rootURL)
@@ -268,6 +281,13 @@ struct Index: ParsableCommand {
             effectiveMaxTokens = min(QWMemoryVault.defaultCortexTokenBudget, defaultBudgetCeiling)
         }
 
+        let previousSymbols: [String: (sha256: String, symbols: [String])] = Dictionary(
+            (existingManifest?.files ?? []).compactMap { entry in
+                guard !entry.sha256.isEmpty else { return nil }
+                return (entry.relativePath, (sha256: entry.sha256, symbols: entry.symbols))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         let built = try QWMemoryPack.buildEnvelope(
             packName: resolvedPackName,
             rootPath: rootURL.path,
@@ -275,6 +295,8 @@ struct Index: ParsableCommand {
             clusterBlockTokens: clusterBlock,
             kvMode: kvModeName,
             maxTokens: effectiveMaxTokens,
+            previousSymbolsByPath: previousSymbols,
+            onFileProgress: nil,
             tokenCounter: { try tok.encode($0).count }
         )
         let wire = try QWEngineLifecycleActor.renderMemoryEnvelopeWire(
@@ -283,7 +305,7 @@ struct Index: ParsableCommand {
         )
         let memoryTokens = try tok.encode(wire)
 
-        var manifest = (try? QWMemoryManifest.load(from: rootURL)) ?? QWMemoryManifest(
+        var manifest = existingManifest ?? QWMemoryManifest(
             packName: resolvedPackName,
             rootPath: rootURL.path
         )
@@ -300,6 +322,7 @@ struct Index: ParsableCommand {
             : QWMemorySemanticIndex.build(entries: vaultEntries, rootPath: rootURL.path, contentsByPath: contentsByPath)
         Self.saveVaultV2ArtifactsSync(
             rootURL: rootURL, files: files, manifest: &manifest,
+            existingManifest: existingManifest,
             embedModel: embedModel, settings: settings, noDenseVectors: noDenseVectors
         )
 
@@ -610,70 +633,68 @@ struct Index: ParsableCommand {
         rootURL: URL,
         files: [QWMemoryPack.DiscoveredFile],
         manifest: inout QWMemoryManifest,
+        existingManifest: QWMemoryManifest?,
         embedModel: String?,
         settings: QWServerSettings,
         noDenseVectors: Bool
     ) {
-        let graph = QWMemorySymbolGraph.build(files: files.map { ($0.relativePath, $0.content) })
-        if !graph.declarations.isEmpty, (try? graph.save(to: rootURL)) != nil {
-            manifest.symbolGraphFile = "symbol_graph.json"
-        }
-        let spanIdx = QWMemoryInvertedIndex.build(
-            entries: manifest.files,
-            rootURL: rootURL,
-            contentsByPath: Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, $0.content) })
-        )
-        if !spanIdx.units.isEmpty, (try? spanIdx.save(to: QWMemoryManifest.spanIndexURL(in: rootURL))) != nil {
-            manifest.spanIndexFile = "span_index.qidx"
-        }
-        guard !noDenseVectors else { return }
         let rawEmbedRef = (embedModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? (settings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : settings.decisionModelPackPath)
-        guard let rawEmbedRef else { return }
-        let resolvedRef = settings.resolveModelReference(rawEmbedRef, allowArbitraryFilesystemPaths: true)
-        let packPath = resolvedRef.packPath.isEmpty ? rawEmbedRef.expandingTildePath : resolvedRef.packPath
-        guard FileManager.default.fileExists(atPath: packPath) else { return }
+        var resolvedPackPath: String? = nil
+        var embedModelId: String? = nil
+        if !noDenseVectors, let rawEmbedRef {
+            let resolvedRef = settings.resolveModelReference(rawEmbedRef, allowArbitraryFilesystemPaths: true)
+            let packPath = resolvedRef.packPath.isEmpty ? rawEmbedRef.expandingTildePath : resolvedRef.packPath
+            if FileManager.default.fileExists(atPath: packPath) {
+                resolvedPackPath = packPath
+                embedModelId = resolvedRef.modelName.isEmpty
+                    ? URL(fileURLWithPath: packPath).lastPathComponent
+                    : resolvedRef.modelName
+            }
+        }
 
-        final class VecBox: @unchecked Sendable { var vectors: [[Float]]? = nil }
-        let box = VecBox()
+        final class SyncActorBox: @unchecked Sendable { var actor: QWEngineLifecycleActor? = nil }
+        final class ManifestBox: @unchecked Sendable {
+            var manifest: QWMemoryManifest
+            init(_ m: QWMemoryManifest) { self.manifest = m }
+        }
+        let box = SyncActorBox()
+        let mBox = ManifestBox(manifest)
+        let cachedEmbedFn: (@Sendable ([String]) async throws -> [[Float]])?
+        if let packPath = resolvedPackPath {
+            cachedEmbedFn = { texts in
+                if box.actor == nil {
+                    let a = QWEngineLifecycleActor(
+                        config: QWEngineLifecycleActor.Config(packPath: "", modelName: ""),
+                        logger: QWServerLogger(level: .none)
+                    )
+                    try await a.loadDecisionSidecar(packPath: packPath)
+                    box.actor = a
+                }
+                let res = try await box.actor!.embedTexts(
+                    texts, normalize: true, dimensions: QWMemoryDenseVectorStore.defaultDimension
+                )
+                return res.embeddings
+            }
+        } else {
+            cachedEmbedFn = nil
+        }
+
         let sem = DispatchSemaphore(value: 0)
-        let chunkInputs = QWMountedVaultSet.buildDenseChunkInputs(discoveredFiles: files)
-        guard !chunkInputs.isEmpty else { return }
-        let snippets = chunkInputs.map(\.snippet)
         Task {
             defer { sem.signal() }
-            let actor = QWEngineLifecycleActor(
-                config: QWEngineLifecycleActor.Config(packPath: "", modelName: ""),
-                logger: QWServerLogger(level: .none)
+            _ = try? await QWEngineLifecycleActor.buildAndSaveVaultV2Artifacts(
+                rootURL: rootURL,
+                discoveredFiles: files,
+                manifest: &mBox.manifest,
+                embedBatchFn: cachedEmbedFn,
+                enableDenseVectors: !noDenseVectors,
+                existingManifest: existingManifest,
+                embedModelId: embedModelId,
+                inlineDenseChunkThreshold: Int.max
             )
-            guard (try? await actor.loadDecisionSidecar(packPath: packPath)) != nil else { return }
-            var out: [[Float]] = []
-            var cursor = 0
-            while cursor < snippets.count {
-                let end = min(snippets.count, cursor + 16)
-                let batch = Array(snippets[cursor..<end])
-                guard let res = try? await actor.embedTexts(
-                    batch, normalize: true, dimensions: QWMemoryDenseVectorStore.defaultDimension
-                ), res.embeddings.count == batch.count else {
-                    return
-                }
-                out.append(contentsOf: res.embeddings)
-                cursor = end
-            }
-            box.vectors = out
         }
         sem.wait()
-        if let vecs = box.vectors, vecs.count == chunkInputs.count {
-            let store = QWMemoryDenseVectorStore(
-                dimension: QWMemoryDenseVectorStore.defaultDimension,
-                relativePaths: chunkInputs.map(\.path),
-                anchors: chunkInputs.map(\.anchor),
-                vectors: vecs
-            )
-            if (try? store.save(to: QWMemoryManifest.denseVectorsURL(in: rootURL))) != nil {
-                manifest.denseVectorFile = "dense_vectors.qvec"
-                manifest.denseVectorDim = QWMemoryDenseVectorStore.defaultDimension
-            }
-        }
+        manifest = mBox.manifest
     }
 }

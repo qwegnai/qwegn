@@ -37,8 +37,10 @@ public final class QWHttpServer: @unchecked Sendable {
     let replyModelCacheLock = NSLock()
     var replyModelCache: ReplyModelCatalogCache?
     let responsesStore = QWResponsesStore()
+    let stickyToolStore = QWSessionStickyToolStore()
     let episodicStore: QWEpisodicTranscriptStore
     let sessionTree: QWSessionTree
+    let agentSupervisor: QWAgentSupervisor?
 
     var activeConnectionCount: Int {
         connectionStateLock.withLock { cancellationHubs.count }
@@ -55,9 +57,11 @@ public final class QWHttpServer: @unchecked Sendable {
         allowedWorkspaceRoots: [String] = [],
         maxConcurrentConnections: Int = 64,
         requestReadTimeoutSeconds: TimeInterval = 30.0,
+        settingsFileURL: URL? = nil,
         enableAutoUpdateChecks: Bool = false,
         updateService: QWServerUpdateService? = nil,
-        modelPullService: QWModelPullService? = nil
+        modelPullService: QWModelPullService? = nil,
+        enableAgent: Bool = true
     ) {
         self.init(
             actor: actor,
@@ -71,9 +75,11 @@ public final class QWHttpServer: @unchecked Sendable {
             maxConcurrentConnections: maxConcurrentConnections,
             requestReadTimeoutSeconds: requestReadTimeoutSeconds,
             finderRevealRunner: nil,
+            settingsFileURL: settingsFileURL,
             enableAutoUpdateChecks: enableAutoUpdateChecks,
             updateService: updateService,
-            modelPullService: modelPullService
+            modelPullService: modelPullService,
+            enableAgent: enableAgent
         )
     }
 
@@ -88,14 +94,16 @@ public final class QWHttpServer: @unchecked Sendable {
         allowedWorkspaceRoots: [String] = [],
         maxConcurrentConnections: Int = 64,
         requestReadTimeoutSeconds: TimeInterval = 30.0,
-        finderRevealRunner: (@Sendable ([String]) async throws -> Int32)?,
+        finderRevealRunner: (@Sendable ([String]) async throws -> Int32)? = nil,
         modelCatalogScanner: (@Sendable () -> [QWServerSettings.DiscoveredModel])? = nil,
         settingsFileURL: URL? = nil,
         enableAutoUpdateChecks: Bool = false,
         updateService: QWServerUpdateService? = nil,
         modelPullService: QWModelPullService? = nil,
         episodicStore: QWEpisodicTranscriptStore = QWEpisodicTranscriptStore(),
-        sessionTree: QWSessionTree = QWSessionTree()
+        sessionTree: QWSessionTree = QWSessionTree(),
+        enableAgent: Bool = true,
+        agentSupervisor: QWAgentSupervisor? = nil
     ) {
         self.actor = actor
         self.host = host
@@ -125,6 +133,7 @@ public final class QWHttpServer: @unchecked Sendable {
         self.modelPullService = modelPullService ?? QWModelPullService(cacheFileURL: hubCacheURL)
         self.episodicStore = episodicStore
         self.sessionTree = sessionTree
+        self.agentSupervisor = agentSupervisor ?? QWAgentSupervisor.makeDefault(enabled: enableAgent, apiKey: self.apiKey, logger: logger)
         if !allowedWorkspaceRoots.isEmpty {
             actor.configureAllowedWorkspaceRoots(allowedWorkspaceRoots)
         }
@@ -211,6 +220,7 @@ public final class QWHttpServer: @unchecked Sendable {
     }
 
     public func stop() {
+        agentSupervisor?.stopSynchronously(timeoutSeconds: 3.0)
         listener?.cancel()
         listener = nil
         let svc = updateService
@@ -339,7 +349,7 @@ public final class QWHttpServer: @unchecked Sendable {
         guard let allowed = QWHttpSecurity.resolvedAllowedOrigin(origin, allowlist: corsAllowedOrigins) else {
             return ""
         }
-        return "Access-Control-Allow-Origin: \(allowed)\r\nAccess-Control-Expose-Headers: x-request-id, x-session-id, x-qwegn-decision-route\r\nVary: Origin\r\n"
+        return "Access-Control-Allow-Origin: \(allowed)\r\nAccess-Control-Expose-Headers: x-request-id, x-session-id, x-qwegn-decision-route, x-qwegn-grounding-audit, x-qwegn-tool-firewall, x-qwegn-tools-pruned\r\nVary: Origin\r\n"
     }
 
     private func receiveNextChunk(
@@ -413,12 +423,17 @@ public final class QWHttpServer: @unchecked Sendable {
         headers: [String: String],
         body: Data
     ) {
+        let cleanPath = path.components(separatedBy: "?").first ?? path
+        if isAgentProxyPath(cleanPath) {
+            handleAgentProxy(connection: connection, method: method, path: path, cleanPath: cleanPath, headers: headers, body: body)
+            return
+        }
         if method == "OPTIONS" {
             var corsHeader = "HTTP/1.1 204 No Content\r\n"
             corsHeader += corsHeaderLines(for: connection)
-            corsHeader += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-            corsHeader += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, x-request-id, x-session-id, x-qwegn-client, x-client-name, x-title\r\n"
-            corsHeader += "Access-Control-Expose-Headers: x-request-id, x-session-id, x-qwegn-decision-route\r\n"
+            corsHeader += "Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\n"
+            corsHeader += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, x-request-id, x-session-id, x-qwegn-client, x-client-name, x-title, x-qwegn-grounding-audit, x-qwegn-tool-firewall, x-qwegn-tool-schema-prune, x-qwegn-tool-prune\r\n"
+            corsHeader += "Access-Control-Expose-Headers: x-request-id, x-session-id, x-qwegn-decision-route, x-qwegn-grounding-audit, x-qwegn-tool-firewall, x-qwegn-tools-pruned\r\n"
             corsHeader += "Access-Control-Max-Age: 86400\r\n"
             corsHeader += "Content-Length: 0\r\nConnection: close\r\n\r\n"
             let id = ObjectIdentifier(connection)
@@ -434,8 +449,6 @@ public final class QWHttpServer: @unchecked Sendable {
             return
         }
 
-        // Clean path (strip query params)
-        let cleanPath = path.components(separatedBy: "?").first ?? path
         let trace = QWClientIdentity.makeTraceContext(
             method: method, route: cleanPath, headers: headers, peerEndpoint: connection.endpoint
         )
@@ -523,34 +536,13 @@ public final class QWHttpServer: @unchecked Sendable {
                     try await self.handleMessages(connection: connection, headers: headers, body: body, trace: trace)
 
                 case ("POST", "/v1/models/load"), ("POST", "/api/load"):
-                    let startedAt = Date()
-                    if !body.isEmpty,
-                       let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                       let requestedModel = payload["model"] as? String {
-                        try await self.actor.selectModelIfNeeded(requestedModel, isExplicitLoadRoute: true)
-                    }
-                    _ = try await self.actor.loadExplicit()
-                    let modelName = self.actor.getModelName()
-                    let resp = ModelLifecycleResponse(status: "ok", model: modelName, loaded: true)
-                    self.sendJsonResponse(connection, status: 200, object: resp)
-                    self.logger.logSimpleRequest(
-                        method: method, path: cleanPath, statusCode: 200,
-                        client: trace.client, requestId: trace.requestId,
-                        sessionId: trace.sessionId, peerHost: trace.peerHost,
-                        detail: modelName, totalSec: Date().timeIntervalSince(startedAt)
+                    try await self.handleModelLoadRoute(
+                        connection: connection, method: method, cleanPath: cleanPath, body: body, trace: trace
                     )
 
                 case ("POST", "/v1/models/unload"), ("POST", "/api/unload"):
-                    let startedAt = Date()
-                    let reclaimed = try await self.actor.unloadExplicit()
-                    let modelName = self.actor.getModelName()
-                    let resp = ModelLifecycleResponse(status: "ok", model: modelName, loaded: false, memoryReclaimedMB: reclaimed)
-                    self.sendJsonResponse(connection, status: 200, object: resp)
-                    self.logger.logSimpleRequest(
-                        method: method, path: cleanPath, statusCode: 200,
-                        client: trace.client, requestId: trace.requestId,
-                        sessionId: trace.sessionId, peerHost: trace.peerHost,
-                        detail: modelName, totalSec: Date().timeIntervalSince(startedAt)
+                    try await self.handleModelUnloadRoute(
+                        connection: connection, method: method, cleanPath: cleanPath, body: body, trace: trace
                     )
 
                 case ("GET", "/v1/models"), ("GET", "/models"):
@@ -620,6 +612,9 @@ public final class QWHttpServer: @unchecked Sendable {
                 case ("POST", "/v1/memory/query"), ("POST", "/api/memory/query"):
                     try await self.handleMemoryQueryRoute(connection: connection, body: body)
 
+                case ("POST", "/v1/memory/artifact/delete"), ("POST", "/api/memory/artifact/delete"):
+                    try await self.handleMemoryDeleteArtifactRoute(connection: connection, body: body)
+
                 case ("POST", "/v1/settings/reveal"), ("POST", "/api/settings/reveal"):
                     await self.revealDirectoryInFinder(
                         connection: connection,
@@ -685,10 +680,10 @@ public final class QWHttpServer: @unchecked Sendable {
                     await self.handleRerankRoute(connection: connection, body: body)
 
                 case ("POST", "/v1/decisions/model/load"):
-                    await self.handleDecisionLoadRoute(connection: connection, body: body)
+                    await self.handleDecisionLoadRoute(connection: connection, body: body, trace: trace)
 
                 case ("POST", "/v1/decisions/model/unload"):
-                    await self.handleDecisionUnloadRoute(connection: connection)
+                    await self.handleDecisionUnloadRoute(connection: connection, body: body)
 
                 case ("GET", "/v1/decisions/status"):
                     self.handleDecisionStatusRoute(connection: connection)
@@ -783,8 +778,4 @@ public final class QWHttpServer: @unchecked Sendable {
             routeTask.cancel()
         }
     }
-
-    // The stream endpoints and the static UI live in QWHttpServer+Streams.swift.
-    // POST /v1/chat/completions lives in QWHttpServer+ChatCompletions.swift.
-
 }

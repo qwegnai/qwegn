@@ -177,7 +177,8 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     private static func validate(checkpoint ck: QWVisionCheckpoint) throws {
         defer { ck.releaseBacking() }
         let cfg = ck.config
-        let validPos = cfg.architecture == .lfm3VL || (cfg.numPosEmbeds > 0 && cfg.posSide * cfg.posSide == cfg.numPosEmbeds)
+        let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral
+            || (cfg.numPosEmbeds > 0 && cfg.posSide * cfg.posSide == cfg.numPosEmbeds)
         guard cfg.dim > 0, cfg.heads > 0, cfg.kvHeads > 0, cfg.heads % cfg.kvHeads == 0,
               cfg.headDim * cfg.heads == cfg.dim, validPos else {
             throw QWVisionError.badLayout("vision config incomplete or invalid")
@@ -197,6 +198,16 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
                   ck.has("embeddings.position_embedding.weight") || ck.has("embeddings.position_embedding"),
                   ck.has("encoder.layers.0.layer_norm1.weight") || ck.has("layers.0.layer_norm1.weight") else {
                 throw QWVisionError.missingTensor("siglip2 vision tensors missing")
+            }
+            return
+        }
+        if cfg.architecture == .pixtral {
+            guard ck.has("patch_conv.weight"),
+                  ck.has("ln_pre.weight"),
+                  ck.has("transformer.layers.0.attention_norm.weight"),
+                  ck.has("patch_merger.merging_layer.weight"),
+                  ck.has("vision_language_adapter.w_in.weight") else {
+                throw QWVisionError.missingTensor("pixtral vision tensors missing")
             }
             return
         }
@@ -245,6 +256,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         case .inkling2: return .inkling2(QWInkling2VisionRef(weights: try QWInkling2VisionWeights(checkpoint: ck)))
         case .lfm3VL: return .lfm3VL(QWLFM3VisionRef(weights: try QWLFM3VisionWeights(checkpoint: ck)))
         case .siglip2: return .siglip2(QWSigLIP2VisionRef(weights: try QWSigLIP2VisionWeights(checkpoint: ck)))
+        case .pixtral: return .pixtral(QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: ck)))
         }
     }
 

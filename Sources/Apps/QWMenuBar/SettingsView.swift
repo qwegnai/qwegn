@@ -28,6 +28,8 @@ public struct SettingsView: View {
     @State var fanHelperMessage: String?
     @State var cliInstallStatus: QWCLIInstallStatus = .unavailable
     @State var cliInstallMessage: String?
+    @State var feedbackStatusMessage: String?
+    @State var showAdvancedSidecarOptions: Bool = false
     public var onClose: () -> Void
     public var onOpenUpdates: (Bool) -> Void
 
@@ -195,12 +197,14 @@ public struct SettingsView: View {
 
     private var bottomActionBar: some View {
         let needsRestart = !telemetry.pendingServerRestartKeys(for: draftSettings).isEmpty
-        return HStack(spacing: 10) {
-            Button("Reset to Defaults") {
+        let fourButtons = isDirty && needsRestart && telemetry.isConnected
+        return HStack(spacing: fourButtons ? 6 : 10) {
+            Button(fourButtons ? "Reset" : "Reset to Defaults") {
                 resetToTopPerformanceDefaults()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
             .help("Stage top-performance default parameters for the selected model")
 
             if let err = validationErrorMessage {
@@ -216,28 +220,31 @@ public struct SettingsView: View {
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button("Discard Changes") {
+            Button(fourButtons ? "Discard" : "Discard Changes") {
                 discardChanges()
             }
             .buttonStyle(.bordered)
-            .controlSize(.regular)
+            .controlSize(fourButtons ? .small : .regular)
+            .fixedSize(horizontal: true, vertical: false)
             .disabled(!isDirty || isSaving)
 
-            if isDirty && needsRestart && telemetry.isConnected {
+            if fourButtons {
                 Button(isSaving ? "Saving…" : "Save") {
                     applyAndSave()
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(validationErrorMessage != nil || isSaving)
 
-                Button(telemetry.isRestartingProcess ? "Restarting…" : "Save & Restart Server") {
+                Button(telemetry.isRestartingProcess ? "Restarting…" : "Save & Restart") {
                     saveAndRestartServer()
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(
                     validationErrorMessage != nil || isSaving || telemetry.isRestartingProcess
                         || telemetry.isDaemonTransitioning
@@ -248,6 +255,7 @@ public struct SettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(!isDirty || validationErrorMessage != nil || isSaving)
             }
         }
@@ -307,6 +315,8 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                 }
             }
+
+            supportFeedbackGroup
         }
     }
 
@@ -515,6 +525,14 @@ public struct SettingsView: View {
 
             settingsGroup(title: "Decision Sidecar (Dual-Slot)", icon: "bolt.circle") {
                 let decisionModels = discoveredModels.filter { $0.isDecisionCapable && $0.supported }
+                let selectedSidecar = decisionModels.first {
+                    $0.packPath == draftSettings.decisionModelPackPath || $0.name == draftSettings.decisionModelPackPath
+                }
+                let sidecarHasVision = selectedSidecar.map(\.hasVision)
+                    ?? (draftSettings.decisionModelPackPath.isEmpty ? true : (telemetry.dashboard?.facts?.decisionSidecarVision ?? true))
+                let sidecarIsCoreAI = selectedSidecar.map(\.isCoreAIBundle)
+                    ?? draftSettings.decisionModelPackPath.lowercased().hasSuffix(".aimodel")
+
                 if !decisionModels.isEmpty {
                     formRow(label: "Installed Sidecar:", key: "decisionModelPackPath") {
                         Picker("", selection: $draftSettings.decisionModelPackPath) {
@@ -533,59 +551,87 @@ public struct SettingsView: View {
                     SettingsRowLabel(text: "Decision Model Pack / .aimodel:", key: "decisionModelPackPath")
                     TextField("~/.qwg/models/<decision-pack> or .aimodel", text: $draftSettings.decisionModelPackPath)
                         .textFieldStyle(.roundedBorder)
-                    if let note = QWSettingsCoherence.effectNote(for: "decisionModelPackPath") {
+                    if let matched = selectedSidecar {
+                        let visTag = matched.hasVision ? "Vision" : "Text-Only"
+                        let ctxTag = matched.nativeWindow.map { "\(QWMenuBarStatusFormatter.formatCompactBudget($0)) ctx" }
+                        let archTag = matched.decisionArchetype.map {
+                            $0 == "packedIsolated" ? "Packed Isolated" : ($0 == "jsonEnvelope" ? "Bidirectional" : $0)
+                        }
+                        let parts = [visTag, ctxTag, archTag, matched.isCoreAIBundle ? "ANE CoreAI" : "Metal 4"].compactMap { $0 }
+                        Text("Capabilities: \(parts.joined(separator: " · "))")
+                            .font(TelemetryTheme.ui(11))
+                            .foregroundStyle(TelemetryTheme.secondary(increasedContrast: increasedContrast))
+                    } else if let note = QWSettingsCoherence.effectNote(for: "decisionModelPackPath") {
                         Text(note)
                             .font(TelemetryTheme.ui(11))
                             .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
                     }
                 }
 
-                formRow(label: "Compute Unit:", key: "decisionComputeUnit") {
-                    Picker("", selection: $draftSettings.decisionComputeUnit) {
-                        Text("Auto").tag("auto")
-                        Text("Metal 4").tag("metal")
-                        Text("ANE").tag("ane")
+                DisclosureGroup("Advanced Sidecar Options", isExpanded: $showAdvancedSidecarOptions) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        formRow(label: "Compute Unit:", key: "decisionComputeUnit") {
+                            Picker("", selection: $draftSettings.decisionComputeUnit) {
+                                Text("Auto").tag("auto")
+                                Text("Metal 4").tag("metal")
+                                Text("ANE").tag("ane")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: .infinity)
+                        }
+                        if draftSettings.decisionComputeUnit == "ane" && !sidecarIsCoreAI && !draftSettings.decisionModelPackPath.isEmpty {
+                            Text("ANE requires a .aimodel CoreAI bundle; Metal packs use Metal 4.")
+                                .font(TelemetryTheme.ui(11))
+                                .foregroundStyle(TelemetryTheme.warning)
+                        }
+
+                        settingsToggleRow(
+                            "Load Decision Vision Tower",
+                            key: "decisionLoadVision",
+                            isOn: $draftSettings.decisionLoadVision
+                        )
+                        .disabled(!sidecarHasVision)
+                        if !sidecarHasVision {
+                            Text("Selected decision pack is text-only (no vision tower).")
+                                .font(TelemetryTheme.ui(11))
+                                .foregroundStyle(TelemetryTheme.quiet(increasedContrast: increasedContrast))
+                        }
+
+                        formRow(label: "Score Readout:", key: "decisionDefaultScoreReadout") {
+                            Picker("", selection: $draftSettings.decisionDefaultScoreReadout) {
+                                Text("Mean").tag("mean")
+                                Text("Argmax").tag("argmax")
+                                Text("Median").tag("median")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
+                        }
+
+                        formRow(label: "Truncation Policy:", key: "decisionDefaultTruncation") {
+                            Picker("", selection: $draftSettings.decisionDefaultTruncation) {
+                                Text("Auto State").tag("auto_state")
+                                Text("Strict Error").tag("error")
+                                Text("Head").tag("head")
+                                Text("Tail").tag("tail")
+                                Text("Middle").tag("middle")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        settingsToggleRow(
+                            "Always Emit Box (Best-Effort)",
+                            key: "decisionAlwaysEmitBox",
+                            isOn: $draftSettings.decisionAlwaysEmitBox
+                        )
+                        .disabled(!sidecarHasVision)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: .infinity)
+                    .padding(.top, 6)
                 }
-
-                settingsToggleRow(
-                    "Load Decision Vision Tower",
-                    key: "decisionLoadVision",
-                    isOn: $draftSettings.decisionLoadVision
-                )
-
-                formRow(label: "Score Readout:", key: "decisionDefaultScoreReadout") {
-                    Picker("", selection: $draftSettings.decisionDefaultScoreReadout) {
-                        Text("Mean").tag("mean")
-                        Text("Argmax (MAP)").tag("argmax")
-                        Text("Median").tag("median")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: .infinity)
-                }
-
-                formRow(label: "Truncation Policy:", key: "decisionDefaultTruncation") {
-                    Picker("", selection: $draftSettings.decisionDefaultTruncation) {
-                        Text("Auto State").tag("auto_state")
-                        Text("Strict Error").tag("error")
-                        Text("Head").tag("head")
-                        Text("Tail").tag("tail")
-                        Text("Middle").tag("middle")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                settingsToggleRow(
-                    "Always Emit Box (Best-Effort)",
-                    key: "decisionAlwaysEmitBox",
-                    isOn: $draftSettings.decisionAlwaysEmitBox
-                )
             }
 
             settingsGroup(title: "Context & KV Format", icon: "slider.horizontal.3") {
@@ -608,11 +654,12 @@ public struct SettingsView: View {
                             }
                         )) {
                             Text("FP16").tag("f16")
-                            Text("Q8_0 (8-bit)").tag("q8")
-                            Text("Q4_0 (4-bit)").tag("q4")
+                            Text("Q8 (8-bit)").tag("q8")
+                            Text("Q4 (4-bit)").tag("q4")
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
+                        .controlSize(.small)
                         .frame(maxWidth: .infinity)
                         .disabled(isKVModeLockedByMemoryPack)
                     }

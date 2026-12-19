@@ -5,6 +5,8 @@
 import XCTest
 @testable import QWServer
 import Foundation
+import QWToken
+import Synchronization
 
 private enum LoadStop: Error {
     case stopped
@@ -210,5 +212,114 @@ final class QWEngineLifecycleTests: XCTestCase {
         XCTAssertFalse(state.isLoaded)
         XCTAssertNil(state.loadedModelName)
         XCTAssertEqual(state.lifecycle.phase.rawValue, "unloaded")
+    }
+
+    private func makeStubLoadedState(config: QWEngineLifecycleActor.Config) throws -> QWEngineLifecycleActor.LoadedState {
+        var vocab: [String: Int] = [:]
+        for b in 0..<256 { vocab[String(format: "<0x%02X>", b)] = b }
+        let tokObj: [String: Any] = [
+            "model": ["type": "BPE", "byte_fallback": true, "vocab": vocab, "merges": [String]()],
+            "pre_tokenizer": ["type": "Metaspace", "replacement": " ", "prepend_scheme": "never", "split": false],
+            "added_tokens": [
+                ["id": 256, "content": "<|im_start|>", "special": true],
+                ["id": 257, "content": "<|im_end|>", "special": true]
+            ]
+        ]
+        let tok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: tokObj))
+        let tpl = try QWChatTemplate(source: "{% for m in messages %}{{ m.content }}{% endfor %}")
+        return QWEngineLifecycleActor.LoadedState(
+            modelBackend: StubModelBackend(config: config),
+            tokenizer: tok,
+            chatTemplate: tpl
+        )
+    }
+
+    func testConcurrentRequestDuringLoadDoesNotLivelock() async throws {
+        for _ in 0..<4 {
+            let gate = LoadGate()
+            defer { gate.releaseLoad() }
+            let cfg = makeConfig()
+            let stubState = try makeStubLoadedState(config: cfg)
+            let actor = QWEngineLifecycleActor(
+                config: cfg,
+                logger: QWServerLogger(level: .none),
+                load: { _, _, _ in
+                    gate.parkUntilReleased()
+                    return stubState
+                }
+            )
+
+            let leader = Task { try await actor.loadExplicit() }
+            await gate.waitUntilLoading(actor)
+
+            let waiterA = Task { try await actor.beginAdmittedRequest(requestedModel: nil) }
+            let waiterB = Task { try await actor.beginAdmittedRequest(requestedModel: nil) }
+            for _ in 0..<10 { await Task.yield() }
+
+            gate.releaseLoad()
+            _ = try await leader.value
+            let admittedA = try await waiterA.value
+            let admittedB = try await waiterB.value
+            XCTAssertEqual(admittedA.loadGeneration, admittedB.loadGeneration)
+            XCTAssertEqual(actor.engineState().lifecycle.phase, .loaded)
+            await actor.endInFlightRequest()
+            await actor.endInFlightRequest()
+        }
+    }
+
+    func testConcurrentWaitersReceiveLoadFailureWithoutRetrying() async throws {
+        struct LoadBoom: LocalizedError {
+            var errorDescription: String? { "boom" }
+        }
+        let gate = LoadGate()
+        defer { gate.releaseLoad() }
+        let attempts = Atomic<Int>(0)
+        let actor = QWEngineLifecycleActor(
+            config: makeConfig(),
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in
+                attempts.add(1, ordering: .relaxed)
+                gate.parkUntilReleased()
+                throw LoadBoom()
+            }
+        )
+
+        let leader = Task { try await actor.loadExplicit() }
+        await gate.waitUntilLoading(actor)
+        let waiter = Task { try await actor.ensureLoaded() }
+        for _ in 0..<10 { await Task.yield() }
+
+        gate.releaseLoad()
+        do { _ = try await leader.value; XCTFail("leader should fail") } catch {}
+        do { _ = try await waiter.value; XCTFail("waiter should fail") } catch {}
+        XCTAssertEqual(attempts.load(ordering: .relaxed), 1)
+        XCTAssertEqual(actor.engineState().lifecycle.phase, .failed)
+    }
+
+    func testUnloadDuringLoadResolvesConcurrentWaiter() async throws {
+        let gate = LoadGate()
+        defer { gate.releaseLoad() }
+        let cfg = makeConfig()
+        let stubState = try makeStubLoadedState(config: cfg)
+        let actor = QWEngineLifecycleActor(
+            config: cfg,
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in
+                gate.parkUntilReleased()
+                return stubState
+            }
+        )
+
+        let leader = Task { try await actor.loadExplicit() }
+        await gate.waitUntilLoading(actor)
+        let waiter = Task { try await actor.ensureLoaded() }
+        let unload = Task { try await actor.unloadExplicit() }
+        for _ in 0..<10 { await Task.yield() }
+
+        gate.releaseLoad()
+        _ = try? await leader.value
+        _ = try? await waiter.value
+        _ = try? await unload.value
+        XCTAssertNotEqual(actor.engineState().lifecycle.phase, .loading)
     }
 }

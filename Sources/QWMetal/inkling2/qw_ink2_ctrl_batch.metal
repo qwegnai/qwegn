@@ -37,30 +37,6 @@ struct QWInk2AttnResPackPairBatchParams {
     uint slotIds[8];
 };
 
-static inline void qw_ink2_batch_ar_reduce(
-        float sq, float qd, uint H, float eps,
-        threadgroup float* sgSq, threadgroup float* sgDot,
-        threadgroup float* invRmsSh, threadgroup float* alphaSh,
-        uint b, uint simd_id, uint lane) {
-    sq = simd_sum(sq);
-    qd = simd_sum(qd);
-    if (lane == 0u) {
-        sgSq[simd_id] = sq;
-        sgDot[simd_id] = qd;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        const float vSq = simd_sum((lane < 8u) ? sgSq[lane] : 0.0f);
-        const float vDot = simd_sum((lane < 8u) ? sgDot[lane] : 0.0f);
-        if (lane == 0u) {
-            const float inv = rsqrt(vSq / float(H) + eps);
-            invRmsSh[b] = inv;
-            alphaSh[b] = (vDot * inv) * rsqrt(float(H));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
 /// Fused AttnRes + CtrlPackPair over 1..3 branches (`grid = (T, numBranches, 1)`).
 kernel void qwg_ink2_attn_res_pack_pair_batch(device const bfloat* blocksBuf [[buffer(0)]],
                                               device const bfloat* partialBF16 [[buffer(1)]],
@@ -82,7 +58,7 @@ kernel void qwg_ink2_attn_res_pack_pair_batch(device const bfloat* blocksBuf [[b
     const uint nSteps = min(16u, (p.H + 255u) >> 8u);
     device const float* qRow = queryF32 + size_t(q) * p.H;
 
-    threadgroup float sgSq[8], sgDot[8], invRmsSh[8], alphaSh[8];
+    threadgroup float sgSq[64], sgDot[64], invRmsSh[8], alphaSh[8];
     uint blkReg[7][8];
     float partReg[16];
 
@@ -105,7 +81,12 @@ kernel void qwg_ink2_attn_res_pack_pair_batch(device const bfloat* blocksBuf [[b
                 qd += v1 * qRow[d1];
             }
         }
-        qw_ink2_batch_ar_reduce(sq, qd, p.H, p.arEps, sgSq, sgDot, invRmsSh, alphaSh, cand, simd_id, lane);
+        sq = simd_sum(sq);
+        qd = simd_sum(qd);
+        if (lane == 0u) {
+            sgSq[cand * 8u + simd_id] = sq;
+            sgDot[cand * 8u + simd_id] = qd;
+        }
     }
 
     {
@@ -121,20 +102,38 @@ kernel void qwg_ink2_attn_res_pack_pair_batch(device const bfloat* blocksBuf [[b
                 qd += v * qRow[d];
             }
         }
-        qw_ink2_batch_ar_reduce(sq, qd, p.H, p.arEps, sgSq, sgDot, invRmsSh, alphaSh, nBlocks, simd_id, lane);
+        sq = simd_sum(sq);
+        qd = simd_sum(qd);
+        if (lane == 0u) {
+            sgSq[nBlocks * 8u + simd_id] = sq;
+            sgDot[nBlocks * 8u + simd_id] = qd;
+        }
     }
 
-    if (tid == 0u) {
-        float mx = -1e30f;
-        for (uint cand = 0u; cand < nCand; ++cand) mx = max(mx, alphaSh[cand]);
-        float s = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        const float hF = float(p.H), hScale = rsqrt(hF);
         for (uint cand = 0u; cand < nCand; ++cand) {
-            const float w = exp(alphaSh[cand] - mx);
-            alphaSh[cand] = w;
-            s += w;
+            const float vSq = simd_sum((lane < 8u) ? sgSq[cand * 8u + lane] : 0.0f);
+            const float vDot = simd_sum((lane < 8u) ? sgDot[cand * 8u + lane] : 0.0f);
+            if (lane == 0u) {
+                const float inv = rsqrt(vSq / hF + p.arEps);
+                invRmsSh[cand] = inv;
+                alphaSh[cand] = (vDot * inv) * hScale;
+            }
         }
-        const float invS = 1.0f / max(s, 1e-30f);
-        for (uint cand = 0u; cand < nCand; ++cand) alphaSh[cand] *= invS;
+        if (lane == 0u) {
+            float mx = -1e30f;
+            for (uint cand = 0u; cand < nCand; ++cand) mx = max(mx, alphaSh[cand]);
+            float s = 0.0f;
+            for (uint cand = 0u; cand < nCand; ++cand) {
+                const float w = exp(alphaSh[cand] - mx);
+                alphaSh[cand] = w;
+                s += w;
+            }
+            const float invS = 1.0f / max(s, 1e-30f);
+            for (uint cand = 0u; cand < nCand; ++cand) alphaSh[cand] *= invS;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

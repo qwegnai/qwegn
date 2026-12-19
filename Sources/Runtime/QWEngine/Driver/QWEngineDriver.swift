@@ -262,7 +262,7 @@ public final class QWEngineDriver: @unchecked Sendable {
                                           dflashDraftPackPath: dflashDraftPackPath,
                                           dflashSelectorTopK: dflashSelectorTopK,
                                           dsparkConfidenceSchedule: dsparkConfidenceSchedule)
-        if cfg.isHyperStream || cfg.isInkling2 {
+        if cfg.isHyperStream || cfg.isInkling2 || cfg.isWideResidual {
             let resolvedTuning = tuning.overlaid(environment: cfg.environment)
             let warmLimit = prefixCacheConfig?.warmByteLimit ?? 0
             let sessions = maxConcurrentSessions

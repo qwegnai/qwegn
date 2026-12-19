@@ -42,6 +42,13 @@ public enum QWTruncationPolicy: String, Sendable, Hashable, Codable, CaseIterabl
     case autoState = "auto_state"
 }
 
+public enum QWDecisionLayout: String, Sendable, Hashable, Codable, CaseIterable {
+    case auto
+    case accuracy
+    case throughput
+    case coupled
+}
+
 public struct QWDecisionCriterion: Sendable, Hashable, Codable, Equatable {
     public let key: String
     public let description: String?
@@ -183,6 +190,8 @@ public struct QWDecisionRequest: Sendable, Hashable, Equatable {
     public let stateStyle: String
     public let chain: String
     public let images: [Data]
+    public let layout: QWDecisionLayout?
+    public let antiBias: Bool
 
     public init(
         state: QWDecisionState,
@@ -192,7 +201,9 @@ public struct QWDecisionRequest: Sendable, Hashable, Equatable {
         systemPrompt: String? = nil,
         stateStyle: String = "json_only",
         chain: String = "default",
-        images: [Data] = []
+        images: [Data] = [],
+        layout: QWDecisionLayout? = nil,
+        antiBias: Bool = false
     ) {
         self.state = state
         self.questions = questions
@@ -202,6 +213,8 @@ public struct QWDecisionRequest: Sendable, Hashable, Equatable {
         self.stateStyle = stateStyle
         self.chain = chain
         self.images = images
+        self.layout = layout
+        self.antiBias = antiBias
     }
 }
 
@@ -345,6 +358,7 @@ public enum QWDecisionError: Error, Equatable, CustomStringConvertible {
     case invalidQuestion(String)
     case contextOverflow(tokens: Int, limit: Int)
     case unsupportedLabelSubset(requested: [String], allowed: [String])
+    case unsupportedCapability(capability: String, supported: [String])
     case missingSingleTokenAlias(optionCount: Int)
     case calibrationFailed(String)
     case backendFailed(String)
@@ -356,6 +370,8 @@ public enum QWDecisionError: Error, Equatable, CustomStringConvertible {
             return "decision input (\(tokens) tokens) exceeds context budget (\(limit))"
         case .unsupportedLabelSubset(let req, let allowed):
             return "requested labels \(req) are not a subset of fixed classifier labels \(allowed)"
+        case .unsupportedCapability(let cap, let supported):
+            return "decision capability '\(cap)' is unsupported by the loaded model (supported: \(supported.joined(separator: ", ")))"
         case .missingSingleTokenAlias(let count):
             return "tokenizer lacks distinct single-token aliases for \(count) options"
         case .calibrationFailed(let msg): return "calibration failed: \(msg)"

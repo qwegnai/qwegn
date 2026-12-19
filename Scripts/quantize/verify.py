@@ -61,7 +61,9 @@ def planes(entry):
             return [("raw_off", math.prod(shape) * 2, "raw")]
         if rkind == "f32":
             return [("raw_off", math.prod(shape) * 4, "raw")]
-        raise ValueError("raw tensor must be BF16 or F32")
+        if rkind == "u8":
+            return [("raw_off", math.prod(shape), "raw")]
+        raise ValueError("raw tensor must be BF16, F32, or U8")
     if "experts" in entry:
         grp, bbytes, _ = _resolve_hq_layout(entry)
         if len(shape) != 3 or shape[1] % 2 or shape[2] % grp:

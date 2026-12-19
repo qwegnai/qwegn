@@ -2,6 +2,7 @@
 
 import Foundation
 import QWCore
+import QWDecision
 import QWToken
 
 public struct ChatCompletionResponse: Codable, Sendable {
@@ -106,6 +107,14 @@ public struct ChatCompletionResponse: Codable, Sendable {
     public let model: String
     public let choices: [Choice]
     public let usage: Usage
+    public let xQwegnGroundingAudit: QWGroundingAuditResult?
+    public let xQwegnToolFirewall: QWToolFirewallResult?
+
+    enum CodingKeys: String, CodingKey {
+        case id, object, created, model, choices, usage
+        case xQwegnGroundingAudit = "x_qwegn_grounding_audit"
+        case xQwegnToolFirewall = "x_qwegn_tool_firewall"
+    }
 
     public init(
         id: String,
@@ -118,7 +127,9 @@ public struct ChatCompletionResponse: Codable, Sendable {
         completionTokens: Int,
         cachedTokens: Int? = nil,
         reasoningTokens: Int? = nil,
-        finishReason: String = "stop"
+        finishReason: String = "stop",
+        xQwegnGroundingAudit: QWGroundingAuditResult? = nil,
+        xQwegnToolFirewall: QWToolFirewallResult? = nil
     ) {
         self.id = id
         self.object = "chat.completion"
@@ -144,6 +155,20 @@ public struct ChatCompletionResponse: Codable, Sendable {
             cachedTokens: cachedTokens,
             reasoningTokens: reasoningTokens
         )
+        self.xQwegnGroundingAudit = xQwegnGroundingAudit
+        self.xQwegnToolFirewall = xQwegnToolFirewall
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(object, forKey: .object)
+        try c.encode(created, forKey: .created)
+        try c.encode(model, forKey: .model)
+        try c.encode(choices, forKey: .choices)
+        try c.encode(usage, forKey: .usage)
+        try c.encodeIfPresent(xQwegnGroundingAudit, forKey: .xQwegnGroundingAudit)
+        try c.encodeIfPresent(xQwegnToolFirewall, forKey: .xQwegnToolFirewall)
     }
 }
 

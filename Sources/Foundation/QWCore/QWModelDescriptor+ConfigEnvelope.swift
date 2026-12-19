@@ -16,6 +16,7 @@ extension QWModelDescriptor {
             let beta_slow: Double?
             let mscale: Double?
             let mscale_all_dim: Double?
+            let llama_4_scaling_beta: Double?
             var full_attention: RopeParameters? = nil
             var sliding_attention: RopeParameters? = nil
         }
@@ -32,6 +33,15 @@ extension QWModelDescriptor {
         final class RawMTPBlock: Decodable {
             let num_hidden_layers: Int?
             let layer_types: [String]?
+            let depth: Int?
+            let norm_strategy: String?
+            let is_moe: Bool?
+            let shortcut_moe: Bool?
+            let nope: String?
+            let index_topk: Int?
+            let index_n_heads: Int?
+            let index_head_dim: Int?
+            let indexer_norm_eps: Double?
         }
         final class VisionConfig: Decodable {
             let depth: Int?
@@ -60,6 +70,10 @@ extension QWModelDescriptor {
             var out_dim: Int? = nil
             var rope_theta: Double? = nil
             var rope_parameters: RopeParameters? = nil
+            var max_image_size: Int? = nil
+            var adapter_bias: Bool? = nil
+            var projector_gelu_tanh_approximate: Bool? = nil
+            var add_pre_mm_projector_layer_norm: Bool? = nil
         }
         struct GenerationConfig: Decodable {
             let eos_token_id: JSONIntOrList?
@@ -317,6 +331,23 @@ extension QWModelDescriptor {
             var loop_loss_weights: [Double]? = nil
             var skip_loop_final_norm: Bool? = nil
             var mhc: MHCValue? = nil
+            var is_causal: Bool? = nil
+            var mask_token_id: Int? = nil
+            var state_end_token_id: Int? = nil
+            var ffn_layer_types: [String]? = nil
+            var hybrid_layer_pattern: String? = nil
+            var wide_residual_max_forget: Float? = nil
+            var activation_tanh_clamp_scale: Float? = nil
+            var squared_relu_tanh_clamp_scale: Float? = nil
+            var linear_num_householder: Int? = nil
+            var linear_decay_lower_bound: Float? = nil
+            var shortcut_moe_pos1: Bool? = nil
+            var router_bias_space: String? = nil
+            var use_load_balancing_bias: Bool? = nil
+            var unemb_logits_in_fp32: Bool? = nil
+            var nope: String? = nil
+            var indexer_norm_eps: Double? = nil
+            var index_topk_pattern: [String]? = nil
         }
         let text_config: Text?
         let llm_config: Text?
@@ -328,6 +359,8 @@ extension QWModelDescriptor {
         let quantization: QWQuantizationSpec?
         let quantization_config: QWQuantizationSpec?
         let image_token_id: Int?
+        let image_break_token_id: Int?
+        let image_end_token_id: Int?
         let video_token_id: Int?
         let vision_start_token_id: Int?
         let vision_end_token_id: Int?
@@ -365,6 +398,9 @@ extension QWModelDescriptor {
         let num_mtp_layers: Int?
         let mtp_layer_types: [String]?
         let mtp: RawMTPBlock?
+        let is_causal: Bool?
+        let mask_token_id: Int?
+        let state_end_token_id: Int?
     }
 
 }

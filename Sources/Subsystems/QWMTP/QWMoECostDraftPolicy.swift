@@ -345,6 +345,10 @@ public struct QWMoECostDraftPolicy: Sendable {
         )
     }
 
+    private static let envMoEFused1CBMode: String =
+        ProcessInfo.processInfo.environment["QW_MOE_FUSED_1CB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "high"
+
     /// True when single-CB fusion should execute without host drain (`high` default: sustained full-window regime; `always`: adaptive `kPred`).
     public func shouldFuseFullWindow(
         maxDrafts: Int,
@@ -357,8 +361,7 @@ public struct QWMoECostDraftPolicy: Sendable {
         guard maxDrafts > 0 else { return false }
         guard isApplicable else { return true }
         _ = isStochastic
-        let mode = ProcessInfo.processInfo.environment["QW_MOE_FUSED_1CB"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "high"
+        let mode = Self.envMoEFused1CBMode
         if mode == "0" || mode == "false" || mode == "off" { return false }
         if mode == "always" || mode == "1" || mode == "adaptive" { return true }
         guard emaFullWindowRate >= 0.72 else { return false }

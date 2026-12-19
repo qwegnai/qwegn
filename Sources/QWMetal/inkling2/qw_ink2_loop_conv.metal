@@ -538,31 +538,6 @@ static inline void qw_ink2_rot32_store(
     }
 }
 
-static inline void qw_ink2_reduce_cand(
-        float sq, float4 qd, uint numQ, uint H, float eps,
-        threadgroup float* sgSq, threadgroup float* sgDot,
-        threadgroup float* invRmsSh, threadgroup float* alphaSh,
-        uint b, uint simd_id, uint lane) {
-    sq = simd_sum(sq);
-    if (lane == 0u) sgSq[simd_id] = sq;
-    for (uint q = 0u; q < numQ; ++q) {
-        const float dq = simd_sum(qd[q]);
-        if (lane == 0u) sgDot[q * 8u + simd_id] = dq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        const float vSq = simd_sum((lane < 8u) ? sgSq[lane] : 0.0f);
-        const float inv = rsqrt(vSq / float(H) + eps);
-        const float hScale = rsqrt(float(H));
-        if (lane == 0u) invRmsSh[b] = inv;
-        for (uint q = 0u; q < numQ; ++q) {
-            const float vDot = simd_sum((lane < 8u) ? sgDot[q * 8u + lane] : 0.0f);
-            if (lane == 0u) alphaSh[q * 8u + b] = (vDot * inv) * hScale;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
 kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(0)]],
                                         device const bfloat* partialBF16 [[buffer(1)]],
                                         device const float* partialF32 [[buffer(2)]],
@@ -586,8 +561,8 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
     const uint nCand = nBlocks + 1u;
     const uint nSteps = min(16u, (p.H + 255u) >> 8u);
 
-    threadgroup float sgSq[8];
-    threadgroup float sgDot[32];
+    threadgroup float sgSq[64];
+    threadgroup float sgDot[256];
     threadgroup float invRmsSh[8];
     threadgroup float alphaSh[32];
 
@@ -619,8 +594,12 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
             sq += v * v;
             for (uint q = 0u; q < numQ; ++q) qd[q] += v * queryF32[size_t(q) * p.H + d];
         }
-        qw_ink2_reduce_cand(sq, qd, numQ, p.H, p.attnResEps,
-                            sgSq, sgDot, invRmsSh, alphaSh, b, simd_id, lane);
+        sq = simd_sum(sq);
+        if (lane == 0u) sgSq[b * 8u + simd_id] = sq;
+        for (uint q = 0u; q < numQ; ++q) {
+            const float dq = simd_sum(qd[q]);
+            if (lane == 0u) sgDot[(b * 4u + q) * 8u + simd_id] = dq;
+        }
     }
 
     {
@@ -642,21 +621,39 @@ kernel void qwg_ink2_attn_res_ctrl_norm(device const bfloat* blocksBuf [[buffer(
             sq += v * v;
             for (uint q = 0u; q < numQ; ++q) qd[q] += v * queryF32[size_t(q) * p.H + d];
         }
-        qw_ink2_reduce_cand(sq, qd, numQ, p.H, p.attnResEps,
-                            sgSq, sgDot, invRmsSh, alphaSh, nBlocks, simd_id, lane);
+        sq = simd_sum(sq);
+        if (lane == 0u) sgSq[nBlocks * 8u + simd_id] = sq;
+        for (uint q = 0u; q < numQ; ++q) {
+            const float dq = simd_sum(qd[q]);
+            if (lane == 0u) sgDot[(nBlocks * 4u + q) * 8u + simd_id] = dq;
+        }
     }
 
-    if (tid < numQ) {
-        float mx = -1e30f;
-        for (uint b = 0u; b < nCand; ++b) mx = max(mx, alphaSh[tid * 8u + b]);
-        float s = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        const float hF = float(p.H), hScale = rsqrt(hF);
         for (uint b = 0u; b < nCand; ++b) {
-            const float w = exp(alphaSh[tid * 8u + b] - mx);
-            alphaSh[tid * 8u + b] = w;
-            s += w;
+            const float vSq = simd_sum((lane < 8u) ? sgSq[b * 8u + lane] : 0.0f);
+            const float inv = rsqrt(vSq / hF + p.attnResEps);
+            if (lane == 0u) invRmsSh[b] = inv;
+            for (uint q = 0u; q < numQ; ++q) {
+                const float vDot = simd_sum((lane < 8u) ? sgDot[(b * 4u + q) * 8u + lane] : 0.0f);
+                if (lane == 0u) alphaSh[q * 8u + b] = (vDot * inv) * hScale;
+            }
         }
-        const float invS = 1.0f / max(s, 1e-30f);
-        for (uint b = 0u; b < nCand; ++b) alphaSh[tid * 8u + b] *= invS;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < numQ) {
+            float mx = -1e30f;
+            for (uint b = 0u; b < nCand; ++b) mx = max(mx, alphaSh[lane * 8u + b]);
+            float s = 0.0f;
+            for (uint b = 0u; b < nCand; ++b) {
+                const float w = exp(alphaSh[lane * 8u + b] - mx);
+                alphaSh[lane * 8u + b] = w;
+                s += w;
+            }
+            const float invS = 1.0f / max(s, 1e-30f);
+            for (uint b = 0u; b < nCand; ++b) alphaSh[lane * 8u + b] *= invS;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

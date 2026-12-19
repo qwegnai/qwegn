@@ -120,4 +120,58 @@ extension QWNorm {
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
     }
+
+    /// Fused `residual32 (+= branch)` + RMSNorm + optional FWHT-32 emitting FP16 `out` (`hidden % 8 == 0`, `% 32 == 0` when rotating).
+    public static func encodeDecisionRMSNormResidualF32(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        branch: QWTensorValue?,
+        gamma: QWTensorValue,
+        out: QWTensorValue,
+        residual32: QWTensorValue,
+        rows: Int,
+        hidden: Int,
+        eps: Float = 1e-6,
+        hasUnitOffset: Bool = false,
+        applyFwht32: Bool = false
+    ) throws {
+        guard rows > 0, hidden > 0, hidden % 8 == 0,
+              (!applyFwht32 || hidden % 32 == 0),
+              residual32.shape.dtype == .f32, gamma.shape.dtype == .f16, out.shape.dtype == .f16,
+              residual32.shape.elementCount >= rows * hidden,
+              out.shape.elementCount >= rows * hidden,
+              gamma.shape.elementCount >= hidden else {
+            throw QWNormError.badShape("decisionRMSNormResidualF32 shape/dtype mismatch for [\(rows), \(hidden)]")
+        }
+        var flags: UInt32 = 0
+        if let branch {
+            guard branch.shape.elementCount >= rows * hidden else {
+                throw QWNormError.badShape("decisionRMSNormResidualF32 branch too small")
+            }
+            if branch.shape.dtype == .f16 {
+                flags |= 1
+            } else if branch.shape.dtype != .f32 {
+                throw QWNormError.badShape("decisionRMSNormResidualF32 branch must be f32 or f16")
+            }
+            flags |= 2
+        }
+        if applyFwht32 { flags |= 4 }
+        let pso = try hal.pipeline("qwg_decision_rmsnorm_residual_f32")
+        var hiddenU4 = UInt32(hidden / 8)
+        var epsVal = eps
+        var unitOff: Float = hasUnitOffset ? 1.0 : 0.0
+        enc.setComputePipelineState(pso)
+        (branch ?? residual32).bind(enc, index: 0)
+        gamma.bind(enc, index: 1)
+        out.bind(enc, index: 2)
+        residual32.bind(enc, index: 3)
+        enc.setBytes(&hiddenU4, length: 4, index: 4)
+        enc.setBytes(&epsVal, length: 4, index: 5)
+        enc.setBytes(&unitOff, length: 4, index: 6)
+        enc.setBytes(&flags, length: 4, index: 7)
+        enc.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+    }
 }

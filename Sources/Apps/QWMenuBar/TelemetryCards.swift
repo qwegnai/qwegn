@@ -126,179 +126,87 @@ extension CupertinoTelemetryView {
             || telemetry.enginePhase == .loading
             || telemetry.enginePhase == .unloading
         let traits = residentTraitPills
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("RESIDENT MODEL")
-                        .font(TelemetryTheme.ui(10, .semibold))
-                        .tracking(0.4)
-                        .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))
-                    MarqueeText(
-                        text: modelName ?? (telemetry.isConnected ? "No model loaded" : "—"),
-                        fontSize: 13,
-                        weight: .semibold,
-                        nsWeight: .semibold,
-                        color: TelemetryTheme.primary(increasedContrast: contrast == .increased)
-                    )
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 6) {
-                    modelSwitcherControl
-
-                    if let unloadAction = action("unload") {
-                        lifecycleButton(
-                            title: modelBusy ? "Working…" : "Unload",
-                            icon: "eject.fill",
-                            tint: TelemetryTheme.warning,
-                            busy: modelBusy,
-                            disabled: modelBusy || !unloadAction.isEnabled || !telemetry.isConnected
-                        ) {
-                            telemetry.unloadModel()
-                        }
-                        .help("Unload model weights from memory")
-                    } else if let loadAction = action("load") {
-                        lifecycleButton(
-                            title: modelBusy ? "Loading…" : "Load",
-                            icon: "arrow.down.circle.fill",
-                            tint: TelemetryTheme.active,
-                            busy: modelBusy,
-                            disabled: modelBusy || !loadAction.isEnabled || !telemetry.isConnected
-                        ) {
-                            telemetry.reloadModel()
-                        }
-                        .help(loadAction.reason ?? "Load active model into memory")
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-            }
-
-            if telemetry.isModelLoaded, !traits.isEmpty {
-                HStack(spacing: 5) {
-                    ForEach(traits, id: \.text) { trait in
-                        if trait.allowsCompression {
-                            marqueeFactPill(trait.text, tint: trait.tint, help: trait.help)
-                                .layoutPriority(1)
-                        } else {
-                            factPill(trait.text, tint: trait.tint)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(2)
-                                .help(trait.help ?? trait.text)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        let primaryDotColor: Color = if modelBusy {
+            TelemetryTheme.warning
+        } else if telemetry.isModelLoaded {
+            TelemetryTheme.active
+        } else {
+            TelemetryTheme.unknown
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(TelemetryTheme.substrate)
-        .clipShape(.rect(cornerRadius: TelemetryTheme.Radius.large))
-        .overlay(
-            RoundedRectangle(cornerRadius: TelemetryTheme.Radius.large)
-                .stroke(TelemetryTheme.hairline(increasedContrast: contrast == .increased), lineWidth: 0.75)
-        )
-    }
 
-    @ViewBuilder
-    var decisionSidecarCard: some View {
-        if let facts = telemetry.dashboard?.facts, facts.decisionSidecarLoaded == true {
-            let sidecarName = facts.decisionSidecarModel ?? "—"
-            let backendLabel: String? = {
-                let raw = (facts.decisionSidecarBackend ?? facts.decisionSidecarComputeUnit ?? "").lowercased()
-                if raw.contains("ane") { return "ANE" }
-                if raw.contains("metal") { return "Metal 4" }
-                return facts.decisionSidecarBackend
-            }()
-            let latText = facts.decisionSidecarMeanLatencyMs.map { String(format: "%.1f ms", $0) } ?? "— ms"
-            let memText = facts.decisionSidecarBytes.flatMap { bytes -> String? in
-                guard bytes > 0 else { return nil }
-                return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .memory)
-            }
-            let archLabel: String? = facts.decisionSidecarArchetype.flatMap { raw -> String? in
-                switch raw {
-                case "verbalizer", "causal_verbalizer": return "Verbalizer"
-                case "optionMarkers": return "Markers"
-                case "optionMarkers+CoreAI": return "Markers ANE"
-                case "verbalizer+CoreAI": return "Verbalizer ANE"
-                case "sequencePair+CoreAI": return "CrossEncoder ANE"
-                case "coreai": return "CoreAI ANE"
-                case "sequencePair", "pooled_classifier", "encoder_pointer": return "CrossEncoder"
-                default: return raw.isEmpty ? nil : raw
-                }
-            }
-            let visionLabel: String? = facts.decisionSidecarVision.map { $0 ? "Vision" : "Text-Only" }
-            let tokensText: String? = facts.decisionSidecarPromptTokens.flatMap { $0 > 0 ? "\($0) tok" : nil }
-
-            VStack(alignment: .leading, spacing: 6) {
+        return VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("DECISION SIDECAR")
-                            .font(TelemetryTheme.ui(10, .semibold))
-                            .tracking(0.4)
-                            .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(primaryDotColor)
+                                .frame(width: 6, height: 6)
+                            Text("PRIMARY LLM")
+                                .font(TelemetryTheme.ui(10, .semibold))
+                                .tracking(0.4)
+                                .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))
+                            if !telemetry.isModelLoaded && telemetry.isConnected {
+                                Text(modelBusy ? "Loading…" : "Unloaded")
+                                    .font(TelemetryTheme.numeric(9.5, .medium))
+                                    .foregroundStyle(TelemetryTheme.quiet(increasedContrast: contrast == .increased))
+                            }
+                        }
                         MarqueeText(
-                            text: sidecarName,
-                            fontSize: 12.5,
+                            text: modelName ?? (telemetry.isConnected ? "No model loaded" : "—"),
+                            fontSize: 13,
                             weight: .semibold,
                             nsWeight: .semibold,
-                            color: TelemetryTheme.primary(increasedContrast: contrast == .increased)
+                            color: telemetry.isModelLoaded
+                                ? TelemetryTheme.primary(increasedContrast: contrast == .increased)
+                                : TelemetryTheme.secondary(increasedContrast: contrast == .increased)
                         )
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    lifecycleButton(
-                        title: "Unload",
-                        icon: "eject.fill",
-                        tint: TelemetryTheme.warning,
-                        busy: false,
-                        disabled: !telemetry.isConnected
-                    ) {
-                        telemetry.unloadDecisionSidecar()
+                    HStack(spacing: 6) {
+                        modelSwitcherControl
+
+                        if let unloadAction = action("unload") {
+                            lifecycleButton(
+                                title: modelBusy ? "Working…" : "Unload",
+                                icon: "eject.fill",
+                                tint: TelemetryTheme.warning,
+                                busy: modelBusy,
+                                disabled: modelBusy || !unloadAction.isEnabled || !telemetry.isConnected
+                            ) {
+                                telemetry.unloadModel()
+                            }
+                            .help("Unload model weights from memory")
+                        } else if let loadAction = action("load") {
+                            lifecycleButton(
+                                title: modelBusy ? "Loading…" : "Load",
+                                icon: "arrow.down.circle.fill",
+                                tint: TelemetryTheme.active,
+                                busy: modelBusy,
+                                disabled: modelBusy || !loadAction.isEnabled || !telemetry.isConnected
+                            ) {
+                                telemetry.reloadModel()
+                            }
+                            .help(loadAction.reason ?? "Load active model into memory")
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
-                    .help("Unload System-1 decision sidecar")
                 }
 
-                HStack(spacing: 5) {
-                    if let backendLabel, !backendLabel.isEmpty {
-                        factPill(backendLabel, tint: backendLabel == "ANE" ? TelemetryTheme.active : TelemetryTheme.accent)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    factPill(latText, tint: TelemetryTheme.neutral)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if let memText {
-                        factPill(memText, tint: TelemetryTheme.cool)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    if let reqs = facts.decisionSidecarTotalRequests, reqs > 0 {
-                        factPill("\(reqs) req", tint: TelemetryTheme.neutral)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if visionLabel != nil || archLabel != nil || tokensText != nil {
+                if telemetry.isModelLoaded, !traits.isEmpty {
                     HStack(spacing: 5) {
-                        if let visionLabel {
-                            factPill(
-                                visionLabel,
-                                tint: facts.decisionSidecarVision == true ? TelemetryTheme.cool : TelemetryTheme.neutral
-                            )
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                        if let archLabel {
-                            factPill(archLabel, tint: TelemetryTheme.neutral)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        if let tokensText {
-                            factPill(tokensText, tint: TelemetryTheme.neutral)
-                                .fixedSize(horizontal: true, vertical: false)
+                        ForEach(traits, id: \.text) { trait in
+                            if trait.allowsCompression {
+                                marqueeFactPill(trait.text, tint: trait.tint, help: trait.help)
+                                    .layoutPriority(1)
+                            } else {
+                                factPill(trait.text, tint: trait.tint)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(2)
+                                    .help(trait.help ?? trait.text)
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -306,14 +214,18 @@ extension CupertinoTelemetryView {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(TelemetryTheme.substrate)
-            .clipShape(.rect(cornerRadius: TelemetryTheme.Radius.large))
-            .overlay(
-                RoundedRectangle(cornerRadius: TelemetryTheme.Radius.large)
-                    .stroke(TelemetryTheme.hairline(increasedContrast: contrast == .increased), lineWidth: 0.75)
-            )
+            .padding(.vertical, 10)
+
+            horizontalHairline
+
+            decisionModelSlotSection
         }
+        .background(TelemetryTheme.substrate)
+        .clipShape(.rect(cornerRadius: TelemetryTheme.Radius.large))
+        .overlay(
+            RoundedRectangle(cornerRadius: TelemetryTheme.Radius.large)
+                .stroke(TelemetryTheme.hairline(increasedContrast: contrast == .increased), lineWidth: 0.75)
+        )
     }
 
     private struct TraitPill: Equatable {
@@ -377,16 +289,22 @@ extension CupertinoTelemetryView {
         let menu = NSMenu()
         let currentModel = telemetry.dashboard?.lifecycle.model
         let targets = NSMutableArray()
+        let primaryModels = telemetry.discoveredModels.filter { !$0.isDecisionCapable }
 
-        if telemetry.discoveredModels.isEmpty {
-            let empty = NSMenuItem(title: "No models in ~/.qwg/models", action: nil, keyEquivalent: "")
+        if primaryModels.isEmpty {
+            let empty = NSMenuItem(title: "No primary LLM packs in ~/.qwg/models", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
-            for model in telemetry.discoveredModels {
+            for model in primaryModels {
                 let target = MenuClosureTarget { telemetry.switchModel(to: model) }
                 targets.add(target)
-                let item = NSMenuItem(title: model.name, action: #selector(MenuClosureTarget.invoke), keyEquivalent: "")
+                let sizeSuffix = model.sizeBytes.map { " · \(Self.compactGiB($0))" } ?? ""
+                let item = NSMenuItem(
+                    title: "\(model.name)\(sizeSuffix)",
+                    action: #selector(MenuClosureTarget.invoke),
+                    keyEquivalent: ""
+                )
                 item.target = target
                 if model.name == currentModel { item.state = .on }
                 menu.addItem(item)
@@ -438,6 +356,7 @@ extension CupertinoTelemetryView {
                 verticalHairline
                 heroMetricColumn(title: "Prefill", card: prefillCard, tint: TelemetryTheme.prefill, valueTemplate: "9999.9")
             }
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 10)
 
             horizontalHairline

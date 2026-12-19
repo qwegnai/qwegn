@@ -88,6 +88,48 @@ final class QWDashboardViewModelTests: XCTestCase {
         XCTAssertTrue(failed.actions.first { $0.id == "restart" }?.isEnabled ?? false)
     }
 
+    func testDecisionSlotActionsFollowStatusAndConfiguredState() {
+        let unconfigured = QWDashboardViewModel.build(
+            lifecycle: lifecycle(phase: .unloaded), modelId: nil,
+            facts: QWDashboardFacts(decisionSidecarLoaded: false, decisionSidecarStatus: "unloaded")
+        )
+        let loadDisabled = unconfigured.actions.first { $0.id == "decisionLoad" }
+        XCTAssertEqual(loadDisabled?.isEnabled, false)
+        XCTAssertNotNil(loadDisabled?.reason)
+        XCTAssertFalse(unconfigured.actions.contains { $0.id == "decisionUnload" })
+
+        let configured = QWDashboardViewModel.build(
+            lifecycle: lifecycle(phase: .unloaded), modelId: nil,
+            facts: QWDashboardFacts(
+                decisionSidecarLoaded: false,
+                decisionSidecarStatus: "unloaded",
+                decisionSidecarConfiguredModel: "Nemotron-3.5-Decision-8B-QWP_8"
+            )
+        )
+        XCTAssertEqual(configured.actions.first { $0.id == "decisionLoad" }?.isEnabled, true)
+
+        let loading = QWDashboardViewModel.build(
+            lifecycle: lifecycle(phase: .unloaded), modelId: nil,
+            facts: QWDashboardFacts(
+                decisionSidecarLoaded: false,
+                decisionSidecarStatus: "loading",
+                decisionSidecarConfiguredModel: "Nemotron-3.5-Decision-8B-QWP_8"
+            )
+        )
+        XCTAssertEqual(loading.actions.first { $0.id == "decisionLoad" }?.isEnabled, false)
+
+        let loaded = QWDashboardViewModel.build(
+            lifecycle: lifecycle(phase: .unloaded), modelId: nil,
+            facts: QWDashboardFacts(
+                decisionSidecarLoaded: true,
+                decisionSidecarModel: "Nemotron-3.5-Decision-8B-QWP_8",
+                decisionSidecarStatus: "loaded"
+            )
+        )
+        XCTAssertEqual(loaded.actions.first { $0.id == "decisionUnload" }?.isEnabled, true)
+        XCTAssertFalse(loaded.actions.contains { $0.id == "decisionLoad" })
+    }
+
     func testTheKnobSourcesAreAClosedSet() {
         let sources = QWKnobSource.sources(from: [
             "temperature": "cli (--temperature 0.7)",

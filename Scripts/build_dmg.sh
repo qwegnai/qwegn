@@ -15,6 +15,7 @@ APPLE_TEAM_ID="${APPLE_TEAM_ID:-}"
 APPLE_APP_PASSWORD="${APPLE_APP_SPECIFIC_PASSWORD:-}"
 SKIP_BUILD=0
 VERSION=""
+AGENT_BIN="${QWG_AGENT_BIN:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,8 +43,13 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --agent-bin)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "build_dmg.sh: --agent-bin needs a path" >&2; exit 2; }
+      AGENT_BIN="$2"
+      shift 2
+      ;;
     *)
-      echo "Usage: $0 [--output DIR] [--app-identity ID] [--notary-profile PROFILE] [--version X.Y.Z] [--skip-build]" >&2
+      echo "Usage: $0 [--output DIR] [--app-identity ID] [--notary-profile PROFILE] [--version X.Y.Z] [--agent-bin PATH] [--skip-build]" >&2
       exit 2
       ;;
   esac
@@ -71,7 +77,11 @@ trap 'rm -rf "$WORK"' EXIT
 
 STAGE="$WORK/dmgroot"
 mkdir -p "$STAGE"
-./Scripts/build_app.sh --skip-build --version "$VERSION" --identity "$APP_IDENTITY" --output "$STAGE" >/dev/null
+BUILD_APP_ARGS=(--skip-build --version "$VERSION" --identity "$APP_IDENTITY" --output "$STAGE")
+if [[ -n "$AGENT_BIN" ]]; then
+  BUILD_APP_ARGS+=(--agent-bin "$AGENT_BIN")
+fi
+./Scripts/build_app.sh "${BUILD_APP_ARGS[@]}" >/dev/null
 ln -s /Applications "$STAGE/Applications"
 
 DMG_NAME="Qwegn-${VERSION}-macos-arm64.dmg"

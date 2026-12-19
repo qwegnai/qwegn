@@ -78,20 +78,24 @@ extension QWHttpServer {
         let (normalizedTools, resourceTools, normalizedToolChoice, resourceToolChoice) =
             OpenAIResponsesMapper.normalizeTools(tools: req.tools, toolChoice: req.toolChoice, maxToolCalls: req.maxToolCalls)
 
-        let chatReq: ChatCompletionRequest
-        let thinkingExplicitlyDisabled: Bool
+        let rawChatReq: ChatCompletionRequest
+        let rawThinkingExplicitlyDisabled: Bool
         do {
-            (chatReq, thinkingExplicitlyDisabled) = try OpenAIResponsesMapper.buildChatRequest(
+            (rawChatReq, rawThinkingExplicitlyDisabled) = try OpenAIResponsesMapper.buildChatRequest(
                 from: req, messages: fullMessages, tools: normalizedTools,
                 toolChoice: normalizedToolChoice, headers: headers
             )
-            try chatReq.validateMetadata()
-            _ = try QWStructuredOutput.grammar(for: chatReq)
-            try actor.validateRequestCapabilities(chatReq)
+            try rawChatReq.validateMetadata()
+            _ = try QWStructuredOutput.grammar(for: rawChatReq)
+            try actor.validateRequestCapabilities(rawChatReq)
         } catch {
             sendOpenAIError(connection, status: 400, message: "\(error)")
             return
         }
+
+        let preFlight = await prepareBicameralPreFlight(rawChatReq, trace: baseTrace)
+        let chatReq = preFlight.request
+        let thinkingExplicitlyDisabled = rawThinkingExplicitlyDisabled || preFlight.disabledThinkingByAuto
 
         let respId = chatReq.effectiveRequestId ?? ("resp_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24))
         let effectiveTrace = baseTrace.withRequestId(respId)
@@ -99,6 +103,7 @@ extension QWHttpServer {
         let replyModel = resolveReplyModelName(requested: req.model, strictNotFound: false) ?? actor.getModelName()
         var extraHeaders = ["x-request-id: \(respId)"]
         if let sid = chatReq.effectiveSessionId { extraHeaders.append("x-session-id: \(sid)") }
+        extraHeaders.append(contentsOf: preFlight.extraHeaders)
 
         let serverCfg = actor.getConfig()
         let template = OpenAIResponseTemplate(
@@ -167,6 +172,9 @@ extension QWHttpServer {
                 thinkingExplicitlyDisabled: thinkingExplicitlyDisabled,
                 trace: effectiveTrace
             )
+            if !preFlight.traceTags.isEmpty {
+                QWRequestRecordStore.shared.annotateBicameralTrace(id: respId, trace: preFlight.traceTags.joined(separator: " | "))
+            }
             return
         }
 
@@ -209,6 +217,9 @@ extension QWHttpServer {
                 historyMessages: nextHistory,
                 sessionNodeId: node?.id
             ))
+        }
+        if !preFlight.traceTags.isEmpty {
+            QWRequestRecordStore.shared.annotateBicameralTrace(id: respId, trace: preFlight.traceTags.joined(separator: " | "))
         }
         sendJsonResponse(connection, status: 200, object: finalResource, extraHeaders: extraHeaders)
     }
@@ -295,7 +306,7 @@ extension QWHttpServer {
         let shouldStop = generationShouldStop(for: connection)
         let serverConfig = actor.getConfig()
         let streamParser = QWChatStreamParser(
-            startsInReasoning: streamPolicy.shouldThink,
+            startsInReasoning: streamPolicy.shouldThink && actor.prefillsThinkingOpenTag(),
             allowToolCalls: streamPolicy.allowToolCalls,
             allowReasoningTags: streamPolicy.allowReasoningTags,
             allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
@@ -321,7 +332,7 @@ extension QWHttpServer {
                         thinkingExplicitlyDisabled: thinkingExplicitlyDisabled
                     )
                     streamParser.setStartsInReasoning(
-                        readyPolicy.shouldThink,
+                        readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                         allowReasoningTags: readyPolicy.allowReasoningTags,
                         allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                         toolEnvelopes: self.actor.activeToolEnvelopes()
@@ -366,7 +377,7 @@ extension QWHttpServer {
             emitter.handleDelta(delta, allowReasoning: !thinkingExplicitlyDisabled)
         }
         let parsed = streamParser.result(
-            tools: streamPolicy.allowToolCalls ? chatReq.tools : nil,
+            tools: streamPolicy.allowToolCalls ? chatReq.allActiveTools : nil,
             truncated: result.truncated
         )
         let cappedCalls = OpenAIResponsesMapper.capToolCalls(

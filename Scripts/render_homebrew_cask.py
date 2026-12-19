@@ -53,6 +53,7 @@ def render_cask(version: str, sha256: str) -> str:
         "\n"
         '  app "Qwegn.app"\n'
         '  binary "#{appdir}/Qwegn.app/Contents/MacOS/qwg"\n'
+        '  binary "#{appdir}/Qwegn.app/Contents/MacOS/qwg-agent"\n'
         "\n"
         '  uninstall quit: "ai.qwegn.menu"\n'
         "\n"

@@ -38,7 +38,7 @@ public actor QWEngineLifecycleActor {
 
     enum State: Sendable {
         case unloaded
-        case loading(Task<LoadedResult, any Error>)
+        case loading(Task<LoadedResult, any Error>, generation: UInt64)
         case loaded(LoadedState)
         case unloading
         case failed(String)
@@ -69,6 +69,7 @@ public actor QWEngineLifecycleActor {
         var capabilities: [QWKnobCapability]
         var loadedParams: QWEngineParametersInfo?
         var supportsThinkingTags: Bool = true
+        var prefillsThinkingOpenTag: Bool = true
         var isInkling2Template: Bool = false
         var toolCallEnvelope: QWToolCallEnvelope = .standard
         var lastLoggedSamplingMessage: String?
@@ -89,6 +90,7 @@ public actor QWEngineLifecycleActor {
             var nextCapabilities: [QWKnobCapability] = []
             var nextParams: QWEngineParametersInfo? = nil
             var nextSupportsThinkingTags = true
+            var nextPrefillsThinkingOpenTag = true
             var nextIsInkling2Template = false
             var nextToolCallEnvelope: QWToolCallEnvelope = .standard
             switch state {
@@ -101,6 +103,7 @@ public actor QWEngineLifecycleActor {
                 nextCapabilities = Array(loaded.modelBackend.capabilities)
                 nextParams = loaded.params
                 nextSupportsThinkingTags = loaded.chatTemplate.supportsThinkingTags
+                nextPrefillsThinkingOpenTag = loaded.chatTemplate.prefillsThinkingOpenTag
                 nextIsInkling2Template = loaded.chatTemplate.isInkling2Template
                 nextToolCallEnvelope = loaded.chatTemplate.toolCallEnvelope
             case .unloading:
@@ -117,6 +120,7 @@ public actor QWEngineLifecycleActor {
                 self.capabilities = nextCapabilities
                 self.loadedParams = nextParams
                 self.supportsThinkingTags = nextSupportsThinkingTags
+                self.prefillsThinkingOpenTag = nextPrefillsThinkingOpenTag
                 self.isInkling2Template = nextIsInkling2Template
                 self.toolCallEnvelope = nextToolCallEnvelope
             }
@@ -161,6 +165,10 @@ public actor QWEngineLifecycleActor {
 
         func getSupportsThinkingTags() -> Bool {
             lock.withLock { supportsThinkingTags }
+        }
+
+        func getPrefillsThinkingOpenTag() -> Bool {
+            lock.withLock { prefillsThinkingOpenTag }
         }
 
         func getIsInkling2Template() -> Bool {
@@ -214,6 +222,7 @@ public actor QWEngineLifecycleActor {
     /// result while its own number is still the current one — so an unload
     /// that arrives while the weights are in flight keeps the last word.
     var loadGeneration: UInt64 = 0
+    var loadWaiters: [UInt64: [CheckedContinuation<Result<LoadedState, any Error>, Never>]] = [:]
     struct CachedTokenPrefixEntry: Sendable {
         let packPath: String
         let cacheSalt: String
@@ -340,7 +349,7 @@ public actor QWEngineLifecycleActor {
             }) {
                 return hit
             }
-            let delta = QWMemoryPack.computeDelta(for: manifest)
+            let delta = QWMemoryPack.computeDelta(for: manifest, includeContent: false)
             let count = delta.modifiedFiles.count + delta.deletedFiles.count
             lock.withLock {
                 cachedRoot = rootPath
@@ -477,9 +486,13 @@ public actor QWEngineLifecycleActor {
         try await selectModelIfNeeded(requestedModel, allowSameFamilyQuantSwitch: allowSameFamilyQuantSwitch)
     }
 
-    func beginInFlightRequest() { inFlightRequests += 1 }
+    func beginInFlightRequest() {
+        inFlightRequests += 1
+        gpuTurnArbitrator.beginPrimaryRequest()
+    }
     func endInFlightRequest() {
         inFlightRequests = max(0, inFlightRequests - 1)
+        gpuTurnArbitrator.endPrimaryRequest()
         if inFlightRequests == 0 && !inFlightDrainWaiters.isEmpty {
             let waiters = inFlightDrainWaiters
             inFlightDrainWaiters.removeAll(keepingCapacity: true)
@@ -585,12 +598,18 @@ public actor QWEngineLifecycleActor {
         let timestamp = since ?? Date()
         state = newState
         phaseSince = timestamp
+        if case .loaded = newState {
+            gpuTurnArbitrator.setPrimaryResident(true)
+        } else {
+            gpuTurnArbitrator.setPrimaryResident(false)
+        }
         statusBox.update(state: newState, since: timestamp, config: config)
     }
 
     nonisolated public func getModelName() -> String { statusBox.getModelName() }
     nonisolated public func getConfig() -> Config { statusBox.getConfig() }
     nonisolated public func supportsThinkingTags() -> Bool { statusBox.getSupportsThinkingTags() }
+    nonisolated public func prefillsThinkingOpenTag() -> Bool { statusBox.getPrefillsThinkingOpenTag() }
     nonisolated public func isInkling2Template() -> Bool { statusBox.getIsInkling2Template() }
     nonisolated public func toolCallEnvelope() -> QWToolCallEnvelope { statusBox.getToolCallEnvelope() }
     nonisolated public func activeToolEnvelopes() -> [QWToolCallEnvelope] {
@@ -613,9 +632,12 @@ public actor QWEngineLifecycleActor {
         switch state {
         case .loaded(let loaded):
             return loaded
-        case .loading(let task):
-            // The load is already on its way: wait for that one.
-            return try await task.value.loaded
+        case .loading(_, let generation):
+            // Wait until the leader finishes publishing `.loaded`/`.failed`/`.unloaded`.
+            let outcome: Result<LoadedState, any Error> = await withCheckedContinuation { cont in
+                loadWaiters[generation, default: []].append(cont)
+            }
+            return try outcome.get()
         case .unloading:
             throw QWEngineError.unloading
         case .unloaded, .failed:
@@ -632,14 +654,14 @@ public actor QWEngineLifecycleActor {
                 let loaded = try load(config, logger, registry)
                 return LoadedResult(loaded: loaded, arrivedAt: Date())
             }
-            transition(to: .loading(loadTask))
+            transition(to: .loading(loadTask, generation: generation))
+            var waiterOutcome: Result<LoadedState, any Error> = .failure(QWEngineError.unloading)
+            defer { finishLoadWaiters(for: generation, result: waiterOutcome) }
             do {
                 let result = try await loadTask.value
                 // An unload that arrived while the weights were in flight
                 // keeps the last word: the model does not come back on
-                // its own. A request that is already running keeps the
-                // weights it was given — the phase describes what the
-                // engine holds now, not what one request still holds.
+                // its own.
                 if loadGeneration == generation {
                     let primaryBytes = max(
                         Self.deviceAllocatedBytes(),
@@ -669,11 +691,13 @@ public actor QWEngineLifecycleActor {
                         unified.gpuTurnArbitrator = self.gpuTurnArbitrator
                     }
                     transition(to: .loaded(result.loaded), since: result.arrivedAt)
+                    waiterOutcome = .success(result.loaded)
                     return result.loaded
                 }
                 throw QWEngineError.unloading
             } catch {
                 if loadGeneration == generation { transition(to: .failed(Self.detail(for: error))) }
+                waiterOutcome = .failure(error)
                 throw error
             }
         }
@@ -685,6 +709,7 @@ public actor QWEngineLifecycleActor {
         allowSameFamilyQuantSwitch: Bool = false
     ) async throws -> AdmittedRequest {
         while true {
+            try Task.checkCancellation()
             await waitForModelTransitionsIfNeeded()
             let preUnloadSeq = userUnloadSequence
             try await selectModelIfNeeded(requestedModel, allowSameFamilyQuantSwitch: allowSameFamilyQuantSwitch)
@@ -703,6 +728,7 @@ public actor QWEngineLifecycleActor {
                 beginInFlightRequest()
                 return AdmittedRequest(loaded: currentLoaded, config: config, loadGeneration: loadGeneration)
             }
+            await Task.yield()
         }
     }
 
@@ -732,7 +758,7 @@ public actor QWEngineLifecycleActor {
             // Nothing was resident, so there is nothing to reclaim and
             // no number to report.
             return nil
-        case .loading(let task):
+        case .loading(let task, let generation):
             // The weights are on their way. Wait for them so they can be
             // put away rather than arriving into a server that let go.
             _ = try? await task.value
@@ -745,9 +771,11 @@ public actor QWEngineLifecycleActor {
                 return try await unloadModel(waitForInFlight: waitForInFlight, forReconfigure: forReconfigure)
             case .failed:
                 // The load failed; the failure is still the last truth.
+                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
                 return nil
             default:
                 transition(to: .unloaded)
+                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
                 return nil
             }
         case .unloading:

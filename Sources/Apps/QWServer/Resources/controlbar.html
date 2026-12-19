@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/ui/css/chat.css" />
   <link rel="stylesheet" href="/ui/css/decisions.css" />
   <link rel="stylesheet" href="/ui/css/models.css" />
+  <link rel="stylesheet" href="/ui/css/settings.css" />
   <link rel="stylesheet" href="/ui/css/mermaid.css" />
 </head>
 <body>
@@ -18,7 +19,7 @@
 
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
+      <div class="brand" id="header-brand" title="Qwegn Engine">
         <svg class="brand-mark" viewBox="0 0 600 600" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <g stroke="#e6edf3" stroke-width="24">
             <line x1="220" y1="62" x2="220" y2="106" />
@@ -50,17 +51,14 @@
           <div class="brand-sub">
             <span id="header-version">—</span>
             <button id="header-update-pill" type="button" class="update-pill mono" hidden onclick="openUpdateModal()" title="Software update available">↑ —</button>
-            <span>·</span>
-            <span id="header-port" class="mono">Port —</span>
-            <span>·</span>
-            <span id="model-age">—</span>
+            <span class="sr-only">· <span id="header-port" class="mono">Port —</span> · <span id="model-age">—</span></span>
           </div>
         </div>
       </div>
 
       <nav class="nav-tabs" role="tablist" aria-label="Dashboard sections">
         <button id="nav-tab-monitor" type="button" role="tab" aria-selected="true" aria-controls="view-monitor" tabindex="0" class="tab-btn is-active" onclick="switchTab('monitor')">Monitor</button>
-        <button id="nav-tab-chat" type="button" role="tab" aria-selected="false" aria-controls="view-chat" tabindex="-1" class="tab-btn" onclick="switchTab('chat')">Chat</button>
+        <button id="nav-tab-chat" type="button" role="tab" aria-selected="false" aria-controls="view-chat" tabindex="-1" class="tab-btn" onclick="switchTab('chat')">Agent</button>
         <button id="nav-tab-decisions" type="button" role="tab" aria-selected="false" aria-controls="view-decisions" tabindex="-1" class="tab-btn" onclick="switchTab('decisions')">Decisions</button>
         <button id="nav-tab-models" type="button" role="tab" aria-selected="false" aria-controls="view-models" tabindex="-1" class="tab-btn" onclick="switchTab('models')">Models</button>
         <button id="nav-tab-logs" type="button" role="tab" aria-selected="false" aria-controls="view-logs" tabindex="-1" class="tab-btn" onclick="switchTab('logs')">Live Logs</button>
@@ -78,69 +76,53 @@
     <!-- TAB 1: MONITOR -->
     <section id="view-monitor" class="tab-pane" role="tabpanel" aria-labelledby="nav-tab-monitor">
       <div style="display:flex;flex-direction:column;gap:16px;">
-        <!-- Zone 1: Hero & Facts & Actions -->
+        <!-- Zone 1: Unified Bicameral Hero (1.45fr Primary | 1fr Decision) & Facts -->
         <article class="card-panel">
-          <div class="hero-top">
-            <div>
-              <div class="hero-meta">
-                <span id="hero-status-dot" class="dot dot-idle"></span>
-                <span id="hero-endpoint-label">Waiting for dashboard…</span>
-                <span>·</span>
-                <span id="hero-chip-badge" class="mono">—</span>
+          <div class="hero-dual-grid">
+            <div class="hero-top">
+              <div class="hero-primary-head">
+                <div class="hero-primary-bar">
+                  <div class="hero-meta">
+                    <span class="hero-slot-tag">Primary</span>
+                    <span id="hero-status-dot" class="dot dot-idle"></span>
+                    <span id="hero-endpoint-label">Waiting for dashboard…</span>
+                    <span>·</span>
+                    <span id="hero-chip-badge" class="mono">—</span>
+                  </div>
+                  <div class="hero-actions">
+                    <button type="button" class="btn btn-sm" onclick="openSwitchModelModal('primary')">Switch…</button>
+                    <button type="button" class="btn btn-sm" data-action="enablePrefixCache" onclick="enablePrefixCacheAction()" hidden>
+                      <span data-action-label>Enable prefix cache</span>
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm" data-action="load" onclick="reloadOrLoadModel()" hidden>
+                      <span data-action-label>Load</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" data-action="unload" onclick="unloadModel()" hidden>
+                      <span data-action-label>Unload</span>
+                    </button>
+                    <button type="button" class="btn btn-danger btn-sm" data-action="restart" onclick="restartEngine()" hidden>
+                      <span data-action-label>Restart</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="hero-primary-row">
+                  <h1 id="hero-model-title">—</h1>
+                </div>
+                <div class="hero-slot-sub">System-2 Generative · /v1/chat/completions · /v1/messages · /v1/responses</div>
               </div>
-              <h1 id="hero-model-title">—</h1>
             </div>
-
-            <div class="hero-actions">
-              <button type="button" class="btn" onclick="openSwitchModelModal()">Switch Model…</button>
-              <button type="button" class="btn" data-action="enablePrefixCache" onclick="enablePrefixCacheAction()" hidden>
-                <span data-action-label>Enable prefix cache</span>
-              </button>
-              <button type="button" class="btn btn-primary" data-action="load" onclick="reloadOrLoadModel()" hidden>
-                <span data-action-label>Load model</span>
-              </button>
-              <button type="button" class="btn" data-action="unload" onclick="unloadModel()" hidden>
-                <span data-action-label>Unload model</span>
-              </button>
-              <button type="button" class="btn btn-danger" data-action="restart" onclick="restartEngine()" hidden>
-                <span data-action-label>Restart model</span>
-              </button>
-            </div>
+            <div id="decision-telemetry-card" class="dec-hero-slot" aria-label="Decision model slot"></div>
           </div>
 
           <div class="facts-grid">
-            <div class="fact-chip">
-              <span class="fact-label">Host Cores</span>
-              <span id="chip-cores" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">Unified Memory</span>
-              <span id="chip-uma" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">GDN Prefill</span>
-              <span id="chip-gdn" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">Context Budget</span>
-              <span id="chip-context" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">KV Format</span>
-              <span id="chip-kv-quant" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">Speculative / MTP</span>
-              <span id="chip-mtp" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">LSA Mode</span>
-              <span id="chip-lsa" class="fact-value mono">—</span>
-            </div>
-            <div class="fact-chip">
-              <span class="fact-label">Memory Pack</span>
-              <span id="chip-mempack" class="fact-value mono">—</span>
-            </div>
+            <div class="fact-chip"><span class="fact-label">Host Cores</span><span id="chip-cores" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">Unified Memory</span><span id="chip-uma" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">GDN Prefill</span><span id="chip-gdn" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">Context Budget</span><span id="chip-context" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">KV Format</span><span id="chip-kv-quant" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">Speculative / MTP</span><span id="chip-mtp" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">LSA Mode</span><span id="chip-lsa" class="fact-value mono">—</span></div>
+            <div class="fact-chip"><span class="fact-label">Memory Pack</span><span id="chip-mempack" class="fact-value mono">—</span></div>
           </div>
 
           <details id="runtime-params-drawer" class="params-drawer">
@@ -155,33 +137,53 @@
           </details>
         </article>
 
-        <!-- Zone 2: Prefill Progress Banner (Always visible to prevent layout shift) -->
-        <div id="prefill-banner" class="prefill-banner">
-          <div class="prefill-banner-meta">
-            <div class="prefill-banner-label">
-              <strong id="prefill-banner-title" class="prefill-banner-title">Prefill Progress</strong>
-              <span id="prefill-count-wrap" class="mono prefill-count">
-                <span data-card="prefill.progress_tokens" data-card-unit="separate">—</span> / <span data-card="prefill.total_tokens">—</span>
-              </span>
-              <span id="prefill-complete-count" class="mono prefill-count" hidden></span>
+        <!-- Zone 2: Unified 1.45:1 Status Strip (Prefill Progress | Compact Context Window) -->
+        <div class="monitor-strip-grid">
+          <div id="prefill-banner" class="prefill-banner">
+            <div class="prefill-banner-meta">
+              <div class="prefill-banner-label">
+                <strong id="prefill-banner-title" class="prefill-banner-title">Prefill Progress</strong>
+                <span id="prefill-count-wrap" class="mono prefill-count">
+                  <span data-card="prefill.progress_tokens" data-card-unit="separate">—</span> / <span data-card="prefill.total_tokens">—</span>
+                </span>
+                <span id="prefill-complete-count" class="mono prefill-count" hidden></span>
+              </div>
+              <span id="prefill-pct" class="mono prefill-pct">—</span>
             </div>
-            <span id="prefill-pct" class="mono prefill-pct">—</span>
+            <div class="progress-track">
+              <div id="prefill-progress-fill" class="progress-fill"></div>
+            </div>
           </div>
-          <div class="progress-track">
-            <div id="prefill-progress-fill" class="progress-fill"></div>
-          </div>
+
+          <article class="card-panel context-strip-card" aria-label="Context window">
+            <div class="radial-wrap context-strip-radial">
+              <svg viewBox="0 0 36 36" width="38" height="38" aria-hidden="true">
+                <path d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="3.6" />
+                <path id="radial-ctx-path" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="#67c8ff" stroke-width="3.6" stroke-linecap="round" stroke-dasharray="0, 100" />
+              </svg>
+              <div id="radial-ctx-label" class="radial-center mono">—</div>
+            </div>
+            <div class="context-strip-body">
+              <div class="context-strip-head">
+                <span class="context-strip-title">Context Window</span>
+                <span id="ctx-tokens-label" class="mono context-strip-tokens">—</span>
+                <span id="ctx-used-chip" class="panel-sub mono">—</span>
+              </div>
+              <div class="bar-bg context-strip-bar">
+                <div id="ctx-linear-bar" class="bar-fg" style="width:0%;background:var(--accent);"></div>
+              </div>
+            </div>
+          </article>
         </div>
 
-        <article id="decision-telemetry-card" class="card-panel" hidden></article>
-
-        <!-- Zone 3 + 4 Grid -->
+        <!-- Zone 3 + 4 Grid (Flush Equal-Height Columns) -->
         <div class="monitor-grid-2">
           <!-- Zone 3: Velocity, Multi-Horizon & 60-Turn Trace -->
-          <article class="card-panel">
+          <article class="card-panel trace-panel">
             <div class="panel-head">
               <h2 class="panel-title">
                 Throughput &amp; Published Trace
-                <span class="status-pill" style="padding:2px 8px;">
+                <span class="status-pill">
                   <span id="vel-status-dot" class="dot dot-idle"></span>
                   <span id="vel-status-text" class="mono">—</span>
                 </span>
@@ -226,43 +228,20 @@
             <div id="multi-horizon-grid" class="multi-horizon-grid"></div>
           </article>
 
-          <!-- Zone 4 + 5: Silicon, Memory, Decode Pipeline & Context -->
-          <div style="display:flex;flex-direction:column;gap:16px;">
-            <article class="card-panel">
+          <!-- Zone 4: Silicon, Memory & Decode Pipeline (4x3 + Full-Span Row 5) -->
+          <article class="card-panel hw-panel">
+            <div class="hw-panel-body">
               <div class="panel-head">
                 <h2 class="panel-title">Silicon, Memory &amp; Pipeline</h2>
                 <span id="hw-chip-badge" class="panel-sub mono">—</span>
               </div>
               <div id="hardware-cards" class="cards-grid"></div>
-              <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:baseline;gap:8px;">
-                <span id="mem-dram-bw-note" class="panel-sub">Peak DRAM bandwidth</span>
-                <span id="mem-dram-bw" class="mono" style="font-weight:700;">—</span>
-              </div>
-            </article>
-
-            <!-- Zone 5: Context Window Gauge -->
-            <article class="card-panel">
-              <div class="panel-head">
-                <h2 class="panel-title">Context Window</h2>
-                <span id="ctx-used-chip" class="panel-sub mono">—</span>
-              </div>
-              <div class="context-row">
-                <div class="radial-wrap">
-                  <svg viewBox="0 0 36 36" width="72" height="72" aria-hidden="true">
-                    <path d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="3.2" />
-                    <path id="radial-ctx-path" d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="#67c8ff" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="0, 100" />
-                  </svg>
-                  <div id="radial-ctx-label" class="radial-center mono">—</div>
-                </div>
-                <div style="flex:1;min-width:0;">
-                  <div id="ctx-tokens-label" class="mono" style="font-size:14px;font-weight:700;margin-bottom:6px;">—</div>
-                  <div class="bar-bg" style="height:8px;">
-                    <div id="ctx-linear-bar" class="bar-fg" style="width:0%;background:var(--accent);"></div>
-                  </div>
-                </div>
-              </div>
-            </article>
-          </div>
+            </div>
+            <div class="hw-dram-foot">
+              <span id="mem-dram-bw-note" class="panel-sub">Peak DRAM bandwidth</span>
+              <span id="mem-dram-bw" class="mono" style="font-weight:700;">—</span>
+            </div>
+          </article>
         </div>
 
         <!-- Zone 6: Two-Tier Prefix Cache (Hidden when model lacks prefixCache) -->
@@ -333,7 +312,10 @@
 
     <!-- TAB 2: CHAT -->
     <section id="view-chat" class="tab-pane hidden" role="tabpanel" aria-labelledby="nav-tab-chat">
+      <div id="agent-mount-bar" class="agent-mount-bar" hidden></div>
+      <div id="agent-root" hidden></div>
       <div id="chat-layout" class="chat-layout">
+        <div id="chat-sidebar-backdrop" class="chat-sidebar-backdrop" hidden onclick="closeChatSidebarDrawer()"></div>
         <aside id="chat-sidebar" class="card-panel chat-sidebar" aria-label="Chat sessions">
           <div class="chat-sidebar-head">
             <h2 class="panel-title">Sessions</h2>
@@ -356,20 +338,24 @@
 
         <div id="chat-main" class="card-panel chat-main">
           <div class="chat-header">
-            <div class="chat-header-left">
-              <button id="chat-expand-sidebar-btn" type="button" class="btn btn-sm chat-icon-btn" onclick="toggleChatSidebar()" aria-label="Show sessions sidebar" title="Show sessions" hidden>☰</button>
-              <label for="chat-title-input" class="sr-only">Session title</label>
-              <input id="chat-title-input" name="chat-title-input" autocomplete="off" class="chat-title-input" value="New Chat" placeholder="Session title…" onchange="renameActiveChatSession(this.value)" />
+            <div class="chat-header-top">
+              <div class="chat-header-left">
+                <button id="chat-expand-sidebar-btn" type="button" class="btn btn-sm chat-icon-btn" onclick="toggleChatSidebar()" aria-label="Show sessions sidebar" title="Show sessions" hidden>☰</button>
+                <label for="chat-title-input" class="sr-only">Session title</label>
+                <input id="chat-title-input" name="chat-title-input" autocomplete="off" class="chat-title-input" value="New Chat" placeholder="Session title…" onchange="renameActiveChatSession(this.value)" />
+              </div>
+              <div class="chat-header-actions">
+                <button id="chat-toggle-system-btn" type="button" class="btn btn-sm" onclick="toggleChatDrawer('system')" aria-expanded="false">System Prompt</button>
+                <button id="chat-toggle-params-btn" type="button" class="btn btn-sm" onclick="toggleChatDrawer('params')" aria-expanded="false">Agent &amp; Knobs</button>
+                <button type="button" class="btn btn-sm" onclick="resetActiveChatMessages()">Clear Turns</button>
+              </div>
             </div>
             <div class="chat-header-right">
               <span id="chat-model-badge" class="knob-pill mono" title="Resident model">—</span>
               <span id="chat-vision-badge" class="knob-pill mono" title="Vision tower status">—</span>
-              <button id="chat-sidecar-badge" type="button" class="knob-pill chat-sidecar-pill mono" onclick="switchTab('decisions')" title="Decision Sidecar status" hidden>Sidecar: —</button>
+              <button id="chat-sidecar-badge" type="button" class="knob-pill chat-sidecar-pill mono is-off" onclick="openSwitchModelModal('decision')" title="Select or switch Decision Model (System-1)" hidden>Decision: Off</button>
               <button id="chat-mempack-badge" type="button" class="knob-pill chat-mempack-pill mono" onclick="toggleChatDrawer('system')" title="Codebase &amp; Knowledge Memory Pack (.qwcache)">MemPack: —</button>
               <span id="chat-preset-badge" class="knob-pill mono" title="Active system prompt preset">Server Default</span>
-              <button id="chat-toggle-system-btn" type="button" class="btn btn-sm" onclick="toggleChatDrawer('system')" aria-expanded="false">System Prompt</button>
-              <button id="chat-toggle-params-btn" type="button" class="btn btn-sm" onclick="toggleChatDrawer('params')" aria-expanded="false">Agent &amp; Knobs</button>
-              <button type="button" class="btn btn-sm" onclick="resetActiveChatMessages()">Clear Turns</button>
             </div>
           </div>
 
@@ -482,6 +468,7 @@
                 <input id="chat-param-metadata" name="chat-param-metadata" autocomplete="off" class="input mono select-sm" type="text" placeholder='{"agent":"qwegn-webui","env":"local"} or key=value, …' oninput="updateChatParam('customMetadata', this.value, 'string')" />
               </div>
             </div>
+            <div id="chat-bicameral-slot"></div>
 
             <div id="chat-json-schema-wrap" class="chat-tools-block" hidden>
               <div class="chat-drawer-head">
@@ -567,6 +554,7 @@
             <button type="button" class="chip-btn" data-models-filter="installed" aria-pressed="false" onclick="setModelsFilter('installed')">Installed</button>
             <button type="button" class="chip-btn" data-models-filter="updates" aria-pressed="false" onclick="setModelsFilter('updates')">Updates</button>
             <button type="button" class="chip-btn" data-models-filter="available" aria-pressed="false" onclick="setModelsFilter('available')">Available</button>
+            <button type="button" class="chip-btn" data-models-filter="decision" aria-pressed="false" onclick="setModelsFilter('decision')">Decision</button>
             <button type="button" class="chip-btn" data-models-filter="drafters" aria-pressed="false" onclick="setModelsFilter('drafters')">Drafters</button>
           </div>
           <div class="models-toolbar-right"><label for="models-search" class="sr-only">Filter models</label><input id="models-search" type="search" autocomplete="off" class="input select-sm models-search-input" placeholder="Filter by name, quant, or capability…" oninput="renderModelsHubView()" /></div>
@@ -582,24 +570,24 @@
         <div class="panel-head">
           <h2 class="panel-title">
             Server Log Stream
-            <span id="logs-stream-status" class="status-pill" style="padding:2px 8px;">Disconnected</span>
+            <span id="logs-stream-status" class="status-pill">Disconnected</span>
           </h2>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <input id="logs-search" class="input select-sm" placeholder="Filter logs…" oninput="renderLogsView()" aria-label="Filter log lines" />
-            <button id="logs-wrap-btn" type="button" class="btn btn-sm" onclick="toggleLogWrap()">Wrap: On</button>
-            <button id="logs-follow-btn" type="button" class="btn btn-sm" onclick="toggleLogFollow()">Follow: On</button>
+            <button id="logs-wrap-btn" type="button" class="btn btn-sm log-toggle-btn" aria-pressed="true" onclick="toggleLogWrap()">Wrap: On</button>
+            <button id="logs-follow-btn" type="button" class="btn btn-sm log-toggle-btn" aria-pressed="true" onclick="toggleLogFollow()">Follow: On</button>
             <button type="button" class="btn btn-sm" onclick="copyVisibleLogs()">Copy</button>
             <button type="button" class="btn btn-sm" onclick="clearVisibleLogs()">Clear</button>
-            <button type="button" class="btn btn-sm" onclick="revealLogsInFinder()">Finder</button>
+            <button type="button" class="btn btn-sm" onclick="revealLogsInFinder()">Finder ↗</button>
           </div>
         </div>
         <div id="logs-filter-chips" class="chip-row" role="group" aria-label="Filter log levels" style="margin-bottom:10px;">
-          <button type="button" class="chip-btn is-active" data-log-filter="ALL" aria-pressed="true" onclick="setLogFilter('ALL')">ALL</button>
-          <button type="button" class="chip-btn" data-log-filter="HTTP" aria-pressed="false" onclick="setLogFilter('HTTP')">HTTP</button>
-          <button type="button" class="chip-btn" data-log-filter="INFO" aria-pressed="false" onclick="setLogFilter('INFO')">INFO</button>
-          <button type="button" class="chip-btn" data-log-filter="WARN" aria-pressed="false" onclick="setLogFilter('WARN')">WARN</button>
-          <button type="button" class="chip-btn" data-log-filter="ERROR" aria-pressed="false" onclick="setLogFilter('ERROR')">ERROR</button>
-          <button type="button" class="chip-btn" data-log-filter="DEBUG" aria-pressed="false" onclick="setLogFilter('DEBUG')">DEBUG</button>
+          <button type="button" class="chip-btn is-active" data-log-filter="ALL" aria-pressed="true" onclick="setLogFilter('ALL')">ALL <span class="log-count-badge mono" data-log-count="ALL">0</span></button>
+          <button type="button" class="chip-btn" data-log-filter="HTTP" aria-pressed="false" onclick="setLogFilter('HTTP')">HTTP <span class="log-count-badge mono" data-log-count="HTTP">0</span></button>
+          <button type="button" class="chip-btn" data-log-filter="INFO" aria-pressed="false" onclick="setLogFilter('INFO')">INFO <span class="log-count-badge mono" data-log-count="INFO">0</span></button>
+          <button type="button" class="chip-btn" data-log-filter="WARN" aria-pressed="false" onclick="setLogFilter('WARN')">WARN <span class="log-count-badge mono" data-log-count="WARN">0</span></button>
+          <button type="button" class="chip-btn" data-log-filter="ERROR" aria-pressed="false" onclick="setLogFilter('ERROR')">ERROR <span class="log-count-badge mono" data-log-count="ERROR">0</span></button>
+          <button type="button" class="chip-btn" data-log-filter="DEBUG" aria-pressed="false" onclick="setLogFilter('DEBUG')">DEBUG <span class="log-count-badge mono" data-log-count="DEBUG">0</span></button>
         </div>
         <div id="logs-scroll" class="log-stream-box"></div>
       </article>
@@ -607,38 +595,59 @@
 
     <!-- TAB 4: SETTINGS -->
     <section id="view-settings" class="tab-pane hidden" role="tabpanel" aria-labelledby="nav-tab-settings">
-      <article class="card-panel">
+      <article class="card-panel settings-shell-card">
         <div class="panel-head">
           <h2 class="panel-title">Engine Settings (~/.qwg/settings.json)</h2>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" onclick="revealSettingsInFinder()">Reveal in Finder ↗</button>
+            <button type="button" class="btn btn-sm" onclick="loadLiveSettings()">Reload</button>
+          </div>
+        </div>
+        <nav id="settings-subnav" class="settings-subnav" aria-label="Settings sections">
+          <button type="button" class="chip-btn is-active" data-settings-sec="model" onclick="scrollToSettingsSection('model')">Model</button>
+          <button type="button" class="chip-btn" data-settings-sec="sampling" onclick="scrollToSettingsSection('sampling')">Sampling</button>
+          <button type="button" class="chip-btn" data-settings-sec="speculative" onclick="scrollToSettingsSection('speculative')">Speculative</button>
+          <button type="button" class="chip-btn" data-settings-sec="lsa" onclick="scrollToSettingsSection('lsa')">LSA</button>
+          <button type="button" class="chip-btn" data-settings-sec="memory" onclick="scrollToSettingsSection('memory')">Memory &amp; MoE</button>
+          <button type="button" class="chip-btn" data-settings-sec="cache" onclick="scrollToSettingsSection('cache')">Cache &amp; Updates</button>
+        </nav>
+        <div id="settings-form-host" class="settings-grid"></div>
+        <div id="settings-sticky-bar" class="settings-sticky-bar">
+          <div class="settings-sticky-meta">
             <span id="settings-dirty-badge" class="dirty-pill" hidden>Unsaved changes</span>
             <span id="settings-status-msg" class="panel-sub"></span>
-            <button type="button" class="btn btn-sm" onclick="revealSettingsInFinder()">Reveal in Finder</button>
+          </div>
+          <div class="settings-sticky-actions">
             <button id="settings-discard-btn" type="button" class="btn btn-sm" onclick="discardLiveSettings()" disabled>Discard</button>
-            <button type="button" class="btn btn-sm" onclick="loadLiveSettings()">Reload</button>
             <button type="button" class="btn btn-primary btn-sm" onclick="saveLiveSettings()">Save Settings</button>
           </div>
         </div>
-        <div id="settings-form-host" class="settings-grid"></div>
       </article>
     </section>
   </main>
 
   <footer class="footer-bar">
-    <div style="display:flex;gap:14px;flex-wrap:wrap;">
-      <span id="ftr-status-ready">Waiting for server…</span>
+    <div class="footer-left">
+      <span id="ftr-status-ready" class="sr-only">Waiting for server…</span>
       <span id="ftr-endpoint" class="mono">Endpoint: —</span>
+      <span aria-hidden="true">·</span>
       <span id="ftr-context-budget" class="mono">Context: —</span>
     </div>
-    <span id="ftr-metal-version" class="mono">—</span>
+    <div class="footer-right">
+      <span id="ftr-metal-version" class="mono">—</span>
+    </div>
   </footer>
 
   <dialog id="modal-switch-model" closedby="any" aria-labelledby="switch-dialog-title">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-      <h3 id="switch-dialog-title" style="margin:0;font-size:14px;">Switch Resident Model</h3>
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px;">
+      <div>
+        <h3 id="switch-dialog-title" style="margin:0;font-size:14px;">Switch Primary Model</h3>
+        <p id="switch-dialog-sub" class="panel-sub" style="margin:3px 0 0;"></p>
+      </div>
       <button type="button" class="btn btn-sm" command="close" commandfor="modal-switch-model" autofocus onclick="closeSwitchModelModal()">Close</button>
     </div>
     <div id="modal-model-options" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto;"></div>
+    <div id="modal-model-footer" class="switch-modal-foot"></div>
   </dialog>
 
   <dialog id="modal-memory-pack" closedby="closerequest" aria-labelledby="mempack-dialog-title">
@@ -760,7 +769,9 @@
   <script src="/ui/js/markdown.js" defer></script>
   <script src="/ui/js/chat-presets.js" defer></script>
   <script src="/ui/js/chat-media.js" defer></script>
+  <script src="/ui/js/chat-bicameral.js" defer></script>
   <script src="/ui/js/chat.js" defer></script>
+  <script src="/ui/js/agent-mount.js" defer></script>
   <script src="/ui/js/decisions-views.js" defer></script>
   <script src="/ui/js/decisions.js" defer></script>
   <script src="/ui/js/models-hub.js" defer></script>

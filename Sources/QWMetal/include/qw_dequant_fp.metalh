@@ -23,6 +23,20 @@ inline bfloat qwg_fp_bf16(float v) {
     return bfloat(as_type<float>(u & 0xFFFF0000u));
 }
 
+template <bool CLAMPED_RELU2>
+METAL_FUNC float qwg_fp_maybe_clamped_relu2(float v) {
+    if constexpr (!CLAMPED_RELU2) return v;
+    if (v <= 0.0f) return 0.0f;
+    const float c = 16.0f * precise::tanh(min(v * 0.0625f, 15.0f));
+    return c * c;
+}
+
+static __attribute__((noinline, unused)) float qwg_fp_clamped_relu2_noinline(float v) {
+    if (v <= 0.0f) return 0.0f;
+    const float c = 16.0f * precise::tanh(min(v * 0.0625f, 15.0f));
+    return c * c;
+}
+
 inline float qwg_fp_dot4_init(float4 a, float4 b) {
     return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, a.x * b.x)));
 }
@@ -148,6 +162,15 @@ static constant half2 kQWGFP4Pair_H2[256] = {
     half2(0.0h, -6.0h), half2(0.5h, -6.0h), half2(1.0h, -6.0h), half2(1.5h, -6.0h), half2(2.0h, -6.0h), half2(3.0h, -6.0h), half2(4.0h, -6.0h), half2(6.0h, -6.0h),
     half2(-0.0h, -6.0h), half2(-0.5h, -6.0h), half2(-1.0h, -6.0h), half2(-1.5h, -6.0h), half2(-2.0h, -6.0h), half2(-3.0h, -6.0h), half2(-4.0h, -6.0h), half2(-6.0h, -6.0h)
 };
+
+inline void qwg_fp4_unpack16_const(
+    uint2 w2, thread float4 (&a)[4]) {
+    const uchar4 b0 = as_type<uchar4>(w2.x), b1 = as_type<uchar4>(w2.y);
+    a[0] = float4(half4(kQWGFP4Pair_H2[b0.x], kQWGFP4Pair_H2[b0.y]));
+    a[1] = float4(half4(kQWGFP4Pair_H2[b0.z], kQWGFP4Pair_H2[b0.w]));
+    a[2] = float4(half4(kQWGFP4Pair_H2[b1.x], kQWGFP4Pair_H2[b1.y]));
+    a[3] = float4(half4(kQWGFP4Pair_H2[b1.z], kQWGFP4Pair_H2[b1.w]));
+}
 
 /// Constant-cache SIMD E4M3FN (4 packed bytes in uint) -> half4.
 inline half4 qwg_fp8_e4m3_to_half4(uint packed4) {

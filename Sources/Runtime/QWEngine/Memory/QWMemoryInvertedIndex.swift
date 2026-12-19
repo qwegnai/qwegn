@@ -156,65 +156,15 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         var totalLength = 0
 
         for entry in entries {
-            let content = contentsByPath?[entry.relativePath]
-                ?? QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL)
-                ?? ""
-            let spans: [QWMemoryManifest.SpanAnchor]
-            if entry.spanAnchors.count > 1 {
-                spans = entry.spanAnchors
-            } else if !content.isEmpty, (entry.byteCount > 4096 || content.utf8.count > 4096) {
-                spans = QWDocumentIngestor.extractStructuralSpans(content: content)
-            } else {
-                spans = []
-            }
-
-            if spans.count > 1 && !content.isEmpty {
-                let lines = content.components(separatedBy: .newlines)
-                for span in spans {
-                    let lo = max(0, min(lines.count - 1, span.startLine - 1))
-                    let hi = max(lo, min(lines.count - 1, span.endLine - 1))
-                    let slice = lines[lo...hi].joined(separator: "\n")
-                    let uIdx = UInt32(units.count)
-                    let tokLen = indexUnit(
-                        unitIndex: uIdx,
-                        relativePath: entry.relativePath,
-                        anchor: span.label,
-                        text: slice,
-                        exactPostings: &exactPostings,
-                        termPostings: &termPostings,
-                        subtokenPostings: &subtokenPostings
-                    )
-                    totalLength += tokLen
-                    units.append(IndexedUnit(
-                        relativePath: entry.relativePath,
-                        anchor: span.label,
-                        startLine: lo + 1,
-                        endLine: hi + 1,
-                        tokenLength: tokLen
-                    ))
-                }
-            } else {
-                let lineCount = content.isEmpty ? 1 : max(1, content.components(separatedBy: .newlines).count)
-                let uIdx = UInt32(units.count)
-                let firstAnchor = entry.spanAnchors.first?.label
-                let tokLen = indexUnit(
-                    unitIndex: uIdx,
-                    relativePath: entry.relativePath,
-                    anchor: firstAnchor,
-                    text: content,
-                    exactPostings: &exactPostings,
-                    termPostings: &termPostings,
-                    subtokenPostings: &subtokenPostings
-                )
-                totalLength += tokLen
-                units.append(IndexedUnit(
-                    relativePath: entry.relativePath,
-                    anchor: firstAnchor,
-                    startLine: 1,
-                    endLine: lineCount,
-                    tokenLength: tokLen
-                ))
-            }
+            totalLength += appendEntryUnits(
+                entry: entry,
+                rootURL: rootURL,
+                contentsByPath: contentsByPath,
+                units: &units,
+                exactPostings: &exactPostings,
+                termPostings: &termPostings,
+                subtokenPostings: &subtokenPostings
+            )
         }
 
         let avg = units.isEmpty ? 1.0 : Double(totalLength) / Double(units.count)
@@ -225,6 +175,78 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
             subtokenPostings: subtokenPostings,
             avgUnitLength: avg
         )
+    }
+
+    internal static func appendEntryUnits(
+        entry: QWMemoryManifest.FileEntry,
+        rootURL: URL,
+        contentsByPath: [String: String]?,
+        units: inout [IndexedUnit],
+        exactPostings: inout [String: [Posting]],
+        termPostings: inout [String: [Posting]],
+        subtokenPostings: inout [String: [Posting]]
+    ) -> Int {
+        var addedLength = 0
+        let content = contentsByPath?[entry.relativePath]
+            ?? QWDocumentIngestor.readFormattedText(for: entry, rootURL: rootURL)
+            ?? ""
+        let spans: [QWMemoryManifest.SpanAnchor]
+        if entry.spanAnchors.count > 1 {
+            spans = entry.spanAnchors
+        } else if !content.isEmpty, (entry.byteCount > 4096 || content.utf8.count > 4096) {
+            spans = QWDocumentIngestor.extractStructuralSpans(content: content)
+        } else {
+            spans = []
+        }
+
+        if spans.count > 1 && !content.isEmpty {
+            let lines = content.components(separatedBy: .newlines)
+            for span in spans {
+                let lo = max(0, min(lines.count - 1, span.startLine - 1))
+                let hi = max(lo, min(lines.count - 1, span.endLine - 1))
+                let slice = lines[lo...hi].joined(separator: "\n")
+                let uIdx = UInt32(units.count)
+                let tokLen = indexUnit(
+                    unitIndex: uIdx,
+                    relativePath: entry.relativePath,
+                    anchor: span.label,
+                    text: slice,
+                    exactPostings: &exactPostings,
+                    termPostings: &termPostings,
+                    subtokenPostings: &subtokenPostings
+                )
+                addedLength += tokLen
+                units.append(IndexedUnit(
+                    relativePath: entry.relativePath,
+                    anchor: span.label,
+                    startLine: lo + 1,
+                    endLine: hi + 1,
+                    tokenLength: tokLen
+                ))
+            }
+        } else {
+            let lineCount = content.isEmpty ? 1 : max(1, content.components(separatedBy: .newlines).count)
+            let uIdx = UInt32(units.count)
+            let firstAnchor = entry.spanAnchors.first?.label
+            let tokLen = indexUnit(
+                unitIndex: uIdx,
+                relativePath: entry.relativePath,
+                anchor: firstAnchor,
+                text: content,
+                exactPostings: &exactPostings,
+                termPostings: &termPostings,
+                subtokenPostings: &subtokenPostings
+            )
+            addedLength += tokLen
+            units.append(IndexedUnit(
+                relativePath: entry.relativePath,
+                anchor: firstAnchor,
+                startLine: 1,
+                endLine: lineCount,
+                tokenLength: tokLen
+            ))
+        }
+        return addedLength
     }
 
     /// Searches spans with Okapi BM25 + exact-identifier IDF + path match boost, capped per file for fairness.
@@ -414,6 +436,7 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
     public func save(to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var out = Data()
+        out.reserveCapacity(units.count * 64 + exactPostings.count * 32 + termPostings.count * 32)
         out.append(contentsOf: Self.magicBytes)
         Self.appendUInt32LE(Self.formatVersion, to: &out)
         Self.appendUInt32LE(UInt32(units.count), to: &out)
@@ -437,49 +460,52 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
               data.count >= 24 else {
             return nil
         }
-        let bytes = [UInt8](data)
-        guard Array(bytes[0..<8]) == magicBytes else { return nil }
-        var pos = 8
-        guard let ver = readUInt32LE(bytes, pos: &pos), ver == formatVersion,
-              let unitCount = readUInt32LE(bytes, pos: &pos) else {
-            return nil
-        }
-        var units: [IndexedUnit] = []
-        units.reserveCapacity(Int(unitCount))
-        for _ in 0..<unitCount {
-            guard let relPath = readString(bytes, pos: &pos),
-                  let anchor = readOptionalString(bytes, pos: &pos),
-                  let sLine = readUInt32LE(bytes, pos: &pos),
-                  let eLine = readUInt32LE(bytes, pos: &pos),
-                  let tLen = readUInt32LE(bytes, pos: &pos) else {
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> QWMemoryInvertedIndex? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes.count >= 24 else { return nil }
+            for i in 0..<8 where bytes[i] != magicBytes[i] { return nil }
+            var pos = 8
+            guard let ver = readUInt32LE(bytes, pos: &pos), ver == formatVersion,
+                  let unitCount = readUInt32LE(bytes, pos: &pos) else {
                 return nil
             }
-            units.append(IndexedUnit(
-                relativePath: relPath,
-                anchor: anchor,
-                startLine: Int(sLine),
-                endLine: Int(eLine),
-                tokenLength: Int(tLen)
-            ))
+            var units: [IndexedUnit] = []
+            units.reserveCapacity(Int(unitCount))
+            for _ in 0..<unitCount {
+                guard let relPath = readString(bytes, pos: &pos),
+                      let anchor = readOptionalString(bytes, pos: &pos),
+                      let sLine = readUInt32LE(bytes, pos: &pos),
+                      let eLine = readUInt32LE(bytes, pos: &pos),
+                      let tLen = readUInt32LE(bytes, pos: &pos) else {
+                    return nil
+                }
+                units.append(IndexedUnit(
+                    relativePath: relPath,
+                    anchor: anchor,
+                    startLine: Int(sLine),
+                    endLine: Int(eLine),
+                    tokenLength: Int(tLen)
+                ))
+            }
+            guard let avgBits = readUInt64LE(bytes, pos: &pos),
+                  let exact = readPostingMap(bytes, pos: &pos),
+                  let terms = readPostingMap(bytes, pos: &pos) else {
+                return nil
+            }
+            let subs = readPostingMap(bytes, pos: &pos) ?? [:]
+            return QWMemoryInvertedIndex(
+                units: units,
+                exactPostings: exact,
+                termPostings: terms,
+                subtokenPostings: subs,
+                avgUnitLength: Double(bitPattern: avgBits)
+            )
         }
-        guard let avgBits = readUInt64LE(bytes, pos: &pos),
-              let exact = readPostingMap(bytes, pos: &pos),
-              let terms = readPostingMap(bytes, pos: &pos) else {
-            return nil
-        }
-        let subs = readPostingMap(bytes, pos: &pos) ?? [:]
-        return QWMemoryInvertedIndex(
-            units: units,
-            exactPostings: exact,
-            termPostings: terms,
-            subtokenPostings: subs,
-            avgUnitLength: Double(bitPattern: avgBits)
-        )
     }
 
     // MARK: - Tokenization & Binary Helpers
 
-    private static func indexUnit(
+    internal static func indexUnit(
         unitIndex: UInt32,
         relativePath: String,
         anchor: String?,
@@ -620,7 +646,7 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
     }
 
     private static func appendString(_ s: String, to data: inout Data) {
-        let utf8 = Array(s.utf8)
+        let utf8 = s.utf8
         let count = min(utf8.count, Int(UInt16.max) - 1)
         appendUInt16LE(UInt16(count), to: &data)
         data.append(contentsOf: utf8.prefix(count))
@@ -643,14 +669,14 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         }
     }
 
-    private static func readUInt16LE(_ bytes: [UInt8], pos: inout Int) -> UInt16? {
+    private static func readUInt16LE(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> UInt16? {
         guard pos + 2 <= bytes.count else { return nil }
         let v = UInt16(bytes[pos]) | (UInt16(bytes[pos + 1]) << 8)
         pos += 2
         return UInt16(littleEndian: v)
     }
 
-    private static func readUInt32LE(_ bytes: [UInt8], pos: inout Int) -> UInt32? {
+    private static func readUInt32LE(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> UInt32? {
         guard pos + 4 <= bytes.count else { return nil }
         let b0 = UInt32(bytes[pos])
         let b1 = UInt32(bytes[pos + 1]) << 8
@@ -660,7 +686,7 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         return UInt32(littleEndian: b0 | b1 | b2 | b3)
     }
 
-    private static func readUInt64LE(_ bytes: [UInt8], pos: inout Int) -> UInt64? {
+    private static func readUInt64LE(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> UInt64? {
         guard pos + 8 <= bytes.count else { return nil }
         var val: UInt64 = 0
         for idx in 0..<8 {
@@ -670,7 +696,7 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         return UInt64(littleEndian: val)
     }
 
-    private static func readString(_ bytes: [UInt8], pos: inout Int) -> String? {
+    private static func readString(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> String? {
         guard let len = readUInt16LE(bytes, pos: &pos) else { return nil }
         let n = Int(len)
         guard pos + n <= bytes.count else { return nil }
@@ -679,17 +705,17 @@ public struct QWMemoryInvertedIndex: Sendable, Equatable {
         return s
     }
 
-    private static func readOptionalString(_ bytes: [UInt8], pos: inout Int) -> String? {
+    private static func readOptionalString(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> String?? {
         guard let len = readUInt16LE(bytes, pos: &pos) else { return nil }
-        if len == UInt16.max { return nil }
+        if len == UInt16.max { return .some(nil) }
         let n = Int(len)
         guard pos + n <= bytes.count else { return nil }
         let s = String(decoding: bytes[pos..<(pos + n)], as: UTF8.self)
         pos += n
-        return s
+        return .some(s)
     }
 
-    private static func readPostingMap(_ bytes: [UInt8], pos: inout Int) -> [String: [Posting]]? {
+    private static func readPostingMap(_ bytes: UnsafeBufferPointer<UInt8>, pos: inout Int) -> [String: [Posting]]? {
         guard let count = readUInt32LE(bytes, pos: &pos) else { return nil }
         var map: [String: [Posting]] = [:]
         map.reserveCapacity(Int(count))

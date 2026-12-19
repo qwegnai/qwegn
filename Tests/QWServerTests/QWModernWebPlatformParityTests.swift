@@ -112,4 +112,88 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         XCTAssertTrue(actionsJS.contains("beforetoggle"))
         XCTAssertTrue(actionsJS.contains("interestForElement"))
     }
+
+    func testWebUIDesignSystemEnforcementTokensAndA11yHygiene() throws {
+        let html = try Self.readResource("controlbar.html")
+        let baseCSS = try Self.readResource("css/base.css")
+        let panelsCSS = try Self.readResource("css/panels.css")
+        let decisionsCSS = try Self.readResource("css/decisions.css")
+        let modelsCSS = try Self.readResource("css/models.css")
+        let settingsCSS = try Self.readResource("css/settings.css")
+        let chatCSS = try Self.readResource("css/chat.css")
+        let settingsJS = try Self.readResource("js/settings.js")
+
+        for tok in [
+            "--control-h: 28px",
+            "--chip-h: 24px",
+            "--gap-card: 16px",
+            "--gap-cell: 8px",
+            "touch-action: manipulation",
+            "animation-play-state: paused",
+        ] {
+            XCTAssertTrue(baseCSS.contains(tok), "css/base.css missing '\(tok)'")
+        }
+        XCTAssertTrue(Self.ruleBlock(in: baseCSS, selector: ".btn")?.contains("min-height: var(--control-h)") == true)
+        XCTAssertTrue(Self.ruleBlock(in: baseCSS, selector: ".panel-head")?.contains("min-height: var(--control-h)") == true)
+
+        let settingsCSSLines = settingsCSS.split(separator: "\n", omittingEmptySubsequences: false).count
+        XCTAssertLessThanOrEqual(settingsCSSLines, 800, "css/settings.css exceeded 800 lines (\(settingsCSSLines))")
+        XCTAssertFalse(settingsCSS.contains("https" + "://"), "css/settings.css must not reference external HTTPS URLs")
+        for tok in [
+            "var(--text-section)",
+            "font-weight: 650",
+            "letter-spacing: -0.01em",
+            ".qwg-switch",
+            ".restart-tag",
+            ".settings-subnav",
+            ".settings-sticky-bar",
+            "max-width: 420px",
+            "max-width: 220px",
+        ] {
+            XCTAssertTrue(settingsCSS.contains(tok), "css/settings.css missing '\(tok)'")
+        }
+
+        XCTAssertFalse(settingsJS.contains("font-size:13px"), "js/settings.js must not render bare 13px headings")
+        XCTAssertFalse(settingsJS.contains("[restart]"), "js/settings.js must not emit raw [restart] bracket text")
+
+        XCTAssertEqual(html.components(separatedBy: ">Save Settings<").count - 1, 1)
+        let wrapIdx = try XCTUnwrap(html.range(of: "id=\"logs-wrap-btn\""))
+        let followIdx = try XCTUnwrap(html.range(of: "id=\"logs-follow-btn\""))
+        XCTAssertTrue(String(html[wrapIdx.lowerBound...].prefix(120)).contains("aria-pressed"))
+        XCTAssertTrue(String(html[followIdx.lowerBound...].prefix(120)).contains("aria-pressed"))
+        XCTAssertTrue(html.contains("data-log-count="))
+
+        for pill in [".model-status-pill.is-resident", ".model-status-pill.is-installed", ".model-status-pill.is-available"] {
+            XCTAssertTrue(modelsCSS.contains(pill), "css/models.css missing semantic pill '\(pill)'")
+        }
+
+        for (name, css) in [
+            ("css/panels.css", panelsCSS),
+            ("css/decisions.css", decisionsCSS),
+            ("css/settings.css", settingsCSS),
+            ("css/models.css", modelsCSS),
+        ] {
+            XCTAssertFalse(css.contains("gap: 14px;"), "\(name) must not use off-grid gap: 14px;")
+        }
+        for (name, css) in [
+            ("css/base.css", baseCSS),
+            ("css/panels.css", panelsCSS),
+            ("css/decisions.css", decisionsCSS),
+            ("css/settings.css", settingsCSS),
+            ("css/chat.css", chatCSS),
+            ("css/models.css", modelsCSS),
+        ] {
+            for block in css.components(separatedBy: "}") where block.contains("display: grid") {
+                XCTAssertFalse(block.contains("gap: 14px"), "\(name) grid rule must not use gap: 14px")
+            }
+        }
+    }
+
+    private static func ruleBlock(in css: String, selector: String) -> String? {
+        guard let start = css.range(of: "\n\(selector) {"),
+              let end = css[start.upperBound...].range(of: "}") else {
+            return nil
+        }
+        return String(css[start.upperBound..<end.lowerBound])
+    }
 }

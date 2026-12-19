@@ -281,6 +281,7 @@ extension QWServerConfigurationResolver {
         }()
 
         let resolvedLazy = cliLazy ?? fileSettings.lazyLoad
+        sources["lazyLoad"] = cliLazy != nil ? "cli" : "config-file"
 
         let (resolvedRopeType, resolvedRopeFactor): (String, Double) = {
             if let envStr = environment["QW_ROPE_YARN_FACTOR"], let factor = Double(envStr), factor > 0 {

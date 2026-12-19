@@ -155,7 +155,7 @@ extension SettingsView {
             }
 
             settingsGroup(title: "Two-Tier Hierarchical Prefix Cache", icon: "internaldrive") {
-                formRow(label: "Warm RAM Limit (GiB):", key: "warmRAMLimitGB") {
+                formRow(label: "Warm RAM (GiB):", key: "warmRAMLimitGB") {
                     TextField("4.0", value: $draftSettings.warmRAMLimitGB, formatter: plainNumberFormatter)
                         .textFieldStyle(.roundedBorder)
                 }
@@ -210,6 +210,7 @@ extension SettingsView {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
+                    .controlSize(.small)
                     .frame(maxWidth: .infinity)
                 }
 

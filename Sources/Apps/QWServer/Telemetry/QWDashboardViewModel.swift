@@ -109,6 +109,40 @@ public struct QWDashboardFacts: Sendable, Codable, Equatable {
     public let decisionSidecarArchetype: String?
     /// Cumulative prompt tokens evaluated by the loaded decision sidecar.
     public let decisionSidecarPromptTokens: Int?
+    /// Effective input context budget of the loaded decision sidecar, in tokens.
+    public let decisionSidecarMaxContext: Int?
+    /// Supported decision kinds advertised by the loaded decision sidecar.
+    public let decisionSidecarSupportedKinds: [String]?
+    /// True when the loaded decision sidecar supports multi-question packed inference.
+    public let decisionSidecarSupportsPacked: Bool?
+    /// Decision sidecar lifecycle status (`unloaded`, `loading`, `loaded`, `failed`).
+    public let decisionSidecarStatus: String?
+    /// Decision sidecar failure detail when `decisionSidecarStatus == "failed"`.
+    public let decisionSidecarFailureDetail: String?
+    /// Canonical model name of the server's configured decision sidecar pack, when set.
+    public let decisionSidecarConfiguredModel: String?
+    /// Real decision State-KV cache hit count for packed shared-state models.
+    public let decisionStateCacheHits: Int?
+    /// Real decision State-KV cache lookup count (`hits + misses`) for packed shared-state models.
+    public let decisionStateCacheLookups: Int?
+    /// Active entries resident in the decision State-KV cache.
+    public let decisionStateCacheEntries: Int?
+    /// Current RAM bytes used by the decision State-KV cache.
+    public let decisionStateCacheBytes: Int?
+    /// Configured RAM budget ceiling for the decision State-KV cache.
+    public let decisionStateCacheBudgetBytes: Int?
+    /// Count of Auto reasoning-effort routing decisions served by the sidecar.
+    public let decisionBicameralAutoRoutes: Int?
+    /// Count of post-flight or on-demand grounding audits executed.
+    public let decisionBicameralAudits: Int?
+    /// Count of grounding audits that flagged unsupported/contradicted claims or canary hits.
+    public let decisionBicameralAuditsFlagged: Int?
+    /// Count of semantic Tool-Call Firewall evaluations executed.
+    public let decisionBicameralToolChecks: Int?
+    /// Count of tool calls blocked by the semantic Tool-Call Firewall.
+    public let decisionBicameralToolBlocks: Int?
+    /// Cumulative tool schemas pruned across Turn-1 / session-sticky requests.
+    public let decisionBicameralToolsPruned: Int?
 
     public init(quantization: String? = nil, hostLogicalCores: Int? = nil,
                 gdnPrefillMode: String? = nil, gpuName: String? = nil,
@@ -130,7 +164,24 @@ public struct QWDashboardFacts: Sendable, Codable, Equatable {
                 decisionSidecarMeanLatencyMs: Double? = nil,
                 decisionSidecarVision: Bool? = nil,
                 decisionSidecarArchetype: String? = nil,
-                decisionSidecarPromptTokens: Int? = nil) {
+                decisionSidecarPromptTokens: Int? = nil,
+                decisionSidecarMaxContext: Int? = nil,
+                decisionSidecarSupportedKinds: [String]? = nil,
+                decisionSidecarSupportsPacked: Bool? = nil,
+                decisionSidecarStatus: String? = nil,
+                decisionSidecarFailureDetail: String? = nil,
+                decisionSidecarConfiguredModel: String? = nil,
+                decisionStateCacheHits: Int? = nil,
+                decisionStateCacheLookups: Int? = nil,
+                decisionStateCacheEntries: Int? = nil,
+                decisionStateCacheBytes: Int? = nil,
+                decisionStateCacheBudgetBytes: Int? = nil,
+                decisionBicameralAutoRoutes: Int? = nil,
+                decisionBicameralAudits: Int? = nil,
+                decisionBicameralAuditsFlagged: Int? = nil,
+                decisionBicameralToolChecks: Int? = nil,
+                decisionBicameralToolBlocks: Int? = nil,
+                decisionBicameralToolsPruned: Int? = nil) {
         self.quantization = quantization
         self.hostLogicalCores = hostLogicalCores
         self.gdnPrefillMode = gdnPrefillMode
@@ -156,6 +207,23 @@ public struct QWDashboardFacts: Sendable, Codable, Equatable {
         self.decisionSidecarVision = decisionSidecarVision
         self.decisionSidecarArchetype = decisionSidecarArchetype
         self.decisionSidecarPromptTokens = decisionSidecarPromptTokens
+        self.decisionSidecarMaxContext = decisionSidecarMaxContext
+        self.decisionSidecarSupportedKinds = decisionSidecarSupportedKinds
+        self.decisionSidecarSupportsPacked = decisionSidecarSupportsPacked
+        self.decisionSidecarStatus = decisionSidecarStatus
+        self.decisionSidecarFailureDetail = decisionSidecarFailureDetail
+        self.decisionSidecarConfiguredModel = decisionSidecarConfiguredModel
+        self.decisionStateCacheHits = decisionStateCacheHits
+        self.decisionStateCacheLookups = decisionStateCacheLookups
+        self.decisionStateCacheEntries = decisionStateCacheEntries
+        self.decisionStateCacheBytes = decisionStateCacheBytes
+        self.decisionStateCacheBudgetBytes = decisionStateCacheBudgetBytes
+        self.decisionBicameralAutoRoutes = decisionBicameralAutoRoutes
+        self.decisionBicameralAudits = decisionBicameralAudits
+        self.decisionBicameralAuditsFlagged = decisionBicameralAuditsFlagged
+        self.decisionBicameralToolChecks = decisionBicameralToolChecks
+        self.decisionBicameralToolBlocks = decisionBicameralToolBlocks
+        self.decisionBicameralToolsPruned = decisionBicameralToolsPruned
     }
 }
 

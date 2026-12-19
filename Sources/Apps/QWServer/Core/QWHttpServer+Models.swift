@@ -363,4 +363,73 @@ extension QWHttpServer {
         let value = num.intValue
         return value > 0 ? value : nil
     }
+
+    func handleModelLoadRoute(
+        connection: NWConnection,
+        method: String,
+        cleanPath: String,
+        body: Data,
+        trace: QWRequestTraceContext
+    ) async throws {
+        let startedAt = Date()
+        let payload: [String: Any]? = body.isEmpty
+            ? nil
+            : (try? JSONSerialization.jsonObject(with: body) as? [String: Any])
+        if let requestedModel = payload?["model"] as? String {
+            try await actor.selectModelIfNeeded(requestedModel, isExplicitLoadRoute: true)
+        }
+        _ = try await actor.loadExplicit()
+        let cfg = actor.getConfig()
+        let persist = (payload?["persist"] as? Bool) ?? true
+        if persist, !cfg.packPath.isEmpty {
+            var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
+            if settings.modelPackPath != cfg.packPath || settings.modelName != cfg.modelName {
+                settings.modelPackPath = cfg.packPath
+                settings.modelName = cfg.modelName
+                try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
+            }
+        }
+        let modelName = actor.getModelName()
+        let resp = ModelLifecycleResponse(status: "ok", model: modelName, loaded: true)
+        sendJsonResponse(connection, status: 200, object: resp)
+        logger.logSimpleRequest(
+            method: method, path: cleanPath, statusCode: 200,
+            client: trace.client, requestId: trace.requestId,
+            sessionId: trace.sessionId, peerHost: trace.peerHost,
+            detail: modelName, totalSec: Date().timeIntervalSince(startedAt)
+        )
+    }
+
+    func handleModelUnloadRoute(
+        connection: NWConnection,
+        method: String,
+        cleanPath: String,
+        body: Data,
+        trace: QWRequestTraceContext
+    ) async throws {
+        let startedAt = Date()
+        let payload: [String: Any]? = body.isEmpty
+            ? nil
+            : (try? JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let clearDefault = (payload?["clear_default"] as? Bool)
+            ?? (payload?["clearDefault"] as? Bool)
+            ?? false
+        let reclaimed = try await actor.unloadExplicit()
+        if clearDefault {
+            var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
+            if !settings.modelPackPath.isEmpty {
+                settings.modelPackPath = ""
+                try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
+            }
+        }
+        let modelName = actor.getModelName()
+        let resp = ModelLifecycleResponse(status: "ok", model: modelName, loaded: false, memoryReclaimedMB: reclaimed)
+        sendJsonResponse(connection, status: 200, object: resp)
+        logger.logSimpleRequest(
+            method: method, path: cleanPath, statusCode: 200,
+            client: trace.client, requestId: trace.requestId,
+            sessionId: trace.sessionId, peerHost: trace.peerHost,
+            detail: modelName, totalSec: Date().timeIntervalSince(startedAt)
+        )
+    }
 }

@@ -8,6 +8,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "qw_dequant_fp.metalh"
 #include "qw_dequant_multi.metalh"
 using namespace metal;
 
@@ -17,7 +18,7 @@ using namespace metal;
 #define QWG_AQ_KERNEL(BITS, GROUP, NAME)                                       \
     kernel void NAME(device const char* blocks [[buffer(0)]],                   \
                      device const half* x [[buffer(1)]],                        \
-                     device float* y [[buffer(3)]],                              \
+                     device char* yRaw [[buffer(3)]],                           \
                      constant uint& N [[buffer(4)]],                            \
                      constant uint& K [[buffer(5)]],                            \
                      uint tg [[threadgroup_position_in_grid]],                  \
@@ -26,15 +27,21 @@ using namespace metal;
         const uint simd_id = ti >> 5u;                                         \
         const uint lane = ti & 31u;                                            \
         const uint simdPerTG = max(1u, tptg >> 5u);                            \
+        const bool outBF16 = (N & 0x20000000u) != 0u;                          \
         if (!QW_AQ_SINGLE_ROW && (N & 0x80000000u) != 0u) {                    \
-            const uint mRows = (N >> 24u) & 0x3Fu;                             \
+            const uint mRows = (N >> 24u) & 0x0Fu;                             \
             const uint realN = N & 0x00FFFFFFu;                                \
             const uint row0 = (tg * simdPerTG + simd_id) * 4u;                 \
             if (row0 >= realN) return;                                         \
-            qwg_gemv_aq_rows4_m<BITS, GROUP>(                                  \
-                blocks, x, y, row0, realN, K, mRows, lane);                    \
+            if (outBF16) {                                                     \
+                qwg_gemv_aq_rows4_m<BITS, GROUP, bfloat, true>(                \
+                    blocks, x, (device bfloat*)yRaw, row0, realN, K, mRows, lane); \
+            } else {                                                           \
+                qwg_gemv_aq_rows4_m<BITS, GROUP>(                              \
+                    blocks, x, (device float*)yRaw, row0, realN, K, mRows, lane); \
+            }                                                                  \
         } else if ((N & 0x40000000u) != 0u) {                                  \
-            const uint realN = N & 0x3FFFFFFFu;                                \
+            const uint realN = N & 0x1FFFFFFFu;                                \
             const uint row0 = (tg * simdPerTG + simd_id) * 4u;                 \
             if (row0 >= realN) return;                                         \
             const float4 acc = qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(             \
@@ -42,15 +49,22 @@ using namespace metal;
             if (lane == 0u) {                                                  \
                 _Pragma("unroll")                                              \
                 for (uint r = 0; r < 4u; ++r) {                                \
-                    if (row0 + r < realN) { y[row0 + r] = acc[r]; }            \
+                    if (row0 + r < realN) {                                    \
+                        if (outBF16) ((device bfloat*)yRaw)[row0 + r] = qwg_fp_bf16(acc[r]); \
+                        else ((device float*)yRaw)[row0 + r] = acc[r];         \
+                    }                                                          \
                 }                                                              \
             }                                                                  \
         } else {                                                               \
+            const uint realN = N & 0x1FFFFFFFu;                                \
             const uint row = tg * simdPerTG + simd_id;                         \
-            if (row >= N) return;                                              \
+            if (row >= realN) return;                                          \
             const float v = qwg_aq_gemv_row_f16<BITS, GROUP>(                  \
                 blocks, x, row, K, lane);                                      \
-            if (lane == 0u) { y[row] = v; }                                    \
+            if (lane == 0u) {                                                  \
+                if (outBF16) ((device bfloat*)yRaw)[row] = qwg_fp_bf16(v);     \
+                else ((device float*)yRaw)[row] = v;                           \
+            }                                                                  \
         }                                                                      \
     }
 

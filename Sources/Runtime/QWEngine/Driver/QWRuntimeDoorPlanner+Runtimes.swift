@@ -289,6 +289,78 @@ extension QWRuntimeDoorPlanner {
         return dedupSpecs(specs)
     }
 
+    public static func planWideResidual(
+        geometry: QWModelGeometry,
+        halCaps: QWDeviceCaps,
+        kvMode: QWKVMode,
+        pack: QWQuant.Pack?,
+        hasMTP: Bool
+    ) -> [QWHalPipelineSpec] {
+        var specs: [QWHalPipelineSpec] = []
+        let kvSfx = switch kvMode { case .f16: "f16"; case .q8: "q8"; case .q4: "q4" }
+        let wrNames = [
+            "qwg_embed_bf16_f32", "qwg_embed_bf16_row", "qwg_wr_enter_f32", "qwg_wr_read_rmsnorm",
+            "qwg_wr_dual_read_rmsnorm", "qwg_wr_write_streams", "qwg_wr_write_read_rmsnorm",
+            "qwg_wr_write_dual_read_rmsnorm", "qwg_wr_exit_rmsnorm",
+            "qwg_clamped_relu2_fwht32", "qwg_moe_route_sigmoid_bias",
+            "qwg_moe_latent_combine_norm_fwht32", "qwg_wr_mtp_fuse_norm_fwht32",
+            "qwg_wr_rmsnorm_add_fwht32", "qwg_gdp_conv1d_decode", "qwg_gdp_conv1d_prefill",
+            "qwg_gdp_conv1d_state_commit", "qwg_gdp_recurrent_h3_fused",
+            "qwg_gdp_recurrent_h3_prefill_vsplit", "qwg_gdp_wy_k1", "qwg_gdp_wy_k2",
+            "qwg_gdp_gate_onorm_fwht32",
+            "qwg_smqa_kv_write_\(kvSfx)", "qwg_smqa_indexer_q_layernorm_fwht32",
+            "qwg_smqa_indexer_knorm_cache", "qwg_smqa_indexer_score", "qwg_smqa_indexer_score_tiled",
+            "qwg_smqa_indexer_select",
+            "qwg_smqa_dense_attn_\(kvSfx)", "qwg_smqa_sparse_attn_\(kvSfx)",
+            "qwg_smqa_split_combine", "qwg_hf_cast_f32_to_bf16", "qwg_hf_cast_f16_to_bf16",
+            "qwg_moe_gather_x", "qwg_moe_group_build_buckets_f32", "qwg_moe_group_pairs_f32",
+            "qwg_moe_build_active_buckets", "qwg_moe_compact_mxfp4_down",
+            "qwg_moe_compact_mxfp4_down_t1", "qwg_moe_compact_mxfp4_down_relu2",
+            "qwg_moe_compact_mxfp4_down_t1_relu2",
+        ]
+        for name in wrNames { specs.append(QWHalPipelineSpec(name: name)) }
+        let useNAX = halCaps.isMetal4TensorCapable
+        if useNAX {
+            for name in [
+                "qwg_smqa_nax_dense_attn_\(kvSfx)", "qwg_smqa_nax_sparse_attn_\(kvSfx)",
+                "qwg_smqa_nax_dense_split_\(kvSfx)", "qwg_smqa_nax_sparse_split_\(kvSfx)",
+            ] {
+                specs.append(QWHalPipelineSpec(name: name))
+            }
+        }
+        if halCaps.supportsSimdgroupMMA {
+            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp4_g32" : "qwg_moe_sg_gemm_mxfp4_g32"))
+            specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_moe_nax_gemm_mxfp4_g32_relu2" : "qwg_moe_sg_gemm_mxfp4_g32_relu2"))
+        }
+        specs.append(contentsOf: QWGemm.requiredBF16DenseSpecs(halCaps: halCaps))
+        let containers = pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? []
+        var addedHead = false
+        for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            let b = kind.bits, g = kind.groupSize, shvq = kind.isSHVQ
+            if let k = QWGemmAQ.kernelName(bits: b, group: g, isSHVQ: shvq) {
+                specs.append(QWHalPipelineSpec(name: k))
+                specs.append(QWHalPipelineSpec(name: k, aqSingleRow: true))
+            }
+            if halCaps.supportsSimdgroupMMA,
+               let naxK = QWGemmAQ.naxF32KernelName(bits: b, group: g, isSHVQ: shvq, useNAX: useNAX) {
+                specs.append(QWHalPipelineSpec(name: naxK))
+            }
+            specs.append(contentsOf: QWHead.requiredStandardSpecs(
+                kind: .q4g(isIncumbent: false, isAQ4: true, bits: b, group: g, isSHVQ: shvq),
+                geometry: geometry, includeM16: true, includeVariational: false
+            ))
+            addedHead = true
+        }
+        if !addedHead {
+            specs.append(contentsOf: QWHead.requiredStandardSpecs(
+                kind: .bf16(includeF16Fallback: true), geometry: geometry,
+                includeM16: true, includeVariational: false
+            ))
+        }
+        _ = hasMTP
+        return dedupSpecs(specs)
+    }
+
     public static func planDecision(
         halCaps: QWDeviceCaps,
         hasShortConv: Bool,
@@ -301,11 +373,13 @@ extension QWRuntimeDoorPlanner {
         var specs: [QWHalPipelineSpec] = []
         for name in [
             "qwg_layernorm_f16", "qwg_post_rmsnorm_residual_add_f16", "qwg_rmsnorm_f16",
+            "qwg_decision_rmsnorm_residual_f32", "qwg_add_residual_f32",
             "qwg_head_sparse_vocab_rows_bf16", "qwg_decision_marker_gather_f16",
             "qwg_decision_mlp_linear_f32", "qwg_decision_pool_f16", "qwg_decision_pointer_scores_f32",
-            "qwg_mtp_embed_bf16", "qwg_verify_copy",
+            "qwg_mtp_embed_bf16", "qwg_embed_aq_f32", "qwg_verify_copy",
             "qwg_cast_f16_to_f32", "qwg_cast_f32_to_f16", "qwg_bf16_to_f16",
-            "qwg_silu_mul_f16", "qwg_silu_mul_split_f16", "qwg_rope_zero_tail_f16",
+            "qwg_silu_mul_f16", "qwg_silu_mul_split_f16", "qwg_rope_zero_tail_f16", "qwg_rope_indexed_f16",
+            "qwg_decision_split_rope_qkv_f16",
             "qwg_fwht32_f16", "qwg_add_bias_f16", "qwg_add_f32", "qwg_swiglu_softcap_f16",
             "qwg_gemv_q4g_f32_v4", "qwg_gemm_q4g_f32_bm32",
         ] {

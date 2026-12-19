@@ -106,6 +106,23 @@ extension QWHttpServer {
         sendJsonResponse(connection, status: 200, object: UnmountOut(status: "ok", packs: actor.listMountedVaultPacks()))
     }
 
+    func handleMemoryDeleteArtifactRoute(connection: NWConnection, body: Data) async throws {
+        guard !body.isEmpty,
+              let req = try? JSONDecoder().decode(QWMemoryDeleteArtifactRequest.self, from: body),
+              !req.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !req.cacheFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let err = ServerErrorPayload(
+                message: "Missing or invalid JSON payload ('path' and 'cacheFileName' required).",
+                code: 400
+            )
+            sendJsonResponse(connection, status: 400, object: err)
+            return
+        }
+        let validatedRoot = try actor.resolveValidatedMemoryRootURL(at: req.path, overrideRoots: allowedWorkspaceRoots)
+        let result = try await actor.deleteMemoryPackArtifact(at: validatedRoot.path, cacheFileName: req.cacheFileName)
+        sendJsonResponse(connection, status: 200, object: result)
+    }
+
     func handleMemoryQueryRoute(connection: NWConnection, body: Data) async throws {
         guard !body.isEmpty,
               let req = try? QWServerRequestDecoder.decode(QWMemoryQueryHTTPRequest.self, from: body) else {

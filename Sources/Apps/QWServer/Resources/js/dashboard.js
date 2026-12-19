@@ -34,7 +34,11 @@ function updateStatusIndicators(lifecyclePhase, generationPhase, detail) {
   const ftrStatus = document.getElementById("ftr-status-ready");
 
   const say = (dotText, pulseCls, heroText, footerText, inkCls) => {
-    if (daemonPulse) daemonPulse.className = `dot ${pulseCls}`;
+    if (daemonPulse) {
+      daemonPulse.className = `dot ${pulseCls}`;
+      const pill = daemonPulse.closest(".status-pill");
+      if (pill) pill.dataset.tone = pulseCls.replace(/^dot-/, "");
+    }
     if (daemonStatus) {
       daemonStatus.textContent = dotText;
       daemonStatus.className = inkCls;
@@ -43,7 +47,7 @@ function updateStatusIndicators(lifecyclePhase, generationPhase, detail) {
     if (heroLabel) heroLabel.textContent = heroText;
     if (ftrStatus) {
       ftrStatus.textContent = footerText;
-      ftrStatus.className = inkCls;
+      ftrStatus.className = `sr-only ${inkCls}`;
     }
   };
 
@@ -63,7 +67,19 @@ function updateStatusIndicators(lifecyclePhase, generationPhase, detail) {
     say("Unloading", "dot-prefill", "Unloading model", "Unloading model weights…", "ink-tertiary");
     return;
   }
+  const facts = publishedModel && publishedModel.facts ? publishedModel.facts : null;
+  const decLoaded = Boolean(facts && facts.decisionSidecarLoaded === true);
+  const decLoading = Boolean(facts && facts.decisionSidecarStatus === "loading");
   if (lifecyclePhase === "unloaded") {
+    if (decLoaded) {
+      say("Decision Ready", "dot-active", "Primary Unloaded (Weights freed)", "Decision model ready • Primary unloaded", "ink-secondary");
+      if (heroDot) heroDot.className = "dot dot-prefill";
+      return;
+    }
+    if (decLoading) {
+      say("Loading Decision…", "dot-prefill", "Primary Unloaded (Weights freed)", "Loading decision model weights…", "ink-tertiary");
+      return;
+    }
     say("Model Unloaded", "dot-prefill", "Model Unloaded (Weights freed)", "Weights unloaded • Waiting for model load", "ink-tertiary");
     return;
   }
@@ -73,7 +89,7 @@ function updateStatusIndicators(lifecyclePhase, generationPhase, detail) {
     } else if (generationPhase === "decode") {
       say("Streaming Output", "dot-decode", "Active • Decode Phase", "Generating tokens…", "ink-primary");
     } else if (generationPhase === "idle") {
-      say("Daemon Running", "dot-active", "Connected • Idle (Ready)", "Ready for prompts", "ink-secondary");
+      say(decLoaded ? "Ready · Dual-Slot" : "Daemon Running", "dot-active", "Connected • Idle (Ready)", decLoaded ? "Primary + Decision slots ready" : "Ready for prompts", "ink-secondary");
     } else {
       say("State Unknown", "dot-idle", "Connected • State Unknown", "Engine state unknown", "ink-muted");
     }
@@ -494,16 +510,24 @@ function syncHeroTitleMarquee() {
 
 function renderFacts(model) {
   const facts = model.facts || {};
-  const setText = (id, val) => {
+  const setText = (id, val, tip) => {
     const el = document.getElementById(id);
-    if (el) el.textContent = val;
+    if (!el) return;
+    el.textContent = val;
+    if (tip) el.title = tip; else el.removeAttribute("title");
   };
   setText("ftr-metal-version", facts.metalFamily || facts.gpuName || "—");
   setText("chip-cores", facts.hostLogicalCores ?? "—");
   setText("chip-uma", typeof facts.physicalMemoryGB === "number" ? `${Math.round(facts.physicalMemoryGB)} GiB` : "—");
-  setText("chip-gdn", facts.gdnPrefillMode || "—");
-  setText("chip-lsa", facts.lsaMode || "—");
-  setText("chip-mempack", facts.mountedMemoryPack || "—");
+  setText("chip-gdn", facts.gdnPrefillMode || "—", facts.gdnPrefillMode || "");
+  setText("chip-lsa", facts.lsaMode || "—", facts.lsaMode || "");
+  const memPackEl = document.getElementById("chip-mempack");
+  if (memPackEl) {
+    const hasPack = Boolean(facts.mountedMemoryPack);
+    memPackEl.textContent = hasPack ? facts.mountedMemoryPack : "Not set";
+    memPackEl.classList.toggle("ink-muted", !hasPack);
+    if (hasPack) memPackEl.title = facts.mountedMemoryPack; else memPackEl.removeAttribute("title");
+  }
   setText("hw-chip-badge", facts.gpuName || "—");
 
   const contextKnob = knobNumber((model.knobs || {}).contextTokens || null);
@@ -517,9 +541,10 @@ function renderFacts(model) {
       const sig = `${model.modelId}\n${cleanQuant}`;
       if (title.dataset.sig !== sig) {
         title.dataset.sig = sig;
+        const shortQuant = cleanQuant.replace(/\s*\(native(?:,\s*GPU)?\)\s*$/i, "").trim() || cleanQuant;
         const modelHtml = `<span class="hero-model-marquee" title="${escapeHtml(model.modelId)}"><span class="hero-model-track"><span class="hero-model-copy">${escapeHtml(model.modelId)}</span></span></span>`;
         title.innerHTML = cleanQuant
-          ? `${modelHtml}<span class="hero-quant-pill mono" title="${escapeHtml(cleanQuant)}">${escapeHtml(cleanQuant)}</span>`
+          ? `${modelHtml}<span class="hero-quant-pill mono" title="${escapeHtml(cleanQuant)}">${escapeHtml(shortQuant)}</span>`
           : modelHtml;
       }
       requestAnimationFrame(syncHeroTitleMarquee);
@@ -538,7 +563,8 @@ function renderFacts(model) {
   setText("chip-kv-quant", kv ? kv.toUpperCase() : "—");
   const drafts = knobNumber((model.knobs || {}).mtpDrafts || null);
   const backend = knobString(model, "mtpBackend");
-  setText("chip-mtp", drafts === null ? "—" : (drafts > 0 ? `${drafts} drafts${backend ? ` (${backend})` : ""}` : "Off"));
+  const mtpText = drafts === null ? "—" : (drafts > 0 ? `${drafts} drafts${backend ? ` (${backend})` : ""}` : "Off");
+  setText("chip-mtp", mtpText, mtpText !== "—" ? mtpText : "");
   const cacheDir = knobString(model, "cacheDir");
   setText("tier-cache-path", cacheDir ? `Cache Path: ${cacheDir}` : "Cache Path: —");
 
@@ -575,9 +601,11 @@ function renderModelAge(model) {
   const el = document.getElementById("model-age");
   if (!el) return;
   const sampledAt = model.sampledAt ? Date.parse(model.sampledAt) : NaN;
-  if (Number.isNaN(sampledAt)) { el.textContent = "—"; return; }
-  const age = Math.max(0, (Date.now() - sampledAt) / 1000);
-  el.textContent = age < 1 ? "Updated just now" : `Updated ${age.toFixed(1)} s ago`;
+  if (Number.isNaN(sampledAt)) { el.textContent = "—"; } else {
+    const age = Math.max(0, (Date.now() - sampledAt) / 1000);
+    el.textContent = age < 1 ? "Updated just now" : `Updated ${age.toFixed(1)} s ago`;
+  }
+  if (typeof syncHeaderBrandTooltip === "function") syncHeaderBrandTooltip();
 }
 
 function renderDisconnected() {
@@ -606,7 +634,7 @@ function renderDisconnected() {
                     "ftr-metal-version", "cache-hit-chip", "ctx-tokens-label",
                     "ctx-used-chip", "radial-ctx-label"]) {
     const el = document.getElementById(id);
-    if (el) el.textContent = "—";
+    if (el) { el.textContent = "—"; if (id === "chip-mempack") { el.classList.remove("ink-muted"); el.removeAttribute("title"); } }
     if (id === "hero-model-title" && el && el.dataset) delete el.dataset.sig;
   }
   const budget = document.getElementById("ftr-context-budget");
@@ -619,27 +647,21 @@ function renderDisconnected() {
   if (velText) velText.textContent = "—";
   const velDot = document.getElementById("vel-status-dot");
   if (velDot) velDot.className = "dot dot-idle";
-  if (prefillHoldTimer) {
-    clearTimeout(prefillHoldTimer);
-    prefillHoldTimer = null;
-  }
+  const prefillHoldClear = () => {
+    if (prefillHoldTimer) { clearTimeout(prefillHoldTimer); prefillHoldTimer = null; }
+  };
+  prefillHoldClear();
   wasPrefilling = false;
   lastPrefillTargetValue = null;
   lastPrefillTargetText = "";
   const prefillBanner = document.getElementById("prefill-banner");
-  if (prefillBanner) {
-    prefillBanner.classList.remove("is-active", "is-complete");
-    prefillBanner.removeAttribute("title");
-  }
+  if (prefillBanner) { prefillBanner.classList.remove("is-active", "is-complete"); prefillBanner.removeAttribute("title"); }
   const prefillTitle = document.getElementById("prefill-banner-title");
   if (prefillTitle) prefillTitle.textContent = "Prefill Progress";
   const prefillCountWrap = document.getElementById("prefill-count-wrap");
   if (prefillCountWrap) prefillCountWrap.hidden = false;
   const prefillCompleteCount = document.getElementById("prefill-complete-count");
-  if (prefillCompleteCount) {
-    prefillCompleteCount.hidden = true;
-    prefillCompleteCount.textContent = "";
-  }
+  if (prefillCompleteCount) { prefillCompleteCount.hidden = true; prefillCompleteCount.textContent = ""; }
   const prefillPct = document.getElementById("prefill-pct");
   if (prefillPct) prefillPct.textContent = "—";
   const prefillFill = document.getElementById("prefill-progress-fill");
@@ -655,10 +677,12 @@ function renderDisconnected() {
   if (bar) bar.style.width = "0%";
   const age = document.getElementById("model-age");
   if (age) age.textContent = "Not connected";
+  if (typeof syncHeaderBrandTooltip === "function") syncHeaderBrandTooltip();
   renderRecentRequestsTable();
   updateStatusIndicators(null, null, null);
   if (typeof syncChatHeaderWithDashboard === "function") syncChatHeaderWithDashboard();
   if (typeof renderDecisionTelemetryCard === "function") renderDecisionTelemetryCard(null);
+  if (typeof notifyAgentDashboardUpdate === "function") notifyAgentDashboardUpdate(publishedModel, isConnected);
 }
 
 function renderDashboard(model) {
@@ -679,6 +703,8 @@ function renderDashboard(model) {
   if (typeof syncChatHeaderWithDashboard === "function") syncChatHeaderWithDashboard();
   if (typeof renderDecisionTelemetryCard === "function") renderDecisionTelemetryCard(model);
   if (typeof updateDecisionSidecarPanel === "function") updateDecisionSidecarPanel(model);
+  if (typeof syncModelsHubActiveState === "function") syncModelsHubActiveState(model);
+  if (typeof notifyAgentDashboardUpdate === "function") notifyAgentDashboardUpdate(publishedModel, isConnected);
 }
 
 function toggleRequestInspector(requestId) {
@@ -741,6 +767,7 @@ function renderRecentRequestsTable() {
           </div>`).join("")}</div>`
       : `<span class="panel-sub">No per-stage GPU timings recorded for this turn.</span>`;
     const cfgPills = Object.entries(req.config || {}).map(([k, v]) => `<span class="knob-pill mono">${escapeHtml(k)}=${escapeHtml(v)}</span>`).join("");
+    const biTraceHtml = typeof buildRequestBicameralTraceHtml === "function" ? buildRequestBicameralTraceHtml(req) : "";
 
     return mainRow + `
       <tr class="inspector-row">
@@ -749,6 +776,7 @@ function renderRecentRequestsTable() {
             <span class="mono">Prefill: ${preMs === null ? "—" : `${preMs.toFixed(1)} ms`} · Decode: ${decMs === null ? "—" : `${decMs.toFixed(1)} ms`}</span>
             <div class="knobs-row" style="margin-top:0;">${cfgPills}</div>
           </div>
+          ${biTraceHtml}
           <div class="waterfall-bar">
             <div style="width:${prePct.toFixed(1)}%;background:var(--prefill);"></div>
             <div style="width:${decPct.toFixed(1)}%;background:var(--accent);"></div>

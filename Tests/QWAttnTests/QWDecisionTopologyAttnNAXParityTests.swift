@@ -117,6 +117,8 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
         case .bidirectionalEncoder(let isolateMediaPrefix):
             let effMediaLen = isolateMediaPrefix ? max(0, mediaPrefixLen) : 0
             return effMediaLen == 0 || ((qPos < effMediaLen) == (kPos < effMediaLen))
+        case .packedSharedStateIsolated:
+            return kGroup == 0 || kGroup == qGroup
         }
     }
 
@@ -299,7 +301,64 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
                     XCTAssertEqual(Float(psw55.naxOut[paddedRow * rowStride + d]), 0.0, accuracy: 0.0)
                 }
             }
+
+            // 9. Packed shared-state isolated (topologyMode=5, state_sees_no_questions)
+            let iso = try runPair(
+                op: op, seqLen: 131, qHeads: 8, kvHeads: 2, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 16),
+                groupIds: packedGroups, stateEndPos: 40, seed: UInt64(90 + headDim)
+            )
+            XCTAssertLessThan(iso.maxDiff, 2e-3, "packedSharedStateIsolated hd=\(headDim)")
         }
+    }
+
+    func testTiledQOffsetParityMatchesFullPassD128() throws {
+        try XCTSkipUnless(Self.hal.caps.supportsSimdgroupMMA, "Tiled parity requires MMA/NAX")
+        let op = try QWDecisionTopologyAttn(hal: Self.hal)
+        let seqLen = 96, qHeads = 8, kvHeads = 2, headDim = 128
+        var rng = SplitMix64(state: 7777)
+        let qVals = (0..<(seqLen * qHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let kVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let vVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+        var groups = [Int32](repeating: 0, count: seqLen)
+        for i in 40..<68 { groups[i] = 1 }
+        for i in 68..<96 { groups[i] = 2 }
+
+        let qT = try makeF16Tensor(values: qVals, shape: [seqLen, qHeads * headDim])
+        let kT = try makeF16Tensor(values: kVals, shape: [seqLen, kvHeads * headDim])
+        let vT = try makeF16Tensor(values: vVals, shape: [seqLen, kvHeads * headDim])
+        let gT = try makeI32Tensor(values: groups, shape: [seqLen])
+        let outFull = try makeF16Tensor(values: [Float](repeating: 0, count: seqLen * qHeads * headDim), shape: [seqLen, qHeads * headDim])
+        let outTiled = try makeF16Tensor(values: [Float](repeating: 0, count: seqLen * qHeads * headDim), shape: [seqLen, qHeads * headDim])
+
+        guard let (cb, enc) = Self.hal.begin() else { throw QWAttnError.badShape("cb") }
+        try op.encodePrefill(
+            enc, q: qT, k: kT, v: vT, groupIds: gT, out: outFull,
+            seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            topology: .packedSharedStateIsolated(maxQuestions: 16), stateEndPos: 40
+        )
+        let tile = 32
+        for qOff in stride(from: 0, to: seqLen, by: tile) {
+            let tLen = min(tile, seqLen - qOff)
+            let qSlice = qT.slice(byteOffset: qOff * qHeads * headDim * 2, count: tLen * qHeads * headDim, dtype: .f16)
+            let oSlice = outTiled.slice(byteOffset: qOff * qHeads * headDim * 2, count: tLen * qHeads * headDim, dtype: .f16)
+            try op.encodePrefill(
+                enc, q: qSlice, k: kT, v: vT, groupIds: gT, out: oSlice,
+                seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 16), stateEndPos: 40,
+                qLen: tLen, qOffset: qOff
+            )
+        }
+        Self.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+
+        let total = seqLen * qHeads * headDim
+        let fPtr = outFull.region.pointer.advanced(by: outFull.offset).assumingMemoryBound(to: Float16.self)
+        let tPtr = outTiled.region.pointer.advanced(by: outTiled.offset).assumingMemoryBound(to: Float16.self)
+        var maxDiff: Float = 0
+        for i in 0..<total { maxDiff = max(maxDiff, abs(Float(fPtr[i]) - Float(tPtr[i]))) }
+        XCTAssertLessThan(maxDiff, 1e-4, "tiled qOffset output must match untiled pass")
     }
 
     func testScalarAnalyticalBoundsMatchesCPUReference() throws {
@@ -382,6 +441,18 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
                 groupIds: gCausal, mediaPrefixLen: 17, seed: UInt64(390 + headDim)
             )
             XCTAssertLessThan(beUniso.maxDiff, 2e-3, "scalar bidirEnc(iso=false) hd=\(headDim)")
+
+            // Packed shared-state isolated (state_sees_no_questions): state only sees state; Q_i sees state + Q_i.
+            var gIso = [Int32](repeating: 0, count: 45)
+            for i in 16..<28 { gIso[i] = 1 }
+            for i in 28..<39 { gIso[i] = 2 }
+            for i in 39..<45 { gIso[i] = 3 }
+            let isoRes = try runScalarVsCPU(
+                op: op, seqLen: 45, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 16),
+                groupIds: gIso, stateEndPos: 16, seed: UInt64(420 + headDim)
+            )
+            XCTAssertLessThan(isoRes.maxDiff, 2e-3, "scalar packedSharedStateIsolated hd=\(headDim)")
         }
     }
 
@@ -404,6 +475,7 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
                 ("prefixBidir", .prefixBidirectional, gCausal, 38, 0, 0),
                 ("promptBidir", .promptBidirectional, gCausal, 0, 0, 0),
                 ("packedSet", .packedSet(maxSetSize: 16), gPacked, 0, 0, 0),
+                ("packedIsolated", .packedSharedStateIsolated(maxQuestions: 16), gPacked, 12, 0, 0),
                 ("bidirEnc", .bidirectionalEncoder(isolateMediaPrefix: true), gCausal, 0, 29, 0),
             ]
             for (i, c) in cases.enumerated() {
@@ -414,6 +486,197 @@ final class QWDecisionTopologyAttnNAXParityTests: XCTestCase {
                 )
                 XCTAssertLessThan(res.maxDiff, 3e-3, "MMA \(c.0) hd=\(headDim)")
             }
+        }
+    }
+
+    func testGQA1BM64AndSplitKAndTwoSegmentStateCacheParity() throws {
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "Split-K and GQA-1 BM=64 require Metal 4 NAX")
+        let op = try QWDecisionTopologyAttn(hal: Self.hal)
+
+        for headDim in [64, 128] {
+            // 1. GQA=1 (BM=64, 4 SGs) parity across causal & packedSharedStateIsolated with S=137 (non-multiple of 64)
+            var g137 = [Int32](repeating: 0, count: 137)
+            for i in 53..<91 { g137[i] = 1 }
+            for i in 91..<129 { g137[i] = 2 }
+            for i in 129..<137 { g137[i] = -1 }
+            g137[11] = -1
+            let gqa1Iso = try runPair(
+                op: op, seqLen: 137, qHeads: 4, kvHeads: 4, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 8),
+                groupIds: g137, stateEndPos: 53, seed: UInt64(5100 + headDim)
+            )
+            XCTAssertLessThan(gqa1Iso.maxDiff, 2e-3, "GQA=1 BM=64 packedIsolated hd=\(headDim)")
+
+            try verifyTwoSegmentAndSplitK(op: op, headDim: headDim)
+        }
+    }
+
+    private func verifyTwoSegmentAndSplitK(op: QWDecisionTopologyAttn, headDim: Int) throws {
+        let stateLen = 77
+        let qLen = 54
+        let seqLen = stateLen + qLen
+        let qHeads = 8
+        let kvHeads = 2
+        var rng = SplitMix64(state: UInt64(6100 + headDim))
+        let qVals = (0..<(qLen * qHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let kVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+        let vVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+        var gIso = [Int32](repeating: 0, count: seqLen)
+        for i in stateLen..<(stateLen + 23) { gIso[i] = 1 }
+        for i in (stateLen + 23)..<(seqLen - 5) { gIso[i] = 2 }
+        for i in (seqLen - 5)..<seqLen { gIso[i] = -1 }
+
+        let qT = try makeF16Tensor(values: qVals, shape: [qLen, qHeads * headDim])
+        let kFull = try makeF16Tensor(values: kVals, shape: [seqLen, kvHeads * headDim])
+        let vFull = try makeF16Tensor(values: vVals, shape: [seqLen, kvHeads * headDim])
+        let kStateT = try makeF16Tensor(values: Array(kVals[0..<(stateLen * kvHeads * headDim)]), shape: [stateLen, kvHeads * headDim])
+        let vStateT = try makeF16Tensor(values: Array(vVals[0..<(stateLen * kvHeads * headDim)]), shape: [stateLen, kvHeads * headDim])
+        let kSufT = try makeF16Tensor(values: Array(kVals[(stateLen * kvHeads * headDim)...]), shape: [qLen, kvHeads * headDim])
+        let vSufT = try makeF16Tensor(values: Array(vVals[(stateLen * kvHeads * headDim)...]), shape: [qLen, kvHeads * headDim])
+        let gT = try makeI32Tensor(values: gIso, shape: [seqLen])
+
+        let zeros = [Float](repeating: 0, count: qLen * qHeads * headDim)
+        let outScalar = try makeF16Tensor(values: zeros, shape: [qLen, qHeads * headDim])
+        let outTwoSegNAX = try makeF16Tensor(values: zeros, shape: [qLen, qHeads * headDim])
+        let outSplitK = try makeF16Tensor(values: zeros, shape: [qLen, qHeads * headDim])
+        let outTwoSegMMA = try makeF16Tensor(values: zeros, shape: [qLen, qHeads * headDim])
+
+        let splits = 4
+        let pOBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * headDim * 4), options: .storageModeShared)!
+        let pMBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * 4), options: .storageModeShared)!
+        let pLBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * 4), options: .storageModeShared)!
+        let scratch = QWDecisionTopologyAttn.SplitKScratch(
+            partialO: QWTensorValue(region: QWMRegion(buffer: pOBuf, base: 0, length: pOBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads * headDim], .f32)),
+            partialM: QWTensorValue(region: QWMRegion(buffer: pMBuf, base: 0, length: pMBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads], .f32)),
+            partialL: QWTensorValue(region: QWMRegion(buffer: pLBuf, base: 0, length: pLBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads], .f32)),
+            maxSplits: splits
+        )
+        guard let (cb, enc) = Self.hal.begin() else { throw QWAttnError.badShape("cb") }
+        try op.encodePrefill(
+            enc, q: qT, k: kFull, v: vFull, groupIds: gT, out: outScalar,
+            seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+            forceScalar: true, qLen: qLen, qOffset: stateLen
+        )
+        try op.encodePrefill(
+            enc, q: qT, k: kSufT, v: vSufT, groupIds: gT, out: outTwoSegNAX,
+            seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+            qLen: qLen, qOffset: stateLen, kState: kStateT, vState: vStateT, splitKVLen: stateLen
+        )
+        try op.encodePrefill(
+            enc, q: qT, k: kSufT, v: vSufT, groupIds: gT, out: outSplitK,
+            seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+            qLen: qLen, qOffset: stateLen, kState: kStateT, vState: vStateT, splitKVLen: stateLen,
+            splitKScratch: scratch, forceSplits: splits
+        )
+        try op.encodePrefill(
+            enc, q: qT, k: kSufT, v: vSufT, groupIds: gT, out: outTwoSegMMA,
+            seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+            topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+            forceMMA: true, qLen: qLen, qOffset: stateLen, kState: kStateT, vState: vStateT, splitKVLen: stateLen
+        )
+        Self.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+
+        let total = qLen * qHeads * headDim
+        let refPtr = outScalar.region.pointer.advanced(by: outScalar.offset).assumingMemoryBound(to: Float16.self)
+        let naxPtr = outTwoSegNAX.region.pointer.advanced(by: outTwoSegNAX.offset).assumingMemoryBound(to: Float16.self)
+        let skPtr = outSplitK.region.pointer.advanced(by: outSplitK.offset).assumingMemoryBound(to: Float16.self)
+        let mmaPtr = outTwoSegMMA.region.pointer.advanced(by: outTwoSegMMA.offset).assumingMemoryBound(to: Float16.self)
+        var dNax: Float = 0, dSk: Float = 0, dMma: Float = 0
+        for i in 0..<total {
+            let r = Float(refPtr[i])
+            dNax = max(dNax, abs(r - Float(naxPtr[i])))
+            dSk = max(dSk, abs(r - Float(skPtr[i])))
+            dMma = max(dMma, abs(r - Float(mmaPtr[i])))
+        }
+        XCTAssertLessThan(dNax, 2e-3, "two-segment NAX hd=\(headDim)")
+        XCTAssertLessThan(dSk, 2e-3, "two-segment Split-K NAX hd=\(headDim)")
+        XCTAssertLessThan(dMma, 3e-3, "two-segment MMA hd=\(headDim)")
+    }
+
+    func testOnlineInt8QKTopologyAndSplitKParity() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal HAL")
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable, "Requires Metal 4 NAX hardware")
+        let op = try QWDecisionTopologyAttn(hal: Self.hal)
+        for headDim in [64, 128] {
+            let stateLen = 220
+            let qLen = 68
+            let seqLen = stateLen + qLen
+            let qHeads = 8
+            let kvHeads = 2
+            var rng = SplitMix64(state: UInt64(8100 + headDim))
+            let qVals = (0..<(qLen * qHeads * headDim)).map { _ in rng.nextSignedF32() }
+            let kVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+            let vVals = (0..<(seqLen * kvHeads * headDim)).map { _ in rng.nextSignedF32() }
+            var gIso = [Int32](repeating: 0, count: seqLen)
+            for i in stateLen..<(stateLen + 30) { gIso[i] = 1 }
+            for i in (stateLen + 30)..<(seqLen - 4) { gIso[i] = 2 }
+            for i in (seqLen - 4)..<seqLen { gIso[i] = -1 }
+
+            let qT = try makeF16Tensor(values: qVals, shape: [qLen, qHeads * headDim])
+            let kFull = try makeF16Tensor(values: kVals, shape: [seqLen, kvHeads * headDim])
+            let vFull = try makeF16Tensor(values: vVals, shape: [seqLen, kvHeads * headDim])
+            let kStateT = try makeF16Tensor(values: Array(kVals[0..<(stateLen * kvHeads * headDim)]), shape: [stateLen, kvHeads * headDim])
+            let vStateT = try makeF16Tensor(values: Array(vVals[0..<(stateLen * kvHeads * headDim)]), shape: [stateLen, kvHeads * headDim])
+            let kSufT = try makeF16Tensor(values: Array(kVals[(stateLen * kvHeads * headDim)...]), shape: [qLen, kvHeads * headDim])
+            let vSufT = try makeF16Tensor(values: Array(vVals[(stateLen * kvHeads * headDim)...]), shape: [qLen, kvHeads * headDim])
+            let gT = try makeI32Tensor(values: gIso, shape: [seqLen])
+
+            let outFP16 = try makeF16Tensor(values: [Float](repeating: 0, count: qLen * qHeads * headDim), shape: [qLen, qHeads * headDim])
+            let outI8 = try makeF16Tensor(values: [Float](repeating: 0, count: qLen * qHeads * headDim), shape: [qLen, qHeads * headDim])
+            let outSplitI8 = try makeF16Tensor(values: [Float](repeating: 0, count: qLen * qHeads * headDim), shape: [qLen, qHeads * headDim])
+            let splits = 4
+            let pOBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * headDim * 4), options: .storageModeShared)!
+            let pMBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * 4), options: .storageModeShared)!
+            let pLBuf = Self.hal.device.makeBuffer(length: max(64, splits * qLen * qHeads * 4), options: .storageModeShared)!
+            let scratch = QWDecisionTopologyAttn.SplitKScratch(
+                partialO: QWTensorValue(region: QWMRegion(buffer: pOBuf, base: 0, length: pOBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads * headDim], .f32)),
+                partialM: QWTensorValue(region: QWMRegion(buffer: pMBuf, base: 0, length: pMBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads], .f32)),
+                partialL: QWTensorValue(region: QWMRegion(buffer: pLBuf, base: 0, length: pLBuf.length), offset: 0, shape: QWTensorShape([splits * qLen * qHeads], .f32)),
+                maxSplits: splits
+            )
+
+            guard let (cb, enc) = Self.hal.begin() else { throw QWAttnError.badShape("cb") }
+            try op.encodePrefill(
+                enc, q: qT, k: kFull, v: vFull, groupIds: gT, out: outFP16,
+                seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+                qLen: qLen, qOffset: stateLen, forceFP16: true
+            )
+            try op.encodePrefill(
+                enc, q: qT, k: kSufT, v: vSufT, groupIds: gT, out: outI8,
+                seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+                qLen: qLen, qOffset: stateLen, kState: kStateT, vState: vStateT, splitKVLen: stateLen,
+                forceInt8QK: true
+            )
+            try op.encodePrefill(
+                enc, q: qT, k: kSufT, v: vSufT, groupIds: gT, out: outSplitI8,
+                seqLen: seqLen, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                topology: .packedSharedStateIsolated(maxQuestions: 8), stateEndPos: stateLen,
+                qLen: qLen, qOffset: stateLen, kState: kStateT, vState: vStateT, splitKVLen: stateLen,
+                splitKScratch: scratch, forceSplits: splits, forceInt8QK: true
+            )
+            Self.hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+
+            let total = qLen * qHeads * headDim
+            let refPtr = outFP16.region.pointer.advanced(by: outFP16.offset).assumingMemoryBound(to: Float16.self)
+            let i8Ptr = outI8.region.pointer.advanced(by: outI8.offset).assumingMemoryBound(to: Float16.self)
+            let skPtr = outSplitI8.region.pointer.advanced(by: outSplitI8.offset).assumingMemoryBound(to: Float16.self)
+            var dI8: Float = 0, dSk: Float = 0
+            for i in 0..<total {
+                let r = Float(refPtr[i])
+                dI8 = max(dI8, abs(r - Float(i8Ptr[i])))
+                dSk = max(dSk, abs(r - Float(skPtr[i])))
+            }
+            XCTAssertLessThan(dI8, 6e-3, "INT8 QK NAX hd=\(headDim)")
+            XCTAssertLessThan(dSk, 6e-3, "INT8 QK Split-K NAX hd=\(headDim)")
         }
     }
 }

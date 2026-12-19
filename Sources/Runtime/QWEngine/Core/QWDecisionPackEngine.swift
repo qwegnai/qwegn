@@ -3,6 +3,7 @@
 import Dispatch
 import Foundation
 import ImageIO
+import os
 import QWAlloc
 import QWAttn
 import QWCore
@@ -25,14 +26,29 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
     public let visionBackend: (any QWVisionBackend)?
     public let loadVision: Bool
 
+    public var capabilities: QWDecisionCapabilities {
+        decisionConfig.capabilities(
+            maxContextLength: maxContextLength,
+            hasVision: loadVision && (visionBackend?.isVisionEnabled ?? false),
+            isCoreAIBundle: false
+        )
+    }
+
+    public var stateCacheStats: QWDecisionStateCacheStats? {
+        guard QWDecisionStateCache.isEnabled, capabilities.supportsIsolatedPacking else { return nil }
+        return stateCache.statsSnapshot(workingSetBytes: Int(hal.device.recommendedMaxWorkingSetSize))
+    }
+
     let hal: QWHal
     let weights: QWDecisionPackWeights
     let shortConv: QWShortConv
     let topoAttn: QWDecisionTopologyAttn
     let headOp: QWDecisionHeadOperator
     let scratchArena: QWDecisionScratchArena
+    let stateCache = QWDecisionStateCache()
+    private let executionGate = QWDecisionExecutionGate()
 
-    private static let evalQueue = DispatchQueue(label: "qwegn.decision.pack.metal", qos: .userInteractive)
+    static let evalQueue = DispatchQueue(label: "qwegn.decision.pack.metal", qos: .userInteractive)
     private static let maxImageSourceBytes = 20 * 1024 * 1024
     private static let maxImageDimension = 16_384
     private static let maxImageArea: Int64 = 67_108_864
@@ -48,7 +64,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         switch descriptor.activationKind {
         case .silu, .gelu, .geluTanh:
             break
-        case .situ:
+        case .situ, .clampedReLU2:
             return false
         }
         let supported: Set<String> = [
@@ -78,7 +94,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         self.hal = hal
         self.descriptor = descriptor
         self.decisionConfig = dc
-        self.maxContextLength = max(1, descriptor.maxPositionEmbeddings)
+        self.maxContextLength = descriptor.effectiveDecisionContextLength
         self.gpuTurnArbitrator = gpuTurnArbitrator
         self.isSidecar = isSidecar
         self.visionBackend = visionBackend
@@ -143,28 +159,21 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         let candIds = request.uniqueCandidateTokenIds.isEmpty
             ? Array(Set(request.slots.flatMap { $0.candidateTokenGroups.flatMap { $0 } })).sorted()
             : request.uniqueCandidateTokenIds
-        let evalClosure: @Sendable () async throws -> [QWDecisionSlotOutput] = { [self, prepared, candIds] in
-            try await withCheckedThrowingContinuation { continuation in
-                Self.evalQueue.async {
-                    do {
-                        var out = [QWDecisionSlotOutput](repeating: QWDecisionSlotOutput(), count: request.slots.count)
-                        let seqRes = try self.executeBatchOnGPU(prepared, candidateIds: candIds)
-                        for (slotIdx, val) in seqRes {
-                            if slotIdx < out.count { out[slotIdx] = val }
-                        }
-                        continuation.resume(returning: out)
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+        let slotCount = request.slots.count
+        let evalClosure: @Sendable () async throws -> [QWDecisionSlotOutput] = { [self, prepared, candIds, slotCount] in
+            var out = [QWDecisionSlotOutput](repeating: QWDecisionSlotOutput(), count: slotCount)
+            let seqRes = try await self.executeBatchAsync(prepared, candidateIds: candIds)
+            for (slotIdx, val) in seqRes {
+                if slotIdx < out.count { out[slotIdx] = val }
             }
+            return out
         }
 
-        let slotOutputs: [QWDecisionSlotOutput]
-        if isSidecar, let arb = gpuTurnArbitrator {
-            slotOutputs = try await arb.runHighPrioritySidecar { try await evalClosure() }
-        } else {
-            slotOutputs = try await evalClosure()
+        let slotOutputs: [QWDecisionSlotOutput] = try await executionGate.withExclusiveAccess { [self, evalClosure] in
+            if self.isSidecar, let arb = self.gpuTurnArbitrator {
+                return try await arb.runHighPrioritySidecar { try await evalClosure() }
+            }
+            return try await evalClosure()
         }
 
         let elapsed = t0.duration(to: ContinuousClock.now)
@@ -182,54 +191,72 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         normalize: Bool,
         truncateDimensions: Int?
     ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double) {
+        try await embedBatch(
+            tokenBatches: tokenBatches,
+            pooling: pooling,
+            normalize: normalize,
+            truncateDimensions: truncateDimensions,
+            priority: .foreground
+        )
+    }
+
+    /// Computes pooled embeddings with explicit GPU arbitration and execution-gate priority.
+    public func embedBatch(
+        tokenBatches: [[Int]],
+        pooling: QWDecisionModelConfig.PoolingKind,
+        normalize: Bool,
+        truncateDimensions: Int?,
+        priority: QWGPUTurnPriority
+    ) async throws -> (embeddings: [[Float]], promptTokens: Int, latencyMs: Double) {
         guard !tokenBatches.isEmpty else { return ([], 0, 0) }
         if let vb = visionBackend, vb.isLoaded { try vb.prepareForPrompt(hasImages: false) }
         let t0 = ContinuousClock.now
         let prepared: [PreparedDecisionSeq] = tokenBatches.map { toks in
             let clamped = Array(toks.prefix(maxContextLength))
             return PreparedDecisionSeq(
-                tokens: clamped, visualSpans: [], encodedImages: [],
+                tokens: clamped, positionIds: nil, visualSpans: [], encodedImages: [],
                 topology: decisionConfig.topology, stateEndPos: 0, questionSpans: [],
                 markerPositions: [], chain: "default",
                 expandedStateLen: 0, origToExpandedPtr: [], origPtrLen: 0, slotTargets: []
             )
         }
         let promptTokens = prepared.reduce(0) { $0 + $1.tokens.count }
-        let runClosure: @Sendable () async throws -> [[Float]] = { [self, prepared, pooling, normalize, truncateDimensions] in
-            try await withCheckedThrowingContinuation { continuation in
-                Self.evalQueue.async {
+        let isBg = (priority == .background)
+        let maxCoalesce: Int? = isBg ? (isPreemptibleSidecar ? 1024 : 2048) : nil
+        let cbOverride: Double? = (isBg && isPreemptibleSidecar) ? 25.0 : nil
+        let runClosure: @Sendable () async throws -> [[Float]] = {
+            [self, prepared, pooling, normalize, truncateDimensions, maxCoalesce, cbOverride] in
+            try await self.executeEmbedBatchAsync(
+                prepared, pooling: pooling, normalize: normalize, truncateDimensions: truncateDimensions,
+                maxCoalesceTokens: maxCoalesce, cbBudgetOverrideMs: cbOverride
+            )
+        }
+        let vectors: [[Float]]
+        if isBg, self.isSidecar, let arb = self.gpuTurnArbitrator {
+            var resolved: [[Float]]?
+            while resolved == nil {
+                try Task.checkCancellation()
+                try await arb.waitForBackgroundIdle()
+                resolved = try await executionGate.withExclusiveAccess(priority: .background) { [runClosure, arb] in
+                    guard arb.tryAcquireBackgroundSidecarTurn() else { return nil }
                     do {
-                        let maxTokensPerCB = 16_384
-                        var out: [[Float]] = []
-                        out.reserveCapacity(prepared.count)
-                        var start = 0
-                        while start < prepared.count {
-                            var end = start
-                            var tokSum = 0
-                            while end < prepared.count {
-                                let len = prepared[end].tokens.count
-                                if end > start && tokSum + len > maxTokensPerCB { break }
-                                tokSum += len
-                                end += 1
-                            }
-                            let chunk = Array(prepared[start..<end])
-                            out.append(contentsOf: try self.executeEmbedChunkOnGPU(
-                                chunk, pooling: pooling, normalize: normalize, truncateDimensions: truncateDimensions
-                            ))
-                            start = end
-                        }
-                        continuation.resume(returning: out)
+                        let res = try await runClosure()
+                        arb.releaseSidecarTurn()
+                        return res
                     } catch {
-                        continuation.resume(throwing: error)
+                        arb.releaseSidecarTurn()
+                        throw error
                     }
                 }
             }
-        }
-        let vectors: [[Float]]
-        if isSidecar, let arb = gpuTurnArbitrator {
-            vectors = try await arb.runHighPrioritySidecar { try await runClosure() }
+            vectors = resolved ?? []
         } else {
-            vectors = try await runClosure()
+            vectors = try await executionGate.withExclusiveAccess(priority: priority) { [self, runClosure] in
+                if self.isSidecar, let arb = self.gpuTurnArbitrator {
+                    return try await arb.runHighPrioritySidecar { try await runClosure() }
+                }
+                return try await runClosure()
+            }
         }
         let elapsed = t0.duration(to: ContinuousClock.now)
         let latencyMs = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
@@ -245,7 +272,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         if seq.images.isEmpty {
             let slotTargets = entries.map { (slotIdx: $0.0, pos: $0.1.tokenPosition, endPos: $0.1.pointerEndPosition, isPtr: $0.1.isPointerSlot) }
             return PreparedDecisionSeq(
-                tokens: seq.tokenIds, visualSpans: [], encodedImages: [],
+                tokens: seq.tokenIds, positionIds: seq.positionIds, visualSpans: [], encodedImages: [],
                 topology: seq.topology, stateEndPos: seq.stateEndPosition, questionSpans: seq.questionSpans,
                 markerPositions: seq.markerPositions, chain: seq.chain,
                 expandedStateLen: min(rawPtrLen, seq.tokenIds.count), origToExpandedPtr: [], origPtrLen: rawPtrLen,
@@ -325,7 +352,7 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             return origToExp[origIdx]
         }
         return PreparedDecisionSeq(
-            tokens: expandedTokens, visualSpans: visualSpans, encodedImages: encodedImages,
+            tokens: expandedTokens, positionIds: nil, visualSpans: visualSpans, encodedImages: encodedImages,
             topology: seq.topology, stateEndPos: shiftedStateEnd, questionSpans: shiftedQSpans,
             markerPositions: shiftedMarkers, chain: seq.chain,
             expandedStateLen: expPtrLen, origToExpandedPtr: ptrMap, origPtrLen: clampedPtrLen,
@@ -374,5 +401,60 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
             patches: patches, grid: grid.plan, bins: grid.interpBins, posIds: grid.ropePositions
         )
         return (grid, features)
+    }
+}
+
+/// Priority-aware FIFO async mutex serializing single-engine `scratchArena` ownership across GPU yields.
+private final class QWDecisionExecutionGate: @unchecked Sendable {
+    private struct State {
+        var busy: Bool = false
+        var foregroundWaiters: [CheckedContinuation<Void, Never>] = []
+        var backgroundWaiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func withExclusiveAccess<T: Sendable>(
+        priority: QWGPUTurnPriority = .foreground,
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        let immediate = state.withLock { s -> Bool in
+            if !s.busy {
+                s.busy = true
+                return true
+            }
+            return false
+        }
+        if !immediate {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let resumeNow = state.withLock { s -> Bool in
+                    if !s.busy {
+                        s.busy = true
+                        return true
+                    }
+                    if priority == .foreground {
+                        s.foregroundWaiters.append(cont)
+                    } else {
+                        s.backgroundWaiters.append(cont)
+                    }
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        }
+        defer {
+            let next = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                if !s.foregroundWaiters.isEmpty {
+                    return s.foregroundWaiters.removeFirst()
+                }
+                if !s.backgroundWaiters.isEmpty {
+                    return s.backgroundWaiters.removeFirst()
+                }
+                s.busy = false
+                return nil
+            }
+            next?.resume()
+        }
+        return try await body()
     }
 }

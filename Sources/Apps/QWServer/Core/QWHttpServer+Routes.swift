@@ -113,6 +113,7 @@ extension QWHttpServer {
                 "decisions_load": "POST /v1/decisions/model/load",
                 "decisions_unload": "POST /v1/decisions/model/unload",
                 "decisions_status": "GET /v1/decisions/status",
+                "cognitive_audit_claims": "POST /v1/cognitive/audit-claims",
                 "mcp": "POST /mcp",
                 "memory_packs": "GET /v1/memory/packs",
                 "memory_inspect": "POST /v1/memory/inspect",
@@ -120,6 +121,7 @@ extension QWHttpServer {
                 "memory_mount": "POST /v1/memory/mount",
                 "memory_unmount": "POST /v1/memory/unmount",
                 "memory_query": "POST /v1/memory/query",
+                "memory_artifact_delete": "POST /v1/memory/artifact/delete",
                 "restart": "POST /v1/engine/restart",
                 "screen_capture": "POST /v1/vision/screen-capture",
                 "update": "GET /v1/update",
@@ -165,6 +167,10 @@ extension QWHttpServer {
         let mounted = self.actor.getMountedMemoryPackInfo()
         let currentHW = QWSystemMetricsSampler.shared.current()
         let sidecar = self.actor.decisionSidecarStatus()
+        let configuredSidecarPath = config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configuredSidecarName: String? = configuredSidecarPath.isEmpty
+            ? nil
+            : QWEngineLifecycleActor.Config.derivePackName(from: configuredSidecarPath.expandingTildePath)
         return QWDashboardFacts(
             quantization: params?.headStorage,
             hostLogicalCores: hw.logicalCores,
@@ -190,7 +196,26 @@ extension QWHttpServer {
             decisionSidecarMeanLatencyMs: sidecar.loaded ? sidecar.meanLatencyMs : nil,
             decisionSidecarVision: sidecar.loaded ? sidecar.visionEnabled : nil,
             decisionSidecarArchetype: sidecar.loaded ? sidecar.archetype : nil,
-            decisionSidecarPromptTokens: sidecar.loaded ? sidecar.totalPromptTokens : nil)
+            decisionSidecarPromptTokens: sidecar.loaded ? sidecar.totalPromptTokens : nil,
+            decisionSidecarMaxContext: sidecar.loaded ? sidecar.maxContextLength : nil,
+            decisionSidecarSupportedKinds: sidecar.loaded ? sidecar.supportedKinds : nil,
+            decisionSidecarSupportsPacked: sidecar.loaded
+                ? sidecar.capabilities.map { $0.supportsIsolatedPacking || $0.supportsCoupledPacking }
+                : nil,
+            decisionSidecarStatus: sidecar.status,
+            decisionSidecarFailureDetail: sidecar.status == "failed" ? sidecar.failureDetail : nil,
+            decisionSidecarConfiguredModel: configuredSidecarName,
+            decisionStateCacheHits: sidecar.loaded ? sidecar.stateCache?.hits : nil,
+            decisionStateCacheLookups: sidecar.loaded ? sidecar.stateCache.map { $0.hits + $0.misses } : nil,
+            decisionStateCacheEntries: sidecar.loaded ? sidecar.stateCache?.entryCount : nil,
+            decisionStateCacheBytes: sidecar.loaded ? sidecar.stateCache?.usedBytes : nil,
+            decisionStateCacheBudgetBytes: sidecar.loaded ? sidecar.stateCache?.budgetBytes : nil,
+            decisionBicameralAutoRoutes: sidecar.loaded ? sidecar.bicameral?.autoRoutes : nil,
+            decisionBicameralAudits: sidecar.loaded ? sidecar.bicameral?.audits : nil,
+            decisionBicameralAuditsFlagged: sidecar.loaded ? sidecar.bicameral?.auditsFlagged : nil,
+            decisionBicameralToolChecks: sidecar.loaded ? sidecar.bicameral?.toolChecks : nil,
+            decisionBicameralToolBlocks: sidecar.loaded ? sidecar.bicameral?.toolBlocks : nil,
+            decisionBicameralToolsPruned: sidecar.loaded ? sidecar.bicameral?.toolsPruned : nil)
     }
 
     /// A response whose dates are ISO-8601 instants, so a client in any
@@ -281,11 +306,13 @@ extension QWHttpServer {
         "/v1/memory/index", "/api/memory/index",
         "/v1/memory/mount", "/api/memory/mount",
         "/v1/memory/query", "/api/memory/query",
+        "/v1/memory/artifact/delete", "/api/memory/artifact/delete",
         "/v1/update/skip", "/api/update/skip",
         "/v1/models/pull", "/v1/models/pull/cancel",
         "/v1/decisions", "/v1/decisions/batch",
         "/v1/systemone", "/v1/systemone/batch",
         "/v1/qwegn", "/v1/decisions/model/load", "/mcp",
+        "/v1/cognitive/audit-claims",
         "/v1/embeddings", "/embeddings",
         "/v1/rerank", "/rerank",
     ]
@@ -618,10 +645,18 @@ extension QWHttpServer {
             if !modelChanged {
                 try await actor.setVisionLoaded(newSettings.loadVision)
             }
-            let sidecarChanged = newSettings.decisionModelPackPath != oldSettings.decisionModelPackPath
+            let sidecarPathOrUnitChanged = newSettings.decisionModelPackPath != oldSettings.decisionModelPackPath
                 || newSettings.decisionComputeUnit != oldSettings.decisionComputeUnit
-                || newSettings.decisionLoadVision != oldSettings.decisionLoadVision
-            if sidecarChanged {
+            let sidecarVisionChanged = newSettings.decisionLoadVision != oldSettings.decisionLoadVision
+            let sidecarHasVisionTower: Bool = {
+                guard !sidecarPath.isEmpty else { return false }
+                let resolvedSidecar = newSettings.resolveModelReference(sidecarPath, allowArbitraryFilesystemPaths: true)
+                let lookupPath = resolvedSidecar.packPath.isEmpty ? sidecarPath.expandingTildePath : resolvedSidecar.packPath
+                guard let sDesc = QWModelCatalog.loadPrimaryDescriptor(at: lookupPath) else { return true }
+                return sDesc.visDepth > 0 || sDesc.visionTowerConfig != nil || sDesc.capabilities.contains(.vision)
+            }()
+            await actor.updateDecisionConfiguredPackPath(sidecarPath)
+            if sidecarPathOrUnitChanged || (sidecarVisionChanged && sidecarHasVisionTower) {
                 if sidecarPath.isEmpty {
                     _ = await actor.unloadDecisionSidecar()
                 } else {

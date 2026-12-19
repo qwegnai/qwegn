@@ -31,6 +31,7 @@ public final class TelemetryObservable {
     public var isStartingProcess: Bool = false
     public var isDaemonTransitioning: Bool = false
     public var isModelTransitioning: Bool = false
+    public var isDecisionTransitioning: Bool = false
     public var modelLoadedOnStart: Bool = false
     public var recentLogs: [String] = []
     public var logEntries: [QWLogEntry] = []
@@ -60,6 +61,9 @@ public final class TelemetryObservable {
 
     public var displayedError: String? {
         if let detail = dashboard?.lifecycle.detail { return detail }
+        if let sidecarErr = dashboard?.facts?.decisionSidecarFailureDetail, !sidecarErr.isEmpty {
+            return sidecarErr
+        }
         return lastError
     }
 
@@ -68,18 +72,24 @@ public final class TelemetryObservable {
         case .unknown: return "Not contacted yet"
         case .disconnected: return "No response"
         case .connected:
+            let decisionLoaded = dashboard?.facts?.decisionSidecarLoaded == true
+            let decisionLoading = isDecisionTransitioning || dashboard?.facts?.decisionSidecarStatus == "loading"
             switch enginePhase {
-            case .some(.loaded): return "Loaded"
+            case .some(.loaded): return decisionLoaded ? "Loaded · Dual-Slot" : "Loaded"
             case .some(.loading): return "Loading"
             case .some(.unloading): return "Unloading"
             case .some(.failed): return "Failed"
-            case .some(.unloaded): return "Unloaded"
-            case .none: return "Unknown"
+            case .some(.unloaded):
+                if decisionLoading { return "Loading Decision" }
+                return decisionLoaded ? "Decision Ready" : "Unloaded"
+            case .none: return decisionLoaded ? "Decision Ready" : "Unknown"
             }
         }
     }
 
     public var menuBarStatusState: MenuBarStatusState {
+        let decisionLoaded = dashboard?.facts?.decisionSidecarLoaded == true
+        let decisionLoading = isDecisionTransitioning || dashboard?.facts?.decisionSidecarStatus == "loading"
         if engineState.isTransitioning || isDaemonTransitioning || isModelTransitioning {
             return .transitioning
         }
@@ -88,12 +98,14 @@ public final class TelemetryObservable {
         switch enginePhase {
         case .some(.loading), .some(.unloading): return .transitioning
         case .some(.failed): return .failed
-        case .some(.unloaded), .none: return .standby
+        case .some(.unloaded), .none:
+            if decisionLoading { return .transitioning }
+            return decisionLoaded ? .ready : .standby
         case .some(.loaded):
             switch dashboard?.generation {
             case .some(.prefill): return .prefilling
             case .some(.decode): return .decoding
-            default: return .ready
+            default: return decisionLoading ? .transitioning : .ready
             }
         }
     }

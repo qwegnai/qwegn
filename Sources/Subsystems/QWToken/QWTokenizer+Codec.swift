@@ -94,7 +94,11 @@ extension QWTokenizer {
 
     // MARK: encode
     /// Encodes `text` to token IDs; applies `TemplateProcessing` special tokens only when `addSpecialTokens == true`.
-    public func encode(_ text: String, addSpecialTokens: Bool = false) throws -> [Int] {
+    public func encode(
+        _ text: String,
+        addSpecialTokens: Bool = false,
+        recognizeAddedTokens: Bool = true
+    ) throws -> [Int] {
         let rawBytes = Array(text.utf8)
         if rawBytes.isEmpty {
             return addSpecialTokens ? (postProcessorPrefixIds + postProcessorSuffixIds) : []
@@ -150,6 +154,10 @@ extension QWTokenizer {
             isFirstChunk: Bool
         ) throws {
             guard cHi > cLo else { return }
+            if case .tekken = mode, let table = tekkenTable {
+                try Self.encodeTekkenChunk(bytes, cLo, cHi, table: table, stripes: mergeCacheStripes, ids: &ids)
+                return
+            }
             if case .metaspaceByteFallback(let rep, let scheme, let splitWords) = mode {
                 var seg = String(decoding: bytes[cLo..<cHi], as: UTF8.self)
                 seg = seg.replacingOccurrences(of: " ", with: rep)
@@ -318,7 +326,7 @@ extension QWTokenizer {
 
         func encodeNormalizedSlice(_ sliceBytes: [UInt8], _ lo: Int, _ hi: Int, isAtTextStart: Bool) throws {
             guard hi > lo else { return }
-            if normAddedPats.isEmpty {
+            if !recognizeAddedTokens || normAddedPats.isEmpty {
                 try encodeSegment(sliceBytes, lo, hi, isAtTextStart: isAtTextStart)
                 return
             }
@@ -338,7 +346,7 @@ extension QWTokenizer {
             }
         }
 
-        let rawMatches = rawAddedPats.isEmpty
+        let rawMatches = (!recognizeAddedTokens || rawAddedPats.isEmpty)
             ? []
             : Self.matchAddedTokens(in: rawBytes, lo: 0, hi: rawBytes.count, patterns: rawAddedPats, firstByte: rawAddedFirstByte)
         if rawMatches.isEmpty {
@@ -555,6 +563,15 @@ extension QWTokenizer {
     /// The exact output bytes of every token id when decoded mid-sequence, indexed by id.
     /// Special ids and ids without a piece are nil; metaspace first-piece stripping is not modelled.
     public func tokenByteTable() -> [[UInt8]?] {
+        if case .tekken(let numSpecial) = mode, let table = tekkenTable {
+            var tbl = [[UInt8]?](repeating: nil, count: max(0, table.totalVocabCount))
+            for id in numSpecial..<table.totalVocabCount where !specialIds.contains(id) {
+                if let slice = table.tokenBytes(forId: id) {
+                    tbl[id] = Array(slice)
+                }
+            }
+            return tbl
+        }
         let count = (idToPiece.keys.max() ?? -1) + 1
         var table = [[UInt8]?](repeating: nil, count: max(0, count))
         for (id, piece) in idToPiece where id >= 0 && !specialIds.contains(id) {
@@ -574,6 +591,8 @@ extension QWTokenizer {
                 } else {
                     bytes.append(contentsOf: piece.replacingOccurrences(of: rep, with: " ").utf8)
                 }
+            case .tekken:
+                break
             }
             table[id] = bytes
         }
@@ -587,6 +606,21 @@ extension QWTokenizer {
         var out: [UInt8] = []
         var sawFirstPiece = false
         for id in ids {
+            if case .tekken(let numSpecial) = mode {
+                if id < numSpecial {
+                    guard let piece = idToPiece[id] else {
+                        throw Error.unresolvedByte("id \(id) (no vocab piece at all)")
+                    }
+                    if specialIds.contains(id) && skipSpecialTokens { continue }
+                    out.append(contentsOf: piece.utf8)
+                } else {
+                    guard let slice = tekkenTable?.tokenBytes(forId: id) else {
+                        throw Error.unresolvedByte("id \(id) (no vocab piece at all)")
+                    }
+                    out.append(contentsOf: slice)
+                }
+                continue
+            }
             guard let piece = idToPiece[id] else {
                 throw Error.unresolvedByte("id \(id) (no vocab piece at all)")
             }
@@ -615,6 +649,8 @@ extension QWTokenizer {
                     out.append(contentsOf: replaced.utf8)
                 }
                 sawFirstPiece = true
+            case .tekken:
+                break
             }
         }
         return String(decoding: out, as: UTF8.self)
@@ -642,6 +678,22 @@ public struct QWStreamDecoder {
     public init(_ tok: QWTokenizer) { self.tok = tok }
 
     public mutating func decode(_ id: Int, skipSpecialTokens: Bool = false) throws -> String {
+        if case .tekken(let numSpecial) = tok.mode {
+            if id < numSpecial {
+                guard let piece = tok.idToPiece[id] else {
+                    throw QWTokenizer.Error.unresolvedByte("id \(id) (no vocab piece at all)")
+                }
+                if tok.specialIds.contains(id) && skipSpecialTokens { return "" }
+                var s = flush()
+                s += piece
+                return s
+            }
+            guard let slice = tok.tekkenTable?.tokenBytes(forId: id) else {
+                throw QWTokenizer.Error.unresolvedByte("id \(id) (no vocab piece at all)")
+            }
+            pending.append(contentsOf: slice)
+            return drainPending()
+        }
         if tok.specialIds.contains(id) {
             if skipSpecialTokens { return "" }
             guard let piece = tok.idToPiece[id] else {
@@ -676,6 +728,8 @@ public struct QWStreamDecoder {
                 pending.append(contentsOf: replaced.utf8)
             }
             sawFirstPiece = true
+        case .tekken:
+            break
         }
         return drainPending()
     }

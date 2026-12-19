@@ -59,7 +59,13 @@ public enum QWMenuBarStatusFormatter {
             }
             return String(format: "%.1fM", Double(tokens) / 1_048_576.0)
         }
+        if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+            return "\(tokens / 1_000_000)M"
+        }
         if tokens >= 1024 {
+            if tokens % 1000 == 0 {
+                return "\(tokens / 1000)k"
+            }
             if tokens % 1024 == 0 {
                 return "\(tokens / 1024)k"
             }

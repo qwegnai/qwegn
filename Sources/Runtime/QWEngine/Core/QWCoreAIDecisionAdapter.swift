@@ -24,6 +24,14 @@ public final class QWCoreAIDecisionAdapter: QWDecisionExecutionBackend, @uncheck
     public let chainOrder: [String]
     private let runnerBox: any Sendable
 
+    public var capabilities: QWDecisionCapabilities {
+        decisionConfig.capabilities(
+            maxContextLength: maxContextLength,
+            hasVision: false,
+            isCoreAIBundle: true
+        )
+    }
+
     private init(
         decisionConfig: QWDecisionModelConfig,
         maxContextLength: Int,

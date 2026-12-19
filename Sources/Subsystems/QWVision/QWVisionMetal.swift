@@ -39,6 +39,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case siglip2(SigLIP2MetalWeights)
         case inkling2(Inkling2MetalWeights)
         case lfm3VL(LFM3MetalWeights)
+        case pixtral(PixtralMetalWeights)
 
         var bufferLength: Int {
             switch self {
@@ -46,6 +47,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .siglip2(let w): return w.buffer.length
             case .inkling2(let w): return w.buffer.length
             case .lfm3VL(let w): return w.buffer.length
+            case .pixtral(let w): return w.buffer.length
             }
         }
     }
@@ -55,6 +57,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case siglip2(QWSigLIP2VisionRef)
         case inkling2(QWInkling2VisionRef)
         case lfm3VL(QWLFM3VisionRef)
+        case pixtral(QWPixtralVisionRef)
 
         public var residentBytes: Int {
             switch self {
@@ -62,6 +65,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .siglip2(let r): return r.w.residentBytes
             case .inkling2(let r): return r.w.residentBytes
             case .lfm3VL(let r): return r.w.residentBytes
+            case .pixtral(let r): return r.w.residentBytes
             }
         }
 
@@ -76,6 +80,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .siglip2(let r): return r.encode(patches: patches, plan: grid, bins: bins)
             case .inkling2(let r): return r.encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
             case .lfm3VL(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
+            case .pixtral(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
             }
         }
     }
@@ -98,6 +103,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         let swiglu: any MTLComputePipelineState
         let conv2dScatter: any MTLComputePipelineState
         let conv2dGather: any MTLComputePipelineState
+        let patchMerge: any MTLComputePipelineState
     }
 
     private let lock = NSLock()
@@ -232,6 +238,15 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
             self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
             self.tower = .lfm3VL(try Self.packLFM3(lw, device: resolvedHal.device))
+        case .pixtral:
+            let pw = try QWPixtralVisionWeights(checkpoint: ck)
+            self.fc2Out = pw.config.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .pixtral(QWPixtralVisionRef(weights: pw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .pixtral(try Self.packPixtral(pw, device: resolvedHal.device))
         }
         ck.releaseBacking()
     }
@@ -306,6 +321,11 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
                 )
             case .lfm3VL(let w):
                 return try runLFM3Locked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, posIds: posIds
+                )
+            case .pixtral(let w):
+                return try runPixtralLocked(
                     hal: hal, pipelines: pipelines, w: w,
                     patches: patches, grid: grid, posIds: posIds
                 )
@@ -448,6 +468,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             "qwg_vis_flash_attn_f16", "qwg_vis_flash_attn_gqa_f16", "qwg_vis_gelu_tanh_f16",
             "qwg_vis_gelu_erf_f16", "qwg_vis_prepend_cls_f16", "qwg_vis_layerscale_add_f16",
             "qwg_vis_swiglu_f16", "qwg_vis_conv2d_scatter_f16", "qwg_vis_conv2d_gather_f16",
+            "qwg_vis_patch_merge_f16",
         ]
         if halCaps.isMetal4TensorCapable {
             names.append(contentsOf: ["qwg_vis_gemm_nax_f16", "qwg_vis_flash_attn_nax_f16"])
@@ -474,7 +495,8 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             layerScaleAdd: try hal.pipeline("qwg_vis_layerscale_add_f16"),
             swiglu: try hal.pipeline("qwg_vis_swiglu_f16"),
             conv2dScatter: try hal.pipeline("qwg_vis_conv2d_scatter_f16"),
-            conv2dGather: try hal.pipeline("qwg_vis_conv2d_gather_f16")
+            conv2dGather: try hal.pipeline("qwg_vis_conv2d_gather_f16"),
+            patchMerge: try hal.pipeline("qwg_vis_patch_merge_f16")
         )
     }
 }

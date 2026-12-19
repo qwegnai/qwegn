@@ -235,4 +235,319 @@ final class QWServerMemoryPackPhase2Tests: XCTestCase {
         await actor.unmountMemoryPack()
         XCTAssertEqual(actor.getConfig().lsaConfig.mode, .off)
     }
+
+    func testMidSessionMemoryPackMountDoesNotRetroactivelyRecallHistoricalTurns() throws {
+        QWMemoryVault.clearTurnRecallCaches()
+        defer { QWMemoryVault.clearTurnRecallCaches() }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("qwg_midmount_\(UUID().uuidString)", isDirectory: true)
+        let srcDir = root.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var entries: [QWMemoryManifest.FileEntry] = []
+        var files: [(String, String)] = []
+        for idx in 0..<20 {
+            let rel = "Sources/VaultMod\(idx).swift"
+            let body = "public struct VaultMod\(idx) {\n"
+                + String(repeating: "    public let field\(idx) = \"scheduler cache telemetry\"\n", count: 35)
+                + "}\n"
+            try body.write(to: root.appendingPathComponent(rel), atomically: true, encoding: .utf8)
+            files.append((rel, body))
+            entries.append(QWMemoryManifest.FileEntry(
+                relativePath: rel, tier: 1, sha256: sha256Hex(body),
+                mtimeEpochSec: 1, byteCount: body.utf8.count, tokenOffset: -1, tokenCount: 400,
+                inCortex: false, symbols: ["VaultMod\(idx)", "field\(idx)"]
+            ))
+        }
+
+        let semIndex = QWMemorySemanticIndex.build(entries: entries, rootPath: root.path)
+        var manifest = QWMemoryManifest(
+            packName: "midmount-repo", rootPath: root.path, files: entries, semanticIndex: semIndex
+        )
+        let graph = QWMemorySymbolGraph.build(files: files)
+        try graph.save(to: root)
+        manifest.symbolGraphFile = "symbol_graph.json"
+        let spanIdx = QWMemoryInvertedIndex.build(
+            entries: entries, rootURL: root, contentsByPath: Dictionary(uniqueKeysWithValues: files)
+        )
+        try spanIdx.save(to: QWMemoryManifest.spanIndexURL(in: root))
+        manifest.spanIndexFile = "span_index.qidx"
+        QWMemoryVault.clearTurnRecallCaches()
+
+        var messages: [[String: Any]] = []
+        for turn in 0..<10 {
+            messages.append(["role": "user", "content": "Check scheduler cache telemetry step \(turn)"])
+            messages.append([
+                "role": "assistant",
+                "content": "Inspecting module \(turn)",
+                "tool_calls": [[
+                    "id": "call_\(turn)",
+                    "type": "function",
+                    "function": ["name": "terminal", "arguments": "{\"command\":\"echo ok\"}"]
+                ]]
+            ])
+            messages.append(["role": "tool", "tool_call_id": "call_\(turn)", "content": "ok \(turn)"])
+        }
+        messages.append(["role": "user", "content": "Continue."])
+        let payload = try JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": messages])
+        let req = try JSONDecoder().decode(ChatCompletionRequest.self, from: payload)
+        let (tok, tpl) = try makeMinimalTokenizerAndTemplate()
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/test.qwp", modelName: "test-model",
+            maxContext: 131072, kvMode: .q4, host: "127.0.0.1", port: 0
+        )
+
+        let prepared = try QWChatTurnPreparer.preparePrompt(
+            request: req, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false, memoryManifest: manifest
+        )
+        XCTAssertFalse(prepared.wire.contains("[VAULT FILE:"))
+        let historical = prepared.messages.dropLast()
+        for msg in historical {
+            if case .string(let text) = msg.get("content") {
+                XCTAssertFalse(text.contains("<|memory_vault_recall|>"))
+                XCTAssertFalse(text.contains("[VAULT FILE:"))
+            }
+        }
+        XCTAssertLessThan(prepared.wire.utf8.count, 16_384)
+    }
+
+    func testMultiTurnConversationCapsCumulativeVaultRecallAndPreservesPrefix() throws {
+        QWMemoryVault.clearTurnRecallCaches()
+        defer { QWMemoryVault.clearTurnRecallCaches() }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("qwg_cap_\(UUID().uuidString)", isDirectory: true)
+        let srcDir = root.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var entries: [QWMemoryManifest.FileEntry] = []
+        let line = String(repeating: "a", count: 60) + "\n"
+        let filler = String(repeating: line, count: 260)
+        for idx in 1...8 {
+            let rel = "Sources/VaultCap\(idx).swift"
+            let body = "public struct VaultCap\(idx) { public func runCap\(idx)() {} }\n" + filler
+            try body.write(to: root.appendingPathComponent(rel), atomically: true, encoding: .utf8)
+            entries.append(QWMemoryManifest.FileEntry(
+                relativePath: rel, tier: 1, sha256: sha256Hex(body),
+                mtimeEpochSec: 1, byteCount: body.utf8.count, tokenOffset: -1, tokenCount: 4_000,
+                inCortex: false, symbols: ["VaultCap\(idx)", "runCap\(idx)"]
+            ))
+        }
+        let manifest = QWMemoryManifest(packName: "cap-repo", rootPath: root.path, files: entries)
+        let (tok, tpl) = try makeMinimalTokenizerAndTemplate()
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/test.qwp", modelName: "test-model",
+            maxContext: 131072, kvMode: .q4, host: "127.0.0.1", port: 0
+        )
+
+        var history: [[String: Any]] = []
+        var prevWire = ""
+        var recallCounts: [Int] = []
+        for idx in 1...6 {
+            history.append(["role": "user", "content": "Explain runCap\(idx) in VaultCap\(idx).swift"])
+            let payload = try JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": history])
+            let req = try JSONDecoder().decode(ChatCompletionRequest.self, from: payload)
+            let prep = try QWChatTurnPreparer.preparePrompt(
+                request: req, config: cfg, chatTemplate: tpl, tokenizer: tok,
+                descriptor: .qwen38_27b, supportsTokenConstraints: false, memoryManifest: manifest
+            )
+            if !prevWire.isEmpty {
+                XCTAssertTrue(prep.wire.hasPrefix(prevWire))
+            }
+            prevWire = prep.wire
+            recallCounts.append(prep.wire.components(separatedBy: "<|memory_vault_recall|>").count - 1)
+            history.append(["role": "assistant", "content": "Done \(idx)."])
+        }
+        XCTAssertGreaterThanOrEqual(recallCounts.first ?? 0, 1)
+        XCTAssertLessThan(recallCounts.last ?? 0, 6)
+        XCTAssertEqual(recallCounts[4], recallCounts[5])
+    }
+
+    func testFreshConversationSeesInPlaceCortexEditAfterIdenticalFirstPrompt() throws {
+        QWMemoryVault.clearTurnRecallCaches()
+        defer { QWMemoryVault.clearTurnRecallCaches() }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("qwg_fresh_delta_\(UUID().uuidString)", isDirectory: true)
+        let srcDir = root.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let origA = "public let versionTag = \"v1\"\n"
+        let fileA = srcDir.appendingPathComponent("A.swift")
+        try origA.write(to: fileA, atomically: true, encoding: .utf8)
+        let manifest = QWMemoryManifest(
+            packName: "fresh-delta",
+            rootPath: root.path,
+            files: [
+                QWMemoryManifest.FileEntry(
+                    relativePath: "Sources/A.swift", tier: 0, sha256: sha256Hex(origA),
+                    mtimeEpochSec: 1, byteCount: origA.utf8.count, tokenOffset: 0, tokenCount: 16, inCortex: true
+                ),
+            ]
+        )
+        let (tok, tpl) = try makeMinimalTokenizerAndTemplate()
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/test.qwp", modelName: "test-model",
+            maxContext: 32768, kvMode: .q4, host: "127.0.0.1", port: 0
+        )
+        let firstMsg: [[String: Any]] = [["role": "user", "content": "What is versionTag?"]]
+        let req1 = try JSONDecoder().decode(ChatCompletionRequest.self, from: JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": firstMsg]))
+
+        try "public let versionTag = \"v2\"\n".write(to: fileA, atomically: true, encoding: .utf8)
+        let prep1 = try QWChatTurnPreparer.preparePrompt(
+            request: req1, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false, memoryManifest: manifest
+        )
+        XCTAssertTrue(prep1.wire.contains("versionTag = \"v2\""))
+
+        // New conversation with identical first prompt after another in-place edit MUST see v3, not stale v2.
+        try "public let versionTag = \"v3\"\n".write(to: fileA, atomically: true, encoding: .utf8)
+        let prep2 = try QWChatTurnPreparer.preparePrompt(
+            request: req1, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false, memoryManifest: manifest
+        )
+        XCTAssertTrue(prep2.wire.contains("versionTag = \"v3\""))
+        XCTAssertFalse(prep2.wire.contains("versionTag = \"v2\""))
+
+        // Turn 2 of conversation 2 MUST freeze Turn 1's v3 prefix and append v4.
+        try "public let versionTag = \"v4\"\n".write(to: fileA, atomically: true, encoding: .utf8)
+        let conv2Turn2: [[String: Any]] = firstMsg + [
+            ["role": "assistant", "content": "It is v3."],
+            ["role": "user", "content": "Check again."],
+        ]
+        let req3 = try JSONDecoder().decode(ChatCompletionRequest.self, from: JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": conv2Turn2]))
+        let prep3 = try QWChatTurnPreparer.preparePrompt(
+            request: req3, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false, memoryManifest: manifest
+        )
+        XCTAssertTrue(prep3.wire.hasPrefix(prep2.wire))
+        XCTAssertTrue(prep3.wire.contains("versionTag = \"v4\""))
+    }
+
+    func testIncrementalVaultRefreshUpdatesActiveTurnWhilePreservingHistoricalPrefix() throws {
+        QWMemoryVault.clearTurnRecallCaches()
+        defer { QWMemoryVault.clearTurnRecallCaches() }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("qwg_incr_chat_\(UUID().uuidString)", isDirectory: true)
+        let srcDir = root.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let oldCode = "public struct OldModule { public func oldUniqueToken() -> Int { 1 } }\n"
+        let oldURL = srcDir.appendingPathComponent("OldModule.swift")
+        try oldCode.write(to: oldURL, atomically: true, encoding: .utf8)
+        let entries = [
+            QWMemoryManifest.FileEntry(
+                relativePath: "Sources/OldModule.swift", tier: 1, sha256: sha256Hex(oldCode),
+                mtimeEpochSec: 1, byteCount: oldCode.utf8.count, tokenOffset: -1, tokenCount: 24,
+                inCortex: false, symbols: ["OldModule", "oldUniqueToken"]
+            ),
+        ]
+        var manifest = QWMemoryManifest(packName: "incr-chat", rootPath: root.path, files: entries)
+        let graph = QWMemorySymbolGraph.build(files: [("Sources/OldModule.swift", oldCode)])
+        try graph.save(to: root)
+        manifest.symbolGraphFile = "symbol_graph.json"
+        let spanIdx = QWMemoryInvertedIndex.build(
+            entries: entries, rootURL: root, contentsByPath: ["Sources/OldModule.swift": oldCode]
+        )
+        try spanIdx.save(to: QWMemoryManifest.spanIndexURL(in: root))
+        manifest.spanIndexFile = "span_index.qidx"
+
+        let mount = QWMountedVaultSet.PackMount(
+            rootURL: root, manifest: manifest, isPrimaryCortex: true,
+            symbolGraph: graph, spanIndex: spanIdx
+        )
+        var tracker = QWMemoryIncrementalTracker(rootURL: root, manifest: manifest)
+        let (tok, tpl) = try makeMinimalTokenizerAndTemplate()
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/test.qwp", modelName: "test-model",
+            maxContext: 32768, kvMode: .q4, host: "127.0.0.1", port: 0
+        )
+
+        let msg1: [[String: Any]] = [["role": "user", "content": "Explain oldUniqueToken in OldModule.swift"]]
+        let req1 = try JSONDecoder().decode(ChatCompletionRequest.self, from: JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": msg1]))
+        let prep1 = try QWChatTurnPreparer.preparePrompt(
+            request: req1, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false,
+            memoryManifest: mount.manifest, mountedVaultSet: QWMountedVaultSet(packs: [mount])
+        )
+        XCTAssertTrue(prep1.wire.contains("oldUniqueToken"))
+
+        let newCode = "public struct NewModule { public func newUniqueToken() -> Int { 2 } }\n"
+        try newCode.write(to: srcDir.appendingPathComponent("NewModule.swift"), atomically: true, encoding: .utf8)
+        try "public struct OldModule { public func editedUniqueToken() -> Int { 3 } }\n".write(to: oldURL, atomically: true, encoding: .utf8)
+        let refreshed = try XCTUnwrap(tracker.refreshIfNeeded(
+            mount: mount,
+            nowUptimeNs: tracker.lastCheckedUptimeNs + QWMemoryIncrementalTracker.debounceNanoseconds + 1_000
+        ))
+        XCTAssertEqual(refreshed.cacheIdentityStamp, mount.cacheIdentityStamp)
+
+        let msg2 = msg1 + [
+            ["role": "assistant", "content": "oldUniqueToken returns 1."],
+            ["role": "user", "content": "Explain newUniqueToken in NewModule.swift"],
+        ]
+        let req2 = try JSONDecoder().decode(ChatCompletionRequest.self, from: JSONSerialization.data(withJSONObject: ["model": "test-model", "messages": msg2]))
+        let prep2 = try QWChatTurnPreparer.preparePrompt(
+            request: req2, config: cfg, chatTemplate: tpl, tokenizer: tok,
+            descriptor: .qwen38_27b, supportsTokenConstraints: false,
+            memoryManifest: refreshed.manifest, mountedVaultSet: QWMountedVaultSet(packs: [refreshed])
+        )
+        XCTAssertTrue(prep2.wire.hasPrefix(prep1.wire))
+        XCTAssertTrue(prep2.wire.contains("[VAULT SPAN: Sources/NewModule.swift#L"))
+        XCTAssertTrue(prep2.wire.contains("newUniqueToken"))
+    }
+
+    func testTurnRecallCacheEvictsLeastRecentlyUsedNotFIFO() throws {
+        QWMemoryVault.clearTurnRecallCaches()
+        defer { QWMemoryVault.clearTurnRecallCaches() }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("qwg_lru_\(UUID().uuidString)", isDirectory: true)
+        let srcDir = root.appendingPathComponent("Sources", isDirectory: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let origA = "public let lruTag = \"v1\"\n"
+        let fileA = srcDir.appendingPathComponent("A.swift")
+        try origA.write(to: fileA, atomically: true, encoding: .utf8)
+        let manifest = QWMemoryManifest(
+            packName: "lru-repo",
+            rootPath: root.path,
+            files: [
+                QWMemoryManifest.FileEntry(
+                    relativePath: "Sources/A.swift", tier: 0, sha256: sha256Hex(origA),
+                    mtimeEpochSec: 1, byteCount: origA.utf8.count, tokenOffset: 0, tokenCount: 16, inCortex: true
+                ),
+            ]
+        )
+        try "public let lruTag = \"v2\"\n".write(to: fileA, atomically: true, encoding: .utf8)
+
+        let k0 = QWMemoryVault.resolveTurnTailDelta(manifest: manifest, turnKey: "k_0", isHistorical: false)
+        let k1 = QWMemoryVault.resolveTurnTailDelta(manifest: manifest, turnKey: "k_1", isHistorical: false)
+        XCTAssertFalse(k0.deltaBlock.isEmpty)
+        XCTAssertFalse(k1.deltaBlock.isEmpty)
+
+        for i in 2..<1_024 {
+            _ = QWMemoryVault.resolveTurnTailDelta(
+                manifest: manifest, turnKey: "k_\(i)", excludingPaths: ["Sources/A.swift"], isHistorical: false
+            )
+        }
+        // Promote k_0 to MRU tail via a historical hit before triggering eviction.
+        let promoted = QWMemoryVault.resolveTurnTailDelta(manifest: manifest, turnKey: "k_0", isHistorical: true)
+        XCTAssertEqual(promoted.deltaBlock, k0.deltaBlock)
+
+        _ = QWMemoryVault.resolveTurnTailDelta(
+            manifest: manifest, turnKey: "k_1024", excludingPaths: ["Sources/A.swift"], isHistorical: false
+        )
+        let afterEvict0 = QWMemoryVault.resolveTurnTailDelta(manifest: manifest, turnKey: "k_0", isHistorical: true)
+        let afterEvict1 = QWMemoryVault.resolveTurnTailDelta(manifest: manifest, turnKey: "k_1", isHistorical: true)
+        XCTAssertEqual(afterEvict0.deltaBlock, k0.deltaBlock)
+        XCTAssertTrue(afterEvict1.deltaBlock.isEmpty)
+    }
 }

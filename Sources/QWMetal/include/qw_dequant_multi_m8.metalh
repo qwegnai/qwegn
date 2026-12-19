@@ -84,8 +84,20 @@ METAL_FUNC void qwg_gemv_aq_rows4_m2_acc(device const char* blocks,
     acc1 += simd_shuffle_down(acc1, 1);
 }
 
+template <typename OutT, bool ROUND_BF16>
+METAL_FUNC OutT qwg_aq_cast_out(float v) {
+    if constexpr (ROUND_BF16) {
+        uint u = as_type<uint>(v);
+        if ((u & 0x7F800000u) != 0x7F800000u) {
+            u = u + 0x7FFFu + ((u >> 16u) & 1u);
+            v = as_type<float>(u & 0xFFFF0000u);
+        }
+    }
+    return OutT(v);
+}
+
 /// Multi-row (M = 2..8) GEMV over 4 output rows per simdgroup, pairing tokens via word-outer m2 + rowsN tail.
-template <int BITS, int GROUP, typename OutT = float>
+template <int BITS, int GROUP, typename OutT = float, bool ROUND_BF16 = false>
 METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
                                     device const half* x,
                                     device OutT* y,
@@ -106,16 +118,16 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
         }
         if (lane == 0u) {
             device OutT* y0 = y + (size_t)mBase * realN;
-            if (row0 < realN)      y0[row0]      = OutT(acc0.x);
-            if (row0 + 1u < realN) y0[row0 + 1u] = OutT(acc0.y);
-            if (row0 + 2u < realN) y0[row0 + 2u] = OutT(acc0.z);
-            if (row0 + 3u < realN) y0[row0 + 3u] = OutT(acc0.w);
+            if (row0 < realN)      y0[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.x);
+            if (row0 + 1u < realN) y0[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.y);
+            if (row0 + 2u < realN) y0[row0 + 2u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.z);
+            if (row0 + 3u < realN) y0[row0 + 3u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.w);
             if (hasSecond) {
                 device OutT* y1 = y + (size_t)(mBase + 1u) * realN;
-                if (row0 < realN)      y1[row0]      = OutT(acc1.x);
-                if (row0 + 1u < realN) y1[row0 + 1u] = OutT(acc1.y);
-                if (row0 + 2u < realN) y1[row0 + 2u] = OutT(acc1.z);
-                if (row0 + 3u < realN) y1[row0 + 3u] = OutT(acc1.w);
+                if (row0 < realN)      y1[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.x);
+                if (row0 + 1u < realN) y1[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.y);
+                if (row0 + 2u < realN) y1[row0 + 2u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.z);
+                if (row0 + 3u < realN) y1[row0 + 3u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.w);
             }
         }
     }

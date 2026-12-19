@@ -366,7 +366,7 @@ kernel void qwg_post_rmsnorm_residual_add_f16(device half*        residual   [[b
     }
 }
 
-// Arbitrary-width unrotated RMSNorm in FP32 accumulation (for QK-norm & non-H32 backbones).
+// Arbitrary-width unrotated RMSNorm in FP32 accumulation (vectorized uint4 fast path when hidden % 8 == 0).
 kernel void qwg_rmsnorm_f16(device const half*  x          [[buffer(0)]],
                             device const half*  gamma      [[buffer(1)]],
                             device half*        out        [[buffer(2)]],
@@ -377,6 +377,28 @@ kernel void qwg_rmsnorm_f16(device const half*  x          [[buffer(0)]],
                             uint ti [[thread_index_in_threadgroup]]) {
     device const half* xr = x + (size_t)tg * hidden;
     device half* yr = out + (size_t)tg * hidden;
+    if ((hidden & 7u) == 0u && ((size_t(xr) & 15u) == 0u) && ((size_t(yr) & 15u) == 0u) && ((size_t(gamma) & 15u) == 0u)) {
+        const uint hiddenU4 = hidden >> 3u;
+        device const uint4* xr4 = (device const uint4*)xr;
+        device const uint4* gr4 = (device const uint4*)gamma;
+        device uint4* yr4 = (device uint4*)yr;
+        float acc = 0.0f;
+        for (uint u = ti; u < hiddenU4; u += 32u) {
+            const H8 hv = asH8(xr4[u]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { float v = float(hv.v[i]); acc += v * v; }
+        }
+        const float rstd = rsqrt(simd_sum(acc) / float(hidden) + eps);
+        for (uint u = ti; u < hiddenU4; u += 32u) {
+            const H8 hv = asH8(xr4[u]);
+            const H8 gv = asH8(gr4[u]);
+            H8 ov;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ov.v[i] = half(float(hv.v[i]) * rstd * (float(gv.v[i]) + unitOffset));
+            yr4[u] = qwg_h8_to_u4(ov);
+        }
+        return;
+    }
     float acc = 0.0f;
     for (uint i = ti; i < hidden; i += 32u) {
         float v = float(xr[i]);
@@ -530,5 +552,86 @@ kernel void qwg_add_residual_f16(device half* residual     [[buffer(0)]],
         }
     }
 }
+
+// Fused FP32 residual (+ optional branch F32/F16) + RMSNorm (+ optional FWHT-32) for decision backbones.
+// flags: bit0=branchIsF16, bit1=addBranch, bit2=applyFwht32. Requires hidden % 32 == 0 for applyFwht32, else % 8 == 0.
+kernel void qwg_decision_rmsnorm_residual_f32(device const char*  branch     [[buffer(0)]],
+                                              device const uint4* gamma      [[buffer(1)]],
+                                              device uint4*       out        [[buffer(2)]],
+                                              device float*       residual   [[buffer(3)]],
+                                              constant uint&      hiddenU4   [[buffer(4)]],
+                                              constant float&     eps        [[buffer(5)]],
+                                              constant float&     unitOffset [[buffer(6)]],
+                                              constant uint&      flags      [[buffer(7)]],
+                                              uint tg [[threadgroup_position_in_grid]],
+                                              uint ti [[thread_index_in_threadgroup]]) {
+    const bool branchIsF16 = (flags & 1u) != 0u;
+    const bool addBranch = (flags & 2u) != 0u;
+    const bool applyFwht32 = (flags & 4u) != 0u;
+    const size_t rowF4 = (size_t)tg * (size_t(hiddenU4) * 2u);
+    device float4* rr4 = (device float4*)residual + rowF4;
+    device uint4* yr = out + (size_t)tg * hiddenU4;
+
+    float acc = 0.0f;
+    if (addBranch) {
+        if (branchIsF16) {
+            device const uint4* br16 = (device const uint4*)branch + (size_t)tg * hiddenU4;
+            for (uint u = ti; u < hiddenU4; u += 32u) {
+                const H8 bv = asH8(br16[u]);
+                const float4 s0 = rr4[u * 2u] + float4(float(bv.v[0]), float(bv.v[1]), float(bv.v[2]), float(bv.v[3]));
+                const float4 s1 = rr4[u * 2u + 1u] + float4(float(bv.v[4]), float(bv.v[5]), float(bv.v[6]), float(bv.v[7]));
+                rr4[u * 2u] = s0;
+                rr4[u * 2u + 1u] = s1;
+                acc += dot(s0, s0) + dot(s1, s1);
+            }
+        } else {
+            device const float4* br4 = (device const float4*)branch + rowF4;
+            for (uint u = ti; u < hiddenU4; u += 32u) {
+                const float4 s0 = rr4[u * 2u] + br4[u * 2u];
+                const float4 s1 = rr4[u * 2u + 1u] + br4[u * 2u + 1u];
+                rr4[u * 2u] = s0;
+                rr4[u * 2u + 1u] = s1;
+                acc += dot(s0, s0) + dot(s1, s1);
+            }
+        }
+    } else {
+        for (uint u = ti; u < hiddenU4; u += 32u) {
+            const float4 s0 = rr4[u * 2u];
+            const float4 s1 = rr4[u * 2u + 1u];
+            acc += dot(s0, s0) + dot(s1, s1);
+        }
+    }
+    const float rstd = rsqrt(simd_sum(acc) / float(hiddenU4 * 8u) + eps);
+    for (uint base = 0u; base < hiddenU4; base += 32u) {
+        const uint u = base + ti;
+        const bool active = (u < hiddenU4);
+        float f[8];
+        if (active) {
+            const float4 s0 = rr4[u * 2u];
+            const float4 s1 = rr4[u * 2u + 1u];
+            const H8 gv = asH8(gamma[u]);
+            f[0] = s0.x * rstd * (float(gv.v[0]) + unitOffset);
+            f[1] = s0.y * rstd * (float(gv.v[1]) + unitOffset);
+            f[2] = s0.z * rstd * (float(gv.v[2]) + unitOffset);
+            f[3] = s0.w * rstd * (float(gv.v[3]) + unitOffset);
+            f[4] = s1.x * rstd * (float(gv.v[4]) + unitOffset);
+            f[5] = s1.y * rstd * (float(gv.v[5]) + unitOffset);
+            f[6] = s1.z * rstd * (float(gv.v[6]) + unitOffset);
+            f[7] = s1.w * rstd * (float(gv.v[7]) + unitOffset);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) f[i] = 0.0f;
+        }
+        H8 ov;
+        if (applyFwht32) {
+            fwht32_f32_to_h8(f, ov.v, ti);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ov.v[i] = half(f[i]);
+        }
+        if (active) yr[u] = qwg_h8_to_u4(ov);
+    }
+}
+
 
 

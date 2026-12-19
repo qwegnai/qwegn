@@ -1,5 +1,6 @@
 // QWLoadSafetyHardeningTests.swift — CPU regression tests for PlaneLayout, PlaneIO, and AQRepacker.
 import Foundation
+import Metal
 import XCTest
 @testable import QWLoad
 import QWAlloc
@@ -213,5 +214,85 @@ final class QWLoadSafetyHardeningTests: XCTestCase {
 
         let legacyPlanar = QWQTensorEntry(shape: [64, 64], hq8Off: 0, hq8SOff: 128)
         XCTAssertNil(QWCheckpointTensorLoader.containerKind(from: legacyPlanar))
+    }
+
+    func testMapCoalescedZeroCopyPlanCoalescesContiguousAndRespectsGapsAndAlignment() throws {
+        let isCI = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
+        try XCTSkipIf(isCI, "Metal bytesNoCopy test skipped on CI virtualized runners")
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device")
+        }
+        let page = PlaneIO.pageSize
+        let aOff = page
+        let aLen = 256
+        let bOff = page + 256
+        let bLen = 512
+        let gapOff = page + (4 << 20)
+        let gapLen = 256
+        let unalignedOff = page + 128
+        let payloadEnd = gapOff + gapLen + page
+
+        var bytes = Data(count: payloadEnd)
+        bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<payloadEnd { base[i] = UInt8(i & 0xFF) }
+        }
+        let hdrObj: [String: Any] = [
+            "provenance": [
+                "model_id": QWModelDescriptor.qwen38_27b.family.rawValue,
+                "geometry_digest": QWModelDescriptor.qwen38_27b.geometryDigestV3Hex,
+            ],
+            "tensors": [
+                "a": ["shape": [1, aLen / 2], "raw_off": aOff],
+                "b": ["shape": [1, bLen / 2], "raw_off": bOff],
+                "c_after_gap": ["shape": [1, gapLen / 2], "raw_off": gapOff],
+                "unaligned": ["shape": [1, 64], "raw_off": unalignedOff],
+            ],
+        ]
+        let hdrData = try JSONSerialization.data(withJSONObject: hdrObj)
+        var file = Data(QWQuant.magic.utf8)
+        file.append(contentsOf: withUnsafeBytes(of: UInt64(hdrData.count).littleEndian) {
+            (raw: UnsafeRawBufferPointer) in Array(raw)
+        })
+        if file.count < bytes.count {
+            bytes.replaceSubrange(0..<file.count, with: file)
+        }
+        bytes.append(hdrData)
+        let packURL = dir.appendingPathComponent("coalesce.qwp")
+        try bytes.write(to: packURL)
+
+        let pack = try QWQuant.Pack(url: packURL, descriptor: .qwen38_27b)
+        let plan = PlaneIO.mapCoalescedZeroCopyPlan(
+            pack: pack,
+            device: device,
+            tensors: [
+                (name: "a", offset: aOff, byteCount: aLen),
+                (name: "b", offset: bOff, byteCount: bLen),
+                (name: "c_after_gap", offset: gapOff, byteCount: gapLen),
+                (name: "unaligned", offset: unalignedOff, byteCount: 128),
+            ],
+            maxWindowBytes: 8 << 20,
+            maxGapBytes: 1 << 20,
+            requiredAlignment: 256
+        )
+        XCTAssertEqual(plan.buffers.count, 2)
+        XCTAssertNil(plan.slices["unaligned"])
+        let sa = try XCTUnwrap(plan.slices["a"])
+        let sb = try XCTUnwrap(plan.slices["b"])
+        let sc = try XCTUnwrap(plan.slices["c_after_gap"])
+        XCTAssertTrue(sa.buffer === sb.buffer)
+        XCTAssertFalse(sa.buffer === sc.buffer)
+        XCTAssertEqual(sa.length, aLen)
+        XCTAssertEqual(sb.length, bLen)
+        XCTAssertEqual(sc.length, gapLen)
+
+        let checkSlice: (PlaneIO.ZeroCopySlice, Int, Int) -> Void = { slice, off, len in
+            let ptr = slice.buffer.contents().advanced(by: slice.offset)
+            let got = withExtendedLifetime(slice.buffer) { Data(bytes: ptr, count: len) }
+            XCTAssertEqual(got, bytes.subdata(in: off..<(off + len)))
+        }
+        checkSlice(sa, aOff, aLen)
+        checkSlice(sb, bOff, bLen)
+        checkSlice(sc, gapOff, gapLen)
     }
 }

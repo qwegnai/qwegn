@@ -81,7 +81,7 @@ extension QWHttpServer {
                 method: "POST", path: effectiveTrace.route, statusCode: 200,
                 client: effectiveTrace.client, requestId: effectiveTrace.requestId,
                 sessionId: effectiveTrace.sessionId, peerHost: effectiveTrace.peerHost,
-                detail: "\(envelope.modelName) (\(envelope.backendKind))",
+                detail: "\(envelope.modelName) (\(envelope.backendKind)) q=\(prepared.request.questions.count) layout=\((prepared.request.layout ?? .auto).rawValue) trunc=\(envelope.response.usage.truncatedTokens)",
                 totalSec: Date().timeIntervalSince(startedAt)
             )
         } catch {
@@ -140,7 +140,7 @@ extension QWHttpServer {
                 method: "POST", path: effectiveTrace.route, statusCode: 200,
                 client: effectiveTrace.client, requestId: effectiveTrace.requestId,
                 sessionId: effectiveTrace.sessionId, peerHost: effectiveTrace.peerHost,
-                detail: "\(envelope.modelName) (\(envelope.backendKind))",
+                detail: "\(envelope.modelName) (\(envelope.backendKind)) q=\(prepared.request.questions.count) layout=\((prepared.request.layout ?? .auto).rawValue) trunc=\(envelope.response.usage.truncatedTokens)",
                 totalSec: Date().timeIntervalSince(startedAt)
             )
         } catch {
@@ -223,7 +223,7 @@ extension QWHttpServer {
                 method: "POST", path: effectiveTrace.route, statusCode: 200,
                 client: effectiveTrace.client, requestId: effectiveTrace.requestId,
                 sessionId: effectiveTrace.sessionId, peerHost: effectiveTrace.peerHost,
-                detail: "\(envelope.modelName) (\(envelope.backendKind))",
+                detail: "\(envelope.modelName) (\(envelope.backendKind)) q=\(domainReq.questions.count) layout=\((domainReq.layout ?? .auto).rawValue) trunc=\(envelope.response.usage.truncatedTokens)",
                 totalSec: Date().timeIntervalSince(startedAt)
             )
         } catch {
@@ -231,36 +231,72 @@ extension QWHttpServer {
         }
     }
 
-    func handleDecisionLoadRoute(connection: NWConnection, body: Data) async {
+    func handleDecisionLoadRoute(
+        connection: NWConnection,
+        body: Data,
+        trace: QWRequestTraceContext? = nil
+    ) async {
         do {
-            let req = try QWServerRequestDecoder.decode(QWDecisionLoadHTTPRequest.self, from: body)
-            let rawRef = req.packPath ?? req.model ?? ""
-            guard !rawRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw QWDecisionError.invalidQuestion("decision model load requires 'pack_path' or 'model'")
+            let trimmedBody = body.filter { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }
+            let req: QWDecisionLoadHTTPRequest = trimmedBody.isEmpty
+                ? QWDecisionLoadHTTPRequest(packPath: nil, model: nil, computeUnit: nil, loadVision: nil, persist: nil)
+                : try QWServerRequestDecoder.decode(QWDecisionLoadHTTPRequest.self, from: body)
+            var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
+            let explicitRef = (req.packPath ?? req.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let configuredRef = settings.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actorConfigured = actor.getConfig().decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawRef = !explicitRef.isEmpty ? explicitRef : (!configuredRef.isEmpty ? configuredRef : actorConfigured)
+            guard !rawRef.isEmpty else {
+                throw QWDecisionError.invalidQuestion("No decision model pack configured — select a pack first")
             }
-            let settings = QWSettingsManager.shared.loadSettings()
             let ref = settings.resolveModelReference(rawRef, allowArbitraryFilesystemPaths: true)
             let resolvedPath = ref.packPath.isEmpty ? rawRef.expandingTildePath : ref.packPath
             try QWHttpSecurity.validateRegisteredPackPath(
                 resolvedPath,
-                allowedRoots: [QWPaths.modelsDirectoryURL, QWPaths.hfHubCacheDirectoryURL],
+                allowedRoots: [settings.resolvedModelsDirectoryURL, QWPaths.modelsDirectoryURL, QWPaths.hfHubCacheDirectoryURL],
+                existingAllowedPath: configuredRef.isEmpty ? actorConfigured : configuredRef,
                 label: "Decision model pack"
             )
-            let unit = QWDecisionComputeUnit(rawValue: (req.computeUnit ?? settings.decisionComputeUnit).lowercased()) ?? .auto
-            let loadVision = req.loadVision ?? settings.decisionLoadVision
+            let isCoreAIBundle = QWModelRoot(url: URL(fileURLWithPath: resolvedPath)).kind == .coreAIModel
+            let requestedUnit = QWDecisionComputeUnit(rawValue: (req.computeUnit ?? settings.decisionComputeUnit).lowercased()) ?? .auto
+            let effectiveUnit: QWDecisionComputeUnit = (requestedUnit == .ane && !isCoreAIBundle) ? .auto : requestedUnit
+            let packHasVision: Bool = {
+                guard let desc = QWModelCatalog.loadPrimaryDescriptor(at: resolvedPath) else { return true }
+                return desc.visDepth > 0 || desc.visionTowerConfig != nil || desc.capabilities.contains(.vision)
+            }()
+            let effectiveLoadVision = packHasVision && (req.loadVision ?? settings.decisionLoadVision)
             let status = try await actor.loadDecisionSidecar(
                 packPath: resolvedPath,
-                computeUnit: unit,
-                loadVision: loadVision
+                computeUnit: effectiveUnit,
+                loadVision: effectiveLoadVision
             )
+            if req.persist ?? true {
+                settings.decisionModelPackPath = resolvedPath
+                try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
+                await actor.updateDecisionConfiguredPackPath(resolvedPath)
+            }
             sendJsonResponse(connection, status: 200, object: status)
         } catch {
-            sendDecisionError(connection, error: error)
+            sendDecisionError(connection, error: error, trace: trace)
         }
     }
 
-    func handleDecisionUnloadRoute(connection: NWConnection) async {
+    func handleDecisionUnloadRoute(connection: NWConnection, body: Data = Data()) async {
+        let trimmedBody = body.filter { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }
+        let clearDefault: Bool = {
+            guard !trimmedBody.isEmpty,
+                  let req = try? QWServerRequestDecoder.decode(QWDecisionUnloadHTTPRequest.self, from: body) else {
+                return false
+            }
+            return req.clearDefault == true
+        }()
         let status = await actor.unloadDecisionSidecar()
+        if clearDefault {
+            var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
+            settings.decisionModelPackPath = ""
+            try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
+            await actor.updateDecisionConfiguredPackPath("")
+        }
         sendJsonResponse(connection, status: 200, object: status)
     }
 
@@ -285,6 +321,15 @@ extension QWHttpServer {
                     type: "invalid_request_error",
                     code: 400,
                     allowedLabels: allowed
+                )
+                sendJsonResponse(connection, status: 400, object: payload)
+            case .unsupportedCapability(_, let supported):
+                logger.log(.warn, "HTTP POST \(route) unsupported capability\(tag): \(decErr.description)")
+                let payload = QWDecisionErrorPayload(
+                    message: decErr.description,
+                    type: "invalid_request_error",
+                    code: 400,
+                    allowedLabels: supported
                 )
                 sendJsonResponse(connection, status: 400, object: payload)
             case .invalidQuestion, .contextOverflow, .missingSingleTokenAlias, .calibrationFailed:

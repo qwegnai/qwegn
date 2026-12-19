@@ -161,8 +161,10 @@ public enum QWAppBundleUpdater {
     ) throws {
         let menuBin = mountedApp.appendingPathComponent("Contents/MacOS/qwg-menu").path
         let cliBin = mountedApp.appendingPathComponent("Contents/MacOS/qwg").path
+        let agentBin = mountedApp.appendingPathComponent("Contents/MacOS/qwg-agent").path
         guard fileManager.isExecutableFile(atPath: menuBin),
-              fileManager.isExecutableFile(atPath: cliBin) else {
+              fileManager.isExecutableFile(atPath: cliBin),
+              fileManager.isExecutableFile(atPath: agentBin) else {
             throw QWUpdateError.installerLaunchFailed("Mounted .dmg does not contain a valid Qwegn.app bundle")
         }
         let verify = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", mountedApp.path])

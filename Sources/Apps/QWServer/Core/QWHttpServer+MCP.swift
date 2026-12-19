@@ -82,9 +82,7 @@ public struct QWMCPDispatcher: Sendable {
             let textPayload: String
             switch name {
             case "qwg_decide":
-                let req = try QWServerRequestDecoder.decode(QWDecisionHTTPRequest.self, from: Data(arguments.tojson.utf8))
-                let envelope = try await actor.decide(try req.toDecisionRequest(), preferredModel: req.model)
-                textPayload = try Self.encodeToString(QWDecisionHTTPResponse(envelope: envelope))
+                textPayload = try await executeDecideMCP(arguments: arguments)
 
             case "qwg_ask":
                 let req = try QWServerRequestDecoder.decode(QWQwegnAskHTTPRequest.self, from: Data(arguments.tojson.utf8))
@@ -92,17 +90,42 @@ public struct QWMCPDispatcher: Sendable {
                 textPayload = try Self.encodeToString(QWQwegnAskHTTPResponse(envelope: envelope))
 
             case "qwg_guard":
-                let cmd: String = {
-                    if case .string(let s) = arguments.get("command") { return s }
-                    if case .string(let s) = arguments.get("state") { return s }
-                    return arguments.get("context").stringified
-                }()
-                let trimmedCmd = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedCmd.isEmpty else {
-                    return Self.toolResponse(text: "{\"error\":\"missing command argument\"}", isError: true)
+                if case .string(let rawTool) = arguments.get("tool_name"),
+                   !rawTool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let tName = rawTool.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tArgs: String = {
+                        let v = arguments.get("tool_arguments")
+                        if case .string(let s) = v { return s }
+                        return v.isUndefined ? "{}" : v.tojson
+                    }()
+                    let intent: String = {
+                        if case .string(let s) = arguments.get("user_intent") { return s }
+                        return ""
+                    }()
+                    let recent: String = {
+                        if case .string(let s) = arguments.get("recent_context") { return s }
+                        return ""
+                    }()
+                    let fwRes = await makeCognitiveRails().evaluateToolFirewall(QWToolFirewallInput(
+                        userIntent: intent,
+                        recentContext: recent,
+                        toolCalls: [QWToolCallSummary(name: tName, arguments: tArgs)]
+                    ))
+                    actor.recordBicameralToolCheck(blocked: fwRes.decision == .block)
+                    textPayload = try Self.encodeToString(fwRes)
+                } else {
+                    let cmd: String = {
+                        if case .string(let s) = arguments.get("command") { return s }
+                        if case .string(let s) = arguments.get("state") { return s }
+                        return arguments.get("context").stringified
+                    }()
+                    let trimmedCmd = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedCmd.isEmpty else {
+                        return Self.toolResponse(text: "{\"error\":\"missing command or tool_name argument\"}", isError: true)
+                    }
+                    let railResult = await makeCognitiveRails().guardCommand(trimmedCmd)
+                    textPayload = try Self.encodeToString(railResult)
                 }
-                let railResult = await makeCognitiveRails().guardCommand(trimmedCmd)
-                textPayload = try Self.encodeToString(railResult)
 
             case "qwg_status":
                 let sidecar = actor.decisionSidecarStatus()
@@ -125,10 +148,19 @@ public struct QWMCPDispatcher: Sendable {
                 }
             }
             return Self.toolResponse(text: textPayload, isError: false)
+        } catch let accessErr as QWMemoryWorkspaceAccessError {
+            let errObj: [String: Any] = ["error": accessErr.localizedDescription, "code": 403]
+            let data = (try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys])) ?? Data("{\"code\":403,\"error\":\"workspace access denied\"}".utf8)
+            return Self.toolResponse(text: String(decoding: data, as: UTF8.self), isError: true)
         } catch let decErr as QWDecisionError {
-            var errObj: [String: Any] = ["error": decErr.description]
-            if case .unsupportedLabelSubset(_, let allowed) = decErr {
+            var errObj: [String: Any] = ["error": decErr.description, "code": 400]
+            switch decErr {
+            case .unsupportedLabelSubset(_, let allowed):
                 errObj["allowed_labels"] = allowed
+            case .unsupportedCapability(_, let supported):
+                errObj["allowed_labels"] = supported
+            default:
+                break
             }
             let data = (try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys])) ?? Data("{\"error\":\"decision failed\"}".utf8)
             return Self.toolResponse(text: String(decoding: data, as: UTF8.self), isError: true)
@@ -203,11 +235,17 @@ public struct QWMCPDispatcher: Sendable {
         [
             toolSchema(
                 "qwg_decide",
-                "Evaluate structured single-pass System-1 decision questions (binary/noul, choice, multiple, score, read, estimate, box) with calibrated probabilities.",
+                "Evaluate structured single-pass decision questions with calibrated probabilities, optional packed layout, anti-bias permutation averaging, and zero-copy screened Vault state.",
                 properties: [
                     ("model", .object([("type", .string("string"))])),
                     ("state", .object([("type", .array([.string("string"), .string("object")]))])),
+                    ("state_vault_query", .object([("type", .string("string"))])),
+                    ("workspace_root", .object([("type", .string("string"))])),
+                    ("vault_max_tokens", .object([("type", .string("integer"))])),
                     ("questions", .object([("type", .array([.string("array"), .string("object")]))])),
+                    ("layout", .object([("type", .string("string")), ("enum", .array([.string("auto"), .string("accuracy"), .string("throughput"), .string("coupled")]))])),
+                    ("anti_bias", .object([("type", .string("boolean"))])),
+                    ("abstain_below", .object([("type", .string("number"))])),
                     ("truncation", .object([("type", .string("string"))])),
                     ("score_readout", .object([("type", .string("string"))])),
                     ("chain", .object([("type", .string("string"))])),
@@ -228,12 +266,16 @@ public struct QWMCPDispatcher: Sendable {
             ),
             toolSchema(
                 "qwg_guard",
-                "Classify shell/tool command safety into allow, confirm, or deny with calibrated confidence.",
+                "Classify shell command safety (allow/confirm/deny) or semantically firewall a proposed tool call (safe/warn/block via tool_name + tool_arguments + user_intent).",
                 properties: [
                     ("command", .object([("type", .string("string"))])),
+                    ("tool_name", .object([("type", .string("string"))])),
+                    ("tool_arguments", .object([("type", .array([.string("string"), .string("object")]))])),
+                    ("user_intent", .object([("type", .string("string"))])),
+                    ("recent_context", .object([("type", .string("string"))])),
                     ("model", .object([("type", .string("string"))])),
                 ],
-                required: ["command"]
+                required: []
             ),
             toolSchema(
                 "qwg_status",

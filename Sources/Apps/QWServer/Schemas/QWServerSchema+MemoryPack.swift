@@ -237,3 +237,43 @@ public struct QWMemoryIndexProgressEvent: Codable, Sendable, Equatable {
         self.error = error
     }
 }
+
+/// Request payload for `POST /v1/memory/artifact/delete` and `/api/memory/artifact/delete`.
+public struct QWMemoryDeleteArtifactRequest: Codable, Sendable, Equatable {
+    public let path: String
+    public let cacheFileName: String
+
+    public init(path: String, cacheFileName: String) {
+        self.path = path
+        self.cacheFileName = cacheFileName
+    }
+}
+
+/// Response payload returned after deleting an existing, missing, or untracked `.qwcache` artifact.
+public struct QWMemoryDeleteArtifactResponse: Codable, Sendable, Equatable {
+    public let status: String
+    public let cacheFileName: String
+    public let removedFromManifest: Bool
+    public let deletedFile: Bool
+    public let reclaimedBytes: Int
+    public let unmountedActive: Bool
+    public let inspect: QWMemoryInspectResponse
+
+    public init(
+        status: String,
+        cacheFileName: String,
+        removedFromManifest: Bool,
+        deletedFile: Bool,
+        reclaimedBytes: Int,
+        unmountedActive: Bool,
+        inspect: QWMemoryInspectResponse
+    ) {
+        self.status = status
+        self.cacheFileName = cacheFileName
+        self.removedFromManifest = removedFromManifest
+        self.deletedFile = deletedFile
+        self.reclaimedBytes = reclaimedBytes
+        self.unmountedActive = unmountedActive
+        self.inspect = inspect
+    }
+}

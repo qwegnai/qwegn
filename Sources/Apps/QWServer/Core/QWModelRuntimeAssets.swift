@@ -102,10 +102,9 @@ public struct QWModelRuntimeAssets: Sendable {
                             assetsOverride: URL? = nil) throws -> QWModelRuntimeAssets {
         let light = try loadDescriptorAndDefaults(packPath: packPath, assetsOverride: assetsOverride)
         let assets = light.assetsURL
-        let tokenizerURL = assets.appendingPathComponent("tokenizer.json")
-        guard FileManager.default.fileExists(atPath: tokenizerURL.path),
+        guard let tokenizerURL = QWTokenizer.resolveTokenizerFile(in: assets),
               let tokenizerJSON = FileManager.default.contents(atPath: tokenizerURL.path) else {
-            throw Error.tokenizerMissing(tokenizerURL.path)
+            throw Error.tokenizerMissing(assets.appendingPathComponent("tokenizer.json").path)
         }
         let tokenizerConfigJSON = FileManager.default.contents(
             atPath: assets.appendingPathComponent("tokenizer_config.json").path
@@ -132,7 +131,7 @@ public struct QWModelRuntimeAssets: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw Error.configMissing(url.path)
         }
-        let descriptor = try QWModelDescriptor.decode(configJSON: Data(contentsOf: url))
+        let descriptor = try QWModelDescriptor.decode(configURL: url)
         // Model-type admission only. Geometry identity stays bound by the
         // pack trailer guard (QWPack); digesting an HF envelope config against
         // frozen constants breaks on text_config.model_type aliasing.

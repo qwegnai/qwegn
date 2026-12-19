@@ -283,7 +283,7 @@ extension QWHttpServer {
 
         if req.isStreaming {
             let streamParser = QWChatStreamParser(
-                startsInReasoning: policy.shouldThink,
+                startsInReasoning: policy.shouldThink && actor.prefillsThinkingOpenTag(),
                 allowToolCalls: policy.allowToolCalls,
                 allowReasoningTags: policy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || policy.shouldThink),
@@ -322,7 +322,7 @@ extension QWHttpServer {
                             supportsThinkingTags: self.actor.supportsThinkingTags()
                         )
                         streamParser.setStartsInReasoning(
-                            readyPolicy.shouldThink,
+                            readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()

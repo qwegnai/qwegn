@@ -335,5 +335,10 @@ extension QWEngineLifecycleActor {
         return String(describing: error)
     }
 
+    func finishLoadWaiters(for generation: UInt64, result: Result<LoadedState, any Error>) {
+        guard let waiters = loadWaiters.removeValue(forKey: generation) else { return }
+        for waiter in waiters { waiter.resume(returning: result) }
+    }
+
     // handleChatCompletion and incremental wire encoding live in QWEngineLifecycleActor+Chat.swift.
 }

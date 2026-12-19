@@ -360,6 +360,240 @@ final class QWDecisionConfigTests: XCTestCase {
         XCTAssertEqual(log, ["primary-release", "sidecar-run", "primary-2"])
         XCTAssertGreaterThanOrEqual(arb.totalPreemptionsServed, 1)
     }
+
+    func testDecodesMinistral3NemotronForDecisionAndCompanionOverlay() throws {
+        let cfgJSON = """
+        {
+          "architectures": ["NemotronForDecision"],
+          "model_type": "ministral3",
+          "hidden_size": 4096,
+          "intermediate_size": 14336,
+          "num_hidden_layers": 34,
+          "num_attention_heads": 32,
+          "num_key_value_heads": 8,
+          "head_dim": 128,
+          "vocab_size": 131072,
+          "rms_norm_eps": 1e-5,
+          "max_position_embeddings": 262144,
+          "model_max_length": 131073,
+          "is_causal": false,
+          "mask_token_id": 100,
+          "state_end_token_id": 101,
+          "tie_word_embeddings": false,
+          "eos_token_id": 2,
+          "rope_parameters": {
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "factor": 16.0,
+            "llama_4_scaling_beta": 0.1,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 16384,
+            "rope_theta": 5000000.0,
+            "rope_type": "yarn",
+            "type": "yarn"
+          }
+        }
+        """
+        let decJSON = """
+        {
+          "decision_attention_layout": "state_sees_own_question",
+          "labels": {
+            "choice": ["A", "B", "C", "D"],
+            "noul": ["A", "B"],
+            "score": ["A", "B", "C"]
+          },
+          "noul_options": ["false", "true"],
+          "readout_token_id": 100,
+          "state_end_token_id": 101,
+          "max_input_tokens": 131072,
+          "max_questions": 512,
+          "max_candidates_per_read": 1024,
+          "temperature": {"choice": 1.02, "noul": 0.98, "score": 1.05}
+        }
+        """
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("qwg_nemotron_dec_\(UUID().uuidString)")
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let cfgURL = tmp.appendingPathComponent("config.json")
+        try Data(cfgJSON.utf8).write(to: cfgURL)
+        try Data(decJSON.utf8).write(to: tmp.appendingPathComponent("decision.json"))
+
+        let desc = try QWModelDescriptor.decode(configURL: cfgURL)
+        XCTAssertEqual(desc.family, .ministral3)
+        XCTAssertEqual(desc.role, .decisionEncoder)
+        XCTAssertTrue(desc.capabilities.contains(.decision))
+        XCTAssertEqual(desc.maxPositionEmbeddings, 262_144)
+        XCTAssertEqual(desc.effectiveDecisionContextLength, 131_072)
+        XCTAssertEqual(desc.queryPosScaling, QueryPosScalingConfig(beta: 0.1, originalMaxPosition: 16_384))
+        XCTAssertTrue(desc.geometryDigestV3.contains("qscale="))
+
+        let dc = try XCTUnwrap(desc.decisionConfig)
+        XCTAssertEqual(dc.topology, .packedSharedStateIsolated(maxQuestions: 512))
+        XCTAssertEqual(dc.inlineTemperatures["choice"], 1.02)
+        let caps = dc.capabilities(maxContextLength: desc.effectiveDecisionContextLength, hasVision: false)
+        XCTAssertEqual(caps.supportedKinds, ["noul", "choice", "score"])
+        XCTAssertTrue(caps.supportsIsolatedPacking)
+        XCTAssertTrue(caps.supportsCoupledPacking)
+        XCTAssertFalse(caps.hasVision)
+        XCTAssertFalse(caps.hasStatePointer)
+        XCTAssertFalse(caps.hasGridReadout)
+        XCTAssertEqual(caps.maxInputTokens, 131_072)
+        XCTAssertEqual(caps.maxOptionsByKind["choice"], 4)
+        XCTAssertEqual(caps.maxOptionsByKind["score"], 3)
+        XCTAssertEqual(caps.maxOptionsByKind["noul"], 2)
+
+        // Pin Python emit_pack_identity.py == Swift geometryDigestV2Hex for ministral3.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = repoRoot.appendingPathComponent("Scripts/oracle/emit_pack_identity.py")
+        if fm.fileExists(atPath: script.path) {
+            let outURL = tmp.appendingPathComponent("id.json")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            proc.arguments = [script.path, cfgURL.path, outURL.path]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: outURL)) as? [String: Any])
+            XCTAssertEqual(obj["_canonical_string"] as? String, desc.geometryDigestV2)
+            XCTAssertEqual(obj["geometry_digest"] as? String, desc.geometryDigestV2Hex)
+            XCTAssertEqual(obj["model_id"] as? String, "ministral3")
+        }
+    }
+
+    func testGPUTurnArbitratorYieldsSidecarToWaitingPrimaryDeterministically() async {
+        let arb = QWGPUTurnArbitrator()
+        let events = EventBox()
+        let primaryWaiting = DispatchSemaphore(value: 0)
+        let primaryDone = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            primaryWaiting.wait()
+            arb.withPrimaryStepSync {
+                // Primary runs one step cleanly between sidecar CB1 and CB2.
+            }
+            primaryDone.signal()
+        }
+
+        await arb.runHighPrioritySidecar {
+            await events.append("sidecar-cb1")
+            primaryWaiting.signal()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while arb.waiterCounts.primaries < 1 && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            await arb.yieldSidecarToWaitingPrimary()
+            await events.append("sidecar-cb2")
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                primaryDone.wait()
+                cont.resume()
+            }
+        }
+        await events.append("primary-done")
+        let log = await events.snapshot()
+        XCTAssertEqual(log, ["sidecar-cb1", "sidecar-cb2", "primary-done"])
+        XCTAssertEqual(arb.activePrimarySteps, 0)
+        XCTAssertEqual(arb.waiterCounts.sidecars, 0)
+        XCTAssertEqual(arb.waiterCounts.primaries, 0)
+    }
+
+    func testGPUTurnArbitratorPrimaryResidentTracksLoadLifecycleAndActiveSteps() {
+        let arb = QWGPUTurnArbitrator()
+        XCTAssertFalse(arb.isPrimaryResident)
+        arb.setPrimaryResident(true)
+        XCTAssertTrue(arb.isPrimaryResident)
+        arb.setPrimaryResident(false)
+        XCTAssertFalse(arb.isPrimaryResident)
+        arb.withPrimaryStepSync {
+            XCTAssertTrue(arb.isPrimaryResident)
+        }
+        XCTAssertFalse(arb.isPrimaryResident)
+    }
+
+    func testArbitratorBackgroundParksDuringPrimaryRequestAndResumesOnEnd() async throws {
+        let arb = QWGPUTurnArbitrator(backgroundIdleGraceNs: 0)
+        arb.beginPrimaryRequest()
+        XCTAssertFalse(arb.tryAcquireBackgroundSidecarTurn())
+
+        let bgAcquired = EventBox()
+        let bgTask = Task {
+            try await arb.waitForBackgroundIdle()
+            if arb.tryAcquireBackgroundSidecarTurn() {
+                await bgAcquired.append("acquired")
+                arb.releaseSidecarTurn()
+            }
+        }
+
+        await Task.yield()
+        for _ in 0..<4 {
+            arb.withPrimaryStepSync {}
+        }
+        XCTAssertEqual(arb.totalPreemptionsServed, 0)
+        let duringPrimary = await bgAcquired.snapshot()
+        XCTAssertTrue(duringPrimary.isEmpty)
+
+        arb.endPrimaryRequest()
+        try await bgTask.value
+        let afterPrimary = await bgAcquired.snapshot()
+        XCTAssertEqual(afterPrimary, ["acquired"])
+        XCTAssertEqual(arb.totalPreemptionsServed, 0)
+    }
+
+    func testArbitratorBackgroundWaitCancelsCleanly() async {
+        let arb = QWGPUTurnArbitrator(backgroundIdleGraceNs: 0)
+        arb.beginPrimaryRequest()
+        let cancelled = EventBox()
+        let bgTask = Task {
+            do {
+                try await arb.waitForBackgroundIdle()
+                await cancelled.append("unexpected")
+            } catch is CancellationError {
+                await cancelled.append("cancelled")
+            } catch {
+                await cancelled.append("other")
+            }
+        }
+        await Task.yield()
+        bgTask.cancel()
+        await bgTask.value
+        let log = await cancelled.snapshot()
+        XCTAssertEqual(log, ["cancelled"])
+        arb.endPrimaryRequest()
+    }
+
+    func testArbitratorForegroundSidecarPreemptsBackground() async throws {
+        let arb = QWGPUTurnArbitrator(backgroundIdleGraceNs: 0)
+        XCTAssertTrue(arb.tryAcquireBackgroundSidecarTurn())
+        let order = EventBox()
+        let fgDone = EventBox()
+
+        let fgTask = Task {
+            await arb.runHighPrioritySidecar {
+                await order.append("fg")
+                await fgDone.append("done")
+            }
+        }
+        await Task.yield()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while arb.waiterCounts.sidecars < 1 && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(arb.waiterCounts.sidecars, 1)
+        XCTAssertFalse(arb.tryAcquireBackgroundSidecarTurn())
+
+        arb.releaseSidecarTurn()
+        await fgTask.value
+        let events = await order.snapshot()
+        XCTAssertEqual(events, ["fg"])
+        XCTAssertEqual(arb.waiterCounts.sidecars, 0)
+    }
 }
 
 private extension QWModelDescriptor {
