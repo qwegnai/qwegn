@@ -13,7 +13,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAll14FamiliesKeepBitIdenticalGeometryDigestV2AndTraitDefaults() throws {
-        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 24)
+        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 25)
         XCTAssertEqual(
             QWModelDescriptor.qwen38_27b.geometryDigestV2Hex,
             "9d6adc557a95b06707e353ac6379c9daa0ab1e597a86d779fbe4a0cd9e1b2a36"
@@ -244,7 +244,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         for fnName in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "sensenova_loop",
                        "glm5_next", "ernie5_5_moe", "maxwell_moe", "inkling2_loop", "bailing_moe_v3",
                        "gigachat4", "nanbeige", "qwen3", "qwen3_moe", "qwen2", "llama", "mistral", "ministral3",
-                       "lfm2", "lfm3", "d1_omni", "modernbert", "mistral_large5"] {
+                       "lfm2", "lfm3", "d1_omni", "modernbert", "mistral_large5", "muse_glimmer", "muse_glimmer_text"] {
             XCTAssertNotNil(QWModelFamilyRegistry.shared.spec(forModelType: fnName), fnName)
         }
         let fnSpec = QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")
@@ -567,5 +567,84 @@ final class QWModelDescriptorPinningTests: XCTestCase {
             d.geometryDigestV2Hex,
             "e74901966da017fe728c33cad2b22b1ad0a17e982af6b32dfd9d4223e387e517"
         )
+    }
+
+    func testMuseGlimmer15ConfigPinsCapabilities() throws {
+        let json = """
+        {
+          "model_type": "muse_glimmer",
+          "architectures": ["MuseGlimmerForConditionalGeneration"],
+          "image_token_id": 200092,
+          "video_token_id": 200091,
+          "out_hidden_size": 6144,
+          "projector_hidden_act": "gelu",
+          "projector_hidden_size": 4096,
+          "text_config": {
+            "model_type": "muse_glimmer_text",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 202048,
+            "bos_token_id": 200000,
+            "eos_token_id": 200001,
+            "pad_token_id": 200018,
+            "attention_bias": false,
+            "hidden_activation": "silu",
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.19611613513818404,
+            "final_logit_softcapping": 20.0,
+            "sliding_window": 2048,
+            "max_position_embeddings": 1048576,
+            "tie_word_embeddings": false,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}
+          },
+          "vision_config": {
+            "model_type": "muse_glimmer_vision",
+            "hidden_size": 1536,
+            "intermediate_size": 8960,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "patch_size": 14,
+            "patch_temporal": 2,
+            "merge_size": 2,
+            "pos_emb_height": 32,
+            "pos_emb_width": 32,
+            "layer_norm_eps": 1e-5,
+            "hidden_act": "gelu",
+            "max_position_embeddings": 1024,
+            "use_ij_pos_encoding": true,
+            "video_compression_ratio": 4,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}
+          }
+        }
+        """
+        let d = try decodeString(json)
+        let g = QWModelGeometry(descriptor: d)
+        XCTAssertEqual(d.family, .museGlimmer)
+        XCTAssertTrue(d.attnOutputGate)
+        XCTAssertTrue(d.useSandwichNorm)
+        XCTAssertEqual(g.useUnitEmbedNorm, true)
+        XCTAssertEqual(g.postNormEps, Float(1e-8), accuracy: 1e-12)
+        XCTAssertEqual(g.finalNormIsPlusOne, false)
+        XCTAssertEqual(g.qkScaleFactor ?? 0, Float(3.87), accuracy: 1e-5)
+        XCTAssertEqual(g.scalelessQKNorm, true)
+        XCTAssertEqual(g.logitOutputMultiplier, Float(0.19611613513818404), accuracy: 1e-6)
+        XCTAssertEqual(g.finalLogitSoftcapping ?? 0, Float(20.0), accuracy: 1e-5)
+        XCTAssertFalse(g.layerIsNoPE(0))
+        XCTAssertTrue(g.layerIsNoPE(3))
+        XCTAssertEqual(g.layerSlidingWindow(0), 2048)
+        XCTAssertEqual(g.layerSlidingWindow(3), 0)
+        XCTAssertEqual(d.visionTowerConfig?.patchEmbedKind, .linearPatchProj)
+        XCTAssertEqual(d.visionTowerConfig?.useIJPosEncoding, true)
+        XCTAssertEqual(d.visionTowerConfig?.videoCompressionRatio, 4)
+        XCTAssertEqual(d.visionTowerConfig?.numPosEmbeds, 1024)
+        XCTAssertTrue(d.verifyInternalConsistency().isEmpty)
     }
 }

@@ -85,6 +85,93 @@ extension QWNorm {
         )
     }
 
+    /// Encodes weightless FP32-accumulated FP16 RMSNorm (`out = x * rsqrt(mean(x^2) + eps)`).
+    public static func encodeUnitRMSNorm(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        x: QWTensorValue,
+        out: QWTensorValue,
+        rows: Int,
+        hidden: Int,
+        eps: Float = 1e-5
+    ) throws {
+        guard rows > 0, hidden > 0,
+              x.shape.dtype == .f16, out.shape.dtype == .f16,
+              x.shape.elementCount >= rows * hidden,
+              out.shape.elementCount >= rows * hidden else {
+            throw QWNormError.badShape("unitRMSNorm requires [rows, hidden] f16 tensors")
+        }
+        let pso = try hal.pipeline("qwg_rmsnorm_unit_f16")
+        var hiddenU = UInt32(hidden)
+        var epsVal = eps
+        enc.setComputePipelineState(pso)
+        x.bind(enc, index: 0)
+        out.bind(enc, index: 1)
+        enc.setBytes(&hiddenU, length: 4, index: 2)
+        enc.setBytes(&epsVal, length: 4, index: 3)
+        enc.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
+    /// Encodes fused plain sandwich post-RMSNorm residual add + optional next pre-RMSNorm (+ FWHT-32).
+    public static func encodePostRMSNormSandwichResidual(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        residual: QWTensorValue,
+        branch: QWTensorValue,
+        postGamma: QWTensorValue,
+        nextPreGamma: QWTensorValue?,
+        nextOut: QWTensorValue?,
+        rows: Int,
+        hidden: Int,
+        postEps: Float,
+        preEps: Float,
+        postUnitOffset: Bool = true,
+        preUnitOffset: Bool = true,
+        applyFwht32: Bool = false
+    ) throws {
+        guard rows > 0, hidden > 0,
+              residual.shape.dtype == .f16, branch.shape.dtype == .f16, postGamma.shape.dtype == .f16,
+              residual.shape.elementCount >= rows * hidden,
+              branch.shape.elementCount >= rows * hidden,
+              postGamma.shape.elementCount >= hidden else {
+            throw QWNormError.badShape("postRMSNormSandwichResidual requires [rows, hidden] f16 tensors")
+        }
+        let hasNext = (nextPreGamma != nil && nextOut != nil)
+        if hasNext {
+            guard let ng = nextPreGamma, let no = nextOut,
+                  ng.shape.dtype == .f16, no.shape.dtype == .f16,
+                  ng.shape.elementCount >= hidden,
+                  no.shape.elementCount >= rows * hidden else {
+                throw QWNormError.badShape("postRMSNormSandwichResidual next norm mismatch")
+            }
+        }
+        let pso = try hal.pipeline("qwg_post_rmsnorm_sandwich_residual_f16")
+        var hiddenU = UInt32(hidden)
+        var postEpsV = postEps
+        var preEpsV = preEps
+        var flags: UInt32 = (hasNext ? 1 : 0)
+            | ((hasNext && applyFwht32) ? 2 : 0)
+            | (postUnitOffset ? 4 : 0)
+            | (preUnitOffset ? 8 : 0)
+        enc.setComputePipelineState(pso)
+        residual.bind(enc, index: 0)
+        branch.bind(enc, index: 1)
+        postGamma.bind(enc, index: 2)
+        (nextPreGamma ?? postGamma).bind(enc, index: 3)
+        (nextOut ?? residual).bind(enc, index: 4)
+        enc.setBytes(&hiddenU, length: 4, index: 5)
+        enc.setBytes(&postEpsV, length: 4, index: 6)
+        enc.setBytes(&preEpsV, length: 4, index: 7)
+        enc.setBytes(&flags, length: 4, index: 8)
+        enc.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
     /// Encodes arbitrary-width unrotated FP16 `RMSNorm` with FP32 variance reduction.
     public static func encodeArbitraryRMSNorm(
         _ enc: any MTLComputeCommandEncoder,

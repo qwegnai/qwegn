@@ -366,6 +366,146 @@ kernel void qwg_post_rmsnorm_residual_add_f16(device half*        residual   [[b
     }
 }
 
+// Weightless FP32-accumulated RMSNorm (`out = x * rsqrt(mean(x^2) + eps)`), 0 B spill.
+static inline float qwg_tg_sum_256(float acc, uint ti, threadgroup float* sReduce) {
+    const uint sg = ti >> 5u;
+    const uint lane = ti & 31u;
+    const float sgSum = simd_sum(acc);
+    if (lane == 0u) sReduce[sg] = sgSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = (sg == 0u) ? simd_sum(lane < 8u ? sReduce[lane] : 0.0f) : 0.0f;
+    if (ti == 0u) sReduce[0] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sReduce[0];
+}
+
+kernel void qwg_rmsnorm_unit_f16(device const half* x      [[buffer(0)]],
+                                 device half*       out    [[buffer(1)]],
+                                 constant uint&     hidden [[buffer(2)]],
+                                 constant float&    eps    [[buffer(3)]],
+                                 uint tg [[threadgroup_position_in_grid]],
+                                 uint ti [[thread_index_in_threadgroup]]) {
+    threadgroup float sReduce[8];
+    device const half* xr = x + (size_t)tg * hidden;
+    device half* yr = out + (size_t)tg * hidden;
+    if ((hidden & 7u) == 0u && ((size_t(xr) & 15u) == 0u) && ((size_t(yr) & 15u) == 0u)) {
+        const uint hiddenU4 = hidden >> 3u;
+        device const uint4* xr4 = (device const uint4*)xr;
+        device uint4* yr4 = (device uint4*)yr;
+        float acc = 0.0f;
+        for (uint u = ti; u < hiddenU4; u += 256u) {
+            const H8 hv = asH8(xr4[u]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { float v = float(hv.v[i]); acc += v * v; }
+        }
+        const float rstd = rsqrt(qwg_tg_sum_256(acc, ti, sReduce) / float(hidden) + eps);
+        for (uint u = ti; u < hiddenU4; u += 256u) {
+            const H8 hv = asH8(xr4[u]);
+            H8 ov;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ov.v[i] = half(float(hv.v[i]) * rstd);
+            yr4[u] = qwg_h8_to_u4(ov);
+        }
+        return;
+    }
+    float acc = 0.0f;
+    for (uint i = ti; i < hidden; i += 256u) { float v = float(xr[i]); acc += v * v; }
+    const float rstd = rsqrt(qwg_tg_sum_256(acc, ti, sReduce) / float(hidden) + eps);
+    for (uint i = ti; i < hidden; i += 256u) yr[i] = half(float(xr[i]) * rstd);
+}
+
+// Fused plain sandwich post-RMSNorm + residual add + optional next pre-RMSNorm (+ FWHT-32).
+// flags: bit0=hasNextNorm, bit1=applyFwht32, bit2=postUnitOffset, bit3=preUnitOffset.
+kernel void qwg_post_rmsnorm_sandwich_residual_f16(device half*       residual     [[buffer(0)]],
+                                                   device const half* branch       [[buffer(1)]],
+                                                   device const half* postGamma    [[buffer(2)]],
+                                                   device const half* nextPreGamma [[buffer(3)]],
+                                                   device half*       nextOut      [[buffer(4)]],
+                                                   constant uint&     hidden       [[buffer(5)]],
+                                                   constant float&    postEps      [[buffer(6)]],
+                                                   constant float&    preEps       [[buffer(7)]],
+                                                   constant uint&     flags        [[buffer(8)]],
+                                                   uint tg [[threadgroup_position_in_grid]],
+                                                   uint ti [[thread_index_in_threadgroup]]) {
+    threadgroup float sReduce1[8];
+    threadgroup float sReduce2[8];
+    const uint lane = ti & 31u;
+    const bool hasNext = (flags & 1u) != 0u;
+    const bool doFwht = (flags & 2u) != 0u;
+    const float postOff = ((flags & 4u) != 0u) ? 1.0f : 0.0f;
+    const float preOff = ((flags & 8u) != 0u) ? 1.0f : 0.0f;
+    device half* rr = residual + (size_t)tg * hidden;
+    device const half* br = branch + (size_t)tg * hidden;
+    device half* yr = nextOut + (size_t)tg * hidden;
+    if ((hidden & 7u) == 0u && (!doFwht || (hidden & 31u) == 0u)
+        && ((size_t(rr) & 15u) == 0u) && ((size_t(br) & 15u) == 0u)
+        && ((size_t(postGamma) & 15u) == 0u) && ((size_t(nextPreGamma) & 15u) == 0u)
+        && ((size_t(yr) & 15u) == 0u)) {
+        const uint hiddenU4 = hidden >> 3u;
+        device uint4* rr4 = (device uint4*)rr;
+        device const uint4* br4 = (device const uint4*)br;
+        device const uint4* pg4 = (device const uint4*)postGamma;
+        device const uint4* ng4 = (device const uint4*)nextPreGamma;
+        device uint4* yr4 = (device uint4*)yr;
+        float acc1 = 0.0f;
+        for (uint u = ti; u < hiddenU4; u += 256u) {
+            const H8 bv = asH8(br4[u]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { float v = float(bv.v[i]); acc1 += v * v; }
+        }
+        const float rstdPost = rsqrt(qwg_tg_sum_256(acc1, ti, sReduce1) / float(hidden) + postEps);
+        float acc2 = 0.0f;
+        for (uint u = ti; u < hiddenU4; u += 256u) {
+            const H8 bv = asH8(br4[u]);
+            const H8 rv = asH8(rr4[u]);
+            const H8 gv = asH8(pg4[u]);
+            H8 ov;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float normed = float(bv.v[i]) * rstdPost * (float(gv.v[i]) + postOff);
+                const half rNew = half(float(rv.v[i]) + normed);
+                ov.v[i] = rNew;
+                const float rf = float(rNew);
+                acc2 += rf * rf;
+            }
+            rr4[u] = qwg_h8_to_u4(ov);
+        }
+        if (!hasNext) return;
+        const float rstdPre = rsqrt(qwg_tg_sum_256(acc2, ti, sReduce2) / float(hidden) + preEps);
+        for (uint u = ti; u < hiddenU4; u += 256u) {
+            const H8 rv = asH8(rr4[u]);
+            const H8 gv = asH8(ng4[u]);
+            float f[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) f[i] = float(rv.v[i]) * rstdPre * (float(gv.v[i]) + preOff);
+            H8 ov;
+            if (doFwht) { fwht32_f32_to_h8(f, ov.v, lane); }
+            else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) ov.v[i] = half(f[i]);
+            }
+            yr4[u] = qwg_h8_to_u4(ov);
+        }
+        return;
+    }
+    float acc1 = 0.0f;
+    for (uint i = ti; i < hidden; i += 256u) { float v = float(br[i]); acc1 += v * v; }
+    const float rstdPost = rsqrt(qwg_tg_sum_256(acc1, ti, sReduce1) / float(hidden) + postEps);
+    float acc2 = 0.0f;
+    for (uint i = ti; i < hidden; i += 256u) {
+        const float normed = float(br[i]) * rstdPost * (float(postGamma[i]) + postOff);
+        const half rNew = half(float(rr[i]) + normed);
+        rr[i] = rNew;
+        const float rf = float(rNew);
+        acc2 += rf * rf;
+    }
+    if (!hasNext) return;
+    const float rstdPre = rsqrt(qwg_tg_sum_256(acc2, ti, sReduce2) / float(hidden) + preEps);
+    for (uint i = ti; i < hidden; i += 256u) {
+        yr[i] = half(float(rr[i]) * rstdPre * (float(nextPreGamma[i]) + preOff));
+    }
+}
+
 // Arbitrary-width unrotated RMSNorm in FP32 accumulation (vectorized uint4 fast path when hidden % 8 == 0).
 kernel void qwg_rmsnorm_f16(device const half*  x          [[buffer(0)]],
                             device const half*  gamma      [[buffer(1)]],

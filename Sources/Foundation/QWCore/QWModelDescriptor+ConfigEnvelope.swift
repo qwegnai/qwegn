@@ -74,6 +74,12 @@ extension QWModelDescriptor {
             var adapter_bias: Bool? = nil
             var projector_gelu_tanh_approximate: Bool? = nil
             var add_pre_mm_projector_layer_norm: Bool? = nil
+            var pos_emb_height: Int? = nil
+            var pos_emb_width: Int? = nil
+            var patch_temporal: Int? = nil
+            var merge_size: Int? = nil
+            var use_ij_pos_encoding: Bool? = nil
+            var video_compression_ratio: Int? = nil
         }
         struct GenerationConfig: Decodable {
             let eos_token_id: JSONIntOrList?
@@ -267,6 +273,7 @@ extension QWModelDescriptor {
             var share_expert_swiglu_limit_list: [Float]? = nil
             var norm_topk_prob: Bool? = nil
             var hidden_act: String? = nil
+            var hidden_activation: String? = nil
             var activation_situ_beta: Float? = nil
             var activation_situ_linear_beta: Float? = nil
             var indexer_budget: Int? = nil
@@ -312,6 +319,10 @@ extension QWModelDescriptor {
             let mtp_use_dedicated_embeddings: Bool?
             var mtp_shared_last_layer: Bool? = nil
             var final_logit_softcapping: Float? = nil
+            var post_norm_eps: Double? = nil
+            var qk_scale_factor: Double? = nil
+            var output_multiplier: Double? = nil
+            var layer_rope_theta: [Double]? = nil
             var dspark_block_size: Int? = nil
             var dspark_markov_rank: Int? = nil
             var dspark_noise_token_id: Int? = nil
@@ -387,6 +398,8 @@ extension QWModelDescriptor {
         let d1_set_size: Int?
         let d1_vision_max_pixels: Int?
         let projector_hidden_size: Int?
+        let out_hidden_size: Int?
+        let projector_hidden_act: String?
         let projector_layer_norm_eps: Double?
         let projector_bias: Bool?
         let auto_map: [String: String]?

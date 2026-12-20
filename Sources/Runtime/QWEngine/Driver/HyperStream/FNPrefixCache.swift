@@ -179,6 +179,8 @@ extension QWHyperStreamRuntime {
         }
     }
 
+    static let orphanedRecurrentDonorReason = "recurrent checkpoint has no surviving full KV donor"
+
     private func attemptCandidateRestore(
         tier: String,
         tokenCount: Int,
@@ -260,16 +262,23 @@ extension QWHyperStreamRuntime {
                     let h = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
                     let name = String(format: "fn_entry_%016llx_%d.qwcache", h, history.count)
                     let rHash = FNPrefixWarmStore.rootHash(history: history, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
-                    if let blob = warm.blob(name: name, touchOnHit: false),
-                       var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: history.count, diagnostics: &diagnostics, { rej in
-                           try restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
-                                             isExact: true, nextTokenAfterPrefix: nil, rootHash: rHash,
-                                             cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
-                                             rejection: &rej)
-                       }) {
-                        warm.touch(name: name)
-                        restored.tier = .warmRAM
-                        return restored
+                    if let blob = warm.blob(name: name, touchOnHit: false) {
+                        var localRej: FNRestoreRejection?
+                        if var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: history.count, diagnostics: &diagnostics, { rej in
+                            let out = try restorePrefix(data: blob, expectedTokens: history[...], hasMTP: hasMTP,
+                                                        isExact: true, nextTokenAfterPrefix: nil, rootHash: rHash,
+                                                        cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                                        rejection: &rej)
+                            localRej = rej
+                            return out
+                        }) {
+                            warm.touch(name: name)
+                            restored.tier = .warmRAM
+                            return restored
+                        }
+                        if localRej?.reason == Self.orphanedRecurrentDonorReason {
+                            warm.forget(name: name)
+                        }
                     }
                 }
             }
@@ -290,17 +299,23 @@ extension QWHyperStreamRuntime {
                 : history.prefix(cand.hit.matchedTokens)
             let rHash = FNPrefixWarmStore.rootHash(history: Array(expectedToks), kvMode: kvMode,
                                                    hasMTP: cand.hasMTP, dflashMarker: cand.marker)
+            var localRej: FNRestoreRejection?
             if var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: cand.hit.matchedTokens, diagnostics: &diagnostics, { rej in
-                try restorePrefix(data: cand.hit.value, expectedTokens: expectedToks,
-                                  hasMTP: cand.hasMTP, isExact: false,
-                                  nextTokenAfterPrefix: Int32(rawHist[cand.hit.matchedTokens]),
-                                  rootHash: rHash, cacheDir: cacheDir,
-                                  diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
-                                  rejection: &rej)
+                let out = try restorePrefix(data: cand.hit.value, expectedTokens: expectedToks,
+                                            hasMTP: cand.hasMTP, isExact: false,
+                                            nextTokenAfterPrefix: Int32(rawHist[cand.hit.matchedTokens]),
+                                            rootHash: rHash, cacheDir: cacheDir,
+                                            diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                                            rejection: &rej)
+                localRej = rej
+                return out
             }) {
                 warm.touch(name: cand.name)
                 restored.tier = .warmRAM
                 return restored
+            }
+            if localRej?.reason == Self.orphanedRecurrentDonorReason {
+                warm.forget(name: cand.name)
             }
         }
         return nil
@@ -542,7 +557,7 @@ extension QWHyperStreamRuntime {
             guard let found = findFullDescendantKVSource(
                 expectedTokens: expectedTokens, requireMTP: hasMTP, rootHash: rootHash,
                 cacheDir: cacheDir, diskSnapshot: &diskSnapshot
-            ) else { rejection = FNRestoreRejection("recurrent checkpoint has no surviving full KV donor"); return nil }
+            ) else { rejection = FNRestoreRejection(Self.orphanedRecurrentDonorReason); return nil }
             descendant = found
         } else {
             descendant = nil

@@ -7,7 +7,7 @@ import QWHAL
 public enum QWHeadPipelineKind: Sendable, Equatable {
     case f16
     case bf16(includeF16Fallback: Bool)
-    case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool)
+    case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool, isW4A8: Bool = false, isW8A8: Bool = false)
 
     public static func from(headStorage: QWHeadStorage, headAQ4: Bool) -> Self {
         switch headStorage {
@@ -21,7 +21,9 @@ public enum QWHeadPipelineKind: Sendable, Equatable {
                 isAQ4: headAQ4,
                 bits: hw.bits,
                 group: hw.groupSize,
-                isSHVQ: hw.isSHVQ
+                isSHVQ: hw.isSHVQ,
+                isW4A8: hw.isW4A8,
+                isW8A8: hw.isW8A8
             )
         }
     }
@@ -41,7 +43,11 @@ extension QWHead {
                 specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16"))
             }
             return specs
-        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ):
+        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8):
+            if isW4A8 || isW8A8 {
+                let pfx = isW8A8 ? "w8a8" : "w4a8"
+                return [QWHalPipelineSpec(name: "qwg_head_\(pfx)_g\(group)_argmax")]
+            }
             if !isSHVQ && bits == 4 && group == 32 {
                 return [QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: isAQ4)]
             }
@@ -58,7 +64,7 @@ extension QWHead {
         includeM16: Bool
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = [QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin")]
-        if (geometry.finalLogitSoftcapping ?? 0) > 0 {
+        if (geometry.finalLogitSoftcapping ?? 0) > 0 || geometry.logitOutputMultiplier != 1.0 {
             specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin_softcap"))
         }
         func appendF16() {
@@ -72,8 +78,13 @@ extension QWHead {
             for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m\(m)")) }
             for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)")) }
             if includeF16Fallback { appendF16() }
-        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ):
-            if !isSHVQ && bits == 4 && group == 32 {
+        case .q4g(_, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8):
+            if isW4A8 || isW8A8 {
+                let pfx = isW8A8 ? "w8a8" : "w4a8"
+                specs.append(QWHalPipelineSpec(name: "qwg_quant_a8_g\(group)"))
+                specs.append(QWHalPipelineSpec(name: "qwg_gemv_\(pfx)_g\(group)"))
+                specs.append(QWHalPipelineSpec(name: "qwg_head_\(pfx)_g\(group)_argmax"))
+            } else if !isSHVQ && bits == 4 && group == 32 {
                 for m in 2...8 {
                     if m < 4 {
                         specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_m\(m)", isAQ4: isAQ4))
@@ -128,12 +139,17 @@ extension QWHead {
             specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m1"))
         case .f16:
             break
-        case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ):
+        case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8):
             specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax"))
             if isAQ4 {
                 specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax", isAQ4: true))
             }
-            if !isIncumbent {
+            if isW4A8 || isW8A8 {
+                let pfx = isW8A8 ? "w8a8" : "w4a8"
+                specs.append(QWHalPipelineSpec(name: "qwg_quant_a8_g\(group)"))
+                specs.append(QWHalPipelineSpec(name: "qwg_gemv_\(pfx)_g\(group)"))
+                specs.append(QWHalPipelineSpec(name: "qwg_head_\(pfx)_g\(group)_argmax"))
+            } else if !isIncumbent {
                 if let name = QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                     specs.append(QWHalPipelineSpec(name: name))
                     specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))

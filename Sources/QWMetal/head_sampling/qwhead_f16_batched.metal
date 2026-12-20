@@ -96,14 +96,19 @@ QW_HEAD_F16_ENTRY(6)
 QW_HEAD_F16_ENTRY(7)
 QW_HEAD_F16_ENTRY(8)
 
-// Isolated F32 logit softcap epilogue (`cap * precise::tanh(clamp(v / cap, -15, 15))`, 0 B LUTs).
+// Isolated F32 logit pre-scale + softcap epilogue (0 B LUTs).
 kernel void qwg_head_softcap_f32(
-        device float*   logits  [[buffer(0)]],
-        constant uint&  count   [[buffer(1)]],
-        constant float& softcap [[buffer(2)]],
+        device float*   logits     [[buffer(0)]],
+        constant uint&  count      [[buffer(1)]],
+        constant float& softcap    [[buffer(2)]],
+        constant float& logitScale [[buffer(3)]],
         uint gid [[thread_position_in_grid]]) {
-    if (gid >= count || !(softcap > 0.0f)) return;
+    if (gid >= count) return;
+    if (!(softcap > 0.0f) && logitScale == 1.0f) return;
     const float v = logits[gid];
     if (!qw_is_finite_bits(v)) return;
-    logits[gid] = precise::tanh(clamp(v / softcap, -15.0f, 15.0f)) * softcap;
+    const float scaled = v * logitScale;
+    logits[gid] = (softcap > 0.0f)
+        ? (precise::tanh(clamp(scaled / softcap, -15.0f, 15.0f)) * softcap)
+        : scaled;
 }

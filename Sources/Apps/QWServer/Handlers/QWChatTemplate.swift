@@ -31,6 +31,7 @@ public struct QWChatTemplate: Sendable {
     private let tokenizerContext: [String: QWJson]
     public let rawSource: String
     public let isInkling2Template: Bool
+    public let isChannelProtocol: Bool
     private let usesGlobalSettingProtocol: Bool
     public let toolCallEnvelope: QWToolCallEnvelope
     public let thinkOpenTag: String?
@@ -47,6 +48,7 @@ public struct QWChatTemplate: Sendable {
         self.tokenizerContext = tokenizerContext
         self.rawSource = source
         self.isInkling2Template = source.contains("<|content_thinking|>") && source.contains("<|message_model|>")
+        self.isChannelProtocol = source.contains("<|start|>") && source.contains("<|message|>") && source.contains("<|eom|>")
         self.usesGlobalSettingProtocol = source.contains("<|ernie:im_start|>") && source.contains("<ernie:global_setting>")
         self.toolCallEnvelope = QWToolCallEnvelope.detect(in: normalizedSource)
         let detectedThink = Self.detectThinkTags(in: normalizedSource)
@@ -54,6 +56,9 @@ public struct QWChatTemplate: Sendable {
         self.thinkCloseTag = detectedThink?.close
         self.supportsThinkingTags = Self.supportsThinkingTags(inNormalizedSource: normalizedSource, detectedThink: detectedThink)
         let efforts = Self.detectSupportedReasoningEfforts(in: normalizedSource)
+            ?? Self.probeSupportedReasoningEfforts(
+                source: normalizedSource, template: compiledTemplate, tokenizerContext: tokenizerContext
+            )
         self.supportedReasoningEfforts = efforts
         self.prefillsThinkingOpenTag = Self.detectPrefillsThinkingOpenTag(
             template: compiledTemplate, tokenizerContext: tokenizerContext,
@@ -71,7 +76,8 @@ public struct QWChatTemplate: Sendable {
         detectedThink: (open: String, close: String)?
     ) -> Bool {
         let isInkling2 = normalized.contains("<|content_thinking|>") && normalized.contains("<|message_model|>")
-        return detectedThink != nil || isInkling2
+        let isChannel = normalized.contains("<|start|>") && normalized.contains("<|message|>") && normalized.contains("<|eom|>")
+        return detectedThink != nil || isInkling2 || isChannel
     }
 
     /// Probes `chat_template.jinja` or `tokenizer_config.json` in `packPath` without compiling Jinja or loading weights.
@@ -144,7 +150,7 @@ public struct QWChatTemplate: Sendable {
 
     private static func detectSupportedReasoningEfforts(in source: String) -> Set<String>? {
         guard let guardRe = try? NSRegularExpression(
-                  pattern: #"[A-Za-z0-9_]*reasoning_effort\s+not\s+in\s*[\(\[]([^\)\]]+)[\)\]]"#
+                  pattern: #"[A-Za-z0-9_]*reasoning_effort\s+not\s+in\s*[\(\[\{]([^\)\]\}]+)[\)\]\}]"#
               ),
               let itemRe = try? NSRegularExpression(pattern: #"['"]([A-Za-z0-9_.-]+)['"]"#),
               let match = guardRe.firstMatch(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)),
@@ -158,6 +164,35 @@ public struct QWChatTemplate: Sendable {
                 return String(tupleSlice[r]).lowercased()
             }
         return items.isEmpty ? nil : Set(items)
+    }
+
+    private static func probeSupportedReasoningEfforts(
+        source: String,
+        template: Template,
+        tokenizerContext: [String: QWJson]
+    ) -> Set<String>? {
+        guard source.contains("reasoning_effort"), source.contains("raise_exception") else {
+            return nil
+        }
+        let candidates = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        var base = tokenizerContext.mapValues(Self.value(from:))
+        base["__qw_dict"] = .function(Self.pythonCompatibleDict)
+        base["messages"] = .array([.object(["role": .string("user"), "content": .string("hi")])])
+        base["add_generation_prompt"] = .boolean(true)
+        base["tools"] = .undefined
+        base["enable_thinking"] = .boolean(true)
+        base["reasoning"] = .boolean(true)
+        base["preserve_thinking"] = .undefined
+        base["add_vision_id"] = .boolean(false)
+        var accepted: Set<String> = []
+        for eff in candidates {
+            var ctx = base
+            ctx["reasoning_effort"] = .string(eff)
+            if (try? template.render(ctx)) != nil {
+                accepted.insert(eff)
+            }
+        }
+        return (!accepted.isEmpty && accepted.count < candidates.count) ? accepted : nil
     }
 
     /// Resolves `requested` (falling back to `fallback`) against `supportedReasoningEfforts` when declared by the template.
@@ -176,6 +211,10 @@ public struct QWChatTemplate: Sendable {
     /// attributes shadowed by `swift-jinja` dictionary methods) outside string literals.
     private static func normalizePythonJinjaSyntax(_ source: String) -> String {
         var source = source
+        if let genRegex = try? NSRegularExpression(pattern: #"\{%-?\s*/?(?:end)?generation\s*-?%\}"#) {
+            let r = NSRange(source.startIndex..<source.endIndex, in: source)
+            source = genRegex.stringByReplacingMatches(in: source, range: r, withTemplate: "")
+        }
         if let leadingRange = source.range(of: #"^[ \t\r\n]+(?=\{[{%#]-)"#, options: .regularExpression) {
             source.removeSubrange(leadingRange)
         }
@@ -364,7 +403,10 @@ public struct QWChatTemplate: Sendable {
         }
         var context = tokenizerContext.mapValues(Self.value(from:))
         context["__qw_dict"] = .function(Self.pythonCompatibleDict)
-        context["messages"] = .array(messages.map(Self.value(from:)))
+        let effectiveMessages = escapesStringSpecialTokensForMedia
+            ? Self.expandStructuredMediaMessages(messages)
+            : messages
+        context["messages"] = .array(effectiveMessages.map(Self.value(from:)))
         context["add_generation_prompt"] = .boolean(options.addGenerationPrompt)
         context["tools"] = Self.value(from: options.tools)
         let effectiveThinking = (options.enableThinking == .undefined) ? options.reasoning : options.enableThinking
@@ -409,6 +451,56 @@ public struct QWChatTemplate: Sendable {
             ordered[.string(key)] = value
         }
         return .object(ordered)
+    }
+
+    /// True when the Jinja template escapes `<|` in string `content` and expects structured media part arrays.
+    public var escapesStringSpecialTokensForMedia: Bool {
+        rawSource.contains("replace('<|'") && rawSource.contains("part_type in ['image'")
+    }
+
+    private static let mediaMarkerTokens: [(marker: String, type: String)] = [
+        ("<|vision_start|><|image_pad|><|vision_end|>", "image"),
+        ("<|vision_start|><|video_pad|><|vision_end|>", "video"),
+        ("<|patch|>", "image"),
+        ("<|video|>", "video"),
+    ]
+
+    private static func expandStructuredMediaMessages(_ messages: [QWJson]) -> [QWJson] {
+        messages.map { msg in
+            guard case .object(var pairs) = msg,
+                  let idx = pairs.firstIndex(where: { $0.0 == "content" }),
+                  case .string(let text) = pairs[idx].1,
+                  mediaMarkerTokens.contains(where: { text.contains($0.marker) }) else {
+                return msg
+            }
+            var parts: [QWJson] = []
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                var earliest: (range: Range<String.Index>, type: String)?
+                for entry in mediaMarkerTokens {
+                    if let r = text.range(of: entry.marker, range: cursor..<text.endIndex) {
+                        if earliest == nil || r.lowerBound < earliest!.range.lowerBound {
+                            earliest = (r, entry.type)
+                        }
+                    }
+                }
+                guard let match = earliest else {
+                    let tail = String(text[cursor...])
+                    if !tail.isEmpty {
+                        parts.append(.object([("type", .string("text")), ("text", .string(tail))]))
+                    }
+                    break
+                }
+                if match.range.lowerBound > cursor {
+                    let prefix = String(text[cursor..<match.range.lowerBound])
+                    parts.append(.object([("type", .string("text")), ("text", .string(prefix))]))
+                }
+                parts.append(.object([("type", .string(match.type))]))
+                cursor = match.range.upperBound
+            }
+            pairs[idx].1 = .array(parts)
+            return .object(pairs)
+        }
     }
 
     private static func value(from json: QWJson) -> Value {

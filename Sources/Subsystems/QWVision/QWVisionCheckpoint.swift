@@ -96,6 +96,9 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
         ("patch_merger.merging_layer.weight", ["patch_merger.merging_layer.weight"]),
         ("vision_language_adapter.w_in.weight", ["vision_language_adapter.w_in.weight"]),
         ("vision_language_adapter.w_out.weight", ["vision_language_adapter.w_out.weight"]),
+        ("vision_adapter.fc1.weight", ["model.vision_adapter.fc1.weight", "vision_adapter.fc1.weight"]),
+        ("vision_adapter.fc2.weight", ["model.vision_adapter.fc2.weight", "vision_adapter.fc2.weight"]),
+        ("vision_projection.weight", ["model.vision_projection.weight", "vision_projection.weight"]),
     ]
 
     private static func detectPrefix(in keys: some Sequence<String>) -> String {

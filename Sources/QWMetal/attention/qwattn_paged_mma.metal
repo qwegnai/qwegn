@@ -78,15 +78,15 @@ static inline __attribute__((always_inline)) void qw_paged_mma_epilogue(
     thread simdgroup_float8x8 (&oaccHi)[NQ8_HI],
     float lrow,
     const device half* qgate, device half* outp,
-    uint tid, uint sgi, uint lane, uint tgx, uint tptg, uint T,
+    uint tid, uint sgi, uint lane, uint3 tg, uint headsPerTG, uint tptg, uint T,
     threadgroup half* kvbuf
 ) {
-    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
-    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const bool twoSG = (tptg >= 64u * headsPerTG);
+    const uint kThreads = twoSG ? (64u * headsPerTG) : (32u * headsPerTG);
     const uint tileRows = twoSG ? 16u : 8u;
-    const uint kvh = tgx % QW_KV_HEADS;
-    const uint tile0 = (tgx / QW_KV_HEADS) * tileRows;
-    const uint headBase = kvh * QW_GQA_RATIO;
+    const uint kvh = tg.x % QW_KV_HEADS;
+    const uint tile0 = (tg.x / QW_KV_HEADS) * tileRows;
+    const uint headBase = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
     const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
     const uint sgi_local = twoSG ? (sgi & 1u) : 0u;
     const uint head = headBase + sgi_h;
@@ -95,11 +95,11 @@ static inline __attribute__((always_inline)) void qw_paged_mma_epilogue(
     const float rcp = (lrow > 0.0f) ? (1.0f / lrow) : 0.0f;
     threadgroup half* buf0 = kvbuf;
     threadgroup half* buf1 = kvbuf + tileRows * QW_HEAD_DIM;
-    const uint numPasses = (QW_GQA_RATIO + 1u) / 2u;
+    const uint numPasses = (headsPerTG + 1u) / 2u;
     for (uint pass = 0u; pass < numPasses; pass++) {
         const uint h0 = headBase + pass * 2u;
         const uint h1 = h0 + 1u;
-        const bool hasH1 = (pass * 2u + 1u) < QW_GQA_RATIO;
+        const bool hasH1 = (pass * 2u + 1u) < headsPerTG;
         if ((sgi_h >> 1u) == pass) {
             threadgroup half* obuf = ((sgi_h & 1u) == 0u) ? buf0 : buf1;
             const uint rowInTile = sgi_local * 8u + rl;
@@ -198,18 +198,19 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
     const device half* qgate, const device half* kpool, const device half* vpool,
     const device int* ktab, const device int* vtab, device half* outp,
     uint pos, uint T, uint slidingWindow,
-    uint tid, uint sgi, uint lane, uint tptg, uint3 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint tgs_y, uint3 tg,
     threadgroup half* kvbuf
 ) {
     constexpr bool SPLIT_OACC = (STAGE_HDIM > 128u);
     constexpr uint NQ8_HALF = SPLIT_OACC ? (STAGE_HDIM >> 4u) : (STAGE_HDIM >> 3u);
-    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
-    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const uint headsPerTG = max(1u, QW_GQA_RATIO / max(1u, tgs_y));
+    const bool twoSG = (tptg >= 64u * headsPerTG);
+    const uint kThreads = twoSG ? (64u * headsPerTG) : (32u * headsPerTG);
     const uint tileRows = twoSG ? 16u : 8u;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh = tg.x % num_groups;
     const uint tile0 = (tg.x / num_groups) * tileRows;
-    const uint headBase = kvh * QW_GQA_RATIO;
+    const uint headBase = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
     const uint kEnd = pos + min(tile0 + tileRows, T);
 
     const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
@@ -361,7 +362,7 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
     }
 
     qw_paged_mma_epilogue<STAGE_HDIM, NQ8_HALF, SPLIT_OACC>(
-        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg.x, tptg, T, kvbuf);
+        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg, headsPerTG, tptg, T, kvbuf);
 }
 
 #define QW_PAGED_MMA_PREFILL_ENTRY(SFX, MODE, STAGE_HDIM, STAGE_STRIDE) \
@@ -373,11 +374,12 @@ kernel void qwg_attn_prefill_paged_mma_pair##SFX( \
     constant uint& slidingWindow [[buffer(8)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], uint3 tptg [[threads_per_threadgroup]], \
+    uint3 tgs [[threadgroups_per_grid]], \
     uint3 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_MMA_BK * STAGE_STRIDE]; \
     qwg_attn_prefill_paged_mma_pair_body<MODE, STAGE_HDIM, STAGE_STRIDE>( \
-        qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, lane, tptg.x, tg, kvbuf); \
+        qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, lane, tptg.x, tgs.y, tg, kvbuf); \
 }
 QW_PAGED_MMA_PREFILL_ENTRY(, 0u, 256u, 264u)
 QW_PAGED_MMA_PREFILL_ENTRY(_q8, 1u, 256u, 264u)
@@ -392,18 +394,19 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
     const device half* qgate, const device half* kpool, const device half* vpool,
     const device int* ktab, const device int* vtab, device half* outp,
     uint pos, uint T, const device int* blockList, const device uint* blockCountBuf, uint listStride,
-    uint tid, uint sgi, uint lane, uint tptg, uint3 tg,
+    uint tid, uint sgi, uint lane, uint tptg, uint tgs_y, uint3 tg,
     threadgroup half* kvbuf
 ) {
     constexpr bool SPLIT_OACC = (STAGE_HDIM > 128u);
     constexpr uint NQ8_HALF = SPLIT_OACC ? (STAGE_HDIM >> 4u) : (STAGE_HDIM >> 3u);
-    const bool twoSG = (tptg >= 64u * QW_GQA_RATIO);
-    const uint kThreads = twoSG ? (64u * QW_GQA_RATIO) : (32u * QW_GQA_RATIO);
+    const uint headsPerTG = max(1u, QW_GQA_RATIO / max(1u, tgs_y));
+    const bool twoSG = (tptg >= 64u * headsPerTG);
+    const uint kThreads = twoSG ? (64u * headsPerTG) : (32u * headsPerTG);
     const uint tileRows = twoSG ? 16u : 8u;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh = tg.x % num_groups;
     const uint tile0 = (tg.x / num_groups) * tileRows;
-    const uint headBase = kvh * QW_GQA_RATIO;
+    const uint headBase = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
     const uint qRef = min(tile0 + tileRows - 1u, T - 1u);
     const uint kEnd = pos + min(tile0 + tileRows, T);
 
@@ -571,7 +574,7 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
     }
 
     qw_paged_mma_epilogue<STAGE_HDIM, NQ8_HALF, SPLIT_OACC>(
-        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg.x, tptg, T, kvbuf);
+        oaccLo, oaccHi, lrow, qgate, outp, tid, sgi, lane, tg, headsPerTG, tptg, T, kvbuf);
 }
 
 #define QW_PAGED_MMA_SPARSE_ENTRY(SFX, MODE, STAGE_HDIM, STAGE_STRIDE) \
@@ -584,12 +587,13 @@ kernel void qwg_attn_prefill_paged_mma_sparse_pair##SFX( \
     constant uint& listStride [[buffer(10)]], \
     uint tid [[thread_index_in_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], uint3 tptg [[threads_per_threadgroup]], \
+    uint3 tgs [[threadgroups_per_grid]], \
     uint3 tg [[threadgroup_position_in_grid]] \
 ) { \
     threadgroup half kvbuf[QW_MMA_BK * STAGE_STRIDE]; \
     qwg_attn_prefill_paged_mma_sparse_body<MODE, STAGE_HDIM, STAGE_STRIDE>( \
         qgate, kpool, vpool, ktab, vtab, outp, pos, T, blockList, blockCountBuf, listStride, \
-        tid, sgi, lane, tptg.x, tg, kvbuf); \
+        tid, sgi, lane, tptg.x, tgs.y, tg, kvbuf); \
 }
 QW_PAGED_MMA_SPARSE_ENTRY(, 0u, 256u, 264u)
 QW_PAGED_MMA_SPARSE_ENTRY(_q8, 1u, 256u, 264u)

@@ -202,7 +202,7 @@ extension QWEngineDriver {
             raw: rawGeometry, cfg: resolvedCfg, hal: prelimHal, format: choice.format, tuning: tuning,
             osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
             ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts, kvMode: kvMode,
-            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions)
+            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions, pack: pack)
         return StartupContainers(
             cfg: resolvedCfg,
             tuning: tuning, osReserveGiB: osReserveGiB, geometry: geometry, hal: prelimHal,
@@ -282,7 +282,8 @@ extension QWEngineDriver {
         prefillChunkSize: Int, maxTokens: Int, ropeRows: Int, kvMode: QWKVMode,
         attnLayerCount: Int, gdnLayerCount: Int, cfg: StartupConfig,
         mtpDrafts: Int, mtpWeightDrafts: Int,
-        requestedSessions: Int? = nil
+        requestedSessions: Int? = nil,
+        pack: QWQuant.Pack? = nil
     ) throws -> ArenaBudgetPlan {
         try QWScratchArenaBuilder.planArenaAndBudget(
             geometry: geometry, hal: hal, weightFormat: weightFormat,
@@ -291,7 +292,7 @@ extension QWEngineDriver {
             maxTokens: maxTokens, ropeRows: ropeRows, kvMode: kvMode,
             attnLayerCount: attnLayerCount, gdnLayerCount: gdnLayerCount,
             cfg: cfg, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
-            requestedSessions: requestedSessions)
+            requestedSessions: requestedSessions, pack: pack)
     }
 
     static func loadEmbeddingsAndHead(
@@ -352,7 +353,12 @@ extension QWEngineDriver {
                                            descriptor: geometry.descriptor, skipIdentityCheck: true)
             mtpDraftHead = try QWMTPTDraftHead(geometry: geometry, hal: hal, sidecar: sidecar)
         } else if cfg.draftHeadEnabled, cfg.headIsQ4g, let pk = pack {
-            mtpDraftHead = try QWMTPTDraftHead(geometry: geometry, hal: hal, sidecar: pk)
+            let skipDuplicateExternalHead = (cfg.mtpBackend == .dflash2)
+                && !cfg.verifyHeadQ4Enabled
+                && cfg.environment["QW_MTP_DRAFT_HEAD"] == nil
+            mtpDraftHead = skipDuplicateExternalHead
+                ? nil
+                : try QWMTPTDraftHead(geometry: geometry, hal: hal, sidecar: pk)
         } else {
             if cfg.draftHeadEnabled && pack != nil {
                 throw QWEngineDriverError.state("QW_MTP_DRAFT_HEAD=1 requires QW_MTP_DRAFT_HEAD_SIDECAR")
@@ -365,6 +371,10 @@ extension QWEngineDriver {
             switch hw.containerKind {
             case .incumbentHQ4G32, .bf16, .f16:
                 break
+            case .w4a8Swiz(let group), .w8a8Swiz(let group):
+                try hal.prewarm(specs: QWGemmW4A8.requiredSpecs(group: group, bits: hw.bits, useNAX: hal.caps.isMetal4TensorCapable))
+                let maxK = max(geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
+                _ = try hal.prepareW4A8Scratch(maxRows: 4096, maxK: maxK)
             case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
                 let isSHVQ = hw.containerKind.isSHVQ
                 for name in [QWGemmAQ.kernelName(bits: bits, group: group, isSHVQ: isSHVQ),
@@ -462,6 +472,11 @@ extension QWEngineDriver {
             switch w.containerKind {
             case .incumbentHQ4G32, .bf16, .f16:
                 return
+            case .w4a8Swiz(let group), .w8a8Swiz(let group):
+                let clamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
+                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
+                    group: group, bits: w.bits, useNAX: useNAX, hasGDN: geometry.gdnLayerCount > 0, swigluClamps: clamps))
+                return
             case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
                 guard let name = QWGemmAQ.gemmKernelName(bits: bits, group: group,
                                                          isSHVQ: w.containerKind.isSHVQ,
@@ -471,6 +486,7 @@ extension QWEngineDriver {
             }
         }
         func addBatchedProj(_ w: QWWeightView) {
+            if w.isInt8NAX { return }
             if QWMTPBatchedMLP.usesQ4GMKernel(w) {
                 if w.containerKind != .incumbentHQ4G32 && !mlpAQ4Prewarmed {
                     specs.append(contentsOf: QWMTPBatchedMLP.requiredMLPSpecs(includeAQ4: true).filter(\.isAQ4))
@@ -491,7 +507,9 @@ extension QWEngineDriver {
             addWeight(lw.down)
             if lw.moe == nil {
                 let gu = lw.gu.view
-                if QWMTPBatchedMLP.usesQ4GMKernel(gu) {
+                if gu.isInt8NAX {
+                    // Prewarmed in addWeight(gu).
+                } else if QWMTPBatchedMLP.usesQ4GMKernel(gu) {
                     addBatchedProj(gu)
                 } else if let name = QWGemmAQ.siluPairKernelName(bits: gu.bits, group: gu.groupSize, isSHVQ: gu.isSHVQ),
                           seenAqSilu.insert(name).inserted {
@@ -541,7 +559,7 @@ extension QWEngineDriver {
                            seenGdnInProj.insert(name).inserted {
                             specs.append(QWHalPipelineSpec(name: name))
                         }
-                    case .bf16, .f16:
+                    case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
                         break
                     }
                 }
@@ -601,7 +619,7 @@ extension QWEngineDriver {
         let mtpSharedAttentionPartials: QWMRegion?
         if attnDecode != nil {
             let maxDecodeSplits = effectiveMaxTokens > 262_144 ? QWAttnDecode.maxLongContextSplits : QWAttnDecode.maxSplits
-            let bytes = QWAttnDecode.decodePartialsBytesBatched(T: min(8, mtpDrafts + 1), geometry: geometry, maxSplits: maxDecodeSplits)
+            let bytes = QWAttnDecode.decodePartialsBytesBatched(T: min(16, mtpDrafts + 1), geometry: geometry, maxSplits: maxDecodeSplits)
             let offset = try asub.allocate(bytes: bytes)
             mtpSharedAttentionPartials = QWMRegion(buffer: asub.region.buffer, base: asub.region.base + offset, length: bytes)
         } else {

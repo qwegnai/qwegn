@@ -33,11 +33,12 @@ extension QWDFlashDrafter {
         weight: DFlashLinearWeight,
         input: QWTensorValue,
         output: QWTensorValue,
-        rows: Int
+        rows: Int,
+        skipQuantA8: Bool = false
     ) throws {
         switch weight {
         case .quant(let w):
-            try encodeQ4Matmul(enc, weight: w, input: input, output: output, rows: rows)
+            try encodeQ4Matmul(enc, weight: w, input: input, output: output, rows: rows, skipQuantA8: skipQuantA8)
         case .bf16(let bank):
             try QWGemmFP.encodeBF16(
                 enc, hal: hal, weight: bank,
@@ -77,9 +78,10 @@ extension QWDFlashDrafter {
                         weight: QWWeightView,
                         input: QWTensorValue,
                         output: QWTensorValue,
-                        rows: Int) throws {
+                        rows: Int,
+                        skipQuantA8: Bool = false) throws {
         if !Self.usesQ4GMKernel(weight) {
-            try encodeAQMatmul(enc, weight: weight, input: input, output: output, rows: rows)
+            try encodeAQMatmul(enc, weight: weight, input: input, output: output, rows: rows, skipQuantA8: skipQuantA8)
             return
         }
         let n = weight.n, k = weight.k
@@ -451,7 +453,6 @@ extension QWDFlashDrafter {
         let R = config.selectorRank
         let topK = config.selectorTopK
         let hasConv = config.convKernelSize > 0
-        let convProjDim = hasConv ? (2 * config.convKernelSize * (H / max(1, config.convGroupSize))) : 0
         let safeAnchor = Self.clampToken(pendingToken, vocab: V)
         let safeMask = Self.clampToken(config.maskTokenId, vocab: V)
 
@@ -505,7 +506,9 @@ extension QWDFlashDrafter {
                 let lw = layers[l]
                 if useConv, let acProj = lw.attnConvProj, let acBase = lw.attnConvBase, let pDyn = propDyn {
                     encodeRMSNorm(enc, x: propX, gamma: lw.ln1, y: propNorm, yRot: propNorm, rows: M, mode: 0); bar()
-                    encodeF16GemvBatched(enc, w: acProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                    try QWGemmFP.encodeBF16(enc, hal: hal, weight: acProj,
+                                            x: QWFPBufferSlice(propNorm), y: QWFPBufferSlice(pDyn),
+                                            m: M, inDtype: .f16, outDtype: .f32, minNaxRows: 4); bar()
                     encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propRot, rows: M, mode: 0); bar()
                 }
                 try encodeLinearMatmul(enc, weight: lw.qkvProj, input: propRot, output: qkvProp, rows: M); bar()
@@ -596,7 +599,9 @@ extension QWDFlashDrafter {
                     try encodeLinearMatmul(enc, weight: lw.oProj, input: attnOut, output: propNorm, rows: M); bar()
                     encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: acBase, outOrResidual: propX, rows: M, mode: 1); bar()
                     encodeRMSNorm(enc, x: propX, gamma: lw.ln2, y: propNorm, yRot: propNorm, rows: M, mode: 0); bar()
-                    encodeF16GemvBatched(enc, w: mcProj, x: propNorm, y: pDyn, n: convProjDim, k: H, m: M); bar()
+                    try QWGemmFP.encodeBF16(enc, hal: hal, weight: mcProj,
+                                            x: QWFPBufferSlice(propNorm), y: QWFPBufferSlice(pDyn),
+                                            m: M, inDtype: .f16, outDtype: .f32, minNaxRows: 4); bar()
                     encodeConvApply(enc, x: propNorm, dyn: pDyn, baseKernel: mcBase, outOrResidual: propRot, rows: M, mode: 0); bar()
                 }
 
@@ -646,7 +651,9 @@ extension QWDFlashDrafter {
             try Self.encodeSlicedHeadLogits(
                 enc, hal: hal, headStorage: ownStorage, geometry: geometry,
                 xRot16: propRotSlice, xNorm16: propNormSlice, xRot32: propRot32Slice,
-                yLogits32: logitsSlice, rows: D, vocabRows: vocabRows
+                yLogits32: logitsSlice, rows: D, vocabRows: vocabRows,
+                softcap: config.finalLogitSoftcapping, logitScale: config.logitOutputMultiplier,
+                w4a8Scratch: w4a8Scratch
             )
         } else {
             try encodeHeadLogits(enc, propRotSlice, propNormSlice, propRot32Slice, logitsSlice, D, vocabRows)
@@ -661,7 +668,7 @@ extension QWDFlashDrafter {
         enc.setBytes(&vocabU, length: 4, index: 3)
         enc.setBytes(&topKU, length: 4, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: 256, height: D, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         bar()
 
         enc.setComputePipelineState(psoTop16Stage2)

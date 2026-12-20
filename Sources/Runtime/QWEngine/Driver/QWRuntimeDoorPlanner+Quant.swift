@@ -12,7 +12,7 @@ extension QWRuntimeDoorPlanner {
         public enum HeadKind: Sendable, Equatable {
             case f16
             case bf16
-            case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool)
+            case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool, isW4A8: Bool = false, isW8A8: Bool = false)
 
             func headPipelineKind(includeBF16F16Fallback: Bool) -> QWHeadPipelineKind {
                 switch self {
@@ -20,13 +20,15 @@ extension QWRuntimeDoorPlanner {
                     return .f16
                 case .bf16:
                     return .bf16(includeF16Fallback: includeBF16F16Fallback)
-                case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ):
+                case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8):
                     return .q4g(
                         isIncumbent: isIncumbent,
                         isAQ4: isAQ4,
                         bits: bits,
                         group: group,
-                        isSHVQ: isSHVQ
+                        isSHVQ: isSHVQ,
+                        isW4A8: isW4A8,
+                        isW8A8: isW8A8
                     )
                 }
             }
@@ -51,7 +53,7 @@ extension QWRuntimeDoorPlanner {
                 switch kind {
                 case .nativeAffine(4, 32), .rotatedHQ(4, 32):
                     return true
-                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq, .bf16, .f16:
+                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq, .w4a8Swiz, .w8a8Swiz, .bf16, .f16:
                     return false
                 }
             }
@@ -64,7 +66,7 @@ extension QWRuntimeDoorPlanner {
             var usesRotated = false
             var hasSub2 = false
             for entry in pack.tensors.values {
-                if PlaneLayout.resolve(entry) == .hq4, entry.hq?.vq != "aq" {
+                if PlaneLayout.resolve(entry) == .hq4, entry.isRotatedHQ {
                     usesRotated = true
                 }
                 if let kind = containerKind(for: entry) {
@@ -115,19 +117,23 @@ extension QWRuntimeDoorPlanner {
                             let isInc = kind.isIncumbentContainer
                             headKind = .q4g(
                                 isIncumbent: isInc,
-                                isAQ4: !isInc,
+                                isAQ4: !isInc && !kind.isInt8NAX,
                                 bits: kind.bits,
                                 group: kind.groupSize,
-                                isSHVQ: kind.isSHVQ
+                                isSHVQ: kind.isSHVQ,
+                                isW4A8: kind.isW4A8,
+                                isW8A8: kind.isW8A8
                             )
                         } else if isEmbedTokensTensor(name) {
                             let isInc = kind.isIncumbentContainer
                             embedHeadKind = .q4g(
                                 isIncumbent: isInc,
-                                isAQ4: !isInc,
+                                isAQ4: !isInc && !kind.isInt8NAX,
                                 bits: kind.bits,
                                 group: kind.groupSize,
-                                isSHVQ: kind.isSHVQ
+                                isSHVQ: kind.isSHVQ,
+                                isW4A8: kind.isW4A8,
+                                isW8A8: kind.isW8A8
                             )
                         }
                     } else if isLMHeadTensor(name) {
@@ -193,7 +199,7 @@ extension QWRuntimeDoorPlanner {
             switch format {
             case .hq4G32:
                 return (4, 32, false)
-            case .hqBlock(let bits, let group, _, _, _, _, _, _, _, let denseSHVQ, _, _):
+            case .hqBlock(let bits, let group, _, _, _, _, _, _, _, let denseSHVQ, _, _, _, _):
                 return (bits, group, denseSHVQ)
             case .nativeAffine(let bits, let group):
                 return (bits, group, false)
@@ -210,11 +216,18 @@ extension QWRuntimeDoorPlanner {
             case .hq4G32:
                 set.insert(.incumbentHQ4G32)
             case .hqBlock(let bits, let group, let eBits, let eGroup, let dInc, let eInc,
-                          let edBits, let edGroup, let edInc, let dShvq, let eShvq, let edShvq):
+                          let edBits, let edGroup, let edInc, let dShvq, let eShvq, let edShvq,
+                          let denseMLP, let denseMLPDown):
                 let denseKind: QWWeightView.ContainerKind = dShvq
                     ? .shvq(bits: bits, group: group)
                     : (dInc ? .incumbentHQ4G32 : .rotatedHQ(bits: bits, group: group))
                 set.insert(denseKind)
+                for spec in [denseMLP, denseMLPDown].compactMap({ $0 }) {
+                    let k: QWWeightView.ContainerKind = spec.isSHVQ
+                        ? .shvq(bits: spec.bits, group: spec.groupSize)
+                        : (spec.isIncumbent ? .incumbentHQ4G32 : .rotatedHQ(bits: spec.bits, group: spec.groupSize))
+                    set.insert(k)
+                }
                 if let eb = eBits, let eg = eGroup {
                     let k: QWWeightView.ContainerKind = eShvq
                         ? .shvq(bits: eb, group: eg)

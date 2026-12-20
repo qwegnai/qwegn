@@ -181,7 +181,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     private static func validate(checkpoint ck: QWVisionCheckpoint) throws {
         defer { ck.releaseBacking() }
         let cfg = ck.config
-        let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral
+        let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral || cfg.architecture == .museGlimmer
             || (cfg.numPosEmbeds > 0 && cfg.posSide * cfg.posSide == cfg.numPosEmbeds)
         guard cfg.dim > 0, cfg.heads > 0, cfg.kvHeads > 0, cfg.heads % cfg.kvHeads == 0,
               cfg.headDim * cfg.heads == cfg.dim, validPos else {
@@ -212,6 +212,18 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
                   ck.has("patch_merger.merging_layer.weight"),
                   ck.has("vision_language_adapter.w_in.weight") else {
                 throw QWVisionError.missingTensor("pixtral vision tensors missing")
+            }
+            return
+        }
+        if cfg.architecture == .museGlimmer {
+            guard ck.has("patch_embedder.patch_embedding.weight") || ck.has("patch_embedding.weight"),
+                  ck.has("patch_embedder.position_embedding_table.weight") || ck.has("position_embedding_table.weight"),
+                  ck.has("ln_pre.weight"),
+                  ck.has("ln_post.weight"),
+                  ck.has("layers.0.norm1.weight"),
+                  ck.has("vision_adapter.fc1.weight"),
+                  ck.has("vision_projection.weight") else {
+                throw QWVisionError.missingTensor("muse_glimmer vision tensors missing")
             }
             return
         }
@@ -261,6 +273,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         case .lfm3VL: return .lfm3VL(QWLFM3VisionRef(weights: try QWLFM3VisionWeights(checkpoint: ck)))
         case .siglip2: return .siglip2(QWSigLIP2VisionRef(weights: try QWSigLIP2VisionWeights(checkpoint: ck)))
         case .pixtral: return .pixtral(QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: ck)))
+        case .museGlimmer: return .museGlimmer(QWMuseGlimmerVisionRef(weights: try QWMuseGlimmerVisionWeights(checkpoint: ck)))
         }
     }
 

@@ -583,7 +583,12 @@ public struct ChatCompletionRequest: Codable, Sendable {
 
     /// Returns a copy of this request with an explicit resolved reasoning effort tier (`off|low|xhigh`),
     /// or a budget-only override (`budgetOnly: true`) that preserves PrefixCache on >= 32K contexts.
-    public func withResolvedReasoningEffort(_ resolved: String, budgetOnly: Bool = false) -> ChatCompletionRequest {
+    public func withResolvedReasoningEffort(
+        _ resolved: String,
+        budgetOnly: Bool = false,
+        autoTemperature: Double? = nil,
+        autoTopP: Double? = nil
+    ) -> ChatCompletionRequest {
         let nextEnable: Bool? = budgetOnly ? enableThinking : (resolved == "off" ? false : true)
         let nextEffort: String? = budgetOnly ? reasoningEffort : resolved
         let nextReasoning: ReasoningConfig? = budgetOnly ? reasoning : nil
@@ -593,14 +598,17 @@ public struct ChatCompletionRequest: Codable, Sendable {
         } else {
             reasoningBudget
         }
+        let applyAutoSampling = (temperature == nil && topP == nil)
+        let nextTemp = applyAutoSampling ? autoTemperature : temperature
+        let nextTopP = applyAutoSampling ? autoTopP : topP
         return ChatCompletionRequest(
             model: model, messages: messages, tools: tools, toolChoice: toolChoice,
             parallelToolCalls: parallelToolCalls, responseFormat: responseFormat,
             logprobs: logprobs, topLogprobs: topLogprobs, n: n,
             continueFinalMessage: continueFinalMessage, addGenerationPrompt: addGenerationPrompt,
             stream: stream, maxTokens: maxTokens, maxCompletionTokens: maxCompletionTokens,
-            minTokens: minTokens, ignoreEos: ignoreEos, temperature: temperature,
-            topP: topP, topK: topK, repetitionPenalty: repetitionPenalty, seed: seed, stop: stop,
+            minTokens: minTokens, ignoreEos: ignoreEos, temperature: nextTemp,
+            topP: nextTopP, topK: topK, repetitionPenalty: repetitionPenalty, seed: seed, stop: stop,
             enableThinking: nextEnable, reasoningEffort: nextEffort, reasoning: nextReasoning,
             reasoningBudget: nextBudget, chatTemplateKwargs: nextKwargs,
             metadata: metadata, user: user, sessionId: sessionId,

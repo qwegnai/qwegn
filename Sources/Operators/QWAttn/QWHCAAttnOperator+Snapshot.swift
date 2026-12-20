@@ -145,7 +145,7 @@ extension QWHCAAttnOperator {
             case .shvq: baseInc = 2
             case .f16: baseInc = 3
             case .bf16: baseInc = 4
-            case .rotatedHQ, .nativeAffine: baseInc = 0
+            case .rotatedHQ, .nativeAffine, .w4a8Swiz, .w8a8Swiz: baseInc = 0
             }
             precondition(baseInc != 4, "QWHCAAttnOperator: woA must be .f16 or quantized (not .bf16)")
             bits = UInt32(w.bits)

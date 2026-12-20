@@ -104,7 +104,8 @@ extension QWEngineDriver {
                                     shortConvRing: slot.shortConvRing,
                                     isSparseMoE: geometry.numExperts > 1,
                                     geometry: geometry,
-                                    drafterWeightBytes: drafterBytes)
+                                    drafterWeightBytes: drafterBytes,
+                                    flatNAXTile16: hal.caps.isMetal4TensorCapable && geometry.numExperts <= 1)
             s.attnKVViews = try kvCache.layerViewsAll(h, layers: attnLayers)
             if let mtpCache, let mtpH {
                 s.mtpKVViews = [try mtpCache.layerViews(mtpH, layer: 0)]
@@ -154,6 +155,7 @@ extension QWEngineDriver {
         if mlaOperator?.stateOwner === session { mlaOperator?.stateOwner = nil }
         if lsaOperator?.stateOwner === session { lsaOperator?.stateOwner = nil }
         if mbsaOperator?.stateOwner === session { mbsaOperator?.stateOwner = nil }
+        dflashDrafter?.invalidatePreprojectedContext()
         session.stochastic?.stream.cancelActiveRound()
         if let owner = session.stochastic { session.roundRecord.samplerDrawIndex = owner.stream.drawsConsumed }
         if verifiedSession === session {
@@ -209,6 +211,7 @@ extension QWEngineDriver {
             _ = syncCommitFailure(for: session, cb: cb)
         }
         try claimMLAIndexerState(session)
+        dflashDrafter?.invalidatePreprojectedContext()
         try QWEngineSessionState.restore(session, to: snapshot, cache: kvCache,
                                         mtpCache: mtpCache, attnLayers: attnLayers)
         if hcaOperator != nil || mlaOperator != nil || lsaOperator != nil || mbsaOperator != nil {

@@ -116,18 +116,16 @@ enum QWMoEChain {
         let E = geometry.numExperts
         let K = geometry.expertsPerTok
         let ISh = geometry.sharedExpertIntermediate
+        let needsNAXForW4A8 = moe.gateUp.isInt8NAX || moe.down.isInt8NAX
         let isGroupedNax = rows > 8 && geometry.supportsGroupedNAXMoEPrefill
-            && hal.caps.supportsSimdgroupMMA
+            && (needsNAXForW4A8 ? hal.caps.isMetal4TensorCapable : hal.caps.supportsSimdgroupMMA)
             && (streamer == nil || (moe.coldGateUp != nil && moe.coldDown != nil))
             && s.expOff != nil && s.sortedPair != nil && s.sortedTok != nil
             && s.invPerm != nil && s.tileE != nil && s.tileR != nil
             && s.tileCount != nil && s.gu16 != nil && s.dnHi != nil
             && s.naxX16 != nil
         let skipRot32 = isGroupedNax && (ISh == 0 || (rows >= 64 && H % 64 == 0 && (2 * ISh) % 64 == 0))
-        // The bridge: the f16 normed hidden → the rotated and the un-rotated
-        // f32 copies. The router reads the un-rotated one (its weight is the
-        // packer's raw plane); the expert GEMMs read the rotated one (the
-        // packer rotates every weight's input dimension).
+        // The bridge: f16 normed hidden → rotated and un-rotated f32 copies.
         try QWGemm.encodeMoEBridgeF16ToF32(enc, hal: hal, x: x16,
                                            xRot32: s.xRot32, xPlain32: s.xPlain32,
                                            rows: rows, hidden: H, skipRot32: skipRot32)

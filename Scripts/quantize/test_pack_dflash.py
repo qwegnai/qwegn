@@ -366,6 +366,77 @@ class TestPackDFlash(unittest.TestCase):
                     src, root / "out-bad-hq4", quant="shvq4_g32", target_head_source=qwp_hq4_dir
                 )
 
+    def test_pack_qad_fractional_q4_dflash_w4a8_and_aq4(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "Muse-Glimmer-1.5-30B-INT4-assistant"
+            src.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "architectures": ["DFlash2DraftModel"],
+                "model_type": "qwen3",
+                "hidden_size": 256,
+                "vocab_size": 64,
+                "intermediate_size": 512,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "dflash_config": {
+                    "block_size": 16,
+                    "conv_group_size": 16,
+                    "conv_kernel_size": 2,
+                    "mask_token_id": 15,
+                    "selector_rank": 32,
+                    "selector_top_k": 16,
+                    "target_layer_ids": [1, 3],
+                },
+            }
+            (src / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            g = torch.Generator().manual_seed(77)
+            tensors: dict[str, torch.Tensor] = {
+                "hidden_norm.weight": torch.ones(256, dtype=torch.bfloat16),
+                "norm.weight": torch.ones(256, dtype=torch.bfloat16),
+                "layers.0.input_layernorm.weight": torch.ones(256, dtype=torch.bfloat16),
+                "layers.0.post_attention_layernorm.weight": torch.ones(256, dtype=torch.bfloat16),
+                "layers.0.self_attn.q_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+                "layers.0.self_attn.k_norm.weight": torch.ones(64, dtype=torch.bfloat16),
+                "layers.0.attention_conv.base_kernel": torch.ones(2, 2, 256, dtype=torch.bfloat16),
+                "layers.0.attention_conv.kernel_projection.weight": torch.zeros(64, 256, dtype=torch.bfloat16),
+                "layers.0.mlp_conv.base_kernel": torch.ones(2, 2, 256, dtype=torch.bfloat16),
+                "layers.0.mlp_conv.kernel_projection.weight": torch.zeros(64, 256, dtype=torch.bfloat16),
+                "candidate_selector.hidden_projection.weight": torch.zeros(32, 256, dtype=torch.bfloat16),
+                "candidate_selector.predecessor_codebook": torch.zeros(64, 32, dtype=torch.bfloat16),
+                "candidate_selector.successor_codebook": torch.zeros(64, 32, dtype=torch.bfloat16),
+            }
+            for stem, n, k in (
+                ("fc", 256, 512),
+                ("layers.0.self_attn.q_proj", 256, 256),
+                ("layers.0.self_attn.k_proj", 128, 256),
+                ("layers.0.self_attn.v_proj", 128, 256),
+                ("layers.0.self_attn.o_proj", 256, 256),
+                ("layers.0.mlp.gate_proj", 512, 256),
+                ("layers.0.mlp.up_proj", 512, 256),
+                ("layers.0.mlp.down_proj", 256, 512),
+            ):
+                tensors[f"{stem}.weight_packed"] = torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8)
+                tensors[f"{stem}.weight_scale"] = (torch.rand((n, k // 256), generator=g) * 0.02 + 0.001).to(torch.float16)
+                tensors[f"{stem}.weight_offset"] = ((torch.rand((n, k // 256), generator=g) - 0.5) * 4.0).to(torch.float16)
+            save_file(tensors, str(src / "model.safetensors"))
+
+            dst_w4a8 = root / "out-w4a8"
+            stats_w4a8 = quantize_dflash_model(src, dst_w4a8, quant="w4a8_g256")
+            self.assertEqual(stats_w4a8, {"w4a8_g256": 8, "bf16": 13})
+            hdr_w4a8, counts_w4a8 = _assert_pack_integrity(self, dst_w4a8)
+            self.assertEqual(counts_w4a8["w4a8_g256"], 8)
+            self.assertEqual(hdr_w4a8["tensors"]["fc.weight"]["hq"], {"bits": 4, "group": 256, "vq": "w4a8"})
+
+            dst_aq4 = root / "out-aq4"
+            stats_aq4 = quantize_dflash_model(src, dst_aq4, quant="aq4_g256")
+            self.assertEqual(stats_aq4, {"aq4_g256": 8, "bf16": 13})
+            hdr_aq4, counts_aq4 = _assert_pack_integrity(self, dst_aq4)
+            self.assertEqual(counts_aq4["aq4_g256"], 8)
+            self.assertEqual(hdr_aq4["tensors"]["fc.weight"]["hq"], {"bits": 4, "group": 256, "vq": "aq"})
+
 
 if __name__ == "__main__":
     unittest.main()

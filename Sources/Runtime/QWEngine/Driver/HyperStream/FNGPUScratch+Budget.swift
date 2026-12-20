@@ -74,10 +74,14 @@ extension FNGPUScratch {
                    + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: 256, downRows: 64).scratchInts
                    + QWGemm.MoETilePlan(experts: ngEst, pairs: t * ngEst, gateUpRows: h, downRows: 64).scratchInts)
                 : 0
+            let compactMoEF32 = (isMoE && !isPrefill) ? (t * tk * h) : 0
+            let compactMoEI32 = (isMoE && !isPrefill)
+                ? (2 * ne + 1 + 2 * t * tk + max(QWGemmFP.MoEActiveBucketPlan.indirectBufferBytes / 4, 1))
+                : 0
             let i32Elems = (isMoE ? t * tk : 1)
                 + (isPrefill ? ((isMoE ? ne + 1 + 5 * pairP : 4) + t * a.topK) : 8)
-                + scoreElems + tcInts + (isMoE ? t * ngEst : 0) + latentPlanInts
-            let rawBytes = (pleStreamF32 + gdnF32 + qsaF32 + moeF32 + latentF32 + i32Elems) * 4 + f16Elems * 2
+                + scoreElems + tcInts + (isMoE ? t * ngEst : 0) + latentPlanInts + compactMoEI32
+            let rawBytes = (pleStreamF32 + gdnF32 + qsaF32 + moeF32 + latentF32 + compactMoEF32 + i32Elems) * 4 + f16Elems * 2
             return roundUpMiB((rawBytes * 115) / 100 + mib)
         }
 

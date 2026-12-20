@@ -127,4 +127,91 @@ final class QWChatTemplateGoldenTests: XCTestCase {
         XCTAssertEqual(passedRaises, 5)
         XCTAssertEqual(passedRenders, 19)
     }
+
+    func testMuseGlimmerChannelTemplateAndAtemToolParse() throws {
+        let src = """
+        {% generation %}<|start|>system<|message|>Reasoning strength: {{ 8 if reasoning_effort == 'low' else 512 }}.<|eot|>{% endgeneration %}{% for m in messages %}<|start|>{{ m.role }}<|message|>{{ m.content }}{{ '<|eom|>' if m.tool_calls else '<|eot|>' }}{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}
+        """
+        let tpl = try QWChatTemplate(source: src)
+        XCTAssertTrue(tpl.isChannelProtocol)
+        XCTAssertTrue(tpl.supportsThinkingTags)
+        let rendered = try tpl.render(messages: [.object([("role", .string("user")), ("content", .string("Hi"))])])
+        XCTAssertTrue(rendered.contains("<|start|>user<|message|>Hi<|eot|><|start|>assistant"))
+
+        let env = QWToolCallEnvelope.detect(in: "<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>")
+        XCTAssertEqual(env, .atem)
+
+        let raw = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">NYC</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+        let parsed = QWToolCallParser.parse(text: raw, allowChannelProtocol: true, toolEnvelopes: [.atem])
+        XCTAssertEqual(parsed.toolCalls?.count, 1)
+        XCTAssertEqual(parsed.toolCalls?[0].function.name, "get_weather")
+        XCTAssertTrue(parsed.toolCalls?[0].function.arguments.contains("NYC") == true)
+
+        let channelStream = " to=self<|message|>thinking...<|eom|><|start|>assistant to=user<|message|>final answer<|eot|>"
+        let oneShot = QWToolCallParser.parse(text: channelStream, allowChannelProtocol: true, toolEnvelopes: [.atem])
+        XCTAssertEqual(oneShot.reasoningContent, "thinking...")
+        XCTAssertEqual(oneShot.content, "final answer")
+        XCTAssertNil(oneShot.toolCalls)
+
+        let charParser = QWChatStreamParser(
+            startsInReasoning: false, allowToolCalls: true, allowReasoningTags: true,
+            allowChannelProtocol: true, toolEnvelopes: [.atem]
+        )
+        for ch in channelStream { _ = charParser.feed(String(ch)) }
+        _ = charParser.finish()
+        let streamed = charParser.result(tools: nil, truncated: false)
+        XCTAssertEqual(streamed.reasoningContent, "thinking...")
+        XCTAssertEqual(streamed.content, "final answer")
+        XCTAssertNil(streamed.toolCalls)
+
+        let toolTurn = " to=self<|message|>plan<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls><|eom|>"
+        let toolParsed = QWToolCallParser.parse(text: toolTurn, allowChannelProtocol: true, toolEnvelopes: [.atem])
+        XCTAssertEqual(toolParsed.reasoningContent, "plan")
+        XCTAssertNil(toolParsed.content)
+        XCTAssertEqual(toolParsed.toolCalls?.count, 1)
+        XCTAssertEqual(toolParsed.toolCalls?[0].function.name, "get_weather")
+        XCTAssertTrue(toolParsed.toolCalls?[0].function.arguments.contains("Tokyo") == true)
+
+        let realPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja")
+            .path
+        if FileManager.default.fileExists(atPath: realPath) {
+            let realSrc = try String(contentsOfFile: realPath, encoding: .utf8)
+            let realTpl = try QWChatTemplate(source: realSrc)
+            XCTAssertTrue(realTpl.isChannelProtocol)
+            XCTAssertTrue(realTpl.supportsThinkingTags)
+            XCTAssertEqual(realTpl.toolCallEnvelope, .atem)
+            XCTAssertEqual(realTpl.supportedReasoningEfforts, Set(["low", "medium", "high", "xhigh"]))
+            XCTAssertEqual(realTpl.resolveReasoningEffort("none"), "low")
+            XCTAssertEqual(realTpl.resolveReasoningEffort("max"), "xhigh")
+        }
+    }
+
+    func testStructuredMediaExpansionForEscapingChatTemplates() throws {
+        let src = """
+        {%- for m in messages -%}
+        {%- if m.content is string -%}
+        {{- m.content | replace('<|', '< |') -}}
+        {%- else -%}
+        {%- for part in m.content -%}
+        {%- set part_type = part.get('type', '') -%}
+        {%- if part_type in ['image', 'input_image', 'image_url'] -%}<|patch|>
+        {%- elif part_type in ['video', 'input_video', 'video_url'] -%}<|video|>
+        {%- elif part_type == 'text' -%}{{- part.get('text', '') | replace('<|', '< |') -}}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {%- endfor -%}
+        """
+        let tpl = try QWChatTemplate(source: src)
+        XCTAssertTrue(tpl.escapesStringSpecialTokensForMedia)
+        let msg: QWJson = .object([
+            ("role", .string("user")),
+            ("content", .string("<|patch|><|patch|>Describe <|fake|>")),
+        ])
+        let rendered = try tpl.render(messages: [msg])
+        XCTAssertEqual(rendered.components(separatedBy: "<|patch|>").count - 1, 2)
+        XCTAssertTrue(rendered.contains("< |fake|>"))
+        XCTAssertFalse(rendered.contains("<|fake|>"))
+    }
 }

@@ -3,6 +3,7 @@
 
 import Foundation
 import JavaScriptCore
+import os
 import QWCore
 import QWDecision
 import QWEngine
@@ -455,5 +456,97 @@ final class QWBicameralServerTests: XCTestCase {
         } catch is QWMemoryWorkspaceAccessError {
             XCTAssertTrue(true)
         }
+    }
+
+    func testAutoEffortStickySessionLatchesAcrossTurnsAnd32KBoundary() async throws {
+        let tok = try makeTokenizer()
+        let idA = try XCTUnwrap(tok.singleTokenId(forText: "A"))
+        let idYes = try XCTUnwrap(tok.singleTokenId(forText: "yes"))
+        let idNo = try XCTUnwrap(tok.singleTokenId(forText: "no"))
+        let callCounter = OSAllocatedUnfairLock(initialState: 0)
+        let loader: QWEngineLifecycleActor.DecisionRunnerLoader = { packPath, unit, _, _, _ in
+            let cfg = QWDecisionModelConfig(
+                framing: .turnVerbalizer(
+                    codesPerOption: 1, numbers: false, packSet: true,
+                    maxSetSize: 32, colonSlots: true, stateSeparator: "\n\n"
+                ),
+                topology: .packedSharedStateIsolated(maxQuestions: 32),
+                head: .vocabVerbalizer(vocabSize: 120_000, tieEmbeddings: true, sparseGatherThreshold: 256),
+                defaultScoreReadout: "mean"
+            )
+            let backend = BicameralStubBackend(
+                decisionConfig: cfg, maxContextLength: 131_072, stateCacheStats: nil
+            ) { req in
+                callCounter.withLock { $0 += 1 }
+                let slots = req.slots.enumerated().map { idx, _ in
+                    idx == 0 ? [idA: 4.0, idNo: 4.0, idYes: -4.0] : [idYes: 4.0, idNo: -4.0, idA: 4.0]
+                }.map { QWDecisionSlotOutput(tokenLogits: $0) }
+                return QWDecisionBackendOutput(slotOutputs: slots, promptTokens: 48, latencyMs: 2.0)
+            }
+            return QWLoadedDecisionSidecar(
+                runner: QWDecisionRunner(tokenizer: tok, backend: backend),
+                modelName: "mock-decision", packPath: packPath, backendKind: "metal4",
+                computeUnit: unit.rawValue, estimatedBytes: 256 << 20, supportedKinds: ["noul", "choice"]
+            )
+        }
+        let cfg = QWEngineLifecycleActor.Config(packPath: "/tmp/unused", modelName: "primary", reasoningEffort: "xhigh")
+        let actor = QWEngineLifecycleActor(config: cfg, logger: QWServerLogger(level: .none), decisionLoader: loader)
+        _ = try await actor.loadDecisionSidecar(packPath: "/tmp/mock-decision", computeUnit: .metal, loadVision: false)
+        let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: QWServerLogger(level: .none))
+        let trace = QWClientIdentity.makeTraceContext(method: "POST", route: "/v1/chat/completions", headers: [:], peerEndpoint: nil)
+        let tpl = try QWChatTemplate(source: "EFFORT={{ reasoning_effort }}\n{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}")
+        func renderEffort(_ req: ChatCompletionRequest) throws -> String {
+            var opts = QWChatTemplateOptions()
+            opts.reasoningEffort = .string(req.effectiveReasoningEffort(defaultValue: "xhigh"))
+            return try tpl.render(messages: req.toQWJsonMessages(), options: opts)
+                .components(separatedBy: "\n").first ?? ""
+        }
+        let hugePad = String(repeating: "context token padding ", count: 7000)
+
+        // (a) session_id latches Turn-1 auto effort across <32K Turn 2 and >=32K Turn 3; explicit override bypasses cache.
+        let t1 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "Solve")], reasoningEffort: "auto", sessionId: "sess-a")
+        let p1 = await server.prepareBicameralPreFlight(t1, trace: trace)
+        let t1Effort = p1.request.effectiveReasoningEffort(defaultValue: "xhigh")
+        XCTAssertEqual(t1Effort, p1.resolvedAutoEffort)
+        XCTAssertEqual(callCounter.withLock { $0 }, 1)
+
+        let t2 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "Follow up")], reasoningEffort: "auto", sessionId: "sess-a")
+        let p2 = await server.prepareBicameralPreFlight(t2, trace: trace)
+        XCTAssertEqual(p2.request.effectiveReasoningEffort(defaultValue: "xhigh"), t1Effort)
+        XCTAssertTrue(p2.extraHeaders.contains(where: { $0.contains("sticky->") }))
+        XCTAssertEqual(callCounter.withLock { $0 }, 1)
+
+        let t3 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: hugePad)], reasoningEffort: "auto", sessionId: "sess-a")
+        let p3 = await server.prepareBicameralPreFlight(t3, trace: trace)
+        XCTAssertEqual(p3.request.effectiveReasoningEffort(defaultValue: "xhigh"), t1Effort)
+        XCTAssertEqual(try renderEffort(p3.request), try renderEffort(p1.request))
+        XCTAssertEqual(callCounter.withLock { $0 }, 1)
+
+        let t4 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "Force low")], reasoningEffort: "low", sessionId: "sess-a")
+        let p4 = await server.prepareBicameralPreFlight(t4, trace: trace)
+        XCTAssertEqual(p4.request.effectiveReasoningEffort(defaultValue: "xhigh"), "low")
+        XCTAssertEqual(callCounter.withLock { $0 }, 1)
+
+        // (b) cache_salt latches Turn-1 effort across turns without session_id.
+        let s1 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "Start")], reasoningEffort: "auto", cacheSalt: "salt-1")
+        let sp1 = await server.prepareBicameralPreFlight(s1, trace: trace)
+        XCTAssertEqual(callCounter.withLock { $0 }, 2)
+        let s2 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: hugePad)], reasoningEffort: "auto", cacheSalt: "salt-1")
+        let sp2 = await server.prepareBicameralPreFlight(s2, trace: trace)
+        XCTAssertEqual(sp2.request.effectiveReasoningEffort(defaultValue: "xhigh"), sp1.resolvedAutoEffort)
+        XCTAssertEqual(callCounter.withLock { $0 }, 2)
+
+        // (c) Cold >=32K Turn 1 keeps raw "auto" and normalizes via server default ("xhigh"), never "medium".
+        let cold1 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: hugePad)], reasoningEffort: "auto", sessionId: "sess-cold")
+        let cp1 = await server.prepareBicameralPreFlight(cold1, trace: trace)
+        XCTAssertEqual(cp1.request.reasoningEffort, "auto")
+        XCTAssertEqual(cp1.request.effectiveReasoningEffort(defaultValue: "xhigh"), "xhigh")
+        XCTAssertEqual(try renderEffort(cp1.request), "EFFORT=xhigh")
+        XCTAssertEqual(callCounter.withLock { $0 }, 3)
+
+        let cold2 = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: hugePad + " next")], reasoningEffort: "auto", sessionId: "sess-cold")
+        let cp2 = await server.prepareBicameralPreFlight(cold2, trace: trace)
+        XCTAssertEqual(cp2.request.effectiveReasoningEffort(defaultValue: "xhigh"), "xhigh")
+        XCTAssertEqual(callCounter.withLock { $0 }, 3)
     }
 }

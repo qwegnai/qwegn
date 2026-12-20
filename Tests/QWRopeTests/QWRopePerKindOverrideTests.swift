@@ -133,4 +133,50 @@ final class QWRopePerKindOverrideTests: XCTestCase {
         XCTAssertEqual(dataOf(qNormExt), dataOf(qNormGen), "normed extract vs general Q mismatch")
         XCTAssertEqual(dataOf(kNormExt), dataOf(kNormGen), "normed extract vs general K mismatch")
     }
+
+    func testNoPERotaryDimsZeroParity() throws {
+        let geo = try makeGeometry(headDim: 128, rotaryDims: 128)
+        let hal: QWHal
+        do { hal = try QWHal(geometry: geo) } catch { throw XCTSkip("QWHal unavailable: \(error)") }
+
+        let seqLen = 3, posStart = 7
+        let qCols = geo.qProjOut, kvCols = geo.kvHeads * geo.headDim, totalN = geo.attnTotalN
+        let arena = try QWArena(hal: hal, weights: 1 << 20, activations: 1 << 20, kv: 0, gdnStates: 0)
+        let baseTables = QWRopeTables(rows: 32, yarn: nil, geometry: geo)
+        let ropeApply = try QWRopeApply(tables: baseTables, hal: hal, weights: arena.weightsRegion(),
+                                        arena: arena, geometry: geo)
+        let act = arena.activationsRegion()
+        let attnY = try act.allocate(QWTensorShape([seqLen * totalN], .f16))
+        let qIn = try act.allocate(QWTensorShape([seqLen * qCols], .f16))
+        let kIn = try act.allocate(QWTensorShape([seqLen * kvCols], .f16))
+        let attnVals = (0..<(seqLen * totalN)).map { Float16(sin(Float($0) * 0.053) * 1.1) }
+        var qVals = [Float16](repeating: 0, count: seqLen * qCols)
+        var kVals = [Float16](repeating: 0, count: seqLen * kvCols)
+        for s in 0..<seqLen {
+            for i in 0..<qCols { qVals[s * qCols + i] = attnVals[s * totalN + i] }
+            for i in 0..<kvCols { kVals[s * kvCols + i] = attnVals[s * totalN + qCols + i] }
+        }
+        writeF16(attnY, attnVals); writeF16(qIn, qVals); writeF16(kIn, kVals)
+
+        let qExt = try act.allocate(QWTensorShape([seqLen * qCols], .f16))
+        let kExt = try act.allocate(QWTensorShape([seqLen * kvCols], .f16))
+        let vExt = try act.allocate(QWTensorShape([seqLen * kvCols], .f16))
+        let qGen = try act.allocate(QWTensorShape([seqLen * qCols], .f16))
+        let kGen = try act.allocate(QWTensorShape([seqLen * kvCols], .f16))
+
+        guard let (cb, enc) = hal.begin() else { throw XCTSkip("no command buffer") }
+        try ropeApply.encodeExtractQK(
+            enc, hal: hal, attnY: attnY, qOut: qExt, kOut: kExt, vOut: vExt,
+            wq: nil, wk: nil, positionStart: posStart, count: seqLen, rotaryDims: 0)
+        try ropeApply.encodeQK(
+            enc, hal: hal, q: qIn, k: kIn, wq: nil, wk: nil, qOut: qGen, kOut: kGen,
+            positionStart: posStart, count: seqLen, rotaryDims: 0)
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        XCTAssertEqual(dataOf(qExt), dataOf(qIn), "NoPE extract Q must be bit-exact passthrough")
+        XCTAssertEqual(dataOf(kExt), dataOf(kIn), "NoPE extract K must be bit-exact passthrough")
+        XCTAssertEqual(dataOf(qGen), dataOf(qIn), "NoPE general Q must be bit-exact passthrough")
+        XCTAssertEqual(dataOf(kGen), dataOf(kIn), "NoPE general K must be bit-exact passthrough")
+    }
 }

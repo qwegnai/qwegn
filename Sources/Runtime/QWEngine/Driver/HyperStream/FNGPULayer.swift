@@ -543,6 +543,7 @@ public enum FNGPULayerPasses {
             fpDown: m.fpDown,
             exactFP32Router: m.exactFP32Router
         )
+        let needCompactActive = m.gateUp.isInt8NAX || m.down.isInt8NAX
         let scratch = QWMoEOperator.Scratch(
             xRot32: s.rot32, xPlain32: mixed,
             logits: s.logits, idx: s.idx, wts: s.wRoute,
@@ -559,11 +560,14 @@ public enum FNGPULayerPasses {
             zLatent32: s.zLatent32,
             latentStage1Plan: s.latentStage1Plan,
             latentStage4Plan: s.latentStage4Plan,
-            maxTileWidth: s.width
+            maxTileWidth: s.width,
+            activeExperts: needCompactActive ? s.activeExperts : nil,
+            activeIndirect: needCompactActive ? s.activeIndirect : nil
         )
         let rotateFn: ((inout any MTLComputeCommandEncoder) throws -> Void)? =
             cb.map { buf in { try ctx.hal.rotateEncoder(buf, &$0) } }
-        let usePrecast16 = (m.fpGateUp == nil && m.gateUp.containerKind != .bf16 && T >= 64)
+        let usePrecast16 = (m.fpGateUp == nil && m.gateUp.containerKind != .bf16 && T >= 64
+            && m.gateUp.isRotated == ctx.hal.weightBasis.rotatesActivations)
         try QWMoEOperator.encodeResident(
             &enc, hal: ctx.hal, weights: weights, scratch: scratch,
             input: .f32PreRotated(plain: mixed, rotated: s.rot32, prefillPrecast16: usePrecast16 ? s.naxX16 : nil),

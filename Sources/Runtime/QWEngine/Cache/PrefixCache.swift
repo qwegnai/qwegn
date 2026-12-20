@@ -402,30 +402,26 @@ extension QWEngineDriver {
         return false
     }
 
-    func prepareSuffixKVCacheWrites(
-        _ session: QWEngineSession,
-        store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
-        from startPos: Int,
-        to endPos: Int,
-        permit: QWGenerationPermit
-    ) throws {
+    static func suffixKVPrepareEnd(position: Int, endPos: Int, hasAnySlidingWindow: Bool) -> Int {
+        hasAnySlidingWindow ? min(endPos, position + QWKVCache.pageTokens) : endPos
+    }
+
+    func prepareSuffixKVCacheWrites(_ session: QWEngineSession, store: QWEnginePrefixStore<QWEngineCachedPrefix>?,
+                                    from startPos: Int, to endPos: Int, permit: QWGenerationPermit) throws {
         let count = endPos - startPos
         guard count > 0 else { return }
         let prepareBlock = {
             try self.flight.withLock {
                 try self.requestGate.validate(permit)
-                try self.kvCache.prepareWrites(session.kv, positions: session.position..<endPos)
+                let kvEnd = Self.suffixKVPrepareEnd(position: session.position, endPos: endPos, hasAnySlidingWindow: self.geometry.hasAnySlidingWindow)
+                try self.kvCache.prepareWrites(session.kv, positions: session.position..<kvEnd)
                 if let mtpCache = self.mtpCache, let handle = session.mtpKV {
                     let rows = mtpCache.written(handle)
                     try mtpCache.prepareWrites(handle, positions: rows..<(rows + count))
                 }
             }
         }
-        if let store {
-            try prefixPagePressure(store, session: session, prepareBlock)
-        } else {
-            try prepareBlock()
-        }
+        if let store { try prefixPagePressure(store, session: session, prepareBlock) } else { try prepareBlock() }
     }
 
     private func pinSharedBaseValue(

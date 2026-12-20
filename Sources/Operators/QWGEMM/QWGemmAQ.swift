@@ -127,8 +127,9 @@ public enum QWGemmAQ {
     }
 
     public static func naxTG16F32KernelName(bits: Int, group: Int, isSHVQ: Bool) -> String? {
-        guard isSHVQ, bits == 4, isSupported(bits: bits, group: group, isSHVQ: true) else { return nil }
-        return "qwg_gemm_shvq4_g\(group)_nax_tg16_f32"
+        guard isSHVQ, (bits == 2 || bits == 3 || bits == 4 || bits == 15),
+              isSupported(bits: bits, group: group, isSHVQ: true) else { return nil }
+        return "qwg_gemm_shvq\(bits)_g\(group)_nax_tg16_f32"
     }
 
     public static func moeGateUpF32R1KernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {
@@ -502,6 +503,10 @@ public enum QWGemmAQ {
         enc.setBytes(&k32, length: 4, index: 5)
         keysHi.bind(enc, index: 6)
         keysLo.bind(enc, index: 7)
+        if view.isSHVQ {
+            var sc = SIMD2<Float>(1.0, 0.0)
+            enc.setBytes(&sc, length: 8, index: 8)
+        }
         enc.dispatchThreadgroups(MTLSize(width: slots, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
@@ -509,7 +514,10 @@ public enum QWGemmAQ {
 
 extension QWGemm {
     public static func moeNaxSwigluKernelName(for bank: QWWeightView, useNAX: Bool = true) -> String? {
-        bank.isIncumbentContainer
+        if bank.isInt8NAX {
+            return useNAX ? QWGemmW4A8.naxGateUpSwiGLUKernelName(group: bank.groupSize, bits: bank.bits) : nil
+        }
+        return bank.isIncumbentContainer
             ? (useNAX ? "qwg_moe_nax_swiglu_q4g" : "qwg_moe_sg_swiglu_q4g")
             : QWGemmAQ.moeNaxSwigluKernelName(bits: bank.bits, group: bank.groupSize, isSHVQ: bank.isSHVQ, useNAX: useNAX)
     }
@@ -529,6 +537,14 @@ extension QWGemm {
         tileFilter: MoETileFilter = .all,
         swigluClamp: QWSwiGLUClampSpec? = nil
     ) throws {
+        if bank.isInt8NAX {
+            try QWGemmW4A8.encodeMoEGateUpSwiGLUNax(
+                enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff,
+                tileE: tileE, tileR: tileR, tileCount: tileCount, out16: out16,
+                intermediate: intermediate, tilePlan: tilePlan, sortedTok: sortedTok,
+                coldBank: coldBank, tileFilter: tileFilter, swigluClamp: swigluClamp)
+            return
+        }
         precondition(intermediate > 0 && intermediate % 32 == 0 && bank.k % 64 == 0,
                      "NAX MoE SwiGLU needs I multiple of 32 and K multiple of 64")
         let rowsPerExpert = 2 * intermediate
@@ -564,7 +580,12 @@ extension QWGemm {
     }
 
     public static func denseSwiGLUNaxKernelName(for weight: QWWeightView, useNAX: Bool = true) -> String? {
-        weight.isIncumbentContainer
+        if weight.isInt8NAX {
+            guard let tag = try? QWGemmW4A8.groupTag(weight.groupSize),
+                  let pfx = QWGemmW4A8.formatPrefix(bits: weight.bits) else { return nil }
+            return useNAX ? "qwg_gemm_\(pfx)_\(tag)_swiglu_nax" : "qwg_gemv_\(pfx)_\(tag)_swiglu"
+        }
+        return weight.isIncumbentContainer
             ? (useNAX ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu")
             : QWGemmAQ.swigluGemmKernelName(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ, useNAX: useNAX)
     }
@@ -579,8 +600,18 @@ extension QWGemm {
         weight: QWWeightView, x16: QWTensorValue, out16: QWTensorValue,
         rows: Int, intermediate: Int,
         xStride: Int? = nil, yStride: Int? = nil,
-        swigluClamp: QWSwiGLUClampSpec? = nil
+        swigluClamp: QWSwiGLUClampSpec? = nil,
+        w4a8Scratch: QWW4A8Scratch? = nil
     ) throws {
+        if weight.isInt8NAX {
+            try QWGemmW4A8.encodeSwiGLU(
+                enc, hal: hal, weight: weight, x: x16, out16: out16,
+                rows: rows, intermediate: intermediate,
+                xStride: xStride, yStride: yStride,
+                swigluClamp: swigluClamp, scratch: w4a8Scratch
+            )
+            return
+        }
         guard rows > 0, intermediate > 0, intermediate % 32 == 0,
               weight.k > 0, weight.k % 64 == 0, weight.n == 2 * intermediate else {
             throw QWGemmError.badShape(

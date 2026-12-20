@@ -137,7 +137,7 @@ echo "== cli smoke"
 ./.build/debug/qwg inspect Tests/QWQuantTests/fixtures/selfpack.qwp --dequant w_test --out "$CI_TMP_DIR/ci_dq.npy" | grep -q wrote || { echo "FAIL: dequant smoke"; exit 1; }
 
 echo "== phase 2: release builds & ABI gates"
-for prod in qwg-bench-kernels qwg qwg-menu; do
+for prod in qwg-bench-kernels qwg qwg-menu qwg-smc-helper; do
   set +e
   swift build -c release --product "$prod" > "$CI_TMP_DIR/${prod}_release.log" 2>&1
   bstatus=$?

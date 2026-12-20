@@ -24,7 +24,7 @@ extension QWDFlashDrafter {
         ProcessInfo.processInfo.environment["QW_DFLASH_PREPROJ"] != "0"
 
     public var usesConcurrentProposeEncoder: Bool {
-        guard mlaState == nil else { return false }
+        guard mlaState == nil, w4a8Scratch == nil else { return false }
         if config.isDSpine, Self.envDSpineSerial {
             return false
         }
@@ -153,9 +153,20 @@ extension QWDFlashDrafter {
         guard rows > 0, rows <= config.maxCacheSize, mlaState == nil else { return }
         let layerElems = rows * 2 * config.numKeyValueHeads * config.headDim
         guard kvCtx.shape.elementCount >= config.numLayers * layerElems else { return }
+        var canReuseQuantA8 = false
         for l in 0..<config.numLayers {
             let dst = kvCtx.slice(byteOffset: l * layerElems * 2, count: layerElems, dtype: .f16)
-            try encodeLinearMatmul(enc, weight: layers[l].kvProj, input: hCtx, output: dst, rows: rows)
+            let isW4A8Layer: Bool
+            if case .quant(let w) = layers[l].kvProj, w.isInt8NAX,
+               w.k <= (w4a8Scratch?.maxK ?? 0), rows <= (w4a8Scratch?.maxRows ?? 0) {
+                isW4A8Layer = true
+            } else {
+                isW4A8Layer = false
+            }
+            let skipQuant = canReuseQuantA8 && isW4A8Layer
+            try encodeLinearMatmul(enc, weight: layers[l].kvProj, input: hCtx, output: dst,
+                                   rows: rows, skipQuantA8: skipQuant)
+            canReuseQuantA8 = isW4A8Layer
         }
     }
 

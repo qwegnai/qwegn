@@ -76,17 +76,8 @@ extension QWEngineDriver {
             let mGu: QWMLPWeight
             let mDown: QWWeightView
             if let mMoE {
-                guard let v = QWMLPWeight(blocks: mMoE.gateUp.blocks,
-                                          n: 2 * geometry.moeIntermediate,
-                                          k: geometry.hidden,
-                                          bits: mMoE.gateUp.bits,
-                                          groupSize: mMoE.gateUp.groupSize,
-                                          isRotated: mMoE.gateUp.isRotated,
-                                          isIncumbentContainer: mMoE.gateUp.isIncumbentContainer,
-                                          isSHVQ: mMoE.gateUp.isSHVQ) else {
-                    throw QWEngineDriverError.weightMissing("mtp.layers.0.mlp.experts", "mtp moe gu view invalid")
-                }
-                mGu = v
+                let guFirst = try L.firstExpert(mMoE.gateUp, rows: 2 * geometry.moeIntermediate)
+                mGu = QWMLPWeight(view: guFirst)
                 mDown = try L.firstExpert(mMoE.down, rows: geometry.hidden)
             } else {
                 mGu = try L.packedGU("mtp.layers.0.")
@@ -175,8 +166,8 @@ extension QWEngineDriver {
         )
         let isDFlash = resolvedCfg.mtpBackend == .dflash2 && startup.mtpDrafts > 0
         let headRotated: Bool = switch profile.headKind {
-        case .q4g(let isIncumbent, let isAQ4, _, _, _):
-            isIncumbent || !isAQ4
+        case .q4g(let isIncumbent, let isAQ4, _, _, _, let isW4A8, let isW8A8):
+            !isW4A8 && !isW8A8 && (isIncumbent || !isAQ4)
         case .f16, .bf16:
             false
         }
@@ -201,6 +192,25 @@ extension QWEngineDriver {
         let gdnNormSig = startup.geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
         let gdnGateSc = startup.geometry.gdnGatingConfig?.outputGateScale
 
+        if profile.containerKinds.contains(where: \.isInt8NAX) {
+            var maxK = max(
+                2 * startup.geometry.hidden,
+                max(startup.geometry.gdnZChannels,
+                    max(startup.geometry.intermediate,
+                        max(startup.geometry.moeIntermediate,
+                            max(startup.geometry.sharedExpertIntermediate,
+                                startup.geometry.qHeads * startup.geometry.headDim))))
+            )
+            if let pack = startup.pack {
+                for entry in pack.tensors.values where entry.isInt8NAX {
+                    if let cols = entry.shape.last { maxK = max(maxK, cols) }
+                }
+            }
+            _ = try startup.hal.prepareW4A8Scratch(
+                maxRows: min(max(16, startup.prefillChunkSize), 4096),
+                maxK: maxK
+            )
+        }
         if prewarmDoors == QWKernelInventory.all || prewarmDoors == QWKernelInventory.dense {
             let specs = QWRuntimeDoorPlanner.planStandard(
                 geometry: startup.geometry,
@@ -281,7 +291,7 @@ extension QWEngineDriver {
         guard windows.contains(where: { $0 > 0 }) else { return nil }
         func weightsFor(_ tok: Int, chunk: Int) -> [Int] {
             windows.map { w in
-                let cap = w > 0 ? min(tok, w + chunk + 512) : tok
+                let cap = QWEngineDriver.swaPoolTokenCapacity(window: w, maxTokens: tok, prefillChunk: chunk)
                 return QWEngineDriver.kvPagesPerPool(maxTokens: cap)
             }
         }

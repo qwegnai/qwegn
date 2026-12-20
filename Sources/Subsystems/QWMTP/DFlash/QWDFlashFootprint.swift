@@ -155,6 +155,9 @@ public enum QWDFlashFootprint {
             total += aligned(maxD * config.selectorRank * 4)
         }
         total += aligned(QWSparseProposalBuffers.allocationBytes(maxRows: maxD))
+        let w4a8Rows = min(max(maxB, 256), max(16, maxCtx))
+        let w4a8K = max(max(1, config.targetLayerIds.count) * h, i)
+        total += aligned(QWW4A8Scratch.requiredBytes(maxRows: w4a8Rows, maxK: w4a8K))
         return max(32 << 20, total + (16 << 20))
     }
 
@@ -209,7 +212,10 @@ extension QWDFlashDrafter {
         xRot32: QWTensorValue? = nil,
         yLogits32: QWTensorValue,
         rows: Int,
-        vocabRows: Int
+        vocabRows: Int,
+        softcap: Float = 0.0,
+        logitScale: Float = 1.0,
+        w4a8Scratch: QWW4A8Scratch? = nil
     ) throws {
         guard vocabRows > 0 else {
             throw QWDFlashError.state("QWDFlashDrafter: invalid vocabRows=\(vocabRows)")
@@ -218,8 +224,9 @@ extension QWDFlashDrafter {
         case .q4g(let hw):
             let w: QWWeightView
             if vocabRows < hw.n {
+                let backingRows = hw.isInt8NAX ? min(hw.n, ((vocabRows + 15) / 16) * 16) : vocabRows
                 let sliced = hw.blocks.slice(
-                    byteOffset: 0, count: (vocabRows * hw.rowBytes) / 2, dtype: .f16
+                    byteOffset: 0, count: (backingRows * hw.rowBytes) / 2, dtype: .f16
                 )
                 guard let sub = hw.subview(blocks: sliced, n: vocabRows, k: hw.k) else {
                     throw QWDFlashError.state("QWDFlashDrafter: failed to slice lm_head to vocabRows=\(vocabRows)")
@@ -230,11 +237,20 @@ extension QWDFlashDrafter {
             }
             if rows >= 2 {
                 let x16 = w.isRotated ? xRot16 : xNorm16
-                try QWHead.encodeBatched(enc, hal: hal, view: w, x: x16, y: yLogits32, m: rows, preferNAX: true)
+                try QWHead.encodeBatched(enc, hal: hal, view: w, x: x16, y: yLogits32, m: rows,
+                                         preferNAX: true, softcap: softcap, logitScale: logitScale,
+                                         w4a8Scratch: w4a8Scratch)
             } else if w.isRotated, let xRot32 {
                 try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: w, x: xRot32, y: yLogits32, rows: rows)
+                if softcap > 0 || logitScale != 1.0 {
+                    enc.memoryBarrier(scope: .buffers)
+                    try QWHead.encodeSoftcapF32(enc, hal: hal, logits: yLogits32, count: rows * vocabRows,
+                                                softcap: softcap, logitScale: logitScale)
+                }
             } else {
-                try QWHead.encodeQ4g(enc, hal: hal, weight: w, x: w.isRotated ? xRot16 : xNorm16, y: yLogits32)
+                try QWHead.encodeQ4g(enc, hal: hal, weight: w, x: w.isRotated ? xRot16 : xNorm16,
+                                     y: yLogits32, softcap: softcap, logitScale: logitScale,
+                                     w4a8Scratch: w4a8Scratch)
             }
         case .f16(let w):
             let slicedW = vocabRows < geometry.vocab
@@ -242,7 +258,7 @@ extension QWDFlashDrafter {
                 : w
             try QWHead.encodeF16(
                 enc, hal: hal, w: slicedW, x: xNorm16, y: yLogits32,
-                geometry: geometry, M: rows, N: vocabRows
+                geometry: geometry, M: rows, N: vocabRows, softcap: softcap, logitScale: logitScale
             )
         case .bf16(let w):
             let slicedW = vocabRows < geometry.vocab
@@ -250,7 +266,7 @@ extension QWDFlashDrafter {
                 : w
             try QWHead.encodeBF16(
                 enc, hal: hal, w: slicedW, x: xNorm16, y: yLogits32,
-                geometry: geometry, M: rows, N: vocabRows
+                geometry: geometry, M: rows, N: vocabRows, softcap: softcap, logitScale: logitScale
             )
         }
     }

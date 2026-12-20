@@ -116,6 +116,7 @@ extension QWEngineDriver {
         if let hca = hcaOperator { visitUnique(hca.region.buffer, usage: [.read, .write]) }
         if let hcaLsa = hcaLsaBuffer { visitUnique(hcaLsa, usage: .read) }
         if let mhc = mhcSplit { visitUnique(mhc.partials, usage: [.read, .write]) }
+        if let w4a8 = hal.w4a8Scratch { visitUnique(w4a8.buffer, usage: [.read, .write]) }
         if let ce = coldEvents {
             visitUnique(ce.promoList, usage: [.read, .write])
             visitUnique(ce.bridgeTick, usage: [.read, .write])

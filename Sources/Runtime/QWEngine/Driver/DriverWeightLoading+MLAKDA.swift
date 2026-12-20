@@ -386,36 +386,34 @@ extension QWEngineDriver.WeightLoader {
             o: o, wq: nil, wkTiled: nil, mla: mlaW)
     }
 
-    mutating func allocateColdBankPair(coldE: Int, i: Int, h: Int) throws -> (gu: QWWeightView, down: QWWeightView) {
-        let guElems = (coldE * 2 * i * format.expertRowBytes(k: h)) / 2
-        let downElems = (coldE * h * format.expertDownRowBytes(k: i)) / 2
+    mutating func allocateColdBankPair(
+        coldE: Int, i: Int, h: Int,
+        guKind: QWWeightView.ContainerKind, downKind: QWWeightView.ContainerKind
+    ) throws -> (gu: QWWeightView, down: QWWeightView) {
+        let guElems = (coldE * 2 * i * guKind.rowBytes(k: h)) / 2
+        let downElems = (coldE * h * downKind.rowBytes(k: i)) / 2
         let guBlocks = try allocateWeight(QWTensorShape([guElems], .f16))
         let downBlocks = try allocateWeight(QWTensorShape([downElems], .f16))
         let guDst = guBlocks.region.buffer.contents().advanced(by: guBlocks.region.base + guBlocks.offset)
         let dnDst = downBlocks.region.buffer.contents().advanced(by: downBlocks.region.base + downBlocks.offset)
         withExtendedLifetime(guBlocks.region.buffer) { _ = memset(guDst, 0, guElems * 2) }
         withExtendedLifetime(downBlocks.region.buffer) { _ = memset(dnDst, 0, downElems * 2) }
-        guard let guView = QWWeightView(blocks: guBlocks, n: coldE * 2 * i, k: h,
-                                        bits: format.expertBits, groupSize: format.expertGroupSize,
-                                        isRotated: hl.weightBasis.rotatesActivations,
-                                        isIncumbentContainer: format.expertIsIncumbentContainer,
-                                        isSHVQ: format.expertIsSHVQ),
-              let downView = QWWeightView(blocks: downBlocks, n: coldE * h, k: i,
-                                          bits: format.expertDownBits, groupSize: format.expertDownGroupSize,
-                                          isRotated: hl.weightBasis.rotatesActivations,
-                                          isIncumbentContainer: format.expertDownIsIncumbentContainer,
-                                          isSHVQ: format.expertDownIsSHVQ) else {
+        guard let guView = QWWeightView(blocks: guBlocks, n: coldE * 2 * i, k: h, containerKind: guKind),
+              let downView = QWWeightView(blocks: downBlocks, n: coldE * h, k: i, containerKind: downKind) else {
             throw QWEngineDriverError.weightMissing("sharedColdBanks", "cold expert staging bank view invalid")
         }
         return (gu: guView, down: downView)
     }
 
-    mutating func ensureSharedColdBanks(coldE: Int, i: Int, h: Int) throws -> (gu: QWWeightView, down: QWWeightView) {
+    mutating func ensureSharedColdBanks(
+        coldE: Int, i: Int, h: Int,
+        guKind: QWWeightView.ContainerKind, downKind: QWWeightView.ContainerKind
+    ) throws -> (gu: QWWeightView, down: QWWeightView) {
         if let existing = sharedColdBanks { return existing }
-        let pair = try allocateColdBankPair(coldE: coldE, i: i, h: h)
+        let pair = try allocateColdBankPair(coldE: coldE, i: i, h: h, guKind: guKind, downKind: downKind)
         sharedColdBanks = pair
         if plan.doubleBufferColdStaging {
-            sharedColdBanksB = try allocateColdBankPair(coldE: coldE, i: i, h: h)
+            sharedColdBanksB = try allocateColdBankPair(coldE: coldE, i: i, h: h, guKind: guKind, downKind: downKind)
         }
         return pair
     }

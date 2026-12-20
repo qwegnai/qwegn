@@ -53,7 +53,7 @@ enum QWScratchArenaBuilder {
             self.latentDim = geometry.moeLatentSize ?? 0
             self.sharedIntermediate = geometry.sharedExpertIntermediate
             self.routerCols = geometry.moeSplitFeatureRouting ? (2 * geometry.numExperts) : geometry.numExperts
-            self.needsActiveBuckets = rows >= 2 && geometry.numExperts > 0
+            self.needsActiveBuckets = rows >= 1 && geometry.numExperts > 0
             self.needsPairGrouping = self.isPrefill || self.needsActiveBuckets
         }
 
@@ -370,6 +370,7 @@ enum QWScratchArenaBuilder {
         format: QWWeightFormat,
         headFormat: QWWeightFormat? = nil,
         moeRouterIsBF16: Bool = false,
+        pack: QWQuant.Pack? = nil,
         dflashWeights: Int,
         safeWeightCap: Int
     ) -> Int {
@@ -380,7 +381,7 @@ enum QWScratchArenaBuilder {
             if let p = try? QWWeightAllocationPlan(
                 geometry: candGeo, ropeRows: ropeRows, mtpDrafts: mtpWeightDrafts,
                 headQ4g: headQ4g, maxMTPDrafts: maxMTP, format: format,
-                headFormat: headFormat, moeRouterIsBF16: moeRouterIsBF16),
+                headFormat: headFormat, moeRouterIsBF16: moeRouterIsBF16, pack: pack),
                p.bytes + dflashWeights <= safeWeightCap {
                 return cand
             }
@@ -394,7 +395,8 @@ enum QWScratchArenaBuilder {
         tuning: QWEngineTuning, osReserveGiB: Double?, prefillChunkSize: Int, maxTokens: Int,
         ropeRows: Int, mtpDrafts: Int, mtpWeightDrafts: Int, kvMode: QWKVMode,
         allowExpertReduction: Bool = true,
-        requestedSessions: Int? = nil
+        requestedSessions: Int? = nil,
+        pack: QWQuant.Pack? = nil
     ) throws -> (geometry: QWModelGeometry, prefillChunkSize: Int) {
         let maxMTP0 = 15
         let arenaCap0 = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
@@ -427,7 +429,7 @@ enum QWScratchArenaBuilder {
         let fullWPlan = try QWWeightAllocationPlan(
             geometry: raw, ropeRows: max(ropeRows, maxTokens),
             mtpDrafts: mtpWeightDrafts, headQ4g: cfg.headIsQ4g, maxMTPDrafts: maxMTP0,
-            format: format, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16)
+            format: format, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack)
         let fullBytes0 = fullWPlan.bytes + dflash0.weights
         let embedBytes0 = raw.vocab * raw.hidden * 2
         let devEmbedEnv = cfg.environment["QW_MTP_DEVICE_EMBEDDING"] ?? cfg.environment["QW_MTP_DEVICE_EMBED"]
@@ -484,7 +486,7 @@ enum QWScratchArenaBuilder {
         let chosenE = stepDownResidentExperts(
             raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
             headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
-            moeRouterIsBF16: cfg.moeRouterIsBF16,
+            moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack,
             dflashWeights: dflash0.weights, safeWeightCap: fallbackCap)
         if chosenE < raw.numExperts {
             let cap1024 = safeWeightCap(forChunk: 1024)
@@ -495,7 +497,7 @@ enum QWScratchArenaBuilder {
                 let chosenE1024 = stepDownResidentExperts(
                     raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
                     headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
-                    moeRouterIsBF16: cfg.moeRouterIsBF16,
+                    moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack,
                     dflashWeights: dflash0.weights, safeWeightCap: cap1024)
                 let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
                 if chosenE1024 >= minE && (chosenE - chosenE1024) <= 4 {
@@ -512,7 +514,8 @@ enum QWScratchArenaBuilder {
         prefillChunkSize: Int, maxTokens: Int, ropeRows: Int, kvMode: QWKVMode,
         attnLayerCount: Int, gdnLayerCount: Int, cfg: QWEngineDriver.StartupConfig,
         mtpDrafts: Int, mtpWeightDrafts: Int,
-        requestedSessions: Int? = nil
+        requestedSessions: Int? = nil,
+        pack: QWQuant.Pack? = nil
     ) throws -> QWEngineDriver.ArenaBudgetPlan {
         let useGroupedNAX = hal.caps.supportsSimdgroupMMA
         let actBytes = activationBytes(
@@ -548,7 +551,7 @@ enum QWScratchArenaBuilder {
         let prelimPlan = try QWWeightAllocationPlan(
             geometry: geometry, ropeRows: max(ropeRows, maxTokens),
             mtpDrafts: mtpWeightDrafts, headQ4g: cfg.headIsQ4g, maxMTPDrafts: maxMTP,
-            format: weightFormat, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16)
+            format: weightFormat, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack)
         let arenaCap = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
         let isMoE = geometry.numExperts > 0
         let isColdStreamingMoE = isMoE && geometry.effectiveResidentExperts < geometry.numExperts
@@ -578,7 +581,7 @@ enum QWScratchArenaBuilder {
         let weightPlan = try QWWeightAllocationPlan(
             geometry: geometry, ropeRows: effectiveRopeRows, mtpDrafts: mtpWeightDrafts,
             headQ4g: cfg.headIsQ4g, maxMTPDrafts: maxMTP,
-            format: weightFormat, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16)
+            format: weightFormat, headFormat: cfg.headFormat, moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack)
         let weightsBytes = weightPlan.bytes
         let trunkKVBytes = QWEngineDriver.kvBudgetBytes(
             maxTokens: effectiveMaxTokens, mtpDrafts: 0, kvMode: kvMode,
@@ -762,7 +765,7 @@ enum QWScratchArenaBuilder {
         for v in 0..<geometry.numVirtualLayers where geometry.isVirtualLayerFullAttention(v) {
             let w = geometry.virtualLayerSlidingWindow(v)
             if w > 0 {
-                let cap = min(maxTokens, w + prefillChunk + 512)
+                let cap = QWEngineDriver.swaPoolTokenCapacity(window: w, maxTokens: maxTokens, prefillChunk: prefillChunk)
                 swaBytes += QWEngineDriver.kvPagesPerPool(maxTokens: cap) * 2 * pageBytes
                     + QWKVCache.tableSlotBytes(forMaxTokens: cap) * 2 * QWKVCache.maxSeqs
             } else {

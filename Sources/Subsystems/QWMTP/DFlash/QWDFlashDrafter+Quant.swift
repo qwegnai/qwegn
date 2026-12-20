@@ -127,7 +127,7 @@ extension QWDFlashDrafter {
         views: [QWWeightView]
     ) throws -> [DrafterQuantKey: DrafterQuantPipelines] {
         var map: [DrafterQuantKey: DrafterQuantPipelines] = [:]
-        for w in views where !Self.usesQ4GMKernel(w) {
+        for w in views where !Self.usesQ4GMKernel(w) && !w.isInt8NAX {
             let key = DrafterQuantKey(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ)
             if map[key] != nil { continue }
             guard let decName = QWGemmAQ.decodeKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ),
@@ -215,8 +215,16 @@ extension QWDFlashDrafter {
         weight: QWWeightView,
         input: QWTensorValue,
         output: QWTensorValue,
-        rows: Int
+        rows: Int,
+        skipQuantA8: Bool = false
     ) throws {
+        if weight.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: input, y: output,
+                rows: rows, scratch: w4a8Scratch, skipQuantA8: skipQuantA8
+            )
+            return
+        }
         let key = DrafterQuantKey(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ)
         guard let qps = quantPSOs[key] else {
             throw QWDFlashError.state("QWDFlashDrafter: missing quant pipelines for \(weight.formatName)")
@@ -268,7 +276,12 @@ extension QWDFlashDrafter {
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 r0 += chunkRows
             }
-        } else if isMetal4TensorCapable && !weight.isSHVQ && rows <= 16 && (n / 128) < max(1, gpuCores) {
+        } else if isMetal4TensorCapable && rows <= 16 && (
+            (!weight.isSHVQ && (n / 128) < max(1, gpuCores))
+            || (weight.isSHVQ
+                && QWGemmAQ.naxTG16F32KernelName(bits: weight.bits, group: weight.groupSize, isSHVQ: true) != nil
+                && n >= 1024 && k >= 1024)
+        ) {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: weight, x16: input, y16: input, y32: output, rows: rows)
         } else if let pso = qps.gemmBatched {
             encodeSmallTileNAX(enc, pso: pso, weight: weight, input: input, output: output, rows: rows)
@@ -284,6 +297,17 @@ extension QWDFlashDrafter {
         output: QWTensorValue,
         rows: Int
     ) throws {
+        if weight.isInt8NAX {
+            let clampSpec = config.swigluLimit > 0
+                ? QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)
+                : nil
+            try QWGemmW4A8.encodeSwiGLU(
+                enc, hal: hal, weight: weight, x: input, out16: output,
+                rows: rows, intermediate: config.intermediateSize,
+                swigluClamp: clampSpec, scratch: w4a8Scratch
+            )
+            return
+        }
         let key = DrafterQuantKey(bits: weight.bits, group: weight.groupSize, isSHVQ: weight.isSHVQ)
         guard let qps = quantPSOs[key] else {
             throw QWDFlashError.state("QWDFlashDrafter: missing quant pipelines for \(weight.formatName)")
@@ -312,7 +336,7 @@ extension QWDFlashDrafter {
             encodeSiluMulF16(enc, gu: guScratch, out: output, rows: rows, i: I)
             return
         }
-        let fuseFwht = !weight.isIncumbentContainer && (I % 32 == 0)
+        let fuseFwht = isRotatedDrafter && !weight.isIncumbentContainer && (I % 32 == 0)
         enc.setComputePipelineState(qps.siluPair)
         weight.blocks.bind(enc, index: 0)
         var kU = UInt32(H)

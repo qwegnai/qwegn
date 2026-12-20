@@ -181,11 +181,19 @@ kernel void qwg_gemm_bf16_nax_bm32(device const bfloat* W [[buffer(0)]],
     const bool coopOk = (p.K & 31u) == 0u && ((size_t(W) & 7u) == 0u)
         && ((size_t(xBF16) & 7u) == 0u) && (p.strideX & 3u) == 0u;
     if (coopOk && p.inIsF32 == 0u) {
-        qwg_gemm_bf16_nax_coop_fast<32, false>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        if (p.M >= 9u && p.M <= 16u) {
+            qwg_gemm_bf16_nax_coop_fast<16, false, 1, 4>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        } else {
+            qwg_gemm_bf16_nax_coop_fast<32, false>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        }
         return;
     }
     if (coopOk && p.inIsF32 == 2u) {
-        qwg_gemm_bf16_nax_coop_fast<32, true>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        if (p.M >= 9u && p.M <= 16u) {
+            qwg_gemm_bf16_nax_coop_fast<16, true, 1, 4>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        } else {
+            qwg_gemm_bf16_nax_coop_fast<32, true>(W, xBF16, yBF16, yF32, p, aShU4, bShU4, tg, lid, simd_gid);
+        }
         return;
     }
     qwg_gemm_bf16_nax_body<32, 64, 64, 2, 2>(W, xBF16, xF32, yBF16, yF32, p, tg, simd_gid);

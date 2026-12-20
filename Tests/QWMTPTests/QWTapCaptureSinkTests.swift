@@ -142,4 +142,57 @@ final class QWTapCaptureSinkTests: XCTestCase {
             }
         }
     }
+
+    func testStagePropBF16UnitNormParity() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" || MTLCreateSystemDefaultDevice() == nil,
+            "Metal GPU device required"
+        )
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        let pso = try hal.pipeline("qwg_dflash_stage_prop_bf16")
+        let H = 512, V = 8, rows = 4, anchor = 5, mask = 2
+        let eps: Float = 1e-5
+        var table = [UInt16](repeating: 0, count: V * H)
+        for t in 0..<V {
+            for h in 0..<H {
+                let f = Float(((t * 19 + h * 7) % 31) - 15) * 0.008
+                table[t * H + h] = UInt16(f.bitPattern >> 16)
+            }
+        }
+        let tableBuf = try sharedBuffer(hal.device, table)
+        let outBuf = try XCTUnwrap(hal.device.makeBuffer(length: rows * H * 4, options: .storageModeShared))
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        var aI = Int32(anchor), mI = Int32(mask), hU = UInt32(H), vU = UInt32(V), epsF = eps
+        enc.setComputePipelineState(pso)
+        enc.setBuffer(tableBuf, offset: 0, index: 0)
+        enc.setBuffer(outBuf, offset: 0, index: 1)
+        enc.setBytes(&aI, length: 4, index: 2)
+        enc.setBytes(&mI, length: 4, index: 3)
+        enc.setBytes(&hU, length: 4, index: 4)
+        enc.setBytes(&vU, length: 4, index: 5)
+        enc.setBytes(&epsF, length: 4, index: 6)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: rows, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+
+        let outPtr = outBuf.contents().assumingMemoryBound(to: UInt32.self)
+        withExtendedLifetime(outBuf) {
+            for r in 0..<rows {
+                let tok = (r == 0) ? anchor : mask
+                var sumSq: Float = 0.0
+                for h in 0..<H {
+                    let v = Float(Float16(Float(bitPattern: UInt32(table[tok * H + h]) << 16)))
+                    sumSq += v * v
+                }
+                let rstd = 1.0 / (sumSq / Float(H) + eps).squareRoot()
+                for h in 0..<H {
+                    let v = Float(Float16(Float(bitPattern: UInt32(table[tok * H + h]) << 16)))
+                    let ref = Float(Float16(v * rstd)).bitPattern
+                    XCTAssertEqual(outPtr[r * H + h], ref, "unitNorm mismatch at r=\(r) h=\(h)")
+                }
+            }
+        }
+    }
 }

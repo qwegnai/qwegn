@@ -60,6 +60,7 @@ private final class ChatStreamCapture: @unchecked Sendable {
     init(
         tok: QWTokenizer,
         isInkling2: Bool,
+        isChannelProtocol: Bool = false,
         hasActiveTools: Bool,
         initialPrefix: String,
         initialHealUTF8: Int,
@@ -79,20 +80,16 @@ private final class ChatStreamCapture: @unchecked Sendable {
         self.ink2TextId = isInkling2 ? tok.tokenId(for: "<|content_text|>") : nil
         self.ink2InvokeToolId = isInkling2 ? tok.tokenId(for: "<|content_invoke_tool_json|>") : nil
         self.ink2EndMessageId = isInkling2 ? tok.tokenId(for: "<|end_message|>") : nil
-        let ink2Ids = Set([
-            self.ink2MessageModelId, self.ink2ThinkingId, self.ink2TextId,
-            self.ink2InvokeToolId, self.ink2EndMessageId,
-        ].compactMap { $0 })
+        let ink2Ids = Set([self.ink2MessageModelId, self.ink2ThinkingId, self.ink2TextId, self.ink2InvokeToolId, self.ink2EndMessageId].compactMap { $0 })
         self.ink2ControlIds = ink2Ids
+        var preserved = ink2Ids
+        if isChannelProtocol { for marker in QWToolCallParser.channelAllMarkers { if let cid = tok.tokenId(for: marker) { preserved.insert(cid) } } }
         self.stopScanner = QWEngineLifecycleActor.IncrementalStopScanner(stops: customStops)
         self.endThinkCloseTag = endThinkCloseTag
         let closeBytes = Array(endThinkCloseTag.utf8)
-        self.endThinkTargets = (closeBytes == Self.endThinkUTF8 || closeBytes.isEmpty)
-            ? [Self.endThinkUTF8]
-            : [closeBytes, Self.endThinkUTF8]
+        self.endThinkTargets = (closeBytes == Self.endThinkUTF8 || closeBytes.isEmpty) ? [Self.endThinkUTF8] : [closeBytes, Self.endThinkUTF8]
         let envs = (toolCallEnvelope == .standard) ? [.standard] : [toolCallEnvelope, .standard]
         self.toolEnvelopes = envs
-        var preserved = ink2Ids
         if hasActiveTools {
             for env in envs {
                 if let openId = tok.tokenId(for: env.openTag) { preserved.insert(openId) }
@@ -487,6 +484,7 @@ extension QWEngineLifecycleActor {
         )
         let capture = ChatStreamCapture(
             tok: tok, isInkling2: loaded.chatTemplate.isInkling2Template,
+            isChannelProtocol: loaded.chatTemplate.isChannelProtocol,
             hasActiveTools: prepared.hasActiveTools,
             initialPrefix: prepared.isConstrainedJson ? "{" : "",
             initialHealUTF8: heal.stripUTF8Count, startsInThinking: prepared.startsInThinking,

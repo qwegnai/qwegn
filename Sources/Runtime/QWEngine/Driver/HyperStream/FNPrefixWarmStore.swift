@@ -104,6 +104,10 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         }
     }
 
+    public func forget(name: String) {
+        core.forget(name)
+    }
+
     public func makeRoom(for incomingBytes: Int, activeSlot: Int? = nil) {
         core.makeRoom(for: incomingBytes, activeSlot: activeSlot)
     }

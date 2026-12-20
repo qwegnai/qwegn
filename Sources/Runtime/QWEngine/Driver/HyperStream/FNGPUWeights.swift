@@ -343,11 +343,12 @@ public enum FNGPULoader {
                 let qkv = try span(pack, gp + "in_proj_qkv.weight"), z = try span(pack, gp + "in_proj_z.weight")
                 let out = try span(pack, gp + "out_proj.weight")
                 if qkv.off + qkv.bytes == z.off && qkv.bits == z.bits && qkv.group == z.group
-                    && qkv.isIncumbent == z.isIncumbent && qkv.isSHVQ == z.isSHVQ {
+                    && qkv.isIncumbent == z.isIncumbent && qkv.isSHVQ == z.isSHVQ && qkv.isW4A8 == z.isW4A8
+                    && qkv.isW8A8 == z.isW8A8 {
                     let combined = try bankFrom(arena, pack,
                                                 Span(off: qkv.off, bytes: qkv.bytes + z.bytes, rows: convDim + valDim, cols: hidden,
                                                      bits: qkv.bits, group: qkv.group, isIncumbent: qkv.isIncumbent,
-                                                     isSHVQ: qkv.isSHVQ),
+                                                     isSHVQ: qkv.isSHVQ, isW4A8: qkv.isW4A8, isW8A8: qkv.isW8A8),
                                                 n: convDim + valDim, k: hidden)
                     let qkvBytes = convDim * combined.rowBytes, zBytes = valDim * combined.rowBytes
                     qkvView = combined.subview(blocks: combined.blocks.slice(byteOffset: 0, count: qkvBytes / 2, dtype: .f16), n: convDim, k: hidden)!
@@ -505,10 +506,12 @@ public enum FNGPULoader {
                gateS.rows == inter && upS.rows == inter && gateS.cols == d.hidden && upS.cols == d.hidden,
                gateS.off + gateS.bytes == upS.off,
                gateS.bits == upS.bits && gateS.group == upS.group
-                   && gateS.isIncumbent == upS.isIncumbent && gateS.isSHVQ == upS.isSHVQ {
+                   && gateS.isIncumbent == upS.isIncumbent && gateS.isSHVQ == upS.isSHVQ
+                   && gateS.isW4A8 == upS.isW4A8 && gateS.isW8A8 == upS.isW8A8 {
                 let combinedSpan = Span(
                     off: gateS.off, bytes: gateS.bytes + upS.bytes, rows: gateS.rows + upS.rows, cols: d.hidden,
-                    bits: gateS.bits, group: gateS.group, isIncumbent: gateS.isIncumbent, isSHVQ: gateS.isSHVQ)
+                    bits: gateS.bits, group: gateS.group, isIncumbent: gateS.isIncumbent,
+                    isSHVQ: gateS.isSHVQ, isW4A8: gateS.isW4A8, isW8A8: gateS.isW8A8)
                 gateUp = try bankFrom(arena, pack, combinedSpan, n: 2 * inter, k: d.hidden)
             } else {
                 gateUp = try concatHQ4Bank(arena, loader, [mp + "gate_proj.weight", mp + "up_proj.weight"], k: d.hidden, staging: staging).view

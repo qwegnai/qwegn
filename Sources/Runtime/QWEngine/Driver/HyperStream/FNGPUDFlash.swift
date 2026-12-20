@@ -243,7 +243,8 @@ public enum FNGPUDFlash {
         ) else { throw QWDFlashError.state("FNGPUDFlash: invalid head weight for vocabRows=\(vocabRows)") }
         try QWDFlashDrafter.encodeSlicedHeadLogits(
             enc, hal: hal, headStorage: .q4g(hw), geometry: hal.geometry,
-            xRot16: xRot16, xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+            xRot16: xRot16, xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+            softcap: 0.0, logitScale: hal.geometry.logitOutputMultiplier)
     }
 
     static func selectHybridBypassDrafts(

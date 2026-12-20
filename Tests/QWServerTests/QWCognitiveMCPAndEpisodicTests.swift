@@ -119,6 +119,20 @@ final class QWCognitiveMCPAndEpisodicTests: XCTestCase {
         XCTAssertEqual(gJson["decision"] as? String, "deny")
         XCTAssertEqual(gJson["red_line_triggered"] as? Bool, true)
 
+        // 1b. /v1/cognitive/guard/batch preserves order and reports latency_ms
+        let (gbCode, gbJson) = try await post("/v1/cognitive/guard/batch", body: [
+            "items": [
+                ["command": "ls -la"],
+                ["command": "rm -rf /"],
+            ],
+        ])
+        XCTAssertEqual(gbCode, 200)
+        let gbItems = try XCTUnwrap(gbJson["items"] as? [[String: Any]])
+        XCTAssertEqual(gbItems.count, 2)
+        XCTAssertEqual(gbItems[1]["red_line_triggered"] as? Bool, true)
+        XCTAssertEqual(gbItems[1]["decision"] as? String, "deny")
+        XCTAssertGreaterThanOrEqual(gbJson["latency_ms"] as? Double ?? -1.0, 0.0)
+
         // 2. /v1/cognitive/compact with archive_session_id + /v1/cognitive/episodic/recover
         let (cCode, cJson) = try await post("/v1/cognitive/compact", body: [
             "archive_session_id": "conv_1",

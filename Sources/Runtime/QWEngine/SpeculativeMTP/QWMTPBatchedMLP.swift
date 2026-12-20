@@ -368,6 +368,14 @@ struct QWMTPBatchedMLP {
               !overlaps(activeOutput, input), !overlaps(activeOutput, weight.blocks) else {
             throw QWEngineDriverError.state("batched AQ GEMV geometry mismatch")
         }
+        if weight.isInt8NAX {
+            if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: input, y: activeOutput, rows: activeRows, nOverride: n
+            )
+            if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            return
+        }
         if verifyAqNaxEnabled,
            hal.caps.supportsSimdgroupMMA,
            activeRows >= 5,
@@ -441,6 +449,15 @@ struct QWMTPBatchedMLP {
               !overlaps(activeOutput, input), !overlaps(activeOutput, weight.blocks) else {
             throw QWEngineDriverError.state("batched AQ gate/up geometry mismatch")
         }
+        if weight.isInt8NAX {
+            if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            try QWGemmW4A8.encodeSwiGLU(
+                enc, hal: hal, weight: weight, x: input, out16: activeOutput,
+                rows: activeRows, intermediate: intermediate, swigluClamp: swigluClamp
+            )
+            if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            return
+        }
         if verifyAqNaxEnabled,
            hal.caps.supportsSimdgroupMMA,
            activeRows >= 5,
@@ -489,15 +506,25 @@ struct QWMTPBatchedMLP {
     private func encodeAQGDNRows(_ enc: any MTLComputeCommandEncoder, input: QWTensorValue,
                                  weight: QWWeightView, output: QWTensorValue,
                                  controls: GDNControls, n: Int, k: Int, activeRows: Int) throws {
+        let aRow0 = geometry.gdnQKVChannels + geometry.gdnZChannels
+        let activeOutput = QWTensorValue(region: output.region, offset: output.offset,
+                                         shape: QWTensorShape([activeRows * n], .f16))
+        if weight.isInt8NAX {
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemmW4A8.encodeGdnInProjDecode(
+                enc, hal: hal, weight: weight, x: input, y16: activeOutput,
+                aLog: controls.aLog, dtBias: controls.bias, betas: controls.output, glog: controls.output,
+                rows: activeRows, totalN: n, aRow0: aRow0, vHeads: geometry.gdnVHeads, packedControls: true
+            )
+            enc.memoryBarrier(scope: .buffers)
+            return
+        }
         guard let kernelName = QWGemmAQ.gdnInProjDecodeKernelName(bits: weight.bits, group: weight.groupSize,
                                                                   isSHVQ: weight.isSHVQ) else {
             throw QWEngineDriverError.state("no AQ GDN decode kernel for \(weight.bits)-bit group \(weight.groupSize)")
         }
         let pso = try hal.pipeline(kernelName)
         let ctrlStride = 2 * geometry.gdnVHeads
-        let aRow0 = geometry.gdnQKVChannels + geometry.gdnZChannels
-        let activeOutput = QWTensorValue(region: output.region, offset: output.offset,
-                                         shape: QWTensorShape([activeRows * n], .f16))
         let useNaxMain = verifyAqNaxEnabled
             && hal.caps.supportsSimdgroupMMA
             && activeRows >= 5

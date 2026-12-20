@@ -24,7 +24,7 @@ extension QWEngineDriver.WeightLoader {
                              residentExperts: Int? = nil,
                              formatOverride: QWWeightFormat? = nil) throws -> QWTensorValue {
         let effectiveFormat = formatOverride ?? format
-        if effectiveFormat.isNativeAffine {
+        if effectiveFormat.isNativeAffine && pk == nil {
             return try aqPlaneView(name, n: n, k: k, formatOverride: effectiveFormat)
         }
         let name = resolveName(name)
@@ -127,15 +127,22 @@ extension QWEngineDriver.WeightLoader {
                                    formatOverride: formatOverride)
         let resolved = resolveName(name)
         let entry = try? pk?.entry(resolved)
-        let bits = entry?.hqBits ?? effectiveFormat.bits
-        let groupSize = entry?.hqGroup ?? effectiveFormat.groupSize
-        let isIncumbent = entry?.isIncumbentHQ4 ?? effectiveFormat.denseIsIncumbentContainer
-        let isSHVQ = entry?.isSHVQ ?? effectiveFormat.denseIsSHVQ
-        guard let v = QWWeightView(blocks: blocks, n: n, k: k,
-                                    bits: bits, groupSize: groupSize,
-                                    isRotated: hl.weightBasis.rotatesActivations,
-                                    isIncumbentContainer: isIncumbent,
-                                    isSHVQ: isSHVQ) else {
+        let maybeView: QWWeightView?
+        if let entry, entry.isInt8NAX {
+            let kind: QWWeightView.ContainerKind = entry.isW8A8 ? .w8a8Swiz(group: entry.hqGroup) : .w4a8Swiz(group: entry.hqGroup)
+            maybeView = QWWeightView(blocks: blocks, n: n, k: k, containerKind: kind)
+        } else {
+            let bits = entry?.hqBits ?? effectiveFormat.bits
+            let groupSize = entry?.hqGroup ?? effectiveFormat.groupSize
+            let isIncumbent = entry?.isIncumbentHQ4 ?? effectiveFormat.denseIsIncumbentContainer
+            let isSHVQ = entry?.isSHVQ ?? effectiveFormat.denseIsSHVQ
+            maybeView = QWWeightView(blocks: blocks, n: n, k: k,
+                                     bits: bits, groupSize: groupSize,
+                                     isRotated: hl.weightBasis.rotatesActivations,
+                                     isIncumbentContainer: isIncumbent,
+                                     isSHVQ: isSHVQ)
+        }
+        guard let v = maybeView else {
             throw QWEngineDriverError.weightMissing(name, "QWWeightView layout invalid")
         }
         // The bank's basis must be the MODEL's basis: the bank and the

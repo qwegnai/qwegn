@@ -529,6 +529,86 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         QWHyperStreamRuntime.syncColdWriteIfInFlight(activeFile)
         XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     }
+
+    func testNMinusOneStrippedThinkingTurnsReuseSingleSlotAndPreserveRecurrentCheckpoints() {
+        let store = FNPrefixWarmStore(byteLimit: 4000, maxSlots: 4)
+        var evictedCount = 0
+        store.onEvict = { _, _ in evictedCount += 1 }
+        let baseSys = (0..<256).map { Int64(10 + $0) }
+        let root = FNPrefixWarmStore.rootHash(history: baseSys, kvMode: .q4, hasMTP: true)
+
+        var checkpointNames: [String] = []
+        for idx in 1...4 {
+            let ckptHist = baseSys + (0..<(64 * idx)).map { Int64(20_000 + $0) }
+            let ckptName = entryName(tokens: ckptHist, kvMode: .q4, hasMTP: true)
+            checkpointNames.append(ckptName)
+            store.store(
+                name: ckptName, blob: Data(repeating: UInt8(idx), count: 114),
+                slot: nil, rootHash: root, history: ckptHist, isBranchCheckpoint: true
+            )
+        }
+
+        let lengths = [500, 600, 700, 800, 900, 1000]
+        var prevHistory: [Int64] = []
+        var assignedSlots: [Int] = []
+        for (turn, length) in lengths.enumerated() {
+            let history: [Int64]
+            if turn == 0 {
+                history = baseSys + (0..<(length - baseSys.count)).map { Int64(5000 + $0) }
+            } else {
+                var next = Array(prevHistory.dropLast())
+                next.append(Int64(900_000 + turn))
+                next.append(contentsOf: (next.count..<length).map { Int64(10_000 * (turn + 1) + $0) })
+                history = next
+            }
+            let slot = store.resolveSlot(rootHash: root, history: history, kvMode: .q4, hasMTP: true)
+            assignedSlots.append(slot)
+            store.prepareSlotForStore(
+                slot: slot, rootHash: root, history: history, incomingBytes: 1000, kvMode: .q4, hasMTP: true
+            )
+            let name = entryName(tokens: history, kvMode: .q4, hasMTP: true)
+            store.store(name: name, blob: Data(repeating: UInt8(10 + turn), count: 1000), slot: slot, rootHash: root, history: history)
+            prevHistory = history
+        }
+
+        XCTAssertEqual(assignedSlots, Array(repeating: 0, count: 6))
+        XCTAssertEqual(evictedCount, 0)
+        for ckpt in checkpointNames { XCTAssertTrue(store.contains(name: ckpt)) }
+        XCTAssertEqual(store.state.entries, 5)
+        XCTAssertEqual(store.state.bytes, 1000 + 4 * 114)
+    }
+
+    func testForgetRemovesEntryAndClearsRecurrentAndNoLogitsMetadata() {
+        var hdr = QWHyperStreamRuntime.FNPrefixHeader(
+            magic: QWHyperStreamRuntime.FNPrefixHeader.magic,
+            version: QWHyperStreamRuntime.FNPrefixHeader.version,
+            tokenCount: 512,
+            kvModeCode: 2,
+            hasMTP: 1 | QWHyperStreamRuntime.FNPrefixHeader.recurrentOnlyBit | QWHyperStreamRuntime.FNPrefixHeader.noLogitsBit,
+            lastArgmax: 1, mtpDraft: 2, vocabCount: 16, hiddenSize: 8, widthSize: 8, hcSize: 4
+        )
+        var blob = Data(count: MemoryLayout<QWHyperStreamRuntime.FNPrefixHeader>.size + 64)
+        blob.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let dst = raw.baseAddress else { return }
+            withUnsafeBytes(of: &hdr) { (src: UnsafeRawBufferPointer) in
+                if let p = src.baseAddress { dst.copyMemory(from: p, byteCount: src.count) }
+            }
+        }
+        let store = FNPrefixWarmStore(byteLimit: 8_000, maxSlots: 4)
+        let hist = (0..<512).map { Int64(100 + $0) }
+        let name = entryName(tokens: hist, kvMode: .q8, hasMTP: true)
+        store.store(name: name, blob: blob, slot: nil, rootHash: nil, history: hist, isBranchCheckpoint: true)
+        XCTAssertTrue(store.contains(name: name))
+        XCTAssertTrue(store.isRecurrentOnly(name: name))
+        XCTAssertTrue(store.isNoLogits(name: name))
+
+        store.forget(name: name)
+        XCTAssertFalse(store.contains(name: name))
+        XCTAssertFalse(store.isRecurrentOnly(name: name))
+        XCTAssertFalse(store.isNoLogits(name: name))
+        XCTAssertEqual(store.state.entries, 0)
+        XCTAssertEqual(store.state.bytes, 0)
+    }
 }
 
 private extension FNPrefixWarmStore {

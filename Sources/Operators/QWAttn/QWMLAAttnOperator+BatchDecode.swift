@@ -272,6 +272,8 @@ extension QWMLAAttnOperator {
                 x: QWFPBufferSlice(x), y: QWFPBufferSlice(y16),
                 m: rows, inDtype: QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16, outDtype: .f16
             )
+        case .w4a8Swiz, .w8a8Swiz:
+            try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: weight, x: x, y: y16, rows: rows)
         case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
             try QWGemmAQ.encodeDecodeT4(
                 enc, hal: hal, blocks: weight.blocks, x: x, y16: y16,

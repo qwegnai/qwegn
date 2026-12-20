@@ -114,8 +114,10 @@ extension QWEngineDriver {
             }
             let headFmt: QWWeightFormat = entry.isIncumbentHQ4
                 ? .hq4G32
-                : .hqBlock(bits: entry.hqBits, groupSize: entry.hqGroup,
-                           denseIncumbent: false, denseSHVQ: entry.isSHVQ)
+                : (!entry.isRotatedHQ
+                    ? .nativeAffine(bits: entry.hqBits, groupSize: entry.hqGroup)
+                    : .hqBlock(bits: entry.hqBits, groupSize: entry.hqGroup,
+                               denseIncumbent: false, denseSHVQ: entry.isSHVQ))
             return HeadWeightSpec(isQ4g: true, format: headFmt)
         }
         guard let st else {
@@ -197,10 +199,7 @@ extension QWEngineDriver {
         let view = try loader.q4("lm_head.weight", n: geometry.vocab, k: geometry.hidden,
                                  formatOverride: headFormat)
         guard let weight = QWHeadWeight(blocks: view.blocks, n: view.n, k: view.k,
-                                        bits: view.bits, groupSize: view.groupSize,
-                                        isRotated: view.isRotated,
-                                        isIncumbentContainer: view.isIncumbentContainer,
-                                        isSHVQ: view.isSHVQ) else {
+                                        containerKind: view.containerKind) else {
             throw QWEngineDriverError.weightMissing("lm_head.weight", "QWHeadWeight layout invalid")
         }
         return .q4g(weight)

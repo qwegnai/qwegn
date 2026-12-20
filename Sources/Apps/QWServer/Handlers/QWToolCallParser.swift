@@ -79,6 +79,7 @@ public enum QWToolCallParser {
                              allowToolCalls: Bool = true,
                              allowReasoningTags: Bool = true,
                              allowInk2Markers: Bool = false,
+                             allowChannelProtocol: Bool = false,
                              toolEnvelopes: [QWToolCallEnvelope] = QWToolCallEnvelope.knownEnvelopes,
                              thinkTags: [(open: String, close: String)] = QWChatStreamParser.defaultThinkTags) -> ParseResult {
         let parser = QWChatStreamParser(
@@ -86,6 +87,7 @@ public enum QWToolCallParser {
             allowToolCalls: allowToolCalls,
             allowReasoningTags: allowReasoningTags,
             allowInk2Markers: allowInk2Markers,
+            allowChannelProtocol: allowChannelProtocol,
             toolEnvelopes: toolEnvelopes,
             thinkTags: thinkTags
         )
@@ -483,10 +485,11 @@ public final class QWChatStreamParser: @unchecked Sendable {
     private let lock = NSLock()
     private var mode: Mode
     let allowToolCalls: Bool
-    private var allowReasoningTags: Bool
+    var allowReasoningTags: Bool
     private var allowInk2Markers: Bool
-    private var toolEnvelopes: [QWToolCallEnvelope]
-    private var toolOpenTags: [String]
+    private var allowChannelProtocol: Bool
+    var toolEnvelopes: [QWToolCallEnvelope]
+    var toolOpenTags: [String]
     private let thinkOpenTags: [String]
     private let thinkCloseTags: [String]
     var buffer = ""
@@ -498,10 +501,13 @@ public final class QWChatStreamParser: @unchecked Sendable {
     var ink2State: Ink2ChannelState = .awaitingChannel
     var ink2ToolPayloads: [String] = []
     var ink2IncompleteToolPayload: String? = nil
+    var channelMode = false
+    var channelState: ChannelProtocolState = .awaitingHeader
 
     private var _reasoning = ""
     private var _content = ""
     private var _toolText = ""
+    func appendToolText(_ s: String) { _toolText += s }
 
     public var reasoning: String { lock.withLock { _reasoning } }
     public var content: String { lock.withLock { _content } }
@@ -510,12 +516,14 @@ public final class QWChatStreamParser: @unchecked Sendable {
                 allowToolCalls: Bool = true,
                 allowReasoningTags: Bool = true,
                 allowInk2Markers: Bool = false,
+                allowChannelProtocol: Bool = false,
                 toolEnvelopes: [QWToolCallEnvelope] = QWToolCallEnvelope.knownEnvelopes,
                 thinkTags: [(open: String, close: String)] = QWChatStreamParser.defaultThinkTags) {
         self.mode = (startsInReasoning && allowReasoningTags) ? .reasoning : .content
         self.allowToolCalls = allowToolCalls
         self.allowReasoningTags = allowReasoningTags
         self.allowInk2Markers = allowInk2Markers
+        self.allowChannelProtocol = allowChannelProtocol
         self.toolEnvelopes = toolEnvelopes
         self.toolOpenTags = toolEnvelopes.map(\.openTag)
         self.thinkOpenTags = thinkTags.map(\.open)
@@ -526,12 +534,14 @@ public final class QWChatStreamParser: @unchecked Sendable {
         _ startsInReasoning: Bool,
         allowReasoningTags: Bool? = nil,
         allowInk2Markers: Bool? = nil,
+        allowChannelProtocol: Bool? = nil,
         toolEnvelopes: [QWToolCallEnvelope]? = nil
     ) {
         lock.withLock {
             guard buffer.isEmpty && _reasoning.isEmpty && _content.isEmpty && _toolText.isEmpty else { return }
             if let allowReasoningTags { self.allowReasoningTags = allowReasoningTags }
             if let allowInk2Markers { self.allowInk2Markers = allowInk2Markers }
+            if let allowChannelProtocol { self.allowChannelProtocol = allowChannelProtocol }
             if let toolEnvelopes, !toolEnvelopes.isEmpty {
                 self.toolEnvelopes = toolEnvelopes
                 self.toolOpenTags = toolEnvelopes.map(\.openTag)
@@ -608,20 +618,31 @@ public final class QWChatStreamParser: @unchecked Sendable {
     private func drain(final: Bool) -> [Delta] {
         var out: [Delta] = []
         while true {
-            if ink2Mode {
-                _ = drainInk2(final: final, out: &out)
-                return out
-            }
+            if ink2Mode { _ = drainInk2(final: final, out: &out); return out }
+            if channelMode { _ = drainChannel(final: final, out: &out); return out }
             let inkTags = allowInk2Markers ? QWToolCallParser.ink2AllMarkers : []
-            if allowInk2Markers, let inkMatch = Self.earliestTagMatch(in: buffer, tags: QWToolCallParser.ink2AllMarkers) {
+            let chTags = allowChannelProtocol ? QWToolCallParser.channelAllMarkers : []
+            if allowInk2Markers, let inkMatch = Self.earliestTagMatch(in: buffer, tags: inkTags) {
                 if inkMatch.range.lowerBound > buffer.startIndex {
-                    let target: Mode = (mode == .reasoning) ? .reasoning : .content
-                    emit(buffer[..<inkMatch.range.lowerBound], as: target, into: &out)
+                    emit(buffer[..<inkMatch.range.lowerBound], as: (mode == .reasoning) ? .reasoning : .content, into: &out)
                 }
                 buffer.removeSubrange(..<inkMatch.range.lowerBound)
-                ink2Mode = true
-                ink2State = .awaitingChannel
+                ink2Mode = true; ink2State = .awaitingChannel
                 continue
+            }
+            if allowChannelProtocol {
+                if leadingPending && !contentEmitted && _reasoning.isEmpty && _toolText.isEmpty {
+                    if Self.matchesLeadingChannelHeader(buffer) { channelMode = true; channelState = .awaitingHeader; continue }
+                    if !final && Self.shouldHoldLeadingChannelPrefix(buffer) { return out }
+                }
+                if let chMatch = Self.earliestTagMatch(in: buffer, tags: chTags) {
+                    if chMatch.range.lowerBound > buffer.startIndex {
+                        emit(buffer[..<chMatch.range.lowerBound], as: (mode == .reasoning) ? .reasoning : .content, into: &out)
+                    }
+                    buffer.removeSubrange(..<chMatch.range.lowerBound)
+                    channelMode = true; channelState = .awaitingHeader
+                    continue
+                }
             }
             switch mode {
             case .toolCall:
@@ -677,7 +698,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
                     mode = .toolCall
                     continue
                 }
-                let activeTags = (allowToolCalls ? (thinkCloseTags + toolOpenTags) : thinkCloseTags) + inkTags
+                let activeTags = (allowToolCalls ? (thinkCloseTags + toolOpenTags) : thinkCloseTags) + inkTags + chTags
                 let hold = final ? 0 : Self.heldSuffix(buffer, tags: activeTags)
                 let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
                 emit(buffer[..<cut], as: .reasoning, into: &out)
@@ -730,7 +751,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
                     continue
                 }
                 let strayThinkTags = (allowReasoningTags && sawReasoningClose) ? thinkCloseTags : []
-                let activeTags = (allowToolCalls ? toolOpenTags : []) + strayThinkTags + inkTags
+                let activeTags = (allowToolCalls ? toolOpenTags : []) + strayThinkTags + inkTags + chTags
                 let hold = final ? 0 : Self.heldSuffix(buffer, tags: activeTags)
                 let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
                 emit(buffer[..<cut], as: .content, into: &out)

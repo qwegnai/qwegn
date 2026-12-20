@@ -232,6 +232,7 @@ extension QWModelDescriptor {
             hasMrope = true
         } else if familySpec.defaultAllFullAttention || rawText["loop_config"] != nil
                     || family == .lfm2 || family == .lfm3 || family == .lfm2Encoder || family == .modernBert
+                    || family == .museGlimmer
                     || hasHybridMLA || hasUnprefixedDecoupledMLA || isNoPEMLA || hasCompressed {
             mropeSec = (0, 0, 0)
             hasMrope = false
@@ -489,7 +490,8 @@ extension QWModelDescriptor {
             || rawText["decision_head"] != nil
             || rawRoot?["decision_head"] != nil
         let parsedAct: ActivationKind
-        if let rawAct = t.hidden_act {
+        let rawActStr = t.hidden_act ?? t.hidden_activation
+        if let rawAct = rawActStr {
             let act = rawAct.lowercased()
             if act == "situ" {
                 parsedAct = .situ(beta: t.activation_situ_beta ?? 4.0,
@@ -560,6 +562,7 @@ extension QWModelDescriptor {
             text: t, family: family, hasLinearLayers: hasLinearLayers, resolvedNormEps: resolvedNormEps, inv: inv
         )
         let parsedSoftcap = try decodeFinalLogitSoftcapping(text: t, inkling2: parsedInk2, inv: inv)
+        let parsedNormScale = try decodeNormScaleConfig(text: t, env: env, family: family, inv: inv)
 
         let resolvedGateType = t.scoring_func ?? t.router_score_function ?? t.score_function ?? familySpec.defaultExpertGateType
         let vd = try resolveVisionDims(
@@ -629,6 +632,7 @@ extension QWModelDescriptor {
         case "lfm3_vl_vision", "lfm2_vl_vision": .lfmHybridConv
         case "siglip2_vision_model", "siglip_vision_model": .siglip2NaFlex
         case "pixtral": .pixtralConv2d
+        case "muse_glimmer_vision": .linearPatchProj
         default: parsedInk2?.vision != nil ? .unfoldedPatchProj : .conv3d
         }
         let visDefaultEps = (visType == "pixtral") ? 1e-5 : 1e-6
@@ -639,16 +643,9 @@ extension QWModelDescriptor {
                 ?? parsedInk2?.vision?.layerNormEps
                 ?? visDefaultEps
         )
-        let visRopeTheta = env.vision_config?.rope_theta
-            ?? env.vision_config?.rope_parameters?.rope_theta
-            ?? 10_000.0
-        let projNormEps = Float(
-            env.projector_layer_norm_eps
-                ?? env.vision_config?.norm_eps
-                ?? env.vision_config?.layer_norm_eps
-                ?? parsedInk2?.vision?.layerNormEps
-                ?? visDefaultEps
-        )
+        let visRopeTheta = env.vision_config?.rope_theta ?? env.vision_config?.rope_parameters?.rope_theta ?? 10_000.0
+        let projNormEps = Float(env.projector_layer_norm_eps ?? env.vision_config?.norm_eps
+            ?? env.vision_config?.layer_norm_eps ?? parsedInk2?.vision?.layerNormEps ?? visDefaultEps)
         let parsedVisionTower: VisionTowerConfig? = hasVis ? VisionTowerConfig(
             depth: vd.depth, hidden: vd.hidden, heads: vd.heads, intermediate: vd.inter,
             patch: vd.patch, temporal: vd.temporal, merge: vd.merge, numPosEmbeds: vd.pos,
@@ -669,18 +666,17 @@ extension QWModelDescriptor {
             imageBreakTokenId: env.image_break_token_id,
             imageEndTokenId: env.image_end_token_id,
             maxImageSize: env.vision_config?.max_image_size ?? env.vision_config?.image_size,
-            projectorGeluTanh: env.vision_config?.projector_gelu_tanh_approximate ?? false
+            projectorGeluTanh: env.vision_config?.projector_gelu_tanh_approximate ?? false,
+            useIJPosEncoding: env.vision_config?.use_ij_pos_encoding ?? false,
+            videoCompressionRatio: env.vision_config?.video_compression_ratio ?? 1,
+            visionOutHiddenSize: env.out_hidden_size,
+            perceptionEmbNorm: visType == "muse_glimmer_vision"
         ) : nil
         let tieEmb = t.tie_word_embeddings ?? env.tie_word_embeddings ?? false
         let lfmTraits = decodeLFMAndDecisionTraits(
-            text: t, env: env, familySpec: familySpec,
-            normalizedLayerTypes: normalizedLayerTypes,
-            resolvedNormEps: resolvedNormEps,
-            resolvedMaxPos: resolvedMaxPos,
-            tieWordEmbeddings: tieEmb,
-            attnGate: attnGate,
-            granularity: granularity
-        )
+            text: t, env: env, familySpec: familySpec, normalizedLayerTypes: normalizedLayerTypes,
+            resolvedNormEps: resolvedNormEps, resolvedMaxPos: resolvedMaxPos,
+            tieWordEmbeddings: tieEmb, attnGate: attnGate, granularity: granularity)
         var resolvedCaps = caps
         if lfmTraits.decisionConfig != nil { resolvedCaps.insert(.decision) }
         let resolvedRole: QWModelRole = (familySpec.defaultRole == .decisionEncoder || lfmTraits.isDecisionEncoderArchitecture)
@@ -775,7 +771,7 @@ extension QWModelDescriptor {
             role: resolvedRole,
             shortConvConfig: lfmTraits.shortConv,
             normKind: lfmTraits.normKind,
-            useSandwichNorm: lfmTraits.useSandwichNorm,
+            useSandwichNorm: lfmTraits.useSandwichNorm || (parsedNormScale?.postNormEps != nil),
             perKindRoPEConfig: lfmTraits.perKindRoPE,
             attnGateMode: lfmTraits.attnGateMode,
             decisionConfig: lfmTraits.decisionConfig,
@@ -785,7 +781,9 @@ extension QWModelDescriptor {
             wideResidualConfig: wideResidualTraits.wideResidual,
             gdpConfig: wideResidualTraits.gdp,
             sparseMQAConfig: wideResidualTraits.sparseMQA,
-            finalLogitSoftcapping: parsedSoftcap, v2DigestHeadDim: resolvedV2DigestHeadDim,
+            finalLogitSoftcapping: parsedSoftcap,
+            normScaleConfig: parsedNormScale,
+            v2DigestHeadDim: resolvedV2DigestHeadDim,
             ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil,
             qwegnCompanionQWP: env.qwegn_companion_qwp, qwegnPLESourceDir: env.qwegn_ple_source_dir)
         let issues = descriptor.verifyInternalConsistency()

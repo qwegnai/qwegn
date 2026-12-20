@@ -610,6 +610,50 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
         cacheM.finish(hM)
     }
 
+    private static func assertSparsePagedPrefillParity(
+        hal: QWHal, g: QWModelGeometry, genOp: QWAttnPagedPrefillGeneral, naxOp: QWAttnPagedPrefill,
+        qBuf: any MTLBuffer, views: (k: QWKVLayerView, v: QWKVLayerView),
+        pos: Int, T: Int, sp: Int, outElems: Int, mode: QWKVMode, tol: Float
+    ) throws {
+        let nBlocks = (pos + T) / 4
+        let listStride = max(1, nBlocks)
+        var bListVals = [Int32](repeating: 0, count: T * listStride)
+        for r in 0..<T {
+            for b in 0..<nBlocks { bListVals[r * listStride + b] = Int32(b) }
+        }
+        let bCountVals = [UInt32](repeating: UInt32(nBlocks), count: T)
+        let bListBuf = try XCTUnwrap(hal.device.makeBuffer(
+            bytes: bListVals, length: bListVals.count * 4, options: .storageModeShared))
+        let bCountBuf = try XCTUnwrap(hal.device.makeBuffer(
+            bytes: bCountVals, length: bCountVals.count * 4, options: .storageModeShared))
+        let bListTV = QWTensorValue(region: QWMRegion(buffer: bListBuf, base: 0, length: bListBuf.length),
+                                    offset: 0, shape: QWTensorShape([bListVals.count], .i32))
+        let bCountTV = QWTensorValue(region: QWMRegion(buffer: bCountBuf, base: 0, length: bCountBuf.length),
+                                     offset: 0, shape: QWTensorShape([T], .i32))
+        let outGenSp = try XCTUnwrap(hal.device.makeBuffer(length: outElems * 2, options: .storageModeShared))
+        let outNAXSp = try XCTUnwrap(hal.device.makeBuffer(length: outElems * 2, options: .storageModeShared))
+        guard let (cb3, enc3) = hal.begin() else { throw XCTSkip("no command buffer") }
+        try genOp.encodeSparse(enc3, qgate: Self.tv(qBuf, T * g.qProjOut), kv: views,
+                               out: Self.tv(outGenSp, outElems), blockList: bListTV, blockCount: bCountTV,
+                               pos: pos, T: T, listStride: listStride)
+        hal.end(cb3, enc3); cb3.waitUntilCompleted()
+        XCTAssertNil(cb3.error)
+        guard let (cb4, enc4) = hal.begin() else { throw XCTSkip("no command buffer") }
+        try naxOp.encodeSparse(enc4, qgate: Self.tv(qBuf, sp * g.qProjOut), kv: views,
+                               out: Self.tv(outNAXSp, outElems), blockList: bListTV, blockCount: bCountTV,
+                               pos: pos, T: T, listStride: listStride)
+        hal.end(cb4, enc4); cb4.waitUntilCompleted()
+        XCTAssertNil(cb4.error)
+        let pGenSp = outGenSp.contents().assumingMemoryBound(to: UInt16.self)
+        let pNAXSp = outNAXSp.contents().assumingMemoryBound(to: UInt16.self)
+        var maxDiffSp: Float = 0
+        for idx in 0..<outElems {
+            let d = abs(Self.f16(pGenSp[idx]) - Self.f16(pNAXSp[idx]))
+            if d > maxDiffSp { maxDiffSp = d }
+        }
+        XCTAssertLessThan(maxDiffSp, tol, "sparse prefill gqa=\(g.gqaRatio) mode=\(mode) maxDiff=\(maxDiffSp)")
+    }
+
     func testGeneralVsNAXPagedPrefillParityAcrossGeometriesAndKVModes() throws {
         let probeHal = try QWHal(geometry: .qwen38_27b)
         try XCTSkipUnless(probeHal.caps.isMetal4TensorCapable, "Paged NAX prefill requires Apple10+ NAX")
@@ -619,6 +663,8 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
             (8, 2, 64, true),
             (8, 2, 128, false),
             (16, 2, 128, true),
+            (24, 2, 128, false),
+            (32, 2, 128, true),
             (12, 2, 256, false),
             (16, 2, 256, true),
         ]
@@ -642,6 +688,9 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
                 let outNAX = try XCTUnwrap(hal.device.makeBuffer(length: outElems * 2, options: .storageModeShared))
                 let genOp = try QWAttnPagedPrefillGeneral(hal: hal, geometry: g)
                 let naxOp = try QWAttnPagedPrefill(hal: hal, geometry: g)
+                XCTAssertTrue(naxOp.supportsPrefill(mode: mode), "supportsPrefill dense failed for \(shape) \(mode)")
+                XCTAssertTrue(naxOp.supportsPrefill(mode: mode, sparse: true),
+                              "supportsPrefill sparse failed for \(shape) \(mode)")
 
                 guard let (cb1, enc1) = hal.begin() else { throw XCTSkip("no command buffer") }
                 try genOp.encode(enc1, qgate: Self.tv(qBuf, T * g.qProjOut), kv: views,
@@ -660,6 +709,12 @@ final class QWAttnGeneralEquivalenceTests: XCTestCase {
                 let maxDiff = (0..<outElems).map { abs(Self.f16(pGen[$0]) - Self.f16(pNAX[$0])) }.max() ?? 0
                 let tol: Float = mode == .f16 ? 5e-3 : 1.5e-2
                 XCTAssertLessThan(maxDiff, tol, "prefill hd=\(shape.hd) gqa=\(shape.q / shape.kv) mode=\(mode) maxDiff=\(maxDiff)")
+
+                if shape.q / shape.kv > 8 {
+                    try Self.assertSparsePagedPrefillParity(
+                        hal: hal, g: g, genOp: genOp, naxOp: naxOp, qBuf: qBuf, views: views,
+                        pos: pos, T: T, sp: sp, outElems: outElems, mode: mode, tol: tol)
+                }
                 cache.finish(h)
             }
         }

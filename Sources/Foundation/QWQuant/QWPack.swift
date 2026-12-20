@@ -292,7 +292,102 @@ public enum QWQuant {
             return out
         }
 
-        /// Dequantizes a 2D `HQ4_G32_M5`, `HQ`, or `SHVQ` tensor into fp32 floats.
+        private static func dequantW4A8Slab(base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int) -> [Float] {
+            var out = [Float](repeating: 0, count: nRows * kCols)
+            let tilesN = nRows / 16
+            let subs = group / 32
+            let qsBytes = subs * 32 * 8
+            let tileBytes = qsBytes + 64
+            let kg = kCols / group
+            for tn in 0..<tilesN {
+                for g in 0..<kg {
+                    let tilePtr = base.advanced(by: (tn * kg + g) * tileBytes)
+                    let sbPtr = tilePtr.advanced(by: qsBytes)
+                    var scale = [Float](repeating: 0, count: 16)
+                    var offset = [Float](repeating: 0, count: 16)
+                    for r in 0..<16 {
+                        let sBits = UInt16(littleEndian: sbPtr.loadUnaligned(fromByteOffset: r * 4, as: UInt16.self))
+                        let oBits = UInt16(littleEndian: sbPtr.loadUnaligned(fromByteOffset: r * 4 + 2, as: UInt16.self))
+                        scale[r] = QWQuant.f16tof32Bits(sBits)
+                        offset[r] = QWQuant.f16tof32Bits(oBits)
+                    }
+                    for sub in 0..<subs {
+                        for lane in 0..<32 {
+                            let qid = lane >> 2
+                            let fm = (qid & 4) | ((lane >> 1) & 3)
+                            let fn = ((qid & 2) | (lane & 1)) * 4
+                            let wOff = (sub * 32 + lane) * 8
+                            let wx = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff, as: UInt32.self))
+                            let wy = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff + 4, as: UInt32.self))
+                            let r0 = tn * 16 + fm
+                            let r1 = r0 + 8
+                            let kBase = g * group + sub * 32 + fn
+                            for j in 0..<4 {
+                                let b0 = (wx >> (j * 8)) & 0xFF
+                                let b1 = (wy >> (j * 8)) & 0xFF
+                                out[r0 * kCols + kBase + j] = (Float(b0 & 0xF) + offset[fm]) * scale[fm]
+                                out[r0 * kCols + kBase + 16 + j] = (Float((b0 >> 4) & 0xF) + offset[fm]) * scale[fm]
+                                out[r1 * kCols + kBase + j] = (Float(b1 & 0xF) + offset[fm + 8]) * scale[fm + 8]
+                                out[r1 * kCols + kBase + 16 + j] = (Float((b1 >> 4) & 0xF) + offset[fm + 8]) * scale[fm + 8]
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        private static func dequantW8A8Slab(base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int) -> [Float] {
+            var out = [Float](repeating: 0, count: nRows * kCols)
+            let tilesN = nRows / 16
+            let subs = group / 32
+            let qsBytes = subs * 32 * 16
+            let tileBytes = qsBytes + 64
+            let kg = kCols / group
+            for tn in 0..<tilesN {
+                for g in 0..<kg {
+                    let tilePtr = base.advanced(by: (tn * kg + g) * tileBytes)
+                    let sbPtr = tilePtr.advanced(by: qsBytes)
+                    var scale = [Float](repeating: 0, count: 16)
+                    var bias = [Float](repeating: 0, count: 16)
+                    for r in 0..<16 {
+                        let sBits = UInt16(littleEndian: sbPtr.loadUnaligned(fromByteOffset: r * 4, as: UInt16.self))
+                        let bBits = UInt16(littleEndian: sbPtr.loadUnaligned(fromByteOffset: r * 4 + 2, as: UInt16.self))
+                        scale[r] = QWQuant.f16tof32Bits(sBits)
+                        bias[r] = QWQuant.f16tof32Bits(bBits)
+                    }
+                    for sub in 0..<subs {
+                        for lane in 0..<32 {
+                            let qid = lane >> 2
+                            let fm = (qid & 4) | ((lane >> 1) & 3)
+                            let fn = ((qid & 2) | (lane & 1)) * 4
+                            let wOff = (sub * 32 + lane) * 16
+                            let wx = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff, as: UInt32.self))
+                            let wy = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff + 4, as: UInt32.self))
+                            let wz = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff + 8, as: UInt32.self))
+                            let ww = UInt32(littleEndian: tilePtr.loadUnaligned(fromByteOffset: wOff + 12, as: UInt32.self))
+                            let r0 = tn * 16 + fm
+                            let r1 = r0 + 8
+                            let kBase = g * group + sub * 32 + fn
+                            for j in 0..<4 {
+                                let shift = j * 8
+                                let q0Lo = Int8(bitPattern: UInt8((wx >> shift) & 0xFF))
+                                let q1Lo = Int8(bitPattern: UInt8((wy >> shift) & 0xFF))
+                                let q0Hi = Int8(bitPattern: UInt8((wz >> shift) & 0xFF))
+                                let q1Hi = Int8(bitPattern: UInt8((ww >> shift) & 0xFF))
+                                out[r0 * kCols + kBase + j] = Float(q0Lo) * scale[fm] + bias[fm]
+                                out[r0 * kCols + kBase + 16 + j] = Float(q0Hi) * scale[fm] + bias[fm]
+                                out[r1 * kCols + kBase + j] = Float(q1Lo) * scale[fm + 8] + bias[fm + 8]
+                                out[r1 * kCols + kBase + 16 + j] = Float(q1Hi) * scale[fm + 8] + bias[fm + 8]
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        /// Dequantizes a 2D `HQ4_G32_M5`, `HQ`, `SHVQ`, `W4A8`, or `W8A8` tensor into fp32 floats.
         public func dequantQ4g(_ name: String) throws -> [Float] {
             let e = try entry(name)
             guard let hq4 = e.hq4Off else { throw QWQuantError.notQuantPlane(name) }
@@ -300,7 +395,9 @@ public enum QWQuant {
                   n >= 0, g >= 0, K >= 0, e.hqGroup > 0 else {
                 throw QWQuantError.notQuantPlane(name)
             }
-            if !e.isIncumbentHQ4 {
+            if e.isInt8NAX {
+                guard n % 16 == 0, K % e.hqGroup == 0 else { throw QWQuantError.notQuantPlane(name) }
+            } else if !e.isIncumbentHQ4 {
                 let valid = e.isSHVQ
                     ? QWSHVQBlock.isSupported(bits: e.hqBits, group: e.hqGroup)
                     : QWAQBlock.isBlockSupported(bits: e.hqBits, group: e.hqGroup)
@@ -314,6 +411,12 @@ public enum QWQuant {
                 throw QWQuantError.truncated
             }
             let ptr = UnsafeRawPointer(rawBase).advanced(by: hq4)
+            if e.isW8A8 {
+                return Self.dequantW8A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup)
+            }
+            if e.isW4A8 {
+                return Self.dequantW4A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup)
+            }
             if e.isIncumbentHQ4 {
                 return Self.dequantHQ4Slab(base: ptr, nRows: n, kCols: K)
             }

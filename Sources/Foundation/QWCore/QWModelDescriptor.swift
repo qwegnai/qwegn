@@ -37,6 +37,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
         case nanbeige = "nanbeige"
         case ministral3 = "ministral3"
         case mistralLarge5 = "mistral_large5"
+        case museGlimmer = "muse_glimmer"
     }
 
     public enum Capability: String, Sendable, Hashable, CaseIterable, Codable {
@@ -164,6 +165,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let gdpConfig: GDPConfig?
     public let sparseMQAConfig: SparseMQAConfig?
     public let finalLogitSoftcapping: Float?
+    public let normScaleConfig: NormScaleConfig?
     public let qwegnCompanionQWP: String?
     public let qwegnPLESourceDir: String?
     internal let v2DigestHeadDim: Int
@@ -378,6 +380,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
                 gdpConfig: GDPConfig? = nil,
                 sparseMQAConfig: SparseMQAConfig? = nil,
                 finalLogitSoftcapping: Float? = nil,
+                normScaleConfig: NormScaleConfig? = nil,
                 v2DigestHeadDim: Int? = nil,
                 ngramSeed: Int? = nil,
                 qwegnCompanionQWP: String? = nil,
@@ -400,6 +403,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
         self.gdpConfig = gdpConfig
         self.sparseMQAConfig = sparseMQAConfig
         self.finalLogitSoftcapping = finalLogitSoftcapping
+        self.normScaleConfig = normScaleConfig
         self.v2DigestHeadDim = v2DigestHeadDim ?? headDim
         self.inkling2Config = inkling2Config
         self.dsparkConfig = dsparkConfig

@@ -221,10 +221,12 @@ final class QWDFlashKernelParityTests: XCTestCase {
         enc.setBuffer(tableBuf, offset: 0, index: 0)
         enc.setBuffer(outBuf, offset: 0, index: 1)
         var aI = Int32(anchorToken), mI = Int32(maskToken), hU = UInt32(H), vU = UInt32(V)
+        var zeroEps: Float = 0.0
         enc.setBytes(&aI, length: 4, index: 2)
         enc.setBytes(&mI, length: 4, index: 3)
         enc.setBytes(&hU, length: 4, index: 4)
         enc.setBytes(&vU, length: 4, index: 5)
+        enc.setBytes(&zeroEps, length: 4, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: (H + 255) / 256, height: rows, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.endEncoding()
@@ -252,6 +254,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
         encClamp.setBytes(&badMask, length: 4, index: 3)
         encClamp.setBytes(&hU, length: 4, index: 4)
         encClamp.setBytes(&vU, length: 4, index: 5)
+        encClamp.setBytes(&zeroEps, length: 4, index: 6)
         encClamp.dispatchThreadgroups(MTLSize(width: (H + 255) / 256, height: 2, depth: 1),
                                       threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         encClamp.endEncoding()

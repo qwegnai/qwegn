@@ -52,6 +52,17 @@ extension QWGemm {
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            if kind.isInt8NAX {
+                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
+                    group: kind.groupSize, bits: kind.bits, useNAX: useNAX, hasGDN: hasGDN, swigluClamps: swigluClamps
+                ))
+                if hasMoE {
+                    specs.append(contentsOf: QWGemmW4A8.requiredMoESpecs(
+                        group: kind.groupSize, bits: kind.bits, useNAX: useNAX, hasMoESoftcap: hasMoESoftcap, swigluClamps: swigluClamps
+                    ))
+                }
+                continue
+            }
             let b = kind.bits
             let g = kind.groupSize
             let shvq = kind.isSHVQ
@@ -298,9 +309,18 @@ extension QWGemm {
             }
         }
 
+        var effectiveContainers = containers
+        if weightFormat.usesDenseAQKernels {
+            let fmtKind: QWWeightView.ContainerKind = weightFormat.denseIsSHVQ
+                ? .shvq(bits: weightFormat.bits, group: weightFormat.groupSize)
+                : (weightFormat.isNativeAffine
+                    ? .nativeAffine(bits: weightFormat.bits, group: weightFormat.groupSize)
+                    : .rotatedHQ(bits: weightFormat.bits, group: weightFormat.groupSize))
+            effectiveContainers.insert(fmtKind)
+        }
         specs.append(contentsOf: requiredQuantContainerSpecs(
             halCaps: halCaps,
-            containers: containers,
+            containers: effectiveContainers,
             hasGDN: hasGDN,
             hasMoE: hasMoE,
             swigluClamps: swigluClamps

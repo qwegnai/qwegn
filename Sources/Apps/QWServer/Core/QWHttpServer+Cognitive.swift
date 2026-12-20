@@ -18,6 +18,20 @@ private struct QWCognitiveGuardHTTPRequest: Codable {
     }
 }
 
+private struct QWCognitiveGuardBatchHTTPRequest: Codable {
+    let items: [QWCognitiveGuardHTTPRequest]
+}
+
+private struct QWCognitiveGuardBatchHTTPResponse: Codable {
+    let items: [QWGuardResult]
+    let latencyMs: Double
+
+    enum CodingKeys: String, CodingKey {
+        case items
+        case latencyMs = "latency_ms"
+    }
+}
+
 private struct QWCognitiveRerankScreenHTTPRequest: Codable {
     let query: String
     let passages: [QWRerankPassageInput]
@@ -158,6 +172,33 @@ extension QWHttpServer {
                 )
                 logCognitive(200, detail: "decision=\(res.decision.rawValue) conf=\(String(format: "%.2f", res.confidence))")
                 sendJsonResponse(connection, status: 200, object: res)
+
+            case "/v1/cognitive/guard/batch":
+                let req = try QWServerRequestDecoder.decode(QWCognitiveGuardBatchHTTPRequest.self, from: body)
+                guard req.items.count <= 64 else {
+                    logCognitive(400, detail: "batch_too_large=\(req.items.count)")
+                    let err = ServerErrorPayload(message: "guard batch exceeds 64 items", type: "invalid_request_error", code: 400)
+                    sendJsonResponse(connection, status: 400, object: err)
+                    return
+                }
+                let rails = makeCognitiveRails()
+                var results: [QWGuardResult] = []
+                results.reserveCapacity(req.items.count)
+                for item in req.items {
+                    let res = await rails.guardCommand(
+                        item.command,
+                        actingRail: item.actingRail ?? 0.70,
+                        extraRedLines: item.extraRedLines ?? []
+                    )
+                    results.append(res)
+                }
+                let latencyMs = Date().timeIntervalSince(startedAt) * 1000.0
+                logCognitive(200, detail: "items=\(results.count)")
+                sendJsonResponse(
+                    connection,
+                    status: 200,
+                    object: QWCognitiveGuardBatchHTTPResponse(items: results, latencyMs: latencyMs)
+                )
 
             case "/v1/cognitive/rerank-screen":
                 let req = try QWServerRequestDecoder.decode(QWCognitiveRerankScreenHTTPRequest.self, from: body)

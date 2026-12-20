@@ -97,7 +97,8 @@ extension QWHttpServer {
                 startsInReasoning: policy.shouldThink && actor.prefillsThinkingOpenTag(),
                 allowToolCalls: false,
                 allowReasoningTags: policy.allowReasoningTags,
-                allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || policy.shouldThink)
+                allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || policy.shouldThink),
+                allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || policy.shouldThink)
             )
             let emitChunk: @Sendable (String) -> Void = { text in
                 guard !text.isEmpty else { return }
@@ -124,7 +125,8 @@ extension QWHttpServer {
                         streamParser.setStartsInReasoning(
                             readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowReasoningTags: readyPolicy.allowReasoningTags,
-                            allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink)
+                            allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
+                            allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink)
                         )
                         session.armDeferredBegin(startKeepalive: false)
                     },
@@ -186,7 +188,8 @@ extension QWHttpServer {
             text: result.content, tools: nil, startsInThinking: result.startsInThinking,
             truncated: result.truncated, allowToolCalls: false,
             allowReasoningTags: policy.allowReasoningTags,
-            allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || result.startsInThinking)
+            allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || result.startsInThinking),
+            allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || result.startsInThinking)
         )
         let resp = OllamaGenerateResponse(
             model: replyModel,

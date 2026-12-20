@@ -290,7 +290,12 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
             let controlsBuf = QWTensorValue(region: psc.dn32.region, offset: psc.dn32.offset,
                                             shape: QWTensorShape([B * 2 * gdnVH], .f32))
             let view = w.inProj
-            if view.isIncumbentContainer || (view.bits == 4 && view.groupSize == 32 && !view.isSHVQ) {
+            if view.isInt8NAX {
+                try QWGemmW4A8.encodeGdnInProjDecode(
+                    enc, hal: driver.hal, weight: view, x: activeLn1, y16: gdnBuf16,
+                    aLog: w.aLog, dtBias: w.dtBias, betas: controlsBuf, glog: controlsBuf,
+                    rows: B, totalN: geometry.gdnTotalN, aRow0: qkvC + zC, vHeads: gdnVH, packedControls: true)
+            } else if view.isIncumbentContainer || (view.bits == 4 && view.groupSize == 32 && !view.isSHVQ) {
                 let isAQ4 = !view.isIncumbentContainer
                 let rowPaired = B >= 4
                 let name = rowPaired ? "qwm_gdn_projection_rp_m\(B)" : "qwm_gdn_projection_m\(B)"
@@ -437,10 +442,11 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 seqLen: 1, numHeads: geometry.kvHeads, headDim: geometry.headDim,
                 rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
         } else {
-            let activeTable = turnTable ?? pkRope.map {
+            let isNoPE = geometry.virtualLayerIsNoPE(l)
+            let activeTable = (isNoPE ? nil : turnTable) ?? pkRope.map {
                 $0.table.slice(byteOffset: ropePos * $0.rotaryDims * 4, count: $0.rotaryDims, dtype: .f32)
             }
-            let activeRotDims: Int? = (turnTable == nil) ? pkRope?.rotaryDims : nil
+            let activeRotDims: Int? = isNoPE ? 0 : ((turnTable == nil) ? pkRope?.rotaryDims : nil)
             if let qkvBias = w.qkvBias {
                 try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal, attnY: attnYSlice,
                                                       qOut: sc.qR, kOut: sc.kR, vOut: sc.v16,
@@ -625,10 +631,11 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
         } else {
             let attnYSlice = driver.prefixRows(psc.attnY16, rows: T, cols: qkvCols, dt: .f16)
             try driver.gemmBatchedH16(enc, m: T, n: qkvCols, k: H, x: ln1Slice, wQ4: w.qkvProj, y16: attnYSlice)
-            let activeTable = prefillTurnTable ?? pkRope.map {
+            let isNoPE = geometry.virtualLayerIsNoPE(l)
+            let activeTable = (isNoPE ? nil : prefillTurnTable) ?? pkRope.map {
                 $0.table.slice(byteOffset: prefillRopePos * $0.rotaryDims * 4, count: T * $0.rotaryDims, dtype: .f32)
             }
-            let activeRotDims: Int? = (prefillTurnTable == nil) ? pkRope?.rotaryDims : nil
+            let activeRotDims: Int? = isNoPE ? 0 : ((prefillTurnTable == nil) ? pkRope?.rotaryDims : nil)
             try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal, attnY: attnYSlice,
                                                   qOut: qOutRows, kOut: kOutRows, vOut: vOutRows,
                                                   wq: w.wq, wk: w.wkTiled, qkvBias: w.qkvBias,

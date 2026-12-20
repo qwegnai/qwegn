@@ -199,6 +199,14 @@ extension QWGemm {
         switch weight.containerKind {
         case .incumbentHQ4G32:
             name = "qwg_gemv_q4g_f32_v4"
+        case .w4a8Swiz, .w8a8Swiz:
+            guard epi <= 2 else {
+                throw QWGemmError.badWeights("encodeHQ4F32V4 does not support \(weight.formatName) with epi=\(epi)")
+            }
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: x, y: y, rows: rows, epi: epi, scale: scale
+            )
+            return
         case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
             guard let aqName = QWGemmAQ.f32V4KernelName(bits: bits, group: group,
                                                         isSHVQ: weight.containerKind.isSHVQ) else {
@@ -240,7 +248,7 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4_am2 kernel for \(bits)-bit group \(group)")
             }
             return aqName
-        case .bf16, .f16:
+        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
             throw QWGemmError.badWeights("no f32 v4_am2 kernel for \(weight.formatName)")
         }
     }
@@ -255,7 +263,7 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4_am kernel for \(bits)-bit group \(group)")
             }
             return aqName
-        case .bf16, .f16:
+        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
             throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
         }
     }
@@ -391,6 +399,15 @@ extension QWGemm {
     public static func encodeHQ4F32BM(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                       x: QWTensorValue, y: QWTensorValue, rows: Int,
                                       epi: UInt32 = 0, scale: Float = 1) throws {
+        if weight.isInt8NAX {
+            guard epi <= 2 else {
+                throw QWGemmError.badWeights("encodeHQ4F32BM does not support \(weight.formatName) with epi=\(epi)")
+            }
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: x, y: y, rows: rows, epi: epi, scale: scale
+            )
+            return
+        }
         if weight.containerKind == .bf16 && epi == 0 && scale == 1 {
             let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f32
             let outDt = QWFPElemDtype(qwdType: y.shape.dtype) ?? .f32
@@ -455,7 +472,14 @@ extension QWGemm {
 
     /// Dense HQ4/AQ/SHVQ GEMM on the NAX/MPP units with single-pass f16 activations: y32[rows, N] = x16 . W^T.
     public static func encodeNaxF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
-                                    x16: QWTensorValue, y16: QWTensorValue, y32: QWTensorValue, rows: Int) throws {
+                                    x16: QWTensorValue, y16: QWTensorValue, y32: QWTensorValue, rows: Int,
+                                    w4a8Scratch: QWW4A8Scratch? = nil) throws {
+        if weight.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: x16, y: y32, rows: rows, scratch: w4a8Scratch
+            )
+            return
+        }
         if weight.containerKind == .bf16 {
             let inDt = QWFPElemDtype(qwdType: x16.shape.dtype) ?? .f16
             let outDt = QWFPElemDtype(qwdType: y32.shape.dtype) ?? .f32
@@ -469,13 +493,15 @@ extension QWGemm {
         // BM64 measures faster than BM128 at every M for both containers (M5 Max: 60-64 vs 26-56 TFLOPS).
         let useNAX = hal.caps.isMetal4TensorCapable
         let name: String
+        var isSHVQTG16 = false
         switch weight.containerKind {
         case .incumbentHQ4G32:
             name = useNAX ? "qwg_gemm_q4g_nax_f32" : "qwg_gemm_q4g_sg_f32"
         case .shvq(let bits, let group), .rotatedHQ(let bits, let group), .nativeAffine(let bits, let group):
-            if useNAX, rows <= 16, weight.n >= 32768,
+            if useNAX, rows <= 16, weight.n >= 1024, weight.k >= 1024,
                let tg16Name = QWGemmAQ.naxTG16F32KernelName(bits: bits, group: group, isSHVQ: weight.containerKind.isSHVQ) {
                 name = tg16Name
+                isSHVQTG16 = true
             } else {
                 guard let aqName = QWGemmAQ.naxF32KernelName(bits: bits, group: group,
                                                              isSHVQ: weight.containerKind.isSHVQ,
@@ -492,7 +518,7 @@ extension QWGemm {
                                     x: QWFPBufferSlice(x16), y: QWFPBufferSlice(y32),
                                     m: rows, inDtype: inDt, outDtype: outDt)
             return
-        case .f16:
+        case .f16, .w4a8Swiz, .w8a8Swiz:
             throw QWGemmError.badWeights("no nax f32 kernel for \(weight.formatName)")
         }
         enc.setComputePipelineState(try hal.pipeline(name))
@@ -511,13 +537,20 @@ extension QWGemm {
                 : selectDenseSGBm(rows: r, nTiles: nTiles, caps: hal.caps)
             let useNarrowBN32 = useNAX && !weight.isSHVQ && bm == 16
                 && weight.n % 32 == 0 && nTiles < max(1, hal.caps.gpuCores)
-            let modeBits = useNarrowBN32 ? 0x6000_0000 : (bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0))
+            let useSHVQWK4 = isSHVQTG16 && weight.n % 16 == 0 && weight.k % 256 == 0
+                && nTiles < max(1, hal.caps.gpuCores) * 4
+            let useSHVQWK2 = isSHVQTG16 && !useSHVQWK4 && weight.n % 32 == 0 && weight.k % 128 == 0
+                && nTiles < max(1, hal.caps.gpuCores) * 4
+            let modeBits = useSHVQWK4 ? 0x6000_0000
+                : (useSHVQWK2 ? 0x4000_0000
+                : (useNarrowBN32 ? 0x6000_0000 : (bm == 16 ? 0x2000_0000 : (bm == 32 ? 0x4000_0000 : 0))))
             if r0 > 0 {
                 x16.slice(byteOffset: r0 * weight.k * 2, count: r * weight.k).bind(enc, index: 1)
                 y32.slice(byteOffset: r0 * weight.n * outBytes, count: r * weight.n).bind(enc, index: 3)
             }
             enc.setUInt32s(r | flag | modeBits, startIndex: 4)
-            let gridW = useNarrowBN32 ? ((weight.n + 31) / 32) : nTiles
+            let gridW = useSHVQWK4 ? ((weight.n + 15) / 16)
+                : ((useSHVQWK2 || useNarrowBN32) ? ((weight.n + 31) / 32) : nTiles)
             let tptg = useNarrowBN32 ? 64 : 128
             enc.dispatchThreadgroups(MTLSize(width: gridW, height: (r + bm - 1) / bm, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: tptg, height: 1, depth: 1))
@@ -592,6 +625,12 @@ extension QWGemm {
                                     weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
                                     x: QWFPBufferSlice(src), y: QWFPBufferSlice(y),
                                     m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        }
+        if weight.isW4A8 {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: weight, x: x16Precast ?? x, y: y, rows: rows, epi: epi, scale: scale
+            )
             return
         }
         let count = rows * weight.k

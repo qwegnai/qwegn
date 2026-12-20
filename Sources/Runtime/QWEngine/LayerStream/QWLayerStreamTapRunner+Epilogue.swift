@@ -662,6 +662,7 @@ extension QWLayerStreamTapRunner {
         }
         hal.touchKeepAlive(enc)
 
+        let logitScale = geometry.logitOutputMultiplier
         let activeLogits = logits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
         if headView.containerKind == .bf16 {
             let inDt: QWFPElemDtype = headInput.shape.dtype == .bf16 ? .bf16 : (headInput.shape.dtype == .f32 ? .f32 : .f16)
@@ -669,29 +670,34 @@ extension QWLayerStreamTapRunner {
                 enc, hal: hal,
                 weight: QWGemmFP.BF16Bank(weights: headView.blocks, n: vocab, k: h),
                 x: QWFPBufferSlice(headInput), y: QWFPBufferSlice(activeLogits),
-                m: rows, inDtype: inDt, outDtype: .f32, softcap: softcap)
+                m: rows, inDtype: inDt, outDtype: .f32, softcap: logitScale != 1.0 ? 0.0 : softcap)
+            if logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+            }
         } else if headView.containerKind == .f16 {
             var r0 = 0
             while r0 < rows {
                 let subM = min(16, rows - r0)
                 let xSub = headInput.slice(byteOffset: r0 * h * 2, count: subM * h, dtype: .f16)
                 let ySub = activeLogits.slice(byteOffset: r0 * vocab * 4, count: subM * vocab, dtype: .f32)
-                try QWHead.encodeF16(enc, hal: hal, w: headView.blocks, x: xSub, y: ySub, geometry: geometry, M: subM, N: vocab, softcap: softcap)
+                try QWHead.encodeF16(enc, hal: hal, w: headView.blocks, x: xSub, y: ySub, geometry: geometry, M: subM, N: vocab, softcap: softcap, logitScale: logitScale)
                 r0 += subM
             }
         } else {
             if headInput.shape.dtype == .f32 {
                 try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: headView, x: headInput, y: activeLogits, rows: rows)
-                if softcap > 0 {
+                if softcap > 0 || logitScale != 1.0 {
                     enc.memoryBarrier(scope: .buffers)
-                    try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits, count: rows * vocab, softcap: softcap)
+                    try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits, count: rows * vocab, softcap: softcap, logitScale: logitScale)
                 }
             } else if hal.caps.isMetal4TensorCapable && h % 64 == 0 && rows >= 2
                 && ((headView.n % 64) == 0 || !headView.isIncumbentContainer) {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: headView, x16: headInput, y16: headInput, y32: activeLogits, rows: rows)
-                if softcap > 0 {
+                if softcap > 0 || logitScale != 1.0 {
                     enc.memoryBarrier(scope: .buffers)
-                    try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits, count: rows * vocab, softcap: softcap)
+                    try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits, count: rows * vocab, softcap: softcap, logitScale: logitScale)
                 }
             } else {
                 var r0 = 0
@@ -700,9 +706,9 @@ extension QWLayerStreamTapRunner {
                     let xSub = headInput.slice(byteOffset: r0 * h * 2, count: subM * h, dtype: .f16)
                     let ySub = activeLogits.slice(byteOffset: r0 * vocab * 4, count: subM * vocab, dtype: .f32)
                     if subM == 1 {
-                        try QWHead.encodeQ4g(enc, hal: hal, weight: headView, x: xSub, y: ySub, softcap: softcap)
+                        try QWHead.encodeQ4g(enc, hal: hal, weight: headView, x: xSub, y: ySub, softcap: softcap, logitScale: logitScale)
                     } else {
-                        try QWHead.encodeBatched(enc, hal: hal, view: headView, x: xSub, y: ySub, m: subM, softcap: softcap)
+                        try QWHead.encodeBatched(enc, hal: hal, view: headView, x: xSub, y: ySub, m: subM, softcap: softcap, logitScale: logitScale)
                     }
                     r0 += subM
                 }

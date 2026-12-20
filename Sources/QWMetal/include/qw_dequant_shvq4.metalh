@@ -127,16 +127,37 @@ METAL_FUNC void qwg_shvq_frag8_tg(device const char* gp, uint colInGroup,
     const half sc = *(device const half*)gp;
     device const uchar* p = (device const uchar*)(gp + 2);
     const uint q0 = colInGroup >> 2u;
+    if constexpr (BITS == 4 && HAS_TG_LUT) {
+        threadgroup const uint* lut4 = (threadgroup const uint*)lut16;
+        const ushort u0 = *(device const ushort*)(p + 2u * q0);
+        const ushort u1 = *(device const ushort*)(p + 2u * (q0 + 4u));
+        const ushort4 p0 = as_type<ushort4>(half4(float4(as_type<uchar4>(lut4[u0 & 0x0FFFu])) * kShvq4StepScaleF32));
+        const ushort4 p1 = as_type<ushort4>(half4(float4(as_type<uchar4>(lut4[u1 & 0x0FFFu])) * kShvq4StepScaleF32));
+        const ushort4 s0 = (ushort4(ushort(u0 >> 12u)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+        const ushort4 s1 = (ushort4(ushort(u1 >> 12u)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+        lo = as_type<half4>(p0 | s0) * sc;
+        hi = as_type<half4>(p1 | s1) * sc;
+        return;
+    }
     if constexpr (BITS == 15) {
         if ((q0 & 4u) == 0u) {
-            (void)lut16;
             device const ushort* s = (device const ushort*)(p + 6u * (q0 >> 3u));
             const uint w0 = uint(s[0]), w1 = uint(s[1]), w2 = uint(s[2]);
             const uint loBit = q0 & 1u, hiBit = (q0 >> 1u) & 1u;
             const uint u12Lo = ((w0 | (w1 << 16u)) >> (hiBit ? 12u : 0u)) & 0x0FFFu;
             const uint u12Hi = ((w1 | (w2 << 16u)) >> (hiBit ? 20u : 8u)) & 0x0FFFu;
-            const char4 cLo = as_type<char4>(kShvqLut15PackedI8[((u12Lo & 0x07FFu) << 1u) + loBit]);
-            const char4 cHi = as_type<char4>(kShvqLut15PackedI8[((u12Hi & 0x07FFu) << 1u) + loBit]);
+            const uint idxLo = ((u12Lo & 0x07FFu) << 1u) + loBit;
+            const uint idxHi = ((u12Hi & 0x07FFu) << 1u) + loBit;
+            char4 cLo, cHi;
+            if constexpr (HAS_TG_LUT) {
+                threadgroup const uint* lut15 = (threadgroup const uint*)lut16;
+                cLo = as_type<char4>(lut15[idxLo]);
+                cHi = as_type<char4>(lut15[idxHi]);
+            } else {
+                (void)lut16;
+                cLo = as_type<char4>(kShvqLut15PackedI8[idxLo]);
+                cHi = as_type<char4>(kShvqLut15PackedI8[idxHi]);
+            }
             const float scStep = float(sc) * kShvq15StepScaleF32;
             const uint scBits = as_type<uint>(scStep);
             const float scLo = as_type<float>(scBits ^ ((u12Lo & 0x0800u) << 20u));

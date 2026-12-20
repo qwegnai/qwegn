@@ -34,6 +34,21 @@ public enum QWWeightBasis: String, Sendable, Hashable, Codable {
     public var metallibFileName: String { metallibFileName(metal4: true) }
 }
 
+/// Per-plane container spec used when dense MLP projections differ from attention.
+public struct QWPlaneQuantSpec: Sendable, Hashable {
+    public let bits: Int
+    public let groupSize: Int
+    public let isIncumbent: Bool
+    public let isSHVQ: Bool
+
+    public init(bits: Int, groupSize: Int, isIncumbent: Bool = false, isSHVQ: Bool = false) {
+        self.bits = bits
+        self.groupSize = groupSize
+        self.isIncumbent = isIncumbent
+        self.isSHVQ = isSHVQ
+    }
+}
+
 /// The container the engine holds a model's weights in. The two differ in
 /// more than their size: they hold their weights in different BASES, and
 /// the activations have to be in the same basis as the weights they meet.
@@ -51,7 +66,9 @@ public enum QWWeightFormat: Sendable, Hashable {
                  expertDownBits: Int? = nil, expertDownGroupSize: Int? = nil,
                  expertDownIncumbent: Bool? = nil,
                  denseSHVQ: Bool = false, expertSHVQ: Bool = false,
-                 expertDownSHVQ: Bool? = nil)
+                 expertDownSHVQ: Bool? = nil,
+                 denseMLP: QWPlaneQuantSpec? = nil,
+                 denseMLPDown: QWPlaneQuantSpec? = nil)
     /// The size-preserving affine container: `Block_AQ{b}_G{G}`, the
     /// checkpoint's own bytes, with the weights in the STANDARD basis. An
     /// MLX affine checkpoint's planes carry no rotation, so a checkpoint
@@ -76,7 +93,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     public var bits: Int {
         switch self {
         case .hq4G32: return 4
-        case .hqBlock(let bits, _, _, _, _, _, _, _, _, _, _, _): return bits
+        case .hqBlock(let bits, _, _, _, _, _, _, _, _, _, _, _, _, _): return bits
         case .nativeAffine(let bits, _): return bits
         case .nativeMixedFP(let denseBits, _, _): return denseBits
         }
@@ -86,7 +103,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     public var groupSize: Int {
         switch self {
         case .hq4G32: return 32
-        case .hqBlock(_, let groupSize, _, _, _, _, _, _, _, _, _, _): return groupSize
+        case .hqBlock(_, let groupSize, _, _, _, _, _, _, _, _, _, _, _, _): return groupSize
         case .nativeAffine(_, let groupSize): return groupSize
         case .nativeMixedFP(_, let nvfp4Layers, _): return nvfp4Layers > 0 ? 16 : 32
         }
@@ -95,7 +112,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     /// The bits one routed expert gate/up weight takes.
     public var expertBits: Int {
         switch self {
-        case .hqBlock(let bits, _, let eb, _, _, _, _, _, _, _, _, _): return eb ?? bits
+        case .hqBlock(let bits, _, let eb, _, _, _, _, _, _, _, _, _, _, _): return eb ?? bits
         case .nativeMixedFP(_, let nvfp4Layers, _): return nvfp4Layers > 0 ? 4 : 8
         default: return bits
         }
@@ -104,7 +121,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     /// The group one scale and one bias cover in routed expert gate/up weights.
     public var expertGroupSize: Int {
         switch self {
-        case .hqBlock(_, let groupSize, _, let eg, _, _, _, _, _, _, _, _): return eg ?? groupSize
+        case .hqBlock(_, let groupSize, _, let eg, _, _, _, _, _, _, _, _, _, _): return eg ?? groupSize
         default: return groupSize
         }
     }
@@ -112,7 +129,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     /// The bits one routed expert down_proj weight takes.
     public var expertDownBits: Int {
         switch self {
-        case .hqBlock(let bits, _, let eb, _, _, _, let edb, _, _, _, _, _): return edb ?? eb ?? bits
+        case .hqBlock(let bits, _, let eb, _, _, _, let edb, _, _, _, _, _, _, _): return edb ?? eb ?? bits
         default: return expertBits
         }
     }
@@ -120,7 +137,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     /// The group one scale and one bias cover in routed expert down_proj weights.
     public var expertDownGroupSize: Int {
         switch self {
-        case .hqBlock(_, let groupSize, _, let eg, _, _, _, let edg, _, _, _, _): return edg ?? eg ?? groupSize
+        case .hqBlock(_, let groupSize, _, let eg, _, _, _, let edg, _, _, _, _, _, _): return edg ?? eg ?? groupSize
         default: return expertGroupSize
         }
     }
@@ -129,7 +146,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     public var denseIsIncumbentContainer: Bool {
         switch self {
         case .hq4G32: return true
-        case .hqBlock(_, _, _, _, let denseIncumbent, _, _, _, _, _, _, _): return denseIncumbent
+        case .hqBlock(_, _, _, _, let denseIncumbent, _, _, _, _, _, _, _, _, _): return denseIncumbent
         case .nativeAffine, .nativeMixedFP: return false
         }
     }
@@ -138,7 +155,7 @@ public enum QWWeightFormat: Sendable, Hashable {
     public var expertIsIncumbentContainer: Bool {
         switch self {
         case .hq4G32: return true
-        case .hqBlock(_, _, _, _, _, let expertIncumbent, _, _, _, _, _, _): return expertIncumbent
+        case .hqBlock(_, _, _, _, _, let expertIncumbent, _, _, _, _, _, _, _, _): return expertIncumbent
         case .nativeAffine, .nativeMixedFP: return false
         }
     }
@@ -147,27 +164,40 @@ public enum QWWeightFormat: Sendable, Hashable {
     public var expertDownIsIncumbentContainer: Bool {
         switch self {
         case .hq4G32: return true
-        case .hqBlock(_, _, _, _, _, let expertIncumbent, _, _, let edInc, _, _, _): return edInc ?? expertIncumbent
+        case .hqBlock(_, _, _, _, _, let expertIncumbent, _, _, let edInc, _, _, _, _, _): return edInc ?? expertIncumbent
         case .nativeAffine, .nativeMixedFP: return false
         }
     }
 
     /// Whether dense 2D weights use `SHVQ{2,3,4}_G{32,64,128,256}` blocks.
     public var denseIsSHVQ: Bool {
-        if case .hqBlock(_, _, _, _, _, _, _, _, _, let ds, _, _) = self { return ds }
+        if case .hqBlock(_, _, _, _, _, _, _, _, _, let ds, _, _, _, _) = self { return ds }
         return false
     }
 
     /// Whether routed expert gate/up weights use `SHVQ{2,3,4}_G{32,64,128,256}` blocks.
     public var expertIsSHVQ: Bool {
-        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, let es, _) = self { return es }
+        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, let es, _, _, _) = self { return es }
         return false
     }
 
     /// Whether routed expert down_proj weights use `SHVQ{2,3,4}_G{32,64,128,256}` blocks.
     public var expertDownIsSHVQ: Bool {
-        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, let es, let eds) = self { return eds ?? es }
+        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, let es, let eds, _, _) = self { return eds ?? es }
         return false
+    }
+
+    /// Container spec for dense MLP gate/up projections (defaults to dense attention spec).
+    public var denseMLPSpec: QWPlaneQuantSpec {
+        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, _, _, let m, _) = self, let m { return m }
+        return QWPlaneQuantSpec(bits: bits, groupSize: groupSize,
+                                isIncumbent: denseIsIncumbentContainer, isSHVQ: denseIsSHVQ)
+    }
+
+    /// Container spec for dense MLP down projections (defaults to `denseMLPSpec`).
+    public var denseMLPDownSpec: QWPlaneQuantSpec {
+        if case .hqBlock(_, _, _, _, _, _, _, _, _, _, _, _, _, let md) = self, let md { return md }
+        return denseMLPSpec
     }
 
     /// Whether this container is the size-preserving family.
@@ -181,25 +211,44 @@ public enum QWWeightFormat: Sendable, Hashable {
         !denseIsIncumbentContainer
     }
 
+    private static func formatTag(bits: Int, group: Int, isSHVQ: Bool) -> String {
+        isSHVQ ? "SHVQ\(bits)_G\(group)" : "HQ\(bits)_G\(group)"
+    }
+
     /// The container's name: the incumbent's `HQ4_G32`, or the family's.
     public var name: String {
         switch self {
         case .hq4G32: return "HQ4_G32"
         case .hqBlock(let bits, let groupSize, let eb, let eg, _, _, let edb, let edg, _,
-                      let ds, let es, let eds):
+                      let ds, let es, let eds, let dMlp, let dMlpDn):
             let expB = eb ?? bits, expG = eg ?? groupSize
             let downB = edb ?? expB, downG = edg ?? expG
             let downS = eds ?? es
-            let dTag = ds ? "SHVQ\(bits)_G\(groupSize)" : "HQ\(bits)_G\(groupSize)"
-            let eTag = es ? "SHVQ\(expB)_G\(expG)" : "HQ\(expB)_G\(expG)"
-            let dnTag = downS ? "SHVQ\(downB)_G\(downG)" : "HQ\(downB)_G\(downG)"
+            let dTag = Self.formatTag(bits: bits, group: groupSize, isSHVQ: ds)
+            let eTag = Self.formatTag(bits: expB, group: expG, isSHVQ: es)
+            let dnTag = Self.formatTag(bits: downB, group: downG, isSHVQ: downS)
+            var out = dTag
+            if let m = dMlp {
+                let mTag = Self.formatTag(bits: m.bits, group: m.groupSize, isSHVQ: m.isSHVQ)
+                let md = dMlpDn ?? m
+                let mdTag = Self.formatTag(bits: md.bits, group: md.groupSize, isSHVQ: md.isSHVQ)
+                if mdTag != mTag {
+                    out += "+MLP\(mTag)/\(mdTag)"
+                } else if mTag != dTag {
+                    out += "+MLP\(mTag)"
+                }
+            } else if let md = dMlpDn {
+                let mdTag = Self.formatTag(bits: md.bits, group: md.groupSize, isSHVQ: md.isSHVQ)
+                if mdTag != dTag {
+                    out += "+MLP\(dTag)/\(mdTag)"
+                }
+            }
             if dnTag != eTag {
-                return "\(dTag)+Exp\(eTag)/\(dnTag)"
+                out += "+Exp\(eTag)/\(dnTag)"
+            } else if eTag != dTag {
+                out += "+Exp\(eTag)"
             }
-            if eTag != dTag {
-                return "\(dTag)+Exp\(eTag)"
-            }
-            return dTag
+            return out
         case .nativeAffine(let bits, let groupSize): return "AQ\(bits)_G\(groupSize)"
         case .nativeMixedFP(let denseBits, let nvfp4Layers, let mxfp8Layers):
             if nvfp4Layers > 0 && mxfp8Layers > 0 { return "BF\(denseBits)+NVFP4/MXFP8" }
@@ -213,19 +262,43 @@ public enum QWWeightFormat: Sendable, Hashable {
         bits == 15 ? (group * 3) / 16 : (group * bits) / 8
     }
 
+    private static func blockRowBytes(k: Int, bits: Int, group: Int, isSHVQ: Bool) -> Int {
+        let pay = isSHVQ ? shvqPayloadBytes(bits: bits, group: group) : (group * bits / 8)
+        return (k / group) * (pay + (isSHVQ ? 2 : 4))
+    }
+
     /// The bytes one row of `k` weights takes in this container.
     public func rowBytes(k: Int) -> Int {
         switch self {
         case .hq4G32:
             return (k / 32) * 20
-        case .hqBlock(let bits, let groupSize, _, _, _, _, _, _, _, let ds, _, _):
-            let pay = ds ? Self.shvqPayloadBytes(bits: bits, group: groupSize) : (groupSize * bits / 8)
-            return (k / groupSize) * (pay + (ds ? 2 : 4))
+        case .hqBlock(let bits, let groupSize, _, _, _, _, _, _, _, let ds, _, _, _, _):
+            return Self.blockRowBytes(k: k, bits: bits, group: groupSize, isSHVQ: ds)
         case .nativeAffine(let bits, let groupSize):
             return (k / groupSize) * (groupSize * bits / 8 + 4)
         case .nativeMixedFP(let denseBits, _, _):
             return k * (denseBits / 8)
         }
+    }
+
+    /// The bytes one row of `k` dense MLP gate/up weights takes in this container.
+    public func denseMLPRowBytes(k: Int) -> Int {
+        guard case .hqBlock(_, _, _, _, _, _, _, _, _, _, _, _, let m, let md) = self,
+              (m != nil || md != nil) else {
+            return rowBytes(k: k)
+        }
+        let s = denseMLPSpec
+        return Self.blockRowBytes(k: k, bits: s.bits, group: s.groupSize, isSHVQ: s.isSHVQ)
+    }
+
+    /// The bytes one row of `k` dense MLP down_proj weights takes in this container.
+    public func denseMLPDownRowBytes(k: Int) -> Int {
+        guard case .hqBlock(_, _, _, _, _, _, _, _, _, _, _, _, let m, let md) = self,
+              (m != nil || md != nil) else {
+            return rowBytes(k: k)
+        }
+        let s = denseMLPDownSpec
+        return Self.blockRowBytes(k: k, bits: s.bits, group: s.groupSize, isSHVQ: s.isSHVQ)
     }
 
     /// The bytes one row of `k` routed expert gate/up weights takes in this container.
@@ -278,18 +351,46 @@ public enum QWWeightFormat: Sendable, Hashable {
             return (denseWeights * denseBpw + nvWeights * 4.5 + mxWeights * 8.25) / total
         }
         let denseBpw = Self.containerBpw(bits: bits, group: groupSize, isSHVQ: denseIsSHVQ)
+        let mGuSpec = denseMLPSpec
+        let mDnSpec = denseMLPDownSpec
+        let mlpGuBpw = Self.containerBpw(bits: mGuSpec.bits, group: mGuSpec.groupSize, isSHVQ: mGuSpec.isSHVQ)
+        let mlpDnBpw = Self.containerBpw(bits: mDnSpec.bits, group: mDnSpec.groupSize, isSHVQ: mDnSpec.isSHVQ)
+        let hasMixedDenseMLP = (mlpGuBpw != denseBpw || mlpDnBpw != denseBpw)
         let expGuBpw = Self.containerBpw(bits: expertBits, group: expertGroupSize, isSHVQ: expertIsSHVQ)
         let expDnBpw = Self.containerBpw(bits: expertDownBits, group: expertDownGroupSize, isSHVQ: expertDownIsSHVQ)
-        guard let g = geometry, g.numExperts > 0, (expGuBpw != denseBpw || expDnBpw != denseBpw) else {
+        let hasMixedExp = (expGuBpw != denseBpw || expDnBpw != denseBpw)
+        guard let g = geometry else { return denseBpw }
+        if g.numExperts > 0 && hasMixedExp && !hasMixedDenseMLP {
+            let nMoe = max(1, (0..<g.numLayers).filter { g.isMoELayer($0) }.count)
+            let routedDim = (g.moeLatentSize.flatMap { $0 > 0 ? $0 : nil }) ?? g.hidden
+            let guWeights = Double(nMoe) * Double(g.numExperts) * 2.0 * Double(g.moeIntermediate) * Double(routedDim)
+            let dnWeights = Double(nMoe) * Double(g.numExperts) * Double(routedDim) * Double(g.moeIntermediate)
+            let densePerLayer = Double(4 * g.hidden * g.hidden + 3 * g.hidden * max(g.intermediate, g.sharedExpertIntermediate))
+            let denseWeights = Double(g.vocab * g.hidden) + Double(g.numLayers) * densePerLayer
+            let totalWeights = max(1.0, denseWeights + guWeights + dnWeights)
+            return (denseWeights * denseBpw + guWeights * expGuBpw + dnWeights * expDnBpw) / totalWeights
+        }
+        guard hasMixedDenseMLP || (g.numExperts > 0 && hasMixedExp) else {
             return denseBpw
         }
-        let nMoe = max(1, (0..<g.numLayers).filter { g.isMoELayer($0) }.count)
+        let nDense = Double((0..<g.numLayers).filter { !g.isMoELayer($0) }.count)
+        let nMoe = Double((0..<g.numLayers).filter { g.isMoELayer($0) }.count)
+        let qOut = Double(g.qProjOut)
+        let kvOut = Double(2 * g.kvHeads * g.headDim)
+        let oIn = Double(g.qHeads * g.headDim)
+        let attnPerLayer = (qOut + kvOut + oIn) * Double(g.hidden)
+        let sharedPerMoe = Double(3 * g.hidden * g.sharedExpertIntermediate)
+        let denseAttnWeights = Double(g.vocab * g.hidden) + Double(g.numLayers) * attnPerLayer + nMoe * sharedPerMoe
+        let denseMlpGuWeights = nDense * 2.0 * Double(g.intermediate) * Double(g.hidden)
+        let denseMlpDnWeights = nDense * Double(g.hidden) * Double(g.intermediate)
         let routedDim = (g.moeLatentSize.flatMap { $0 > 0 ? $0 : nil }) ?? g.hidden
-        let guWeights = Double(nMoe) * Double(g.numExperts) * 2.0 * Double(g.moeIntermediate) * Double(routedDim)
-        let dnWeights = Double(nMoe) * Double(g.numExperts) * Double(routedDim) * Double(g.moeIntermediate)
-        let densePerLayer = Double(4 * g.hidden * g.hidden + 3 * g.hidden * max(g.intermediate, g.sharedExpertIntermediate))
-        let denseWeights = Double(g.vocab * g.hidden) + Double(g.numLayers) * densePerLayer
-        let totalWeights = max(1.0, denseWeights + guWeights + dnWeights)
-        return (denseWeights * denseBpw + guWeights * expGuBpw + dnWeights * expDnBpw) / totalWeights
+        let expGuWeights = nMoe * Double(g.numExperts) * 2.0 * Double(g.moeIntermediate) * Double(routedDim)
+        let expDnWeights = nMoe * Double(g.numExperts) * Double(routedDim) * Double(g.moeIntermediate)
+        let total = max(1.0, denseAttnWeights + denseMlpGuWeights + denseMlpDnWeights + expGuWeights + expDnWeights)
+        return (denseAttnWeights * denseBpw
+                + denseMlpGuWeights * mlpGuBpw
+                + denseMlpDnWeights * mlpDnBpw
+                + expGuWeights * expGuBpw
+                + expDnWeights * expDnBpw) / total
     }
 }

@@ -161,4 +161,148 @@ final class QWAutoEffortRoutingTests: XCTestCase {
         XCTAssertEqual(overridden.effort, "low")
         XCTAssertEqual(overridden.reason, "override")
     }
+
+    func testNormalizeReasoningEffortAutoAndDefaultDelegateToFallback() {
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "xhigh"), "xhigh")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("default", fallback: "xhigh"), "xhigh")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "low"), "low")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "medium"), "medium")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "auto"), "xhigh")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "default"), "xhigh")
+
+        let allEfforts: Set<String> = ["low", "medium", "high", "xhigh"]
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "xhigh", supportedEfforts: allEfforts), "xhigh")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "low", supportedEfforts: allEfforts), "low")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "auto", supportedEfforts: allEfforts), "xhigh")
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("default", fallback: "auto", supportedEfforts: allEfforts), "xhigh")
+
+        let noXHigh: Set<String> = ["low", "medium", "high"]
+        XCTAssertEqual(QWChatPolicyResolver.normalizeReasoningEffort("auto", fallback: "xhigh", supportedEfforts: noXHigh), "high")
+    }
+
+    func testStickyGuardHeaderReportsPreservedTemplateEffortAndBudget() throws {
+        let json = """
+        {"recommended_tier":"balanced","recommended_effort":"medium","difficulty":"moderate","domain":"code","costly_risk":0.2,"confidence":0.80,"sticky_guard_applied":true,"mode":"on","would_switch":true,"latency_ms":12.5}
+        """
+        let sticky = try JSONDecoder().decode(QWRouteTurnResult.self, from: Data(json.utf8))
+        let mismatch = QWChatPolicyResolver.resolveAutoDecisionRoute(from: sticky, fallbackEffort: "xhigh")
+        XCTAssertEqual(mismatch.effort, "medium")
+        XCTAssertEqual(mismatch.headerValue, "sticky->xhigh (0.80, budget=medium)")
+        XCTAssertEqual(mismatch.reason, "sticky")
+        XCTAssertFalse(mismatch.applyEffort)
+
+        let autoFallback = QWChatPolicyResolver.resolveAutoDecisionRoute(from: sticky, fallbackEffort: "auto")
+        XCTAssertEqual(autoFallback.headerValue, "sticky->xhigh (0.80, budget=medium)")
+
+        let same = QWChatPolicyResolver.resolveAutoDecisionRoute(from: sticky, fallbackEffort: "medium")
+        XCTAssertEqual(same.headerValue, "sticky->medium (0.80)")
+        XCTAssertFalse(same.applyEffort)
+    }
+
+    func testEstimateContextTokensIncludesReasoningToolCallsToolsAndMedia() throws {
+        let bigText = String(repeating: "a", count: 80_000)
+        let imgContent = try JSONDecoder().decode(
+            ChatMessageContent.self,
+            from: Data(#"[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"look"}]"#.utf8)
+        )
+        let req = ChatCompletionRequest(
+            messages: [
+                ChatMessage(role: "user", content: imgContent),
+                ChatMessage(
+                    role: "assistant",
+                    content: ChatMessageContent(string: "ok"),
+                    toolCalls: [ToolCall(id: "tc_1", function: ToolCallFunction(name: "run", arguments: bigText))],
+                    reasoningContent: bigText
+                ),
+            ],
+            tools: [.object([("type", .string("function")), ("description", .string(bigText))])]
+        )
+        let est = QWChatPolicyResolver.estimateContextTokens(for: req)
+        XCTAssertGreaterThan(est, 60_000)
+
+        let plain = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "hi")])
+        XCTAssertLessThan(QWChatPolicyResolver.estimateContextTokens(for: plain), 10)
+    }
+
+    func testSessionStickyEffortStoreLockTemplateIfAbsentAndSidecarLoadTransition() async throws {
+        let store = QWSessionStickyEffortStore()
+        store.lockTemplateIfAbsent(key: "s1", templateEffort: "xhigh")
+        let locked = try XCTUnwrap(store.lookup(key: "s1"))
+        XCTAssertNil(locked.effort)
+        XCTAssertEqual(locked.templateEffort, "xhigh")
+        XCTAssertTrue(locked.budgetOnly)
+
+        store.lockTemplateIfAbsent(key: "s1", templateEffort: "low")
+        XCTAssertEqual(store.lookup(key: "s1")?.templateEffort, "xhigh")
+
+        store.store(key: "s1", effort: "low", templateEffort: "xhigh", budgetOnly: true)
+        store.lockTemplateIfAbsent(key: "s1", templateEffort: "medium")
+        let stored = try XCTUnwrap(store.lookup(key: "s1"))
+        XCTAssertEqual(stored.effort, "low")
+        XCTAssertEqual(stored.templateEffort, "xhigh")
+        XCTAssertTrue(stored.budgetOnly)
+
+        // Sidecar unloaded on Turn 1 locks the template effort so a mid-session load stays budgetOnly.
+        let logger = QWServerLogger(level: .info)
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/model.qwp", modelName: "test-model", reasoningEffort: "xhigh"
+        )
+        let actor = QWEngineLifecycleActor(config: cfg, logger: logger)
+        let server = QWHttpServer(actor: actor, host: "127.0.0.1", port: 0, logger: logger)
+        let req = ChatCompletionRequest(
+            messages: [ChatMessage(role: "user", text: "hello")],
+            reasoningEffort: "auto",
+            sessionId: "sess-mid-load"
+        )
+        let trace = QWRequestTraceContext(
+            method: "POST", route: "/v1/chat/completions", client: "test",
+            requestId: "r1", sessionId: "sess-mid-load"
+        )
+        let turn1 = await server.resolveAutoReasoningEffortIfNeeded(req, trace: trace, defaultEffort: "xhigh")
+        XCTAssertNil(turn1.decisionRoute)
+        XCTAssertFalse(turn1.appliedAutoEffort)
+        let entry = try XCTUnwrap(server.stickyEffortStore.lookup(key: "session:sess-mid-load|test-model|"))
+        XCTAssertNil(entry.effort)
+        XCTAssertEqual(entry.templateEffort, "xhigh")
+        XCTAssertTrue(entry.budgetOnly)
+    }
+
+    func testResolveAutoSamplingBucketAndCallerPrecedence() throws {
+        func route(domain: String, difficulty: String, confidence: Double = 0.85, mode: String = "on") throws -> QWRouteTurnResult {
+            let json = """
+            {"recommended_tier":"balanced","recommended_effort":"medium","difficulty":"\(difficulty)","domain":"\(domain)","costly_risk":0.2,"confidence":\(confidence),"sticky_guard_applied":false,"mode":"\(mode)","would_switch":true,"latency_ms":10.0}
+            """
+            return try JSONDecoder().decode(QWRouteTurnResult.self, from: Data(json.utf8))
+        }
+
+        let code = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "code", difficulty: "moderate"), hasTools: false)
+        XCTAssertEqual(code, .init(temperature: 0.2, topP: 0.95, label: "precise"))
+        let math = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "math", difficulty: "deep"), hasTools: false)
+        XCTAssertEqual(math, .init(temperature: 0.2, topP: 0.95, label: "precise"))
+        let tools = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "creative", difficulty: "moderate"), hasTools: true)
+        XCTAssertEqual(tools, .init(temperature: 0.2, topP: 0.95, label: "precise"))
+        let creative = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "creative", difficulty: "moderate"), hasTools: false)
+        XCTAssertEqual(creative, .init(temperature: 0.8, topP: 0.95, label: "creative"))
+        let deep = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "general", difficulty: "deep"), hasTools: false)
+        XCTAssertEqual(deep, .init(temperature: 0.5, topP: 0.95, label: "reasoning"))
+        let balanced = QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "general", difficulty: "moderate"), hasTools: false)
+        XCTAssertEqual(balanced, .init(temperature: 0.4, topP: 0.95, label: "balanced"))
+        XCTAssertNil(QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "code", difficulty: "deep", confidence: 0.5), hasTools: false))
+        XCTAssertNil(QWChatPolicyResolver.resolveAutoSamplingBucket(from: try route(domain: "code", difficulty: "deep", mode: "off"), hasTools: false))
+
+        let unset = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "hi")])
+        let applied = unset.withResolvedReasoningEffort("medium", autoTemperature: 0.2, autoTopP: 0.95)
+        XCTAssertEqual(applied.temperature, 0.2)
+        XCTAssertEqual(applied.topP, 0.95)
+
+        let explicitTemp = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "hi")], temperature: 0.7)
+        let keptTemp = explicitTemp.withResolvedReasoningEffort("medium", autoTemperature: 0.2, autoTopP: 0.95)
+        XCTAssertEqual(keptTemp.temperature, 0.7)
+        XCTAssertNil(keptTemp.topP)
+
+        let explicitTopP = ChatCompletionRequest(messages: [ChatMessage(role: "user", text: "hi")], topP: 0.85)
+        let keptTopP = explicitTopP.withResolvedReasoningEffort("medium", autoTemperature: 0.2, autoTopP: 0.95)
+        XCTAssertNil(keptTopP.temperature)
+        XCTAssertEqual(keptTopP.topP, 0.85)
+    }
 }

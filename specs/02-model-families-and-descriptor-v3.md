@@ -2,7 +2,7 @@
 
 > Normative specification for `QWModelDescriptor`, `QWModelRole`, `QWModelFamilyRegistry`, config-sourced geometry, and digest versioning (`Sources/Foundation/QWCore/`).
 
-## 1. Zero-Overload 24-Family Contract
+## 1. Zero-Overload 25-Family Contract
 Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an explicit `QWModelDescriptor.Family` case; no family case may be overloaded onto another architecture's traits or kernels. Unknown `model_type` strings throw `QWModelDescriptorError.unsupportedModelType`.
 
 | `QWModelDescriptor.Family` | `model_type` keys in `builtinSpecs` | Role / Key Architectural Traits |
@@ -31,6 +31,7 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 | `.nanbeige` | `nanbeige` | Looped dense GQA (`num_loops`, `loop_loss_weights`) with unrotated inter-loop `finalNorm` (`skip_loop_final_norm = false`), decoupled `qProjOut`, standard SiLU MLP + RMSNorm, `auto_map` opt-in (`allowsAutoMap: true`) |
 | `.ministral3` | `ministral3`, `mistral3` | Dense GQA (`34L`, `4096H`, `32Q/8KV`, `head_dim=128`, `rope_theta=1e6`, YaRN `factor=16`, `orig_max_pos=16384`) + `QueryPosScalingConfig` (`llama_4_scaling`: `1 + beta * log(1 + floor(pos / origMaxPos))` on Q only) + companion `decision.json` (`QWDecisionCompanionConfig`, `.decisionEncoder` role, `effectiveDecisionContextLength = 131072`, `.jsonEnvelope` / `.packedSharedStateIsolated`) |
 | `.mistralLarge5` | `mistral_large5` | 3-stream Wide Residual (fused `mix[16]` + dual-read RMSNorm) + chunkwise WY GDP (`num_householder=3`, Mamba2 gated norm) + 4-SG NAX NoPE Sparse MQA + `QT=4` DSA (`topk=2048`) + clamped-ReLU² Latent Shortcut MoE (`E=512, K=10`, direct-reg `MXFP4_G32`) + 3-token MTP + Pixtral ViT (`QWP_4` & `QWP-Mixed` packs) |
+| `.museGlimmer` | `muse_glimmer`, `muse_glimmer_text` | Dense 52L (`H=6656`, `I=19968`, `32Q/2KV` GQA-16, `head_dim=128`), 3:1 SWA-2048 RoPE + global NoPE, unit embed norm, 4× `+1` sandwich RMSNorm (`post_norm_eps=1e-8`), standard final RMSNorm, scaleless QK-norm × `3.87`, packed head-wise sigmoid gate, `output_multiplier` + softcap `20.0`, ViT-G/14 (`use_ij_pos_encoding=true`), DFlash-2 `b=16` (`tap_layer_offset: +1`, `Tile16_W4A8_G256`) |
 
 ## 2. Explicit Execution Roles (`QWModelRole`)
 `QWModelDescriptor.role` (`typealias Role = QWModelRole`) separates execution semantics:

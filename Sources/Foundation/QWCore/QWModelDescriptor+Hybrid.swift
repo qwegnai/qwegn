@@ -358,6 +358,7 @@ extension QWModelDescriptor {
         appendInkling2DigestFields(d, into: &f)
         appendCapabilityV3DigestFields(d, into: &f)
         appendLFMAndDecisionDigestFields(d, into: &f)
+        appendNormScaleDigestFields(d, into: &f)
         appendGigaChat4V3DigestFields(d, into: &f)
         appendWideResidualDigestFields(d, into: &f)
         if d.hasPLE, let seed = d.ngramSeed, seed != 1234 {

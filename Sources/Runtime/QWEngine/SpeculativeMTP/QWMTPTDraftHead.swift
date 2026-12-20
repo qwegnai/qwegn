@@ -6,6 +6,7 @@ import QWCore
 import QWGEMM
 import QWHAL
 import QWHead
+import QWLoad
 import QWQuant
 
 /// L1 (P4-AD-60): the MTP draft LM head in q4g, file-backed via mmap.
@@ -79,41 +80,45 @@ final class QWMTPTDraftHead {
 
         self.n = n
         self.k = k
-        let bits = entry.hqBits
-        let groupSize = entry.hqGroup
-        let maybeBytes = entry.isSHVQ
-            ? QWSHVQBlock.bytesIfSupported(bits: bits, group: groupSize)
-            : QWAQBlock.bytesIfBlockSupported(bits: bits, group: groupSize)
-        guard k % groupSize == 0,
-              let groupBytes = maybeBytes else {
-            throw QWEngineDriverError.state("draft head unsupported quant bits=\(bits) group=\(groupSize)")
+        guard let rawKind = QWCheckpointTensorLoader.containerKind(from: entry),
+              let totalBytes = PlaneLayout.hq4.byteCount(entry),
+              totalBytes > 0, totalBytes % 2 == 0 else {
+            throw QWEngineDriverError.state("draft head unsupported quant bits=\(entry.hqBits) group=\(entry.hqGroup)")
         }
-        let totalGroups = n * (k / groupSize)
-        let totalBytes = totalGroups * groupBytes
         let blocks = try mapped(hq4Off, totalBytes, totalBytes / 2)
         self.mappedBuffers = [blocks.region.buffer]
-        let rot = hal.weightBasis.rotatesActivations
-        guard let v = QWWeightView(blocks: blocks, n: n, k: k,
-                                   bits: bits, groupSize: groupSize,
-                                   isRotated: rot,
-                                   isIncumbentContainer: rot && entry.isIncumbentHQ4,
-                                   isSHVQ: rot && entry.isSHVQ) else {
+        let resolvedKind: QWWeightView.ContainerKind
+        if !hal.weightBasis.rotatesActivations {
+            switch rawKind {
+            case .incumbentHQ4G32, .rotatedHQ:
+                resolvedKind = .nativeAffine(bits: entry.hqBits, group: entry.hqGroup)
+            default:
+                resolvedKind = rawKind
+            }
+        } else {
+            resolvedKind = rawKind
+        }
+        guard let v = QWWeightView(blocks: blocks, n: n, k: k, containerKind: resolvedKind) else {
             throw QWEngineDriverError.state("draft head QWWeightView layout invalid")
         }
         self.view = v
         self.f2plan = QWGemm.plan(QWGemmShape(m: 1, n: n, k: k), dtype: .q4g, epi: .none, vocab: n)
     }
 
-    private func viewForVocabRows(_ vocabRows: Int?) throws -> QWWeightView {
-        guard let vocabRows, vocabRows < n else { return view }
+    private func viewForVocabRows(_ vocabRows: Int?) throws -> (view: QWWeightView, effectiveRows: Int) {
+        guard let vocabRows, vocabRows < n else { return (view, n) }
         guard vocabRows > 0 else {
             throw QWEngineDriverError.state("draft head vocabRows=\(vocabRows) must be positive")
         }
-        let sliced = view.blocks.slice(byteOffset: 0, count: (vocabRows * view.rowBytes) / 2, dtype: .f16)
-        guard let sub = view.subview(blocks: sliced, n: vocabRows, k: k) else {
+        let sliceRows = view.isInt8NAX ? min(n, ((vocabRows + 15) / 16) * 16) : vocabRows
+        if sliceRows == n {
+            return (view, vocabRows)
+        }
+        let sliced = view.blocks.slice(byteOffset: 0, count: (sliceRows * view.rowBytes) / 2, dtype: .f16)
+        guard let sub = view.subview(blocks: sliced, n: sliceRows, k: k) else {
             throw QWEngineDriverError.state("draft head failed to slice to vocabRows=\(vocabRows)")
         }
-        return sub
+        return (sub, vocabRows)
     }
 
     /// Encode the draft head GEMV (M=1) on the caller's encoder:
@@ -121,9 +126,9 @@ final class QWMTPTDraftHead {
     func encode(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                 x: QWTensorValue, gs: QWTensorValue? = nil, y: QWTensorValue,
                 vocabRows: Int? = nil) throws {
-        let targetView = try viewForVocabRows(vocabRows)
+        let (targetView, effRows) = try viewForVocabRows(vocabRows)
         guard x.shape.dtype == .f16, x.shape.elementCount == k,
-              y.shape.dtype == .f32, y.shape.elementCount >= targetView.n else {
+              y.shape.dtype == .f32, y.shape.elementCount >= effRows else {
             throw QWEngineDriverError.state("draft head x/y shape mismatch")
         }
         for buf in mappedBuffers {
@@ -131,9 +136,14 @@ final class QWMTPTDraftHead {
                 throw QWEngineDriverError.state("draft head output aliases a mapped plane")
             }
         }
+        if targetView.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: targetView, x: x, y: y,
+                                            rows: 1, nOverride: effRows, scratch: hal.w4a8Scratch)
+            return
+        }
         if !targetView.isIncumbentContainer {
             try QWGemmAQ.encode(enc, hal: hal, blocks: targetView.blocks, x: x, y: y,
-                                n: targetView.n, k: k, bits: targetView.bits, group: targetView.groupSize,
+                                n: effRows, k: k, bits: targetView.bits, group: targetView.groupSize,
                                 isSHVQ: targetView.isSHVQ)
             return
         }
@@ -149,15 +159,20 @@ final class QWMTPTDraftHead {
         guard (2...16).contains(m) else {
             throw QWEngineDriverError.state("batched draft head m must be 2…16 (got \(m))")
         }
-        let targetView = try viewForVocabRows(vocabRows)
+        let (targetView, effRows) = try viewForVocabRows(vocabRows)
         guard x.shape.dtype == .f16, x.shape.elementCount == m * k,
-              y.shape.dtype == .f32, y.shape.elementCount >= m * targetView.n else {
+              y.shape.dtype == .f32, y.shape.elementCount >= m * effRows else {
             throw QWEngineDriverError.state("batched draft head x/y shape mismatch")
         }
         for buf in mappedBuffers {
             guard y.region.buffer !== buf else {
                 throw QWEngineDriverError.state("draft head output aliases a mapped plane")
             }
+        }
+        if targetView.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: targetView, x: x, y: y,
+                                            rows: m, nOverride: effRows, scratch: hal.w4a8Scratch)
+            return
         }
         try QWHead.encodeBatched(enc, hal: hal, view: targetView, x: x, gs: gs, y: y, m: m, preferNAX: true)
     }

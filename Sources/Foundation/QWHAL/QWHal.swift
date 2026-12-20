@@ -351,6 +351,7 @@ public final class QWHal: @unchecked Sendable {
     }
 
     let psoState = OSAllocatedUnfairLock(initialState: MutablePSOState())
+    let w4a8ScratchState = OSAllocatedUnfairLock<QWW4A8Scratch?>(initialState: nil)
     private let frozenSnapshotPtr = Atomic<UnsafeMutableRawPointer?>(nil)
 
     public var postFreezeMissCount: Int { psoState.withLock { $0.postFreezeMissCount } }

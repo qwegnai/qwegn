@@ -47,8 +47,8 @@ final class QWHybridSWABudgetAndCacheTests: XCTestCase {
         let fullKV = QWEngineDriver.kvBudgetBytes(maxTokens: ctx, mtpDrafts: 0, kvMode: .f16, geometry: full, prefillChunk: 512)
         let hybridKV = QWEngineDriver.kvBudgetBytes(maxTokens: ctx, mtpDrafts: 0, kvMode: .f16, geometry: hybrid, prefillChunk: 512)
 
-        // 31 SWA layers stay bounded by w + prefillChunk + 512 = 1536 tokens instead of 65536.
-        let swaCap = 512 + 512 + 512
+        // 31 SWA layers stay bounded by swaPoolTokenCapacity instead of 65536.
+        let swaCap = QWEngineDriver.swaPoolTokenCapacity(window: 512, maxTokens: ctx, prefillChunk: 512)
         let pageBytes = QWKVCache.pageBytes(mode: .f16, geometry: hybrid)
         let expectedPages = 31 * QWEngineDriver.kvPagesPerPool(maxTokens: swaCap) + QWEngineDriver.kvPagesPerPool(maxTokens: ctx)
         let tables = QWKVCache.tableSlotBytes * 2 * 32 * QWKVCache.maxSeqs
@@ -93,7 +93,8 @@ final class QWHybridSWABudgetAndCacheTests: XCTestCase {
         let swViews = try caches.kvCache.layerViews(h, layer: 0)
         let fullViews = try caches.kvCache.layerViews(h, layer: 3)
         let pageBytes = QWKVCache.pageBytes(mode: .f16, geometry: geom)
-        XCTAssertEqual(swViews.k.pool.length / pageBytes, 7)
+        let expectedSwaCap = QWEngineDriver.swaPoolTokenCapacity(window: 512, maxTokens: maxTokens, prefillChunk: 512)
+        XCTAssertEqual(swViews.k.pool.length / pageBytes, QWEngineDriver.kvPagesPerPool(maxTokens: expectedSwaCap))
         XCTAssertEqual(fullViews.k.pool.length / pageBytes, 33)
 
         let rowElems = geom.kvChannels
@@ -154,6 +155,73 @@ final class QWHybridSWABudgetAndCacheTests: XCTestCase {
         XCTAssertEqual(caches.kvCache.allocatedPhysicalPages(restoredH, layer: 3), 8)
         caches.kvCache.finish(restoredH)
         caches.kvCache.releaseSharedPrefix(restored.trunk)
+        XCTAssertEqual(caches.kvCache.freePageCount, initialFree)
+    }
+
+    private func makeSynthKVRows(count: Int, rowElems: Int, base: Int, seed: Int) -> [UInt16] {
+        (0..<(count * rowElems)).map { UInt16(truncatingIfNeeded: (base * rowElems + $0 + seed) & 0x7BFF) }
+    }
+
+    private func runSWASuffixAdoptionCase(
+        kvCache: QWKVCache, rowElems: Int, prefixLen: Int, promptTokens: Int, allowEvict: Bool = false
+    ) throws {
+        let donor = try kvCache.allocate(promptTokens: prefixLen)
+        for chunkStart in stride(from: 0, to: prefixLen, by: 512) {
+            let chunkEnd = min(prefixLen, chunkStart + 512)
+            let count = chunkEnd - chunkStart
+            for l in 0..<4 {
+                try kvCache.append(donor, positions: chunkStart..<chunkEnd, layer: l, kind: .k,
+                                   src: makeSynthKVRows(count: count, rowElems: rowElems, base: chunkStart, seed: l * 13))
+                try kvCache.append(donor, positions: chunkStart..<chunkEnd, layer: l, kind: .v,
+                                   src: makeSynthKVRows(count: count, rowElems: rowElems, base: chunkStart, seed: l * 29 + 7))
+            }
+            try kvCache.recycleExpiredWindowPages(donor, currentPosition: chunkEnd, safetyMargin: QWKVCache.pageTokens)
+        }
+        let shared = try kvCache.captureSharedPrefix(donor)
+        kvCache.finish(donor)
+        if allowEvict {
+            kvCache.onPagePressure = { [kvCache, shared] in
+                kvCache.releaseSharedPrefix(shared)
+                return true
+            }
+        }
+        defer { kvCache.onPagePressure = nil; kvCache.releaseSharedPrefix(shared) }
+        let h = try kvCache.allocate(adopting: shared, promptTokens: promptTokens)
+        let kvEnd = QWEngineDriver.suffixKVPrepareEnd(position: prefixLen, endPos: promptTokens, hasAnySlidingWindow: true)
+        try kvCache.prepareWrites(h, positions: prefixLen..<kvEnd)
+        XCTAssertFalse(kvCache.hasSharedPages(h, positions: prefixLen..<(prefixLen + 1)))
+        for chunkStart in stride(from: prefixLen, to: promptTokens, by: 512) {
+            let chunkEnd = min(promptTokens, chunkStart + 512)
+            let count = chunkEnd - chunkStart
+            for l in 0..<4 {
+                try kvCache.append(h, positions: chunkStart..<chunkEnd, layer: l, kind: .k,
+                                   src: makeSynthKVRows(count: count, rowElems: rowElems, base: chunkStart, seed: l * 17))
+                try kvCache.append(h, positions: chunkStart..<chunkEnd, layer: l, kind: .v,
+                                   src: makeSynthKVRows(count: count, rowElems: rowElems, base: chunkStart, seed: l * 31 + 3))
+            }
+            try kvCache.recycleExpiredWindowPages(h, currentPosition: chunkEnd, safetyMargin: QWKVCache.pageTokens)
+        }
+        kvCache.finish(h)
+    }
+
+    func testSWASuffixPrepareWritesDoesNotExhaustRingPool() throws {
+        let pt = QWKVCache.pageTokens
+        XCTAssertEqual(QWEngineDriver.suffixKVPrepareEnd(position: 2048, endPos: 65_536, hasAnySlidingWindow: true), 2048 + pt)
+        XCTAssertEqual(QWEngineDriver.suffixKVPrepareEnd(position: 2048, endPos: 2052, hasAnySlidingWindow: true), 2052)
+        XCTAssertEqual(QWEngineDriver.suffixKVPrepareEnd(position: 2048, endPos: 65_536, hasAnySlidingWindow: false), 65_536)
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal HAL")
+        let geom = try makeHybridGeometry(layers: 4, maxPos: 16_384)
+        let hal = try QWHal(geometry: geom)
+        let trunkKVBytes = QWEngineDriver.kvBudgetBytes(
+            maxTokens: 8192, mtpDrafts: 0, kvMode: .f16, geometry: geom, prefillChunk: 512)
+        let arena = try QWArena(hal: hal, weights: 0, activations: 0, kv: trunkKVBytes, gdnStates: 0)
+        let caches = try QWEngineDriver.makeKVCaches(
+            hal: hal, arena: arena, attnLayers: [0, 1, 2, 3], kvMode: .f16,
+            geometry: geom, mtpDrafts: 0, trunkKVBytes: trunkKVBytes, mtpKVBytes: 0)
+        let initialFree = caches.kvCache.freePageCount
+        try runSWASuffixAdoptionCase(kvCache: caches.kvCache, rowElems: geom.kvChannels, prefixLen: 512, promptTokens: 4096)
+        XCTAssertEqual(caches.kvCache.freePageCount, initialFree)
+        try runSWASuffixAdoptionCase(kvCache: caches.kvCache, rowElems: geom.kvChannels, prefixLen: 517, promptTokens: 4096, allowEvict: false)
         XCTAssertEqual(caches.kvCache.freePageCount, initialFree)
     }
 }

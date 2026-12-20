@@ -157,6 +157,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
                        "qwen3_5", "qwen3_5_text", "qwen4_exp", "qwen4_exp_text",
                        "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text",
                        "lfm3", "lfm3_text", "lfm3_vl",
+                       "muse_glimmer", "muse_glimmer_text",
                    ))
     qgate = 1 if gate_on else 0
     lin_cfg = tc.get("linear_attn_config") or {}
@@ -293,6 +294,8 @@ MODEL_ID = {
     "nanbeige": "nanbeige",
     "ministral3": "ministral3",
     "mistral_large5": "mistral_large5",
+    "muse_glimmer": "muse_glimmer",
+    "muse_glimmer_text": "muse_glimmer",
 }
 
 def main() -> int:

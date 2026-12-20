@@ -261,16 +261,20 @@ extension QWDFlashDrafter {
         let embedVocab = min(config.vocabSize, tableRows)
         let safeAnchor = Self.clampToken(anchorToken, vocab: embedVocab)
         let safeMask = Self.clampToken(maskToken, vocab: embedVocab)
+        let unitNormEps: Float = 0.0
         enc.setComputePipelineState(psoStagePropBF16)
         enc.setBuffer(tableBuffer, offset: byteOffset, index: 0)
         propX.bind(enc, index: 1)
         var anchorI = Int32(safeAnchor), maskI = Int32(safeMask)
         var hiddenU = UInt32(config.hiddenSize), vocabU = UInt32(embedVocab)
+        var epsF = unitNormEps
         enc.setBytes(&anchorI, length: 4, index: 2)
         enc.setBytes(&maskI, length: 4, index: 3)
         enc.setBytes(&hiddenU, length: 4, index: 4)
         enc.setBytes(&vocabU, length: 4, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (config.hiddenSize + 255) / 256, height: rows, depth: 1),
+        enc.setBytes(&epsF, length: 4, index: 6)
+        let gridW = unitNormEps > 0.0 ? 1 : ((config.hiddenSize + 255) / 256)
+        enc.dispatchThreadgroups(MTLSize(width: gridW, height: rows, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 

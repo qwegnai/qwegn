@@ -321,8 +321,8 @@ extension QWEngineDriver {
             return t
         }
 
-        /// The model's final RMSNorm gamma. It is a `1 + w` norm gamma like
-        /// every other, so it is converted like every other.
+        /// The model's final RMSNorm gamma; honors `finalNormIsPlusOne` separately
+        /// from per-layer norms for checkpoints with mixed norm conventions.
         mutating func finalNorm(_ elems: Int) throws -> QWTensorValue {
             let candidates = [
                 QWEngineDriver.P + "norm.weight",
@@ -330,7 +330,20 @@ extension QWEngineDriver {
                 "norm.weight"
             ]
             let chosen = candidates.first(where: { hasTensor($0) }) ?? candidates[0]
-            return try f16wNorm(chosen, elems)
+            let shift = QWCheckpointTensorLoader.normGammaShift(
+                normGammaIsPlusOne: geometry.finalNormIsPlusOne,
+                isMLXCheckpoint: isMLXCheckpoint
+            )
+            guard shift != 0 else { return try f16w(chosen, elems) }
+            let src = try rawFloats(chosen, elems)
+            let bits = src.map { QWQuant.f32tof16Bits($0 - shift) }
+            let t = try allocateWeight(QWTensorShape([elems], .f16))
+            let dstPtr = t.region.buffer.contents().advanced(by: t.region.base + t.offset)
+            bits.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.baseAddress else { return }
+                dstPtr.copyMemory(from: base, byteCount: elems * 2)
+            }
+            return t
         }
         mutating func f32w(_ name: String, _ elems: Int) throws -> QWTensorValue {
             let src = try rawFloats(name, elems)
@@ -386,29 +399,42 @@ extension QWEngineDriver {
             return t
         }
         // ── W3: plane concatenation helper (pure plumbing, zero math change) ──
-        func resolvedPlaneLayout(_ firstName: String?, k: Int) -> (bits: Int, group: Int, incumbent: Bool, shvq: Bool, rowBytes: Int) {
+        func resolvedPlaneLayout(_ firstName: String?, k: Int) -> (bits: Int, group: Int, incumbent: Bool, shvq: Bool, w4a8: Bool, w8a8: Bool, rowBytes: Int) {
             if let firstName, let pk, let entry = try? pk.entry(resolveName(firstName)),
                PlaneLayout.resolve(entry) == .hq4 {
-                return (entry.hqBits, entry.hqGroup, entry.isIncumbentHQ4, entry.isSHVQ,
+                return (entry.hqBits, entry.hqGroup, entry.isIncumbentHQ4, entry.isSHVQ, entry.isW4A8, entry.isW8A8,
                         (k / entry.hqGroup) * entry.hqBlockBytes)
             }
             if let firstName, firstName.contains(".experts.") && !firstName.contains("shared_expert") {
                 if firstName.contains("down_proj") || firstName.contains(".w2.") {
                     return (format.expertDownBits, format.expertDownGroupSize,
-                            format.expertDownIsIncumbentContainer, format.expertDownIsSHVQ,
+                            format.expertDownIsIncumbentContainer, format.expertDownIsSHVQ, false, false,
                             format.expertDownRowBytes(k: k))
                 }
                 return (format.expertBits, format.expertGroupSize,
-                        format.expertIsIncumbentContainer, format.expertIsSHVQ,
+                        format.expertIsIncumbentContainer, format.expertIsSHVQ, false, false,
                         format.expertRowBytes(k: k))
             }
+            if let firstName, !firstName.contains("shared_expert"),
+               (firstName.contains(".mlp.gate_proj") || firstName.contains(".mlp.up_proj")
+                || firstName.contains(".mlp.down_proj") || firstName.contains(".feed_forward.w1")
+                || firstName.contains(".feed_forward.w2") || firstName.contains(".feed_forward.w3")) {
+                if firstName.contains("down_proj") || firstName.contains(".w2.") {
+                    let s = format.denseMLPDownSpec
+                    return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false,
+                            format.denseMLPDownRowBytes(k: k))
+                }
+                let s = format.denseMLPSpec
+                return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false,
+                        format.denseMLPRowBytes(k: k))
+            }
             return (format.bits, format.groupSize, format.denseIsIncumbentContainer,
-                    format.denseIsSHVQ, format.rowBytes(k: k))
+                    format.denseIsSHVQ, false, false, format.rowBytes(k: k))
         }
 
         mutating func concatPlane(_ tensors: [(name: String, n: Int)], k: Int,
                          key: KeyPath<QWQTensorEntry, Int?>, extraZeroRows: Int = 0) throws -> QWTensorValue {
-            if format.isNativeAffine {
+            if format.isNativeAffine && pk == nil {
                 return try aqConcatPlane(tensors, k: k, extraZeroRows: extraZeroRows)
             }
             let rowBytes = resolvedPlaneLayout(tensors.first?.name, k: k).rowBytes
@@ -452,11 +478,21 @@ extension QWEngineDriver {
             let rowBytes = layout.rowBytes
             let totalN = tensors.reduce(0) { $0 + $1.n } + extraZeroRows
             let blocks = try concatPlane(tensors, k: k, key: \QWQTensorEntry.hq4Off, extraZeroRows: extraZeroRows)
-            guard let bigView = QWWeightView(blocks: blocks, n: totalN, k: k,
-                                                 bits: layout.bits, groupSize: layout.group,
-                                                 isRotated: hl.weightBasis.rotatesActivations,
-                                                 isIncumbentContainer: layout.incumbent,
-                                                 isSHVQ: layout.shvq) else {
+            let maybeBig: QWWeightView?
+            if layout.w4a8 || layout.w8a8 {
+                guard !hl.weightBasis.rotatesActivations, tensors.allSatisfy({ $0.n % 16 == 0 }) else {
+                    throw QWEngineDriverError.weightMissing(tensors.first?.name ?? "concat", "W4A8/W8A8 concat requires standard basis and 16-row tile alignment")
+                }
+                let kind: QWWeightView.ContainerKind = layout.w8a8 ? .w8a8Swiz(group: layout.group) : .w4a8Swiz(group: layout.group)
+                maybeBig = QWWeightView(blocks: blocks, n: totalN, k: k, containerKind: kind)
+            } else {
+                maybeBig = QWWeightView(blocks: blocks, n: totalN, k: k,
+                                        bits: layout.bits, groupSize: layout.group,
+                                        isRotated: hl.weightBasis.rotatesActivations,
+                                        isIncumbentContainer: layout.incumbent,
+                                        isSHVQ: layout.shvq)
+            }
+            guard let bigView = maybeBig else {
                 throw QWEngineDriverError.weightMissing(tensors.first?.name ?? "concat", "concat view invalid")
             }
             var subViews: [QWWeightView] = []
@@ -490,14 +526,7 @@ extension QWEngineDriver {
                 up = blk + "feed_forward.w3.weight"
             }
             let (bigView, _) = try concatQ4([(gate, inter), (up, inter)], k: geometry.hidden)
-            guard let v = QWMLPWeight(blocks: bigView.blocks, n: 2 * inter, k: geometry.hidden,
-                                    bits: bigView.bits, groupSize: bigView.groupSize,
-                                    isRotated: bigView.isRotated,
-                                    isIncumbentContainer: bigView.isIncumbentContainer,
-                                    isSHVQ: bigView.isSHVQ) else {
-                throw QWEngineDriverError.weightMissing(gate, "gu view invalid")
-            }
-            return v
+            return QWMLPWeight(view: bigView)
         }
 
     }

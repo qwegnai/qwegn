@@ -190,13 +190,13 @@ METAL_FUNC void qwg_moe_nax_mxfp4_load_btile(
 }
 
 /// Fast cooperative SRAM-staged BF16 NAX GEMM (BM=32/64, BK=32) for BF16 or F16 activations (K%32==0).
-template <int BM, bool IN_F16>
+template <int BM, bool IN_F16, int WM = 2, int WN = 2>
 METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
     device const bfloat* W, device const bfloat* xBF16,
     device bfloat* yBF16, device float* yF32, constant QWGemmFPBF16Params& p,
     threadgroup ushort4* aShU4, threadgroup ushort4* bShU4,
     uint2 tg, uint lid, uint simd_gid) {
-    constexpr short BN = 64, SK = 32, WM = 2, WN = 2;
+    constexpr short BN = 64, SK = 32;
     constexpr short SM = BM / WM, SN = BN / WN, TM = SM / 16, TN = SN / 16, TK = SK / 16;
     const uint tgM0 = tg.y * uint(BM), tgN0 = tg.x * uint(BN);
     if (tgM0 >= p.M || tgN0 >= p.N) return;
@@ -218,8 +218,8 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
     const device bfloat* wStageRow = W + size_t(validBRow ? bRow : tgN0) * p.K;
     threadgroup ushort4* bDst = bShU4 + size_t(lid >> 1u) * 9u + size_t(lid & 1u) * 4u;
 
-    const uint aLocalRow = (BM == 64) ? (lid >> 1u) : (lid >> 2u);
-    const uint aColOff = (BM == 64) ? ((lid & 1u) * 16u) : ((lid & 3u) * 8u);
+    const uint aLocalRow = (BM == 64) ? (lid >> 1u) : ((BM == 32) ? (lid >> 2u) : (lid >> 3u));
+    const uint aColOff = (BM == 64) ? ((lid & 1u) * 16u) : ((BM == 32) ? ((lid & 3u) * 8u) : ((lid & 7u) * 4u));
     const uint aRow = tgM0 + aLocalRow;
     const bool validARow = (aRow < p.M);
     const device ushort* xStageRow = ((device const ushort*)xBF16) + size_t(validARow ? aRow : tgM0) * p.strideX;
@@ -268,6 +268,12 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                     s3 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s3))));
                 }
                 aDst[0] = s0; aDst[1] = s1; aDst[2] = s2; aDst[3] = s3;
+            } else if constexpr (BM == 16) {
+                ushort4 s0 = *(device const ushort4*)(xStageRow + k0 + aColOff);
+                if constexpr (IN_F16) {
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                }
+                aDst[0] = s0;
             } else {
                 const device ushort4* xp = (device const ushort4*)(xStageRow + k0 + aColOff);
                 ushort4 s0 = xp[0], s1 = xp[1];
@@ -278,7 +284,8 @@ METAL_FUNC void qwg_gemm_bf16_nax_coop_fast(
                 aDst[0] = s0; aDst[1] = s1;
             }
         } else {
-            aDst[0] = ushort4(0); aDst[1] = ushort4(0);
+            aDst[0] = ushort4(0);
+            if constexpr (BM >= 32) { aDst[1] = ushort4(0); }
             if constexpr (BM == 64) { aDst[2] = ushort4(0); aDst[3] = ushort4(0); }
         }
 
@@ -380,8 +387,8 @@ METAL_FUNC void qwg_gemm_bf16_nax_swiglu_coop_fast(
     const device bfloat* wStageRow = W + bRow * size_t(p.K);
     threadgroup ushort4* bDst = bShU4 + size_t(bLocal) * 9u + size_t(lid & 1u) * 4u;
 
-    const uint aLocalRow = (BM == 64) ? (lid >> 1u) : (lid >> 2u);
-    const uint aColOff = (BM == 64) ? ((lid & 1u) * 16u) : ((lid & 3u) * 8u);
+    const uint aLocalRow = (BM == 64) ? (lid >> 1u) : ((BM == 32) ? (lid >> 2u) : (lid >> 3u));
+    const uint aColOff = (BM == 64) ? ((lid & 1u) * 16u) : ((BM == 32) ? ((lid & 3u) * 8u) : ((lid & 7u) * 4u));
     const uint aRow = tgM0 + aLocalRow;
     const bool validARow = (aRow < p.M);
     const device ushort* xStageRow = ((device const ushort*)xBF16)
@@ -431,6 +438,12 @@ METAL_FUNC void qwg_gemm_bf16_nax_swiglu_coop_fast(
                     s3 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s3))));
                 }
                 aDst[0] = s0; aDst[1] = s1; aDst[2] = s2; aDst[3] = s3;
+            } else if constexpr (BM == 16) {
+                ushort4 s0 = *(device const ushort4*)(xStageRow + k0 + aColOff);
+                if constexpr (IN_F16) {
+                    s0 = as_type<ushort4>(bfloat4(float4(as_type<half4>(s0))));
+                }
+                aDst[0] = s0;
             } else {
                 const device ushort4* xp = (device const ushort4*)(xStageRow + k0 + aColOff);
                 ushort4 s0 = xp[0], s1 = xp[1];
@@ -441,7 +454,8 @@ METAL_FUNC void qwg_gemm_bf16_nax_swiglu_coop_fast(
                 aDst[0] = s0; aDst[1] = s1;
             }
         } else {
-            aDst[0] = ushort4(0); aDst[1] = ushort4(0);
+            aDst[0] = ushort4(0);
+            if constexpr (BM >= 32) { aDst[1] = ushort4(0); }
             if constexpr (BM == 64) { aDst[2] = ushort4(0); aDst[3] = ushort4(0); }
         }
 

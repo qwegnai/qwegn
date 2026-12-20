@@ -132,8 +132,9 @@ extension FullAttentionLayerKernel {
                     seqLen: 1, numHeads: geometry.kvHeads, headDim: geometry.headDim,
                     rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
             } else {
+                let isNoPE = geometry.virtualLayerIsNoPE(l)
                 let yRow = driver.stridedRow(psc.attnY16, row: b, cols: geometry.attnTotalN, dt: .f16)
-                let pkTable = pk.map {
+                let pkTable = isNoPE ? nil : pk.map {
                     $0.table.slice(byteOffset: ropePos * $0.rotaryDims * 4, count: $0.rotaryDims, dtype: .f32)
                 }
                 try driver.ropeApply.encodeExtractQK(
@@ -141,7 +142,7 @@ extension FullAttentionLayerKernel {
                     attnY: yRow, qOut: qRow, kOut: kRow, vOut: vRow,
                     wq: w.wq, wk: w.wkTiled, qkvBias: w.qkvBias,
                     positionStart: ropePos, count: 1, customTable: pkTable,
-                    rotaryDims: pk?.rotaryDims)
+                    rotaryDims: isNoPE ? 0 : pk?.rotaryDims)
             }
         }
         enc.memoryBarrier(scope: .buffers)

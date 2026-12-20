@@ -30,7 +30,7 @@ extension QWEngineDriver {
             }
         }
         if topK > 0 {
-            if geometry.useSandwichNorm && finalGatedNorm == nil {
+            if geometry.useSandwichNorm && geometry.gatedNormConfig != nil && finalGatedNorm == nil {
                 throw QWTapExportError.unsupportedFinalNorm("sandwich norm enabled without finalGatedNorm")
             }
             if let lastP = geometry.executionPlan.last,
@@ -94,6 +94,7 @@ extension QWEngineDriver {
                 var topKIds = [Int32](repeating: 0, count: topK > 0 ? effectiveChunk * topK : 0)
                 var topKLps = [UInt16](repeating: 0, count: topK > 0 ? effectiveChunk * topK : 0)
                 let softcap = geometry.finalLogitSoftcapping ?? 0.0
+                let logitScale = geometry.logitOutputMultiplier
                 let needsHeadFwht: Bool = switch headStorage {
                 case .f16, .bf16: hal.weightBasis.rotatesActivations
                 case .q4g(let w): hal.weightBasis.rotatesActivations != w.isRotated
@@ -165,11 +166,13 @@ extension QWEngineDriver {
                                 }
                                 if m == 1, case .q4g(let weight) = headStorage {
                                     try QWHead.encodeQ4g(
-                                        enc, hal: hal, weight: weight, x: xSlice, gs: nil, y: ySlice, softcap: softcap
+                                        enc, hal: hal, weight: weight, x: xSlice, gs: nil, y: ySlice,
+                                        softcap: softcap, logitScale: logitScale
                                     )
                                 } else {
                                     try head.encode(
-                                        enc, storage: headStorage, x: xSlice, gs: nil, y: ySlice, M: m, softcap: softcap
+                                        enc, storage: headStorage, x: xSlice, gs: nil, y: ySlice, M: m,
+                                        softcap: softcap, logitScale: logitScale
                                     )
                                 }
                                 if let mm = multimaxParams {

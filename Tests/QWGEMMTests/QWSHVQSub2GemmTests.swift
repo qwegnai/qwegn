@@ -540,4 +540,119 @@ final class QWSHVQSub2GemmTests: XCTestCase {
             }
         }
     }
+
+    func testNaxTG16F32ParityForSHVQ2SHVQ3AndSHVQ15() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && Self.hal.caps.isMetal4TensorCapable,
+            "NAX TG16 kernels require bare-metal Metal 4 tensor GPU"
+        )
+        let n = 1024, k = 1024
+        let sampleRows = [0, 1, 15, 16, 31, 32, 63, 64, 511, 1023]
+        for (bits, group) in [(2, 64), (3, 64), (4, 64), (15, 64), (2, 32), (15, 32)] {
+            let bank = makeSHVQBank(bits: bits, group: group, n: n, k: k, scale: 0.03125)
+            let wRows = unpackBankRows(bits: bits, group: group, n: n, k: k, bank: bank)
+            let arena = try QWArena(hal: Self.hal, weights: bank.count + (2 << 20),
+                                    activations: (12 << 20), kv: 0, gdnStates: 0)
+            let wr = arena.weightsRegion()
+            let ar = arena.activationsRegion()
+            let wBuf = try wr.allocate(QWTensorShape([(bank.count + 1) / 2], .f16))
+            arena.copyIn(wBuf, from: bank)
+            let view = try XCTUnwrap(QWWeightView(blocks: wBuf, n: n, k: k, bits: bits,
+                                                  groupSize: group, isRotated: true, isSHVQ: true))
+            let tg16Name = try XCTUnwrap(QWGemmAQ.naxTG16F32KernelName(bits: bits, group: group, isSHVQ: true))
+            let tg16PSO = try Self.hal.pipeline(tg16Name)
+            for m in [7, 16] {
+                let xRaw = makeActivations(count: m * k, seedInit: UInt32(0x7100 + bits * 17 + group + m))
+                let x16Vals = xRaw.map { Float16($0) }
+                let x16F32 = x16Vals.map { Float($0) }
+                let x16 = try ar.allocate(QWTensorShape([m * k], .f16))
+                let yWK4 = try ar.allocate(QWTensorShape([m * n], .f32))
+                let yWK2 = try ar.allocate(QWTensorShape([m * n], .f32))
+                let yBN64 = try ar.allocate(QWTensorShape([m * n], .f32))
+                let yHalf = try ar.allocate(QWTensorShape([m * n], .f16))
+                arena.write(x16, from: x16Vals)
+                try step { enc in
+                    try QWGemm.encodeNaxF32(enc, hal: Self.hal, weight: view, x16: x16, y16: x16, y32: yWK4, rows: m)
+                    try QWGemm.encodeNaxF32(enc, hal: Self.hal, weight: view, x16: x16, y16: x16, y32: yHalf, rows: m)
+                    enc.setComputePipelineState(tg16PSO)
+                    enc.bindTensors(view.blocks, x16, x16, yWK2, startIndex: 0)
+                    enc.setUInt32s(m | 0x4000_0000, n, k, startIndex: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: n / 32, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    enc.bindTensors(view.blocks, x16, x16, yBN64, startIndex: 0)
+                    enc.setUInt32s(m, n, k, startIndex: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: n / 64, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+                let gotWK4 = arena.read(yWK4, as: Float.self, count: m * n)
+                let gotWK2 = arena.read(yWK2, as: Float.self, count: m * n)
+                let gotBN64 = arena.read(yBN64, as: Float.self, count: m * n)
+                let gotHalf = arena.read(yHalf, as: Float16.self, count: m * n)
+                for row in [0, m - 1] {
+                    let xSlice = x16F32[(row * k)..<((row + 1) * k)]
+                    for col in sampleRows {
+                        let ref = dotRef(w: wRows[col], x: xSlice, roundWeightsToF16: true)
+                        let tol = max(1e-2, 4e-3 * ref.mag)
+                        let idx = row * n + col
+                        XCTAssertEqual(gotWK4[idx], ref.val, accuracy: tol,
+                                       "SHVQ\(bits)_G\(group) WK4 m=\(m) r=\(row) c=\(col)")
+                        XCTAssertEqual(gotWK2[idx], ref.val, accuracy: tol,
+                                       "SHVQ\(bits)_G\(group) WK2 m=\(m) r=\(row) c=\(col)")
+                        XCTAssertEqual(gotBN64[idx], ref.val, accuracy: tol,
+                                       "SHVQ\(bits)_G\(group) BN64 m=\(m) r=\(row) c=\(col)")
+                        XCTAssertEqual(Float(gotHalf[idx]), ref.val, accuracy: max(tol, 1e-2 * ref.mag),
+                                       "SHVQ\(bits)_G\(group) F16 m=\(m) r=\(row) c=\(col)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testSHVQ15SwiGLUSramLUTMatchesReferenceZeroULP() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && Self.hal.caps.isMetal4TensorCapable,
+            "NAX SwiGLU tests require bare-metal Metal 4 tensor GPU"
+        )
+        let k = 128, inter = 128
+        for group in [32, 64] {
+            let bank = makeSHVQBank(bits: 15, group: group, n: 2 * inter, k: k, scale: 0.03125)
+            let arena = try QWArena(hal: Self.hal, weights: bank.count + (2 << 20),
+                                    activations: (8 << 20), kv: 0, gdnStates: 0)
+            let wr = arena.weightsRegion(), ar = arena.activationsRegion()
+            let wBuf = try wr.allocate(QWTensorShape([(bank.count + 1) / 2], .f16))
+            arena.copyIn(wBuf, from: bank)
+            let view = try XCTUnwrap(QWWeightView(blocks: wBuf, n: 2 * inter, k: k, bits: 15,
+                                                  groupSize: group, isRotated: true, isSHVQ: true))
+            let gemmPSO = try Self.hal.pipeline(try XCTUnwrap(QWGemmAQ.gemmKernelName(bits: 15, group: group, isSHVQ: true)))
+            let swigluPSO = try Self.hal.pipeline(try XCTUnwrap(QWGemmAQ.swigluGemmKernelName(bits: 15, group: group, isSHVQ: true)))
+            let siluPSO = try Self.hal.pipeline("qwg_silu_mul_f16")
+            for m in [7, 16, 33] {
+                let xVals = makeActivations(count: m * k, seedInit: UInt32(0x9100 + group + m)).map { Float16($0) }
+                let x16 = try ar.allocate(QWTensorShape([m * k], .f16))
+                let gu16 = try ar.allocate(QWTensorShape([m * 2 * inter], .f16))
+                let refOut = try ar.allocate(QWTensorShape([m * inter], .f16))
+                let gotOut = try ar.allocate(QWTensorShape([m * inter], .f16))
+                arena.write(x16, from: xVals)
+                try step { enc in
+                    QWGemm.encodeBatchedH16(enc, hal: Self.hal, pso: gemmPSO, m: m, n: 2 * inter, k: k, x: x16, wQ4: view, y16: gu16)
+                    enc.memoryBarrier(scope: .buffers)
+                    enc.setComputePipelineState(siluPSO)
+                    enc.bindTensors(gu16, refOut, startIndex: 0)
+                    enc.setUInt32s(m, inter, startIndex: 2)
+                    enc.dispatchThreadgroups(MTLSize(width: max(1, (((inter + 7) / 8) + 127) / 128), height: m, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    enc.memoryBarrier(scope: .buffers)
+                    QWGemm.encodeBatchedH16SwiGLU(enc, hal: Self.hal, pso: swigluPSO, m: m, i: inter, k: k, x: x16, wQ4: view, out16: gotOut)
+                }
+                let got = arena.read(gotOut, as: Float16.self, count: m * inter)
+                let ref = arena.read(refOut, as: Float16.self, count: m * inter)
+                for idx in 0..<(m * inter) {
+                    XCTAssertEqual(got[idx].bitPattern, ref[idx].bitPattern,
+                                   "SHVQ15_G\(group) m=\(m) idx=\(idx) got=\(got[idx]) ref=\(ref[idx])")
+                }
+            }
+        }
+    }
 }

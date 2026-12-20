@@ -242,5 +242,53 @@ final class QWAgentProxyTests: XCTestCase {
             ),
             30
         )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "POST",
+                cleanPath: "/v1/agent/sessions/s1/compact",
+                isSSE: false
+            ),
+            190
+        )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "POST",
+                cleanPath: "/v1/agent/mcp/reload",
+                isSSE: false
+            ),
+            55
+        )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "POST",
+                cleanPath: "/v1/agent/mcp/presets/browser/enable",
+                isSSE: false
+            ),
+            55
+        )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "PATCH",
+                cleanPath: "/v1/agent/mcp/servers/github",
+                isSSE: false
+            ),
+            55
+        )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "DELETE",
+                cleanPath: "/v1/agent/mcp/servers/github",
+                isSSE: false
+            ),
+            55
+        )
+        XCTAssertEqual(
+            QWHttpServer.agentProxyReadTimeoutSeconds(
+                method: "GET",
+                cleanPath: "/v1/agent/mcp/servers",
+                isSSE: false
+            ),
+            30
+        )
     }
 }

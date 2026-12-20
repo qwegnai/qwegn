@@ -57,7 +57,8 @@ kernel void qwg_dflash_top16_stage1(
         constant uint& vocab         [[buffer(3)]],
         constant uint& topK          [[buffer(4)]],
         uint2 tg [[threadgroup_position_in_grid]],
-        uint ti [[thread_index_in_threadgroup]]) {
+        uint ti [[thread_index_in_threadgroup]],
+        uint2 tptg [[threads_per_threadgroup]]) {
     const uint chunk = tg.x;
     const uint row = tg.y;
     const uint safeTopK = min(topK, 16u);
@@ -73,6 +74,81 @@ kernel void qwg_dflash_top16_stage1(
     const uint base = chunk * chunkStride;
     const uint chunkEnd = min(vocab, base + chunkStride);
     device const float* rowLogits = logits + (size_t)row * vocab;
+
+    if (tptg.x == 32u) {
+        if (chunkStride <= 1024u) {
+            const uint nSteps = (chunkEnd > base + ti) ? ((chunkEnd - base - ti + 31u) >> 5u) : 0u;
+            uint excluded = 0u;
+            for (uint k = 0u; k < safeTopK; ++k) {
+                float bestVal = -3.4e38f;
+                int bestId = 0x7fffffff;
+                uint bestStep = 32u;
+                for (uint s = 0u; s < nSteps; ++s) {
+                    if ((excluded & (1u << s)) != 0u) continue;
+                    const uint idx = base + (s << 5u) + ti;
+                    const float raw = rowLogits[idx];
+                    const float v = qw_is_finite_bits(raw) ? max(raw, -1e30f) : -1e30f;
+                    if (v > bestVal || (v == bestVal && int(idx) < bestId)) {
+                        bestVal = v;
+                        bestId = int(idx);
+                        bestStep = s;
+                    }
+                }
+                float winVal = bestVal;
+                int winId = bestId;
+                for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+                    const float ov = simd_shuffle_xor(winVal, offset);
+                    const int oid = simd_shuffle_xor(winId, offset);
+                    if (ov > winVal || (ov == winVal && oid < winId)) {
+                        winVal = ov;
+                        winId = oid;
+                    }
+                }
+                if (ti == 0u) {
+                    partialVals[outBase + k] = winVal;
+                    partialIds[outBase + k] = winId;
+                }
+                if (bestId == winId && bestStep < 32u) {
+                    excluded |= (1u << bestStep);
+                }
+            }
+            return;
+        }
+        int chosenIds[16];
+        for (uint k = 0u; k < safeTopK; ++k) {
+            float bestVal = -3.4e38f;
+            int bestId = 0x7fffffff;
+            for (uint idx = base + ti; idx < chunkEnd; idx += 32u) {
+                bool already = false;
+                for (uint p = 0u; p < k; ++p) {
+                    if (chosenIds[p] == int(idx)) { already = true; break; }
+                }
+                if (already) continue;
+                const float raw = rowLogits[idx];
+                const float v = qw_is_finite_bits(raw) ? max(raw, -1e30f) : -1e30f;
+                if (v > bestVal || (v == bestVal && int(idx) < bestId)) {
+                    bestVal = v;
+                    bestId = int(idx);
+                }
+            }
+            float winVal = bestVal;
+            int winId = bestId;
+            for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+                const float ov = simd_shuffle_xor(winVal, offset);
+                const int oid = simd_shuffle_xor(winId, offset);
+                if (ov > winVal || (ov == winVal && oid < winId)) {
+                    winVal = ov;
+                    winId = oid;
+                }
+            }
+            chosenIds[k] = winId;
+            if (ti == 0u) {
+                partialVals[outBase + k] = winVal;
+                partialIds[outBase + k] = winId;
+            }
+        }
+        return;
+    }
 
     threadgroup float sVal[8];
     threadgroup int sId[8];

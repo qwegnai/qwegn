@@ -40,6 +40,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case inkling2(Inkling2MetalWeights)
         case lfm3VL(LFM3MetalWeights)
         case pixtral(PixtralMetalWeights)
+        case museGlimmer(MuseGlimmerMetalWeights)
 
         var bufferLength: Int {
             switch self {
@@ -48,6 +49,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .inkling2(let w): return w.buffer.length
             case .lfm3VL(let w): return w.buffer.length
             case .pixtral(let w): return w.buffer.length
+            case .museGlimmer(let w): return w.buffer.length
             }
         }
     }
@@ -58,6 +60,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case inkling2(QWInkling2VisionRef)
         case lfm3VL(QWLFM3VisionRef)
         case pixtral(QWPixtralVisionRef)
+        case museGlimmer(QWMuseGlimmerVisionRef)
 
         public var residentBytes: Int {
             switch self {
@@ -66,6 +69,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .inkling2(let r): return r.w.residentBytes
             case .lfm3VL(let r): return r.w.residentBytes
             case .pixtral(let r): return r.w.residentBytes
+            case .museGlimmer(let r): return r.w.residentBytes
             }
         }
 
@@ -81,6 +85,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .inkling2(let r): return r.encode(patches: patches, plan: grid, bins: bins, posIds: posIds)
             case .lfm3VL(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
             case .pixtral(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
+            case .museGlimmer(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
             }
         }
     }
@@ -247,6 +252,15 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
             self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
             self.tower = .pixtral(try Self.packPixtral(pw, device: resolvedHal.device))
+        case .museGlimmer:
+            let mw = try QWMuseGlimmerVisionWeights(checkpoint: ck)
+            self.fc2Out = mw.config.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .museGlimmer(QWMuseGlimmerVisionRef(weights: mw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .museGlimmer(try Self.packMuseGlimmer(mw, device: resolvedHal.device))
         }
         ck.releaseBacking()
     }
@@ -326,6 +340,11 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
                 )
             case .pixtral(let w):
                 return try runPixtralLocked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, posIds: posIds
+                )
+            case .museGlimmer(let w):
+                return try runMuseGlimmerLocked(
                     hal: hal, pipelines: pipelines, w: w,
                     patches: patches, grid: grid, posIds: posIds
                 )

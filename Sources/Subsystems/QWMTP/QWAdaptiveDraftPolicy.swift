@@ -20,6 +20,7 @@ public struct QWAdaptiveDraftPolicy: Sendable {
     private static let chainAlpha = 0.15
 
     public let mode: Mode
+    public let flatNAXTile16: Bool
     private var acc: [Double]
     private var costMsBucket: (b3: Double, b5: Double, b7: Double, b15: Double)
     private var b2CostMs: Double = 25.5
@@ -33,8 +34,12 @@ public struct QWAdaptiveDraftPolicy: Sendable {
     private var lastAcceptedAll: Bool = false
     private var consecutiveFullAccepts: Int = 0
 
-    public init(mode: Mode, initialPassMs: Double = 1.3, initialRowMs: [Double]? = nil) {
+    public init(
+        mode: Mode, initialPassMs: Double = 1.3, initialRowMs: [Double]? = nil,
+        flatNAXTile16: Bool = false
+    ) {
         self.mode = mode
+        self.flatNAXTile16 = flatNAXTile16
         self.passMs = initialPassMs
         self.rowMs = initialRowMs ?? [0, 15, 18, 22, 25, 29, 32, 35, 38]
         switch mode {
@@ -49,9 +54,9 @@ public struct QWAdaptiveDraftPolicy: Sendable {
 
     public init(
         mode: Mode, geometry: QWModelGeometry, effectiveLayerVisits: Int? = nil,
-        drafterWeightBytes: Double? = nil
+        drafterWeightBytes: Double? = nil, flatNAXTile16: Bool = false
     ) {
-        self.init(mode: mode)
+        self.init(mode: mode, flatNAXTile16: flatNAXTile16)
         seedBlockCosts(
             geometry: geometry, effectiveLayerVisits: effectiveLayerVisits,
             drafterWeightBytes: drafterWeightBytes
@@ -220,6 +225,7 @@ public struct QWAdaptiveDraftPolicy: Sendable {
         let cap = min(maxDrafts, Self.maxSupportedDrafts)
         rounds += 1
         if isSparseMoE { return selectSparseMoEBlockCount(cap: cap) }
+        if flatNAXTile16 { lastDraftCount = cap; return cap }
         if rounds == 1 { lastDraftCount = min(7, cap); return lastDraftCount }
         if lastAcceptedAll {
             if lastDraftCount == cap { return cap }

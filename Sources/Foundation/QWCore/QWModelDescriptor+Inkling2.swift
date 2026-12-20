@@ -570,6 +570,8 @@ extension QWModelDescriptor {
         let pos: Int
         if let explicit = vc.num_position_embeddings ?? vc.num_patches {
             pos = explicit
+        } else if let ph = vc.pos_emb_height, let pw = vc.pos_emb_width, ph > 0, pw > 0 {
+            pos = ph * pw
         } else if let img = vc.image_size ?? vc.max_image_size, patch > 0 {
             let side = max(1, img / patch)
             pos = side * side
@@ -582,16 +584,17 @@ extension QWModelDescriptor {
             throw DescriptorError.invariant("vision_config missing num_position_embeddings and image_size")
         }
         let defaultMerge = (vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model") ? 1 : 2
-        let merge = vc.spatial_merge_size ?? vc.downsample_factor ?? defaultMerge
+        let merge = vc.spatial_merge_size ?? vc.merge_size ?? vc.downsample_factor ?? defaultMerge
         let temporalDefault = (vc.model_type == "lfm3_vl_vision" || vc.model_type == "lfm2_vl_vision"
                                || vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model"
                                || vc.model_type == "pixtral") ? 1 : 2
+        let isLinearPatchVision = (vc.model_type == "muse_glimmer_vision")
         return (vc.depth ?? vc.num_hidden_layers ?? 0,
                 vc.hidden_size ?? 0,
                 vc.num_heads ?? vc.num_attention_heads ?? 0,
                 vc.intermediate_size ?? 0,
-                patch, vc.temporal_patch_size ?? temporalDefault, merge, pos,
-                vc.out_dim ?? vc.out_hidden_size ?? hidden)
+                patch, vc.temporal_patch_size ?? vc.patch_temporal ?? temporalDefault, merge, pos,
+                isLinearPatchVision ? hidden : (vc.out_dim ?? vc.out_hidden_size ?? hidden))
     }
 
     /// Resolves sibling `hf_quant_config.json` from `directory` when `inkling2Config` is present.

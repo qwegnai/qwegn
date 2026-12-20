@@ -535,8 +535,8 @@ extension QWDFlashDrafter {
                 bytes += Self.linearStreamedBytes(lw.oProj) + Self.linearStreamedBytes(lw.gateUpProj)
                 bytes += Self.linearStreamedBytes(lw.downProj)
                 bytes += lw.ln1.bytes + lw.ln2.bytes + lw.qNorm.bytes + lw.kNorm.bytes
-                bytes += (lw.attnConvBase?.bytes ?? 0) + (lw.attnConvProj?.bytes ?? 0)
-                bytes += (lw.mlpConvBase?.bytes ?? 0) + (lw.mlpConvProj?.bytes ?? 0)
+                bytes += (lw.attnConvBase?.bytes ?? 0) + (lw.attnConvProj?.weights.bytes ?? 0)
+                bytes += (lw.mlpConvBase?.bytes ?? 0) + (lw.mlpConvProj?.weights.bytes ?? 0)
             }
         }
         if let bw = dspineBridge {

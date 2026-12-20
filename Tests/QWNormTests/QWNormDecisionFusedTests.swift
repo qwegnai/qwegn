@@ -177,4 +177,81 @@ final class QWNormDecisionFusedTests: XCTestCase {
             }
         }
     }
+
+    func testUnitRMSNormAndFusedPlainSandwichParity() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal HAL")
+        let halStd: QWHal
+        do { halStd = try QWHal(geometry: .qwen38_27b, weightBasis: .standard) } catch { throw XCTSkip("QWHal unavailable: \(error)") }
+        let rows = 3, hidden = 256, n = rows * hidden
+        let arena = try QWArena(hal: halStd, weights: 0, activations: n * 32 + hidden * 16 + 4096, kv: 0, gdnStates: 0)
+        let a = arena.activationsRegion()
+        let xUnit = try a.allocate(QWTensorShape([n], .f16))
+        let yUnit = try a.allocate(QWTensorShape([n], .f16))
+        let xuPtr = arena.cpuPointer(of: xUnit).assumingMemoryBound(to: Float16.self)
+        var xH = [Float](repeating: 0, count: n)
+        for i in 0..<n { let v = Float16(sinf(Float(i) * 0.09) * 1.2); xuPtr[i] = v; xH[i] = Float(v) }
+        let (cbU, encU) = try XCTUnwrap(halStd.begin())
+        try QWNorm.encodeUnitRMSNorm(encU, hal: halStd, x: xUnit, out: yUnit, rows: rows, hidden: hidden, eps: 1e-5)
+        halStd.end(cbU, encU)
+        cbU.waitUntilCompleted()
+        XCTAssertEqual(cbU.status, .completed)
+        let yuPtr = arena.cpuPointer(of: yUnit).assumingMemoryBound(to: Float16.self)
+        for r in 0..<rows {
+            let zeroGam = [Float](repeating: 0, count: hidden)
+            let ref = Self.refDecisionNormRow(
+                residual: Array(xH[(r * hidden)..<((r + 1) * hidden)]), branch: nil, gamma: zeroGam,
+                eps: 1e-5, unitOffset: 1.0, applyFwht32: false)
+            for c in 0..<hidden {
+                XCTAssertLessThan(abs(Float(yuPtr[r * hidden + c]) - ref.out[c]), 2e-3)
+            }
+        }
+
+        let halRot = try QWHal(geometry: .qwen38_27b, weightBasis: .rotated)
+        for doFwht in [false, true] {
+            let activeHal = doFwht ? halRot : halStd
+            let resT = try a.allocate(QWTensorShape([n], .f16))
+            let brT = try a.allocate(QWTensorShape([n], .f16))
+            let postG = try a.allocate(QWTensorShape([hidden], .f16))
+            let preG = try a.allocate(QWTensorShape([hidden], .f16))
+            let outT = try a.allocate(QWTensorShape([n], .f16))
+            let resP = arena.cpuPointer(of: resT).assumingMemoryBound(to: Float16.self)
+            let brP = arena.cpuPointer(of: brT).assumingMemoryBound(to: Float16.self)
+            let pgP = arena.cpuPointer(of: postG).assumingMemoryBound(to: Float16.self)
+            let ngP = arena.cpuPointer(of: preG).assumingMemoryBound(to: Float16.self)
+            var resH = [Float](repeating: 0, count: n), brH = [Float](repeating: 0, count: n)
+            var pgH = [Float](repeating: 0, count: hidden), ngH = [Float](repeating: 0, count: hidden)
+            for i in 0..<hidden {
+                let pv = Float16(0.2 * sinf(Float(i) * 0.13)); pgP[i] = pv; pgH[i] = Float(pv)
+                let nv = Float16(0.3 * cosf(Float(i) * 0.17)); ngP[i] = nv; ngH[i] = Float(nv)
+            }
+            for i in 0..<n {
+                let rv = Float16(cosf(Float(i) * 0.05) * 0.8); resP[i] = rv; resH[i] = Float(rv)
+                let bv = Float16(sinf(Float(i) * 0.11) * 0.7); brP[i] = bv; brH[i] = Float(bv)
+            }
+            let (cb, enc) = try XCTUnwrap(activeHal.begin())
+            try QWNorm.encodePostRMSNormSandwichResidual(
+                enc, hal: activeHal, residual: resT, branch: brT,
+                postGamma: postG, nextPreGamma: preG, nextOut: outT,
+                rows: rows, hidden: hidden, postEps: 1e-8, preEps: 1e-5,
+                postUnitOffset: true, preUnitOffset: true, applyFwht32: doFwht)
+            activeHal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertEqual(cb.status, .completed)
+            let outP = arena.cpuPointer(of: outT).assumingMemoryBound(to: Float16.self)
+            for r in 0..<rows {
+                let post = Self.refDecisionNormRow(
+                    residual: Array(brH[(r * hidden)..<((r + 1) * hidden)]), branch: nil, gamma: pgH,
+                    eps: 1e-8, unitOffset: 1.0, applyFwht32: false)
+                var merged = [Float](repeating: 0, count: hidden)
+                for c in 0..<hidden { merged[c] = Float(Float16(resH[r * hidden + c] + post.out[c])) }
+                let pre = Self.refDecisionNormRow(
+                    residual: merged, branch: nil, gamma: ngH,
+                    eps: 1e-5, unitOffset: 1.0, applyFwht32: doFwht)
+                for c in 0..<hidden {
+                    XCTAssertLessThan(abs(Float(resP[r * hidden + c]) - merged[c]), 3e-3)
+                    XCTAssertLessThan(abs(Float(outP[r * hidden + c]) - pre.out[c]), 4e-3)
+                }
+            }
+        }
+    }
 }

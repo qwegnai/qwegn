@@ -165,14 +165,15 @@ extension QWEngineDriver {
         osReserveGiB: Double?, prefillChunkSize: Int, maxTokens: Int, ropeRows: Int,
         mtpDrafts: Int, mtpWeightDrafts: Int, kvMode: QWKVMode,
         allowExpertReduction: Bool = true,
-        requestedSessions: Int? = nil
+        requestedSessions: Int? = nil,
+        pack: QWQuant.Pack? = nil
     ) throws -> (geometry: QWModelGeometry, prefillChunkSize: Int) {
         try QWScratchArenaBuilder.planResidencyAndChunk(
             raw: raw, cfg: cfg, hal: hal, format: format, tuning: tuning,
             osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
             ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
             kvMode: kvMode, allowExpertReduction: allowExpertReduction,
-            requestedSessions: requestedSessions)
+            requestedSessions: requestedSessions, pack: pack)
     }
 
     /// Predicts the GPU memory footprint (weights, KV cache, activations/GDN scratch) and

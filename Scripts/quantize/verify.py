@@ -28,6 +28,29 @@ def _resolve_hq_layout(entry):
         if bits not in SHVQ_VALID_BITS or group not in SHVQ_VALID_GROUPS:
             raise ValueError(f"unsupported shvq metadata: {hq!r}")
         return group, shvq_block_bytes(bits, group), f"shvq{bits}_g{group}"
+    if hq.get("vq") == "w4a8":
+        if set(hq) != {"bits", "group", "vq"}:
+            raise ValueError(f"invalid w4a8 metadata keys: {hq!r}")
+        bits, group = hq["bits"], hq["group"]
+        if type(bits) is not int or type(group) is not int or bits != 4 or group not in (64, 128, 256):
+            raise ValueError(f"unsupported w4a8 metadata: {hq!r}")
+        return group, hq_block_bytes(4, group), f"w4a8_g{group}"
+    if hq.get("vq") == "w8a8":
+        if set(hq) != {"bits", "group", "vq"}:
+            raise ValueError(f"invalid w8a8 metadata keys: {hq!r}")
+        bits, group = hq["bits"], hq["group"]
+        if type(bits) is not int or type(group) is not int or bits != 8 or group not in (64, 128):
+            raise ValueError(f"unsupported w8a8 metadata: {hq!r}")
+        return group, hq_block_bytes(8, group), f"w8a8_g{group}"
+    if hq.get("vq") == "aq":
+        if set(hq) != {"bits", "group", "vq"}:
+            raise ValueError(f"invalid aq metadata keys: {hq!r}")
+        bits, group = hq["bits"], hq["group"]
+        if type(bits) is not int or type(group) is not int:
+            raise ValueError(f"invalid aq metadata types: {hq!r}")
+        if bits not in VALID_BITS or group not in VALID_GROUPS:
+            raise ValueError(f"unsupported aq metadata: {hq!r}")
+        return group, hq_block_bytes(bits, group), f"aq{bits}_g{group}"
     if set(hq) != {"bits", "group"}:
         raise ValueError(f"invalid hq metadata: {hq!r}")
     bits, group = hq["bits"], hq["group"]
@@ -65,9 +88,10 @@ def planes(entry):
             return [("raw_off", math.prod(shape), "raw")]
         raise ValueError("raw tensor must be BF16, F32, or U8")
     if "experts" in entry:
-        grp, bbytes, _ = _resolve_hq_layout(entry)
-        if len(shape) != 3 or shape[1] % 2 or shape[2] % grp:
-            raise ValueError(f"invalid expert stack shape: {shape} for group {grp}")
+        grp, bbytes, kind_tag = _resolve_hq_layout(entry)
+        is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_"))
+        if len(shape) != 3 or shape[1] % 2 or shape[2] % grp or (is_tile16 and shape[1] % 16):
+            raise ValueError(f"invalid expert stack shape: {shape} for group {grp} ({kind_tag})")
         E, N, K = shape
         if entry["experts"] != E:
             raise ValueError("experts count does not match shape[0]")
@@ -84,9 +108,10 @@ def planes(entry):
         n, k = shape
         return [("hq8_off", n * k, "hq8"),
                 ("hq8_s_off", n * (k // GROUP) * 2, "hq8")]
-    grp, bbytes, _ = _resolve_hq_layout(entry)
-    if len(shape) != 2 or shape[1] % grp:
-        raise ValueError(f"invalid HQ tensor shape: {shape} for group {grp}")
+    grp, bbytes, kind_tag = _resolve_hq_layout(entry)
+    is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_"))
+    if len(shape) != 2 or shape[1] % grp or (is_tile16 and shape[0] % 16):
+        raise ValueError(f"invalid HQ tensor shape: {shape} for group {grp} ({kind_tag})")
     n, k = shape
     return [("hq4_off", n * (k // grp) * bbytes, "hq4")]
 

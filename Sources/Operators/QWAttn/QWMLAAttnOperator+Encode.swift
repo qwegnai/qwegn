@@ -14,7 +14,7 @@ extension QWMLAAttnOperator {
         case .shvq: return 2
         case .f16: return 3
         case .bf16: return 4
-        case .rotatedHQ, .nativeAffine: return 0
+        case .rotatedHQ, .nativeAffine, .w4a8Swiz, .w8a8Swiz: return 0
         }
     }
 

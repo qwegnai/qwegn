@@ -270,6 +270,112 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         let remaining = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
         XCTAssertEqual(remaining, [hot.lastPathComponent, newer.lastPathComponent].sorted())
     }
+
+    func testResolveSlotReusesSlotOnNMinusOneDivergenceWithoutLeakingOrEvictingCheckpoints() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 4000, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 128)
+        let root: UInt64 = 0xCAFE_BABE
+        for idx in 1...3 {
+            XCTAssertTrue(store.store(
+                key: "ckpt-\(idx)", value: idx, charge: 114, tokenCount: 128 * idx,
+                slot: nil, rootHash: root, isBranchCheckpoint: true
+            ))
+        }
+
+        let lengths = [500, 600, 700, 800, 900, 1000]
+        var prevHistory: [Int64] = []
+        var entryHistory: [String: [Int64]] = [:]
+        var assignedSlots: [Int] = []
+        for (turn, length) in lengths.enumerated() {
+            let history: [Int64]
+            if turn == 0 {
+                history = (0..<length).map { Int64(1000 + $0) }
+            } else {
+                var next = Array(prevHistory.dropLast())
+                next.append(Int64(900_000 + turn))
+                next.append(contentsOf: (next.count..<length).map { Int64(1000 * (turn + 1) + $0) })
+                history = next
+            }
+            let slot = store.resolveSlot(rootHash: root, history: history) { key, count in
+                guard let stored = entryHistory[key], stored.count >= count else { return false }
+                return history.starts(with: stored.prefix(count))
+            }
+            assignedSlots.append(slot)
+            store.prepareSlotForStore(slot: slot, history: history, incomingBytes: 1000) { key, count in
+                guard let stored = entryHistory[key], stored.count >= count else { return false }
+                return history.starts(with: stored.prefix(count))
+            }
+            let key = "turn-\(turn)"
+            entryHistory[key] = history
+            XCTAssertTrue(store.store(key: key, value: 100 + turn, charge: 1000, tokenCount: length, slot: slot, rootHash: root, history: history))
+            prevHistory = history
+        }
+
+        XCTAssertEqual(assignedSlots, Array(repeating: 0, count: 6))
+        XCTAssertEqual(store.evictions, 0)
+        for idx in 1...3 { XCTAssertTrue(store.contains("ckpt-\(idx)")) }
+        XCTAssertEqual(store.count, 4)
+        XCTAssertTrue(store.contains("turn-5"))
+        XCTAssertEqual(store.chargedBytes, 1000 + 3 * 114)
+    }
+
+    func testResolveSlotReusesSlotAfterPostDecodeStrippedThinkingAndPreservesParallelBranches() {
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 4000, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 128)
+        let root: UInt64 = 0x1234_5678
+        let prompt = (0..<500).map { Int64(10 + $0) }
+        let postDecode = prompt + (0..<150).map { Int64(50_000 + $0) }
+        var histByKey: [String: [Int64]] = [:]
+
+        func matches(_ hist: [Int64]) -> (String, Int) -> Bool {
+            { key, count in
+                guard let stored = histByKey[key], stored.count >= count else { return false }
+                return hist.starts(with: stored.prefix(count))
+            }
+        }
+
+        let s0 = store.resolveSlot(rootHash: root, history: prompt, isContinuationOf: matches(prompt))
+        store.prepareSlotForStore(slot: s0, history: prompt, incomingBytes: 800, isPrefixEntry: matches(prompt))
+        histByKey["p0"] = prompt
+        XCTAssertTrue(store.store(key: "p0", value: 1, charge: 800, tokenCount: prompt.count, slot: s0, rootHash: root, history: prompt))
+
+        let sPost = store.resolveSlot(rootHash: root, history: postDecode, isContinuationOf: matches(postDecode))
+        XCTAssertEqual(sPost, s0)
+        store.prepareSlotForStore(slot: sPost, history: postDecode, incomingBytes: 900, isPrefixEntry: matches(postDecode))
+        histByKey["pPost"] = postDecode
+        XCTAssertTrue(store.store(key: "pPost", value: 2, charge: 900, tokenCount: postDecode.count, slot: sPost, rootHash: root, history: postDecode))
+        store.forget("p0")
+
+        // Turn 2 strips thinking and diverges at P-1 (499); _slotPriorTokenCount (500) keeps it on slot 0.
+        var stripped = Array(prompt.dropLast())
+        stripped.append(999_999)
+        stripped.append(contentsOf: (0..<180).map { Int64(70_000 + $0) })
+        let sStripped = store.resolveSlot(rootHash: root, history: stripped, isContinuationOf: matches(stripped))
+        XCTAssertEqual(sStripped, s0)
+
+        // Divergence of 32 tokens from prior prompt boundary still reuses slot 0 without evicting.
+        var stripped32 = Array(prompt.dropLast(32))
+        stripped32.append(888_888)
+        stripped32.append(contentsOf: (0..<120).map { Int64(80_000 + $0) })
+        let sStripped32 = store.resolveSlot(rootHash: root, history: stripped32, isContinuationOf: matches(stripped32))
+        XCTAssertEqual(sStripped32, s0)
+
+        // Parallel subagents sharing a 2,000-token system prompt + distinct 100-token user turns must NOT collapse.
+        let branchStore = QWSlotPinnedLRUStore<String, Int>(byteLimit: 10_000, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 128)
+        let sysPrompt = (0..<2000).map { Int64(5 + $0) }
+        var branchHist: [String: [Int64]] = [:]
+        var branchSlots: [Int] = []
+        for idx in 0..<4 {
+            let h = sysPrompt + (0..<100).map { Int64(100_000 * (idx + 1) + $0) }
+            let slot = branchStore.resolveSlot(rootHash: root, history: h) { key, count in
+                guard let stored = branchHist[key], stored.count >= count else { return false }
+                return h.starts(with: stored.prefix(count))
+            }
+            branchSlots.append(slot)
+            let k = "agent-\(idx)"
+            branchHist[k] = h
+            XCTAssertTrue(branchStore.store(key: k, value: idx, charge: 500, tokenCount: h.count, slot: slot, rootHash: root, history: h))
+        }
+        XCTAssertEqual(branchSlots, [0, 1, 2, 3])
+    }
 }
 
 private extension QWSlotPinnedLRUStore {

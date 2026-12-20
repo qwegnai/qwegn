@@ -203,6 +203,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     private var _slotLastKey: [Int: Key] = [:]
     private var _slotBaseKey: [Int: Key] = [:]
     private var _slotLastTokens: [Int: [Int64]] = [:]
+    private var _slotPriorTokenCount: [Int: Int] = [:]
     private var _slotRootHash: [Int: UInt64] = [:]
     private var _slotLastTouch: [Int: UInt64] = [:]
     private var _sharedBaseKeys: Set<Key> = []
@@ -257,6 +258,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                     _slotRootHash.removeValue(forKey: s)
                     _slotLastTouch.removeValue(forKey: s)
                     _slotLastTokens.removeValue(forKey: s)
+                    _slotPriorTokenCount.removeValue(forKey: s)
                 }
                 for (k, s) in Array(_keySlot) where s >= _maxSlots {
                     _keySlot.removeValue(forKey: k)
@@ -321,6 +323,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         _slotLastKey.removeAll()
         _slotBaseKey.removeAll()
         _slotLastTokens.removeAll()
+        _slotPriorTokenCount.removeAll()
         _slotRootHash.removeAll()
         _slotLastTouch.removeAll()
         _sharedBaseKeys.removeAll()
@@ -423,6 +426,10 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 if rollbackSlots.count == 1 { return rollbackSlots[0] }
             }
 
+            if let nearSlot = nearContinuationSlotLocked(rootHash: rootHash, history: history) {
+                return nearSlot
+            }
+
             for s in 0..<_maxSlots {
                 if let last = _slotLastKey[s], _entries[last] != nil { continue }
                 return s
@@ -444,6 +451,43 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         }
     }
 
+    private func nearContinuationSlotLocked(rootHash: UInt64, history: [Int64]) -> Int? {
+        guard history.count >= rootPrefixTokenCount else { return nil }
+        let maxTailDivergence = 64
+        let sharedBaseLengths = Set(_sharedBaseKeys.compactMap { _entries[$0]?.tokenCount })
+        var best: (slot: Int, common: Int, touch: UInt64)?
+        for s in 0..<_maxSlots {
+            guard _slotRootHash[s] == rootHash,
+                  let last = _slotLastKey[s], _entries[last] != nil,
+                  let lastToks = _slotLastTokens[s],
+                  lastToks.count >= rootPrefixTokenCount else { continue }
+            let limit = min(history.count, lastToks.count)
+            var common = 0
+            while common < limit && history[common] == lastToks[common] { common += 1 }
+            guard common >= rootPrefixTokenCount, !sharedBaseLengths.contains(common) else { continue }
+            let matchesLastTail = common <= lastToks.count && (lastToks.count - common) <= maxTailDivergence
+            let matchesBaseTail: Bool = {
+                guard let base = _slotBaseKey[s], let baseEntry = _entries[base],
+                      baseEntry.tokenCount >= rootPrefixTokenCount else { return false }
+                return common <= baseEntry.tokenCount && (baseEntry.tokenCount - common) <= maxTailDivergence
+            }()
+            let matchesPriorTail: Bool = {
+                guard let prior = _slotPriorTokenCount[s], prior >= rootPrefixTokenCount else { return false }
+                return common <= prior && (prior - common) <= maxTailDivergence
+            }()
+            guard matchesLastTail || matchesBaseTail || matchesPriorTail else { continue }
+            let touch = _slotLastTouch[s] ?? 0
+            if let cur = best {
+                if common > cur.common || (common == cur.common && touch > cur.touch) {
+                    best = (s, common, touch)
+                }
+            } else {
+                best = (s, common, touch)
+            }
+        }
+        return best?.slot
+    }
+
     /// Pre-evicts superseded entries of `slot` while retaining the slot's longest valid prefix checkpoint when room allows.
     public func prepareSlotForStore(
         slot: Int,
@@ -458,6 +502,14 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 return ([], [], nil, nil)
             }
             let clampedSlot = max(0, min(_maxSlots - 1, slot))
+            if let prevToks = _slotLastTokens[clampedSlot],
+               prevToks.count >= rootPrefixTokenCount,
+               prevToks.count < history.count,
+               history.starts(with: prevToks) {
+                _slotPriorTokenCount[clampedSlot] = prevToks.count
+            } else {
+                _slotPriorTokenCount.removeValue(forKey: clampedSlot)
+            }
             _slotLastTokens[clampedSlot] = history
             var keepBaseKey: Key? = nil
             var keepBaseTokens = 0
@@ -700,6 +752,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         if let k = forgetLocked(key) { removed.append(k) }
         if let slot, _slotLastKey[slot] == nil, _slotBaseKey[slot] == nil, !_keySlot.values.contains(slot) {
             _slotLastTokens.removeValue(forKey: slot)
+            _slotPriorTokenCount.removeValue(forKey: slot)
             _slotRootHash.removeValue(forKey: slot)
             _slotLastTouch.removeValue(forKey: slot)
         }

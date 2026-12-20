@@ -390,7 +390,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             osReserveGiB: startup.osReserveGiB, prefillChunkSize: chunkRows, maxTokens: maxTokens,
             ropeRows: ropeRows, kvMode: kvMode, attnLayerCount: attnL.count, gdnLayerCount: gdnL.count,
             cfg: resolvedCfg, mtpDrafts: startup.mtpDrafts, mtpWeightDrafts: startup.mtpWeightDrafts,
-            requestedSessions: resolvedSessions)
+            requestedSessions: resolvedSessions, pack: startup.pack)
         self.capacityPlan = budget.capacityPlan
         self.capacityLogMessage = budget.capacityLogMessage
         let arenaVal = budget.arena

@@ -156,6 +156,69 @@ public enum QWChatPolicyResolver {
         return String(latestUser.prefix(1200))
     }
 
+    public static func resolvedStickyTemplateEffort(fallbackEffort: String?) -> String {
+        guard let raw = fallbackEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty, raw != "auto", raw != "default" else {
+            return "xhigh"
+        }
+        if effortThinkingCaps[raw] != nil { return raw }
+        return normalizeReasoningEffort(raw, fallback: "xhigh")
+    }
+
+    public static func estimateContextTokens(for request: ChatCompletionRequest) -> Int {
+        var totalUtf8Bytes = 0
+        var mediaTokens = 0
+        for msg in request.messages {
+            totalUtf8Bytes += msg.extractTextContent().utf8.count
+            if let reasoning = msg.reasoningContent {
+                totalUtf8Bytes += reasoning.utf8.count
+            }
+            if let toolCalls = msg.toolCalls {
+                for tc in toolCalls {
+                    totalUtf8Bytes += tc.function.name.utf8.count
+                    totalUtf8Bytes += tc.function.arguments.utf8.count
+                    totalUtf8Bytes += 32
+                }
+            }
+            if let content = msg.content {
+                mediaTokens += content.imageUrls.count * 1024
+                mediaTokens += content.videoInputs.count * 2048
+            }
+        }
+        if let tools = request.tools {
+            for tool in tools {
+                totalUtf8Bytes += estimatedJsonUtf8Bytes(tool)
+            }
+        }
+        return max(1, (totalUtf8Bytes / 4) + mediaTokens)
+    }
+
+    private static func estimatedJsonUtf8Bytes(_ value: QWJson) -> Int {
+        switch value {
+        case .undefined, .null:
+            return 4
+        case .bool:
+            return 5
+        case .int, .double:
+            return 8
+        case .string(let s):
+            return s.utf8.count + 2
+        case .array(let items):
+            var bytes = 2
+            for item in items {
+                bytes += estimatedJsonUtf8Bytes(item) + 1
+            }
+            return bytes
+        case .object(let pairs):
+            var bytes = 2
+            for (key, val) in pairs {
+                bytes += key.utf8.count + 4
+                bytes += estimatedJsonUtf8Bytes(val)
+            }
+            return bytes
+        }
+    }
+
     public static func resolveAutoDecisionRoute(
         from routeRes: QWRouteTurnResult,
         confidenceThreshold: Double = 0.70,
@@ -165,7 +228,23 @@ public enum QWChatPolicyResolver {
         let confStr = String(format: "%.2f", routeRes.confidence)
         let effort = routeRes.recommendedEffort
         if routeRes.stickyGuardApplied {
-            return (effort, "sticky->\(effort) (\(confStr))", "sticky", false)
+            let preservedEffort: String
+            if let raw = fallbackEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !raw.isEmpty {
+                if raw == "auto" {
+                    preservedEffort = "xhigh"
+                } else if effortThinkingCaps[raw] != nil {
+                    preservedEffort = raw
+                } else {
+                    preservedEffort = effort
+                }
+            } else {
+                preservedEffort = effort
+            }
+            let header = preservedEffort == effort
+                ? "sticky->\(preservedEffort) (\(confStr))"
+                : "sticky->\(preservedEffort) (\(confStr), budget=\(effort))"
+            return (effort, header, "sticky", false)
         }
         if routeRes.confidence < confidenceThreshold && routeRes.costlyRisk < costlyRiskThreshold {
             let chosenEffort: String
@@ -182,6 +261,33 @@ public enum QWChatPolicyResolver {
         return (effort, "\(routeRes.difficulty)->\(effort) (\(confStr))", "override", true)
     }
 
+    public struct AutoSamplingBucket: Sendable, Equatable {
+        public let temperature: Double
+        public let topP: Double
+        public let label: String
+    }
+
+    public static func resolveAutoSamplingBucket(
+        from routeRes: QWRouteTurnResult,
+        hasTools: Bool,
+        confidenceThreshold: Double = 0.70
+    ) -> AutoSamplingBucket? {
+        guard routeRes.mode != .off else { return nil }
+        guard routeRes.confidence >= confidenceThreshold else { return nil }
+        let dom = routeRes.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let diff = routeRes.difficulty.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if hasTools || dom == "code" || dom == "math" || dom == "tool" {
+            return AutoSamplingBucket(temperature: 0.2, topP: 0.95, label: "precise")
+        }
+        if dom == "creative" {
+            return AutoSamplingBucket(temperature: 0.8, topP: 0.95, label: "creative")
+        }
+        if diff == "deep" {
+            return AutoSamplingBucket(temperature: 0.5, topP: 0.95, label: "reasoning")
+        }
+        return AutoSamplingBucket(temperature: 0.4, topP: 0.95, label: "balanced")
+    }
+
     public static func normalizeReasoningEffort(
         _ raw: String?,
         fallback: String = "xhigh",
@@ -192,7 +298,9 @@ public enum QWChatPolicyResolver {
             if !activeAllowed.isEmpty {
                 func pick(_ candidate: String?) -> String? {
                     guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                          !trimmed.isEmpty else {
+                          !trimmed.isEmpty,
+                          trimmed != "auto",
+                          trimmed != "default" else {
                         return nil
                     }
                     if activeAllowed.contains(trimmed) { return trimmed }
@@ -202,7 +310,7 @@ public enum QWChatPolicyResolver {
                         preferences = ["xhigh", "max", "high", "medium", "low"]
                     case "high":
                         preferences = ["high", "max", "xhigh", "medium", "low"]
-                    case "medium", "mid", "med", "normal", "auto", "default":
+                    case "medium", "mid", "med", "normal":
                         preferences = ["medium", "high", "low", "max", "xhigh"]
                     case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "false", "disabled", "disable":
                         preferences = ["low", "medium", "high", "max", "xhigh"]
@@ -218,25 +326,20 @@ public enum QWChatPolicyResolver {
                     ?? "xhigh"
             }
         }
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty else {
-            if fallback.lowercased() == raw?.lowercased() {
-                return "xhigh"
-            }
-            return normalizeReasoningEffort(fallback, fallback: "xhigh")
-        }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         switch trimmed {
         case "xhigh", "high", "max", "maximum", "deep":
             return "xhigh"
-        case "medium", "mid", "med", "normal", "auto", "default":
+        case "medium", "mid", "med", "normal":
             return "medium"
         case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "false", "disabled", "disable":
             return "low"
         default:
-            if fallback.lowercased() == trimmed {
+            let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmedFallback.isEmpty || trimmedFallback == trimmed || trimmedFallback == "auto" || trimmedFallback == "default" {
                 return "xhigh"
             }
-            return normalizeReasoningEffort(fallback, fallback: "xhigh")
+            return normalizeReasoningEffort(trimmedFallback, fallback: "xhigh")
         }
     }
 

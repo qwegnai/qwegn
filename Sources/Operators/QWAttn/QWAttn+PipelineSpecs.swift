@@ -179,6 +179,9 @@ extension QWAttnDecode {
         names.append("qwg_attn_prefill_paged_nax_pair\(hdTag)\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair_hd128\(modeTail)")
+        if halCaps.isMetal4TensorCapable && geometry.headDim <= 128 {
+            names.append("qwg_attn_verify_nax_hd128\(modeTail)")
+        }
         return filterNaxSpecs(names, halCaps: halCaps)
     }
 }

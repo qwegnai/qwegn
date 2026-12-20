@@ -24,7 +24,8 @@ extension QWHead {
         geometry: QWModelGeometry,
         M: Int = 1,
         N: Int? = nil,
-        softcap: Float = 0.0
+        softcap: Float = 0.0,
+        logitScale: Float = 1.0
     ) throws {
         let hidden = geometry.hidden
         let vocabN = N ?? geometry.vocab
@@ -47,8 +48,8 @@ extension QWHead {
             let y0 = QWTensorValue(region: y.region, offset: y.offset, shape: QWTensorShape([c0 * vocabN], .f32))
             let x1 = QWTensorValue(region: x.region, offset: x.offset + c0 * hidden * 2, shape: QWTensorShape([c1 * hidden], xDt))
             let y1 = QWTensorValue(region: y.region, offset: y.offset + c0 * vocabN * 4, shape: QWTensorShape([c1 * vocabN], .f32))
-            try encodeBF16(enc, hal: hal, w: w, x: x0, y: y0, geometry: geometry, M: c0, N: vocabN, softcap: softcap)
-            try encodeBF16(enc, hal: hal, w: w, x: x1, y: y1, geometry: geometry, M: c1, N: vocabN, softcap: softcap)
+            try encodeBF16(enc, hal: hal, w: w, x: x0, y: y0, geometry: geometry, M: c0, N: vocabN, softcap: softcap, logitScale: logitScale)
+            try encodeBF16(enc, hal: hal, w: w, x: x1, y: y1, geometry: geometry, M: c1, N: vocabN, softcap: softcap, logitScale: logitScale)
             return
         }
 
@@ -62,12 +63,17 @@ extension QWHead {
         y.bind(enc, index: 3)
         var nU = UInt32(vocabN) | (M > 8 ? (UInt32(M) << 24) : 0) | (x.shape.dtype == .f16 ? 0x8000_0000 : 0)
         var kU = UInt32(hidden)
-        var cap = softcap
+        var cap = (logitScale != 1.0) ? Float(0.0) : softcap
         enc.setBytes(&nU, length: 4, index: 4)
         enc.setBytes(&kU, length: 4, index: 5)
         enc.setBytes(&cap, length: 4, index: 6)
         enc.dispatchThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        if logitScale != 1.0 {
+            enc.memoryBarrier(scope: .buffers)
+            try encodeSoftcapF32(enc, hal: hal, logits: y, count: M * vocabN,
+                                 softcap: softcap, logitScale: logitScale)
+        }
     }
 
     public func encodeBF16(
@@ -77,10 +83,11 @@ extension QWHead {
         y: QWTensorValue,
         M: Int = 1,
         N: Int? = nil,
-        softcap: Float = 0.0
+        softcap: Float = 0.0,
+        logitScale: Float = 1.0
     ) throws {
         try Self.encodeBF16(enc, hal: hal, w: w, x: x, y: y,
-                            geometry: geometry, M: M, N: N, softcap: softcap)
+                            geometry: geometry, M: M, N: N, softcap: softcap, logitScale: logitScale)
     }
 
     private static func encodeBatchedArgmaxFin(
@@ -91,9 +98,11 @@ extension QWHead {
         tokens: QWTensorValue,
         slots: Int,
         rows: Int,
-        softcap: Float = 0.0
+        softcap: Float = 0.0,
+        logitScale: Float = 1.0
     ) throws {
-        let psoName = (softcap > 0) ? "qwg_head_argmax_batched_fin_softcap" : "qwg_head_argmax_batched_fin"
+        let needCap = (softcap > 0 || logitScale != 1.0)
+        let psoName = needCap ? "qwg_head_argmax_batched_fin_softcap" : "qwg_head_argmax_batched_fin"
         let pso = try hal.pipeline(psoName)
         enc.setComputePipelineState(pso)
         keysHi.bind(enc, index: 0)
@@ -103,9 +112,11 @@ extension QWHead {
         var mU = UInt32(rows)
         enc.setBytes(&nTGU, length: 4, index: 3)
         enc.setBytes(&mU, length: 4, index: 4)
-        if softcap > 0 {
+        if needCap {
             var cap = softcap
+            var scale = logitScale
             enc.setBytes(&cap, length: 4, index: 5)
+            enc.setBytes(&scale, length: 4, index: 6)
         }
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: pso.clampedSimdThreads(1024), height: 1, depth: 1))
@@ -125,6 +136,7 @@ extension QWHead {
         M: Int = 1,
         N: Int? = nil,
         softcap: Float = 0.0,
+        logitScale: Float = 1.0,
         allowSinglePassM16: Bool = false
     ) throws {
         let hidden = geometry.hidden
@@ -141,7 +153,7 @@ extension QWHead {
         let canSinglePassM16: Bool = {
             guard M > 8, allowSinglePassM16 else { return M <= 8 }
             guard vocabN < (1 << 24) else { return false }
-            if case .q4g(let weight) = storage, !weight.isSHVQ {
+            if case .q4g(let weight) = storage, !weight.isSHVQ, !weight.isInt8NAX {
                 return weight.isIncumbentContainer || (weight.bits == 4 && weight.groupSize == 32)
             }
             return true
@@ -159,16 +171,17 @@ extension QWHead {
             let t1 = QWTensorValue(region: tokens.region, offset: tokens.offset + c0 * 4, shape: QWTensorShape([c1], .i32))
             try encodeBatchedGreedyArgmax(enc, hal: hal, storage: storage, x: x0, keysHi: keysHi, keysLo: keysLo,
                                           tokens: t0, geometry: geometry, M: c0, N: vocabN, softcap: softcap,
-                                          allowSinglePassM16: allowSinglePassM16)
+                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16)
             enc.memoryBarrier(scope: .buffers)
             try encodeBatchedGreedyArgmax(enc, hal: hal, storage: storage, x: x1, keysHi: keysHi, keysLo: keysLo,
                                           tokens: t1, geometry: geometry, M: c1, N: vocabN, softcap: softcap,
-                                          allowSinglePassM16: allowSinglePassM16)
+                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16)
             return
         }
 
         let stage1Slots: Int
         var finSoftcap: Float = 0.0
+        var finLogitScale: Float = 1.0
         switch storage {
         case .bf16(let w):
             guard w.shape.dtype == .bf16, w.shape.elementCount >= vocabN * hidden,
@@ -192,7 +205,8 @@ extension QWHead {
             keysLo.bind(enc, index: 3)
             var nU = UInt32(vocabN) | (M > 8 ? (UInt32(M) << 24) : 0) | (x.shape.dtype == .f16 ? 0x8000_0000 : 0)
             var kU = UInt32(hidden)
-            var cap = softcap
+            var cap = (logitScale != 1.0) ? Float(0.0) : softcap
+            if logitScale != 1.0 { finSoftcap = softcap; finLogitScale = logitScale }
             enc.setBytes(&nU, length: 4, index: 4)
             enc.setBytes(&kU, length: 4, index: 5)
             enc.setBytes(&cap, length: 4, index: 6)
@@ -221,7 +235,8 @@ extension QWHead {
             keysLo.bind(enc, index: 3)
             var nU = UInt32(vocabN) | (M > 8 ? (UInt32(M) << 24) : 0)
             var kU = UInt32(hidden)
-            var cap = softcap
+            var cap = (logitScale != 1.0) ? Float(0.0) : softcap
+            if logitScale != 1.0 { finSoftcap = softcap; finLogitScale = logitScale }
             enc.setBytes(&nU, length: 4, index: 4)
             enc.setBytes(&kU, length: 4, index: 5)
             enc.setBytes(&cap, length: 4, index: 6)
@@ -236,7 +251,15 @@ extension QWHead {
             }
             try validateTensor(view.blocks, alignment: view.isSHVQ ? 2 : 4, label: "Q4G argmax blocks")
             try validateTensor(x, alignment: 16, label: "Q4G argmax input")
-            if !view.isSHVQ && (view.isIncumbentContainer || (view.bits == 4 && view.groupSize == 32)) {
+            if view.isInt8NAX {
+                stage1Slots = try QWGemmW4A8.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: view, x: x, y: nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: tokens,
+                    rows: M, vocabN: vocabN, logitScale: logitScale, softcap: softcap
+                )
+                finSoftcap = 0.0
+                finLogitScale = 1.0
+            } else if !view.isSHVQ && (view.isIncumbentContainer || (view.bits == 4 && view.groupSize == 32)) {
                 stage1Slots = (vocabN + 7) / 8
                 guard keysHi.shape.elementCount >= M * stage1Slots,
                       keysLo.shape.elementCount >= M * stage1Slots else {
@@ -251,7 +274,8 @@ extension QWHead {
                 keysLo.bind(enc, index: 3)
                 var nU = UInt32(vocabN) | (M > 8 ? (UInt32(M) << 24) : 0)
                 var kU = UInt32(hidden)
-                var cap = softcap
+                var cap = (logitScale != 1.0) ? Float(0.0) : softcap
+                if logitScale != 1.0 { finSoftcap = softcap; finLogitScale = logitScale }
                 enc.setBytes(&nU, length: 4, index: 4)
                 enc.setBytes(&kU, length: 4, index: 5)
                 enc.setBytes(&cap, length: 4, index: 6)
@@ -260,7 +284,8 @@ extension QWHead {
             } else if view.isSHVQ && M >= (hal.caps.registerBudgetTier == .gpr96Pro ? 9 : 5) && vocabN < (1 << 24),
                       let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true) {
                 stage1Slots = (vocabN + 15) / 16
-                finSoftcap = softcap
+                finSoftcap = 0.0
+                finLogitScale = 1.0
                 guard keysHi.shape.elementCount >= M * stage1Slots,
                       keysLo.shape.elementCount >= M * stage1Slots else {
                     throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
@@ -273,8 +298,10 @@ extension QWHead {
                 keysLo.bind(enc, index: 7)
                 var nU = UInt32(vocabN) | 0xC000_0000 | (UInt32(M) << 24)
                 var kU = UInt32(hidden)
+                var sc = SIMD2<Float>(logitScale, softcap)
                 enc.setBytes(&nU, length: 4, index: 4)
                 enc.setBytes(&kU, length: 4, index: 5)
+                enc.setBytes(&sc, length: 8, index: 8)
                 enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             } else {
@@ -293,7 +320,15 @@ extension QWHead {
                 tokens.bind(enc, index: 3)
                 var kU = UInt32(hidden)
                 enc.setBytes(&kU, length: 4, index: 5)
-                finSoftcap = softcap
+                if view.isSHVQ {
+                    var sc = SIMD2<Float>(logitScale, softcap)
+                    enc.setBytes(&sc, length: 8, index: 8)
+                    finSoftcap = 0.0
+                    finLogitScale = 1.0
+                } else {
+                    finSoftcap = softcap
+                    finLogitScale = logitScale
+                }
                 if M >= 2 && vocabN < (1 << 24) {
                     let psoM4 = view.isSHVQ
                         ? QWGemmAQ.headArgmaxM4KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true)
@@ -349,7 +384,7 @@ extension QWHead {
         enc.memoryBarrier(scope: .buffers)
         try encodeBatchedArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
                                    tokens: tokens, slots: stage1Slots, rows: M,
-                                   softcap: finSoftcap)
+                                   softcap: finSoftcap, logitScale: finLogitScale)
     }
 
     public func encodeBatchedGreedyArgmax(
@@ -362,13 +397,14 @@ extension QWHead {
         M: Int = 1,
         N: Int? = nil,
         softcap: Float = 0.0,
+        logitScale: Float = 1.0,
         allowSinglePassM16: Bool = false
     ) throws {
         try Self.encodeBatchedGreedyArgmax(
             enc, hal: hal, storage: storage, x: x,
             keysHi: keysHi, keysLo: keysLo, tokens: tokens,
             geometry: geometry, M: M, N: N, softcap: softcap,
-            allowSinglePassM16: allowSinglePassM16
+            logitScale: logitScale, allowSinglePassM16: allowSinglePassM16
         )
     }
 
@@ -380,7 +416,9 @@ extension QWHead {
             return true
         case .q4g(let weight):
             return weight.isIncumbentContainer
-                || (!weight.isSHVQ && weight.bits == 4 && weight.groupSize == 32)
+                || weight.isSHVQ
+                || weight.isInt8NAX
+                || (weight.bits == 4 && weight.groupSize == 32)
         }
     }
 }

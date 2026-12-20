@@ -282,6 +282,9 @@ final class QWVisionMetalAllTowersTests: XCTestCase {
         case .pixtral:
             expected = QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
                 .encode(patches: patches, plan: grid.plan, posIds: grid.ropePositions)
+        case .museGlimmer:
+            expected = QWMuseGlimmerVisionRef(weights: try QWMuseGlimmerVisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
+                .encode(patches: patches, plan: grid.plan, posIds: grid.ropePositions)
         }
         let actual = try metal.encodeSync(patches: patches, grid: grid.plan, bins: grid.interpBins, posIds: grid.ropePositions)
         XCTAssertEqual(actual.count, expected.count)
@@ -307,6 +310,111 @@ final class QWVisionMetalAllTowersTests: XCTestCase {
         let (lDir, lCfg) = try Self.lfm3Dir(d: 128, heads: 4, kvHeads: 2, mlp: 256, outD: 128, seed: 103)
         defer { try? FileManager.default.removeItem(at: lDir) }
         try assertParity(dir: lDir, cfg: lCfg, t: 2, h: 4, w: 6, seed: 203)
+
+        let (mDir, mCfg) = try Self.museGlimmerDir(d: 128, heads: 2, mlp: 256, adapterH: 96, outD: 128, seed: 104)
+        defer { try? FileManager.default.removeItem(at: mDir) }
+        try assertParity(dir: mDir, cfg: mCfg, t: 1, h: 6, w: 6, seed: 204)
+        XCTAssertTrue(QWVisionOnDemandBackend.hasVisionWeights(modelPath: mDir.path))
+        let mSpec = QWMMSpec(visionConfig: mCfg)
+        let mGrid = try QWVisionGrid(t: 1, h: 6, w: 6, spec: mSpec)
+        var mRng = LCG(state: 205)
+        let mPatches = mRng.nextF16Values(mGrid.patches * mCfg.patchChannels, scale: 0.4)
+        var rasterPos: [Int32] = [], mergePos: [Int32] = []
+        var rasterPatches = [Float](repeating: 0, count: mPatches.count)
+        var mergePatches = [Float](repeating: 0, count: mPatches.count)
+        let pc = mCfg.patchChannels
+        for r in 0..<6 {
+            for c in 0..<6 {
+                rasterPos.append(contentsOf: [Int32(r), Int32(c)])
+                let ri = r * 6 + c
+                rasterPatches.replaceSubrange((ri * pc)..<((ri + 1) * pc), with: mPatches[(ri * pc)..<((ri + 1) * pc)])
+            }
+        }
+        for br in 0..<3 {
+            for bc in 0..<3 {
+                for sr in 0..<2 {
+                    for sc in 0..<2 {
+                        let r = br * 2 + sr, c = bc * 2 + sc
+                        let mi = mergePos.count / 2
+                        mergePos.append(contentsOf: [Int32(r), Int32(c)])
+                        let ri = r * 6 + c
+                        mergePatches.replaceSubrange((mi * pc)..<((mi + 1) * pc), with: mPatches[(ri * pc)..<((ri + 1) * pc)])
+                    }
+                }
+            }
+        }
+        let mMetal = try QWVisionMetalBackend(checkpoint: try QWVisionCheckpoint(dir: mDir.path))
+        let outRaster = try mMetal.encodeSync(patches: rasterPatches, grid: mGrid.plan, bins: mGrid.interpBins, posIds: rasterPos)
+        let outMerge = try mMetal.encodeSync(patches: mergePatches, grid: mGrid.plan, bins: mGrid.interpBins, posIds: mergePos)
+        let crossStats = Self.errorStats(outRaster, outMerge)
+        XCTAssertLessThan(crossStats.maxAbs, 1e-4, "museGlimmer raster vs merge order maxAbs=\(crossStats.maxAbs)")
+    }
+
+    private static func museGlimmerDir(
+        d: Int, heads: Int, mlp: Int, adapterH: Int, outD: Int, seed: UInt64
+    ) throws -> (URL, QWVisionConfig) {
+        var rng = LCG(state: seed)
+        let patch = 2, temporal = 2, merge = 2, pc = 3 * temporal * patch * patch
+        let posSide = 4, numPos = posSide * posSide, merged = merge * merge * d
+        let cfgObj: [String: Any] = [
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "image_token_id": 200092, "video_token_id": 200091,
+            "out_hidden_size": merged, "projector_hidden_size": adapterH, "projector_hidden_act": "gelu",
+            "text_config": [
+                "model_type": "muse_glimmer_text", "hidden_size": outD, "intermediate_size": 256,
+                "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+                "vocab_size": 128, "bos_token_id": 1, "eos_token_id": 2, "layer_types": ["full_attention"],
+                "max_position_embeddings": 1024, "hidden_activation": "silu", "attention_bias": false,
+                "tie_word_embeddings": false,
+                "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87,
+                "output_multiplier": 0.25, "final_logit_softcapping": 20.0,
+                "rope_parameters": ["rope_theta": 10000.0, "rope_type": "default"]
+            ],
+            "vision_config": [
+                "model_type": "muse_glimmer_vision", "hidden_size": d, "intermediate_size": mlp,
+                "num_hidden_layers": 4, "num_attention_heads": heads, "patch_size": patch,
+                "patch_temporal": temporal, "merge_size": merge, "pos_emb_height": posSide, "pos_emb_width": posSide,
+                "layer_types": ["window_attention", "window_attention", "window_attention", "full_attention"],
+                "layer_norm_eps": 1e-5, "hidden_act": "gelu", "max_position_embeddings": numPos,
+                "use_ij_pos_encoding": true, "video_compression_ratio": 4,
+                "rope_parameters": ["rope_theta": 10000.0, "rope_type": "default"]
+            ]
+        ]
+        let p = "model.vision_tower."
+        var t: [(String, [Int], [Float])] = [
+            ("\(p)patch_embedder.patch_embedding.weight", [d, pc], rng.nextF16Values(d * pc)),
+            ("\(p)patch_embedder.position_embedding_table.weight", [numPos, d], rng.nextF16Values(numPos * d, scale: 0.1)),
+            ("\(p)ln_pre.weight", [d], rng.nextF16Values(d, scale: 0.2).map { 1.0 + $0 }),
+            ("\(p)ln_pre.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+            ("\(p)ln_post.weight", [d], rng.nextF16Values(d, scale: 0.2).map { 1.0 + $0 }),
+            ("\(p)ln_post.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+            ("model.vision_adapter.fc1.weight", [adapterH, merged], rng.nextF16Values(adapterH * merged)),
+            ("model.vision_adapter.fc2.weight", [adapterH, adapterH], rng.nextF16Values(adapterH * adapterH)),
+            ("model.vision_projection.weight", [outD, adapterH], rng.nextF16Values(outD * adapterH)),
+        ]
+        for i in 0..<4 {
+            t.append(contentsOf: [
+                ("\(p)layers.\(i).norm1.weight", [d], rng.nextF16Values(d, scale: 0.2).map { 1.0 + $0 }),
+                ("\(p)layers.\(i).norm1.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).norm2.weight", [d], rng.nextF16Values(d, scale: 0.2).map { 1.0 + $0 }),
+                ("\(p)layers.\(i).norm2.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).attn.q_proj.weight", [d, d], rng.nextF16Values(d * d)),
+                ("\(p)layers.\(i).attn.q_proj.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).attn.k_proj.weight", [d, d], rng.nextF16Values(d * d)),
+                ("\(p)layers.\(i).attn.k_proj.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).attn.v_proj.weight", [d, d], rng.nextF16Values(d * d)),
+                ("\(p)layers.\(i).attn.v_proj.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).attn.proj.weight", [d, d], rng.nextF16Values(d * d)),
+                ("\(p)layers.\(i).attn.proj.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+                ("\(p)layers.\(i).mlp.fc1.weight", [mlp, d], rng.nextF16Values(mlp * d)),
+                ("\(p)layers.\(i).mlp.fc1.bias", [mlp], rng.nextF16Values(mlp, scale: 0.05)),
+                ("\(p)layers.\(i).mlp.fc2.weight", [d, mlp], rng.nextF16Values(d * mlp)),
+                ("\(p)layers.\(i).mlp.fc2.bias", [d], rng.nextF16Values(d, scale: 0.05)),
+            ])
+        }
+        let dir = try makeTempDir(prefix: "qwg-mg", cfgObj: cfgObj, tensors: t)
+        return (dir, try QWVisionCheckpoint(dir: dir.path).config)
     }
 
     func testVisionFlashAttnGQAAndNAXParity() throws {

@@ -359,4 +359,53 @@ final class QWHeadArgmaxEdgeTests: XCTestCase {
                            "encodeBF16 softcap must preserve non-finite \(badF16)")
         }
     }
+
+    func testLogitScaleAndSoftcapParity() throws {
+        let hal = try makeHal()
+        let n = 64
+        let arena = try QWArena(hal: hal, weights: 4096, activations: 64 * 1024, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+        let logitsT = try act.allocate(QWTensorShape([n], .f32))
+        let nTG = QWHead.argmaxSlots(n)
+        let kh = try act.allocate(QWTensorShape([nTG], .i32))
+        let kl = try act.allocate(QWTensorShape([nTG], .i32))
+        let tok = try act.allocate(QWTensorShape([1], .i32))
+
+        let om: Float = 0.19611613513818404
+        let cap: Float = 20.0
+        let rawHost: [Float] = (0..<n).map { Float($0 - 30) * 3.5 }
+        arena.write(logitsT, from: rawHost)
+        guard let (cb1, enc1) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWHead.encodeArgmax(enc1, hal: hal, y: logitsT, keysHi: kh, keysLo: kl,
+                                token: tok, N: n, softcap: cap, logitScale: om)
+        hal.end(cb1, enc1)
+        cb1.waitUntilCompleted()
+        XCTAssertNil(cb1.error)
+        XCTAssertEqual(arena.read(tok, as: Int32.self, count: 1)[0], Int32(n - 1))
+
+        guard let (cb2, enc2) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWHead.encodeSoftcapF32(enc2, hal: hal, logits: logitsT, count: n,
+                                    softcap: cap, logitScale: om)
+        hal.end(cb2, enc2)
+        cb2.waitUntilCompleted()
+        XCTAssertNil(cb2.error)
+        let got = arena.read(logitsT, as: Float.self, count: n)
+        for i in 0..<n {
+            let scaled = max(-15.0, min(15.0, (rawHost[i] * om) / cap))
+            let want = Foundation.tanh(scaled) * cap
+            XCTAssertEqual(got[i], want, accuracy: 1e-4, "softcap+scale mismatch at \(i)")
+        }
+
+        arena.write(logitsT, from: rawHost)
+        guard let (cb3, enc3) = hal.begin() else { throw XCTSkip("no cmdbuffer") }
+        try QWHead.encodeSoftcapF32(enc3, hal: hal, logits: logitsT, count: n,
+                                    softcap: 0.0, logitScale: 0.25)
+        hal.end(cb3, enc3)
+        cb3.waitUntilCompleted()
+        XCTAssertNil(cb3.error)
+        let gotScaled = arena.read(logitsT, as: Float.self, count: n)
+        for i in 0..<n {
+            XCTAssertEqual(gotScaled[i], rawHost[i] * 0.25, accuracy: 1e-6)
+        }
+    }
 }

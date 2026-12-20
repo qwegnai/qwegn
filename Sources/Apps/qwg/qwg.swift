@@ -240,7 +240,10 @@ struct Run: ParsableCommand {
             )
             tplOpts.reasoningEffort = .string(effectiveEffort)
         }
-        let wire = try runtimeAssets.chatTemplate.render(messages: msgs, options: tplOpts)
+        var wire = try runtimeAssets.chatTemplate.render(messages: msgs, options: tplOpts)
+        if runtimeAssets.chatTemplate.isChannelProtocol && !isThinking {
+            wire += " to=user<|message|>"
+        }
         let rawPromptIds = try tok.encode(wire)
         var promptIds: [Int]
         let visualSpans: [QWVisualSpan]

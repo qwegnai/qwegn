@@ -264,20 +264,22 @@ extension QWEngineDriver {
             enc.memoryBarrier(scope: .buffers)
         }
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = geometry.logitOutputMultiplier
         if greedyOnly,
            multimaxParams == nil,
-           softcap == 0 || QWHead.supportsStage1SoftcapArgmax(headStorage) {
+           (softcap == 0 && logitScale == 1.0) || QWHead.supportsStage1SoftcapArgmax(headStorage) {
             try head.encodeBatchedGreedyArgmax(
                 enc, storage: headStorage, x: xBatch,
                 keysHi: scratch.keysHiView(rows: B),
                 keysLo: scratch.keysLoView(rows: B),
                 tokens: scratch.tokensView(rows: B),
-                M: B, N: geometry.vocab, softcap: softcap
+                M: B, N: geometry.vocab, softcap: softcap, logitScale: logitScale
             )
             return
         }
         let logitsBatch = scratch.logitsView(rows: B)
-        try head.encode(enc, storage: headStorage, x: xBatch, gs: nil, y: logitsBatch, M: B, softcap: softcap)
+        try head.encode(enc, storage: headStorage, x: xBatch, gs: nil, y: logitsBatch, M: B,
+                        softcap: softcap, logitScale: logitScale)
         if let mm = multimaxParams {
             enc.memoryBarrier(scope: .buffers)
             try head.encodeMultiMax(enc, logits: logitsBatch, params: mm, count: B * geometry.vocab)

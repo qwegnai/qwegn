@@ -60,8 +60,10 @@ static inline void qw_head_argmax_step(float v, uint row, thread uint& bh, threa
     if (k.x > bh || (k.x == bh && k.y > bl)) { bh = k.x; bl = k.y; }
 }
 
-static inline float qw_head_apply_softcap(float v, float cap) {
-    return (!qw_is_finite_bits(v) || !(cap > 0.0f)) ? v : (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap);
+static inline float qw_head_apply_softcap(float v, float cap, float logitScale = 1.0f) {
+    if (!qw_is_finite_bits(v)) return v;
+    const float scaled = v * logitScale;
+    return !(cap > 0.0f) ? scaled : (precise::tanh(clamp(scaled / cap, -15.0f, 15.0f)) * cap);
 }
 
 kernel void qwg_head_gemv_q4g_argmax(
@@ -199,18 +201,19 @@ kernel void qwg_head_argmax(
 }
 
 kernel void qwg_head_argmax_softcap(
-        device const float* logits  [[buffer(0)]],
-        device uint*        keysHi  [[buffer(1)]],
-        device uint*        keysLo  [[buffer(2)]],
-        constant uint&      N       [[buffer(3)]],
-        constant float&     softcap [[buffer(4)]],
+        device const float* logits     [[buffer(0)]],
+        device uint*        keysHi     [[buffer(1)]],
+        device uint*        keysLo     [[buffer(2)]],
+        constant uint&      N          [[buffer(3)]],
+        constant float&     softcap    [[buffer(4)]],
+        constant float&     logitScale [[buffer(5)]],
         uint3 tg [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]]) {
     const uint row = tg.y;
     const uint nTG = (N + 255u) >> 8u;
     const uint i = tg.x * 256u + tid;
     const float raw = (i < N) ? logits[(size_t)row * N + i] : -INFINITY;
-    const float v = (i < N) ? qw_head_apply_softcap(raw, softcap) : -INFINITY;
+    const float v = (i < N) ? qw_head_apply_softcap(raw, softcap, logitScale) : -INFINITY;
     const uint hi = (i < N) ? qw_sortable(v) : 0u;
     const uint lo = (i < N) ? ~i : 0u;
     const uint maxHi = simd_max(hi);

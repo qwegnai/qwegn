@@ -80,6 +80,10 @@ extension QWEngineDriver {
             // the family has no twin for it — its decode GEMV writes f16 only.
             try Self.requireIncumbentContainer(wQ4, "the dual-store decode GEMV")
         }
+        if wQ4.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y16, rows: 1, nOverride: n)
+            return
+        }
         let pso: any MTLComputePipelineState
         if y32 != nil {
             pso = psoGEMVDxH16DualT4
@@ -101,6 +105,15 @@ extension QWEngineDriver {
                             aLog: QWTensorValue, dtBias: QWTensorValue,
                             betas: QWTensorValue, glog: QWTensorValue) throws {
         _ = gs
+        if wQ4.isInt8NAX {
+            let aRow0 = geometry.gdnQKVChannels + geometry.gdnZChannels
+            try QWGemmW4A8.encodeGdnInProjDecode(
+                enc, hal: hal, weight: wQ4, x: x, y16: y16, y32: y32,
+                aLog: aLog, dtBias: dtBias, betas: betas, glog: glog,
+                rows: 1, totalN: n, aRow0: aRow0, vHeads: geometry.gdnVHeads
+            )
+            return
+        }
         let pso = try Self.resolveWeightPSO(
             for: wQ4, weightFormat: weightFormat, hal: hal,
             defaultPSO: psoGEMVDxH16GdnInProjT4, opName: "GDN decode",
@@ -119,6 +132,14 @@ extension QWEngineDriver {
                         y16: QWTensorValue,
                         xStride: Int? = nil, yStride: Int? = nil,
                         y32Out: QWTensorValue? = nil) throws {
+        if wQ4.isInt8NAX {
+            let target = y32Out ?? y16
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: wQ4, x: x, y: target,
+                rows: m, nOverride: n, xStride: xStride, yStride: yStride
+            )
+            return
+        }
         if wQ4.containerKind == .bf16 {
             let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16
             let target = y32Out ?? y16
@@ -161,6 +182,14 @@ extension QWEngineDriver {
                               out16: QWTensorValue,
                               xStride: Int? = nil, yStride: Int? = nil,
                               swigluClamp: QWSwiGLUClampSpec? = nil) throws {
+        if wQ4.isInt8NAX {
+            try QWGemmW4A8.encodeSwiGLU(
+                enc, hal: hal, weight: wQ4, x: x, out16: out16,
+                rows: m, intermediate: i, xStride: xStride, yStride: yStride,
+                swigluClamp: swigluClamp
+            )
+            return
+        }
         let useNAX = hal.caps.isMetal4TensorCapable
         guard hal.caps.supportsSimdgroupMMA else {
             throw QWEngineDriverError.unsupportedModel("fused SwiGLU GEMM requires Apple7+ simdgroup or Apple10+ NAX hardware")
@@ -181,6 +210,13 @@ extension QWEngineDriver {
                                  m: Int, n: Int, k: Int,
                                  x: QWTensorValue, wQ4: QWWeightView,
                                  qkv16: QWTensorValue, z16: QWTensorValue, y32: QWTensorValue) throws {
+        if wQ4.isInt8NAX {
+            try QWGemmW4A8.encodeGdnInProjPrefill(
+                enc, hal: hal, weight: wQ4, x: x, qkv16: qkv16, z16: z16, y32: y32,
+                rows: m, totalN: n, qkvChannels: geometry.gdnQKVChannels, zChannels: geometry.gdnZChannels
+            )
+            return
+        }
         if wQ4.containerKind == .bf16 {
             let qkvC = geometry.gdnQKVChannels
             let zC = geometry.gdnZChannels
@@ -303,6 +339,13 @@ extension QWEngineDriver {
                         h16: QWTensorValue, fuseFwht32: Bool = false,
                         swigluClamp: QWSwiGLUClampSpec? = nil) throws {
         _ = gs
+        if wQ4.isInt8NAX {
+            try QWGemmW4A8.encodeSwiGLU(
+                enc, hal: hal, weight: wQ4, x: x, out16: h16,
+                rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp
+            )
+            return
+        }
         let pso = try Self.resolveWeightPSO(
             for: wQ4, weightFormat: weightFormat, hal: hal,
             defaultPSO: psoGEMVSiluPairH16, opName: "MLP SiLU pair GEMV",

@@ -13,11 +13,13 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
     public static let ernie = QWToolCallEnvelope(openTag: "<ernie:tool_call>", closeTag: "</ernie:tool_call>")
     public static let gcml = QWToolCallEnvelope(openTag: "<｜GCML｜tool_calls>", closeTag: "</｜GCML｜tool_calls>")
     public static let mistral = QWToolCallEnvelope(openTag: "[TOOL_CALLS]", closeTag: "")
+    public static let atem = QWToolCallEnvelope(openTag: "<atem:function_calls>", closeTag: "</atem:function_calls>")
     public static let knownEnvelopes: [QWToolCallEnvelope] = [
         .standard,
         .ernie,
         .gcml,
         .mistral,
+        .atem,
     ]
 
     public init(openTag: String, closeTag: String) {
@@ -50,6 +52,9 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
         if templateSource.contains(mistral.openTag) {
             return .mistral
         }
+        if templateSource.contains(atem.openTag) {
+            return .atem
+        }
         if let regex = try? NSRegularExpression(pattern: #"<｜[A-Za-z0-9_]+｜tool_calls?>"#),
            let m = regex.firstMatch(
                in: templateSource,
@@ -78,10 +83,12 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
 extension QWToolCallParser {
     private static let invokeTagPairs: [(open: String, close: String)] = [
         ("<｜GCML｜invoke", "</｜GCML｜invoke>"),
+        ("<atem:invoke", "</atem:invoke>"),
         ("<invoke", "</invoke>"),
     ]
     private static let paramTagPairs: [(open: String, close: String)] = [
         ("<｜GCML｜parameter", "</｜GCML｜parameter>"),
+        ("<atem:parameter", "</atem:parameter>"),
         ("<parameter", "</parameter>"),
     ]
 
@@ -125,7 +132,7 @@ extension QWToolCallParser {
            let call = parseSingleToolCall(inner: inner, schemas: schemas) {
             return [call]
         }
-        if inner.contains("<invoke") || inner.contains("<｜GCML｜invoke") {
+        if inner.contains("<invoke") || inner.contains("<atem:invoke") || inner.contains("<｜GCML｜invoke") {
             let xmlCalls = parseXMLInvokeToolCalls(inner, schemas: schemas)
             if !xmlCalls.isEmpty { return xmlCalls }
         }

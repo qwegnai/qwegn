@@ -71,6 +71,7 @@ public actor QWEngineLifecycleActor {
         var supportsThinkingTags: Bool = true
         var prefillsThinkingOpenTag: Bool = true
         var isInkling2Template: Bool = false
+        var isChannelProtocol: Bool = false
         var toolCallEnvelope: QWToolCallEnvelope = .standard
         var lastLoggedSamplingMessage: String?
         var mountedMemoryPack: QWEngineInfoResponse.MountedMemoryPackInfo? = nil
@@ -92,6 +93,7 @@ public actor QWEngineLifecycleActor {
             var nextSupportsThinkingTags = true
             var nextPrefillsThinkingOpenTag = true
             var nextIsInkling2Template = false
+            var nextIsChannelProtocol = false
             var nextToolCallEnvelope: QWToolCallEnvelope = .standard
             switch state {
             case .unloaded:
@@ -105,6 +107,7 @@ public actor QWEngineLifecycleActor {
                 nextSupportsThinkingTags = loaded.chatTemplate.supportsThinkingTags
                 nextPrefillsThinkingOpenTag = loaded.chatTemplate.prefillsThinkingOpenTag
                 nextIsInkling2Template = loaded.chatTemplate.isInkling2Template
+                nextIsChannelProtocol = loaded.chatTemplate.isChannelProtocol
                 nextToolCallEnvelope = loaded.chatTemplate.toolCallEnvelope
             case .unloading:
                 nextPhase = .unloading
@@ -122,6 +125,7 @@ public actor QWEngineLifecycleActor {
                 self.supportsThinkingTags = nextSupportsThinkingTags
                 self.prefillsThinkingOpenTag = nextPrefillsThinkingOpenTag
                 self.isInkling2Template = nextIsInkling2Template
+                self.isChannelProtocol = nextIsChannelProtocol
                 self.toolCallEnvelope = nextToolCallEnvelope
             }
         }
@@ -151,33 +155,14 @@ public actor QWEngineLifecycleActor {
             }
         }
 
-        func getModelName() -> String {
-            lock.withLock { config.modelName }
-        }
-
-        func getConfig() -> Config {
-            lock.withLock { config }
-        }
-
-        func getLoadedParamsInfo() -> QWEngineParametersInfo? {
-            lock.withLock { loadedParams }
-        }
-
-        func getSupportsThinkingTags() -> Bool {
-            lock.withLock { supportsThinkingTags }
-        }
-
-        func getPrefillsThinkingOpenTag() -> Bool {
-            lock.withLock { prefillsThinkingOpenTag }
-        }
-
-        func getIsInkling2Template() -> Bool {
-            lock.withLock { isInkling2Template }
-        }
-
-        func getToolCallEnvelope() -> QWToolCallEnvelope {
-            lock.withLock { toolCallEnvelope }
-        }
+        func getModelName() -> String { lock.withLock { config.modelName } }
+        func getConfig() -> Config { lock.withLock { config } }
+        func getLoadedParamsInfo() -> QWEngineParametersInfo? { lock.withLock { loadedParams } }
+        func getSupportsThinkingTags() -> Bool { lock.withLock { supportsThinkingTags } }
+        func getPrefillsThinkingOpenTag() -> Bool { lock.withLock { prefillsThinkingOpenTag } }
+        func getIsInkling2Template() -> Bool { lock.withLock { isInkling2Template } }
+        func getIsChannelProtocol() -> Bool { lock.withLock { isChannelProtocol } }
+        func getToolCallEnvelope() -> QWToolCallEnvelope { lock.withLock { toolCallEnvelope } }
 
         func shouldLogSamplingMessage(_ message: String) -> Bool {
             lock.withLock {
@@ -611,6 +596,7 @@ public actor QWEngineLifecycleActor {
     nonisolated public func supportsThinkingTags() -> Bool { statusBox.getSupportsThinkingTags() }
     nonisolated public func prefillsThinkingOpenTag() -> Bool { statusBox.getPrefillsThinkingOpenTag() }
     nonisolated public func isInkling2Template() -> Bool { statusBox.getIsInkling2Template() }
+    nonisolated public func isChannelProtocol() -> Bool { statusBox.getIsChannelProtocol() }
     nonisolated public func toolCallEnvelope() -> QWToolCallEnvelope { statusBox.getToolCallEnvelope() }
     nonisolated public func activeToolEnvelopes() -> [QWToolCallEnvelope] {
         QWToolCallEnvelope.envelopes(prioritizing: statusBox.getToolCallEnvelope())

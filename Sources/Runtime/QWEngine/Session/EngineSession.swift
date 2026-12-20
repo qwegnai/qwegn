@@ -124,7 +124,8 @@ public final class QWEngineSession: @unchecked Sendable {
          shortConvRing: [QWTensorValue] = [],
          isSparseMoE: Bool = false,
          geometry: QWModelGeometry? = nil,
-         drafterWeightBytes: Double? = nil) {
+         drafterWeightBytes: Double? = nil,
+         flatNAXTile16: Bool = false) {
         self.kv = kv; self.mtpKV = mtpKV; self.rec = rec; self.ring = ring
         self.recSlab = recSlab; self.ringSlab = ringSlab
         self.shortConvRingSlab = shortConvRingSlab
@@ -135,9 +136,11 @@ public final class QWEngineSession: @unchecked Sendable {
         self.dflashPolicy = geometry.map {
             QWAdaptiveDraftPolicy(
                 mode: .blockDiffusion(isSparseMoE: isSparseMoE), geometry: $0,
-                drafterWeightBytes: drafterWeightBytes
+                drafterWeightBytes: drafterWeightBytes,
+                flatNAXTile16: flatNAXTile16 && !isSparseMoE
             )
-        } ?? QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE))
+        } ?? QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE),
+                                   flatNAXTile16: flatNAXTile16 && !isSparseMoE)
         self.moeCostPolicy = geometry.map {
             QWMoECostDraftPolicy(geometry: $0, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0)
         }

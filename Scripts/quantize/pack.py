@@ -378,22 +378,6 @@ def quantize_model(source: Path, destination: Path,
     from safetensors.torch import load_file
     from verify import audit_pack, read_header
 
-    dense_spec = parse_any_quant_spec(dense_quant or quant, default_group=group_size)
-    expert_spec = parse_any_quant_spec(expert_quant or quant, default_group=group_size)
-    expert_down_spec = parse_any_quant_spec(
-        expert_down_quant or expert_quant or quant, default_group=group_size)
-    dense_fmt = format_any_quant_spec(*dense_spec)
-    expert_fmt = format_any_quant_spec(*expert_spec)
-    expert_down_fmt = format_any_quant_spec(*expert_down_spec)
-    if hybrid_hq8_from is not None:
-        quant_recorded = "hq8_hq4_hybrid_v1"
-    elif dense_fmt == expert_fmt == expert_down_fmt:
-        quant_recorded = dense_fmt
-    elif expert_fmt == expert_down_fmt:
-        quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}"
-    else:
-        quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}__expdown_{expert_down_fmt}"
-
     _t.set_num_threads(min(os.cpu_count() or 8, 16))
     source = resolve_snapshot_dir(source).resolve(strict=True)
     destination = destination.expanduser().absolute()
@@ -419,12 +403,28 @@ def quantize_model(source: Path, destination: Path,
         "maxwell_moe": ("maxwell_adapter", "quantize_maxwell_model"),
         "gigachat4": ("gigachat4_adapter", "quantize_gigachat4_model"),
         "mistral_large5": ("nemochonk_adapter", "quantize_nemochonk_model"),
+        **dict.fromkeys(("muse_glimmer", "muse_glimmer_text"), ("muse_glimmer_adapter", "quantize_muse_glimmer_model")),
         **dict.fromkeys(("bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text"), ("bailing_adapter", "quantize_bailing_model")),
         **dict.fromkeys(("lfm2", "lfm3", "lfm3_vl"), ("lfm_adapter", "quantize_lfm_model")),
         **dict.fromkeys(("lfm2_encoder", "d1_omni", "modernbert", "deberta_v2", "ministral3", "mistral3"), ("decision_adapter", "quantize_decision_model")),
     }
     if (adapter := _ADAPTERS.get(tc0.get("model_type") or config.get("model_type")) or (("decision_adapter", "quantize_decision_model") if (source / "decision.json").is_file() else None)):
         return getattr(__import__(adapter[0]), adapter[1])(**adapter_kw)
+    dense_spec = parse_any_quant_spec(dense_quant or quant, default_group=group_size)
+    expert_spec = parse_any_quant_spec(expert_quant or quant, default_group=group_size)
+    expert_down_spec = parse_any_quant_spec(
+        expert_down_quant or expert_quant or quant, default_group=group_size)
+    dense_fmt = format_any_quant_spec(*dense_spec)
+    expert_fmt = format_any_quant_spec(*expert_spec)
+    expert_down_fmt = format_any_quant_spec(*expert_down_spec)
+    if hybrid_hq8_from is not None:
+        quant_recorded = "hq8_hq4_hybrid_v1"
+    elif dense_fmt == expert_fmt == expert_down_fmt:
+        quant_recorded = dense_fmt
+    elif expert_fmt == expert_down_fmt:
+        quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}"
+    else:
+        quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}__expdown_{expert_down_fmt}"
     fp8_block_size = validate_source_quant_config(config)
     tok_dir = resolve_tokenizer_dir(source)
     embedded_chat_template = None

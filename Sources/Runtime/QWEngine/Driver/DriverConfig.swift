@@ -96,6 +96,16 @@ extension QWEngineDriver {
         (maxTokens + QWKVCache.pageTokens - 1) / QWKVCache.pageTokens + 1
     }
 
+    /// Token capacity for an SWA pool: active window plus bounded headroom for
+    /// retained warm-cache snapshots so pinned SWA pages do not trigger `outOfPages`.
+    static func swaPoolTokenCapacity(window: Int, maxTokens: Int, prefillChunk: Int) -> Int {
+        guard window > 0 else { return maxTokens }
+        let activeCap = window + prefillChunk + 512
+        let pinnedWindow = window + QWKVCache.pageTokens
+        let headroomSlots = max(2, min(6, 12_288 / max(1, window)))
+        return min(maxTokens, activeCap + headroomSlots * pinnedWindow)
+    }
+
     /// The decode scratch's partials budget — the 27B's default used to
     /// size it. The budget and the carve are ONE expression, so they
     /// cannot drift apart.
@@ -254,7 +264,7 @@ extension QWEngineDriver {
         if geometry.hasAnySlidingWindow {
             let pagesSum = attnLayers.reduce(0) { acc, v in
                 let w = geometry.virtualLayerSlidingWindow(v)
-                let cap = w > 0 ? min(maxTokens, w + prefillChunk + 512) : maxTokens
+                let cap = swaPoolTokenCapacity(window: w, maxTokens: maxTokens, prefillChunk: prefillChunk)
                 return acc + kvPagesPerPool(maxTokens: cap)
             }
             trunkPoolBytes = pagesSum * 2 * pageBytes
@@ -366,12 +376,18 @@ extension QWEngineDriver {
                 typealias FormatSpec = (bits: Int, group: Int, incumbent: Bool, shvq: Bool)
                 typealias FormatEntry = (name: String, spec: FormatSpec)
                 var denseBest: FormatEntry?
+                var denseMLPBest: FormatEntry?
+                var denseMLPDownBest: FormatEntry?
                 var denseAuxFallback: FormatEntry?
                 var expBest: FormatEntry?
                 var expDownBest: FormatEntry?
+                var sawQuant = false
+                var usesRotated = false
                 // Track the lexicographically smallest name per bucket so SipHash order
-                // cannot let auxiliary tensors (e.g. hq8 lm_head) override trunk format.
+                // cannot let auxiliary or dense-MLP tensors override attention trunk format.
                 for (name, entry) in pack.tensors where entry.hq4Off != nil {
+                    sawQuant = true
+                    if entry.isRotatedHQ { usesRotated = true }
                     let spec: FormatSpec = (bits: entry.hqBits, group: entry.hqGroup,
                                             incumbent: entry.isIncumbentHQ4, shvq: entry.isSHVQ)
                     if entry.shape.count == 3 || (name.contains(".experts.") && !name.contains("shared_expert")) {
@@ -383,16 +399,38 @@ extension QWEngineDriver {
                     } else if entry.shape.count == 2 {
                         if Self.isAuxiliary2DTensor(name) {
                             if denseAuxFallback.map({ name < $0.name }) ?? true { denseAuxFallback = (name, spec) }
+                        } else if Self.isDenseMLPTensor(name) {
+                            if name.contains("down_proj") || name.contains(".w2.") {
+                                if denseMLPDownBest.map({ name < $0.name }) ?? true { denseMLPDownBest = (name, spec) }
+                            } else if denseMLPBest.map({ name < $0.name }) ?? true {
+                                denseMLPBest = (name, spec)
+                            }
                         } else if denseBest.map({ name < $0.name }) ?? true {
                             denseBest = (name, spec)
                         }
                     }
                 }
-                let d = (denseBest ?? denseAuxFallback)?.spec
+                let d = (denseBest ?? denseMLPBest ?? denseMLPDownBest ?? denseAuxFallback)?.spec
                     ?? (bits: 4, group: 32, incumbent: true, shvq: false)
+                if sawQuant && !usesRotated {
+                    return QWWeightFormatChoice(
+                        format: .nativeAffine(bits: d.bits, groupSize: d.group),
+                        declineReason: nil
+                    )
+                }
+                let mGu = denseMLPBest?.spec ?? denseMLPDownBest?.spec ?? d
+                let mDn = denseMLPDownBest?.spec ?? mGu
                 let e = expBest?.spec ?? expDownBest?.spec ?? d
                 let ed = expDownBest?.spec ?? e
-                if !(d.incumbent && e.incumbent && ed.incumbent) {
+                let denseMLPSpec: QWPlaneQuantSpec? = (mGu != d || mDn != d)
+                    ? QWPlaneQuantSpec(bits: mGu.bits, groupSize: mGu.group,
+                                       isIncumbent: mGu.incumbent, isSHVQ: mGu.shvq)
+                    : nil
+                let denseMLPDownSpec: QWPlaneQuantSpec? = (mDn != mGu)
+                    ? QWPlaneQuantSpec(bits: mDn.bits, groupSize: mDn.group,
+                                       isIncumbent: mDn.incumbent, isSHVQ: mDn.shvq)
+                    : nil
+                if !(d.incumbent && mGu.incumbent && mDn.incumbent && e.incumbent && ed.incumbent) {
                     return QWWeightFormatChoice(
                         format: .hqBlock(bits: d.bits, groupSize: d.group,
                                          expertBits: e.bits, expertGroupSize: e.group,
@@ -400,7 +438,9 @@ extension QWEngineDriver {
                                          expertDownBits: ed.bits, expertDownGroupSize: ed.group,
                                          expertDownIncumbent: ed.incumbent,
                                          denseSHVQ: d.shvq, expertSHVQ: e.shvq,
-                                         expertDownSHVQ: ed.shvq),
+                                         expertDownSHVQ: ed.shvq,
+                                         denseMLP: denseMLPSpec,
+                                         denseMLPDown: denseMLPDownSpec),
                         declineReason: nil)
                 }
             }
@@ -408,6 +448,16 @@ extension QWEngineDriver {
                 format: .hq4G32,
                 declineReason: "the engine's own pack holds the incumbent's container")
         }
+    }
+
+    private static func isDenseMLPTensor(_ name: String) -> Bool {
+        if name.contains(".experts.") || name.contains("shared_expert") { return false }
+        return name.contains(".mlp.gate_proj")
+            || name.contains(".mlp.up_proj")
+            || name.contains(".mlp.down_proj")
+            || name.contains(".feed_forward.w1")
+            || name.contains(".feed_forward.w2")
+            || name.contains(".feed_forward.w3")
     }
 
     private static func isAuxiliary2DTensor(_ name: String) -> Bool {

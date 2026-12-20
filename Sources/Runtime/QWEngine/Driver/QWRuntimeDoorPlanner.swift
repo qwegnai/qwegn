@@ -69,10 +69,10 @@ public enum QWRuntimeDoorPlanner {
            let pack = try? QWQuant.Pack(url: effective, descriptor: dDesc, skipIdentityCheck: true) {
             openedPack = pack
             if let fcEntry = try? pack.entry("fc.weight") {
-                drafterRotated = (fcEntry.rawOff == nil) && (fcEntry.hq?.vq != "aq")
+                drafterRotated = (fcEntry.rawOff == nil) && fcEntry.isRotatedHQ
             }
             if let dhEntry = (try? pack.entry("draft_lm_head.weight")) ?? (try? pack.entry("lm_head.weight")) {
-                let dhRotated = (dhEntry.rawOff == nil) && (dhEntry.hq?.vq != "aq")
+                let dhRotated = (dhEntry.rawOff == nil) && dhEntry.isRotatedHQ
                 effectiveHeadRotated = effectiveHeadRotated || dhRotated
             }
             for entry in pack.tensors.values {
@@ -182,6 +182,10 @@ public enum QWRuntimeDoorPlanner {
         }
         if geometry.useSandwichNorm && !hasGatedNorm {
             specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_residual_add_f16"))
+            specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_sandwich_residual_f16"))
+        }
+        if geometry.useUnitEmbedNorm {
+            specs.append(QWHalPipelineSpec(name: "qwg_rmsnorm_unit_f16"))
         }
         if hasMHC {
             specs.append(contentsOf: QWMHCSplitRouter.requiredPipelineSpecs())

@@ -219,6 +219,9 @@ extension QWGemm {
                                           sortedTok: QWTensorValue? = nil,
                                           coldBank: QWWeightView? = nil,
                                           tileFilter: MoETileFilter = .all) throws {
+        if bank.isInt8NAX {
+            try QWGemmW4A8.encodeMoEGateUpNax(enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, gu16: gu16, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, sortedTok: sortedTok, coldBank: coldBank, tileFilter: tileFilter); return
+        }
         precondition(rowsPerExpert % 64 == 0 && bank.k % 64 == 0, "NAX gate/up needs N and K multiples of 64")
         guard tileCount.shape.elementCount >= 4 + tilePlan.guSlices * 3 else {
             throw QWGemmError.badShape("moe gateup nax: tileCount buffer too small for indirect slices")
@@ -260,6 +263,9 @@ extension QWGemm {
                                             y32: QWTensorValue, rowsPerExpert: Int, tilePlan: MoETilePlan,
                                             coldBank: QWWeightView? = nil,
                                             tileFilter: MoETileFilter = .all) throws {
+        if bank.isInt8NAX {
+            try QWGemmW4A8.encodeMoEDownNax(enc, hal: hal, xHi: xHi, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, y: y32, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, coldBank: coldBank, tileFilter: tileFilter); return
+        }
         precondition(rowsPerExpert % 64 == 0 && bank.k % 64 == 0, "NAX split needs N and K multiples of 64")
         guard tileCount.shape.elementCount >= tilePlan.scratchInts else {
             throw QWGemmError.badShape("moe down nax: tileCount buffer too small for indirect slices")
@@ -361,19 +367,8 @@ extension QWGemm {
                                                 rows: Int, hidden: Int,
                                                 skipRot32: Bool = false,
                                                 plainF16: Bool = false) throws {
-        // The dense engine's residual stream is f16 and the MoE operator chain
-        // is f32-native, so the chain needs a widening the engine does not
-        // have. One pass over the f16 normed hidden produces the two f32
-        // copies the chain reads: the **rotated** one (the expert GEMMs' input
-        // — the packer rotates every weight's input dimension) and the
-        // **un-rotated** one (the router's input — the router's weight is the
-        // packer's raw plane).
-        //
-        // `hidden % 256 == 0` is the norm family's law: the bridge's butterfly
-        // needs its 4-lane groups fully populated and all 32 lanes iterating
-        // alike.
-        // The law and the buffers are two different failures: a buffer
-        // that is too small must not advertise the 256 law.
+        // Widens f16 normed hidden into rotated (experts) and plain (router) f32 copies;
+        // hidden % 256 == 0 is required for the butterfly warp layout.
         guard rows > 0, hidden > 0 else {
             throw QWGemmError.badGeometry("moe bridge: rows=\(rows) hidden=\(hidden)")
         }

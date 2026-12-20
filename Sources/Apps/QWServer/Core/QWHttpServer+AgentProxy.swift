@@ -48,6 +48,8 @@ extension QWHttpServer {
     static func agentProxyReadTimeoutSeconds(method: String, cleanPath: String, isSSE: Bool) -> Int {
         if isSSE { return 45 }
         if method == "POST" && cleanPath == "/v1/agent/workspaces/pick" { return 185 }
+        if method == "POST" && cleanPath.hasPrefix("/v1/agent/sessions/") && cleanPath.hasSuffix("/compact") { return 190 }
+        if (method == "POST" || method == "PATCH" || method == "DELETE") && cleanPath.hasPrefix("/v1/agent/mcp/") { return 55 }
         return 30
     }
 

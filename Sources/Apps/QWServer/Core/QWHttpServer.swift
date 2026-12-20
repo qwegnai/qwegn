@@ -38,6 +38,7 @@ public final class QWHttpServer: @unchecked Sendable {
     var replyModelCache: ReplyModelCatalogCache?
     let responsesStore = QWResponsesStore()
     let stickyToolStore = QWSessionStickyToolStore()
+    let stickyEffortStore = QWSessionStickyEffortStore()
     let episodicStore: QWEpisodicTranscriptStore
     let sessionTree: QWSessionTree
     let agentSupervisor: QWAgentSupervisor?

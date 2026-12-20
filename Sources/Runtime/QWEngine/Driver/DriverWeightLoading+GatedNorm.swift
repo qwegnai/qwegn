@@ -129,6 +129,7 @@ extension QWEngineDriver.WeightLoader {
                 blk + "attn_norm.weight"
             ]
             let ln2Candidates = [
+                blk + "pre_feedforward_layernorm.weight",
                 blk + "ffn_norm.weight",
                 blk + "mlp_norm.weight",
                 blk + "post_attention_layernorm.weight"

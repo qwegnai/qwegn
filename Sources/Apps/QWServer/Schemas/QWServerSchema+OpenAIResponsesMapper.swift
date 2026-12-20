@@ -313,18 +313,21 @@ public enum OpenAIResponsesMapper {
         allowReasoningTags: Bool,
         thinkingExplicitlyDisabled: Bool,
         allowInk2Markers: Bool = false,
+        allowChannelProtocol: Bool = false,
         toolEnvelopes: [QWToolCallEnvelope] = QWToolCallEnvelope.knownEnvelopes
     ) -> (OpenAIResponseResource, [ChatMessage]) {
         let isConstrainedJson = (chatReq.responseFormatType == "json_schema" || chatReq.responseFormatType == "json_object") && !hasActiveTools
         let effectiveStartsInThinking = result.startsInThinking && !thinkingExplicitlyDisabled
         let effectiveAllowTags = allowReasoningTags || ((!isConstrainedJson || effectiveStartsInThinking) && !thinkingExplicitlyDisabled)
         let effectiveAllowInk2 = allowInk2Markers && (!isConstrainedJson || effectiveStartsInThinking)
+        let effectiveAllowChannel = allowChannelProtocol && (!isConstrainedJson || effectiveStartsInThinking)
         let parsed = QWToolCallParser.parse(
             text: result.content, tools: chatReq.allActiveTools,
             startsInThinking: effectiveStartsInThinking,
             truncated: result.truncated, allowToolCalls: hasActiveTools,
             allowReasoningTags: effectiveAllowTags,
             allowInk2Markers: effectiveAllowInk2,
+            allowChannelProtocol: effectiveAllowChannel,
             toolEnvelopes: toolEnvelopes
         )
         let cappedCalls = capToolCalls(

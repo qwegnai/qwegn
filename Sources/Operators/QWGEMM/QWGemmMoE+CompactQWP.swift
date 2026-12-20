@@ -34,6 +34,8 @@ extension QWGemm {
         case .shvq(3, 64):                            return "qwg_moe_compact_shvq3_g64_gateup_f32"
         case .shvq(4, 32):                            return "qwg_moe_compact_shvq4_g32_gateup_f32"
         case .shvq(4, 64):                            return "qwg_moe_compact_shvq4_g64_gateup_f32"
+        case .w4a8Swiz(let g):                        return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 4)
+        case .w8a8Swiz(let g):                        return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 8)
         default:                                      return nil
         }
     }
@@ -56,6 +58,8 @@ extension QWGemm {
         case .shvq(3, 64):                       return "qwg_moe_compact_shvq3_g64_down_f32"
         case .shvq(4, 32):                       return "qwg_moe_compact_shvq4_g32_down_f32"
         case .shvq(4, 64):                       return "qwg_moe_compact_shvq4_g64_down_f32"
+        case .w4a8Swiz(let g):                   return QWGemmW4A8.compactDownKernelName(group: g, bits: 4)
+        case .w8a8Swiz(let g):                   return QWGemmW4A8.compactDownKernelName(group: g, bits: 8)
         default:                                 return nil
         }
     }

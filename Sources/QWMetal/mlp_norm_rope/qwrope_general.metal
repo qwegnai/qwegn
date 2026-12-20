@@ -77,10 +77,12 @@ static inline void qwg_rope_qk_general_body(device const uint4* qIn,
 
     // The roped dims pair k with k + ropeDims/2, which is ropeDims/16 uint4s
     // away — the partner lane in the 32-lane simdgroup. Bits 8..15 of flags.w
-    // optionally override rotaryDims/8; bit 2 zeroes passthrough tail dims.
+    // optionally override rotaryDims/8; bit 2 zeroes passthrough tail dims;
+    // bit 3 skips RoPE completely (per-layer NoPE).
+    const bool skipRope = RUNTIME_ROPE ? ((flags.w & 8u) != 0u) : false;
     const uint ropeOverride = RUNTIME_ROPE ? ((flags.w >> 8u) & 0xFFu) : 0u;
     const uint ropeSlots = RUNTIME_ROPE
-        ? (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u)
+        ? (skipRope ? 0u : (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u))
         : (QW_ROPE_DIMS / 8u);
     const uint ropeDims = RUNTIME_ROPE ? (ropeSlots * 8u) : QW_ROPE_DIMS;
     const uint partnerHalf = RUNTIME_ROPE ? (ropeSlots >> 1u) : (QW_ROPE_DIMS / 16u);
@@ -214,9 +216,10 @@ static inline void qwg_extract_rope_qk_general_body(device const uint4* attnY,
         for (int i = 0; i < 8; i++) xn[i] = xf[i];
     }
 
+    const bool skipRope = RUNTIME_ROPE ? ((flags.w & 8u) != 0u) : false;
     const uint ropeOverride = RUNTIME_ROPE ? ((flags.w >> 8u) & 0xFFu) : 0u;
     const uint ropeSlots = RUNTIME_ROPE
-        ? (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u)
+        ? (skipRope ? 0u : (((ropeOverride != 0u) ? ropeOverride : (QW_ROPE_DIMS / 8u)) & ~1u))
         : (QW_ROPE_DIMS / 8u);
     const uint ropeDims = RUNTIME_ROPE ? (ropeSlots * 8u) : QW_ROPE_DIMS;
     const uint partnerHalf = RUNTIME_ROPE ? (ropeSlots >> 1u) : (QW_ROPE_DIMS / 16u);

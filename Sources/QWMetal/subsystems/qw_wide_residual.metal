@@ -612,6 +612,8 @@ kernel void qwg_moe_route_sigmoid_bias(
         for (uint i = 0u; i < cnt; ++i) {
             if (id[i] == chosen) key[i] = -1e30f;
         }
+        // All groups must consume the winner before group zero reuses tgIdx[0].
+        if (k + 1u < kLim) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) {
         float sumSc = 0.0f;

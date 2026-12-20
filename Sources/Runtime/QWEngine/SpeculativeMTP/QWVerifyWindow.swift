@@ -197,6 +197,7 @@ struct QWVerifyWindow {
                     multimaxParams: QWTensorValue? = nil,
                     headInput: QWTensorValue? = nil,
                     softcap: Float = 0.0,
+                    logitScale: Float = 1.0,
                     greedyArgmaxOnly: Bool = false) throws {
         let count = activeRows ?? rows
         guard (2...rows).contains(count) else {
@@ -204,8 +205,12 @@ struct QWVerifyWindow {
         }
         headStateBox.logitsPopulated = false
         let srcHidden = headInput ?? hidden
-        let stage1SoftcapOK = softcap == 0 || QWHead.supportsStage1SoftcapArgmax(storage)
-        if greedyArgmaxOnly, q4Head == nil, multimaxParams == nil,
+        let headPreferNAX: Bool = hal.caps.isMetal4TensorCapable && count >= 5 && {
+            if case .q4g(let weight) = storage { return weight.isSHVQ && weight.k % 64 == 0 }
+            return false
+        }()
+        let stage1SoftcapOK = (softcap == 0 && logitScale == 1.0) || QWHead.supportsStage1SoftcapArgmax(storage)
+        if greedyArgmaxOnly, !headPreferNAX, q4Head == nil, multimaxParams == nil,
            stochasticVerifyBox.pending == nil, targetSelector != nil,
            let journal = targetTokens, let keysHi = argmaxKeysHi, let keysLo = argmaxKeysLo,
            stage1SoftcapOK {
@@ -230,7 +235,7 @@ struct QWVerifyWindow {
                 enc, hal: hal, storage: storage, x: input,
                 keysHi: keysHi, keysLo: keysLo, tokens: saved,
                 geometry: geometry, M: count, N: vocabulary, softcap: softcap,
-                allowSinglePassM16: true)
+                logitScale: logitScale, allowSinglePassM16: true)
             if unrotate {
                 enc.memoryBarrier(scope: .buffers)
                 try QWGemm.encodeFwht32(enc, hal: hal, x: input)
@@ -260,11 +265,12 @@ struct QWVerifyWindow {
                     enc.memoryBarrier(scope: .buffers)
                 }
             }
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
                 let allLogits = QWTensorValue(region: logits.region, offset: logits.offset,
                                               shape: QWTensorShape([count * vocabulary], .f32))
-                try head.encodeSoftcapF32(enc, logits: allLogits, count: count * vocabulary, softcap: softcap)
+                try head.encodeSoftcapF32(enc, logits: allLogits, count: count * vocabulary,
+                                          softcap: softcap, logitScale: logitScale)
             }
         } else {
             switch storage {
@@ -278,7 +284,8 @@ struct QWVerifyWindow {
                     enc.memoryBarrier(scope: .buffers)
                 }
                 try QWHead.encodeF16(enc, hal: hal, w: weight, x: input, y: output,
-                                     geometry: geometry, M: count, N: vocabulary, softcap: softcap)
+                                     geometry: geometry, M: count, N: vocabulary,
+                                     softcap: softcap, logitScale: logitScale)
                 if unrotateForF16Head {
                     enc.memoryBarrier(scope: .buffers)
                     try QWGemm.encodeFwht32(enc, hal: hal, x: input)
@@ -293,7 +300,8 @@ struct QWVerifyWindow {
                     enc.memoryBarrier(scope: .buffers)
                 }
                 try QWHead.encodeBF16(enc, hal: hal, w: weight, x: input, y: output,
-                                      geometry: geometry, M: count, N: vocabulary, softcap: softcap)
+                                      geometry: geometry, M: count, N: vocabulary,
+                                      softcap: softcap, logitScale: logitScale)
                 if unrotateForF16Head {
                     enc.memoryBarrier(scope: .buffers)
                     try QWGemm.encodeFwht32(enc, hal: hal, x: input)
@@ -310,8 +318,8 @@ struct QWVerifyWindow {
                                            shape: QWTensorShape([count * vocabulary], .f32))
                 try QWHead.encodeBatched(enc, hal: hal, view: weight,
                                          x: input, gs: sums, y: output, m: count,
-                                         preferNAX: count >= 5 && stochasticVerifyBox.pending != nil,
-                                         softcap: softcap)
+                                         preferNAX: count >= 5 && (stochasticVerifyBox.pending != nil || weight.isSHVQ || weight.isInt8NAX),
+                                         softcap: softcap, logitScale: logitScale)
             }
         }
         if let mm = multimaxParams {
@@ -574,11 +582,13 @@ struct QWVerifyWindow {
                 multimaxParams: QWTensorValue? = nil,
                 headInput: QWTensorValue? = nil,
                 softcap: Float = 0.0,
+                logitScale: Float = 1.0,
                 greedyArgmaxOnly: Bool = false,
                 outOfPlaceGDN: Bool = false,
                 windowEncoder: (() throws -> Void)? = nil,
                 currentCommandBuffer: (() -> (any MTLCommandBuffer))? = nil,
                 stageProfiler: QWGPUStageProfiler<QWMTPVerificationStage>? = nil,
+                postHeadEncoder: ((any MTLComputeCommandEncoder) throws -> Void)? = nil,
                 rowEncoder: (Int) throws -> Void) throws {
         let count = activeRows ?? rows
         guard checkpoint.rows == rows, (2...rows).contains(count) else {
@@ -617,7 +627,11 @@ struct QWVerifyWindow {
                        unrotateForF16Head: unrotateForF16Head,
                        multimaxParams: multimaxParams,
                        headInput: headInput, softcap: softcap,
+                       logitScale: logitScale,
                        greedyArgmaxOnly: greedyArgmaxOnly)
+        if let postHeadEncoder {
+            try postHeadEncoder(enc)
+        }
     }
 
     static func encodeCopy(_ enc: any MTLComputeCommandEncoder, hal: QWHal,

@@ -49,6 +49,60 @@ final class QWSessionStickyToolStore: @unchecked Sendable {
     }
 }
 
+/// Bounded RAM LRU latching Turn-1 auto reasoning effort to prevent system-prompt drift and repeat sidecar calls.
+final class QWSessionStickyEffortStore: @unchecked Sendable {
+    struct Entry: Sendable {
+        let effort: String?
+        let templateEffort: String
+        let budgetOnly: Bool
+        let autoTemperature: Double?
+        let autoTopP: Double?
+        var tick: UInt64
+    }
+
+    private struct State {
+        var entries: [String: Entry] = [:]
+        var tick: UInt64 = 0
+    }
+
+    private static let maxEntries = 256
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func lookup(key: String) -> (effort: String?, templateEffort: String, budgetOnly: Bool, autoTemperature: Double?, autoTopP: Double?)? {
+        lock.withLock { s in
+            guard var entry = s.entries[key] else { return nil }
+            s.tick &+= 1
+            entry.tick = s.tick
+            s.entries[key] = entry
+            return (entry.effort, entry.templateEffort, entry.budgetOnly, entry.autoTemperature, entry.autoTopP)
+        }
+    }
+
+    func lockTemplateIfAbsent(key: String, templateEffort: String) {
+        lock.withLock { s in
+            guard s.entries[key] == nil else { return }
+            s.tick &+= 1
+            s.entries[key] = Entry(effort: nil, templateEffort: templateEffort, budgetOnly: true, autoTemperature: nil, autoTopP: nil, tick: s.tick)
+            Self.evictIfNeeded(&s)
+        }
+    }
+
+    func store(key: String, effort: String, templateEffort: String, budgetOnly: Bool, autoTemperature: Double? = nil, autoTopP: Double? = nil) {
+        lock.withLock { s in
+            s.tick &+= 1
+            s.entries[key] = Entry(effort: effort, templateEffort: templateEffort, budgetOnly: budgetOnly, autoTemperature: autoTemperature, autoTopP: autoTopP, tick: s.tick)
+            Self.evictIfNeeded(&s)
+        }
+    }
+
+    private static func evictIfNeeded(_ s: inout State) {
+        while s.entries.count > Self.maxEntries,
+              let oldest = s.entries.min(by: { $0.value.tick < $1.value.tick })?.key {
+            s.entries.removeValue(forKey: oldest)
+        }
+    }
+}
+
 struct QWBicameralPreFlightOutcome: Sendable {
     let request: ChatCompletionRequest
     let extraHeaders: [String]
@@ -147,37 +201,121 @@ extension QWHttpServer {
               req.chatTemplateKwargs?.reasoning != false else {
             return (req, nil, nil, false, false)
         }
+        let stickyKey = stickyAutoEffortKey(for: req, trace: trace)
+        let preservedTemplate = QWChatPolicyResolver.resolvedStickyTemplateEffort(fallbackEffort: serverDefault)
         guard actor.isDecisionSidecarLoaded() else {
+            if req.effectiveCachePrompt, let stickyKey {
+                stickyEffortStore.lockTemplateIfAbsent(key: stickyKey, templateEffort: preservedTemplate)
+            }
             logger.log(.info, "Decision auto-effort skipped (sidecar not loaded) | \(trace.logTag)")
             return (req, nil, nil, false, false)
+        }
+        let cached = stickyKey.flatMap { stickyEffortStore.lookup(key: $0) }
+        if let cached, let cachedEffort = cached.effort {
+            logger.log(
+                .info,
+                "Decision auto-effort | \(trace.logTag) | sticky-session -> effort=\(cachedEffort) (template=\(cached.templateEffort), budgetOnly=\(cached.budgetOnly))"
+            )
+            if cached.budgetOnly {
+                let hdr = cached.templateEffort == cachedEffort
+                    ? "sticky->\(cached.templateEffort) (session)"
+                    : "sticky->\(cached.templateEffort) (session, budget=\(cachedEffort))"
+                let budgetReq = req.withResolvedReasoningEffort(
+                    cachedEffort, budgetOnly: true,
+                    autoTemperature: cached.autoTemperature, autoTopP: cached.autoTopP
+                )
+                return (budgetReq, hdr, cachedEffort, false, false)
+            }
+            let routedReq = req.withResolvedReasoningEffort(
+                cachedEffort, budgetOnly: false,
+                autoTemperature: cached.autoTemperature, autoTopP: cached.autoTopP
+            )
+            return (routedReq, "sticky->\(cachedEffort) (session)", cachedEffort, true, cachedEffort == "off")
         }
         guard let routerPrompt = QWChatPolicyResolver.buildAutoEffortRouterPrompt(messages: req.messages) else {
             return (req, nil, nil, false, false)
         }
-        let estTokens = max(1, req.messages.reduce(0) { $0 + $1.extractTextContent().utf8.count } / 4)
+        let estTokens = QWChatPolicyResolver.estimateContextTokens(for: req)
+        let hasTools = !(req.tools?.isEmpty ?? true)
         // Overlap < 15 ms CPU Vault incremental refresh behind the sidecar GPU auto-effort pass (0 ms net cost).
         async let vaultWarm: Void = warmMountedVaultIncrementalIfPresent()
         let routeRes = await makeCognitiveRails().routeTurn(QWRouteTurnInput(
             prompt: routerPrompt,
             contextTokens: estTokens,
             currentTier: "balanced",
-            hasTools: !(req.tools?.isEmpty ?? true),
+            hasTools: hasTools,
             policy: QWRoutePolicy(mode: .on)
         ))
         _ = await vaultWarm
         actor.recordBicameralAutoRoute()
         let decision = QWChatPolicyResolver.resolveAutoDecisionRoute(from: routeRes, fallbackEffort: serverDefault)
+        let samplingBucket = QWChatPolicyResolver.resolveAutoSamplingBucket(from: routeRes, hasTools: hasTools)
+        let samplingTag = samplingBucket.map { "\($0.label)(T=\($0.temperature),p=\($0.topP))" } ?? "inherit"
         logger.log(
             .info,
-            "Decision auto-effort | \(trace.logTag) | diff=\(routeRes.difficulty) domain=\(routeRes.domain) conf=\(String(format: "%.2f", routeRes.confidence)) risk=\(String(format: "%.2f", routeRes.costlyRisk)) -> effort=\(decision.effort) (\(decision.reason)) | \(String(format: "%.1f", routeRes.latencyMs))ms"
+            "Decision auto-effort | \(trace.logTag) | diff=\(routeRes.difficulty) domain=\(routeRes.domain) conf=\(String(format: "%.2f", routeRes.confidence)) risk=\(String(format: "%.2f", routeRes.costlyRisk)) -> effort=\(decision.effort) (\(decision.reason)) sampling=\(samplingTag) | \(String(format: "%.1f", routeRes.latencyMs))ms"
         )
-        if routeRes.stickyGuardApplied {
-            // Preserve PrefixCache on >= 32K context by adjusting thinking budget only (no system-prompt mutation).
-            let budgetReq = req.withResolvedReasoningEffort(decision.effort, budgetOnly: true)
-            return (budgetReq, decision.headerValue, decision.effort, false, false)
+        let templateLocked = (cached != nil)
+        if routeRes.stickyGuardApplied || templateLocked {
+            let tplEff = cached?.templateEffort ?? preservedTemplate
+            if let stickyKey {
+                stickyEffortStore.store(
+                    key: stickyKey, effort: decision.effort, templateEffort: tplEff, budgetOnly: true,
+                    autoTemperature: samplingBucket?.temperature, autoTopP: samplingBucket?.topP
+                )
+            }
+            let confStr = String(format: "%.2f", routeRes.confidence)
+            let hdr = tplEff == decision.effort
+                ? "sticky->\(tplEff) (\(confStr))"
+                : "sticky->\(tplEff) (\(confStr), budget=\(decision.effort))"
+            let budgetReq = req.withResolvedReasoningEffort(
+                decision.effort, budgetOnly: true,
+                autoTemperature: samplingBucket?.temperature, autoTopP: samplingBucket?.topP
+            )
+            return (budgetReq, hdr, decision.effort, false, false)
         }
-        let routedReq = decision.applyEffort ? req.withResolvedReasoningEffort(decision.effort, budgetOnly: false) : req
+        if decision.applyEffort, let stickyKey {
+            stickyEffortStore.store(
+                key: stickyKey, effort: decision.effort, templateEffort: decision.effort, budgetOnly: false,
+                autoTemperature: samplingBucket?.temperature, autoTopP: samplingBucket?.topP
+            )
+        }
+        let routedReq = (decision.applyEffort || samplingBucket != nil)
+            ? req.withResolvedReasoningEffort(
+                decision.effort, budgetOnly: !decision.applyEffort,
+                autoTemperature: samplingBucket?.temperature, autoTopP: samplingBucket?.topP
+            )
+            : req
         return (routedReq, decision.headerValue, decision.effort, decision.applyEffort, decision.applyEffort && decision.effort == "off")
+    }
+
+    private func stickyAutoEffortKey(
+        for req: ChatCompletionRequest,
+        trace: QWRequestTraceContext
+    ) -> String? {
+        let modelKey = (req.model ?? actor.getConfig().modelName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        var systemParts: [String] = []
+        for msg in req.messages {
+            let role = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard role == "system" || role == "developer" else { break }
+            let text = msg.extractTextContent()
+            if !text.isEmpty { systemParts.append(text) }
+        }
+        let systemText = systemParts.joined(separator: "\n\n")
+        let systemDigest = systemText.isEmpty ? "" : Self.shortDigest(systemText)
+        if let sessionKey = req.effectiveSessionId ?? trace.sessionId ?? req.effectiveCacheSalt {
+            return "session:\(sessionKey)|\(modelKey)|\(systemDigest)"
+        }
+        if req.effectiveCachePrompt,
+           let firstUser = req.messages.first(where: {
+               $0.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "user"
+           })?.extractTextContent().trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstUser.isEmpty {
+            return "prefix:\(Self.shortDigest(systemText + "\0" + firstUser))|\(modelKey)"
+        }
+        return nil
     }
 
     private func warmMountedVaultIncrementalIfPresent() async {
@@ -540,6 +678,11 @@ extension QWHttpServer {
             } else { "" }
             return QWToolSchemaCandidate(name: name, description: desc)
         }
+    }
+
+    private static func shortDigest(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func computeToolsDigest(_ candidates: [QWToolSchemaCandidate]) -> String {

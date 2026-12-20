@@ -288,6 +288,41 @@ final class QWWeightAllocationPlanTests: XCTestCase {
         let expectedHeadDelta = ((headGroups * 36 + 255) & ~255) - ((headGroups * 20 + 255) & ~255)
         XCTAssertEqual(mixedPlan.bytes - q4Plan.bytes, expectedHeadDelta)
     }
+
+    func testMixedDenseMLPFormatSizesAttentionAndMLPIndependently() throws {
+        let geo = try Self.geometry27B()
+        let uniformFmt = QWWeightFormat.hqBlock(
+            bits: 4, groupSize: 64,
+            denseIncumbent: false, expertIncumbent: false,
+            denseSHVQ: true, expertSHVQ: true
+        )
+        let mlpSpec = QWPlaneQuantSpec(bits: 2, groupSize: 64, isIncumbent: false, isSHVQ: true)
+        let mixedFmt = QWWeightFormat.hqBlock(
+            bits: 4, groupSize: 64,
+            denseIncumbent: false, expertIncumbent: false,
+            denseSHVQ: true, expertSHVQ: true,
+            denseMLP: mlpSpec
+        )
+        XCTAssertEqual(mixedFmt.name, "SHVQ4_G64+MLPSHVQ2_G64")
+        XCTAssertLessThan(mixedFmt.effectiveBitsPerWeight(geometry: geo),
+                          uniformFmt.effectiveBitsPerWeight(geometry: geo))
+        XCTAssertGreaterThan(mixedFmt.effectiveBitsPerWeight(geometry: geo), 2.25)
+
+        let uniformPlan = try QWWeightAllocationPlan(
+            geometry: geo, ropeRows: 8192, headQ4g: true, format: uniformFmt, headFormat: uniformFmt)
+        let mixedPlan = try QWWeightAllocationPlan(
+            geometry: geo, ropeRows: 8192, headQ4g: true, format: mixedFmt, headFormat: uniformFmt)
+        let guUniform = ((2 * geo.intermediate * uniformFmt.rowBytes(k: geo.hidden)) + 255) & ~255
+        let guMixed = ((2 * geo.intermediate * mixedFmt.denseMLPRowBytes(k: geo.hidden)) + 255) & ~255
+        let dnUniform = ((geo.hidden * uniformFmt.rowBytes(k: geo.intermediate)) + 255) & ~255
+        let dnMixed = ((geo.hidden * mixedFmt.denseMLPDownRowBytes(k: geo.intermediate)) + 255) & ~255
+        let expectedSaved = geo.numLayers * ((guUniform - guMixed) + (dnUniform - dnMixed))
+        XCTAssertEqual(uniformPlan.bytes - mixedPlan.bytes, expectedSaved)
+        for (index, shape) in mixedPlan.shapes.enumerated() {
+            XCTAssertNoThrow(try mixedPlan.check(shape, at: index))
+        }
+        XCTAssertNoThrow(try mixedPlan.finish(requests: mixedPlan.shapes.count, usedBytes: mixedPlan.bytes))
+    }
 }
 
 private extension QWModelGeometry {

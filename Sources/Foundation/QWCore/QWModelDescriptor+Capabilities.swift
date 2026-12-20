@@ -438,6 +438,7 @@ extension QWModelDescriptor {
             case lfmHybridConv
             case siglip2NaFlex
             case pixtralConv2d
+            case linearPatchProj
         }
 
         public let depth: Int
@@ -466,6 +467,10 @@ extension QWModelDescriptor {
         public let imageEndTokenId: Int?
         public let maxImageSize: Int?
         public let projectorGeluTanh: Bool
+        public let useIJPosEncoding: Bool
+        public let videoCompressionRatio: Int
+        public let visionOutHiddenSize: Int?
+        public let perceptionEmbNorm: Bool
 
         public init(
             depth: Int,
@@ -493,7 +498,11 @@ extension QWModelDescriptor {
             imageBreakTokenId: Int? = nil,
             imageEndTokenId: Int? = nil,
             maxImageSize: Int? = nil,
-            projectorGeluTanh: Bool = false
+            projectorGeluTanh: Bool = false,
+            useIJPosEncoding: Bool = false,
+            videoCompressionRatio: Int = 1,
+            visionOutHiddenSize: Int? = nil,
+            perceptionEmbNorm: Bool = false
         ) {
             self.depth = depth
             self.hidden = hidden
@@ -521,6 +530,10 @@ extension QWModelDescriptor {
             self.imageEndTokenId = imageEndTokenId
             self.maxImageSize = maxImageSize
             self.projectorGeluTanh = projectorGeluTanh
+            self.useIJPosEncoding = useIJPosEncoding
+            self.videoCompressionRatio = max(1, videoCompressionRatio)
+            self.visionOutHiddenSize = visionOutHiddenSize
+            self.perceptionEmbNorm = perceptionEmbNorm
         }
     }
 
@@ -600,7 +613,11 @@ extension QWModelDescriptor {
             imageBreakTokenId: vt.imageBreakTokenId,
             imageEndTokenId: vt.imageEndTokenId,
             maxImageSize: vt.maxImageSize,
-            projectorGeluTanh: vt.projectorGeluTanh
+            projectorGeluTanh: vt.projectorGeluTanh,
+            useIJPosEncoding: vt.useIJPosEncoding,
+            videoCompressionRatio: vt.videoCompressionRatio,
+            visionOutHiddenSize: vt.visionOutHiddenSize,
+            perceptionEmbNorm: vt.perceptionEmbNorm
         )
         var copy = self
         copy.visionTowerConfig = updatedVT

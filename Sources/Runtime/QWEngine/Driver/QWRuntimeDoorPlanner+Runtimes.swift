@@ -28,7 +28,7 @@ extension QWRuntimeDoorPlanner {
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let containers = containerKinds ?? (pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? [])
-        let hasAQ4G64 = containers.contains { !$0.isIncumbentContainer && !$0.isSHVQ && $0.bits == 4 && $0.groupSize == 64 }
+        let hasAQ4G64 = containers.contains { !$0.isIncumbentContainer && !$0.isSHVQ && !$0.isInt8NAX && $0.bits == 4 && $0.groupSize == 64 }
         let hasAQ8G32 = containers.contains { !$0.isSHVQ && $0.bits == 8 && $0.groupSize == 32 }
 
         for name in QWKernelInventory.hyper_only {
@@ -141,7 +141,7 @@ extension QWRuntimeDoorPlanner {
                 hasHyperConnections: true,
                 swigluClamps: swigluClamps
             ))
-            for kind in containers where !kind.isIncumbentContainer {
+            for kind in containers where !kind.isIncumbentContainer && !kind.isInt8NAX && kind != .bf16 && kind != .f16 {
                 let b = kind.bits; let g = kind.groupSize; let shvq = kind.isSHVQ
                 if let name = QWGemmAQ.f32V4ArgmaxKernelName(bits: b, group: g, isSHVQ: shvq) {
                     specs.append(QWHalPipelineSpec(name: name))
@@ -259,8 +259,9 @@ extension QWRuntimeDoorPlanner {
                 for kind in probed.containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
                     specs.append(contentsOf: QWHead.requiredBatchedSpecs(
                         kind: .q4g(
-                            isIncumbent: false, isAQ4: true,
-                            bits: kind.bits, group: kind.groupSize, isSHVQ: kind.isSHVQ
+                            isIncumbent: false, isAQ4: !kind.isInt8NAX,
+                            bits: kind.bits, group: kind.groupSize, isSHVQ: kind.isSHVQ,
+                            isW4A8: kind.isW4A8, isW8A8: kind.isW8A8
                         ),
                         geometry: geometry,
                         includeM16: true
@@ -336,6 +337,15 @@ extension QWRuntimeDoorPlanner {
         let containers = pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? []
         var addedHead = false
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            if kind.isInt8NAX {
+                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(group: kind.groupSize, bits: kind.bits, useNAX: useNAX))
+                specs.append(contentsOf: QWHead.requiredStandardSpecs(
+                    kind: .q4g(isIncumbent: false, isAQ4: false, bits: kind.bits, group: kind.groupSize, isSHVQ: false, isW4A8: kind.isW4A8, isW8A8: kind.isW8A8),
+                    geometry: geometry, includeM16: true, includeVariational: false
+                ))
+                addedHead = true
+                continue
+            }
             let b = kind.bits, g = kind.groupSize, shvq = kind.isSHVQ
             if let k = QWGemmAQ.kernelName(bits: b, group: g, isSHVQ: shvq) {
                 specs.append(QWHalPipelineSpec(name: k))

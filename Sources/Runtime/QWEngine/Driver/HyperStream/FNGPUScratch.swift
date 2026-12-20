@@ -43,6 +43,7 @@ public final class FNGPUScratch {
     public let dnHi: QWTensorValue, dnLo: QWTensorValue, dnAcc: QWTensorValue
     public let naxX16: QWTensorValue, naxY16: QWTensorValue
     public let expOff: QWTensorValue, sortedPair: QWTensorValue, sortedTok: QWTensorValue, invPerm: QWTensorValue, downPair: QWTensorValue
+    public let activeExperts: QWTensorValue?, activeIndirect: QWTensorValue?
     public let guSh: QWTensorValue, actSh: QWTensorValue, sh: QWTensorValue, sg: QWTensorValue
     public let guSh32: QWTensorValue, actSh32: QWTensorValue
     public let groupIds: QWTensorValue?, onesRoute: QWTensorValue?
@@ -117,8 +118,10 @@ public final class FNGPUScratch {
             let NG = moe.numLatentGroups, L = moe.latentDim
             let maxRoutes = max(TK, NG)
             logits = try f32(T * NE); idx = try i32(T * TK); wRoute = try f32(T * TK)
-            let pairP = isPrefill ? T * maxRoutes : 1
-            expOff = try i32(isPrefill ? NE + 1 : 1); sortedPair = try i32(pairP); sortedTok = try i32(pairP); invPerm = try i32(pairP)
+            let pairP = max(isPrefill ? T * maxRoutes : T * TK, 8 * TK)
+            expOff = try i32(NE + 1); sortedPair = try i32(pairP); sortedTok = try i32(pairP); invPerm = try i32(isPrefill ? pairP : 1)
+            activeExperts = try i32(NE)
+            activeIndirect = try i32(max(QWGemmFP.MoEActiveBucketPlan.indirectBufferBytes / 4, 1))
             gu = try f16(isPrefill ? T * TK * 2 * I : 1)
             let plan23 = isPrefill ? QWGemm.MoETilePlan(
                 experts: NE, pairs: T * TK, gateUpRows: 2 * I, downRows: L > 0 ? L : H).scratchInts : 1
@@ -127,8 +130,10 @@ public final class FNGPUScratch {
             let plan4 = (isPrefill && NG > 0 && L > 0) ? QWGemm.MoETilePlan(
                 experts: NG, pairs: T * NG, gateUpRows: H, downRows: 64).scratchInts : 1
             let tcInts = max(plan23, max(plan1, plan4))
-            tileE = try i32(pairP); tileR = try i32(pairP); tileCount = try i32(tcInts)
-            dnHi = try f16(isPrefill ? T * TK * I : 1); dnLo = dnHi; dnAcc = try f16(isPrefill ? T * maxRoutes * H : 1)
+            tileE = try i32(isPrefill ? pairP : 1); tileR = try i32(isPrefill ? pairP : 1); tileCount = try i32(tcInts)
+            dnHi = try f16(isPrefill ? T * TK * I : 1); dnLo = dnHi
+            let dnAccF32Count = max(isPrefill ? (T * maxRoutes * H + 1) / 2 : T * TK * H, min(T, 8) * TK * H)
+            dnAcc = try f32(dnAccF32Count)
             downPair = dnAcc
             naxX16 = try f16(isPrefill ? T * W : 1); naxY16 = naxX16
             let r1Rows = min(T, 8) * TK
@@ -167,6 +172,7 @@ public final class FNGPUScratch {
             let I = dense.intermediate
             logits = try f32(1); idx = try i32(1); wRoute = try f32(1)
             expOff = try i32(1); sortedPair = try i32(1); sortedTok = try i32(1); invPerm = try i32(1)
+            activeExperts = nil; activeIndirect = nil
             gu = try f16(1); tileE = try i32(1); tileR = try i32(1); tileCount = try i32(1)
             dnHi = try f16(isPrefill ? T * I : 1); dnLo = dnHi; dnAcc = try f16(1)
             downPair = dnAcc

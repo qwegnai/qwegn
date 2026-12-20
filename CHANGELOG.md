@@ -12,6 +12,67 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.56.0] - 2026-12-20
+
+Qwegn v0.56.0 adds native `Muse-Glimmer-1.5-30B` QAD support, INT4/INT8 NAX containers, and lossless HF importers. It also ships major `qwg-agent` upgrades for permissions, sampling, rule files, and UI control.
+
+### Headline Gains (M5 Max, Quiet GPU)
+
+| Area | `v0.56.0` Result | Measured Gain | Parity & QA |
+| :--- | :--- | :--- | :--- |
+| **`Muse-Glimmer-1.5-30B` QAT** | **`170.59 tok/s`** · **`2,038.2`** prefill | **`7.77×`** `DFlash-2` · **`696.2×`** warm cache | `100%` `llmprobe` · `79/100` Code · `3/3` NIAH |
+| **`Tile16_W4A8` (`G64/128/256`)** | **`113.7 TOPS`** (`94.2%` peak) | **`+31.6%–46.6%`** dense prefill | Dense, GDN, head & MoE · Metal 3/4 |
+| **`Tile16_W8A8` (`G64/128`)** | **`96.0 TFLOPS`** peak (`M=512`) | **`+28.5%–43.0%`** prefill · **`-16–21%`** `2K` | Lossless HF INT8 importer · 28 kernels |
+| **`qwg-agent` Upgrades** | Host & Full Access · Presets | Auto-route sampling · Uncapped Autopilot | `AGENTS.md` · Tool **Stop** · Lightbox |
+
+### Speed Gains
+
+- **Warm `9.3K` `Muse-Glimmer` cache (`696.2×`):** Reuse SWA and global `PrefixCache` pages (`7.0 s` cold to `10 ms` warm, `146 ms` next turn).
+- **`Muse-Glimmer` `DFlash-2` decode (`170.59 tok/s`, `7.77×`):** Split `m16` `W4A8_G256` NAX kernels and reuse `hCtx` quant buffers (`490.7 tok/s` peak).
+- **`Tile16_W4A8` dense prefill (`+31.6%–46.6%`):** Generalize INT8 NAX kernels to `G64`, `G128`, and `G256` across dense, GDN, and head paths.
+- **`Tile16_W8A8` prefill & `2K` decision (`+28.5%–43.0%`, `-16.2%–21.1%`):** Add INT8 NAX kernels across dense, MoE, and `QWDecisionPackEngine` (`96.0 TFLOPS` peak at `M=512`).
+- **`Muse-Glimmer` `2K` prefill (`2,038.2 tok/s`):** Run `mlp.dense` at `113.7 TOPS` (`94.2%` of `120.7 TOPS` raw peak) in `15.92 GiB` RSS.
+
+### Added
+
+- **`muse_glimmer` (`Muse-Glimmer-1.5-30B-QAT-QWP_4`) support:** Add 4× `+1` sandwich norms, 3:1 SWA-2048 NoPE attention, ViT-G/14 vision, `GQA-16` split, and SWA `PrefixCache`.
+- **`Tile16_W4A8_G256` quant container:** Add Metal 4 INT8 NAX and Metal 3 kernels, `w4a8_tile16.py` QAD packer, and `DFlash-2` draft-head support.
+- **`Tile16_W8A8_G{64,128}` quant container:** Template `BITS` in `Tile16_IntNAX` for 28 NAX and Metal 3 kernels with overflow-safe `half2(scale, bias')` metadata.
+- **Indexed MoE `Tile16_W4A8` kernels:** Add grouped Metal 4 INT8 NAX and compact decode kernels for `G64`, `G128`, and `G256` MoE banks.
+- **Lossless HF INT4 importer:** Import `MLX-affine`, `compressed-tensors`, `AWQ gemm`, and `AutoRound`/`GPTQ` checkpoints into `Tile16_W4A8_G{64,128,256}` packs.
+- **Lossless HF INT8 importer:** Import `w8a8_int8`, `compressed-tensors` INT8, and `MLX-8bit` packs with ignored-layer quantization and LFM VL conv transpose.
+- **Auto-route sampling buckets:** Map `routeTurn` `(domain, difficulty)` to `precise` (`T=0.2`), `balanced` (`T=0.4`), `reasoning` (`T=0.5`), or `creative` (`T=0.8`) when `temperature`/`top_p` stay unset.
+- **Batch cognitive guard endpoint:** Add `POST /v1/cognitive/guard/batch` so `qwg-agent` screens shell batches in one call.
+- **Standalone media token markers:** Return native `imageTokenId` pieces in `QWMultimodalTagResolver` when templates omit wrapper tokens.
+- **`qwg-agent` Host & Full Access modes:** Add Host Mode with tiered confidence rails and opt-in Full Access with cached login-shell environment inheritance.
+- **`qwg-agent` preset & turn sampling:** Attach sampling profiles to built-in presets and allow session or per-turn `temperature`, `top_p`, `top_k`, and `reasoning_effort` overrides.
+- **`qwg-agent` `AGENTS.md` instructions:** Load common and Qwegn `AGENTS.md` project rules automatically into every agent turn.
+- **`qwg-agent` tool **Stop** button & lightbox:** Interrupt stalled shell calls directly on active tool cards and click media thumbnails to enlarge images.
+- **`qwg-agent` diff & Plan UX:** Show `+/-` line counts on `edit_file` cards, move Plan approvals to the top, and remove Autopilot turn and time caps.
+
+### Changed
+
+- **Pre-tag CI ABI parity:** Add `qwg-smc-helper` to `Scripts/ci.sh` release builds and `swifterror` ABI checks so `ci.yml` matches `release.yml`.
+- **`qwg-agent` scaled compaction:** Scale summary budgets with transcript size, retry on truncation, and keep Decision Model compaction resilient against slow sidecars.
+- **`qwg-agent` cleaner sidebar & status bar:** Always show the Chats group, expose Full Access and active branch, align selects, and hide extra alert splashes.
+
+### Fixed
+
+- **Escaping-template media placeholders:** Expand media markers into structured part arrays when Jinja escapes `<|`, which fixes `placeholderOverflow` on `Muse-Glimmer-1.5-30B`.
+- **`DFlash-2` stochastic logit scaling:** Inherit target `logitOutputMultiplier` and `finalLogitSoftcapping` and apply softcap on draft heads for `Muse-Glimmer-1.5-30B` parity.
+- **SWA KV pool headroom:** Add bounded snapshot headroom to `swaPoolTokenCapacity` so retained SWA pages avoid mid-prefill `outOfPages` evictions.
+- **Auto-effort sticky header & estimator:** Emit preserved effort in `X-Qwegn-Decision-Route`, count reasoning/tools/media tokens, and lock effort before sidecar load.
+- **HyperStream slot reuse & orphan cleanup:** Raise `maxTailDivergence` to `64` and evict warm recurrent checkpoints without a live full KV donor.
+- **`QWDecisionPackEngine` INT8 NAX scratch:** Preallocate `QWW4A8Scratch` before `hal.freezePipelines()` and exclude `.isInt8NAX` from raw table reuse.
+- **`Tile16_W4A8` MoE `bm=32` tile shape:** Change `D32` to `2x1` tiles and guard non-64-aligned outputs against out-of-bounds writes.
+- **Mixed-basis MoE & MLX norms:** Match per-bank rotation state in `QWMoEOperator` and subtract baked unit offsets from `qwen3_5` MLX norms.
+- **Auto reasoning effort sticky guard:** Delegate `auto` and `default` to the fallback effort and latch turn-1 effort per session.
+- **`PrefixCache` slot reuse:** Reuse the same warm-RAM slot on near-continuation `N-1` mismatches so checkpoints stay intact.
+- **`WideResidual` MoE duplicate experts:** Prevent duplicate expert IDs when SIMD groups read the router winner at different speeds.
+- **Agent proxy long-route timeouts:** Raise UDS read timeouts to `190s` for `compact` and `55s` for write `/v1/agent/mcp/*` routes.
+- **`qwg-agent` store, MCP & UI fixes:** Rebuild v5 SQLite tables for `full-access`, reap stdio children before stderr reads, fix sidebar TDZ, and refresh context pills.
+- **`qwg-agent` `golangci-lint` gates:** Replace `float64Ptr` with `new(...)`, drop unused helpers, format `subagents.go`, and simplify turn-start complexity.
+
 ## [0.55.2] - 2026-12-19
 
 Qwegn v0.55.2 ships the built-in `qwg-agent` sidecar in `Qwegn.app` with `NemoChonk-Nano-95B` and `Nemotron-3.5-Decision-8B`. This release fixes Xcode 26.6 `swifterror` ABI checks and delivers all `v0.55.0` performance gains.

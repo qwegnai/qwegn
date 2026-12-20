@@ -232,6 +232,51 @@ final class QWWeightFormatDecisionTests: XCTestCase {
             XCTAssertEqual(headSpec.format, .hqBlock(bits: 8, groupSize: 32, denseIncumbent: false, denseSHVQ: false))
         }
     }
+
+    func testQWP1MixedDenseMLPFormatNeverPollutesAttentionSpec() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("qwg-format-dense-mixed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+
+        let hdrJSON = """
+        {
+          "provenance": {"source": "unit-test"},
+          "tensors": {
+            "lm_head.weight": {"shape": [64, 64], "hq4_off": 64, "hq": {"bits": 4, "group": 64, "vq": "shvq1"}},
+            "model.layers.0.mlp.down_proj.weight": {"shape": [64, 64], "hq4_off": 4096, "hq": {"bits": 2, "group": 64, "vq": "shvq1"}},
+            "model.layers.0.mlp.gate_proj.weight": {"shape": [64, 64], "hq4_off": 8192, "hq": {"bits": 2, "group": 64, "vq": "shvq1"}},
+            "model.layers.0.mlp.up_proj.weight": {"shape": [64, 64], "hq4_off": 12288, "hq": {"bits": 2, "group": 64, "vq": "shvq1"}},
+            "model.layers.0.self_attn.q_proj.weight": {"shape": [64, 64], "hq4_off": 16384, "hq": {"bits": 4, "group": 64, "vq": "shvq1"}}
+          }
+        }
+        """
+        let hdrBytes = Data(hdrJSON.utf8)
+        var data = Data("QWP1".utf8)
+        let len = UInt64(hdrBytes.count)
+        for shift in stride(from: 0, to: 64, by: 8) {
+            data.append(UInt8(truncatingIfNeeded: len >> shift))
+        }
+        data.append(Data(count: 64))
+        data.append(hdrBytes)
+        try data.write(to: dir.appendingPathComponent("model.qwp"))
+
+        let geometry = try QWModelGeometry.stubPureAttention()
+        let pack = try QWQuant.Pack(url: dir, descriptor: geometry.descriptor, skipIdentityCheck: true)
+        let root = QWModelRoot(url: dir)
+        for _ in 0..<8 {
+            let choice = try QWEngineDriver.weightFormatChoice(
+                for: root, quantization: nil, geometry: geometry, mtpDrafts: 0, pack: pack)
+            XCTAssertEqual(choice.format.bits, 4)
+            XCTAssertEqual(choice.format.groupSize, 64)
+            XCTAssertTrue(choice.format.denseIsSHVQ)
+            XCTAssertEqual(choice.format.denseMLPSpec,
+                           QWPlaneQuantSpec(bits: 2, groupSize: 64, isIncumbent: false, isSHVQ: true))
+            XCTAssertEqual(choice.format.denseMLPDownSpec,
+                           QWPlaneQuantSpec(bits: 2, groupSize: 64, isIncumbent: false, isSHVQ: true))
+            XCTAssertEqual(choice.format.name, "SHVQ4_G64+MLPSHVQ2_G64")
+        }
+    }
 }
 
 private extension QWEngineDriver {

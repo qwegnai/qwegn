@@ -145,15 +145,16 @@ METAL_FUNC void lsa_prefill_paged_nax_sparse_i8_body(
         const device int* ktab, const device int* vtab, device half* outp,
         constant uint& pos, constant uint& T,
         const device int* blockList, const device uint* blockCountBuf, constant uint& listStride,
-        uint tid, uint sgi, uint3 tg,
+        uint tid, uint sgi, uint tptg_x, uint3 tg,
         threadgroup int8_t* kvblk_i8, threadgroup float* kScale, threadgroup half* vblk) {
     using mlx::steel::BaseNAXFrag;
     using mlx::steel::NAXTile;
-    const uint kThreads   = 64u * QW_GQA_RATIO;
+    const uint headsPerTG = max(1u, tptg_x >> 6u);
+    const uint kThreads   = tptg_x;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh        = tg.x % num_groups;
     const uint tile0      = (tg.x / num_groups) * 32u;
-    const uint headBase   = kvh * QW_GQA_RATIO;
+    const uint headBase   = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
     const uint qRef       = min(tile0 + 31u, T - 1u);
     const uint kEnd       = pos + min(tile0 + 32u, T);
 

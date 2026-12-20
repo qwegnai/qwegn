@@ -24,12 +24,18 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
    - Before tagging, stage `git log --oneline <lastTag>..HEAD`, `git diff --stat`, `Sources/`/`uncommitted` patches, Law 25 `.contents()` hits, and `lint_*` + `check_metallib_target.py` outputs in `scratch/` (so read-only `egm-*` reviewers have full evidence via `read_file`), then run parallel reviewers covering (a) Metal/LSA barriers & M1–M4 gates, (b) runtime parity, `Law 25` pointer hoisting & `Law 18` clean trunk, and (c) `CHANGELOG.md` completeness, zero bare `@` mentions, zero `$HOME` leaks, and pre-tag claim calibration. Fix any `FAIL` in a worktree and re-audit to `VERDICT: PASS`.
 4. **Run Full Gate, Build & `CFBundle` Codesign Verification:**
    - Park `Qwegn.app` / `qwg serve` (`osascript -e 'tell application "Qwegn" to quit'`), then run `make ci && make test && ./Scripts/verify_m_family.sh && make build` serially (`make test` prints exact XCTest counts, whereas `Scripts/ci.sh` tails 5 lines; when summarizing `All tests` totals, parse `Executed`, `skipped`, and `failures` independently so bundles with `with N tests skipped, 0 failures` are not dropped).
+   - Run an Xcode 26 type-checker timing sweep before committing/tagging (local Xcode 27 silently accepts slow expressions that time out on `macos-26` Xcode 26):
+     ```bash
+     for p in qwg qwg-menu qwg-smc-helper; do
+       swift build --scratch-path /tmp/tc-verify -Xswiftc -Xfrontend -Xswiftc -warn-long-expression-type-checking=250 --product "$p"
+     done && rm -rf /tmp/tc-verify
+     ```
    - Verify `.build/release/qwg --version`, `.build/release/Qwegn.app/Contents/MacOS/qwg --version`, `.build/release/Qwegn.app/Contents/MacOS/qwg-agent version`, and nested `Contents/Resources/*.bundle` normalization (`Scripts/build_app.sh` / `Scripts/build_pkg.sh`) via:
      ```bash
      /usr/bin/codesign --verify --deep --strict .build/release/Qwegn.app
      ```
 5. **Publish & Verify GitHub-Compiled Release Artifacts (`.github/workflows/release.yml`):**
-   - Validate notes and `$HOME` scrubbing via `./Scripts/publish_release.sh --dry-run`. When GitHub holds the Developer ID secrets (or local keychain has `0` signing identities), sync the scrubbed `git archive master` snapshot to `~/Developer/ai/qwegine-publish` and push tag `vX.Y.Z` **solo first** (`git push origin vX.Y.Z`) so `release.yml` runs on `macos-26` without `ci.yml` runner contention; push `main` only after `release.yml` completes green, watching each run via:
+   - Validate notes and `$HOME` scrubbing via `./Scripts/publish_release.sh --dry-run`. Sync the scrubbed `git archive master` snapshot to `~/Developer/ai/qwegine-publish`, commit `Qwegn vX.Y.Z`, and **do not tag yet**. Push `main` **solo first** (`git push origin main`) and watch `ci.yml` on `macos-26` to green (catches Xcode 26.6 type-checker timeouts and `check_swifterror_abi.py` failures before burning an immutable public tag). Only after `ci.yml` succeeds, create and push tag `vX.Y.Z` **solo** (`git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`), watching each run via:
      ```bash
      gh run watch <run-id> --repo qwegnai/qwegn --exit-status
      ```
@@ -55,6 +61,8 @@ Run this workflow **only** when the owner explicitly requests publishing a relea
 | GitHub Actions `macos-26` job times out with `steps: []` (`not acquired by Runner`) | If the sibling workflow (`ci` or `release`) is already `in_progress` on `macos-26`, watch it to completion first; if both timed out, rerun `release` solo first, then `ci` sequentially (`Law 26`). |
 | `gh run rerun <id> && gh run watch <id> --exit-status` exits `1` immediately | `gh run rerun` transitions asynchronously; poll `gh run view <id> --repo qwegnai/qwegn --json attempt,status` until `attempt` increments (`status != "completed"`) before calling `gh run watch`. |
 | `release.yml` fails *after* public tag push | Never force-push public tags: fix in a worktree, bump patch `X.Y.(Z+1)`, publish the new tag, and mark the broken release `--prerelease`. |
+| `ci.yml` fails on `main` (pre-tag) with Xcode 26 type-checker timeout | Keep tag untagged; split chained `.map/.sorted` closures or `>= 4`-term `+`/`??` sums, re-verify with `-warn-long-expression-type-checking=250`, merge, and push `main` again (no version bump needed). |
+| `ci.yml` fails on `main` (pre-tag) with `check_swifterror_abi.py` `[UNRESTORED_X21_TAIL]` | Keep tag untagged; replace `defer { try? ... }` with POSIX calls or `vDSP` read+inout `Array` aliasing with `unsafeUninitializedCapacity` + plain loops, re-verify with `objdump -d` (`0` `swift_release` tail calls) + `make ci`, and push `main` again. |
 | `release.yml` succeeds but `ci.yml` fails on `main` (or `master` moved ahead) | Fix in clean worktree, pass local `make ci`, apply only that diff via `git -C <master> show --format= <FIX_SHA> | git -C ~/Developer/ai/qwegine-publish apply`, verify `0` `$HOME` leaks, push `main` only. |
 | Bare `@` token triggers unintended GitHub contributor mention | Strip/reword bare `@<token>` in `CHANGELOG.md` before tagging (`rg -n '@[A-Za-z0-9_.-]+' CHANGELOG.md`). |
 | Release notes violate ASD-STE100 (`-ing`, passive voice, `> 25` words, missing `### Speed Gains`) | Rewrite the `CHANGELOG.md` section per `Law 36`, verify zero `-ing` words outside backticks and sentence length `<= 25` words, then refresh GitHub Release notes via `./Scripts/publish_release.sh --notes-only`. |

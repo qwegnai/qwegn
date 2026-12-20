@@ -52,11 +52,19 @@ static inline void qwg_gemv_shvq_dx_body(device const char* blocks,
     }
 }
 
+static inline float qwg_shvq_apply_scale_cap(float v, float2 scaleCap) {
+    if (!qw_is_finite_bits(v)) return v;
+    if (scaleCap.x != 1.0f) v *= scaleCap.x;
+    if (!qw_is_finite_bits(v)) return v;
+    if (scaleCap.y > 0.0f) v = scaleCap.y * tanh(clamp(v / scaleCap.y, -15.0f, 15.0f));
+    return v;
+}
+
 template <int BITS, int GROUP, uint MAX_M>
 static inline void qwg_head_gemv_shvq_argmax_m_body(
     device const char* blocks, device const half* x, device float* y,
     uint realN, uint K, uint mRows, uint row0, uint tg, uint ti, uint sg, uint lane,
-    bool skipY, threadgroup const ShvqTgLut<BITS> &tgLut,
+    bool skipY, float2 scaleCap, threadgroup const ShvqTgLut<BITS> &tgLut,
     threadgroup uint* sh, threadgroup uint* sl,
     device uint* keysHi, device uint* keysLo) {
     float4 acc[MAX_M];
@@ -77,7 +85,7 @@ static inline void qwg_head_gemv_shvq_argmax_m_body(
             for (uint r = 0u; r < 4u; ++r) {
                 const uint row = row0 + r;
                 if (row < realN) {
-                    const float v = vals[r];
+                    const float v = qwg_shvq_apply_scale_cap(vals[r], scaleCap);
                     if (!skipY) y[size_t(m) * realN + row] = v;
                     qwg_shvq_argmax_step(v, row, bh, bl);
                 }
@@ -104,7 +112,7 @@ template <int BITS, int GROUP>
 static inline void qwg_head_gemv_shvq_argmax_m16_body(
     device const char* blocks, device const half* x, device float* y,
     uint realN, uint K, uint mRows, uint row0, uint tg, uint ti, uint sg, uint lane,
-    bool skipY, threadgroup const ShvqTgLut<BITS> &tgLut,
+    bool skipY, float2 scaleCap, threadgroup const ShvqTgLut<BITS> &tgLut,
     threadgroup uint* sh, threadgroup uint* sl,
     device uint* keysHi, device uint* keysLo) {
     float2 acc[16];
@@ -125,7 +133,7 @@ static inline void qwg_head_gemv_shvq_argmax_m16_body(
             for (uint r = 0u; r < 2u; ++r) {
                 const uint row = row0 + r;
                 if (row < realN) {
-                    const float v = vals[r];
+                    const float v = qwg_shvq_apply_scale_cap(vals[r], scaleCap);
                     if (!skipY) y[size_t(m) * realN + row] = v;
                     qwg_shvq_argmax_step(v, row, bh, bl);
                 }
@@ -404,6 +412,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         constant uint&     K      [[buffer(5)]],                                        \
         device uint*       keysHi [[buffer(6)]],                                        \
         device uint*       keysLo [[buffer(7)]],                                        \
+        constant float2&   scaleCap [[buffer(8)]],                                      \
         uint tg [[threadgroup_position_in_grid]],                                       \
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
@@ -420,7 +429,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         const uint row0 = (tg * QW_SHVQ_HEAD_C + sg) * 4u;                              \
         qwg_head_gemv_shvq_argmax_m_body<BITS, GROUP, 4u>(                              \
             blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,                      \
-            skipY, tgLut, sh, sl, keysHi, keysLo);                                      \
+            skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                            \
     }                                                                                   \
     kernel void qwg_head_gemv_shvq##BITS##_g##GROUP##_argmax_m16(                       \
         device const char* blocks [[buffer(0)]],                                        \
@@ -430,6 +439,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         constant uint&     K      [[buffer(5)]],                                        \
         device uint*       keysHi [[buffer(6)]],                                        \
         device uint*       keysLo [[buffer(7)]],                                        \
+        constant float2&   scaleCap [[buffer(8)]],                                      \
         uint tg [[threadgroup_position_in_grid]],                                       \
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
@@ -446,7 +456,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         const uint row0 = (tg * QW_SHVQ_HEAD_C + sg) * 2u;                              \
         qwg_head_gemv_shvq_argmax_m16_body<BITS, GROUP>(                                \
             blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,                      \
-            skipY, tgLut, sh, sl, keysHi, keysLo);                                      \
+            skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                            \
     }                                                                                   \
     kernel void qwg_head_gemv_shvq##BITS##_g##GROUP##_argmax(                           \
         device const char* blocks [[buffer(0)]],                                        \
@@ -456,6 +466,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         constant uint&     K      [[buffer(5)]],                                        \
         device uint*       keysHi [[buffer(6)]],                                        \
         device uint*       keysLo [[buffer(7)]],                                        \
+        constant float2&   scaleCap [[buffer(8)]],                                      \
         uint tg [[threadgroup_position_in_grid]],                                       \
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
@@ -474,7 +485,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                                     \
                 qwg_head_gemv_shvq_argmax_m_body<BITS, GROUP, 8u>(                      \
                     blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,              \
-                    skipY, tgLut, sh, sl, keysHi, keysLo);                              \
+                    skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                    \
                 return;                                                                 \
             }                                                                           \
             const float4 vx = (row0 < realN)                                            \
@@ -487,7 +498,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
                 for (uint r = 0u; r < 4u; ++r) {                                        \
                     const uint row = row0 + r;                                          \
                     if (row < realN) {                                                  \
-                        const float v = vals[r];                                        \
+                        const float v = qwg_shvq_apply_scale_cap(vals[r], scaleCap);    \
                         if (!skipY) y[row] = v;                                         \
                         qwg_shvq_argmax_step(v, row, bh, bl);                           \
                     }                                                                   \
@@ -502,6 +513,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             if (row < realN) {                                                          \
                 vx = qwg_gemv_shvq_rowsN_tg<BITS, GROUP, 1u>(                           \
                     blocks, x, row, realN, K, lane, tgLut).x;                           \
+                vx = qwg_shvq_apply_scale_cap(vx, scaleCap);                            \
             }                                                                           \
             if (lane == 0u) {                                                           \
                 if (row < realN && !skipY) y[row] = vx;                                 \

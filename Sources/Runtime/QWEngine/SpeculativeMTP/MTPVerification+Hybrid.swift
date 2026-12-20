@@ -10,6 +10,7 @@ import QWHAL
 import QWHead
 import QWKV
 import QWMTP
+import QWNorm
 
 extension QWEngineDriver {
     static let moeSpecExpertBudgetEnv: String? = ProcessInfo.processInfo.environment["QW_MOE_SPEC_EXPERT_BUDGET"]
@@ -118,17 +119,25 @@ extension QWEngineDriver {
         rows: Int,
         vocabRows: Int
     ) throws {
+        let logitScale = dflashDrafter?.config.logitOutputMultiplier ?? geometry.logitOutputMultiplier
+        let softcap = dflashDrafter?.config.finalLogitSoftcapping ?? geometry.finalLogitSoftcapping ?? 0.0
         if let draftHead = mtpDraftHead {
             if rows == 1 {
                 try draftHead.encode(enc, hal: hal, x: xRot16, y: yLogits32, vocabRows: vocabRows)
             } else {
                 try draftHead.encodeBatched(enc, hal: hal, x: xRot16, y: yLogits32, m: rows, vocabRows: vocabRows)
             }
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try head.encodeSoftcapF32(enc, logits: yLogits32, count: rows * vocabRows,
+                                          softcap: softcap, logitScale: logitScale)
+            }
             return
         }
         try QWDFlashDrafter.encodeSlicedHeadLogits(
             enc, hal: hal, headStorage: headStorage, geometry: geometry,
-            xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows
+            xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+            softcap: softcap, logitScale: logitScale, w4a8Scratch: dflashDrafter?.w4a8Scratch
         )
     }
 
@@ -161,8 +170,9 @@ extension QWEngineDriver {
             session.moeDraftProbs.removeAll(keepingCapacity: true)
             return .pld(cand)
         }
+        let dflashCap = min(count, max(7, dflashDrafter.config.blockSize - 1))
         let canAdapt = resolvedStrategy != .mtp
-        let activeCount = canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count
+        let activeCount = canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: dflashCap) : dflashCap
         session.dflashRoundStartNs = canAdapt ? DispatchTime.now().uptimeNanoseconds : nil
         let tokPtr = table.tokens.contents().assumingMemoryBound(to: Int32.self)
         withExtendedLifetime(table.tokens) { tokPtr[0] = Int32(pending) }
@@ -229,12 +239,13 @@ extension QWEngineDriver {
             headStorage: headStorage,
             draftVocab: resolvedDraftVocab
         )
+        let dflashCap = min(count, max(7, dflashDrafter.config.blockSize - 1))
         let isGreedyRound = (owner == nil || owner?.config.isGreedy == true)
         let useMoECost = isGreedyRound && canAdapt
             && session.ensureMoECostPolicy(geometry: geometry, drafterWeightBytes: proposalBytes)
         let activeCount = useMoECost
-            ? count
-            : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: count) : count)
+            ? dflashCap
+            : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: dflashCap) : dflashCap)
         session.dflashRoundStartNs = (!useMoECost && canAdapt) ? DispatchTime.now().uptimeNanoseconds : nil
         session.moeDraftProbs.removeAll(keepingCapacity: true)
         if let owner, !owner.config.isGreedy,
@@ -256,7 +267,7 @@ extension QWEngineDriver {
                             enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
                     },
                     encodeAnchorMaskEmbed: mtpDeviceEmbedding.map { dflashAnchorEmbed(dflashDrafter, table: $0) },
-                    embedding: { try self.copyEmbedRow($0, to: $1) },
+                    embedding: { try self.copyEmbedRowRaw($0, to: $1) },
                     completed: draftCompleted)
             } catch {
                 admission.commandBufferErrors += 1; throw error
@@ -286,7 +297,7 @@ extension QWEngineDriver {
                         enc, xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
                 },
                 encodeAnchorMaskEmbed: mtpDeviceEmbedding.map { dflashAnchorEmbed(dflashDrafter, table: $0) },
-                embedding: { try self.copyEmbedRow($0, to: $1) },
+                embedding: { try self.copyEmbedRowRaw($0, to: $1) },
                 stochastic: draftStream.map { ds in
                     let temp = owner?.config.isGreedy == true ? Float(1e-6) : Float(owner?.config.temperature ?? 1.0)
                     return (temp, ds)
@@ -547,6 +558,12 @@ extension QWEngineDriver {
         enc.useResource(table.tokens, usage: .read)
         try table.encodeRows(enc, tokensBuffer: table.tokens, tokensByteOffset: 128,
                              rows: tokens.count, destination: destination)
+        if geometry.useUnitEmbedNorm, tokens.count > 0 {
+            enc.memoryBarrier(scope: .buffers)
+            try QWNorm.encodeUnitRMSNorm(
+                enc, hal: hal, x: destination, out: destination,
+                rows: tokens.count, hidden: geometry.hidden, eps: geometry.rmsEps)
+        }
     }
 
     func encodeEchoCommitResolution(

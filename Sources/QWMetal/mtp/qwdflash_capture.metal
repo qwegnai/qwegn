@@ -121,10 +121,44 @@ kernel void qwg_dflash_stage_prop_bf16(
         constant int& maskToken      [[buffer(3)]],
         constant uint& hidden        [[buffer(4)]],
         constant uint& vocab         [[buffer(5)]],
-        uint2 gid [[thread_position_in_grid]]) {
+        constant float& unitNormEps  [[buffer(6)]],
+        uint2 gid  [[thread_position_in_grid]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sgi  [[simdgroup_index_in_threadgroup]],
+        uint  lane [[thread_index_in_simdgroup]]) {
+    if (vocab == 0u || hidden == 0u) return;
+    if (unitNormEps > 0.0f) {
+        threadgroup float tgSum[8];
+        const uint row = tgid.y;
+        const int rawTok = (row == 0u) ? anchorToken : maskToken;
+        const uint tok = (rawTok >= 0 && rawTok < int(vocab) && rawTok != 0x7fffffff) ? uint(rawTok) : 0u;
+        device const ushort* src = table + (size_t)tok * hidden;
+        device float* dst = propX + (size_t)row * hidden;
+        float sumSq = 0.0f;
+        for (uint h = tid; h < hidden; h += 256u) {
+            const float v = float(half(dflash_cap_bf16_to_f32(src[h])));
+            sumSq = fma(v, v, sumSq);
+        }
+        sumSq = simd_sum(sumSq);
+        if (lane == 0u) tgSum[sgi] = sumSq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float v = (lane < 8u) ? tgSum[lane] : 0.0f;
+            const float tot = simd_sum(v);
+            if (lane == 0u) tgSum[0] = rsqrt(tot / float(hidden) + unitNormEps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float rstd = tgSum[0];
+        for (uint h = tid; h < hidden; h += 256u) {
+            const float v = float(half(dflash_cap_bf16_to_f32(src[h])));
+            dst[h] = float(half(v * rstd));
+        }
+        return;
+    }
     const uint h = gid.x;
     const uint row = gid.y;
-    if (h >= hidden || vocab == 0u) return;
+    if (h >= hidden) return;
     const int rawTok = (row == 0u) ? anchorToken : maskToken;
     const uint tok = (rawTok >= 0 && rawTok < int(vocab) && rawTok != 0x7fffffff) ? uint(rawTok) : 0u;
     propX[(size_t)row * hidden + h] = dflash_cap_bf16_to_f32(table[(size_t)tok * hidden + h]);

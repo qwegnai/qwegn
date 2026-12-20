@@ -287,6 +287,7 @@ extension QWHttpServer {
                 allowToolCalls: policy.allowToolCalls,
                 allowReasoningTags: policy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || policy.shouldThink),
+                allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || policy.shouldThink),
                 toolEnvelopes: actor.activeToolEnvelopes()
             )
             let session = makeSSESession(for: connection, format: .ndjson, enableKeepalive: false)
@@ -325,6 +326,7 @@ extension QWHttpServer {
                             readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
+                            allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             toolEnvelopes: self.actor.activeToolEnvelopes()
                         )
                         session.armDeferredBegin(startKeepalive: false)
@@ -395,6 +397,7 @@ extension QWHttpServer {
                 allowToolCalls: policy.allowToolCalls,
                 allowReasoningTags: policy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || result.startsInThinking),
+                allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || result.startsInThinking),
                 toolEnvelopes: actor.activeToolEnvelopes()
             )
             let effectiveCalls = QWChatPolicyResolver.capToolCalls(

@@ -160,23 +160,27 @@ extension QWEngineDriver {
 
     func encodeTargetHead(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = geometry.logitOutputMultiplier
         switch headStorage {
         case .f16(let weight):
             encodeFwht32Fast(enc, x: x)
             enc.memoryBarrier(scope: .buffers)
             try QWHead.encodeF16(enc, hal: hal, w: weight, x: x, y: sc.logits,
-                                 geometry: geometry, M: 1, N: geometry.vocab, softcap: softcap)
+                                 geometry: geometry, M: 1, N: geometry.vocab,
+                                 softcap: softcap, logitScale: logitScale)
             enc.memoryBarrier(scope: .buffers)
             encodeFwht32Fast(enc, x: x)
         case .bf16(let weight):
             encodeFwht32Fast(enc, x: x)
             enc.memoryBarrier(scope: .buffers)
             try QWHead.encodeBF16(enc, hal: hal, w: weight, x: x, y: sc.logits,
-                                  geometry: geometry, M: 1, N: geometry.vocab, softcap: softcap)
+                                  geometry: geometry, M: 1, N: geometry.vocab,
+                                  softcap: softcap, logitScale: logitScale)
             enc.memoryBarrier(scope: .buffers)
             encodeFwht32Fast(enc, x: x)
         case .q4g:
-            try head.encode(enc, storage: headStorage, x: x, gs: sc.gs, y: sc.logits, M: 1, softcap: softcap)
+            try head.encode(enc, storage: headStorage, x: x, gs: sc.gs, y: sc.logits, M: 1,
+                            softcap: softcap, logitScale: logitScale)
         }
         if let mm = multimaxParams {
             enc.memoryBarrier(scope: .buffers)
@@ -187,10 +191,11 @@ extension QWEngineDriver {
     func encodeTargetHeadGreedy(_ enc: any MTLComputeCommandEncoder, x: QWTensorValue,
                                 writeLogits: Bool = true) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = geometry.logitOutputMultiplier
         if multimaxParams == nil, case .q4g(let weight) = headStorage {
             try head.encodeGreedyQ4g(enc, x: x, w: weight, y: sc.logits,
                                      keysHi: sc.keysHi, keysLo: sc.keysLo, token: sc.token,
-                                     writeLogits: writeLogits, softcap: softcap)
+                                     writeLogits: writeLogits, softcap: softcap, logitScale: logitScale)
         } else {
             try encodeTargetHead(enc, x: x)
             enc.memoryBarrier(scope: .buffers)
@@ -199,10 +204,60 @@ extension QWEngineDriver {
         }
     }
 
+    /// Applies weightless FP32-accumulated RMSNorm per row in-place for models with `useUnitEmbedNorm`.
+    private func unitNormalizeEmbedRows(_ dst: QWTensorValue, count: Int) {
+        guard geometry.useUnitEmbedNorm, count > 0 else { return }
+        let H = geometry.hidden
+        let eps = geometry.rmsEps
+        let ptr = dst.region.buffer.contents().advanced(by: dst.region.base + dst.offset)
+            .assumingMemoryBound(to: UInt16.self)
+        let baseAddr = Int(bitPattern: ptr)
+        withExtendedLifetime(dst.region.buffer) {
+            if count >= 32 {
+                DispatchQueue.concurrentPerform(iterations: count) { r in
+                    guard let base = UnsafeMutablePointer<UInt16>(bitPattern: baseAddr) else { return }
+                    let row = base.advanced(by: r * H)
+                    var sumSq: Float = 0.0
+                    for c in 0..<H {
+                        let v = Float(Float16(bitPattern: row[c]))
+                        sumSq += v * v
+                    }
+                    let rstd = 1.0 / (sumSq / Float(H) + eps).squareRoot()
+                    for c in 0..<H {
+                        let v = Float(Float16(bitPattern: row[c])) * rstd
+                        row[c] = Float16(v).bitPattern
+                    }
+                }
+            } else {
+                for r in 0..<count {
+                    let row = ptr.advanced(by: r * H)
+                    var sumSq: Float = 0.0
+                    for c in 0..<H {
+                        let v = Float(Float16(bitPattern: row[c]))
+                        sumSq += v * v
+                    }
+                    let rstd = 1.0 / (sumSq / Float(H) + eps).squareRoot()
+                    for c in 0..<H {
+                        let v = Float(Float16(bitPattern: row[c])) * rstd
+                        row[c] = Float16(v).bitPattern
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - small CPU-side copies (engine-private; steady allocs stay 0) ──
     /// C5 FIX: token ids arrive from the tokenizer and from public API
     /// callers — an id outside 0…vocab−1 would read the embed slab out of
     func copyEmbedRow(_ token: Int, to dst: QWTensorValue) throws {
+        try copyEmbedRowImpl(token, to: dst, applyUnitNorm: true)
+    }
+
+    func copyEmbedRowRaw(_ token: Int, to dst: QWTensorValue) throws {
+        try copyEmbedRowImpl(token, to: dst, applyUnitNorm: false)
+    }
+
+    private func copyEmbedRowImpl(_ token: Int, to dst: QWTensorValue, applyUnitNorm: Bool) throws {
         guard token >= 0, token < geometry.vocab else { throw QWEngineDriverError.badToken(token) }
         let H = geometry.hidden
         let dstBase = dst.region.buffer.contents().advanced(by: dst.region.base + dst.offset)
@@ -215,6 +270,7 @@ extension QWEngineDriver {
                     QWQuant.bf16ToF16Array(src: src, dst: dstBase, count: H)
                 }
             }
+            if applyUnitNorm { unitNormalizeEmbedRows(dst, count: 1) }
             return
         }
         guard let embedReader else {
@@ -247,6 +303,7 @@ extension QWEngineDriver {
                     }
                 }
             }
+            if applyUnitNorm { unitNormalizeEmbedRows(dst, count: 1) }
             return
         }
         let isF16 = (embedReader.tensorInfo.dtype == .f16)
@@ -261,6 +318,7 @@ extension QWEngineDriver {
                 }
             }
         }
+        if applyUnitNorm { unitNormalizeEmbedRows(dst, count: 1) }
     }
 
     private static func decodeQuantizedEmbedRow(
@@ -368,6 +426,7 @@ extension QWEngineDriver {
                     }
                 }
             }
+            unitNormalizeEmbedRows(dst, count: count)
             return
         }
         guard let embedReader else {
@@ -422,6 +481,7 @@ extension QWEngineDriver {
                     }
                 }
             }
+            unitNormalizeEmbedRows(dst, count: count)
             return
         }
         let isF16 = (embedReader.tensorInfo.dtype == .f16)
@@ -451,6 +511,7 @@ extension QWEngineDriver {
                 }
             }
         }
+        unitNormalizeEmbedRows(dst, count: count)
     }
 
     func applyVisualSpans(start: Int, count: Int, to dst: QWTensorValue) {

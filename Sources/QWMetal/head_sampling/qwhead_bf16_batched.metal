@@ -8,8 +8,10 @@ using namespace metal;
 
 struct QWHeadH8BF { half v[8]; } __attribute__((__packed__, __aligned__(16)));
 
-static inline float qw_head_softcap(float v, float cap) {
-    return (!qw_is_finite_bits(v) || !(cap > 0.0f)) ? v : (precise::tanh(clamp(v / cap, -15.0f, 15.0f)) * cap);
+static inline float qw_head_softcap(float v, float cap, float logitScale = 1.0f) {
+    if (!qw_is_finite_bits(v)) return v;
+    const float scaled = v * logitScale;
+    return !(cap > 0.0f) ? scaled : (precise::tanh(clamp(scaled / cap, -15.0f, 15.0f)) * cap);
 }
 
 static inline float qw_head_dot4_fma(float4 a, float4 b, float acc) {
@@ -664,7 +666,7 @@ static inline void qw_head_argmax_batched_fin_body(
         device int32_t*    tokens,
         threadgroup uint*  sh,
         threadgroup uint*  sl,
-        uint nTG, uint M, float softcap,
+        uint nTG, uint M, float softcap, float logitScale,
         uint3 tg, uint tid, uint3 tptg3) {
     const uint row = (tg.y > 0u) ? tg.y : tg.x;
     const uint tptg = tptg3.x * tptg3.y * tptg3.z;
@@ -675,9 +677,9 @@ static inline void qw_head_argmax_batched_fin_body(
     for (uint q = tid; q < nTG; q += tptg) {
         uint h = rHi[q];
         const uint l = rLo[q];
-        if (softcap > 0.0f && l != 0u) {
+        if ((softcap > 0.0f || logitScale != 1.0f) && l != 0u) {
             const uint raw = ((h & 0x80000000u) != 0u) ? (h ^ 0x80000000u) : ~h;
-            h = qw_sortable_f32_u32(qw_head_softcap(as_type<float>(raw), softcap));
+            h = qw_sortable_f32_u32(qw_head_softcap(as_type<float>(raw), softcap, logitScale));
         }
         if (h > bh || (h == bh && l > bl)) {
             bh = h;
@@ -718,20 +720,21 @@ kernel void qwg_head_argmax_batched_fin(
         uint3 tptg3 [[threads_per_threadgroup]]) {
     threadgroup uint sh[32];
     threadgroup uint sl[32];
-    qw_head_argmax_batched_fin_body(keysHi, keysLo, tokens, sh, sl, nTG, M, 0.0f, tg, tid, tptg3);
+    qw_head_argmax_batched_fin_body(keysHi, keysLo, tokens, sh, sl, nTG, M, 0.0f, 1.0f, tg, tid, tptg3);
 }
 
 kernel void qwg_head_argmax_batched_fin_softcap(
-        device const uint* keysHi  [[buffer(0)]],
-        device const uint* keysLo  [[buffer(1)]],
-        device int32_t*    tokens  [[buffer(2)]],
-        constant uint&     nTG     [[buffer(3)]],
-        constant uint&     M       [[buffer(4)]],
-        constant float&    softcap [[buffer(5)]],
+        device const uint* keysHi     [[buffer(0)]],
+        device const uint* keysLo     [[buffer(1)]],
+        device int32_t*    tokens     [[buffer(2)]],
+        constant uint&     nTG        [[buffer(3)]],
+        constant uint&     M          [[buffer(4)]],
+        constant float&    softcap    [[buffer(5)]],
+        constant float&    logitScale [[buffer(6)]],
         uint3 tg [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]],
         uint3 tptg3 [[threads_per_threadgroup]]) {
     threadgroup uint sh[32];
     threadgroup uint sl[32];
-    qw_head_argmax_batched_fin_body(keysHi, keysLo, tokens, sh, sl, nTG, M, softcap, tg, tid, tptg3);
+    qw_head_argmax_batched_fin_body(keysHi, keysLo, tokens, sh, sl, nTG, M, softcap, logitScale, tg, tid, tptg3);
 }

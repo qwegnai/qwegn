@@ -86,7 +86,8 @@ public final class QWHead {
                                  w: QWTensorValue, x: QWTensorValue, y: QWTensorValue,
                                  geometry: QWModelGeometry,
                                  M: Int = 1, N: Int? = nil,
-                                 softcap: Float = 0.0) throws {
+                                 softcap: Float = 0.0,
+                                 logitScale: Float = 1.0) throws {
         let hidden = geometry.hidden
         let N = N ?? geometry.vocab
         guard (1...16).contains(M), N > 0, N <= geometry.vocab,
@@ -107,9 +108,10 @@ public final class QWHead {
             let y1 = QWTensorValue(region: y.region, offset: y.offset + c0 * N * 4, shape: QWTensorShape([c1 * N], .f32))
             try encodeF16(enc, hal: hal, w: w, x: x0, y: y0, geometry: geometry, M: c0, N: N, softcap: 0.0)
             try encodeF16(enc, hal: hal, w: w, x: x1, y: y1, geometry: geometry, M: c1, N: N, softcap: 0.0)
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, hal: hal, logits: y, count: M * N, softcap: softcap)
+                try encodeSoftcapF32(enc, hal: hal, logits: y, count: M * N,
+                                     softcap: softcap, logitScale: logitScale)
             }
             return
         }
@@ -127,28 +129,30 @@ public final class QWHead {
         let tgThreads = M == 1 ? 32 : 128
         enc.dispatchThreadgroups(MTLSize(width: tgCount, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: tgThreads, height: 1, depth: 1))
-        if softcap > 0 {
+        if softcap > 0 || logitScale != 1.0 {
             enc.memoryBarrier(scope: .buffers)
-            try encodeSoftcapF32(enc, hal: hal, logits: y, count: M * N, softcap: softcap)
+            try encodeSoftcapF32(enc, hal: hal, logits: y, count: M * N,
+                                 softcap: softcap, logitScale: logitScale)
         }
     }
 
     public func encode(_ enc: any MTLComputeCommandEncoder, storage: QWHeadStorage,
                        x: QWTensorValue, gs: QWTensorValue? = nil, y: QWTensorValue,
-                       M: Int = 1, softcap: Float = 0.0) throws {
+                       M: Int = 1, softcap: Float = 0.0,
+                       logitScale: Float = 1.0) throws {
         switch storage {
         case .f16(let weight):
             try Self.encodeF16(enc, hal: hal, w: weight, x: x, y: y,
-                               geometry: geometry, M: M, softcap: softcap)
+                               geometry: geometry, M: M, softcap: softcap, logitScale: logitScale)
         case .bf16(let weight):
             try Self.encodeBF16(enc, hal: hal, w: weight, x: x, y: y,
-                                geometry: geometry, M: M, softcap: softcap)
+                                geometry: geometry, M: M, softcap: softcap, logitScale: logitScale)
         case .q4g(let weight):
             if M == 1 {
-                try encode(enc, x: x, gs: gs, w: weight, y: y, softcap: softcap)
+                try encode(enc, x: x, gs: gs, w: weight, y: y, softcap: softcap, logitScale: logitScale)
             } else {
                 try Self.encodeBatched(enc, hal: hal, view: weight,
-                                       x: x, gs: gs, y: y, m: M, softcap: softcap)
+                                       x: x, gs: gs, y: y, m: M, softcap: softcap, logitScale: logitScale)
             }
         }
     }
@@ -157,7 +161,9 @@ public final class QWHead {
                                      view: QWWeightView, x: QWTensorValue,
                                      gs: QWTensorValue? = nil, y: QWTensorValue,
                                      m: Int, preferNAX: Bool = false,
-                                     softcap: Float = 0.0) throws {
+                                     softcap: Float = 0.0,
+                                     logitScale: Float = 1.0,
+                                     w4a8Scratch: QWW4A8Scratch? = nil) throws {
         _ = gs
         guard (2...16).contains(m) else {
             throw QWHeadError.badShape("batched HQ4_G32 head requires m=2…16 (got \(m))")
@@ -166,6 +172,13 @@ public final class QWHead {
               y.shape.dtype == .f32, y.shape.elementCount >= m * view.n else {
             throw QWHeadError.badShape("batched HQ4_G32 head x/y shape-dtype mismatch")
         }
+        if view.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: view, x: x, y: y, rows: m,
+                logitScale: logitScale, softcap: softcap, scratch: w4a8Scratch
+            )
+            return
+        }
         let hasNaxKernel = view.isIncumbentContainer
             || QWGemmAQ.naxF32KernelName(bits: view.bits, group: view.groupSize,
                                          isSHVQ: view.isSHVQ,
@@ -173,9 +186,10 @@ public final class QWHead {
         let allowSGHead = hal.caps.isMetal4TensorCapable || (hal.caps.supportsSimdgroupMMA && m >= 9)
         if preferNAX && allowSGHead && (view.k % 64) == 0 && hasNaxKernel {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x, y16: x, y32: y, rows: m)
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n, softcap: softcap)
+                try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n,
+                                     softcap: softcap, logitScale: logitScale)
             }
             return
         }
@@ -195,16 +209,18 @@ public final class QWHead {
                                     rows: chunk, isSHVQ: view.isSHVQ)
                 r0 += chunk
             }
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n, softcap: softcap)
+                try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n,
+                                     softcap: softcap, logitScale: logitScale)
             }
             return
         }
         try encodeBatchedQ4GKernel(enc, hal: hal, view: view, x: x, y: y, m: m)
-        if softcap > 0 {
+        if softcap > 0 || logitScale != 1.0 {
             enc.memoryBarrier(scope: .buffers)
-            try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n, softcap: softcap)
+            try encodeSoftcapF32(enc, hal: hal, logits: y, count: m * view.n,
+                                 softcap: softcap, logitScale: logitScale)
         }
     }
 
@@ -242,15 +258,25 @@ public final class QWHead {
     public static func encodeQ4g(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                                  weight: QWHeadWeight, x: QWTensorValue,
                                  gs: QWTensorValue? = nil, y: QWTensorValue,
-                                 softcap: Float = 0.0) throws {
+                                 softcap: Float = 0.0,
+                                 logitScale: Float = 1.0,
+                                 w4a8Scratch: QWW4A8Scratch? = nil) throws {
         let view = weight
+        if view.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: view, x: x, y: y, rows: 1,
+                logitScale: logitScale, softcap: softcap, scratch: w4a8Scratch
+            )
+            return
+        }
         if !view.isIncumbentContainer {
             try QWGemmAQ.encode(enc, hal: hal, blocks: view.blocks, x: x, y: y,
                                 n: view.n, k: view.k, bits: view.bits, group: view.groupSize,
                                 isSHVQ: view.isSHVQ)
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, hal: hal, logits: y, count: view.n, softcap: softcap)
+                try encodeSoftcapF32(enc, hal: hal, logits: y, count: view.n,
+                                     softcap: softcap, logitScale: logitScale)
             }
             return
         }
@@ -258,9 +284,10 @@ public final class QWHead {
                                dtype: .q4g, epi: .none, vocab: view.n)
         try QWGemm.encode(enc, hal: hal, plan: plan, x: x,
                           xGroupSum: gs, wQ4: view, y: y)
-        if softcap > 0 {
+        if softcap > 0 || logitScale != 1.0 {
             enc.memoryBarrier(scope: .buffers)
-            try encodeSoftcapF32(enc, hal: hal, logits: y, count: view.n, softcap: softcap)
+            try encodeSoftcapF32(enc, hal: hal, logits: y, count: view.n,
+                                 softcap: softcap, logitScale: logitScale)
         }
     }
 
@@ -268,7 +295,8 @@ public final class QWHead {
     public func encode(_ enc: any MTLComputeCommandEncoder,
                        x: QWTensorValue, gs: QWTensorValue? = nil, w: QWHeadWeight,
                        y: QWTensorValue, partials: QWTensorValue? = nil,
-                       softcap: Float = 0.0) throws {
+                       softcap: Float = 0.0,
+                       logitScale: Float = 1.0) throws {
         _ = partials
         let K = w.k, N = w.n
         guard K == geometry.hidden else { throw QWHeadError.badShape("head K=\(K) ≠ hidden") }
@@ -276,21 +304,30 @@ public final class QWHead {
               y.shape.elementCount >= Self.yElems(N), y.shape.dtype == .f32 else {
             throw QWHeadError.badShape("x/y shape-dtype mismatch")
         }
+        if w.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(
+                enc, hal: hal, weight: w, x: x, y: y, rows: 1,
+                logitScale: logitScale, softcap: softcap
+            )
+            return
+        }
         if !w.isIncumbentContainer {
             try QWGemmAQ.encode(enc, hal: hal, blocks: w.blocks, x: x, y: y,
                                 n: N, k: K, bits: w.bits, group: w.groupSize,
                                 isSHVQ: w.isSHVQ)
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
-                try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)
+                try encodeSoftcapF32(enc, logits: y, count: N,
+                                     softcap: softcap, logitScale: logitScale)
             }
             return
         }
         try QWGemm.encode(enc, hal: hal, plan: f2plan, x: x,
                           xGroupSum: gs, wQ4: w, y: y)
-        if softcap > 0 {
+        if softcap > 0 || logitScale != 1.0 {
             enc.memoryBarrier(scope: .buffers)
-            try encodeSoftcapF32(enc, logits: y, count: N, softcap: softcap)
+            try encodeSoftcapF32(enc, logits: y, count: N,
+                                 softcap: softcap, logitScale: logitScale)
         }
     }
 
@@ -302,7 +339,8 @@ public final class QWHead {
                                     psoArgmaxSoftcap: (any MTLComputePipelineState)? = nil,
                                     y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                                     token: QWTensorValue, N: Int,
-                                    softcap: Float = 0.0) throws {
+                                    softcap: Float = 0.0,
+                                    logitScale: Float = 1.0) throws {
         let nTG = argmaxSlots(N)
         guard y.shape.elementCount >= N, y.shape.dtype == .f32,
               keysHi.shape.elementCount >= nTG, keysHi.shape.dtype == .i32,
@@ -311,17 +349,19 @@ public final class QWHead {
             throw QWHeadError.badShape("argmax buffers mismatch (N=\(N))")
         }
         var nU = UInt32(N)
-        if softcap > 0 {
+        if softcap > 0 || logitScale != 1.0 {
             guard let psoCap = psoArgmaxSoftcap else {
-                throw QWHeadError.badShape("psoArgmaxSoftcap required when softcap > 0")
+                throw QWHeadError.badShape("psoArgmaxSoftcap required when softcap > 0 or logitScale != 1")
             }
             var cap = softcap
+            var scale = logitScale
             enc.setComputePipelineState(psoCap)
             y.bind(enc, index: 0)
             keysHi.bind(enc, index: 1)
             keysLo.bind(enc, index: 2)
             enc.setBytes(&nU, length: 4, index: 3)
             enc.setBytes(&cap, length: 4, index: 4)
+            enc.setBytes(&scale, length: 4, index: 5)
         } else {
             enc.setComputePipelineState(psoArgmax)
             y.bind(enc, index: 0)
@@ -346,35 +386,38 @@ public final class QWHead {
                                     y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                                     token: QWTensorValue, N: Int,
                                     softcap: Float = 0.0,
+                                    logitScale: Float = 1.0,
                                     rejectNonFinite: Bool = false) throws {
-        if rejectNonFinite && softcap > 0 {
-            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap > 0")
+        if rejectNonFinite && (softcap > 0 || logitScale != 1.0) {
+            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap/logitScale")
         }
         let psoAmax = try hal.pipeline(
             rejectNonFinite ? "qwg_mtp_argmax_target_checked" : "qwg_head_argmax"
         )
+        let needCap = softcap > 0 || logitScale != 1.0
         try encodeArgmax(enc,
                          psoArgmax: psoAmax,
                          psoArgmaxFin: try hal.pipeline("qwg_head_argmax_fin"),
-                         psoArgmaxSoftcap: softcap > 0 ? try hal.pipeline("qwg_head_argmax_softcap") : nil,
+                         psoArgmaxSoftcap: needCap ? try hal.pipeline("qwg_head_argmax_softcap") : nil,
                          y: y, keysHi: keysHi, keysLo: keysLo, token: token, N: N,
-                         softcap: softcap)
+                         softcap: softcap, logitScale: logitScale)
     }
 
     public func encodeArgmax(_ enc: any MTLComputeCommandEncoder,
                              y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                              token: QWTensorValue, N: Int,
                              softcap: Float = 0.0,
+                             logitScale: Float = 1.0,
                              rejectNonFinite: Bool = false) throws {
-        if rejectNonFinite && softcap > 0 {
-            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap > 0")
+        if rejectNonFinite && (softcap > 0 || logitScale != 1.0) {
+            throw QWHeadError.badShape("encodeArgmax cannot combine rejectNonFinite with softcap/logitScale")
         }
         try Self.encodeArgmax(enc,
                               psoArgmax: rejectNonFinite ? psoArgmaxChecked : psoArgmax,
                               psoArgmaxFin: psoArgmaxFin,
                               psoArgmaxSoftcap: psoArgmaxSoftcap,
                               y: y, keysHi: keysHi, keysLo: keysLo, token: token, N: N,
-                              softcap: softcap)
+                              softcap: softcap, logitScale: logitScale)
     }
 
     /// Fused LM-head GEMV + block argmax epilogue followed by final key
@@ -385,9 +428,12 @@ public final class QWHead {
                                 y: QWTensorValue, keysHi: QWTensorValue, keysLo: QWTensorValue,
                                 token: QWTensorValue,
                                 writeLogits: Bool = true,
-                                softcap: Float = 0.0) throws {
+                                softcap: Float = 0.0,
+                                logitScale: Float = 1.0) throws {
         let K = w.k, N = w.n
-        let nTG = (N + 31) / 32
+        let nTG = w.isInt8NAX
+            ? QWGemmW4A8.headArgmaxSlots(vocabN: N, useNAX: hal.caps.isMetal4TensorCapable)
+            : (N + 31) / 32
         guard K == geometry.hidden,
               x.shape.elementCount == K, x.shape.dtype == .f16,
               y.shape.elementCount >= Self.yElems(N), y.shape.dtype == .f32,
@@ -396,21 +442,40 @@ public final class QWHead {
               token.shape.elementCount >= 1, token.shape.dtype == .i32 else {
             throw QWHeadError.badShape("encodeGreedyQ4g buffers mismatch (N=\(N), K=\(K))")
         }
-        if softcap > 0 {
+        if w.isInt8NAX {
+            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
+                enc, hal: hal, weight: w, x: x, y: writeLogits ? y : nil,
+                keysHi: keysHi, keysLo: keysLo, dummyY: token,
+                rows: 1, vocabN: N, logitScale: logitScale, softcap: softcap
+            )
+            var slots32 = UInt32(slots)
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(psoArgmaxFin)
+            keysHi.bind(enc, index: 0)
+            keysLo.bind(enc, index: 1)
+            token.bind(enc, index: 2)
+            enc.setBytes(&slots32, length: 4, index: 3)
+            enc.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1)
+            )
+            return
+        }
+        if (softcap > 0 || logitScale != 1.0) && !w.isSHVQ {
             let fastSlots = (N + 7) / 8
             if !writeLogits,
                keysHi.shape.elementCount >= fastSlots,
                keysLo.shape.elementCount >= fastSlots,
-               !w.isSHVQ,
                (w.isIncumbentContainer || (w.bits == 4 && w.groupSize == 32)) {
                 try Self.encodeBatchedGreedyArgmax(
                     enc, hal: hal, storage: .q4g(w), x: x,
                     keysHi: keysHi, keysLo: keysLo, tokens: token,
-                    geometry: geometry, M: 1, N: N, softcap: softcap
+                    geometry: geometry, M: 1, N: N, softcap: softcap, logitScale: logitScale
                 )
                 return
             }
-            try Self.encodeQ4g(enc, hal: hal, weight: w, x: x, y: y, softcap: softcap)
+            try Self.encodeQ4g(enc, hal: hal, weight: w, x: x, y: y,
+                               softcap: softcap, logitScale: logitScale)
             enc.memoryBarrier(scope: .buffers)
             try encodeArgmax(enc, y: y, keysHi: keysHi, keysLo: keysLo, token: token,
                              N: N, softcap: 0.0, rejectNonFinite: true)
@@ -435,6 +500,10 @@ public final class QWHead {
         enc.setBytes(&kU, length: 4, index: 5)
         keysHi.bind(enc, index: 6)
         keysLo.bind(enc, index: 7)
+        if w.isSHVQ {
+            var sc = SIMD2<Float>(logitScale, softcap)
+            enc.setBytes(&sc, length: 8, index: 8)
+        }
         enc.dispatchThreadgroups(MTLSize(width: nTG, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         enc.memoryBarrier(scope: .buffers)
@@ -447,38 +516,43 @@ public final class QWHead {
                                  threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
     }
 
-    /// Applies in-place `cap * precise::tanh(clamp(v / cap, -15, 15))` over `count` `f32` logits.
+    /// Applies in-place `cap * precise::tanh(clamp((v * logitScale) / cap, -15, 15))` (or `v * logitScale`) over `count` `f32` logits.
     public static func encodeSoftcapF32(_ enc: any MTLComputeCommandEncoder,
                                         psoSoftcap: any MTLComputePipelineState,
                                         logits: QWTensorValue, count: Int,
-                                        softcap: Float) throws {
+                                        softcap: Float,
+                                        logitScale: Float = 1.0) throws {
         guard count > 0,
               logits.shape.dtype == .f32, logits.shape.elementCount >= count else {
             throw QWHeadError.badShape("encodeSoftcapF32 requires logits[count] f32")
         }
-        guard softcap > 0 else { return }
+        guard softcap > 0 || logitScale != 1.0 else { return }
         var countU = UInt32(count)
         var cap = softcap
+        var scale = logitScale
         enc.setComputePipelineState(psoSoftcap)
         logits.bind(enc, index: 0)
         enc.setBytes(&countU, length: 4, index: 1)
         enc.setBytes(&cap, length: 4, index: 2)
+        enc.setBytes(&scale, length: 4, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: (count + 255) / 256, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
     }
 
     public static func encodeSoftcapF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal,
                                         logits: QWTensorValue, count: Int,
-                                        softcap: Float) throws {
+                                        softcap: Float,
+                                        logitScale: Float = 1.0) throws {
         try encodeSoftcapF32(enc, psoSoftcap: try hal.pipeline("qwg_head_softcap_f32"),
-                             logits: logits, count: count, softcap: softcap)
+                             logits: logits, count: count, softcap: softcap, logitScale: logitScale)
     }
 
     public func encodeSoftcapF32(_ enc: any MTLComputeCommandEncoder,
                                  logits: QWTensorValue, count: Int,
-                                 softcap: Float) throws {
+                                 softcap: Float,
+                                 logitScale: Float = 1.0) throws {
         try Self.encodeSoftcapF32(enc, psoSoftcap: psoSoftcap,
-                                  logits: logits, count: count, softcap: softcap)
+                                  logits: logits, count: count, softcap: softcap, logitScale: logitScale)
     }
 
     /// Applies in-place piecewise linear-quadratic `MultiMax` logit calibration over `count` `f32` logits.

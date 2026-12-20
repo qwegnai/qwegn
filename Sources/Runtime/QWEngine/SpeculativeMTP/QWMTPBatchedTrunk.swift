@@ -356,8 +356,9 @@ extension QWEngineDriver {
                 seqLen: activeRows, numHeads: geometry.kvHeads, headDim: geometry.headDim,
                 rotaryDims: pk.rotaryDims, posOffset: ropePos, zeroTail: false)
         } else {
+            let isNoPE = geometry.virtualLayerIsNoPE(layer)
             let attnY = prefixRows(mtpBatchedTrunk.attentionProjection, rows: activeRows, cols: qkvCols, dt: .f16)
-            let activeTable = pkRope.map {
+            let activeTable = isNoPE ? nil : pkRope.map {
                 $0.table.slice(byteOffset: ropePos * $0.rotaryDims * 4, count: activeRows * $0.rotaryDims, dtype: .f32)
             }
             try ropeApply.encodeExtractQK(enc, hal: hal, attnY: attnY,
@@ -367,7 +368,7 @@ extension QWEngineDriver {
                 positionStart: ropePos, count: activeRows,
                 inRowCols: qkvCols,
                 customTable: activeTable,
-                rotaryDims: pkRope?.rotaryDims)
+                rotaryDims: isNoPE ? 0 : pkRope?.rotaryDims)
         }
         enc.memoryBarrier(scope: .buffers)
         let layerSW = geometry.virtualLayerSlidingWindow(layer)
@@ -448,6 +449,16 @@ extension QWEngineDriver {
                 enc.memoryBarrier(scope: .buffers)
                 r0 = r1
             }
+        } else if attnDecode.supportsVerifyNAX && (9...16).contains(activeRows) {
+            let maxKeys = layerSW > 0 ? min(session.position + activeRows, layerSW) : (session.position + activeRows)
+            let vSplits = QWAttnDecode.verifyNAXSplits(
+                keys: maxKeys, kvHeads: geometry.kvHeads, gqaRatio: geometry.gqaRatio,
+                gpuCores: hal.caps.gpuCores, maxSplits: QWAttnDecode.maxSplits)
+            try attnDecode.encodeVerifyNAX(
+                enc, qgate: qgate, kv: views, partials: partials,
+                out: prefixRows(attnOut, rows: activeRows, cols: geometry.qHeads * geometry.headDim, dt: .f16),
+                pos: session.position, T: activeRows, splits: vSplits, slidingWindow: layerSW)
+            enc.memoryBarrier(scope: .buffers)
         } else {
             let outCols = geometry.qHeads * geometry.headDim
             func keysForRow(_ rowOffset: Int) -> Int {

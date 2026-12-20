@@ -10,6 +10,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         case lfm3VL
         case siglip2
         case pixtral
+        case museGlimmer
     }
 
     public let dim: Int
@@ -39,6 +40,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
     public let visionLayerTypes: [String]
     public let convKernelSize: Int
     public let projectorGeluTanh: Bool
+    public let useIJPosEncoding: Bool
 
     public var effectiveMergerIntermediateDim: Int {
         if projectionHiddenDim > 0 { return projectionHiddenDim }
@@ -84,7 +86,8 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         kvHeads: Int? = nil,
         visionLayerTypes: [String] = [],
         convKernelSize: Int = 3,
-        projectorGeluTanh: Bool = false
+        projectorGeluTanh: Bool = false,
+        useIJPosEncoding: Bool = true
     ) {
         self.dim = dim
         self.heads = heads
@@ -113,6 +116,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         self.visionLayerTypes = visionLayerTypes
         self.convKernelSize = convKernelSize
         self.projectorGeluTanh = projectorGeluTanh
+        self.useIJPosEncoding = useIJPosEncoding
     }
 
     public init(descriptor: QWModelDescriptor) {
@@ -124,8 +128,9 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
             case .siglip2NaFlex: .siglip2
             case .conv3d: .qwen3VL
             case .pixtralConv2d: .pixtral
+            case .linearPatchProj: .museGlimmer
             }
-            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d)
+            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d || vt.patchEmbedKind == .linearPatchProj)
             let projH = vt.mergerIntermediateDim ?? (vt.merge * vt.merge * vt.hidden)
             self.init(
                 dim: vt.hidden,
@@ -154,7 +159,8 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
                 kvHeads: vt.kvHeads ?? vt.heads,
                 visionLayerTypes: vt.layerTypes ?? [],
                 convKernelSize: vt.convKernelSize ?? 3,
-                projectorGeluTanh: vt.projectorGeluTanh
+                projectorGeluTanh: vt.projectorGeluTanh,
+                useIJPosEncoding: vt.patchEmbedKind == .linearPatchProj ? vt.useIJPosEncoding : true
             )
             return
         }

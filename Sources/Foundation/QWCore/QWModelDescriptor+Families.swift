@@ -642,6 +642,58 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             isWideResidualTrunk: true,
             moeRouterEnableExpertBias: true
         ),
+        QWModelFamilySpec(
+            modelType: "muse_glimmer",
+            family: .museGlimmer,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: true,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: false,
+            disallowsMoEConfig: true,
+            maxSpeculativeDrafts: 15,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 200001,
+                imStartTokenId: 200022,
+                imEndTokenId: 200008,
+                thinkTokenId: -1,
+                endThinkTokenId: -1,
+                extraStopTokenIds: [200008],
+                usesChatTemplateIds: false
+            ),
+            defaultVisionMean: [0.5, 0.5, 0.5],
+            defaultVisionStd: [0.5, 0.5, 0.5],
+            defaultPartialRotaryOne: true
+        ),
+        QWModelFamilySpec(
+            modelType: "muse_glimmer_text",
+            family: .museGlimmer,
+            defaultAttnOutputGate: true,
+            usesPlusOneRMSNorm: true,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: true,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: false,
+            disallowsMoEConfig: true,
+            maxSpeculativeDrafts: 15,
+            supportsExpertStreaming: false,
+            isOfficialSupported: true,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 200001,
+                imStartTokenId: 200022,
+                imEndTokenId: 200008,
+                thinkTokenId: -1,
+                endThinkTokenId: -1,
+                extraStopTokenIds: [200008],
+                usesChatTemplateIds: false
+            ),
+            defaultVisionMean: [0.5, 0.5, 0.5],
+            defaultVisionStd: [0.5, 0.5, 0.5],
+            defaultPartialRotaryOne: true
+        ),
     ]
 
     public func register(_ spec: QWModelFamilySpec) {

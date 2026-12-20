@@ -181,12 +181,13 @@ METAL_FUNC void lsa_prefill_paged_nax_sparse_body(
         const device int* ktab, const device int* vtab, device half* outp,
         constant uint& pos, constant uint& T,
         const device int* blockList, const device uint* blockCountBuf, constant uint& listStride,
-        uint tid, uint sgi, uint3 tg, threadgroup half* kvblk, threadgroup half* vblk) {
-    const uint kThreads   = 64u * QW_GQA_RATIO;
+        uint tid, uint sgi, uint tptg_x, uint3 tg, threadgroup half* kvblk, threadgroup half* vblk) {
+    const uint headsPerTG = max(1u, tptg_x >> 6u);
+    const uint kThreads   = tptg_x;
     const uint num_groups = QW_KV_HEADS;
     const uint kvh        = tg.x % num_groups;
     const uint tile0      = (tg.x / num_groups) * 32u;
-    const uint headBase   = kvh * QW_GQA_RATIO;
+    const uint headBase   = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
     const uint qRef       = min(tile0 + 31u, T - 1u);
     const uint kEnd       = pos + min(tile0 + 32u, T);
 
@@ -436,6 +437,7 @@ kernel void qwg_attn_prefill_paged_nax_sparse_pair##SFX( \
         constant uint&      listStride    [[buffer(10)]], \
         uint tid [[thread_index_in_threadgroup]], \
         uint sgi [[simdgroup_index_in_threadgroup]], \
+        uint3 tptg [[threads_per_threadgroup]], \
         uint3 tg [[threadgroup_position_in_grid]]) { \
     threadgroup half kvblk[QW_LSA_BK * STAGE_HDIM]; \
     threadgroup half vblk[QW_LSA_BK * STAGE_HDIM]; \
@@ -444,11 +446,11 @@ kernel void qwg_attn_prefill_paged_nax_sparse_pair##SFX( \
         threadgroup float* kScale = (threadgroup float*)(kvblk_i8 + QW_LSA_BK * (STAGE_HDIM + 16u)); \
         lsa_prefill_paged_nax_sparse_i8_body<MODE, STAGE_HDIM>( \
             qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
-            blockList, blockCountBuf, listStride, tid, sgi, tg, kvblk_i8, kScale, vblk); \
+            blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk_i8, kScale, vblk); \
     } else { \
         lsa_prefill_paged_nax_sparse_body<MODE, STAGE_HDIM>( \
             qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
-            blockList, blockCountBuf, listStride, tid, sgi, tg, kvblk, vblk); \
+            blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk, vblk); \
     } \
 }
 QW_NAX_SPARSE_PREFILL_ENTRY(, 0u, 256u)

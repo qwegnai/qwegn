@@ -183,6 +183,9 @@ public enum QWMultimodalTagResolver {
            tokenizer.tokenId(for: "<|vision_end|>") != nil {
             return (imgPiece, "<|vision_start|>" + imgPiece + "<|vision_end|>")
         }
+        if descriptor.imageTokenId >= 0, let piece = tokenizer.piece(descriptor.imageTokenId) {
+            return (piece, piece)
+        }
         return ("<|image_pad|>", canonicalImageMarker)
     }
 

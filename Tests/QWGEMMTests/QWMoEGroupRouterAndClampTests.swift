@@ -70,6 +70,41 @@ final class QWMoEGroupRouterAndClampTests: XCTestCase {
     private static func sigmoid(_ x: Float) -> Float { 1.0 / (1.0 + exp(-x)) }
     private static func silu(_ x: Float) -> Float { x * sigmoid(x) }
 
+    func testWideResidualRouterConsumesEveryWinnerOnce() throws {
+        let hal = try requireGPUHal()
+        let rows = 512, experts = 512
+        let order = [262, 494, 496, 14, 94, 454, 471, 417, 462, 229]
+        let k = order.count
+        let logits = try XCTUnwrap(hal.device.makeBuffer(length: rows * experts * 4, options: .storageModeShared))
+        let bias = try XCTUnwrap(hal.device.makeBuffer(length: experts * 4, options: .storageModeShared))
+        let ids = try XCTUnwrap(hal.device.makeBuffer(length: rows * k * 4, options: .storageModeShared))
+        let weights = try XCTUnwrap(hal.device.makeBuffer(length: rows * k * 4, options: .storageModeShared))
+        bias.contents().initializeMemory(as: Float.self, repeating: 0, count: experts)
+        let input = logits.contents().initializeMemory(as: Float.self, repeating: -8, count: rows * experts)
+        var expected: [UInt32] = []
+        for row in 0..<rows {
+            for (rank, id) in order.enumerated() {
+                let expert = (id + row) % experts
+                input[row * experts + expert] = 4 - Float(rank) * 0.5
+                expected.append(UInt32(expert))
+            }
+        }
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        enc.setComputePipelineState(try hal.pipeline("qwg_moe_route_sigmoid_bias"))
+        for (i, buffer) in [logits, bias, ids, weights].enumerated() { enc.setBuffer(buffer, offset: 0, index: i) }
+        var params: (UInt32, UInt32, UInt32, UInt32, Float) = (UInt32(rows), UInt32(experts), UInt32(k), 1, 1)
+        enc.setBytes(&params, length: MemoryLayout.size(ofValue: params), index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let actual = ids.contents().assumingMemoryBound(to: UInt32.self)
+        if let i = expected.indices.first(where: { actual[$0] != expected[$0] }) {
+            XCTFail("row \(i / k), rank \(i % k): got \(actual[i]), expected \(expected[i])")
+        }
+    }
+
     private static func fwht32(_ v: inout [Float]) {
         v.withUnsafeMutableBufferPointer { buf in
             for b in stride(from: 0, to: buf.count, by: 32) {

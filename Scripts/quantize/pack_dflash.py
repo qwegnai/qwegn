@@ -12,6 +12,29 @@ from hq_blocks import dequant_hq_blocks, hq_block_bytes
 from pack import GROUP, pack_file, resolve_snapshot_dir, sha256
 from shvq import format_any_quant_spec, parse_any_quant_spec
 from verify import audit_pack, read_header
+from w4a8_tile16 import pack_fractional_q4_to_aq4_g256, swizzle_fractional_q4_to_tile16_w4a8
+
+_DFLASH_QAD_MODES = {
+    "w4a8": "w4a8_g256",
+    "w4a8_g256": "w4a8_g256",
+    "aq4_g256": "aq4_g256",
+}
+
+
+def _parse_dflash_quant_spec(spec_str: str) -> tuple[str, tuple | None]:
+    s = spec_str.strip().lower()
+    if s in _DFLASH_QAD_MODES:
+        return _DFLASH_QAD_MODES[s], None
+    parsed = parse_any_quant_spec(spec_str)
+    return format_any_quant_spec(*parsed), parsed
+
+
+def _pack_dflash_qad_linear(wp, sc, off, mode: str) -> tuple:
+    if mode == "w4a8_g256":
+        return swizzle_fractional_q4_to_tile16_w4a8(wp, sc, off), {"bits": 4, "group": 256, "vq": "w4a8"}
+    if mode == "aq4_g256":
+        return pack_fractional_q4_to_aq4_g256(wp, sc, off), {"bits": 4, "group": 256, "vq": "aq"}
+    raise ValueError(f"fractional_q4 drafter tensor requires w4a8_g256 or aq4_g256, got {mode!r}")
 
 DFLASH_RAW_EXACT = {
     "hidden_norm.weight",
@@ -234,19 +257,6 @@ def quantize_dflash_model(
     from safetensors import safe_open
     from safetensors.torch import load_file
 
-    spec = parse_any_quant_spec(quant)
-    quant_canonical = format_any_quant_spec(*spec)
-    mlp_spec = parse_any_quant_spec(mlp_quant) if mlp_quant is not None else spec
-    mlp_canonical = format_any_quant_spec(*mlp_spec)
-    head_spec = parse_any_quant_spec(draft_head_quant) if target_head_source is not None else None
-    head_canonical = format_any_quant_spec(*head_spec) if head_spec is not None else None
-    quant_recorded = (
-        quant_canonical
-        if mlp_canonical == quant_canonical
-        else f"{quant_canonical}__mlp_{mlp_canonical}"
-    )
-    if head_canonical is not None:
-        quant_recorded = f"{quant_recorded}__head_{head_canonical}"
     torch.set_num_threads(min(os.cpu_count() or 8, 16))
     source = resolve_snapshot_dir(source).resolve(strict=True)
     destination = destination.expanduser().absolute()
@@ -282,7 +292,7 @@ def quantize_dflash_model(
     else:
         resolved_hd = int(config["hidden_size"]) // q_heads
 
-    shard_names, expected_shapes = {}, {}
+    shard_names, expected_shapes, tensor_shard = {}, {}, {}
     seen_sources = set()
     for path in files:
         with safe_open(path, framework="pt") as sf:
@@ -291,14 +301,42 @@ def quantize_dflash_model(
                 if name in seen_sources:
                     raise ValueError(f"duplicate source tensor: {name}")
                 seen_sources.add(name)
-                if name in DSPINE_VERSION_TENSORS:
+                tensor_shard[name] = path
+                if name in DSPINE_VERSION_TENSORS or name.endswith((".weight_scale", ".weight_offset")):
                     continue
-                if split_mla_qb and name.endswith(".self_attn.q_b_proj.weight"):
+                if name.endswith(".weight_packed"):
+                    sh = list(sf.get_slice(name).get_shape())
+                    expected_shapes[name[: -len("_packed")]] = [int(sh[0]), int(sh[1]) * 2]
+                elif split_mla_qb and name.endswith(".self_attn.q_b_proj.weight"):
                     pfx = name[: -len("q_b_proj.weight")]
                     expected_shapes[pfx + "q_b_nope_proj.weight"] = [q_heads * nope_d, q_rank]
                     expected_shapes[pfx + "q_b_rope_proj.weight"] = [q_heads * rope_d, q_rank]
                 else:
                     expected_shapes[name] = list(sf.get_slice(name).get_shape())
+
+    has_qad_packed = any(n.endswith(".weight_packed") for n in seen_sources)
+    eff_quant = "w4a8_g256" if (has_qad_packed and quant == "hq4_g32_m5") else quant
+    quant_canonical, spec = _parse_dflash_quant_spec(eff_quant)
+    mlp_canonical, mlp_spec = (
+        _parse_dflash_quant_spec(mlp_quant) if mlp_quant is not None else (quant_canonical, spec)
+    )
+    if has_qad_packed and (spec is not None or mlp_spec is not None):
+        raise ValueError(
+            f"fractional_q4 drafter checkpoint requires w4a8_g256 or aq4_g256 (got quant={quant!r}, mlp={mlp_quant!r})"
+        )
+    if not has_qad_packed and (spec is None or mlp_spec is None):
+        raise ValueError(
+            f"{quant_canonical}/{mlp_canonical} requires a fractional_q4 drafter checkpoint with .weight_packed planes"
+        )
+    head_spec = parse_any_quant_spec(draft_head_quant) if target_head_source is not None else None
+    head_canonical = format_any_quant_spec(*head_spec) if head_spec is not None else None
+    quant_recorded = (
+        quant_canonical
+        if mlp_canonical == quant_canonical
+        else f"{quant_canonical}__mlp_{mlp_canonical}"
+    )
+    if head_canonical is not None:
+        quant_recorded = f"{quant_recorded}__head_{head_canonical}"
 
     draft_head_tensor = None
     resolved_draft_vocab = None
@@ -329,6 +367,15 @@ def quantize_dflash_model(
     if head_canonical is not None and head_canonical not in stats:
         stats[head_canonical] = 0
 
+    def _pop_or_load_aux(local_tensors: dict, aux_key: str):
+        if aux_key in local_tensors:
+            return local_tensors.pop(aux_key)
+        aux_path = tensor_shard.get(aux_key)
+        if aux_path is None:
+            raise ValueError(f"missing fractional_q4 auxiliary tensor: {aux_key}")
+        with safe_open(aux_path, framework="pt") as sf_aux:
+            return sf_aux.get_tensor(aux_key)
+
     def stream():
         nonlocal draft_head_tensor
         if draft_head_tensor is not None and head_spec is not None and head_canonical is not None:
@@ -339,11 +386,23 @@ def quantize_dflash_model(
         for path in files:
             tensors = load_file(path)
             for name in shard_names[path]:
+                if name.endswith((".weight_scale", ".weight_offset")):
+                    tensors.pop(name, None)
+                    continue
                 arr = tensors.pop(name)
                 if name in DSPINE_VERSION_TENSORS:
                     val = int(arr.item())
                     if val != 1:
                         raise ValueError(f"unsupported {name}={val} (expected 1)")
+                    continue
+                if name.endswith(".weight_packed"):
+                    logical_name = name[: -len("_packed")]
+                    sc = _pop_or_load_aux(tensors, f"{logical_name}_scale")
+                    off = _pop_or_load_aux(tensors, f"{logical_name}_offset")
+                    active_q = mlp_canonical if is_dflash_mlp_proj(logical_name) else quant_canonical
+                    payload, hq_meta = _pack_dflash_qad_linear(arr, sc, off, active_q)
+                    stats[active_q] += 1
+                    yield logical_name, payload, ("prepacked_hq4", [int(arr.shape[0]), int(arr.shape[1]) * 2], hq_meta)
                     continue
                 if split_mla_qb and name.endswith(".self_attn.q_b_proj.weight"):
                     pfx = name[: -len("q_b_proj.weight")]

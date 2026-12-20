@@ -632,7 +632,10 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             mla: QWModelDescriptor.MLAConfig? = nil,
             hca: QWModelDescriptor.HCAConfig? = nil,
             mbsa: QWModelDescriptor.BlockSparseGQAConfig? = nil,
-            sinkRel: QWModelDescriptor.AttentionSinkRelConfig? = nil
+            sinkRel: QWModelDescriptor.AttentionSinkRelConfig? = nil,
+            useSandwichNorm: Bool = false,
+            includeGatedNorm: Bool = true,
+            normScaleConfig: QWModelDescriptor.NormScaleConfig? = nil
         ) -> QWModelGeometry {
             QWModelGeometry(descriptor: QWModelDescriptor(
                 family: .qwen38Dense, modelType: "qwen3_5", capabilities: [.moe],
@@ -649,7 +652,9 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
                 ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil, makeNgramVocabDivisibleBy: nil, splitNgramParts: nil,
                 mtpLayers: 2, mtpUseDedicatedEmbeddings: false, eosTokenId: 2,
                 mhcConfig: mhc, hcaConfig: hca, blockSparseGQAConfig: mbsa, mlaConfig: mla, kdaConfig: kda,
-                attentionSinkRelConfig: sinkRel, gatedNormConfig: gatedNorm
+                attentionSinkRelConfig: sinkRel, useSandwichNorm: useSandwichNorm,
+                gatedNormConfig: includeGatedNorm ? gatedNorm : nil,
+                normScaleConfig: normScaleConfig
             ))
         }
         let mlaSparse = QWModelDescriptor.MLAConfig(
@@ -664,6 +669,11 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             makeGeo(hca: hca),
             makeGeo(mbsa: mbsa),
             makeGeo(sinkRel: sinkRel),
+            makeGeo(
+                useSandwichNorm: true,
+                includeGatedNorm: false,
+                normScaleConfig: .init(useUnitEmbedNorm: true, postNormEps: 1e-8)
+            ),
         ]
         let allContainers: Set<QWWeightView.ContainerKind> = [
             .incumbentHQ4G32,
@@ -674,6 +684,8 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             .shvq(bits: 2, group: 32), .shvq(bits: 2, group: 64), .shvq(bits: 2, group: 128),
             .shvq(bits: 3, group: 32), .shvq(bits: 3, group: 64),
             .shvq(bits: 4, group: 32), .shvq(bits: 4, group: 64),
+            .w4a8Swiz(group: 64), .w4a8Swiz(group: 128), .w4a8Swiz(group: 256),
+            .w8a8Swiz(group: 64), .w8a8Swiz(group: 128),
         ]
         let profiles: [QWRuntimeDoorPlanner.ActiveQuantProfile] = [
             .init(containerKinds: allContainers,

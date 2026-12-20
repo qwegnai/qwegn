@@ -27,6 +27,15 @@ extension QWDFlashDrafter {
         specs.append(dflashSpec("qwg_dflash_pack_bf16_taps", dualBasis: true))
         specs.append(dflashSpec("qwg_dflash_rmsnorm", dualBasis: true))
         specs.append(dflashSpec("qwg_dflash_f16_gemv_batched"))
+        if config.convKernelSize > 0 {
+            for m in 1...3 {
+                specs.append(dflashSpec("qwg_gemv_bf16_rows2_m\(m)"))
+            }
+            if halCaps.supportsSimdgroupMMA {
+                specs.append(dflashSpec(halCaps.isMetal4TensorCapable ? "qwg_gemm_bf16_nax_bm32" : "qwg_gemm_bf16_sg_bm32"))
+                specs.append(dflashSpec(halCaps.isMetal4TensorCapable ? "qwg_gemm_bf16_nax_bm64" : "qwg_gemm_bf16_sg_bm64"))
+            }
+        }
         specs.append(dflashSpec("qwg_dflash_conv_apply", dualBasis: true))
         let isD256 = !config.isMLA && config.headDim == 256
         specs.append(dflashSpec(isD256 ? "qwg_dflash_rope_kv_ctx_d256" : "qwg_dflash_rope_kv_ctx"))
@@ -103,6 +112,15 @@ extension QWDFlashDrafter {
             }
         }
         for kind in drafterContainers {
+            if kind.isInt8NAX {
+                let clamps = config.swigluLimit > 0
+                    ? [QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)]
+                    : []
+                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
+                    group: kind.groupSize, bits: kind.bits, useNAX: halCaps.isMetal4TensorCapable, swigluClamps: clamps
+                ))
+                continue
+            }
             let b = kind.bits; let g = kind.groupSize; let shvq = kind.isSHVQ
             if !kind.isIncumbentContainer {
                 if let n = QWGemmAQ.kernelName(bits: b, group: g, isSHVQ: shvq) {

@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.55.2-green.svg" alt="Release v0.55.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.56.0-green.svg" alt="Release v0.56.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -35,7 +35,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.55.2 (Qwegn Agent Launch):** Bundles **`qwg-agent`** (`ADR-026`) directly inside **`Qwegn.app`** with a lazy `/ui?tab=agent` workbench, Seatbelt + `os.Root` workspace jail, hash-checked Undo, parallel tool execution, live `SKILL.md` hot reload, Plan/Autopilot/DAG worktrees, Web/MCP presets, and fail-closed `qwg_guard` integration. Adds **`NemoChonk-Nano-95B-A7B-Preview-QWP_4`** (`+97.4%` prefill at **`2,627.9 tok/s`**, `+37.7%` decode at **`106.4 tok/s`**), **`Nemotron-3.5-Decision-8B-QWP_8`** (`128K`, **`-60.6%` / `37.8×`** warm `16K` State-KV at **`208.6 ms`**), compact MoE kernel wins (**`+89%–138%`** MXFP4/BF16, **`+42%–122%`** MXFP8/NVFP4, `0 B` spill), `15/16` MCP `qwg_verify_claims`, incremental Vault v2 refresh, and idle-gated `.qvec` builds. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.56.0 (Muse-Glimmer 1.5, INT4/INT8 NAX & Qwegn Agent Upgrades):** Adds native **`Muse-Glimmer-1.5-30B-QAT-QWP_4`** support (`18.82 GiB`, **`170.59 tok/s`** lossless `DFlash-2` **`7.77×`**, **`2,038.2 tok/s`** prefill, **`1M` `f16` KV**, **`79/100`** Code, **`100%`** `llmprobe`), **`Tile16_W4A8_G{64,128,256}`** (`+31.6–46.6%` prefill) and **`Tile16_W8A8_G{64,128}`** (`+28.5–43.0%` prefill, **`96.0 TFLOPS`** peak) Metal 4 INT8 NAX containers with lossless HF INT4/INT8 importers, auto-route sampling buckets, `POST /v1/cognitive/guard/batch`, and major **`qwg-agent`** upgrades (Host & Full Access modes with login-shell env, preset & per-turn sampling overrides, `AGENTS.md` instruction loading, tool-card **Stop** button, media attachment lightbox, diff `+/-` badges, Plan approval strip, uncapped Autopilot, and scaled compaction). See [CHANGELOG.md](CHANGELOG.md).
 
 <p align="center">
   <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.2 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
@@ -218,6 +218,7 @@ Official packs are listed with architecture cards and `llmprobe` fidelity suites
 | [`Qwen3.8-Flash-Next-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen3.8-Flash-Next-QWP-Mixed) | 48L MoE (`12` QSA + `36` GDN, PLE, ViT) | `HQ8 + HQ4 + VQ2` (`98.4 GiB`) | **3,035 tok/s** | **177.2 tok/s** DF2 (`121.4` CLI · `125.9` `T=1` · `10/10` Code-10) | `1M` `e-means` (`1,888 / 63.7 tok/s`) | [Card](docs/models.md#qwen38-flash-next) |
 | [`Ling-3.2-air-QWP-Mixed`](https://huggingface.co/qwegnai/Ling-3.2-air-QWP-Mixed) | 42L `bailing_moe_v3_vl` (`35` KDA + `7` MLA, ViT) | `HQ8 + SHVQ3` (`52.2 GiB`) | **3,204 tok/s** (`3,128` `@4K`) | **118.5 tok/s** (`105.4` srv · `103.1` NextN) | `262K` (`3/3` needle `16.9K–137.4K`) | [Card](docs/models.md#ling-32-air) |
 | [`Edge0-145B-QWP-Mixed`](https://huggingface.co/qwegnai/Edge0-145B-QWP-Mixed) | 48L `145B` MoE + `VQ2` PLE | `HQ8 + HQ4 + VQ2` (`83.1 GiB`) | **2,413 tok/s** (`2,202` srv) | **142.3 tok/s** (`73.1` srv · `83/100` Code) | `1M` UMA (`1,612` `@358.7K` `3/3`) | [Card](docs/models.md#edge0-145b) |
+| [`Muse-Glimmer-1.5-30B-QAT-QWP_4`](https://huggingface.co/qwegnai/Muse-Glimmer-1.5-30B-QAT-QWP_4) *(QAD)* | 52L dense (`39` SWA-`2048` + `13` global NoPE, ViT-G/14) | `Tile16_W4A8_G256` (`18.82 GiB` disk, `15.92 GiB` RSS w/ DF2) | **2,038.2 tok/s** (`113.7 TOPS`) | **170.59 tok/s** `DFlash-2` (**`7.77×`** · `490.7` peak) | `1M` `f16` KV (`3/3` NIAH · `79/100` Code · `100%` API) | [Card](docs/models.md) |
 | `NemoChonk-Nano-95B-A7B-Preview-QWP_4` | `mistral_large5` (`WideResidual`, GDP, `SparseMQA`, `512` exp, Pixtral) | `MXFP4_G32 + HQ4_G32` (`53.40 GiB`) | **2,627.9 tok/s** (`+97.4%`) | **106.4 tok/s** srv (`+37.7%` · `76/100` Code) | `1M` `q4` KV (`16K/64K` `3/3` NIAH) | [Card](docs/models.md) |
 | [`SenseNova-Loop-9B-QWP_4`](https://huggingface.co/qwegnai/SenseNova-Loop-9B-QWP_4) | 56L `2×` looped `F32` mHC + ViT | `HQ4_G32` (`7.4 GiB`) | **2,045 tok/s** | **165.7 tok/s** (`153.0` `B=4`) | `524K` YaRN (`49.4 tok/s` `@1M`) | [Card](docs/models.md#sensenova-loop-9b) |
 | [`Qwen3.8-27B-QWP_4`](https://huggingface.co/qwegnai/Qwen3.8-27B-QWP_4) | 64L dense (`16` GQA + `48` GDN, ViT) | `HQ4_G32` (+ `DSpine`/`DF2`) | **1,043 tok/s** | **154.2 tok/s** DF2 (`109.9` CLI) / **148.0** DSpine (`106.2` CLI) | `1M` `e-means` (`831 / 36.5 tok/s`) | [Card](docs/models.md#qwen38-27b) |
@@ -315,7 +316,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.55.2},
+  version = {0.56.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

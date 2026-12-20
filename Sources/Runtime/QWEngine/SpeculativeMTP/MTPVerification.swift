@@ -140,12 +140,22 @@ extension QWEngineDriver {
             self.activeCB = cb
             self.stepCBs = stageProfiler == nil ? [] : nil
             commandFrame.resetColdTelemetry()
+            let finalDFlashSlot = dflashDrafter?.tapCaptureSink.slot(
+                forVirtualLayer: geometry.executionPlan.count, physicalLayer: geometry.numLayers) ?? -1
+            var dflashPreprojGen: UInt64 = 0
+            if let df = dflashDrafter, session.dflashSlot != nil,
+               df.canPreprojectContext(rows: rowCount, finalSlotTapped: finalDFlashSlot >= 0) {
+                dflashPreprojGen = df.markContextPreprojected(startPosition: session.position, projectedRows: rowCount)
+            }
             var finishedCleanly = false
             defer {
                 if finishedCleanly {
                     commandFrame.closeActiveEncoder()
                     commandFrame.clearActiveBindings()
                 } else {
+                    if dflashPreprojGen != 0 {
+                        dflashDrafter?.invalidatePreprojectedContext()
+                    }
                     commandFrame.abortIncomplete(
                         admission: admission, session: session,
                         includeActiveCB: true, markSessionFailed: true,
@@ -161,8 +171,9 @@ extension QWEngineDriver {
                                     activeRows: rowCount,
                                     unrotateForF16Head: hal.weightBasis.rotatesActivations,
                                     multimaxParams: multimaxParams,
-                                    headInput: hasSandwichGatedNorm ? verifyWindow.normalized : nil,
+                                    headInput: geometry.useSandwichNorm ? verifyWindow.normalized : nil,
                                     softcap: geometry.finalLogitSoftcapping ?? 0.0,
+                                    logitScale: geometry.logitOutputMultiplier,
                                     greedyArgmaxOnly: greedyArgmaxOnly,
                                     outOfPlaceGDN: gdnReplayCheckpoint.layers > 0,
                                     windowEncoder: {
@@ -173,7 +184,15 @@ extension QWEngineDriver {
                                             stageProfiler: stageProfiler)
                                     },
                                     currentCommandBuffer: { self.activeCB ?? cb },
-                                    stageProfiler: stageProfiler) { _ in }
+                                    stageProfiler: stageProfiler,
+                                    postHeadEncoder: dflashPreprojGen != 0 ? { enc in
+                                        guard let df = self.dflashDrafter else { return }
+                                        try df.encodeContextProjectionFC(enc, rows: rowCount)
+                                        if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                                        df.encodeContextProjectionNorm(enc, rows: rowCount)
+                                        if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                                        try df.encodeContextProjectionKV(enc, rows: rowCount)
+                                    } : nil) { _ in }
             let finalCB = self.activeCB ?? cb
             finalCB.commit()
             finalCB.waitUntilCompleted()
@@ -212,6 +231,9 @@ extension QWEngineDriver {
                 throw hal.annotatedCommandBufferError(finalCB, context: "verify GPU failure")
             }
             finishedCleanly = true
+            if dflashPreprojGen != 0 {
+                dflashDrafter?.armPreprojectedContext(generation: dflashPreprojGen)
+            }
             let resolvedTokens: [Int]
             if let explicitTokens {
                 resolvedTokens = explicitTokens
@@ -330,9 +352,16 @@ extension QWEngineDriver {
         if let embedTable = deviceEmbedding {
             enc.useResource(embedTable.buffer, usage: .read)
             enc.useResource(embedTable.tokens, usage: .read)
+            let hiddenRows = prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16)
             try embedTable.encodeRows(
                 enc, tokensBuffer: embedTable.tokens, tokensByteOffset: 0, rows: activeRows,
-                destination: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16))
+                destination: hiddenRows)
+            if geometry.useUnitEmbedNorm {
+                enc.memoryBarrier(scope: .buffers)
+                try QWNorm.encodeUnitRMSNorm(
+                    enc, hal: hal, x: hiddenRows, out: hiddenRows,
+                    rows: activeRows, hidden: h, eps: geometry.rmsEps)
+            }
             needsEntryBarrier = true
         }
         if let firstP = plan.first, layersW[firstP].mhc == nil || geometry.mhcConfig == nil {
@@ -441,6 +470,19 @@ extension QWEngineDriver {
                     xRot32: moeBridge?.xRot32, xPlain32: moeBridge?.xPlain32,
                     skipRot32: moeBridge?.skipRot32 ?? false)
                 enc.memoryBarrier(scope: .buffers)
+            } else if geometry.useSandwichNorm,
+                      let postAttn = weights.postSelfAttnNorm {
+                try QWNorm.encodePostRMSNormSandwichResidual(
+                    enc, hal: hal,
+                    residual: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16),
+                    branch: prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16),
+                    postGamma: postAttn, nextPreGamma: weights.ln2,
+                    nextOut: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16),
+                    rows: activeRows, hidden: h,
+                    postEps: geometry.postNormEps, preEps: geometry.rmsEps,
+                    postUnitOffset: true, preUnitOffset: true,
+                    applyFwht32: hal.weightBasis.rotatesActivations)
+                enc.memoryBarrier(scope: .buffers)
             } else {
                 try encodeRMSNormResidualFast(enc, x: mtpBatchedMLP.downRows, gamma: weights.ln2,
                     out: normalized, residual: window.hidden, rows: activeRows, moeBridge: moeBridge)
@@ -523,6 +565,19 @@ extension QWEngineDriver {
                     residual: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16),
                     postWeights: gn.postFFN, nextPreWeights: nextGated,
                     out: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16))
+                enc.memoryBarrier(scope: .buffers)
+            } else if geometry.useSandwichNorm,
+                      let postFFN = weights.postFFNNorm {
+                try QWNorm.encodePostRMSNormSandwichResidual(
+                    enc, hal: hal,
+                    residual: prefixRows(window.hidden, rows: activeRows, cols: h, dt: .f16),
+                    branch: prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16),
+                    postGamma: postFFN, nextPreGamma: gamma,
+                    nextOut: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16),
+                    rows: activeRows, hidden: h,
+                    postEps: geometry.postNormEps, preEps: geometry.rmsEps,
+                    postUnitOffset: true, preUnitOffset: true,
+                    applyFwht32: hal.weightBasis.rotatesActivations)
                 enc.memoryBarrier(scope: .buffers)
             } else {
                 try encodePostMLPLayerBoundary(

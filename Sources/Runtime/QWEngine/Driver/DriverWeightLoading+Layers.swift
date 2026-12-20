@@ -96,18 +96,25 @@ extension QWEngineDriver.WeightLoader {
                 )
                 let guEntry = try? pk?.entry(resolveName(guName))
                 let dnEntry = try? pk?.entry(resolveName(dnName))
-                guard let guView = QWWeightView(blocks: guBlocks, n: resE * 2 * I, k: outDim,
-                                                bits: guEntry?.hqBits ?? format.expertBits,
-                                                groupSize: guEntry?.hqGroup ?? format.expertGroupSize,
-                                                isRotated: hl.weightBasis.rotatesActivations,
-                                                isIncumbentContainer: guEntry?.isIncumbentHQ4 ?? format.expertIsIncumbentContainer,
-                                                isSHVQ: guEntry?.isSHVQ ?? format.expertIsSHVQ),
-                      let downView = QWWeightView(blocks: downBlocks, n: resE * outDim, k: I,
-                                                  bits: dnEntry?.hqBits ?? format.expertDownBits,
-                                                  groupSize: dnEntry?.hqGroup ?? format.expertDownGroupSize,
-                                                  isRotated: hl.weightBasis.rotatesActivations,
-                                                  isIncumbentContainer: dnEntry?.isIncumbentHQ4 ?? format.expertDownIsIncumbentContainer,
-                                                  isSHVQ: dnEntry?.isSHVQ ?? format.expertDownIsSHVQ) else {
+                let maybeGu: QWWeightView? = (guEntry?.isInt8NAX == true)
+                    ? QWWeightView(blocks: guBlocks, n: resE * 2 * I, k: outDim,
+                                   containerKind: guEntry!.isW8A8 ? .w8a8Swiz(group: guEntry!.hqGroup) : .w4a8Swiz(group: guEntry!.hqGroup))
+                    : QWWeightView(blocks: guBlocks, n: resE * 2 * I, k: outDim,
+                                   bits: guEntry?.hqBits ?? format.expertBits,
+                                   groupSize: guEntry?.hqGroup ?? format.expertGroupSize,
+                                   isRotated: hl.weightBasis.rotatesActivations,
+                                   isIncumbentContainer: guEntry?.isIncumbentHQ4 ?? format.expertIsIncumbentContainer,
+                                   isSHVQ: guEntry?.isSHVQ ?? format.expertIsSHVQ)
+                let maybeDn: QWWeightView? = (dnEntry?.isInt8NAX == true)
+                    ? QWWeightView(blocks: downBlocks, n: resE * outDim, k: I,
+                                   containerKind: dnEntry!.isW8A8 ? .w8a8Swiz(group: dnEntry!.hqGroup) : .w4a8Swiz(group: dnEntry!.hqGroup))
+                    : QWWeightView(blocks: downBlocks, n: resE * outDim, k: I,
+                                   bits: dnEntry?.hqBits ?? format.expertDownBits,
+                                   groupSize: dnEntry?.hqGroup ?? format.expertDownGroupSize,
+                                   isRotated: hl.weightBasis.rotatesActivations,
+                                   isIncumbentContainer: dnEntry?.isIncumbentHQ4 ?? format.expertDownIsIncumbentContainer,
+                                   isSHVQ: dnEntry?.isSHVQ ?? format.expertDownIsSHVQ)
+                guard let guView = maybeGu, let downView = maybeDn else {
                     throw QWEngineDriverError.weightMissing(guName, "moe bank view invalid")
                 }
                 gu = guView
@@ -131,22 +138,14 @@ extension QWEngineDriver.WeightLoader {
                 }
                 let (guBank, _) = try concatQ4(guSpecs, k: outDim)
                 let (downBank, _) = try concatQ4(downSpecs, k: I)
-                guard let guView = QWWeightView(blocks: guBank.blocks, n: resE * 2 * I, k: outDim,
-                                             bits: format.expertBits, groupSize: format.expertGroupSize,
-                                             isRotated: hl.weightBasis.rotatesActivations,
-                                             isIncumbentContainer: format.expertIsIncumbentContainer,
-                                             isSHVQ: format.expertIsSHVQ),
-                      let downView = QWWeightView(blocks: downBank.blocks, n: resE * outDim, k: I,
-                                                 bits: format.expertDownBits, groupSize: format.expertDownGroupSize,
-                                                 isRotated: hl.weightBasis.rotatesActivations,
-                                                 isIncumbentContainer: format.expertDownIsIncumbentContainer,
-                                                 isSHVQ: format.expertDownIsSHVQ) else {
-                    throw QWEngineDriverError.weightMissing(blk + "mlp.experts", "moe bank view invalid")
-                }
-                gu = guView
-                down = downView
+                gu = guBank
+                down = downBank
             }
-            let coldBanks = coldE > 0 ? try ensureSharedColdBanks(coldE: coldE, i: I, h: outDim) : nil
+            let coldBanks = coldE > 0
+                ? try ensureSharedColdBanks(
+                    coldE: coldE, i: I, h: outDim,
+                    guKind: gu.containerKind, downKind: down.containerKind)
+                : nil
             let coldBanksB = coldE > 0 ? sharedColdBanksB : nil
             let coldStreamer: ColdExpertStreamer?
             if let cb = coldBanks, let io = self.io {
@@ -247,18 +246,9 @@ extension QWEngineDriver.WeightLoader {
                 : nil
             if let moe {
                 let outDim = geometry.moeRoutedDim
-                guard let v = QWMLPWeight(blocks: moe.gateUp.blocks,
-                                         n: 2 * geometry.moeIntermediate,
-                                         k: outDim,
-                                         bits: moe.gateUp.bits,
-                                         groupSize: moe.gateUp.groupSize,
-                                         isRotated: moe.gateUp.isRotated,
-                                         isIncumbentContainer: moe.gateUp.isIncumbentContainer,
-                                         isSHVQ: moe.gateUp.isSHVQ) else {
-                    throw QWEngineDriverError.weightMissing(blk + "mlp.experts", "moe gu view invalid")
-                }
+                let guFirst = try firstExpert(moe.gateUp, rows: 2 * geometry.moeIntermediate)
                 let down = try firstExpert(moe.down, rows: outDim)
-                return (v, down, moe)
+                return (QWMLPWeight(view: guFirst), down, moe)
             }
             let gu = try packedGU(blk)
             let downName: String
@@ -345,7 +335,19 @@ extension QWEngineDriver.WeightLoader {
                 ? (blk + "self_attn.q_norm.weight")
                 : (hasTensor(blk + "self_attn.q_layernorm.weight")
                     ? (blk + "self_attn.q_layernorm.weight") : nil)
-            let wq: QWTensorValue? = try qNormName.map { try f16wNorm($0, geometry.headDim) }
+            let wq: QWTensorValue?
+            if let qNormName {
+                wq = try f16wNorm(qNormName, geometry.headDim)
+            } else if geometry.scalelessQKNorm {
+                let scaleBits = QWQuant.f32tof16Bits((geometry.qkScaleFactor ?? 1.0) - 1.0)
+                let t = try allocateWeight(QWTensorShape([geometry.headDim], .f16))
+                let dst = t.region.buffer.contents().advanced(by: t.region.base + t.offset)
+                    .assumingMemoryBound(to: UInt16.self)
+                for idx in 0..<geometry.headDim { dst[idx] = scaleBits }
+                wq = t
+            } else {
+                wq = nil
+            }
             // wk contract (C16 law): [kvHeads·headDim] — tile k_norm ×kvHeads.
             let kNormName = hasTensor(blk + "self_attn.k_norm.weight")
                 ? (blk + "self_attn.k_norm.weight")
@@ -362,6 +364,13 @@ extension QWEngineDriver.WeightLoader {
                          .copyMemory(from: raw.baseAddress!, byteCount: geometry.headDim * 2)
                     }
                 }
+                wkT = t
+            } else if geometry.scalelessQKNorm {
+                let totalKV = geometry.kvHeads * geometry.headDim
+                let t = try allocateWeight(QWTensorShape([totalKV], .f16))
+                let dst = t.region.buffer.contents().advanced(by: t.region.base + t.offset)
+                    .assumingMemoryBound(to: UInt16.self)
+                for idx in 0..<totalKV { dst[idx] = 0 }
                 wkT = t
             }
             let mbsaW: QWMBSAAttnOperator.LayerWeights?

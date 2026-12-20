@@ -69,6 +69,19 @@ public struct QWModelGeometry: Sendable, Equatable {
     public var sparseMQAConfig: QWModelDescriptor.SparseMQAConfig? { descriptor.sparseMQAConfig }
     public var useSandwichNorm: Bool { descriptor.useSandwichNorm }
     public var finalLogitSoftcapping: Float? { descriptor.finalLogitSoftcapping }
+    public var normScaleConfig: QWModelDescriptor.NormScaleConfig? { descriptor.normScaleConfig }
+    public var useUnitEmbedNorm: Bool { descriptor.normScaleConfig?.useUnitEmbedNorm ?? false }
+    public var postNormEps: Float { descriptor.normScaleConfig?.postNormEps ?? rmsEps }
+    public var finalNormIsPlusOne: Bool { descriptor.normScaleConfig?.finalNormIsPlusOne ?? normGammaIsPlusOne }
+    public var qkScaleFactor: Float? { descriptor.normScaleConfig?.qkScaleFactor }
+    public var scalelessQKNorm: Bool { descriptor.normScaleConfig?.scalelessQKNorm ?? false }
+    public var logitOutputMultiplier: Float { descriptor.normScaleConfig?.logitOutputMultiplier ?? 1.0 }
+    public func layerIsNoPE(_ layer: Int) -> Bool { descriptor.normScaleConfig?.layerIsNoPE(layer) ?? false }
+    public func virtualLayerIsNoPE(_ virtualLayer: Int) -> Bool {
+        let plan = descriptor.executionPlan
+        guard (0..<plan.count).contains(virtualLayer) else { return false }
+        return layerIsNoPE(plan[virtualLayer])
+    }
     public var hasBiasCorrectedRouter: Bool { descriptor.hasBiasCorrectedRouter }
     public var effectiveResidentExperts: Int { descriptor.effectiveResidentExperts }
     public func withResidentExperts(_ count: Int?) -> QWModelGeometry {

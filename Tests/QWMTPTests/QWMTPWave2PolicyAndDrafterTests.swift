@@ -41,6 +41,23 @@ final class QWMTPWave2PolicyAndDrafterTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(next, 5, "slow M1-Base 180 ms timing must not collapse dense 27B to d=3")
     }
 
+    func testFlatNAXTile16RetainsFullDepthForDenseBlockDiffusionOnly() {
+        var flatDense = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: false), flatNAXTile16: true)
+        var adaptiveDense = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: false), flatNAXTile16: false)
+        var moePolicy = QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: true), flatNAXTile16: true)
+        for _ in 0..<8 {
+            XCTAssertEqual(flatDense.selectDraftCount(maxDrafts: 15), 15)
+            flatDense.observeRound(draftCount: 15, accepted: 1, roundMs: 56.0)
+            _ = adaptiveDense.selectDraftCount(maxDrafts: 15)
+            adaptiveDense.observeRound(draftCount: 15, accepted: 1, roundMs: 105.0)
+            _ = moePolicy.selectDraftCount(maxDrafts: 15)
+            moePolicy.observeRound(draftCount: 15, accepted: 1, roundMs: 95.0)
+        }
+        XCTAssertEqual(flatDense.selectDraftCount(maxDrafts: 15), 15)
+        XCTAssertLessThan(adaptiveDense.selectDraftCount(maxDrafts: 15), 15)
+        XCTAssertLessThan(moePolicy.selectDraftCount(maxDrafts: 15), 15)
+    }
+
     func testDFlashConfigFlatJsonFallbacksAndSafeWindowCap() throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("qwdflash_cfg_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)

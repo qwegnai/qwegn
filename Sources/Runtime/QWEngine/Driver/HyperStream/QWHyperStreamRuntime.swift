@@ -245,10 +245,27 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             let st = try QWSafeTensorsContainer(url: location.weights)
             loader = FNPackLoader(st: st, descriptor: desc)
         }
-        let useStandardBasis = loader.st.map(FNGPULoader.hasNativeAffineWeights) ?? false
+        let packProbed = self.pack.map(QWRuntimeDoorPlanner.ActiveQuantProfile.probeContainers(in:))
+        let useStandardBasis = loader.st.map(FNGPULoader.hasNativeAffineWeights)
+            ?? (packProbed.map { !$0.usesRotated && !$0.containers.isEmpty } ?? false)
         let hal = try QWHal(geometry: QWModelGeometry(descriptor: desc),
                             weightBasis: useStandardBasis ? .standard : .rotated)
         self.hal = hal
+        if packProbed?.containers.contains(where: \.isInt8NAX) == true {
+            var maxK = max(
+                (desc.hcCount ?? 1) * desc.hidden,
+                max(desc.qHeads * desc.headDim,
+                    max(desc.gdnVHeads * desc.gdnHeadDim,
+                        max(desc.denseIntermediate ?? 0,
+                            max(desc.moeIntermediate ?? 0, desc.sharedExpertIntermediate ?? 0))))
+            )
+            if let p = self.pack {
+                for entry in p.tensors.values where entry.isInt8NAX {
+                    if let cols = entry.shape.last { maxK = max(maxK, cols) }
+                }
+            }
+            _ = try hal.prepareW4A8Scratch(maxRows: min(max(16, resolvedChunk), 1024), maxK: maxK)
+        }
         let useDFlash = FNGPUDFlash.isDFlashName(mtpBackend) && mtpDrafts > 0
         let preferDSpine = QWDFlashFootprint.isDSpineName(mtpBackend)
         let perTokBytes = FNGPUDFlash.adjustedPerTokenKVBytes(
@@ -535,12 +552,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 self.dflash = drafter
                 self.dflashPrefixMarker = FNGPUDFlash.dflashGeometryMarker(config: drafter.config)
                 self.dflashMaxDrafts = min(FNGPUDFlash.maxDrafts, max(1, drafter.config.blockSize - 1))
-                self.dflashHeadStorage = QWHeadWeight(
-                    blocks: headBank.blocks, n: headBank.n, k: headBank.k,
-                    bits: headBank.bits, groupSize: headBank.groupSize,
-                    isRotated: headBank.isRotated, isIncumbentContainer: headBank.isIncumbentContainer,
-                    isSHVQ: headBank.isSHVQ
-                ).map { .q4g($0) }
+                self.dflashHeadStorage = (headBank.containerKind == .bf16)
+                    ? .bf16(headBank.blocks)
+                    : .q4g(headBank)
                 self.mtp = nil
             } else {
                 self.dflash = nil

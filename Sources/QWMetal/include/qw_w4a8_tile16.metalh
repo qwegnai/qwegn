@@ -1,0 +1,83 @@
+// qw_w4a8_tile16.metalh — Swizzled 16xG W4A8/W8A8 tiles and shared epilogue helpers.
+#pragma once
+
+#include <metal_stdlib>
+#include "qw_fastmath_safe.metalh"
+using namespace metal;
+
+template <uint SUBS>
+struct Tile16_W4A8 {
+    uint2 qs[SUBS][32];
+    half2 sb[16];
+};
+
+// W8A8 stores signed int8 weights and half2(scale, bias') where bias' = bias + 128 * scale.
+template <uint SUBS>
+struct Tile16_W8A8 {
+    uint4 qs[SUBS][32];
+    half2 sb[16];
+};
+
+template <uint BITS, uint SUBS>
+struct Tile16_IntNAX_T {
+    using type = Tile16_W4A8<SUBS>;
+};
+
+template <uint SUBS>
+struct Tile16_IntNAX_T<8u, SUBS> {
+    using type = Tile16_W8A8<SUBS>;
+};
+
+template <uint BITS, uint SUBS>
+using Tile16_IntNAX = typename Tile16_IntNAX_T<BITS, SUBS>::type;
+
+using Tile16_W4A8_G64  = Tile16_W4A8<2>;
+using Tile16_W4A8_G128 = Tile16_W4A8<4>;
+using Tile16_W4A8_G256 = Tile16_W4A8<8>;
+using Tile16_W8A8_G64  = Tile16_W8A8<2>;
+using Tile16_W8A8_G128 = Tile16_W8A8<4>;
+
+struct QWW4A8Params {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  yStride;
+    uint  flags;
+    float scale;
+    float logitScale;
+    float softcap;
+};
+
+struct QWW4A8GdnCtrlParams {
+    uint rows;
+    uint totalN;
+    uint aRow0;
+    uint vHeads;
+    uint flags;
+};
+
+static inline float qw_w4a8_apply_epilogue(float v, uint epi, float scale, float logitScale, float cap) {
+    if (epi == 1u) {
+        const float s = v / scale;
+        return s / (1.0f + exp(-s));
+    }
+    if (epi == 2u) {
+        return 1.0f / (1.0f + exp(-v));
+    }
+    if (epi == 4u) {
+        if (!qw_is_finite_bits(v)) return v;
+        const float s = v * logitScale;
+        return !(cap > 0.0f) ? s : (precise::tanh(clamp(s / cap, -15.0f, 15.0f)) * cap);
+    }
+    return v;
+}
+
+static inline void qw_w4a8_argmax_step(float v, uint row, thread uint& bh, thread uint& bl) {
+    const bool bad = !qw_is_finite_bits(v);
+    const uint kh = bad ? 0xFFFFFFFFu : qw_sortable_f32_u32(v);
+    const uint kl = bad ? 0u : ~row;
+    if (kh > bh || (kh == bh && kl > bl)) {
+        bh = kh;
+        bl = kl;
+    }
+}

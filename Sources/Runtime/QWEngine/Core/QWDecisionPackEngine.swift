@@ -121,6 +121,15 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         self.topoAttn = try QWDecisionTopologyAttn(hal: hal)
         self.headOp = try QWDecisionHeadOperator(hal: hal)
         self.scratchArena = QWDecisionScratchArena(hal: hal)
+        if quantProfile.containers.contains(where: \.isInt8NAX) {
+            var maxK = max(geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
+            if let pack = quantProfile.pack {
+                for entry in pack.tensors.values where entry.isInt8NAX {
+                    if let cols = entry.shape.last { maxK = max(maxK, cols) }
+                }
+            }
+            _ = try hal.prepareW4A8Scratch(maxRows: 4096, maxK: maxK)
+        }
         hal.freezePipelines()
     }
 

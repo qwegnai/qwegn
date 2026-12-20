@@ -237,12 +237,16 @@ public enum QWChatTurnPreparer {
             wire = try chatTemplate.render(messages: prefixMsgs, options: tplOpts)
             if chatTemplate.isInkling2Template {
                 wire += "<|message_model|><|content_text|>"
+            } else if chatTemplate.isChannelProtocol {
+                wire += " to=user<|message|>"
             }
             wire += lastMsg.extractTextContent()
         } else {
             wire = try chatTemplate.render(messages: msgs, options: tplOpts)
             if chatTemplate.isInkling2Template && !shouldThink && (!hasActiveTools || enforceJson || isConstrainedJson) {
                 wire += "<|message_model|><|content_text|>"
+            } else if chatTemplate.isChannelProtocol && !shouldThink && (!hasActiveTools || enforceJson || isConstrainedJson) {
+                wire += " to=user<|message|>"
             }
             if isConstrainedJson {
                 wire += "{"

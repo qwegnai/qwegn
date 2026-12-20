@@ -33,9 +33,9 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         let qNorm: QWTensorValue
         let kNorm: QWTensorValue
         let attnConvBase: QWTensorValue?
-        let attnConvProj: QWTensorValue?
+        let attnConvProj: QWGemmFP.BF16Bank?
         let mlpConvBase: QWTensorValue?
-        let mlpConvProj: QWTensorValue?
+        let mlpConvProj: QWGemmFP.BF16Bank?
         let qkvProj: DFlashLinearWeight
         let kvProj: DFlashLinearWeight
         let oProj: DFlashLinearWeight
@@ -63,10 +63,14 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     let hal: QWHal
     let weightBuffer: any MTLBuffer
     let scratchBuffer: any MTLBuffer
+    public let w4a8Scratch: QWW4A8Scratch?
 
     public var weightBytes: Int { weightBuffer.length }
-    public var totalBytes: Int { weightBuffer.length + scratchBuffer.length }
-    public var residentBuffers: [any MTLBuffer] { [weightBuffer, scratchBuffer] }
+    public var totalBytes: Int { weightBuffer.length + scratchBuffer.length + (w4a8Scratch?.byteLength ?? 0) }
+    public var residentBuffers: [any MTLBuffer] {
+        if let w4a8 = w4a8Scratch { return [weightBuffer, scratchBuffer, w4a8.buffer] }
+        return [weightBuffer, scratchBuffer]
+    }
 
     let fc: DFlashLinearWeight
     let hiddenNorm: QWTensorValue
@@ -163,7 +167,8 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             throw QWDFlashError.packMissing(resolvedURL.path)
         }
         self.packPath = resolvedURL.path
-        self.config = preloadedConfig ?? QWDFlashConfig.load(from: resolvedURL, topKOverride: selectorTopK)
+        self.config = preloadedConfig
+            ?? QWDFlashConfig.load(from: resolvedURL, topKOverride: selectorTopK, target: geometry.descriptor)
         let virtualCap = self.config.usesVirtualCapture(for: geometry.descriptor)
         self.usesVirtualLayerCapture = virtualCap
         let layerBound = virtualCap ? max(geometry.numLayers, geometry.numVirtualLayers) : geometry.numLayers
@@ -207,7 +212,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             qwpIO = PlaneIO(pack: openedPack, policy: LoadPolicy(descriptor: openedPack.descriptor))
             wCapacity = Self.computeWeightCapacity(pack: openedPack)
             let fcEntry = try? openedPack.entry("fc.weight")
-            drafterRotated = fcEntry.map { ($0.rawOff == nil) && ($0.hq?.vq != "aq") } ?? hal.weightBasis.rotatesActivations
+            drafterRotated = fcEntry.map { ($0.rawOff == nil) && $0.isRotatedHQ } ?? hal.weightBasis.rotatesActivations
         }
         let resolvedHeadRotated = headRotated ?? hal.weightBasis.rotatesActivations
         self.isRotatedDrafter = drafterRotated
@@ -379,9 +384,13 @@ public final class QWDFlashDrafter: @unchecked Sendable {
                 let qNorm = try loadF16(p + "self_attn.q_norm.weight", config.headDim)
                 let kNorm = try loadF16(p + "self_attn.k_norm.weight", config.headDim)
                 let attnConvBase = hasConv ? try loadF16(p + "attention_conv.base_kernel", 2 * config.convKernelSize * H) : nil
-                let attnConvProj = hasConv ? try loadF16(p + "attention_conv.kernel_projection.weight", convProjDim * H) : nil
+                let attnConvProj = hasConv
+                    ? QWGemmFP.BF16Bank(weights: QWFPBufferSlice(try loadRawBF16(p + "attention_conv.kernel_projection.weight", convProjDim * H)), n: convProjDim, k: H)
+                    : nil
                 let mlpConvBase = hasConv ? try loadF16(p + "mlp_conv.base_kernel", 2 * config.convKernelSize * H) : nil
-                let mlpConvProj = hasConv ? try loadF16(p + "mlp_conv.kernel_projection.weight", convProjDim * H) : nil
+                let mlpConvProj = hasConv
+                    ? QWGemmFP.BF16Bank(weights: QWFPBufferSlice(try loadRawBF16(p + "mlp_conv.kernel_projection.weight", convProjDim * H)), n: convProjDim, k: H)
+                    : nil
 
                 let qkvWeight: DFlashLinearWeight
                 let kvWeight: DFlashLinearWeight
@@ -551,6 +560,13 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             for lw in mlaL { allQuantViews.append(contentsOf: lw.quantViews) }
         }
         let hasQuantWeights = !allQuantViews.isEmpty
+        if allQuantViews.contains(where: \.isInt8NAX) || !effectiveHeadRotated {
+            let maxW4A8Rows = min(max(maxB, 256), max(16, maxCtx))
+            let maxW4A8K = max(max(1, config.targetLayerIds.count) * H, max(I, geometry.hidden))
+            self.w4a8Scratch = QWW4A8Scratch(device: hal.device, maxRows: maxW4A8Rows, maxK: maxW4A8K)
+        } else {
+            self.w4a8Scratch = nil
+        }
         let specs = Self.requiredPipelineSpecs(
             config: config,
             geometry: geometry,
@@ -666,7 +682,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.psoGateUpFwht32Batched = guMap
         self.psoGateUpFwht32BatchedAQ4 = guAQ4Map
         let qPSOs = try Self.loadQuantPipelines(hal: hal, views: allQuantViews)
-        for w in allQuantViews where !Self.usesQ4GMKernel(w) {
+        for w in allQuantViews where !Self.usesQ4GMKernel(w) && !w.isInt8NAX {
             let key = DrafterQuantKey(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ)
             guard qPSOs[key] != nil else {
                 throw QWDFlashError.state("QWDFlashDrafter: missing quant pipelines for \(w.formatName)")

@@ -387,4 +387,112 @@ final class QWDFlashWave1ParityTests: XCTestCase {
             XCTAssertTrue("\(err)".contains("context_input_norm"), "Unexpected error: \(err)")
         }
     }
+
+    func testMuseGlimmerAssistantDFlash2ConfigLoad() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("qwdflash_mg_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let cfgObj: [String: Any] = [
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 6656,
+            "intermediate_size": 19968,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": ["rope_theta": 500000.0, "rope_type": "default"],
+            "vocab_size": 202048,
+            "sliding_window": 2048,
+            "use_sliding_window": true,
+            "dflash_config": [
+                "block_size": 16,
+                "mask_token_id": 201818,
+                "target_layer_ids": [1, 13, 25, 37, 49],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: cfgObj).write(to: tmp.appendingPathComponent("config.json"))
+        let cfg = QWDFlashConfig.load(from: tmp)
+        XCTAssertEqual(cfg.hiddenSize, 6656)
+        XCTAssertEqual(cfg.intermediateSize, 19968)
+        XCTAssertEqual(cfg.numLayers, 5)
+        XCTAssertEqual(cfg.numAttentionHeads, 32)
+        XCTAssertEqual(cfg.numKeyValueHeads, 8)
+        XCTAssertEqual(cfg.headDim, 128)
+        XCTAssertEqual(cfg.blockSize, 16)
+        XCTAssertEqual(cfg.maskTokenId, 201818)
+        XCTAssertEqual(cfg.targetLayerIds, [1, 13, 25, 37, 49])
+        XCTAssertEqual(cfg.selectorTopK, 16)
+        XCTAssertEqual(cfg.selectorRank, 256)
+        XCTAssertEqual(QWDFlashConfig.inferBackendAndMaxDrafts(packPath: tmp.path).maxDrafts, 15)
+    }
+
+    func testDFlashConfigInheritsTargetLogitScaleAndSoftcap() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwg-dflash-scale-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let targetJSON = """
+        {
+          "architectures": ["MuseGlimmerForConditionalGeneration"],
+          "model_type": "muse_glimmer",
+          "text_config": {
+            "model_type": "muse_glimmer_text",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+            "bos_token_id": 200000,
+            "eos_token_id": 200001,
+            "pad_token_id": 200018,
+            "attention_bias": false,
+            "hidden_activation": "silu",
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.19611613513818404,
+            "final_logit_softcapping": 20.0,
+            "sliding_window": 2048,
+            "max_position_embeddings": 1024,
+            "tie_word_embeddings": false,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}
+          }
+        }
+        """
+        let target = try QWModelDescriptor.decode(configJSON: Data(targetJSON.utf8))
+        let baseDraft: [String: Any] = [
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 1024,
+            "dflash_config": ["block_size": 16, "target_layer_ids": [0, 2]],
+        ]
+        try JSONSerialization.data(withJSONObject: baseDraft).write(to: tmp.appendingPathComponent("config.json"))
+        let inherited = QWDFlashConfig.load(from: tmp, target: target)
+        XCTAssertEqual(inherited.logitOutputMultiplier, Float(0.19611613513818404), accuracy: 1e-6)
+        XCTAssertEqual(inherited.finalLogitSoftcapping, Float(20.0), accuracy: 1e-5)
+
+        var overriddenDraft = baseDraft
+        overriddenDraft["output_multiplier"] = 0.5
+        overriddenDraft["final_logit_softcapping"] = 30.0
+        try JSONSerialization.data(withJSONObject: overriddenDraft).write(to: tmp.appendingPathComponent("config.json"))
+        let overridden = QWDFlashConfig.load(from: tmp, target: target)
+        XCTAssertEqual(overridden.logitOutputMultiplier, Float(0.5), accuracy: 1e-6)
+        XCTAssertEqual(overridden.finalLogitSoftcapping, Float(30.0), accuracy: 1e-5)
+    }
 }

@@ -558,15 +558,16 @@ final class QWMTPDraftEncoder {
                     draftHead: QWMTPTDraftHead? = nil,
                     destination: QWTensorValue? = nil) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = geometry.logitOutputMultiplier
         let logitsOut = destination ?? scratch.draftLogits
         let count = logitsOut.shape.elementCount
         if let draftHead {
             try draftHead.encode(enc, hal: hal, x: scratch.postNorm,
                                  gs: scratch.gsHead, y: logitsOut)
-            if softcap > 0 {
+            if softcap > 0 || logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
                 try QWHead.encodeSoftcapF32(enc, hal: hal, logits: logitsOut,
-                                            count: count, softcap: softcap)
+                                            count: count, softcap: softcap, logitScale: logitScale)
             }
             return
         }
@@ -580,7 +581,7 @@ final class QWMTPDraftEncoder {
             }
             try QWHead.encodeF16(enc, hal: hal, w: weight, x: scratch.postNorm,
                                  y: logitsOut, geometry: geometry,
-                                 N: count, softcap: softcap)
+                                 N: count, softcap: softcap, logitScale: logitScale)
         case .bf16(let weight):
             if unrotateF16 {
                 try QWGemm.encodeFwht32(enc, hal: hal, x: scratch.postNorm)
@@ -588,10 +589,11 @@ final class QWMTPDraftEncoder {
             }
             try QWHead.encodeBF16(enc, hal: hal, w: weight, x: scratch.postNorm,
                                   y: logitsOut, geometry: geometry,
-                                  N: count, softcap: softcap)
+                                  N: count, softcap: softcap, logitScale: logitScale)
         case .q4g(let weight):
             try QWHead.encodeQ4g(enc, hal: hal, weight: weight,
-                x: scratch.postNorm, gs: scratch.gsHead, y: logitsOut, softcap: softcap)
+                x: scratch.postNorm, gs: scratch.gsHead, y: logitsOut,
+                softcap: softcap, logitScale: logitScale)
         }
     }
 

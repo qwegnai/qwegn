@@ -144,4 +144,54 @@ final class QWMTPTDraftHeadTests: XCTestCase {
         XCTAssertThrowsError(try QWEngineDriver.resolveMTPFlag(name: "QW_MTP_DRAFT_HEAD",
                                                                value: "2", drafts: 1))
     }
+
+    private static func makeSparseW4A8Sidecar(at path: String, n: Int, k: Int) throws {
+        let blockBytes = (n / 16) * (k / 256) * 2112
+        let hq4Off = 256
+        let payloadEnd = hq4Off + ((blockBytes + 255) & ~255)
+        let header = Data("""
+        {"version":2,"provenance":{"quant":"w4a8_g256"},"tensors":{"\(QWMTPTDraftHead.headName)":\
+        {"shape":[\(n),\(k)],"hq4_off":\(hq4Off),"hq":{"bits":4,"group":256,"vq":"w4a8"}}}}
+        """.utf8)
+        FileManager.default.createFile(atPath: path, contents: nil)
+        let file = FileHandle(forWritingAtPath: path)!
+        defer { try? file.close() }
+        file.seek(toFileOffset: 0)
+        file.write(Data("QWP1".utf8))
+        withUnsafeBytes(of: UInt64(header.count).littleEndian) { (raw: UnsafeRawBufferPointer) in file.write(Data(raw)) }
+        file.seek(toFileOffset: UInt64(payloadEnd))
+        file.write(header)
+        file.truncateFile(atOffset: UInt64(payloadEnd + header.count))
+    }
+
+    func testDraftHeadMapsAndExecutesW4A8G256() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        try hal.prewarm(specs: QWGemmW4A8.requiredSpecs(useNAX: hal.caps.isMetal4TensorCapable))
+        _ = try hal.prepareW4A8Scratch(maxRows: 16, maxK: QWModelGeometry.qwen38_27b.hidden)
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw-draft-head-w4a8-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try Self.makeSparseW4A8Sidecar(at: path, n: QWModelGeometry.qwen38_27b.vocab, k: QWModelGeometry.qwen38_27b.hidden)
+        let pack = try QWQuant.Pack(url: URL(fileURLWithPath: path), descriptor: .qwen38_27b, skipIdentityCheck: true)
+        let head = try QWMTPTDraftHead(geometry: QWTestGeometry.g27, hal: hal, sidecar: pack)
+        XCTAssertEqual(head.view.containerKind, .w4a8Swiz(group: 256))
+        let k = QWModelGeometry.qwen38_27b.hidden
+        let arena = try QWArena(hal: hal, weights: 1 << 16, activations: 4 << 20, kv: 1 << 12, gdnStates: 1 << 12)
+        let x1 = try arena.activationsRegion().allocate(QWTensorShape([k], .f16))
+        let y1 = try arena.activationsRegion().allocate(QWTensorShape([64], .f32))
+        let x4 = try arena.activationsRegion().allocate(QWTensorShape([4 * k], .f16))
+        let y4 = try arena.activationsRegion().allocate(QWTensorShape([4 * 64], .f32))
+        let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        try head.encode(enc, hal: hal, x: x1, y: y1, vocabRows: 64)
+        try head.encodeBatched(enc, hal: hal, x: x4, y: y4, m: 4, vocabRows: 64)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
+        let p1 = arena.cpuPointer(of: y1).assumingMemoryBound(to: Float.self)
+        let p4 = arena.cpuPointer(of: y4).assumingMemoryBound(to: Float.self)
+        for i in 0..<64 { XCTAssertEqual(p1[i], 0) }
+        for i in 0..<(4 * 64) { XCTAssertEqual(p4[i], 0) }
+    }
 }

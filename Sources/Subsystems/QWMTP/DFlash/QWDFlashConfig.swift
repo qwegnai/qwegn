@@ -61,6 +61,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
     public let bridgeEps: Float
     public let virtualLayerCapture: Bool
     public let finalLogitSoftcapping: Float
+    public let logitOutputMultiplier: Float
     public let selectorSoftcapMode: SelectorSoftcapMode
     public let shiftLabel: Bool
 
@@ -109,6 +110,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         bridgeCodeSize: Int = 1024, bridgeRank: Int = 512, bridgeEps: Float = 1e-6,
         virtualLayerCapture: Bool = false,
         finalLogitSoftcapping: Float = 0.0,
+        logitOutputMultiplier: Float = 1.0,
         selectorSoftcapMode: SelectorSoftcapMode = .none,
         shiftLabel: Bool = false,
         attentionMode: AttentionMode = .gqa,
@@ -143,6 +145,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         self.bridgeCodeSize = bridgeCodeSize; self.bridgeRank = bridgeRank; self.bridgeEps = bridgeEps
         self.virtualLayerCapture = virtualLayerCapture
         self.finalLogitSoftcapping = finalLogitSoftcapping
+        self.logitOutputMultiplier = logitOutputMultiplier
         self.selectorSoftcapMode = finalLogitSoftcapping > 0 ? selectorSoftcapMode : .none
         self.shiftLabel = shiftLabel
         self.attentionMode = attentionMode
@@ -459,7 +462,12 @@ public struct QWDFlashConfig: Sendable, Equatable {
             ?? 10_000_000.0)
         let softcapVal = (dflash["final_logit_softcapping"] as? NSNumber)?.floatValue
             ?? (json["final_logit_softcapping"] as? NSNumber)?.floatValue
+            ?? target?.finalLogitSoftcapping
             ?? 0.0
+        let logitScaleVal = (dflash["output_multiplier"] as? NSNumber)?.floatValue
+            ?? (json["output_multiplier"] as? NSNumber)?.floatValue
+            ?? target?.normScaleConfig?.logitOutputMultiplier
+            ?? 1.0
         let softcapRaw = (dflash["selector_softcap_mode"] as? String)
             ?? (json["selector_softcap_mode"] as? String)
         let softcapMode: SelectorSoftcapMode = switch softcapRaw {
@@ -534,6 +542,12 @@ public struct QWDFlashConfig: Sendable, Equatable {
             resolvedSliding = isDSpine ? 8192 : 2048
         }
 
+        let rawLayerIds = (dflash["target_layer_ids"] as? [Int]) ?? (json["target_layer_ids"] as? [Int])
+            ?? (isDSpine ? [1, 16, 31, 46, 61] : [5, 19, 33, 47, 61])
+        let defaultTapOffset = (target?.useSandwichNorm == true && target?.gatedNormConfig == nil && !isMLA) ? 1 : 0
+        let tapOffset = (dflash["tap_layer_offset"] as? Int) ?? (json["tap_layer_offset"] as? Int) ?? defaultTapOffset
+        let resolvedLayerIds = tapOffset != 0 ? rawLayerIds.map { $0 + tapOffset } : rawLayerIds
+
         return QWDFlashConfig(
             hiddenSize: (json["hidden_size"] as? Int) ?? target?.hidden ?? 0,
             numLayers: (json["num_hidden_layers"] as? Int) ?? 5,
@@ -547,8 +561,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
             slidingWindow: resolvedSliding,
             blockSize: (dflash["block_size"] as? Int) ?? (json["block_size"] as? Int) ?? (isDSpine ? 16 : 8),
             maskTokenId: (dflash["mask_token_id"] as? Int) ?? (json["mask_token_id"] as? Int) ?? 248070,
-            targetLayerIds: (dflash["target_layer_ids"] as? [Int]) ?? (json["target_layer_ids"] as? [Int])
-                ?? (isDSpine ? [1, 16, 31, 46, 61] : [5, 19, 33, 47, 61]),
+            targetLayerIds: resolvedLayerIds,
             convKernelSize: (dflash["conv_kernel_size"] as? Int) ?? (json["conv_kernel_size"] as? Int) ?? (isDSpine ? 0 : 2),
             convGroupSize: (dflash["conv_group_size"] as? Int) ?? (json["conv_group_size"] as? Int) ?? 16,
             selectorRank: (dflash["selector_rank"] as? Int) ?? (json["selector_rank"] as? Int) ?? 256,
@@ -564,6 +577,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
             virtualLayerCapture: (dflash["virtual_layer_capture"] as? Bool)
                 ?? (json["virtual_layer_capture"] as? Bool) ?? false,
             finalLogitSoftcapping: softcapVal,
+            logitOutputMultiplier: logitScaleVal,
             selectorSoftcapMode: softcapMode,
             shiftLabel: (dflash["shift_label"] as? Bool) ?? (json["shift_label"] as? Bool) ?? false,
             attentionMode: isMLA ? .mla : .gqa,
