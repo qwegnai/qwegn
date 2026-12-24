@@ -86,6 +86,7 @@ extension QWEngineDriver {
     final class MoEW: @unchecked Sendable {
         let router: QWTensorValue
         let routerBias: QWTensorValue?
+        let routerBiasVL: QWTensorValue?
         let routedScaleParam: QWTensorValue?
         let splitFeatureRouting: Bool
         let latent: QWMoEOperator.LatentBottleneck?
@@ -102,6 +103,7 @@ extension QWEngineDriver {
         let sharedGateScalar: QWTensorValue?
         let coldStreamer: ColdExpertStreamer?
         let useSigmoidScore: Bool
+        let useSqrtSoftplusScore: Bool
         let nGroup: Int
         let topkGroup: Int
         let groupTopM: Int
@@ -117,6 +119,7 @@ extension QWEngineDriver {
              sharedGateUp: QWWeightView? = nil, sharedDown: QWWeightView? = nil,
              sharedGateScalar: QWTensorValue? = nil,
              routerBias: QWTensorValue? = nil,
+             routerBiasVL: QWTensorValue? = nil,
              routedScaleParam: QWTensorValue? = nil,
              splitFeatureRouting: Bool = false,
              latent: QWMoEOperator.LatentBottleneck? = nil,
@@ -124,6 +127,7 @@ extension QWEngineDriver {
              coldGateUpB: QWWeightView? = nil, coldDownB: QWWeightView? = nil,
              coldStreamer: ColdExpertStreamer? = nil,
              useSigmoidScore: Bool = false,
+             useSqrtSoftplusScore: Bool = false,
              nGroup: Int = 1, topkGroup: Int = 1, groupTopM: Int = 1,
              routedSwigluClamp: QWSwiGLUClampSpec? = nil,
              sharedSwigluClamp: QWSwiGLUClampSpec? = nil,
@@ -133,6 +137,7 @@ extension QWEngineDriver {
              exactFP32Router: Bool = false) {
             self.router = router
             self.routerBias = routerBias
+            self.routerBiasVL = routerBiasVL
             self.routedScaleParam = routedScaleParam
             self.splitFeatureRouting = splitFeatureRouting
             self.latent = latent
@@ -149,6 +154,7 @@ extension QWEngineDriver {
             self.sharedGateScalar = sharedGateScalar
             self.coldStreamer = coldStreamer
             self.useSigmoidScore = useSigmoidScore
+            self.useSqrtSoftplusScore = useSqrtSoftplusScore
             self.nGroup = nGroup
             self.topkGroup = topkGroup
             self.groupTopM = groupTopM
@@ -165,6 +171,10 @@ extension QWEngineDriver {
         let attnB: QWTensorValue
         let ffnW: QWTensorValue
         let ffnB: QWTensorValue
+    }
+    struct EngramLayerWeights: @unchecked Sendable {
+        let wkv: QWWeightView
+        let qkWeight: QWTensorValue
     }
     struct GatedLayerNorms: @unchecked Sendable {
         let input: QWGatedNormWeights
@@ -192,6 +202,7 @@ extension QWEngineDriver {
         /// views; the banks live here.
         let moe: MoEW?
         let mhc: MHCLayerWeights?
+        let engram: EngramLayerWeights?
         let gatedNorms: GatedLayerNorms?
         let postSelfAttnNorm: QWTensorValue?
         let postFFNNorm: QWTensorValue?
@@ -199,6 +210,7 @@ extension QWEngineDriver {
         init(ln1: QWTensorValue, ln2: QWTensorValue, gu: QWMLPWeight, down: QWWeightView,
              kind: QWLayerPass, gdn: GdnW?, attn: AttnW?, moe: MoEW?,
              mhc: MHCLayerWeights? = nil, hca: QWHCAAttnOperator.LayerWeights? = nil,
+             engram: EngramLayerWeights? = nil,
              shortConv: ShortConvW? = nil,
              gatedNorms: GatedLayerNorms? = nil,
              postSelfAttnNorm: QWTensorValue? = nil,
@@ -214,6 +226,7 @@ extension QWEngineDriver {
             self.shortConv = shortConv
             self.moe = moe
             self.mhc = mhc
+            self.engram = engram
             self.gatedNorms = gatedNorms
             self.postSelfAttnNorm = postSelfAttnNorm
             self.postFFNNorm = postFFNNorm
@@ -394,6 +407,7 @@ extension QWEngineDriver {
         let shortConvIn16: QWTensorValue
         let shortConvOut16: QWTensorValue
         let attnGate16: QWTensorValue
+        let imageMask: QWTensorValue?
         let tokenSelector: QWTokenSelector?
 
         init(maxChunk: Int, x: QWTensorValue, ln1: QWTensorValue, ln2: QWTensorValue,
@@ -410,7 +424,8 @@ extension QWEngineDriver {
              fgb16: QWTensorValue? = nil,
              x32: QWTensorValue? = nil, o32: QWTensorValue? = nil,
              shortConvIn16: QWTensorValue, shortConvOut16: QWTensorValue,
-             attnGate16: QWTensorValue, tokenSelector: QWTokenSelector? = nil) {
+             attnGate16: QWTensorValue, imageMask: QWTensorValue? = nil,
+             tokenSelector: QWTokenSelector? = nil) {
             self.maxChunk = maxChunk; self.x = x; self.ln1 = ln1; self.ln2 = ln2
             self.gdnY = gdnY; self.attnY16 = attnY16
             self.qkv16 = qkv16; self.z16 = z16
@@ -427,6 +442,7 @@ extension QWEngineDriver {
             self.shortConvIn16 = shortConvIn16
             self.shortConvOut16 = shortConvOut16
             self.attnGate16 = attnGate16
+            self.imageMask = imageMask
             self.tokenSelector = tokenSelector
         }
     }

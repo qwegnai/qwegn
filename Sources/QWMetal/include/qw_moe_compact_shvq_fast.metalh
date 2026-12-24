@@ -105,7 +105,12 @@ METAL_FUNC void qwg_moe_compact_shvq_gateup_impl(
         return;
     }
 
-    if (QW_LOW_GPR) {
+#if __METAL_VERSION__ < 400
+    constexpr bool useCompactM2 = true;
+#else
+    const bool useCompactM2 = QW_LOW_GPR;
+#endif
+    if (useCompactM2) {
         for (uint base = 0u; base < uint(cnt); base += 2u) {
             const uint mCount = min(2u, uint(cnt) - base);
             const uint idx0 = uint(off) + base;
@@ -328,7 +333,12 @@ METAL_FUNC void qwg_moe_compact_shvq_down_impl(
         return;
     }
 
-    if (QW_LOW_GPR) {
+#if __METAL_VERSION__ < 400
+    constexpr bool useCompactM2 = true;
+#else
+    const bool useCompactM2 = QW_LOW_GPR;
+#endif
+    if (useCompactM2) {
         for (uint base = 0u; base < uint(cnt); base += 2u) {
             const uint idxA = uint(off) + base;
             const uint slotA = sortedOut ? idxA : uint(sortedPairIdx[idxA]);
@@ -344,8 +354,13 @@ METAL_FUNC void qwg_moe_compact_shvq_down_impl(
                     qwg_moe_write_route4(dnSlotOut, slotB, p.N, r0, rowsLeft, vx1);
                 }
             } else {
+#if __METAL_VERSION__ < 400
+                const float4 vx0 = qwg_moe_down_rows4_1x<Traits, true>(
+                    wSrc, x + size_t(slotA) * p.K, wExp, r0, rowsLeft, p.N, p.K, nSlices, lane, tgLut);
+#else
                 const float4 vx0 = qwg_moe_down_rows4_1x<Traits>(
                     wSrc, x + size_t(slotA) * p.K, wExp, r0, rowsLeft, p.N, p.K, nSlices, lane, tgLut);
+#endif
                 if (lane == 0u) qwg_moe_write_route4(dnSlotOut, slotA, p.N, r0, rowsLeft, vx0);
             }
         }

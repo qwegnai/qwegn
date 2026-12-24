@@ -12,8 +12,8 @@ from pathlib import Path
 from ernie55_adapter import ShardReader
 from hq_blocks import validate_source_quant_config
 from pack import pack_file, sha256
-from shvq import format_any_quant_spec, parse_any_quant_spec
 from verify import audit_pack
+from w4a8_tile16 import is_tile16_spec, parse_tile16_spec, resolve_any_or_tile16_spec, tile16_eligible
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "oracle"))
 from emit_pack_identity import MODEL_ID, geo_v2  # noqa: E402
@@ -107,6 +107,7 @@ def pack_decision_or_lfm_model(
     dense_quant: str | None = None,
     squeeze_conv1d: bool = False,
     is_decision_hint: bool = True,
+    source_id: str | None = None,
 ) -> Path:
     """Packs an LFM or Generalized Decision checkpoint into QWP1."""
     import torch
@@ -142,8 +143,8 @@ def pack_decision_or_lfm_model(
         decision_flagged and (est_params <= 8_000_000_000) and not force_hq4 and dense_quant is None
     )
 
-    dense_spec = parse_any_quant_spec(dense_quant or quant, default_group=group_size)
-    dense_fmt = format_any_quant_spec(*dense_spec)
+    dense_fmt, dense_spec = resolve_any_or_tile16_spec(dense_quant or quant, default_group=group_size)
+    dense_tile16_grp = parse_tile16_spec(dense_spec)[1] if is_tile16_spec(dense_spec) else None
     quant_recorded = "bf16" if preserve_small_bf16 else f"decision_{dense_fmt}"
     expected_shapes: dict[str, list[int]] = {}
     for name, shape in reader.shapes.items():
@@ -170,7 +171,9 @@ def pack_decision_or_lfm_model(
             if squeeze_conv1d and len(shape) == 3 and shape[1] == 1 and "conv" in name.lower():
                 t = t.reshape(shape[0], shape[2]).contiguous()
                 shape = [shape[0], shape[2]]
-            if is_decision_raw_plane(name, shape, preserve_small_bf16):
+            if is_decision_raw_plane(name, shape, preserve_small_bf16) or (
+                dense_tile16_grp is not None and not tile16_eligible(shape, dense_tile16_grp)
+            ):
                 stats["bf16"] += 1
                 yield name, t, "bf16"
             else:
@@ -187,7 +190,7 @@ def pack_decision_or_lfm_model(
             weights = staging / "model.qwp"
             pack_file(stream(), weights, {
                 **identity,
-                "source": str(source),
+                "source": source_id or str(source),
                 "sha256_source": sha256_source_hex,
                 "source_revision": None,
                 "quant_recorded": quant_recorded,
@@ -213,10 +216,11 @@ def quantize_decision_model(
     dense_quant: str | None = None,
     expert_quant: str | None = None,
     expert_down_quant: str | None = None,
+    source_id: str | None = None,
 ) -> Path:
     """Entrypoint for encoder/marker/reranker/omni decision checkpoints."""
     _ = expert_quant, expert_down_quant
     return pack_decision_or_lfm_model(
         source, destination, flat_root=flat_root, quant=quant, group_size=group_size,
-        dense_quant=dense_quant, squeeze_conv1d=True, is_decision_hint=True,
+        dense_quant=dense_quant, squeeze_conv1d=True, is_decision_hint=True, source_id=source_id,
     )

@@ -136,9 +136,10 @@ def dequant_fp8_blockwise(w_fp8, scale_inv, block_size: int = 128, device=None):
     target_dev = device or (scale_inv.device if scale_inv.device.type != "mps" else torch.device("cpu"))
     # PyTorch MPS backend does not support float8_e4m3fn cast directly; cast to float32 on CPU first.
     wf = w_fp8.cpu().to(torch.float32)
+    sf = scale_inv.cpu().to(torch.float32)
     if device is not None:
         wf = wf.to(device=device)
-    sf = scale_inv.to(device=wf.device, dtype=torch.float32)
+        sf = sf.to(device=device)
     if wf.ndim == 2:
         n, k = wf.shape
         sn, sk = sf.shape
@@ -154,6 +155,36 @@ def dequant_fp8_blockwise(w_fp8, scale_inv, block_size: int = 128, device=None):
         s_exp = sf[:, :, None, :, None].expand(e, sn, block_size, sk, block_size).reshape(e, sn * block_size, sk * block_size)
         return wf * s_exp[:, :n, :k]
     raise ValueError(f"Unsupported FP8 tensor rank {wf.ndim} with shape {tuple(wf.shape)}")
+
+
+_FP8_E4M3_NP_LUT = None
+_E8M0_NP_LUT = None
+
+
+def dequant_fp8_e8m0_rows_numpy(w_raw: bytes, s_raw: bytes, head_dim: int, block_size: int = 32) -> np.ndarray:
+    """Decode paired F8_E4M3FN [rows, head_dim] + F8_E8M0 [rows, head_dim//32] bytes to float32."""
+    global _FP8_E4M3_NP_LUT, _E8M0_NP_LUT
+    if _FP8_E4M3_NP_LUT is None:
+        lut = np.zeros(256, dtype=np.float32)
+        for b in range(256):
+            s, exp, man = (b >> 7) & 1, (b >> 3) & 0xF, b & 0x7
+            if exp == 0xF and man == 0x7:
+                lut[b] = np.float32("nan")
+            elif exp == 0:
+                v = (man / 8.0) * (2.0 ** -6)
+                lut[b] = np.float32(-v if s else v)
+            else:
+                v = (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+                lut[b] = np.float32(-v if s else v)
+        ue = np.empty(256, dtype=np.float32)
+        for b in range(255):
+            ue[b] = np.float32(2.0 ** (b - 127))
+        ue[255] = np.float32("nan")
+        _FP8_E4M3_NP_LUT, _E8M0_NP_LUT = lut, ue
+    groups = head_dim // block_size
+    w_u8 = np.frombuffer(w_raw, dtype=np.uint8).reshape(-1, groups, block_size)
+    s_u8 = np.frombuffer(s_raw, dtype=np.uint8).reshape(-1, groups, 1)
+    return (_FP8_E4M3_NP_LUT[w_u8] * _E8M0_NP_LUT[s_u8]).reshape(-1, head_dim)
 
 
 # Apply 32-element orthonormal Fast Walsh-Hadamard Transform on a torch Tensor.

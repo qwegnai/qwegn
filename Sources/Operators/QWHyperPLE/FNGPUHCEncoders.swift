@@ -58,6 +58,21 @@ extension QWGemm {
                                           hcLow: QWTensorValue, xn: QWTensorValue, mixed: QWTensorValue,
                                           rotMixed: QWTensorValue, rows: Int, hidden: Int, hc: Int) throws {
         precondition(hidden % 32 == 0 && upWeight.k % 32 == 0 && upWeight.k <= 512, "HC up+mix+rot needs R <= 512")
+        if upWeight.isInt8NAX {
+            guard upWeight.k % upWeight.groupSize == 0,
+                  let name = QWGemmW4A8.hcUpMixH32KernelName(group: upWeight.groupSize, bits: upWeight.bits) else {
+                throw QWGemmError.badWeights("no Tile16 hc up mix kernel for \(upWeight.formatName)")
+            }
+            let directBias: Bool? = (upWeight.isRotated != hal.weightBasis.rotatesActivations) ? upWeight.isRotated : nil
+            let pso = try hal.pipeline(name, tile16DirectBias: directBias)
+            enc.setComputePipelineState(pso)
+            enc.bindTensors(upWeight.blocks, hcLow, xn, mixed, rotMixed, startIndex: 0)
+            enc.setUInt32s(hidden, hc, upWeight.k, startIndex: 5)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: hidden / 32, height: rows, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: pso)
+            return
+        }
         let name: String
         if upWeight.isIncumbentContainer {
             name = "qwg_hc_up_mix_h32_q4g_f32"
@@ -169,6 +184,24 @@ extension QWGemm {
                                                   downWeight: QWWeightView, xRot: QWTensorValue, yLow: QWTensorValue,
                                                   injWeight: QWTensorValue, xXn: QWTensorValue, yInj: QWTensorValue,
                                                   hc: Int, scale: Float, rows: Int = 1) throws {
+        if downWeight.isInt8NAX {
+            guard downWeight.n % 16 == 0, downWeight.k % downWeight.groupSize == 0,
+                  let name = QWGemmW4A8.hcDownInjectKernelName(group: downWeight.groupSize, bits: downWeight.bits) else {
+                throw QWGemmError.badWeights("no Tile16 hc down inject kernel for \(downWeight.formatName)")
+            }
+            let directBias: Bool? = (downWeight.isRotated != hal.weightBasis.rotatesActivations) ? downWeight.isRotated : nil
+            let pso = try hal.pipeline(name, tile16DirectBias: directBias)
+            enc.setComputePipelineState(pso)
+            enc.bindTensors(downWeight.blocks, xRot, yLow, injWeight, xXn, yInj, startIndex: 0)
+            enc.setUInt32s(downWeight.n, downWeight.k, startIndex: 6)
+            enc.setPod(scale, index: 8)
+            let nDownTG = ((downWeight.n + 15) / 16) * 2
+            enc.setUInt32s(hc | (rows << 8), startIndex: 9)
+            enc.dispatchCheckedThreadgroups(MTLSize(width: nDownTG + hc, height: (rows + 3) / 4, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                                            pipeline: pso)
+            return
+        }
         let nDownTG = (downWeight.n + 3) / 4
         let name: String
         if downWeight.isIncumbentContainer {
@@ -200,6 +233,13 @@ extension QWGemm {
                                                       rows: Int) throws -> Bool {
         guard hc <= 16, hidden % 32 == 0, width % hidden == 0,
               width / hidden <= 4, downWeight.k == width else { return false }
+        let injecting = src != nil && inj != nil && xOut != nil
+        if injecting, let o = xOut, o.region.buffer === x.region.buffer {
+            let a0 = o.region.base + o.offset, b0 = x.region.base + x.offset
+            let len = rows * width * 4
+            if a0 < b0 + len && b0 < a0 + len { return false }
+        }
+        if downWeight.isInt8NAX { return false }
         let name: String
         if downWeight.isIncumbentContainer {
             name = "qwg_hc_norm_down_inject_q4g_f32"
@@ -209,12 +249,6 @@ extension QWGemm {
                 return false
             }
             name = aqName
-        }
-        let injecting = src != nil && inj != nil && xOut != nil
-        if injecting, let o = xOut, o.region.buffer === x.region.buffer {
-            let a0 = o.region.base + o.offset, b0 = x.region.base + x.offset
-            let len = rows * width * 4
-            if a0 < b0 + len && b0 < a0 + len { return false }
         }
         let pso = try hal.pipeline(name, aqSingleRow: true, aqRowBucket: 0)
         enc.setComputePipelineState(pso)

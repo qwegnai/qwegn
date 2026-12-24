@@ -62,6 +62,13 @@ public struct QWLSASidecarInfo: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Execution phase for capability-derived LSA sparse activation crossover math.
+public enum QWLSAActivationPhase: Sendable, Equatable, Hashable {
+    case prefill
+    case decode
+    case verifyNAX(rows: Int)
+}
+
 /// Complete Latent Sparse Attention runtime configuration.
 public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     /// Fixed number of sink tokens always attended ($n_{\mathrm{sink}} = 4$, 1 four-token block).
@@ -291,6 +298,52 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     /// so attention bypasses sparse selection and runs bit-exact dense attention.
     public var denseBypassThreshold: Int {
         Self.sinkTokens + alignedBudget + Self.windowTokens
+    }
+
+    /// Context threshold above which sparse LSA beats coalesced dense attention in throughput.
+    /// Always `>= denseBypassThreshold`; returns `denseBypassThreshold` for explicit non-`auto` modes or budgets.
+    public func sparseActivationThreshold(
+        phase: QWLSAActivationPhase,
+        isMultiHeadDirect: Bool,
+        kvBitsPerElement: Int,
+        hasSinkRel: Bool
+    ) -> Int {
+        let floor = denseBypassThreshold
+        guard mode == .auto, !hasExplicitBudgetOverride else { return floor }
+        switch phase {
+        case .prefill:
+            if kvBitsPerElement <= 4 { return max(floor, floor * 2) }
+            if kvBitsPerElement <= 8 { return max(floor, (floor * 3) / 2) }
+            return floor
+        case .decode:
+            let mul: Int
+            if hasSinkRel {
+                mul = kvBitsPerElement <= 4 ? 3 : (kvBitsPerElement <= 8 ? 8 : 10)
+            } else if isMultiHeadDirect {
+                mul = kvBitsPerElement <= 4 ? 16 : (kvBitsPerElement <= 8 ? 15 : 12)
+            } else {
+                mul = kvBitsPerElement <= 4 ? 4 : (kvBitsPerElement <= 8 ? 6 : 4)
+            }
+            return max(floor, floor * mul)
+        case .verifyNAX(let rows):
+            let decodeFloor = sparseActivationThreshold(
+                phase: .decode,
+                isMultiHeadDirect: isMultiHeadDirect,
+                kvBitsPerElement: kvBitsPerElement,
+                hasSinkRel: hasSinkRel
+            )
+            let baseMul = hasSinkRel ? 3 : (isMultiHeadDirect ? 8 : 4)
+            let q4VerifyMul = max(baseMul, (max(1, rows) * 7) / 8)
+            let mul: Int
+            if kvBitsPerElement <= 4 {
+                mul = q4VerifyMul
+            } else if kvBitsPerElement <= 8 {
+                mul = max(2, (q4VerifyMul * 2) / 3)
+            } else {
+                mul = max(1, q4VerifyMul / 2)
+            }
+            return max(decodeFloor, floor * mul)
+        }
     }
 
     /// Context threshold above which QSA models automatically engage `e-means-4096` coarse clustering in `auto` mode.

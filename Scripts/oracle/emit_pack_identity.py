@@ -85,8 +85,9 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
     if tc.get("layer_types") is not None:
         raw_layer_types = tc["layer_types"]
     elif raw_ratios and len(raw_ratios) >= num_layers:
+        shared_kv = bool(tc.get("kv_source_layer_ids")) or mt in ("deepseek_v41", "deepseek_v41_text")
         raw_layer_types = [
-            "compressed_attention" if r > 0 else "full_attention"
+            "compressed_attention" if (r >= 0 if shared_kv else r > 0) else "full_attention"
             for r in raw_ratios[:num_layers]
         ]
     elif tc.get("layer_group_size"):
@@ -186,7 +187,11 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
         mtp_layers = root_cfg["mtp_config"].get("num_hidden_layers")
     mtp_layers = max(0, int(mtp_layers)) if mtp_layers is not None else 0
     kv_heads = tc.get("num_key_value_heads", tc["num_attention_heads"])
-    eos_raw = tc.get("eos_token_id", 0)
+    eos_raw = tc.get("eos_token_id")
+    if eos_raw is None and isinstance(parent_cfg, dict):
+        eos_raw = parent_cfg.get("eos_token_id")
+    if eos_raw is None:
+        eos_raw = 0
     eos_id = eos_raw[0] if isinstance(eos_raw, list) else eos_raw
     norm_eps = tc.get("rms_norm_eps") or tc.get("norm_eps") or tc.get("layer_norm_eps") or 1e-5
     max_pos = tc.get("max_position_embeddings", 8192)
@@ -219,12 +224,14 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
         idx_comp = 4 if tc.get("index_kpool_compress") else (1 if idx_heads else 0)
     fields.append("idx={},{},{},{},{}".format(idx_heads, idx_kv, idx_hd, idx_budget, idx_comp))
     eg = tc.get("scoring_func") or tc.get("router_score_function") or tc.get("score_function") or (
-        "sigmoid" if mt in (
-            "qwen4_exp", "qwen4_exp_text", "glm5_next", "glm5_next_text",
-            "ernie5_5_moe", "ernie5_5_moe_text", "maxwell_moe",
-            "bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text",
-            "gigachat4", "mistral_large5",
-        ) else "-"
+        "sqrtsoftplus" if mt in ("deepseek_v41", "deepseek_v41_text") else (
+            "sigmoid" if mt in (
+                "qwen4_exp", "qwen4_exp_text", "glm5_next", "glm5_next_text",
+                "ernie5_5_moe", "ernie5_5_moe_text", "maxwell_moe",
+                "bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text",
+                "gigachat4", "mistral_large5",
+            ) else "-"
+        )
     )
     num_exp = tc.get("num_experts") if tc.get("num_experts") is not None else (tc.get("n_routed_experts") or 0)
     moe_int = z("moe_intermediate_size")
@@ -296,6 +303,8 @@ MODEL_ID = {
     "mistral_large5": "mistral_large5",
     "muse_glimmer": "muse_glimmer",
     "muse_glimmer_text": "muse_glimmer",
+    "deepseek_v41": "deepseek_v41",
+    "deepseek_v41_text": "deepseek_v41",
 }
 
 def main() -> int:

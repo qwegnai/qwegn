@@ -215,7 +215,7 @@ extension QWEngineDriver {
             sessions[b].neuralDraftBackoff?.recordSerialStep()
             sessions[b].batchedDecodeTouched = true; sessions[b].mlaIndexerStash = nil
             kvCache.markWritten(sessions[b].kv, upTo: pos + 1)
-            if geometry.hasAnySlidingWindow {
+            if geometry.hasAnySlidingWindow || kvCache.hasSlidingWindow {
                 try kvCache.recycleExpiredWindowPages(
                     sessions[b].kv,
                     currentPosition: pos + 1,

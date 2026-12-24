@@ -68,6 +68,7 @@ public final class QWLSAOperator: @unchecked Sendable {
     public let maxCoarseBlocks: Int
     public let mhCoarseCap: Int
     public let mhFineCandCap: Int
+    public let mhOneStageCap: Int
     public let maxSuperblocks: Int
     public let maxBuckets: Int
     public let listStride: Int
@@ -197,6 +198,7 @@ public final class QWLSAOperator: @unchecked Sendable {
         let maxCoarseBlocks = max(1, maxBlocks / 4)
         let mhCoarseCap = min(4096, max(2048, resolvedConfig.budgetBlocks * 2))
         let mhFineCandCap = mhCoarseCap * 4
+        let mhOneStageCap = max(mhFineCandCap, 16_384)
         let maxSuperblocks = emeans
             ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext)
             : max(1, (self.maxContext + 511) / 512)
@@ -207,6 +209,7 @@ public final class QWLSAOperator: @unchecked Sendable {
         self.maxCoarseBlocks = maxCoarseBlocks
         self.mhCoarseCap = mhCoarseCap
         self.mhFineCandCap = mhFineCandCap
+        self.mhOneStageCap = mhOneStageCap
         self.maxSuperblocks = maxSuperblocks
         self.maxBuckets = maxBuckets
         self.listStride = listStride
@@ -441,7 +444,8 @@ public final class QWLSAOperator: @unchecked Sendable {
         let maxCoarseBlocks = max(1, maxBlocks / 4)
         let mhCoarseCap = min(4096, max(2048, budgetBlocks * 2))
         let mhFineCandCap = mhCoarseCap * 4
-        let oneStageMaxBlocks = min(maxBlocks, mhFineCandCap + 512)
+        let mhOneStageCap = max(mhFineCandCap, 16_384)
+        let oneStageMaxBlocks = min(maxBlocks, mhOneStageCap + 512)
         let mhHeadScoreCols = max(oneStageMaxBlocks, maxCoarseBlocks)
         var cursor = 0
         func align256(_ x: Int) -> Int { (x + 255) & ~255 }
@@ -622,6 +626,39 @@ public final class QWLSAOperator: @unchecked Sendable {
             return reuseBlockCounts[slot]
         }
         return blockCountScratch
+    }
+
+    /// Context threshold above which sparse LSA prefill beats dense prefill for `kvBits`.
+    public func prefillSparseThreshold(kvBits: Int) -> Int {
+        config.sparseActivationThreshold(
+            phase: .prefill,
+            isMultiHeadDirect: isMultiHeadDirect,
+            kvBitsPerElement: kvBits,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil
+        )
+    }
+
+    /// Context threshold above which sparse LSA decode beats coalesced dense Split-KV decode for `kvBits`.
+    public func decodeSparseThreshold(kvBits: Int) -> Int {
+        config.sparseActivationThreshold(
+            phase: .decode,
+            isMultiHeadDirect: isMultiHeadDirect,
+            kvBitsPerElement: kvBits,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil
+        )
+    }
+
+    /// Context threshold above which sparse batched verify beats dense verify (`verifyNAX` when active).
+    public func verifySparseThreshold(activeRows: Int, supportsVerifyNAX: Bool, kvBits: Int) -> Int {
+        let phase: QWLSAActivationPhase = (supportsVerifyNAX && (9...16).contains(activeRows))
+            ? .verifyNAX(rows: activeRows)
+            : .decode
+        return config.sparseActivationThreshold(
+            phase: phase,
+            isMultiHeadDirect: isMultiHeadDirect,
+            kvBitsPerElement: kvBits,
+            hasSinkRel: geometry.attentionSinkRelConfig != nil
+        )
     }
 
     /// Mirrors `LSASelParams` in qwlsa.metal.

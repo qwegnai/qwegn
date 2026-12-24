@@ -60,17 +60,22 @@ struct Quantize: ParsableCommand {
         abstract: "Shell out to the proven Python packer (Scripts/quantize/pack.py) — Swift never reimplements the quantizer.")
     @Argument(help: "Source model directory (holds *.safetensors).") var model: String
     @Option(name: .customLong("out"), help: "New output model directory (flat model.qwp and config.json).") var outPack: String
-    @Option(name: .customLong("quant"), help: "Quantization format (q4g, hq{2,3,4,6,8}_g{32,64,128,256}, shvq{1,15,2,3,4}_g{32,64,128,256}).") var quant: String = "q4g"
+    @Option(name: .customLong("quant"), help: "Quantization format (q4g, hq{2,3,4,6,8}_g{32,64,128,256}, shvq{1,15,2,3,4}_g{32,64,128,256}, w4a8_g{64,128,256}, w8a8_g{64,128}).") var quant: String = "q4g"
     @Option(name: .customLong("dense-quant"), help: "Optional override for 2D dense/shared tensors.") var denseQuant: String?
     @Option(name: .customLong("expert-quant"), help: "Optional override for routed MoE gate/up tensors.") var expertQuant: String?
     @Option(name: .customLong("expert-down-quant"), help: "Optional override for routed MoE down_proj tensors.") var expertDownQuant: String?
+    @Option(name: .customLong("head-quant"), help: "Optional override for lm_head.weight (e.g. w8a8_g64).") var headQuant: String?
     @Option(name: .customLong("ngram-quant"), help: "Optional PLE ngram table format (q8_g32, vq2_g32, or vq4_g32).") var ngramQuant: String?
 
     func run() throws {
-        let lowerQ = quant.lowercased()
-        guard lowerQ == "q4g" || lowerQ == "hq4_g32_m5"
-            || lowerQ.hasPrefix("hq") || lowerQ.hasPrefix("shvq") else {
-            throw ValidationError("Unsupported quant '\(quant)'; Q8 mirrors are not used by the engine.")
+        if let err = QWCli.validateQuantSpecs(
+            quant: quant,
+            denseQuant: denseQuant,
+            expertQuant: expertQuant,
+            expertDownQuant: expertDownQuant,
+            headQuant: headQuant
+        ) {
+            throw ValidationError(err)
         }
         let repoRoot = Self.repoRoot()
         let py = try QWCli.ensurePythonEnvironment(supportRoot: repoRoot)
@@ -78,7 +83,8 @@ struct Quantize: ParsableCommand {
         let plan = QWCli.quantizePlan(repo: model, outPack: URL(fileURLWithPath: outPack),
                                       quant: quant, scriptsDir: scripts, pythonURL: py,
                                       denseQuant: denseQuant, expertQuant: expertQuant,
-                                      expertDownQuant: expertDownQuant, ngramQuant: ngramQuant)
+                                      expertDownQuant: expertDownQuant, headQuant: headQuant,
+                                      ngramQuant: ngramQuant)
         print("provenance: \(plan.provenanceLine)")
         let p = Process()
         p.executableURL = URL(fileURLWithPath: plan.command[0])

@@ -18,6 +18,15 @@ public enum QWKVError: Error, CustomStringConvertible {
 
 public enum QWKVMode: Sendable, CaseIterable {
     case f16, q8, q4
+
+    /// Element precision width in bits (`16`, `8`, or `4`) for capability bandwidth math.
+    public var bitsPerElement: Int {
+        switch self {
+        case .f16: return 16
+        case .q8: return 8
+        case .q4: return 4
+        }
+    }
 }
 public enum QWKVKind: String, Sendable, CaseIterable { case k = "K", v = "V" }
 

@@ -12,7 +12,7 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
+import QWHyperPLE
 import QWHead
 import QWMTP
 import QWQuant
@@ -27,6 +27,7 @@ public final class QWEngineSession: @unchecked Sendable {
     public var tokenHistory: [Int] = []
     public let tokenRecycler = QWTokenRecycler()
     public let suffixCopyIndex = QWSuffixCopyIndex()
+    public let engramState = QWEngramSessionState()
     let kv: QWKVHandle
     let mtpKV: QWKVHandle?
     var rec: [QWTensorValue]                  // [gdnLayer] → [48·128·128] f32 (zeroed)

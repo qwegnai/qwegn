@@ -182,6 +182,8 @@ kernel void qwg_moe_group_build_buckets_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint filterMode = (p.flags >> 2u) & 3u;
+    const uint filterResE = (p.flags >> 16u) & 0xFFFFu;
     const int pairIdx[2] = { int(tid), int(tid) + 256 };
     int pairRaw[2] = { -1, -1 };
     for (uint k = 0u; k < 2u; ++k) {
@@ -191,7 +193,9 @@ kernel void qwg_moe_group_build_buckets_f32(
             pairRaw[k] = rawS;
             if (rawS >= 0) {
                 const uint e = uint(rawS) & 0xFFFFu;
-                if (e < p.experts) {
+                const bool keep = (filterMode == 0u)
+                    || (filterMode == 1u ? (e < filterResE) : (e >= filterResE));
+                if (e < p.experts && keep) {
                     atomic_fetch_add_explicit(&tgCount[e], 1, memory_order_relaxed);
                 }
             }
@@ -254,7 +258,9 @@ kernel void qwg_moe_group_build_buckets_f32(
         if (rawS < 0) continue;
         const uint raw = uint(rawS);
         const uint e = raw & 0xFFFFu;
-        if (e >= p.experts) continue;
+        const bool keep = (filterMode == 0u)
+            || (filterMode == 1u ? (e < filterResE) : (e >= filterResE));
+        if (e >= p.experts || !keep) continue;
         const int i = pairIdx[k];
         const int at = atomic_fetch_add_explicit(&tgCount[e], 1, memory_order_relaxed);
         sortedPairIdx[at] = i;

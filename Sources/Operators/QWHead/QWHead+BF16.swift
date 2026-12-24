@@ -153,7 +153,7 @@ extension QWHead {
         let canSinglePassM16: Bool = {
             guard M > 8, allowSinglePassM16 else { return M <= 8 }
             guard vocabN < (1 << 24) else { return false }
-            if case .q4g(let weight) = storage, !weight.isSHVQ, !weight.isInt8NAX {
+            if case .q4g(let weight) = storage, !weight.isSHVQ, !weight.isInt8NAX, !weight.isSWAR {
                 return weight.isIncumbentContainer || (weight.bits == 4 && weight.groupSize == 32)
             }
             return true
@@ -251,7 +251,15 @@ extension QWHead {
             }
             try validateTensor(view.blocks, alignment: view.isSHVQ ? 2 : 4, label: "Q4G argmax blocks")
             try validateTensor(x, alignment: 16, label: "Q4G argmax input")
-            if view.isInt8NAX {
+            if view.isSWAR {
+                stage1Slots = try QWGemmSWAR.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: view, x: x, y: nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: tokens,
+                    rows: M, vocabN: vocabN, logitScale: logitScale, softcap: softcap
+                )
+                finSoftcap = 0.0
+                finLogitScale = 1.0
+            } else if view.isInt8NAX {
                 stage1Slots = try QWGemmW4A8.encodeHeadStage1Argmax(
                     enc, hal: hal, weight: view, x: x, y: nil,
                     keysHi: keysHi, keysLo: keysLo, dummyY: tokens,
@@ -281,7 +289,7 @@ extension QWHead {
                 enc.setBytes(&cap, length: 4, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: M > 8 ? 256 : 128, height: 1, depth: 1))
-            } else if view.isSHVQ && M >= (hal.caps.registerBudgetTier == .gpr96Pro ? 9 : 5) && vocabN < (1 << 24),
+            } else if view.isSHVQ && M >= ((!hal.caps.isMetal4TensorCapable || hal.caps.registerBudgetTier == .gpr96Pro) ? 9 : 5) && vocabN < (1 << 24),
                       let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: view.bits, group: view.groupSize, isSHVQ: true) {
                 stage1Slots = (vocabN + 15) / 16
                 finSoftcap = 0.0
@@ -418,6 +426,7 @@ extension QWHead {
             return weight.isIncumbentContainer
                 || weight.isSHVQ
                 || weight.isInt8NAX
+                || weight.isSWAR
                 || (weight.bits == 4 && weight.groupSize == 32)
         }
     }

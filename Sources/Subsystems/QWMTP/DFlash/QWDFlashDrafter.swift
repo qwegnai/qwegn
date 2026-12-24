@@ -560,7 +560,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
             for lw in mlaL { allQuantViews.append(contentsOf: lw.quantViews) }
         }
         let hasQuantWeights = !allQuantViews.isEmpty
-        if allQuantViews.contains(where: \.isInt8NAX) || !effectiveHeadRotated {
+        if allQuantViews.contains(where: { $0.isInt8NAX || $0.isSWAR }) || !effectiveHeadRotated {
             let maxW4A8Rows = min(max(maxB, 256), max(16, maxCtx))
             let maxW4A8K = max(max(1, config.targetLayerIds.count) * H, max(I, geometry.hidden))
             self.w4a8Scratch = QWW4A8Scratch(device: hal.device, maxRows: maxW4A8Rows, maxK: maxW4A8K)
@@ -682,7 +682,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         self.psoGateUpFwht32Batched = guMap
         self.psoGateUpFwht32BatchedAQ4 = guAQ4Map
         let qPSOs = try Self.loadQuantPipelines(hal: hal, views: allQuantViews)
-        for w in allQuantViews where !Self.usesQ4GMKernel(w) && !w.isInt8NAX {
+        for w in allQuantViews where !Self.usesQ4GMKernel(w) && !w.isInt8NAX && !w.isSWAR {
             let key = DrafterQuantKey(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ)
             guard qPSOs[key] != nil else {
                 throw QWDFlashError.state("QWDFlashDrafter: missing quant pipelines for \(w.formatName)")

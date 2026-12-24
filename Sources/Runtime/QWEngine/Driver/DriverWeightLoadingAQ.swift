@@ -128,8 +128,12 @@ extension QWEngineDriver.WeightLoader {
         let resolved = resolveName(name)
         let entry = try? pk?.entry(resolved)
         let maybeView: QWWeightView?
-        if let entry, entry.isInt8NAX {
-            let kind: QWWeightView.ContainerKind = entry.isW8A8 ? .w8a8Swiz(group: entry.hqGroup) : .w4a8Swiz(group: entry.hqGroup)
+        if let entry, entry.isSWAR {
+            maybeView = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .swar(bits: entry.hqBits, group: entry.hqGroup))
+        } else if let entry, entry.isInt8NAX {
+            let kind: QWWeightView.ContainerKind = entry.isW8A8
+                ? .w8a8Swiz(group: entry.hqGroup, rotated: entry.isRotatedHQ)
+                : .w4a8Swiz(group: entry.hqGroup, rotated: entry.isRotatedHQ)
             maybeView = QWWeightView(blocks: blocks, n: n, k: k, containerKind: kind)
         } else {
             let bits = entry?.hqBits ?? effectiveFormat.bits

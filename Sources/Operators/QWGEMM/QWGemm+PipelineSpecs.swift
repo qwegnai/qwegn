@@ -52,9 +52,21 @@ extension QWGemm {
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            if kind.isSWAR {
+                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(
+                    bits: kind.bits, useNAX: useNAX, swigluClamps: swigluClamps
+                ))
+                if hasMoE {
+                    specs.append(contentsOf: QWGemmSWAR.requiredMoESpecs(
+                        bits: kind.bits, useNAX: useNAX, hasMoESoftcap: hasMoESoftcap, swigluClamps: swigluClamps
+                    ))
+                }
+                continue
+            }
             if kind.isInt8NAX {
                 specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
-                    group: kind.groupSize, bits: kind.bits, useNAX: useNAX, hasGDN: hasGDN, swigluClamps: swigluClamps
+                    group: kind.groupSize, bits: kind.bits, useNAX: useNAX,
+                    hasGDN: hasGDN, hasHyperConnections: hasHyperConnections, swigluClamps: swigluClamps
                 ))
                 if hasMoE {
                     specs.append(contentsOf: QWGemmW4A8.requiredMoESpecs(

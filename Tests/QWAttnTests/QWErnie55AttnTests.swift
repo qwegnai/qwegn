@@ -776,7 +776,7 @@ final class QWErnie55AttnTests: XCTestCase {
         hal.end(cb, enc)
         cb.waitUntilCompleted()
         XCTAssertNil(cb.error)
-        XCTAssertEqual(op.clusteredMacros[0], 4)
+        XCTAssertEqual(op.coarsePipeline?.watermarks[0], 4)
 
         let cnt = Int(op.region.pointer.advanced(by: bCount.offset).assumingMemoryBound(to: Int32.self).pointee)
         XCTAssertEqual(cnt, 9)

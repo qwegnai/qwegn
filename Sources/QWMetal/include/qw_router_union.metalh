@@ -14,6 +14,11 @@ struct QWRUnionScratch {
     int tgWinExp;
 };
 
+inline float qwg_sqrt_softplus(float z) {
+    const float sp = (z > 20.0f) ? z : ((z > 0.0f) ? (z + log(1.0f + exp(-z))) : log(1.0f + exp(z)));
+    return sqrt(max(sp, 0.0f));
+}
+
 // Keeps root row t=0 lossless, marks draft hits free, admits top novel draft experts, renormalizes.
 METAL_FUNC void qwg_router_union_prune_tg(device int32_t* idx0,
                                           device float* wts0,

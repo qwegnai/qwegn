@@ -80,12 +80,14 @@ final class QWModelFamilyRegistryTests: XCTestCase {
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "mistral_large5")?.family, .mistralLarge5)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "muse_glimmer")?.family, .museGlimmer)
         XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "muse_glimmer_text")?.family, .museGlimmer)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "deepseek_v41")?.family, .deepseekV41)
+        XCTAssertEqual(QWModelFamilyRegistry.shared.spec(forModelType: "deepseek_v41_text")?.family, .deepseekV41)
 
         let expected: Set<QWModelDescriptor.Family> = [
             .qwen38Dense, .qwen38MoE, .qwen38FlashNext, .qwen4Dense, .qwen4MoE, .senseNovaLoop, .glm5Next,
             .ernie55MoE, .maxwellMoE, .qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .ministral3,
             .inkling2Loop, .bailingMoeV3, .lfm2, .lfm3, .lfm2Encoder, .modernBert, .gigachat4, .nanbeige, .mistralLarge5,
-            .museGlimmer,
+            .museGlimmer, .deepseekV41,
         ]
         XCTAssertEqual(Set(QWModelDescriptor.Family.allCases), expected)
     }

@@ -11,6 +11,7 @@ public enum QWCoarsePoolIndex {
     public static let macroChunkTokens = 4096
     public static let macroChunkPools = 1024
     public static let clustersPerMacro = 64
+    public static let maxClusterCapacity = 28
     public static let defaultCandidateCap = 16384
     public static let maxBudgetBlocks = 2048
 
@@ -259,7 +260,7 @@ public enum QWCoarsePoolIndex {
     }
 
     /// Encodes deterministic single-TG `collect -> scoreCands -> finalize` (with zero-Stage-1 flat bypass
-    /// when `params.probeClusters == 0` and on-device exact flat fallback when `totalValid > candCap`).
+    /// when `params.probeClusters == 0` and on-device exact flat fallback on overflow or underflow).
     public static func encodeHistCollectScoreFinalize(
         _ enc: any MTLComputeCommandEncoder,
         pipelines: Pipelines,
@@ -331,9 +332,7 @@ public enum QWCoarsePoolIndex {
             MTLSize(width: units, height: 1, depth: 1),
             threadsPerThreadgroup: tpg)
 
-        if maxPossibleMiddle > scratch.candCap {
-            barrierIfConcurrent(enc)
-            encodeFlatFallback(enc, &params)
-        }
+        barrierIfConcurrent(enc)
+        encodeFlatFallback(enc, &params)
     }
 }

@@ -19,7 +19,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -553,7 +552,11 @@ public final class QWEngineDriver: @unchecked Sendable {
         let hcaOp = try QWHCAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, hcaLayers: hcaL,
             maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows,
-            lsaConfig: lsaConfig, indexDim: hcaSidecar?.indexDim ?? QWLSAConfig.defaultIndexDim)
+            lsaConfig: lsaConfig, indexDim: hcaSidecar?.indexDim ?? QWLSAConfig.defaultIndexDim,
+            kvMode: kvMode)
+        let engramRT = try Self.makeEngramRuntimeIfNeeded(
+            packPath: packPath, hal: prelimHal, geometry: geometry,
+            maxRows: chunkRows, tuning: startup.tuning)
 
         let mtpRes = try Self.buildMTPVerificationResources(
             geometry: geometry, hal: prelimHal, asub: asub, gsub: gsub,
@@ -622,6 +625,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             mlaOperator: mlaOp,
             mbsaOperator: mbsaOp,
             hcaOperator: hcaOp,
+            engramRuntime: engramRT,
             hcaLsaBuffer: hcaLsaBufferVal,
             pscBuffer: asub.region.buffer,
             pscByteOffset: asub.region.base + builtScratch.gsOff,

@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -128,6 +127,33 @@ extension QWEngineDriver {
                 for (row, token) in explicitTokens.enumerated() {
                     try copyEmbedRow(token, to: verifyWindow.hiddenRow(row))
                 }
+            }
+            if let eg = engramRuntime {
+                let egTokens: [Int]
+                if let explicitTokens {
+                    egTokens = explicitTokens
+                } else {
+                    for draftCB in inFlightDraftCBs {
+                        draftCB.waitUntilCompleted()
+                        guard draftCB.status == .completed, draftCB.error == nil else {
+                            recordCommandBufferError(for: draftCB)
+                            session.stateFailed = true
+                            throw hal.annotatedCommandBufferError(draftCB, context: "draft GPU failure")
+                        }
+                    }
+                    let ids = useDeviceEmbed!.tokens.contents().assumingMemoryBound(to: Int32.self)
+                    var seq = [pendingToken!]
+                    seq.reserveCapacity(rowCount)
+                    for idx in 1..<rowCount { seq.append(Int(ids[idx])) }
+                    egTokens = seq
+                }
+                activeEngramPrefetch = eg.beginPrefetch(
+                    tokens: egTokens, startPos: session.position,
+                    imageMask: nil, state: session.engramState, commit: false)
+            }
+            defer {
+                activeEngramPrefetch?.waitAll()
+                activeEngramPrefetch = nil
             }
             guard let cb = hal.makeUnretainedCommandBuffer() else {
                 throw QWEngineDriverError.state("verify command buffer")
@@ -386,10 +412,20 @@ extension QWEngineDriver {
             if let mhc = weights.mhc, let mhcCfg = geometry.mhcConfig,
                let mhcStream = window.mhcStream, let mhcControls = window.mhcControls {
                 let prevP = layer > 0 ? plan[layer - 1] : -1
-                let hasDeferredPrevFFN = (p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1)
+                let hasDeferredPrevFFN = (p != mhcCfg.start)
+                    && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1)
+                    && !needsFlushBeforeLayer(p)
                 if p == mhcCfg.start {
-                    try encodeMHCEnter(enc, x: window.hidden, stream: mhcStream, rows: activeRows)
+                    try encodeMHCEnter(enc, x: window.hidden, stream: mhcStream, controls: mhcControls, rows: activeRows)
                     enc.memoryBarrier(scope: .buffers)
+                }
+                try encodeEngramIfNeeded(enc, physicalLayer: p, mhcStream: mhcStream, imageMask: nil, rows: activeRows)
+                if dsparkDrafter?.config.captureBeforeLayer == true {
+                    encodeDSparkTargetTapIfNeeded(
+                        enc, physicalLayer: p, nextPhysicalLayer: nextP,
+                        mhcStream: window.mhcStream, mhcControls: window.mhcControls,
+                        branchDn16: mtpBatchedMLP.downRows, residualX16: window.hidden,
+                        srcRowOffset: 0, dstRowOffset: 0, rows: activeRows, beforeLayer: true)
                 }
                 let prevBranch = hasDeferredPrevFFN
                     ? prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
@@ -398,6 +434,12 @@ extension QWEngineDriver {
                                         gamma: weights.ln1, controls: mhcControls, out: normalized,
                                         rows: activeRows, mergeBranchOut: prevBranch)
                 enc.memoryBarrier(scope: .buffers)
+            } else if dsparkDrafter?.config.captureBeforeLayer == true {
+                encodeDSparkTargetTapIfNeeded(
+                    enc, physicalLayer: p, nextPhysicalLayer: nextP,
+                    mhcStream: window.mhcStream, mhcControls: window.mhcControls,
+                    branchDn16: mtpBatchedMLP.downRows, residualX16: window.hidden,
+                    srcRowOffset: 0, dstRowOffset: 0, rows: activeRows, beforeLayer: true)
             }
             try beginStage(.inputProjection)
             let activeNormalized = prefixRows(normalized, rows: activeRows, cols: h, dt: .f16)
@@ -536,6 +578,7 @@ extension QWEngineDriver {
                 let isLeave = (p == mhcCfg.end - 1)
                 let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
                 let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+                    && !(nextP.map { needsFlushBeforeLayer($0) } ?? false)
                 if !deferPostFFN {
                     enc.memoryBarrier(scope: .buffers)
                     if isLeave, mhcCfg.hasExitHead, let exitH = mhcExitHead {
@@ -590,7 +633,7 @@ extension QWEngineDriver {
                     outNorm: prefixRows(normalized, rows: activeRows, cols: h, dt: .f16),
                     rows: activeRows, rowParallel: true, insertBarriers: true)
             }
-            if dsparkDrafter != nil {
+            if dsparkDrafter != nil, dsparkDrafter?.config.captureBeforeLayer != true {
                 encodeDSparkTargetTapIfNeeded(
                     enc, physicalLayer: p, nextPhysicalLayer: nextP,
                     mhcStream: window.mhcStream, mhcControls: window.mhcControls,
@@ -607,6 +650,7 @@ extension QWEngineDriver {
                             let isLeave = (p == mhcCfg.end - 1)
                             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
                             let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+                                && !(nextP.map { needsFlushBeforeLayer($0) } ?? false)
                             if deferPostFFN { enc.memoryBarrier(scope: .buffers) }
                             dflashDrafter.encodeCaptureHCTargetHidden(
                                 enc, base: mhcStream, srcRowOffset: 0, dstRowOffset: 0, rows: activeRows,

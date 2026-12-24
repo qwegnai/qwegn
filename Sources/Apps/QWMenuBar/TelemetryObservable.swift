@@ -137,6 +137,8 @@ public final class TelemetryObservable {
     @ObservationIgnored var isRestartingProcess: Bool = false
     @ObservationIgnored var lastErrorPhase: QWEngineLifecyclePhase?
     @ObservationIgnored private var modelDiscoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var hasStartedAutoLifecycle = false
+    @ObservationIgnored let usesInjectedSettings: Bool
     @ObservationIgnored private var scheduledDescriptorPaths: Set<String> = []
     @ObservationIgnored private var scheduledSidecarKeys: Set<String> = []
     @ObservationIgnored private var scheduledDrafterKeys: Set<String> = []
@@ -150,6 +152,7 @@ public final class TelemetryObservable {
         updateController: QWUpdateController? = nil
     ) {
         let resolvedSettings = initialSettings ?? QWSettingsManager.shared.loadSettings()
+        self.usesInjectedSettings = initialSettings != nil
         self.settings = resolvedSettings
         self.discoveredModels = []
         self.engineVersion = QWVersion.current
@@ -165,11 +168,21 @@ public final class TelemetryObservable {
         guard startServices else { return }
         setupLocalLoggerSubscription()
         if enableAutoLifecycle {
-            refreshDiscoveredModelsAsync()
-            startPolling()
-            applyAutoStartDecision()
-            updater.startScheduler()
+            startAutoLifecycle()
         }
+    }
+
+    /// Starts model discovery, polling, auto-start evaluation, and update checks once.
+    public func startAutoLifecycle() {
+        guard !hasStartedAutoLifecycle else { return }
+        hasStartedAutoLifecycle = true
+        if !usesInjectedSettings {
+            self.settings = QWSettingsManager.shared.loadSettings()
+        }
+        refreshDiscoveredModelsAsync()
+        startPolling()
+        applyAutoStartDecision()
+        updater.startScheduler()
     }
 
     isolated deinit {

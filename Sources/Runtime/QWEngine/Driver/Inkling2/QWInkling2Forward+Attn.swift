@@ -8,6 +8,7 @@ import QWHAL
 import QWKV
 
 extension QWInkling2Forward {
+    @discardableResult
     func encodeAttentionBlock(
         _ enc: any MTLComputeCommandEncoder,
         visit: Int,
@@ -22,7 +23,7 @@ extension QWInkling2Forward {
         useLSA: Bool = true,
         forceDenseAttention: Bool = false,
         treePlan: Ink2TreeVerifyPlan? = nil
-    ) throws {
+    ) throws -> Bool {
         let cfg = lw.isSliding ? session.slidingAttnConfig : session.globalAttnConfig
         let kvLen = posOffset + t
         let qTV = session.qPrepTV.slice(byteOffset: qPrepOff, count: t * cfg.nH * cfg.headDim, dtype: .bf16)
@@ -41,9 +42,13 @@ extension QWInkling2Forward {
 
         if useLSA, !lw.isSliding, let lsa = lsaOperator, let fullAttnIdx = globalVisitToAttnIndex[visit] {
             let isPrefill = t > QWAttnSinkRel.maxDecodeBatchTokens
+            let kvBits = cfg.kvMode.bitsPerElement
+            let sparseThreshold = isPrefill
+                ? lsa.prefillSparseThreshold(kvBits: kvBits)
+                : lsa.decodeSparseThreshold(kvBits: kvBits)
             let sparseActive = !forceDenseAttention && (isPrefill
-                ? (kvLen > lsa.config.denseBypassThreshold)
-                : (posOffset >= lsa.config.denseBypassThreshold))
+                ? (kvLen > sparseThreshold)
+                : (posOffset >= sparseThreshold))
             let gqa = max(1, cfg.nH / max(1, cfg.nKV))
             let useNaxSparse = isPrefill && hal.caps.supportsSimdgroupMMA
                 && cfg.headDim == 128 && gqa <= 16
@@ -83,7 +88,7 @@ extension QWInkling2Forward {
                         listStride: lsa.listStride,
                         T: t, posOffset: posOffset, kvLen: kvLen, perTileBlockList: false
                     )
-                    return
+                    return true
                 } else if !isPrefill {
                     try attnSinkRel.encodeDecodeSparse(
                         enc, config: cfg,
@@ -95,7 +100,7 @@ extension QWInkling2Forward {
                         T: t, posOffset: posOffset, kvLen: kvLen, splits: nil,
                         treeMeta: treePlan?.attnTreeMeta
                     )
-                    return
+                    return true
                 }
             }
         }
@@ -110,7 +115,7 @@ extension QWInkling2Forward {
                     sink: sinkTV, gate: gateTV, kv: kv.kvCacheView,
                     out: outTV, T: t, posOffset: posOffset, kvLen: kvLen
                 )
-                return
+                return false
             }
             let apBase = AttnP(
                 T: UInt32(t), nH: UInt32(cfg.nH), nKV: UInt32(cfg.nKV),
@@ -139,7 +144,7 @@ extension QWInkling2Forward {
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
                 pipeline: pGQA
             )
-            return
+            return false
         }
 
         try attnSinkRel.encodeDecode(
@@ -150,5 +155,6 @@ extension QWInkling2Forward {
             T: t, posOffset: posOffset, kvLen: kvLen, splits: nil,
             treeMeta: treePlan?.attnTreeMeta
         )
+        return false
     }
 }

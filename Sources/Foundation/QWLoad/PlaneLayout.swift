@@ -37,7 +37,10 @@ public enum PlaneLayout: Sendable, Hashable {
         case .hq4:
             if let experts = e.experts, let per = e.eHq4, e.shape.count == 3 {
                 guard experts >= 0, per >= 0 else { return nil }
-                if e.hq?.vq == "w4a8" || e.hq?.vq == "w8a8" {
+                if e.hq?.vq == "swar1" {
+                    guard e.isSWAR, e.shape[1] % 16 == 0, e.shape[2] % e.hqGroup == 0,
+                          per == QWSWARBlock.slabBytes(bits: e.hqBits, n: e.shape[1], k: e.shape[2]) else { return nil }
+                } else if e.hq?.vq == "w4a8" || e.hq?.vq == "w8a8" || e.hq?.vq == "hq4a8" || e.hq?.vq == "hq8a8" {
                     guard e.isInt8NAX, e.shape[1] % 16 == 0, e.shape[2] % e.hqGroup == 0 else { return nil }
                 }
                 let (bytes, ov) = experts.multipliedReportingOverflow(by: per)
@@ -55,7 +58,11 @@ public enum PlaneLayout: Sendable, Hashable {
             }
             let grp = e.hqGroup
             guard grp > 0, k % grp == 0 else { return nil }
-            if e.hq?.vq == "w4a8" || e.hq?.vq == "w8a8" {
+            if e.hq?.vq == "swar1" {
+                guard e.isSWAR, n % 16 == 0, k % grp == 0 else { return nil }
+                return QWSWARBlock.slabBytes(bits: e.hqBits, n: n, k: k)
+            }
+            if e.hq?.vq == "w4a8" || e.hq?.vq == "w8a8" || e.hq?.vq == "hq4a8" || e.hq?.vq == "hq8a8" {
                 guard e.isInt8NAX, n % 16 == 0 else { return nil }
             } else if !e.isIncumbentHQ4 {
                 let valid = e.isSHVQ

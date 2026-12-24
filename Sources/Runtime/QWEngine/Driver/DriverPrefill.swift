@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -87,6 +86,9 @@ extension QWEngineDriver {
         var committedCbs: [any MTLCommandBuffer] = []
         defer {
             stopPrefillColdPrefetcher()
+            activeEngramPrefetch?.waitAll()
+            activeEngramPrefetch = nil
+            activePrefillImageMask = nil
             if allCBsDrained {
                 commandFrame.closeActiveEncoder()
                 commandFrame.clearActiveBindings()
@@ -107,6 +109,15 @@ extension QWEngineDriver {
             fputs("GPU prefill tokens[\(start)..<\(start+T)]: \(Array(tokens[start..<(start+T)]))\n", stderr)
         }
         try startPrefillColdPrefetcherIfEligible(rows: T)
+        let imgMaskInfo = populatePrefillImageMask(start: pos, count: T)
+        activePrefillImageMask = imgMaskInfo.gpuMask
+        if let eg = engramRuntime {
+            activeEngramPrefetch = eg.beginPrefetch(
+                tokens: Array(tokens[start..<(start + T)]),
+                startPos: pos, imageMask: imgMaskInfo.hostMask,
+                state: session.engramState, commit: true
+            )
+        }
         try copyEmbedRows(tokens, start: start, count: T, to: psc.x)
         if !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: T, to: psc.x)
@@ -165,8 +176,9 @@ extension QWEngineDriver {
             // looks the kernel up instead of switching on the kind.
             try layerKernels[p].encodePrefillChunk(QWLayerPrefillContext(
                 driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v,
-                weights: lw, rows: T, mode: mode, tapCapture: tapCapture, traceStep: traceStep))
-            if let dCap = dsparkCapture {
+                weights: lw, rows: T, mode: mode, tapCapture: tapCapture, traceStep: traceStep,
+                dsparkCapture: dsparkCapture))
+            if let dCap = dsparkCapture, dsparkDrafter?.config.captureBeforeLayer != true {
                 let nextP = (v + 1 < geometry.executionPlan.count) ? geometry.executionPlan[v + 1] : nil
                 let tapEnc = activeEnc ?? enc
                 encodeDSparkTargetTapIfNeeded(
@@ -301,7 +313,7 @@ extension QWEngineDriver {
         // ALL 16 attn layers live under this one token-count cursor — the
         // same single-cursor law as append()/markWritten from decodeStep).
         kvCache.markWritten(session.kv, upTo: pos + T)
-        if geometry.hasAnySlidingWindow {
+        if geometry.hasAnySlidingWindow || kvCache.hasSlidingWindow {
             try kvCache.recycleExpiredWindowPages(
                 session.kv,
                 currentPosition: pos + T,

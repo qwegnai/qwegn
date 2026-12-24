@@ -81,7 +81,8 @@ extension QWRuntimeDoorPlanner {
             "qwg_moe_down_reduce_combine_f32", "qwg_moe_down_reduce_combine_f32_nofma",
             "qwg_moe_down_shared_combine_q4g_f32", "qwg_moe_gateup_q4g_f32_r1",
             "qwg_moe_nax_gemm", "qwg_moe_nax_split_f32", "qwg_moe_sg_gemm", "qwg_moe_sg_split_f32",
-            "qwg_moe_span_ids", "qwg_moe_route", "qwg_moe_route_decode",
+            "qwg_moe_span_ids", "qwg_moe_promote_copy", "qwg_moe_resident_ids", "qwg_cold_event_bridge",
+            "qwg_moe_route", "qwg_moe_route_decode",
             "qwg_router_gemm", "qwg_router_gemv", "qwg_router_nax", "qwg_router_nax_f32",
         ] : []
         for name in baseDoors + moeDoors {
@@ -337,6 +338,15 @@ extension QWRuntimeDoorPlanner {
         let containers = pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? []
         var addedHead = false
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            if kind.isSWAR {
+                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(bits: kind.bits, useNAX: useNAX))
+                specs.append(contentsOf: QWHead.requiredStandardSpecs(
+                    kind: .q4g(isIncumbent: false, isAQ4: false, bits: kind.bits, group: kind.groupSize, isSHVQ: false, isSWAR: true),
+                    geometry: geometry, includeM16: true, includeVariational: false
+                ))
+                addedHead = true
+                continue
+            }
             if kind.isInt8NAX {
                 specs.append(contentsOf: QWGemmW4A8.requiredSpecs(group: kind.groupSize, bits: kind.bits, useNAX: useNAX))
                 specs.append(contentsOf: QWHead.requiredStandardSpecs(

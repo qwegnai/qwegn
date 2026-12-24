@@ -71,15 +71,14 @@ METAL_FUNC vec<half, 8> qwg_smqa_nax_load_vec8(
     }
 }
 
-template <typename TileT>
 METAL_FUNC void qwg_smqa_extract_of_vec8(
-    thread const TileT& of0, thread const TileT& of1,
+    thread const vec<float, 8> (&of0)[2], thread const vec<float, 8> (&of1)[2],
     short i, short jj, float scale, thread float (&w)[8]
 ) {
     #pragma unroll
     for (short j = 0; j < 4; ++j) {
-        const float e0 = (jj == 0) ? of0[4 * i + j] : of1[4 * i + j];
-        const float e1 = (jj == 0) ? of0[8 + 4 * i + j] : of1[8 + 4 * i + j];
+        const float e0 = (jj == 0) ? of0[0][4 * i + j] : of1[0][4 * i + j];
+        const float e1 = (jj == 0) ? of0[1][4 * i + j] : of1[1][4 * i + j];
         w[j]     = e0 * scale;
         w[4 + j] = e1 * scale;
     }
@@ -153,19 +152,13 @@ METAL_FUNC void qwg_smqa_nax_impl(
         16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
 
-    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
-    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
-    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
-    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
-    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
-    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    using qa_t = metal::remove_addrspace_t<decltype(qk_op.template get_left_input_cooperative_tensor<half, half, float>())>;
+    using kb_t = metal::remove_addrspace_t<decltype(qk_op.template get_right_input_cooperative_tensor<half, half, float>())>;
+    using pa_t = metal::remove_addrspace_t<decltype(pv_op.template get_left_input_cooperative_tensor<half, half, float>())>;
+    using vb_t = metal::remove_addrspace_t<decltype(pv_op.template get_right_input_cooperative_tensor<half, half, float>())>;
 
-    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    #pragma unroll
-    for (short i = 0; i < 16; ++i) { of0[i] = 0.0f; of1[i] = 0.0f; }
+    vec<float, 8> of0[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
+    vec<float, 8> of1[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
 
     const uint totalKeys = jEnd - jStart;
     const uint nsteps = (totalKeys + 31u) >> 5u;
@@ -193,37 +186,41 @@ METAL_FUNC void qwg_smqa_nax_impl(
             nvis[f] = clamp(int(jEnd) - int(blk + uint(f) * 16u + uint(fn)), 0, 4);
         }
 
-        auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
-        #pragma unroll
-        for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
-        #pragma unroll
-        for (short jj = 0; jj < 2; ++jj) {
-            const uint d0 = dBase + uint(32 * jj);
-            const vec<half, 8> qa = q0_reg[jj], qb = q1_reg[jj];
-            const vec<half, 8> a0 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[0], pageOff[0], d0, km[0]);
-            const vec<half, 8> a1 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[1], pageOff[1], d0, km[1]);
-            const vec<half, 8> a2 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[2], pageOff[2], d0, km[2]);
-            const vec<half, 8> a3 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[3], pageOff[3], d0, km[3]);
+        {
+            auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
             #pragma unroll
-            for (short j = 0; j < 4; ++j) {
-                qa_ct[j]      = qa[j];     qa_ct[4 + j]  = qb[j];
-                qa_ct[8 + j]  = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
-                kb_ct[j]      = a0[j];     kb_ct[4 + j]  = a1[j];
-                kb_ct[8 + j]  = a2[j];     kb_ct[12 + j] = a3[j];
-                kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j];
-                kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+            for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+            auto qa_ct = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
+            auto kb_ct = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+            #pragma unroll
+            for (short jj = 0; jj < 2; ++jj) {
+                const uint d0 = dBase + uint(32 * jj);
+                const vec<half, 8> qa = q0_reg[jj], qb = q1_reg[jj];
+                const vec<half, 8> a0 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[0], pageOff[0], d0, km[0]);
+                const vec<half, 8> a1 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[1], pageOff[1], d0, km[1]);
+                const vec<half, 8> a2 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[2], pageOff[2], d0, km[2]);
+                const vec<half, 8> a3 = qwg_smqa_nax_load_vec8<KV_MODE>(kPool, pageId[3], pageOff[3], d0, km[3]);
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) {
+                    qa_ct[j]      = qa[j];     qa_ct[4 + j]  = qb[j];
+                    qa_ct[8 + j]  = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
+                    kb_ct[j]      = a0[j];     kb_ct[4 + j]  = a1[j];
+                    kb_ct[8 + j]  = a2[j];     kb_ct[12 + j] = a3[j];
+                    kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j];
+                    kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+                }
+                qk_op.run(qa_ct, kb_ct, s_ct);
             }
-            qk_op.run(qa_ct, kb_ct, s_ct);
-        }
-
-        vec<float, 8> s[2];
-        threadgroup float* mine = xchg[dh];
-        #pragma unroll
-        for (short i = 0; i < 8; ++i) {
-            mine[ushort(i) * 32u + lane]     = s_ct[i];
-            mine[ushort(8 + i) * 32u + lane] = s_ct[8 + i];
+            if (step > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float* mine = xchg[dh];
+            #pragma unroll
+            for (short i = 0; i < 8; ++i) {
+                mine[ushort(i) * 32u + lane]     = s_ct[i];
+                mine[ushort(8 + i) * 32u + lane] = s_ct[8 + i];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        vec<float, 8> s[2];
         #pragma unroll
         for (short i = 0; i < 8; ++i) {
             const uint idx0 = ushort(i) * 32u + lane;
@@ -231,7 +228,6 @@ METAL_FUNC void qwg_smqa_nax_impl(
             s[0][i] = (xchg[0][idx0] + xchg[1][idx0]) + (xchg[2][idx0] + xchg[3][idx0]);
             s[1][i] = (xchg[0][idx1] + xchg[1][idx1]) + (xchg[2][idx1] + xchg[3][idx1]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (short f = 0; f < 2; ++f) {
             #pragma unroll
@@ -273,36 +269,50 @@ METAL_FUNC void qwg_smqa_nax_impl(
             for (short h = 0; h < 2; ++h) {
                 #pragma unroll
                 for (short j = 0; j < 4; ++j) {
-                    of0[8 * h + j] *= factor[0]; of0[8 * h + 4 + j] *= factor[1];
-                    of1[8 * h + j] *= factor[0]; of1[8 * h + 4 + j] *= factor[1];
+                    of0[h][j] *= factor[0]; of0[h][4 + j] *= factor[1];
+                    of1[h][j] *= factor[0]; of1[h][4 + j] *= factor[1];
                 }
             }
-        }
-        #pragma unroll
-        for (short i = 0; i < 8; ++i) {
-            pa_ct[i] = half(s[0][i]);
-            pa_ct[8 + i] = half(s[1][i]);
         }
         const half2 vm0 = qwg_smqa_nax_meta_half<KV_MODE>(vPool, pageId[0], pageOff[0], dh);
         const half2 vm1 = qwg_smqa_nax_meta_half<KV_MODE>(vPool, pageId[1], pageOff[1], dh);
         const half2 vm2 = qwg_smqa_nax_meta_half<KV_MODE>(vPool, pageId[2], pageOff[2], dh);
         const half2 vm3 = qwg_smqa_nax_meta_half<KV_MODE>(vPool, pageId[3], pageOff[3], dh);
-        #pragma unroll
-        for (short jj = 0; jj < 2; ++jj) {
-            const uint d0 = dBase + uint(32 * jj);
-            const vec<half, 8> ra = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[0], pageOff[0], d0, vm0);
-            const vec<half, 8> rb = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[1], pageOff[1], d0, vm1);
-            const vec<half, 8> rc = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[2], pageOff[2], d0, vm2);
-            const vec<half, 8> rd = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[3], pageOff[3], d0, vm3);
+        {
+            auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
+            auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
             #pragma unroll
-            for (short j = 0; j < 4; ++j) {
-                vb_ct[j]      = ra[j];     vb_ct[4 + j]  = rb[j];
-                vb_ct[8 + j]  = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
-                vb_ct[16 + j] = rc[j];     vb_ct[20 + j] = rd[j];
-                vb_ct[24 + j] = rc[4 + j]; vb_ct[28 + j] = rd[4 + j];
+            for (short i = 0; i < 8; ++i) {
+                pa_ct[i] = half(s[0][i]);
+                pa_ct[8 + i] = half(s[1][i]);
             }
-            if (jj == 0) pv_op.run(pa_ct, vb_ct, of0);
-            else         pv_op.run(pa_ct, vb_ct, of1);
+            #pragma unroll
+            for (short jj = 0; jj < 2; ++jj) {
+                const uint d0 = dBase + uint(32 * jj);
+                const vec<half, 8> ra = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[0], pageOff[0], d0, vm0);
+                const vec<half, 8> rb = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[1], pageOff[1], d0, vm1);
+                const vec<half, 8> rc = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[2], pageOff[2], d0, vm2);
+                const vec<half, 8> rd = qwg_smqa_nax_load_vec8<KV_MODE>(vPool, pageId[3], pageOff[3], d0, vm3);
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) {
+                    vb_ct[j]      = ra[j];     vb_ct[4 + j]  = rb[j];
+                    vb_ct[8 + j]  = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
+                    vb_ct[16 + j] = rc[j];     vb_ct[20 + j] = rd[j];
+                    vb_ct[24 + j] = rc[4 + j]; vb_ct[28 + j] = rd[4 + j];
+                }
+                auto oc = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+                #pragma unroll
+                for (short i = 0; i < 8; ++i) {
+                    oc[i]     = (jj == 0) ? of0[0][i] : of1[0][i];
+                    oc[8 + i] = (jj == 0) ? of0[1][i] : of1[1][i];
+                }
+                pv_op.run(pa_ct, vb_ct, oc);
+                #pragma unroll
+                for (short i = 0; i < 8; ++i) {
+                    if (jj == 0) { of0[0][i] = oc[i]; of0[1][i] = oc[8 + i]; }
+                    else         { of1[0][i] = oc[i]; of1[1][i] = oc[8 + i]; }
+                }
+            }
         }
     }
 

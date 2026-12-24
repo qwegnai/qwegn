@@ -129,12 +129,23 @@ public enum QWServerConfigurationResolver {
                 modelDescriptor = nil
                 modelDefaults = nil
             } else {
-                let assets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(
-                    packPath: resolvedPack,
-                    validateChatTemplate: true
-                )
-                modelDescriptor = assets.descriptor
-                modelDefaults = assets.generationDefaults
+                let packSource = sources["pack"] ?? ""
+                let isExplicit = (packSource == "cli" || packSource == "env")
+                do {
+                    let assets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(
+                        packPath: resolvedPack,
+                        validateChatTemplate: true
+                    )
+                    modelDescriptor = assets.descriptor
+                    modelDefaults = assets.generationDefaults
+                } catch where !isExplicit {
+                    QWServerLogger.shared.log(
+                        .warn,
+                        "Configured model pack '\(resolvedPack)' failed metadata load (\(error)); continuing without preloaded descriptor."
+                    )
+                    modelDescriptor = nil
+                    modelDefaults = nil
+                }
             }
         } else {
             modelDescriptor = nil

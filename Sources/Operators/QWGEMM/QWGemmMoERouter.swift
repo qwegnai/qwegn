@@ -21,6 +21,9 @@ extension QWGemm {
                                         groupIds: QWTensorValue? = nil,
                                         numGroups: Int = 0,
                                         useSigmoid: Bool = false,
+                                        useSqrtSoftplus: Bool = false,
+                                        biasVL: QWTensorValue? = nil,
+                                        imageMask: QWTensorValue? = nil,
                                         nGroup: Int = 1,
                                         topkGroup: Int = 1,
                                         groupTopM: Int = 1,
@@ -28,6 +31,7 @@ extension QWGemm {
         precondition(experts % 32 == 0 && experts <= 1024 && topK <= 32,
                      "route needs E % 32 == 0, E <= 1024, K <= 32")
         let hasShared = guSh != nil && actSh != nil && sharedIntermediate > 0
+        let hasBiasVL = bias != nil && biasVL != nil && imageMask != nil
         let gCount = max(1, min(64, nGroup))
         let gTopK = max(1, min(gCount, topkGroup))
         let normFlags = (normTopK ? 1 : 0)
@@ -35,12 +39,15 @@ extension QWGemm {
             | (splitFeature ? 8 : 0)
             | (routedScaleParam != nil ? 16 : 0)
             | (useSigmoid ? 32 : 0)
+            | (useSqrtSoftplus ? 64 : 0)
+            | (hasBiasVL ? 128 : 0)
             | ((gCount & 0xFF) << 8)
             | ((gTopK & 0xFF) << 16)
             | (groupTopM >= 2 ? (1 << 24) : 0)
         let clamp = hasShared ? sharedSwigluClamp : nil
         let decodePSO = try hal.pipeline("qwg_moe_route_decode", swigluClamp: clamp)
         let canUseDecode = (rows == 1 || hasShared)
+            && !hasBiasVL
             && decodePSO.effectiveMaxThreadsPerThreadgroup >= 512
         if canUseDecode {
             enc.setComputePipelineState(decodePSO)
@@ -74,6 +81,8 @@ extension QWGemm {
             (latentLabels ?? idx).bind(enc, index: 8)
             (groupIds ?? idx).bind(enc, index: 9)
             enc.setUInt32s(numGroups, startIndex: 10)
+            (biasVL ?? bias ?? logits).bind(enc, index: 11)
+            (imageMask ?? idx).bind(enc, index: 12)
             enc.dispatchCheckedThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
                                             pipeline: routePSO)

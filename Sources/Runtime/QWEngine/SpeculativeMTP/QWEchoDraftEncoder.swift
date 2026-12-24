@@ -11,7 +11,6 @@ import QWGEMM
 import QWHAL
 import QWHead
 import QWKV
-import QWMLP
 import QWMTP
 import QWNorm
 
@@ -412,6 +411,31 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
         let logitsOut = logitsDestination ?? draftLogits
         let vocab = logitsOut.shape.elementCount
         let needFullLogits = writeLogits || driver.multimaxParams != nil || !selectGreedy
+        if !needFullLogits, driver.mtpDraftHead == nil, case .q4g(let headW) = driver.headStorage,
+           headW.isInt8NAX {
+            let nTG = QWGemmW4A8.headArgmaxSlots(
+                vocabN: vocab, rows: 1, useNAX: driver.hal.caps.isMetal4TensorCapable)
+            let keyBytes = nTG * 4
+            let keysHi = QWTensorValue(region: partials, offset: 0, shape: QWTensorShape([nTG], .i32))
+            let keysLo = QWTensorValue(region: partials, offset: keyBytes, shape: QWTensorShape([nTG], .i32))
+            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
+                enc, hal: driver.hal, weight: headW, x: postNorm, y: nil,
+                keysHi: keysHi, keysLo: keysLo, dummyY: logitsOut,
+                rows: 1, vocabN: vocab,
+                logitScale: geometry.logitOutputMultiplier,
+                softcap: geometry.finalLogitSoftcapping ?? 0.0)
+            var slots32 = UInt32(slots)
+            enc.memoryBarrier(scope: .buffers)
+            let psoArgmaxFin = try driver.hal.pipeline("qwg_head_argmax_fin")
+            enc.setComputePipelineState(psoArgmaxFin)
+            keysHi.bind(enc, index: 0)
+            keysLo.bind(enc, index: 1)
+            selector.token.bind(enc, index: 2)
+            enc.setBytes(&slots32, length: 4, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
+            return
+        }
         if !needFullLogits, driver.mtpDraftHead == nil, case .q4g(let headW) = driver.headStorage,
            !headW.isIncumbentContainer {
             let nTG = (vocab + 31) / 32

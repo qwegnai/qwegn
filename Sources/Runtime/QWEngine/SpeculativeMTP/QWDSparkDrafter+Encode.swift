@@ -55,7 +55,7 @@ extension QWDSparkDrafter {
 
         let hasMHC = targetGeometry.mhcConfig != nil && weights.layers.first?.mhc != nil
         if hasMHC, let mhcStream = blkMhcStream {
-            try driver.encodeMHCEnter(enc, x: blkX, stream: mhcStream, rows: B)
+            try driver.encodeMHCEnter(enc, x: blkX, stream: mhcStream, controls: blkMhcControls, rows: B)
             enc.memoryBarrier(scope: .buffers)
         }
 
@@ -134,7 +134,7 @@ extension QWDSparkDrafter {
                     swigluClamp: draftGeometry.routedSwiGLUClamp(layer: i)
                 )
                 enc.memoryBarrier(scope: .buffers)
-                if dn.isRotated {
+                if dn.isRotated && !gu.isInt8NAX && !gu.isSWAR {
                     driver.encodeFwht32Fast(enc, x: act16, count: B * dn.k)
                     enc.memoryBarrier(scope: .buffers)
                 }
@@ -156,6 +156,13 @@ extension QWDSparkDrafter {
                         enc, stream: mhcStream, headW: cw, headB: cbW,
                         normGamma: weights.finalNorm, outNorm: blkHeadHidden,
                         rows: B, applyNorm: false
+                    )
+                } else if let _ = lw.mhc, let mhcStream = blkMhcStream, let mhcControls = blkMhcControls {
+                    try driver.encodeMHCMerge(
+                        enc, stream: mhcStream, branchOut: blkDn16, controls: mhcControls,
+                        xOut: blkHeadHidden, nextGamma: weights.finalNorm, nextNormOut: blkHeadNorm,
+                        rows: B, isLeave: true,
+                        sinkhornIters: targetGeometry.mhcConfig?.iterations ?? 20, hasNextNorm: false
                     )
                 } else {
                     try driver.encodeRMSNormResidualFast(
@@ -398,7 +405,8 @@ extension QWDSparkDrafter {
         var qP = DSparkQPrepParams(
             T: UInt32(B), pos0: UInt32(pos0), qHeads: UInt32(aGeo.qHeads),
             headDim: UInt32(aGeo.headDim), nopeDim: UInt32(aGeo.nopeDim), ropeDim: UInt32(aGeo.ropeDim),
-            qUpStride: UInt32(aGeo.qUpStride), indexDim: 0,
+            qUpStride: UInt32(aGeo.qUpStride),
+            indexDim: targetGeometry.hcaConfig?.usePerHeadQNorm == false ? 0x8000_0000 : 0,
             rmsEps: targetGeometry.rmsEps, mscale: ropeMscale
         )
         enc.setComputePipelineState(psoQPrep)
@@ -496,7 +504,7 @@ extension QWDSparkDrafter {
             groupIn: UInt32(aGeo.groupIn), qUpStride: UInt32(aGeo.qUpStride),
             oGateOffset: UInt32(aGeo.qHeads * aGeo.headDim),
             bits: UInt32(lw.woA.bits), group: UInt32(lw.woA.groupSize),
-            isIncumbent: baseInc | (skipExit ? 0x10000 : 0)
+            isIncumbent: baseInc | (skipExit ? 0x10000 : 0) | (!aGeo.hasOutputGate ? 0x20000 : 0)
         )
         let isShvq4 = baseInc == 2 && lw.woA.bits == 4
         let isSub2 = baseInc == 2 && (lw.woA.bits == 1 || lw.woA.bits == 15)

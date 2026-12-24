@@ -563,6 +563,14 @@ final class QWWideResidualForward: @unchecked Sendable {
             guard let x16Buf = xRotF16 else { throw QWWideResidualError.badState("Quant linear missing F16 input") }
             let x16TV = QWTensorValue(region: QWMRegion(buffer: x16Buf, base: 0, length: x16Buf.length), offset: xOff, shape: QWTensorShape([m * view.k], .f16))
             let yTV = QWTensorValue(region: QWMRegion(buffer: yBF16, base: 0, length: yBF16.length), offset: yOff, shape: QWTensorShape([m * view.n], .bf16))
+            if view.isSWAR {
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yTV, rows: m)
+                return
+            }
+            if view.isInt8NAX {
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yTV, rows: m)
+                return
+            }
             if m > 16 && hal.caps.supportsSimdgroupMMA && (view.k % 64) == 0 {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yTV, rows: m)
                 return
@@ -612,7 +620,7 @@ final class QWWideResidualForward: @unchecked Sendable {
         let denseI = weight.w1.n
         try encodeLinear(enc, weight: weight.w1, xRotF16: session.normRotABuf, xRawBF16: session.normRawABuf, yBF16: session.denseInterBuf, m: t)
         enc.memoryBarrier(scope: .buffers)
-        let flags: UInt32 = (weight.w2.needsRotation ? 1 : 0) | (weight.w2.needsRotation ? 0 : 2)
+        let flags: UInt32 = (weight.w2.needsF16Input ? 1 : 0) | (weight.w2.needsF16Input ? 0 : 2)
         encodeClampedReLU2(enc, srcBF16: session.denseInterBuf, outRotF16: session.denseInterBuf, outRawBF16: session.denseInterBuf, rows: t, width: denseI, outFlags: flags)
         enc.memoryBarrier(scope: .buffers)
         try encodeLinear(enc, weight: weight.w2, xRotF16: session.denseInterBuf, xRawBF16: session.denseInterBuf, yBF16: session.updABuf, m: t)

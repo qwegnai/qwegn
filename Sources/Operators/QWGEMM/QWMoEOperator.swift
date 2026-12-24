@@ -107,6 +107,9 @@ public enum QWMoEOperator {
         public let gateSoftcap: Float
         public let upSoftcap: Float
         public let useSigmoidScore: Bool
+        public let useSqrtSoftplusScore: Bool
+        public let routerBiasVL: QWTensorValue?
+        public let imageMask: QWTensorValue?
         public let nGroup: Int
         public let topkGroup: Int
         public let groupTopM: Int
@@ -135,47 +138,33 @@ public enum QWMoEOperator {
                     fpDown: QWMoEExpertBank? = nil,
                     gateSoftcap: Float = 0, upSoftcap: Float = 0,
                     useSigmoidScore: Bool = false,
+                    useSqrtSoftplusScore: Bool = false,
+                    routerBiasVL: QWTensorValue? = nil,
+                    imageMask: QWTensorValue? = nil,
                     nGroup: Int = 1, topkGroup: Int = 1, groupTopM: Int = 1,
                     routedSwigluClamp: QWSwiGLUClampSpec? = nil,
                     sharedSwigluClamp: QWSwiGLUClampSpec? = nil,
                     exactFP32Router: Bool = false) {
-            self.router = router
-            self.routerBias = routerBias
-            self.routedScaleParam = routedScaleParam
-            self.splitFeatureRouting = splitFeatureRouting
+            self.router = router; self.routerBias = routerBias
+            self.routedScaleParam = routedScaleParam; self.splitFeatureRouting = splitFeatureRouting
             self.decodeRouterOverride = decodeRouterOverride
-            self.gateUp = gateUp
-            self.down = down
-            self.coldGateUp = coldGateUp
-            self.coldDown = coldDown
-            self.sharedGateUp = sharedGateUp
-            self.sharedDown = sharedDown
+            self.gateUp = gateUp; self.down = down
+            self.coldGateUp = coldGateUp; self.coldDown = coldDown
+            self.sharedGateUp = sharedGateUp; self.sharedDown = sharedDown
             self.sharedGateScalar = sharedGateScalar
-            self.latent = latent
-            self.latentD = latentD
-            self.latentU = latentU
-            self.latentLabels = latentLabels
-            self.numLatentGroups = numLatentGroups
-            self.latentDim = latentDim
-            self.hidden = hidden
-            self.experts = experts
-            self.topK = topK
-            self.intermediate = intermediate
-            self.sharedIntermediate = sharedIntermediate
-            self.normTopK = normTopK
-            self.reuseExpertsAcrossTokens = reuseExpertsAcrossTokens
+            self.latent = latent; self.latentD = latentD; self.latentU = latentU
+            self.latentLabels = latentLabels; self.numLatentGroups = numLatentGroups
+            self.latentDim = latentDim; self.hidden = hidden
+            self.experts = experts; self.topK = topK
+            self.intermediate = intermediate; self.sharedIntermediate = sharedIntermediate
+            self.normTopK = normTopK; self.reuseExpertsAcrossTokens = reuseExpertsAcrossTokens
             self.moeSpecExpertBudget = moeSpecExpertBudget
-            self.fpGateUp = fpGateUp
-            self.fpUp = fpUp
-            self.fpDown = fpDown
-            self.gateSoftcap = gateSoftcap
-            self.upSoftcap = upSoftcap
-            self.useSigmoidScore = useSigmoidScore
-            self.nGroup = nGroup
-            self.topkGroup = topkGroup
-            self.groupTopM = groupTopM
-            self.routedSwigluClamp = routedSwigluClamp
-            self.sharedSwigluClamp = sharedSwigluClamp
+            self.fpGateUp = fpGateUp; self.fpUp = fpUp; self.fpDown = fpDown
+            self.gateSoftcap = gateSoftcap; self.upSoftcap = upSoftcap
+            self.useSigmoidScore = useSigmoidScore; self.useSqrtSoftplusScore = useSqrtSoftplusScore
+            self.routerBiasVL = routerBiasVL; self.imageMask = imageMask
+            self.nGroup = nGroup; self.topkGroup = topkGroup; self.groupTopM = groupTopM
+            self.routedSwigluClamp = routedSwigluClamp; self.sharedSwigluClamp = sharedSwigluClamp
             self.exactFP32Router = exactFP32Router
         }
     }
@@ -292,20 +281,31 @@ public enum QWMoEOperator {
     private static let envDenseSwigluNax: String? =
         ProcessInfo.processInfo.environment["QW_DENSE_SWIGLU_NAX"]
 
+    public static func canFuseMoEGateUpNaxSwiglu(
+        hal: QWHal, gateUp: QWWeightView, coldGateUp: QWWeightView?, intermediate I: Int,
+        gateSoftcap: Float = 0, upSoftcap: Float = 0
+    ) -> Bool {
+        guard envMoENaxSwigluEnabled, I > 0, I % 32 == 0, gateSoftcap == 0, upSoftcap == 0,
+              coldGateUp == nil || coldGateUp!.containerKind == gateUp.containerKind else { return false }
+        if gateUp.isSWAR { return hal.caps.supportsSimdgroupMMA }
+        if gateUp.isInt8NAX { return hal.caps.isMetal4TensorCapable }
+        return hal.caps.supportsSimdgroupMMA && QWGemm.supportsMoEGateUpNaxSwiglu(gateUp)
+    }
+
     static func canFuseMoEGateUpNaxSwiglu(hal: QWHal, weights w: Weights, intermediate I: Int) -> Bool {
-        if w.gateUp.isInt8NAX {
-            return hal.caps.isMetal4TensorCapable
-                && envMoENaxSwigluEnabled
-                && I > 0 && I % 32 == 0
-                && w.gateSoftcap == 0 && w.upSoftcap == 0
-                && (w.coldGateUp == nil || w.coldGateUp!.containerKind == w.gateUp.containerKind)
-        }
-        return hal.caps.supportsSimdgroupMMA
-            && envMoENaxSwigluEnabled
-            && I > 0 && I % 32 == 0
-            && w.gateSoftcap == 0 && w.upSoftcap == 0
-            && QWGemm.supportsMoEGateUpNaxSwiglu(w.gateUp)
-            && (w.coldGateUp == nil || w.coldGateUp!.containerKind == w.gateUp.containerKind)
+        canFuseMoEGateUpNaxSwiglu(hal: hal, gateUp: w.gateUp, coldGateUp: w.coldGateUp,
+                                  intermediate: I, gateSoftcap: w.gateSoftcap, upSoftcap: w.upSoftcap)
+    }
+
+    public static func canFuseSharedSwiGLUNax(
+        hal: QWHal, sharedGateUp: QWWeightView?, sharedIntermediate ISh: Int,
+        shPrecast16: QWTensorValue?, shAct16: QWTensorValue?
+    ) -> Bool {
+        if !hal.caps.supportsSimdgroupMMA || envDenseSwigluNax == "0" { return false }
+        guard let shGU = sharedGateUp else { return false }
+        let widthOK = envDenseSwigluNax == "1" || shGU.bits <= 8 || shGU.bits == 15
+        return widthOK && ISh > 0 && ISh % 64 == 0 && shPrecast16 != nil && shAct16 != nil
+            && QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: hal.caps.isMetal4TensorCapable)
     }
 
     static func canFuseSharedSwiGLUNax(
@@ -314,14 +314,8 @@ public enum QWMoEOperator {
         shPrecast16: QWTensorValue?,
         shAct16: QWTensorValue?
     ) -> Bool {
-        if !hal.caps.supportsSimdgroupMMA || envDenseSwigluNax == "0" { return false }
-        guard let shGU = w.sharedGateUp else { return false }
-        let widthOK = envDenseSwigluNax == "1" || shGU.bits <= 8 || shGU.bits == 15
-        let ISh = w.sharedIntermediate
-        return widthOK
-            && ISh > 0 && ISh % 64 == 0
-            && shPrecast16 != nil && shAct16 != nil
-            && QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: hal.caps.isMetal4TensorCapable)
+        canFuseSharedSwiGLUNax(hal: hal, sharedGateUp: w.sharedGateUp, sharedIntermediate: w.sharedIntermediate,
+                               shPrecast16: shPrecast16, shAct16: shAct16)
     }
 
     static func encodeRoutedNaxGateUpAndAct(
@@ -339,6 +333,8 @@ public enum QWMoEOperator {
         pairs: Int,
         tilePlan: QWGemm.MoETilePlan,
         sortedTok: QWTensorValue,
+        tokens: Int? = nil,
+        skipQuantA8: Bool = false,
         barrier: () -> Void
     ) throws {
         if canFuseMoEGateUpNaxSwiglu(hal: hal, weights: w, intermediate: I) {
@@ -347,7 +343,7 @@ public enum QWMoEOperator {
                 tileE: tileE, tileR: tileR, tileCount: tileCount,
                 out16: dnHi, intermediate: I, tilePlan: tilePlan,
                 sortedTok: sortedTok, coldBank: w.coldGateUp,
-                swigluClamp: w.routedSwigluClamp)
+                swigluClamp: w.routedSwigluClamp, tokens: tokens, skipQuantA8: skipQuantA8)
             return
         }
         guard let gu16 else {
@@ -356,7 +352,7 @@ public enum QWMoEOperator {
         try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: xe, bank: w.gateUp, expertOff: expOff,
                                       tileE: tileE, tileR: tileR, tileCount: tileCount,
                                       gu16: gu16, rowsPerExpert: 2 * I, tilePlan: tilePlan,
-                                      sortedTok: sortedTok, coldBank: w.coldGateUp)
+                                      sortedTok: sortedTok, coldBank: w.coldGateUp, tokens: tokens)
         barrier()
         try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
                                          rows: pairs, intermediate: I,
@@ -423,9 +419,10 @@ public enum QWMoEOperator {
             && s.invPerm != nil && s.tileE != nil && s.tileR != nil
             && s.tileCount != nil && (useFusedMoE || s.gu16 != nil)
             && s.dnHi != nil && s.naxX16 != nil
-        let routedRot = !w.gateUp.isInt8NAX && hal.weightBasis.rotatesActivations
-        let downRot = !w.down.isInt8NAX && hal.weightBasis.rotatesActivations
-        let shGURot = !(w.sharedGateUp?.isInt8NAX ?? false) && hal.weightBasis.rotatesActivations
+        let routedRot = (!w.gateUp.isInt8NAX || w.gateUp.isRotated) && hal.weightBasis.rotatesActivations
+        let downRot = (!w.down.isInt8NAX || w.down.isRotated) && hal.weightBasis.rotatesActivations
+        let shGURot = (!(w.sharedGateUp?.isInt8NAX ?? false) || (w.sharedGateUp?.isRotated ?? false))
+            && hal.weightBasis.rotatesActivations
         let skipRot32 = isGroupedNax && (routedRot == hal.weightBasis.rotatesActivations) && (
             ISh == 0 || (T >= 9 && H % 64 == 0 && (2 * ISh) % 64 == 0 && H <= s.maxTileWidth
                 && (w.sharedGateUp == nil
@@ -507,7 +504,11 @@ public enum QWMoEOperator {
                                         rows: T, experts: E, topK: K, normTopK: w.normTopK,
                                         bias: w.routerBias, splitFeature: w.splitFeatureRouting,
                                         routedScaleParam: w.routedScaleParam,
-                                        useSigmoid: w.useSigmoidScore, nGroup: w.nGroup,
+                                        useSigmoid: w.useSigmoidScore,
+                                        useSqrtSoftplus: w.useSqrtSoftplusScore,
+                                        biasVL: w.routerBiasVL,
+                                        imageMask: w.imageMask,
+                                        nGroup: w.nGroup,
                                         topkGroup: w.topkGroup, groupTopM: w.groupTopM)
             if !concurrentBarriers, let shGU = w.sharedGateUp, let shDown = w.sharedDown, ISh > 0 {
                 if useFusedSh, let x16Sh = shGUPrecast16, let out16Sh = shAct16 {
@@ -550,7 +551,13 @@ public enum QWMoEOperator {
                                               experts: E, totalPairs: T * K, routes: K,
                                               invPerm: invPerm, tileE: tileE, tileR: tileR,
                                               tileCount: tileCount, tilePlan: tilePlan)
-            if concurrentBarriers, let shDown = w.sharedDown, ISh > 0,
+            let deferShDown = concurrentBarriers && useFusedSh && useFusedMoE
+                && (w.sharedGateUp?.isInt8NAX == true) && w.gateUp.isInt8NAX
+                && w.sharedGateUp?.groupSize == w.gateUp.groupSize && shGURot == routedRot
+                && shGUPrecast16.map { $0.region.buffer === activeXe16.region.buffer && $0.region.base + $0.offset == activeXe16.region.base + activeXe16.offset } == true
+                && T <= QWGemmW4A8.w4a8RowChunk(rows: T, k: H, gpuCores: hal.caps.gpuCores)
+                && (hal.w4a8Scratch.map { T <= $0.maxRows && $0.maxK >= H } ?? false)
+            if concurrentBarriers, !deferShDown, let shDown = w.sharedDown, ISh > 0,
                let actSh = useFusedSh ? (s.actSh32 ?? s.shared) : s.actSh32 {
                 let naxY = s.naxY16 ?? naxX16
                 try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: actSh, y: s.shared,
@@ -567,12 +574,28 @@ public enum QWMoEOperator {
                 enc, hal: hal, weights: w, xe: activeXe16, expOff: expOff,
                 tileE: tileE, tileR: tileR, tileCount: tileCount,
                 gu16: s.gu16, dnHi: dnHi, intermediate: I, pairs: T * K,
-                tilePlan: tilePlan, sortedTok: sortedTok, barrier: barrier)
+                tilePlan: tilePlan, sortedTok: sortedTok, tokens: T,
+                skipQuantA8: deferShDown, barrier: barrier)
             barrier()
-            try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: dnHi, xLo: dnHi, bank: w.down,
-                                            expertOff: expOff, tileE: tileE, tileR: tileR,
-                                            tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
-                                            tilePlan: tilePlan, coldBank: w.coldDown)
+            if deferShDown, let shDown = w.sharedDown, let actSh = s.actSh32 ?? (useFusedSh ? s.shared : nil) {
+                let naxY = s.naxY16 ?? naxX16
+                try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: actSh, y: s.shared,
+                                              naxX16: naxX16, naxY16: naxY,
+                                              maxTileWidth: shAct16 != nil ? s.maxTileWidth : 0,
+                                              rows: T, x16Precast: shAct16, minNaxRows: 9)
+            }
+            if w.down.isSWAR {
+                try QWGemmSWAR.encodeMoEDown(enc, hal: hal, xHi: dnHi, bank: w.down,
+                                             expertOff: expOff, tileE: tileE, tileR: tileR,
+                                             tileCount: tileCount, y: dnAcc16, rowsPerExpert: H,
+                                             tilePlan: tilePlan, coldBank: w.coldDown,
+                                             deadGu16: useFusedMoE ? s.gu16 : nil)
+            } else {
+                try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: dnHi, xLo: dnHi, bank: w.down,
+                                                expertOff: expOff, tileE: tileE, tileR: tileR,
+                                                tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
+                                                tilePlan: tilePlan, coldBank: w.coldDown)
+            }
             barrier()
             try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: dnAcc16, invPerm: invPerm,
                                                      weights: s.wts, shared: s.shared, gate: s.gate,
@@ -596,10 +619,10 @@ public enum QWMoEOperator {
             let useNAX = hal.caps.isMetal4TensorCapable
             guard T >= 4, hal.caps.supportsSimdgroupMMA, H >= 512, H % 64 == 0, ISh >= 512, ISh % 64 == 0,
                   let xe16 = xe16ForNax, xe16.shape.dtype == .f16, xe16.shape.elementCount >= T * H,
-                  let shGU = w.sharedGateUp, let shDown = w.sharedDown,
+                  let shGU = w.sharedGateUp, let shDown = w.sharedDown, !shGU.isInt8NAX,
                   let guSh = s.guSh32, guSh.bytes >= T * ISh * 2,
                   QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: useNAX),
-                  shDown.isIncumbentContainer
+                  shDown.isIncumbentContainer || shDown.isInt8NAX || shDown.isSWAR
                       || QWGemmAQ.naxF32KernelName(bits: shDown.bits, group: shDown.groupSize, isSHVQ: shDown.isSHVQ, useNAX: useNAX) != nil else {
                 return nil
             }
@@ -631,12 +654,18 @@ public enum QWMoEOperator {
                                     expertBudget: w.moeSpecExpertBudget,
                                     splitFeature: w.splitFeatureRouting,
                                     routedScaleParam: w.routedScaleParam,
-                                    useSigmoid: w.useSigmoidScore, nGroup: w.nGroup,
+                                    useSigmoid: w.useSigmoidScore,
+                                    useSqrtSoftplus: w.useSqrtSoftplusScore,
+                                    biasVL: w.routerBiasVL,
+                                    imageMask: w.imageMask,
+                                    nGroup: w.nGroup,
                                     topkGroup: w.topkGroup, groupTopM: w.groupTopM,
                                     sharedSwigluClamp: w.sharedSwigluClamp)
         barrier()
         let isInt8MoE = w.gateUp.isInt8NAX && w.down.isInt8NAX
-        let canCompactQWP = (isInt8MoE ? (T >= 1 && T <= 8) : (T >= 2 && T <= 8))
+        let isSWARMoE = w.gateUp.isSWAR || w.down.isSWAR
+        let preferCompactInt8 = !isInt8MoE || (T * K > E)
+        let canCompactQWP = (isSWARMoE ? (T >= 1 && T <= 8) : (T >= 2 && T <= 8 && preferCompactInt8))
             && w.latent == nil && w.numLatentGroups == 0
             && QWGemm.supportsCompactQWP(gateUp: w.gateUp, down: w.down)
             && E >= 1 && E <= 1024 && H > 0 && H % 32 == 0 && I > 0 && I % 32 == 0
@@ -689,13 +718,13 @@ public enum QWMoEOperator {
             barrier()
             return
         }
-        if isInt8MoE {
-            let reason = T > 8 ? "Metal 4 NAX hardware" : "activeExperts/activeIndirect compact scratch"
+        if isSWARMoE {
+            let reason = T > 8 ? "Metal 4 NAX or simdgroup MMA" : "activeExperts/activeIndirect compact scratch"
             throw QWGemmError.badWeights("\(w.gateUp.formatName) MoE T=\(T) requires \(reason)")
         }
         let fuseRoutedGU = I > 0 && (I % 32 == 0)
         if concurrentBarriers {
-            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: xRot, bank: w.gateUp, ids: s.idx,
+            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: routedRot ? xRot : xPlain, bank: w.gateUp, ids: s.idx,
                                             out: fuseRoutedGU ? s.act32 : s.gu32,
                                             rowsPerExpert: 2 * I, routes: K, tokens: T,
                                             fuseSiluFwht: fuseRoutedGU,
@@ -741,7 +770,7 @@ public enum QWMoEOperator {
                 }
             }
             if let nextEnc = profileStage?("moe.experts_gate_up") { enc = nextEnc }
-            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: xRot, bank: w.gateUp, ids: s.idx,
+            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: routedRot ? xRot : xPlain, bank: w.gateUp, ids: s.idx,
                                             out: fuseRoutedGU ? s.act32 : s.gu32,
                                             rowsPerExpert: 2 * I, routes: K, tokens: T,
                                             fuseSiluFwht: fuseRoutedGU,

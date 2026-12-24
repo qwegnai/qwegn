@@ -122,6 +122,8 @@ public final class FNGPUPLE: @unchecked Sendable {
 public struct FNGPUMoE: Sendable {
     public let gateAndSharedBF16: QWTensorValue
     public let gateUp: QWWeightView, down: QWWeightView
+    public let coldGateUp: QWWeightView?, coldDown: QWWeightView?
+    let coldStreamer: QWEngineDriver.ColdExpertStreamer?
     public let sharedGateUp: QWWeightView, sharedDown: QWWeightView
     public let sharedGateScalar: QWTensorValue
     public let latentD: QWWeightView?, latentU: QWWeightView?, latentLabels: QWTensorValue?
@@ -137,8 +139,29 @@ public struct FNGPUMoE: Sendable {
                 numLatentGroups: Int = 0, latentDim: Int = 0,
                 fpGateUp: QWMoEExpertBank? = nil, fpUp: QWMoEExpertBank? = nil, fpDown: QWMoEExpertBank? = nil,
                 exactFP32Router: Bool = false) {
+        self.init(
+            gateAndSharedBF16: gateAndSharedBF16, gateUp: gateUp, down: down,
+            coldGateUp: nil, coldDown: nil, coldStreamer: nil,
+            sharedGateUp: sharedGateUp, sharedDown: sharedDown, sharedGateScalar: sharedGateScalar,
+            latentD: latentD, latentU: latentU, latentLabels: latentLabels,
+            experts: experts, topK: topK, intermediate: intermediate, sharedIntermediate: sharedIntermediate,
+            numLatentGroups: numLatentGroups, latentDim: latentDim,
+            fpGateUp: fpGateUp, fpUp: fpUp, fpDown: fpDown, exactFP32Router: exactFP32Router
+        )
+    }
+
+    init(gateAndSharedBF16: QWTensorValue, gateUp: QWWeightView, down: QWWeightView,
+         coldGateUp: QWWeightView?, coldDown: QWWeightView?,
+         coldStreamer: QWEngineDriver.ColdExpertStreamer?,
+         sharedGateUp: QWWeightView, sharedDown: QWWeightView, sharedGateScalar: QWTensorValue,
+         latentD: QWWeightView? = nil, latentU: QWWeightView? = nil, latentLabels: QWTensorValue? = nil,
+         experts: Int, topK: Int, intermediate: Int, sharedIntermediate: Int,
+         numLatentGroups: Int = 0, latentDim: Int = 0,
+         fpGateUp: QWMoEExpertBank? = nil, fpUp: QWMoEExpertBank? = nil, fpDown: QWMoEExpertBank? = nil,
+         exactFP32Router: Bool = false) {
         self.gateAndSharedBF16 = gateAndSharedBF16
         self.gateUp = gateUp; self.down = down
+        self.coldGateUp = coldGateUp; self.coldDown = coldDown; self.coldStreamer = coldStreamer
         self.sharedGateUp = sharedGateUp; self.sharedDown = sharedDown
         self.sharedGateScalar = sharedGateScalar
         self.latentD = latentD; self.latentU = latentU; self.latentLabels = latentLabels
@@ -324,10 +347,26 @@ public enum FNGPULoader {
                        hc: hc, hidden: hidden, lowrank: lowrank, eps: d.rmsEps)
     }
 
+    struct ColdLoadConfig {
+        let io: PlaneIO
+        let residentExperts: Int
+        let stagingSlots: Int
+        let guKind: QWWeightView.ContainerKind
+        let downKind: QWWeightView.ContainerKind
+        let sharedCold: (gu: QWWeightView, down: QWWeightView)
+    }
+
     /// Upload layer `index` directly from the pack or SafeTensors container into arena weight buffers.
     public static func layer(_ index: Int, loader: FNPackLoader, arena: QWArena,
                              prefix: String? = nil, staging: (any MTLBuffer)? = nil,
                              yarnFactor: Float? = nil) throws -> FNGPULayerWeights {
+        try loadLayer(index, loader: loader, arena: arena, prefix: prefix,
+                      staging: staging, yarnFactor: yarnFactor, coldConfig: nil)
+    }
+
+    static func loadLayer(_ index: Int, loader: FNPackLoader, arena: QWArena,
+                          prefix: String? = nil, staging: (any MTLBuffer)? = nil,
+                          yarnFactor: Float? = nil, coldConfig: ColdLoadConfig? = nil) throws -> FNGPULayerWeights {
         let d = loader.descriptor, p = prefix ?? loader.layerPrefix(index)
         let isFull = (prefix != nil) || d.isFullAttention(index)
         let mixer: FNGPUMixer
@@ -344,11 +383,12 @@ public enum FNGPULoader {
                 let out = try span(pack, gp + "out_proj.weight")
                 if qkv.off + qkv.bytes == z.off && qkv.bits == z.bits && qkv.group == z.group
                     && qkv.isIncumbent == z.isIncumbent && qkv.isSHVQ == z.isSHVQ && qkv.isW4A8 == z.isW4A8
-                    && qkv.isW8A8 == z.isW8A8 {
+                    && qkv.isW8A8 == z.isW8A8 && qkv.isSWAR == z.isSWAR && qkv.isRotated == z.isRotated {
                     let combined = try bankFrom(arena, pack,
                                                 Span(off: qkv.off, bytes: qkv.bytes + z.bytes, rows: convDim + valDim, cols: hidden,
                                                      bits: qkv.bits, group: qkv.group, isIncumbent: qkv.isIncumbent,
-                                                     isSHVQ: qkv.isSHVQ, isW4A8: qkv.isW4A8, isW8A8: qkv.isW8A8),
+                                                     isSHVQ: qkv.isSHVQ, isW4A8: qkv.isW4A8, isW8A8: qkv.isW8A8,
+                                                     isSWAR: qkv.isSWAR, isRotated: qkv.isRotated),
                                                 n: convDim + valDim, k: hidden)
                     let qkvBytes = convDim * combined.rowBytes, zBytes = valDim * combined.rowBytes
                     qkvView = combined.subview(blocks: combined.blocks.slice(byteOffset: 0, count: qkvBytes / 2, dtype: .f16), n: convDim, k: hidden)!
@@ -468,7 +508,30 @@ public enum FNGPULoader {
            let inter = d.moeIntermediate,
            let sharedInter = d.sharedExpertIntermediate,
            let topK = d.expertsPerTok {
-            let (guView, dnView) = try stackedExpertBanks(arena, loader, mp, experts: experts, inter: inter, hidden: d.hidden, staging: staging)
+            let guView: QWWeightView
+            let dnView: QWWeightView
+            let coldGU: QWWeightView?
+            let coldDn: QWWeightView?
+            let coldStreamer: QWEngineDriver.ColdExpertStreamer?
+            if prefix == nil, let cfg = coldConfig, cfg.residentExperts < experts {
+                let loaded = try FNGPUColdPlanning.loadPartialExpertBanks(
+                    hal: arena.hal, io: cfg.io, layerPrefix: p,
+                    resE: cfg.residentExperts, totalExperts: experts,
+                    inter: inter, hidden: d.hidden, stagingSlots: cfg.stagingSlots,
+                    guKind: cfg.guKind, downKind: cfg.downKind, sharedCold: cfg.sharedCold)
+                guView = loaded.gateUp
+                dnView = loaded.down
+                coldGU = cfg.sharedCold.gu
+                coldDn = cfg.sharedCold.down
+                coldStreamer = loaded.streamer
+            } else {
+                let banks = try stackedExpertBanks(arena, loader, mp, experts: experts, inter: inter, hidden: d.hidden, staging: staging)
+                guView = banks.gateUp
+                dnView = banks.down
+                coldGU = nil
+                coldDn = nil
+                coldStreamer = nil
+            }
             let sharedGU = try concatHQ4Bank(arena, loader, [mp + "shared_expert.gate_proj.weight", mp + "shared_expert.up_proj.weight"], k: d.hidden, staging: staging).view
             let sharedDown = try hq4Bank(arena, loader, mp + "shared_expert.down_proj.weight", n: d.hidden, k: sharedInter, staging: staging)
             let gateArr = try loader.tensor(mp + "gate.weight"), sharedGateScalarArr = try loader.tensor(mp + "shared_expert_gate.weight")
@@ -493,7 +556,9 @@ public enum FNGPULoader {
             }
             ffn = .moe(FNGPUMoE(
                 gateAndSharedBF16: try bf16FromF32(arena, gateArr + sharedGateScalarArr),
-                gateUp: guView, down: dnView, sharedGateUp: sharedGU, sharedDown: sharedDown,
+                gateUp: guView, down: dnView,
+                coldGateUp: coldGU, coldDown: coldDn, coldStreamer: coldStreamer,
+                sharedGateUp: sharedGU, sharedDown: sharedDown,
                 sharedGateScalar: try f32(arena, sharedGateScalarArr),
                 latentD: latentD, latentU: latentU, latentLabels: latentLabels,
                 experts: experts, topK: topK, intermediate: inter, sharedIntermediate: sharedInter,
@@ -507,11 +572,13 @@ public enum FNGPULoader {
                gateS.off + gateS.bytes == upS.off,
                gateS.bits == upS.bits && gateS.group == upS.group
                    && gateS.isIncumbent == upS.isIncumbent && gateS.isSHVQ == upS.isSHVQ
-                   && gateS.isW4A8 == upS.isW4A8 && gateS.isW8A8 == upS.isW8A8 {
+                   && gateS.isW4A8 == upS.isW4A8 && gateS.isW8A8 == upS.isW8A8 && gateS.isSWAR == upS.isSWAR
+                   && gateS.isRotated == upS.isRotated {
                 let combinedSpan = Span(
                     off: gateS.off, bytes: gateS.bytes + upS.bytes, rows: gateS.rows + upS.rows, cols: d.hidden,
                     bits: gateS.bits, group: gateS.group, isIncumbent: gateS.isIncumbent,
-                    isSHVQ: gateS.isSHVQ, isW4A8: gateS.isW4A8, isW8A8: gateS.isW8A8)
+                    isSHVQ: gateS.isSHVQ, isW4A8: gateS.isW4A8, isW8A8: gateS.isW8A8,
+                    isSWAR: gateS.isSWAR, isRotated: gateS.isRotated)
                 gateUp = try bankFrom(arena, pack, combinedSpan, n: 2 * inter, k: d.hidden)
             } else {
                 gateUp = try concatHQ4Bank(arena, loader, [mp + "gate_proj.weight", mp + "up_proj.weight"], k: d.hidden, staging: staging).view

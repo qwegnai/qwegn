@@ -248,6 +248,7 @@ extension QWCli {
         parts: Int = 4,
         hfBaseOverride: String? = nil,
         emitTerminalProgress: Bool = true,
+        commitSha: String? = nil,
         cancelToken: QWPullCancelToken? = nil,
         onProgress: (@Sendable (QWPullProgressSnapshot) -> Void)? = nil
     ) throws -> URL {
@@ -395,18 +396,18 @@ extension QWCli {
            !fm.fileExists(atPath: modelST.path), !fm.fileExists(atPath: indexST.path) {
             try? fm.createSymbolicLink(atPath: modelST.path, withDestinationPath: stFiles[0])
         }
-        writePullReceipt(repoId: trimmed, files: files, to: targetDir)
+        writePullReceipt(repoId: trimmed, commitSha: commitSha, files: files, to: targetDir)
         emitSnapshot("completed", totalBytes > 0 ? totalBytes : completedBytes, files.count, nil, true)
         return targetDir
     }
 
-    private static func writePullReceipt(repoId: String, files: [QWPullFileFingerprint], to targetDir: URL) {
+    private static func writePullReceipt(repoId: String, commitSha: String? = nil, files: [QWPullFileFingerprint], to targetDir: URL) {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         let fileMap = Dictionary(files.map { ($0.path, $0) }, uniquingKeysWith: { _, latest in latest })
         let receipt = QWPullReceipt(
             repoId: repoId,
-            commitSha: nil,
+            commitSha: commitSha,
             pulledAt: formatter.string(from: Date()),
             files: fileMap
         )

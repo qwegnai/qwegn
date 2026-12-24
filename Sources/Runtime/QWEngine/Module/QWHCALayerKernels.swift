@@ -33,7 +33,7 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         let plan = driver.geometry.executionPlan
         let p = plan.indices.contains(context.layer) ? plan[context.layer] : context.layer
         let hcaIdx = driver.hcaIndexMap[context.layer]
-        let fusedInRow = driver.prefixRows(hca.fusedInScratch, rows: 1, cols: hca.inStride, dt: .f16)
+        let fusedInRow = driver.prefixRows(hca.fusedInScratch, rows: 1, cols: wFusedIn.n, dt: .f16)
         let qrRow = driver.prefixRows(hca.qrScratch, rows: 1, cols: hca.qLoraRank, dt: .f16)
         let qUpRow = driver.prefixRows(hca.qUpGateScratch, rows: 1, cols: hca.qUpStride, dt: .f16)
         let zOutRow = driver.prefixRows(hca.zGatedScratch, rows: 1, cols: hca.zOutStride, dt: .f16)
@@ -42,6 +42,12 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         try driver.gemvH16T4(enc, n: wFusedIn.n, k: H, x: sc.ln1, gs: sc.gs, wQ4: wFusedIn, y16: fusedInRow)
         mark("hca.in_prep")
         hca.encodeInPrepAndCompress(enc, hcaW: hcaW, hcaLayer: hcaIdx, pos0: pos, rows: 1, physicalLayer: p)
+        if hca.learnedIndexerAllocated, let idxWQB = hcaW.indexerWQB, let idxQ = hca.idxQScratch {
+            mark("hca.idx_select")
+            let idxQRow = driver.prefixRows(idxQ, rows: 1, cols: idxWQB.n, dt: .f16)
+            try driver.gemvH16T4(enc, n: idxWQB.n, k: hca.qLoraRank, x: qrRow, gs: sc.gs, wQ4: idxWQB, y16: idxQRow)
+            hca.encodeLearnedIndexerSelection(enc, hcaW: hcaW, ln1: sc.ln1, hcaLayer: hcaIdx, pos0: pos, rows: 1, physicalLayer: p)
+        }
         mark("hca.q_up_proj")
         try driver.gemvH16T4(enc, n: wQUpGate.n, k: hca.qLoraRank, x: qrRow, gs: sc.gs, wQ4: wQUpGate, y16: qUpRow)
         mark("hca.attend")
@@ -78,7 +84,7 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         let p = plan.indices.contains(context.layer) ? plan[context.layer] : context.layer
         let hcaIdx = driver.hcaIndexMap[context.layer]
         let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
-        let fusedInRows = driver.prefixRows(hca.fusedInScratch, rows: T, cols: hca.inStride, dt: .f16)
+        let fusedInRows = driver.prefixRows(hca.fusedInScratch, rows: T, cols: wFusedIn.n, dt: .f16)
         let qrRows = driver.prefixRows(hca.qrScratch, rows: T, cols: hca.qLoraRank, dt: .f16)
         let qUpRows = driver.prefixRows(hca.qUpGateScratch, rows: T, cols: hca.qUpStride, dt: .f16)
         let zOutRows = driver.prefixRows(hca.zGatedScratch, rows: T, cols: hca.zOutStride, dt: .f16)
@@ -87,6 +93,12 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         try driver.gemmBatchedH16(enc, m: T, n: wFusedIn.n, k: H, x: activeLn1, wQ4: wFusedIn, y16: fusedInRows)
         _ = mark("hca.in_prep")
         hca.encodeInPrepAndCompress(enc, hcaW: hcaW, hcaLayer: hcaIdx, pos0: pos, rows: T, physicalLayer: p)
+        if hca.learnedIndexerAllocated, let idxWQB = hcaW.indexerWQB, let idxQ = hca.idxQScratch {
+            _ = mark("hca.idx_select")
+            let idxQRows = driver.prefixRows(idxQ, rows: T, cols: idxWQB.n, dt: .f16)
+            try driver.gemmBatchedH16(enc, m: T, n: idxWQB.n, k: hca.qLoraRank, x: qrRows, wQ4: idxWQB, y16: idxQRows)
+            hca.encodeLearnedIndexerSelection(enc, hcaW: hcaW, ln1: activeLn1, hcaLayer: hcaIdx, pos0: pos, rows: T, physicalLayer: p)
+        }
         _ = mark("hca.q_up_proj")
         try driver.gemmBatchedH16(enc, m: T, n: wQUpGate.n, k: hca.qLoraRank, x: qrRows, wQ4: wQUpGate, y16: qUpRows)
         hca.encodeQPrepAttendVHAAndWoA(
@@ -152,6 +164,7 @@ final class HCAMoELayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Senda
         try QWMoEChain.encode(enc: &active, hal: driver.hal, moe: moe, s: s,
                               x16: driver.prefixRows(psc.ln2, rows: T, cols: H, dt: .f16),
                               dn32: psc.dn32, dn16: psc.dn16,
-                              rows: T, geometry: geometry, driver: driver, skipOut32: skipOut32)
+                              rows: T, geometry: geometry, driver: driver, skipOut32: skipOut32,
+                              imageMask: driver.activePrefillImageMask)
     }
 }

@@ -4,6 +4,7 @@ import Darwin
 import Metal
 import QWCore
 import QWHAL
+import QWHyperPLE
 import QWAlloc
 import QWGEMM
 import QWNorm
@@ -11,7 +12,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -146,6 +146,7 @@ extension QWEngineDriver {
         session.mlaIndexerStash = nil
         session.mlaLiveStash = nil
         session.mlaBatchState = nil
+        session.engramState.reset()
         if let cb = session.lastCommitCB {
             cb.waitUntilCompleted()
             session.lastCommitCB = nil
@@ -218,6 +219,8 @@ extension QWEngineDriver {
             restoreMLAIndexerState(snapshot.sparseStateData, position: snapshot.position, into: session)
             mlaOperator?.truncatePosition(snapshot.position)
             hcaOperator?.truncatePosition(snapshot.position)
+        } else {
+            session.engramState.truncate(to: snapshot.position)
         }
         session.tokenRecycler.reset()
         session.suffixCopyIndex.reset()
@@ -248,8 +251,18 @@ extension QWEngineDriver {
 
     private static let qhmsMagic: UInt32 = 0x534D_4851 // "QHMS"
     private static let qhmsHeaderBytes = 16
+    private static let qhmsV2HeaderBytes = 20
 
-    private static func packCompositeSparseState(sub: Data, hca: Data) -> Data {
+    private static func packCompositeSparseState(sub: Data, hca: Data, engram: Data? = nil) -> Data {
+        if let engram {
+            var out = Data(capacity: qhmsV2HeaderBytes + sub.count + hca.count + engram.count)
+            let hdr: [UInt32] = [qhmsMagic, 2, UInt32(sub.count), UInt32(hca.count), UInt32(engram.count)]
+            hdr.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in out.append(contentsOf: raw) }
+            out.append(sub)
+            out.append(hca)
+            out.append(engram)
+            return out
+        }
         var out = Data(capacity: qhmsHeaderBytes + sub.count + hca.count)
         let hdr: [UInt32] = [qhmsMagic, 1, UInt32(sub.count), UInt32(hca.count)]
         hdr.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -260,27 +273,45 @@ extension QWEngineDriver {
         return out
     }
 
-    private static func unpackCompositeSparseState(_ data: Data) -> (sub: Data, hca: Data)? {
+    private static func unpackCompositeSparseState(_ data: Data) -> (sub: Data, hca: Data, engram: Data?)? {
         guard data.count >= qhmsHeaderBytes else { return nil }
         var hdr = [UInt32](repeating: 0, count: 4)
         _ = hdr.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
             data.copyBytes(to: dst, from: 0..<qhmsHeaderBytes)
         }
-        guard hdr[0] == qhmsMagic, hdr[1] == 1 else { return nil }
-        let subLen = Int(hdr[2])
-        let hcaLen = Int(hdr[3])
-        guard qhmsHeaderBytes + subLen + hcaLen == data.count else { return nil }
-        let s0 = qhmsHeaderBytes
-        let s1 = s0 + subLen
-        return (Data(data[s0..<s1]), Data(data[s1..<(s1 + hcaLen)]))
+        guard hdr[0] == qhmsMagic else { return nil }
+        if hdr[1] == 1 {
+            let subLen = Int(hdr[2])
+            let hcaLen = Int(hdr[3])
+            guard qhmsHeaderBytes + subLen + hcaLen == data.count else { return nil }
+            let s0 = qhmsHeaderBytes
+            let s1 = s0 + subLen
+            return (Data(data[s0..<s1]), Data(data[s1..<(s1 + hcaLen)]), nil)
+        }
+        if hdr[1] == 2, data.count >= qhmsV2HeaderBytes {
+            var egLenU: UInt32 = 0
+            _ = withUnsafeMutableBytes(of: &egLenU) { dst in
+                data.copyBytes(to: dst, from: qhmsHeaderBytes..<qhmsV2HeaderBytes)
+            }
+            let subLen = Int(hdr[2])
+            let hcaLen = Int(hdr[3])
+            let egLen = Int(egLenU)
+            guard qhmsV2HeaderBytes + subLen + hcaLen + egLen == data.count else { return nil }
+            let s0 = qhmsV2HeaderBytes
+            let s1 = s0 + subLen
+            let s2 = s1 + hcaLen
+            return (Data(data[s0..<s1]), Data(data[s1..<s2]), Data(data[s2..<(s2 + egLen)]))
+        }
+        return nil
     }
 
-    private func captureLiveCompositeState(position: Int) -> Data {
+    private func captureLiveCompositeState(position: Int, engramState: QWEngramSessionState? = nil) -> Data {
         let sub = mlaOperator?.captureIndexerState(position: position)
             ?? lsaOperator?.captureIndexerState(position: position)
             ?? Data()
         let hcaData = hcaOperator?.captureState(position: position) ?? Data()
-        return Self.packCompositeSparseState(sub: sub, hca: hcaData)
+        let egData: Data? = (engramRuntime != nil) ? (engramState?.snapshotData() ?? Data()) : nil
+        return Self.packCompositeSparseState(sub: sub, hca: hcaData, engram: egData)
     }
 
     func activeSparseIndexerStateBytes(position: Int) -> Int {
@@ -288,7 +319,8 @@ extension QWEngineDriver {
             let sub = mlaOperator?.indexerStateBytes(position: position)
                 ?? lsaOperator?.indexerStateBytes(position: position)
                 ?? 0
-            return Self.qhmsHeaderBytes + sub + hca.stateBytes(position: position)
+            let egBytes = (engramRuntime != nil) ? (4 + position * MemoryLayout<Int32>.stride) : 0
+            return Self.qhmsHeaderBytes + sub + hca.stateBytes(position: position) + egBytes
         }
         if let mla = mlaOperator { return mla.indexerStateBytes(position: position) }
         if let lsa = lsaOperator { return lsa.indexerStateBytes(position: position) }
@@ -304,7 +336,7 @@ extension QWEngineDriver {
                let stash = session.mlaIndexerStash, stash.position == session.position {
                 return stash.data
             }
-            return captureLiveCompositeState(position: session.position)
+            return captureLiveCompositeState(position: session.position, engramState: session.engramState)
         }
         if let mla = mlaOperator {
             if let batchState = session.mlaBatchState {
@@ -374,12 +406,21 @@ extension QWEngineDriver {
             if position <= 0 {
                 mlaOperator?.truncatePosition(0)
                 hca.truncatePosition(0)
+                session.engramState.reset()
                 return
             }
-            guard let data, let parts = Self.unpackCompositeSparseState(data) else { return }
+            guard let data, let parts = Self.unpackCompositeSparseState(data) else {
+                session.engramState.truncate(to: position)
+                return
+            }
             if let mla = mlaOperator { _ = mla.restoreIndexerState(parts.sub, position: position) }
             if let lsa = lsaOperator { _ = lsa.restoreIndexerState(parts.sub, position: position) }
             _ = hca.restoreState(parts.hca, position: position)
+            if let egData = parts.engram {
+                session.engramState.restoreSnapshot(egData)
+            } else {
+                session.engramState.truncate(to: position)
+            }
             return
         }
         if let mla = mlaOperator {
@@ -413,7 +454,10 @@ extension QWEngineDriver {
                 prevCB?.waitUntilCompleted()
                 prev.lastCommitCB = nil
                 if !syncCommitFailure(for: prev, cb: prevCB) {
-                    prev.mlaIndexerStash = (captureLiveCompositeState(position: prev.position), prev.position)
+                    prev.mlaIndexerStash = (
+                        captureLiveCompositeState(position: prev.position, engramState: prev.engramState),
+                        prev.position
+                    )
                 } else {
                     prev.mlaIndexerStash = nil
                 }

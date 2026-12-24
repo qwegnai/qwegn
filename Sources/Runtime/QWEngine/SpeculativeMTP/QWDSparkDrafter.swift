@@ -152,6 +152,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
     static let stageProfileEnabled = ProcessInfo.processInfo.environment["QW_DSPARK_PROFILE"] == "1"
 
     let tapBuf: QWTensorValue
+    let tapScaled16: QWTensorValue
     let scratchBuffer: any MTLBuffer
     let promptToksBuf: any MTLBuffer
     let tokSeqBuf: any MTLBuffer
@@ -315,7 +316,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
         self.tokSeqBuf = tSeqBuf
 
         let C = geometry.mhcConfig?.streams ?? 0
-        let ctrlCols = C + C * C
+        let ctrlCols = geometry.mhcConfig?.controlFloatsPerRow ?? (C + C * C)
         let ropePairs = max(1, aGeo.ropeDim / 2)
         let moeBytes = weights.moeExperts > 0
             ? QWEngineDriver.moeScratchAllocationBytes(
@@ -332,7 +333,8 @@ final class QWDSparkDrafter: @unchecked Sendable {
             return (off, b, QWTensorShape([count], dt))
         }
 
-        let tapSpec = reserve(capRows * weights.numTaps * H, .f16)
+        let tapSpec = reserve(capRows * weights.numTaps * H, .f32)
+        let tap16Spec = reserve(capRows * weights.numTaps * H, .f16)
         let mpSpec = reserve(capRows * H, .f16)
         let mnSpec = reserve(capRows * H, .f16)
         let ckSpec = reserve(capRows * aGeo.headDim, .f16)
@@ -383,6 +385,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
         }
 
         self.tapBuf = bind(tapSpec)
+        self.tapScaled16 = bind(tap16Spec)
         self.mainProjRaw = bind(mpSpec)
         self.mainNormRot = bind(mnSpec)
         self.ctxKVRaw = bind(ckSpec)
@@ -440,7 +443,9 @@ final class QWDSparkDrafter: @unchecked Sendable {
             self.blkMoe = nil
         }
 
-        let yarnCfg = geometry.descriptor.hcaConfig?.yarn ?? geometry.descriptor.yarnRopeConfig
+        let yarnCfg: QWModelDescriptor.YarnRopeConfig? = (geometry.descriptor.hcaConfig?.swaRopeTheta != nil)
+            ? nil
+            : (geometry.descriptor.hcaConfig?.yarn ?? geometry.descriptor.yarnRopeConfig)
         let (invFreqVals, yarnMscale) = QWModelDescriptor.computeRopeInvFreq(
             rotaryDim: aGeo.ropeDim, base: config.ropeTheta, yarn: yarnCfg
         )
@@ -454,10 +459,22 @@ final class QWDSparkDrafter: @unchecked Sendable {
         }
 
         hal.makeResident([sBuf, pTokBuf, tSeqBuf] + slots.map(\.ringBuffer))
-        try Self.prewarmDSparkPipelines(hal: hal, weights: weights)
+        let swarOrInt8 = weights.prewarmQuantViews.filter { $0.isSWAR || $0.isInt8NAX }
+        if !swarOrInt8.isEmpty {
+            let maxK = swarOrInt8.map(\.k).max() ?? weights.hidden
+            let maxRows = max(capRows, B * max(1, config.expertsPerTok ?? geometry.expertsPerTok))
+            let scratch = try hal.prepareW4A8Scratch(maxRows: maxRows, maxK: maxK)
+            hal.makeResident([scratch.buffer])
+        }
+        let clamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
+        try Self.prewarmDSparkPipelines(hal: hal, weights: weights, swigluClamps: clamps)
     }
 
-    private static func prewarmDSparkPipelines(hal: QWHal, weights: QWDSparkWeights) throws {
+    private static func prewarmDSparkPipelines(
+        hal: QWHal,
+        weights: QWDSparkWeights,
+        swigluClamps: [QWSwiGLUClampSpec]
+    ) throws {
         var seen = Set<String>()
         func warm(_ name: String?) throws {
             guard let name, seen.insert(name).inserted else { return }
@@ -485,7 +502,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
         if let dh = weights.draftHead {
             switch dh {
             case .quantized(let dhView):
-                if !dhView.isIncumbentContainer {
+                if !dhView.isIncumbentContainer && !dhView.isInt8NAX && !dhView.isSWAR {
                     if let kName = QWGemmAQ.kernelName(bits: dhView.bits, group: dhView.groupSize, isSHVQ: dhView.isSHVQ) {
                         try warm(kName)
                         _ = try hal.pipeline(kName, aqSingleRow: true)
@@ -493,13 +510,13 @@ final class QWDSparkDrafter: @unchecked Sendable {
                     if canSG {
                         try warm(QWGemmAQ.naxF32KernelName(bits: dhView.bits, group: dhView.groupSize, isSHVQ: dhView.isSHVQ, useNAX: useNAX))
                     }
-                } else {
+                } else if dhView.isIncumbentContainer {
                     try warm("qwg_gemv_q4g_v4")
                     if canSG {
                         try warm(useNAX ? "qwg_gemm_q4g_nax_f32" : "qwg_gemm_q4g_sg_f32")
                     }
                 }
-                if !dhView.isSHVQ && (dhView.isIncumbentContainer || (dhView.bits == 4 && dhView.groupSize == 32)) {
+                if !dhView.isSHVQ && !dhView.isInt8NAX && !dhView.isSWAR && (dhView.isIncumbentContainer || (dhView.bits == 4 && dhView.groupSize == 32)) {
                     let isAQ4 = !dhView.isIncumbentContainer
                     for m in 2...3 { _ = try hal.pipeline("qwg_head_q4g_m\(m)", isAQ4: isAQ4) }
                     for m in 4...8 { _ = try hal.pipeline("qwg_head_q4g_rp_m\(m)", isAQ4: isAQ4) }
@@ -509,34 +526,13 @@ final class QWDSparkDrafter: @unchecked Sendable {
                 try warm("qwg_head_bf16_m16")
             }
         }
-        for lw in weights.layers {
-            for w in [weights.mainProj, lw.qDownProj, lw.kvProj, lw.qUpGateProj, lw.oProj] {
-                if !w.isIncumbentContainer {
-                    if canSG {
-                        try warm(QWGemmAQ.gemmKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ, useNAX: useNAX))
-                    }
-                    try warm(QWGemmAQ.decodeKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ))
-                }
-            }
-            if let moe = lw.moe {
-                for w in [moe.sharedGateUp, moe.sharedDown, moe.latent?.fc1, moe.latent?.fc2].compactMap({ $0 }) {
-                    if !w.isIncumbentContainer {
-                        if canSG {
-                            try warm(QWGemmAQ.gemmKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ, useNAX: useNAX))
-                        }
-                        try warm(QWGemmAQ.decodeKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ))
-                    }
-                }
-            }
-            if let gu = lw.denseGateUp, !gu.isIncumbentContainer, canSG {
-                try warm(QWGemmAQ.swigluGemmKernelName(bits: gu.bits, group: gu.groupSize, isSHVQ: gu.isSHVQ, useNAX: useNAX))
-            }
-            if let dn = lw.denseDown, !dn.isIncumbentContainer {
-                if canSG {
-                    try warm(QWGemmAQ.gemmKernelName(bits: dn.bits, group: dn.groupSize, isSHVQ: dn.isSHVQ, useNAX: useNAX))
-                }
-                try warm(QWGemmAQ.decodeKernelName(bits: dn.bits, group: dn.groupSize, isSHVQ: dn.isSHVQ))
-            }
+        let allContainers = Set(weights.prewarmQuantViews.map(\.containerKind))
+        if !allContainers.isEmpty {
+            try hal.prewarm(specs: QWGemm.requiredQuantContainerSpecs(
+                halCaps: hal.caps, containers: allContainers,
+                hasGDN: false, hasMoE: weights.layers.contains { $0.moe != nil },
+                swigluClamps: swigluClamps
+            ))
         }
     }
 
@@ -568,6 +564,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
 
     func useResources(on enc: any MTLComputeCommandEncoder) {
         for buf in weights.allBuffers { enc.useResource(buf, usage: .read) }
+        if let w4a8 = hal.w4a8Scratch { enc.useResource(w4a8.buffer, usage: [.read, .write]) }
         enc.useResource(scratchBuffer, usage: [.read, .write])
         enc.useResource(promptToksBuf, usage: .read)
         enc.useResource(tokSeqBuf, usage: [.read, .write])
@@ -587,14 +584,11 @@ final class QWDSparkDrafter: @unchecked Sendable {
     ) {
         guard rows > 0, slot >= 0, slot < weights.numTaps,
               dstRowOffset + rows <= maxCaptureRows else { return }
-        var flags: UInt32 = 0
+        var flags: UInt32 = 16
         if singleStream {
-            flags = 4
+            flags |= 4
         } else if let def = deferredInject {
-            flags = def.isMHC ? 2 : 1
-        }
-        if weights.mainProj.isRotated {
-            flags |= 8
+            flags |= def.isMHC ? 2 : 1
         }
         let dummy = deferredInject?.src ?? base
         let inj = deferredInject?.inj ?? base
@@ -615,13 +609,20 @@ final class QWDSparkDrafter: @unchecked Sendable {
         guard rows > 0, rows <= maxCaptureRows else { return }
         let H = weights.hidden
         let aGeo = weights.attnGeometry
-        let tapRows = tapBuf.slice(byteOffset: 0, count: rows * weights.numTaps * H, dtype: .f16)
+        let tapDim = weights.numTaps * H
+        let tapRowsF32 = tapBuf.slice(byteOffset: 0, count: rows * tapDim, dtype: .f32)
+        let tapRows16 = tapScaled16.slice(byteOffset: 0, count: rows * tapDim, dtype: .f16)
         let mpOut = mainProjRaw.slice(byteOffset: 0, count: rows * H, dtype: .f16)
         let mnOut = mainNormRot.slice(byteOffset: 0, count: rows * H, dtype: .f16)
         let kvOut = ctxKVRaw.slice(byteOffset: 0, count: rows * aGeo.headDim, dtype: .f16)
 
-        try encodeMatrixProj(enc, driver: driver, m: rows, n: H, k: weights.numTaps * H,
-                             x: tapRows, w: weights.mainProj, y16: mpOut)
+        let scaleFlags: UInt32 = 1 | 8 | (weights.mainProj.isRotated ? 2 : 0)
+        encodeNormRoPE(enc, rawIn: tapRowsF32, normW: weights.mainNorm, kvOut: tapRows16,
+                       rows: rows, dim: tapDim, nopeDim: tapDim, ropeDim: 0, pos0: 0,
+                       ringSize: 1, flags: scaleFlags)
+        enc.memoryBarrier(scope: .buffers)
+        try encodeMatrixProj(enc, driver: driver, m: rows, n: H, k: tapDim,
+                             x: tapRows16, w: weights.mainProj, y16: mpOut)
         enc.memoryBarrier(scope: .buffers)
         let normFlags: UInt32 = 1 | (weights.layers.first?.kvProj.isRotated == true ? 2 : 0)
         encodeNormRoPE(enc, rawIn: mpOut, normW: weights.mainNorm, kvOut: mnOut,

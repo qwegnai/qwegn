@@ -9,9 +9,9 @@ import QWCore
 import QWGEMM
 import QWGDN
 import QWHAL
+import QWHyperPLE
 import QWHead
 import QWKV
-import QWMLP
 import QWMTP
 import QWNorm
 import QWQuant
@@ -81,6 +81,9 @@ final class QWDriverStandardState: @unchecked Sendable {
     let mlaOperator: QWMLAAttnOperator?
     let mbsaOperator: QWMBSAAttnOperator?
     let hcaOperator: QWHCAAttnOperator?
+    let engramRuntime: QWEngramRuntime?
+    var activeEngramPrefetch: QWEngramRuntime.PrefetchHandle?
+    var activePrefillImageMask: QWTensorValue?
     let hcaLsaBuffer: (any MTLBuffer)?
     let pscBuffer: any MTLBuffer
     let pscByteOffset: Int
@@ -143,6 +146,7 @@ final class QWDriverStandardState: @unchecked Sendable {
         mlaOperator: QWMLAAttnOperator?,
         mbsaOperator: QWMBSAAttnOperator?,
         hcaOperator: QWHCAAttnOperator?,
+        engramRuntime: QWEngramRuntime? = nil,
         hcaLsaBuffer: (any MTLBuffer)?,
         pscBuffer: any MTLBuffer,
         pscByteOffset: Int,
@@ -207,6 +211,7 @@ final class QWDriverStandardState: @unchecked Sendable {
         self.mlaOperator = mlaOperator
         self.mbsaOperator = mbsaOperator
         self.hcaOperator = hcaOperator
+        self.engramRuntime = engramRuntime
         self.hcaLsaBuffer = hcaLsaBuffer
         self.pscBuffer = pscBuffer
         self.pscByteOffset = pscByteOffset
@@ -316,6 +321,15 @@ extension QWEngineDriver {
     public var mlaOperator: QWMLAAttnOperator? { standardState?.mlaOperator }
     public var mbsaOperator: QWMBSAAttnOperator? { standardState?.mbsaOperator }
     public var hcaOperator: QWHCAAttnOperator? { standardState?.hcaOperator }
+    public var engramRuntime: QWEngramRuntime? { standardState?.engramRuntime }
+    var activeEngramPrefetch: QWEngramRuntime.PrefetchHandle? {
+        get { standardState?.activeEngramPrefetch }
+        set { standardState?.activeEngramPrefetch = newValue }
+    }
+    var activePrefillImageMask: QWTensorValue? {
+        get { standardState?.activePrefillImageMask }
+        set { standardState?.activePrefillImageMask = newValue }
+    }
     var hcaLsaBuffer: (any MTLBuffer)? { standardState?.hcaLsaBuffer }
     var pscBuffer: any MTLBuffer { requireStandard().pscBuffer }
     var pscByteOffset: Int { requireStandard().pscByteOffset }

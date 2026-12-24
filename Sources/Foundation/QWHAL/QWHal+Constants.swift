@@ -15,7 +15,9 @@ extension QWHal {
         aqSingleRow: Bool = false,
         aqRowBucket: UInt8 = 0,
         lowGPR: Bool = false,
-        hasSoftcap: Bool = false
+        hasSoftcap: Bool = false,
+        tile16DirectBias: Bool? = nil,
+        swigluRotated: Bool? = nil
     ) -> MTLFunctionConstantValues {
         let fc = MTLFunctionConstantValues()
         func setU32(_ v: Int, at idx: Int) {
@@ -85,7 +87,7 @@ extension QWHal {
         }
         fc.setConstantValue(&situBeta, type: .float, index: 228)
         fc.setConstantValue(&situLinBeta, type: .float, index: 229)
-        var mhcAdditiveEps = geometry.mhcConfig?.hasExitHead == true
+        var mhcAdditiveEps = geometry.mhcConfig?.additiveEps ?? (geometry.mhcConfig?.hasExitHead == true)
         fc.setConstantValue(&mhcAdditiveEps, type: .bool, index: 230)
         var mhcHcEps = geometry.mhcConfig?.hcEps ?? (geometry.mhcConfig?.streams == 4 ? Float(1e-6) : Float(0.0))
         fc.setConstantValue(&mhcHcEps, type: .float, index: 231)
@@ -120,6 +122,12 @@ extension QWHal {
         setU32(Int(aqRowBucket), at: 243)
         var qsaDisabled = !geometry.qsaAttentionEnabled
         fc.setConstantValue(&qsaDisabled, type: .bool, index: 244)
+        var mhcShifted = geometry.mhcConfig?.shiftedPreMix == true
+        fc.setConstantValue(&mhcShifted, type: .bool, index: 245)
+        var directBias = tile16DirectBias ?? weightBasis.rotatesActivations
+        fc.setConstantValue(&directBias, type: .bool, index: 246)
+        var swRot = swigluRotated ?? weightBasis.rotatesActivations
+        fc.setConstantValue(&swRot, type: .bool, index: 247)
         return fc
     }
 

@@ -214,4 +214,50 @@ final class QWEmeansWideTests: XCTestCase {
     func testWideEmeansClusterAndQSA8Heads256Dim() throws {
         try verifyWideQSA(heads: 8, dim: 256)
     }
+
+    func testWideEmeansHardCapacityCapOnSkewedMacro() throws {
+        let dim = 256
+        let hal = try Self.wideHal(heads: 4, dim: dim)
+        let pipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
+        let bufLen = 4 << 20
+        guard let buf = hal.device.makeBuffer(length: bufLen, options: .storageModeShared) else {
+            return XCTFail("failed to allocate buffer")
+        }
+        memset(buf.contents(), 0, bufLen)
+        let reg = QWMRegion(buffer: buf, base: 0, length: bufLen)
+        let pooled = QWTensorValue(region: reg, offset: 0, shape: QWTensorShape([1024, dim], .f16))
+        let centroids = QWTensorValue(region: reg, offset: 1 << 20, shape: QWTensorShape([64, dim], .f16))
+        let members = QWTensorValue(region: reg, offset: 2 << 20, shape: QWTensorShape([512], .i32))
+        let spans = QWTensorValue(region: reg, offset: (2 << 20) + 4096, shape: QWTensorShape([64], .i32))
+        let pPtr = reg.pointer.advanced(by: pooled.offset).assumingMemoryBound(to: UInt16.self)
+        for p in 0..<1024 {
+            if p == 999 {
+                pPtr[p * dim + 200] = Float16(1.0).bitPattern
+            } else {
+                pPtr[p * dim] = Float16(1.0).bitPattern
+            }
+        }
+        let csr = QWCoarsePoolIndex.LayerCSR(centroids: centroids, memberPools: members, clusterSpans: spans, maxMacros: 1)
+        guard let (cb, enc) = hal.begin() else { return XCTFail("begin cb failed") }
+        QWCoarsePoolIndex.encodeClusterMacros(
+            enc, pso: pipes.cluster1024, widePso: pipes.cluster1024Wide,
+            pooledKeys: pooled, csr: csr, startMacro: 0, numMacros: 1, indexDim: dim)
+        hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let sPtr = reg.pointer.advanced(by: spans.offset).assumingMemoryBound(to: UInt16.self)
+        let mPtr = reg.pointer.advanced(by: members.offset).assumingMemoryBound(to: UInt16.self)
+        var seen = Set<Int>()
+        var expectedOff = 0
+        for j in 0..<64 {
+            let off = Int(sPtr[j * 2])
+            let cnt = Int(sPtr[j * 2 + 1])
+            XCTAssertEqual(off, expectedOff)
+            XCTAssertLessThanOrEqual(cnt, QWCoarsePoolIndex.maxClusterCapacity)
+            expectedOff += cnt
+            for k in 0..<cnt { XCTAssertTrue(seen.insert(Int(mPtr[off + k])).inserted) }
+        }
+        XCTAssertEqual(expectedOff, 1024)
+        XCTAssertEqual(seen.count, 1024)
+    }
 }

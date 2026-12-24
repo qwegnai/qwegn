@@ -438,6 +438,8 @@ public actor QWEngineLifecycleActor {
     var preMountLSAConfig: QWLSAConfig? = nil
     var inFlightRequests: Int = 0
     var inFlightDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    var onImplicitPrimaryLoaded: (@Sendable (String, String) -> Void)? = nil
+    var onImplicitDecisionLoaded: (@Sendable (String, String, Bool) -> Void)? = nil
 
     func withExclusiveTransition<T>(_ operation: () async throws -> T) async rethrows -> T {
         while modelTransitionActive {
@@ -703,7 +705,11 @@ public actor QWEngineLifecycleActor {
                 throw QWEngineError.unloading
             }
             let preConfigRev = configRevision
+            let wasLoaded = isLoaded()
             _ = try await ensureLoaded()
+            if !wasLoaded && isLoaded() && !config.packPath.isEmpty {
+                onImplicitPrimaryLoaded?(config.packPath, config.modelName)
+            }
             await waitForModelTransitionsIfNeeded()
             if userUnloadSequence != preUnloadSeq {
                 throw QWEngineError.unloading

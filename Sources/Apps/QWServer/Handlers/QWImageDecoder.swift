@@ -300,6 +300,7 @@ public enum QWImageDecoder {
         let merge: Int
         let posSide: Int
         let usesUnfoldedPatchEmbed: Bool
+        let hasLearnedDelimiters: Bool
         let imageMean: [Float]
         let imageStd: [Float]
         let allowDataURLs: Bool
@@ -344,6 +345,7 @@ public enum QWImageDecoder {
             merge: spec.merge,
             posSide: spec.posSide,
             usesUnfoldedPatchEmbed: spec.usesUnfoldedPatchEmbed,
+            hasLearnedDelimiters: spec.hasLearnedDelimiters,
             imageMean: spec.imageMean,
             imageStd: spec.imageStd,
             allowDataURLs: policy.allowDataURLs,
@@ -434,6 +436,12 @@ public enum QWImageDecoder {
                 if spec.usesUnfoldedPatchEmbed {
                     let prep = try await prepareInkling2PatchesAsync(
                         urlOrDataUri: urlStr, maxPixels: maxPixels, policy: policy, spec: spec
+                    )
+                    patches = prep.patches
+                    grid = prep.grid
+                } else if spec.hasLearnedDelimiters {
+                    let prep = try await prepareDelimitedImagePatchesAsync(
+                        urlOrDataUri: urlStr, policy: policy, spec: spec
                     )
                     patches = prep.patches
                     grid = prep.grid
@@ -595,6 +603,12 @@ public final class QWCLIVisionController: @unchecked Sendable {
             if spec.usesUnfoldedPatchEmbed {
                 let prep = try QWImageDecoder.prepareInkling2Patches(
                     urlOrDataUri: path, maxPixels: maxPixels, policy: .cliLocal, spec: spec
+                )
+                patches = prep.patches
+                grid = prep.grid
+            } else if spec.hasLearnedDelimiters {
+                let prep = try QWImageDecoder.prepareDelimitedImagePatches(
+                    urlOrDataUri: path, policy: .cliLocal, spec: spec
                 )
                 patches = prep.patches
                 grid = prep.grid

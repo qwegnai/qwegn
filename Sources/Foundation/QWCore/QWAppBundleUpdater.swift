@@ -96,7 +96,10 @@ public enum QWAppBundleUpdater {
         pidToWait: Int32,
         staged: QWStagedAppUpdate,
         targetAppURL: URL,
-        relaunchApp: Bool
+        relaunchApp: Bool,
+        pidsToStop: [Int32] = [],
+        extraPidsToWait: [Int32] = [],
+        preStopDelaySeconds: Double = 0
     ) -> String {
         let targetQ = shellSingleQuoted(targetAppURL.path)
         let parentQ = shellSingleQuoted(targetAppURL.deletingLastPathComponent().path)
@@ -105,13 +108,44 @@ public enum QWAppBundleUpdater {
         let escapedAdmin = swapBody
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let relaunchLine = relaunchApp ? "/usr/bin/open \(targetQ) >/dev/null 2>&1 || true\n" : ""
+        let relaunchLine = relaunchApp ? "sleep 0.3\n  /usr/bin/open \(targetQ) >/dev/null 2>&1 || true\n" : ""
+
+        let cleanStopPids = uniquePositivePids(pidsToStop)
+        var waitSet = [pidToWait].filter { $0 > 0 }
+        for p in uniquePositivePids(extraPidsToWait + cleanStopPids) where !waitSet.contains(p) {
+            waitSet.append(p)
+        }
+        let waitListStr = waitSet.map(String.init).joined(separator: " ")
+
+        var stopBlock = ""
+        if !cleanStopPids.isEmpty {
+            if preStopDelaySeconds > 0 {
+                stopBlock += "sleep \(String(format: "%.2f", preStopDelaySeconds))\n"
+            }
+            let stopListStr = cleanStopPids.map(String.init).joined(separator: " ")
+            stopBlock += """
+            for sp in \(stopListStr); do
+              kill -TERM "$sp" 2>/dev/null || true
+            done
+            """
+            stopBlock += "\n"
+        }
 
         return """
         #!/bin/sh
+        trap '' HUP
         PID=\(pidToWait)
-        i=0
-        while [ "$i" -lt 100 ] && kill -0 "$PID" 2>/dev/null; do
+        WAIT_PIDS="\(waitListStr)"
+        \(stopBlock)i=0
+        while [ "$i" -lt 150 ]; do
+          alive=0
+          for wp in $WAIT_PIDS; do
+            if kill -0 "$wp" 2>/dev/null; then
+              alive=1
+              break
+            fi
+          done
+          [ "$alive" -eq 0 ] && break
           sleep 0.1
           i=$((i + 1))
         done
@@ -133,25 +167,44 @@ public enum QWAppBundleUpdater {
         pidToWait: Int32 = ProcessInfo.processInfo.processIdentifier,
         staged: QWStagedAppUpdate,
         targetAppURL: URL,
-        relaunchApp: Bool = true
+        relaunchApp: Bool = true,
+        pidsToStop: [Int32] = [],
+        extraPidsToWait: [Int32] = [],
+        preStopDelaySeconds: Double = 0
     ) throws {
         let scriptURL = staged.stagingRootURL.appendingPathComponent("apply_update.sh", isDirectory: false)
         let script = buildDetachedSwapScript(
             pidToWait: pidToWait,
             staged: staged,
             targetAppURL: targetAppURL,
-            relaunchApp: relaunchApp
+            relaunchApp: relaunchApp,
+            pidsToStop: pidsToStop,
+            extraPidsToWait: extraPidsToWait,
+            preStopDelaySeconds: preStopDelaySeconds
         )
         try Data(script.utf8).write(to: scriptURL, options: .atomic)
         _ = Darwin.chmod(scriptURL.path, 0o700)
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = [scriptURL.path]
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+        proc.arguments = ["/bin/sh", scriptURL.path]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
+    }
+
+    @discardableResult
+    public static func relaunchAppBundle(at targetAppURL: URL) -> Bool {
+        runProcess("/usr/bin/open", arguments: [targetAppURL.path]).status == 0
+    }
+
+    private static func uniquePositivePids(_ raw: [Int32]) -> [Int32] {
+        var out: [Int32] = []
+        for pid in raw where pid > 0 && !out.contains(pid) {
+            out.append(pid)
+        }
+        return out
     }
 
     private static func validateStagedAppBundle(

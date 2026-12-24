@@ -433,6 +433,10 @@ public actor QWModelPullService {
                         }
                     }
                 }
+                if let expectedSha = cachedSnapshot?.entries.first(where: { $0.repoId == repoId })?.commitSha,
+                   !expectedSha.isEmpty, let rec = QWPullReceipt.load(from: destURL), rec.commitSha == nil {
+                    QWPullReceipt.save(QWPullReceipt(repoId: rec.repoId, commitSha: expectedSha, pulledAt: rec.pulledAt, files: rec.files), to: destURL)
+                }
                 syncCachedEntryFromReceipt(repoId: repoId, destURL: destURL)
                 let prev = pullStates[repoId]
                 let finalTotal = prev?.totalBytes ?? 0
@@ -573,7 +577,9 @@ public actor QWModelPullService {
                 )
             }
 
-            let resolved = await resolveEntriesWithBoundedTreeFetch(candidates: candidates, baseURL: base)
+            let prevEntries = (cachedSnapshot ?? Self.loadDiskCache(from: cacheFileURL))?.entries ?? []
+            let previousByRepo = Dictionary(prevEntries.map { ($0.repoId, $0) }, uniquingKeysWith: { _, last in last })
+            let resolved = await resolveEntriesWithBoundedTreeFetch(candidates: candidates, baseURL: base, previousByRepo: previousByRepo)
             let sorted = resolved.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             let now = Date()
             let snap = QWHubCatalogSnapshot(entries: sorted, syncState: "live", lastSyncedAt: now)
@@ -609,7 +615,8 @@ public actor QWModelPullService {
 
     private func resolveEntriesWithBoundedTreeFetch(
         candidates: [HubCandidate],
-        baseURL: String
+        baseURL: String,
+        previousByRepo: [String: QWHubRepoEntry]
     ) async -> [QWHubRepoEntry] {
         var results: [QWHubRepoEntry] = []
         let chunkSize = 6
@@ -617,9 +624,8 @@ public actor QWModelPullService {
             let slice = candidates[start..<min(candidates.count, start + chunkSize)]
             let batch = await withTaskGroup(of: QWHubRepoEntry.self) { group in
                 for item in slice {
-                    group.addTask {
-                        await self.buildRepoEntry(item: item, baseURL: baseURL)
-                    }
+                    let prev = previousByRepo[item.repoId]
+                    group.addTask { await self.buildRepoEntry(item: item, baseURL: baseURL, previous: prev) }
                 }
                 var out: [QWHubRepoEntry] = []
                 for await entry in group { out.append(entry) }
@@ -630,9 +636,30 @@ public actor QWModelPullService {
         return results
     }
 
+    private func fetchRepoTreeEntries(repoId: String, baseURL: String) async -> [[String: Any]]? {
+        guard let treeURL = URL(string: "\(baseURL)/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
+        for attempt in 0..<2 {
+            guard let (treeData, resp) = try? await transport.data(for: makeHFRequest(url: treeURL)) else {
+                return nil
+            }
+            if (200...299).contains(resp.statusCode) {
+                return try? JSONSerialization.jsonObject(with: treeData) as? [[String: Any]]
+            }
+            if attempt == 0 && (resp.statusCode == 429 || (500...599).contains(resp.statusCode)) {
+                let rawDelay = resp.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init) ?? 0.5
+                let clamped = min(2.0, max(0.25, rawDelay))
+                try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                continue
+            }
+            return nil
+        }
+        return nil
+    }
+
     private func buildRepoEntry(
         item: HubCandidate,
-        baseURL: String
+        baseURL: String,
+        previous: QWHubRepoEntry?
     ) async -> QWHubRepoEntry {
         let name = String(item.repoId.split(separator: "/").last ?? "")
         let lowerName = name.lowercased()
@@ -640,16 +667,18 @@ public actor QWModelPullService {
         var totalSize: Int64? = nil
         var paths: [String] = []
         var parsedFiles: [QWPullFileFingerprint]? = nil
-        if let treeURL = URL(string: "\(baseURL)/api/models/\(item.repoId)/tree/main?recursive=true"),
-           let (treeData, resp) = try? await transport.data(for: makeHFRequest(url: treeURL)),
-           (200...299).contains(resp.statusCode),
-           let entries = try? JSONSerialization.jsonObject(with: treeData) as? [[String: Any]] {
-            let files = QWPullDiff.parseHFFileTreeEntries(entries)
-            parsedFiles = files
+        let prevFiles = (previous?.files?.isEmpty == false) ? previous?.files : nil
+        let shaMatches = previous?.commitSha != nil && !(item.commitSha ?? "").isEmpty && previous?.commitSha == item.commitSha
+        if shaMatches, let cachedFiles = prevFiles {
+            parsedFiles = cachedFiles
+        } else if let entries = await fetchRepoTreeEntries(repoId: item.repoId, baseURL: baseURL) {
+            parsedFiles = QWPullDiff.parseHFFileTreeEntries(entries)
+        } else if let cachedFiles = prevFiles, item.commitSha == nil || previous?.commitSha == item.commitSha {
+            parsedFiles = cachedFiles
+        }
+        if let files = parsedFiles {
             paths = files.map { $0.path.lowercased() }
-            if !files.isEmpty {
-                totalSize = files.reduce(Int64(0)) { $0 + $1.size }
-            }
+            if !files.isEmpty { totalSize = files.reduce(Int64(0)) { $0 + $1.size } }
         }
 
         let isDrafter = lowerName.contains("dflash") || lowerName.contains("dspine")

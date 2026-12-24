@@ -18,7 +18,8 @@ extension QWEngineDriver {
         residualX16: QWTensorValue,
         srcRowOffset: Int,
         dstRowOffset: Int,
-        rows: Int
+        rows: Int,
+        beforeLayer: Bool = false
     ) {
         guard let ds = dsparkDrafter, p < ds.targetLayerSlotMap.count else { return }
         let slot = ds.targetLayerSlotMap[p]
@@ -28,7 +29,8 @@ extension QWEngineDriver {
            let mhcStream, let mhcControls {
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+            let deferPostFFN = !beforeLayer && !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+                && !(nextP.map { needsFlushBeforeLayer($0) } ?? false)
             if deferPostFFN { enc.memoryBarrier(scope: .buffers) }
             ds.encodeCaptureTargetTap(
                 enc, base: mhcStream,

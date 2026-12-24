@@ -1,12 +1,320 @@
-"""Tile16_W4A8_G{64,128,256} swizzler and QAD/HF lossless packing helpers."""
+"""Tile16_W4A8_G{64,128,256} and Tile16_W8A8_G{64,128} swizzlers and direct BF16 quantizers."""
 from __future__ import annotations
 
+import re
 import numpy as np
 
 LANE_FM = np.array([((lane >> 2) & 4) | ((lane >> 1) & 3) for lane in range(32)], dtype=np.intp)
 LANE_FN = np.array([((lane >> 2) & 2) | (lane & 1) for lane in range(32)], dtype=np.intp)
 W4A8_VALID_GROUPS = (64, 128, 256)
 W8A8_VALID_GROUPS = (64, 128)
+_TILE16_RE = re.compile(r"^(hq|w)([48])a8(?:_g(\d+))?$")
+_W4A8_CLIP_ALPHAS = (1.0, 0.96, 0.92, 0.88, 0.84, 0.80)
+
+
+def is_tile16_spec(spec) -> bool:
+    """Return True if spec names a Tile16_W{4,8}A8 or rotated Tile16_HQ{4,8}A8 container."""
+    return isinstance(spec, str) and bool(_TILE16_RE.match(spec.strip().lower()))
+
+
+def is_rotated_tile16_spec(spec) -> bool:
+    """Return True if spec names a rotated Tile16_HQ{4,8}A8 container."""
+    if not isinstance(spec, str):
+        return False
+    m = _TILE16_RE.match(spec.strip().lower())
+    return bool(m and m.group(1) == "hq")
+
+
+def parse_tile16_spec(spec: str, default_group: int | None = None) -> tuple[int, int]:
+    """Parse `(hq|w){4,8}a8[_g{64,128,256}]` into `(bits, group)`."""
+    m = _TILE16_RE.match(spec.strip().lower())
+    if not m:
+        raise ValueError(f"Invalid Tile16 quant spec: {spec!r}")
+    bits = int(m.group(2))
+    valid = W4A8_VALID_GROUPS if bits == 4 else W8A8_VALID_GROUPS
+    grp = int(m.group(3)) if m.group(3) else (default_group if default_group is not None else (256 if bits == 4 else 64))
+    if grp not in valid:
+        raise ValueError(f"Unsupported W{bits}A8 group_size={grp}; expected {valid}")
+    return bits, grp
+
+
+def format_tile16_spec(bits: int, group: int, rotated: bool = False) -> str:
+    prefix = "hq" if rotated else "w"
+    return f"{prefix}{bits}a8_g{group}"
+
+
+def tile16_eligible(shape, group: int) -> bool:
+    """Return True if 2D `[N,K]` or 3D `[E,N,K]` shape satisfies Tile16 alignment."""
+    if len(shape) == 2:
+        return int(shape[0]) > 0 and int(shape[1]) > 0 and int(shape[0]) % 16 == 0 and int(shape[1]) % group == 0
+    if len(shape) == 3:
+        return int(shape[0]) > 0 and int(shape[1]) > 0 and int(shape[2]) > 0 and int(shape[1]) % 16 == 0 and int(shape[2]) % group == 0
+    return False
+
+
+def resolve_any_or_tile16_spec(spec: str, default_group: int | None = None):
+    """Parse a SWAR, Tile16, or legacy HQ/SHVQ/AQ spec into `(fmt_str, pack_spec)`."""
+    from swar import format_swar_spec, is_swar_spec, parse_swar_spec
+    if is_swar_spec(spec):
+        bits, grp = parse_swar_spec(spec, default_group=default_group)
+        fmt = format_swar_spec(bits, grp)
+        return fmt, fmt
+    if is_tile16_spec(spec):
+        bits, grp = parse_tile16_spec(spec, default_group=default_group)
+        fmt = format_tile16_spec(bits, grp, rotated=is_rotated_tile16_spec(spec))
+        return fmt, fmt
+    from shvq import format_any_quant_spec, parse_any_quant_spec
+    parsed = parse_any_quant_spec(spec, default_group=default_group)
+    return format_any_quant_spec(*parsed), parsed
+
+
+def validate_tile16_basis_consistency(*specs) -> None:
+    """Reject mixing standard-basis Tile16 specs with rotated HQ/SHVQ/HQ*A8 specs in one pack."""
+    active = [s for s in specs if s is not None]
+    if not active:
+        return
+    std_flags = [is_tile16_spec(s) and not is_rotated_tile16_spec(s) for s in active]
+    if any(std_flags) and not all(std_flags):
+        raise ValueError(f"cannot mix Tile16 standard-basis and rotated HQ/SHVQ bases in one pack: {active!r}")
+
+
+def _to_f32_np(t) -> np.ndarray:
+    try:
+        import torch
+        if isinstance(t, torch.Tensor):
+            return np.ascontiguousarray(t.detach().to(torch.float32).cpu().numpy(), dtype=np.float32)
+    except ImportError:
+        pass
+    return np.ascontiguousarray(t, dtype=np.float32)
+
+
+def _quant_w4a8_2d_chunk(wc: np.ndarray, group_size: int, clip_search: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rows, k = wc.shape
+    kg = k // group_size
+    wg = wc.reshape(rows, kg, group_size)
+    lo = wg.min(axis=-1, keepdims=True)
+    hi = wg.max(axis=-1, keepdims=True)
+    mid = 0.5 * (lo + hi)
+    alphas = _W4A8_CLIP_ALPHAS if clip_search else (1.0,)
+    best_q = np.zeros_like(wg, dtype=np.uint8)
+    best_sc = np.zeros((rows, kg), dtype=np.uint16)
+    best_off = np.zeros((rows, kg), dtype=np.uint16)
+    best_mse = np.full((rows, kg), np.inf, dtype=np.float32)
+    for alpha in alphas:
+        lo_a = mid + alpha * (lo - mid)
+        hi_a = mid + alpha * (hi - mid)
+        raw_sc = (hi_a - lo_a) / 15.0
+        # Guard offset = lo_a / scale against Float16 overflow (> 65504).
+        sc_raw = np.maximum(raw_sc, np.abs(lo_a) / 32768.0)
+        sc_f16 = sc_raw.astype(np.float16)
+        sc_f32 = sc_f16.astype(np.float32)
+        nz = sc_f32 > 0.0
+        sc_safe = np.where(nz, sc_f32, 1.0)
+        off_raw = np.where(nz, lo_a / sc_safe, 0.0)
+        off_f16 = np.clip(off_raw, -65504.0, 65504.0).astype(np.float16)
+        off_f32 = off_f16.astype(np.float32)
+        qf = np.where(nz, np.clip(np.rint(wg / sc_safe - off_f32), 0.0, 15.0), 0.0)
+        dq = (qf + off_f32) * sc_f32
+        mse = np.mean((wg - dq) ** 2, axis=-1)
+        better = mse < best_mse
+        if np.any(better):
+            best_mse = np.where(better, mse, best_mse)
+            best_q = np.where(better[..., None], qf.astype(np.uint8), best_q)
+            best_sc = np.where(better, sc_f16[..., 0].view(np.uint16), best_sc)
+            best_off = np.where(better, off_f16[..., 0].view(np.uint16), best_off)
+    return best_q.reshape(rows, k), best_sc, best_off
+
+
+def _quant_w4a8_2d(w: np.ndarray, group_size: int, clip_search: bool, chunk_rows: int) -> np.ndarray:
+    n, k = w.shape
+    if not tile16_eligible((n, k), group_size):
+        raise ValueError(f"Tile16_W4A8_G{group_size} requires N%16==0 and K%{group_size}==0, got ({n}, {k})")
+    cr = max(16, (chunk_rows // 16) * 16)
+    parts = []
+    for r0 in range(0, n, cr):
+        r1 = min(n, r0 + cr)
+        q, sc_u16, off_u16 = _quant_w4a8_2d_chunk(w[r0:r1], group_size, clip_search)
+        parts.append(_swizzle_q4_2d(q, sc_u16, off_u16, group_size))
+    return parts[0] if len(parts) == 1 else np.ascontiguousarray(np.concatenate(parts, axis=0))
+
+
+def quant_f32_to_tile16_w4a8(w, group_size: int = 64, clip_search: bool = False, chunk_rows: int = 512) -> np.ndarray:
+    """Quantize BF16/FP32 `[N,K]` or `[E,N,K]` weights directly into `Tile16_W4A8_G{G}`."""
+    if group_size not in W4A8_VALID_GROUPS:
+        raise ValueError(f"Unsupported W4A8 group_size={group_size}; expected {W4A8_VALID_GROUPS}")
+    arr = _to_f32_np(w)
+    if arr.ndim == 2:
+        return _quant_w4a8_2d(arr, group_size, clip_search, chunk_rows)
+    if arr.ndim == 3:
+        slabs = [_quant_w4a8_2d(arr[i], group_size, clip_search, chunk_rows) for i in range(arr.shape[0])]
+        return np.ascontiguousarray(np.concatenate(slabs, axis=0))
+    raise ValueError(f"w must be 2D or 3D, got {arr.shape}")
+
+
+def _quant_w8a8_2d(w: np.ndarray, group_size: int, chunk_rows: int) -> np.ndarray:
+    n, k = w.shape
+    if not tile16_eligible((n, k), group_size):
+        raise ValueError(f"Tile16_W8A8_G{group_size} requires N%16==0 and K%{group_size}==0, got ({n}, {k})")
+    cr = max(16, (chunk_rows // 16) * 16)
+    kg = k // group_size
+    parts = []
+    for r0 in range(0, n, cr):
+        r1 = min(n, r0 + cr)
+        wg = w[r0:r1].reshape(r1 - r0, kg, group_size)
+        amax = np.abs(wg).max(axis=-1, keepdims=True)
+        sc_f16 = (amax / 127.0).astype(np.float16)
+        sc_f32 = sc_f16.astype(np.float32)
+        nz = sc_f32 > 0.0
+        sc_safe = np.where(nz, sc_f32, 1.0)
+        q_i8 = np.where(nz, np.clip(np.rint(wg / sc_safe), -127.0, 127.0), 0.0).astype(np.int8)
+        bi_u16 = np.zeros((r1 - r0, kg), dtype=np.uint16)
+        parts.append(_swizzle_q8_2d(q_i8.reshape(r1 - r0, k), sc_f16[..., 0].view(np.uint16), bi_u16, group_size))
+    return parts[0] if len(parts) == 1 else np.ascontiguousarray(np.concatenate(parts, axis=0))
+
+
+def quant_f32_to_tile16_w8a8(w, group_size: int = 64, chunk_rows: int = 512) -> np.ndarray:
+    """Quantize BF16/FP32 `[N,K]` or `[E,N,K]` weights symmetrically into `Tile16_W8A8_G{G}`."""
+    if group_size not in W8A8_VALID_GROUPS:
+        raise ValueError(f"Unsupported W8A8 group_size={group_size}; expected {W8A8_VALID_GROUPS}")
+    arr = _to_f32_np(w)
+    if arr.ndim == 2:
+        return _quant_w8a8_2d(arr, group_size, chunk_rows)
+    if arr.ndim == 3:
+        slabs = [_quant_w8a8_2d(arr[i], group_size, chunk_rows) for i in range(arr.shape[0])]
+        return np.ascontiguousarray(np.concatenate(slabs, axis=0))
+    raise ValueError(f"w must be 2D or 3D, got {arr.shape}")
+
+
+def dequant_tile16_w4a8(blob: np.ndarray, n: int, k: int, group_size: int, rotated: bool = False) -> np.ndarray:
+    """Dequantize 2D `Tile16_{W,HQ}4A8_G{G}` packed byte buffer into float32 `[N, K]`."""
+    kg, subs, tiles_n = k // group_size, group_size // 32, n // 16
+    qs_b = subs * 256
+    t_b = qs_b + 64
+    tiles = np.ascontiguousarray(blob, dtype=np.uint8).reshape(tiles_n, kg, t_b)
+    qs = tiles[:, :, :qs_b].reshape(tiles_n, kg, subs, 32, 2, 4)
+    sb = np.ascontiguousarray(tiles[:, :, qs_b:]).view(np.float16).reshape(tiles_n, kg, 16, 2)
+    sc = sb[:, :, :, 0].transpose(0, 2, 1).astype(np.float32)
+    off = sb[:, :, :, 1].transpose(0, 2, 1).astype(np.float32)
+    q = np.empty((tiles_n, 2, 8, kg, subs, 2, 4, 4), dtype=np.float32)
+    for lane in range(32):
+        fm, fn = int(LANE_FM[lane]), int(LANE_FN[lane])
+        b = qs[:, :, :, lane, :, :]
+        q[:, :, fm, :, :, 0, fn, :] = (b & 0x0F).transpose(0, 3, 1, 2, 4).astype(np.float32)
+        q[:, :, fm, :, :, 1, fn, :] = (b >> 4).transpose(0, 3, 1, 2, 4).astype(np.float32)
+    q = q.reshape(n, kg, group_size)
+    if rotated:
+        from hq4 import fwht32_ortho
+        w_rot = (q * sc.reshape(n, kg, 1) + off.reshape(n, kg, 1)).reshape(n, k)
+        return fwht32_ortho(w_rot)
+    return ((q + off.reshape(n, kg, 1)) * sc.reshape(n, kg, 1)).reshape(n, k)
+
+
+def dequant_tile16_w8a8(blob: np.ndarray, n: int, k: int, group_size: int, rotated: bool = False) -> np.ndarray:
+    """Dequantize 2D `Tile16_{W,HQ}8A8_G{G}` packed byte buffer into float32 `[N, K]`."""
+    kg, subs, tiles_n = k // group_size, group_size // 32, n // 16
+    qs_b = subs * 512
+    t_b = qs_b + 64
+    tiles = np.ascontiguousarray(blob, dtype=np.uint8).reshape(tiles_n, kg, t_b)
+    qs = tiles[:, :, :qs_b].reshape(tiles_n, kg, subs, 32, 2, 2, 4)
+    sb = np.ascontiguousarray(tiles[:, :, qs_b:]).view(np.float16).reshape(tiles_n, kg, 16, 2)
+    sc = sb[:, :, :, 0].transpose(0, 2, 1).astype(np.float32)
+    bi = sb[:, :, :, 1].transpose(0, 2, 1).astype(np.float32)
+    q = np.empty((tiles_n, 2, 8, kg, subs, 2, 4, 4), dtype=np.float32)
+    for lane in range(32):
+        fm, fn = int(LANE_FM[lane]), int(LANE_FN[lane])
+        q[:, :, fm, :, :, :, fn, :] = qs[:, :, :, lane, :, :, :].view(np.int8).transpose(0, 4, 1, 2, 3, 5).astype(np.float32)
+    q = q.reshape(n, kg, group_size)
+    out = (q * sc.reshape(n, kg, 1) + bi.reshape(n, kg, 1)).reshape(n, k)
+    if rotated:
+        from hq4 import fwht32_ortho
+        return fwht32_ortho(out)
+    return out
+
+
+def _quant_hq4a8_2d(w: np.ndarray, group_size: int) -> np.ndarray:
+    from hq_blocks import hq_block_bytes, quant_hq_blocks
+    n, k = w.shape
+    if not tile16_eligible((n, k), group_size):
+        raise ValueError(f"Tile16_HQ4A8_G{group_size} requires N%16==0 and K%{group_size}==0, got ({n}, {k})")
+    blk, _ = quant_hq_blocks(w, bits=4, group=group_size, is_m5=False, rotate=True)
+    kg = k // group_size
+    raw = np.ascontiguousarray(blk, dtype=np.uint8).reshape(n, kg, hq_block_bytes(4, group_size))
+    sc_u16 = raw[:, :, 0:2].copy().view(np.uint16)[:, :, 0]
+    bi_u16 = raw[:, :, 2:4].copy().view(np.uint16)[:, :, 0]
+    pay = raw[:, :, 4:]
+    q = np.empty((n, kg, group_size), dtype=np.uint8)
+    q[:, :, 0::2] = pay & 0x0F
+    q[:, :, 1::2] = pay >> 4
+    return _swizzle_q4_2d(q.reshape(n, k), sc_u16, bi_u16, group_size)
+
+
+def quant_f32_to_tile16_hq4a8(w, group_size: int = 256) -> np.ndarray:
+    """Quantize BF16/FP32 `[N,K]` or `[E,N,K]` weights into rotated `Tile16_HQ4A8_G{G}`."""
+    if group_size not in W4A8_VALID_GROUPS:
+        raise ValueError(f"Unsupported HQ4A8 group_size={group_size}; expected {W4A8_VALID_GROUPS}")
+    arr = _to_f32_np(w)
+    if arr.ndim == 2:
+        return _quant_hq4a8_2d(arr, group_size)
+    if arr.ndim == 3:
+        slabs = [_quant_hq4a8_2d(arr[i], group_size) for i in range(arr.shape[0])]
+        return np.ascontiguousarray(np.concatenate(slabs, axis=0))
+    raise ValueError(f"w must be 2D or 3D, got {arr.shape}")
+
+
+def _quant_hq8a8_2d(w: np.ndarray, group_size: int) -> np.ndarray:
+    from hq4 import fwht32_ortho
+    from hq_blocks import hq_block_bytes, quant_hq_blocks
+    n, k = w.shape
+    if not tile16_eligible((n, k), group_size):
+        raise ValueError(f"Tile16_HQ8A8_G{group_size} requires N%16==0 and K%{group_size}==0, got ({n}, {k})")
+    blk, _ = quant_hq_blocks(w, bits=8, group=group_size, is_m5=False, rotate=True)
+    kg = k // group_size
+    raw = np.ascontiguousarray(blk, dtype=np.uint8).reshape(n, kg, hq_block_bytes(8, group_size))
+    sc_u16 = raw[:, :, 0:2].copy().view(np.uint16)[:, :, 0]
+    bi_u16 = raw[:, :, 2:4].copy().view(np.uint16)[:, :, 0]
+    sc_f32 = sc_u16.view(np.float16).astype(np.float32)
+    bi_f32 = bi_u16.view(np.float16).astype(np.float32)
+    bp = bi_f32 + 128.0 * sc_f32
+    if not bool(np.all(np.isfinite(bp)) and np.all(np.abs(bp) <= 65504.0)):
+        return _quant_w8a8_2d(fwht32_ortho(w), group_size, 512)
+    q_i8 = (raw[:, :, 4:].astype(np.int16) - np.int16(128)).astype(np.int8)
+    bp_u16 = bp.astype(np.float16).view(np.uint16)
+    return _swizzle_q8_2d(q_i8.reshape(n, k), sc_u16, bp_u16, group_size)
+
+
+def quant_f32_to_tile16_hq8a8(w, group_size: int = 64) -> np.ndarray:
+    """Quantize BF16/FP32 `[N,K]` or `[E,N,K]` weights into rotated `Tile16_HQ8A8_G{G}`."""
+    if group_size not in W8A8_VALID_GROUPS:
+        raise ValueError(f"Unsupported HQ8A8 group_size={group_size}; expected {W8A8_VALID_GROUPS}")
+    arr = _to_f32_np(w)
+    if arr.ndim == 2:
+        return _quant_hq8a8_2d(arr, group_size)
+    if arr.ndim == 3:
+        slabs = [_quant_hq8a8_2d(arr[i], group_size) for i in range(arr.shape[0])]
+        return np.ascontiguousarray(np.concatenate(slabs, axis=0))
+    raise ValueError(f"w must be 2D or 3D, got {arr.shape}")
+
+
+def pack_tile16_entry(w, name: str, spec_str: str, is_expert: bool, offset: int) -> tuple[dict, np.ndarray]:
+    """Quantize and build a QWP1 index entry for a Tile16_{W,HQ}{4,8}A8 tensor."""
+    bits, grp = parse_tile16_spec(spec_str)
+    rotated = is_rotated_tile16_spec(spec_str)
+    shape = list(w.shape)
+    if not tile16_eligible(shape, grp):
+        raise ValueError(f"{name}: {spec_str} requires rows%16==0 and K%{grp}==0, got {shape}")
+    if rotated:
+        payload = quant_f32_to_tile16_hq4a8(w, grp) if bits == 4 else quant_f32_to_tile16_hq8a8(w, grp)
+        vq = f"hq{bits}a8"
+    else:
+        payload = quant_f32_to_tile16_w4a8(w, grp) if bits == 4 else quant_f32_to_tile16_w8a8(w, grp)
+        vq = f"w{bits}a8"
+    hq = {"bits": bits, "group": grp, "vq": vq}
+    if is_expert:
+        e3 = int(shape[0])
+        entry = {"shape": shape, "experts": e3, "e_hq4": int(payload.nbytes) // e3, "hq4_off": offset, "hq": hq}
+    else:
+        entry = {"shape": shape, "hq4_off": offset, "hq": hq}
+    return entry, payload
 
 
 def _tensor_to_u8(t) -> np.ndarray:

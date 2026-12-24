@@ -160,11 +160,13 @@ public final class QWTokenizer: @unchecked Sendable {
         let subs = (pre?["pretokenizers"] as? [[String: Any]]) ?? (pre.map { [$0] } ?? [])
         let normObj = root["normalizer"] as? [String: Any]
         let normType = normObj?["type"] as? String
+        let isEmptyNormSeq = (normType == "Sequence")
+            && ((normObj?["normalizers"] as? [[String: Any]])?.isEmpty == true)
         let detectedMode: Mode
         var compiledSteps: [PreTokenStep] = []
         if preType == "Sequence",
            subs.contains(where: { ($0["type"] as? String) == "ByteLevel" && ($0["use_regex"] as? Bool) == false }) {
-            guard normType == nil || normType == "NFC" else {
+            guard normType == nil || normType == "NFC" || isEmptyNormSeq else {
                 throw Error.badJSON("normalizer ≠ NFC")
             }
             for sub in subs {

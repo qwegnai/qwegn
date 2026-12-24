@@ -38,11 +38,11 @@ kernel void qwg_attn_decode_sparse##SFX( \
         device half*       outp          [[buffer(10)]], \
         const device int*  blockList     [[buffer(11)]], \
         const device uint* blockCountBuf [[buffer(12)]], \
+        threadgroup uchar* stageKV       [[threadgroup(0)]], \
         uint tid [[thread_index_in_threadgroup]], \
         uint3 tg [[threadgroup_position_in_grid]]) { \
-    threadgroup half stageK[16u * QW_LSA_HEAD_DIM_MAX], stageV[16u * QW_LSA_HEAD_DIM_MAX]; \
     lsa_decode_sparse_core<MODE, false>(qgate, kpool, vpool, ktab, vtab, knew, vnew, partials, outp, \
-                                        blockList, blockCountBuf, C, splits, 0u, true, tid, tg, stageK, stageV); \
+                                        blockList, blockCountBuf, C, splits, 0u, true, tid, tg, stageKV); \
 } \
 kernel void qwg_attn_decode_sparse_batched##SFX( \
         const device half* qgate         [[buffer(0)]], \
@@ -60,11 +60,11 @@ kernel void qwg_attn_decode_sparse_batched##SFX( \
         const device uint* blockCountBuf [[buffer(12)]], \
         constant uint&     listStride    [[buffer(13)]], \
         constant uint&     writeKV       [[buffer(14)]], \
+        threadgroup uchar* stageKV       [[threadgroup(0)]], \
         uint tid [[thread_index_in_threadgroup]], \
         uint3 tg [[threadgroup_position_in_grid]]) { \
-    threadgroup half stageK[16u * QW_LSA_HEAD_DIM_MAX], stageV[16u * QW_LSA_HEAD_DIM_MAX]; \
     lsa_decode_sparse_core<MODE, true>(qgate, kpool, vpool, ktab, vtab, knew, vnew, partials, outp, \
-                                       blockList, blockCountBuf, cBase, splits, listStride, writeKV != 0u, tid, tg, stageK, stageV); \
+                                       blockList, blockCountBuf, cBase, splits, listStride, writeKV != 0u, tid, tg, stageKV); \
 }
 QW_DECODE_SPARSE_ENTRY(, 0u)
 QW_DECODE_SPARSE_ENTRY(_q8, 1u)
@@ -254,12 +254,8 @@ METAL_FUNC void lsa_prefill_paged_nax_sparse_body(
                 const uint slot = absKey & 255u;
                 if (MODE == 0u) {
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
-                    device const half* sk = kpool + (uint64_t)pk * QW_PGEL + rowOff;
-                    device const half* sv = vpool + (uint64_t)pv * QW_PGEL + rowOff;
-                    *(threadgroup half4*)(kvblk + ob)      = *(device const half4*)sk;
-                    *(threadgroup half4*)(kvblk + ob + 4u) = *(device const half4*)(sk + 4u);
-                    *(threadgroup half4*)(vblk + ob)       = *(device const half4*)sv;
-                    *(threadgroup half4*)(vblk + ob + 4u)  = *(device const half4*)(sv + 4u);
+                    *(threadgroup uint4*)(kvblk + ob) = *(device const uint4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff);
+                    *(threadgroup uint4*)(vblk + ob)  = *(device const uint4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff);
                 } else if (MODE == 1u) {
                     qwg_q8_load8((const device char*)kpool, (uint64_t)pk * QW_Q8_PGE, slot, kvh, dim0, kvblk, ob);
                     qwg_q8_load8((const device char*)vpool, (uint64_t)pv * QW_Q8_PGE, slot, kvh, dim0, vblk, ob);
@@ -268,10 +264,8 @@ METAL_FUNC void lsa_prefill_paged_nax_sparse_body(
                     qwg_q4_load8((const device uchar*)vpool, (uint64_t)pv * QW_Q4_PGE, slot, kvh, dim0, vblk, ob);
                 }
             } else {
-                *(threadgroup half4*)(kvblk + ob)      = half4(0.0h);
-                *(threadgroup half4*)(kvblk + ob + 4u) = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob)       = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob + 4u)  = half4(0.0h);
+                *(threadgroup uint4*)(kvblk + ob) = uint4(0u);
+                *(threadgroup uint4*)(vblk + ob)  = uint4(0u);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

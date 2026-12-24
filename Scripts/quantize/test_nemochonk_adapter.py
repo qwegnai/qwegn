@@ -278,6 +278,96 @@ class TestNemoChonkAdapter(unittest.TestCase):
             assert "[CALL_ID]" not in tpl and "[TOOL_CONTENT]" not in tpl
             assert not tpl.rstrip().endswith("'[THINK]' -%}")
 
+    def test_selective_tile16_and_basis_mix_rejection(self):
+        from nemochonk_adapter import (
+            _dense_spec_for,
+            quantize_nemochonk_model,
+            resolve_nemochonk_quant_specs,
+            resolve_nemochonk_sensitive_spec,
+        )
+
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_sensitive_spec("w4a8_g64", "w4a8_g64", None, "hq8_g32")
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_sensitive_spec("w4a8_g64", "w4a8_g64", None, "hq8a8_g64")
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_sensitive_spec("hq4_g32", (4, 32, False), None, "w8a8_g64")
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_sensitive_spec("swar3_g64", "swar3_g64", None, "w8a8_g64")
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_quant_specs("hq4_g32_m5", None, "hq4_g32_m5")
+        with self.assertRaises(ValueError):
+            resolve_nemochonk_sensitive_spec("hq8_g32", (8, 32, False), None, "hq4_g32_m5")
+
+        # Rotated Tile16, SWAR+HQ8A8, and BF16 reference are valid combinations.
+        assert resolve_nemochonk_quant_specs("bf16", None, "bf16") == ("bf16", "bf16")
+        assert resolve_nemochonk_sensitive_spec("bf16", "bf16", None, "hq8a8_g64") == ("hq8a8_g64", "hq8a8_g64")
+        assert resolve_nemochonk_sensitive_spec("swar3_g64", "swar3_g64", None, "hq8a8_g64") == ("hq8a8_g64", "hq8a8_g64")
+        assert resolve_nemochonk_sensitive_spec("hq4a8_g64", "hq4a8_g64", None, "hq8a8_g64") == ("hq8a8_g64", "hq8a8_g64")
+
+        # Check SWAR role denylist and BF16 passthrough on _dense_spec_for without GPU encoding.
+        buckets: dict[str, int] = {}
+        bump = lambda k: buckets.__setitem__(k, buckets.get(k, 0) + 1)
+        assert _dense_spec_for(torch.empty((64, 64)), "bf16", bump, name="lm_head.weight") == "bf16"
+        assert _dense_spec_for(torch.empty((64, 64)), "swar3_g64", bump, name="model.layers.0.gdp.o_proj.weight") == "swar3_g64"
+        assert _dense_spec_for(torch.empty((64, 64)), "swar3_g64", bump, name="model.layers.0.router.weight") == "bf16"
+        assert buckets == {"bf16": 2, "dense": 1}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            src = tmp_path / "src"
+            src.mkdir()
+            params = _make_mini_params()
+            params["moe"]["expert_latent_dim"] = 64
+            (src / "params.json").write_text(json.dumps(params))
+            (src / "tekken.json").write_text(json.dumps({"config": {"num_vocab_tokens": 128}, "vocab": []}))
+            tensors, _, _ = _populate_mini_tensors(params)
+            shard_name = "consolidated-00001-of-00001.safetensors"
+            save_file(tensors, str(src / shard_name))
+            (src / "consolidated.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {k: shard_name for k in tensors}})
+            )
+
+            dst = tmp_path / "NemoChonk-Mini-QWP_4"
+            quantize_nemochonk_model(
+                src, dst,
+                dense_quant="hq4a8_g64", sensitive_quant="hq8a8_g64",
+                head_quant="hq8a8_g64", mtp_quant="hq4a8_g64",
+            )
+            hdr, _ = read_header(dst / "model.qwp")
+            assert hdr["provenance"]["quant_recorded"] == (
+                "dense_hq4a8_g64_sens_hq8a8_g64__expert_mxfp4_g32__head_hq8a8_g64__mtp_hq4a8_g64"
+            )
+            tmap = hdr["tensors"]
+            assert tmap["lm_head.weight"]["hq"] == {"bits": 8, "group": 64, "vq": "hq8a8"}
+            for k in (
+                "model.layers.0.gdp.wqkv_gate.weight",
+                "model.layers.0.gdp.o_proj.weight",
+                "model.layers.0.mlp.w1.weight",
+                "model.layers.1.moe.shared.w1.weight",
+                "mtp.linear.weight",
+                "mtp.0.self_attn.qkv_proj.weight",
+                "mtp.0.moe.shared.w1.weight",
+            ):
+                assert tmap[k]["hq"] == {"bits": 4, "group": 64, "vq": "hq4a8"}, (k, tmap[k].get("hq"))
+            for k in (
+                "model.layers.1.self_attn.qkv_proj.weight",
+                "model.layers.1.self_attn.o_proj.weight",
+                "model.layers.1.self_attn.indexer.wq_b.weight",
+                "model.layers.1.moe.routed_down_proj.weight",
+                "model.layers.1.moe.routed_up_proj.weight",
+            ):
+                assert tmap[k]["hq"] == {"bits": 8, "group": 64, "vq": "hq8a8"}, (k, tmap[k].get("hq"))
+            assert tmap["model.layers.1.moe.experts.w1.weight"]["kind"] == "u8"
+
+            dst_bf16 = tmp_path / "NemoChonk-Mini-BF16"
+            quantize_nemochonk_model(src, dst_bf16, dense_quant="bf16", sensitive_quant="bf16")
+            hdr_bf16, _ = read_header(dst_bf16 / "model.qwp")
+            assert hdr_bf16["provenance"]["quant_recorded"] == "dense_bf16_sens_bf16__expert_mxfp4_g32"
+            assert hdr_bf16["tensors"]["lm_head.weight"]["kind"] == "bf16"
+            assert hdr_bf16["tensors"]["model.layers.1.self_attn.qkv_proj.weight"]["kind"] == "bf16"
+            assert hdr_bf16["tensors"]["model.layers.1.moe.experts.w1.weight"]["kind"] == "u8"
+
 
 if __name__ == "__main__":
     unittest.main()

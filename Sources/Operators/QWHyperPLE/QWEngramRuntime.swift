@@ -1,0 +1,708 @@
+// QWEngramRuntime.swift — Multi-layer compressed-vocab Engram hashing, FP8/BF16/QNGRAM streaming, and async CPU prefetch.
+import Darwin
+import Foundation
+import Metal
+import QWAlloc
+import QWCore
+import QWHAL
+import QWLoad
+import QWQuant
+
+/// F_NOCACHE direct safetensors reader for paired F8_E4M3 + F8_E8M0 or raw BF16 Engram tables.
+public final class QWEngramDirectRows: FNNgramRows, @unchecked Sendable {
+    public let headDim: Int
+    public let rowCount: Int
+    private let blockSize: Int
+    private let isFP8: Bool
+    private let weightFD: Int32
+    private let scaleFD: Int32
+    private let weightOff: Int64
+    private let scaleOff: Int64
+
+    private static let fp8E4M3LUT: [Float] = {
+        var lut = [Float](repeating: 0, count: 256)
+        for b in 0..<256 {
+            let sign = (b >> 7) & 1
+            let exp = (b >> 3) & 0xF
+            let man = b & 0x7
+            if exp == 0xF && man == 0x7 {
+                lut[b] = .nan
+            } else if exp == 0 {
+                let v = (Float(man) / 8.0) * ldexpf(1.0, -6)
+                lut[b] = sign != 0 ? -v : v
+            } else {
+                let v = (1.0 + Float(man) / 8.0) * ldexpf(1.0, Int32(exp - 7))
+                lut[b] = sign != 0 ? -v : v
+            }
+        }
+        return lut
+    }()
+
+    private static let ue8m0LUT: [Float] = {
+        var lut = [Float](repeating: 0, count: 256)
+        for b in 0..<255 { lut[b] = ldexpf(1.0, Int32(b - 127)) }
+        lut[255] = .nan
+        return lut
+    }()
+
+    public init(
+        weightURL: URL,
+        weightOff: Int64,
+        scaleURL: URL?,
+        scaleOff: Int64,
+        rowCount: Int,
+        headDim: Int,
+        blockSize: Int,
+        isFP8: Bool,
+        noCache: Bool = true
+    ) throws {
+        guard rowCount > 0, headDim > 0 else {
+            throw QWSafeTensorsError.badHeader("invalid Engram table geometry rows=\(rowCount) dim=\(headDim)")
+        }
+        if isFP8 {
+            guard scaleURL != nil, blockSize > 0, headDim % blockSize == 0 else {
+                throw QWSafeTensorsError.badHeader("FP8 Engram table requires valid scale file and blockSize")
+            }
+        }
+        let wfd = Darwin.open(weightURL.path, O_RDONLY | O_CLOEXEC)
+        guard wfd >= 0 else {
+            throw QWPOSIXError.ioFailed(offset: weightOff, length: 0, errno: errno)
+        }
+        if noCache { _ = Darwin.fcntl(wfd, F_NOCACHE, 1) }
+        var sfd: Int32 = -1
+        if isFP8, let sURL = scaleURL {
+            if sURL.path == weightURL.path {
+                sfd = wfd
+            } else {
+                sfd = Darwin.open(sURL.path, O_RDONLY | O_CLOEXEC)
+                guard sfd >= 0 else {
+                    _ = Darwin.close(wfd)
+                    throw QWPOSIXError.ioFailed(offset: scaleOff, length: 0, errno: errno)
+                }
+                if noCache { _ = Darwin.fcntl(sfd, F_NOCACHE, 1) }
+            }
+        }
+        self.weightFD = wfd
+        self.scaleFD = sfd
+        self.weightOff = weightOff
+        self.scaleOff = scaleOff
+        self.rowCount = rowCount
+        self.headDim = headDim
+        self.blockSize = max(1, blockSize)
+        self.isFP8 = isFP8
+    }
+
+    deinit {
+        if scaleFD >= 0 && scaleFD != weightFD { _ = Darwin.close(scaleFD) }
+        if weightFD >= 0 { _ = Darwin.close(weightFD) }
+    }
+
+    public func copyRow(_ id: Int, to dst: UnsafeMutablePointer<Float>) throws {
+        guard id >= 0 && id < rowCount else {
+            throw FNNgramRowsError.rowOutOfBounds(id: id, count: rowCount)
+        }
+        let hd = headDim
+        if !isFP8 {
+            let u16 = UnsafeMutableRawPointer(dst).assumingMemoryBound(to: UInt16.self).advanced(by: hd)
+            try QWPOSIX.preadExact(
+                fd: weightFD, into: UnsafeMutableRawPointer(u16),
+                count: hd * 2, offset: weightOff + Int64(id) * Int64(hd * 2)
+            )
+            for i in 0..<hd {
+                dst[i] = Float(bitPattern: UInt32(u16[i].littleEndian) << 16)
+            }
+            return
+        }
+        let groups = hd / blockSize
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: hd + groups) { buf in
+            guard let base = buf.baseAddress else { throw FNNgramRowsError.emptyScratchBuffer }
+            let wPtr = base
+            let sPtr = base.advanced(by: hd)
+            try QWPOSIX.preadExact(
+                fd: weightFD, into: UnsafeMutableRawPointer(wPtr),
+                count: hd, offset: weightOff + Int64(id) * Int64(hd)
+            )
+            try QWPOSIX.preadExact(
+                fd: scaleFD, into: UnsafeMutableRawPointer(sPtr),
+                count: groups, offset: scaleOff + Int64(id) * Int64(groups)
+            )
+            let fp8 = Self.fp8E4M3LUT
+            let ue = Self.ue8m0LUT
+            let bs = blockSize
+            for g in 0..<groups {
+                let sc = ue[Int(sPtr[g])]
+                let off = g * bs
+                for k in 0..<bs {
+                    dst[off + k] = fp8[Int(wPtr[off + k])] * sc
+                }
+            }
+        }
+    }
+
+    public func row(_ id: Int) -> [Float] {
+        let n = headDim
+        return [Float](unsafeUninitializedCapacity: n) { out, count in
+            qwCopyNgramRowBestEffort(self, id: id, to: out.baseAddress!, headDim: n)
+            count = n
+        }
+    }
+}
+
+/// Per-session compressed token history for Engram rolling n-gram hashing (DEAD = -1 across image spans).
+public final class QWEngramSessionState: @unchecked Sendable {
+    public static let deadToken: Int32 = -1
+    public var compressedHistory: [Int32] = []
+
+    public init() {}
+
+    public func reset() {
+        compressedHistory.removeAll(keepingCapacity: true)
+    }
+
+    public func truncate(to count: Int) {
+        let clamped = max(0, count)
+        if compressedHistory.count > clamped {
+            compressedHistory.removeSubrange(clamped..<compressedHistory.count)
+        }
+    }
+
+    public func snapshotData() -> Data {
+        compressedHistory.withUnsafeBytes { Data($0) }
+    }
+
+    public func restoreSnapshot(_ data: Data) {
+        let n = data.count / MemoryLayout<Int32>.stride
+        guard n > 0 else { reset(); return }
+        var restored = [Int32](repeating: 0, count: n)
+        restored.withUnsafeMutableBytes { dst in
+            if let dstBase = dst.baseAddress {
+                data.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        dstBase.copyMemory(from: srcBase, byteCount: n * 4)
+                    }
+                }
+            }
+        }
+        compressedHistory = restored
+    }
+}
+
+/// Multi-layer Engram runtime: loads `engram_router.json` + `engram_token_map.bin`, streams per-layer tables,
+/// runs async CPU row prefetching with deduplication, and encodes `qwg_engram_gate_add_f32`.
+public final class QWEngramRuntime: @unchecked Sendable {
+    private struct Manifest: Decodable {
+        struct TableSpec: Decodable {
+            let format: String
+            let file: String?
+            let source_dir: String?
+            let weight_file: String?
+            let weight_off: Int64?
+            let weight_dtype: String?
+            let rows: Int?
+            let head_dim: Int?
+            let scale_file: String?
+            let scale_off: Int64?
+            let block_size: Int?
+        }
+        let version: Int
+        let compressed_vocab_size: Int
+        let compressed_pad_id: Int
+        let token_map_file: String
+        let token_map_count: Int
+        let layer_ids: [Int]
+        let num_embeddings: [Int]
+        let max_ngram_size: Int
+        let n_heads: Int
+        let head_dim: Int
+        let primes: [[[Int64]]]
+        let offsets: [[Int64]]
+        let multipliers: [[Int64]]
+        let tables: [String: TableSpec]
+    }
+
+    public final class PrefetchHandle: @unchecked Sendable {
+        public let rows: Int
+        private let groups: [DispatchGroup]
+        private let buffers: [any MTLBuffer]
+        private let embedWidth: Int
+        private let lock = NSLock()
+        private var errors: [Error?]
+
+        fileprivate init(rows: Int, layerCount: Int, buffers: [any MTLBuffer], embedWidth: Int) {
+            self.rows = rows
+            self.groups = (0..<layerCount).map { _ in DispatchGroup() }
+            self.buffers = buffers
+            self.embedWidth = embedWidth
+            self.errors = Array(repeating: nil, count: layerCount)
+        }
+
+        fileprivate func enter(_ idx: Int) { groups[idx].enter() }
+
+        fileprivate func finish(_ idx: Int, error: Error?) {
+            if let error {
+                lock.withLock { if errors[idx] == nil { errors[idx] = error } }
+            }
+            groups[idx].leave()
+        }
+
+        /// Waits for `layerIdx` CPU gathering to complete and returns the `[rows, embedWidth]` f16 staging tensor.
+        public func awaitLayer(_ layerIdx: Int) throws -> QWTensorValue {
+            groups[layerIdx].wait()
+            if let err = lock.withLock({ errors[layerIdx] }) { throw err }
+            let buf = buffers[layerIdx]
+            let count = rows * embedWidth
+            return QWTensorValue(
+                region: QWMRegion(buffer: buf, base: 0, length: max(256, count * 2)),
+                offset: 0,
+                shape: QWTensorShape([count], .f16)
+            )
+        }
+
+        /// Ensures all background prefetch work has finished before tearing down or reusing staging buffers.
+        public func waitAll() {
+            for g in groups { g.wait() }
+        }
+    }
+
+    public let layerIds: [Int]
+    public let layerIndexByPhysical: [Int: Int]
+    public let maxNgramSize: Int
+    public let nHeads: Int
+    public let headDim: Int
+    public let nHashCols: Int
+    public let embedWidth: Int
+    public let compressedPadId: Int32
+    public let maxStagingRows: Int
+    public let kvScratch: QWTensorValue
+    public let activeBuffers: [any MTLBuffer]
+    public let psoGateAdd: any MTLComputePipelineState
+
+    private let tokenMap: [Int32]
+    private let primes: [[[Int64]]]
+    private let offsets: [[Int64]]
+    private let multipliers: [[Int64]]
+    private let tables: [any FNNgramRows]
+    private let stagingBuffers: [any MTLBuffer]
+    private let kvBuffer: any MTLBuffer
+    private let zeroMaskBuffer: any MTLBuffer
+    private let zeroMaskTensor: QWTensorValue
+    private let prefetchQueue = DispatchQueue(label: "qwegn.engram.prefetch", qos: .userInitiated, attributes: .concurrent)
+
+    public init(
+        modelDir: URL,
+        hal: QWHal,
+        geometry: QWModelGeometry,
+        maxRows: Int,
+        streamNgrams: Bool = true,
+        cacheBudgetBytes: Int = 128 << 20
+    ) throws {
+        guard let cfg = geometry.engramConfig, !cfg.layerIds.isEmpty else {
+            throw QWSafeTensorsError.badHeader("QWEngramRuntime requires geometry.engramConfig")
+        }
+        let (assetsDir, routerURL) = try Self.findRouterManifest(in: modelDir)
+        let manifest = try JSONDecoder().decode(Manifest.self, from: try Data(contentsOf: routerURL))
+        let tmapURL = assetsDir.appendingPathComponent(manifest.token_map_file)
+        let tmapData = try Data(contentsOf: tmapURL)
+        guard tmapData.count == manifest.token_map_count * MemoryLayout<Int32>.stride else {
+            throw QWSafeTensorsError.badHeader("engram_token_map.bin size mismatch")
+        }
+        var tmap = [Int32](repeating: 0, count: manifest.token_map_count)
+        tmap.withUnsafeMutableBytes { dst in
+            if let dstBase = dst.baseAddress {
+                tmapData.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        dstBase.copyMemory(from: srcBase, byteCount: tmapData.count)
+                    }
+                }
+            }
+        }
+        let perLayerCache = max(8 << 20, cacheBudgetBytes / max(1, manifest.layer_ids.count))
+        var openedTables: [any FNNgramRows] = []
+        openedTables.reserveCapacity(manifest.layer_ids.count)
+        for lid in manifest.layer_ids {
+            guard let spec = manifest.tables[String(lid)] else {
+                throw QWSafeTensorsError.badHeader("missing engram table spec for layer \(lid)")
+            }
+            let rawTable = try Self.openTable(spec: spec, assetsDir: assetsDir, modelDir: modelDir, streamNgrams: streamNgrams)
+            openedTables.append(FNNgramCachedRows(backing: rawTable, capacityBytes: perLayerCache))
+        }
+        self.layerIds = manifest.layer_ids
+        var idxMap: [Int: Int] = [:]
+        for (i, lid) in manifest.layer_ids.enumerated() { idxMap[lid] = i }
+        self.layerIndexByPhysical = idxMap
+        self.maxNgramSize = manifest.max_ngram_size
+        self.nHeads = manifest.n_heads
+        self.headDim = manifest.head_dim
+        self.nHashCols = (manifest.max_ngram_size - 1) * manifest.n_heads
+        self.embedWidth = self.nHashCols * manifest.head_dim
+        self.compressedPadId = Int32(manifest.compressed_pad_id)
+        self.tokenMap = tmap
+        self.primes = manifest.primes
+        self.offsets = manifest.offsets
+        self.multipliers = manifest.multipliers
+        self.tables = openedTables
+        self.maxStagingRows = max(1, maxRows)
+
+        let stageBytes = qwAlignUp(self.maxStagingRows * self.embedWidth * 2)
+        var sBufs: [any MTLBuffer] = []
+        sBufs.reserveCapacity(manifest.layer_ids.count)
+        for lid in manifest.layer_ids {
+            guard let b = hal.device.makeBuffer(length: max(256, stageBytes), options: .storageModeShared) else {
+                throw QWAllocError.outOfSpace(region: "engram-stage-l\(lid)", asked: stageBytes, free: 0)
+            }
+            b.label = "engram-stage-l\(lid)"
+            sBufs.append(b)
+        }
+        self.stagingBuffers = sBufs
+
+        let hc = geometry.mhcConfig?.streams ?? 4
+        let kvBytes = qwAlignUp(self.maxStagingRows * (hc + 1) * geometry.hidden * 2)
+        guard let kBuf = hal.device.makeBuffer(length: max(256, kvBytes), options: .storageModeShared) else {
+            throw QWAllocError.outOfSpace(region: "engram-kv", asked: kvBytes, free: 0)
+        }
+        kBuf.label = "engram-kv-scratch"
+        self.kvBuffer = kBuf
+        self.kvScratch = QWTensorValue(
+            region: QWMRegion(buffer: kBuf, base: 0, length: kvBytes),
+            offset: 0,
+            shape: QWTensorShape([self.maxStagingRows * (hc + 1) * geometry.hidden], .f16)
+        )
+
+        guard let zmBuf = hal.device.makeBuffer(length: 256, options: .storageModeShared) else {
+            throw QWAllocError.outOfSpace(region: "engram-zero-mask", asked: 256, free: 0)
+        }
+        memset(zmBuf.contents(), 0, 256)
+        self.zeroMaskBuffer = zmBuf
+        self.zeroMaskTensor = QWTensorValue(
+            region: QWMRegion(buffer: zmBuf, base: 0, length: 256),
+            offset: 0,
+            shape: QWTensorShape([64], .i32)
+        )
+        self.activeBuffers = sBufs + [kBuf, zmBuf]
+        hal.makeResident(self.activeBuffers)
+        self.psoGateAdd = try hal.pipeline("qwg_engram_gate_add_f32")
+    }
+
+    public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
+        [QWHalPipelineSpec(name: "qwg_engram_gate_add_f32")]
+    }
+
+    public func layerIndex(forPhysicalLayer physicalLayer: Int) -> Int? {
+        layerIndexByPhysical[physicalLayer]
+    }
+
+    /// Computes exact per-Engram-layer row IDs matching `inference/engram.py:NgramHashState.forward`.
+    public func computeRowIds(
+        tokens: [Int],
+        startPos: Int,
+        imageMask: [UInt8]?,
+        state: QWEngramSessionState,
+        commit: Bool
+    ) -> [[Int]] {
+        let count = tokens.count
+        guard count > 0 else { return Array(repeating: [], count: layerIds.count) }
+        var curCompressed = [Int32](repeating: compressedPadId, count: count)
+        let tmapCount = tokenMap.count
+        for i in 0..<count {
+            if let im = imageMask, i < im.count, im[i] != 0 {
+                curCompressed[i] = QWEngramSessionState.deadToken
+            } else {
+                let tok = tokens[i]
+                curCompressed[i] = (tok >= 0 && tok < tmapCount) ? tokenMap[tok] : compressedPadId
+            }
+        }
+        if commit {
+            if state.compressedHistory.count < startPos {
+                state.compressedHistory.append(
+                    contentsOf: repeatElement(QWEngramSessionState.deadToken, count: startPos - state.compressedHistory.count)
+                )
+            } else if state.compressedHistory.count > startPos {
+                state.compressedHistory.removeSubrange(startPos..<state.compressedHistory.count)
+            }
+            state.compressedHistory.append(contentsOf: curCompressed)
+        }
+        @inline(__always) func historyAt(_ absPos: Int) -> Int32 {
+            if absPos >= startPos {
+                let local = absPos - startPos
+                return local < count ? curCompressed[local] : QWEngramSessionState.deadToken
+            }
+            return (absPos >= 0 && absPos < state.compressedHistory.count)
+                ? state.compressedHistory[absPos] : QWEngramSessionState.deadToken
+        }
+
+        let maxN = maxNgramSize
+        let nL = layerIds.count
+        let nC = nHashCols
+        let nH = nHeads
+        let pad = Int64(compressedPadId)
+        var out = Array(repeating: [Int](repeating: 0, count: count * nC), count: nL)
+        var tokWindow = [Int64](repeating: pad, count: maxN)
+        for t in 0..<count {
+            let absPos = startPos + t
+            var blocked = false
+            for shift in 0..<maxN {
+                if blocked || absPos < shift {
+                    blocked = true
+                    tokWindow[shift] = pad
+                } else {
+                    let src = historyAt(absPos - shift)
+                    if src == QWEngramSessionState.deadToken {
+                        blocked = true
+                        tokWindow[shift] = pad
+                    } else {
+                        tokWindow[shift] = Int64(src)
+                    }
+                }
+            }
+            for li in 0..<nL {
+                let mult = multipliers[li]
+                let prm = primes[li]
+                let offs = offsets[li]
+                var rolling = tokWindow[0] &* mult[0]
+                let rowBase = t * nC
+                for nIdx in 1..<maxN {
+                    rolling ^= tokWindow[nIdx] &* mult[nIdx]
+                    let pRow = prm[nIdx - 1]
+                    let colBase = (nIdx - 1) * nH
+                    for h in 0..<nH {
+                        let p = pRow[h]
+                        var r = rolling % p
+                        if r < 0 { r += p }
+                        out[li][rowBase + colBase + h] = Int(r + offs[colBase + h])
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Commits accepted tokens to `state` after a speculative verification window resolves.
+    public func commitTokens(_ tokens: [Int], startPos: Int, state: QWEngramSessionState) {
+        if state.compressedHistory.count > startPos {
+            state.compressedHistory.removeSubrange(startPos..<state.compressedHistory.count)
+        } else if state.compressedHistory.count < startPos {
+            state.compressedHistory.append(
+                contentsOf: repeatElement(QWEngramSessionState.deadToken, count: startPos - state.compressedHistory.count)
+            )
+        }
+        let tmapCount = tokenMap.count
+        for tok in tokens {
+            let mapped = (tok >= 0 && tok < tmapCount) ? tokenMap[tok] : compressedPadId
+            state.compressedHistory.append(mapped)
+        }
+    }
+
+    private struct SendableBuf: @unchecked Sendable {
+        let buf: any MTLBuffer
+    }
+
+    private final class ErrorBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Error?
+        var hasError: Bool { lock.withLock { stored != nil } }
+        var error: Error? { lock.withLock { stored } }
+        func record(_ err: Error) { lock.withLock { if stored == nil { stored = err } } }
+    }
+
+    /// Starts asynchronous deduplicated CPU row gathering across all Engram layers into GPU-shared staging buffers.
+    public func beginPrefetch(
+        tokens: [Int],
+        startPos: Int,
+        imageMask: [UInt8]?,
+        state: QWEngramSessionState,
+        commit: Bool
+    ) -> PrefetchHandle {
+        let count = tokens.count
+        let rowIdsByLayer = computeRowIds(
+            tokens: tokens, startPos: startPos, imageMask: imageMask, state: state, commit: commit
+        )
+        let handle = PrefetchHandle(
+            rows: count, layerCount: layerIds.count, buffers: stagingBuffers, embedWidth: embedWidth
+        )
+        let hd = headDim
+        let nCols = nHashCols
+        for li in 0..<layerIds.count {
+            handle.enter(li)
+            let ids = rowIdsByLayer[li]
+            let table = tables[li]
+            let dstBox = SendableBuf(buf: stagingBuffers[li])
+            prefetchQueue.async {
+                do {
+                    try Self.gatherRowsToF16(ids: ids, table: table, dstBuf: dstBox.buf, headDim: hd, nHashCols: nCols)
+                    handle.finish(li, error: nil)
+                } catch {
+                    handle.finish(li, error: error)
+                }
+            }
+        }
+        return handle
+    }
+
+    private static func gatherRowsToF16(
+        ids: [Int],
+        table: any FNNgramRows,
+        dstBuf: any MTLBuffer,
+        headDim: Int,
+        nHashCols: Int
+    ) throws {
+        let total = ids.count
+        guard total > 0 else { return }
+        _ = nHashCols
+        // Deduplicate row reads across the batch so repeated n-grams hit NVMe once.
+        var uniqueIds: [Int] = []
+        uniqueIds.reserveCapacity(min(total, 1024))
+        var slotOfId: [Int: Int] = Dictionary(minimumCapacity: min(total, 1024))
+        var mapSlot = [Int](repeating: 0, count: total)
+        for i in 0..<total {
+            let rid = ids[i]
+            if let existing = slotOfId[rid] {
+                mapSlot[i] = existing
+            } else {
+                let s = uniqueIds.count
+                slotOfId[rid] = s
+                uniqueIds.append(rid)
+                mapSlot[i] = s
+            }
+        }
+        let uCount = uniqueIds.count
+        let uniqueSnapshot = uniqueIds
+        var uniqueF16 = [UInt16](repeating: 0, count: uCount * headDim)
+        let errBox = ErrorBox()
+        uniqueF16.withUnsafeMutableBufferPointer { uBuf in
+            guard let uBase = uBuf.baseAddress else { return }
+            let uAddr = Int(bitPattern: uBase)
+            let workers = min(uCount, 16)
+            if workers <= 1 {
+                var tmp = [Float](repeating: 0, count: headDim)
+                for s in 0..<uCount {
+                    do {
+                        try tmp.withUnsafeMutableBufferPointer { tb in
+                            try table.copyRow(uniqueSnapshot[s], to: tb.baseAddress!)
+                            let dst = uBase.advanced(by: s * headDim)
+                            for d in 0..<headDim { dst[d] = Float16(tb[d]).bitPattern }
+                        }
+                    } catch {
+                        errBox.record(error)
+                        break
+                    }
+                }
+            } else {
+                let perWorker = (uCount + workers - 1) / workers
+                DispatchQueue.concurrentPerform(iterations: workers) { w in
+                    let lo = w * perWorker
+                    let hi = min(uCount, lo + perWorker)
+                    guard lo < hi else { return }
+                    guard let base = UnsafeMutablePointer<UInt16>(bitPattern: uAddr) else { return }
+                    var tmp = [Float](repeating: 0, count: headDim)
+                    for s in lo..<hi {
+                        if errBox.hasError { return }
+                        do {
+                            try tmp.withUnsafeMutableBufferPointer { tb in
+                                try table.copyRow(uniqueSnapshot[s], to: tb.baseAddress!)
+                                let dst = base.advanced(by: s * headDim)
+                                for d in 0..<headDim { dst[d] = Float16(tb[d]).bitPattern }
+                            }
+                        } catch {
+                            errBox.record(error)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        if let err = errBox.error { throw err }
+        let dstPtr = dstBuf.contents().assumingMemoryBound(to: UInt16.self)
+        withExtendedLifetime(dstBuf) {
+            uniqueF16.withUnsafeBufferPointer { uBuf in
+                guard let uBase = uBuf.baseAddress else { return }
+                let rowBytes = headDim * 2
+                for i in 0..<total {
+                    let src = uBase.advanced(by: mapSlot[i] * headDim)
+                    UnsafeMutableRawPointer(dstPtr.advanced(by: i * headDim))
+                        .copyMemory(from: UnsafeRawPointer(src), byteCount: rowBytes)
+                }
+            }
+        }
+    }
+
+    public func encodeGateAdd(
+        _ enc: any MTLComputeCommandEncoder,
+        mhcStream: QWTensorValue,
+        kv: QWTensorValue,
+        qkWeight: QWTensorValue,
+        imageMask: QWTensorValue?,
+        rows: Int,
+        hidden: Int,
+        streams: Int,
+        eps: Float
+    ) {
+        var hU = UInt32(hidden)
+        var cU = UInt32(streams)
+        var epsF = eps
+        var flags: UInt32 = (imageMask != nil) ? 1 : 0
+        enc.setComputePipelineState(psoGateAdd)
+        mhcStream.bind(enc, index: 0)
+        kv.bind(enc, index: 1)
+        qkWeight.bind(enc, index: 2)
+        (imageMask ?? zeroMaskTensor).bind(enc, index: 3)
+        enc.setBytes(&hU, length: 4, index: 4)
+        enc.setBytes(&cU, length: 4, index: 5)
+        enc.setBytes(&epsF, length: 4, index: 6)
+        enc.setBytes(&flags, length: 4, index: 7)
+        enc.dispatchThreadgroups(
+            MTLSize(width: streams, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
+    private static func findRouterManifest(in modelDir: URL) throws -> (assetsDir: URL, routerURL: URL) {
+        let fm = FileManager.default
+        for rel in ["engram_router.json", "assets/engram_router.json"] {
+            let u = modelDir.appendingPathComponent(rel)
+            if fm.fileExists(atPath: u.path) {
+                return (u.deletingLastPathComponent(), u)
+            }
+        }
+        throw QWSafeTensorsError.badHeader("missing engram_router.json in \(modelDir.path)")
+    }
+
+    private static func openTable(
+        spec: Manifest.TableSpec,
+        assetsDir: URL,
+        modelDir: URL,
+        streamNgrams: Bool
+    ) throws -> any FNNgramRows {
+        let fm = FileManager.default
+        if spec.format == "qngram", let file = spec.file {
+            let url = assetsDir.appendingPathComponent(file)
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            let fSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            let canMap = !streamNgrams && fSize > 0 && fSize <= (4 << 30)
+            return try FNNgramBinRows(url: url, mapped: canMap)
+        }
+        guard let wFile = spec.weight_file, let wOff = spec.weight_off,
+              let rows = spec.rows, let hd = spec.head_dim else {
+            throw QWSafeTensorsError.badHeader("incomplete HF Engram table spec: \(spec.format)")
+        }
+        let baseDir: URL
+        if let sd = spec.source_dir, !sd.isEmpty,
+           fm.fileExists(atPath: URL(fileURLWithPath: sd).appendingPathComponent(wFile).path) {
+            baseDir = URL(fileURLWithPath: sd)
+        } else if fm.fileExists(atPath: modelDir.appendingPathComponent(wFile).path) {
+            baseDir = modelDir
+        } else {
+            baseDir = assetsDir
+        }
+        let wURL = baseDir.appendingPathComponent(wFile)
+        let isFP8 = (spec.format == "hf_fp8_e8m0") || (spec.weight_dtype == "F8_E4M3")
+        let sURL = spec.scale_file.map { baseDir.appendingPathComponent($0) }
+        return try QWEngramDirectRows(
+            weightURL: wURL, weightOff: wOff,
+            scaleURL: sURL, scaleOff: spec.scale_off ?? 0,
+            rowCount: rows, headDim: hd,
+            blockSize: spec.block_size ?? 32,
+            isFP8: isFP8,
+            noCache: streamNgrams
+        )
+    }
+}

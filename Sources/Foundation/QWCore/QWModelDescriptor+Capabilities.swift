@@ -298,6 +298,7 @@ extension QWModelDescriptor {
         public let routerBiasSpace: String
         public let latentNormEps: Float?
         public let hasShortcutMoE: Bool
+        public let hasVisionExpertBias: Bool
 
         public init(
             nGroup: Int = 1,
@@ -311,7 +312,8 @@ extension QWModelDescriptor {
             normTopKProb: Bool = false,
             routerBiasSpace: String = "logit",
             latentNormEps: Float? = nil,
-            hasShortcutMoE: Bool = false
+            hasShortcutMoE: Bool = false,
+            hasVisionExpertBias: Bool = false
         ) {
             self.nGroup = max(1, nGroup)
             self.topkGroup = max(1, min(self.nGroup, topkGroup))
@@ -325,6 +327,7 @@ extension QWModelDescriptor {
             self.routerBiasSpace = routerBiasSpace
             self.latentNormEps = latentNormEps
             self.hasShortcutMoE = hasShortcutMoE
+            self.hasVisionExpertBias = hasVisionExpertBias
         }
     }
 
@@ -439,6 +442,7 @@ extension QWModelDescriptor {
             case siglip2NaFlex
             case pixtralConv2d
             case linearPatchProj
+            case deepseekV41ViT
         }
 
         public let depth: Int
@@ -471,6 +475,10 @@ extension QWModelDescriptor {
         public let videoCompressionRatio: Int
         public let visionOutHiddenSize: Int?
         public let perceptionEmbNorm: Bool
+        public let maxImageTokens: Int?
+        public let minPixels: Int?
+        public let maxWhRatio: Int?
+        public let hasLearnedDelimiters: Bool
 
         public init(
             depth: Int,
@@ -502,7 +510,11 @@ extension QWModelDescriptor {
             useIJPosEncoding: Bool = false,
             videoCompressionRatio: Int = 1,
             visionOutHiddenSize: Int? = nil,
-            perceptionEmbNorm: Bool = false
+            perceptionEmbNorm: Bool = false,
+            maxImageTokens: Int? = nil,
+            minPixels: Int? = nil,
+            maxWhRatio: Int? = nil,
+            hasLearnedDelimiters: Bool = false
         ) {
             self.depth = depth
             self.hidden = hidden
@@ -534,6 +546,10 @@ extension QWModelDescriptor {
             self.videoCompressionRatio = max(1, videoCompressionRatio)
             self.visionOutHiddenSize = visionOutHiddenSize
             self.perceptionEmbNorm = perceptionEmbNorm
+            self.maxImageTokens = maxImageTokens
+            self.minPixels = minPixels
+            self.maxWhRatio = maxWhRatio
+            self.hasLearnedDelimiters = hasLearnedDelimiters
         }
     }
 

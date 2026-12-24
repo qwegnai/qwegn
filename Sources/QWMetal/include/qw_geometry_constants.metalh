@@ -52,6 +52,7 @@ constant bool  QW_FC_MHC_ADDITIVE_EPS [[function_constant(230)]];
 constant float QW_FC_MHC_HC_EPS   [[function_constant(231)]];
 constant uint  QW_FC_INDEX_HEADS  [[function_constant(239)]];
 constant uint  QW_FC_INDEX_HEAD_DIM [[function_constant(240)]];
+constant bool  QW_FC_MHC_SHIFTED  [[function_constant(245)]];
 
 constant uint  QW_HIDDEN       = QW_FC_HIDDEN;
 constant uint  QW_VOCAB        = QW_FC_VOCAB;
@@ -91,3 +92,4 @@ constant uint  QW_KV_LORA_RANK = QW_FC_KV_LORA_RANK;
 constant bool  QW_INDEX_KPOOL  = QW_FC_INDEX_KPOOL;
 constant uint  QW_INDEX_HEADS  = is_function_constant_defined(QW_FC_INDEX_HEADS) ? QW_FC_INDEX_HEADS : 4u;
 constant uint  QW_INDEX_HEAD_DIM = is_function_constant_defined(QW_FC_INDEX_HEAD_DIM) ? QW_FC_INDEX_HEAD_DIM : 128u;
+constant bool  QW_MHC_SHIFTED  = is_function_constant_defined(QW_FC_MHC_SHIFTED) ? QW_FC_MHC_SHIFTED : false;

@@ -14,6 +14,9 @@ extension QWModelDescriptor {
         public let ropeTheta: Double
         public let sampleFromAnchor: Bool
         public let enableConfidenceHead: Bool?
+        public let captureBeforeLayer: Bool
+        public let numRoutedExperts: Int?
+        public let expertsPerTok: Int?
 
         /// Maximum draft tokens per speculative block (`B` when `sampleFromAnchor`, else `B - 1`).
         public var maxDrafts: Int { sampleFromAnchor ? blockSize : max(1, blockSize - 1) }
@@ -33,7 +36,10 @@ extension QWModelDescriptor {
             slidingWindow: Int = 128,
             ropeTheta: Double = 8_000_000.0,
             sampleFromAnchor: Bool = true,
-            enableConfidenceHead: Bool? = nil
+            enableConfidenceHead: Bool? = nil,
+            captureBeforeLayer: Bool = false,
+            numRoutedExperts: Int? = nil,
+            expertsPerTok: Int? = nil
         ) {
             self.blockSize = blockSize
             self.markovRank = markovRank
@@ -44,6 +50,9 @@ extension QWModelDescriptor {
             self.ropeTheta = ropeTheta
             self.sampleFromAnchor = sampleFromAnchor
             self.enableConfidenceHead = enableConfidenceHead
+            self.captureBeforeLayer = captureBeforeLayer
+            self.numRoutedExperts = numRoutedExperts
+            self.expertsPerTok = expertsPerTok
         }
 
         /// Resolves `<pack_dir>/dspark.qwp` or `<pack_dir>/assets/dspark.qwp` if present.
@@ -83,6 +92,7 @@ extension QWModelDescriptor {
         ropeTheta: Double,
         vocab: Int,
         numLayers: Int,
+        defaultCaptureBeforeLayer: Bool = false,
         inv: (Bool, String) throws -> Void
     ) throws -> DSparkConfig? {
         let nested = (rawText["dspark_config"] as? [String: Any])
@@ -102,6 +112,7 @@ extension QWModelDescriptor {
         let draftLayers = t.dspark_num_hidden_layers
             ?? (rawRoot?["dspark_num_hidden_layers"] as? Int)
             ?? (nested?["num_hidden_layers"] as? Int)
+            ?? t.num_nextn_predict_layers.flatMap { $0 > 0 ? $0 : nil }
         let draftWindow = t.dspark_sliding_window
             ?? (rawRoot?["dspark_sliding_window"] as? Int)
             ?? (nested?["sliding_window"] as? Int)
@@ -115,6 +126,16 @@ extension QWModelDescriptor {
             ?? (rawRoot?["dspark_sample_from_anchor"] as? Bool)
             ?? (nested?["sample_from_anchor"] as? Bool)
             ?? true
+        let captureBefore = t.dspark_capture_before_layer
+            ?? (rawRoot?["dspark_capture_before_layer"] as? Bool)
+            ?? (nested?["capture_before_layer"] as? Bool)
+            ?? defaultCaptureBeforeLayer
+        let draftExperts = t.dspark_n_routed_experts
+            ?? (rawRoot?["dspark_n_routed_experts"] as? Int)
+            ?? (nested?["n_routed_experts"] as? Int)
+        let draftExpertsPerTok = t.dspark_num_experts_per_tok
+            ?? (rawRoot?["dspark_num_experts_per_tok"] as? Int)
+            ?? (nested?["num_experts_per_tok"] as? Int)
 
         let hasAny = targetIds != nil || blockSize != nil || markovRank != nil
             || noiseTok != nil || nested != nil
@@ -148,7 +169,10 @@ extension QWModelDescriptor {
             slidingWindow: resolvedWindow,
             ropeTheta: resolvedTheta,
             sampleFromAnchor: sampleFromAnchor,
-            enableConfidenceHead: enableConf
+            enableConfidenceHead: enableConf,
+            captureBeforeLayer: captureBefore,
+            numRoutedExperts: draftExperts,
+            expertsPerTok: draftExpertsPerTok
         )
     }
 }

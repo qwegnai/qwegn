@@ -101,6 +101,22 @@ extension QWEngineLifecycleActor {
         }
     }
 
+    private func ensureDecisionSidecarLoadedIfConfigured() async throws {
+        let configured = config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard decisionSidecar == nil, !configured.isEmpty else { return }
+        let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
+        let status = try await loadDecisionSidecar(
+            packPath: configured,
+            computeUnit: unit,
+            loadVision: config.decisionLoadVision
+        )
+        onImplicitDecisionLoaded?(
+            status.packPath ?? configured,
+            status.computeUnit ?? unit.rawValue,
+            status.visionEnabled ?? config.decisionLoadVision
+        )
+    }
+
     /// Updates live decision request defaults on the actor config without restarting the engine.
     public func updateDecisionDefaults(
         scoreReadout: String,
@@ -133,14 +149,7 @@ extension QWEngineLifecycleActor {
         preferredModel: String? = nil
     ) async throws -> QWDecisionExecutionEnvelope {
         gpuTurnArbitrator.recordForegroundActivity()
-        if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
-            _ = try await loadDecisionSidecar(
-                packPath: config.decisionModelPackPath,
-                computeUnit: unit,
-                loadVision: config.decisionLoadVision
-            )
-        }
+        try await ensureDecisionSidecarLoadedIfConfigured()
         let requested = preferredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let sidecar = decisionSidecar, Self.matchesSidecar(requested: requested, sidecar: sidecar) {
             let resp = try await sidecar.runner.decide(request)
@@ -182,14 +191,7 @@ extension QWEngineLifecycleActor {
         if requests.count == 1 {
             return [try await decide(requests[0], preferredModel: preferredModel)]
         }
-        if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
-            _ = try await loadDecisionSidecar(
-                packPath: config.decisionModelPackPath,
-                computeUnit: unit,
-                loadVision: config.decisionLoadVision
-            )
-        }
+        try await ensureDecisionSidecarLoadedIfConfigured()
         let requested = preferredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let sidecar = decisionSidecar, Self.matchesSidecar(requested: requested, sidecar: sidecar) {
             let resps = try await sidecar.runner.decideBatch(requests)
@@ -232,14 +234,7 @@ extension QWEngineLifecycleActor {
         preferredModel: String? = nil
     ) async throws -> (scores: [QWRerankPairScore], modelName: String, backendKind: String, usage: QWDecisionUsage) {
         gpuTurnArbitrator.recordForegroundActivity()
-        if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
-            _ = try await loadDecisionSidecar(
-                packPath: config.decisionModelPackPath,
-                computeUnit: unit,
-                loadVision: config.decisionLoadVision
-            )
-        }
+        try await ensureDecisionSidecarLoadedIfConfigured()
         let requested = preferredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let sidecar = decisionSidecar, Self.matchesSidecar(requested: requested, sidecar: sidecar) {
             let res = try await sidecar.runner.rerank(query: query, documents: documents)
@@ -272,14 +267,7 @@ extension QWEngineLifecycleActor {
     ) async throws -> (embeddings: [[Float]], modelName: String, promptTokens: Int) {
         if priority == .foreground {
             gpuTurnArbitrator.recordForegroundActivity()
-            if decisionSidecar == nil && !config.decisionModelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let unit = QWDecisionComputeUnit(rawValue: config.decisionComputeUnit.lowercased()) ?? .auto
-                _ = try await loadDecisionSidecar(
-                    packPath: config.decisionModelPackPath,
-                    computeUnit: unit,
-                    loadVision: config.decisionLoadVision
-                )
-            }
+            try await ensureDecisionSidecarLoadedIfConfigured()
         } else if decisionSidecar == nil {
             throw QWDecisionError.backendFailed("no decision sidecar loaded for background embedding")
         }

@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -80,6 +79,10 @@ extension QWEngineDriver {
             // the family has no twin for it — its decode GEMV writes f16 only.
             try Self.requireIncumbentContainer(wQ4, "the dual-store decode GEMV")
         }
+        if wQ4.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y16, rows: 1, nOverride: n)
+            return
+        }
         if wQ4.isInt8NAX {
             try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y16, rows: 1, nOverride: n)
             return
@@ -132,6 +135,14 @@ extension QWEngineDriver {
                         y16: QWTensorValue,
                         xStride: Int? = nil, yStride: Int? = nil,
                         y32Out: QWTensorValue? = nil) throws {
+        if wQ4.isSWAR {
+            let target = y32Out ?? y16
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: wQ4, x: x, y: target,
+                rows: m, nOverride: n, xStride: xStride, yStride: yStride
+            )
+            return
+        }
         if wQ4.isInt8NAX {
             let target = y32Out ?? y16
             try QWGemmW4A8.encodeProjection(
@@ -182,6 +193,14 @@ extension QWEngineDriver {
                               out16: QWTensorValue,
                               xStride: Int? = nil, yStride: Int? = nil,
                               swigluClamp: QWSwiGLUClampSpec? = nil) throws {
+        if wQ4.isSWAR {
+            try QWGemmSWAR.encodeSwiGLU(
+                enc, hal: hal, weight: wQ4, x: x, out16: out16,
+                rows: m, intermediate: i, xStride: xStride, yStride: yStride,
+                swigluClamp: swigluClamp
+            )
+            return
+        }
         if wQ4.isInt8NAX {
             try QWGemmW4A8.encodeSwiGLU(
                 enc, hal: hal, weight: wQ4, x: x, out16: out16,

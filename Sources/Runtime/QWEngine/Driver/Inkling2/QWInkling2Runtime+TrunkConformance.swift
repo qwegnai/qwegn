@@ -184,12 +184,14 @@ extension QWInkling2Runtime {
                 let denseTailTokens = 64
                 while pos < tokens.count {
                     let rem = tokens.count - pos
+                    let prefillSparseThresh = lsaOperator?.prefillSparseThreshold(
+                        kvBits: session.globalAttnConfig.kvMode.bitsPerElement)
                     let chunkSize: Int
                     if rem > session.maxChunk {
                         let nChunks = (rem + session.maxChunk - 1) / session.maxChunk
                         chunkSize = min(session.maxChunk, max(64, ((rem + nChunks - 1) / nChunks + 63) & ~63))
-                    } else if let lsa = lsaOperator,
-                              tokens.count > lsa.config.denseBypassThreshold,
+                    } else if let prefillSparseThresh,
+                              tokens.count > prefillSparseThresh,
                               rem > denseTailTokens {
                         chunkSize = rem - denseTailTokens
                     } else {
@@ -198,7 +200,8 @@ extension QWInkling2Runtime {
                     let nextEnd = pos + chunkSize
                     let chunk = Array(tokens[pos..<nextEnd])
                     let isLast = (nextEnd == tokens.count)
-                    let forceDenseTail = isLast && lsaOperator != nil && chunk.count <= denseTailTokens
+                    let forceDenseTail = isLast && (prefillSparseThresh.map { tokens.count > $0 } ?? false)
+                        && chunk.count <= denseTailTokens
                     let tapBuf = dspark?.tapBuf ?? (dflash != nil ? dflashTapBuf : nil)
                     let tapVisits = dspark?.config.targetLayerIds ?? dflash?.config.targetLayerIds ?? []
                     try withGPUTurn {

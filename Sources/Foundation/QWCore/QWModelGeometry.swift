@@ -189,6 +189,7 @@ public struct QWModelGeometry: Sendable, Equatable {
     public var visionTowerConfig: QWModelDescriptor.VisionTowerConfig? { descriptor.visionTowerConfig }
     public var ropeInterleave: Bool { descriptor.ropeInterleave }
     public var dsparkConfig: QWModelDescriptor.DSparkConfig? { descriptor.dsparkConfig }
+    public var engramConfig: QWModelDescriptor.EngramConfig? { descriptor.engramConfig }
     public var mlaHasDirectQ: Bool { mlaConfig?.isDirectQ ?? (qLoraRank <= 0) }
     public var mlaHasIndexer: Bool { mlaConfig?.hasIndexer ?? (indexerHeads > 0) }
     public var hasSubquadraticAttention: Bool {

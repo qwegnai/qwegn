@@ -97,9 +97,10 @@ final class QWWideResidualRuntime: @unchecked Sendable {
             fileBytes = try QWAdmissionPlan.modelResidentBytes(descriptor: desc)
         }
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
-        let sizing = try Self.computeAdmissionSizing(
+        let (effectiveChunk, sizing) = try Self.resolveEffectivePrefillChunk(
+            requested: prefillChunkSize,
             descriptor: desc, baseModelBytes: fileBytes, rawKVMode: rawKVMode,
-            requestedTokens: maxTokens, prefillChunkSize: prefillChunkSize,
+            requestedTokens: maxTokens,
             hasMTP: hasMTPEntry && activeMtpDrafts > 0, mtpDrafts: activeMtpDrafts,
             availableBytes: availBytes
         )
@@ -116,7 +117,7 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         )
         self.plan = try QWEngineBootstrap.makePlan(
             geometry: geometry, packPath: expanded,
-            prefillChunkRows: min(8192, max(32, prefillChunkSize)), kvStorageMode: rawKVMode
+            prefillChunkRows: min(8192, max(32, effectiveChunk)), kvStorageMode: rawKVMode
         )
 
         let hal = try QWHal(geometry: geometry, weightBasis: formatChoice.format.basis)
@@ -137,7 +138,7 @@ final class QWWideResidualRuntime: @unchecked Sendable {
             device: hal.device, descriptor: desc, wrConfig: wrCfg,
             gdpConfig: desc.gdpConfig, smqaConfig: desc.sparseMQAConfig,
             hasMTP: weights.mtp != nil, mtpDrafts: activeMtpDrafts,
-            capacity: sizing.finalCap, kvModeRaw: kvModeRaw, prefillChunkSize: prefillChunkSize
+            capacity: sizing.finalCap, kvModeRaw: kvModeRaw, prefillChunkSize: effectiveChunk
         )
         self.configuredPrefillChunkSize = session.maxChunk
         let forwardPass = try QWWideResidualForward(hal: hal, weights: weights, session: session)
@@ -158,6 +159,13 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         hal.makeResident(session.scratchBuffers)
         hal.adoptPendingResidency()
         hal.primeResidency()
+        if pack.tensors.values.contains(where: { $0.isInt8NAX || $0.isSWAR }) {
+            var maxK = max(2 * geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
+            for entry in pack.tensors.values where entry.isInt8NAX || entry.isSWAR {
+                if let cols = entry.shape.last { maxK = max(maxK, cols) }
+            }
+            _ = try hal.prepareW4A8Scratch(maxRows: min(max(16, session.maxChunk), 4096), maxK: maxK)
+        }
         if !prewarmDoors.isEmpty && prewarmDoors != QWKernelInventory.all && prewarmDoors != QWKernelInventory.common {
             try QWEngineDriver.prewarmPipelines(hal: hal, doors: prewarmDoors)
         } else {

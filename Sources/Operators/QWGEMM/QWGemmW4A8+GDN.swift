@@ -46,7 +46,8 @@ extension QWGemmW4A8 {
               y16.shape.dtype == .f16 else {
             throw QWGemmError.badWeights("\(weight.formatName) GDN in_proj decode shape/dtype mismatch")
         }
-        let xBytes = (x.shape.dtype == .f32) ? 4 : 2
+        let inF32 = (x.shape.dtype == .f32)
+        let xBytes = inF32 ? 4 : 2
         let scratch = try resolveScratch(hal: hal, explicit: explicitScratch, rows: rows, k: k)
         let useNAX = hal.caps.isMetal4TensorCapable
         let ctrlPSO = try hal.pipeline("qwg_w4a8_gdn_controls")
@@ -56,31 +57,53 @@ extension QWGemmW4A8 {
         let wBaseOff = weight.blocks.region.base + weight.blocks.offset
         let wAbOff = wBaseOff + aRow0 * rowBytes
         let ctrlFlags: UInt32 = (y32 != nil ? 1 : 0) | (packedControls ? 2 : 0)
+        let useDirectA16 = rows <= directA16MaxRows
 
         var r0 = 0
         while r0 < rows {
             let r = min(chunkCap, rows - r0)
-            try encodeQuantA8(
-                enc, hal: hal, x: x, xByteOffset: r0 * k * xBytes,
-                rows: r, k: k, group: grp, xStride: k, scratch: scratch
-            )
             let y16Off = y16.region.base + y16.offset + r0 * totalN * 2
-            try dispatchQuantizedProjectionChunk(
-                enc, hal: hal, useNAX: useNAX,
-                wBuffer: weight.blocks.region.buffer, wByteOffset: wBaseOff,
-                scratch: scratch,
-                yBuffer: y16.region.buffer, yByteOffset: y16Off,
-                rows: r, n: aRow0, k: k, group: grp, bits: weight.bits, yStride: totalN,
-                outF32: false, baseFlags: 0
-            )
-            try dispatchQuantizedProjectionChunk(
-                enc, hal: hal, useNAX: useNAX,
-                wBuffer: weight.blocks.region.buffer, wByteOffset: wAbOff,
-                scratch: scratch,
-                yBuffer: scratch.buffer, yByteOffset: scratch.ab32Offset,
-                rows: r, n: abCols, k: k, group: grp, bits: weight.bits, yStride: abCols,
-                outF32: true, baseFlags: 0x100
-            )
+            if useDirectA16 {
+                let xOff = x.region.base + x.offset + r0 * k * xBytes
+                let inFlag: UInt32 = inF32 ? 0x200 : 0
+                try dispatchDirectA16Projection(
+                    enc, hal: hal,
+                    wBuffer: weight.blocks.region.buffer, wByteOffset: wBaseOff,
+                    xBuffer: x.region.buffer, xByteOffset: xOff,
+                    yBuffer: y16.region.buffer, yByteOffset: y16Off,
+                    rows: r, n: aRow0, k: k, group: grp, bits: weight.bits,
+                    xStride: k, yStride: totalN, flags: inFlag
+                )
+                try dispatchDirectA16Projection(
+                    enc, hal: hal,
+                    wBuffer: weight.blocks.region.buffer, wByteOffset: wAbOff,
+                    xBuffer: x.region.buffer, xByteOffset: xOff,
+                    yBuffer: scratch.buffer, yByteOffset: scratch.ab32Offset,
+                    rows: r, n: abCols, k: k, group: grp, bits: weight.bits,
+                    xStride: k, yStride: abCols, flags: 0x100 | inFlag
+                )
+            } else {
+                try encodeQuantA8(
+                    enc, hal: hal, x: x, xByteOffset: r0 * k * xBytes,
+                    rows: r, k: k, group: grp, xStride: k, scratch: scratch
+                )
+                try dispatchQuantizedProjectionChunk(
+                    enc, hal: hal, useNAX: useNAX,
+                    wBuffer: weight.blocks.region.buffer, wByteOffset: wBaseOff,
+                    scratch: scratch,
+                    yBuffer: y16.region.buffer, yByteOffset: y16Off,
+                    rows: r, n: aRow0, k: k, group: grp, bits: weight.bits, yStride: totalN,
+                    outF32: false, baseFlags: 0
+                )
+                try dispatchQuantizedProjectionChunk(
+                    enc, hal: hal, useNAX: useNAX,
+                    wBuffer: weight.blocks.region.buffer, wByteOffset: wAbOff,
+                    scratch: scratch,
+                    yBuffer: scratch.buffer, yByteOffset: scratch.ab32Offset,
+                    rows: r, n: abCols, k: k, group: grp, bits: weight.bits, yStride: abCols,
+                    outF32: true, baseFlags: 0x100
+                )
+            }
             if enc.dispatchType == .concurrent {
                 enc.memoryBarrier(resources: [scratch.buffer, y16.region.buffer])
             } else {

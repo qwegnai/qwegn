@@ -7,6 +7,7 @@ import QWDecision
 import QWGDN
 import QWGEMM
 import QWHAL
+import QWHyperPLE
 import QWHead
 import QWKV
 import QWMTP
@@ -139,15 +140,23 @@ public enum QWRuntimeDoorPlanner {
                 hasIndexer: hasIndexer,
                 hasSub2SHVQ: profile.hasSub2SHVQ
             ))
-        } else if hasHCA {
+        }
+        if hasHCA {
             specs.append(contentsOf: QWHCAAttnOperator.requiredPipelineSpecs(
                 halCaps: halCaps,
-                hasSub2SHVQ: profile.hasSub2SHVQ
+                hasSub2SHVQ: profile.hasSub2SHVQ,
+                hasLearnedIndexer: geometry.hcaConfig?.hasLearnedIndexer == true
             ))
-        } else if hasMBSA {
-            specs.append(contentsOf: QWMBSAAttnOperator.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
-        } else if hasSinkRel {
-            specs.append(contentsOf: QWAttnSinkRel.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
+        }
+        if !hasMLA && !hasHCA {
+            if hasMBSA {
+                specs.append(contentsOf: QWMBSAAttnOperator.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
+            } else if hasSinkRel {
+                specs.append(contentsOf: QWAttnSinkRel.requiredPipelineSpecs(halCaps: halCaps, kvMode: kvMode))
+            }
+        }
+        if geometry.engramConfig != nil {
+            specs.append(contentsOf: QWEngramRuntime.requiredPipelineSpecs())
         }
         if hasStdAttn {
             specs.append(contentsOf: QWAttnDecode.requiredStandardSpecs(

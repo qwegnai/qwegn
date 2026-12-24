@@ -11,6 +11,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         case siglip2
         case pixtral
         case museGlimmer
+        case deepseekV41
     }
 
     public let dim: Int
@@ -41,6 +42,10 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
     public let convKernelSize: Int
     public let projectorGeluTanh: Bool
     public let useIJPosEncoding: Bool
+    public let maxImageTokens: Int?
+    public let minPixels: Int?
+    public let maxWhRatio: Double?
+    public let hasLearnedDelimiters: Bool
 
     public var effectiveMergerIntermediateDim: Int {
         if projectionHiddenDim > 0 { return projectionHiddenDim }
@@ -87,7 +92,11 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         visionLayerTypes: [String] = [],
         convKernelSize: Int = 3,
         projectorGeluTanh: Bool = false,
-        useIJPosEncoding: Bool = true
+        useIJPosEncoding: Bool = true,
+        maxImageTokens: Int? = nil,
+        minPixels: Int? = nil,
+        maxWhRatio: Double? = nil,
+        hasLearnedDelimiters: Bool = false
     ) {
         self.dim = dim
         self.heads = heads
@@ -117,6 +126,10 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         self.convKernelSize = convKernelSize
         self.projectorGeluTanh = projectorGeluTanh
         self.useIJPosEncoding = useIJPosEncoding
+        self.maxImageTokens = maxImageTokens
+        self.minPixels = minPixels
+        self.maxWhRatio = maxWhRatio
+        self.hasLearnedDelimiters = hasLearnedDelimiters
     }
 
     public init(descriptor: QWModelDescriptor) {
@@ -129,8 +142,9 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
             case .conv3d: .qwen3VL
             case .pixtralConv2d: .pixtral
             case .linearPatchProj: .museGlimmer
+            case .deepseekV41ViT: .deepseekV41
             }
-            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d || vt.patchEmbedKind == .linearPatchProj)
+            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d || vt.patchEmbedKind == .linearPatchProj || vt.patchEmbedKind == .deepseekV41ViT)
             let projH = vt.mergerIntermediateDim ?? (vt.merge * vt.merge * vt.hidden)
             self.init(
                 dim: vt.hidden,
@@ -160,7 +174,11 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
                 visionLayerTypes: vt.layerTypes ?? [],
                 convKernelSize: vt.convKernelSize ?? 3,
                 projectorGeluTanh: vt.projectorGeluTanh,
-                useIJPosEncoding: vt.patchEmbedKind == .linearPatchProj ? vt.useIJPosEncoding : true
+                useIJPosEncoding: vt.patchEmbedKind == .linearPatchProj ? vt.useIJPosEncoding : true,
+                maxImageTokens: vt.maxImageTokens,
+                minPixels: vt.minPixels,
+                maxWhRatio: vt.maxWhRatio.map { Double($0) },
+                hasLearnedDelimiters: vt.hasLearnedDelimiters
             )
             return
         }

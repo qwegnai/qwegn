@@ -36,7 +36,8 @@ kernel void qwg_emeans_qsa_score_coarse_fp32_tiled(device const float*       idx
     const uint DI = (p.indexDim > 0u) ? p.indexDim : 128u;
     const uint NI = (p.idxHeads > 0u) ? p.idxHeads : 4u;
     const uint b = tg.x * 256u + tid;
-    const bool validC = (b < maxClusters) && (clusterSpans[b].y > 0u);
+    const uint spanCnt = (b < maxClusters) ? uint(clusterSpans[b].y) : 0u;
+    const bool validC = (spanCnt > 0u);
 
     threadgroup union {
         float qs[BM * 256u];
@@ -130,7 +131,9 @@ kernel void qwg_emeans_qsa_score_coarse_fp32_tiled(device const float*       idx
         if (r < numRows && b < rowClusters[r]) {
             const uint u = validC ? emeans_nonzero_score_u32(score[r] * invSqrtD) : 0u;
             cScore[uint64_t(unitBase + r) * p.clusterStride + b] = u;
-            atomic_fetch_add_explicit(&tgMem.hist[r][(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            if (validC) {
+                atomic_fetch_add_explicit(&tgMem.hist[r][(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

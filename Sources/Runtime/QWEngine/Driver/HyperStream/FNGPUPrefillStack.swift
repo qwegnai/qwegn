@@ -46,10 +46,13 @@ public final class FNGPUPrefillStack {
     /// Signalled by the host once a chunk's PLE rows are staged; the first PLE layer's command buffer waits on it.
     private let pleReady: (any MTLSharedEvent)?
     private var pleReadyValue: UInt64 = 0
+    public let hasColdExperts: Bool
+    private var spanMapIds: (any MTLBuffer)?
 
     public init(arena: QWArena, ctx: FNGPUContext, slots: [Slot], hidden: Int, hc: Int,
                 gpuPLETable: FNGPUPLETable? = nil) throws {
         self.arena = arena; self.ctx = ctx; self.slots = slots
+        self.hasColdExperts = slots.contains { $0.weights.moe?.coldStreamer != nil }
         self.width = hc * hidden
         let r = slots.first?.scratch.T ?? 1
         self.maxRows = r
@@ -261,7 +264,7 @@ public final class FNGPUPrefillStack {
             guard let pair = begun else {
                 throw NSError(domain: "FNGPUPrefillStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
             }
-            let cb = pair.0
+            var cb = pair.0
             var enc = pair.1
             if ctx.hal.commandBufferDiagnosticsEnabled {
                 enc.label = "fn-prefill-\(chunkStart)..\(chunkEnd)"
@@ -289,6 +292,10 @@ public final class FNGPUPrefillStack {
                 enc.memoryBarrier(scope: .buffers)
             }
             let fusePLEInj = rows > 8 && FNGPULayerPasses.pleFusedEnabled
+            let coldCtx: FNGPUColdContext? = hasColdExperts
+                ? FNGPUColdContext(hal: ctx.hal, cb: cb, enc: enc, cbs: cbs,
+                                   coldEvents: nil, coldEventOverlap: false, spanMapIds: spanMapIds)
+                : nil
             for i in chunkStart..<chunkEnd {
                 let slot = slots[i]
                 let inInj: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? =
@@ -311,10 +318,18 @@ public final class FNGPUPrefillStack {
                 let tailMode: FNPrefillTailMode = (i + 1 == slots.count && rows > 1 && mtp == nil && tapSink == nil && !dflashNeedsLast)
                     ? (needHead ? .lastRowOnly : .cacheOnly)
                     : .full
-                try FNGPULayerPasses.layerPrefill(&enc, cb: cb, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
-                                                  attnState: slot.attn, pos: startPos, pleEmbed: pleBuf,
-                                                  inInject: inInj, deferOutInject: deferOut, tailMode: tailMode,
-                                                  onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
+                if let coldCtx {
+                    coldCtx.cb = cb; coldCtx.enc = enc; coldCtx.openEnc = openEnc; coldCtx.cbs = cbs
+                }
+                try FNGPULayerPasses.layerPrefillInOut(&enc, cb: &cb, ctx: ctx, layer: slot.weights, s: slot.scratch,
+                                                       stream: cur, out: nxt, attnState: slot.attn, pos: startPos,
+                                                       pleEmbed: pleBuf, inInject: inInj, deferOutInject: deferOut,
+                                                       tailMode: tailMode, onAttnMixed: onAttnMixed,
+                                                       plePreRotated: gpuPLE != nil, coldCtx: coldCtx)
+                if let coldCtx {
+                    cb = coldCtx.cb; enc = coldCtx.enc; openEnc = coldCtx.openEnc
+                    cbs = coldCtx.cbs; spanMapIds = coldCtx.spanMapIds
+                }
                 swap(&cur, &nxt)
                 if let tapSink, !deferToNextMixed {
                     FNGPUDFlash.encodeLayerCapture(

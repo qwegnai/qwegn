@@ -24,6 +24,7 @@ public final class QWHttpServer: @unchecked Sendable {
     let updateService: QWServerUpdateService
     let modelPullService: QWModelPullService
     let enableAutoUpdateChecks: Bool
+    let persistSessionModels: Bool
     let logger: QWServerLogger
     var listener: NWListener?
     let queue = DispatchQueue(label: "qwg.server.nw", qos: .userInitiated)
@@ -62,7 +63,8 @@ public final class QWHttpServer: @unchecked Sendable {
         enableAutoUpdateChecks: Bool = false,
         updateService: QWServerUpdateService? = nil,
         modelPullService: QWModelPullService? = nil,
-        enableAgent: Bool = true
+        enableAgent: Bool = true,
+        persistSessionModels: Bool = true
     ) {
         self.init(
             actor: actor,
@@ -80,7 +82,8 @@ public final class QWHttpServer: @unchecked Sendable {
             enableAutoUpdateChecks: enableAutoUpdateChecks,
             updateService: updateService,
             modelPullService: modelPullService,
-            enableAgent: enableAgent
+            enableAgent: enableAgent,
+            persistSessionModels: persistSessionModels
         )
     }
 
@@ -104,7 +107,8 @@ public final class QWHttpServer: @unchecked Sendable {
         episodicStore: QWEpisodicTranscriptStore = QWEpisodicTranscriptStore(),
         sessionTree: QWSessionTree = QWSessionTree(),
         enableAgent: Bool = true,
-        agentSupervisor: QWAgentSupervisor? = nil
+        agentSupervisor: QWAgentSupervisor? = nil,
+        persistSessionModels: Bool = true
     ) {
         self.actor = actor
         self.host = host
@@ -127,6 +131,7 @@ public final class QWHttpServer: @unchecked Sendable {
             return QWServerSettings.scanModelsDirectory(in: dir)
         }
         self.enableAutoUpdateChecks = enableAutoUpdateChecks
+        self.persistSessionModels = persistSessionModels
         self.updateService = updateService ?? QWServerUpdateService()
         let hubCacheURL = resolvedSettingsURL
             .deletingLastPathComponent()
@@ -213,6 +218,15 @@ public final class QWHttpServer: @unchecked Sendable {
             listener.cancel()
             self.listener = nil
             throw err
+        }
+        if persistSessionModels {
+            let sURL = settingsFileURL; let targetActor = actor
+            Task {
+                await targetActor.setSessionModelHooks(
+                    onImplicitPrimaryLoaded: { p, n in QWLastSessionModelsStore.recordPrimaryLoaded(packPath: p, modelName: n, settingsURL: sURL) },
+                    onImplicitDecisionLoaded: { p, u, v in QWLastSessionModelsStore.recordDecisionLoaded(packPath: p, computeUnit: u, loadVision: v, settingsURL: sURL) }
+                )
+            }
         }
         if enableAutoUpdateChecks {
             let svc = updateService

@@ -37,7 +37,7 @@ static inline void qwg_gemv_shvq_dx_body(device const char* blocks,
     const uint row0 = (tg * simdPerTG + simdId) * ROWS;
     if (row0 >= realN) return;
     float4 acc;
-    if constexpr (BITS <= 3) {
+    if constexpr (QW_SHVQ_HAS_TG(BITS)) {
         acc = qwg_gemv_shvq_rowsN_tg<BITS, GROUP, ROWS>(blocks, x, row0, realN, K, lane, tgLut);
     } else {
         (void)tgLut;
@@ -75,6 +75,7 @@ static inline void qwg_head_gemv_shvq_argmax_m_body(
         #pragma unroll
         for (uint m = 0u; m < MAX_M; ++m) acc[m] = float4(-INFINITY);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0u && sg < QW_SHVQ_HEAD_C) {
         for (uint m = 0u; m < MAX_M; ++m) {
             if (m >= mRows) break;
@@ -123,6 +124,7 @@ static inline void qwg_head_gemv_shvq_argmax_m16_body(
         #pragma unroll
         for (uint m = 0u; m < 16u; ++m) acc[m] = float2(-INFINITY);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0u && sg < QW_SHVQ_HEAD_C) {
         for (uint m = 0u; m < 16u; ++m) {
             if (m >= mRows) break;
@@ -271,7 +273,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         uint tptg [[threads_per_threadgroup]]) {                                        \
         (void)y32;                                                                      \
         threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                                      \
             tgLut.load(ti, tptg);                                                       \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
@@ -337,7 +339,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         uint tptg [[threads_per_threadgroup]]) {                                        \
         (void)y32;                                                                      \
         threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                                      \
             tgLut.load(ti, tptg);                                                       \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
@@ -368,7 +370,7 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         const uint lane = ti & 31u;                                                     \
         const uint simdPerTG = max(1u, tptg >> 5u);                                     \
         threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                                      \
             tgLut.load(ti, tptg);                                                       \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
@@ -417,19 +419,21 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
         const uint lane = ti & 31u;                                                     \
-        threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
-            tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                       \
+        threadgroup union {                                                             \
+            ShvqTgLut<BITS> tgLut;                                                      \
+            struct { uint sh[4u * QW_SHVQ_HEAD_C]; uint sl[4u * QW_SHVQ_HEAD_C]; } red; \
+        } tgMem;                                                                        \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                           \
+            tgMem.tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                 \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
-        threadgroup uint sh[4u * QW_SHVQ_HEAD_C], sl[4u * QW_SHVQ_HEAD_C];              \
         const bool skipY = (N & 0x40000000u) != 0u;                                     \
         const uint mRows = (N >> 24u) & 0x1Fu;                                          \
         const uint realN = N & 0x00FFFFFFu;                                             \
         const uint row0 = (tg * QW_SHVQ_HEAD_C + sg) * 4u;                              \
         qwg_head_gemv_shvq_argmax_m_body<BITS, GROUP, 4u>(                              \
             blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,                      \
-            skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                            \
+            skipY, scaleCap, tgMem.tgLut, tgMem.red.sh, tgMem.red.sl, keysHi, keysLo);  \
     }                                                                                   \
     kernel void qwg_head_gemv_shvq##BITS##_g##GROUP##_argmax_m16(                       \
         device const char* blocks [[buffer(0)]],                                        \
@@ -444,19 +448,21 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
         const uint lane = ti & 31u;                                                     \
-        threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
-            tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                       \
+        threadgroup union {                                                             \
+            ShvqTgLut<BITS> tgLut;                                                      \
+            struct { uint sh[16u * QW_SHVQ_HEAD_C]; uint sl[16u * QW_SHVQ_HEAD_C]; } red; \
+        } tgMem;                                                                        \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                           \
+            tgMem.tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                 \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
-        threadgroup uint sh[16u * QW_SHVQ_HEAD_C], sl[16u * QW_SHVQ_HEAD_C];            \
         const bool skipY = (N & 0x40000000u) != 0u;                                     \
         const uint mRows = (N >> 24u) & 0x1Fu;                                          \
         const uint realN = N & 0x00FFFFFFu;                                             \
         const uint row0 = (tg * QW_SHVQ_HEAD_C + sg) * 2u;                              \
         qwg_head_gemv_shvq_argmax_m16_body<BITS, GROUP>(                                \
             blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,                      \
-            skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                            \
+            skipY, scaleCap, tgMem.tgLut, tgMem.red.sh, tgMem.red.sl, keysHi, keysLo);  \
     }                                                                                   \
     kernel void qwg_head_gemv_shvq##BITS##_g##GROUP##_argmax(                           \
         device const char* blocks [[buffer(0)]],                                        \
@@ -471,12 +477,14 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
         uint ti [[thread_index_in_threadgroup]]) {                                      \
         const uint sg = ti >> 5u;                                                       \
         const uint lane = ti & 31u;                                                     \
-        threadgroup ShvqTgLut<BITS> tgLut;                                              \
-        if constexpr (BITS <= 3) {                                                      \
-            tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                       \
+        threadgroup union {                                                             \
+            ShvqTgLut<BITS> tgLut;                                                      \
+            struct { uint sh[8u * QW_SHVQ_HEAD_C]; uint sl[8u * QW_SHVQ_HEAD_C]; } red; \
+        } tgMem;                                                                        \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                           \
+            tgMem.tgLut.load(ti, QW_SHVQ_HEAD_C * 32u);                                 \
             threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         }                                                                               \
-        threadgroup uint sh[8u * QW_SHVQ_HEAD_C], sl[8u * QW_SHVQ_HEAD_C];              \
         const bool skipY = (N & 0x40000000u) != 0u;                                     \
         if ((N & 0x80000000u) != 0u) {                                                  \
             const uint mRows = (N >> 24u) & 0x1Fu;                                      \
@@ -485,12 +493,13 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             if (!QW_AQ_SINGLE_ROW && mRows >= 2u) {                                     \
                 qwg_head_gemv_shvq_argmax_m_body<BITS, GROUP, 8u>(                      \
                     blocks, x, y, realN, K, mRows, row0, tg, ti, sg, lane,              \
-                    skipY, scaleCap, tgLut, sh, sl, keysHi, keysLo);                    \
+                    skipY, scaleCap, tgMem.tgLut, tgMem.red.sh, tgMem.red.sl, keysHi, keysLo); \
                 return;                                                                 \
             }                                                                           \
             const float4 vx = (row0 < realN)                                            \
-                ? qwg_gemv_shvq_rowsN_tg<BITS, GROUP, 4u>(blocks, x, row0, realN, K, lane, tgLut) \
+                ? qwg_gemv_shvq_rowsN_tg<BITS, GROUP, 4u>(blocks, x, row0, realN, K, lane, tgMem.tgLut) \
                 : float4(-INFINITY);                                                    \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                            \
             if (lane == 0u) {                                                           \
                 const float vals[4] = { vx.x, vx.y, vx.z, vx.w };                       \
                 uint bh = qwg_shvq_sortable(-INFINITY), bl = 0u;                        \
@@ -503,8 +512,8 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
                         qwg_shvq_argmax_step(v, row, bh, bl);                           \
                     }                                                                   \
                 }                                                                       \
-                sh[sg] = bh;                                                            \
-                sl[sg] = bl;                                                            \
+                tgMem.red.sh[sg] = bh;                                                  \
+                tgMem.red.sl[sg] = bl;                                                  \
             }                                                                           \
         } else {                                                                        \
             const uint realN = N & 0x3FFFFFFFu;                                         \
@@ -512,21 +521,24 @@ METAL_FUNC void qwg_gemv_shvq_rows2_m(device const char* blocks,
             float vx = -INFINITY;                                                       \
             if (row < realN) {                                                          \
                 vx = qwg_gemv_shvq_rowsN_tg<BITS, GROUP, 1u>(                           \
-                    blocks, x, row, realN, K, lane, tgLut).x;                           \
+                    blocks, x, row, realN, K, lane, tgMem.tgLut).x;                     \
                 vx = qwg_shvq_apply_scale_cap(vx, scaleCap);                            \
             }                                                                           \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                            \
             if (lane == 0u) {                                                           \
                 if (row < realN && !skipY) y[row] = vx;                                 \
                 const bool nf = (row < realN) && !qw_is_finite_bits(vx);                \
-                sh[sg] = nf ? 0xFFFFFFFFu : qwg_shvq_sortable(vx);                      \
-                sl[sg] = (row < realN && !nf) ? ~row : 0u;                              \
+                tgMem.red.sh[sg] = nf ? 0xFFFFFFFFu : qwg_shvq_sortable(vx);            \
+                tgMem.red.sl[sg] = (row < realN && !nf) ? ~row : 0u;                    \
             }                                                                           \
         }                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                \
         if (ti == 0u) {                                                                 \
-            uint bh = sh[0], bl = sl[0];                                                \
+            uint bh = tgMem.red.sh[0], bl = tgMem.red.sl[0];                            \
             for (uint q = 1u; q < QW_SHVQ_HEAD_C; ++q) {                                \
-                if (sh[q] > bh || (sh[q] == bh && sl[q] > bl)) { bh = sh[q]; bl = sl[q]; } \
+                if (tgMem.red.sh[q] > bh || (tgMem.red.sh[q] == bh && tgMem.red.sl[q] > bl)) { \
+                    bh = tgMem.red.sh[q]; bl = tgMem.red.sl[q];                         \
+                }                                                                       \
             }                                                                           \
             keysHi[tg] = bh;                                                            \
             keysLo[tg] = bl;                                                            \

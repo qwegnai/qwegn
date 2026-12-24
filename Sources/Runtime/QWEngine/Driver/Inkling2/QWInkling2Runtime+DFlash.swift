@@ -469,7 +469,10 @@ extension QWInkling2Runtime {
             if verifyTokens.isEmpty {
                 if moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
                     dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
-                    let kOpt = moeCostPolicy.optimalDraftCount(draftProbs: moeDraftProbs, minDrafts: 1)
+                    let caps = hal.caps
+                    let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
+                    let kOpt = moeCostPolicy.optimalDraftCount(
+                        draftProbs: moeDraftProbs, minDrafts: 1, denseMaxPairRows: denseMaxPairRows)
                     if kOpt < drafts.count {
                         drafts.removeLast(drafts.count - kOpt)
                         if proposals.count > kOpt {

@@ -472,7 +472,12 @@ public final class QWQSACacheState: @unchecked Sendable {
             let sOff = reserve(useEmeans ? maxBuckets * 4 : maxBuckets)
             offsets.append((cOff, mOff, sOff))
         }
-        let candCap = 14336
+        let blockTopK = max(1, hal.geometry.indexerBudget / max(1, hal.geometry.indexerCompressRatio))
+        let qsaProbe = max(544, blockTopK + 32)
+        let candCap = max(
+            QWCoarsePoolIndex.defaultCandidateCap,
+            qsaProbe * QWCoarsePoolIndex.maxClusterCapacity + QWCoarsePoolIndex.macroChunkPools
+        )
         let scSizes = QWCoarsePoolIndex.scratchByteSizes(
             maxBatchRows: maxBatchRows, maxClusters: maxBuckets, candCap: candCap)
         let scOff = useEmeans ? reserve(scSizes.cScore) : 0

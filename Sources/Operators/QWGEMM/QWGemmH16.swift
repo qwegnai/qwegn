@@ -36,19 +36,36 @@ extension QWGemm {
         y16.bind(enc, index: 8)
     }
 
-    public static func encodeGemvH16T4(
-        _ enc: any MTLComputeCommandEncoder, hal: QWHal, pso: any MTLComputePipelineState,
-        n: Int, k: Int, x: QWTensorValue, wQ4: QWWeightView,
-        y16: QWTensorValue, y32: QWTensorValue? = nil
-    ) {
+    private static func selectSHVQ4DecodeDispatch(
+        n: Int, hal: QWHal, wQ4: QWWeightView, threads: Int
+    ) -> (nArg: Int, tgCount: Int) {
+        if !hal.caps.isMetal4TensorCapable && wQ4.isSHVQ && wQ4.bits == 4 {
+            let simdPerTG = max(1, threads / 32)
+            let useTwoRows = n < hal.caps.gpuCores * 64
+            let nArg = n | (useTwoRows ? Int(bitPattern: 0x8000_0000) : 0x4000_0000)
+            let rowsPerTG = useTwoRows ? (simdPerTG * 2) : (simdPerTG * 4)
+            return (nArg, (n + rowsPerTG - 1) / rowsPerTG)
+        }
         let mode = selectIncumbentGemvRowsMode(
             n: n,
             isMetal4TensorCapable: wQ4.isIncumbentContainer && hal.caps.isMetal4TensorCapable,
             gpuCores: hal.caps.gpuCores
         )
-        encodeGemvH16(enc, pso: pso, n: mode.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
-        enc.dispatchThreadgroups(MTLSize(width: mode.tgCount, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        return (mode.nArg, mode.tgCount)
+    }
+
+    public static func encodeGemvH16T4(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal, pso: any MTLComputePipelineState,
+        n: Int, k: Int, x: QWTensorValue, wQ4: QWWeightView,
+        y16: QWTensorValue, y32: QWTensorValue? = nil
+    ) {
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && wQ4.isSHVQ && wQ4.bits == 4
+        let reqThreads = (n >= hal.caps.gpuCores * 256 && pso.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+        let threads = shvq4TG ? pso.clampedSimdThreads(reqThreads) : 128
+        let d = selectSHVQ4DecodeDispatch(n: n, hal: hal, wQ4: wQ4, threads: threads)
+        encodeGemvH16(enc, pso: pso, n: d.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
+        enc.dispatchThreadgroups(MTLSize(width: d.tgCount, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
     }
 
     public static func encodeGemvH16GdnInProjT4(
@@ -58,15 +75,14 @@ extension QWGemm {
         aLog: QWTensorValue, dtBias: QWTensorValue,
         betas: QWTensorValue, glog: QWTensorValue
     ) {
-        let mode = selectIncumbentGemvRowsMode(
-            n: n,
-            isMetal4TensorCapable: wQ4.isIncumbentContainer && hal.caps.isMetal4TensorCapable,
-            gpuCores: hal.caps.gpuCores
-        )
-        encodeGemvH16(enc, pso: pso, n: mode.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && wQ4.isSHVQ && wQ4.bits == 4
+        let reqThreads = (n >= hal.caps.gpuCores * 256 && pso.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+        let threads = shvq4TG ? pso.clampedSimdThreads(reqThreads) : 128
+        let d = selectSHVQ4DecodeDispatch(n: n, hal: hal, wQ4: wQ4, threads: threads)
+        encodeGemvH16(enc, pso: pso, n: d.nArg, k: k, x: x, wQ4: wQ4, y16: y16, y32: y32)
         enc.bindTensors(aLog, dtBias, betas, glog, startIndex: 9)
-        enc.dispatchThreadgroups(MTLSize(width: mode.tgCount, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.dispatchThreadgroups(MTLSize(width: d.tgCount, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
     }
 
     public static func encodeBatchedH16(

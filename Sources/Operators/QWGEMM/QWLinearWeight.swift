@@ -25,6 +25,11 @@ public enum QWLinearWeight: @unchecked Sendable {
         return false
     }
 
+    public var needsF16Input: Bool {
+        if case .quant = self { return true }
+        return false
+    }
+
     public var residentBytes: Int {
         switch self {
         case .bf16(let b): return max(0, b.n) * max(0, b.k) * 2

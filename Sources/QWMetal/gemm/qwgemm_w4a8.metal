@@ -12,57 +12,60 @@ static inline void qw_quant_a8_impl(
     device float* Xsc,
     device float* Xsum,
     constant uint4& mks,
-    uint m, uint sgi, uint lane)
+    uint2 tg, uint sgi, uint lane,
+    threadgroup float* tgSc,
+    threadgroup float* tgSum)
 {
     const uint M = mks.x, K = mks.y, xStride = mks.z;
     const bool inF32 = (mks.w & 1u) != 0u;
-    if (m >= M) return;
-    device int8_t* xqRow = Xq + size_t(m) * K;
-
     if constexpr (GROUP == 64u) {
-        const uint Kg = K >> 6u;
-        const uint halfIdx = lane >> 4u;
+        const uint mBase = tg.x * 32u;
+        const uint g = tg.y;
+        const uint hw = (sgi << 1u) | (lane >> 4u);
         const uint subLane = lane & 15u;
-        for (uint gBase = sgi * 2u; gBase < Kg; gBase += 16u) {
-            const uint g = gBase + halfIdx;
-            const bool active = (g < Kg);
-            const uint k0 = (g << 6u) + (subLane << 2u);
-            float4 f0 = float4(0.0f);
-            if (active) {
-                if (inF32) {
-                    f0 = *(device const float4*)((device const float*)X + size_t(m) * xStride + k0);
-                } else {
-                    f0 = float4(*(device const half4*)((device const half*)X + size_t(m) * xStride + k0));
-                }
-            }
-            float grpMax = fmax(fmax(qw_finite_abs(f0.x), qw_finite_abs(f0.y)),
-                                fmax(qw_finite_abs(f0.z), qw_finite_abs(f0.w)));
-            grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(8)));
-            grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(4)));
-            grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(2)));
-            grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(1)));
-            const float sc = float(half(fmax(grpMax / 127.0f, 5.96046448e-8f)));
-            const float invSc = 1.0f / sc;
-            char4 q0;
-            q0.x = qw_q8_quant_rint_i8(f0.x, invSc);
-            q0.y = qw_q8_quant_rint_i8(f0.y, invSc);
-            q0.z = qw_q8_quant_rint_i8(f0.z, invSc);
-            q0.w = qw_q8_quant_rint_i8(f0.w, invSc);
-            int grpSum = int(q0.x) + int(q0.y) + int(q0.z) + int(q0.w);
-            grpSum += simd_shuffle_xor(grpSum, ushort(8));
-            grpSum += simd_shuffle_xor(grpSum, ushort(4));
-            grpSum += simd_shuffle_xor(grpSum, ushort(2));
-            grpSum += simd_shuffle_xor(grpSum, ushort(1));
-            if (active) {
-                *(device char4*)(xqRow + k0) = q0;
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint rowIdx = (r << 4u) + hw;
+            const uint m = mBase + rowIdx;
+            if (m < M) {
+                const uint k0 = (g << 6u) + (subLane << 2u);
+                float4 f0 = inF32
+                    ? *(device const float4*)((device const float*)X + size_t(m) * xStride + k0)
+                    : float4(*(device const half4*)((device const half*)X + size_t(m) * xStride + k0));
+                float grpMax = fmax(fmax(qw_finite_abs(f0.x), qw_finite_abs(f0.y)),
+                                    fmax(qw_finite_abs(f0.z), qw_finite_abs(f0.w)));
+                grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(8)));
+                grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(4)));
+                grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(2)));
+                grpMax = fmax(grpMax, simd_shuffle_xor(grpMax, ushort(1)));
+                const float sc = float(half(fmax(grpMax / 127.0f, 5.96046448e-8f)));
+                const float invSc = 1.0f / sc;
+                char4 q0;
+                q0.x = qw_q8_quant_rint_i8(f0.x, invSc);
+                q0.y = qw_q8_quant_rint_i8(f0.y, invSc);
+                q0.z = qw_q8_quant_rint_i8(f0.z, invSc);
+                q0.w = qw_q8_quant_rint_i8(f0.w, invSc);
+                *(device char4*)(Xq + size_t(m) * K + k0) = q0;
+                int grpSum = int(q0.x) + int(q0.y) + int(q0.z) + int(q0.w);
+                grpSum += simd_shuffle_xor(grpSum, ushort(8));
+                grpSum += simd_shuffle_xor(grpSum, ushort(4));
+                grpSum += simd_shuffle_xor(grpSum, ushort(2));
+                grpSum += simd_shuffle_xor(grpSum, ushort(1));
                 if (subLane == 0u) {
-                    const size_t gmIdx = size_t(g) * M + m;
-                    Xsc[gmIdx] = sc;
-                    Xsum[gmIdx] = float(grpSum);
+                    tgSc[rowIdx] = sc;
+                    tgSum[rowIdx] = float(grpSum);
                 }
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u && (mBase + lane) < M) {
+            const size_t gmIdx = size_t(g) * M + mBase + lane;
+            Xsc[gmIdx] = tgSc[lane];
+            Xsum[gmIdx] = tgSum[lane];
+        }
     } else if constexpr (GROUP == 128u) {
+        const uint m = tg.x;
+        if (m >= M) return;
+        device int8_t* xqRow = Xq + size_t(m) * K;
         const uint Kg = K >> 7u;
         for (uint g = sgi; g < Kg; g += 8u) {
             const uint k0 = (g << 7u) + (lane << 2u);
@@ -92,6 +95,9 @@ static inline void qw_quant_a8_impl(
             }
         }
     } else {
+        const uint m = tg.x;
+        if (m >= M) return;
+        device int8_t* xqRow = Xq + size_t(m) * K;
         const uint Kg = K >> 8u;
         for (uint g = sgi; g < Kg; g += 8u) {
             const uint k0 = (g << 8u) + (lane << 3u);
@@ -182,7 +188,7 @@ static inline float2 qw_w4a8_tile16_dot_row(
             const size_t gmIdx = size_t(g) * M + m;
             const float xsc = Xsc[gmIdx];
             const float xs  = Xsum[gmIdx];
-            if constexpr (BITS == 8u) {
+            if (BITS == 8u || QW_TILE16_DIRECT_BIAS) {
                 const float xbs = xsc * xs;
                 acc0 = fma(float(sum0), float(sb0.x) * xsc, fma(float(sb0.y), xbs, acc0));
                 acc1 = fma(float(sum1), float(sb1.x) * xsc, fma(float(sb1.y), xbs, acc1));
@@ -220,6 +226,7 @@ static inline void qw_gemv_w4a8_impl(
     if (fn == 0u) {
         const uint epi = p.flags & 0xFFu;
         const bool outF32 = (p.flags & 0x100u) != 0u;
+        const bool outBF16 = (p.flags & 0x400u) != 0u;
         const float v0 = (epi != 0u) ? qw_w4a8_apply_epilogue(res.x, epi, p.scale, p.logitScale, p.softcap) : res.x;
         const float v1 = (epi != 0u) ? qw_w4a8_apply_epilogue(res.y, epi, p.scale, p.logitScale, p.softcap) : res.y;
         const size_t yBase = size_t(m) * p.yStride;
@@ -227,6 +234,10 @@ static inline void qw_gemv_w4a8_impl(
             device float* y32 = (device float*)Y + yBase;
             if (n0 + fm < p.N) y32[n0 + fm] = v0;
             if (n0 + fm + 8u < p.N) y32[n0 + fm + 8u] = v1;
+        } else if (outBF16) {
+            device bfloat* ybf = (device bfloat*)Y + yBase;
+            if (n0 + fm < p.N) ybf[n0 + fm] = qw_w4a8_bf16(v0);
+            if (n0 + fm + 8u < p.N) ybf[n0 + fm + 8u] = qw_w4a8_bf16(v1);
         } else {
             device half* y16 = (device half*)Y + yBase;
             if (n0 + fm < p.N) y16[n0 + fm] = half(v0);
@@ -243,13 +254,15 @@ static inline void qw_gemv_w4a8_swiglu_impl(
     device const float* Xsum,
     device half* Y,
     constant uint4& miks,
-    uint2 tgid, uint sgid, uint lane)
+    uint2 tgid, uint sgid, uint lane,
+    threadgroup float* tgAct)
 {
     const uint M = miks.x, I = miks.y, K = miks.z, yStride = miks.w;
     const uint m = tgid.y;
+    const uint c0 = tgid.x * 32u;
+    if (m >= M || c0 >= I) return;
     const uint bTileGate = tgid.x * 2u + sgid;
     const uint n0 = bTileGate << 4u;
-    if (m >= M || n0 >= I) return;
 
     const uint qid = lane >> 2u;
     const uint fm = ((qid & 4u) | ((lane >> 1u) & 3u));
@@ -258,12 +271,27 @@ static inline void qw_gemv_w4a8_swiglu_impl(
     const uint bTileUp = bTileGate + (I >> 4u);
     device const int8_t* xqRow = Xq + size_t(m) * K;
 
-    const float2 gRes = qw_w4a8_tile16_dot_row<BITS, SUBS>(
-        W + size_t(bTileGate) * Kg, xqRow, Xsc, Xsum, M, m, Kg, lane, fm, fn);
-    const float2 uRes = qw_w4a8_tile16_dot_row<BITS, SUBS>(
-        W + size_t(bTileUp) * Kg, xqRow, Xsc, Xsum, M, m, Kg, lane, fm, fn);
+    float2 gRes = float2(0.0f), uRes = float2(0.0f);
+    if (n0 < I) {
+        gRes = qw_w4a8_tile16_dot_row<BITS, SUBS>(
+            W + size_t(bTileGate) * Kg, xqRow, Xsc, Xsum, M, m, Kg, lane, fm, fn);
+        uRes = qw_w4a8_tile16_dot_row<BITS, SUBS>(
+            W + size_t(bTileUp) * Kg, xqRow, Xsc, Xsum, M, m, Kg, lane, fm, fn);
+    }
 
-    if (fn == 0u) {
+    if (QW_SWIGLU_ROTATE_OUT) {
+        if (fn == 0u) {
+            tgAct[sgid * 16u + fm] = (n0 + fm < I)
+                ? qwg_swiglu_mul(float(half(gRes.x)), float(half(uRes.x))) : 0.0f;
+            tgAct[sgid * 16u + fm + 8u] = (n0 + fm + 8u < I)
+                ? qwg_swiglu_mul(float(half(gRes.y)), float(half(uRes.y))) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0u) {
+            const float rot = qwg_fwht32_lane_always_f32(tgAct[lane], lane);
+            if (c0 + lane < I) Y[size_t(m) * yStride + c0 + lane] = half(rot);
+        }
+    } else if (n0 < I && fn == 0u) {
         device half* yRow = Y + size_t(m) * yStride;
         if (n0 + fm < I) {
             yRow[n0 + fm] = half(qwg_swiglu_mul(float(half(gRes.x)), float(half(uRes.x))));
@@ -355,7 +383,7 @@ static inline void qw_head_w4a8_argmax_impl(
         constant uint4& miks [[buffer(5)]],                                     \
         uint2 tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], \
         uint lane [[thread_index_in_simdgroup]])                                \
-    { qw_gemv_w4a8_swiglu_impl<BITS, SUBS>(W, Xq, Xsc, Xsum, Y, miks, tgid, sgid, lane); } \
+    { threadgroup float tgAct[32]; qw_gemv_w4a8_swiglu_impl<BITS, SUBS>(W, Xq, Xsc, Xsum, Y, miks, tgid, sgid, lane, tgAct); } \
     kernel void qwg_head_##PREFIX##_##TAG##_argmax(                             \
         device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
         device const int8_t* Xq [[buffer(1)]], device const float* Xsc [[buffer(2)]], \
@@ -374,9 +402,13 @@ static inline void qw_head_w4a8_argmax_impl(
         device const void* X [[buffer(0)]], device int8_t* Xq [[buffer(1)]],    \
         device float* Xsc [[buffer(2)]], device float* Xsum [[buffer(3)]],      \
         constant uint4& mks [[buffer(4)]],                                      \
-        uint m [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], \
+        uint2 tg [[threadgroup_position_in_grid]], uint sgi [[simdgroup_index_in_threadgroup]], \
         uint lane [[thread_index_in_simdgroup]])                                \
-    { qw_quant_a8_impl<GRP>(X, Xq, Xsc, Xsum, mks, m, sgi, lane); }
+    {                                                                           \
+        threadgroup float tgSc[32];                                             \
+        threadgroup float tgSum[32];                                            \
+        qw_quant_a8_impl<GRP>(X, Xq, Xsc, Xsum, mks, tg, sgi, lane, tgSc, tgSum); \
+    }
 
 QW_QUANT_A8_KERNEL(g64,  64u)
 QW_QUANT_A8_KERNEL(g128, 128u)

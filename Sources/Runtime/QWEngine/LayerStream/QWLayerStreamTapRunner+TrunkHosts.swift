@@ -186,7 +186,7 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             kvMode: kvMode, maxContext: maxContext, maxPrefillChunk: maxChunk)
         let hcaOp = try QWHCAAttnOperator.makeIfEnabled(
             hal: hal, geometry: geometry, hcaLayers: hcaL,
-            maxContext: maxContext, maxPrefillChunk: maxChunk, lsaConfig: lsaOff)
+            maxContext: maxContext, maxPrefillChunk: maxChunk, lsaConfig: lsaOff, kvMode: kvMode)
 
         let plan = try QWEnginePlan(
             geometry: geometry, modelId: "layer-stream", geometryDigest: "layer-stream",

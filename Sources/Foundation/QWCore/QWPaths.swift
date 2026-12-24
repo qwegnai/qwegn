@@ -213,16 +213,47 @@ public enum QWEngineInstanceLock {
     }
 
     /// Acquires an exclusive kernel lock for `qwg-menu` so two menu bar apps never run simultaneously.
-    public static func acquireMenuLock() throws {
-        try lock.withLock {
-            if menuLockFD >= 0 { return }
-            try QWPaths.ensurePrivateDirectory(QWPaths.rootDirectoryURL)
-            menuLockFD = try acquireLockFile(
-                at: QWPaths.menuLockFilePath,
-                fallbackPIDPath: nil,
-                alreadyRunning: { QWEngineInstanceError.menuAlreadyRunning(pid: $0) }
-            )
+    public static func acquireMenuLock(retryTimeoutSeconds: TimeInterval = 0) throws {
+        let deadline = Date().addingTimeInterval(max(0, retryTimeoutSeconds))
+        while true {
+            do {
+                try lock.withLock {
+                    if menuLockFD >= 0 { return }
+                    try QWPaths.ensurePrivateDirectory(QWPaths.rootDirectoryURL)
+                    menuLockFD = try acquireLockFile(
+                        at: QWPaths.menuLockFilePath,
+                        fallbackPIDPath: nil,
+                        alreadyRunning: { QWEngineInstanceError.menuAlreadyRunning(pid: $0) }
+                    )
+                }
+                return
+            } catch QWEngineInstanceError.menuAlreadyRunning(let pid) {
+                if retryTimeoutSeconds > 0 && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    continue
+                }
+                throw QWEngineInstanceError.menuAlreadyRunning(pid: pid)
+            }
         }
+    }
+
+    /// Returns the PID of a currently running `qwg-menu` process if another instance holds the menu lock.
+    public static func runningMenuPID() -> Int32? {
+        let heldHere = lock.withLock { menuLockFD >= 0 }
+        if heldHere {
+            return ProcessInfo.processInfo.processIdentifier
+        }
+        return runningMenuPID(lockFilePath: QWPaths.menuLockFilePath)
+    }
+
+    static func runningMenuPID(lockFilePath: String) -> Int32? {
+        guard let pid = readPID(fromPath: lockFilePath),
+              pid > 0,
+              kill(pid, 0) == 0,
+              isVerifiedMenuProcess(pid: pid) else {
+            return nil
+        }
+        return pid
     }
 
     static func acquireLockFile(
@@ -281,11 +312,19 @@ public enum QWEngineInstanceLock {
     }
 
     static func isVerifiedEngineProcess(pid: Int32) -> Bool {
+        executableBasename(pid: pid) == "qwg"
+    }
+
+    static func isVerifiedMenuProcess(pid: Int32) -> Bool {
+        executableBasename(pid: pid) == "qwg-menu"
+    }
+
+    private static func executableBasename(pid: Int32) -> String? {
         var buffer = [UInt8](repeating: 0, count: 4096)
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return false }
+        guard length > 0 else { return nil }
         let path = String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
-        return URL(fileURLWithPath: path).lastPathComponent == "qwg"
+        return URL(fileURLWithPath: path).lastPathComponent
     }
 
     private static func readPID(fromPath path: String) -> Int32? {

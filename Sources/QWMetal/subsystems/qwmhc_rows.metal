@@ -140,7 +140,8 @@ inline void qwg_mhc_rows4_vec4(device float*       mhcStream,
                                threadgroup float*  rowTots,
                                threadgroup float*  partSS,
                                threadgroup float*  sPre) {
-    constexpr uint C = 4u, R = QW_MHC_ROWS_C4, NUM_CTRL = 20u;
+    constexpr uint C = 4u, R = QW_MHC_ROWS_C4;
+    const uint NUM_CTRL = qwg_mhc_ctrl_stride<4u>();
     if (t0 >= rows) return;
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
@@ -305,7 +306,7 @@ inline void qwg_mhc_router_norm_rows_impl(device float*       mhcStream,
                                           threadgroup float*  partDots,
                                           threadgroup float*  sPre,
                                           threadgroup float*  rowTots) {
-    constexpr uint NUM_CTRL = C + C * C;
+    const uint NUM_CTRL = qwg_mhc_ctrl_stride<C>();
     constexpr uint NUM_ROWS = 2u * C + C * C;
     if (t0 >= rows) return;
     const uint tid = sg * 32u + lane;

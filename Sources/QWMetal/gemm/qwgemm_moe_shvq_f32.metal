@@ -21,11 +21,13 @@ using namespace metal;
         uint  tid  [[thread_index_in_threadgroup]],                                    \
         uint  sgi  [[simdgroup_index_in_threadgroup]],                                 \
         uint  lane [[thread_index_in_simdgroup]]) {                                    \
-        threadgroup float tgAct[128];                                                  \
-        threadgroup ShvqTgLut<BITS> tgLut;                                             \
+        threadgroup union {                                                            \
+            ShvqTgLut<BITS> lut;                                                       \
+            float act[128];                                                            \
+        } tgMem;                                                                       \
         const QWMoEGateUpF32Params p = { N, K, E };                                    \
         qwg_moe_gateup_f32_r1_body<QWQuantSHVQ<BITS, GROUP>>(                          \
-            w, x, ids, out, p, coldW, QW_HAS_SOFTCAP ? softcaps : float2(0.0f), tg, tid, sgi, lane, tgAct, tgLut); \
+            w, x, ids, out, p, coldW, QW_HAS_SOFTCAP ? softcaps : float2(0.0f), tg, tid, sgi, lane, tgMem.act, tgMem.lut); \
     }                                                                                  \
     kernel void qwg_moe_down_shared_combine_shvq##BITS##_g##GROUP##_f32(                \
         device const char*  wBytes     [[buffer(0)]],                                  \

@@ -123,24 +123,12 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     internal let psoVHAGateRot: (any MTLComputePipelineState)?
     internal let psoHeadGateProj: any MTLComputePipelineState
     internal let coarsePipeline: QWCoarseSelectionPipeline?
-    private var emptyClusteredMacros: [Int]
     internal var lastIndexedSelectionPos0: Int = 0
     internal var lastIndexedSelectionRows: Int = 0
     internal var lastIndexedSelectionMinPos: Int = 0
-    internal var coarsePipelines: QWCoarsePoolIndex.Pipelines? { coarsePipeline?.pipelines }
-    internal var psoEmeansCoarse: QWCoarseSelectionPipeline.EmeansPSOTuple? { coarsePipeline?.emeansTuple }
-    internal var coarseScratch: QWCoarsePoolIndex.Scratch? { coarsePipeline?.scratch }
-    internal var clusteredMacros: [Int] {
-        get { coarsePipeline?.watermarks ?? emptyClusteredMacros }
-        set {
-            if let coarsePipeline { coarsePipeline.watermarks = newValue }
-            else { emptyClusteredMacros = newValue }
-        }
-    }
 
     public func resetCoarseWatermarks() {
         coarsePipeline?.resetWatermarks()
-        for i in emptyClusteredMacros.indices { emptyClusteredMacros[i] = 0 }
         lastIndexedSelectionPos0 = 0
         lastIndexedSelectionRows = 0
         lastIndexedSelectionMinPos = 0
@@ -155,14 +143,7 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 lastIndexedSelectionMinPos = 0
             }
         }
-        if let coarsePipeline {
-            coarsePipeline.truncatePosition(validPosition, poolShift: poolShift)
-            return
-        }
-        let maxMacro = max(0, validPosition) / QWCoarsePoolIndex.macroChunkTokens(poolShift: poolShift)
-        for i in emptyClusteredMacros.indices where emptyClusteredMacros[i] > maxMacro {
-            emptyClusteredMacros[i] = maxMacro
-        }
+        coarsePipeline?.truncatePosition(validPosition, poolShift: poolShift)
     }
 
     /// Returns the `blockListScratch` row populated by the last indexed trunk DSA layer for `pos`,
@@ -515,7 +496,6 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         } else {
             self.emeansCoarseEnabled = useCoarse && lsaConfig.mode != .off
         }
-        self.emptyClusteredMacros = Array(repeating: 0, count: numAttnLayers)
 
         var cursor = 0
         func align256(_ x: Int) -> Int { (x + 255) & ~255 }

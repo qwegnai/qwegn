@@ -12,6 +12,12 @@
 #include "qw_dequant_shvq_sub2.metalh"
 using namespace metal;
 
+#if __METAL_VERSION__ < 400
+#define QW_SHVQ_HAS_TG(BITS) ((BITS) <= 4)
+#else
+#define QW_SHVQ_HAS_TG(BITS) ((BITS) <= 3)
+#endif
+
 template <int BITS, bool DIRECT4 = false>
 METAL_FUNC half4 qwg_shvq_unpack_quad4(device const uchar* p, uint quadIdx) {
     if constexpr (BITS == 1) {
@@ -350,6 +356,19 @@ struct ShvqTgLut<3> {
     }
 };
 
+#if __METAL_VERSION__ < 400
+template <>
+struct ShvqTgLut<4> {
+    uint4 lut[1024];
+    METAL_FUNC void load(uint ti, uint tptg) threadgroup {
+        constant const uint4* src = (constant const uint4*)kShvqLut4PackedU8;
+        for (uint i = ti; i < 1024u; i += tptg) lut[i] = src[i];
+    }
+    METAL_FUNC threadgroup const ushort4* ptr16() const threadgroup {
+        return (threadgroup const ushort4*)lut;
+    }
+};
+#else
 template <>
 struct ShvqTgLut<4> {
     uint dummy[1];
@@ -360,6 +379,7 @@ struct ShvqTgLut<4> {
         return (threadgroup const ushort4*)dummy;
     }
 };
+#endif
 
 template <int BITS, bool HAS_TG>
 METAL_FUNC void qwg_shvq_unpack_oct8_impl(device const uchar* p, uint oct,
@@ -395,8 +415,27 @@ METAL_FUNC void qwg_shvq_unpack_oct8_impl(device const uchar* p, uint oct,
         uLo = as_type<half4>(pLo | sLo);
         uHi = as_type<half4>(pHi | sHi);
     } else {
+#if __METAL_VERSION__ < 400
+        if constexpr (HAS_TG) {
+            threadgroup const uint* lut4 = (threadgroup const uint*)tgLut->lut;
+            const ushort u0 = *(device const ushort*)(p + 4u * oct);
+            const ushort u1 = *(device const ushort*)(p + 4u * oct + 2u);
+            const uchar4 c0 = as_type<uchar4>(lut4[u0 & 0x0FFFu]);
+            const uchar4 c1 = as_type<uchar4>(lut4[u1 & 0x0FFFu]);
+            const ushort4 p0 = as_type<ushort4>(half4(float4(c0) * kShvq4StepScaleF32));
+            const ushort4 p1 = as_type<ushort4>(half4(float4(c1) * kShvq4StepScaleF32));
+            const ushort4 s0 = (ushort4(ushort(u0 >> 12u)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+            const ushort4 s1 = (ushort4(ushort(u1 >> 12u)) << ushort4(15u, 14u, 13u, 12u)) & ushort4(0x8000u);
+            uLo = as_type<half4>(p0 | s0);
+            uHi = as_type<half4>(p1 | s1);
+        } else {
+            uLo = qwg_shvq_unpack_quad4<4>(p, 2u * oct);
+            uHi = qwg_shvq_unpack_quad4<4>(p, 2u * oct + 1u);
+        }
+#else
         uLo = qwg_shvq_unpack_quad4<4>(p, 2u * oct);
         uHi = qwg_shvq_unpack_quad4<4>(p, 2u * oct + 1u);
+#endif
     }
 }
 

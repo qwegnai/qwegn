@@ -3,7 +3,7 @@ import XCTest
 
 final class QWDFlashAdaptivePolicyTests: XCTestCase {
     func testInitialSelectionCapsAtSevenAndDropsOnNovelText() {
-        var policy = QWDFlashAdaptivePolicy()
+        var policy = QWAdaptiveDraftPolicy()
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 15), 7)
         policy.observeRound(draftCount: 7, accepted: 1, roundMs: 58.4)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 15), 3)
@@ -15,7 +15,7 @@ final class QWDFlashAdaptivePolicyTests: XCTestCase {
     }
 
     func testPromotesImmediateFullAcceptToFifteenAndSustainsHighAccept() {
-        var policy = QWDFlashAdaptivePolicy()
+        var policy = QWAdaptiveDraftPolicy()
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 15), 7)
         policy.observeRound(draftCount: 7, accepted: 7, roundMs: 58.0)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 15), 15)
@@ -26,7 +26,7 @@ final class QWDFlashAdaptivePolicyTests: XCTestCase {
     }
 
     func testPeriodicExploreProbesLargerWindowEverySixteenRounds() {
-        var policy = QWDFlashAdaptivePolicy()
+        var policy = QWAdaptiveDraftPolicy()
         _ = policy.selectDraftCount(maxDrafts: 15)
         policy.observeRound(draftCount: 7, accepted: 0, roundMs: 58.0)
         for _ in 2..<16 {
@@ -38,7 +38,7 @@ final class QWDFlashAdaptivePolicyTests: XCTestCase {
     }
 
     func testSevenDraftPackSelectsThreeOrSevenWithoutExceedingCap() {
-        var policy = QWDFlashAdaptivePolicy()
+        var policy = QWAdaptiveDraftPolicy()
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 7)
         policy.observeRound(draftCount: 7, accepted: 0, roundMs: 58.0)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
@@ -49,14 +49,14 @@ final class QWDFlashAdaptivePolicyTests: XCTestCase {
     }
 
     func testSparseMoEStartsAtThreeAndDropsToTwoOnLowAcceptance() {
-        var policy = QWDFlashAdaptivePolicy(isSparseMoE: true)
+        var policy = QWAdaptiveDraftPolicy(isSparseMoE: true)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
         policy.observeRound(draftCount: 3, accepted: 0, roundMs: 31.0)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 2)
     }
 
     func testSparseMoEStepUpAndExploreGating() {
-        var policy = QWDFlashAdaptivePolicy(isSparseMoE: true)
+        var policy = QWAdaptiveDraftPolicy(isSparseMoE: true)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
         policy.observeRound(draftCount: 3, accepted: 3, roundMs: 30.5)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
@@ -68,7 +68,7 @@ final class QWDFlashAdaptivePolicyTests: XCTestCase {
         }
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 7)
 
-        var cautious = QWDFlashAdaptivePolicy(isSparseMoE: true)
+        var cautious = QWAdaptiveDraftPolicy(isSparseMoE: true)
         XCTAssertEqual(cautious.selectDraftCount(maxDrafts: 7), 3)
         cautious.observeRound(draftCount: 3, accepted: 0, roundMs: 31.0)
         for _ in 2...15 {

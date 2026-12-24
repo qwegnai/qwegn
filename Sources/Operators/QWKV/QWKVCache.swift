@@ -28,6 +28,7 @@ public final class QWKVCache: @unchecked Sendable {
     let arena: QWArena?
     let layers: [Int]
     public let layerSlidingWindows: [Int]
+    public var hasSlidingWindow: Bool { layerSlidingWindows.contains(where: { $0 > 0 }) }
     public let mode: QWKVMode
     public let bytesPerPage: Int
 

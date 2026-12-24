@@ -216,7 +216,20 @@ public actor QWServerUpdateService {
                 expectedSHA256: expectedHash,
                 targetAppURL: targetApp
             )
-            try QWAppBundleUpdater.performAtomicSwapInPlace(staged: staged, targetAppURL: targetApp)
+            let selfPid = ProcessInfo.processInfo.processIdentifier
+            var stopPids = [selfPid]
+            if let menuPid = QWEngineInstanceLock.runningMenuPID(), menuPid != selfPid {
+                stopPids.append(menuPid)
+            }
+            try QWAppBundleUpdater.launchDetachedSwapAndRelaunch(
+                pidToWait: selfPid,
+                staged: staged,
+                targetAppURL: targetApp,
+                relaunchApp: true,
+                pidsToStop: stopPids,
+                extraPidsToWait: stopPids,
+                preStopDelaySeconds: 0.5
+            )
             return currentSnapshot()
         }
         let exitCode = try await installerLauncher(pkgURL)

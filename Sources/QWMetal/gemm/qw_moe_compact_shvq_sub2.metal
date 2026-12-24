@@ -1,5 +1,5 @@
 // qw_moe_compact_shvq_sub2.metal — Active-bucket compact MoE decode/verify (T<=16)
-// for sub-2-bit SHVQ{1,15}_G{32,64} within the 16 KiB constant LUT budget.
+// for sub-2-bit SHVQ{1,15}_G{32,64,128} within the 16 KiB constant LUT budget.
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "qw_quant_traits_shvq.metalh"
@@ -49,3 +49,4 @@ QW_MOE_COMPACT_SHVQ_SUB2_KERNELS(1, 32)
 QW_MOE_COMPACT_SHVQ_SUB2_KERNELS(1, 64)
 QW_MOE_COMPACT_SHVQ_SUB2_KERNELS(15, 32)
 QW_MOE_COMPACT_SHVQ_SUB2_KERNELS(15, 64)
+QW_MOE_COMPACT_SHVQ_SUB2_KERNELS(15, 128)

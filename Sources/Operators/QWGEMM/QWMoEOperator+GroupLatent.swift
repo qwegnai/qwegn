@@ -260,10 +260,10 @@ extension QWMoEOperator {
             let useNAX = hal.caps.isMetal4TensorCapable
             guard T >= 4, hal.caps.supportsSimdgroupMMA, H >= 512, H % 64 == 0, ISh >= 512, ISh % 64 == 0,
                   let xe16 = xe16ForNax, xe16.shape.dtype == .f16, xe16.shape.elementCount >= T * H,
-                  let shGU = w.sharedGateUp, let shDown = w.sharedDown,
+                  let shGU = w.sharedGateUp, let shDown = w.sharedDown, !shGU.isInt8NAX,
                   let guSh = s.guSh32, guSh.bytes >= T * ISh * 2,
                   QWGemm.supportsDenseSwiGLUNax(shGU, useNAX: useNAX),
-                  shDown.isIncumbentContainer
+                  shDown.isIncumbentContainer || shDown.isInt8NAX || shDown.isSWAR
                       || QWGemmAQ.naxF32KernelName(bits: shDown.bits, group: shDown.groupSize,
                                                    isSHVQ: shDown.isSHVQ, useNAX: useNAX) != nil else {
                 return nil

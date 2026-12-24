@@ -3,6 +3,36 @@ import Foundation
 import Metal
 import os
 
+public enum QWA8Granularity: Sendable, Equatable {
+    case group(Int)
+    case perRow
+}
+
+public struct QWA8QuantTag: Sendable, Equatable {
+    public let xBuffer: ObjectIdentifier
+    public let xOffset: Int
+    public let rows: Int
+    public let k: Int
+    public let granularity: QWA8Granularity
+    public let flags: UInt32
+}
+
+private final class QWA8QuantTagBox: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<QWA8QuantTag?>(initialState: nil)
+
+    func record(_ tag: QWA8QuantTag) {
+        lock.withLock { $0 = tag }
+    }
+
+    func invalidate() {
+        lock.withLock { $0 = nil }
+    }
+
+    func matches(_ candidate: QWA8QuantTag) -> Bool {
+        lock.withLock { $0 == candidate }
+    }
+}
+
 public struct QWW4A8Scratch: @unchecked Sendable {
     public static let maxGdnAbCols = 256
 
@@ -14,13 +44,38 @@ public struct QWW4A8Scratch: @unchecked Sendable {
     public let xsumOffset: Int
     public let ab32Offset: Int
     public let byteLength: Int
+    private let tagBox = QWA8QuantTagBox()
+
+    public func recordQuantTag(
+        xBuffer: any MTLBuffer, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32 = 0
+    ) {
+        tagBox.record(QWA8QuantTag(
+            xBuffer: ObjectIdentifier(xBuffer), xOffset: xOffset,
+            rows: rows, k: k, granularity: granularity, flags: flags
+        ))
+    }
+
+    public func matchesQuantTag(
+        xBuffer: any MTLBuffer, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32 = 0
+    ) -> Bool {
+        tagBox.matches(QWA8QuantTag(
+            xBuffer: ObjectIdentifier(xBuffer), xOffset: xOffset,
+            rows: rows, k: k, granularity: granularity, flags: flags
+        ))
+    }
+
+    public func invalidateQuantTag() {
+        tagBox.invalidate()
+    }
 
     private static func align256(_ bytes: Int) -> Int {
         ((max(1, bytes) + 255) / 256) * 256
     }
 
     public static func normalizedBounds(maxRows: Int, maxK: Int) -> (rows: Int, k: Int) {
-        let rows = max(16, maxRows)
+        let rows = ((max(16, maxRows) + 63) / 64) * 64
         let k = ((max(64, maxK) + 63) / 64) * 64
         return (rows, k)
     }

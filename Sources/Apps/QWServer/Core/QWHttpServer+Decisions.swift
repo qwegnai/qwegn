@@ -271,6 +271,14 @@ extension QWHttpServer {
                 loadVision: effectiveLoadVision
             )
             if req.persist ?? true {
+                if persistSessionModels {
+                    QWLastSessionModelsStore.recordDecisionLoaded(
+                        packPath: resolvedPath,
+                        computeUnit: effectiveUnit.rawValue,
+                        loadVision: effectiveLoadVision,
+                        settingsURL: settingsFileURL
+                    )
+                }
                 settings.decisionModelPackPath = resolvedPath
                 try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
                 await actor.updateDecisionConfiguredPackPath(resolvedPath)
@@ -291,6 +299,9 @@ extension QWHttpServer {
             return req.clearDefault == true
         }()
         let status = await actor.unloadDecisionSidecar()
+        if persistSessionModels {
+            QWLastSessionModelsStore.recordDecisionUnloaded(settingsURL: settingsFileURL)
+        }
         if clearDefault {
             var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
             settings.decisionModelPackPath = ""

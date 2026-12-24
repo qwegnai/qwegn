@@ -130,13 +130,15 @@ extension QWGemm {
         let useFused = fuseSiluFwht && intermediate > 0 && (intermediate % 32 == 0)
         let residentE = coldBank != nil ? (bank.n / max(1, rowsPerExpert)) : 0
         let filterBits = Int(tileFilter.rawValue) << 8
-        let dedupToks = (useFused && reuseExpertsAcrossTokens && (2...16).contains(tokens)) ? (((tokens - 1) & 0xF) << 10) : 0
+        let dedupToks = (!bank.isInt8NAX && useFused && reuseExpertsAcrossTokens && (2...16).contains(tokens)) ? (((tokens - 1) & 0xF) << 10) : 0
         let eBase = (routes & 0x3FF) | dedupToks | filterBits | ((residentE & 0x7FFF) << 16)
         let ePacked = useFused ? (eBase | 0x8000_0000) : eBase
         let hasSoftcap = (gateSoftcap > 0 || upSoftcap > 0)
         let clamp = (useFused && !hasSoftcap) ? swigluClamp : nil
         let singleRow = dedupToks == 0
-        if bank.isIncumbentContainer {
+        if bank.isInt8NAX {
+            enc.setComputePipelineState(try QWGemmW4A8.r1GateUpPipeline(hal: hal, bank: bank, clamp: clamp, hasSoftcap: hasSoftcap))
+        } else if bank.isIncumbentContainer {
             enc.setComputePipelineState(try hal.pipeline(
                 "qwg_moe_gateup_q4g_f32_r1",
                 swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
@@ -156,10 +158,12 @@ extension QWGemm {
             enc.setBytes(&softcaps, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
         }
         if useFused {
+            let tgThreads = (bank.isInt8NAX && tokens > 1) ? 128 : 256
             enc.dispatchThreadgroups(MTLSize(width: intermediate / 32, height: routes, depth: tokens),
-                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: tgThreads, height: 1, depth: 1))
         } else {
-            enc.dispatchThreadgroups(MTLSize(width: (rowsPerExpert + 3) / 4, height: routes, depth: tokens),
+            let width = bank.isInt8NAX ? ((rowsPerExpert + 15) / 16) : ((rowsPerExpert + 3) / 4)
+            enc.dispatchThreadgroups(MTLSize(width: width, height: routes, depth: tokens),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
     }
@@ -180,9 +184,11 @@ extension QWGemm {
                                                      skipShared: Bool = false,
                                                      numGroups: Int = 0,
                                                      tokenIndexedX: Bool = false) throws {
-        let dedupToks = (numGroups == 0 && reuseExpertsAcrossTokens && (2...4).contains(tokens)) ? ((tokens & 0x7) << 8) : 0
+        let dedupToks = (!bank.isInt8NAX && numGroups == 0 && reuseExpertsAcrossTokens && (2...4).contains(tokens)) ? ((tokens & 0x7) << 8) : 0
         let singleRow = dedupToks == 0
-        if bank.isIncumbentContainer {
+        if bank.isInt8NAX {
+            enc.setComputePipelineState(try QWGemmW4A8.downSharedCombinePipeline(hal: hal, bank: bank))
+        } else if bank.isIncumbentContainer {
             enc.setComputePipelineState(try hal.pipeline("qwg_moe_down_shared_combine_q4g_f32", aqSingleRow: singleRow))
         } else {
             guard let aqName = QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bank.bits, group: bank.groupSize,
@@ -216,12 +222,10 @@ extension QWGemm {
                                           bank: QWWeightView, expertOff: QWTensorValue, tileE: QWTensorValue,
                                           tileR: QWTensorValue, tileCount: QWTensorValue, gu16: QWTensorValue,
                                           rowsPerExpert: Int, tilePlan: MoETilePlan,
-                                          sortedTok: QWTensorValue? = nil,
-                                          coldBank: QWWeightView? = nil,
-                                          tileFilter: MoETileFilter = .all) throws {
-        if bank.isInt8NAX {
-            try QWGemmW4A8.encodeMoEGateUpNax(enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, gu16: gu16, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, sortedTok: sortedTok, coldBank: coldBank, tileFilter: tileFilter); return
-        }
+                                          sortedTok: QWTensorValue? = nil, coldBank: QWWeightView? = nil,
+                                          tileFilter: MoETileFilter = .all, tokens: Int? = nil) throws {
+        if bank.isSWAR { try QWGemmSWAR.encodeMoEGateUp(enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, gu16: gu16, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, sortedTok: sortedTok, coldBank: coldBank, tileFilter: tileFilter); return }
+        if bank.isInt8NAX { try QWGemmW4A8.encodeMoEGateUpNax(enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, gu16: gu16, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, sortedTok: sortedTok, coldBank: coldBank, tileFilter: tileFilter, tokens: tokens); return }
         precondition(rowsPerExpert % 64 == 0 && bank.k % 64 == 0, "NAX gate/up needs N and K multiples of 64")
         guard tileCount.shape.elementCount >= 4 + tilePlan.guSlices * 3 else {
             throw QWGemmError.badShape("moe gateup nax: tileCount buffer too small for indirect slices")
@@ -263,6 +267,7 @@ extension QWGemm {
                                             y32: QWTensorValue, rowsPerExpert: Int, tilePlan: MoETilePlan,
                                             coldBank: QWWeightView? = nil,
                                             tileFilter: MoETileFilter = .all) throws {
+        if bank.isSWAR { try QWGemmSWAR.encodeMoEDown(enc, hal: hal, xHi: xHi, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, y: y32, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, coldBank: coldBank, tileFilter: tileFilter); return }
         if bank.isInt8NAX {
             try QWGemmW4A8.encodeMoEDownNax(enc, hal: hal, xHi: xHi, bank: bank, expertOff: expertOff, tileE: tileE, tileR: tileR, tileCount: tileCount, y: y32, rowsPerExpert: rowsPerExpert, tilePlan: tilePlan, coldBank: coldBank, tileFilter: tileFilter); return
         }

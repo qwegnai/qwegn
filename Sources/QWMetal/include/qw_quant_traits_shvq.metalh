@@ -11,7 +11,7 @@ struct QWQuantSHVQ {
     using TgLut = ShvqTgLut<BITS>;
     using ActSlice = QWActSlice32F32;
 
-    METAL_FUNC static constexpr bool has_tg_lut() { return BITS <= 3; }
+    METAL_FUNC static constexpr bool has_tg_lut() { return QW_SHVQ_HAS_TG(BITS); }
     METAL_FUNC static constexpr bool has_streamed_rows4() { return true; }
     METAL_FUNC static constexpr bool has_streamed_down() { return true; }
     METAL_FUNC static constexpr bool prefer_streamed_srow() { return true; }

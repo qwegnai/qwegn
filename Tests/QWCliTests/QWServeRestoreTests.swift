@@ -116,4 +116,61 @@ struct QWServeRestoreTests {
             sourceSummary: ["decisionModelPackPath": "none"]
         )))
     }
+
+    @Test("Background restore plan prefers last-session state while honoring env overrides")
+    func lastSessionPlan() {
+        let resolved = makeResolved(
+            modelPackPath: "/models/cfg-primary.qwp",
+            decisionModelPackPath: "/models/cfg-decision.qwp",
+            sourceSummary: ["pack": "config-file", "decisionModelPackPath": "config-file"]
+        )
+        let fallbackPlan = QwgServeRestore.resolveBackgroundPlan(resolved: resolved, lastSession: nil)
+        #expect(fallbackPlan.primaryPackPath == "/models/cfg-primary.qwp")
+        #expect(fallbackPlan.decisionPackPath == "/models/cfg-decision.qwp")
+
+        let bothSession = QWLastSessionModels(
+            primaryPackPath: "/models/last-primary.qwp",
+            primaryModelName: "LastPrimary",
+            decisionPackPath: "/models/last-decision.qwp",
+            decisionComputeUnit: "ane",
+            decisionLoadVision: false
+        )
+        let bothPlan = QwgServeRestore.resolveBackgroundPlan(resolved: resolved, lastSession: bothSession)
+        #expect(bothPlan.primaryPackPath == "/models/last-primary.qwp")
+        #expect(bothPlan.decisionPackPath == "/models/last-decision.qwp")
+        #expect(bothPlan.decisionComputeUnit == "ane")
+        #expect(bothPlan.decisionLoadVision == false)
+
+        let primaryUnloaded = QWLastSessionModels(
+            primaryPackPath: nil,
+            decisionPackPath: "/models/last-decision.qwp"
+        )
+        let unloadedPlan = QwgServeRestore.resolveBackgroundPlan(resolved: resolved, lastSession: primaryUnloaded)
+        #expect(unloadedPlan.primaryPackPath == nil)
+        #expect(unloadedPlan.decisionPackPath == "/models/last-decision.qwp")
+
+        let envResolved = makeResolved(
+            modelPackPath: "/models/env-primary.qwp",
+            decisionModelPackPath: "/models/env-decision.qwp",
+            sourceSummary: ["pack": "env", "decisionModelPackPath": "env"]
+        )
+        let envPlan = QwgServeRestore.resolveBackgroundPlan(resolved: envResolved, lastSession: primaryUnloaded)
+        #expect(envPlan.primaryPackPath == "/models/env-primary.qwp")
+        #expect(envPlan.decisionPackPath == "/models/env-decision.qwp")
+    }
+
+    @Test("build_pkg.sh stops qwg serve on preinstall and relaunches Qwegn.app on postinstall")
+    func pkgScriptsStopAndRelaunch() throws {
+        var root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let fm = FileManager.default
+        for _ in 0..<8 {
+            if fm.fileExists(atPath: root.appendingPathComponent("Scripts/build_pkg.sh").path) { break }
+            root = root.deletingLastPathComponent()
+        }
+        let text = try String(contentsOf: root.appendingPathComponent("Scripts/build_pkg.sh"), encoding: .utf8)
+        let allASCII = text.unicodeScalars.allSatisfy(\.isASCII)
+        #expect(allASCII)
+        #expect(text.contains(#"pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg serve""#))
+        #expect(text.contains(#"/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "/Applications/Qwegn.app""#))
+    }
 }

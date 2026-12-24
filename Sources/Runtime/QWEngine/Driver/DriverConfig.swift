@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -259,9 +258,13 @@ extension QWEngineDriver {
         let attnLayers = (0..<geometry.numVirtualLayers).filter { geometry.isVirtualLayerFullAttention($0) }
         let pageBytes = QWKVCache.pageBytes(mode: kvMode, geometry: geometry)
         let slotBytes = QWKVCache.tableSlotBytes(forMaxTokens: maxTokens)
-        let trunkTables = slotBytes * 2 * attnLayers.count * QWKVCache.maxSeqs
+        let ledgerCount = max(1, attnLayers.count)
+        let trunkTables = slotBytes * 2 * ledgerCount * QWKVCache.maxSeqs
         let trunkPoolBytes: Int
-        if geometry.hasAnySlidingWindow {
+        if attnLayers.isEmpty {
+            let cap = swaPoolTokenCapacity(window: 256, maxTokens: maxTokens, prefillChunk: prefillChunk)
+            trunkPoolBytes = kvPagesPerPool(maxTokens: cap) * 2 * pageBytes
+        } else if geometry.hasAnySlidingWindow {
             let pagesSum = attnLayers.reduce(0) { acc, v in
                 let w = geometry.virtualLayerSlidingWindow(v)
                 let cap = swaPoolTokenCapacity(window: w, maxTokens: maxTokens, prefillChunk: prefillChunk)
@@ -412,6 +415,12 @@ extension QWEngineDriver {
                 }
                 let d = (denseBest ?? denseMLPBest ?? denseMLPDownBest ?? denseAuxFallback)?.spec
                     ?? (bits: 4, group: 32, incumbent: true, shvq: false)
+                if !sawQuant {
+                    return QWWeightFormatChoice(
+                        format: .nativeMixedFP(denseBits: 16, nvfp4Layers: 0, mxfp8Layers: 0),
+                        declineReason: nil
+                    )
+                }
                 if sawQuant && !usesRotated {
                     return QWWeightFormatChoice(
                         format: .nativeAffine(bits: d.bits, groupSize: d.group),
@@ -576,21 +585,39 @@ extension QWEngineDriver {
     ) -> Int {
         guard let hca = geometry.hcaConfig, geometry.hcaLayerCount > 0 else { return 0 }
         let maxT = max(16, prefillChunkRows)
-        let minRing = max(hca.slidingWindow, hca.defaultCompressRatio) + max(32, maxT)
+        let minRing = max(hca.slidingWindow, max(1, hca.defaultCompressRatio)) + max(32, maxT)
         var ringCap = 256
         while ringCap < minRing { ringCap <<= 1 }
-        let perLayerRingBytes = ringCap * hca.headDim * (2 + 4 + 4)
+        let kvSourceCount = (0..<geometry.numLayers).filter {
+            geometry.isCompressedAttention($0) && hca.isKVSource(layer: $0) && hca.compressRatio(forLayer: $0) > 0
+        }.count
+        let swaBytes = geometry.hcaLayerCount * ringCap * hca.headDim * 2
+        let compPendBytes = max(1, kvSourceCount) * ringCap * hca.headDim * 8
         let inStride = hca.qLoraRank + 3 * hca.headDim
         let zOutStride = max(1, hca.oGroups) * hca.oLoraRank
-        let qUpStride = hca.qHeads * hca.headDim + zOutStride
+        let qUpStride = hca.qHeads * hca.headDim + (hca.hasOutputGate ? zOutStride : 0)
         let chunkScratch = maxT * (inStride + hca.qLoraRank + qUpStride + 2 * hca.qHeads * hca.headDim + zOutStride) * 2
-        return geometry.hcaLayerCount * perLayerRingBytes + chunkScratch + (24 << 20)
+        let idxWorkspace = hca.hasLearnedIndexer ? (36 << 20) : 0
+        return swaBytes + compPendBytes + chunkScratch + idxWorkspace + (24 << 20)
     }
 
-    static func hcaPerTokenBytes(geometry: QWModelGeometry) -> Int {
+    static func hcaPerTokenBytes(geometry: QWModelGeometry, kvMode: QWKVMode = .f16) -> Int {
         guard let hca = geometry.hcaConfig, geometry.hcaLayerCount > 0 else { return 0 }
-        let ratio = max(1, hca.defaultCompressRatio)
-        return (geometry.hcaLayerCount * (hca.headDim + 64) * 2 + ratio - 1) / ratio
+        let effKVMode = QWHCAAttnOperator.effectiveCompKVMode(hca: hca, requested: kvMode)
+        let compRowBytes: Int = switch effKVMode {
+        case .f16: hca.headDim * 2
+        case .q8: hca.headDim + (hca.headDim / 32) * 2
+        case .q4: hca.headDim / 2 + (hca.headDim / 32) * 4
+        }
+        let idxBytes = hca.hasLearnedIndexer ? (max(32, hca.indexHeadDim) * 2) : (64 * 2)
+        var total = 0
+        for l in 0..<geometry.numLayers where geometry.isCompressedAttention(l) {
+            guard hca.isKVSource(layer: l) else { continue }
+            let r = hca.compressRatio(forLayer: l)
+            guard r > 0 else { continue }
+            total += (compRowBytes + idxBytes + r - 1) / r
+        }
+        return total
     }
 
     static func mbsaFixedScratchBytes(

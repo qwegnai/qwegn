@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -89,6 +88,18 @@ extension QWEngineDriver {
             emitActivationTraceEnvIfNeeded(step: traceStep, gdnMode: String(describing: gdnPrefillMode))
         }
         let tEncode0Ns = DispatchTime.now().uptimeNanoseconds
+        if let eg = engramRuntime {
+            var hostMask: [UInt8]? = nil
+            if session.generated == 0 && !activeVisualSpans.isEmpty {
+                for span in activeVisualSpans where pos >= span.tokenOffset && pos < span.tokenOffset + span.tokenCount {
+                    hostMask = [1]; break
+                }
+            }
+            activeEngramPrefetch = eg.beginPrefetch(
+                tokens: [token], startPos: pos, imageMask: hostMask,
+                state: session.engramState, commit: true
+            )
+        }
         try copyEmbedRow(token, to: sc.x)
         if session.generated == 0 && !activeVisualSpans.isEmpty {
             applyVisualSpans(start: pos, count: 1, to: sc.x)
@@ -111,6 +122,8 @@ extension QWEngineDriver {
         profileStage("embed")
         var allCBsDrained = false
         defer {
+            activeEngramPrefetch?.waitAll()
+            activeEngramPrefetch = nil
             if allCBsDrained {
                 commandFrame.closeActiveEncoder()
                 commandFrame.clearActiveBindings()
@@ -133,8 +146,8 @@ extension QWEngineDriver {
             // looks the kernel up instead of switching on the kind.
             try layerKernels[p].encodeDecode(QWLayerDecodeContext(
                 driver: self, enc: activeEnc ?? enc, session: session, position: pos, layer: v,
-                weights: lw, traceStep: traceStep))
-            if seedMTP && dsparkDrafter != nil {
+                weights: lw, traceStep: traceStep, seedDSparkTap: seedMTP))
+            if seedMTP && dsparkDrafter != nil && dsparkDrafter?.config.captureBeforeLayer != true {
                 let nextP = (v + 1 < geometry.executionPlan.count) ? geometry.executionPlan[v + 1] : nil
                 encodeDSparkTargetTapIfNeeded(
                     activeEnc ?? enc, physicalLayer: p, nextPhysicalLayer: nextP,
@@ -274,7 +287,7 @@ extension QWEngineDriver {
         // rollback(by:)/snapshots price the true retained window. Monotonic,
         // zero GPU cost.
         kvCache.markWritten(session.kv, upTo: pos + 1)
-        if geometry.hasAnySlidingWindow {
+        if geometry.hasAnySlidingWindow || kvCache.hasSlidingWindow {
             try kvCache.recycleExpiredWindowPages(
                 session.kv,
                 currentPosition: pos + 1,

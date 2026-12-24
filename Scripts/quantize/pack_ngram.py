@@ -227,6 +227,17 @@ def _bf16_rows_to_f32(raw: bytes, np, head_dim: int = HEAD_DIM):
     return u32.reshape(-1, head_dim).view("<f4")
 
 
+def _fp8_e8m0_rows_to_f32(w_raw: bytes, s_raw: bytes, np, head_dim: int, block_size: int = _NG_GROUP):
+    from hq_blocks import dequant_fp8_e8m0_rows_numpy
+    return dequant_fp8_e8m0_rows_numpy(w_raw, s_raw, head_dim=head_dim, block_size=block_size)
+
+
+def _f32_rows_to_bf16_bytes(rows_f32, np) -> bytes:
+    u32 = np.ascontiguousarray(rows_f32, dtype="<f4").view("<u4")
+    rb = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return ((u32 + rb) >> np.uint32(16)).astype("<u2").tobytes()
+
+
 def _encode_q8(rows_f32, np) -> bytes:
     """Quantise rows to Q8_G32: per group of 32, 32 int8 codes and one f16 scale.
 
@@ -473,16 +484,19 @@ def _encode_vq2_voronoi_mps(rows_f32, ctx: dict, np) -> bytes:
 
 
 def _encode_rows(quant: str, bf16_bytes: bytes, head_dim: int = HEAD_DIM,
-                 codebook_f16=None, device: str = "cpu", voronoi_ctx=None) -> bytes:
-    """Re-encode a run of BF16 rows into the requested row format."""
+                 codebook_f16=None, device: str = "cpu", voronoi_ctx=None,
+                 rows_f32=None) -> bytes:
+    """Re-encode a run of BF16 (or pre-decoded float32) rows into the requested row format."""
     import numpy as np
     if quant == "vq2_g32":
         quant = "vq2"
     elif quant == "vq4_g32":
         quant = "vq4"
-    rows = _bf16_rows_to_f32(bf16_bytes, np, head_dim=head_dim)
+    rows = rows_f32 if rows_f32 is not None else _bf16_rows_to_f32(bf16_bytes, np, head_dim=head_dim)
     if not np.isfinite(rows).all():
         raise ValueError("ngram.bin: a non-finite value in an n-gram row")
+    if quant == "bf16":
+        return _f32_rows_to_bf16_bytes(rows, np) if rows_f32 is not None else bf16_bytes
     if quant == "q8":
         return _encode_q8(rows, np)
     if quant == "q4":
@@ -504,21 +518,31 @@ def _encode_rows(quant: str, bf16_bytes: bytes, head_dim: int = HEAD_DIM,
 def _sample_shard_rows_for_vq2(shards: list[dict], source: Path, max_rows: int = 16_384,
                                  head_dim: int | None = None):
     import numpy as np
+    is_fp8 = shards[0].get("dtype") == "F8_E4M3"
     src_row_bytes = int(shards[0]["row_bytes"])
-    dim = head_dim or (src_row_bytes // 2)
+    dim = head_dim or (src_row_bytes if is_fp8 else src_row_bytes // 2)
     total = sum(d["shape"][0] for d in shards)
     take_per_shard = [max(1, int(round(max_rows * d["shape"][0] / max(total, 1)))) for d in shards]
     chunks = []
     for d, want in zip(shards, take_per_shard):
         rows = d["shape"][0]
         step = max(1, rows // max(want, 1))
-        picks = range(0, rows, step)
+        picks = list(range(0, rows, step))[:want]
         with (Path(source) / d["file"]).open("rb") as f:
-            for r in list(picks)[:want]:
-                f.seek(d["base_off"] + r * src_row_bytes)
-                buf = f.read(src_row_bytes)
-                if len(buf) == src_row_bytes:
-                    chunks.append(_bf16_rows_to_f32(buf, np, head_dim=dim))
+            if d.get("dtype") == "F8_E4M3":
+                srb = int(d["scale_row_bytes"])
+                with (Path(source) / d["scale_file"]).open("rb") as sf:
+                    for r in picks:
+                        f.seek(d["base_off"] + r * src_row_bytes); sf.seek(d["scale_off"] + r * srb)
+                        wb, sb = f.read(src_row_bytes), sf.read(srb)
+                        if len(wb) == src_row_bytes and len(sb) == srb:
+                            chunks.append(_fp8_e8m0_rows_to_f32(wb, sb, np, head_dim=dim))
+            else:
+                for r in picks:
+                    f.seek(d["base_off"] + r * src_row_bytes)
+                    buf = f.read(src_row_bytes)
+                    if len(buf) == src_row_bytes:
+                        chunks.append(_bf16_rows_to_f32(buf, np, head_dim=dim))
     arr = np.concatenate(chunks, axis=0)
     if not np.isfinite(arr).all():
         raise ValueError("ngram.bin: a non-finite value in an n-gram row")
@@ -559,9 +583,10 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
     entry_count = sum(d["shape"][0] for d in shards)
     if entry_count <= 0:
         raise ValueError("ngram.bin: empty table")
+    src_is_fp8 = shards[0].get("dtype") == "F8_E4M3"
     src_row_bytes = int(shards[0]["row_bytes"])
-    head_dim = src_row_bytes // 2
-    if head_dim <= 0 or head_dim % _NG_GROUP or src_row_bytes != head_dim * 2:
+    head_dim = src_row_bytes if src_is_fp8 else (src_row_bytes // 2)
+    if head_dim <= 0 or head_dim % _NG_GROUP or (not src_is_fp8 and src_row_bytes != head_dim * 2):
         raise ValueError(f"ngram.bin: invalid source row_bytes {src_row_bytes}")
     if l1_seed > entry_count:
         raise ValueError(f"ngram.bin: l1_seed {l1_seed} > {entry_count}")
@@ -612,41 +637,55 @@ def build_ngram_bin(shards: list[dict], source: Path, out_path: Path,
                     f"ngram.bin: row_bytes {d['row_bytes']} != {src_row_bytes}")
             with (Path(source) / d["file"]).open("rb") as f:
                 f.seek(d["base_off"])
-                remaining = rows
-                while remaining:
-                    want = min(remaining, chunk_rows)
-                    buf = f.read(want * src_row_bytes)
-                    if len(buf) != want * src_row_bytes:
-                        raise ValueError(
-                            f"ngram.bin: short read in {d['file']}")
-                    enc = (buf if quant == "bf16"
-                           else _encode_rows(quant, buf, head_dim=head_dim,
-                                             codebook_f16=codebook_f16,
-                                             device=device, voronoi_ctx=voronoi_ctx))
-                    hn.update(enc)
-                    pos = 0
-                    if fill == 0 and (len(enc) // row_bytes) >= rps:
-                        full_secs = (len(enc) // row_bytes) // rps
-                        bulk_bytes = full_secs * rps * row_bytes
-                        sec_arr = _np_sec.zeros((full_secs, _NG_SECTOR), dtype=_np_sec.uint8)
-                        sec_arr[:, : rps * row_bytes] = _np_sec.frombuffer(
-                            enc, dtype=_np_sec.uint8, count=bulk_bytes
-                        ).reshape(full_secs, rps * row_bytes)
-                        out.write(sec_arr.tobytes())
-                        written += full_secs * _NG_SECTOR
-                        pos = bulk_bytes
-                    while pos < len(enc):
-                        take = min((len(enc) - pos) // row_bytes, rps - fill)
-                        sector[fill * row_bytes:(fill + take) * row_bytes] = (
-                            enc[pos:pos + take * row_bytes]
-                        )
-                        fill += take
-                        pos += take * row_bytes
-                        if fill == rps:
-                            out.write(bytes(sector))
-                            written += _NG_SECTOR
-                            fill = 0
-                    remaining -= want
+                sf = (Path(source) / d["scale_file"]).open("rb") if d.get("dtype") == "F8_E4M3" else None
+                try:
+                    if sf is not None:
+                        sf.seek(d["scale_off"])
+                    srb = int(d.get("scale_row_bytes", 0))
+                    remaining = rows
+                    while remaining:
+                        want = min(remaining, chunk_rows)
+                        buf = f.read(want * src_row_bytes)
+                        if len(buf) != want * src_row_bytes:
+                            raise ValueError(f"ngram.bin: short read in {d['file']}")
+                        if sf is not None:
+                            sbuf = sf.read(want * srb)
+                            if len(sbuf) != want * srb:
+                                raise ValueError(f"ngram.bin: short scale read in {d['scale_file']}")
+                            rf32 = _fp8_e8m0_rows_to_f32(buf, sbuf, _np_sec, head_dim=head_dim)
+                            enc = _encode_rows(quant, b"", head_dim=head_dim, codebook_f16=codebook_f16,
+                                               device=device, voronoi_ctx=voronoi_ctx, rows_f32=rf32)
+                        else:
+                            enc = (buf if quant == "bf16"
+                                   else _encode_rows(quant, buf, head_dim=head_dim, codebook_f16=codebook_f16,
+                                                     device=device, voronoi_ctx=voronoi_ctx))
+                        hn.update(enc)
+                        pos = 0
+                        if fill == 0 and (len(enc) // row_bytes) >= rps:
+                            full_secs = (len(enc) // row_bytes) // rps
+                            bulk_bytes = full_secs * rps * row_bytes
+                            sec_arr = _np_sec.zeros((full_secs, _NG_SECTOR), dtype=_np_sec.uint8)
+                            sec_arr[:, : rps * row_bytes] = _np_sec.frombuffer(
+                                enc, dtype=_np_sec.uint8, count=bulk_bytes
+                            ).reshape(full_secs, rps * row_bytes)
+                            out.write(sec_arr.tobytes())
+                            written += full_secs * _NG_SECTOR
+                            pos = bulk_bytes
+                        while pos < len(enc):
+                            take = min((len(enc) - pos) // row_bytes, rps - fill)
+                            sector[fill * row_bytes:(fill + take) * row_bytes] = (
+                                enc[pos:pos + take * row_bytes]
+                            )
+                            fill += take
+                            pos += take * row_bytes
+                            if fill == rps:
+                                out.write(bytes(sector))
+                                written += _NG_SECTOR
+                                fill = 0
+                        remaining -= want
+                finally:
+                    if sf is not None:
+                        sf.close()
         if fill:
             for k in range(fill * row_bytes, _NG_SECTOR):
                 sector[k] = 0

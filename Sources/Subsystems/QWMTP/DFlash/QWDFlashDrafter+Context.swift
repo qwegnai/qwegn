@@ -157,7 +157,7 @@ extension QWDFlashDrafter {
         for l in 0..<config.numLayers {
             let dst = kvCtx.slice(byteOffset: l * layerElems * 2, count: layerElems, dtype: .f16)
             let isW4A8Layer: Bool
-            if case .quant(let w) = layers[l].kvProj, w.isInt8NAX,
+            if case .quant(let w) = layers[l].kvProj, w.isInt8NAX || w.isSWAR,
                w.k <= (w4a8Scratch?.maxK ?? 0), rows <= (w4a8Scratch?.maxRows ?? 0) {
                 isW4A8Layer = true
             } else {

@@ -225,13 +225,19 @@ final class ColdEventPipeline: @unchecked Sendable {
 extension QWEngineDriver {
     func coldEventsUsable(_ moe: MoEW, rows: Int, isVerifyWindow: Bool = false) -> Bool {
         let totalRoutes = rows * moe.expertsPerTok
-        guard tuning.coldEvents, !Self.decodeProfileEnabled, !QWMoEChain.coldTimingProxy,
-              (1...4).contains(rows), stepCBs != nil,
+        let forceEvents = ProcessInfo.processInfo.environment["QW_COLD_EVENTS"] == "1"
+        // On Apple7/8 (M1/M2), multi-ms MTLSharedEvent waits drop GPU DVFS clocks;
+        // stageColdExpertsSpan's two-phase executeTwoPhaseBatch overlap keeps boost clocks.
+        guard tuning.coldEvents,
+              forceEvents || hal.caps.hasDynamicCaching,
+              !Self.decodeProfileEnabled, !QWMoEChain.coldTimingProxy,
+              (1...8).contains(rows), stepCBs != nil,
               let st = moe.coldStreamer, st.isDynamic,
               moe.coldGateUp != nil, moe.coldDown != nil,
               st.guExpertBytes % 16 == 0, st.downExpertBytes % 16 == 0 else { return false }
+        let maxPossibleMisses = min(totalRoutes, max(0, st.totalExperts - st.residentExperts))
         let effectiveSlots = st.effectiveColdBudget(isVerifyWindow: isVerifyWindow).slots
-        guard effectiveSlots >= totalRoutes else { return false }
+        guard effectiveSlots >= maxPossibleMisses else { return false }
         if coldEvents == nil { coldEvents = ColdEventPipeline(device: hal.device) }
         return coldEvents != nil && totalRoutes <= coldEvents!.promoCapacity
     }

@@ -23,7 +23,8 @@ extension QWGemm {
         sortedPairIdx: QWTensorValue, sortedTok: QWTensorValue,
         experts: Int, totalPairs: Int, routes: Int,
         plan: QWGemmFP.MoEActiveBucketPlan,
-        invPerm: QWTensorValue? = nil, directSlotTok: Bool = false
+        invPerm: QWTensorValue? = nil, directSlotTok: Bool = false,
+        tileFilter: MoETileFilter = .all, residentExperts: Int = 0
     ) throws {
         guard experts >= 1, experts <= 1024, totalPairs >= 0, totalPairs <= 512, routes >= 1 else {
             throw QWGemmError.badShape("fused moe group+buckets requires E in 1...1024, pairs <= 512, routes >= 1")
@@ -32,7 +33,16 @@ extension QWGemm {
               activeExperts.bytes >= experts * 4 else {
             throw QWGemmError.badShape("fused moe group+buckets activeExperts/activeIndirect buffer too small")
         }
-        let flags: UInt32 = (invPerm != nil ? 1 : 0) | (directSlotTok ? 2 : 0)
+        let filterMode: UInt32
+        switch tileFilter {
+        case .all:          filterMode = 0
+        case .residentOnly: filterMode = 1
+        case .coldOnly:     filterMode = 2
+        }
+        let flags: UInt32 = (invPerm != nil ? 1 : 0)
+            | (directSlotTok ? 2 : 0)
+            | (filterMode << 2)
+            | (UInt32(residentExperts & 0xFFFF) << 16)
         let params = QWGemmMoEGroupBucketsParams(
             experts: UInt32(experts), totalPairs: UInt32(totalPairs), topK: UInt32(routes),
             flags: flags, guGridX: UInt32(plan.gateUpGridX), dnGridX: UInt32(plan.downGridX))
@@ -54,7 +64,8 @@ extension QWGemm {
         experts: Int, totalPairs: Int, routes: Int,
         plan: QWGemmFP.MoEActiveBucketPlan,
         invPerm: QWTensorValue? = nil, directSlotTok: Bool = false,
-        concurrentBarriers: Bool = false
+        concurrentBarriers: Bool = false,
+        tileFilter: MoETileFilter = .all, residentExperts: Int = 0
     ) throws {
         if totalPairs <= 512 && experts <= 1024 {
             try encodeMoEGroupBuildBucketsF32(
@@ -62,8 +73,12 @@ extension QWGemm {
                 activeExperts: activeExperts, activeIndirect: activeIndirect,
                 sortedPairIdx: sortedPairIdx, sortedTok: sortedTok,
                 experts: experts, totalPairs: totalPairs, routes: routes,
-                plan: plan, invPerm: invPerm, directSlotTok: directSlotTok)
+                plan: plan, invPerm: invPerm, directSlotTok: directSlotTok,
+                tileFilter: tileFilter, residentExperts: residentExperts)
             return
+        }
+        guard tileFilter == .all else {
+            throw QWGemmError.badShape("filtered moe active buckets require totalPairs <= 512 and experts <= 1024")
         }
         try encodeMoEGroupPairsF32(
             enc, hal: hal, ids: ids, expertOff: expertOff,

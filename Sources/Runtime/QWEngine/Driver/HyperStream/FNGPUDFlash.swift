@@ -238,8 +238,7 @@ public enum FNGPUDFlash {
     ) throws {
         guard let hw = QWHeadWeight(
             blocks: headWeight.blocks, n: headWeight.n, k: headWeight.k,
-            bits: headWeight.bits, groupSize: headWeight.groupSize,
-            isRotated: headWeight.isRotated, isIncumbentContainer: headWeight.isIncumbentContainer, isSHVQ: headWeight.isSHVQ
+            containerKind: headWeight.containerKind
         ) else { throw QWDFlashError.state("FNGPUDFlash: invalid head weight for vocabRows=\(vocabRows)") }
         try QWDFlashDrafter.encodeSlicedHeadLogits(
             enc, hal: hal, headStorage: .q4g(hw), geometry: hal.geometry,
@@ -339,23 +338,26 @@ public enum FNGPUDFlash {
             geometry: engine.geometry,
             drafterWeightBytes: proposalBytes
         )
+        let caps = engine.ctx.hal.caps
+        let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
         let canFuseMoEWindow = !useMoECost || maxCap <= 1 || (session.moeCostPolicy?.shouldFuseFullWindow(
             maxDrafts: maxCap,
             isStochastic: !isGreedy,
             contextPosition: prevCount,
             kvBytesPerElem: kvBytesPerElement(engine.kvMode),
-            qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
-            qsaClusterActive: engine.lsaClusterRegion != nil
+            qsaPairwiseShared: caps.isMetal4TensorCapable,
+            qsaClusterActive: engine.lsaClusterRegion != nil,
+            denseMaxPairRows: denseMaxPairRows
         ) ?? false)
         let useGPUStochastic = !isGreedy && runNeuralPropose
             && dflash.stochasticProposalBuffers != nil && stream != nil
         let useGPULCVerify = useGPUStochastic && isUnconstrained
         let canFuseGreedySingleCB = isGreedy && runNeuralPropose && skipLogits
-            && vStack.supportsOnDeviceVerify && canFuseMoEWindow
+            && vStack.supportsOnDeviceVerify && !vStack.hasColdExperts && canFuseMoEWindow
         let repFitsDeviceSingleCB = !trackRep
             || (session.seenTokenList.count + maxCap <= QWTokenSelector.maxRepetitionTokens)
         let canFuseStochasticSingleCB = useGPULCVerify && repFitsDeviceSingleCB
-            && vStack.supportsOnDeviceVerify && canFuseMoEWindow
+            && vStack.supportsOnDeviceVerify && !vStack.hasColdExperts && canFuseMoEWindow
         let prevBefore = prevCount > 0 ? Int(session.history[prevCount - 1]) : nil
         session.moeDraftProbs.removeAll(keepingCapacity: true)
 
@@ -415,8 +417,9 @@ public enum FNGPUDFlash {
                         draftProbs: session.moeDraftProbs, minDrafts: 1,
                         contextPosition: prevCount,
                         kvBytesPerElem: kvBytesPerElement(engine.kvMode),
-                        qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
-                        qsaClusterActive: engine.lsaClusterRegion != nil)
+                        qsaPairwiseShared: caps.isMetal4TensorCapable,
+                        qsaClusterActive: engine.lsaClusterRegion != nil,
+                        denseMaxPairRows: denseMaxPairRows)
                     if kOpt < drafts.count {
                         drafts.removeLast(drafts.count - kOpt)
                         if proposals.count > kOpt {

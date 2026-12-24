@@ -166,6 +166,70 @@ final class QWEmeansCoarseTests: XCTestCase {
         }
     }
 
+    func testEmeansCluster1024HardCapacityCapAndNeedleRetentionOnSkewedMacro() throws {
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable,
+                          "32 KiB-TG cluster1024 e-means kernel requires Metal 4 hardware")
+        let op = try Self.makeLSA(maxContext: 8192, budget: 512, clusterBlock: 4096)
+        let ls = op.layers[0]
+        let basePtr = op.region.pointer
+        let dim = 64
+        var pools = [UInt16](repeating: 0, count: 1024 * dim)
+        // Adversarial repetitive filler: 1021 identical pools + 3 orthogonal high-index needles.
+        let needles = [901, 955, 1019]
+        for p in 0..<1024 {
+            if let nIdx = needles.firstIndex(of: p) {
+                pools[p * dim + 1 + nIdx] = Float16(1.0).bitPattern
+            } else {
+                pools[p * dim] = Float16(1.0).bitPattern
+            }
+        }
+        pools.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            basePtr.advanced(by: ls.pooledKeys.offset).copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+        }
+        let pipes = try QWCoarsePoolIndex.Pipelines(hal: Self.hal)
+        let csr = QWCoarsePoolIndex.LayerCSR(
+            centroids: ls.centroids, memberPools: ls.bucketMembers,
+            clusterSpans: ls.bucketSizes, maxMacros: op.maxSuperblocks)
+        guard let (cb, enc) = Self.hal.begin() else { XCTFail("hal.begin"); return }
+        QWCoarsePoolIndex.encodeClusterMacros(
+            enc, pso: pipes.cluster1024, pooledKeys: ls.pooledKeys,
+            csr: csr, startMacro: 0, numMacros: 1, indexDim: dim)
+        Self.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+
+        let cPtr = basePtr.advanced(by: ls.centroids.offset).assumingMemoryBound(to: UInt16.self)
+        let mPtr = basePtr.advanced(by: ls.bucketMembers.offset).assumingMemoryBound(to: UInt16.self)
+        let sPtr = basePtr.advanced(by: ls.bucketSizes.offset).assumingMemoryBound(to: UInt16.self)
+        var seen = Set<Int>()
+        var expectedOff = 0
+        var maxSpan = 0
+        var needleClusterDots = [Float](repeating: 0, count: needles.count)
+        for j in 0..<64 {
+            let off = Int(sPtr[j * 2])
+            let cnt = Int(sPtr[j * 2 + 1])
+            XCTAssertEqual(off, expectedOff)
+            XCTAssertLessThanOrEqual(cnt, QWCoarsePoolIndex.maxClusterCapacity,
+                                     "cluster \(j) exceeded hard cap \(QWCoarsePoolIndex.maxClusterCapacity)")
+            expectedOff += cnt
+            maxSpan = max(maxSpan, cnt)
+            for k in 0..<cnt {
+                let pool = Int(mPtr[off + k])
+                XCTAssertTrue(seen.insert(pool).inserted)
+                if let nIdx = needles.firstIndex(of: pool) {
+                    let cVal = Float(Float16(bitPattern: cPtr[j * dim + 1 + nIdx]))
+                    needleClusterDots[nIdx] = cVal
+                }
+            }
+        }
+        XCTAssertEqual(expectedOff, 1024)
+        XCTAssertEqual(seen.count, 1024)
+        XCTAssertEqual(maxSpan, QWCoarsePoolIndex.maxClusterCapacity)
+        for (i, dot) in needleClusterDots.enumerated() {
+            XCTAssertGreaterThan(dot, 0.9, "needle \(needles[i]) must retain a pure high-cosine centroid")
+        }
+    }
+
     func testLSASnapshotCompressionAndCOWDeltaRoundTrip() throws {
         try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable,
                           "32 KiB-TG cluster1024 e-means kernel requires Metal 4 hardware")

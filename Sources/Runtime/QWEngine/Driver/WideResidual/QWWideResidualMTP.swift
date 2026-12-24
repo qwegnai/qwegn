@@ -211,9 +211,9 @@ final class QWWideResidualMTP: @unchecked Sendable {
     ) throws {
         let h = hidden
         let eps = Float(session.descriptor.rmsEps)
-        let linRot = mtpW.linear.needsRotation
+        let linF16 = mtpW.linear.needsF16Input
         var fp = QWWideResidualForward.WRMTPNormParams(
-            T: UInt32(t), D: UInt32(h), outFlags: linRot ? 1 : 2, hasDelta: 0, eps: eps
+            T: UInt32(t), D: UInt32(h), outFlags: linF16 ? 1 : 2, hasDelta: 0, eps: eps
         )
         enc.setComputePipelineState(forward.pMTPFuseNorm)
         enc.setBuffer(draftEInBuf, offset: 0, index: 0)
@@ -229,8 +229,8 @@ final class QWWideResidualMTP: @unchecked Sendable {
 
         try forward.encodeLinear(
             enc, weight: mtpW.linear,
-            xRotF16: linRot ? session.mtpFuseBuf : nil,
-            xRawBF16: linRot ? nil : session.mtpFuseBuf,
+            xRotF16: linF16 ? session.mtpFuseBuf : nil,
+            xRawBF16: linF16 ? nil : session.mtpFuseBuf,
             yBF16: session.mtpResidBuf, m: t
         )
         enc.memoryBarrier(scope: .buffers)

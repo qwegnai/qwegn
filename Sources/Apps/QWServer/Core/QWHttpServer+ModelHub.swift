@@ -24,6 +24,7 @@ public struct QWModelHubItem: Codable, Sendable, Equatable {
     public let isDecisionCapable: Bool
     public let isCoreAIBundle: Bool
     public let isNew: Bool
+    public let isRecentlyUpdated: Bool
     public let updateAvailable: Bool
     public let updateBytes: Int64?
     public let updateFileCount: Int
@@ -259,6 +260,7 @@ extension QWHttpServer {
                 isDecisionCapable: m.isDecisionCapable,
                 isCoreAIBundle: m.isCoreAIBundle,
                 isNew: freshness.isNew,
+                isRecentlyUpdated: freshness.isRecentlyUpdated,
                 updateAvailable: freshness.updateAvailable,
                 updateBytes: freshness.updateBytes,
                 updateFileCount: freshness.updateFileCount,
@@ -300,6 +302,7 @@ extension QWHttpServer {
                 isDecisionCapable: false,
                 isCoreAIBundle: false,
                 isNew: freshness.isNew,
+                isRecentlyUpdated: freshness.isRecentlyUpdated,
                 updateAvailable: freshness.updateAvailable,
                 updateBytes: freshness.updateBytes,
                 updateFileCount: freshness.updateFileCount,
@@ -336,6 +339,7 @@ extension QWHttpServer {
                 isDecisionCapable: remote.isDecisionCapable,
                 isCoreAIBundle: false,
                 isNew: freshness.isNew,
+                isRecentlyUpdated: freshness.isRecentlyUpdated,
                 updateAvailable: freshness.updateAvailable,
                 updateBytes: freshness.updateBytes,
                 updateFileCount: freshness.updateFileCount,

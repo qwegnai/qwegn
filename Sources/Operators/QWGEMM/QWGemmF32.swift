@@ -199,6 +199,14 @@ extension QWGemm {
         switch weight.containerKind {
         case .incumbentHQ4G32:
             name = "qwg_gemv_q4g_f32_v4"
+        case .swar:
+            guard epi <= 2 else {
+                throw QWGemmError.badWeights("encodeHQ4F32V4 does not support \(weight.formatName) with epi=\(epi)")
+            }
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: x, y: y, rows: rows, epi: epi, scale: scale
+            )
+            return
         case .w4a8Swiz, .w8a8Swiz:
             guard epi <= 2 else {
                 throw QWGemmError.badWeights("encodeHQ4F32V4 does not support \(weight.formatName) with epi=\(epi)")
@@ -248,7 +256,7 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4_am2 kernel for \(bits)-bit group \(group)")
             }
             return aqName
-        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
+        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz, .swar:
             throw QWGemmError.badWeights("no f32 v4_am2 kernel for \(weight.formatName)")
         }
     }
@@ -263,7 +271,7 @@ extension QWGemm {
                 throw QWGemmError.badWeights("no affine-quantised f32 v4_am kernel for \(bits)-bit group \(group)")
             }
             return aqName
-        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
+        case .bf16, .f16, .w4a8Swiz, .w8a8Swiz, .swar:
             throw QWGemmError.badWeights("no f32 v4_am kernel for \(weight.formatName)")
         }
     }
@@ -474,6 +482,12 @@ extension QWGemm {
     public static func encodeNaxF32(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                     x16: QWTensorValue, y16: QWTensorValue, y32: QWTensorValue, rows: Int,
                                     w4a8Scratch: QWW4A8Scratch? = nil) throws {
+        if weight.isSWAR {
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: x16, y: y32, rows: rows, scratch: w4a8Scratch
+            )
+            return
+        }
         if weight.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: weight, x: x16, y: y32, rows: rows, scratch: w4a8Scratch
@@ -518,7 +532,7 @@ extension QWGemm {
                                     x: QWFPBufferSlice(x16), y: QWFPBufferSlice(y32),
                                     m: rows, inDtype: inDt, outDtype: outDt)
             return
-        case .f16, .w4a8Swiz, .w8a8Swiz:
+        case .f16, .w4a8Swiz, .w8a8Swiz, .swar:
             throw QWGemmError.badWeights("no nax f32 kernel for \(weight.formatName)")
         }
         enc.setComputePipelineState(try hal.pipeline(name))
@@ -627,7 +641,7 @@ extension QWGemm {
                                     m: rows, inDtype: inDt, outDtype: outDt)
             return
         }
-        if weight.isW4A8 {
+        if weight.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: weight, x: x16Precast ?? x, y: y, rows: rows, epi: epi, scale: scale
             )

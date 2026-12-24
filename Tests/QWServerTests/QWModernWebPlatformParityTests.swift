@@ -189,6 +189,21 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         }
     }
 
+    func testSwitchModelModalPreventsFlexRowCrushAndGuardsReentrancy() throws {
+        let html = try Self.readResource("controlbar.html")
+        let decisionsCSS = try Self.readResource("css/decisions.css")
+        let actionsJS = try Self.readResource("js/actions.js")
+
+        XCTAssertTrue(html.contains(#"id="modal-model-options" class="switch-modal-list""#))
+        let listRule = try XCTUnwrap(Self.ruleBlock(in: decisionsCSS, selector: ".switch-modal-list"))
+        XCTAssertTrue(listRule.contains("overflow-y: auto"))
+        let rowRule = try XCTUnwrap(Self.ruleBlock(in: decisionsCSS, selector: ".switch-modal-row"))
+        XCTAssertTrue(rowRule.contains("flex: 0 0 auto"))
+        XCTAssertTrue(rowRule.contains("height: auto"))
+        XCTAssertTrue(actionsJS.contains("list.scrollTop = 0;"))
+        XCTAssertTrue(actionsJS.contains("modelSwitchInFlight"))
+    }
+
     private static func ruleBlock(in css: String, selector: String) -> String? {
         guard let start = css.range(of: "\n\(selector) {"),
               let end = css[start.upperBound...].range(of: "}") else {

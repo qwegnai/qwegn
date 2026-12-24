@@ -222,6 +222,27 @@ final class QWMenuBarStabilityTests: XCTestCase {
         let v16 = SettingsView(telemetry: t16, initialTab: .speculative)
         XCTAssertEqual(v16.selectedModelMaxDrafts, 15, "block_size = 16 DSpine pack must allow 15 drafts")
     }
+
+    @MainActor
+    func testAutoStartAndLoadConfiguredDecisionSidecarPersistence() {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let procSrc = try! String(contentsOf: dir.appendingPathComponent("Sources/Apps/QWMenuBar/TelemetryObservable+Process.swift"), encoding: .utf8)
+        XCTAssertTrue(procSrc.contains("Pre-launch model validation warning"))
+        XCTAssertFalse(procSrc.contains("Pre-launch validation failed:"))
+        XCTAssertTrue(procSrc.contains("serverRunning: supervisedOrConnected"))
+
+        let menuSrc = try! String(contentsOf: dir.appendingPathComponent("Sources/Apps/QWMenuBar/TelemetryObservable+MenuBar.swift"), encoding: .utf8)
+        XCTAssertTrue(menuSrc.contains("loadDecisionSidecar(packPath: nil, computeUnit: nil, loadVision: nil, persist: true)"))
+
+        var settings = QWServerSettings()
+        settings.autoStartServer = false
+        let telemetry = TelemetryObservable(startServices: false, enableAutoLifecycle: false, initialSettings: settings)
+        telemetry.startAutoLifecycle()
+        telemetry.startAutoLifecycle()
+        telemetry.pollTimer?.invalidate()
+        telemetry.updater.stopScheduler()
+    }
 }
 
 private extension ChildPipeLineBuffer {

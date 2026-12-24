@@ -110,7 +110,10 @@ extension FNGPUScratch {
         }
 
         /// Estimates persistent non-KV allocations placed in `arena.activationsRegion()` by `QWHyperStreamRuntime.init`.
-        public static func arenaBaseScratchBytes(descriptor d: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool = false, capacity: Int) -> Int {
+        public static func arenaBaseScratchBytes(
+            descriptor d: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool = false,
+            hasVerifyStack: Bool? = nil, capacity: Int
+        ) -> Int {
             let h = max(1, d.hidden), c = max(1, d.hcCount ?? 1), w = c * h, r = max(1, d.hcLowrank ?? 1)
             let gdnCount = d.linearAttentionLayers.count
             let attnCount = max(0, d.numLayers - gdnCount)
@@ -123,8 +126,8 @@ extension FNGPUScratch {
             let pleHistRows = max(1, (d.pleConvKernel ?? 4) - 1) * max(1, d.ngramSize ?? 3)
             let pleHistBytes = pleCount * 8 * pleHistRows * w * 4
             let qsaTotalLayers = attnCount + (hasMTP ? 1 : 0)
-            let hasVerifyStack = hasMTP || hasDFlash || d.mtpLayers > 0
-            let qsaVerifyLayers = hasVerifyStack ? qsaTotalLayers : 0
+            let verifyEnabled = hasVerifyStack ?? (hasMTP || hasDFlash || d.mtpLayers > 0)
+            let qsaVerifyLayers = verifyEnabled ? qsaTotalLayers : 0
             let qsaBytes = qsaTotalLayers * qsaScratchBytes(descriptor: d, rows: 1, capacity: capacity,
                                                           includeRoPETables: false, includeSharedScores: false)
                 + qsaVerifyLayers * qsaScratchBytes(descriptor: d, rows: 8, capacity: capacity,
@@ -133,7 +136,7 @@ extension FNGPUScratch {
                 + (d.rotaryDims > 0 ? 2 * max(1, capacity / attnMetrics(for: d).compress) * d.rotaryDims * 4 : 0)
             let stackSlots = 1 + pleCount
             let decodeStackBytes = stackSlots * scratchBytes(descriptor: d, rows: 1, capacity: capacity) + (2 * w + 16) * 4
-            let verifyStackBytes = (hasMTP || hasDFlash || d.mtpLayers > 0)
+            let verifyStackBytes = verifyEnabled
                 ? (stackSlots * scratchBytes(descriptor: d, rows: 8, capacity: capacity) + (16 * w + 32) * 4) : 0
             let vocab = max(1, d.vocab), headRows = 8
             let headBytes = headRows * (vocab + 2 * w + 2 * h + r + QWGemm.blockArgmaxSlots(vocab) * 2) * 4
@@ -150,6 +153,7 @@ extension FNGPUScratch {
 
         /// Estimates `FNGPUBatchScheduler` multi-slot activation arena bytes from model geometry.
         public static func batchArenaBytes(descriptor d: QWModelDescriptor, maxSlots: Int = 4, capacity: Int) -> Int {
+            guard maxSlots > 1 else { return 0 }
             let slots = max(1, maxSlots), extraSlots = max(0, slots - 1)
             let w = max(1, d.hcCount ?? 1) * max(1, d.hidden)
             let gdnCount = d.linearAttentionLayers.count
@@ -171,9 +175,11 @@ extension FNGPUScratch {
         /// Total fixed non-KV scratch bytes used during HyperStream UMA admission planning.
         public static func fixedRuntimeScratchBytes(
             descriptor d: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool,
-            dflashScratchBytes: Int, capacity: Int, maxSlots: Int = 4
+            dflashScratchBytes: Int, capacity: Int, maxSlots: Int = 4,
+            hasVerifyStack: Bool? = nil
         ) -> Int {
-            arenaBaseScratchBytes(descriptor: d, hasMTP: hasMTP, hasDFlash: hasDFlash, capacity: capacity)
+            arenaBaseScratchBytes(descriptor: d, hasMTP: hasMTP, hasDFlash: hasDFlash,
+                                  hasVerifyStack: hasVerifyStack, capacity: capacity)
                 + batchArenaBytes(descriptor: d, maxSlots: maxSlots, capacity: capacity)
                 + (hasDFlash ? max(0, dflashScratchBytes) : 0)
         }

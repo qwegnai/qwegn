@@ -55,7 +55,8 @@ static inline float dspark_fwht32_lane_f32(float v, uint laneId) {
 }
 
 // 1. Capture mHC stream mean (or 1-stream residual) into tapBuf [maxRows, totalSlots * H].
-// flags: bit0=deferred f32 inject, bit1=deferred mHC f16 merge, bit2=1-stream f16 source, bit3=apply FWHT32.
+// flags: bit0=deferred f32 inject, bit1=deferred mHC f16 merge, bit2=1-stream f16 source,
+//        bit3=apply FWHT32, bit4=write f32 (no f16 truncation; FWHT deferred to row-scale pass).
 kernel void qwg_dspark_mhc_tap_mean(
     device const float* base         [[buffer(0)]],
     device const void*  src          [[buffer(1)]],
@@ -75,12 +76,22 @@ kernel void qwg_dspark_mhc_tap_mean(
     const uint sRow = srcRowOffset + tg;
     const uint dRow = dstRowOffset + tg;
     const bool applyFwht = (flags & 8u) != 0u;
+    const bool writeF32 = (flags & 16u) != 0u;
     device uint4* yr = dst + (size_t)dRow * totalSlots * hiddenU4 + (size_t)slot * hiddenU4;
+    device float* yfBase = ((device float*)dst) + (size_t)dRow * totalSlots * hidden + (size_t)slot * hidden;
 
     if ((flags & 4u) != 0u) {
         device const uint4* xr = ((device const uint4*)base) + (size_t)sRow * hiddenU4;
         for (uint u = ti; u < hiddenU4; u += 32u) {
             DSparkTapH8 hv = dspark_as_h8(xr[u]);
+            if (writeF32) {
+                float f[8];
+                for (int h = 0; h < 8; ++h) f[h] = float(hv.v[h]);
+                if (applyFwht) dspark_fwht32_f32_inplace(f, ti);
+                device float* yf = yfBase + (u << 3u);
+                for (int h = 0; h < 8; ++h) yf[h] = f[h];
+                continue;
+            }
             if (applyFwht) {
                 float f[8];
                 for (int h = 0; h < 8; ++h) f[h] = float(hv.v[h]);
@@ -139,9 +150,14 @@ kernel void qwg_dspark_mhc_tap_mean(
         if (applyFwht) {
             dspark_fwht32_f32_inplace(f, ti);
         }
-        DSparkTapH8 rv;
-        for (int h = 0; h < 8; ++h) rv.v[h] = half(f[h]);
-        yr[u] = qwg_h8_to_u4(rv);
+        if (writeF32) {
+            device float* yf = yfBase + (u << 3u);
+            for (int h = 0; h < 8; ++h) yf[h] = f[h];
+        } else {
+            DSparkTapH8 rv;
+            for (int h = 0; h < 8; ++h) rv.v[h] = half(f[h]);
+            yr[u] = qwg_h8_to_u4(rv);
+        }
     }
 }
 
@@ -158,7 +174,7 @@ struct DSparkCtxKVParams {
 };
 
 // 2. RMSNorm + optional plain GPT-J RoPE -> circular SWA ring or linear row buffer.
-// flags: bit0=linear write (row t instead of (pos0+t)%ringSize), bit1=apply FWHT32 (when ropeDim==0).
+// flags: bit0=linear write, bit1=apply FWHT32 (when ropeDim==0), bit3=f32->f16 row-scale prep.
 // Grid: (T, 1, 1), Threadgroup: (256, 1, 1).
 kernel void qwg_dspark_swa_ctx_kv_write(
     device const half*          rawIn   [[buffer(0)]],
@@ -171,9 +187,48 @@ kernel void qwg_dspark_swa_ctx_kv_write(
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    if (t >= p.T || p.dim == 0u || p.dim > 8192u) return;
-    threadgroup float sgScratch[8];
-    threadgroup half  shOut[4096];
+    if (t >= p.T || p.dim == 0u) return;
+    threadgroup float sgScratch[16];
+    if ((p.flags & 8u) != 0u) {
+        device const float* xRowF = ((device const float*)rawIn) + (size_t)t * p.dim;
+        float maxA = 0.0f;
+        float sq = 0.0f;
+        for (uint d = tid; d < p.dim; d += 256u) {
+            const float v = xRowF[d];
+            maxA = max(maxA, fabs(v));
+            sq = fma(v, v, sq);
+        }
+        maxA = simd_max(maxA);
+        sq = simd_sum(sq);
+        if (lane == 0u) {
+            sgScratch[sg] = maxA;
+            sgScratch[8u + sg] = sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float m = simd_max((lane < 8u) ? sgScratch[lane] : 0.0f);
+            const float s = simd_sum((lane < 8u) ? sgScratch[8u + lane] : 0.0f);
+            if (lane == 0u) {
+                const float rms = isfinite(s) ? sqrt(s / float(p.dim)) : m;
+                const float sc = max(1.0f, max(m * (1.0f / 64.0f), rms * 0.25f));
+                sgScratch[0] = 1.0f / sc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float invSc = sgScratch[0];
+        device half* dst = kvOut + (size_t)t * p.dim;
+        if ((p.flags & 2u) != 0u) {
+            for (uint base = sg * 32u; base < p.dim; base += 256u) {
+                const uint d = base + lane;
+                if (d < p.dim) dst[d] = half(dspark_fwht32_lane_f32(xRowF[d] * invSc, lane));
+            }
+        } else {
+            for (uint d = tid; d < p.dim; d += 256u) dst[d] = half(xRowF[d] * invSc);
+        }
+        return;
+    }
+    if (p.dim > 8192u) return;
+    threadgroup half shOut[4096];
 
     device const half* xRow = rawIn + (size_t)t * p.dim;
     float sq = 0.0f;

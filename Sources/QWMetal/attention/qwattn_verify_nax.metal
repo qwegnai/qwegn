@@ -88,60 +88,84 @@ METAL_FUNC void qwg_attn_verify_nax_body(
 
     for (uint blk = b0; blk < b1; ++blk) {
         const uint n0 = nStartAll + blk * QW_VNAX_BK;
-        for (uint e = tid; e < kLoadVec8; e += QW_VNAX_THREADS) {
-            const uint kr = e / vecPerRow;
-            const uint dim0 = (e % vecPerRow) << 3;
-            const uint absKey = n0 + kr;
-            const uint ob = kr * QW_VNAX_STAGE_DIM + dim0;
-            if (absKey < kEndMax) {
-                const uint page = absKey >> 8;
-                const uint slot = absKey & 255u;
-                const int pkRaw = ktab[page];
-                const int pvRaw = vtab[page];
-                if (pkRaw >= 0 && pvRaw >= 0) {
-                    const uint pk = (uint)pkRaw;
-                    const uint pv = (uint)pvRaw;
-                    if (MODE == 0u) {
-                        const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
-                        device const half* sk = kpool + (uint64_t)pk * QW_PGEL + rowOff;
-                        device const half* sv = vpool + (uint64_t)pv * QW_PGEL + rowOff;
-                        *(threadgroup half4*)(kvblk + ob)      = *(device const half4*)sk;
-                        *(threadgroup half4*)(kvblk + ob + 4u) = *(device const half4*)(sk + 4u);
-                        *(threadgroup half4*)(vblk + ob)       = *(device const half4*)sv;
-                        *(threadgroup half4*)(vblk + ob + 4u)  = *(device const half4*)(sv + 4u);
-                    } else if (MODE == 1u) {
-                        qwg_q8_load8((const device char*)kpool, (uint64_t)pk * QW_Q8_PGE, slot, kvh, dim0, kvblk, ob);
-                        qwg_q8_load8((const device char*)vpool, (uint64_t)pv * QW_Q8_PGE, slot, kvh, dim0, vblk, ob);
+        const bool fullTile = (n0 + QW_VNAX_BK <= kEndMax);
+
+        if constexpr (MODE != 0u) {
+            for (uint e = tid; e < kLoadVec8; e += QW_VNAX_THREADS) {
+                const uint kr = e / vecPerRow;
+                const uint dim0 = (e % vecPerRow) << 3;
+                const uint absKey = n0 + kr;
+                const uint ob = kr * QW_VNAX_STAGE_DIM + dim0;
+                if (absKey < kEndMax) {
+                    const uint page = absKey >> 8;
+                    const uint slot = absKey & 255u;
+                    const int pkRaw = ktab[page];
+                    const int pvRaw = vtab[page];
+                    if (pkRaw >= 0 && pvRaw >= 0) {
+                        const uint pk = (uint)pkRaw;
+                        const uint pv = (uint)pvRaw;
+                        if constexpr (MODE == 1u) {
+                            qwg_q8_load8((const device char*)kpool, (uint64_t)pk * QW_Q8_PGE, slot, kvh, dim0, kvblk, ob);
+                            qwg_q8_load8((const device char*)vpool, (uint64_t)pv * QW_Q8_PGE, slot, kvh, dim0, vblk, ob);
+                        } else {
+                            qwg_q4_load8((const device uchar*)kpool, (uint64_t)pk * QW_Q4_PGE, slot, kvh, dim0, kvblk, ob);
+                            qwg_q4_load8((const device uchar*)vpool, (uint64_t)pv * QW_Q4_PGE, slot, kvh, dim0, vblk, ob);
+                        }
                     } else {
-                        qwg_q4_load8((const device uchar*)kpool, (uint64_t)pk * QW_Q4_PGE, slot, kvh, dim0, kvblk, ob);
-                        qwg_q4_load8((const device uchar*)vpool, (uint64_t)pv * QW_Q4_PGE, slot, kvh, dim0, vblk, ob);
+                        *(threadgroup uint4*)(kvblk + ob) = uint4(0u);
+                        *(threadgroup uint4*)(vblk + ob)  = uint4(0u);
                     }
                 } else {
-                    *(threadgroup half4*)(kvblk + ob)      = half4(0.0h);
-                    *(threadgroup half4*)(kvblk + ob + 4u) = half4(0.0h);
-                    *(threadgroup half4*)(vblk + ob)       = half4(0.0h);
-                    *(threadgroup half4*)(vblk + ob + 4u)  = half4(0.0h);
+                    *(threadgroup uint4*)(kvblk + ob) = uint4(0u);
+                    *(threadgroup uint4*)(vblk + ob)  = uint4(0u);
                 }
-            } else {
-                *(threadgroup half4*)(kvblk + ob)      = half4(0.0h);
-                *(threadgroup half4*)(kvblk + ob + 4u) = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob)       = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob + 4u)  = half4(0.0h);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (activeHead) {
             NAXTile<float, 1, 2> Stile;
             Stile.clear();
-            STEEL_PRAGMA_UNROLL
-            for (short id = 0; id < kMaxNQ; id++) {
-                if (id < nq) {
-                    NAXTile<half, 2, 1> Kt;
-                    Kt.template load<half, QW_VNAX_STAGE_DIM, 1>(kvblk + id * kU);
-                    BaseNAXFrag::mma(Stile.frag_at(0, 0), Stile.frag_at(0, 1),
-                                     Qf[id].frag_at(0, 0), metal::false_type{},
-                                     Kt.frag_at(0, 0), Kt.frag_at(1, 0), metal::true_type{});
+            if constexpr (MODE == 0u) {
+                const int pkRaw = (n0 < kEndMax) ? ktab[n0 >> 8u] : -1;
+                if (pkRaw >= 0) {
+                    const device half* kBase = kpool + (uint64_t)(uint)pkRaw * QW_PGEL
+                        + (uint64_t)(n0 & 255u) * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM;
+                    if (fullTile) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short id = 0; id < kMaxNQ; id++) {
+                            if (id < nq) {
+                                NAXTile<half, 2, 1> Kt;
+                                Kt.load(kBase + id * kU, int(QW_ROW));
+                                BaseNAXFrag::mma(Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+                                                 Qf[id].frag_at(0, 0), metal::false_type{},
+                                                 Kt.frag_at(0, 0), Kt.frag_at(1, 0), metal::true_type{});
+                            }
+                        }
+                    } else {
+                        const short validK = short(kEndMax - n0);
+                        STEEL_PRAGMA_UNROLL
+                        for (short id = 0; id < kMaxNQ; id++) {
+                            if (id < nq) {
+                                NAXTile<half, 2, 1> Kt;
+                                Kt.load_rows(kBase + id * kU, int(QW_ROW), validK);
+                                BaseNAXFrag::mma(Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+                                                 Qf[id].frag_at(0, 0), metal::false_type{},
+                                                 Kt.frag_at(0, 0), Kt.frag_at(1, 0), metal::true_type{});
+                            }
+                        }
+                    }
+                }
+            } else {
+                STEEL_PRAGMA_UNROLL
+                for (short id = 0; id < kMaxNQ; id++) {
+                    if (id < nq) {
+                        NAXTile<half, 2, 1> Kt;
+                        Kt.template load<half, QW_VNAX_STAGE_DIM, 1>(kvblk + id * kU);
+                        BaseNAXFrag::mma(Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+                                         Qf[id].frag_at(0, 0), metal::false_type{},
+                                         Kt.frag_at(0, 0), Kt.frag_at(1, 0), metal::true_type{});
+                    }
                 }
             }
             const bool isUnmasked = (n0 + QW_VNAX_BK <= pos) && (n0 >= minReqSW);
@@ -218,21 +242,61 @@ METAL_FUNC void qwg_attn_verify_nax_body(
                 mrow[i] = mnew[i];
             }
 
-            STEEL_PRAGMA_UNROLL
-            for (short ik = 0; ik < short(QW_VNAX_BK / kU); ik++) {
+            if constexpr (MODE == 0u) {
+                const int pvRaw = (n0 < kEndMax) ? vtab[n0 >> 8u] : -1;
+                if (pvRaw >= 0) {
+                    const device half* vBase = vpool + (uint64_t)(uint)pvRaw * QW_PGEL
+                        + (uint64_t)(n0 & 255u) * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM;
+                    if (fullTile) {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < short(QW_VNAX_BK / kU); ik++) {
+                            const device half* vRow = vBase + (uint64_t)uint(ik * kU) * QW_ROW;
+                            STEEL_PRAGMA_UNROLL
+                            for (short pair = 0; pair < kMaxNPair; pair++) {
+                                if (pair < npair) {
+                                    NAXTile<half, 1, 2> Vt;
+                                    Vt.load(vRow + pair * (2 * kU), int(QW_ROW));
+                                    BaseNAXFrag::mma(Otile.frag_at(0, 2 * pair), Otile.frag_at(0, 2 * pair + 1),
+                                                     Pt.frag_at(0, ik), metal::false_type{},
+                                                     Vt.frag_at(0, 0), Vt.frag_at(0, 1), metal::false_type{});
+                                }
+                            }
+                        }
+                    } else {
+                        STEEL_PRAGMA_UNROLL
+                        for (short ik = 0; ik < short(QW_VNAX_BK / kU); ik++) {
+                            const short validV = short(clamp(int(kEndMax) - int(n0 + uint(ik * kU)), 0, 16));
+                            const device half* vRow = vBase + (uint64_t)uint(ik * kU) * QW_ROW;
+                            STEEL_PRAGMA_UNROLL
+                            for (short pair = 0; pair < kMaxNPair; pair++) {
+                                if (pair < npair) {
+                                    NAXTile<half, 1, 2> Vt;
+                                    Vt.load_rows(vRow + pair * (2 * kU), int(QW_ROW), validV);
+                                    BaseNAXFrag::mma(Otile.frag_at(0, 2 * pair), Otile.frag_at(0, 2 * pair + 1),
+                                                     Pt.frag_at(0, ik), metal::false_type{},
+                                                     Vt.frag_at(0, 0), Vt.frag_at(0, 1), metal::false_type{});
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
                 STEEL_PRAGMA_UNROLL
-                for (short pair = 0; pair < kMaxNPair; pair++) {
-                    if (pair < npair) {
-                        NAXTile<half, 1, 2> Vt;
-                        Vt.template load<half, QW_VNAX_STAGE_DIM, 1>(vblk + uint(ik * kU) * QW_VNAX_STAGE_DIM + pair * (2 * kU));
-                        BaseNAXFrag::mma(Otile.frag_at(0, 2 * pair), Otile.frag_at(0, 2 * pair + 1),
-                                         Pt.frag_at(0, ik), metal::false_type{},
-                                         Vt.frag_at(0, 0), Vt.frag_at(0, 1), metal::false_type{});
+                for (short ik = 0; ik < short(QW_VNAX_BK / kU); ik++) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short pair = 0; pair < kMaxNPair; pair++) {
+                        if (pair < npair) {
+                            NAXTile<half, 1, 2> Vt;
+                            Vt.template load<half, QW_VNAX_STAGE_DIM, 1>(vblk + uint(ik * kU) * QW_VNAX_STAGE_DIM + pair * (2 * kU));
+                            BaseNAXFrag::mma(Otile.frag_at(0, 2 * pair), Otile.frag_at(0, 2 * pair + 1),
+                                             Pt.frag_at(0, ik), metal::false_type{},
+                                             Vt.frag_at(0, 0), Vt.frag_at(0, 1), metal::false_type{});
+                        }
                     }
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (MODE != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (activeHead) {
@@ -262,6 +326,24 @@ METAL_FUNC void qwg_attn_verify_nax_body(
     }
 }
 
+kernel void qwg_attn_verify_nax_hd128(
+    const device half* qgate    [[buffer(0)]],
+    const device half* kpool    [[buffer(1)]],
+    const device half* vpool    [[buffer(2)]],
+    const device int*  ktab     [[buffer(3)]],
+    const device int*  vtab     [[buffer(4)]],
+    device float*      partials [[buffer(5)]],
+    constant uint&     pos      [[buffer(6)]],
+    constant uint&     T        [[buffer(7)]],
+    constant uint&     splits   [[buffer(8)]],
+    constant uint&     slidingWindow [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+    qwg_attn_verify_nax_body<0u>(qgate, kpool, vpool, ktab, vtab, partials,
+                                 pos, T, splits, slidingWindow, tid, sgi, tg, nullptr, nullptr);
+}
+
 #define QW_VERIFY_NAX_ENTRY(SFX, MODE) \
 kernel void qwg_attn_verify_nax_hd128##SFX( \
     const device half* qgate    [[buffer(0)]], \
@@ -283,7 +365,6 @@ kernel void qwg_attn_verify_nax_hd128##SFX( \
                                    pos, T, splits, slidingWindow, tid, sgi, tg, kvblk, vblk); \
 }
 
-QW_VERIFY_NAX_ENTRY(, 0u)
 QW_VERIFY_NAX_ENTRY(_q8, 1u)
 QW_VERIFY_NAX_ENTRY(_q4, 2u)
 #undef QW_VERIFY_NAX_ENTRY

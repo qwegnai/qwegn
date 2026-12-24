@@ -94,8 +94,9 @@ extension QWModelDescriptor {
         } else if let ratios = t.compress_ratios {
             try inv(ratios.count >= t.num_hidden_layers,
                     "compress_ratios count \(ratios.count) < num_hidden_layers \(t.num_hidden_layers)")
+            let sharedKV = (t.kv_source_layer_ids?.isEmpty == false) || familySpec.defaultSharedKVHCA
             rawLayerTypes = (0..<t.num_hidden_layers).map { l in
-                ratios[l] > 0 ? "compressed_attention" : "full_attention"
+                (sharedKV ? ratios[l] >= 0 : ratios[l] > 0) ? "compressed_attention" : "full_attention"
             }
         } else if let gs = t.layer_group_size, gs > 0 {
             let tailStart = (t.num_hidden_layers / gs) * gs
@@ -305,28 +306,8 @@ extension QWModelDescriptor {
         if resolvedNumExperts != nil { caps.insert(.moe) }
         if (t.ple_layer_ids?.isEmpty == false) { caps.insert(.ple) }
         if resolvedIdxHeads != nil { caps.insert(.qsaIndexer) }
-        let rawMHCVal = t.mhc ?? env.mhc ?? (t.enable_hyper_connections == true ? .flag(true) : nil)
-        let parsedMHC: MHCConfig?
-        switch rawMHCVal {
-        case .config(let rm):
-            if let s = rm.start, let e = rm.end, s >= 0, e > s, e <= t.num_hidden_layers {
-                parsedMHC = MHCConfig(start: s, end: e, streams: max(2, rm.streams ?? 2),
-                                      iterations: max(1, rm.iterations ?? 20),
-                                      fixedIdentity: rm.fixed_identity ?? false, preScale: rm.pre_scale ?? 1.0,
-                                      hcEps: t.hc_eps, hasExitHead: t.enable_hyper_connections == true)
-            } else {
-                parsedMHC = nil
-            }
-        case .flag(true):
-            parsedMHC = MHCConfig(start: 0, end: t.num_hidden_layers,
-                                  streams: max(2, t.num_residual_streams ?? t.hc_mult ?? 4),
-                                  iterations: max(1, t.mhc_sinkhorn_iterations ?? t.hc_sinkhorn_iters ?? 20),
-                                  fixedIdentity: false, preScale: 1.0,
-                                  hcEps: t.hc_eps ?? (familySpec.defaultMHCEpsFromRMSNorm ? Float(resolvedNormEps) : nil),
-                                  hasExitHead: t.enable_hyper_connections == true)
-        case .flag(false), nil:
-            parsedMHC = nil
-        }
+        let parsedMHC = decodeMHCConfigHelper(text: t, env: env, familySpec: familySpec, resolvedNormEps: resolvedNormEps)
+        let parsedEngram = try decodeEngramConfig(text: t, numLayers: t.num_hidden_layers, inv: inv)
         if t.hc_count != nil || parsedMHC != nil { caps.insert(.hyperConnections) }
         let (resolvedMtpLayers, resolvedMtpLinear) = try resolveMTPGeometry(
             text: t, env: env, family: family, rawRoot: rawRoot, inv: inv
@@ -335,51 +316,11 @@ extension QWModelDescriptor {
 
         let (resolvedRopeScaling, parsedYarn) = try parseRoPEScaling(text: t, env: env)
 
-        let parsedHCA: HCAConfig? = try {
-            guard normalizedLayerTypes.contains("compressed_attention"),
-                  let ratios = t.compress_ratios else { return nil }
-            guard let defRatio = ratios.first(where: { $0 > 0 }) else {
-                throw DescriptorError.invariant("compressed_attention missing positive compress_ratios entry")
-            }
-            guard let qLoraRank = t.q_lora_rank else {
-                throw DescriptorError.invariant("HCA missing q_lora_rank")
-            }
-            guard let kvLoraRank = t.kv_lora_rank else {
-                throw DescriptorError.invariant("HCA missing kv_lora_rank")
-            }
-            guard let qkNope = t.qk_nope_head_dim ?? (rawText["compress_qk_nope_head_dim"] as? Int) else {
-                throw DescriptorError.invariant("HCA missing qk_nope_head_dim")
-            }
-            guard let qkRope = t.qk_rope_head_dim ?? (rawText["compress_qk_rope_head_dim"] as? Int) else {
-                throw DescriptorError.invariant("HCA missing qk_rope_head_dim")
-            }
-            guard let slidingWindow = t.sliding_window else {
-                throw DescriptorError.invariant("HCA missing sliding_window")
-            }
-            let hcaVDim = t.v_head_dim ?? (rawText["compress_v_head_dim"] as? Int) ?? resolvedHeadDim
-            // Documented test fallback: minimal HCA unit fixtures omit `o_groups`/`o_lora_rank`.
-            return HCAConfig(
-                compressRatios: ratios,
-                defaultCompressRatio: defRatio,
-                qHeads: t.num_attention_heads,
-                kvHeads: resolvedKVHeads,
-                headDim: resolvedHeadDim,
-                qLoraRank: qLoraRank,
-                kvLoraRank: kvLoraRank,
-                qkNopeHeadDim: qkNope,
-                qkRopeHeadDim: qkRope,
-                vHeadDim: hcaVDim,
-                oGroups: t.o_groups ?? 8,
-                oLoraRank: t.o_lora_rank ?? 1024,
-                slidingWindow: slidingWindow,
-                compressRopeTheta: t.compress_rope_theta ?? ropeTheta,
-                yarn: (t.hca_rope_type == nil || t.hca_rope_type?.lowercased() == "yarn") ? parsedYarn : nil,
-                useAttnMerger: t.use_attn_merger ?? true,
-                useVHA: t.use_vha_attention ?? false,
-                hasAttnSinkBias: t.add_full_attention_sink_bias ?? false,
-                gatedAttnUseQLora: t.gated_attn_use_q_lora ?? false
-            )
-        }()
+        let parsedHCA = try decodeHCAConfigHelper(
+            text: t, rawText: rawText, normalizedLayerTypes: normalizedLayerTypes,
+            resolvedKVHeads: resolvedKVHeads, resolvedHeadDim: resolvedHeadDim,
+            ropeTheta: ropeTheta, parsedYarn: parsedYarn, familySpec: familySpec, inv: inv
+        )
 
         let resolvedRopeInterleave = t.rope_interleave ?? familySpec.defaultRopeInterleave
         let resolvedIndexerRopeInterleave = t.indexer_rope_interleave ?? resolvedRopeInterleave
@@ -601,7 +542,8 @@ extension QWModelDescriptor {
             normTopKProb: resolvedNormTopK,
             routerBiasSpace: t.router_bias_space ?? "logit",
             latentNormEps: (t.latent_moe_use_norm == true) ? Float(resolvedNormEps) : nil,
-            hasShortcutMoE: wideResidualTraits.wideResidual?.shortcutMoE ?? false
+            hasShortcutMoE: wideResidualTraits.wideResidual?.shortcutMoE ?? false,
+            hasVisionExpertBias: hasVis && (t.topk_method == "noaux_tc" || resolvedEnableExpertBias)
         ) : nil
         let resolvedDenseInter = parsedInk2 != nil ? nil : resolveAdjustedIntermediate(text: t)
         let mtpDedicatedEmb = t.mtp_use_dedicated_embeddings ?? false
@@ -625,7 +567,8 @@ extension QWModelDescriptor {
         ) : nil
         let parsedDSpark = try decodeDSparkConfig(
             text: t, rawRoot: rawRoot, rawText: rawText,
-            ropeTheta: ropeTheta, vocab: t.vocab_size, numLayers: t.num_hidden_layers, inv: inv
+            ropeTheta: ropeTheta, vocab: t.vocab_size, numLayers: t.num_hidden_layers,
+            defaultCaptureBeforeLayer: familySpec.defaultDSparkCaptureBeforeLayer, inv: inv
         )
         let visType = env.vision_config?.model_type ?? ""
         let patchEmbedKind: VisionTowerConfig.PatchEmbedKind = switch visType {
@@ -633,6 +576,7 @@ extension QWModelDescriptor {
         case "siglip2_vision_model", "siglip_vision_model": .siglip2NaFlex
         case "pixtral": .pixtralConv2d
         case "muse_glimmer_vision": .linearPatchProj
+        case "deepseek_v41_vision": .deepseekV41ViT
         default: parsedInk2?.vision != nil ? .unfoldedPatchProj : .conv3d
         }
         let visDefaultEps = (visType == "pixtral") ? 1e-5 : 1e-6
@@ -670,7 +614,11 @@ extension QWModelDescriptor {
             useIJPosEncoding: env.vision_config?.use_ij_pos_encoding ?? false,
             videoCompressionRatio: env.vision_config?.video_compression_ratio ?? 1,
             visionOutHiddenSize: env.out_hidden_size,
-            perceptionEmbNorm: visType == "muse_glimmer_vision"
+            perceptionEmbNorm: visType == "muse_glimmer_vision",
+            maxImageTokens: env.vision_config?.max_image_tokens,
+            minPixels: env.vision_config?.min_pixels,
+            maxWhRatio: env.vision_config?.max_wh_ratio,
+            hasLearnedDelimiters: visType == "deepseek_v41_vision"
         ) : nil
         let tieEmb = t.tie_word_embeddings ?? env.tie_word_embeddings ?? false
         let lfmTraits = decodeLFMAndDecisionTraits(
@@ -761,6 +709,7 @@ extension QWModelDescriptor {
             mtpSharedLastLayer: t.mtp_shared_last_layer ?? false,
             inkling2Config: parsedInk2,
             dsparkConfig: parsedDSpark,
+            engramConfig: parsedEngram,
             mlaConfig: parsedUnifiedMLA,
             kdaConfig: parsedKDAConfig,
             moeRoutingConfig: parsedMoERouting,

@@ -298,6 +298,12 @@ enum QWBackendFacts {
             if head.isSHVQ {
                 return QWSHVQBlock.formatName(bits: head.hqBits, group: head.hqGroup)
             }
+            if head.isW4A8 {
+                return "W4A8_G\(head.hqGroup)"
+            }
+            if head.isW8A8 {
+                return "W8A8_G\(head.hqGroup)"
+            }
             if head.hq?.vq == "aq" {
                 return QWAQBlock.formatName(bits: head.hqBits, group: head.hqGroup)
             }

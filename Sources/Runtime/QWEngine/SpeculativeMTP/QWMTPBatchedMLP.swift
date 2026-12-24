@@ -122,8 +122,26 @@ struct QWMTPBatchedMLP {
         let attnOutCols = geometry.qHeads * geometry.headDim
         let vOutCols = geometry.qHeads * geometry.vHeadDim
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
-        let hcaInCols = geometry.hcaConfig.map { $0.qLoraRank + 3 * $0.headDim } ?? 0
-        let hcaQUpCols = geometry.hcaConfig.map { $0.qHeads * $0.headDim + max(1, $0.oGroups) * $0.oLoraRank } ?? 0
+        let hcaCfg = geometry.hcaConfig
+        let hcaIn1 = hcaCfg.map { $0.qLoraRank + $0.headDim } ?? 0
+        let hcaIn2 = hcaCfg.map { $0.qLoraRank + 2 * $0.headDim } ?? 0
+        let hcaIn3 = hcaCfg.map { $0.qLoraRank + 3 * $0.headDim } ?? 0
+        let hcaQUpPure = hcaCfg.map { $0.qHeads * $0.headDim } ?? 0
+        let hcaQUpCols = hcaCfg.map { $0.qHeads * $0.headDim + max(1, $0.oGroups) * $0.oLoraRank } ?? 0
+        let validHcaIn = hcaCfg != nil && weight.k == geometry.hidden
+            && (weight.n == hcaIn1 || weight.n == hcaIn2 || weight.n == hcaIn3)
+        let validHcaQUp = hcaCfg != nil && weight.k == (hcaCfg?.qLoraRank ?? -1)
+            && (weight.n == hcaQUpPure || weight.n == hcaQUpCols)
+        let validHcaIdx = hcaCfg.map { c -> Bool in
+            guard c.hasLearnedIndexer else { return false }
+            return (weight.n == c.indexHeads * c.indexHeadDim && weight.k == c.qLoraRank)
+                || (weight.n == c.indexHeadDim && weight.k == c.headDim)
+                || (weight.n == c.indexHeads && weight.k == geometry.hidden)
+        } ?? false
+        let validEngramWKV = geometry.engramConfig.map { eg -> Bool in
+            let streams = geometry.mhcConfig?.streams ?? 1
+            return weight.n == (streams + 1) * geometry.hidden && weight.k == eg.projInputDim
+        } ?? false
         let idxDim = geometry.mlaHasIndexer ? max(32, geometry.indexerHeadDim) : 0
         let idxHeads = geometry.mlaHasIndexer ? max(1, geometry.indexerHeads) : 0
         let mlaLatentCols = (geometry.mlaHasDirectQ ? 0 : geometry.qLoraRank) + geometry.kvLoraRank + idxDim
@@ -180,8 +198,10 @@ struct QWMTPBatchedMLP {
             || validDecMlaQB
             || validDecMlaKVB
             || validNoPEKVB
-            || (weight.n == hcaInCols && weight.k == geometry.hidden)
-            || (weight.n == hcaQUpCols && weight.k == (geometry.hcaConfig?.qLoraRank ?? -1))
+            || validHcaIn
+            || validHcaQUp
+            || validHcaIdx
+            || validEngramWKV
             || (geometry.shortConvLayerCount > 0 && weight.k == geometry.hidden
                 && (weight.n == geometry.hidden || weight.n == 3 * geometry.hidden))
             || (geometry.hasSeparateHeadWiseAttnGate && weight.n == geometry.qHeads && weight.k == geometry.hidden)
@@ -379,7 +399,7 @@ struct QWMTPBatchedMLP {
         if verifyAqNaxEnabled,
            hal.caps.supportsSimdgroupMMA,
            activeRows >= 5,
-           n >= 4096,
+           n >= (hal.caps.isMetal4TensorCapable ? 4096 : 2048),
            n % 64 == 0,
            k % 64 == 0,
            QWGemmAQ.naxF32KernelName(
@@ -544,8 +564,12 @@ struct QWMTPBatchedMLP {
             )
             enc.memoryBarrier(scope: .buffers)
         }
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && !useNaxMain && weight.isSHVQ && weight.bits == 4
+        let reqThreads = (n >= hal.caps.gpuCores * 256 && pso.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+        let gdnThreads = shvq4TG ? pso.clampedSimdThreads(reqThreads) : 128
+        let rowsPerTG = max(1, gdnThreads / 32) * 4
         let tgOffset = useNaxMain ? (aRow0 / 16) : 0
-        let gridWidth = useNaxMain ? max(1, ((n - aRow0) + 15) / 16) : ((n + 15) / 16)
+        let gridWidth = useNaxMain ? max(1, ((n - aRow0) + 15) / 16) : ((n + rowsPerTG - 1) / rowsPerTG)
         guard !useNaxMain || n > aRow0 else { return }
         enc.setComputePipelineState(pso)
         weight.blocks.bind(enc, index: 0)
@@ -569,7 +593,7 @@ struct QWMTPBatchedMLP {
             var nU = UInt32(n) | 0x4000_0000 | (UInt32(chunkRows) << 24)
             enc.setBytes(&nU, length: 4, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: gridWidth, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                     threadsPerThreadgroup: MTLSize(width: gdnThreads, height: 1, depth: 1))
             r0 += chunkRows
         }
         enc.memoryBarrier(scope: .buffers)

@@ -529,6 +529,11 @@ struct Serve: AsyncParsableCommand {
             FileHandle.standardError.write("qwg serve: error: --dflash-top-k must be 1...16 (got \(tk))\n".data(using: .utf8)!)
             throw ExitCode(2)
         }
+        let isDefaultSettings = config == nil
+            || config?.canonicalFileURL.standardizedFileURL == QWSettingsManager.defaultSettingsFileURL.standardizedFileURL
+        if !noProfile && isDefaultSettings {
+            QWSettingsManager.shared.migrateLegacyLazyLoadDefaultIfNeeded()
+        }
         let resolved = try QWServerConfigurationResolver.resolve(
             cliConfigPath: config, cliPack: modelOption ?? pack, cliHost: host, cliPort: port,
             cliApiKey: apiKey,
@@ -572,8 +577,6 @@ struct Serve: AsyncParsableCommand {
             cliDecisionAlwaysEmitBox: knobs.decisionAlwaysEmitBox,
             cliIgnoreProfile: noProfile
         )
-        let isDFlash2 = ["dflash2", "dflash", "dspine"].contains(resolved.mtpBackend?.lowercased() ?? "")
-        let isDSpark = resolved.mtpBackend?.lowercased() == "dspark"
         let maxDrafts = 15
         guard resolved.mtpDrafts >= 0 && resolved.mtpDrafts <= maxDrafts else {
             FileHandle.standardError.write("qwg serve: error: --mtp-drafts must be 0...\(maxDrafts) (got \(resolved.mtpDrafts))\n".data(using: .utf8)!)
@@ -588,35 +591,6 @@ struct Serve: AsyncParsableCommand {
             throw ExitCode(2)
         }
 
-        let shouldValidatePackPreBind = !resolved.modelPackPath.isEmpty && (
-            FileManager.default.fileExists(atPath: resolved.modelPackPath)
-                || resolved.sourceSummary["pack"] == "cli"
-                || resolved.sourceSummary["pack"] == "env"
-        )
-        if shouldValidatePackPreBind {
-            do {
-                let runtimeAssets = try QWModelRuntimeAssets.loadDescriptorAndDefaults(packPath: resolved.modelPackPath)
-                if resolved.speculativeDecodingEnabled && isDFlash2 && resolved.mtpDrafts > 0 {
-                    try QWDFlashConfig.validateDrafter(
-                        targetDescriptor: runtimeAssets.descriptor,
-                        packPath: resolved.dflashDraftPackPath,
-                        drafts: resolved.mtpDrafts,
-                        selectorTopK: resolved.dflashSelectorTopK
-                    )
-                } else if resolved.speculativeDecodingEnabled && isDSpark && resolved.mtpDrafts > 0 {
-                    guard runtimeAssets.descriptor.dsparkConfig != nil else {
-                        throw QWEngineError.unsupportedModel("DSpark requires dspark_* capabilities in config.json")
-                    }
-                    guard QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolved.modelPackPath) != nil else {
-                        throw QWEngineError.packMissing("dspark.qwp")
-                    }
-                }
-            } catch {
-                FileHandle.standardError.write("qwg serve: error: \(error)\n".data(using: .utf8)!)
-                throw ExitCode(2)
-            }
-        }
-
         let logger = QWServerLogger.shared
         logger.setLevel(QWLogLevel.fromString(resolved.logLevel))
         let expandedLogDir = resolved.logDir.expandingTildePath
@@ -625,6 +599,7 @@ struct Serve: AsyncParsableCommand {
             let logPath = (expandedLogDir as NSString).appendingPathComponent(trimmedLogFile)
             logger.configureFileSink(path: logPath)
         }
+        try QwgServeRestore.validatePreBindOrWarn(resolved: resolved, logger: logger)
 
         let warmBytes = Int(resolved.warmRAMLimitGB * 1024 * 1024 * 1024)
         let ssdBytes = resolved.ssdCacheEnabled ? Int(resolved.ssdCacheLimitGB * 1024 * 1024 * 1024) : 0
@@ -711,11 +686,14 @@ struct Serve: AsyncParsableCommand {
                 logger.log(.warn, "Failed to mount --docs '\(docDir)': \(error)")
             }
         }
+        let effectiveSettingsURL = config?.canonicalFileURL ?? QWSettingsManager.defaultSettingsFileURL
+        let lastSession = noProfile ? nil : QWLastSessionModelsStore.load(forSettingsURL: effectiveSettingsURL)
         let shouldScheduleBackgroundRestore = try await QwgServeRestore.prepareStartupRestore(
             resolved: resolved,
             actor: actor,
             logger: logger,
-            cleanReposEmpty: cleanRepos.isEmpty
+            cleanReposEmpty: cleanRepos.isEmpty,
+            lastSession: lastSession
         )
 
         let server = QWHttpServer(
@@ -727,7 +705,8 @@ struct Serve: AsyncParsableCommand {
             corsAllowedOrigins: resolved.corsAllowedOrigins,
             settingsFileURL: config?.canonicalFileURL,
             enableAutoUpdateChecks: !noProfile,
-            enableAgent: !noAgent
+            enableAgent: !noAgent,
+            persistSessionModels: !noProfile
         )
         do {
             try server.start()
@@ -737,7 +716,14 @@ struct Serve: AsyncParsableCommand {
             throw ExitCode(1)
         }
         if shouldScheduleBackgroundRestore {
-            QwgServeRestore.scheduleBackgroundRestore(resolved: resolved, actor: actor, logger: logger)
+            QwgServeRestore.scheduleBackgroundRestore(
+                resolved: resolved,
+                actor: actor,
+                logger: logger,
+                lastSession: lastSession,
+                settingsFileURL: effectiveSettingsURL,
+                persistSessionModels: !noProfile
+            )
         }
 
         let pidPath = QWPaths.pidFilePath

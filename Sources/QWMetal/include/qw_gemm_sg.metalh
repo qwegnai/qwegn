@@ -231,7 +231,8 @@ template <int BM, int BN, int WM, int WN,
           typename OutT = half, bool store32 = false, bool splitGdn = false,
           bool gatherA = false, int AQ_BITS = 0, int AQ_GROUP = 0,
           bool IS_SHVQ = false, bool HAS_SHVQ_TG_LUT = false,
-          bool DIRECT_STORE = false, typename TileMemT = QWSGTileMem>
+          bool DIRECT_STORE = false, typename TileMemT = QWSGTileMem,
+          bool MULTI_OUT = false>
 METAL_FUNC void qmm_t_sg_dual_impl(
     const device char* w, const device half* x, device OutT* y, device float* y32,
     int K, int N, int M, int xStride, int yStride,
@@ -239,7 +240,8 @@ METAL_FUNC void qmm_t_sg_dual_impl(
     threadgroup TileMemT& tg,
     device OutT* z16 = nullptr,
     const device int32_t* sortedTok = nullptr,
-    threadgroup const ushort4* shvqLut16 = nullptr) {
+    threadgroup const ushort4* shvqLut16 = nullptr,
+    uint outKind = 0u) {
     constexpr int SM = BM / WM;
     constexpr int SN = BN / WN;
     constexpr int TM = SM / 8;
@@ -347,12 +349,28 @@ METAL_FUNC void qmm_t_sg_dual_impl(
                         }
                     } else {
                         const size_t yIdx = size_t(absR) * size_t(yStride) + absC;
-                        y[yIdx] = OutT(v0);
-                        if (hasNext) y[yIdx + 1] = OutT(v1);
-                        if constexpr (store32) {
-                            if (y32 != nullptr) {
-                                y32[yIdx] = v0;
-                                if (hasNext) y32[yIdx + 1] = v1;
+                        if constexpr (MULTI_OUT) {
+                            if (outKind == 1u) {
+                                device half* yh = (device half*)y;
+                                yh[yIdx] = half(v0);
+                                if (hasNext) yh[yIdx + 1] = half(v1);
+                            } else if (outKind == 2u) {
+                                device bfloat* yb = (device bfloat*)y;
+                                yb[yIdx] = bfloat(v0);
+                                if (hasNext) yb[yIdx + 1] = bfloat(v1);
+                            } else {
+                                device float* yf = (device float*)y;
+                                yf[yIdx] = v0;
+                                if (hasNext) yf[yIdx + 1] = v1;
+                            }
+                        } else {
+                            y[yIdx] = OutT(v0);
+                            if (hasNext) y[yIdx + 1] = OutT(v1);
+                            if constexpr (store32) {
+                                if (y32 != nullptr) {
+                                    y32[yIdx] = v0;
+                                    if (hasNext) y32[yIdx + 1] = v1;
+                                }
                             }
                         }
                     }
@@ -485,22 +503,24 @@ METAL_FUNC void qwg_gemm_sg_gdn_inproj_dispatch(
 }
 
 template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false, bool HAS_TG = false,
-          typename OutT, bool DIRECT_STORE = false, typename TileMemT = QWSGTileMem>
+          typename OutT, bool DIRECT_STORE = false, typename TileMemT = QWSGTileMem,
+          bool MULTI_OUT = false>
 METAL_FUNC void qwg_gemm_sg_split_mode_dispatch(
     const device char* w, const device half* xh, device OutT* y,
     int K, int N, int M, uint mode,
     uint3 tgPos, uint lid, uint simd_gid,
-    threadgroup TileMemT& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
+    threadgroup TileMemT& tg, threadgroup const ushort4* shvqLut16 = nullptr,
+    uint outKind = 0u) {
     if (mode == 1u) {
-        qmm_t_sg_dual_impl<16, 64, 1, 4, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
-            w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+        qmm_t_sg_dual_impl<16, 64, 1, 4, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE, TileMemT, MULTI_OUT>(
+            w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16, outKind);
     } else if (!DIRECT_STORE || mode == 2u) {
-        qmm_t_sg_dual_impl<32, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
-            w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+        qmm_t_sg_dual_impl<32, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE, TileMemT, MULTI_OUT>(
+            w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16, outKind);
     } else {
         if constexpr (DIRECT_STORE) {
-            qmm_t_sg_dual_impl<64, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE>(
-                w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16);
+            qmm_t_sg_dual_impl<64, 64, 2, 2, OutT, false, false, false, AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, DIRECT_STORE, TileMemT, MULTI_OUT>(
+                w, xh, y, nullptr, K, N, M, K, N, tgPos, lid, simd_gid, tg, nullptr, nullptr, shvqLut16, outKind);
         }
     }
 }
@@ -512,16 +532,9 @@ METAL_FUNC void qwg_gemm_sg_f32_dispatch(
     threadgroup QWSGMoETileMem& tg, threadgroup const ushort4* shvqLut16 = nullptr) {
     const uint mode = (M >> 29u) & 3u;
     const int realM = int(M & 0x0FFFFFFFu);
-    if ((M & 0x80000000u) != 0u) {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half, true>(
-            w, xh, (device half*)y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
-    } else if ((M & 0x10000000u) != 0u) {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, bfloat, true>(
-            w, xh, (device bfloat*)y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
-    } else {
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float, true>(
-            w, xh, y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16);
-    }
+    const uint outKind = ((M & 0x80000000u) != 0u) ? 1u : (((M & 0x10000000u) != 0u) ? 2u : 0u);
+    qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float, true, QWSGMoETileMem, true>(
+        w, xh, y32, int(K), int(N), realM, mode, tgPos, lid, simd_gid, tg, shvqLut16, outKind);
 }
 
 template <int AQ_BITS = 0, int AQ_GROUP = 0, bool IS_SHVQ = false>
@@ -593,13 +606,10 @@ METAL_FUNC void qwg_moe_sg_split_f32_body(
     qw_moe_decode_tile(tileR[t], rowCount, int(tileBlock & 0x3Fu), bm, tidY);
     const uint3 tid = uint3(tgPos.x, tidY, 0);
     const uint mode = (bm == 16) ? 1u : ((bm == 32) ? 2u : 0u);
-    if ((tileBlock & 0x80000000u) != 0u) {
-        device half* ye16 = ((device half*)y32) + size_t(rowBase) * size_t(p.n);
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, half, true>(
-            we, xhe, ye16, int(p.k), int(p.n), rowCount, mode, tid, lid, simd_gid, tg, tgLut);
-    } else {
-        device float* ye = y32 + size_t(rowBase) * size_t(p.n);
-        qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float, true>(
-            we, xhe, ye, int(p.k), int(p.n), rowCount, mode, tid, lid, simd_gid, tg, tgLut);
-    }
+    const uint outKind = ((tileBlock & 0x80000000u) != 0u) ? 1u : 0u;
+    device float* ye = (outKind == 1u)
+        ? (device float*)(((device half*)y32) + size_t(rowBase) * size_t(p.n))
+        : (y32 + size_t(rowBase) * size_t(p.n));
+    qwg_gemm_sg_split_mode_dispatch<AQ_BITS, AQ_GROUP, IS_SHVQ, HAS_TG, float, true, QWSGMoETileMem, true>(
+        we, xhe, ye, int(p.k), int(p.n), rowCount, mode, tid, lid, simd_gid, tg, tgLut, outKind);
 }

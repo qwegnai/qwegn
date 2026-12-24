@@ -84,6 +84,14 @@ METAL_FUNC float qwg_mla_read_weight(device const char* blocks,
 
 // 4. Matrix-Absorbed Query Projection: q_abs[t, h, c] = sum_{r=0..255} q_nope[t, h, r] * W_{UK, h}[r, c].
 // Grid: (qHeads, (T + 7) / 8, 1), Threadgroup: (512, 1, 1).
+union QWMlaAbsorbTgMem {
+    struct {
+        alignas(16) half shQ[8][256];
+        ShvqMlaTgLut tgLut;
+    } prep;
+    alignas(16) float4 shPart[512];
+};
+
 template <bool SUB2>
 METAL_FUNC void qwg_mla_absorb_q_impl(
     device const half*       mlaQFull,
@@ -93,8 +101,7 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
     uint3                    tgPos,
     uint                     c,
     uint                     tgSize,
-    threadgroup float (&shQ)[8][256],
-    threadgroup ShvqMlaTgLut& tgLut
+    threadgroup QWMlaAbsorbTgMem& tgMem
 ) {
     const uint h = tgPos.x;
     const uint tBase = tgPos.y * 8u;
@@ -103,12 +110,12 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
     const uint inc = p.isIncumbent & 0xFFu;
 
     if (inc == 2u) {
-        qw_mla_load_shvq_lut<SUB2>(tgLut, p.bits, c, tgSize);
+        qw_mla_load_shvq_lut<SUB2>(tgMem.prep.tgLut, p.bits, c, tgSize);
     }
     for (uint idx = c; idx < validM * p.nopeDim; idx += tgSize) {
         const uint m = idx / p.nopeDim;
         const uint r = idx - m * p.nopeDim;
-        shQ[m][r] = float(mlaQFull[(size_t)(tBase + m) * p.qFullStride + h * p.nopeDim + r]);
+        tgMem.prep.shQ[m][r] = mlaQFull[(size_t)(tBase + m) * p.qFullStride + h * p.nopeDim + r];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -124,15 +131,14 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
             float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)
         };
         qw_mla_absorb_quad_slice<SUB2>(kvBBlocks, headRowBase, r0, r0 + sliceRows, quadIdx * 4u,
-                                       validM, p, shQ, tgLut, acc4);
-        threadgroup float4* shPart = (threadgroup float4*)shQ;
+                                       validM, p, tgMem.prep.shQ, tgMem.prep.tgLut, acc4);
         for (uint m = 0u; m < validM; ++m) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            shPart[c] = acc4[m];
+            tgMem.shPart[c] = acc4[m];
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (rSlice == 0u) {
-                const float4 sum4 = (shPart[quadIdx] + shPart[quadIdx + 128u])
-                    + (shPart[quadIdx + 256u] + shPart[quadIdx + 384u]);
+                const float4 sum4 = (tgMem.shPart[quadIdx] + tgMem.shPart[quadIdx + 128u])
+                    + (tgMem.shPart[quadIdx + 256u] + tgMem.shPart[quadIdx + 384u]);
                 *(device half4*)(qAbsOut + ((size_t)(tBase + m) * p.qHeads + h) * 512u + quadIdx * 4u) = half4(sum4);
             }
         }
@@ -147,7 +153,7 @@ METAL_FUNC void qwg_mla_absorb_q_impl(
             #pragma unroll
             for (uint m = 0u; m < 8u; ++m) {
                 if (m < validM) {
-                    acc[m] = fma(shQ[m][r], w, acc[m]);
+                    acc[m] = fma(float(tgMem.prep.shQ[m][r]), w, acc[m]);
                 }
             }
         }
@@ -166,9 +172,8 @@ kernel void qwg_mla_absorb_q(
     uint                     c          [[thread_index_in_threadgroup]],
     uint3                    tgSize3    [[threads_per_threadgroup]]
 ) {
-    alignas(16) threadgroup float shQ[8][256];
-    threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_absorb_q_impl<false>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, shQ, tgLut);
+    threadgroup QWMlaAbsorbTgMem tgMem;
+    qwg_mla_absorb_q_impl<false>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, tgMem);
 }
 
 kernel void qwg_mla_absorb_q_sub2(
@@ -180,9 +185,8 @@ kernel void qwg_mla_absorb_q_sub2(
     uint                     c          [[thread_index_in_threadgroup]],
     uint3                    tgSize3    [[threads_per_threadgroup]]
 ) {
-    alignas(16) threadgroup float shQ[8][256];
-    threadgroup ShvqMlaTgLut tgLut;
-    qwg_mla_absorb_q_impl<true>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, shQ, tgLut);
+    threadgroup QWMlaAbsorbTgMem tgMem;
+    qwg_mla_absorb_q_impl<true>(mlaQFull, kvBBlocks, qAbsOut, p, tgPos, c, tgSize3.x, tgMem);
 }
 
 // 5. Sparse Matrix-Absorbed Latent Attention over 4-token pools + causal tail.

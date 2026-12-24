@@ -382,6 +382,13 @@ extension QWHttpServer {
         let cfg = actor.getConfig()
         let persist = (payload?["persist"] as? Bool) ?? true
         if persist, !cfg.packPath.isEmpty {
+            if persistSessionModels {
+                QWLastSessionModelsStore.recordPrimaryLoaded(
+                    packPath: cfg.packPath,
+                    modelName: cfg.modelName,
+                    settingsURL: settingsFileURL
+                )
+            }
             var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
             if settings.modelPackPath != cfg.packPath || settings.modelName != cfg.modelName {
                 settings.modelPackPath = cfg.packPath
@@ -415,6 +422,9 @@ extension QWHttpServer {
             ?? (payload?["clearDefault"] as? Bool)
             ?? false
         let reclaimed = try await actor.unloadExplicit()
+        if persistSessionModels {
+            QWLastSessionModelsStore.recordPrimaryUnloaded(settingsURL: settingsFileURL)
+        }
         if clearDefault {
             var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
             if !settings.modelPackPath.isEmpty {

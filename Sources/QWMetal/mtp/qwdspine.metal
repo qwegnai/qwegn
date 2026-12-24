@@ -10,6 +10,7 @@
 #include "include/qw_fastmath_safe.metalh"
 #include "include/qw_spec_common.metalh"
 #include "include/qw_vec_pack.metalh"
+#include "include/qw_w4a8_tile16.metalh"
 using namespace metal;
 
 typedef QWH8 DSpineH8;
@@ -255,6 +256,62 @@ METAL_FUNC void qwg_dspine_refine_aq_scores(
     }
 }
 
+template <uint BITS, uint SUBS>
+METAL_FUNC void qwg_dspine_refine_tile16_scores(
+        device const void* headWeights,
+        device const half* xBase,
+        device float* refineTable,
+        uint cand,
+        uint H,
+        uint kLimit,
+        uint d,
+        uint kCurr,
+        uint lane) {
+    constexpr uint GRP = SUBS * 32u;
+    const uint Kg = H / GRP;
+    const uint bTile = cand >> 4u, r = cand & 15u, fm = r & 7u, rHi = r >> 3u;
+    const uint gPar = lane >> 2u, fnIdx = lane & 3u;
+    const uint wLane = ((fm & 4u) << 2u) | ((fnIdx & 2u) << 2u) | ((fm & 3u) << 1u) | (fnIdx & 1u);
+    device const Tile16_IntNAX<BITS, SUBS>* wTile =
+        (device const Tile16_IntNAX<BITS, SUBS>*)headWeights + size_t(bTile) * Kg;
+    _Pragma("clang loop unroll(disable)")
+    for (uint kp = 0u; kp < kLimit; ++kp) {
+        float acc = 0.0f;
+        _Pragma("clang loop unroll(disable)")
+        for (uint g = gPar; g < Kg; g += 8u) {
+            float dotV = 0.0f, xSum = 0.0f;
+            const size_t gOff = size_t(kp) * H + size_t(g) * GRP + fnIdx * 4u;
+            _Pragma("clang loop unroll(disable)")
+            for (uint sub = 0u; sub < SUBS; ++sub) {
+                const size_t xOff = gOff + (sub << 5u);
+                const float4 xLo = float4(*(device const half4*)(xBase + xOff));
+                const float4 xHi = float4(*(device const half4*)(xBase + xOff + 16u));
+                xSum += (xLo.x + xLo.y) + (xLo.z + xLo.w) + (xHi.x + xHi.y) + (xHi.z + xHi.w);
+                if constexpr (BITS == 8u) {
+                    const uint4 w = wTile[g].qs[sub][wLane];
+                    const char4 wLo = as_type<char4>(rHi ? w.y : w.x);
+                    const char4 wHi = as_type<char4>(rHi ? w.w : w.z);
+                    dotV += dot(float4(wLo), xLo) + dot(float4(wHi), xHi);
+                } else {
+                    const uint2 w = wTile[g].qs[sub][wLane];
+                    const uint word = rHi ? w.y : w.x;
+                    const uchar4 wLo = as_type<uchar4>(word & 0x0F0F0F0Fu);
+                    const uchar4 wHi = as_type<uchar4>((word >> 4u) & 0x0F0F0F0Fu);
+                    dotV += dot(float4(wLo), xLo) + dot(float4(wHi), xHi);
+                }
+            }
+            const half2 sb = wTile[g].sb[r];
+            if (BITS == 8u || QW_TILE16_DIRECT_BIAS) {
+                acc = fma(dotV, float(sb.x), fma(float(sb.y), xSum, acc));
+            } else {
+                acc = fma(fma(float(sb.y), xSum, dotV), float(sb.x), acc);
+            }
+        }
+        const float val = simd_sum(acc);
+        if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
+    }
+}
+
 template <bool SUB2>
 static inline void qwg_dspine_refine_scores_impl(
         device const void* headWeights,
@@ -298,6 +355,18 @@ static inline void qwg_dspine_refine_scores_impl(
             if (kp >= kLimit) break;
             float val = simd_sum(acc[kp]);
             if (lane == 0u) refineTable[(d * 16u + kp) * 16u + kCurr] = val;
+        }
+    } else if ((headMode & 0x20000000u) != 0u) {
+        const uint bits = headMode & 0xFFu;
+        const uint group = (headMode >> 8u) & 0xFFFFu;
+        const uint kLimit = (d == 0u) ? (safeTopK > 0u ? 1u : 0u) : safeTopK;
+        if (bits == 8u) {
+            if (group == 64u) qwg_dspine_refine_tile16_scores<8u, 2u>(headWeights, xBase, refineTable, cand, H, kLimit, d, kCurr, lane);
+            else if (group == 128u) qwg_dspine_refine_tile16_scores<8u, 4u>(headWeights, xBase, refineTable, cand, H, kLimit, d, kCurr, lane);
+        } else if (bits == 4u) {
+            if (group == 64u) qwg_dspine_refine_tile16_scores<4u, 2u>(headWeights, xBase, refineTable, cand, H, kLimit, d, kCurr, lane);
+            else if (group == 128u) qwg_dspine_refine_tile16_scores<4u, 4u>(headWeights, xBase, refineTable, cand, H, kLimit, d, kCurr, lane);
+            else if (group == 256u) qwg_dspine_refine_tile16_scores<4u, 8u>(headWeights, xBase, refineTable, cand, H, kLimit, d, kCurr, lane);
         }
     } else if ((headMode & 0x80000000u) != 0u) {
         const uint bits = headMode & 0xFFu;

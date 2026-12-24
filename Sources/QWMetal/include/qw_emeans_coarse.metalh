@@ -6,6 +6,8 @@
 #include "qw_fastmath_safe.metalh"
 using namespace metal;
 
+constant constexpr uint EMEANS_MAX_CLUSTER_CAP = 28u;
+
 struct EmeansSelParams {
     uint T;
     uint pos0;

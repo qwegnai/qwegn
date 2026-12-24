@@ -51,7 +51,7 @@ METAL_FUNC void qwg_moe_combine_store4(device float* out, device half* out16, si
     }
 }
 
-template <typename Traits>
+template <typename Traits, bool STREAM_M1 = false>
 METAL_FUNC float4 qwg_moe_rows4_f32_t(typename Traits::WeightPtr blocks,
                                       device const float* x,
                                       size_t rowBase, uint rowsLeft,
@@ -70,7 +70,7 @@ METAL_FUNC float4 qwg_moe_rows4_f32_t(typename Traits::WeightPtr blocks,
     for (uint g = lane; g < nBlocks; g += 32u) {
         const uint byteInGroup = Traits::byte_in_group(g);
         if constexpr (Traits::has_streamed_down()) {
-            if (QW_LOW_GPR) {
+            if (STREAM_M1 || QW_LOW_GPR) {
                 Traits::slice_dot_rows4_m1_acc(Traits::group_ptr(r0, g), st1, st2, st3, rowsLeft, byteInGroup,
                                                x + (g << 5u), tgLut, acc);
                 continue;
@@ -136,7 +136,7 @@ METAL_FUNC void qwg_moe_rows4_f32_2_t(typename Traits::WeightPtr blocks,
     acc1 = qwg_simd_reduce_down<32u>(acc1);
 }
 
-template <typename Traits>
+template <typename Traits, bool STREAM_M1 = false>
 METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
                                         device const float* xRow,
                                         uint wExp, uint r0, uint rowsLeft,
@@ -149,7 +149,7 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
         float v = 0.0f;
         for (uint s = ql; s < nSlices; s += 8u) {
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
+                if (STREAM_M1 || QW_LOW_GPR) {
                     v = Traits::slice_dot_1row_m1_stream_acc(Traits::group_ptr(rSub, s), Traits::byte_in_group(s), xRow + (s << 5u), tgLut, v);
                     continue;
                 }
@@ -169,7 +169,7 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
                 Traits::row_ptr(wSrc, (size_t)wExp * N + r0, rowStride), lane);
             bool streamed = false;
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
+                if (STREAM_M1 || QW_LOW_GPR) {
                     Traits::slice_dot_rows4_m1_acc(rp, rowStride, 2u * rowStride, 3u * rowStride, 4u, byteInGroup,
                                                    xRow + (lane << 5u), tgLut, vx);
                     streamed = true;
@@ -195,7 +195,7 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
             const uint byteInGroup = Traits::byte_in_group(s);
             typename Traits::WeightPtr gp = Traits::group_ptr(r0p, s);
             if constexpr (Traits::has_streamed_down()) {
-                if (QW_LOW_GPR) {
+                if (STREAM_M1 || QW_LOW_GPR) {
                     vx = Traits::slice_dot_rows2_m1_stream_acc(gp, rowStride, byteInGroup, xRow + (s << 5u), tgLut, vx);
                     continue;
                 }
@@ -209,7 +209,7 @@ METAL_FUNC float4 qwg_moe_down_rows4_1x(typename Traits::WeightPtr wSrc,
         const float2 vxHi = simd_shuffle_down(vx, 16);
         return float4(vx.x, vx.y, vxHi.x, vxHi.y);
     }
-    return qwg_moe_rows4_f32_t<Traits>(wSrc, xRow, (size_t)wExp * N + r0, rowsLeft, K, lane, tgLut);
+    return qwg_moe_rows4_f32_t<Traits, STREAM_M1>(wSrc, xRow, (size_t)wExp * N + r0, rowsLeft, K, lane, tgLut);
 }
 
 template <typename Traits, bool FMA_ACC = false>
@@ -391,6 +391,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
             }
             acc0 = qwg_simd_reduce_down<16u>(acc0);
             const float4 uAcc = simd_shuffle_down(acc0, 16);
+            if constexpr (Traits::has_tg_lut()) threadgroup_barrier(mem_flags::mem_threadgroup);
             if (lane == 0u) {
                 const uint c = sgi * 4u;
                 if (QW_HAS_SOFTCAP) {
@@ -482,6 +483,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                     }
                 }
             }
+            if constexpr (Traits::has_tg_lut()) threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
             for (uint m = 0u; m < 2u; ++m) {
                 if (m >= mCount) break;
@@ -620,6 +622,7 @@ METAL_FUNC void qwg_moe_gateup_f32_r1_body(typename Traits::WeightPtr w,
                 }
             }
         }
+        if constexpr (Traits::has_tg_lut()) threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint m = 0u; m < 4u; ++m) {
             if (m >= mCount) break;

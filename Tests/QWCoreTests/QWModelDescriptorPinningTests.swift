@@ -13,7 +13,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAll14FamiliesKeepBitIdenticalGeometryDigestV2AndTraitDefaults() throws {
-        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 25)
+        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 26)
         XCTAssertEqual(
             QWModelDescriptor.qwen38_27b.geometryDigestV2Hex,
             "9d6adc557a95b06707e353ac6379c9daa0ab1e597a86d779fbe4a0cd9e1b2a36"
@@ -244,7 +244,8 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         for fnName in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "sensenova_loop",
                        "glm5_next", "ernie5_5_moe", "maxwell_moe", "inkling2_loop", "bailing_moe_v3",
                        "gigachat4", "nanbeige", "qwen3", "qwen3_moe", "qwen2", "llama", "mistral", "ministral3",
-                       "lfm2", "lfm3", "d1_omni", "modernbert", "mistral_large5", "muse_glimmer", "muse_glimmer_text"] {
+                       "lfm2", "lfm3", "d1_omni", "modernbert", "mistral_large5", "muse_glimmer", "muse_glimmer_text",
+                       "deepseek_v41", "deepseek_v41_text"] {
             XCTAssertNotNil(QWModelFamilyRegistry.shared.spec(forModelType: fnName), fnName)
         }
         let fnSpec = QWModelFamilyRegistry.shared.spec(forModelType: "qwen4_exp")
@@ -645,6 +646,94 @@ final class QWModelDescriptorPinningTests: XCTestCase {
         XCTAssertEqual(d.visionTowerConfig?.useIJPosEncoding, true)
         XCTAssertEqual(d.visionTowerConfig?.videoCompressionRatio, 4)
         XCTAssertEqual(d.visionTowerConfig?.numPosEmbeds, 1024)
+        XCTAssertTrue(d.verifyInternalConsistency().isEmpty)
+    }
+
+    func testDeepSeekV41ConfigDecodeAndPinning() throws {
+        let ratios = [0, 0] + Array(repeating: 2, count: 18) + Array(repeating: 1, count: 20) + [0, 0, 0]
+        let cfg: [String: Any] = [
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+            "bos_token_id": 0, "eos_token_id": 1, "pad_token_id": 2, "image_token_id": 129264,
+            "text_config": [
+                "model_type": "deepseek_v41_text",
+                "vocab_size": 129280, "hidden_size": 5120, "moe_intermediate_size": 2304,
+                "num_hidden_layers": 40, "num_attention_heads": 64, "num_key_value_heads": 1,
+                "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280,
+                "o_lora_rank": 1024, "o_groups": 8, "hidden_act": "silu",
+                "swiglu_limit": 10.0, "rms_norm_eps": 1e-20, "tie_word_embeddings": false,
+                "max_position_embeddings": 1048576, "rope_theta": 10000,
+                "rope_scaling": [
+                    "rope_type": "yarn", "factor": 16, "beta_fast": 32, "beta_slow": 1,
+                    "original_max_position_embeddings": 65536,
+                ],
+                "n_routed_experts": 384, "n_shared_experts": 1, "num_experts_per_tok": 6,
+                "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc",
+                "norm_topk_prob": true, "routed_scaling_factor": 1.5,
+                "sliding_window": 128, "compress_ratios": ratios, "compress_rope_theta": 160000,
+                "kv_source_layer_ids": [2, 8, 14, 20],
+                "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+                "index_n_heads": 32, "index_head_dim": 128, "index_topk": 512,
+                "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8,
+                "hc_mult": 4, "hc_sinkhorn_iters": 20, "hc_eps": 1e-6,
+                "engram_layer_ids": [1, 14], "engram_num_embeddings": [384006168, 384016682],
+                "engram_max_ngram_size": 4, "engram_vocab_size": 16000000,
+                "engram_n_heads": 8, "engram_head_dim": 256, "engram_pad_token_id": 2,
+                "engram_compressed_vocab_size": 99092,
+                "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_noise_token_id": 128799,
+                "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256,
+                "dspark_n_routed_experts": 128, "dspark_num_experts_per_tok": 3,
+            ] as [String: Any],
+            "vision_config": [
+                "model_type": "deepseek_v41_vision", "num_hidden_layers": 32, "hidden_size": 1024,
+                "num_attention_heads": 16, "intermediate_size": 2816, "patch_size": 14,
+                "rope_theta": 10000, "downsample_ratio": 3, "max_image_tokens": 1024, "min_pixels": 295936,
+            ] as [String: Any],
+        ]
+        let d = try decodeJSON(cfg)
+        XCTAssertEqual(d.family, .deepseekV41)
+        XCTAssertEqual(d.role, .multimodalConditionalLM)
+        XCTAssertEqual(d.geometryDigestV2Hex, "135000972e4198c9c1ef024c52a7328fe8b78cc59fd8e170a7bac0467ba5d95f")
+        XCTAssertTrue(d.supportsExpertStreaming)
+        XCTAssertEqual(d.maxSpeculativeDrafts, 5)
+        XCTAssertEqual(d.compressedAttentionLayers.count, 40)
+        let hca = try XCTUnwrap(d.hcaConfig)
+        XCTAssertEqual(hca.compressRatio(forLayer: 0), 0)
+        XCTAssertEqual(hca.compressRatio(forLayer: 2), 2)
+        XCTAssertEqual(hca.compressRatio(forLayer: 20), 1)
+        XCTAssertEqual(hca.kvSourceLayer(forLayer: 0), nil)
+        XCTAssertEqual(hca.kvSourceLayer(forLayer: 5), 2)
+        XCTAssertEqual(hca.kvSourceLayer(forLayer: 39), 20)
+        XCTAssertTrue(hca.hasLearnedIndexer)
+        XCTAssertTrue(hca.usesCandidates(layer: 24))
+        XCTAssertFalse(hca.usesCandidates(layer: 20))
+        XCTAssertFalse(hca.usePerHeadQNorm)
+        XCTAssertFalse(hca.hasOutputGate)
+        XCTAssertFalse(hca.hasCompressorAPE)
+        let mhc = try XCTUnwrap(d.mhcConfig)
+        XCTAssertEqual(mhc.streams, 4)
+        XCTAssertTrue(mhc.shiftedPreMix)
+        XCTAssertFalse(mhc.additiveEps)
+        let eng = try XCTUnwrap(d.engramConfig)
+        XCTAssertEqual(eng.layerIds, [1, 14])
+        XCTAssertEqual(eng.hashColsPerLayer, 24)
+        XCTAssertEqual(eng.projInputDim, 6144)
+        let ds = try XCTUnwrap(d.dsparkConfig)
+        XCTAssertEqual(ds.blockSize, 5)
+        XCTAssertEqual(ds.numHiddenLayers, 3)
+        XCTAssertTrue(ds.captureBeforeLayer)
+        XCTAssertEqual(ds.numRoutedExperts, 128)
+        XCTAssertEqual(ds.expertsPerTok, 3)
+        let vis = try XCTUnwrap(d.visionTowerConfig)
+        XCTAssertEqual(vis.patchEmbedKind, .deepseekV41ViT)
+        XCTAssertEqual(vis.merge, 3)
+        XCTAssertTrue(vis.hasLearnedDelimiters)
+        XCTAssertEqual(d.moeRoutingConfig?.scoreFunction, "sqrtsoftplus")
+        XCTAssertEqual(d.moeRoutingConfig?.hasVisionExpertBias, true)
+        XCTAssertEqual(d.swigluClampConfig?.mode, .preSilu)
+        XCTAssertEqual(d.swigluClampConfig?.denseLimit, 10.0)
+        let kv1M = QWAdmissionPlan.perSequenceStateBytes(descriptor: d, kvDtype: .f16, contextTokens: 1_048_576, scratchPerSeq: 0).kv
+        XCTAssertLessThan(kv1M, 3_600_000_000)
         XCTAssertTrue(d.verifyInternalConsistency().isEmpty)
     }
 }

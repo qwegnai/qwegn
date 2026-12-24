@@ -80,6 +80,9 @@ extension QWDFlashDrafter {
             ] {
                 specs.append(dflashSpec(name))
             }
+            if headRotated != drafterRotated {
+                specs.append(QWHalPipelineSpec(name: "qwg_dspine_refine_scores", tile16DirectBias: headRotated))
+            }
         }
 
         let hasIncumbent = drafterContainers.contains { $0.isIncumbentContainer }
@@ -112,12 +115,22 @@ extension QWDFlashDrafter {
             }
         }
         for kind in drafterContainers {
+            if kind.isSWAR {
+                let clamps = config.swigluLimit > 0
+                    ? [QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)]
+                    : []
+                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(
+                    bits: kind.bits, useNAX: halCaps.isMetal4TensorCapable, swigluClamps: clamps, swigluRotated: drafterRotated
+                ))
+                continue
+            }
             if kind.isInt8NAX {
                 let clamps = config.swigluLimit > 0
                     ? [QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)]
                     : []
                 specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
-                    group: kind.groupSize, bits: kind.bits, useNAX: halCaps.isMetal4TensorCapable, swigluClamps: clamps
+                    group: kind.groupSize, bits: kind.bits, useNAX: halCaps.isMetal4TensorCapable,
+                    swigluClamps: clamps, tile16DirectBias: kind.isRotated, swigluRotated: kind.isRotated
                 ))
                 continue
             }

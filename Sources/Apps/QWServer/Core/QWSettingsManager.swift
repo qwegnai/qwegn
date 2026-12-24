@@ -194,4 +194,38 @@ public final class QWSettingsManager: @unchecked Sendable {
         cachedStat = SettingsStatFingerprint.probe(path: stdURL.path)
         cachedURL = stdURL
     }
+
+    /// One-time migration flipping legacy `lazyLoad: true` defaults to `false` for eager startup restore.
+    public func migrateLegacyLazyLoadDefaultIfNeeded(settingsURL: URL = defaultSettingsFileURL) {
+        lock.withLock {
+            let stdURL = settingsURL.standardizedFileURL
+            let dirURL = stdURL.deletingLastPathComponent()
+            let markerURL = dirURL.appendingPathComponent(".migrated-eager-restore", isDirectory: false)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: markerURL.path) { return }
+            do {
+                try QWPaths.ensurePrivateDirectory(dirURL)
+                if let data = try? Data(contentsOf: stdURL),
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   var decoded = try? JSONDecoder().decode(QWServerSettings.self, from: data),
+                   decoded.lazyLoad {
+                    decoded.lazyLoad = false
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    let updatedData = try encoder.encode(decoded)
+                    try updatedData.write(to: stdURL, options: .atomic)
+                    QWPaths.setPrivateFilePermissions(atPath: stdURL.path)
+                    cachedSettings = decoded
+                    cachedKeys = Set(object.keys)
+                    cachedStat = SettingsStatFingerprint.probe(path: stdURL.path)
+                    cachedURL = stdURL
+                    QWServerLogger.shared.log(.info, "Migrated legacy lazyLoad=true to false for automatic startup model restore.")
+                }
+                try Data("1\n".utf8).write(to: markerURL, options: .atomic)
+                QWPaths.setPrivateFilePermissions(atPath: markerURL.path)
+            } catch {
+                QWServerLogger.shared.log(.warn, "Failed to migrate legacy lazyLoad default: \(error)")
+            }
+        }
+    }
 }

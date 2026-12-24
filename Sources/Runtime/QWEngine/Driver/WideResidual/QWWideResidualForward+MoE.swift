@@ -45,7 +45,7 @@ extension QWWideResidualForward {
         )
         enc.memoryBarrier(scope: .buffers)
 
-        let shFlags: UInt32 = (weight.sharedW2.needsRotation ? 1 : 0) | (weight.sharedW2.needsRotation ? 0 : 2)
+        let shFlags: UInt32 = (weight.sharedW2.needsF16Input ? 1 : 0) | (weight.sharedW2.needsF16Input ? 0 : 2)
         encodeClampedReLU2(enc, srcBF16: session.denseInterBuf, outRotF16: session.denseInterBuf, outRawBF16: session.denseInterBuf, rows: t, width: sharedI, outFlags: shFlags)
 
         var rtp = WRRouterParams(
@@ -152,7 +152,7 @@ extension QWWideResidualForward {
         }
         enc.memoryBarrier(scope: .buffers)
 
-        let upFlags: UInt32 = (weight.routedUpProj.needsRotation ? 1 : 0) | (weight.routedUpProj.needsRotation ? 0 : 2)
+        let upFlags: UInt32 = (weight.routedUpProj.needsF16Input ? 1 : 0) | (weight.routedUpProj.needsF16Input ? 0 : 2)
         let latentEps = d.moeRoutingConfig?.latentNormEps ?? d.rmsEps
         var lcp = WRLatentCombineParams(
             T: UInt32(t), D: UInt32(latent), K: UInt32(kTop),

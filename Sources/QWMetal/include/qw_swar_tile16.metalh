@@ -1,0 +1,105 @@
+// qw_swar_tile16.metalh — RowStrip16_SWAR (SWAR_W3_G64) tile layout and carry-free unpackers.
+#pragma once
+
+#include <metal_stdlib>
+#include "qw_w4a8_tile16.metalh"
+#include "qw_weight_basis.metalh"
+using namespace metal;
+
+constant uint QW_SWAR_K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+
+struct Tile16_SWAR_W3_K64 {
+    uint c0[32];
+    uint c1[32];
+    uint fine[32];
+};
+
+struct QWSWARParams {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  yStride;
+    uint  flags;
+    float scale;
+    float logitScale;
+    float softcap;
+};
+
+struct QWSWARA16Params {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  xStride;
+    uint  yStride;
+    uint  flags;
+    float scale;
+    float logitScale;
+    float softcap;
+};
+
+struct QWSWARA16SwiGLUParams {
+    uint M;
+    uint I;
+    uint K;
+    uint xStride;
+    uint yStride;
+    uint flags;
+};
+
+struct QWSWARMoECompactParams {
+    uint  N;
+    uint  K;
+    uint  numExperts;
+    uint  residentE;
+    uint  flags;
+    float gateCap;
+    float upCap;
+};
+
+struct QWSWARMoENaxParams {
+    uint experts;
+    uint n;
+    uint k;
+    uint kg;
+    uint rowTiles;
+    uint colTiles;
+};
+
+METAL_FUNC uint qw_swar_bswap32(uint x) {
+    return ((x & 0xFFu) << 24u) | ((x & 0xFF00u) << 8u)
+         | ((x >> 8u) & 0xFF00u) | (x >> 24u);
+}
+
+// Carry-free signed int8 unpacker (-19..+19): zero Xsum, zero float cancellation.
+METAL_FUNC uint qw_swar_q2_f1_s8(uint st, uint phase, uint f8) {
+    const uint A = st * QW_SWAR_K0[phase];
+    const uint c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+    return ((c + f8) + 0x6D6D6D6Du) ^ 0x80808080u;
+}
+
+METAL_FUNC size_t qw_swar_w3_strip_bytes(uint K) {
+    return 64u + size_t(K >> 6u) * 384u;
+}
+
+METAL_FUNC device const float* qw_swar_strip_srow(device const uchar* W, size_t stripByteOff) {
+    return (device const float*)(W + stripByteOff);
+}
+
+METAL_FUNC device const Tile16_SWAR_W3_K64* qw_swar_strip_tiles(device const uchar* W, size_t stripByteOff) {
+    return (device const Tile16_SWAR_W3_K64*)(W + stripByteOff + 64u);
+}
+
+// Unpack one 32-K sub-tile (4 parallel byte steps) with bswap reuse and advance rolling state.
+METAL_FUNC uint4 qw_swar_w3_unpack_sub_s8(thread uint& st, uint pk, uint fShift) {
+    const uint bpk = qw_swar_bswap32(pk);
+    const uint st0 = (st << 8u) | (bpk >> 24u);
+    const uint st1 = (st << 16u) | (bpk >> 16u);
+    const uint st2 = (st << 24u) | (bpk >> 8u);
+    st = bpk;
+    return uint4(
+        qw_swar_q2_f1_s8(st0, 0u, (fShift << 3u) & 0x08080808u),
+        qw_swar_q2_f1_s8(st1, 1u, (fShift << 2u) & 0x08080808u),
+        qw_swar_q2_f1_s8(st2, 2u, (fShift << 1u) & 0x08080808u),
+        qw_swar_q2_f1_s8(bpk, 3u, fShift & 0x08080808u)
+    );
+}

@@ -28,13 +28,18 @@ constant bool QW_FWHT_ROTATED = true;
 /// rotation. A caller that applied the scale itself would have to know
 /// which basis it was in, and that is exactly the knowledge this gate
 /// exists to remove.
-METAL_FUNC float qwg_fwht32_lane_f32(float v, uint lane_id) {
-    if (!QW_FWHT_ROTATED) return v;
+/// Unconditional 32-point normalized WHT over one value per lane.
+METAL_FUNC float qwg_fwht32_lane_always_f32(float v, uint lane_id) {
     for (ushort s = 1; s < 32; s <<= 1) {
         const float p = simd_shuffle_xor(v, s);
         v = ((lane_id & s) == 0u) ? (v + p) : (p - v);
     }
     return v * 0.17677669529663689f;
+}
+
+METAL_FUNC float qwg_fwht32_lane_f32(float v, uint lane_id) {
+    if (!QW_FWHT_ROTATED) return v;
+    return qwg_fwht32_lane_always_f32(v, lane_id);
 }
 
 /// 32-point normalized WHT over 8 consecutive channels per lane (used by 16x32x32 NAX attention).
@@ -85,6 +90,10 @@ constant float QW_FC_GDN_GATE_SCALE   [[function_constant(235)]];
 #endif
 constant bool  QW_FC_QSA_DISABLED     [[function_constant(244)]];
 constant bool  QW_QSA_ENABLED = is_function_constant_defined(QW_FC_QSA_DISABLED) ? !QW_FC_QSA_DISABLED : true;
+constant bool  QW_FC_TILE16_DIRECT_BIAS [[function_constant(246)]];
+constant bool  QW_TILE16_DIRECT_BIAS = is_function_constant_defined(QW_FC_TILE16_DIRECT_BIAS) ? QW_FC_TILE16_DIRECT_BIAS : QW_FWHT_ROTATED;
+constant bool  QW_FC_SWIGLU_ROTATED     [[function_constant(247)]];
+constant bool  QW_SWIGLU_ROTATE_OUT = is_function_constant_defined(QW_FC_SWIGLU_ROTATED) ? QW_FC_SWIGLU_ROTATED : QW_FWHT_ROTATED;
 
 /// Generalized gated FFN activation: specializes at PSO creation time to bounded `SituAndMul`
 /// (`QW_FC_SITU_BETA > 0`), clamped `SwiGLU` (`QW_FC_SWIGLU_LIMIT > 0`), or standard `SwiGLU`.

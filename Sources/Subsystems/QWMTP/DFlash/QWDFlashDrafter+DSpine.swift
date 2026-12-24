@@ -366,17 +366,28 @@ extension QWDFlashDrafter {
             hTensor.bind(enc, index: 0)
             bs.refineNorm.bind(enc, index: 1)
         case .q4g(let hw):
-            if hw.isSHVQ {
-                headMode = 0x8000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
-                useSub2Refine = hw.bits == 1 || hw.bits == 15
-            } else if hw.bits == 4 && hw.groupSize == 32 {
-                headMode = hw.isIncumbentContainer ? 1 : 2
+            if hw.isInt8NAX {
+                headMode = 0x2000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
+                let directBias: Bool? = (hw.isRotated != hal.weightBasis.rotatesActivations) ? hw.isRotated : nil
+                let pso = (directBias == nil)
+                    ? dspinePSO.psoRefineScores
+                    : try hal.pipeline("qwg_dspine_refine_scores", tile16DirectBias: directBias)
+                enc.setComputePipelineState(pso)
+                hw.blocks.bind(enc, index: 0)
+                (hw.isRotated ? bs.refineRot : bs.refineNorm).bind(enc, index: 1)
             } else {
-                headMode = 0x4000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
+                if hw.isSHVQ {
+                    headMode = 0x8000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
+                    useSub2Refine = hw.bits == 1 || hw.bits == 15
+                } else if hw.bits == 4 && hw.groupSize == 32 {
+                    headMode = hw.isIncumbentContainer ? 1 : 2
+                } else {
+                    headMode = 0x4000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
+                }
+                enc.setComputePipelineState(useSub2Refine ? dspinePSO.psoRefineScoresSub2 : dspinePSO.psoRefineScores)
+                hw.blocks.bind(enc, index: 0)
+                (hw.isRotated ? bs.refineRot : bs.refineNorm).bind(enc, index: 1)
             }
-            enc.setComputePipelineState(useSub2Refine ? dspinePSO.psoRefineScoresSub2 : dspinePSO.psoRefineScores)
-            hw.blocks.bind(enc, index: 0)
-            (hw.isRotated ? bs.refineRot : bs.refineNorm).bind(enc, index: 1)
         }
         candidatesOut.bind(enc, index: 2)
         bs.refineTable.bind(enc, index: 3)

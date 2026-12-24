@@ -221,7 +221,7 @@ table.ledger tr.inspector-row td {
   color: var(--ink);
 }
 
-dialog#modal-switch-model { width: min(460px, 92vw); }
+dialog#modal-switch-model { width: min(500px, 92vw); }
 
 #toast-region {
   position: fixed;

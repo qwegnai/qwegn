@@ -56,6 +56,7 @@ sys.path.insert(0, str(SCRIPT_DIR / "oracle"))
 from hq_blocks import VALID_BITS, VALID_GROUPS, dequant_hq_blocks, hq_block_bytes  # noqa: E402
 from hq4 import dequant_hq4_g32_m5  # noqa: E402
 from shvq import any_block_bytes, dequant_any_blocks  # noqa: E402
+from w4a8_tile16 import dequant_tile16_w4a8, dequant_tile16_w8a8  # noqa: E402
 
 QLSA_MAGIC = b"QLSA"
 QLSA_VERSION = 1
@@ -259,7 +260,14 @@ class WeightReader:
                         return dequant_hq4_g32_m5(raw)
                     bits = int(hq["bits"])
                     grp = int(hq["group"])
-                    is_shvq = hq.get("vq") == "shvq1"
+                    vq = hq.get("vq")
+                    if vq in ("w4a8", "w8a8"):
+                        tile_bytes = (grp // 32) * 32 * (16 if bits == 8 else 8) + 64
+                        total = (n // 16) * (k // grp) * tile_bytes
+                        f.seek(int(entry["hq4_off"]))
+                        raw = np.frombuffer(f.read(total), dtype=np.uint8)
+                        return dequant_tile16_w8a8(raw, n, k, grp) if bits == 8 else dequant_tile16_w4a8(raw, n, k, grp)
+                    is_shvq = vq == "shvq1"
                     bbytes = any_block_bytes(bits, grp, is_m5=False, is_shvq=is_shvq)
                     nb = k // grp
                     f.seek(int(entry["hq4_off"]))

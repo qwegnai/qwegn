@@ -110,12 +110,8 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
                 const uint pv = (uint)vtab[page];
                 if (MODE == 0u) {
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
-                    device const half* sk = kpool + (uint64_t)pk * QW_PGEL + rowOff;
-                    device const half* sv = vpool + (uint64_t)pv * QW_PGEL + rowOff;
-                    *(threadgroup half4*)(kvblk + ob)      = *(device const half4*)sk;
-                    *(threadgroup half4*)(kvblk + ob + 4u) = *(device const half4*)(sk + 4u);
-                    *(threadgroup half4*)(vblk + ob)       = *(device const half4*)sv;
-                    *(threadgroup half4*)(vblk + ob + 4u)  = *(device const half4*)(sv + 4u);
+                    *(threadgroup uint4*)(kvblk + ob) = *(device const uint4*)(kpool + (uint64_t)pk * QW_PGEL + rowOff);
+                    *(threadgroup uint4*)(vblk + ob)  = *(device const uint4*)(vpool + (uint64_t)pv * QW_PGEL + rowOff);
                 } else if (MODE == 1u) {
                     qwg_q8_load8((const device char*)kpool, (uint64_t)pk * QW_Q8_PGE, slot, kvh, dim0, kvblk, ob);
                     qwg_q8_load8((const device char*)vpool, (uint64_t)pv * QW_Q8_PGE, slot, kvh, dim0, vblk, ob);
@@ -124,10 +120,8 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_f16_body(
                     qwg_q4_load8((const device uchar*)vpool, (uint64_t)pv * QW_Q4_PGE, slot, kvh, dim0, vblk, ob);
                 }
             } else {
-                *(threadgroup half4*)(kvblk + ob)      = half4(0.0h);
-                *(threadgroup half4*)(kvblk + ob + 4u) = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob)       = half4(0.0h);
-                *(threadgroup half4*)(vblk + ob + 4u)  = half4(0.0h);
+                *(threadgroup uint4*)(kvblk + ob) = uint4(0u);
+                *(threadgroup uint4*)(vblk + ob)  = uint4(0u);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

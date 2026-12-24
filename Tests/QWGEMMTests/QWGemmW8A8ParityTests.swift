@@ -91,6 +91,32 @@ final class QWGemmW8A8ParityTests: XCTestCase {
         return Float(total)
     }
 
+    private static func refA16Dot(
+        x: [Float], xOff: Int, q: [Int8], qOff: Int,
+        sc: [Float16], bi: [Float16], sOff: Int, k: Int, group: Int
+    ) -> Float {
+        let kg = k / group
+        var total: Double = 0
+        for g in 0..<kg {
+            let k0 = g * group
+            var dot: Double = 0
+            var xsum: Double = 0
+            for i in 0..<group {
+                let xv = Double(x[xOff + k0 + i])
+                xsum += xv
+                dot += xv * Double(q[qOff + k0 + i])
+            }
+            total += dot * Double(Float(sc[sOff + g])) + Double(Float(bi[sOff + g])) * xsum
+        }
+        return Float(total)
+    }
+
+    private static func floatToBF16(_ v: Float) -> UInt16 {
+        let u = v.bitPattern
+        if v.isNaN { return 0x7FC0 }
+        return UInt16((u &+ (0x7FFF &+ ((u >> 16) & 1))) >> 16)
+    }
+
     private static func makeBank(
         dev: any MTLDevice, q: [Int8], sc: [Float16], bi: [Float16],
         e: Int = 1, n: Int, k: Int, group: Int
@@ -102,7 +128,7 @@ final class QWGemmW8A8ParityTests: XCTestCase {
         withExtendedLifetime(buf) {
             Self.packTile16(q: q, scale: sc, bias: bi, eCount: e, n: n, k: k, group: group, into: buf.contents())
         }
-        return try XCTUnwrap(QWWeightView(blocks: t, n: e * n, k: k, containerKind: .w8a8Swiz(group: group)))
+        return try XCTUnwrap(QWWeightView(blocks: t, n: e * n, k: k, containerKind: .w8a8Swiz(group: group, rotated: false)))
     }
 
     func testDenseAndSwiGLUG64AndG128InclSkewedAndLowVariance() throws {
@@ -156,12 +182,22 @@ final class QWGemmW8A8ParityTests: XCTestCase {
 
             for m in [1, 2, 4, 16, 64, 131] {
                 let yT = try Self.makeTensor(hal.device, count: m * n, dtype: .f32)
+                let scr = try XCTUnwrap(hal.w4a8Scratch)
+                let useA16 = QWGemmW4A8.usesDirectA16(rows: m, n: n, k: k, useNAX: hal.caps.isMetal4TensorCapable)
+                if useA16 {
+                    let scrPtr = scr.buffer.contents().advanced(by: scr.xqOffset)
+                    memset(scrPtr, 0x5A, k)
+                }
                 let (cb, enc) = try XCTUnwrap(hal.begin())
                 try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: wDense, x: xT, y: yT, rows: m)
                 hal.end(cb, enc); cb.waitUntilCompleted()
                 XCTAssertNil(cb.error)
+                if useA16 {
+                    let scrPtr = scr.buffer.contents().advanced(by: scr.xqOffset)
+                    let sentinels = UnsafeBufferPointer(start: scrPtr.assumingMemoryBound(to: UInt8.self), count: k)
+                    XCTAssertTrue(sentinels.allSatisfy { $0 == 0x5A }, "W8A16 M=\(m) must bypass qwg_quant_a8")
+                }
                 let yp = yT.region.buffer.contents().assumingMemoryBound(to: Float.self)
-                let scr = try XCTUnwrap(hal.w4a8Scratch)
                 let xqPtr = scr.buffer.contents().advanced(by: scr.xqOffset).assumingMemoryBound(to: Int8.self)
                 let xscPtr = scr.buffer.contents().advanced(by: scr.xscOffset).assumingMemoryBound(to: Float.self)
                 let xsumPtr = scr.buffer.contents().advanced(by: scr.xsumOffset).assumingMemoryBound(to: Float.self)
@@ -171,7 +207,10 @@ final class QWGemmW8A8ParityTests: XCTestCase {
                         let got = yp[r * n + c]
                         XCTAssertTrue(got.isFinite, "g=\(grp) m=\(m) r=\(r) c=\(c) produced non-finite \(got)")
                         var refD: Double = 0
-                        if m <= 131 && scr.maxRows >= m {
+                        if useA16 {
+                            refD = Double(Self.refA16Dot(x: xF32Vals, xOff: r * k, q: q, qOff: c * k,
+                                                         sc: sc, bi: bi, sOff: c * kg, k: k, group: grp))
+                        } else if m <= 131 && scr.maxRows >= m {
                             for g in 0..<kg {
                                 var dot = 0
                                 let k0 = g * grp
@@ -191,8 +230,21 @@ final class QWGemmW8A8ParityTests: XCTestCase {
                     }
                 }
                 let relL2 = sqrt(num / max(den, 1e-12))
-                XCTAssertLessThan(relL2, 1e-5, "g=\(grp) m=\(m) dense exact-xq relL2=\(relL2) maxAbs=\(maxAbs)")
-                XCTAssertLessThan(maxRel, 1e-4, "g=\(grp) m=\(m) dense exact-xq maxRel=\(maxRel) maxAbs=\(maxAbs)")
+                XCTAssertLessThan(relL2, m == 1 ? 1e-4 : 1e-5, "g=\(grp) m=\(m) dense relL2=\(relL2) maxAbs=\(maxAbs)")
+                XCTAssertLessThan(maxRel, m == 1 ? 5e-4 : 1e-4, "g=\(grp) m=\(m) dense maxRel=\(maxRel) maxAbs=\(maxAbs)")
+            }
+
+            let yBF16 = try Self.makeTensor(hal.device, count: n, dtype: .bf16)
+            let yRef32 = try Self.makeTensor(hal.device, count: n, dtype: .f32)
+            let (cbBF, encBF) = try XCTUnwrap(hal.begin())
+            try QWGemmW4A8.encodeProjection(encBF, hal: hal, weight: wDense, x: xT, y: yBF16, rows: 1)
+            try QWGemmW4A8.encodeProjection(encBF, hal: hal, weight: wDense, x: xT, y: yRef32, rows: 1)
+            hal.end(cbBF, encBF); cbBF.waitUntilCompleted()
+            XCTAssertNil(cbBF.error)
+            let pBF = yBF16.region.buffer.contents().assumingMemoryBound(to: UInt16.self)
+            let pR32 = yRef32.region.buffer.contents().assumingMemoryBound(to: Float.self)
+            for c in 0..<n {
+                XCTAssertEqual(pBF[c], Self.floatToBF16(pR32[c]), "g=\(grp) W8A16 bf16 RNE c=\(c)")
             }
 
             for m in [1, 2, 16, 64] {
@@ -207,21 +259,29 @@ final class QWGemmW8A8ParityTests: XCTestCase {
                 let xscPtr = scr.buffer.contents().advanced(by: scr.xscOffset).assumingMemoryBound(to: Float.self)
                 let xsumPtr = scr.buffer.contents().advanced(by: scr.xsumOffset).assumingMemoryBound(to: Float.self)
                 var maxRel: Float = 0, num: Double = 0, den: Double = 0
+                let useA16 = m <= QWGemmW4A8.directA16MaxRows(useNAX: hal.caps.isMetal4TensorCapable)
                 for r in 0..<m {
                     for c in 0..<inter {
                         var gD: Double = 0, uD: Double = 0
-                        for g in 0..<kg {
-                            let k0 = g * grp
-                            var gd = 0, ud = 0
-                            for i in 0..<grp {
-                                let xq = Int(xqPtr[r * k + k0 + i])
-                                gd += xq * Int(q[c * k + k0 + i])
-                                ud += xq * Int(q[(inter + c) * k + k0 + i])
+                        if useA16 {
+                            gD = Double(Self.refA16Dot(x: xF32Vals, xOff: r * k, q: q, qOff: c * k,
+                                                       sc: sc, bi: bi, sOff: c * kg, k: k, group: grp))
+                            uD = Double(Self.refA16Dot(x: xF32Vals, xOff: r * k, q: q, qOff: (inter + c) * k,
+                                                       sc: sc, bi: bi, sOff: (inter + c) * kg, k: k, group: grp))
+                        } else {
+                            for g in 0..<kg {
+                                let k0 = g * grp
+                                var gd = 0, ud = 0
+                                for i in 0..<grp {
+                                    let xq = Int(xqPtr[r * k + k0 + i])
+                                    gd += xq * Int(q[c * k + k0 + i])
+                                    ud += xq * Int(q[(inter + c) * k + k0 + i])
+                                }
+                                let gm = g * m + r
+                                let xsc = Double(xscPtr[gm]), xs = Double(xsumPtr[gm])
+                                gD += Double(gd) * (Double(sc[c * kg + g]) * xsc) + Double(bi[c * kg + g]) * (xsc * xs)
+                                uD += Double(ud) * (Double(sc[(inter + c) * kg + g]) * xsc) + Double(bi[(inter + c) * kg + g]) * (xsc * xs)
                             }
-                            let gm = g * m + r
-                            let xsc = Double(xscPtr[gm]), xs = Double(xsumPtr[gm])
-                            gD += Double(gd) * (Double(sc[c * kg + g]) * xsc) + Double(bi[c * kg + g]) * (xsc * xs)
-                            uD += Double(ud) * (Double(sc[(inter + c) * kg + g]) * xsc) + Double(bi[(inter + c) * kg + g]) * (xsc * xs)
                         }
                         let gVal = Float(gD), uVal = Float(uD)
                         let ref = (gVal / (1.0 + exp(-gVal))) * uVal
@@ -255,7 +315,7 @@ final class QWGemmW8A8ParityTests: XCTestCase {
             let guBank = try Self.makeBank(dev: hal.device, q: guQ, sc: guS, bi: guB, e: experts, n: 2 * inter, k: h, group: grp)
             let dnBank = try Self.makeBank(dev: hal.device, q: dnQ, sc: dnS, bi: dnB, e: experts, n: h, k: inter, group: grp)
 
-            for rows in [1, 2, 4, 8, 16, 96] {
+            for rows in [1, 2, 4, 8, 16, 24, 96] {
                 let pairs = rows * topK
                 let x32Vals = (0..<(rows * h)).map { _ in Float(Float16(Float(Int(next() % 601) - 300) * 0.005)) }
                 let idsVals = (0..<pairs).map { i in Int32(rows == 96 ? (i % 2 == 0 ? 0 : 1) : ((i * 5 + 2) % experts)) }
@@ -300,20 +360,49 @@ final class QWGemmW8A8ParityTests: XCTestCase {
                         for r in 0..<topK {
                             let p = t * topK + r, e = Int(idsVals[p])
                             let actRef = (0..<inter).map { c -> Float in
-                                let gv = Self.refA8Dot(x: x32Vals, xOff: t * h, q: guQ, qOff: (e * 2 * inter + c) * h,
-                                                       sc: guS, bi: guB, sOff: (e * 2 * inter + c) * kgH, k: h, group: grp)
-                                let uv = Self.refA8Dot(x: x32Vals, xOff: t * h, q: guQ, qOff: (e * 2 * inter + inter + c) * h,
-                                                       sc: guS, bi: guB, sOff: (e * 2 * inter + inter + c) * kgH, k: h, group: grp)
+                                let gv = Self.refA16Dot(x: x32Vals, xOff: t * h, q: guQ, qOff: (e * 2 * inter + c) * h,
+                                                        sc: guS, bi: guB, sOff: (e * 2 * inter + c) * kgH, k: h, group: grp)
+                                let uv = Self.refA16Dot(x: x32Vals, xOff: t * h, q: guQ, qOff: (e * 2 * inter + inter + c) * h,
+                                                        sc: guS, bi: guB, sOff: (e * 2 * inter + inter + c) * kgH, k: h, group: grp)
                                 return (gv / (1.0 + exp(-gv))) * uv
                             }
                             for c in 0..<h {
-                                expected[c] += wtVals[p] * Self.refA8Dot(x: actRef, xOff: 0, q: dnQ, qOff: (e * h + c) * inter,
-                                                                        sc: dnS, bi: dnB, sOff: (e * h + c) * kgI, k: inter, group: grp)
+                                expected[c] += wtVals[p] * Self.refA16Dot(x: actRef, xOff: 0, q: dnQ, qOff: (e * h + c) * inter,
+                                                                         sc: dnS, bi: dnB, sOff: (e * h + c) * kgI, k: inter, group: grp)
                             }
                         }
                         for c in 0..<h { maxErr = max(maxErr, abs(op[t * h + c] - expected[c])) }
                     }
-                    XCTAssertLessThan(maxErr, 2e-2, "compact W8A8 g=\(grp) T=\(rows) maxErr=\(maxErr)")
+                    XCTAssertLessThan(maxErr, 1e-3, "compact W8A8 g=\(grp) T=\(rows) maxErr=\(maxErr)")
+                    if rows == 1 {
+                        let (cb1, enc1) = try XCTUnwrap(hal.begin())
+                        try QWGemm.encodeMoEGateUpF32R1(enc1, hal: hal, x: x32, bank: guBank, ids: ids, out: actBuf,
+                                                        rowsPerExpert: 2 * inter, routes: topK, tokens: 1, fuseSiluFwht: true)
+                        try QWGemm.encodeMoEDownSharedCombineF32(enc1, hal: hal, x: actBuf, bank: dnBank, rowsPerRoute: h,
+                                                                 routes: topK, weights: wts, shared: shared, gate: gate,
+                                                                 out: out, ids: ids, tokens: 1, skipShared: true)
+                        hal.end(cb1, enc1); cb1.waitUntilCompleted()
+                        XCTAssertNil(cb1.error)
+                        let op1 = out.region.buffer.contents().assumingMemoryBound(to: Float.self)
+                        var r1Err: Float = 0
+                        var expected = [Float](repeating: 0, count: h)
+                        for r in 0..<topK {
+                            let p = r, e = Int(idsVals[p])
+                            let actRef = (0..<inter).map { c -> Float in
+                                let gv = Self.refA16Dot(x: x32Vals, xOff: 0, q: guQ, qOff: (e * 2 * inter + c) * h,
+                                                        sc: guS, bi: guB, sOff: (e * 2 * inter + c) * kgH, k: h, group: grp)
+                                let uv = Self.refA16Dot(x: x32Vals, xOff: 0, q: guQ, qOff: (e * 2 * inter + inter + c) * h,
+                                                        sc: guS, bi: guB, sOff: (e * 2 * inter + inter + c) * kgH, k: h, group: grp)
+                                return (gv / (1.0 + exp(-gv))) * uv
+                            }
+                            for c in 0..<h {
+                                expected[c] += wtVals[p] * Self.refA16Dot(x: actRef, xOff: 0, q: dnQ, qOff: (e * h + c) * inter,
+                                                                         sc: dnS, bi: dnB, sOff: (e * h + c) * kgI, k: inter, group: grp)
+                            }
+                        }
+                        for c in 0..<h { r1Err = max(r1Err, abs(op1[c] - expected[c])) }
+                        XCTAssertLessThan(r1Err, 1e-3, "direct T=1 W8A8 g=\(grp) maxErr=\(r1Err)")
+                    }
                 } else {
                     let plan = QWGemm.MoETilePlan(experts: experts, pairs: pairs, gateUpRows: 2 * inter, downRows: h)
                     let tileE = try Self.makeTensor(hal.device, count: plan.maxTiles, dtype: .i32)
@@ -407,5 +496,46 @@ final class QWGemmW8A8ParityTests: XCTestCase {
                 XCTAssertEqual(got[r * k + c], want, accuracy: 1e-6)
             }
         }
+    }
+
+    func testW8A8KSplitEdgeCasesAndUnalignedM() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        try hal.prewarm(specs: QWGemmW4A8.requiredSpecs(group: 64, bits: 8, useNAX: hal.caps.isMetal4TensorCapable))
+        _ = try hal.prepareW4A8Scratch(maxRows: 16, maxK: 320)
+        hal.freezePipelines()
+        let grp = 64, n = 80
+        for k in [64, 192, 320] {
+            let kg = k / grp, maxM = 147
+            var seed: UInt64 = 0x88A8_0000 ^ UInt64(k)
+            func next() -> UInt64 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed }
+            let q = (0..<(n * k)).map { _ in Int8(Int(next() % 255) - 127) }
+            let sc = (0..<(n * kg)).map { _ in Float16(0.002 + Float(next() % 40) * 0.0001) }
+            let bi = (0..<(n * kg)).map { _ in Float16(Float(Int(next() % 21) - 10) * 0.01) }
+            let x16 = (0..<(maxM * k)).map { _ in Float16(Float(Int(next() % 1001) - 500) * 0.004) }
+            let x32 = x16.map(Float.init)
+            let wBank = try Self.makeBank(dev: hal.device, q: q, sc: sc, bi: bi, n: n, k: k, group: grp)
+            let xT = try Self.makeTensor(hal.device, count: maxM * k, dtype: .f16)
+            x16.withUnsafeBytes { raw in xT.region.buffer.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count) }
+            let yT = try Self.makeTensor(hal.device, count: maxM * n, dtype: .f32)
+            let scr = try XCTUnwrap(QWW4A8Scratch(device: hal.device, maxRows: maxM, maxK: k))
+            XCTAssertEqual(scr.maxRows % 64, 0)
+            for m in [1, 4, 8, 15, 67, 147] {
+                let (cb, enc) = try XCTUnwrap(hal.begin())
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: wBank, x: xT, y: yT, rows: m, scratch: scr)
+                hal.end(cb, enc); cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                let yp = yT.region.buffer.contents().assumingMemoryBound(to: Float.self)
+                let useA16 = QWGemmW4A8.usesDirectA16(rows: m, n: n, k: k, useNAX: hal.caps.isMetal4TensorCapable)
+                for r in 0..<m {
+                    for c in 0..<n {
+                        let ref = useA16
+                            ? Self.refA16Dot(x: x32, xOff: r * k, q: q, qOff: c * k, sc: sc, bi: bi, sOff: c * kg, k: k, group: grp)
+                            : Self.refA8Dot(x: x32, xOff: r * k, q: q, qOff: c * k, sc: sc, bi: bi, sOff: c * kg, k: k, group: grp)
+                        XCTAssertEqual(yp[r * n + c], ref, accuracy: max(1e-4, abs(ref) * 5e-4), "k=\(k) m=\(m) r=\(r) c=\(c)")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(hal.postFreezeMissCount, 0)
     }
 }

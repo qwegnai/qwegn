@@ -15,8 +15,15 @@ import numpy as np
 
 from hq_blocks import VALID_GROUPS
 from pack import pack_file, resolve_snapshot_dir, sha256
-from shvq import format_any_quant_spec, parse_any_quant_spec
 from verify import audit_pack
+from swar import is_swar_spec, parse_swar_spec, swar_eligible
+from w4a8_tile16 import (
+    is_tile16_spec,
+    parse_tile16_spec,
+    resolve_any_or_tile16_spec,
+    tile16_eligible,
+    validate_tile16_basis_consistency,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "oracle"))
 from emit_pack_identity import MODEL_ID, geo_v2  # noqa: E402
@@ -53,16 +60,59 @@ def parse_hybrid_pattern(pattern: str) -> list[LogicalBlock]:
     return blocks
 
 
+def _resolve_role_spec(raw: str, group_size: int | None):
+    if raw.strip().lower() == "bf16":
+        return "bf16", "bf16"
+    fmt, spec = resolve_any_or_tile16_spec(raw, default_group=group_size)
+    if isinstance(spec, tuple) and len(spec) >= 3 and spec[2]:
+        raise ValueError(
+            f"WideResidual does not support legacy incumbent HQ4_G32_M5 container ({raw!r}); "
+            "use hq4_g32 or hq4a8_g64"
+        )
+    return fmt, spec
+
+
 def resolve_nemochonk_quant_specs(
     quant: str,
     group_size: int | None,
     dense_quant: str | None,
-) -> tuple[str, tuple[int, int, bool, bool]]:
+):
     """Default dense projections to hq8_g32 for max fidelity alongside native MXFP4 experts."""
     raw_dense = dense_quant or ("hq8_g32" if quant == "hq4_g32_m5" and group_size is None else quant)
-    bits, grp, is_m5, is_shvq = parse_any_quant_spec(raw_dense, default_group=group_size)
-    fmt = format_any_quant_spec(bits, grp, is_m5=is_m5, is_shvq=is_shvq)
-    return fmt, (bits, grp, is_m5, is_shvq)
+    return _resolve_role_spec(raw_dense, group_size)
+
+
+def resolve_nemochonk_sensitive_spec(
+    dense_fmt: str,
+    dense_spec,
+    group_size: int | None,
+    sensitive_quant: str | None,
+):
+    """Resolve optional sensitive-module spec while rejecting mixed standard/rotated bases."""
+    if sensitive_quant is None:
+        return dense_fmt, dense_spec
+    sens_fmt, sens_spec = _resolve_role_spec(sensitive_quant, group_size)
+    active = [s for s in (dense_spec, sens_spec) if s != "bf16"]
+    validate_tile16_basis_consistency(*active)
+    return sens_fmt, sens_spec
+
+
+def _dense_spec_for(tensor, spec, bump, bucket="dense", name: str = ""):
+    if spec == "bf16":
+        bump("bf16")
+        return "bf16"
+    if is_swar_spec(spec):
+        bits, grp = parse_swar_spec(spec)
+        if not swar_eligible(name, tensor.shape, bits, grp):
+            bump("bf16")
+            return "bf16"
+        bump(bucket)
+        return spec
+    if is_tile16_spec(spec) and not tile16_eligible(tensor.shape, parse_tile16_spec(spec)[1]):
+        bump("bf16")
+        return "bf16"
+    bump(bucket)
+    return spec
 
 
 def normalize_nemochonk_config(
@@ -310,8 +360,7 @@ def _yield_gdp(reader: NemoShardReader, src_pfx: str, dst_pfx: str, dense_spec: 
         reader.get(f"{src_pfx}.wv.weight"),
         reader.get(f"{src_pfx}.wo_gate.weight"),
     ], dim=0).contiguous()
-    bump("dense")
-    yield f"{dst_pfx}.wqkv_gate.weight", wqkv_gate, dense_spec
+    yield f"{dst_pfx}.wqkv_gate.weight", wqkv_gate, _dense_spec_for(wqkv_gate, dense_spec, bump, name=f"{dst_pfx}.wqkv_gate.weight")
 
     conv_w = torch.cat([
         reader.get(f"{src_pfx}.q_conv1d.weight"),
@@ -335,26 +384,25 @@ def _yield_gdp(reader: NemoShardReader, src_pfx: str, dst_pfx: str, dense_spec: 
 
     bump("bf16")
     yield f"{dst_pfx}.o_norm.weight", reader.get(f"{src_pfx}.o_norm.weight"), "bf16"
-    bump("dense")
-    yield f"{dst_pfx}.o_proj.weight", reader.get(f"{src_pfx}.wo.weight"), dense_spec
+    o_t = reader.get(f"{src_pfx}.wo.weight")
+    yield f"{dst_pfx}.o_proj.weight", o_t, _dense_spec_for(o_t, dense_spec, bump, name=f"{dst_pfx}.o_proj.weight")
 
 
-def _yield_smqa(reader: NemoShardReader, src_pfx: str, dst_pfx: str, dense_spec: str, bump):
+def _yield_smqa(reader: NemoShardReader, src_pfx: str, dst_pfx: str, smqa_spec: str, bump, bucket: str = "sensitive"):
     import torch
     qkv = torch.cat([
         reader.get(f"{src_pfx}.wq.weight"),
         reader.get(f"{src_pfx}.wk.weight"),
         reader.get(f"{src_pfx}.wv.weight"),
     ], dim=0).contiguous()
-    bump("dense")
-    yield f"{dst_pfx}.qkv_proj.weight", qkv, dense_spec
-    bump("dense")
-    yield f"{dst_pfx}.o_proj.weight", reader.get(f"{src_pfx}.wo.weight"), dense_spec
+    yield f"{dst_pfx}.qkv_proj.weight", qkv, _dense_spec_for(qkv, smqa_spec, bump, bucket, name=f"{dst_pfx}.qkv_proj.weight")
+    wo_t = reader.get(f"{src_pfx}.wo.weight")
+    yield f"{dst_pfx}.o_proj.weight", wo_t, _dense_spec_for(wo_t, smqa_spec, bump, bucket, name=f"{dst_pfx}.o_proj.weight")
     for k in ("q_input_norm.weight", "q_input_norm.bias", "wk.weight", "weights_proj.weight", "k_norm.weight", "k_norm.bias"):
         bump("bf16")
         yield f"{dst_pfx}.indexer.{k}", reader.get(f"{src_pfx}.indexer.{k}"), "bf16"
-    bump("dense")
-    yield f"{dst_pfx}.indexer.wq_b.weight", reader.get(f"{src_pfx}.indexer.wq_b.weight"), dense_spec
+    wqb_t = reader.get(f"{src_pfx}.indexer.wq_b.weight")
+    yield f"{dst_pfx}.indexer.wq_b.weight", wqb_t, _dense_spec_for(wqb_t, smqa_spec, bump, bucket, name=f"{dst_pfx}.indexer.wq_b.weight")
 
 
 def _yield_moe(
@@ -363,8 +411,11 @@ def _yield_moe(
     dst_pfx: str,
     num_experts: int,
     has_shortcut_logit: bool,
-    dense_spec: str,
+    shared_spec: str,
+    latent_spec: str,
     bump,
+    shared_bucket: str = "dense",
+    latent_bucket: str = "sensitive",
 ):
     if has_shortcut_logit:
         bump("f32")
@@ -375,18 +426,18 @@ def _yield_moe(
     yield f"{dst_pfx}.gate.weight", reader.get(f"{src_pfx}.gate.weight"), "bf16"
     bump("f32")
     yield f"{dst_pfx}.router_biases", reader.get(f"{src_pfx}.router_biases"), "f32"
-    bump("dense")
-    yield f"{dst_pfx}.routed_down_proj.weight", reader.get(f"{src_pfx}.routed_expert_down_proj.weight"), dense_spec
+    rd_t = reader.get(f"{src_pfx}.routed_expert_down_proj.weight")
+    yield f"{dst_pfx}.routed_down_proj.weight", rd_t, _dense_spec_for(rd_t, latent_spec, bump, latent_bucket, name=f"{dst_pfx}.routed_down_proj.weight")
     bump("bf16")
     yield f"{dst_pfx}.routed_norm.weight", reader.get(f"{src_pfx}.routed_expert_norm.weight"), "bf16"
-    bump("dense")
-    yield f"{dst_pfx}.routed_up_proj.weight", reader.get(f"{src_pfx}.routed_expert_up_proj.weight"), dense_spec
+    ru_t = reader.get(f"{src_pfx}.routed_expert_up_proj.weight")
+    yield f"{dst_pfx}.routed_up_proj.weight", ru_t, _dense_spec_for(ru_t, latent_spec, bump, latent_bucket, name=f"{dst_pfx}.routed_up_proj.weight")
     for suffix in ("w1.weight", "w1.weight_scale", "w2.weight", "w2.weight_scale"):
         bump("u8_mxfp4")
         yield f"{dst_pfx}.experts.{suffix}", reader.stack_experts_u8(src_pfx, suffix, num_experts), "u8"
     for suffix in ("w1.weight", "w2.weight"):
-        bump("dense")
-        yield f"{dst_pfx}.shared.{suffix}", reader.get(f"{src_pfx}.shared_experts.{suffix}"), dense_spec
+        st = reader.get(f"{src_pfx}.shared_experts.{suffix}")
+        yield f"{dst_pfx}.shared.{suffix}", st, _dense_spec_for(st, shared_spec, bump, shared_bucket, name=f"{dst_pfx}.shared.{suffix}")
 
 
 def _expected_shapes_for_blocks(cfg: dict, blocks: list[LogicalBlock], reader: NemoShardReader) -> dict[str, list[int]]:
@@ -490,6 +541,9 @@ def quantize_nemochonk_model(
     quant: str = "hq4_g32_m5",
     group_size: int | None = None,
     dense_quant: str | None = None,
+    sensitive_quant: str | None = None,
+    head_quant: str | None = None,
+    mtp_quant: str | None = None,
     expert_quant: str | None = None,
     expert_down_quant: str | None = None,
     source_id: str | None = None,
@@ -517,7 +571,22 @@ def quantize_nemochonk_model(
     expected_shapes = _expected_shapes_for_blocks(cfg, blocks, reader)
 
     dense_fmt, dense_spec = resolve_nemochonk_quant_specs(quant, group_size, dense_quant)
-    quant_recorded = f"dense_{dense_fmt}__expert_mxfp4_g32"
+    sens_fmt, sens_spec = resolve_nemochonk_sensitive_spec(dense_fmt, dense_spec, group_size, sensitive_quant)
+    head_fmt, head_spec = _resolve_role_spec(head_quant, group_size) if head_quant is not None else (dense_fmt, dense_spec)
+    mtp_fmt, mtp_spec = _resolve_role_spec(mtp_quant, group_size) if mtp_quant is not None else (sens_fmt, sens_spec)
+    validate_tile16_basis_consistency(*(s for s in (dense_spec, sens_spec, head_spec, mtp_spec) if s != "bf16"))
+    quant_recorded = (
+        f"dense_{dense_fmt}_sens_{sens_fmt}__expert_mxfp4_g32"
+        if sensitive_quant is not None
+        else f"dense_{dense_fmt}__expert_mxfp4_g32"
+    )
+    if head_quant is not None and head_fmt != dense_fmt:
+        quant_recorded = f"{quant_recorded}__head_{head_fmt}"
+    if mtp_quant is not None and mtp_fmt != sens_fmt:
+        quant_recorded = f"{quant_recorded}__mtp_{mtp_fmt}"
+    sens_bucket = "sensitive" if sensitive_quant is not None else "dense"
+    head_bucket = "head" if head_quant is not None else "dense"
+    mtp_bucket = "mtp" if mtp_quant is not None else sens_bucket
     num_experts = int(cfg["num_experts"])
     has_sc_logit = bool(cfg["shortcut_moe_pos1"])
 
@@ -533,8 +602,8 @@ def quantize_nemochonk_model(
         yield "wide_residual.readout_logit", reader.get("wide_residual_readout.read_logit"), "f32"
         bump("bf16")
         yield "model.norm.weight", reader.get("norm.weight"), "bf16"
-        bump("dense")
-        yield "lm_head.weight", reader.get("output.weight"), dense_spec
+        lm_t = reader.get("output.weight")
+        yield "lm_head.weight", lm_t, _dense_spec_for(lm_t, head_spec, bump, head_bucket, name="lm_head.weight")
 
         for b in blocks:
             lp = f"model.layers.{b.logical_idx}"
@@ -545,7 +614,7 @@ def quantize_nemochonk_model(
             if b.attn_kind == "linear_attention":
                 yield from _yield_gdp(reader, f"{ap}.attention", f"{lp}.gdp", dense_spec, bump)
             else:
-                yield from _yield_smqa(reader, f"{ap}.attention", f"{lp}.self_attn", dense_spec, bump)
+                yield from _yield_smqa(reader, f"{ap}.attention", f"{lp}.self_attn", sens_spec, bump, sens_bucket)
 
             if b.ffn_kind != "none":
                 assert b.ffn_src is not None
@@ -554,11 +623,15 @@ def quantize_nemochonk_model(
                 bump("bf16")
                 yield f"{lp}.post_attention_layernorm.weight", reader.get(f"{fp}.ffn_norm.weight"), "bf16"
                 if b.ffn_kind == "dense":
-                    bump("dense", 2)
-                    yield f"{lp}.mlp.w1.weight", reader.get(f"{fp}.ffn.ffn.w1.weight"), dense_spec
-                    yield f"{lp}.mlp.w2.weight", reader.get(f"{fp}.ffn.ffn.w2.weight"), dense_spec
+                    w1_t = reader.get(f"{fp}.ffn.ffn.w1.weight")
+                    w2_t = reader.get(f"{fp}.ffn.ffn.w2.weight")
+                    yield f"{lp}.mlp.w1.weight", w1_t, _dense_spec_for(w1_t, dense_spec, bump, name=f"{lp}.mlp.w1.weight")
+                    yield f"{lp}.mlp.w2.weight", w2_t, _dense_spec_for(w2_t, dense_spec, bump, name=f"{lp}.mlp.w2.weight")
                 elif b.ffn_kind == "moe":
-                    yield from _yield_moe(reader, fp, f"{lp}.moe", num_experts, has_sc_logit, dense_spec, bump)
+                    yield from _yield_moe(
+                        reader, fp, f"{lp}.moe", num_experts, has_sc_logit,
+                        dense_spec, sens_spec, bump, "dense", sens_bucket,
+                    )
 
         if reader.has("mtp_linear.weight"):
             for src_n, dst_n in (
@@ -570,10 +643,13 @@ def quantize_nemochonk_model(
             ):
                 bump("bf16")
                 yield dst_n, reader.get(src_n), "bf16"
-            bump("dense")
-            yield "mtp.linear.weight", reader.get("mtp_linear.weight"), dense_spec
-            yield from _yield_smqa(reader, "mtp_layers.0.attention", "mtp.0.self_attn", dense_spec, bump)
-            yield from _yield_moe(reader, "mtp_layers.0", "mtp.0.moe", num_experts, False, dense_spec, bump)
+            mtp_l_t = reader.get("mtp_linear.weight")
+            yield "mtp.linear.weight", mtp_l_t, _dense_spec_for(mtp_l_t, mtp_spec, bump, mtp_bucket, name="mtp.linear.weight")
+            yield from _yield_smqa(reader, "mtp_layers.0.attention", "mtp.0.self_attn", mtp_spec, bump, mtp_bucket)
+            yield from _yield_moe(
+                reader, "mtp_layers.0", "mtp.0.moe", num_experts, False,
+                mtp_spec, mtp_spec, bump, mtp_bucket, mtp_bucket,
+            )
 
         for name in sorted(reader.shapes):
             if name.startswith(("vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter.")):

@@ -348,7 +348,7 @@ extension QWHyperStreamRuntime {
         defer { if !encEnded { enc.endEncoding() } }
         for rec in layerRecords {
             if let a = rec.attnState, let clusters = a.lsaClusters {
-                try QWGemm.encodeFnLSAClusterRange(
+                try QWQSAEncoders.encodeLSAClusterRange(
                     enc, hal: arena.hal, pooled: a.pooled, clusters: clusters,
                     pos0: 0, count: count, indexDim: rec.attn?.indexHeadDim ?? 128
                 )
@@ -356,7 +356,7 @@ extension QWHyperStreamRuntime {
         }
         if includeMTP, let mtp = self.mtp, let clusters = mtp.attnState1.lsaClusters {
             let idxDim = layerRecords.compactMap { $0.attn?.indexHeadDim }.first ?? 128
-            try QWGemm.encodeFnLSAClusterRange(
+            try QWQSAEncoders.encodeLSAClusterRange(
                 enc, hal: arena.hal, pooled: mtp.attnState1.pooled, clusters: clusters,
                 pos0: 0, count: count, indexDim: idxDim
             )

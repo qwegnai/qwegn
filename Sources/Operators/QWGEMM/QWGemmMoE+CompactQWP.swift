@@ -27,6 +27,7 @@ extension QWGemm {
         case .shvq(1, 64):                            return "qwg_moe_compact_shvq1_g64_gateup_f32"
         case .shvq(15, 32):                           return "qwg_moe_compact_shvq15_g32_gateup_f32"
         case .shvq(15, 64):                           return "qwg_moe_compact_shvq15_g64_gateup_f32"
+        case .shvq(15, 128):                          return "qwg_moe_compact_shvq15_g128_gateup_f32"
         case .shvq(2, 32):                            return "qwg_moe_compact_shvq2_g32_gateup_f32"
         case .shvq(2, 64):                            return "qwg_moe_compact_shvq2_g64_gateup_f32"
         case .shvq(2, 128):                           return "qwg_moe_compact_shvq2_g128_gateup_f32"
@@ -34,8 +35,9 @@ extension QWGemm {
         case .shvq(3, 64):                            return "qwg_moe_compact_shvq3_g64_gateup_f32"
         case .shvq(4, 32):                            return "qwg_moe_compact_shvq4_g32_gateup_f32"
         case .shvq(4, 64):                            return "qwg_moe_compact_shvq4_g64_gateup_f32"
-        case .w4a8Swiz(let g):                        return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 4)
-        case .w8a8Swiz(let g):                        return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 8)
+        case .w4a8Swiz(let g, _):                     return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 4)
+        case .w8a8Swiz(let g, _):                     return QWGemmW4A8.compactGateUpKernelName(group: g, bits: 8)
+        case .swar(let b, _):                         return QWGemmSWAR.compactGateUpKernelName(bits: b)
         default:                                      return nil
         }
     }
@@ -51,6 +53,7 @@ extension QWGemm {
         case .shvq(1, 64):                       return "qwg_moe_compact_shvq1_g64_down_f32"
         case .shvq(15, 32):                      return "qwg_moe_compact_shvq15_g32_down_f32"
         case .shvq(15, 64):                      return "qwg_moe_compact_shvq15_g64_down_f32"
+        case .shvq(15, 128):                     return "qwg_moe_compact_shvq15_g128_down_f32"
         case .shvq(2, 32):                       return "qwg_moe_compact_shvq2_g32_down_f32"
         case .shvq(2, 64):                       return "qwg_moe_compact_shvq2_g64_down_f32"
         case .shvq(2, 128):                      return "qwg_moe_compact_shvq2_g128_down_f32"
@@ -58,8 +61,9 @@ extension QWGemm {
         case .shvq(3, 64):                       return "qwg_moe_compact_shvq3_g64_down_f32"
         case .shvq(4, 32):                       return "qwg_moe_compact_shvq4_g32_down_f32"
         case .shvq(4, 64):                       return "qwg_moe_compact_shvq4_g64_down_f32"
-        case .w4a8Swiz(let g):                   return QWGemmW4A8.compactDownKernelName(group: g, bits: 4)
-        case .w8a8Swiz(let g):                   return QWGemmW4A8.compactDownKernelName(group: g, bits: 8)
+        case .w4a8Swiz(let g, _):                return QWGemmW4A8.compactDownKernelName(group: g, bits: 4)
+        case .w8a8Swiz(let g, _):                return QWGemmW4A8.compactDownKernelName(group: g, bits: 8)
+        case .swar(let b, _):                    return QWGemmSWAR.compactDownKernelName(bits: b)
         default:                                 return nil
         }
     }
@@ -70,24 +74,20 @@ extension QWGemm {
             && compactDownKernelName(for: down.containerKind) != nil
     }
 
-    /// Encodes active-bucket compact QWP MoE (`T <= 16`) followed by route reduction and shared-expert combine.
-    public static func encodeMoEQWPCompactRoutedCombine(
+    /// Encodes active-bucket compact QWP MoE (`T <= 16`) GateUp + Down into per-route `dnAccBuf` slots.
+    public static func encodeMoEQWPCompactGateUpDown(
         _ enc: any MTLComputeCommandEncoder, hal: QWHal,
         x: QWTensorValue, gateUp: QWWeightView, down: QWWeightView,
-        ids: QWTensorValue, weights: QWTensorValue,
-        shared: QWTensorValue, gate: QWTensorValue, out: QWTensorValue,
+        ids: QWTensorValue,
         expertOff: QWTensorValue, activeExperts: QWTensorValue, activeIndirect: QWTensorValue,
         sortedPairIdx: QWTensorValue, sortedTok: QWTensorValue,
         actBuf: QWTensorValue, dnAccBuf: QWTensorValue,
         hidden: Int, experts: Int, routes: Int, intermediate: Int, tokens: Int,
-        out16: QWTensorValue? = nil,
         coldGateUp: QWWeightView? = nil, coldDown: QWWeightView? = nil,
+        tileFilter: MoETileFilter = .all,
         gateSoftcap: Float = 0, upSoftcap: Float = 0,
-        applyFwht: Bool? = nil, skipShared: Bool = false,
-        unweightedSingle: Bool = false, numGroups: Int = 0,
+        applyFwht: Bool? = nil,
         concurrentBarriers: Bool = false,
-        skipOut32: Bool = false,
-        nofmaShared: Bool = true,
         swigluClamp: QWSwiGLUClampSpec? = nil
     ) throws {
         let hasSoftcap = (gateSoftcap > 0 || upSoftcap > 0)
@@ -120,14 +120,8 @@ extension QWGemm {
         }
         let pairs = tokens * routes
         guard x.shape.dtype == .f32, x.shape.elementCount >= tokens * hidden,
-              ids.shape.dtype == .i32, ids.shape.elementCount >= pairs,
-              weights.shape.dtype == .f32, weights.shape.elementCount >= pairs,
-              out.shape.dtype == .f32, out.shape.elementCount >= tokens * hidden else {
-            throw QWGemmError.badShape("compact QWP MoE input/output tensor dtype or size mismatch")
-        }
-        guard skipShared || (shared.shape.dtype == .f32 && shared.shape.elementCount >= tokens * hidden
-            && gate.shape.dtype == .f32 && gate.shape.elementCount >= tokens) else {
-            throw QWGemmError.badShape("compact QWP MoE shared/gate tensor mismatch")
+              ids.shape.dtype == .i32, ids.shape.elementCount >= pairs else {
+            throw QWGemmError.badShape("compact QWP MoE input tensor dtype or size mismatch")
         }
         guard expertOff.shape.elementCount >= experts + 1,
               activeExperts.shape.elementCount >= experts,
@@ -137,6 +131,110 @@ extension QWGemm {
               actBuf.shape.dtype == .f32, actBuf.shape.elementCount >= pairs * intermediate,
               dnAccBuf.shape.dtype == .f32, dnAccBuf.shape.elementCount >= pairs * hidden else {
             throw QWGemmError.badShape("compact QWP MoE scratch buffer too small")
+        }
+
+        @inline(__always) func barrier() {
+            if concurrentBarriers { enc.memoryBarrier(scope: .buffers) }
+        }
+
+        let bucketPlan = QWGemmFP.MoEActiveBucketPlan(
+            experts: experts, intermediate: intermediate, hidden: hidden, downTileRows: 32)
+        try encodeMoEGroupAndActiveBuckets(
+            enc, hal: hal, ids: ids, expertOff: expertOff,
+            activeExperts: activeExperts, activeIndirect: activeIndirect,
+            sortedPairIdx: sortedPairIdx, sortedTok: sortedTok,
+            experts: experts, totalPairs: pairs, routes: routes,
+            plan: bucketPlan, concurrentBarriers: concurrentBarriers,
+            tileFilter: tileFilter, residentExperts: guResidentE)
+        barrier()
+
+        let guParams = QWMoECompactQWPParams(
+            n: UInt32(2 * intermediate), k: UInt32(hidden),
+            numExperts: UInt32(experts), residentE: UInt32(guResidentE),
+            flags: (applyFwht ?? (down.isRotated && (intermediate % 32 == 0))) ? 1 : 0,
+            gateCap: gateSoftcap, upCap: upSoftcap)
+        // Direct host grid avoids AGX same-encoder indirect-buffer sync hazards; kernels early-return on tg.y >= activeArgs[0].
+        let maxFilteredE = tileFilter == .coldOnly ? max(1, experts - guResidentE) : experts
+        let activeGridY = max(1, min(maxFilteredE, pairs))
+        if gateUp.isSWAR {
+            try QWGemmSWAR.encodeCompactMoEGateUp(
+                enc, hal: hal, gateUp: gateUp, x: x, expertOff: expertOff,
+                activeExperts: activeExperts, activeIndirect: activeIndirect,
+                sortedTok: sortedTok, sortedPairIdx: sortedPairIdx, actBuf: actBuf,
+                coldGateUp: coldGateUp, intermediate: intermediate, hidden: hidden,
+                experts: experts, residentE: guResidentE, activeGridY: activeGridY,
+                applyFwht: applyFwht ?? (down.isRotated && (intermediate % 32 == 0)),
+                gateSoftcap: gateSoftcap, upSoftcap: upSoftcap, swigluClamp: swigluClamp
+            )
+        } else {
+            let guBias: Bool? = (gateUp.isRotated != hal.weightBasis.rotatesActivations) ? gateUp.isRotated : nil
+            enc.setComputePipelineState(try hal.pipeline(
+                guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp,
+                aqSingleRow: !gateUp.isInt8NAX && tokens == 1, hasSoftcap: hasSoftcap, tile16DirectBias: guBias))
+            enc.bindTensors(
+                gateUp.blocks, x, expertOff, activeExperts, activeIndirect,
+                sortedTok, sortedPairIdx, actBuf, (coldGateUp ?? gateUp).blocks, startIndex: 0)
+            enc.setPod(guParams, index: 9)
+            enc.dispatchThreadgroups(
+                MTLSize(width: max(1, bucketPlan.gateUpGridX), height: activeGridY, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        barrier()
+
+        if down.isSWAR {
+            try QWGemmSWAR.encodeCompactMoEDown(
+                enc, hal: hal, down: down, actBuf: actBuf, expertOff: expertOff,
+                activeExperts: activeExperts, activeIndirect: activeIndirect,
+                sortedPairIdx: sortedPairIdx, dnAccBuf: dnAccBuf, coldDown: coldDown,
+                hidden: hidden, intermediate: intermediate, experts: experts,
+                residentE: dnResidentE, activeGridY: activeGridY
+            )
+        } else {
+            let dnParams = QWMoECompactQWPParams(
+                n: UInt32(hidden), k: UInt32(intermediate),
+                numExperts: UInt32(experts), residentE: UInt32(dnResidentE),
+                flags: 0, gateCap: 0, upCap: 0)
+            let dnBias: Bool? = (down.isRotated != hal.weightBasis.rotatesActivations) ? down.isRotated : nil
+            enc.setComputePipelineState(try hal.pipeline(dnKernel, aqSingleRow: !down.isInt8NAX && tokens == 1, tile16DirectBias: dnBias))
+            enc.bindTensors(
+                down.blocks, actBuf, expertOff, activeExperts, activeIndirect,
+                sortedPairIdx, dnAccBuf, (coldDown ?? down).blocks, startIndex: 0)
+            enc.setPod(dnParams, index: 8)
+            enc.dispatchThreadgroups(
+                MTLSize(width: max(1, bucketPlan.downGridX), height: activeGridY, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        }
+        barrier()
+    }
+
+    /// Encodes active-bucket compact QWP MoE (`T <= 16`) followed by route reduction and shared-expert combine.
+    public static func encodeMoEQWPCompactRoutedCombine(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        x: QWTensorValue, gateUp: QWWeightView, down: QWWeightView,
+        ids: QWTensorValue, weights: QWTensorValue,
+        shared: QWTensorValue, gate: QWTensorValue, out: QWTensorValue,
+        expertOff: QWTensorValue, activeExperts: QWTensorValue, activeIndirect: QWTensorValue,
+        sortedPairIdx: QWTensorValue, sortedTok: QWTensorValue,
+        actBuf: QWTensorValue, dnAccBuf: QWTensorValue,
+        hidden: Int, experts: Int, routes: Int, intermediate: Int, tokens: Int,
+        out16: QWTensorValue? = nil,
+        coldGateUp: QWWeightView? = nil, coldDown: QWWeightView? = nil,
+        gateSoftcap: Float = 0, upSoftcap: Float = 0,
+        applyFwht: Bool? = nil, skipShared: Bool = false,
+        unweightedSingle: Bool = false, numGroups: Int = 0,
+        concurrentBarriers: Bool = false,
+        skipOut32: Bool = false,
+        nofmaShared: Bool = true,
+        swigluClamp: QWSwiGLUClampSpec? = nil
+    ) throws {
+        let pairs = tokens * routes
+        guard weights.shape.dtype == .f32, weights.shape.elementCount >= pairs,
+              out.shape.dtype == .f32, out.shape.elementCount >= tokens * hidden else {
+            throw QWGemmError.badShape("compact QWP MoE input/output tensor dtype or size mismatch")
+        }
+        guard skipShared || (shared.shape.dtype == .f32 && shared.shape.elementCount >= tokens * hidden
+            && gate.shape.dtype == .f32 && gate.shape.elementCount >= tokens) else {
+            throw QWGemmError.badShape("compact QWP MoE shared/gate tensor mismatch")
         }
         let effectiveOut16: QWTensorValue?
         if let o16 = out16 {
@@ -157,52 +255,16 @@ extension QWGemm {
             effectiveOut16 = nil
         }
 
-        @inline(__always) func barrier() {
-            if concurrentBarriers { enc.memoryBarrier(scope: .buffers) }
-        }
-
-        let bucketPlan = QWGemmFP.MoEActiveBucketPlan(
-            experts: experts, intermediate: intermediate, hidden: hidden, downTileRows: 32)
-        try encodeMoEGroupAndActiveBuckets(
-            enc, hal: hal, ids: ids, expertOff: expertOff,
-            activeExperts: activeExperts, activeIndirect: activeIndirect,
+        try encodeMoEQWPCompactGateUpDown(
+            enc, hal: hal, x: x, gateUp: gateUp, down: down, ids: ids,
+            expertOff: expertOff, activeExperts: activeExperts, activeIndirect: activeIndirect,
             sortedPairIdx: sortedPairIdx, sortedTok: sortedTok,
-            experts: experts, totalPairs: pairs, routes: routes,
-            plan: bucketPlan, concurrentBarriers: concurrentBarriers)
-        barrier()
-
-        let guParams = QWMoECompactQWPParams(
-            n: UInt32(2 * intermediate), k: UInt32(hidden),
-            numExperts: UInt32(experts), residentE: UInt32(guResidentE),
-            flags: (applyFwht ?? (down.isRotated && (intermediate % 32 == 0))) ? 1 : 0,
-            gateCap: gateSoftcap, upCap: upSoftcap)
-        // Direct host grid avoids AGX same-encoder indirect-buffer sync hazards; kernels early-return on tg.y >= activeArgs[0].
-        let activeGridY = max(1, min(experts, pairs))
-        enc.setComputePipelineState(try hal.pipeline(
-            guKernel, swigluClamp: hasSoftcap ? nil : swigluClamp,
-            aqSingleRow: tokens == 1, hasSoftcap: hasSoftcap))
-        enc.bindTensors(
-            gateUp.blocks, x, expertOff, activeExperts, activeIndirect,
-            sortedTok, sortedPairIdx, actBuf, (coldGateUp ?? gateUp).blocks, startIndex: 0)
-        enc.setPod(guParams, index: 9)
-        enc.dispatchThreadgroups(
-            MTLSize(width: max(1, bucketPlan.gateUpGridX), height: activeGridY, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        barrier()
-
-        let dnParams = QWMoECompactQWPParams(
-            n: UInt32(hidden), k: UInt32(intermediate),
-            numExperts: UInt32(experts), residentE: UInt32(dnResidentE),
-            flags: 0, gateCap: 0, upCap: 0)
-        enc.setComputePipelineState(try hal.pipeline(dnKernel, aqSingleRow: tokens == 1))
-        enc.bindTensors(
-            down.blocks, actBuf, expertOff, activeExperts, activeIndirect,
-            sortedPairIdx, dnAccBuf, (coldDown ?? down).blocks, startIndex: 0)
-        enc.setPod(dnParams, index: 8)
-        enc.dispatchThreadgroups(
-            MTLSize(width: max(1, bucketPlan.downGridX), height: activeGridY, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        barrier()
+            actBuf: actBuf, dnAccBuf: dnAccBuf,
+            hidden: hidden, experts: experts, routes: routes, intermediate: intermediate, tokens: tokens,
+            coldGateUp: coldGateUp, coldDown: coldDown,
+            gateSoftcap: gateSoftcap, upSoftcap: upSoftcap,
+            applyFwht: applyFwht, concurrentBarriers: concurrentBarriers,
+            swigluClamp: swigluClamp)
 
         try encodeMoEDownReduceCombineF32(
             enc, hal: hal, dnAcc: dnAccBuf, invPerm: nil, weights: weights,

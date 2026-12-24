@@ -12,6 +12,116 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [0.57.0] - 2026-12-25
+
+Qwegn v0.57.0 adds native `DeepSeek-V4.1-Flash-1214` support and delivers major `Tile16` speedups for `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`. It also bundles `qwg-agent` Secrets Vault, native macOS Background Automations, and `RowStrip16_SWAR` quantization.
+
+### Headline Gains (M5 Max, Quiet GPU)
+
+| Highlight | `v0.57.0` Result | Measured Gain | Key Feature & Quality |
+| :--- | :--- | :--- | :--- |
+| **`DeepSeek-V4.1-Flash-1214`** | **`59.03 tok/s`** DSpark | **`+39.3%`** DSpark · **`+13.0%` `B=3`** | 40L HCA, Engram, 32L ViT · **`0.0002`** KLD · `19.63 tok/s` on 16 GB M1 Pro |
+| **`Qwen4-35B-A3B` (`Tile16`)** | **`340.8 tok/s`** Phase 2 · **`5,682.2`** prefill | **`+42.2%`** prefill · **`+23.1%`** `DSpine` | `hq4a8_g64` MoE (**`121.49 tok/s`**) · `296.8 tok/s` `DSpine` |
+| **`Qwen3.8-Flash-Next` (`Tile16`)** | **`184.4 tok/s`** `DFlash-2` · **`77.8`** serial | **`+26.6%`** `DFlash-2` · **`+4.4%`** serial | Native `Tile16` HC kernels · `8`-SG `T=1` `gateup_r1` |
+| **`qwg-agent` Upgrades** | Secrets Vault · Automations | **6 Vault Modes** · **TOCTOU Seal** | Worktree `run_shell` `cwd` · Multi-tab & split-pane UI |
+
+### Speed Gains
+
+- **`Qwen3.8-Flash-Next` `Tile16` HC + `T=1` MoE (`+4.4%` serial, `+26.6%` `DFlash-2` code):** Add native `Tile16` `hc_down_inject` and `hc_up_mix` kernels, and dispatch `8` SGs on `T=1` `gateup_r1` (`77.8` / `184.4 tok/s`).
+- **`NemoChonk-Nano-95B` `Tile16` (`+10.8%` `MTP-3`, `+6.1%` `16K`, `-52.9%` KL):** Move dense linears to `HQ4A8_G64`/`HQ8A8_G64` (`53.35 GiB`, `0.0594` KL, `78/100` Code).
+- **`WideResidual` `c8192` prefill (`+2.8%` `16K q4`):** Promote default `4096` chunk to `8192` when free UMA exceeds `72 GiB`.
+- **`Tile16` `W4A16_m2` verify (`+2.9%` `4K d=1`, `+2.1%` short):** Route `M=2` Apple10 verify to `W4A16_m2` and keep `M=3..4` on NAX.
+- **`Qwen4-35B-A3B` `Tile16` Phase 2 (`+2.1%` `16K`, `+1.3%` `4K`):** Coalesce `G64` quant, hoist `sb`, and tile `gateup_swiglu` `TM=2` (`2776 ms`, `340.8 tok/s`).
+- **`Qwen4-35B-A3B` `Tile16` (`+23.1%` `DSpine`, `+10.4%` `T=1`, `+3.5%` prefill):** Prefetch `G64` tiles, route low-collision MoE to `r1`, and vectorize `down_nax` (`129.4` / `296.8 tok/s`).
+- **`SWAR_W3_G64` `M=1` GEMV (`+7.2%` to `+8.0%`, `+3.1%`–`+7.5%` `M=512`):** Reuse `bswap32`, disable unroll, and prefetch next tile (`563.44 GB/s` spike, `0` `g17s` I-cache flags).
+- **`DeepSeek-V4.1-Flash-1214` Wave 2 (`+13.0%` `B=3`, `+11.4%` adaptive `B=5`, `+8.4%` serial, `+8.9%` `4K` prefill):** Pack `HQ4A8_G256` dense weights and `SWAR_W3_G64` DSpark (`-393 MiB`, `0.0002` KLD).
+- **`SWAR_W3_G64` vs `SHVQ3_G64` (`1.50×` `M=512` prefill, `1.52×` warm `d1-2B`):** Add `RowStrip16_SWAR` INT8 NAX kernels (`83.24` vs `55.62 TFLOPS`, `31.70` vs `48.05 ms`, `-7.45%` weights).
+- **M1–M4 `d1-2B` `W8A8` (`6.90×` at `249` tok, `4.96×` at `29` tok):** Add zero-ULP Metal 3.2 `simdgroup_half8x8` kernels (`484.2` / `79.6 ms`).
+- **`GigaChat4` `524K` decode (`+579.3%` / `6.8×`):** Pool-weight `e-means` coarse selection and cap cluster size at 28 (`71.80 tok/s`, `p95 15 ms`).
+- **M1–M4 `Nanbeige4.3-3B` `DFlash-2` decode (`3.60×` at `D=3`, `2.35×` at `D=7`):** Add direct `W4A16` `m4` and zero-barrier `sg_m8` kernels (`27.57` / `16.98 tok/s`).
+- **M1–M4 `Nanbeige4.3-3B` `SHVQ4` decode (`2.52×` short, `2.50×` at `2K`, `2.41×` at `4K`):** Stage `ShvqTgLut<4>` in SRAM with low-GPR `256`-thread loops (`19.57` / `18.04` / `16.13 tok/s`).
+- **`Qwen3.8-27B` `DSpine-b16` decode (`+141.3%` / `2.41×`):** Run `W4A8_G64` RTN with `W8A8_G64` head (`58.39 tok/s`, `62.2%` accept rate).
+- **M1–M2 `GigaChat4` cold decode (`+99.8%` / `2.00×`):** Use two-phase overlap, widen `SHVQ4` decode to `512T`, and union head/MLA scratch (`11.05 tok/s`).
+- **`Nanbeige4.3-3B` mid-context decode (`+82.4%` at `3.3K`, `+64.4%` at `6.5K`):** Delay sparse LSA activation by KV precision and phase (`75.00 tok/s`).
+- **`Nanbeige4.3-3B` KV decode (`+73.9%` `f16` `6.5K`, `+57.7%` `q8` `13K`, `+58.4%` `q4` `39K`):** Activate 32-lane decode, KV-calibrated thresholds, and a `64K` MH-Direct cap.
+- **`GigaChat4` `262K` decode (`+73.8%`, `+3.8%` prefill):** Prevent `e-means` outlier underflow to single-TG fallback (`73.46 tok/s`, `p95 15 ms`).
+- **`Qwen4-35B-A3B` `hq4a8_g64` MoE (`+42.2%` prefill, `+22.7%` decode):** Use direct `W*A16` decode, `T=1` kernels, and pre-quantized grouped NAX (`5,682.2` / `121.49 tok/s`).
+- **`DeepSeek-V4.1-Flash-1214` DSpark decode (`+39.3%` vs serial, `+27.0%` `B=3`):** Add compact `SHVQ15_G128` MoE kernels and widen `ColdEventPipeline` to `rows<=8` (`59.03 tok/s`).
+- **`Inkling-2-Mini` `6.5K` decode (`+28.0%` `f16`, `+7.1%` `q8`, `+1.0%` `q4`):** Calibrate Sink-Rel decode sparse thresholds per KV mode (`80.8` / `82.7` / `93.1 tok/s`).
+- **M1–M4 `Nanbeige4.3-3B` `SHVQ4` `DFlash-2` decode (`+25.0%` at `D=3`, `+19.4%` at `D=7`):** Route `N>=2048` projections and `M>=5` heads to Metal 3.2 SG (`17.98` / `15.53 tok/s`).
+- **`Qwen3.8-27B` `DFlash-2` decode (`+22.7%`):** Pair `W4A8_G64` RTN target and drafter (`67.28 tok/s`, `-0.93 GiB` weights).
+- **`Muse-Glimmer-1.5-30B` `DFlash-2` mid-context decode (`+19.7%` at `6.6K`, `+22.0%` at `40K`):** Keep dense `verifyNAX` active below capability thresholds (`43.32 tok/s`).
+- **`Nanbeige4.3-3B` prefill (`+18.8%`):** Remove `Atile.load_safe` branches and reduce NAX `kloop` spills (`3,628.6 tok/s`).
+- **`Nanbeige4.3-3B` `W4A8_G64` decode (`+17.2%` vs `SHVQ4`, `+89.3%` vs prior `W4A16`):** Replace single-SG `M=1` GEMV with 4-SG K-split kernels (`92.40 tok/s`).
+- **`d1-2B` decision latency (`-13.4%` / `1.15×`):** Quantize `d1-2B` to `Tile16_W8A8_G64` (`52.55 ms`, `-35%` pack size).
+- **`Inkling-2-Mini` `4K` throughput (`+11.7%` prefill, `+11.5%` decode):** Skip sparse selection below the phase-aware KV threshold (`3,485` / `70.24 tok/s`).
+- **M1–M4 `SHVQ` MoE (`+10.3%` `DSpark`, `+9.6%` `D=7`, `+8.5%` `D=3`, `+2.8%` prefill):** Eliminate compact `down` spills and read `SHVQ2` SG LUTs direct (`19.12` / `170.1 tok/s`).
+- **M5+ `sMQA` NAX (`+4.6%` to `+10.8%` `5.3K` `smqa_attn`):** Store accumulators in plain registers and cut `q4`/`q8` spills `89%` (`-1,088 B`).
+- **M1–M4 `Qwen4-35B-A3B` `D=7` decode (`+8.5%` `DFlash-2`, `+2.3%` `DSpine`):** Model non-NAX `v4` chunk steps in `QWMoECostDraftPolicy` (`17.76` / `17.89 tok/s`).
+- **`Muse-Glimmer-1.5-30B` `DFlash-2` `f16` decode (`+8.0%`, `+8.1%` `q4` prefill):** Run zero-TG direct-device `f16` verify NAX and 16-byte KV loads (`30.1 tok/s`).
+- **`Nemotron-3.5-Decision-8B` latency (`-7.5%` med, `-10.3%` min):** Pack direct `Tile16_W8A8_G64` weights (`150.94 ms`, `-3.8%` pack size).
+- **M1–M4 paged MMA prefill (`-27.6%` attention slope, `+4.8%` `4K` prefill):** Cache `hd<=128` `Q` tiles in registers and hoist page lookups (`158.1 tok/s`).
+- **M5+ `Inkling-2-Mini` Sink-Rel NAX (`+1.0%` to `+4.6%` `flashAttn`):** Stage `relStage` in dedicated SRAM and hoist SWA ring modulo (`3` TGs/core).
+
+### Added
+
+- **`Tile16` Hyper-Connection kernels (`qwhc_w4a8.metal`):** Add coalesced `8`-row/TG `hc_down_inject` (`M=1..4`) and `hc_up_mix_h32` kernels over `W{4,8}A8` (`G64`/`G128`/`G256`).
+- **`RowStrip16_SWAR` (`SWAR_W3_G64`) container:** Add carry-free signed `int8_t` NAX, compact MoE, Metal 3.2 SG fallback kernels, and `QWW4A8Scratch` granularity tags.
+- **`DSpark` Wave 2 containers and packer:** Load `.swar` and `.w4a8Swiz` in `QWDSparkWeights`, auto-pin `wo_a` to `shvq4_g32`, and add `--dspark-only` mode.
+- **`SWAR_W3_G64` Metal beam packer:** Add `swar_metal_enc.mm`, `swar.py`, `pack_helpers.py`, and `--quant swar3` support in `pack.py` and `verify.py`.
+- **`DeepSeek-V4.1-Flash-1214` native support:** Add 40L shared-KV HCA, 2-level indexer, shifted mHC, `sqrtsoftplus` MoE, 2-layer Engram, DSpark MTP, 32L ViT, and spaced DSML.
+- **`DeepSeek-V4.1` out-of-core packer:** Quantize 48 HF shards layer-by-layer into `QWP-Mixed` (`SHVQ4_G32` dense, `SHVQ15_G128` experts, `HQ8_G32` head, `dspark.qwp`, `engram_router.json`).
+- **HyperStream cold-expert offload:** Stream 3D MoE experts via dynamic LRU and `ColdEventPipeline` (`19.63 tok/s` `DFlash-2` and `15.62 tok/s` serial on 16 GB M1 Pro).
+- **Metal 3.2 `W4A8`/`W8A8` SG GEMMs:** Add zero-ULP `qwg_gemm_w{4,8}a8_g*_sg` and `_sg_swiglu` kernels for M1–M4 Macs.
+- **Metal 3.2 `M=2..8` `Tile16` kernels:** Add zero-spill `w{4,8}a16_g*_m4` and zero-barrier `w{4,8}a8_g*_sg_m8` projection, SwiGLU, and argmax kernels for M1–M4 Macs.
+- **Direct BF16 `Tile16` packers:** Add `W4A8_G{64,128,256}` and `W8A8_G{64,128}` BF16 quantization adapters for dense, decision, DFlash, and `NemoChonk` packs.
+- **`NemoChonk` `sensitive_quant` option:** Support pure standard-basis `w4a8`/`w8a8` hybrid packs and reject mixed `Tile16`/rotated-HQ bases.
+- **Direct `M=1` `W4A16`/`W8A16` kernels:** Add 4-SG K-split GEMV, SwiGLU, and head argmax kernels with zero spills across `g13g`, `g15g`, and `g17s`.
+- **`BM=32` `W4A8`/`W8A8` NAX split:** Add zero-spill `nax_m32` kernels and enable F32 `WK2` dispatch for tail chunks.
+- **`audit_release` prefixes:** Accept `w8a8_`, `dense_w4a8_`, and `dense_w8a8_` values in `quant_recorded`.
+- **`qwg quantize` `Tile16` CLI:** Accept `w4a8_g{64,128,256}` and `w8a8_g{64,128}` specs plus `--head-quant` in `qwg quantize`.
+- **Basis-consistency validation:** Reject mixed `Tile16` standard-basis and rotated `HQ`/`SHVQ` overrides in `QWCli` and `pack.py`.
+- **`maxwell_adapter` `Tile16` support:** Add `w4a8`/`w8a8` and `--head-quant` support for `maxwell_moe` packs.
+- **`qwg-agent` Secrets Vault (`Spec 08`):** Add AES-GCM secrets with 6 vault modes, session-scoped keys, `pipe_fd` injection, env firewall, and WebUI drawer.
+- **`qwg-agent` Background Automations:** Add native macOS scheduled automations with guided-first drawer, TOCTOU seal, and session secret support.
+- **`qwg-agent` worktree `run_shell` & guard:** Add `run_shell` `cwd` with worktree context pill and subcommand-aware checks for `gh`, `kubectl`, `helm`, `terraform`, `launchctl`, and `rsync`.
+- **`qwg-agent` split-pane & multi-tab UI:** Tighten split-pane layout, open chats in new tabs, and add a Memory Pack button.
+
+### Changed
+
+- **M5+ `SHVQ` SwiGLU and router NAX kernels:** Eliminate `SHVQ*_g64` SwiGLU spills (`0 B`) and cut `qwg_router_nax*` spills by `67%` at bit-exact parity.
+- **32-lane `hd<=128` decode and KV loads:** Enable 32 SIMD lanes for `hd<=128` decode and size sparse decode threadgroup memory dynamically.
+- **`64K` one-stage MH-Direct LSA cap:** Raise `mhOneStageCap` to `16,384` blocks (`64K`) and separate decode sparse multipliers from `verifyNAX`.
+- **`W4A8` default quantization:** Change `clip_search` default to `False` (affine RTN) to preserve outlier weights and raise Code-100 (`62/100` `Nanbeige`, `76/100` `Qwen3.8-27B`).
+- **`QWW4A8Scratch` row alignment:** Round scratch rows to multiples of 64 so NAX kernels use unconditional `Atile.load`.
+- **Capability-based LSA activation:** Derive sparse thresholds in `QWLSAConfig` from phase, direct-head support, and `QWKVMode.bitsPerElement` across `QWEngine`, `QWMTP`, and `QWInkling2`.
+- **Coarse selection seams:** Unify MLA and HCA coarse dispatch on `QWCoarseSelectionPipeline`, remove Wave-3A `QWGemm` QSA shims, and drop unused `QWMLP` imports.
+
+### Fixed
+
+- **Raw-BF16 `QWP1` basis:** Select `.standard` basis in `weightFormatChoice` when a pack contains zero `hq4_off` tensors.
+- **`WideResidual` container guard:** Reject unsupported incumbent `HQ4_G32_M5` blocks in the loader and `nemochonk_adapter.py`.
+- **`qwg inspect` quant labels:** Print exact `hq4a8`, `hq8a8`, `w4a8`, `w8a8`, and `swar3` container kinds.
+- **Metal 3 `SG` `W4A8` occupancy and asymmetric `SWAR` MoE:** Union `QWSGW4A8Mem` buffers (`0` TG cliffs) and support mixed `SWAR`+`HQ4A8` `T=1` MoE.
+- **HCA `1M` KV admission:** Pass `kvMode` into `FixedComponentFootprint.compute` so `q8`/`q4` HCA packs admit `1,048,576` tokens.
+- **All-HCA prefix-cache prepare:** Honor `kvCache.hasSlidingWindow` in `prepareSuffixKVCacheWrites` to prevent `outOfPages` on `>= 8K` cached prompts.
+- **DSpark `f16` tap overflow:** Store `tapBuf` in `f32`, row-scale before `mainProj`, and evaluate `qwg_mhc_merge_f16` final norm in `f32`.
+- **DSML typed tool arguments:** Coerce explicit boolean, integer, number, and object schema fields when a model emits `string="true"`.
+- **HyperStream 16 GB UMA sizing:** Exclude unloaded `visual.*` weights, rightsize `weightsSub`, and omit unused batch scratch on single-session runs.
+- **Tight-RAM auto residency (`<= 24 GiB`):** Raise safety margin to `1536 MiB` and remove reclaim overshoot to prevent Jetsam `SIGKILL`.
+- **`e-means` cluster skew and underflow:** Enforce a 28-pool cluster cap and pool-weighted radix collection across LSA, QSA, and MLA kernels.
+- **`W4A8`/`W8A8` head telemetry labels:** Report `W4A8_G*` and `W8A8_G*` LM heads before `HQ*` fallback labels in `QWBackendFacts.entryStorageLabel`.
+- **MLA/HCA `Tile16` guards:** Fail fast with `preconditionFailure` when `kvBProj` or `woA` receives a `w4a8Swiz`/`w8a8Swiz` container.
+- **Model Hub update resilience:** Reuse cached HF trees per commit SHA, retry transient tree errors once, and fall back to receipt commit SHAs.
+- **Hub revision visibility:** Hash un-sidecared LFS files up to `8 MiB`, add `Updated` stickers for uninstalled revisions, and display `Rev YYYY-MM-DD` pills.
+- **Launch auto-start resilience:** Start `qwg-menu` lifecycle after `acquireMenuLock(retryTimeoutSeconds:)`, handle exiting daemons, reload settings from disk, and warn on model validation errors.
+- **Last-session model restore:** Track loaded primary and decision models in `~/.qwg/last-session.json`, migrate legacy `lazyLoad: true` once, and clamp restored decision capabilities.
+- **Post-update automatic relaunch:** Stop `qwg serve` in `.pkg` `preinstall`, relaunch `/Applications/Qwegn.app` in `postinstall`, and add detached swap relaunch for `.dmg` updates.
+- **WebUI switch-model modal:** Prevent flex-shrink row overlap in `#modal-switch-model`, reset scroll on open, and guard double-clicks during model switches.
+- **`Int8NAX` MTP head dispatch:** Route `isInt8NAX` draft heads to `QWGemmW4A8.encodeHeadStage1Argmax` and fix `Qwen3.8-27B` `invalid token -1` crashes.
+- **`DSpine` `Tile16` refinement:** Add `qwg_dspine_refine_tile16_scores` for `W4A8`/`W8A8` heads and guard `QWEchoDraftEncoder` and `QWGemmF32` seams.
+- **`skipQuantA8` at `M=1`:** Keep direct `W4A16`/`W8A16` dispatch active when callers pass `skipQuantA8: true`.
+
 ## [0.56.0] - 2026-12-20
 
 Qwegn v0.56.0 adds native `Muse-Glimmer-1.5-30B` QAD support, INT4/INT8 NAX containers, and lossless HF importers. It also ships major `qwg-agent` upgrades for permissions, sampling, rule files, and UI control.

@@ -300,6 +300,34 @@ final class QWMoECostDraftPolicyTests: XCTestCase {
         XCTAssertGreaterThan(policy.confidenceCalibration, 1.0)
     }
 
+    func testNonNaxDenseChunkingCliffAndColdResidencyStability() throws {
+        let fullGeo = try makeFlashNextGeometry()
+        let coldGeo = fullGeo.withResidentExperts(96)
+        let fullPolicy = QWMoECostDraftPolicy(geometry: fullGeo, fixedWindow: false)
+        let coldPolicy = QWMoECostDraftPolicy(geometry: coldGeo, fixedWindow: false)
+        XCTAssertEqual(coldPolicy.expertBytesPerUnique, fullPolicy.expertBytesPerUnique, accuracy: 1e-9)
+
+        // Non-NAX dense v4 4-row chunking cliff increases verify cost sharply at rows=5 vs rows=4,
+        // while NAX (denseMaxPairRows=16) stays smooth across rows=1...8.
+        let c4NonNax = fullPolicy.verifyCostBytes(verifyRows: 4, denseMaxPairRows: 4)
+        let c5NonNax = fullPolicy.verifyCostBytes(verifyRows: 5, denseMaxPairRows: 4)
+        let c4Nax = fullPolicy.verifyCostBytes(verifyRows: 4, denseMaxPairRows: 16)
+        let c5Nax = fullPolicy.verifyCostBytes(verifyRows: 5, denseMaxPairRows: 16)
+        XCTAssertEqual(c4NonNax, c4Nax, accuracy: 1e-9)
+        XCTAssertGreaterThan(c5NonNax - c4NonNax, (c5Nax - c4Nax) * 2.0)
+
+        let moderateTail: [Float] = [0.92, 0.88, 0.85, 0.55, 0.50, 0.45, 0.40]
+        let kNonNax = fullPolicy.optimalDraftCount(draftProbs: moderateTail, denseMaxPairRows: 4)
+        let kNax = fullPolicy.optimalDraftCount(draftProbs: moderateTail, denseMaxPairRows: 16)
+        XCTAssertLessThanOrEqual(kNonNax, 3)
+        XCTAssertGreaterThanOrEqual(kNax, kNonNax)
+
+        // M3 Pro/Max gpr96Pro (denseMaxPairRows=2) sees its chunking step at rows=3 vs rows=2.
+        let c2Gpr96 = fullPolicy.verifyCostBytes(verifyRows: 2, denseMaxPairRows: 2)
+        let c3Gpr96 = fullPolicy.verifyCostBytes(verifyRows: 3, denseMaxPairRows: 2)
+        XCTAssertGreaterThan(c3Gpr96 - c2Gpr96, (c5Nax - c4Nax) * 2.0)
+    }
+
     func testLongContextQSACostModelAndPairwiseSharedPreference() throws {
         var text: [String: Any] = [
             "model_type": "qwen4_exp_text",

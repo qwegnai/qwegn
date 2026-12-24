@@ -156,7 +156,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
     public static let maxSlots = 4
 
     unowned let engine: QWHyperStreamRuntime
-    let coordinator = QWBatchSlotCoordinator<FNBatchJob>(maxSlots: FNGPUBatchScheduler.maxSlots)
+    let coordinator: QWBatchSlotCoordinator<FNBatchJob>
 
     var slotStates: [FNBatchSlotState]
     var batchArena: QWArena?
@@ -173,6 +173,8 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     public init(engine: QWHyperStreamRuntime) {
         self.engine = engine
+        self.coordinator = QWBatchSlotCoordinator<FNBatchJob>(
+            maxSlots: min(Self.maxSlots, max(1, engine.maxConcurrentSessions)))
         engine.materializeDeferredGDNStates()
         let numLayers = engine.layerRecords.count
         var s0GdnStates = [[QWTensorValue]](repeating: [], count: numLayers)
@@ -346,9 +348,12 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             bSlots.append(.init(weights: rec.weights, scratch: scr4, attn: st4, ple: rec.ple))
         }
         self.batchArena = bArena
-        self.batchStack = try FNGPUDecodeStack(arena: bArena, ctx: engine.ctx, slots: bSlots,
-                                               hidden: engine.hidden, hc: engine.hc, rows: Self.maxSlots,
-                                               gpuPLETable: engine.gpuPLETable)
+        let bStack = try FNGPUDecodeStack(arena: bArena, ctx: engine.ctx, slots: bSlots,
+                                          hidden: engine.hidden, hc: engine.hc, rows: Self.maxSlots,
+                                          gpuPLETable: engine.gpuPLETable)
+        bStack.coldEvents = engine.coldEventsPipeline
+        bStack.coldEventOverlap = engine.coldEventOverlap
+        self.batchStack = bStack
     }
 
     func flushSingleSlot0IfNeeded(skipGPU: Bool = false) {

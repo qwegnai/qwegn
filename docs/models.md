@@ -199,6 +199,11 @@ Official speculative drafters on Hugging Face:
   <img src="../assets/qwegn_memory_pack_experiments.svg" alt="QWMemoryPack Live Benchmarks" width="100%">
 </p>
 
+### NemoChonk-Nano-95B-A7B-Preview
+
+40-layer `mistral_large5` (`WideResidual` `3` streams, `32` Gated DeltaProduct `H_hh=3` + `8` SparseMQA-DSA Top-`2048`, `28` Latent MoE layers with `512` experts, `1` MTP layer `depth=3`, `30L` Pixtral ViT, Tekken v15 `262,144` vocab, `1M` native context):
+- **[`NemoChonk-Nano-95B-A7B-Preview-QWP_4`](https://huggingface.co/qwegnai/NemoChonk-Nano-95B-A7B-Preview-QWP_4)** (*Qwegn `v0.57.0+`*, `53.35 GiB` disk / `57,287,329,815` B, `MXFP4_G32` lossless experts + `Tile16 HQ8A8_G64` on `mtp`/`smqa`/`routed_latent` + `Tile16 HQ4A8_G64` dense/head — **`0.0594 nats`** mean exact BF16 Forward KL (`-52.9%` vs `0.1260` prior `HQ4_G32`/`HQ8_G32`), **`0.0040`** median KL, **`95.83%`** Top-1 / **`82.50%`** Top-5, **`23.51 dB`** weighted dense SQNR, **`2,682.9 tok/s`** `4K q4` / **`2,681.2`** `4K f16` / **`2,670.2`** `16K q4` auto-`c8192` prefill, **`113.3 tok/s`** `4.1K` / **`111.9`** `16.5K` HTTP `d=3` (`3.10–3.13 tok/step`), **`105.6 tok/s`** CLI `MTP-3` code (`+10.8%`) / **`104.9`** `MTP-1` (`W4A16_m2`) / **`85.1`** `d=0`, **`339.5×`** warm cache, **`272/272 (100%)`** API / **`97.3%`** cap / **`74/88 (84.1%)`** agentic / **`78/100`** Code-100 / **`93.9%`** fidelity (`100%` det. & logprob) / `17.3K` passkey NIAH PASS / `1M q4` KV `57.60 GiB`).
+
 ## Decision Sidecar Models
 
 Qwegn runs System-1 and System-1.5 decision sidecars strictly from loaded `QWDecisionCapabilities` (see [`docs/decision-models.md`](decision-models.md)):
@@ -212,4 +217,4 @@ Qwegn runs System-1 and System-1.5 decision sidecars strictly from loaded `QWDec
 
 All standard Hugging Face and MLX-compatible architectures registered in `QWModelFamilyRegistry` run on the unified runtime and save per-model tuning profiles in `~/.qwg/profiles/`:
 
-`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`, `ministral3`, `mistral3`, `lfm2`, `lfm3`, `lfm3_vl`, `lfm2_encoder`, `d1_omni`, `modernbert`, `deberta-v2`.
+`bailing_moe_v3`, `bailing_moe_v3_vl`, `bailing_moe_v3_text`, `glm5_next`, `glm5_next_text`, `ernie5_5_moe`, `ernie5_5_moe_text`, `maxwell_moe`, `inkling2_loop`, `inkling2_loop_text`, `sensenova_loop`, `sensenova_loop_text`, `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen3`, `qwen3_moe`, `qwen2`, `llama`, `mistral`, `mistral_large5`, `ministral3`, `mistral3`, `lfm2`, `lfm3`, `lfm3_vl`, `lfm2_encoder`, `d1_omni`, `modernbert`, `deberta-v2`.

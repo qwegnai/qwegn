@@ -66,7 +66,7 @@ kernel void qwg_ple_fused_gate_norm(device const float* kv        [[buffer(0)]],
     const size_t wBase = (size_t)t * W + (size_t)c * H;
     const size_t wOff = (size_t)c * H;
     const uint sg = tid >> 5u, lane = tid & 31u;
-    threadgroup float partialK[8], partialKQ[4], partialGV[8], tgSig;
+    threadgroup float partialK[8], partialKQ[4], partialGV[8], tgSig[1];
 
     float kSq = 0.0f;
     for (uint d = tid; d < H; d += 256u) {
@@ -94,10 +94,10 @@ kernel void qwg_ple_fused_gate_norm(device const float* kv        [[buffer(0)]],
         const float total = (partialKQ[0] + partialKQ[1] + partialKQ[2] + partialKQ[3]) * rsqrt(float(H));
         const float mag = sqrt(max(fabs(total), 1e-6f));
         const float gate = (total > 0.0f) ? mag : ((total < 0.0f) ? -mag : 0.0f);
-        tgSig = 1.0f / (1.0f + exp(-gate));
+        tgSig[0] = 1.0f / (1.0f + exp(-gate));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float sig = tgSig;
+    const float sig = tgSig[0];
 
     float gvSq = 0.0f;
     for (uint d = tid; d < H; d += 256u) {
@@ -346,4 +346,51 @@ kernel void qwg_ple_ngram_row_ids(device const int*   tokens      [[buffer(0)]],
     long residue = mixed % size;
     if (residue < 0l) residue += size;
     rowIds[gid] = uint(residue + long(headOffsets[hIdx]));
+}
+
+// Conv-free multi-stream Engram gate + in-place residual add: mhcStream[t, c] += sig(signed_sqrt(dot)) * value[t].
+// Grid: (hc, T, 1), TG: (256, 1, 1). flags bit0: gate = 0 when imageMask[t] != 0.
+kernel void qwg_engram_gate_add_f32(device float*       mhcStream [[buffer(0)]],
+                                    device const half*  kv        [[buffer(1)]],
+                                    device const float* qkWeight  [[buffer(2)]],
+                                    device const uchar* imageMask [[buffer(3)]],
+                                    constant uint&      H         [[buffer(4)]],
+                                    constant uint&      hc        [[buffer(5)]],
+                                    constant float&     eps       [[buffer(6)]],
+                                    constant uint&      flags     [[buffer(7)]],
+                                    uint2 tg  [[threadgroup_position_in_grid]],
+                                    uint  tid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.x, t = tg.y;
+    if ((flags & 1u) != 0u && imageMask[t] != 0u) return;
+    const size_t hBase = ((size_t)t * hc + c) * H;
+    const size_t kvRow = (size_t)t * (hc + 1u) * H;
+    const size_t kBase = kvRow + (size_t)c * H;
+    const size_t vBase = kvRow + (size_t)hc * H;
+    const size_t wBase = (size_t)c * H;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup float pH[8], pK[8], pD[8], tgSig[1];
+    float hSq = 0.0f, kSq = 0.0f, dAcc = 0.0f;
+    for (uint d = tid; d < H; d += 256u) {
+        const float hv = mhcStream[hBase + d];
+        const float kvC = float(kv[kBase + d]);
+        hSq = fma(hv, hv, hSq);
+        kSq = fma(kvC, kvC, kSq);
+        dAcc = fma(hv * qkWeight[wBase + d], kvC, dAcc);
+    }
+    hSq = simd_sum(hSq); kSq = simd_sum(kSq); dAcc = simd_sum(dAcc);
+    if (lane == 0u) { pH[sg] = hSq; pK[sg] = kSq; pD[sg] = dAcc; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float totH = 0.0f, totK = 0.0f, totD = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) { totH += pH[i]; totK += pK[i]; totD += pD[i]; }
+        const float rstd = rsqrt(totH / float(H) + eps) * rsqrt(totK / float(H) + eps);
+        const float dotVal = totD * rstd * rsqrt(float(H));
+        const float gate = copysign(sqrt(max(fabs(dotVal), 1e-6f)), dotVal);
+        tgSig[0] = 1.0f / (1.0f + exp(-gate));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float g = tgSig[0];
+    for (uint d = tid; d < H; d += 256u) {
+        mhcStream[hBase + d] = fma(g, float(kv[vBase + d]), mhcStream[hBase + d]);
+    }
 }

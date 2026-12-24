@@ -42,8 +42,8 @@ METAL_FUNC void qw_hca_wo_a_shvq4_epilogue(
     bool skipFwht,
     uint lane
 ) {
-    const float gate = float(qUpGate[(size_t)t * p.qUpStride + p.oGateOffset + globalCol]);
-    const float gated = raw / (1.0f + exp(-gate));
+    const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
+    const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)t * p.qUpStride + p.oGateOffset + globalCol]))));
     zGatedOut[(size_t)t * (p.oGroups * p.oLoraRank) + globalCol] =
         half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
 }

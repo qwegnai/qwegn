@@ -509,10 +509,7 @@ extension QWInkling2Weights {
             if view.isRotated { anyRotated = true }
             guard let hw = QWHeadWeight(
                 blocks: view.blocks, n: view.n, k: view.k,
-                bits: view.bits, groupSize: view.groupSize,
-                isRotated: view.isRotated,
-                isIncumbentContainer: view.isIncumbentContainer,
-                isSHVQ: view.isSHVQ
+                containerKind: view.containerKind
             ) else {
                 throw QWInkling2Error.badState("invalid QWP1 QWHeadWeight for lm_head.weight")
             }

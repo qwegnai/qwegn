@@ -1,4 +1,5 @@
 // qw_attn_sparse_decode.metalh — Shared single & batched sparse paged decode attention body.
+// Specializes 32-lane ELEMS=4 for hd<=128 and warp-broadcast q8/q4 staging via dynamic [[threadgroup(0)]].
 #pragma once
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -15,24 +16,34 @@ static inline float lsa_dec_logit_general(float v) {
     return simd_sum(v) * QW_ATTN_SCALE;
 }
 
-template <uint MODE>
-static inline void lsa_load_window_kv8(
+template <uint MODE, uint ELEMS>
+static inline void lsa_load_window_kv(
         const device half* kRow, const device half* vRow, uint kvh, uint col,
-        bool liveCol, uint q8MaxXor, thread half (&kk)[8], thread half (&vv)[8]) {
+        bool liveCol, uint q8MaxXor, uint q4MaxXor,
+        thread half (&kk)[ELEMS], thread half (&vv)[ELEMS]) {
     const device half* kb = kRow + kvh * QW_HEAD_DIM + col;
     const device half* vb = vRow + kvh * QW_HEAD_DIM + col;
-    if (MODE == 0u) {
+    if constexpr (MODE == 0u) {
         if (liveCol) {
-            qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
-            qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
+            if constexpr (ELEMS == 4u) {
+                const half4 kh = *(const device half4*)kb;
+                const half4 vh = *(const device half4*)vb;
+                kk[0] = kh.x; kk[1] = kh.y; kk[2] = kh.z; kk[3] = kh.w;
+                vv[0] = vh.x; vv[1] = vh.y; vv[2] = vh.z; vv[3] = vh.w;
+            } else {
+                qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
+                qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
+            }
         } else {
-            for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
         }
-    } else if (MODE == 1u) {
+    } else if constexpr (MODE == 1u) {
         float km = 0.0f, vm = 0.0f;
-        half kRaw[8], vRaw[8];
+        half kRaw[ELEMS], vRaw[ELEMS];
         if (liveCol) {
-            for (uint i = 0u; i < 8u; i++) {
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) {
                 kRaw[i] = kb[i]; vRaw[i] = vb[i];
                 km = fmax(km, qw_finite_abs(float(kRaw[i])));
                 vm = fmax(vm, qw_finite_abs(float(vRaw[i])));
@@ -47,25 +58,27 @@ static inline void lsa_load_window_kv8(
         const float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         const float vinv = (vs > 0.0f) ? (1.0f / vs) : 0.0f;
         if (liveCol) {
-            for (uint i = 0u; i < 8u; i++) {
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) {
                 kk[i] = half(qw_q8_quant_f(float(kRaw[i]), kinv) * ks);
                 vv[i] = half(qw_q8_quant_f(float(vRaw[i]), vinv) * vs);
             }
         } else {
-            for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
         }
     } else {
         float kmn = 1e30f, kmx = -1e30f, vmn = 1e30f, vmx = -1e30f;
-        half kRaw[8], vRaw[8];
+        half kRaw[ELEMS], vRaw[ELEMS];
         if (liveCol) {
-            for (uint i = 0u; i < 8u; i++) {
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) {
                 kRaw[i] = kb[i]; vRaw[i] = vb[i];
                 qw_finite_minmax(float(kRaw[i]), kmn, kmx);
                 qw_finite_minmax(float(vRaw[i]), vmn, vmx);
             }
         }
-        #pragma unroll
-        for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+        for (uint sh = 1u; sh <= q4MaxXor; sh <<= 1u) {
             kmn = fmin(kmn, simd_shuffle_xor(kmn, sh)); kmx = fmax(kmx, simd_shuffle_xor(kmx, sh));
             vmn = fmin(vmn, simd_shuffle_xor(vmn, sh)); vmx = fmax(vmx, simd_shuffle_xor(vmx, sh));
         }
@@ -74,35 +87,39 @@ static inline void lsa_load_window_kv8(
         if (liveCol) {
             const float ksc = float(half(fmax((kmx - kmn) / 15.0f, 6.103515625e-5f))), km0 = float(half(kmn)), kinv = (ksc > 0.0f) ? (1.0f / ksc) : 0.0f;
             const float vsc = float(half(fmax((vmx - vmn) / 15.0f, 6.103515625e-5f))), vm0 = float(half(vmn)), vinv = (vsc > 0.0f) ? (1.0f / vsc) : 0.0f;
-            for (uint i = 0u; i < 8u; i++) {
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) {
                 const uint kq = qw_q4_quant_u4(float(kRaw[i]), km0, kinv);
                 const uint vq = qw_q4_quant_u4(float(vRaw[i]), vm0, vinv);
                 kk[i] = half(float(kq) * ksc + km0);
                 vv[i] = half(float(vq) * vsc + vm0);
             }
         } else {
-            for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
         }
     }
 }
 
-template <uint MODE, bool BATCHED>
-METAL_FUNC void lsa_decode_sparse_core(
+template <uint MODE, bool BATCHED, uint STAGE_DIM, uint ELEMS>
+METAL_FUNC void lsa_decode_sparse_impl(
         const device half* qgate, device half* kpool, device half* vpool,
         const device int* ktab, const device int* vtab,
         const device half* knew, const device half* vnew,
         device float* partials, device half* outp,
         const device int* blockList, const device uint* blockCountBuf,
         uint cBase, uint splits, uint listStride, bool writeKV,
-        uint tid, uint3 tg,
-        threadgroup half* stageK, threadgroup half* stageV) {
+        uint tid, uint3 tg, threadgroup uchar* stageKV) {
+    threadgroup half* stageK = (threadgroup half*)stageKV;
+    threadgroup half* stageV = stageK + 16u * STAGE_DIM;
+
     const uint qi   = BATCHED ? tg.z : 0u;
     const uint C    = cBase + qi;
     const uint sg   = tid >> 5u;
     const uint lane = tid & 31u;
     const uint head = tg.x * QW_GQA_RATIO + sg;
     const uint kvh  = head / QW_GQA_RATIO;
-    const uint d0   = lane * 8u;
+    const uint d0   = lane * ELEMS;
     const bool live = d0 < QW_HEAD_DIM;
 
     const device half* qgateQ = BATCHED ? (qgate + uint64_t(qi) * QW_QPROJ_OUT) : qgate;
@@ -119,29 +136,39 @@ METAL_FUNC void lsa_decode_sparse_core(
     const uint s0  = min(tg.y * per, totalSelectedKeys);
     const uint s1  = min(s0 + per, totalSelectedKeys);
 
-    float q8[8];
+    float qv[ELEMS];
     if (live) {
-        const device half* q4 = qgateQ + head * QW_Q_STRIDE * QW_HEAD_DIM + d0;
-        for (uint i = 0u; i < 8u; i++) q8[i] = float(q4[i]);
+        const device half* qp = qgateQ + head * QW_Q_STRIDE * QW_HEAD_DIM + d0;
+        if constexpr (ELEMS == 4u) {
+            const half4 qh = *(const device half4*)qp;
+            qv[0] = float(qh.x); qv[1] = float(qh.y); qv[2] = float(qh.z); qv[3] = float(qh.w);
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 8u; i++) qv[i] = float(qp[i]);
+        }
     } else {
-        for (uint i = 0u; i < 8u; i++) q8[i] = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; i++) qv[i] = 0.0f;
     }
 
     float m = -1e30f, lsum = 0.0f;
-    float oacc[8];
-    for (uint i = 0u; i < 8u; i++) oacc[i] = 0.0f;
+    float oacc[ELEMS];
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; i++) oacc[i] = 0.0f;
 
     #define LSA_CORE_MERGE(s, vv) {                                      \
         const float _mn = max(m, s);                                     \
         const float _c  = (s > m) ? metal::exp(m - s) : 1.0f;            \
         const float _p  = metal::exp(s - _mn);                           \
         lsum = lsum * _c + _p;                                           \
-        for (uint _i = 0u; _i < 8u; _i++) oacc[_i] = oacc[_i] * _c + _p * float(vv[_i]); \
+        _Pragma("unroll")                                                \
+        for (uint _i = 0u; _i < ELEMS; _i++) oacc[_i] = oacc[_i] * _c + _p * float(vv[_i]); \
         m = _mn;                                                         \
     }
     #define LSA_CORE_DOT(kk) ({                                          \
         float _pd = 0.0f;                                                \
-        for (uint _i = 0u; _i < 8u; _i++) _pd += q8[_i] * float(kk[_i]); \
+        _Pragma("unroll")                                                \
+        for (uint _i = 0u; _i < ELEMS; _i++) _pd += qv[_i] * float(kk[_i]); \
         lsa_dec_logit_general(_pd); })
 
     const uint poolKeyLimit = uCount * 4u + nTailPool;
@@ -152,35 +179,60 @@ METAL_FUNC void lsa_decode_sparse_core(
 
     uint sIdx = s0;
     for (; sIdx + keysPerPhase <= stageEnd; sIdx += keysPerPhase) {
-        if (QW_HEAD_DIM <= 128u) {
+        if constexpr (STAGE_DIM <= 128u) {
             const uint keyIdx = tid >> 4u, col = (tid & 15u) << 3u;
             const bool keyInRange = keyIdx < keysPerPhase;
             const uint slot = sIdx + keyIdx;
             const uint r = keyInRange ? (uint(bList[slot >> 2u]) * 4u + (slot & 3u)) : 0u;
             const uint pk = keyInRange ? (uint)ktab[r >> 8u] : 0u;
             const uint pv = keyInRange ? (uint)vtab[r >> 8u] : 0u;
-            const uint e = keyIdx * QW_LSA_HEAD_DIM_MAX + col;
-            threadgroup half* dk = &stageK[e];
-            threadgroup half* dv = &stageV[e];
+            const uint e = keyIdx * STAGE_DIM + col;
             const bool liveCol = keyInRange && (col < QW_HEAD_DIM);
             if (BATCHED && writeKV && keyInRange && r >= cBase) {
                 half ka[8], va[8];
-                lsa_load_window_kv8<MODE>(knew + uint64_t(r - cBase) * QW_ROW,
-                                          vnew + uint64_t(r - cBase) * QW_ROW,
-                                          kvh, col, liveCol, 8u, ka, va);
-                if (liveCol) for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
-            } else if (MODE == 0u) {
+                lsa_load_window_kv<MODE, 8u>(knew + uint64_t(r - cBase) * QW_ROW,
+                                             vnew + uint64_t(r - cBase) * QW_ROW,
+                                             kvh, col, liveCol, 8u, 8u, ka, va);
                 if (liveCol) {
-                    const uint off = (r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + col;
-                    *(threadgroup uint4*)dk = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + off);
-                    *(threadgroup uint4*)dv = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + off);
+                    *(threadgroup uint4*)&stageK[e] = qwg_pack_h8_u4(ka);
+                    *(threadgroup uint4*)&stageV[e] = qwg_pack_h8_u4(va);
                 }
             } else if (keyInRange) {
-                half ka[8], va[8];
-                if (liveCol) {
-                    QW_KV_LOAD8(ka, kpool, pk, r & 255u, kvh, col, MODE)
-                    QW_KV_LOAD8(va, vpool, pv, r & 255u, kvh, col, MODE)
-                    for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
+                if constexpr (MODE == 0u) {
+                    if (liveCol) {
+                        const uint off = (r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + col;
+                        *(threadgroup uint4*)&stageK[e] = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + off);
+                        *(threadgroup uint4*)&stageV[e] = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + off);
+                    }
+                } else if constexpr (MODE == 1u) {
+                    const uint rip = r & 255u;
+                    const uint64_t kPage = (uint64_t)pk * QW_Q8_PGE;
+                    const uint64_t vPage = (uint64_t)pv * QW_Q8_PGE;
+                    const uint leader = lane & ~15u;
+                    float ks = (lane == leader) ? float(*(const device half*)((const device char*)kpool + kPage
+                               + QW_Q8_HDR + (uint64_t)rip * QW_Q8_HROW + (uint64_t)kvh * 2u)) : 0.0f;
+                    float vs = (lane == leader) ? float(*(const device half*)((const device char*)vpool + vPage
+                               + QW_Q8_HDR + (uint64_t)rip * QW_Q8_HROW + (uint64_t)kvh * 2u)) : 0.0f;
+                    ks = simd_shuffle(ks, ushort(leader));
+                    vs = simd_shuffle(vs, ushort(leader));
+                    if (liveCol) {
+                        qwg_q8_load8_with_scale((const device char*)kpool, kPage, rip, kvh, col, ks, stageK, e);
+                        qwg_q8_load8_with_scale((const device char*)vpool, vPage, rip, kvh, col, vs, stageV, e);
+                    }
+                } else {
+                    const uint rip = r & 255u;
+                    const uint64_t kPage = (uint64_t)pk * QW_Q4_PGE;
+                    const uint64_t vPage = (uint64_t)pv * QW_Q4_PGE;
+                    const uint leader = lane & ~15u;
+                    const uint64_t hOff = QW_Q4_HDR + (uint64_t)rip * QW_Q4_GROW + (uint64_t)kvh * 4u;
+                    half2 ksm = (lane == leader) ? *(const device half2*)((const device uchar*)kpool + kPage + hOff) : half2(0.0h);
+                    half2 vsm = (lane == leader) ? *(const device half2*)((const device uchar*)vpool + vPage + hOff) : half2(0.0h);
+                    ksm = simd_shuffle(ksm, ushort(leader));
+                    vsm = simd_shuffle(vsm, ushort(leader));
+                    if (liveCol) {
+                        qwg_q4_load8_with_sm((const device uchar*)kpool, kPage, rip, kvh, col, float(ksm.x), float(ksm.y), stageK, e);
+                        qwg_q4_load8_with_sm((const device uchar*)vpool, vPage, rip, kvh, col, float(vsm.x), float(vsm.y), stageV, e);
+                    }
                 }
             }
         } else {
@@ -189,94 +241,166 @@ METAL_FUNC void lsa_decode_sparse_core(
                 const uint e = s * (QW_GQA_RATIO * 32u * 8u) + tid * 8u;
                 const uint keyIdx = e >> 8u;
                 if (keyIdx >= keysPerPhase) continue;
+                const uint col = e & 255u;
                 const uint slot = sIdx + keyIdx;
                 const uint r = uint(bList[slot >> 2u]) * 4u + (slot & 3u);
                 const uint pk = (uint)ktab[r >> 8u], pv = (uint)vtab[r >> 8u];
-                threadgroup half* dk = &stageK[e];
-                threadgroup half* dv = &stageV[e];
+                const bool liveCol = col < QW_HEAD_DIM;
                 if (BATCHED && writeKV && r >= cBase) {
                     half ka[8], va[8];
-                    lsa_load_window_kv8<MODE>(knew + uint64_t(r - cBase) * QW_ROW,
-                                              vnew + uint64_t(r - cBase) * QW_ROW,
-                                              kvh, e & 255u, live, 16u, ka, va);
-                    if (live) for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
-                } else if (live) {
-                    if (MODE == 0u) {
-                        const uint off = (r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + (e & 255u);
-                        *(threadgroup uint4*)dk = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + off);
-                        *(threadgroup uint4*)dv = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + off);
+                    lsa_load_window_kv<MODE, 8u>(knew + uint64_t(r - cBase) * QW_ROW,
+                                                 vnew + uint64_t(r - cBase) * QW_ROW,
+                                                 kvh, col, liveCol, 16u, 8u, ka, va);
+                    if (liveCol) {
+                        *(threadgroup uint4*)&stageK[e] = qwg_pack_h8_u4(ka);
+                        *(threadgroup uint4*)&stageV[e] = qwg_pack_h8_u4(va);
+                    }
+                } else {
+                    if constexpr (MODE == 0u) {
+                        if (liveCol) {
+                            const uint off = (r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + col;
+                            *(threadgroup uint4*)&stageK[e] = *(const device uint4*)(kpool + (uint64_t)pk * QW_PGEL + off);
+                            *(threadgroup uint4*)&stageV[e] = *(const device uint4*)(vpool + (uint64_t)pv * QW_PGEL + off);
+                        }
+                    } else if constexpr (MODE == 1u) {
+                        const uint rip = r & 255u;
+                        const uint64_t kPage = (uint64_t)pk * QW_Q8_PGE;
+                        const uint64_t vPage = (uint64_t)pv * QW_Q8_PGE;
+                        float ks = (lane == 0u) ? float(*(const device half*)((const device char*)kpool + kPage
+                                   + QW_Q8_HDR + (uint64_t)rip * QW_Q8_HROW + (uint64_t)kvh * 2u)) : 0.0f;
+                        float vs = (lane == 0u) ? float(*(const device half*)((const device char*)vpool + vPage
+                                   + QW_Q8_HDR + (uint64_t)rip * QW_Q8_HROW + (uint64_t)kvh * 2u)) : 0.0f;
+                        ks = simd_broadcast_first(ks);
+                        vs = simd_broadcast_first(vs);
+                        if (liveCol) {
+                            qwg_q8_load8_with_scale((const device char*)kpool, kPage, rip, kvh, col, ks, stageK, e);
+                            qwg_q8_load8_with_scale((const device char*)vpool, vPage, rip, kvh, col, vs, stageV, e);
+                        }
                     } else {
-                        half ka[8], va[8];
-                        QW_KV_LOAD8(ka, kpool, pk, r & 255u, kvh, e & 255u, MODE)
-                        QW_KV_LOAD8(va, vpool, pv, r & 255u, kvh, e & 255u, MODE)
-                        for (uint i = 0u; i < 8u; i++) { dk[i] = ka[i]; dv[i] = va[i]; }
+                        const uint rip = r & 255u;
+                        const uint64_t kPage = (uint64_t)pk * QW_Q4_PGE;
+                        const uint64_t vPage = (uint64_t)pv * QW_Q4_PGE;
+                        const uint leader = lane & ~15u;
+                        const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
+                        const uint grp = kvh * grpsPerHead + (col >> 7);
+                        const uint64_t hOff = QW_Q4_HDR + (uint64_t)rip * QW_Q4_GROW + (uint64_t)grp * 4u;
+                        half2 ksm = (lane == leader) ? *(const device half2*)((const device uchar*)kpool + kPage + hOff) : half2(0.0h);
+                        half2 vsm = (lane == leader) ? *(const device half2*)((const device uchar*)vpool + vPage + hOff) : half2(0.0h);
+                        ksm = simd_shuffle(ksm, ushort(leader));
+                        vsm = simd_shuffle(vsm, ushort(leader));
+                        if (liveCol) {
+                            qwg_q4_load8_with_sm((const device uchar*)kpool, kPage, rip, kvh, col, float(ksm.x), float(ksm.y), stageK, e);
+                            qwg_q4_load8_with_sm((const device uchar*)vpool, vPage, rip, kvh, col, float(vsm.x), float(vsm.y), stageV, e);
+                        }
                     }
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float s16[16];
+        float myScore = -1e30f;
+        float bm = -1e30f;
         for (uint j = 0u; j < keysPerPhase; j++) {
-            threadgroup const half* ks = &stageK[j * QW_LSA_HEAD_DIM_MAX + d0];
-            half kk[8];
-            if (live) qwg_unpack_u4_h8(*(threadgroup const uint4*)ks, kk);
-            else for (uint i = 0u; i < 8u; i++) kk[i] = half(0.0h);
-            s16[j] = LSA_CORE_DOT(kk);
+            float pd = 0.0f;
+            if (live) {
+                threadgroup const half* ks = &stageK[j * STAGE_DIM + d0];
+                if constexpr (ELEMS == 4u) {
+                    const half4 kh = *(threadgroup const half4*)ks;
+                    pd = qv[0] * float(kh.x) + qv[1] * float(kh.y) + qv[2] * float(kh.z) + qv[3] * float(kh.w);
+                } else {
+                    half kk[8];
+                    qwg_unpack_u4_h8(*(threadgroup const uint4*)ks, kk);
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; i++) pd += qv[i] * float(kk[i]);
+                }
+            }
+            const float sj = lsa_dec_logit_general(pd);
+            if (lane == j) myScore = sj;
+            bm = (j == 0u) ? sj : max(bm, sj);
         }
-        float bm = s16[0];
-        for (uint j = 1u; j < keysPerPhase; j++) bm = max(bm, s16[j]);
         const float Mb = max(m, bm);
-        float lp = 0.0f, op[8];
-        for (uint i = 0u; i < 8u; i++) op[i] = 0.0f;
+        float lp = 0.0f, op[ELEMS];
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; i++) op[i] = 0.0f;
         for (uint j = 0u; j < keysPerPhase; j++) {
-            const float pj = metal::exp(s16[j] - Mb);
+            const float pj = metal::exp(simd_broadcast(myScore, ushort(j)) - Mb);
             lp += pj;
-            threadgroup const half* vs = &stageV[j * QW_LSA_HEAD_DIM_MAX + d0];
-            half vv[8];
-            if (live) qwg_unpack_u4_h8(*(threadgroup const uint4*)vs, vv);
-            else for (uint i = 0u; i < 8u; i++) vv[i] = half(0.0h);
-            for (uint i = 0u; i < 8u; i++) op[i] += pj * float(vv[i]);
+            if (live) {
+                threadgroup const half* vs = &stageV[j * STAGE_DIM + d0];
+                if constexpr (ELEMS == 4u) {
+                    const half4 vh = *(threadgroup const half4*)vs;
+                    op[0] += pj * float(vh.x); op[1] += pj * float(vh.y);
+                    op[2] += pj * float(vh.z); op[3] += pj * float(vh.w);
+                } else {
+                    half vv[8];
+                    qwg_unpack_u4_h8(*(threadgroup const uint4*)vs, vv);
+                    #pragma unroll
+                    for (uint i = 0u; i < 8u; i++) op[i] += pj * float(vv[i]);
+                }
+            }
         }
-        const float cb = metal::exp(m - Mb);
+        const float cb = (Mb > m && m > -1e29f) ? metal::exp(m - Mb) : 1.0f;
         lsum = lsum * cb + lp;
-        for (uint i = 0u; i < 8u; i++) oacc[i] = oacc[i] * cb + op[i];
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; i++) oacc[i] = oacc[i] * cb + op[i];
         m = Mb;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    constexpr uint q4MaxSh = (ELEMS == 4u) ? 16u : 8u;
     for (; sIdx < cEnd; sIdx++) {
         const uint r = (sIdx < uCount * 4u)
             ? (uint(bList[sIdx >> 2u]) * 4u + (sIdx & 3u))
             : (tailStart + (sIdx - uCount * 4u));
-        half kk[8], vv[8];
+        half kk[ELEMS], vv[ELEMS];
         if (BATCHED && writeKV && r >= cBase && r < C) {
-            lsa_load_window_kv8<MODE>(knew + uint64_t(r - cBase) * QW_ROW,
-                                      vnew + uint64_t(r - cBase) * QW_ROW,
-                                      kvh, d0, live, QW_HEAD_DIM > 128u ? 16u : 8u, kk, vv);
+            lsa_load_window_kv<MODE, ELEMS>(knew + uint64_t(r - cBase) * QW_ROW,
+                                            vnew + uint64_t(r - cBase) * QW_ROW,
+                                            kvh, d0, live, 16u, q4MaxSh, kk, vv);
         } else if (live && r < C) {
-            if (MODE == 0u) {
+            if constexpr (MODE == 0u) {
                 const device half* kb = kpool + (uint64_t)ktab[r >> 8u] * QW_PGEL
                                       + (uint64_t)(r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
                 const device half* vb = vpool + (uint64_t)vtab[r >> 8u] * QW_PGEL
                                       + (uint64_t)(r & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
-                qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
-                qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
+                if constexpr (ELEMS == 4u) {
+                    const half4 kh = *(const device half4*)kb;
+                    const half4 vh = *(const device half4*)vb;
+                    kk[0] = kh.x; kk[1] = kh.y; kk[2] = kh.z; kk[3] = kh.w;
+                    vv[0] = vh.x; vv[1] = vh.y; vv[2] = vh.z; vv[3] = vh.w;
+                } else {
+                    qwg_unpack_u4_h8(*(const device uint4*)kb, kk);
+                    qwg_unpack_u4_h8(*(const device uint4*)vb, vv);
+                }
+            } else if constexpr (MODE == 1u) {
+                if constexpr (ELEMS == 4u) {
+                    qwg_q8_load4((const device char*)kpool, uint64_t(ktab[r >> 8u]) * QW_Q8_PGE, r & 255u, kvh, d0, kk);
+                    qwg_q8_load4((const device char*)vpool, uint64_t(vtab[r >> 8u]) * QW_Q8_PGE, r & 255u, kvh, d0, vv);
+                } else {
+                    qwg_q8_load8((const device char*)kpool, uint64_t(ktab[r >> 8u]) * QW_Q8_PGE, r & 255u, kvh, d0, kk);
+                    qwg_q8_load8((const device char*)vpool, uint64_t(vtab[r >> 8u]) * QW_Q8_PGE, r & 255u, kvh, d0, vv);
+                }
             } else {
-                QW_KV_LOAD8(kk, kpool, ktab[r >> 8u], r & 255u, kvh, d0, MODE)
-                QW_KV_LOAD8(vv, vpool, vtab[r >> 8u], r & 255u, kvh, d0, MODE)
+                if constexpr (ELEMS == 4u) {
+                    qwg_q4_load4((const device uchar*)kpool, uint64_t(ktab[r >> 8u]) * QW_Q4_PGE, r & 255u, kvh, d0, kk);
+                    qwg_q4_load4((const device uchar*)vpool, uint64_t(vtab[r >> 8u]) * QW_Q4_PGE, r & 255u, kvh, d0, vv);
+                } else {
+                    qwg_q4_load8((const device uchar*)kpool, uint64_t(ktab[r >> 8u]) * QW_Q4_PGE, r & 255u, kvh, d0, kk);
+                    qwg_q4_load8((const device uchar*)vpool, uint64_t(vtab[r >> 8u]) * QW_Q4_PGE, r & 255u, kvh, d0, vv);
+                }
             }
         } else if (r == C) {
             continue;
         } else {
-            for (uint i = 0u; i < 8u; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) { kk[i] = half(0.0h); vv[i] = half(0.0h); }
         }
         LSA_CORE_MERGE(LSA_CORE_DOT(kk), vv)
     }
 
     const uint ownSlot = totalSelectedKeys - 1u;
     if (ownSlot >= s0 && ownSlot < s1) {
-        half kk[8], vv[8];
-        lsa_load_window_kv8<MODE>(knewQ, vnewQ, kvh, d0, live, QW_HEAD_DIM > 128u ? 16u : 8u, kk, vv);
+        half kk[ELEMS], vv[ELEMS];
+        lsa_load_window_kv<MODE, ELEMS>(knewQ, vnewQ, kvh, d0, live, 16u, q4MaxSh, kk, vv);
         LSA_CORE_MERGE(LSA_CORE_DOT(kk), vv)
     }
 
@@ -288,75 +412,125 @@ METAL_FUNC void lsa_decode_sparse_core(
         + (BATCHED ? (uint64_t(qi) * (QW_Q_HEADS * splitStride * (QW_HEAD_DIM + 2u))) : 0ul)
         + (head * splitStride + tg.y) * (QW_HEAD_DIM + 2u);
     if (live) {
-        for (uint i = 0u; i < 8u; i++) pb[d0 + i] = oacc[i];
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; i++) pb[d0 + i] = oacc[i];
     }
     if (lane == 0u) {
         pb[QW_HEAD_DIM] = m;
         pb[QW_HEAD_DIM + 1u] = lsum;
     }
 
-    if (splits == 1u && live) {
-        float gf[8];
-        for (uint i = 0u; i < 8u; i++) gf[i] = 1.0f;
-        if (QW_HAS_Q_GATE) {
-            const device half* g4 = qgateQ + head * QW_Q_STRIDE * QW_HEAD_DIM + QW_HEAD_DIM + d0;
-            for (uint i = 0u; i < 8u; i++) gf[i] = 1.0f / (1.0f + metal::exp(-float(g4[i])));
+    if (splits == 1u) {
+        half hv[ELEMS];
+        if (live) {
+            float gf[ELEMS];
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) gf[i] = 1.0f;
+            if (QW_HAS_Q_GATE) {
+                const device half* g4 = qgateQ + head * QW_Q_STRIDE * QW_HEAD_DIM + QW_HEAD_DIM + d0;
+                #pragma unroll
+                for (uint i = 0u; i < ELEMS; i++) gf[i] = 1.0f / (1.0f + metal::exp(-float(g4[i])));
+            }
+            const float linv = (lsum > 0.0f) ? 1.0f / lsum : 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) hv[i] = half(oacc[i] * linv * gf[i]);
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; i++) hv[i] = half(0.0h);
         }
-        const float linv = (lsum > 0.0f) ? 1.0f / lsum : 0.0f;
-        half hv[8];
-        for (uint i = 0u; i < 8u; i++) hv[i] = half(oacc[i] * linv * gf[i]);
-        fwht32_inplace(hv, lane);
-        device half* ov = outp + (BATCHED ? (uint64_t(qi) * (QW_Q_HEADS * QW_HEAD_DIM)) : 0ul)
-                        + head * QW_HEAD_DIM + d0;
-        *(device uint4*)ov = qwg_pack_h8_u4(hv);
+        if constexpr (ELEMS == 4u) fwht32_h4_inplace(hv, lane);
+        else fwht32_inplace(hv, lane);
+        if (live) {
+            device half* ov = outp + (BATCHED ? (uint64_t(qi) * (QW_Q_HEADS * QW_HEAD_DIM)) : 0ul)
+                            + head * QW_HEAD_DIM + d0;
+            if constexpr (ELEMS == 4u) *(device half4*)ov = half4(hv[0], hv[1], hv[2], hv[3]);
+            else *(device uint4*)ov = qwg_pack_h8_u4(hv);
+        }
     }
 
     if (writeKV && tg.y == 0u && sg == 0u) {
-        if (MODE == 0u) {
+        if constexpr (MODE == 0u) {
             if (live) {
                 device half* kw = kpool + (uint64_t)ktab[C >> 8u] * QW_PGEL
                                   + (uint64_t)(C & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
                 device half* vw = vpool + (uint64_t)vtab[C >> 8u] * QW_PGEL
                                   + (uint64_t)(C & 255u) * QW_ROW + kvh * QW_HEAD_DIM + d0;
-                *(device uint4*)kw = *(const device uint4*)(knewQ + kvh * QW_HEAD_DIM + d0);
-                *(device uint4*)vw = *(const device uint4*)(vnewQ + kvh * QW_HEAD_DIM + d0);
+                if constexpr (ELEMS == 4u) {
+                    *(device half4*)kw = *(const device half4*)(knewQ + kvh * QW_HEAD_DIM + d0);
+                    *(device half4*)vw = *(const device half4*)(vnewQ + kvh * QW_HEAD_DIM + d0);
+                } else {
+                    *(device uint4*)kw = *(const device uint4*)(knewQ + kvh * QW_HEAD_DIM + d0);
+                    *(device uint4*)vw = *(const device uint4*)(vnewQ + kvh * QW_HEAD_DIM + d0);
+                }
             }
-        } else if (MODE == 1u) {
-            half kn8[8], vn8[8];
+        } else if constexpr (MODE == 1u) {
+            half kn[ELEMS], vn[ELEMS];
             float kMax = 0.0f, vMax = 0.0f;
             if (live) {
-                for (uint i = 0u; i < 8u; i++) {
-                    kn8[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    vn8[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    kMax = fmax(kMax, qw_finite_abs(float(kn8[i])));
-                    vMax = fmax(vMax, qw_finite_abs(float(vn8[i])));
+                #pragma unroll
+                for (uint i = 0u; i < ELEMS; i++) {
+                    kn[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
+                    vn[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
+                    kMax = fmax(kMax, qw_finite_abs(float(kn[i])));
+                    vMax = fmax(vMax, qw_finite_abs(float(vn[i])));
                 }
             }
             const float kSegMax = simd_max(kMax), vSegMax = simd_max(vMax);
             if (live) {
-                qwg_q8_store_seg((device char*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, kn8, kSegMax);
-                qwg_q8_store_seg((device char*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, vn8, vSegMax);
+                if constexpr (ELEMS == 4u) {
+                    qwg_q8_store_seg4((device char*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, kn, kSegMax);
+                    qwg_q8_store_seg4((device char*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, vn, vSegMax);
+                } else {
+                    qwg_q8_store_seg((device char*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, kn, kSegMax);
+                    qwg_q8_store_seg((device char*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q8_PGE, C & 255u, kvh, d0, vn, vSegMax);
+                }
             }
         } else {
-            half kn8[8], vn8[8];
+            half kn[ELEMS], vn[ELEMS];
             float mnk = 1e30f, mxk = -1e30f, mnv4 = 1e30f, mxv4 = -1e30f;
             if (live) {
-                for (uint i = 0u; i < 8u; i++) {
-                    kn8[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    vn8[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
-                    qw_finite_minmax(float(kn8[i]), mnk, mxk);
-                    qw_finite_minmax(float(vn8[i]), mnv4, mxv4);
+                #pragma unroll
+                for (uint i = 0u; i < ELEMS; i++) {
+                    kn[i] = knewQ[kvh * QW_HEAD_DIM + d0 + i];
+                    vn[i] = vnewQ[kvh * QW_HEAD_DIM + d0 + i];
+                    qw_finite_minmax(float(kn[i]), mnk, mxk);
+                    qw_finite_minmax(float(vn[i]), mnv4, mxv4);
                 }
             }
             #pragma unroll
-            for (uint sh = 1u; sh <= 8u; sh <<= 1u) {
+            for (uint sh = 1u; sh <= q4MaxSh; sh <<= 1u) {
                 mnk = fmin(mnk, simd_shuffle_xor(mnk, sh)); mxk = fmax(mxk, simd_shuffle_xor(mxk, sh));
                 mnv4 = fmin(mnv4, simd_shuffle_xor(mnv4, sh)); mxv4 = fmax(mxv4, simd_shuffle_xor(mxv4, sh));
             }
             if (live) {
-                qwg_q4_store_seg((device uchar*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, kn8, mnk, mxk);
-                qwg_q4_store_seg((device uchar*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, vn8, mnv4, mxv4);
+                if constexpr (ELEMS == 4u) {
+                    qwg_q4_store_seg4((device uchar*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, kn, mnk, mxk);
+                    qwg_q4_store_seg4((device uchar*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, vn, mnv4, mxv4);
+                } else {
+                    qwg_q4_store_seg((device uchar*)kpool, uint64_t(ktab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, kn, mnk, mxk);
+                    qwg_q4_store_seg((device uchar*)vpool, uint64_t(vtab[C >> 8u]) * QW_Q4_PGE, C & 255u, kvh, d0, vn, mnv4, mxv4);
+                }
             }
         }
+    }
+}
+
+template <uint MODE, bool BATCHED>
+METAL_FUNC void lsa_decode_sparse_core(
+        const device half* qgate, device half* kpool, device half* vpool,
+        const device int* ktab, const device int* vtab,
+        const device half* knew, const device half* vnew,
+        device float* partials, device half* outp,
+        const device int* blockList, const device uint* blockCountBuf,
+        uint cBase, uint splits, uint listStride, bool writeKV,
+        uint tid, uint3 tg, threadgroup uchar* stageKV) {
+    if (QW_HEAD_DIM <= 128u) {
+        lsa_decode_sparse_impl<MODE, BATCHED, 128u, 4u>(
+            qgate, kpool, vpool, ktab, vtab, knew, vnew, partials, outp,
+            blockList, blockCountBuf, cBase, splits, listStride, writeKV, tid, tg, stageKV);
+    } else {
+        lsa_decode_sparse_impl<MODE, BATCHED, 256u, 8u>(
+            qgate, kpool, vpool, ktab, vtab, knew, vnew, partials, outp,
+            blockList, blockCountBuf, cBase, splits, listStride, writeKV, tid, tg, stageKV);
     }
 }

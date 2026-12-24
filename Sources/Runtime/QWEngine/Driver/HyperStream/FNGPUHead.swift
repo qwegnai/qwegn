@@ -262,7 +262,7 @@ public final class FNGPUHead {
         hal: QWHal, weight: QWWeightView, rows: Int, allowSinglePassArgmax: Bool
     ) -> Bool {
         let maxPair = QWGemm.f32V4MaxPairRows(hal: hal, weight: weight)
-        return allowSinglePassArgmax && !weight.isSHVQ && !weight.isInt8NAX && rows <= 8
+        return allowSinglePassArgmax && !weight.isSHVQ && !weight.isInt8NAX && !weight.isSWAR && rows <= 8
             && (rows >= 5 || (rows > maxPair && weight.bits >= 8))
     }
 
@@ -284,9 +284,11 @@ public final class FNGPUHead {
                 x: QWFPBufferSlice(mixed), y: QWFPBufferSlice(activeLogits),
                 m: rows, inDtype: .f32, outDtype: .f32
             )
+        } else if weight.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: weight, x: rotM, y: activeLogits, rows: rows)
         } else if weight.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
-                enc, hal: hal, weight: weight, x: mixed, y: activeLogits, rows: rows
+                enc, hal: hal, weight: weight, x: weight.isRotated ? rotM : mixed, y: activeLogits, rows: rows
             )
         } else if Self.canUseNaxHead(hal: hal, weight: weight, rows: rows) {
             try encodeHeadLogitsNax(enc, hal: hal, rows: rows)
@@ -379,9 +381,20 @@ public final class FNGPUHead {
                     ordering: .shippingTarget, destination: token
                 )
             }
+        } else if weight.isSWAR {
+            let slots = try QWGemmSWAR.encodeHeadStage1Argmax(
+                enc, hal: hal, weight: weight, x: rotM,
+                y: writeLogits ? activeLogits : nil,
+                keysHi: keysHi, keysLo: keysLo, dummyY: token,
+                rows: rows, vocabN: vocab
+            )
+            enc.memoryBarrier(scope: .buffers)
+            try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
+                                       token: token, slots: slots, rows: rows,
+                                       variational: variational)
         } else if weight.isInt8NAX {
             let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
-                enc, hal: hal, weight: weight, x: mixed,
+                enc, hal: hal, weight: weight, x: weight.isRotated ? rotM : mixed,
                 y: writeLogits ? activeLogits : nil,
                 keysHi: keysHi, keysLo: keysLo, dummyY: token,
                 rows: rows, vocabN: vocab

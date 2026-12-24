@@ -18,6 +18,9 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
     public let minPixels: Int
     public let maxPixels: Int
     public let usesUnfoldedPatchEmbed: Bool
+    public let hasLearnedDelimiters: Bool
+    public let maxImageTokens: Int?
+    public let maxWhRatio: Double?
     public let mropeLayout: QWModelDescriptor.MRoPELayout
     public let imageMean: [Float]
     public let imageStd: [Float]
@@ -37,6 +40,9 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
         minPixels: Int = 65_536,
         maxPixels: Int = 16_777_216,
         usesUnfoldedPatchEmbed: Bool = false,
+        hasLearnedDelimiters: Bool = false,
+        maxImageTokens: Int? = nil,
+        maxWhRatio: Double? = nil,
         mropeLayout: QWModelDescriptor.MRoPELayout = .qwenInterleaved,
         imageMean: [Float] = [0.5, 0.5, 0.5],
         imageStd: [Float] = [0.5, 0.5, 0.5]
@@ -50,6 +56,9 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
         self.minPixels = minPixels
         self.maxPixels = maxPixels
         self.usesUnfoldedPatchEmbed = usesUnfoldedPatchEmbed
+        self.hasLearnedDelimiters = hasLearnedDelimiters
+        self.maxImageTokens = maxImageTokens
+        self.maxWhRatio = maxWhRatio
         self.mropeLayout = mropeLayout
         self.imageMean = imageMean.count == 3 ? imageMean : [0.5, 0.5, 0.5]
         self.imageStd = imageStd.count == 3 ? imageStd : [0.5, 0.5, 0.5]
@@ -69,9 +78,12 @@ public struct QWMMSpec: Sendable, Equatable, Hashable {
             posSide: visionConfig.posSide,
             imageToken: visionConfig.imageTokenId,
             videoToken: visionConfig.videoTokenId,
-            minPixels: minPixels,
+            minPixels: visionConfig.minPixels ?? minPixels,
             maxPixels: maxPixels,
             usesUnfoldedPatchEmbed: visionConfig.architecture == .inkling2,
+            hasLearnedDelimiters: visionConfig.hasLearnedDelimiters,
+            maxImageTokens: visionConfig.maxImageTokens,
+            maxWhRatio: visionConfig.maxWhRatio,
             mropeLayout: visionConfig.mropeLayout,
             imageMean: imageMeanOverride ?? visionConfig.imageMean,
             imageStd: imageStdOverride ?? visionConfig.imageStd
@@ -124,13 +136,20 @@ public struct QWVisionGrid: Equatable, Sendable {
         guard t > 0, h > 0, w > 0, spec.merge > 0, spec.patch > 0, spec.temporal > 0, spec.posSide >= 0 else {
             throw QWGridError.mergeShape(t: t, h: h, w: w)
         }
-        guard h % spec.merge == 0, w % spec.merge == 0 else {
+        guard spec.hasLearnedDelimiters || (h % spec.merge == 0 && w % spec.merge == 0) else {
             throw QWGridError.mergeShape(t: t, h: h, w: w)
         }
         self.t = t; self.h = h; self.w = w; self.spec = spec
     }
     public var patches: Int { t * h * w }
-    public var tokens: Int { patches / (spec.merge * spec.merge) }
+    public var tokens: Int {
+        if spec.hasLearnedDelimiters {
+            let lh = (h + spec.merge - 1) / spec.merge
+            let lw = (w + spec.merge - 1) / spec.merge
+            return t * (lh * (lw + 1) + 2)
+        }
+        return patches / (spec.merge * spec.merge)
+    }
     public var plan: QWVisionGridPlan {
         QWVisionGridPlan(t: t, h: h, w: w, merge: spec.merge)
     }
@@ -258,6 +277,7 @@ public func qwInterpTaps(grid: QWVisionGrid) -> (indices: [Int32], weights: [Flo
 /// 2-axis (h,w) rope coords in merge-block patch order, repeated t times.
 public func qwVisionRopePositions(grid: QWVisionGrid) -> [Int32] {
     if grid.spec.usesUnfoldedPatchEmbed { return qwInkling2RopePositions(grid: grid) }
+    if grid.spec.hasLearnedDelimiters { return qwDelimitedRasterRopePositions(grid: grid) }
     let m = grid.spec.merge
     var hw = [Int32](); hw.reserveCapacity(grid.h * grid.w * 2)
     for hb in 0..<(grid.h / m) { for wb in 0..<(grid.w / m) {
@@ -306,7 +326,12 @@ public func qwMRopePositions(
         case .image(let tokens, let g):
             let m = merge ?? g.spec.merge
             precondition(tokens.count == g.tokens, "image block token count ≠ grid tokens")
-            if layout == .bailingVideoRope {
+            if g.spec.hasLearnedDelimiters {
+                for i in 0..<tokens.count {
+                    let p = Int32(cur + i); pT.append(p); pH.append(p); pW.append(p)
+                }
+                cur += tokens.count
+            } else if layout == .bailingVideoRope {
                 cur = emitBailingCube(t: g.t, h: g.h, w: g.w, merge: m, cur: cur, &pT, &pH, &pW)
             } else {
                 emitCube(t: g.t, h: g.h, w: g.w, merge: m, cur: cur, &pT, &pH, &pW)
@@ -445,6 +470,9 @@ public func qwBuildPatchSlab(normalizedRGB: [Float], height: Int, width: Int, gr
     if grid.spec.usesUnfoldedPatchEmbed {
         return try qwBuildInkling2PatchSlab(normalizedPaddedRGB: normalizedRGB, paddedH: height, paddedW: width, grid: grid)
     }
+    if grid.spec.hasLearnedDelimiters {
+        return try qwBuildDelimitedPatchSlab(normalizedRGB: normalizedRGB, height: height, width: width, grid: grid)
+    }
     try validatePatchSlabInputs(grid: grid, height: height, width: width, sampleCount: normalizedRGB.count)
     let pixelCount = height * width
     guard pixelCount > 0 else { return [] }
@@ -465,6 +493,9 @@ public func qwBuildPatchSlab(normalizedRGB: [Float], height: Int, width: Int, gr
 public func qwBuildPatchSlab(imageRGB: [UInt8], height: Int, width: Int, grid: QWVisionGrid) throws -> [Float] {
     let mean = grid.spec.imageMean
     let std = grid.spec.imageStd
+    if grid.spec.hasLearnedDelimiters {
+        return try qwBuildDelimitedPatchSlab(imageRGB: imageRGB, height: height, width: width, grid: grid)
+    }
     if grid.spec.usesUnfoldedPatchEmbed {
         var norm = [Float](repeating: 0, count: imageRGB.count)
         let scale: Float = 1.0 / 255.0

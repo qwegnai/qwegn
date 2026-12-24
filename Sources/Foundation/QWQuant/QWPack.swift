@@ -292,7 +292,21 @@ public enum QWQuant {
             return out
         }
 
-        private static func dequantW4A8Slab(base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int) -> [Float] {
+        private static func fwht32AllBlocks(_ out: inout [Float]) {
+            let count = out.count
+            out.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var off = 0
+                while off + 32 <= count {
+                    QWQuant.fwht32OrthoBlock(base.advanced(by: off))
+                    off += 32
+                }
+            }
+        }
+
+        private static func dequantW4A8Slab(
+            base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int, rotated: Bool = false
+        ) -> [Float] {
             var out = [Float](repeating: 0, count: nRows * kCols)
             let tilesN = nRows / 16
             let subs = group / 32
@@ -325,19 +339,29 @@ public enum QWQuant {
                             for j in 0..<4 {
                                 let b0 = (wx >> (j * 8)) & 0xFF
                                 let b1 = (wy >> (j * 8)) & 0xFF
-                                out[r0 * kCols + kBase + j] = (Float(b0 & 0xF) + offset[fm]) * scale[fm]
-                                out[r0 * kCols + kBase + 16 + j] = (Float((b0 >> 4) & 0xF) + offset[fm]) * scale[fm]
-                                out[r1 * kCols + kBase + j] = (Float(b1 & 0xF) + offset[fm + 8]) * scale[fm + 8]
-                                out[r1 * kCols + kBase + 16 + j] = (Float((b1 >> 4) & 0xF) + offset[fm + 8]) * scale[fm + 8]
+                                if rotated {
+                                    out[r0 * kCols + kBase + j] = Float(b0 & 0xF) * scale[fm] + offset[fm]
+                                    out[r0 * kCols + kBase + 16 + j] = Float((b0 >> 4) & 0xF) * scale[fm] + offset[fm]
+                                    out[r1 * kCols + kBase + j] = Float(b1 & 0xF) * scale[fm + 8] + offset[fm + 8]
+                                    out[r1 * kCols + kBase + 16 + j] = Float((b1 >> 4) & 0xF) * scale[fm + 8] + offset[fm + 8]
+                                } else {
+                                    out[r0 * kCols + kBase + j] = (Float(b0 & 0xF) + offset[fm]) * scale[fm]
+                                    out[r0 * kCols + kBase + 16 + j] = (Float((b0 >> 4) & 0xF) + offset[fm]) * scale[fm]
+                                    out[r1 * kCols + kBase + j] = (Float(b1 & 0xF) + offset[fm + 8]) * scale[fm + 8]
+                                    out[r1 * kCols + kBase + 16 + j] = (Float((b1 >> 4) & 0xF) + offset[fm + 8]) * scale[fm + 8]
+                                }
                             }
                         }
                     }
                 }
             }
+            if rotated { fwht32AllBlocks(&out) }
             return out
         }
 
-        private static func dequantW8A8Slab(base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int) -> [Float] {
+        private static func dequantW8A8Slab(
+            base: UnsafeRawPointer, nRows: Int, kCols: Int, group: Int, rotated: Bool = false
+        ) -> [Float] {
             var out = [Float](repeating: 0, count: nRows * kCols)
             let tilesN = nRows / 16
             let subs = group / 32
@@ -384,6 +408,7 @@ public enum QWQuant {
                     }
                 }
             }
+            if rotated { fwht32AllBlocks(&out) }
             return out
         }
 
@@ -394,6 +419,16 @@ public enum QWQuant {
             guard let n = e.nRows, let g = e.groups, let K = e.kCols,
                   n >= 0, g >= 0, K >= 0, e.hqGroup > 0 else {
                 throw QWQuantError.notQuantPlane(name)
+            }
+            if e.isSWAR {
+                guard n % 16 == 0, K % e.hqGroup == 0 else { throw QWQuantError.notQuantPlane(name) }
+                let byteCount = QWSWARBlock.slabBytes(bits: e.hqBits, n: n, k: K)
+                let (endOff, ov) = hq4.addingReportingOverflow(byteCount)
+                guard hq4 >= 0, byteCount > 0, !ov, endOff <= rawCount else { throw QWQuantError.truncated }
+                return QWSWARBlock.dequantSlab(
+                    base: UnsafeRawPointer(rawBase).advanced(by: hq4),
+                    nRows: n, kCols: K, bits: e.hqBits, rotated: true
+                )
             }
             if e.isInt8NAX {
                 guard n % 16 == 0, K % e.hqGroup == 0 else { throw QWQuantError.notQuantPlane(name) }
@@ -412,10 +447,10 @@ public enum QWQuant {
             }
             let ptr = UnsafeRawPointer(rawBase).advanced(by: hq4)
             if e.isW8A8 {
-                return Self.dequantW8A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup)
+                return Self.dequantW8A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup, rotated: e.isRotatedHQ)
             }
             if e.isW4A8 {
-                return Self.dequantW4A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup)
+                return Self.dequantW4A8Slab(base: ptr, nRows: n, kCols: K, group: e.hqGroup, rotated: e.isRotatedHQ)
             }
             if e.isIncumbentHQ4 {
                 return Self.dequantHQ4Slab(base: ptr, nRows: n, kCols: K)

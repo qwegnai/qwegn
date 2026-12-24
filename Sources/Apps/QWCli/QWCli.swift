@@ -124,7 +124,12 @@ public enum QWCli {
                 row["cols"] = e.kCols ?? 0
                 row["groups"] = e.groups ?? 0
             } else if e.quantized {
-                if e.isSHVQ {
+                if e.isSWAR {
+                    row["kind"] = "swar\(e.hqBits)_g\(e.hqGroup)"
+                } else if e.isInt8NAX {
+                    let tag = e.hq?.vq ?? "w\(e.hqBits)a8"
+                    row["kind"] = "\(tag)_g\(e.hqGroup)"
+                } else if e.isSHVQ {
                     row["kind"] = "shvq\(e.hqBits)_g\(e.hqGroup)"
                 } else if e.isIncumbentHQ4 {
                     row["kind"] = "q4g"
@@ -226,12 +231,74 @@ public enum QWCli {
         }
     }
 
+    /// Returns true if `spec` names a standard-basis `Tile16_W4A8` or `Tile16_W8A8` format.
+    public static func isTile16QuantSpec(_ spec: String) -> Bool {
+        let s = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let w4: Set<String> = ["w4a8", "w4a8_g64", "w4a8_g128", "w4a8_g256"]
+        let w8: Set<String> = ["w8a8", "w8a8_g64", "w8a8_g128"]
+        return w4.contains(s) || w8.contains(s)
+    }
+
+    /// Returns true if `spec` matches the Python packer's supported HQ, SHVQ, or Tile16 grammar.
+    public static func isSupportedQuantSpec(_ spec: String) -> Bool {
+        let s = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return false }
+        if s == "q4g" || s == "hq4_g32_m5" || isTile16QuantSpec(s) { return true }
+        let groups: Set<String> = ["g32", "g64", "g128", "g256"]
+        let hqPrefixes: Set<String> = ["hq2", "hq3", "hq4", "hq6", "hq8"]
+        let shvqPrefixes: Set<String> = ["shvq1", "shvq15", "shvq2", "shvq3", "shvq4"]
+        if hqPrefixes.contains(s) || shvqPrefixes.contains(s) { return true }
+        let parts = s.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let prefix = String(parts[0])
+        let group = String(parts[1])
+        return groups.contains(group) && (hqPrefixes.contains(prefix) || shvqPrefixes.contains(prefix))
+    }
+
+    /// Validates CLI quant specs and rejects mixing standard-basis Tile16 with rotated HQ/SHVQ.
+    public static func validateQuantSpecs(
+        quant: String,
+        denseQuant: String? = nil,
+        expertQuant: String? = nil,
+        expertDownQuant: String? = nil,
+        headQuant: String? = nil
+    ) -> String? {
+        let all: [(String, String?)] = [
+            ("--quant", quant),
+            ("--dense-quant", denseQuant),
+            ("--expert-quant", expertQuant),
+            ("--expert-down-quant", expertDownQuant),
+            ("--head-quant", headQuant),
+        ]
+        for (flag, maybeSpec) in all {
+            guard let spec = maybeSpec else { continue }
+            if !isSupportedQuantSpec(spec) {
+                return "Unsupported quant '\(spec)' for \(flag); expected q4g, hq{2,3,4,6,8}[_g{32,64,128,256}], shvq{1,15,2,3,4}[_g{32,64,128,256}], w4a8[_g{64,128,256}], or w8a8[_g{64,128}] (Q8 mirrors are not used by the engine)."
+            }
+        }
+        let effectiveDense = denseQuant ?? quant
+        let denseIsTile16 = isTile16QuantSpec(effectiveDense)
+        let overrides: [(String, String?)] = [
+            ("--expert-quant", expertQuant),
+            ("--expert-down-quant", expertDownQuant),
+            ("--head-quant", headQuant),
+        ]
+        for (flag, maybeSpec) in overrides {
+            guard let spec = maybeSpec else { continue }
+            if isTile16QuantSpec(spec) != denseIsTile16 {
+                return "Cannot mix Tile16 standard-basis (w4a8/w8a8) and rotated HQ/SHVQ bases in one pack: dense='\(effectiveDense)', \(flag)='\(spec)'."
+            }
+        }
+        return nil
+    }
+
     public static func quantizePlan(repo: String, outPack: URL,
                                     quant: String, scriptsDir: URL,
                                     pythonURL: URL? = nil,
                                     denseQuant: String? = nil,
                                     expertQuant: String? = nil,
                                     expertDownQuant: String? = nil,
+                                    headQuant: String? = nil,
                                     ngramQuant: String? = nil) -> QuantizePlan {
         let py = pythonURL ?? scriptsDir.deletingLastPathComponent().appendingPathComponent(".venv-oracle/bin/python")
         let packPy = scriptsDir.appendingPathComponent("quantize/pack.py")
@@ -239,6 +306,7 @@ public enum QWCli {
         if let dq = denseQuant { cmd += ["--dense-quant", dq] }
         if let eq = expertQuant { cmd += ["--expert-quant", eq] }
         if let edq = expertDownQuant { cmd += ["--expert-down-quant", edq] }
+        if let hq = headQuant { cmd += ["--head-quant", hq] }
         if let nq = ngramQuant { cmd += ["--ngram-quant", nq] }
         return QuantizePlan(
             command: cmd,

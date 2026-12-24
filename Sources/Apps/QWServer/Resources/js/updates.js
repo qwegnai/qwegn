@@ -357,7 +357,9 @@ async function installUpdateFromWeb(force) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
     applyWebUpdateState(data);
-    showToast("Opened macOS Installer.app with SHA-256 verified .pkg.");
+    const snap = data && data.snapshot;
+    const isDmg = Boolean(snap && (snap.preferredAssetExtension === "dmg" || (snap.downloadedPkgPath && snap.downloadedPkgPath.endsWith(".dmg"))));
+    showToast(isDmg ? "Update verified — restarting Qwegn.app…" : "Opened macOS Installer.app with SHA-256 verified .pkg.");
   } catch (err) {
     showToast("Installer launch blocked: " + err.message, true);
   }

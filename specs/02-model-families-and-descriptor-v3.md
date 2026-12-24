@@ -2,7 +2,7 @@
 
 > Normative specification for `QWModelDescriptor`, `QWModelRole`, `QWModelFamilyRegistry`, config-sourced geometry, and digest versioning (`Sources/Foundation/QWCore/`).
 
-## 1. Zero-Overload 25-Family Contract
+## 1. Zero-Overload 26-Family Contract
 Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an explicit `QWModelDescriptor.Family` case; no family case may be overloaded onto another architecture's traits or kernels. Unknown `model_type` strings throw `QWModelDescriptorError.unsupportedModelType`.
 
 | `QWModelDescriptor.Family` | `model_type` keys in `builtinSpecs` | Role / Key Architectural Traits |
@@ -32,6 +32,7 @@ Every HuggingFace `model_type` maps 1:1 through `QWModelFamilyRegistry` to an ex
 | `.ministral3` | `ministral3`, `mistral3` | Dense GQA (`34L`, `4096H`, `32Q/8KV`, `head_dim=128`, `rope_theta=1e6`, YaRN `factor=16`, `orig_max_pos=16384`) + `QueryPosScalingConfig` (`llama_4_scaling`: `1 + beta * log(1 + floor(pos / origMaxPos))` on Q only) + companion `decision.json` (`QWDecisionCompanionConfig`, `.decisionEncoder` role, `effectiveDecisionContextLength = 131072`, `.jsonEnvelope` / `.packedSharedStateIsolated`) |
 | `.mistralLarge5` | `mistral_large5` | 3-stream Wide Residual (fused `mix[16]` + dual-read RMSNorm) + chunkwise WY GDP (`num_householder=3`, Mamba2 gated norm) + 4-SG NAX NoPE Sparse MQA + `QT=4` DSA (`topk=2048`) + clamped-ReLU² Latent Shortcut MoE (`E=512, K=10`, direct-reg `MXFP4_G32`) + 3-token MTP + Pixtral ViT (`QWP_4` & `QWP-Mixed` packs) |
 | `.museGlimmer` | `muse_glimmer`, `muse_glimmer_text` | Dense 52L (`H=6656`, `I=19968`, `32Q/2KV` GQA-16, `head_dim=128`), 3:1 SWA-2048 RoPE + global NoPE, unit embed norm, 4× `+1` sandwich RMSNorm (`post_norm_eps=1e-8`), standard final RMSNorm, scaleless QK-norm × `3.87`, packed head-wise sigmoid gate, `output_multiplier` + softcap `20.0`, ViT-G/14 (`use_ij_pos_encoding=true`), DFlash-2 `b=16` (`tap_layer_offset: +1`, `Tile16_W4A8_G256`) |
+| `.deepseekV41` | `deepseek_v41`, `deepseek_v41_text` | 40L MoE (`H=5120`, `V=129280`, `64Q/1KV`, `head_dim=512`, `q_lora_rank=1280`, `o_groups=8`, `o_lora_rank=1024`, `1M` YaRN `factor=16`): shared-KV HCA (`kv_source_layer_ids=[2,8,14,20]`, `2:1`/`1:1` compression, 2-level learned sparse indexer `candidate_source_layer_id=20`, SWA-128 + `topK=512`), 4-stream shifted-`pre_mix` Sinkhorn-20 mHC, `sqrtsoftplus` MoE (`E=384, K=6+1`, `bias_vl`, asymmetric `swiglu_limit=10.0`), 2-layer NVMe-streamed Engram (`layers=[1,14]`, `99,092` compressed vocab), built-in 3L MoE `DSpark` MTP (`block_size=5`, pre-layer taps `[37,38,39]`, Markov + `DSparkConfidenceHead`), 32L ViT (`1024D`, `patch=14`, `3×3` unfold + 2L GELU Aligner + learned delimiters), spaced DSML chat/tool template |
 
 ## 2. Explicit Execution Roles (`QWModelRole`)
 `QWModelDescriptor.role` (`typealias Role = QWModelRole`) separates execution semantics:

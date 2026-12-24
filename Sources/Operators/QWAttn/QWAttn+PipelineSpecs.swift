@@ -74,7 +74,8 @@ extension QWMLAAttnOperator {
 extension QWHCAAttnOperator {
     public static func requiredPipelineSpecs(
         halCaps: QWDeviceCaps,
-        hasSub2SHVQ: Bool
+        hasSub2SHVQ: Bool,
+        hasLearnedIndexer: Bool = false
     ) -> [QWHalPipelineSpec] {
         var names = [
             "qwg_hca_attn_combine", "qwg_hca_attn_mma", "qwg_hca_attn_nax", "qwg_hca_attn_nax_prefill",
@@ -88,6 +89,11 @@ extension QWHCAAttnOperator {
             "qwg_hca_grouped_wo_a_nax_hq4", "qwg_hca_grouped_wo_a_nax_shvq4",
             "qwg_hca_grouped_wo_a_nax_t16", "qwg_hca_grouped_wo_a_nax_t16_shvq4",
         ]
+        if hasLearnedIndexer {
+            names.append(contentsOf: [
+                "qwg_hca_idx_prep", "qwg_hca_idx_score_l1", "qwg_hca_idx_score_l2", "qwg_hca_idx_topk",
+            ])
+        }
         if hasSub2SHVQ {
             names.append(contentsOf: [
                 "qwg_hca_grouped_wo_a_gemv_sub2", "qwg_hca_grouped_wo_a_gemv_mr_sub2",

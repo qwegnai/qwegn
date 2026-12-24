@@ -222,6 +222,10 @@ public struct QWChatTemplate: Sendable {
         guard let intAttrRegex = try? NSRegularExpression(pattern: #"(\b[A-Za-z_][A-Za-z0-9_]*|\])\.([0-9]+)\b"#),
               let callIdentRegex = try? NSRegularExpression(pattern: #"\bcall\b"#),
               let dictCallRegex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_.])dict(\s*\()"#),
+              let dictUnpackPairRegex = try? NSRegularExpression(
+                  pattern: #"([,(]\s*)\*\*\s*\{\s*([^:{}]+?)\s*:\s*([^:{}]+?)\s*\}"#
+              ),
+              let dictUnpackRegex = try? NSRegularExpression(pattern: #"([,(]\s*)\*\*(\s*\{)"#),
               let nsKwargRegex = try? NSRegularExpression(
                   pattern: #"(?<![!<>=\w.])(items|keys|values|get)(\s*=(?!=))"#
               ) else {
@@ -270,6 +274,12 @@ public struct QWChatTemplate: Sendable {
             }
             let dictRange = NSRange(current.startIndex..<current.endIndex, in: current)
             current = dictCallRegex.stringByReplacingMatches(in: current, range: dictRange, withTemplate: "__qw_dict$1")
+            let pairRange = NSRange(current.startIndex..<current.endIndex, in: current)
+            current = dictUnpackPairRegex.stringByReplacingMatches(
+                in: current, range: pairRange, withTemplate: "$1[[$2, $3]]"
+            )
+            let unpackRange = NSRange(current.startIndex..<current.endIndex, in: current)
+            current = dictUnpackRegex.stringByReplacingMatches(in: current, range: unpackRange, withTemplate: "$1$2")
             return current
         }
 
@@ -430,8 +440,8 @@ public struct QWChatTemplate: Sendable {
     private static let pythonCompatibleDict: @Sendable ([Value], [String: Value], Environment) throws -> Value = {
         args, kwargs, _ in
         var ordered = OrderedDictionary<ObjectKey, Value>()
-        if let first = args.first {
-            switch first {
+        for arg in args {
+            switch arg {
             case .object(let existing):
                 for (k, v) in existing { ordered[k] = v }
             case .array(let items):
@@ -455,7 +465,9 @@ public struct QWChatTemplate: Sendable {
 
     /// True when the Jinja template escapes `<|` in string `content` and expects structured media part arrays.
     public var escapesStringSpecialTokensForMedia: Bool {
-        rawSource.contains("replace('<|'") && rawSource.contains("part_type in ['image'")
+        (rawSource.contains("replace('<|'") && rawSource.contains("part_type in ['image'"))
+            || rawSource.contains("[\"image\", \"image_url\"]")
+            || rawSource.contains("['image', 'image_url']")
     }
 
     private static let mediaMarkerTokens: [(marker: String, type: String)] = [
@@ -463,6 +475,7 @@ public struct QWChatTemplate: Sendable {
         ("<|vision_start|><|video_pad|><|vision_end|>", "video"),
         ("<|patch|>", "image"),
         ("<|video|>", "video"),
+        ("<｜deepseek_image｜>", "image"),
     ]
 
     private static func expandStructuredMediaMessages(_ messages: [QWJson]) -> [QWJson] {

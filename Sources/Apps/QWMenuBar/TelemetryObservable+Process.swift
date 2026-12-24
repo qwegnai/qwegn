@@ -37,9 +37,13 @@ extension TelemetryObservable {
     }
 
     func applyAutoStartDecision() {
+        let supervisedOrConnected = engineState.isRunningOrUp
+            || engineState == .starting
+            || isConnected
+            || (serverProcess?.isRunning == true)
         let decision = QWSettingsCoherence.startDecision(
             autoStartServer: settings.autoStartServer,
-            serverRunning: isAnyServerRunning
+            serverRunning: supervisedOrConnected
         )
         if decision == .start {
             startEngine()
@@ -75,10 +79,11 @@ extension TelemetryObservable {
     }
 
     private func awaitAttachedDaemonHealth(pid: Int32) async -> Bool {
-        for _ in 0..<20 {
+        for _ in 0..<50 {
             if Task.isCancelled { return false }
             if await self.checkServerHealth() {
                 self.fetchHttpEngineInfo()
+                self.fetchDashboard()
                 self.engineState = .serverUp(isLoaded: self.engineInfo?.parameters.isLoaded ?? false)
                 self.connection = .connected
                 return true
@@ -86,7 +91,7 @@ extension TelemetryObservable {
             if QWEngineInstanceLock.runningEnginePID() == nil || !Self.isVerifiedQWGProcess(pid: pid) {
                 return false
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
         return false
     }
@@ -104,8 +109,13 @@ extension TelemetryObservable {
                 self.isDaemonTransitioning = false
             }
 
+            if !self.usesInjectedSettings {
+                self.settings = QWSettingsManager.shared.loadSettings()
+            }
+
             if await self.checkServerHealth() {
                 self.fetchHttpEngineInfo()
+                self.fetchDashboard()
                 self.engineState = .serverUp(isLoaded: self.engineInfo?.parameters.isLoaded ?? false)
                 self.connection = .connected
                 self.isStartingProcess = false
@@ -119,15 +129,24 @@ extension TelemetryObservable {
                 self.lastKnownServerPid = existingPid
                 QWServerLogger.shared.log(.info, "Attached to existing qwg daemon (PID \(existingPid)).")
                 let healthy = await self.awaitAttachedDaemonHealth(pid: existingPid)
-                if !healthy {
-                    let alive = QWEngineInstanceLock.runningEnginePID() != nil
-                        && Self.isVerifiedQWGProcess(pid: existingPid)
-                    self.resolveUnhealthyAttach(pid: existingPid, processAlive: alive)
+                if healthy {
+                    self.isStartingProcess = false
+                    self.parentPidWatchdogArmed = false
+                    self.serverAppliedSettings = self.settings
+                    return
                 }
-                self.isStartingProcess = false
-                self.parentPidWatchdogArmed = false
-                self.serverAppliedSettings = self.settings
-                return
+                let alive = QWEngineInstanceLock.runningEnginePID() != nil
+                    && Self.isVerifiedQWGProcess(pid: existingPid)
+                if alive {
+                    self.resolveUnhealthyAttach(pid: existingPid, processAlive: true)
+                    self.parentPidWatchdogArmed = false
+                    self.serverAppliedSettings = self.settings
+                    return
+                }
+                if self.lastKnownServerPid == existingPid {
+                    self.lastKnownServerPid = nil
+                }
+                QWServerLogger.shared.log(.info, "Previous qwg process (PID \(existingPid)) exited; launching fresh engine…")
             }
 
             guard let binaryPath = self.findQWGBinary() else {
@@ -137,21 +156,19 @@ extension TelemetryObservable {
                 return
             }
 
-            self.resolveConfiguredPackFallbackIfMissing()
+            let fellBack = self.resolveConfiguredPackFallbackIfMissing()
             do {
                 try self.settings.validateBeforeLaunch()
             } catch {
-                let msg = "\(error)"
-                QWServerLogger.shared.log(.error, "Pre-launch validation failed: \(msg)")
-                self.engineState = .error(msg)
-                self.fail(msg)
-                self.isStartingProcess = false
-                return
+                QWServerLogger.shared.log(.warn, "Pre-launch model validation warning: \(error). Starting server in resilient mode…")
             }
 
             self.modelLoadedOnStart = false
-            try? QWSettingsManager.shared.saveSettings(self.settings)
-            let configPath = QWSettingsManager.defaultSettingsFileURL.path
+            let configURL = QWSettingsManager.defaultSettingsFileURL
+            if !FileManager.default.fileExists(atPath: configURL.path) || fellBack {
+                try? QWSettingsManager.shared.saveSettings(self.settings)
+            }
+            let configPath = configURL.path
             QWServerLogger.shared.log(.info, "Starting engine via \(binaryPath) --config \(configPath)…")
 
             let watchdogArguments = QWServerLifecycleRules.parentPidArguments(
@@ -207,6 +224,7 @@ extension TelemetryObservable {
                 }
                 if running {
                     self.fetchHttpEngineInfo()
+                    self.fetchDashboard()
                     self.engineState = .serverUp(isLoaded: self.engineInfo?.parameters.isLoaded ?? false)
                     self.connection = .connected
                     self.isStartingProcess = false
@@ -248,12 +266,11 @@ extension TelemetryObservable {
                 self.isDaemonTransitioning = false
                 self.restartTask = nil
             }
-            self.resolveConfiguredPackFallbackIfMissing()
+            _ = self.resolveConfiguredPackFallbackIfMissing()
             do {
                 try self.settings.validateBeforeLaunch()
             } catch {
-                self.fail("Model / Drafter validation failed: \(error)")
-                return
+                QWServerLogger.shared.log(.warn, "Model / Drafter validation warning during restart: \(error). Restarting server in resilient mode…")
             }
             await self.stopEngineAsync()
             self.isDaemonTransitioning = true

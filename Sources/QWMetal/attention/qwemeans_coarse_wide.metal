@@ -245,7 +245,10 @@ kernel void qwg_emeans_cluster_1024_wide(device const half* pooledKeys   [[buffe
         if (tid < dLim) {
             workCent[outSlot * indexDim + tid] = half(float(chunkKeys[winPool * indexDim + tid]) * invW);
         }
-        if (tid == 0u) tgMaxSim[winPool] = 2.0f;
+        if (tid == 0u) {
+            tgMaxSim[winPool] = 2.0f;
+            reinterpret_cast<threadgroup uint*>(tgCountEma)[outSlot] = winPool;
+        }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
         for (uint i = tid; i < 1024u; i += 512u) {
@@ -291,6 +294,104 @@ kernel void qwg_emeans_cluster_1024_wide(device const half* pooledKeys   [[buffe
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Hard capacity rebalance (<= EMEANS_MAX_CLUSTER_CAP pools/cluster) on skewed macros.
+    // Fast-path skips completely when balanced; overflow targets base slots 0..<K_BASE only.
+    if (tid == 0u) {
+        uint over = 0u;
+        for (uint j = 0u; j < K_ALL; j++) {
+            if (atomic_load_explicit(&tgCnt[j], memory_order_relaxed) > EMEANS_MAX_CLUSTER_CAP) {
+                over = 1u;
+                break;
+            }
+        }
+        tgChosen = over;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tgChosen != 0u) {
+        for (uint s = 0u; s < K_ALL; s++) {
+            const uint srcCnt = atomic_load_explicit(&tgCnt[s], memory_order_relaxed);
+            if (srcCnt <= EMEANS_MAX_CLUSTER_CAP) continue;
+            const uint excess0 = srcCnt - EMEANS_MAX_CLUSTER_CAP;
+            if (tid == 0u) {
+                uint emptyCap = 0u;
+                for (uint d = 0u; d < K_BASE; d++) {
+                    if (d != s && atomic_load_explicit(&tgCnt[d], memory_order_relaxed) == 0u) {
+                        emptyCap += EMEANS_MAX_CLUSTER_CAP;
+                    }
+                }
+                tgChosen = (emptyCap < excess0) ? 1u : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tgChosen != 0u) {
+                if (cId < K_BASE) {
+                    float dot = 0.0f;
+                    for (uint d = 0u; d < subLen; d++) {
+                        dot = fma(float(workCent[s * indexDim + dBase + d]),
+                                  float(workCent[cId * indexDim + dBase + d]), dot);
+                    }
+                    dot += simd_shuffle_xor(dot, 1u);
+                    dot += simd_shuffle_xor(dot, 2u);
+                    dot += simd_shuffle_xor(dot, 4u);
+                    if (sub == 0u) tgBias[cId] = dot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid == 0u) {
+                uint rem = excess0;
+                const uint pinPool = (s >= K_BASE)
+                    ? reinterpret_cast<threadgroup const uint*>(tgCountEma)[s]
+                    : 0xFFFFFFFFu;
+                const bool pinInSrc = (pinPool < 1024u) && (uint(tgAssign[pinPool]) == s);
+                const uint keepOther = pinInSrc ? (EMEANS_MAX_CLUSTER_CAP - 1u) : EMEANS_MAX_CLUSTER_CAP;
+                uint seenOther = 0u;
+                uint scanI = 0u;
+                while (rem > 0u) {
+                    uint dst = K_BASE;
+                    for (uint d = 0u; d < K_BASE; d++) {
+                        if (d != s && atomic_load_explicit(&tgCnt[d], memory_order_relaxed) == 0u) {
+                            dst = d;
+                            break;
+                        }
+                    }
+                    if (dst == K_BASE) {
+                        float bestSim = -1e30f;
+                        for (uint d = 0u; d < K_BASE; d++) {
+                            if (d == s) continue;
+                            const uint dc = atomic_load_explicit(&tgCnt[d], memory_order_relaxed);
+                            if (dc < EMEANS_MAX_CLUSTER_CAP && tgBias[d] > bestSim) {
+                                bestSim = tgBias[d];
+                                dst = d;
+                            }
+                        }
+                    }
+                    if (dst == K_BASE) break;
+                    const uint dstCnt = atomic_load_explicit(&tgCnt[dst], memory_order_relaxed);
+                    const uint take = min(rem, EMEANS_MAX_CLUSTER_CAP - dstCnt);
+                    uint moved = 0u;
+                    while (moved < take && scanI < 1024u) {
+                        if (uint(tgAssign[scanI]) == s && scanI != pinPool) {
+                            if (seenOther < keepOther) {
+                                seenOther++;
+                            } else {
+                                tgAssign[scanI] = ushort(dst);
+                                moved++;
+                            }
+                        }
+                        scanI++;
+                    }
+                    atomic_store_explicit(&tgCnt[dst], dstCnt + moved, memory_order_relaxed);
+                    rem -= moved;
+                    if (moved == 0u) break;
+                }
+                atomic_store_explicit(&tgCnt[s], EMEANS_MAX_CLUSTER_CAP + rem, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (tid == 0u) {

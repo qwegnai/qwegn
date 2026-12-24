@@ -12,7 +12,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWLoad
 import QWMTP
@@ -146,7 +145,7 @@ extension QWEngineDriver {
         let isHyperStream = ((targetDescriptor?.hcCount ?? 0) > 1) || resolvedPackIsHyperStream
         if !isHyperStream, let td = targetDescriptor,
            (!td.pleModuleIndices.isEmpty
-            || (td.indexerHeads != nil && td.mlaConfig == nil && td.blockSparseGQAConfig == nil && td.wideResidualConfig == nil)) {
+            || (td.indexerHeads != nil && td.mlaConfig == nil && td.hcaConfig == nil && td.blockSparseGQAConfig == nil && td.wideResidualConfig == nil)) {
             throw QWEngineDriverError.unsupportedModel(
                 "\(td.modelType): QSA/HyperPLE requires hc_count > 1 (HyperStream runtime)"
             )

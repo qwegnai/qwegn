@@ -171,14 +171,14 @@ extension FNGPULayerPasses {
             let sinP = view(c.sin, byteOffset: pos * ROT * 4, count: ROT, dtype: .f32)
             let idxKView: QWTensorValue? = hasQSA ? view(c.indexK, byteOffset: pos * ID * 2, count: ID, dtype: .f16) : nil
             let kv = c.kvViews(pos: pos, count: 1, kvHeads: NKV, headDim: D)
-            try QWGemm.encodeFnAttnPrepF32(enc, hal: hal, src: rSrc, qNorm: a.qNorm, kNorm: a.kNorm, cos: cosP, sin: sinP,
+            try QWQSAEncoders.encodeAttnPrepF32(enc, hal: hal, src: rSrc, qNorm: a.qNorm, kNorm: a.kNorm, cos: cosP, sin: sinP,
                                            q: rQ, k: kv.k, v: kv.v,
                                            gate: rGate, rows: 1, heads: NH, kvHeads: NKV, rowStride: a.bankRows,
                                            idxK: needSelect ? nil : idxKView, ikOff: hasQSA ? a.ikOff : 0,
                                            kvMode: c.kvMode, kMeta: kv.kMeta, vMeta: kv.vMeta)
             if needSelect, let iqNorm = a.iqNorm, let idxK = idxKView {
                 let rIdxQ = view(c.idxQ, byteOffset: b * NI * ID * 4, count: NI * ID, dtype: .f32)
-                try QWGemm.encodeFnIndexPrep(enc, hal: hal, src: rSrc, iqNorm: iqNorm, cos: cosP, sin: sinP, idxQ: rIdxQ,
+                try QWQSAEncoders.encodeIndexPrep(enc, hal: hal, src: rSrc, iqNorm: iqNorm, cos: cosP, sin: sinP, idxQ: rIdxQ,
                                              idxK: idxK, rows: 1, rowStride: a.bankRows, iqOff: a.iqOff, ikOff: a.ikOff)
             }
         }
@@ -189,7 +189,7 @@ extension FNGPULayerPasses {
                 guard (pos + 1) % a.compress == 0 else { continue }
                 c.selectPartition(slot: activeSlots[b], totalSlots: totalSlots, mixer: a)
                 let blk = (pos + 1) / a.compress - 1
-                try QWGemm.encodeFnIndexPool(enc, hal: hal,
+                try QWQSAEncoders.encodeIndexPool(enc, hal: hal,
                                              idxK: view(c.indexK, byteOffset: blk * a.compress * ID * 2, count: a.compress * ID, dtype: .f16),
                                              ikNorm: ikNorm,
                                              bcos: view(c.bcos, byteOffset: blk * ROT * 4, count: ROT, dtype: .f32),
@@ -212,7 +212,7 @@ extension FNGPULayerPasses {
                     ? view(c.qsaTopKPartScores, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
                 let rPartI: QWTensorValue? = b < min(c.rows, 8)
                     ? view(c.qsaTopKPartIdx, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
-                try QWGemm.encodeFnQSASelect(enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
+                try QWQSAEncoders.encodeQSASelect(enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
                                              blockTopK: a.blockTopK, pos0: pos, scores: rScores,
                                              partScores: rPartS, partIdx: rPartI)
             }
@@ -231,7 +231,7 @@ extension FNGPULayerPasses {
             let rPartML: QWTensorValue? = b < min(c.rows, 8)
                 ? view(c.splitPartML, byteOffset: b * NH * c.maxSplits * 2 * 4, count: NH * c.maxSplits * 2, dtype: .f32)
                 : nil
-            try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: hal, q: rQ, k: c.k, v: c.v, gate: rGate, list: rList,
+            try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: hal, q: rQ, k: c.k, v: c.v, gate: rGate, list: rList,
                                                   out: rAttn, rows: 1, heads: NH, kvHeads: NKV, pos0: pos,
                                                   kvMode: c.kvMode, kMeta: c.kMeta, vMeta: c.vMeta,
                                                   splitPartO: rPartO, splitPartML: rPartML,
@@ -243,12 +243,13 @@ extension FNGPULayerPasses {
     }
 
     /// Multi-session batched decoder layer over `B` active slots (`1 <= B <= 4`).
-    public static func layerBatch(_ enc: any MTLComputeCommandEncoder, ctx: FNGPUContext, layer L: FNGPULayerWeights,
-                                  s: FNGPUScratch, stream: QWTensorValue, out: QWTensorValue,
-                                  attnState: FNGPUAttnDecodeState?, activeSlots: [Int], positions: [Int],
-                                  totalSlots: Int, slotStates: inout [FNBatchSlotState],
-                                  inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
-                                  deferOutInject: Bool = false, plePreRotated: Bool = false) throws {
+    static func layerBatch(_ enc: inout any MTLComputeCommandEncoder, ctx: FNGPUContext, layer L: FNGPULayerWeights,
+                           s: FNGPUScratch, stream: QWTensorValue, out: QWTensorValue,
+                           attnState: FNGPUAttnDecodeState?, activeSlots: [Int], positions: [Int],
+                           totalSlots: Int, slotStates: inout [FNBatchSlotState],
+                           inInject: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? = nil,
+                           deferOutInject: Bool = false, plePreRotated: Bool = false,
+                           coldCtx: FNGPUColdContext? = nil) throws {
         let hal = ctx.hal, B = activeSlots.count
         var h = stream
         var attnInject = inInject
@@ -279,8 +280,7 @@ extension FNGPULayerPasses {
         }
         try hcMix(enc, hal: hal, hc: L.mlpHC, s: s, stream: s.h2, mixed: s.mixedB, inj: s.injB,
                   injectBase: h, injectSrc: s.oG, injectScale: s.injA, rows: B)
-        var mEnc = enc
-        try ffn(&mEnc, ctx: ctx, ffn: L.ffn, s: s, mixed: s.mixedB, out: s.moeOut, rows: B)
+        try ffn(&enc, ctx: ctx, ffn: L.ffn, s: s, mixed: s.mixedB, out: s.moeOut, rows: B, coldCtx: coldCtx)
         if !deferOutInject {
             try QWGemm.encodeFnInject(enc, hal: hal, base: s.h2, src: s.moeOut, inj: s.injB, out: out, rows: B, hidden: s.hidden, hc: s.hc)
             barrier(enc)

@@ -365,8 +365,9 @@ METAL_FUNC void qw_hca_grouped_wo_a_gemv_body(
 
     if (sg == 0u) {
         const uint globalCol = g * p.oLoraRank + cBase + lane;
-        const float gate = float(qUpGate[(size_t)t * p.qUpStride + p.oGateOffset + globalCol]);
-        const float gated = st.mem.shOut[lane] / (1.0f + exp(-gate));
+        const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
+        const float raw = st.mem.shOut[lane];
+        const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)t * p.qUpStride + p.oGateOffset + globalCol]))));
         zGatedOut[(size_t)t * (p.oGroups * p.oLoraRank) + globalCol] = half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
     }
 }
@@ -482,11 +483,11 @@ METAL_FUNC void qw_hca_grouped_wo_a_mma_body(
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const uint rows0 = min(rows, 16u);
+    const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
     if (outColValid) {
         for (uint m = 0u; m < rows0; ++m) {
             const float raw = st.os[m * osStride + col];
-            const float gate = float(qUpGate[(size_t)(tBase + m) * p.qUpStride + p.oGateOffset + globalCol]);
-            const float gated = raw / (1.0f + exp(-gate));
+            const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)(tBase + m) * p.qUpStride + p.oGateOffset + globalCol]))));
             zGatedOut[(size_t)(tBase + m) * outStride + globalCol] = half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
         }
     }
@@ -501,8 +502,7 @@ METAL_FUNC void qw_hca_grouped_wo_a_mma_body(
         if (outColValid) {
             for (uint m = 16u; m < rows; ++m) {
                 const float raw = st.os[(m - 16u) * osStride + col];
-                const float gate = float(qUpGate[(size_t)(tBase + m) * p.qUpStride + p.oGateOffset + globalCol]);
-                const float gated = raw / (1.0f + exp(-gate));
+                const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)(tBase + m) * p.qUpStride + p.oGateOffset + globalCol]))));
                 zGatedOut[(size_t)(tBase + m) * outStride + globalCol] = half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
             }
         }
@@ -618,12 +618,11 @@ METAL_FUNC void qw_hca_grouped_wo_a_gemv_mr_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < rowsT) {
-        const uint outStride = p.oGroups * p.oLoraRank;
-        const uint globalCol = g * p.oLoraRank + cBase + lane;
-        const float gate = float(qUpGate[(size_t)sg * p.qUpStride + p.oGateOffset + globalCol]);
-        const float gated = st.mem.shOut[sg][lane] / (1.0f + exp(-gate));
-        zGatedOut[(size_t)sg * outStride + globalCol] =
-            half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
+        const uint outStride = p.oGroups * p.oLoraRank, globalCol = g * p.oLoraRank + cBase + lane;
+        const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
+        const float raw = st.mem.shOut[sg][lane];
+        const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)sg * p.qUpStride + p.oGateOffset + globalCol]))));
+        zGatedOut[(size_t)sg * outStride + globalCol] = half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
     }
 }
 
@@ -742,12 +741,11 @@ METAL_FUNC void qw_hca_grouped_wo_a_fast_body(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < rowsT) {
-        const uint tOut = IS_MR ? sg : t0;
-        const uint globalCol = g * p.oLoraRank + cBase + lane;
-        const float gate = float(qUpGate[(size_t)tOut * p.qUpStride + p.oGateOffset + globalCol]);
-        const float gated = shOut[sg * 32u + lane] / (1.0f + exp(-gate));
-        zGatedOut[(size_t)tOut * (p.oGroups * p.oLoraRank) + globalCol] =
-            half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
+        const uint tOut = IS_MR ? sg : t0, globalCol = g * p.oLoraRank + cBase + lane;
+        const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
+        const float raw = shOut[sg * 32u + lane];
+        const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)tOut * p.qUpStride + p.oGateOffset + globalCol]))));
+        zGatedOut[(size_t)tOut * (p.oGroups * p.oLoraRank) + globalCol] = half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
     }
 }
 

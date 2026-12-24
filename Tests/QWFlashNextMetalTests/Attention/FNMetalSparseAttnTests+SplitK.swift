@@ -170,7 +170,7 @@ extension FNMetalSparseAttnTests {
         let outNAX = try arena.activationsRegion().allocate(QWTensorShape([T * nh * D], .f32))
 
         guard let (cbRef, encRef) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-        try QWGemm.encodeFnAttnSparseGatedF32(encRef, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
+        try QWQSAEncoders.encodeAttnSparseGatedF32(encRef, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
                                               out: fx.outScalar, rows: T, heads: nh, kvHeads: nkv, pos0: pos0,
                                               kvMode: mode, kMeta: fx.kMeta, vMeta: fx.vMeta)
         encRef.setComputePipelineState(try Self.hal.pipeline(mode.sparseGatedNAXKernelName))
@@ -189,7 +189,7 @@ extension FNMetalSparseAttnTests {
         for sp in splitsList {
             arena.write(fx.partO, from: [Float](repeating: .nan, count: T * nh * maxSplits * D))
             guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-            try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
+            try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
                                                   out: fx.outSplit, rows: T, heads: nh, kvHeads: nkv, pos0: pos0,
                                                   kvMode: mode, kMeta: fx.kMeta, vMeta: fx.vMeta,
                                                   splitPartO: fx.partO, splitPartML: fx.partML, maxSplits: maxSplits, splits: sp)
@@ -204,7 +204,7 @@ extension FNMetalSparseAttnTests {
         }
         if mode == .q4 && T == 1 {
             guard let (cb16, enc16) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-            try QWGemm.encodeFnAttnSparseGatedF32(enc16, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
+            try QWQSAEncoders.encodeAttnSparseGatedF32(enc16, hal: Self.hal, q: fx.q, k: fx.k, v: fx.v, gate: fx.gate, list: fx.list,
                                                   out: fx.outSplit, rows: T, heads: nh, kvHeads: nkv, pos0: pos0,
                                                   kvMode: mode, kMeta: fx.kMeta, vMeta: fx.vMeta, out16: fx.outSplit16,
                                                   splitPartO: fx.partO, splitPartML: fx.partML, maxSplits: maxSplits, splits: 20)

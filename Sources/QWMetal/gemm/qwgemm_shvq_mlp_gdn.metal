@@ -90,7 +90,11 @@ static inline QWSHVQSiluPair qwg_shvq_silu_pair_rows4(device const char* blocks,
         const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
         device const char* gp = g0 + groupOff;
         device const char* up = u0 + groupOff;
+#if __METAL_VERSION__ < 400
+        if (QW_LOW_GPR || BITS == 4) {
+#else
         if (QW_LOW_GPR && BITS != 4) {
+#endif
             #pragma clang loop unroll(disable)
             for (uint idx = 0u; idx < 8u; ++idx) {
                 const uint r = idx & 3u;
@@ -396,7 +400,7 @@ static inline void qwg_gemv_shvq_gdn_rows4_m_body(device const char* blocks,
         uint ti   [[thread_index_in_threadgroup]],                                     \
         uint tptg [[threads_per_threadgroup]]) {                                       \
         threadgroup ShvqTgLut<BITS> tgLut;                                             \
-        if constexpr (BITS <= 3) {                                                     \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                                     \
             tgLut.load(ti, tptg);                                                      \
             threadgroup_barrier(mem_flags::mem_threadgroup);                           \
         }                                                                              \
@@ -479,7 +483,7 @@ static inline void qwg_gemv_shvq_gdn_rows4_m_body(device const char* blocks,
         uint ti   [[thread_index_in_threadgroup]],                                     \
         uint tptg [[threads_per_threadgroup]]) {                                       \
         threadgroup ShvqTgLut<BITS> tgLut;                                             \
-        if constexpr (BITS <= 3) {                                                     \
+        if constexpr (QW_SHVQ_HAS_TG(BITS)) {                                                     \
             tgLut.load(ti, tptg);                                                      \
             threadgroup_barrier(mem_flags::mem_threadgroup);                           \
         }                                                                              \

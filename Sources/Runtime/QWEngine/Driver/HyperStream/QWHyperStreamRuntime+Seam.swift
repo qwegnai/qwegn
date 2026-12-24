@@ -21,18 +21,22 @@ extension QWHyperStreamRuntime {
     /// Geometry-derived total fixed non-KV scratch bytes for HyperStream UMA admission planning.
     static func fixedRuntimeScratchBytes(
         descriptor: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool,
-        dflashScratchBytes: Int, capacity: Int
+        dflashScratchBytes: Int, capacity: Int, maxSlots: Int = 4,
+        hasVerifyStack: Bool? = nil
     ) -> Int {
         FNGPUScratch.MemoryBudget.fixedRuntimeScratchBytes(
             descriptor: descriptor, hasMTP: hasMTP, hasDFlash: hasDFlash,
-            dflashScratchBytes: dflashScratchBytes, capacity: capacity)
+            dflashScratchBytes: dflashScratchBytes, capacity: capacity,
+            maxSlots: maxSlots, hasVerifyStack: hasVerifyStack)
     }
 
     /// Computes actual resident GPU weight bytes from the checkpoint rather than a static placeholder.
+    /// Excludes on-demand vision tower tensors (`visual.*`), which `QWHyperStreamRuntime` does not wire.
     static func estimateWeightBytes(loader: FNPackLoader, useStandardBasis: Bool) -> Int {
         if let pack = loader.pack {
             var total = 0
-            for entry in pack.tensors.values {
+            for (name, entry) in pack.tensors {
+                if name.hasPrefix("visual.") || name.contains(".visual.") { continue }
                 if let bytes = PlaneLayout.resolve(entry)?.byteCount(entry) {
                     total += max(0, bytes)
                 }
@@ -42,7 +46,8 @@ extension QWHyperStreamRuntime {
         let minEstimate = 2_384 << 20
         if let st = loader.st {
             var total = 0
-            for t in st.tensors.values where !t.name.contains("ple_embed_tokens") {
+            for t in st.tensors.values where !t.name.contains("ple_embed_tokens")
+                && !t.name.hasPrefix("visual.") && !t.name.contains(".visual.") {
                 total += (!useStandardBasis && t.dtype == .bf16 && t.shape.count >= 2) ? (t.byteLength * 20) / 64 : t.byteLength
             }
             return max(64 << 20, total)
@@ -56,11 +61,30 @@ extension QWHyperStreamRuntime {
         descriptor d: QWModelDescriptor,
         useStandardBasis: Bool,
         useDFlash: Bool,
+        isColdStreaming: Bool = false,
         maxBufferLength: Int
     ) -> Int {
         guard let pack = loader.pack else {
             let est = estimateWeightBytes(loader: loader, useStandardBasis: useStandardBasis)
             return min(maxBufferLength, max(6 << 30, est + (2 << 30)))
+        }
+        if isColdStreaming {
+            // Zero-copy mmap handles standalone 2D tensors and lm_head; only non-expert copies land in weightsSub.
+            var copyBytes = 0
+            for (name, entry) in pack.tensors {
+                if name.hasPrefix("visual.") || name.contains(".visual.")
+                    || name.hasPrefix("mtp.") || name.contains("mlp.experts.")
+                    || name.hasSuffix("lm_head.weight") || name.hasSuffix("embed_tokens.weight") {
+                    continue
+                }
+                if let b = PlaneLayout.resolve(entry)?.byteCount(entry) {
+                    // Routers/norms convert to bf16/f32 (up to 2x raw bf16); concats copy once.
+                    let mult = entry.rawOff != nil ? 2 : 1
+                    copyBytes += max(0, b) * mult
+                }
+            }
+            let padded = max(256 << 20, ((copyBytes + (192 << 20) - 1) / (64 << 20)) * (64 << 20) + (128 << 20))
+            return min(maxBufferLength, padded)
         }
         let hasHiBitDense = pack.tensors.values.contains(where: { $0.shape.count == 2 && $0.hqBits > 4 })
         let base = (useDFlash ? (hasHiBitDense ? 3328 : 2304) : (hasHiBitDense ? 3584 : 2560)) << 20

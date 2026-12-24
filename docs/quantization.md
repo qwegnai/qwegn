@@ -64,6 +64,18 @@ grouped/routed MoE, NoPE MLA absorption, and `DFlash 2` / `DSpine` drafter kerne
 
 `emit_metal_and_swift_tables` in `Scripts/quantize/shvq.py` (and `emit_sub2_metal_and_swift_tables` in `Scripts/quantize/shvq_sub2.py`) emit the canonical Metal and Swift tables from saved binary assets (`shvq_tables.bin` for `SHVQ{2,3,4}` and `shvq_sub2_tables.bin` for `SHVQ{1,15}`), leaving existing `SHVQ{2,3,4}` assets bit-identical. See [tuning.md](tuning.md) for controlled performance evidence and exact engine-state qualification.
 
+## Tile16 INT8 NAX formats (`Tile16_W4A8` / `Tile16_W8A8`)
+
+Qwegn supports direct standard-basis `Tile16` containers for Apple10 Metal 4 INT8 NAX execution (with Metal 3 fallback) and `M=1` 4-SG K-split `W4A16` / `W8A16` decode:
+
+- **Supported specs:** `w4a8_g{64,128,256}` (affine INT4 RTN, `clip_search=False` default) and `w8a8_g{64,128}` (symmetric INT8).
+- **Native CLI & packer usage:**
+  - Dense models: `qwg quantize <src> --out <dst> --quant w4a8_g64 --head-quant w8a8_g64`
+  - System-1 decision models: `qwg quantize <src> --out <dst> --quant w8a8_g64`
+  - Speculative drafters: `Scripts/quantize/pack_dflash.py --quant w4a8_g64`
+  - Lossless HF import (INT4/AWQ/AutoRound/MLX/W8A8): `Scripts/quantize/hf_int4_importer.py`
+- **Basis consistency & coverage:** Standard-basis `Tile16` (`w4a8`/`w8a8`) cannot be mixed with rotated `HQ*`/`SHVQ*` in one pack. `Tile16` covers dense, GQA/GDN, Block-Sparse GQA, decision models, and `DFlash 2`/`DSpine`; MLA `kv_b_proj` and HCA `wo_a` use `HQ*`/`SHVQ*`/`FP16` (fail-fast guarded at runtime), and sparse MoE packs generally prefer `HQ4`/`SHVQ4`.
+
 ## Sub-2-bit PTQ gate & LittleBit (`arXiv:2506.13771`) qualification
 
 Before shipping sub-2-bit containers in `Sources/`, Qwegn ran a controlled Gate 0

@@ -277,11 +277,8 @@ public final class QWAttnDecode {
             throw QWAttnDecodeError.badShape("slidingWindow \(resolvedSW) requires general decode pipeline")
         }
         var cU = UInt32(C), sU = UInt32(splits), swU = UInt32(resolvedSW)
-        // 4c: the kernel's pool addressing mode comes from the VIEW, never
-        // a caller flag. q8 pages address in bytes (payload 262144 + f16
-        // scale array 2048); f16 pages address in QW_PGEL halves. Any other
-        // mode failed the load guard — reaching here is a driver bug, so it
-        // throws (never a silent f16 fallback).
+        // 4c: pool mode comes from the KV view; q8 uses byte offsets.
+        // Mismatched modes throw rather than silently fall back to f16.
         guard kv.k.mode == kvMode else {
             throw QWAttnDecodeError.badShape("view mode \(kv.k.mode) != pipeline mode \(kvMode)")
         }
@@ -327,6 +324,11 @@ public final class QWAttnDecode {
         }
     }
 
+    static func sparseStageBytes(headDim: Int, mode _: QWKVMode) -> Int {
+        let stageDim = headDim <= 128 ? 128 : 256
+        return 2 * 16 * stageDim * 2
+    }
+
     /// Encode one LSA sparse decode step over `blockList[0..<blockCount]` + tail `[4*((C+1)/4) .. C]`.
     public func encodeSparse(_ enc: any MTLComputeCommandEncoder,
                              qgate: QWTensorValue,
@@ -337,11 +339,13 @@ public final class QWAttnDecode {
                              blockList: QWTensorValue,
                              blockCount: QWTensorValue,
                              C: Int, splits: Int, listStride: Int) throws {
-        guard C >= 0, splits >= 1, splits <= Self.maxLongContextSplits,
+        guard C >= 0, splits >= 1, splits <= Self.maxLongContextSplits, listStride >= 0,
               qgate.shape.elementCount == geometry.qProjOut,
               knew.shape.elementCount == geometry.kvHeads * geometry.headDim,
               vnew.shape.elementCount == geometry.kvHeads * geometry.headDim,
               out.shape.elementCount == geometry.qHeads * geometry.headDim,
+              blockList.shape.elementCount >= listStride,
+              blockCount.shape.elementCount >= 1,
               partials.length >= Self.decodePartialsBytes(geometry: geometry, maxSplits: max(Self.maxSplits, splits)),
               kv.k.pageBytes == QWKVCache.pageBytes(mode: kv.k.mode, geometry: geometry),
               kv.k.mode == kv.v.mode,
@@ -364,14 +368,15 @@ public final class QWAttnDecode {
         kv.k.table.bind(enc, index: 3)
         kv.v.table.bind(enc, index: 4)
         knew.bind(enc, index: 5)
-        knew.shape.elementCount >= 0 ? vnew.bind(enc, index: 6) : ()
+        vnew.bind(enc, index: 6)
         enc.setBuffer(partials.buffer, offset: partials.base, index: 7)
-        enc.setBytes(&cU, length: 8 / 2, index: 8)
+        enc.setBytes(&cU, length: 4, index: 8)
         enc.setBytes(&sU, length: 4, index: 9)
         out.bind(enc, index: 10)
         blockList.bind(enc, index: 11)
         blockCount.bind(enc, index: 12)
         enc.setBytes(&strideU, length: 4, index: 13)
+        enc.setThreadgroupMemoryLength(Self.sparseStageBytes(headDim: geometry.headDim, mode: kvMode), index: 0)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: 1),
             threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),
@@ -442,6 +447,7 @@ public final class QWAttnDecode {
         blockCount.bind(enc, index: 12)
         enc.setBytes(&strideU, length: 4, index: 13)
         enc.setBytes(&writeU, length: 4, index: 14)
+        enc.setThreadgroupMemoryLength(Self.sparseStageBytes(headDim: geometry.headDim, mode: kvMode), index: 0)
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: geometry.kvHeads, height: splits, depth: T),
             threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1),

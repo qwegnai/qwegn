@@ -67,6 +67,28 @@ struct HCAAttnParams {
 static inline uint qw_hca_row(uint l) { return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u); }
 static inline uint qw_hca_col(uint l) { return ((l >> 3) & 1u) * 4u + (l & 1u) * 2u; }
 
+static inline size_t qw_hca_comp_row_bytes(uint hd, uint kvMode) {
+    if (kvMode == 1u) return (size_t)hd + (size_t)(hd >> 5u) * 2u;
+    if (kvMode == 2u) return (size_t)(hd >> 1u) + (size_t)(hd >> 5u) * 4u;
+    return (size_t)hd * 2u;
+}
+
+static inline half4 qw_hca_load_comp4(device const char* compKV, uint cIdx, uint c4, uint hd, uint kvMode) {
+    device const char* row = compKV + (size_t)cIdx * qw_hca_comp_row_bytes(hd, kvMode);
+    if (kvMode == 1u) {
+        const char4 q = *(device const char4*)(row + c4);
+        const half sc = *(device const half*)(row + hd + (c4 >> 5u) * 2u);
+        return half4(q) * sc;
+    }
+    if (kvMode == 2u) {
+        const uchar2 b = *(device const uchar2*)(row + (c4 >> 1u));
+        const half2 sb = *(device const half2*)(row + (hd >> 1u) + (c4 >> 5u) * 4u);
+        const half4 q = half4(half(b.x & 0x0Fu), half(b.x >> 4u), half(b.y & 0x0Fu), half(b.y >> 4u));
+        return fma(q, half4(sb.x), half4(sb.y));
+    }
+    return *(device const half4*)(row + c4 * 2u);
+}
+
 static inline __attribute__((always_inline)) void qw_hca_mma_pv_row8(
     thread simdgroup_float8x8 (&oacc)[8],
     simdgroup_half8x8 pf0, simdgroup_half8x8 pf1,
@@ -125,7 +147,10 @@ kernel void qwg_hca_in_prep(
     threadgroup float shKV[512];
 
     const uint pos = p.pos0 + t;
-    const uint inStride = p.qLoraRank + 3u * p.headDim;
+    const uint ratio = p.compressRatio & 0xFFFFu;
+    const bool skipCompWrite = (p.compressRatio & 0x10000u) != 0u || (ratio == 0u);
+    const bool skipAPE = (p.compressRatio & 0x20000u) != 0u;
+    const uint inStride = p.qLoraRank + (skipCompWrite ? p.headDim : (ratio == 1u ? 2u * p.headDim : 3u * p.headDim));
     device const half* rowIn = fusedIn + (size_t)t * inStride;
 
     float sqQ = 0.0f;
@@ -187,20 +212,26 @@ kernel void qwg_hca_in_prep(
 
     const uint ringSlot = pos & p.ringMask;
     device half* dstSwa = swaKV + (size_t)ringSlot * p.headDim;
+    if (skipCompWrite) {
+        for (uint i = tid; i < p.headDim; i += 256u) dstSwa[i] = half(shKV[i]);
+        return;
+    }
     device float* dstCKv = compKvPend + (size_t)ringSlot * p.headDim;
     device float* dstCSc = compScorePend + (size_t)ringSlot * p.headDim;
     device const half* cKvIn = kvRaw + p.headDim;
     device const half* cScIn = cKvIn + p.headDim;
-    device const float* apeRow = ape + (size_t)(pos % p.compressRatio) * p.headDim;
+    device const float* apeRow = ape + (size_t)(pos % ratio) * p.headDim;
 
     for (uint i = tid; i < p.headDim; i += 256u) {
         dstSwa[i] = half(shKV[i]);
         dstCKv[i] = float(cKvIn[i]);
-        dstCSc[i] = float(cScIn[i]) + apeRow[i];
+        if (ratio > 1u) {
+            dstCSc[i] = skipAPE ? float(cScIn[i]) : (float(cScIn[i]) + apeRow[i]);
+        }
     }
 }
 
-// 2. 128:1 channel-wise softmax compression + RMSNorm + optional Weight-SVD LSA + YaRN RoPE.
+// 2. Compressed KV pooling (ratio >= 1) + RMSNorm + optional LSA / learned indexer K + YaRN RoPE + f16/q8/q4 store.
 // Grid: (numBlocks, 1, 1), Threadgroup: (256, 1, 1).
 kernel void qwg_hca_compress_blocks(
     device const float*       compKvPend    [[buffer(0)]],
@@ -208,9 +239,10 @@ kernel void qwg_hca_compress_blocks(
     device const half*        compNormW     [[buffer(2)]],
     device const float*       invFreq       [[buffer(3)]],
     device const half*        wkIdx         [[buffer(4)]],
-    device half*              compKV        [[buffer(5)]],
+    device char*              compKV        [[buffer(5)]],
     device half*              pooledKeys    [[buffer(6)]],
     constant HCACompressParams& p           [[buffer(7)]],
+    device const half*        indexKNormW   [[buffer(8)]],
     uint                      tg            [[threadgroup_position_in_grid]],
     uint                      tid           [[thread_index_in_threadgroup]],
     uint                      sg            [[simdgroup_index_in_threadgroup]],
@@ -219,28 +251,40 @@ kernel void qwg_hca_compress_blocks(
     if (tg >= p.numBlocks) return;
     threadgroup float sgScratch[8];
     threadgroup float shC[512];
-    threadgroup float shLsa[64];
+    threadgroup float shLsa[128];
 
+    const uint lsaMode = p.hasLSA & 0xFFu;
+    const uint kvMode = (p.hasLSA >> 8u) & 3u;
     const uint m = p.startBlock + tg;
     const uint basePos = m * p.compressRatio;
     float sq = 0.0f;
 
-    for (uint d = tid; d < p.headDim; d += 256u) {
-        float mx = -1e30f;
-        for (uint r = 0u; r < p.compressRatio; ++r) {
-            const uint slot = (basePos + r) & p.ringMask;
-            mx = max(mx, compScorePend[(size_t)slot * p.headDim + d]);
+    if (p.compressRatio == 1u) {
+        const uint slot = basePos & p.ringMask;
+        device const float* srcRow = compKvPend + (size_t)slot * p.headDim;
+        for (uint d = tid; d < p.headDim; d += 256u) {
+            const float c = srcRow[d];
+            shC[d] = c;
+            sq = fma(c, c, sq);
         }
-        float sumE = 0.0f, sumKV = 0.0f;
-        for (uint r = 0u; r < p.compressRatio; ++r) {
-            const uint slot = (basePos + r) & p.ringMask;
-            const float e = exp(compScorePend[(size_t)slot * p.headDim + d] - mx);
-            sumE += e;
-            sumKV = fma(e, compKvPend[(size_t)slot * p.headDim + d], sumKV);
+    } else {
+        for (uint d = tid; d < p.headDim; d += 256u) {
+            float mx = -1e30f;
+            for (uint r = 0u; r < p.compressRatio; ++r) {
+                const uint slot = (basePos + r) & p.ringMask;
+                mx = max(mx, compScorePend[(size_t)slot * p.headDim + d]);
+            }
+            float sumE = 0.0f, sumKV = 0.0f;
+            for (uint r = 0u; r < p.compressRatio; ++r) {
+                const uint slot = (basePos + r) & p.ringMask;
+                const float e = exp(compScorePend[(size_t)slot * p.headDim + d] - mx);
+                sumE += e;
+                sumKV = fma(e, compKvPend[(size_t)slot * p.headDim + d], sumKV);
+            }
+            const float c = (sumE > 0.0f) ? (sumKV / sumE) : 0.0f;
+            shC[d] = c;
+            sq = fma(c, c, sq);
         }
-        const float c = (sumE > 0.0f) ? (sumKV / sumE) : 0.0f;
-        shC[d] = c;
-        sq = fma(c, c, sq);
     }
     sq = simd_sum(sq);
     if (lane == 0u) sgScratch[sg] = sq;
@@ -258,7 +302,7 @@ kernel void qwg_hca_compress_blocks(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (p.hasLSA != 0u && p.indexDim > 0u && p.indexDim <= 64u) {
+    if (lsaMode == 1u && p.indexDim > 0u && p.indexDim <= 64u) {
         for (uint i = sg; i < p.indexDim; i += 8u) {
             device const half* wRow = wkIdx + (size_t)i * p.nopeDim;
             float acc = 0.0f;
@@ -279,6 +323,41 @@ kernel void qwg_hca_compress_blocks(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (lsaMode == 2u && p.indexDim > 0u && p.indexDim <= 128u) {
+        for (uint i = sg; i < p.indexDim; i += 8u) {
+            device const half* wRow = wkIdx + (size_t)i * p.headDim;
+            float acc = 0.0f;
+            for (uint d = lane; d < p.headDim; d += 32u) {
+                acc = fma(float(wRow[d]), shC[d], acc);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0u) shLsa[i] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float nsq = 0.0f;
+            for (uint i = lane; i < p.indexDim; i += 32u) nsq = fma(shLsa[i], shLsa[i], nsq);
+            nsq = simd_sum(nsq);
+            const float invN = rsqrt(nsq / float(p.indexDim) + p.rmsEps);
+            for (uint i = lane; i < p.indexDim; i += 32u) {
+                shLsa[i] *= invN * float(indexKNormW[i]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint kNope = p.indexDim - p.ropeDim;
+            const uint kHalfRope = p.ropeDim >> 1u;
+            if (lane < kHalfRope) {
+                const uint base = kNope + 2u * lane;
+                const float even = shLsa[base], odd = shLsa[base + 1u];
+                const float ang = float(basePos) * invFreq[lane];
+                const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
+                shLsa[base] = even * c - odd * s;
+                shLsa[base + 1u] = odd * c + even * s;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            device half* dstIdxK = pooledKeys + (size_t)m * p.indexDim;
+            for (uint i = lane; i < p.indexDim; i += 32u) dstIdxK[i] = half(shLsa[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const uint halfRope = p.ropeDim >> 1u;
@@ -292,9 +371,36 @@ kernel void qwg_hca_compress_blocks(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half* dstC = compKV + (size_t)m * p.headDim;
-    for (uint d = tid; d < p.headDim; d += 256u) {
-        dstC[d] = half(shC[d]);
+    device char* dstRow = compKV + (size_t)m * qw_hca_comp_row_bytes(p.headDim, kvMode);
+    if (kvMode == 0u) {
+        device half* dstC = (device half*)dstRow;
+        for (uint d = tid; d < p.headDim; d += 256u) dstC[d] = half(shC[d]);
+    } else if (kvMode == 1u) {
+        const uint nGroups = p.headDim >> 5u;
+        device char* dstQ = dstRow;
+        device half* dstS = (device half*)(dstRow + p.headDim);
+        for (uint g = sg; g < nGroups; g += 8u) {
+            const float v = shC[g * 32u + lane];
+            const float amax = simd_max(abs(v));
+            const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float invSc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            dstQ[g * 32u + lane] = char(clamp(rint(v * invSc), -127.0f, 127.0f));
+            if (lane == 0u) dstS[g] = half(sc);
+        }
+    } else {
+        const uint nGroups = p.headDim >> 5u;
+        device uchar* dstQ = (device uchar*)dstRow;
+        device half2* dstSB = (device half2*)(dstRow + (p.headDim >> 1u));
+        for (uint g = sg; g < nGroups; g += 8u) {
+            const float v = shC[g * 32u + lane];
+            const float mn = simd_min(v), mx = simd_max(v);
+            const float sc = (mx > mn) ? ((mx - mn) / 15.0f) : 0.0f;
+            const float invSc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            const uint q = uint(clamp(rint((v - mn) * invSc), 0.0f, 15.0f));
+            const uint qMate = simd_shuffle_xor(q, 1u);
+            if ((lane & 1u) == 0u) dstQ[g * 16u + (lane >> 1u)] = uchar(q | (qMate << 4u));
+            if (lane == 0u) dstSB[g] = half2(half(sc), half(mn));
+        }
     }
 }
 
@@ -313,6 +419,19 @@ kernel void qwg_hca_q_prep(
 
     device half* qh = qUpGate + (size_t)t * p.qUpStride + (size_t)h * p.headDim;
     const float posF = float(p.pos0 + t);
+    const bool skipQNorm = (p.indexDim & 0x80000000u) != 0u;
+    if (skipQNorm) {
+        const uint halfRope = p.ropeDim >> 1u;
+        for (uint i = lane; i < halfRope; i += 32u) {
+            const uint base = p.nopeDim + 2u * i;
+            const float even = float(qh[base]), odd = float(qh[base + 1u]);
+            const float ang = posF * invFreq[i];
+            const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
+            qh[base] = half(even * c - odd * s);
+            qh[base + 1u] = half(odd * c + even * s);
+        }
+        return;
+    }
     if ((p.headDim & 3u) == 0u && (p.nopeDim & 3u) == 0u) {
         float sq = 0.0f;
         for (uint d = lane * 4u; d < p.headDim; d += 128u) {
@@ -410,7 +529,7 @@ kernel void qwg_hca_lsa_q_prep(
 
 kernel void qwg_hca_attn_mma(
     device const half*     qUpGate    [[buffer(0)]],
-    device const half*     compKV     [[buffer(1)]],
+    device const char*     compKV     [[buffer(1)]],
     device const half*     swaKV      [[buffer(2)]],
     device const int*      blockList  [[buffer(3)]],
     device const int*      blockCount [[buffer(4)]],
@@ -441,13 +560,15 @@ kernel void qwg_hca_attn_mma(
     threadgroup float lH[HCA_HG];
 
     const uint pos = p.pos0 + t;
-    const uint totalComp = (pos + 1u) / p.compressRatio;
-    const bool sparseComp = (p.useBlockList != 0u) && (totalComp > p.compBudget);
-    const uint nCompSlots = sparseComp ? uint(blockCount[t]) : totalComp;
+    const uint totalComp = (p.compressRatio > 0u) ? ((pos + 1u) / p.compressRatio) : 0u;
+    const bool sparseComp = (p.useBlockList != 0u) && ((p.useBlockList > 1u) || (totalComp > p.compBudget));
+    const uint nCompSlots = (p.compressRatio == 0u) ? 0u : (sparseComp ? uint(blockCount[t]) : totalComp);
     const uint swaStart = (pos + 1u > p.slidingWindow) ? (pos + 1u - p.slidingWindow) : 0u;
     const uint nSwaSlots = (pos + 1u) - swaStart;
     const uint slots = nCompSlots + nSwaSlots;
     const float scale = rsqrt(float(hd));
+    const bool hasSink = (p.hasSink & 1u) != 0u;
+    const uint kvMode = (p.hasSink >> 8u) & 3u;
 
     uint sBegin = 0u, sEnd = slots;
     if (nSplit > 1u) {
@@ -457,7 +578,7 @@ kernel void qwg_hca_attn_mma(
     }
 
     if (tid < HCA_HG) {
-        if (nSplit == 1u && p.hasSink != 0u) {
+        if (nSplit == 1u && hasSink) {
             const float sk = attnSink[h0 + tid];
             mH[tid] = (sk > -1e29f) ? sk : -1e30f;
             lH[tid] = (sk > -1e29f) ? 1.0f : 0.0f;
@@ -493,7 +614,7 @@ kernel void qwg_hca_attn_mma(
             if (slot < sEnd) {
                 if (slot < nCompSlots) {
                     const uint cIdx = sparseComp ? uint(rowList[slot]) : slot;
-                    v = *(device const half4*)(compKV + (size_t)cIdx * hd + c4);
+                    v = qw_hca_load_comp4(compKV, cIdx, c4, hd, kvMode);
                 } else {
                     const uint swaPos = swaStart + (slot - nCompSlots);
                     v = *(device const half4*)(swaKV + (size_t)(swaPos & p.ringMask) * hd + c4);
@@ -610,7 +731,7 @@ kernel void qwg_hca_attn_combine(
     const size_t base = (size_t)t * nSplit * p.qHeads + h;
     float sink = -1e30f;
     bool validSink = false;
-    if (p.hasSink != 0u) {
+    if ((p.hasSink & 1u) != 0u) {
         const float sk = attnSink[h];
         if (sk > -1e29f) { sink = sk; validSink = true; }
     }

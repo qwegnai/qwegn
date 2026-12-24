@@ -181,12 +181,15 @@ extension FNGPUDFlash {
         )
         if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
             dflash.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
+            let caps = engine.ctx.hal.caps
+            let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
             let kOpt = policy.optimalDraftCount(
                 draftProbs: session.moeDraftProbs, minDrafts: 1,
                 contextPosition: prevCount,
                 kvBytesPerElem: kvBytesPerElement(engine.kvMode),
-                qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
-                qsaClusterActive: engine.lsaClusterRegion != nil
+                qsaPairwiseShared: caps.isMetal4TensorCapable,
+                qsaClusterActive: engine.lsaClusterRegion != nil,
+                denseMaxPairRows: denseMaxPairRows
             )
             if kOpt < drafts.count { drafts.removeLast(drafts.count - kOpt) }
         }

@@ -28,7 +28,8 @@ enum QWMoEChain {
                        cb: (any MTLCommandBuffer)? = nil,
                        skipOut32: Bool = false,
                        preBridgedF32: (plain: QWTensorValue, rotated: QWTensorValue)? = nil,
-                       isVerifyWindow: Bool = false) throws {
+                       isVerifyWindow: Bool = false,
+                       imageMask: QWTensorValue? = nil) throws {
         // QW_COLD_TIMING_PROXY=1 (benchmark only): skip SSD staging and read cold ids from the
         // stale cold bank (experts - K slots, so ids stay in bounds). Same bytes and dispatches
         // as an all-resident pack; the output is not meaningful.
@@ -48,8 +49,8 @@ enum QWMoEChain {
                 sharedGateScalar: moe.sharedGateScalar,
                 latent: moe.latent,
                 hidden: geometry.hidden,
-                experts: geometry.numExperts,
-                topK: geometry.expertsPerTok,
+                experts: moe.numExperts,
+                topK: moe.expertsPerTok,
                 intermediate: geometry.moeIntermediate,
                 sharedIntermediate: geometry.sharedExpertIntermediate,
                 normTopK: geometry.normTopKProb,
@@ -59,6 +60,9 @@ enum QWMoEChain {
                 fpUp: moe.fpUp,
                 fpDown: moe.fpDown,
                 useSigmoidScore: moe.useSigmoidScore,
+                useSqrtSoftplusScore: moe.useSqrtSoftplusScore,
+                routerBiasVL: moe.routerBiasVL,
+                imageMask: imageMask,
                 nGroup: moe.nGroup,
                 topkGroup: moe.topkGroup,
                 groupTopM: moe.groupTopM,
@@ -113,18 +117,23 @@ enum QWMoEChain {
         }
         let H = geometry.hidden
         let I = geometry.moeIntermediate
-        let E = geometry.numExperts
-        let K = geometry.expertsPerTok
+        let E = moe.numExperts
+        let K = moe.expertsPerTok
         let ISh = geometry.sharedExpertIntermediate
+        let useFusedMoE = QWMoEOperator.canFuseMoEGateUpNaxSwiglu(
+            hal: hal, gateUp: moe.gateUp, coldGateUp: moe.coldGateUp, intermediate: I)
         let needsNAXForW4A8 = moe.gateUp.isInt8NAX || moe.down.isInt8NAX
         let isGroupedNax = rows > 8 && geometry.supportsGroupedNAXMoEPrefill
             && (needsNAXForW4A8 ? hal.caps.isMetal4TensorCapable : hal.caps.supportsSimdgroupMMA)
             && (streamer == nil || (moe.coldGateUp != nil && moe.coldDown != nil))
             && s.expOff != nil && s.sortedPair != nil && s.sortedTok != nil
             && s.invPerm != nil && s.tileE != nil && s.tileR != nil
-            && s.tileCount != nil && s.gu16 != nil && s.dnHi != nil
+            && s.tileCount != nil && (useFusedMoE || s.gu16 != nil) && s.dnHi != nil
             && s.naxX16 != nil
-        let skipRot32 = isGroupedNax && (ISh == 0 || (rows >= 64 && H % 64 == 0 && (2 * ISh) % 64 == 0))
+        let maxShTileWidth = max(H, ISh)
+        let skipRot32 = isGroupedNax && (ISh == 0 || (rows >= 9 && H % 64 == 0 && (2 * ISh) % 64 == 0
+            && QWMoEOperator.canUseNaxDenseProj(hal: hal, weight: moe.sharedGateUp, rows: rows,
+                                                maxTileWidth: maxShTileWidth, minNaxRows: 9)))
         // The bridge: f16 normed hidden → rotated and un-rotated f32 copies.
         try QWGemm.encodeMoEBridgeF16ToF32(enc, hal: hal, x: x16,
                                            xRot32: s.xRot32, xPlain32: s.xPlain32,
@@ -140,7 +149,7 @@ enum QWMoEChain {
            let expOff = s.expOff, let sortedPair = s.sortedPair,
            let sortedTok = s.sortedTok, let invPerm = s.invPerm,
            let tileE = s.tileE, let tileR = s.tileR, let tileCount = s.tileCount,
-           let gu16 = s.gu16, let dnHi = s.dnHi,
+           let dnHi = s.dnHi,
            let naxX16 = s.naxX16 {
             // The route: the top-k experts and their weights. The normalisation is
             // the model's own flag (`norm_topk_prob`), never a constant.
@@ -148,31 +157,70 @@ enum QWMoEChain {
                                         rows: rows, experts: E, topK: K,
                                         normTopK: geometry.normTopKProb,
                                         bias: moe.routerBias,
-                                        useSigmoid: moe.useSigmoidScore, nGroup: moe.nGroup,
+                                        useSigmoid: moe.useSigmoidScore,
+                                        useSqrtSoftplus: moe.useSqrtSoftplusScore,
+                                        biasVL: moe.routerBiasVL,
+                                        imageMask: imageMask,
+                                        nGroup: moe.nGroup,
                                         topkGroup: moe.topkGroup, groupTopM: moe.groupTopM)
             let shScratch0 = naxX16.slice(byteOffset: 0, count: rows * H, dtype: .f16)
             let dnAcc16 = s.dnAcc.slice(byteOffset: 0, count: rows * K * H, dtype: .f16)
-
-            let maxShTileWidth = max(H, ISh)
+            let shPrecast16: QWTensorValue? = rows >= 9 ? x16 : nil
             let shAct16 = (ISh > 0
                 && naxX16.shape.elementCount >= rows * (H + ISh)
-                && QWMoEOperator.canUseNaxDenseProj(hal: hal, weight: moe.sharedDown, rows: rows, maxTileWidth: maxShTileWidth))
+                && QWMoEOperator.canUseNaxDenseProj(hal: hal, weight: moe.sharedDown, rows: rows,
+                                                    maxTileWidth: maxShTileWidth, minNaxRows: 9))
                 ? naxX16.slice(byteOffset: rows * H * 2, count: rows * ISh, dtype: .f16)
                 : nil
+            let useFusedSh = QWMoEOperator.canFuseSharedSwiGLUNax(
+                hal: hal, sharedGateUp: moe.sharedGateUp, sharedIntermediate: ISh,
+                shPrecast16: shPrecast16, shAct16: shAct16)
             let encodeSharedExpert: (any MTLComputeCommandEncoder) throws -> Void = { targetEnc in
-                if let shGU = moe.sharedGateUp, let shDown = moe.sharedDown,
-                   let guSh = s.guSh32, let actSh = s.actSh32, ISh > 0 {
-                    try QWGemm.encodeDenseProjF32(targetEnc, hal: hal, weight: shGU, x: s.xRot32, y: guSh,
-                                                  naxX16: shScratch0, naxY16: shScratch0, maxTileWidth: H,
-                                                  rows: rows, x16Precast: rows >= 64 ? x16 : nil)
-                    try QWGemm.encodeSiluMulF32(targetEnc, hal: hal, gu: guSh, act: actSh, rows: rows,
-                                                intermediate: ISh, act16: shAct16,
-                                                swigluClamp: moe.sharedSwigluClamp)
-                    let shScratch = shAct16 ?? shScratch0
-                    try QWGemm.encodeDenseProjF32(targetEnc, hal: hal, weight: shDown, x: actSh, y: s.shared,
-                                                  naxX16: shScratch, naxY16: shScratch,
-                                                  maxTileWidth: shAct16 != nil ? maxShTileWidth : 0,
-                                                  rows: rows, x16Precast: shAct16)
+                if let shGU = moe.sharedGateUp, let shDown = moe.sharedDown, ISh > 0 {
+                    if useFusedSh, let x16Sh = shPrecast16, let out16Sh = shAct16 {
+                        try QWGemm.encodeDenseSwiGLUNax(targetEnc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
+                                                        rows: rows, intermediate: ISh, swigluClamp: moe.sharedSwigluClamp)
+                        try QWGemm.encodeDenseProjF32(targetEnc, hal: hal, weight: shDown, x: s.actSh32 ?? s.shared,
+                                                      y: s.shared, naxX16: out16Sh, naxY16: out16Sh,
+                                                      maxTileWidth: maxShTileWidth, rows: rows,
+                                                      x16Precast: out16Sh, minNaxRows: 9)
+                    } else if let guSh = s.guSh32, let actSh = s.actSh32 {
+                        try QWGemm.encodeDenseProjF32(targetEnc, hal: hal, weight: shGU, x: s.xRot32, y: guSh,
+                                                      naxX16: shScratch0, naxY16: shScratch0, maxTileWidth: maxShTileWidth,
+                                                      rows: rows, x16Precast: shPrecast16, minNaxRows: 9)
+                        try QWGemm.encodeSiluMulF32(targetEnc, hal: hal, gu: guSh, act: actSh, rows: rows,
+                                                    intermediate: ISh, act16: shAct16,
+                                                    swigluClamp: moe.sharedSwigluClamp)
+                        let shScratch = shAct16 ?? shScratch0
+                        try QWGemm.encodeDenseProjF32(targetEnc, hal: hal, weight: shDown, x: actSh, y: s.shared,
+                                                      naxX16: shScratch, naxY16: shScratch,
+                                                      maxTileWidth: shAct16 != nil ? maxShTileWidth : 0,
+                                                      rows: rows, x16Precast: shAct16, minNaxRows: 9)
+                    }
+                }
+            }
+            let encodeRoutedGateUp: (
+                any MTLComputeCommandEncoder, QWTensorValue, QWTensorValue?, QWTensorValue, Int,
+                QWGemm.MoETilePlan, QWWeightView?, QWGemm.MoETileFilter, Bool
+            ) throws -> Void = { targetEnc, xeVal, guVal, dnHiVal, pairCount, plan, coldGU, filter, applySilu in
+                if useFusedMoE {
+                    try QWGemm.encodeMoEGateUpNaxSwiglu(
+                        targetEnc, hal: hal, xe: xeVal, bank: moe.gateUp, expertOff: expOff,
+                        tileE: tileE, tileR: tileR, tileCount: tileCount, out16: dnHiVal,
+                        intermediate: I, tilePlan: plan, sortedTok: sortedTok, coldBank: coldGU,
+                        tileFilter: filter, swigluClamp: moe.routedSwigluClamp)
+                } else {
+                    guard let guVal else { throw QWEngineDriverError.state("non-fused grouped MoE requires gu16") }
+                    try QWGemm.encodeMoEGateUpNax(
+                        targetEnc, hal: hal, xe: xeVal, bank: moe.gateUp, expertOff: expOff,
+                        tileE: tileE, tileR: tileR, tileCount: tileCount, gu16: guVal,
+                        rowsPerExpert: 2 * I, tilePlan: plan, sortedTok: sortedTok, coldBank: coldGU,
+                        tileFilter: filter)
+                    if applySilu {
+                        try QWGemm.encodeSiluMulSplitF16(
+                            targetEnc, hal: hal, gu: guVal, outHi: dnHiVal, outLo: dnHiVal,
+                            rows: pairCount, intermediate: I, swigluClamp: moe.routedSwigluClamp)
+                    }
                 }
             }
 
@@ -185,7 +233,7 @@ enum QWMoEChain {
             let sliceSpan: (Int, Int) -> (
                 spanRows: Int, spanPairs: Int, plan: QWGemm.MoETilePlan,
                 x: QWTensorValue, ids: QWTensorValue, inv: QWTensorValue,
-                gu: QWTensorValue, dnHi: QWTensorValue, dnAcc: QWTensorValue
+                gu: QWTensorValue?, dnHi: QWTensorValue, dnAcc: QWTensorValue
             ) = { sRow, eRow in
                 let sr = eRow - sRow
                 let sp = sr * K
@@ -195,7 +243,7 @@ enum QWMoEChain {
                     x16.slice(byteOffset: sRow * H * 2, count: sr * H, dtype: .f16),
                     s.idx.slice(byteOffset: sRow * K * 4, count: sp),
                     invPerm.slice(byteOffset: 0, count: sp),
-                    gu16.slice(byteOffset: 0, count: sp * 2 * I, dtype: .f16),
+                    s.gu16.map { $0.slice(byteOffset: 0, count: sp * 2 * I, dtype: .f16) },
                     dnHi.slice(byteOffset: 0, count: sp * I, dtype: .f16),
                     s.dnAcc.slice(byteOffset: 0, count: sp * H, dtype: .f16)
                 )
@@ -211,14 +259,7 @@ enum QWMoEChain {
                                                       invPerm: invPerm, tileE: tileE, tileR: tileR,
                                                       tileCount: tileCount, tilePlan: tilePlan)
                     try hal.rotateEncoder(moeCB, &moeEnc)
-                    try QWGemm.encodeMoEGateUpNax(moeEnc, hal: hal, xe: x16, bank: moe.gateUp, expertOff: expOff,
-                                                  tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                  gu16: gu16, rowsPerExpert: 2 * I, tilePlan: tilePlan,
-                                                  sortedTok: sortedTok, coldBank: coldGU,
-                                                  tileFilter: .all)
-                    try QWGemm.encodeSiluMulSplitF16(moeEnc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
-                                                     rows: rows * K, intermediate: I,
-                                                     swigluClamp: moe.routedSwigluClamp)
+                    try encodeRoutedGateUp(moeEnc, x16, s.gu16, dnHi, rows * K, tilePlan, coldGU, .all, true)
                     try QWGemm.encodeMoENaxSplitF32(moeEnc, hal: hal, xHi: dnHi, xLo: dnHi, bank: moe.down,
                                                     expertOff: expOff, tileE: tileE, tileR: tileR,
                                                     tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
@@ -242,14 +283,7 @@ enum QWMoEChain {
                                                           invPerm: invPerm, tileE: tileE, tileR: tileR,
                                                           tileCount: tileCount, tilePlan: tilePlan)
                         try hal.rotateEncoder(resCB, &resEnc)
-                        try QWGemm.encodeMoEGateUpNax(resEnc, hal: hal, xe: x16, bank: moe.gateUp, expertOff: expOff,
-                                                      tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                      gu16: gu16, rowsPerExpert: 2 * I, tilePlan: tilePlan,
-                                                      sortedTok: sortedTok, coldBank: moe.coldGateUp,
-                                                      tileFilter: .residentOnly)
-                        try QWGemm.encodeSiluMulSplitF16(resEnc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
-                                                         rows: rows * K, intermediate: I,
-                                                         swigluClamp: moe.routedSwigluClamp)
+                        try encodeRoutedGateUp(resEnc, x16, s.gu16, dnHi, rows * K, tilePlan, moe.coldGateUp, .residentOnly, true)
                         try QWGemm.encodeMoENaxSplitF32(resEnc, hal: hal, xHi: dnHi, xLo: dnHi, bank: moe.down,
                                                         expertOff: expOff, tileE: tileE, tileR: tileR,
                                                         tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
@@ -257,18 +291,16 @@ enum QWMoEChain {
                                                         tileFilter: .residentOnly)
                     },
                     coldGateUp: { guEnc in
-                        try QWGemm.encodeMoEGateUpNax(guEnc, hal: hal, xe: x16, bank: moe.gateUp, expertOff: expOff,
-                                                      tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                      gu16: gu16, rowsPerExpert: 2 * I, tilePlan: tilePlan,
-                                                      sortedTok: sortedTok, coldBank: moe.coldGateUp,
-                                                      tileFilter: .coldOnly)
+                        try encodeRoutedGateUp(guEnc, x16, s.gu16, dnHi, rows * K, tilePlan, moe.coldGateUp, .coldOnly, false)
                     }
                 )
                 if let active = driver.activeEnc { enc = active }
                 if stagedCount > 0 {
-                    try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
-                                                     rows: rows * K, intermediate: I,
-                                                     swigluClamp: moe.routedSwigluClamp)
+                    if !useFusedMoE, let gu16 = s.gu16 {
+                        try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: gu16, outHi: dnHi, outLo: dnHi,
+                                                         rows: rows * K, intermediate: I,
+                                                         swigluClamp: moe.routedSwigluClamp)
+                    }
                     try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: dnHi, xLo: dnHi, bank: moe.down,
                                                     expertOff: expOff, tileE: tileE, tileR: tileR,
                                                     tileCount: tileCount, y32: dnAcc16, rowsPerExpert: H,
@@ -301,14 +333,7 @@ enum QWMoEChain {
                                                               invPerm: sp.inv, tileE: tileE, tileR: tileR,
                                                               tileCount: tileCount, tilePlan: sp.plan)
                             try hal.rotateEncoder(resCB, &resEnc)
-                            try QWGemm.encodeMoEGateUpNax(resEnc, hal: hal, xe: sp.x, bank: moe.gateUp, expertOff: expOff,
-                                                          tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                          gu16: sp.gu, rowsPerExpert: 2 * I, tilePlan: sp.plan,
-                                                          sortedTok: sortedTok, coldBank: moe.coldGateUp,
-                                                          tileFilter: .residentOnly)
-                            try QWGemm.encodeSiluMulSplitF16(resEnc, hal: hal, gu: sp.gu, outHi: sp.dnHi, outLo: sp.dnHi,
-                                                             rows: sp.spanPairs, intermediate: I,
-                                                             swigluClamp: moe.routedSwigluClamp)
+                            try encodeRoutedGateUp(resEnc, sp.x, sp.gu, sp.dnHi, sp.spanPairs, sp.plan, moe.coldGateUp, .residentOnly, true)
                             try QWGemm.encodeMoENaxSplitF32(resEnc, hal: hal, xHi: sp.dnHi, xLo: sp.dnHi, bank: moe.down,
                                                             expertOff: expOff, tileE: tileE, tileR: tileR,
                                                             tileCount: tileCount, y32: sp.dnAcc, rowsPerExpert: H,
@@ -318,11 +343,7 @@ enum QWMoEChain {
                         onAfterGateUpIO: { guEnc, spanEnd in
                             overlappedColdGateUp = true
                             let sp = sliceSpan(startRow, spanEnd)
-                            try QWGemm.encodeMoEGateUpNax(guEnc, hal: hal, xe: sp.x, bank: moe.gateUp, expertOff: expOff,
-                                                          tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                          gu16: sp.gu, rowsPerExpert: 2 * I, tilePlan: sp.plan,
-                                                          sortedTok: sortedTok, coldBank: moe.coldGateUp,
-                                                          tileFilter: .coldOnly)
+                            try encodeRoutedGateUp(guEnc, sp.x, sp.gu, sp.dnHi, sp.spanPairs, sp.plan, moe.coldGateUp, .coldOnly, false)
                         }
                     )
                     if let active = driver.activeEnc { enc = active }
@@ -335,15 +356,12 @@ enum QWMoEChain {
                     if overlappedResident {
                         if stagedCount > 0 {
                             if !overlappedColdGateUp {
-                                try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: sp.x, bank: moe.gateUp, expertOff: expOff,
-                                                              tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                              gu16: sp.gu, rowsPerExpert: 2 * I, tilePlan: sp.plan,
-                                                              sortedTok: sortedTok, coldBank: moe.coldGateUp,
-                                                              tileFilter: .coldOnly)
+                                try encodeRoutedGateUp(enc, sp.x, sp.gu, sp.dnHi, sp.spanPairs, sp.plan, moe.coldGateUp, .coldOnly, true)
+                            } else if !useFusedMoE, let gu = sp.gu {
+                                try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: gu, outHi: sp.dnHi, outLo: sp.dnHi,
+                                                                 rows: sp.spanPairs, intermediate: I,
+                                                                 swigluClamp: moe.routedSwigluClamp)
                             }
-                            try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: sp.gu, outHi: sp.dnHi, outLo: sp.dnHi,
-                                                             rows: sp.spanPairs, intermediate: I,
-                                                             swigluClamp: moe.routedSwigluClamp)
                             try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: sp.dnHi, xLo: sp.dnHi, bank: moe.down,
                                                             expertOff: expOff, tileE: tileE, tileR: tileR,
                                                             tileCount: tileCount, y32: sp.dnAcc, rowsPerExpert: H,
@@ -358,13 +376,7 @@ enum QWMoEChain {
                                                           invPerm: sp.inv, tileE: tileE, tileR: tileR,
                                                           tileCount: tileCount, tilePlan: sp.plan)
                         try driver.rotateActiveEncoder(&enc)
-                        try QWGemm.encodeMoEGateUpNax(enc, hal: hal, xe: sp.x, bank: moe.gateUp, expertOff: expOff,
-                                                      tileE: tileE, tileR: tileR, tileCount: tileCount,
-                                                      gu16: sp.gu, rowsPerExpert: 2 * I, tilePlan: sp.plan,
-                                                      sortedTok: sortedTok, coldBank: moe.coldGateUp)
-                        try QWGemm.encodeSiluMulSplitF16(enc, hal: hal, gu: sp.gu, outHi: sp.dnHi, outLo: sp.dnHi,
-                                                         rows: sp.spanPairs, intermediate: I,
-                                                         swigluClamp: moe.routedSwigluClamp)
+                        try encodeRoutedGateUp(enc, sp.x, sp.gu, sp.dnHi, sp.spanPairs, sp.plan, moe.coldGateUp, .all, true)
                         try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: sp.dnHi, xLo: sp.dnHi, bank: moe.down,
                                                         expertOff: expOff, tileE: tileE, tileR: tileR,
                                                         tileCount: tileCount, y32: sp.dnAcc, rowsPerExpert: H,
@@ -401,7 +413,11 @@ enum QWMoEChain {
                                         sharedIntermediate: fuseSh ? ISh : 0,
                                         bias: moe.routerBias,
                                         expertBudget: moeSpecBudget,
-                                        useSigmoid: moe.useSigmoidScore, nGroup: moe.nGroup,
+                                        useSigmoid: moe.useSigmoidScore,
+                                        useSqrtSoftplus: moe.useSqrtSoftplusScore,
+                                        biasVL: moe.routerBiasVL,
+                                        imageMask: imageMask,
+                                        nGroup: moe.nGroup,
                                         topkGroup: moe.topkGroup, groupTopM: moe.groupTopM,
                                         sharedSwigluClamp: moe.sharedSwigluClamp)
             var shDownEncoded = false
@@ -418,8 +434,46 @@ enum QWMoEChain {
                 }
             }
             let fuseRoutedGU = I > 0 && (I % 32 == 0)
+            let isInt8ColdMoE = (moe.gateUp.isInt8NAX && moe.down.isInt8NAX) || (moe.gateUp.isSWAR && moe.down.isSWAR)
+            let coldBankE = min(
+                E,
+                (moe.gateUp.n + (moe.coldGateUp?.n ?? 0)) / max(1, 2 * I),
+                (moe.down.n + (moe.coldDown?.n ?? 0)) / max(1, H)
+            )
+            let compactColdReady = QWGemm.supportsCompactQWP(gateUp: moe.gateUp, down: moe.down)
+                && coldBankE >= 1 && coldBankE <= 1024 && rows * K <= 512
+                && H > 0 && H % 32 == 0 && I > 0 && I % 32 == 0
+                && moe.gateUp.k == H && moe.down.k == I
+                && (moe.coldGateUp.map { $0.containerKind == moe.gateUp.containerKind && $0.k == moe.gateUp.k } ?? true)
+                && (moe.coldDown.map { $0.containerKind == moe.down.containerKind && $0.k == moe.down.k } ?? true)
+                && s.expOff != nil && s.sortedPair != nil && s.sortedTok != nil
+                && s.activeExperts != nil && s.activeIndirect != nil
+                && s.act32.shape.elementCount >= rows * K * I
+                && s.dnAcc.shape.dtype == .f32 && s.dnAcc.shape.elementCount >= rows * K * H
+            let xRoutedBase = moe.gateUp.isRotated ? s.xRot32 : s.xPlain32
+            let encodeCompactSpan: (
+                any MTLComputeCommandEncoder, QWTensorValue, QWGemm.MoETileFilter, Int, Int
+            ) throws -> Bool = { targetEnc, ids, filter, startRow, spanRows in
+                guard compactColdReady,
+                      (isInt8ColdMoE ? (1...16).contains(spanRows) : (2...16).contains(spanRows)),
+                      let expOff = s.expOff, let sortedPair = s.sortedPair,
+                      let sortedTok = s.sortedTok, let actExp = s.activeExperts,
+                      let actInd = s.activeIndirect else { return false }
+                let xSlice = xRoutedBase.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
+                let actSlice = s.act32.slice(byteOffset: startRow * K * I * 4, count: spanRows * K * I, dtype: .f32)
+                let dn32Slice = s.dnAcc.slice(byteOffset: startRow * K * H * 4, count: spanRows * K * H, dtype: .f32)
+                try QWGemm.encodeMoEQWPCompactGateUpDown(
+                    targetEnc, hal: hal, x: xSlice, gateUp: moe.gateUp, down: moe.down,
+                    ids: ids, expertOff: expOff, activeExperts: actExp, activeIndirect: actInd,
+                    sortedPairIdx: sortedPair, sortedTok: sortedTok,
+                    actBuf: actSlice, dnAccBuf: dn32Slice,
+                    hidden: H, experts: coldBankE, routes: K, intermediate: I, tokens: spanRows,
+                    coldGateUp: moe.coldGateUp, coldDown: moe.coldDown,
+                    tileFilter: filter, swigluClamp: moe.routedSwigluClamp)
+                return true
+            }
             if driver.coldEventsUsable(moe, rows: rows, isVerifyWindow: isVerifyWindow) {
-                let xSlice = s.xRot32.slice(byteOffset: 0, count: rows * H, dtype: .f32)
+                let xSlice = xRoutedBase.slice(byteOffset: 0, count: rows * H, dtype: .f32)
                 let actSlice = s.act32.slice(byteOffset: 0, count: rows * K * I, dtype: .f32)
                 let guSlice = s.gu32.slice(byteOffset: 0, count: rows * K * 2 * I, dtype: .f32)
                 let wtsSlice = s.wts.slice(byteOffset: 0, count: rows * K, dtype: .f32)
@@ -428,6 +482,7 @@ enum QWMoEChain {
                 let dn32Slice = s.dnAcc.slice(byteOffset: 0, count: rows * K * H, dtype: .f32)
                 let encodeExperts: (any MTLComputeCommandEncoder, QWTensorValue, QWGemm.MoETileFilter) throws -> Void = {
                     targetEnc, ids, filter in
+                    if try encodeCompactSpan(targetEnc, ids, filter, 0, rows) { return }
                     try QWGemm.encodeMoEGateUpF32R1(targetEnc, hal: hal, x: xSlice, bank: moe.gateUp,
                                                    ids: ids, out: fuseRoutedGU ? actSlice : guSlice,
                                                    rowsPerExpert: 2 * I, routes: K, tokens: rows,
@@ -461,6 +516,7 @@ enum QWMoEChain {
                 while startRow < rows {
                     var overlappedSpan = false
                     var overlappedColdGateUp = false
+                    let useCompactSpan = compactColdReady && (isInt8ColdMoE || rows >= 2)
                     let (nextRow, stagedCount) = try driver.stageColdExpertsSpan(
                         moe: moe, s: s, startRow: startRow, totalRows: rows,
                         isVerifyWindow: isVerifyWindow,
@@ -468,8 +524,9 @@ enum QWMoEChain {
                             overlappedSpan = true
                             try encodeSharedDown(resEnc)
                             let spanRows = spanEnd - startRow
-                            let xSlice = s.xRot32.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
                             let idsSlice = s.idx.slice(byteOffset: startRow * K * 4, count: spanRows * K)
+                            if try encodeCompactSpan(resEnc, idsSlice, .residentOnly, startRow, spanRows) { return }
+                            let xSlice = xRoutedBase.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
                             let actSlice = s.act32.slice(byteOffset: startRow * K * I * 4, count: spanRows * K * I, dtype: .f32)
                             let guSlice = s.gu32.slice(byteOffset: startRow * K * 2 * I * 4, count: spanRows * K * 2 * I, dtype: .f32)
                             let wtsSlice = s.wts.slice(byteOffset: startRow * K * 4, count: spanRows * K, dtype: .f32)
@@ -495,10 +552,10 @@ enum QWMoEChain {
                                                                     out16: nil, coldBank: moe.coldDown,
                                                                     tileFilter: .residentOnly, routeOutput: true)
                         },
-                        onAfterGateUpIO: { guEnc, spanEnd in
+                        onAfterGateUpIO: useCompactSpan ? nil : { guEnc, spanEnd in
                             overlappedColdGateUp = true
                             let spanRows = spanEnd - startRow
-                            let xSlice = s.xRot32.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
+                            let xSlice = xRoutedBase.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
                             let idsSlice = s.idx.slice(byteOffset: startRow * K * 4, count: spanRows * K)
                             let actSlice = s.act32.slice(byteOffset: startRow * K * I * 4, count: spanRows * K * I, dtype: .f32)
                             let guSlice = s.gu32.slice(byteOffset: startRow * K * 2 * I * 4, count: spanRows * K * 2 * I, dtype: .f32)
@@ -523,38 +580,44 @@ enum QWMoEChain {
                         try encodeSharedDown(enc)
                     }
                     let spanRows = nextRow - startRow
-                    let xSlice = s.xRot32.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
                     let idsSlice = s.idx.slice(byteOffset: startRow * K * 4, count: spanRows * K)
-                    let actSlice = s.act32.slice(byteOffset: startRow * K * I * 4, count: spanRows * K * I, dtype: .f32)
-                    let guSlice = s.gu32.slice(byteOffset: startRow * K * 2 * I * 4, count: spanRows * K * 2 * I, dtype: .f32)
-                    let wtsSlice = s.wts.slice(byteOffset: startRow * K * 4, count: spanRows * K, dtype: .f32)
-                    let shSlice = s.shared.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
-                    let gateSlice = s.gate.slice(byteOffset: startRow * 4, count: spanRows, dtype: .f32)
-                    let routeDownOffset = startRow * K * H * 4
-                    let routeDownCount = spanRows * K * H
                     if !overlappedSpan || stagedCount > 0 {
                         let filter: QWGemm.MoETileFilter = overlappedSpan ? .coldOnly : .all
+                        var usedCompact = false
                         if !overlappedColdGateUp {
-                            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: xSlice, bank: moe.gateUp,
-                                                           ids: idsSlice, out: fuseRoutedGU ? actSlice : guSlice,
-                                                           rowsPerExpert: 2 * I, routes: K, tokens: spanRows,
-                                                           fuseSiluFwht: fuseRoutedGU, coldBank: moe.coldGateUp,
-                                                           tileFilter: filter,
-                                                           swigluClamp: moe.routedSwigluClamp)
-                            if !fuseRoutedGU {
-                                try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSlice, act: actSlice,
-                                                            rows: spanRows * K, intermediate: I,
-                                                            swigluClamp: moe.routedSwigluClamp)
-                            }
+                            usedCompact = try encodeCompactSpan(enc, idsSlice, filter, startRow, spanRows)
                         }
-                        try QWGemm.encodeMoEDownSharedCombineF32(enc, hal: hal, x: actSlice, bank: moe.down,
-                                                                rowsPerRoute: H, routes: K, weights: wtsSlice,
-                                                                shared: shSlice, gate: gateSlice,
-                                                                out: s.dnAcc.slice(byteOffset: routeDownOffset,
-                                                                                   count: routeDownCount, dtype: .f32),
-                                                                ids: idsSlice, tokens: spanRows,
-                                                                out16: nil, coldBank: moe.coldDown,
-                                                                tileFilter: filter, routeOutput: true)
+                        if !usedCompact {
+                            let xSlice = xRoutedBase.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
+                            let actSlice = s.act32.slice(byteOffset: startRow * K * I * 4, count: spanRows * K * I, dtype: .f32)
+                            let guSlice = s.gu32.slice(byteOffset: startRow * K * 2 * I * 4, count: spanRows * K * 2 * I, dtype: .f32)
+                            let wtsSlice = s.wts.slice(byteOffset: startRow * K * 4, count: spanRows * K, dtype: .f32)
+                            let shSlice = s.shared.slice(byteOffset: startRow * H * 4, count: spanRows * H, dtype: .f32)
+                            let gateSlice = s.gate.slice(byteOffset: startRow * 4, count: spanRows, dtype: .f32)
+                            let routeDownOffset = startRow * K * H * 4
+                            let routeDownCount = spanRows * K * H
+                            if !overlappedColdGateUp {
+                                try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: xSlice, bank: moe.gateUp,
+                                                               ids: idsSlice, out: fuseRoutedGU ? actSlice : guSlice,
+                                                               rowsPerExpert: 2 * I, routes: K, tokens: spanRows,
+                                                               fuseSiluFwht: fuseRoutedGU, coldBank: moe.coldGateUp,
+                                                               tileFilter: filter,
+                                                               swigluClamp: moe.routedSwigluClamp)
+                                if !fuseRoutedGU {
+                                    try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSlice, act: actSlice,
+                                                                rows: spanRows * K, intermediate: I,
+                                                                swigluClamp: moe.routedSwigluClamp)
+                                }
+                            }
+                            try QWGemm.encodeMoEDownSharedCombineF32(enc, hal: hal, x: actSlice, bank: moe.down,
+                                                                    rowsPerRoute: H, routes: K, weights: wtsSlice,
+                                                                    shared: shSlice, gate: gateSlice,
+                                                                    out: s.dnAcc.slice(byteOffset: routeDownOffset,
+                                                                                       count: routeDownCount, dtype: .f32),
+                                                                    ids: idsSlice, tokens: spanRows,
+                                                                    out16: nil, coldBank: moe.coldDown,
+                                                                    tileFilter: filter, routeOutput: true)
+                        }
                     }
                     if stagedCount > 0 {
                         try driver.unloadColdExpertsIfNeeded(moe: moe, stagedCount: stagedCount)
@@ -567,7 +630,8 @@ enum QWMoEChain {
             try QWGemm.encodeMoEDownReduceCombineF32(enc, hal: hal, dnAcc: s.dnAcc, invPerm: nil,
                                                      weights: s.wts, shared: s.shared, gate: s.gate,
                                                      out: dn32, hidden: H, routes: K, tokens: rows,
-                                                     out16: dn16, skipOut32: skipOut32)
+                                                     out16: dn16, ids: s.idx.slice(byteOffset: 0, count: rows * K),
+                                                     skipOut32: skipOut32, nofmaShared: true)
         }
     }
 }

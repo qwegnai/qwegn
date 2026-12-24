@@ -4,6 +4,7 @@ import QWAttn
 import QWCore
 import QWGEMM
 import QWHAL
+import QWKV
 import QWRope
 
 struct QWMTPBatchedTrunk {
@@ -187,7 +188,7 @@ extension QWEngineDriver {
             guard let hca = hcaOperator, let wFusedIn = weights.hca?.wFusedIn else {
                 throw QWEngineDriverError.state("HCA verification layer missing operator or wFusedIn")
             }
-            let fusedInOut = prefixRows(hca.fusedInScratch, rows: activeRows, cols: hca.inStride, dt: .f16)
+            let fusedInOut = prefixRows(hca.fusedInScratch, rows: activeRows, cols: wFusedIn.n, dt: .f16)
             try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: wFusedIn,
                                                output: fusedInOut, activeRows: activeRows)
         case .shortConv, .shortConvMoe:
@@ -221,6 +222,7 @@ extension QWEngineDriver {
         case .hca, .hcaMoe:
             try encodeVerificationHCACore(
                 enc, session: session, layer: layer, weights: weights,
+                activeNormalized: activeNormalized,
                 mtpBatchedTrunk: mtpBatchedTrunk, mtpBatchedMLP: mtpBatchedMLP, activeRows: activeRows)
         case .shortConv, .shortConvMoe:
             throw QWEngineDriverError.state("batched MTP verification does not support shortConv layers")
@@ -285,6 +287,16 @@ extension QWEngineDriver {
                 ring: session.ring[index], state: session.rec[index],
                 output: gdnOut)
         }
+    }
+
+    /// Shared LSA sparse threshold for speculative verify windows (`verifyNAX` vs batched decode).
+    func mtpVerifySparseThreshold(activeRows: Int, kvMode: QWKVMode) -> Int {
+        guard let lsa = lsaOperator else { return lsaConfig.denseBypassThreshold }
+        return lsa.verifySparseThreshold(
+            activeRows: activeRows,
+            supportsVerifyNAX: attnDecode?.supportsVerifyNAX ?? false,
+            kvBits: kvMode.bitsPerElement
+        )
     }
 
     private func encodeVerificationAttnCore(
@@ -372,7 +384,7 @@ extension QWEngineDriver {
         }
         enc.memoryBarrier(scope: .buffers)
         let layerSW = geometry.virtualLayerSlidingWindow(layer)
-        let mtpSparseThreshold = lsaConfig.denseBypassThreshold
+        let mtpSparseThreshold = mtpVerifySparseThreshold(activeRows: activeRows, kvMode: views.k.mode)
         if layerSW == 0, let lsa = lsaOperator {
             let isSparse = session.position >= mtpSparseThreshold
             lsa.encodeIndexAndCluster(enc, qgate: qgate, kIn: keys,
@@ -409,7 +421,7 @@ extension QWEngineDriver {
         } else if layerSW == 0, let lsa = lsaOperator, session.position >= mtpSparseThreshold {
             lsa.encodeSelectBlocks(enc, fullAttnLayer: fullAttnIdx,
                                    pos0: session.position, rows: activeRows)
-            let budgetCap = lsaConfig.alignedBudget + 640
+            let budgetCap = lsa.config.alignedBudget + 640
             let outCols = geometry.qHeads * geometry.headDim
             var r0 = 0
             while r0 < activeRows {
@@ -504,6 +516,7 @@ extension QWEngineDriver {
         session: QWEngineSession,
         layer: Int,
         weights: LayerW,
+        activeNormalized: QWTensorValue,
         mtpBatchedTrunk: QWMTPBatchedTrunk,
         mtpBatchedMLP: QWMTPBatchedMLP,
         activeRows: Int
@@ -511,17 +524,29 @@ extension QWEngineDriver {
         guard let hca = hcaOperator, let hcaW = weights.hca, let wQUpGate = hcaW.wQUpGate else {
             throw QWEngineDriverError.state("HCA verification layer missing operator or wQUpGate")
         }
+        let p = geometry.executionPlan.indices.contains(layer) ? geometry.executionPlan[layer] : layer
         let hcaIdx = hcaIndexMap[layer]
-        hca.encodeInPrepAndCompress(enc, hcaW: hcaW, hcaLayer: hcaIdx, pos0: session.position, rows: activeRows)
+        hca.encodeInPrepAndCompress(
+            enc, hcaW: hcaW, hcaLayer: hcaIdx, pos0: session.position, rows: activeRows, physicalLayer: p)
         enc.memoryBarrier(scope: .buffers)
         let qrView = prefixRows(hca.qrScratch, rows: activeRows, cols: hca.qLoraRank, dt: .f16)
+        if hca.learnedIndexerAllocated, let idxWQB = hcaW.indexerWQB, let idxQ = hca.idxQScratch {
+            let idxQOut = prefixRows(idxQ, rows: activeRows, cols: idxWQB.n, dt: .f16)
+            try mtpBatchedMLP.encodeProjection(enc, input: qrView, weight: idxWQB,
+                                               output: idxQOut, activeRows: activeRows)
+            enc.memoryBarrier(scope: .buffers)
+            hca.encodeLearnedIndexerSelection(
+                enc, hcaW: hcaW, ln1: activeNormalized, hcaLayer: hcaIdx,
+                pos0: session.position, rows: activeRows, physicalLayer: p)
+        }
         let qUpView = prefixRows(hca.qUpGateScratch, rows: activeRows, cols: hca.qUpStride, dt: .f16)
         try mtpBatchedMLP.encodeProjection(enc, input: qrView, weight: wQUpGate,
                                            output: qUpView, activeRows: activeRows)
         let zOut = prefixRows(mtpBatchedTrunk.outputInputs, rows: activeRows,
                               cols: hca.zOutStride, dt: .f16)
         hca.encodeQPrepAttendVHAAndWoA(enc, hcaW: hcaW, zGatedOut: zOut,
-                                       hcaLayer: hcaIdx, pos0: session.position, rows: activeRows)
+                                       hcaLayer: hcaIdx, pos0: session.position, rows: activeRows,
+                                       physicalLayer: p)
         enc.memoryBarrier(scope: .buffers)
     }
 }

@@ -181,7 +181,8 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     private static func validate(checkpoint ck: QWVisionCheckpoint) throws {
         defer { ck.releaseBacking() }
         let cfg = ck.config
-        let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral || cfg.architecture == .museGlimmer
+        let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral
+            || cfg.architecture == .museGlimmer || cfg.architecture == .deepseekV41
             || (cfg.numPosEmbeds > 0 && cfg.posSide * cfg.posSide == cfg.numPosEmbeds)
         guard cfg.dim > 0, cfg.heads > 0, cfg.kvHeads > 0, cfg.heads % cfg.kvHeads == 0,
               cfg.headDim * cfg.heads == cfg.dim, validPos else {
@@ -224,6 +225,19 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
                   ck.has("vision_adapter.fc1.weight"),
                   ck.has("vision_projection.weight") else {
                 throw QWVisionError.missingTensor("muse_glimmer vision tensors missing")
+            }
+            return
+        }
+        if cfg.architecture == .deepseekV41 {
+            guard ck.has("patch_embed.proj.weight"),
+                  ck.has("norm.weight"),
+                  ck.has("blocks.0.norm1.weight"),
+                  ck.has("aligner.w1.weight"),
+                  ck.has("aligner.w2.weight"),
+                  ck.has("image_start"),
+                  ck.has("image_end"),
+                  ck.has("image_newline") else {
+                throw QWVisionError.missingTensor("deepseek_v41 vision tensors missing")
             }
             return
         }
@@ -274,6 +288,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         case .siglip2: return .siglip2(QWSigLIP2VisionRef(weights: try QWSigLIP2VisionWeights(checkpoint: ck)))
         case .pixtral: return .pixtral(QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: ck)))
         case .museGlimmer: return .museGlimmer(QWMuseGlimmerVisionRef(weights: try QWMuseGlimmerVisionWeights(checkpoint: ck)))
+        case .deepseekV41: return .deepseekV41(QWDeepSeekV41VisionRef(weights: try QWDeepSeekV41VisionWeights(checkpoint: ck)))
         }
     }
 

@@ -568,26 +568,12 @@
 }
 
 /* Role-Aware #modal-switch-model Rows & UMA Fit Badges */
-.switch-modal-row {
-  justify-content: space-between;
-  align-items: center;
-  width: 100%;
-  padding: 10px 12px;
-  text-align: left;
-  gap: 10px;
-}
-
-.switch-modal-row.is-active {
-  border-color: rgba(52, 211, 153, 0.40);
-  background: rgba(52, 211, 153, 0.08);
-}
-
-.switch-modal-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 4px;
-}
+.switch-modal-list { display: flex; flex-direction: column; gap: 8px; max-height: min(420px, 60vh); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 2px 2px 4px 0; }
+.switch-modal-row { display: flex; flex: 0 0 auto; height: auto; min-height: 0; min-width: 0; width: 100%; box-sizing: border-box; justify-content: space-between; align-items: center; padding: 10px 12px; text-align: left; gap: 10px; line-height: 1.3; }
+.switch-modal-row.is-active { border-color: rgba(52, 211, 153, 0.40); background: rgba(52, 211, 153, 0.08); }
+.switch-modal-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 5px; }
+.switch-modal-title { font-weight: 600; font-size: 12.5px; line-height: 1.3; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.switch-modal-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 
 .switch-modal-foot {
   display: flex;

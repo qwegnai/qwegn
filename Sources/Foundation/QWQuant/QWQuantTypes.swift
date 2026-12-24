@@ -113,14 +113,19 @@ public struct QWQTensorEntry: Decodable, Sendable {
     public var hqGroup: Int { hq?.group ?? QWQuant.group }
     public var isIncumbentHQ4: Bool { hq == nil }
     public var isSHVQ: Bool { hq?.vq == "shvq1" }
+    public var isSWAR: Bool { hq?.vq == "swar1" && QWSWARBlock.isSupported(bits: hqBits, group: hqGroup) }
     public var isW4A8: Bool {
-        hq?.vq == "w4a8" && hqBits == 4 && (hqGroup == 64 || hqGroup == 128 || hqGroup == 256)
+        (hq?.vq == "w4a8" || hq?.vq == "hq4a8") && hqBits == 4
+            && (hqGroup == 64 || hqGroup == 128 || hqGroup == 256)
     }
     public var isW8A8: Bool {
-        hq?.vq == "w8a8" && hqBits == 8 && (hqGroup == 64 || hqGroup == 128)
+        (hq?.vq == "w8a8" || hq?.vq == "hq8a8") && hqBits == 8
+            && (hqGroup == 64 || hqGroup == 128)
     }
     public var isInt8NAX: Bool { isW4A8 || isW8A8 }
-    public var isRotatedHQ: Bool { hq?.vq != "aq" && !isW4A8 && !isW8A8 }
+    public var isRotatedHQ: Bool {
+        quantized && hq?.vq != "aq" && hq?.vq != "w4a8" && hq?.vq != "w8a8"
+    }
     public var hqBlockBytes: Int {
         if let hq {
             if hq.vq == "shvq1" {

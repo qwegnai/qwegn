@@ -352,7 +352,7 @@ public final class QWArena: @unchecked Sendable {
     public let kvAuxSub: QWSubAllocator?
     public let gdnSub: QWSubAllocator
 
-    static func weightSlabCap(maxBufferLength maxBuf: Int) -> Int {
+    public static func weightSlabCap(maxBufferLength maxBuf: Int) -> Int {
         let alignedMax = max(256, (maxBuf / 256) * 256)
         return alignedMax > (2048 << 20)
             ? max(256, ((alignedMax - (1536 << 20)) / 256) * 256)
@@ -392,7 +392,8 @@ public final class QWArena: @unchecked Sendable {
         kv: Int,
         gdnStates: Int,
         keepAlive: Bool = true,
-        hazardPolicy: ArenaHazardPolicy? = nil
+        hazardPolicy: ArenaHazardPolicy? = nil,
+        minWeightSlabSlack: Int = 0
     ) throws {
         guard let w = qwCheckedAlignUp(weights, 256),
               let a = qwCheckedAlignUp(activations, 256),
@@ -449,7 +450,8 @@ public final class QWArena: @unchecked Sendable {
                 // Split weights across maxBuf-bounded slabs with up to 1.5 GiB boundary slack
                 // so no single contiguous tensor allocation fails at a slab seam.
                 let slabCap = Self.weightSlabCap(maxBufferLength: maxBuf)
-                slackBytes = (min(1536 << 20, max(0, limit - total)) / 256) * 256
+                let desiredSlack = max(1536 << 20, max(0, minWeightSlabSlack))
+                slackBytes = (min(desiredSlack, max(0, limit - total)) / 256) * 256
                 let (wWithSlack, ovSlack) = w.addingReportingOverflow(slackBytes)
                 if ovSlack { slackBytes = 0 }
                 var remainingW = ovSlack ? w : wWithSlack

@@ -172,7 +172,19 @@ fi
 cat > "$SCRIPTS_DIR/preinstall" <<'SH'
 #!/bin/sh
 pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg-menu" >/dev/null 2>&1 || true
+pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg serve" >/dev/null 2>&1 || true
+pkill -TERM -f "/usr/local/bin/qwg serve" >/dev/null 2>&1 || true
 pkill -TERM -f "/Applications/Qwegn.app/Contents/MacOS/qwg-agent" >/dev/null 2>&1 || true
+i=0
+while [ "$i" -lt 30 ]; do
+  if ! pgrep -f "/Applications/Qwegn.app/Contents/MacOS/qwg-menu" >/dev/null 2>&1 \
+     && ! pgrep -f "/Applications/Qwegn.app/Contents/MacOS/qwg serve" >/dev/null 2>&1 \
+     && ! pgrep -f "/usr/local/bin/qwg serve" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
 /bin/launchctl bootout system/ai.qwegn.smc-helper >/dev/null 2>&1 || true
 exit 0
 SH
@@ -184,6 +196,24 @@ chown root:wheel "/usr/local/libexec/qwg-smc-helper" "/Library/LaunchDaemons/ai.
 chmod 644 "/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" 2>/dev/null || true
 /bin/launchctl bootstrap system "/Library/LaunchDaemons/ai.qwegn.smc-helper.plist" >/dev/null 2>&1 || true
 /bin/launchctl kickstart -k system/ai.qwegn.smc-helper >/dev/null 2>&1 || true
+if [ "${QWEGN_SKIP_POSTINSTALL_LAUNCH:-0}" != "1" ] && [ -d "/Applications/Qwegn.app" ]; then
+  CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+  if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ] && [ "$CONSOLE_USER" != "_windowserver" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [ -n "$CONSOLE_UID" ]; then
+      i=0
+      while [ "$i" -lt 30 ]; do
+        if ! pgrep -f "/Applications/Qwegn.app/Contents/MacOS/qwg-menu" >/dev/null 2>&1 \
+           && ! pgrep -f "/Applications/Qwegn.app/Contents/MacOS/qwg serve" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+      done
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open -a "/Applications/Qwegn.app" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
 echo "Qwegn installed (/usr/local/bin/qwg, /Applications/Qwegn.app, /usr/local/libexec/qwg-smc-helper)."
 echo "To remove Qwegn, run: /usr/local/share/qwegn/uninstall.sh"
 exit 0

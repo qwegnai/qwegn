@@ -21,22 +21,38 @@ using namespace metal;
 #define QW_Q8_PGE  (uint64_t(QW_Q8_PAY) + 256ul * uint64_t(QW_Q8_HROW)) // page stride BYTES (payload+hdr)
 #define QW_Q8_HROW QW_FC_KV_Q8_HROW // 8 B scale row (4× f16)
 
+// 8 consecutive dims per lane (dim0 = lane*8): pre-loaded scale helper (ulong load + vectorized store).
+static inline void qwg_q8_load8_with_scale(const device char* p, uint64_t page,
+                                           uint rowInPage, uint kvh, uint dim0,
+                                           float s, thread half* out, uint ob = 0) {
+    const device char* e = p + page + (uint64_t)rowInPage * QW_ROW8
+                           + (uint64_t)kvh * QW_HEAD_DIM + dim0;
+    const ulong raw = *(const device ulong*)e;
+    const char4 c0 = as_type<char4>(uint(raw));
+    const char4 c1 = as_type<char4>(uint(raw >> 32u));
+    const half4 h0 = half4(float4(c0) * s);
+    const half4 h1 = half4(float4(c1) * s);
+    out[ob + 0u] = h0.x; out[ob + 1u] = h0.y; out[ob + 2u] = h0.z; out[ob + 3u] = h0.w;
+    out[ob + 4u] = h1.x; out[ob + 5u] = h1.y; out[ob + 6u] = h1.z; out[ob + 7u] = h1.w;
+}
+
+static inline void qwg_q8_load8_with_scale(const device char* p, uint64_t page,
+                                           uint rowInPage, uint kvh, uint dim0,
+                                           float s, threadgroup half* out, uint ob = 0) {
+    const device char* e = p + page + (uint64_t)rowInPage * QW_ROW8
+                           + (uint64_t)kvh * QW_HEAD_DIM + dim0;
+    const uint2 raw = *(const device uint2*)e;
+    *(threadgroup half4*)(out + ob)      = half4(float4(as_type<char4>(raw.x)) * s);
+    *(threadgroup half4*)(out + ob + 4u) = half4(float4(as_type<char4>(raw.y)) * s);
+}
+
 // 8 consecutive dims per lane (dim0 = lane*8): scale fetched once per row.
 template <typename DstP>   // destination: thread half[8] or threadgroup half*
 static inline void qwg_q8_load8(const device char* p, uint64_t page,
                                 uint rowInPage, uint kvh, uint dim0, DstP out, uint ob = 0) {
     const float s = *(const device half*)(p + page + QW_Q8_HDR
                         + (uint64_t)rowInPage * QW_Q8_HROW + (uint64_t)kvh * 2u);
-    const device char* e = p + page + (uint64_t)rowInPage * QW_ROW8
-                           + (uint64_t)kvh * QW_HEAD_DIM + dim0;
-    // C10 addendum: two 4-byte vector loads (8-aligned by construction)
-    // instead of eight scalar int8 loads.
-    const uchar4 v0 = *(const device uchar4*)e;
-    const uchar4 v1 = *(const device uchar4*)(e + 4u);
-    #pragma unroll
-    for (uint i = 0; i < 4u; i++) out[ob + i] = half(float((int8_t)v0[i]) * s);
-    #pragma unroll
-    for (uint i = 0; i < 4u; i++) out[ob + 4u + i] = half(float((int8_t)v1[i]) * s);
+    qwg_q8_load8_with_scale(p, page, rowInPage, kvh, dim0, s, out, ob);
 }
 
 // Quantised store of ONE lane's 8 dims of the (row,head) segment.
@@ -62,6 +78,34 @@ static inline void qwg_q8_store_seg(device char* p, uint64_t page, uint rowInPag
     }
 }
 
+static inline void qwg_q8_load4(const device char* p, uint64_t page,
+                                uint rowInPage, uint kvh, uint dim0, thread half* out) {
+    const float s = *(const device half*)(p + page + QW_Q8_HDR
+                        + (uint64_t)rowInPage * QW_Q8_HROW + (uint64_t)kvh * 2u);
+    const device char* e = p + page + (uint64_t)rowInPage * QW_ROW8
+                           + (uint64_t)kvh * QW_HEAD_DIM + dim0;
+    const char4 c0 = *(const device char4*)e;
+    const half4 h0 = half4(float4(c0) * s);
+    out[0] = h0.x; out[1] = h0.y; out[2] = h0.z; out[3] = h0.w;
+}
+
+static inline void qwg_q8_store_seg4(device char* p, uint64_t page, uint rowInPage,
+                                     uint kvh, uint dim0, const half x[4], float segMax) {
+    float s = fmax(qw_q8_sanitize_max(segMax) / 127.0f, 6.103515625e-5f);
+    half s16 = half(s);
+    float inv = (float(s16) > 0.0f) ? (1.0f / float(s16)) : 0.0f;
+    device char* d = p + page + (uint64_t)rowInPage * QW_ROW8
+                     + (uint64_t)kvh * QW_HEAD_DIM + dim0;
+    char4 v0;
+    #pragma unroll
+    for (uint i = 0; i < 4u; i++) v0[i] = (char)(int)qw_q8_quant_f(float(x[i]), inv);
+    *(device char4*)d = v0;
+    if (dim0 == 0u) {
+        *(device half*)(p + page + QW_Q8_HDR + (uint64_t)rowInPage * QW_Q8_HROW
+                        + (uint64_t)kvh * 2u) = s16;
+    }
+}
+
 // ── q4 KV pool geometry (4c; asymmetric group-128, contract =
 // QWKVCompressedLayout.quantizeQ4/dequantizeQ4).
 #define QW_ROW4    QW_FC_KV_ROW4                                     // payload B/row (kvHeads * headDim / 2)
@@ -70,11 +114,33 @@ static inline void qwg_q8_store_seg(device char* p, uint64_t page, uint rowInPag
 #define QW_Q4_GROW QW_FC_KV_Q4_GROW                                  // header row B
 #define QW_Q4_PGE  (QW_Q4_PAY + 256ul * uint64_t(QW_Q4_GROW))        // page stride
 
+static inline void qwg_q4_load8_with_sm(const device uchar* p, uint64_t page,
+                                        uint rowInPage, uint kvh, uint dim0,
+                                        float sc, float mn, threadgroup half* out, uint ob = 0) {
+    const device uchar* e = p + page + (uint64_t)rowInPage * QW_ROW4
+                            + (uint64_t)kvh * (QW_HEAD_DIM >> 1) + (dim0 >> 1);
+    const uchar4 v = *(const device uchar4*)e;
+    *(threadgroup half4*)(out + ob) = half4(half(float(v.x & 0x0Fu) * sc + mn), half(float(v.x >> 4) * sc + mn),
+                                            half(float(v.y & 0x0Fu) * sc + mn), half(float(v.y >> 4) * sc + mn));
+    *(threadgroup half4*)(out + ob + 4u) = half4(half(float(v.z & 0x0Fu) * sc + mn), half(float(v.z >> 4) * sc + mn),
+                                                 half(float(v.w & 0x0Fu) * sc + mn), half(float(v.w >> 4) * sc + mn));
+}
+
+static inline void qwg_q4_load8(const device uchar* p, uint64_t page,
+                                uint rowInPage, uint kvh, uint dim0,
+                                threadgroup half* out, uint ob = 0) {
+    const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
+    const uint grp = kvh * grpsPerHead + (dim0 >> 7);
+    const device uchar* h = p + page + QW_Q4_HDR + (uint64_t)rowInPage * QW_Q4_GROW
+                            + (uint64_t)grp * 4u;
+    const half2 sm = *(const device half2*)h;
+    qwg_q4_load8_with_sm(p, page, rowInPage, kvh, dim0, float(sm.x), float(sm.y), out, ob);
+}
+
 // 8 consecutive dims per lane (dim0 = lane*8; never crosses a 128-group
 // boundary): one header word, one 4-byte nibble word.
-template <typename DstP>
 static inline void qwg_q4_load8(const device uchar* p, uint64_t page,
-                                uint rowInPage, uint kvh, uint dim0, DstP out, uint ob = 0) {
+                                uint rowInPage, uint kvh, uint dim0, thread half* out, uint ob = 0) {
     const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
     const uint grp = kvh * grpsPerHead + (dim0 >> 7);
     const device uchar* h = p + page + QW_Q4_HDR + (uint64_t)rowInPage * QW_Q4_GROW
@@ -83,12 +149,11 @@ static inline void qwg_q4_load8(const device uchar* p, uint64_t page,
     const float mn = *(const device half*)(h + 2u);
     const device uchar* e = p + page + (uint64_t)rowInPage * QW_ROW4
                             + (uint64_t)kvh * (QW_HEAD_DIM >> 1) + (dim0 >> 1);
-    // C10 addendum: one 4-byte nibble-word load (4-aligned by construction).
     const uchar4 v = *(const device uchar4*)e;
     #pragma unroll
     for (uint i = 0; i < 4u; i++) {
-        out[ob + 2u * i]      = half(float(v[i] & 0x0Fu) * sc + mn);  // even dim: low nibble
-        out[ob + 2u * i + 1u] = half(float(v[i] >> 4) * sc + mn);      // odd dim: high nibble
+        out[ob + 2u * i]      = half(float(v[i] & 0x0Fu) * sc + mn);
+        out[ob + 2u * i + 1u] = half(float(v[i] >> 4) * sc + mn);
     }
 }
 
@@ -110,6 +175,48 @@ static inline void qwg_q4_store_seg(device uchar* p, uint64_t page, uint rowInPa
         b4[i] = (uchar)(q0 | (q1 << 4));
     }
     *(device uchar4*)d = b4;
+    if ((dim0 & 127u) == 0u) {
+        const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
+        const uint grp = kvh * grpsPerHead + (dim0 >> 7);
+        device half* h = (device half*)(p + page + QW_Q4_HDR
+                         + (uint64_t)rowInPage * QW_Q4_GROW + (uint64_t)grp * 4u);
+        h[0] = sc16;
+        h[1] = mn16;
+    }
+}
+
+static inline void qwg_q4_load4(const device uchar* p, uint64_t page,
+                                uint rowInPage, uint kvh, uint dim0, thread half* out) {
+    const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
+    const uint grp = kvh * grpsPerHead + (dim0 >> 7);
+    const device uchar* h = p + page + QW_Q4_HDR + (uint64_t)rowInPage * QW_Q4_GROW
+                            + (uint64_t)grp * 4u;
+    const float sc = *(const device half*)h;
+    const float mn = *(const device half*)(h + 2u);
+    const device uchar* e = p + page + (uint64_t)rowInPage * QW_ROW4
+                            + (uint64_t)kvh * (QW_HEAD_DIM >> 1) + (dim0 >> 1);
+    const uchar2 v = *(const device uchar2*)e;
+    out[0] = half(float(v.x & 0x0Fu) * sc + mn);
+    out[1] = half(float(v.x >> 4) * sc + mn);
+    out[2] = half(float(v.y & 0x0Fu) * sc + mn);
+    out[3] = half(float(v.y >> 4) * sc + mn);
+}
+
+static inline void qwg_q4_store_seg4(device uchar* p, uint64_t page, uint rowInPage,
+                                     uint kvh, uint dim0, const half x[4],
+                                     float grpMin, float grpMax) {
+    qw_q4_sanitize_bounds(grpMin, grpMax);
+    const half sc16 = half(fmax((grpMax - grpMin) / 15.0f, 6.103515625e-5f));
+    const half mn16 = half(grpMin);
+    const float sc = float(sc16), mn = float(mn16);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    device uchar* d = p + page + (uint64_t)rowInPage * QW_ROW4
+                      + (uint64_t)kvh * (QW_HEAD_DIM >> 1) + (dim0 >> 1);
+    const uint q0 = qw_q4_quant_u4(float(x[0]), mn, inv);
+    const uint q1 = qw_q4_quant_u4(float(x[1]), mn, inv);
+    const uint q2 = qw_q4_quant_u4(float(x[2]), mn, inv);
+    const uint q3 = qw_q4_quant_u4(float(x[3]), mn, inv);
+    *(device uchar2*)d = uchar2((uchar)(q0 | (q1 << 4)), (uchar)(q2 | (q3 << 4)));
     if ((dim0 & 127u) == 0u) {
         const uint grpsPerHead = (QW_HEAD_DIM + 127u) >> 7;
         const uint grp = kvh * grpsPerHead + (dim0 >> 7);

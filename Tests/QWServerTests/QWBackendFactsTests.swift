@@ -69,6 +69,8 @@ final class QWBackendFactsTests: XCTestCase {
 
         let cases: [(name: String, entry: [String: Any]?, expected: String)] = [
             ("shvq3", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 3, "group": 64, "vq": "shvq1"]], "SHVQ3_G64"),
+            ("w4a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 64, "vq": "w4a8"]], "W4A8_G64"),
+            ("w8a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 8, "group": 128, "vq": "w8a8"]], "W8A8_G128"),
             ("aq4", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 32, "vq": "aq"]], "AQ4_G32"),
             ("hq8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 8, "group": 32]], "HQ8_G32"),
             ("hq4_explicit", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 32]], "HQ4_G32"),

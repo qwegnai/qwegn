@@ -153,7 +153,6 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
     var watermarks: [Int]
 
     var pipelines: QWCoarsePoolIndex.Pipelines { loaded.coarse }
-    var emeansTuple: EmeansPSOTuple { loaded.emeans }
 
     init(
         variant: Variant,
@@ -246,13 +245,16 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
         batchUnits: Int,
         numClusters: Int,
         middleEnd: Int,
-        shouldPrune: Bool
+        shouldPrune: Bool,
+        postBarrier: Bool = false
     ) {
+        precondition((variant == .mla) == (idxWeights != nil),
+                     "QWCoarseSelectionPipeline: MLA variant requires idxWeights")
         let tpg = MTLSize(width: 256, height: 1, depth: 1)
         let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
         let emeans = loaded.emeans
         let baseIdx = idxWeights != nil ? 1 : 0
-        let coarseTile = idxWeights != nil ? 64 : 256
+        let tile = (variant == .mla) ? 64 : 256
         if shouldPrune && numClusters > 0 {
             enc.setComputePipelineState(emeans.scoreCoarse)
             query.bind(enc, index: 0)
@@ -263,7 +265,7 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
             scratch.uHist.bind(enc, index: baseIdx + 4)
             enc.setBytes(&params, length: plen, index: baseIdx + 5)
             enc.dispatchThreadgroups(
-                MTLSize(width: (numClusters + coarseTile - 1) / coarseTile, height: batchUnits, depth: 1),
+                MTLSize(width: (numClusters + tile - 1) / tile, height: batchUnits, depth: 1),
                 threadsPerThreadgroup: tpg)
         }
         QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
@@ -280,7 +282,7 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
                 scratch.candU.bind(enc, index: baseIdx + 4)
                 enc.setBytes(&prm, length: plen, index: baseIdx + 5)
                 enc.dispatchThreadgroups(
-                    MTLSize(width: (maxCand + 255) / 256, height: batchUnits, depth: 1),
+                    MTLSize(width: (maxCand + tile - 1) / tile, height: batchUnits, depth: 1),
                     threadsPerThreadgroup: tpg)
             },
             encodeFlatFallback: { enc, prm in
@@ -297,5 +299,8 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
                     threadsPerThreadgroup: tpg)
             }
         )
+        if postBarrier {
+            QWCoarsePoolIndex.barrierIfConcurrent(enc)
+        }
     }
 }

@@ -85,7 +85,7 @@ extension TelemetryObservable {
     }
 
     public func loadConfiguredDecisionSidecar() {
-        loadDecisionSidecar(packPath: nil, computeUnit: nil, loadVision: nil, persist: false)
+        loadDecisionSidecar(packPath: nil, computeUnit: nil, loadVision: nil, persist: true)
     }
 
     public func loadDecisionSidecar(

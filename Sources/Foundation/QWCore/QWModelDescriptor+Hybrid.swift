@@ -85,6 +85,19 @@ extension QWModelDescriptor {
         public let useVHA: Bool
         public let hasAttnSinkBias: Bool
         public let gatedAttnUseQLora: Bool
+        public let kvSourceLayerIds: [Int]
+        public let indexSourceLayerIds: [Int]
+        public let indexHeads: Int
+        public let indexHeadDim: Int
+        public let indexTopK: Int
+        public let candidateSourceLayerId: Int?
+        public let candidateTopKBlocks: Int
+        public let candidateBlockSize: Int
+        public let usePerHeadQNorm: Bool
+        public let hasOutputGate: Bool
+        public let hasCompressorAPE: Bool
+        public let swaRopeTheta: Double?
+        public let allowZeroCompressRatio: Bool
 
         public init(compressRatios: [Int], defaultCompressRatio: Int = 128,
                     qHeads: Int, kvHeads: Int = 1, headDim: Int = 512,
@@ -93,7 +106,13 @@ extension QWModelDescriptor {
                     oGroups: Int = 8, oLoraRank: Int = 1024, slidingWindow: Int = 128,
                     compressRopeTheta: Double = 160_000.0, yarn: YarnRopeConfig? = nil,
                     useAttnMerger: Bool = true, useVHA: Bool = false,
-                    hasAttnSinkBias: Bool = false, gatedAttnUseQLora: Bool = false) {
+                    hasAttnSinkBias: Bool = false, gatedAttnUseQLora: Bool = false,
+                    kvSourceLayerIds: [Int] = [], indexSourceLayerIds: [Int] = [],
+                    indexHeads: Int = 0, indexHeadDim: Int = 0, indexTopK: Int = 0,
+                    candidateSourceLayerId: Int? = nil, candidateTopKBlocks: Int = 0,
+                    candidateBlockSize: Int = 0, usePerHeadQNorm: Bool = true,
+                    hasOutputGate: Bool = true, hasCompressorAPE: Bool = true,
+                    swaRopeTheta: Double? = nil, allowZeroCompressRatio: Bool = false) {
             self.compressRatios = compressRatios
             self.defaultCompressRatio = defaultCompressRatio
             self.qHeads = qHeads
@@ -113,14 +132,45 @@ extension QWModelDescriptor {
             self.useVHA = useVHA
             self.hasAttnSinkBias = hasAttnSinkBias
             self.gatedAttnUseQLora = gatedAttnUseQLora
+            self.kvSourceLayerIds = kvSourceLayerIds
+            self.indexSourceLayerIds = indexSourceLayerIds
+            self.indexHeads = indexHeads
+            self.indexHeadDim = indexHeadDim
+            self.indexTopK = indexTopK
+            self.candidateSourceLayerId = candidateSourceLayerId
+            self.candidateTopKBlocks = candidateTopKBlocks
+            self.candidateBlockSize = candidateBlockSize
+            self.usePerHeadQNorm = usePerHeadQNorm
+            self.hasOutputGate = hasOutputGate
+            self.hasCompressorAPE = hasCompressorAPE
+            self.swaRopeTheta = swaRopeTheta
+            self.allowZeroCompressRatio = allowZeroCompressRatio
         }
 
-        /// Per-layer compression ratio (`compressRatios[layer]` when positive, else `defaultCompressRatio`).
+        /// Per-layer compression ratio (`0` preserved for SWA-only layers when shared-KV HCA is enabled).
         public func compressRatio(forLayer layer: Int) -> Int {
-            if layer >= 0, layer < compressRatios.count, compressRatios[layer] > 0 {
-                return compressRatios[layer]
+            if layer >= 0, layer < compressRatios.count {
+                let r = compressRatios[layer]
+                if r > 0 { return r }
+                if r == 0 && (allowZeroCompressRatio || !kvSourceLayerIds.isEmpty) { return 0 }
             }
             return defaultCompressRatio
+        }
+
+        public var hasSharedKV: Bool { !kvSourceLayerIds.isEmpty }
+        public var hasLearnedIndexer: Bool { !indexSourceLayerIds.isEmpty && indexHeads > 0 && indexHeadDim > 0 && indexTopK > 0 }
+        public func isKVSource(layer: Int) -> Bool {
+            kvSourceLayerIds.isEmpty ? compressRatio(forLayer: layer) > 0 : kvSourceLayerIds.contains(layer)
+        }
+        public func kvSourceLayer(forLayer layer: Int) -> Int? {
+            guard compressRatio(forLayer: layer) > 0 else { return nil }
+            if kvSourceLayerIds.isEmpty { return layer }
+            return kvSourceLayerIds.last(where: { $0 <= layer })
+        }
+        public func isIndexSource(layer: Int) -> Bool { indexSourceLayerIds.contains(layer) }
+        public func usesCandidates(layer: Int) -> Bool {
+            guard let cs = candidateSourceLayerId, cs >= 0 else { return false }
+            return cs < layer
         }
     }
 
@@ -361,6 +411,7 @@ extension QWModelDescriptor {
         appendNormScaleDigestFields(d, into: &f)
         appendGigaChat4V3DigestFields(d, into: &f)
         appendWideResidualDigestFields(d, into: &f)
+        appendEngramAndSharedHCADigestFields(d, into: &f)
         if d.hasPLE, let seed = d.ngramSeed, seed != 1234 {
             f.append("ngram_seed=\(seed)")
         }

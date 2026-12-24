@@ -216,6 +216,7 @@ METAL_FUNC void qw_hca_wo_a_nax_run(
 
     if constexpr (MODE == 2) threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool skipFwht = (p.isIncumbent & 0x10000u) != 0u;
+    const bool skipOGate = (p.isIncumbent & 0x20000u) != 0u;
     const uint outStride = p.oGroups * p.oLoraRank;
     const uint globalCol = g * p.oLoraRank + warpC0 + lane;
     if constexpr (BM == 64 && USE_SMALL_OS) {
@@ -231,8 +232,7 @@ METAL_FUNC void qw_hca_wo_a_nax_run(
             const uint rowEnd = (uint(sgpSm) > rowStart) ? min(16u, uint(sgpSm) - rowStart) : 0u;
             for (uint m = 0u; m < rowEnd; ++m) {
                 const float raw = osWarp[m * HCA_WOA_NAX_OS + lane];
-                const float gate = float(qUpGate[(size_t)(warpT0 + rowStart + m) * p.qUpStride + p.oGateOffset + globalCol]);
-                const float gated = raw / (1.0f + exp(-gate));
+                const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)(warpT0 + rowStart + m) * p.qUpStride + p.oGateOffset + globalCol]))));
                 zGatedOut[(size_t)(warpT0 + rowStart + m) * outStride + globalCol] =
                     half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
             }
@@ -253,8 +253,7 @@ METAL_FUNC void qw_hca_wo_a_nax_run(
         for (uint m = 0u; m < validRows; ++m) {
             const float raw = (BM == 16) ? (osWarp[m * HCA_WOA_NAX_OS + lane] + osPeer[m * HCA_WOA_NAX_OS + lane])
                                          : osWarp[m * HCA_WOA_NAX_OS + lane];
-            const float gate = float(qUpGate[(size_t)(warpT0 + m) * p.qUpStride + p.oGateOffset + globalCol]);
-            const float gated = raw / (1.0f + exp(-gate));
+            const float gated = skipOGate ? raw : (raw / (1.0f + exp(-float(qUpGate[(size_t)(warpT0 + m) * p.qUpStride + p.oGateOffset + globalCol]))));
             zGatedOut[(size_t)(warpT0 + m) * outStride + globalCol] =
                 half(skipFwht ? gated : qwg_fwht32_lane_f32(gated, lane));
         }

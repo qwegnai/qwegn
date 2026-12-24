@@ -36,7 +36,7 @@ PATTERNS = [
             r"\.(?:qwen38Dense|qwen38MoE|qwen38FlashNext|qwen4Dense|qwen4MoE|"
             r"senseNovaLoop|glm5Next|ernie55MoE|maxwellMoE|qwen3Dense|qwen3MoE|"
             r"qwen2Dense|llamaDense|mistralDense|inkling2Loop|bailingMoeV3|"
-            r"lfm2|lfm3|lfm2Encoder|modernBert|gigachat4|nanbeige|ministral3|mistralLarge5|museGlimmer)\s*(?:==|!=)"
+            r"lfm2|lfm3|lfm2Encoder|modernBert|gigachat4|nanbeige|ministral3|mistralLarge5|museGlimmer|deepseekV41)\s*(?:==|!=)"
         ),
     ),
     ("switch on model family", re.compile(r"\bswitch\s+[^\{\n]*\.family\b")),

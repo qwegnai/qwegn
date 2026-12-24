@@ -80,6 +80,10 @@ extension QWModelDescriptor {
             var merge_size: Int? = nil
             var use_ij_pos_encoding: Bool? = nil
             var video_compression_ratio: Int? = nil
+            var downsample_ratio: Int? = nil
+            var max_image_tokens: Int? = nil
+            var min_pixels: Int? = nil
+            var max_wh_ratio: Int? = nil
         }
         struct GenerationConfig: Decodable {
             let eos_token_id: JSONIntOrList?
@@ -289,6 +293,19 @@ extension QWModelDescriptor {
             var index_kpool_always_select_tail: Bool? = nil
             var index_share_for_mtp_iteration: Bool? = nil
             var indexer_rope_interleave: Bool? = nil
+            var kv_source_layer_ids: [Int]? = nil
+            var index_source_layer_ids: [Int]? = nil
+            var candidate_source_layer_id: Int? = nil
+            var candidate_topk_blocks: Int? = nil
+            var candidate_block_size: Int? = nil
+            var engram_layer_ids: [Int]? = nil
+            var engram_num_embeddings: [Int]? = nil
+            var engram_max_ngram_size: Int? = nil
+            var engram_vocab_size: Int? = nil
+            var engram_n_heads: Int? = nil
+            var engram_head_dim: Int? = nil
+            var engram_pad_token_id: Int? = nil
+            var engram_compressed_vocab_size: Int? = nil
             var hc_count: Int? = nil
             var hc_lowrank: Int? = nil
             var enable_hyper_connections: Bool? = nil
@@ -330,6 +347,9 @@ extension QWModelDescriptor {
             var dspark_num_hidden_layers: Int? = nil
             var dspark_sliding_window: Int? = nil
             var dspark_rope_theta: Double? = nil
+            var dspark_n_routed_experts: Int? = nil
+            var dspark_num_experts_per_tok: Int? = nil
+            var dspark_capture_before_layer: Bool? = nil
             var enable_confidence_head: Bool? = nil
             var multimax: String? = nil
             var tie_word_embeddings: Bool? = nil

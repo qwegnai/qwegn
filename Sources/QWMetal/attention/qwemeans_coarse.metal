@@ -257,7 +257,10 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
         if (tid < dLim) {
             tgCent[outSlot * 128u + tid] = half(float(chunkKeys[winPool * indexDim + tid]) * invW);
         }
-        if (tid == 0u) tgMaxSim[winPool] = 2.0f;
+        if (tid == 0u) {
+            tgMaxSim[winPool] = 2.0f;
+            reinterpret_cast<threadgroup uint*>(tgCountEma)[outSlot] = winPool;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint i = tid; i < 1024u; i += 256u) {
@@ -303,6 +306,106 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Hard capacity rebalance (<= EMEANS_MAX_CLUSTER_CAP pools/cluster) on skewed macros.
+    // Fast-path skips completely when balanced; overflow targets base slots 0..<K_BASE only.
+    if (tid == 0u) {
+        uint over = 0u;
+        for (uint j = 0u; j < K_ALL; j++) {
+            if (atomic_load_explicit(&tgCnt[j], memory_order_relaxed) > EMEANS_MAX_CLUSTER_CAP) {
+                over = 1u;
+                break;
+            }
+        }
+        tgChosen = over;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tgChosen != 0u) {
+        for (uint s = 0u; s < K_ALL; s++) {
+            const uint srcCnt = atomic_load_explicit(&tgCnt[s], memory_order_relaxed);
+            if (srcCnt <= EMEANS_MAX_CLUSTER_CAP) continue;
+            const uint excess0 = srcCnt - EMEANS_MAX_CLUSTER_CAP;
+            if (tid == 0u) {
+                uint emptyCap = 0u;
+                for (uint d = 0u; d < K_BASE; d++) {
+                    if (d != s && atomic_load_explicit(&tgCnt[d], memory_order_relaxed) == 0u) {
+                        emptyCap += EMEANS_MAX_CLUSTER_CAP;
+                    }
+                }
+                tgChosen = (emptyCap < excess0) ? 1u : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tgChosen != 0u) {
+                if (cId < K_BASE) {
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (uint d = 0u; d < 32u; d++) {
+                        if (d < subDim) {
+                            dot = fma(float(tgCent[s * 128u + dBase + d]),
+                                      float(tgCent[cId * 128u + dBase + d]), dot);
+                        }
+                    }
+                    dot += simd_shuffle_xor(dot, 1u);
+                    dot += simd_shuffle_xor(dot, 2u);
+                    if (sub == 0u) tgBias[cId] = dot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid == 0u) {
+                uint rem = excess0;
+                const uint pinPool = (s >= K_BASE)
+                    ? reinterpret_cast<threadgroup const uint*>(tgCountEma)[s]
+                    : 0xFFFFFFFFu;
+                const bool pinInSrc = (pinPool < 1024u) && (uint(tgAssign[pinPool]) == s);
+                const uint keepOther = pinInSrc ? (EMEANS_MAX_CLUSTER_CAP - 1u) : EMEANS_MAX_CLUSTER_CAP;
+                uint seenOther = 0u;
+                uint scanI = 0u;
+                while (rem > 0u) {
+                    uint dst = K_BASE;
+                    for (uint d = 0u; d < K_BASE; d++) {
+                        if (d != s && atomic_load_explicit(&tgCnt[d], memory_order_relaxed) == 0u) {
+                            dst = d;
+                            break;
+                        }
+                    }
+                    if (dst == K_BASE) {
+                        float bestSim = -1e30f;
+                        for (uint d = 0u; d < K_BASE; d++) {
+                            if (d == s) continue;
+                            const uint dc = atomic_load_explicit(&tgCnt[d], memory_order_relaxed);
+                            if (dc < EMEANS_MAX_CLUSTER_CAP && tgBias[d] > bestSim) {
+                                bestSim = tgBias[d];
+                                dst = d;
+                            }
+                        }
+                    }
+                    if (dst == K_BASE) break;
+                    const uint dstCnt = atomic_load_explicit(&tgCnt[dst], memory_order_relaxed);
+                    const uint take = min(rem, EMEANS_MAX_CLUSTER_CAP - dstCnt);
+                    uint moved = 0u;
+                    while (moved < take && scanI < 1024u) {
+                        if (uint(tgAssign[scanI]) == s && scanI != pinPool) {
+                            if (seenOther < keepOther) {
+                                seenOther++;
+                            } else {
+                                tgAssign[scanI] = ushort(dst);
+                                moved++;
+                            }
+                        }
+                        scanI++;
+                    }
+                    atomic_store_explicit(&tgCnt[dst], dstCnt + moved, memory_order_relaxed);
+                    rem -= moved;
+                    if (moved == 0u) break;
+                }
+                atomic_store_explicit(&tgCnt[s], EMEANS_MAX_CLUSTER_CAP + rem, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (tid == 0u) {
@@ -398,85 +501,103 @@ kernel void qwg_emeans_collect(device const ushort*      memberPools  [[buffer(0
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (g.numClusters > 0u) {
-        hist[tid] = atomic_load_explicit(&uHist[unit * 512u + tid], memory_order_relaxed);
+        const uint hVal = atomic_load_explicit(&uHist[unit * 512u + tid], memory_order_relaxed);
+        hist[tid] = hVal;
+        const uint sgH = simd_sum(hVal);
+        if (lane == 0u) scanSum[sg] = sgH;
         if (tid == 0u) { greaterAccum = 0u; chosenBin = 0u; sgTotal = 0u; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        emeans_pick_radix_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, g.probeEff, false, tid, sg, lane);
-        const uint topByte = chosenBin << 24u;
-
-        hist[tid] = 0u;
+        uint totalHistPools = 0u;
+        for (uint s = 0u; s < 8u; s++) totalHistPools += scanSum[s];
+        uint targetPools = min(totalHistPools, max(g.probeEff * 12u, g.kEff + 512u));
+        const uint safeTargetCap = (p.candCap > 1024u + EMEANS_MAX_CLUSTER_CAP)
+            ? (p.candCap - 1024u - EMEANS_MAX_CLUSTER_CAP)
+            : 0u;
+        if (safeTargetCap >= g.kEff + 64u) targetPools = min(targetPools, safeTargetCap);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint b = tid; b < g.numClusters; b += 256u) {
-            const uint u = cScore[uint64_t(unit) * p.clusterStride + b];
-            if ((u & 0xFF000000u) == topByte) {
-                atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[(u >> 16u) & 0xFFu], 1u, memory_order_relaxed);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        emeans_pick_radix_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, g.probeEff, true, tid, sg, lane);
-        const uint thresh16 = topByte | (chosenBin << 16u);
-        const bool takeAllTies = (sgTotal <= (p.candCap / 20u));
-        const uint maxTies = (g.probeEff > greaterAccum) ? (g.probeEff - greaterAccum) : 0u;
+        if (targetPools > 0u) {
+            emeans_pick_radix_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, targetPools, false, tid, sg, lane);
+            const uint topByte = chosenBin << 24u;
 
-        const uint numChunks = (g.numClusters + 255u) >> 8u;
-        for (uint c = 0u; c < numChunks; c++) {
-            const uint b = (c << 8u) + tid;
-            const ushort2 span = (b < g.numClusters) ? clusterSpans[b] : ushort2(0u, 0u);
-            const bool nonEmpty = (span.y > 0u);
-            const uint u16 = nonEmpty ? (cScore[uint64_t(unit) * p.clusterStride + b] & 0xFFFF0000u) : 0u;
-            const bool isGt = nonEmpty && (takeAllTies ? (u16 >= thresh16) : (u16 > thresh16));
-            const bool isTie = nonEmpty && !takeAllTies && (u16 == thresh16) && (maxTies > 0u);
-
-            const uint tieVal = isTie ? 1u : 0u;
-            const uint tieRank = simd_prefix_exclusive_sum(tieVal);
-            const uint tieSum = simd_sum(tieVal);
-            if (lane == 0u) scanSum[sg] = tieSum;
+            hist[tid] = 0u;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint tieBase = runningTies;
-            for (uint s = 0u; s < sg; s++) tieBase += scanSum[s];
-            const bool keepTie = isTie && ((tieBase + tieRank) < maxTies);
-            if (tid == 0u) {
-                uint chunkTies = 0u;
-                for (uint s = 0u; s < 8u; s++) chunkTies += scanSum[s];
-                runningTies += chunkTies;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint validCnt = 0u;
-            const uint macroIdx = b >> 6u;
-            const uint basePool = macroIdx * 1024u;
-            device const ushort* mem = nonEmpty ? (memberPools + uint64_t(macroIdx) * 1024u + uint(span.x)) : nullptr;
-            if (isGt || keepTie) {
-                for (ushort k = 0u; k < span.y; k++) {
-                    const uint m = basePool + uint(mem[k]);
-                    if (m >= g.minPool && m < g.middleEnd) validCnt++;
-                }
-            }
-
-            const uint candPrefix = simd_prefix_exclusive_sum(validCnt);
-            const uint candSum = simd_sum(validCnt);
-            if (lane == 0u) scanSum[sg] = candSum;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint slot0 = runningCandCount + candPrefix;
-            for (uint s = 0u; s < sg; s++) slot0 += scanSum[s];
-            if (validCnt > 0u && slot0 < p.candCap) {
-                uint w = 0u;
-                for (ushort k = 0u; k < span.y; k++) {
-                    const uint m = basePool + uint(mem[k]);
-                    if (m >= g.minPool && m < g.middleEnd) {
-                        if (slot0 + w < p.candCap) candPools[uint64_t(unit) * p.candCap + slot0 + w] = m;
-                        w++;
+            for (uint b = tid; b < g.numClusters; b += 256u) {
+                const uint u = cScore[uint64_t(unit) * p.clusterStride + b];
+                if ((u & 0xFF000000u) == topByte && u != 0u) {
+                    const uint spanCnt = uint(clusterSpans[b].y);
+                    if (spanCnt > 0u) {
+                        atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[(u >> 16u) & 0xFFu],
+                                                  spanCnt, memory_order_relaxed);
                     }
                 }
             }
-            if (tid == 0u) {
-                uint chunkValid = 0u;
-                for (uint s = 0u; s < 8u; s++) chunkValid += scanSum[s];
-                runningCandCount += chunkValid;
-            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            emeans_pick_radix_bin(hist, scanSum, greaterAccum, chosenBin, sgTotal, targetPools, true, tid, sg, lane);
+            const uint thresh16 = topByte | (chosenBin << 16u);
+            const uint safePoolBudget = (p.candCap > 1024u) ? (p.candCap - 1024u) : 0u;
+            const bool takeAllTies = (sgTotal <= min(safePoolBudget, targetPools + 256u));
+            const uint maxTiePools = (targetPools > greaterAccum) ? (targetPools - greaterAccum) : 0u;
+
+            const uint numChunks = (g.numClusters + 255u) >> 8u;
+            for (uint c = 0u; c < numChunks; c++) {
+                const uint b = (c << 8u) + tid;
+                const ushort2 span = (b < g.numClusters) ? clusterSpans[b] : ushort2(0u, 0u);
+                const bool nonEmpty = (span.y > 0u);
+                const uint u16 = nonEmpty ? (cScore[uint64_t(unit) * p.clusterStride + b] & 0xFFFF0000u) : 0u;
+                const bool isGt = nonEmpty && (takeAllTies ? (u16 >= thresh16) : (u16 > thresh16));
+                const bool isTie = nonEmpty && !takeAllTies && (u16 == thresh16) && (maxTiePools > 0u);
+
+                const uint tieVal = isTie ? uint(span.y) : 0u;
+                const uint tieRank = simd_prefix_exclusive_sum(tieVal);
+                const uint tieSum = simd_sum(tieVal);
+                if (lane == 0u) scanSum[sg] = tieSum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint tieBase = runningTies;
+                for (uint s = 0u; s < sg; s++) tieBase += scanSum[s];
+                const bool keepTie = isTie && ((tieBase + tieRank) < maxTiePools);
+                if (tid == 0u) {
+                    uint chunkTies = 0u;
+                    for (uint s = 0u; s < 8u; s++) chunkTies += scanSum[s];
+                    runningTies += chunkTies;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint validCnt = 0u;
+                const uint macroIdx = b >> 6u;
+                const uint basePool = macroIdx * 1024u;
+                device const ushort* mem = nonEmpty ? (memberPools + uint64_t(macroIdx) * 1024u + uint(span.x)) : nullptr;
+                if (isGt || keepTie) {
+                    for (ushort k = 0u; k < span.y; k++) {
+                        const uint m = basePool + uint(mem[k]);
+                        if (m >= g.minPool && m < g.middleEnd) validCnt++;
+                    }
+                }
+
+                const uint candPrefix = simd_prefix_exclusive_sum(validCnt);
+                const uint candSum = simd_sum(validCnt);
+                if (lane == 0u) scanSum[sg] = candSum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint slot0 = runningCandCount + candPrefix;
+                for (uint s = 0u; s < sg; s++) slot0 += scanSum[s];
+                if (validCnt > 0u && slot0 < p.candCap) {
+                    uint w = 0u;
+                    for (ushort k = 0u; k < span.y; k++) {
+                        const uint m = basePool + uint(mem[k]);
+                        if (m >= g.minPool && m < g.middleEnd) {
+                            if (slot0 + w < p.candCap) candPools[uint64_t(unit) * p.candCap + slot0 + w] = m;
+                            w++;
+                        }
+                    }
+                }
+                if (tid == 0u) {
+                    uint chunkValid = 0u;
+                    for (uint s = 0u; s < 8u; s++) chunkValid += scanSum[s];
+                    runningCandCount += chunkValid;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 

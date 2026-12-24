@@ -607,11 +607,14 @@ public final class QWHal: @unchecked Sendable {
         swigluClamp: QWSwiGLUClampSpec? = nil,
         aqSingleRow: Bool = false,
         aqRowBucket: UInt8 = 0,
-        hasSoftcap: Bool = false
+        hasSoftcap: Bool = false,
+        tile16DirectBias: Bool? = nil,
+        swigluRotated: Bool? = nil
     ) throws -> any MTLComputePipelineState {
         try lookupOrCompilePipeline(QWHalPipelineSpec(
             name: name, isAQ4: isAQ4, swigluClamp: swigluClamp, aqSingleRow: aqSingleRow,
-            aqRowBucket: aqRowBucket, hasSoftcap: hasSoftcap
+            aqRowBucket: aqRowBucket, hasSoftcap: hasSoftcap,
+            tile16DirectBias: tile16DirectBias, swigluRotated: swigluRotated
         ))
     }
 

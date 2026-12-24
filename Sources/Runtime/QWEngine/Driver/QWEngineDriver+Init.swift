@@ -12,7 +12,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -353,7 +352,7 @@ extension QWEngineDriver {
                                            descriptor: geometry.descriptor, skipIdentityCheck: true)
             mtpDraftHead = try QWMTPTDraftHead(geometry: geometry, hal: hal, sidecar: sidecar)
         } else if cfg.draftHeadEnabled, cfg.headIsQ4g, let pk = pack {
-            let skipDuplicateExternalHead = (cfg.mtpBackend == .dflash2)
+            let skipDuplicateExternalHead = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark)
                 && !cfg.verifyHeadQ4Enabled
                 && cfg.environment["QW_MTP_DRAFT_HEAD"] == nil
             mtpDraftHead = skipDuplicateExternalHead
@@ -371,7 +370,12 @@ extension QWEngineDriver {
             switch hw.containerKind {
             case .incumbentHQ4G32, .bf16, .f16:
                 break
-            case .w4a8Swiz(let group), .w8a8Swiz(let group):
+            case .swar(let bits, _):
+                try hal.prewarm(specs: QWGemmSWAR.requiredSpecs(bits: bits, useNAX: hal.caps.isMetal4TensorCapable))
+                let maxK = max(geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
+                let reqRows = max(4096, 1024 * max(1, geometry.expertsPerTok))
+                _ = try hal.prepareW4A8Scratch(maxRows: min(reqRows, 4096), maxK: maxK)
+            case .w4a8Swiz(let group, _), .w8a8Swiz(let group, _):
                 try hal.prewarm(specs: QWGemmW4A8.requiredSpecs(group: group, bits: hw.bits, useNAX: hal.caps.isMetal4TensorCapable))
                 let maxK = max(geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
                 _ = try hal.prepareW4A8Scratch(maxRows: 4096, maxK: maxK)
@@ -472,7 +476,12 @@ extension QWEngineDriver {
             switch w.containerKind {
             case .incumbentHQ4G32, .bf16, .f16:
                 return
-            case .w4a8Swiz(let group), .w8a8Swiz(let group):
+            case .swar(let bits, _):
+                let clamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
+                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(
+                    bits: bits, useNAX: useNAX, swigluClamps: clamps))
+                return
+            case .w4a8Swiz(let group, _), .w8a8Swiz(let group, _):
                 let clamps = geometry.swigluClampConfig?.distinctSpecs() ?? []
                 specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
                     group: group, bits: w.bits, useNAX: useNAX, hasGDN: geometry.gdnLayerCount > 0, swigluClamps: clamps))
@@ -486,7 +495,7 @@ extension QWEngineDriver {
             }
         }
         func addBatchedProj(_ w: QWWeightView) {
-            if w.isInt8NAX { return }
+            if w.isInt8NAX || w.isSWAR { return }
             if QWMTPBatchedMLP.usesQ4GMKernel(w) {
                 if w.containerKind != .incumbentHQ4G32 && !mlpAQ4Prewarmed {
                     specs.append(contentsOf: QWMTPBatchedMLP.requiredMLPSpecs(includeAQ4: true).filter(\.isAQ4))
@@ -507,7 +516,7 @@ extension QWEngineDriver {
             addWeight(lw.down)
             if lw.moe == nil {
                 let gu = lw.gu.view
-                if gu.isInt8NAX {
+                if gu.isInt8NAX || gu.isSWAR {
                     // Prewarmed in addWeight(gu).
                 } else if QWMTPBatchedMLP.usesQ4GMKernel(gu) {
                     addBatchedProj(gu)
@@ -559,7 +568,7 @@ extension QWEngineDriver {
                            seenGdnInProj.insert(name).inserted {
                             specs.append(QWHalPipelineSpec(name: name))
                         }
-                    case .bf16, .f16, .w4a8Swiz, .w8a8Swiz:
+                    case .bf16, .f16, .w4a8Swiz, .w8a8Swiz, .swar:
                         break
                     }
                 }
@@ -708,7 +717,11 @@ extension QWEngineDriver {
                     dflashDraftPackPath: dflashDraftPackPath ?? cfg.dflashDraftPackPath,
                     dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
                     mtpDraftStrategy: cfg.mtpDraftStrategy,
-                    mtpRelaxedMinProb: mtpRelaxedMinProb
+                    mtpRelaxedMinProb: mtpRelaxedMinProb,
+                    residentExpertsPerLayer: resolvedTuning.residentExpertsPerLayer,
+                    memoryPolicy: resolvedTuning.memoryPolicy,
+                    coldEvents: resolvedTuning.coldEvents,
+                    coldEventOverlap: resolvedTuning.coldEventOverlap
                 )
             }
             let root = QWModelRoot(url: URL(fileURLWithPath: packPath))

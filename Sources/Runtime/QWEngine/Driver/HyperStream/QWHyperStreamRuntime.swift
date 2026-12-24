@@ -10,6 +10,7 @@ import QWGEMM
 import QWHAL
 import QWHead
 import QWHyperPLE
+import QWLoad
 import QWMTP
 import QWQuant
 import QWVision
@@ -92,6 +93,9 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     let embedTable: FNGPUEmbedTable
     let decodeStack: FNGPUDecodeStack
     let verifyStack: FNGPUDecodeStack?
+    let coldEventsPipeline: ColdEventPipeline?
+    let coldEventOverlap: Bool
+    public let residentExpertsPerLayer: Int?
     let mtp: FNGPUMTP?
     public let dflash: QWDFlashDrafter?
     let dflashPrefixMarker: String?
@@ -216,9 +220,14 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 dflashDraftPackPath: String? = nil,
                 dflashSelectorTopK: Int? = nil,
                 mtpDraftStrategy: String = "hybrid",
-                mtpRelaxedMinProb: Double = QWSpeculativeParameters.defaultRelaxedMinProb) throws {
+                mtpRelaxedMinProb: Double = QWSpeculativeParameters.defaultRelaxedMinProb,
+                residentExpertsPerLayer: Int? = nil,
+                memoryPolicy: QWMemoryPolicy = .maxResident,
+                coldEvents: Bool = true,
+                coldEventOverlap: Bool = true) throws {
         let tLoad0 = ContinuousClock.now
-        _ = mtpDraftStrategy
+        _ = (mtpDraftStrategy, memoryPolicy)
+        self.coldEventOverlap = coldEventOverlap
         self._configuredRelaxedMinProb = mtpRelaxedMinProb
         self.configuredOSReserveGiB = osReserveGiB
         self.lsaConfig = lsaConfig
@@ -228,8 +237,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.kvMode = resolvedKVMode
         let expanded = packPath.expandingTildePath
         self.packPath = expanded
-        let resolvedChunk = QWPrefillLimits.clampedRows(prefillChunkSize)
-        self.maxPrefillRows = resolvedChunk
+        var resolvedChunk = QWPrefillLimits.clampedRows(prefillChunkSize)
         let location = try QWModelLocation(url: URL(fileURLWithPath: expanded))
         let configURL = location.assets.appendingPathComponent("config.json")
         let desc = try QWModelDescriptor.decode(configJSON: Data(contentsOf: configURL))
@@ -251,7 +259,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         let hal = try QWHal(geometry: QWModelGeometry(descriptor: desc),
                             weightBasis: useStandardBasis ? .standard : .rotated)
         self.hal = hal
-        if packProbed?.containers.contains(where: \.isInt8NAX) == true {
+        if packProbed?.containers.contains(where: { $0.isInt8NAX || $0.isSWAR }) == true {
             var maxK = max(
                 (desc.hcCount ?? 1) * desc.hidden,
                 max(desc.qHeads * desc.headDim,
@@ -260,11 +268,15 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                             max(desc.moeIntermediate ?? 0, desc.sharedExpertIntermediate ?? 0))))
             )
             if let p = self.pack {
-                for entry in p.tensors.values where entry.isInt8NAX {
+                for entry in p.tensors.values where entry.isInt8NAX || entry.isSWAR {
                     if let cols = entry.shape.last { maxK = max(maxK, cols) }
                 }
             }
-            _ = try hal.prepareW4A8Scratch(maxRows: min(max(16, resolvedChunk), 1024), maxK: maxK)
+            let baseRows = max(16, resolvedChunk)
+            let moeDownRows = (desc.expertsPerTok ?? 0) > 0 && (desc.moeIntermediate ?? 0) > 0
+                ? (baseRows * (desc.expertsPerTok ?? 0) * (desc.moeIntermediate ?? 0) + max(1, maxK) - 1) / max(1, maxK)
+                : 0
+            _ = try hal.prepareW4A8Scratch(maxRows: max(baseRows, moeDownRows), maxK: maxK)
         }
         let useDFlash = FNGPUDFlash.isDFlashName(mtpBackend) && mtpDrafts > 0
         let preferDSpine = QWDFlashFootprint.isDSpineName(mtpBackend)
@@ -275,28 +287,106 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             dflashPackPath: dflashDraftPackPath, isDFlash: useDFlash,
             preferDSpine: preferDSpine)
         let rawWeightsEstimate = Self.estimateWeightBytes(loader: loader, useStandardBasis: useStandardBasis)
-        let fnWeightsEstimate = useDFlash
-            ? max(512 << 20, rawWeightsEstimate - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
-            : rawWeightsEstimate
         let rawPackDiskBytes = (location.kind == .qwp1)
             ? ((try? FileManager.default.attributesOfItem(atPath: location.weights.path)[.size] as? Int) ?? 0) : 0
-        let packDiskBytes = (useDFlash && rawPackDiskBytes > 0)
-            ? max(512 << 20, rawPackDiskBytes - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
-            : rawPackDiskBytes
-        let hasNativeMTP = !useDFlash && FNGPUMTP.isAvailable(in: loader)
         let estCap = max(64, maxTokens)
+        let minKVBytes = estCap * perTokBytes
+        let memSnapshot = QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture()
+        let staticAvailBytes = QWResidencyAdmission.availableBytes(snapshot: memSnapshot, osReserveGiB: osReserveGiB)
+        // Respect live reclaimable headroom during auto step-down so admission succeeds on busy <= 24 GiB Macs
+        // without overshooting physical RAM into macOS swap.
+        let isTightMemoryHost = memSnapshot.physicalBytes > 0 && memSnapshot.physicalBytes <= (24 << 30)
+        let liveReclaimBudget: Int? = memSnapshot.reclaimableBytes.map { rec in
+            if isTightMemoryHost {
+                return max(0, rec)
+            }
+            let slack = min(2 << 30, max(512 << 20, memSnapshot.physicalBytes / 16))
+            return max(0, rec + slack - (512 << 20))
+        }
+        let admitAvailBytes = liveReclaimBudget.map { min(staticAvailBytes, $0) } ?? staticAvailBytes
+
+        let loadedPack = self.pack
+        let fused3D = loadedPack.flatMap {
+            FNGPUColdPlanning.inspectFused3DExperts(
+                pack: $0, descriptor: desc, prefix: loader.prefix,
+                rotatesActivations: hal.weightBasis.rotatesActivations)
+        }
+        let nativeMTPWeightBytes: Int = {
+            guard let p = loadedPack else { return dflashFootprint.nativeMTPWeightBytes }
+            var sum = 0
+            for (k, e) in p.tensors where k.hasPrefix("mtp.") {
+                if let b = PlaneLayout.resolve(e)?.byteCount(e) { sum += max(0, b) }
+            }
+            return sum
+        }()
+        let prelimFullWeights = useDFlash
+            ? max(512 << 20, rawWeightsEstimate - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
+            : rawWeightsEstimate
+        let prelimNeedsCold: Bool = {
+            guard let info = fused3D else { return false }
+            if let req = residentExpertsPerLayer, req > 0 { return req < info.totalExperts }
+            let baseScratch = Self.fixedRuntimeScratchBytes(
+                descriptor: desc, hasMTP: !useDFlash && FNGPUMTP.isAvailable(in: loader),
+                hasDFlash: useDFlash, dflashScratchBytes: dflashFootprint.dflashScratchBytes,
+                capacity: estCap, maxSlots: resolvedMaxSessions)
+            return admitAvailBytes > 0 && (max(prelimFullWeights, rawPackDiskBytes) + baseScratch + minKVBytes > admitAvailBytes)
+        }()
+        let skipNativeMTPForCold = prelimNeedsCold && !useDFlash && mtpDrafts == 0
+        let hasNativeMTP = !useDFlash && !skipNativeMTPForCold && FNGPUMTP.isAvailable(in: loader)
+        let loadVerifyStack = useDFlash || hasNativeMTP
+        if prelimNeedsCold { resolvedChunk = min(resolvedChunk, 512) }
+        self.maxPrefillRows = resolvedChunk
+
+        let fullWeightsAdjusted: Int
+        if useDFlash {
+            fullWeightsAdjusted = max(512 << 20, rawWeightsEstimate - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
+        } else if skipNativeMTPForCold {
+            fullWeightsAdjusted = max(512 << 20, rawWeightsEstimate - nativeMTPWeightBytes)
+        } else {
+            fullWeightsAdjusted = rawWeightsEstimate
+        }
+        let batchScratchSlots = prelimNeedsCold ? 1 : min(FNGPUBatchScheduler.maxSlots, resolvedMaxSessions)
         let fnFixedScratchEstimate = Self.fixedRuntimeScratchBytes(
             descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash,
-            dflashScratchBytes: dflashFootprint.dflashScratchBytes, capacity: estCap)
+            dflashScratchBytes: dflashFootprint.dflashScratchBytes, capacity: estCap,
+            maxSlots: batchScratchSlots, hasVerifyStack: loadVerifyStack)
         let maxPrefillCapBytes = Self.prefillActivationBytes(descriptor: desc, maxRows: resolvedChunk, capacity: estCap)
+        let coldPlan: FNGPUColdPlanning.Plan? = fused3D.map { info in
+            let ngramOverhead = desc.pleModuleIndices.isEmpty ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
+            // Keep <= 24 GiB Macs safely below the Metal working-set / Jetsam cliff during transient prefill.
+            let safetyBytes = isTightMemoryHost ? (1536 << 20) : (256 << 20)
+            return FNGPUColdPlanning.plan(
+                totalWeightsBytes: fullWeightsAdjusted,
+                totalExpertBytes: info.totalExpertBytes,
+                perExpertBytes: info.perExpertBytes,
+                moeLayers: info.moeLayers,
+                totalExperts: info.totalExperts,
+                topK: info.topK,
+                requestedResidentExperts: residentExpertsPerLayer,
+                availableBytes: admitAvailBytes,
+                fixedOverheadBytes: fnFixedScratchEstimate + ngramOverhead + maxPrefillCapBytes,
+                minKVBytes: minKVBytes,
+                safetyMarginBytes: safetyBytes)
+        }
+        let isColdStreaming = coldPlan?.isStreaming == true
+        self.residentExpertsPerLayer = isColdStreaming ? coldPlan?.residentExperts : nil
+
+        let fnWeightsEstimate = isColdStreaming ? coldPlan!.effectiveWeightsBytes : fullWeightsAdjusted
+        let packDiskBytes: Int
+        if isColdStreaming {
+            packDiskBytes = coldPlan!.effectiveWeightsBytes
+        } else if useDFlash && rawPackDiskBytes > 0 {
+            packDiskBytes = max(512 << 20, rawPackDiskBytes - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
+        } else {
+            packDiskBytes = rawPackDiskBytes
+        }
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
-        let minKVBytes = estCap * perTokBytes
         let resolvedPLE = try FNGPUPLETable.resolveBacking(
             assetsURL: location.assets, weightsURL: location.weights, packDiskBytes: packDiskBytes,
             hasPLE: !desc.pleModuleIndices.isEmpty,
-            streamNgrams: streamNgrams, streamNgramsExplicit: streamNgramsExplicit, hal: hal,
+            streamNgrams: streamNgrams || isColdStreaming, streamNgramsExplicit: streamNgramsExplicit || isColdStreaming, hal: hal,
             weightsEstimate: fnWeightsEstimate, fixedScratchBytes: fnFixedScratchEstimate,
-            retainedPrefillBytes: { prefillScratchEviction.shouldEvict(wiredEngineBytes: $0) ? 0 : maxPrefillCapBytes },
+            retainedPrefillBytes: { (isColdStreaming || prefillScratchEviction.shouldEvict(wiredEngineBytes: $0)) ? 0 : maxPrefillCapBytes },
             ngramRowCacheBytes: QWHyperStreamRuntime.ngramRowCacheBytes,
             requestedWarmCacheBytes: prefixCacheWarmByteLimit, requestedSessions: resolvedMaxSessions,
             minKVBytes: minKVBytes, availableBytes: availBytes, osReserveGiB: osReserveGiB)
@@ -305,7 +395,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.pleResidencyNote = resolvedPLE.residencyNote
         let plannedWiredBytes = max(fnWeightsEstimate, packDiskBytes) + resolvedPLE.residentBytes
             + fnFixedScratchEstimate + minKVBytes
-        let resolvedEvictPrefill = prefillScratchEviction.shouldEvict(wiredEngineBytes: plannedWiredBytes)
+        let resolvedEvictPrefill = isColdStreaming || prefillScratchEviction.shouldEvict(wiredEngineBytes: plannedWiredBytes)
         self.evictPrefillScratch = resolvedEvictPrefill
         let retainedPrefillBytes = !resolvedEvictPrefill ? maxPrefillCapBytes : 0
         let ngramCacheBytes = (desc.pleModuleIndices.isEmpty || resolvedPLE.residentBytes > 0) ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
@@ -315,8 +405,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             ngramRowCacheBytes: ngramCacheBytes, baseScratchBytes: fnFixedScratchEstimate,
             retainedPrefillBytes: retainedPrefillBytes, lsaClusterBytes: 0, minKVBytes: minKVBytes,
             requestedWarmCacheBytes: prefixCacheWarmByteLimit, requestedSessions: resolvedMaxSessions,
-            osReserveGiB: osReserveGiB,
-            snapshot: QWLiveDeviceMemorySnapshotSource(maxWorkingSetBytes: hal.caps.maxWorkingSetBytes).capture())
+            osReserveGiB: osReserveGiB, snapshot: memSnapshot)
         self.maxConcurrentSessions = admission.warmCache.maxConcurrentSessions
         let tiers = FNPrefixCacheTiers(warmByteLimit: admission.warmCache.admittedWarmBytes, ssdByteLimit: prefixCacheSSDByteLimit)
         self.prefixCacheSSDByteLimit = tiers.ssdByteLimit
@@ -344,7 +433,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.capacity = kvCap
         // The plan freezes what this engine actually runs: its geometry, its
         // KV mode and its prefill chunk. The digest binds all of it.
-        let modelGeometry = QWModelGeometry(descriptor: desc)
+        let effectiveDesc = isColdStreaming ? desc.withResidentExperts(coldPlan?.residentExperts) : desc
+        let modelGeometry = QWModelGeometry(descriptor: effectiveDesc)
         self.geometry = modelGeometry
         self.plan = try QWEngineBootstrap.makePlan(
             geometry: modelGeometry, packPath: expanded,
@@ -359,12 +449,18 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             && desc.visDepth > 0
             && QWVisionOnDemandBackend.hasVisionWeights(modelPath: expanded)
         self.capacityPlan = plan
-        self.capacityLogMessage = try QWEngineBootstrap.admit(
+        let baseCapLog = try QWEngineBootstrap.admit(
             weightsBytes: admission.weightsBytes + resolvedPLE.residentBytes,
             fixedScratchBytes: admission.fixedScratchBytes + ngramCacheBytes,
             kvMode: resolvedKVMode.rawValue, perTokenBytes: perTokBytes,
             maxTokens: alignedCap, totalPlannedBytes: fnFixedBytes + kvCap * perTokBytes,
             availableBytes: admission.availableBytes, osReserveGiB: osReserveGiB)
+        if isColdStreaming, let cp = coldPlan {
+            self.capacityLogMessage = baseCapLog
+                + " cold_experts=\(cp.residentExperts)/\(cp.totalExperts) staging=\(cp.stagingSlots)"
+        } else {
+            self.capacityLogMessage = baseCapLog
+        }
 
         let resolvedDFlashPackPath = useDFlash
             ? FNGPUDFlash.resolveDrafterPackPath(
@@ -393,7 +489,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             kvModeSuffix: "_\(resolvedKVMode.rawValue)",
             pack: self.pack,
             hasDFlash: useDFlash,
-            hasMTP: !useDFlash && FNGPUMTP.isAvailable(in: loader),
+            hasMTP: hasNativeMTP,
             isVariationalMTP: (mtpBackend.flatMap { try? QWMTPBackend.resolve(name: $0) } ?? .variational) == .variational,
             hasQSACluster: useQSAClusterEarly,
             dflashSpecs: preparedDFlash.specs
@@ -419,9 +515,11 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         defer { FNGPULoader.releaseRepackStageBuffer() }
         let weightsArenaBytes = Self.weightsArenaBytes(
             loader: loader, descriptor: desc, useStandardBasis: useStandardBasis,
-            useDFlash: useDFlash, maxBufferLength: Int(hal.device.maxBufferLength))
+            useDFlash: useDFlash, isColdStreaming: isColdStreaming,
+            maxBufferLength: Int(hal.device.maxBufferLength))
         let baseScratchBytes = FNGPUScratch.MemoryBudget.arenaBaseScratchBytes(
-            descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash, capacity: kvCap)
+            descriptor: desc, hasMTP: hasNativeMTP, hasDFlash: useDFlash,
+            hasVerifyStack: loadVerifyStack, capacity: kvCap)
         let combinedActBytes = kvCap * perTokBytes + baseScratchBytes
         let maxBuf = Int(hal.device.maxBufferLength)
         let arena: QWArena
@@ -437,12 +535,26 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         self.embedTable = try FNGPUEmbedTable.load(arena: arena, loader: loader, name: prefix + "embed_tokens.weight",
                                                    vocab: desc.vocab, hidden: H, hc: C)
         let ctx = try FNGPUContext(hal: hal, doors: [],
-                                  geometry: QWModelGeometry(descriptor: desc))
+                                  geometry: modelGeometry)
         self.ctx = ctx
 
         let staging = (loader.st != nil && !useStandardBasis)
             ? hal.device.makeBuffer(length: 128 * 1024 * 1024, options: .storageModeShared)
             : nil
+        let coldLoadConfig: FNGPULoader.ColdLoadConfig?
+        if isColdStreaming, let cp = coldPlan, let info = fused3D, let p = self.pack {
+            let sharedCold = try FNGPUColdPlanning.allocateSharedColdBanks(
+                hal: hal, coldE: cp.stagingSlots, inter: info.intermediate, hidden: info.hidden,
+                guKind: info.guKind, downKind: info.downKind)
+            var loadPol = LoadPolicy(descriptor: desc)
+            loadPol.directIO = true
+            let planeIO = PlaneIO(pack: p, policy: loadPol)
+            coldLoadConfig = FNGPULoader.ColdLoadConfig(
+                io: planeIO, residentExperts: cp.residentExperts, stagingSlots: cp.stagingSlots,
+                guKind: info.guKind, downKind: info.downKind, sharedCold: sharedCold)
+        } else {
+            coldLoadConfig = nil
+        }
         var slots: [FNGPUDecodeStack.Slot] = []
         var records: [LayerRecord] = []
         var pleDimMax = 0
@@ -450,7 +562,8 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
         var sharedQSAScores1: QWTensorValue?
         for i in 0..<desc.numLayers {
             try autoreleasepool {
-                let gw = try FNGPULoader.layer(i, loader: loader, arena: arena, staging: staging, yarnFactor: yarnFactor)
+                let gw = try FNGPULoader.loadLayer(i, loader: loader, arena: arena, staging: staging,
+                                                   yarnFactor: yarnFactor, coldConfig: coldLoadConfig)
                 let pleEmb = loader.pleEmbedding(i, pleRows: rows)
                 var gdnM: FNGPUGDNMixer?
                 var attnM: FNGPUAttnMixer?
@@ -496,10 +609,22 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
             }
             slots.append(.init(weights: rec.weights, scratch: scr, attn: rec.attnState, ple: rec.ple))
         }
+        let coldPipe: ColdEventPipeline?
+        let promoCap = max(64, 8 * (desc.expertsPerTok ?? 8))
+        if isColdStreaming && coldEvents, let pipe = ColdEventPipeline(device: hal.device, promoCapacity: promoCap) {
+            hal.makeResident([pipe.promoList, pipe.bridgeTick, pipe.residentIds])
+            coldPipe = pipe
+        } else {
+            coldPipe = nil
+        }
+        self.coldEventsPipeline = coldPipe
         self.layerRecords = records
         self.maxPLEDim = pleDimMax
-        self.decodeStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: slots, hidden: H, hc: C,
-                                                gpuPLETable: gpuPLE)
+        let decStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: slots, hidden: H, hc: C,
+                                            gpuPLETable: gpuPLE)
+        decStack.coldEvents = coldPipe
+        decStack.coldEventOverlap = coldEventOverlap
+        self.decodeStack = decStack
         let mixerPrefix = prefix + "hyper_connection_mixer."
         let headBank = try FNGPULoader.hq4Bank(arena, loader, "lm_head.weight", n: desc.vocab, k: H, staging: staging)
         let mixerDown = try FNGPULoader.hq4Bank(arena, loader, mixerPrefix + "input_mix_weight_down.weight", n: lowrank, k: W, staging: staging)
@@ -509,7 +634,6 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                                   normWeight: mixerNorm, eps: desc.rmsEps, hidden: H, hc: C, lowrank: lowrank, maxRows: 8)
 
         var drafterElapsed: Double = 0
-        let loadVerifyStack = useDFlash || FNGPUMTP.isAvailable(in: loader)
         if loadVerifyStack {
             var vSlots: [FNGPUDecodeStack.Slot] = []
             var sharedQSAScores2: QWTensorValue?
@@ -537,8 +661,11 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
                 }
                 vSlots.append(.init(weights: rec.weights, scratch: scr2, attn: st2, ple: rec.ple))
             }
-            self.verifyStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: vSlots, hidden: H, hc: C, rows: 8,
-                                                    gpuPLETable: gpuPLE)
+            let vStack = try FNGPUDecodeStack(arena: arena, ctx: ctx, slots: vSlots, hidden: H, hc: C, rows: 8,
+                                              gpuPLETable: gpuPLE)
+            vStack.coldEvents = coldPipe
+            vStack.coldEventOverlap = coldEventOverlap
+            self.verifyStack = vStack
             let tDrafterStart = ContinuousClock.now
             if useDFlash {
                 let drafter = try QWDFlashDrafter(
@@ -648,6 +775,7 @@ public final class QWHyperStreamRuntime: @unchecked Sendable {
     }
 
     deinit {
+        coldEventsPipeline?.shutdown()
         Self.drainSSDWriteQueue()
         if let b = gpuPLETable?.buffer { hal.evictResident([b]) }
     }

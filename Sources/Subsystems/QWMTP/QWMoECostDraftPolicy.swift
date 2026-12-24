@@ -8,6 +8,8 @@ public struct QWMoECostDraftPolicy: Sendable {
     public let expertsPerTok: Int
     public let rawExpertsPerTok: Int
     public let denseBytesPerStep: Double
+    public let trunkBytesPerStep: Double
+    public let headBytesPerStep: Double
     public let expertBytesPerUnique: Double
     public let draftOverheadBytes: Double
     public let routingCorrelation: Double
@@ -88,11 +90,13 @@ public struct QWMoECostDraftPolicy: Sendable {
             && self.indexerCompress == 4
             && (self.qsaBudgetTokens / self.indexerCompress) == 512
         let headBytes = Double(max(0, geometry.vocab)) * Double(max(1, geometry.hidden)) * tB
-        self.denseBytesPerStep = trunkParams * visitScale * tB + headBytes
+        let trunkBytes = trunkParams * visitScale * tB
+        self.trunkBytesPerStep = trunkBytes
+        self.headBytesPerStep = headBytes
+        self.denseBytesPerStep = trunkBytes + headBytes
         if moeLayers > 0 && rawE > 0 && rawK > 0 && geometry.moeIntermediate > 0 {
-            let coldFrac = Double(max(0, rawE - geometry.effectiveResidentExperts)) / Double(rawE)
             let routedPerLayer = 3.0 * Double(geometry.moeRoutedDim) * Double(geometry.moeIntermediate)
-            self.expertBytesPerUnique = Double(moeLayers) * visitScale * routedPerLayer * eB * (1.0 + coldFrac * 34.0)
+            self.expertBytesPerUnique = Double(moeLayers) * visitScale * routedPerLayer * eB
         } else {
             self.expertBytesPerUnique = 0.0
         }
@@ -170,11 +174,15 @@ public struct QWMoECostDraftPolicy: Sendable {
         contextPosition: Int = 0,
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
-        qsaClusterActive: Bool? = nil
+        qsaClusterActive: Bool? = nil,
+        denseMaxPairRows: Int = 16
     ) -> Double {
         let rows = max(1, m)
         let rowScale = 1.0 + 0.015 * Double(rows - 1)
-        let base = denseBytesPerStep * rowScale + expertBytesPerUnique * expectedUniqueExperts(verifyRows: rows)
+        let pairCap = max(1, denseMaxPairRows)
+        let densePasses = Double((rows + pairCap - 1) / pairCap)
+        let denseCost = (trunkBytesPerStep * densePasses + headBytesPerStep) * rowScale
+        let base = denseCost + expertBytesPerUnique * expectedUniqueExperts(verifyRows: rows)
         guard hasQSAIndexer, fullAttnLayers > 0, contextPosition > qsaBudgetTokens else {
             return base
         }
@@ -209,7 +217,8 @@ public struct QWMoECostDraftPolicy: Sendable {
         contextPosition: Int = 0,
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
-        qsaClusterActive: Bool? = nil
+        qsaClusterActive: Bool? = nil,
+        denseMaxPairRows: Int = 16
     ) -> Int {
         let maxD = draftProbs.count
         guard maxD > 0 else { return 0 }
@@ -235,7 +244,8 @@ public struct QWMoECostDraftPolicy: Sendable {
                     contextPosition: contextPosition,
                     kvBytesPerElem: kvBytesPerElem,
                     qsaPairwiseShared: qsaPairwiseShared,
-                    qsaClusterActive: qsaClusterActive))
+                    qsaClusterActive: qsaClusterActive,
+                    denseMaxPairRows: denseMaxPairRows))
                 let score = expectedTokens / cost
                 if score > bestScore {
                     bestScore = score
@@ -328,7 +338,8 @@ public struct QWMoECostDraftPolicy: Sendable {
         contextPosition: Int = 0,
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
-        qsaClusterActive: Bool? = nil
+        qsaClusterActive: Bool? = nil,
+        denseMaxPairRows: Int = 16
     ) -> Int {
         guard maxDrafts > 0 else { return 0 }
         guard isApplicable else { return maxDrafts }
@@ -341,7 +352,8 @@ public struct QWMoECostDraftPolicy: Sendable {
             contextPosition: contextPosition,
             kvBytesPerElem: kvBytesPerElem,
             qsaPairwiseShared: qsaPairwiseShared,
-            qsaClusterActive: qsaClusterActive
+            qsaClusterActive: qsaClusterActive,
+            denseMaxPairRows: denseMaxPairRows
         )
     }
 
@@ -356,7 +368,8 @@ public struct QWMoECostDraftPolicy: Sendable {
         contextPosition: Int = 0,
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
-        qsaClusterActive: Bool? = nil
+        qsaClusterActive: Bool? = nil,
+        denseMaxPairRows: Int = 16
     ) -> Bool {
         guard maxDrafts > 0 else { return false }
         guard isApplicable else { return true }
@@ -371,7 +384,8 @@ public struct QWMoECostDraftPolicy: Sendable {
             contextPosition: contextPosition,
             kvBytesPerElem: kvBytesPerElem,
             qsaPairwiseShared: qsaPairwiseShared,
-            qsaClusterActive: qsaClusterActive
+            qsaClusterActive: qsaClusterActive,
+            denseMaxPairRows: denseMaxPairRows
         )
         return kPred >= maxDrafts
     }
@@ -402,6 +416,8 @@ public struct QWMoECostDraftPolicy: Sendable {
         self.expertsPerTok = other.expertsPerTok
         self.rawExpertsPerTok = other.rawExpertsPerTok
         self.denseBytesPerStep = other.denseBytesPerStep
+        self.trunkBytesPerStep = other.trunkBytesPerStep
+        self.headBytesPerStep = other.headBytesPerStep
         self.expertBytesPerUnique = other.expertBytesPerUnique
         self.draftOverheadBytes = draftOverheadBytes
         self.routingCorrelation = other.routingCorrelation

@@ -4,6 +4,9 @@ import QWCore
 import QWKV
 
 extension QWWideResidualRuntime {
+    static let defaultAutoPromoteSourceChunk = 4096
+    static let minAutoPromoteAvailableBytes = 72 << 30
+
     struct AdmissionSizing {
         let weightsEst: Int
         let fixedScratchEst: Int
@@ -12,6 +15,36 @@ extension QWWideResidualRuntime {
         let capacityPlan: QWCapacityPlan
         let finalCap: Int
         let totalPlannedBytes: Int
+    }
+
+    static func resolveEffectivePrefillChunk(
+        requested: Int,
+        descriptor desc: QWModelDescriptor,
+        baseModelBytes: Int,
+        rawKVMode: String,
+        requestedTokens: Int?,
+        hasMTP: Bool,
+        mtpDrafts: Int,
+        availableBytes: Int
+    ) throws -> (chunk: Int, sizing: AdmissionSizing) {
+        let sizingBase = try computeAdmissionSizing(
+            descriptor: desc, baseModelBytes: baseModelBytes, rawKVMode: rawKVMode,
+            requestedTokens: requestedTokens, prefillChunkSize: requested,
+            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes
+        )
+        guard requested == defaultAutoPromoteSourceChunk,
+              availableBytes >= minAutoPromoteAvailableBytes else {
+            return (requested, sizingBase)
+        }
+        let sizing8192 = try computeAdmissionSizing(
+            descriptor: desc, baseModelBytes: baseModelBytes, rawKVMode: rawKVMode,
+            requestedTokens: requestedTokens, prefillChunkSize: QWPrefillLimits.maxRows,
+            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes
+        )
+        if sizing8192.capacityPlan.fits && sizing8192.finalCap >= sizingBase.finalCap {
+            return (QWPrefillLimits.maxRows, sizing8192)
+        }
+        return (requested, sizingBase)
     }
 
     static func computeAdmissionSizing(

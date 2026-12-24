@@ -30,7 +30,8 @@ public enum QWMenuBarApp {
 
     public static func main() {
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let telemetry = TelemetryObservable(startServices: true, enableAutoLifecycle: false)
+        let delegate = AppDelegate(telemetry: telemetry, startLifecycleOnLaunch: true)
         retainedDelegate = delegate
         app.delegate = delegate
         app.run()
@@ -114,12 +115,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     private var logsWindow: NSWindow?
     public private(set) var updateWindow: NSWindow?
     private var isTerminating = false
+    private let startLifecycleOnLaunch: Bool
     private var lastStatusState: MenuBarStatusState?
     private var lastStatusTitle: String?
     private var hasRenderedStatusItem = false
 
-    public init(telemetry: TelemetryObservable = TelemetryObservable()) {
+    public init(
+        telemetry: TelemetryObservable = TelemetryObservable(),
+        startLifecycleOnLaunch: Bool = false
+    ) {
         self.telemetry = telemetry
+        self.startLifecycleOnLaunch = startLifecycleOnLaunch
         super.init()
     }
 
@@ -155,7 +161,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            try QWEngineInstanceLock.acquireMenuLock()
+            try QWEngineInstanceLock.acquireMenuLock(retryTimeoutSeconds: 2.0)
         } catch {
             QWServerLogger.shared.log(.warn, "\(error.localizedDescription)")
             NSApp.terminate(nil)
@@ -164,9 +170,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = buildMainMenu()
+        if startLifecycleOnLaunch {
+            QWSettingsManager.shared.migrateLegacyLazyLoadDefaultIfNeeded()
+        }
         let logPath = telemetry.settings.expandedLogFilePath
         QWServerLogger.shared.configureFileSink(path: logPath)
         QWServerLogger.shared.log(.info, "Qwegn Menu Bar Controller initialized. Logging to \(logPath)")
+        if startLifecycleOnLaunch {
+            telemetry.startAutoLifecycle()
+        }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item

@@ -162,10 +162,13 @@ public enum QWCheckpointTensorLoader {
     public struct PackSpan: Sendable {
         public let off: Int, bytes: Int, rows: Int, cols: Int
         public let bits: Int, group: Int, isIncumbent: Bool, isSHVQ: Bool, isW4A8: Bool, isW8A8: Bool
+        public let isSWAR: Bool
+        public let isRotated: Bool
         public var isInt8NAX: Bool { isW4A8 || isW8A8 }
 
         public init(off: Int, bytes: Int, rows: Int, cols: Int, bits: Int, group: Int,
-                    isIncumbent: Bool, isSHVQ: Bool = false, isW4A8: Bool = false, isW8A8: Bool = false) {
+                    isIncumbent: Bool, isSHVQ: Bool = false, isW4A8: Bool = false, isW8A8: Bool = false,
+                    isSWAR: Bool = false, isRotated: Bool? = nil) {
             self.off = off
             self.bytes = bytes
             self.rows = rows
@@ -176,20 +179,27 @@ public enum QWCheckpointTensorLoader {
             self.isSHVQ = isSHVQ
             self.isW4A8 = isW4A8
             self.isW8A8 = isW8A8
+            self.isSWAR = isSWAR
+            self.isRotated = isRotated ?? !(isW4A8 || isW8A8)
         }
     }
 
     public static func containerKind(from entry: QWQTensorEntry) -> QWWeightView.ContainerKind? {
         guard PlaneLayout.resolve(entry) == .hq4 else { return nil }
-        if entry.hq?.vq == "w4a8" {
+        if entry.hq?.vq == "swar1" {
+            let rowsPerSlab = entry.shape.count == 3 ? entry.shape[1] : (entry.nRows ?? 0)
+            guard entry.isSWAR, rowsPerSlab > 0, rowsPerSlab % 16 == 0 else { return nil }
+            return .swar(bits: entry.hqBits, group: entry.hqGroup)
+        }
+        if entry.hq?.vq == "w4a8" || entry.hq?.vq == "hq4a8" {
             let rowsPerSlab = entry.shape.count == 3 ? entry.shape[1] : (entry.nRows ?? 0)
             guard entry.isW4A8, rowsPerSlab > 0, rowsPerSlab % 16 == 0 else { return nil }
-            return .w4a8Swiz(group: entry.hqGroup)
+            return .w4a8Swiz(group: entry.hqGroup, rotated: entry.isRotatedHQ)
         }
-        if entry.hq?.vq == "w8a8" {
+        if entry.hq?.vq == "w8a8" || entry.hq?.vq == "hq8a8" {
             let rowsPerSlab = entry.shape.count == 3 ? entry.shape[1] : (entry.nRows ?? 0)
             guard entry.isW8A8, rowsPerSlab > 0, rowsPerSlab % 16 == 0 else { return nil }
-            return .w8a8Swiz(group: entry.hqGroup)
+            return .w8a8Swiz(group: entry.hqGroup, rotated: entry.isRotatedHQ)
         }
         let rotated = entry.isRotatedHQ
         if entry.isSHVQ {
@@ -209,21 +219,27 @@ public enum QWCheckpointTensorLoader {
         blocks: QWTensorValue, n: Int, k: Int,
         bits: Int = 4, groupSize: Int = 32, isRotated: Bool,
         isIncumbentContainer: Bool? = nil, isSHVQ: Bool = false, isW4A8: Bool = false,
-        isW8A8: Bool = false, name: String
+        isW8A8: Bool = false, isSWAR: Bool = false, name: String
     ) throws -> QWWeightView {
         let view: QWWeightView?
-        if isW4A8 {
-            guard !isRotated, !isSHVQ, !isW8A8, bits == 4,
+        if isSWAR {
+            guard isRotated, !isSHVQ, !isW4A8, !isW8A8,
+                  QWSWARBlock.isSupported(bits: bits, group: groupSize) else {
+                throw QWCheckpointLoaderError.notHQ4(name)
+            }
+            view = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .swar(bits: bits, group: groupSize))
+        } else if isW4A8 {
+            guard !isSHVQ, !isW8A8, bits == 4,
                   groupSize == 64 || groupSize == 128 || groupSize == 256 else {
                 throw QWCheckpointLoaderError.notHQ4(name)
             }
-            view = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .w4a8Swiz(group: groupSize))
+            view = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .w4a8Swiz(group: groupSize, rotated: isRotated))
         } else if isW8A8 {
-            guard !isRotated, !isSHVQ, bits == 8,
+            guard !isSHVQ, bits == 8,
                   groupSize == 64 || groupSize == 128 else {
                 throw QWCheckpointLoaderError.notHQ4(name)
             }
-            view = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .w8a8Swiz(group: groupSize))
+            view = QWWeightView(blocks: blocks, n: n, k: k, containerKind: .w8a8Swiz(group: groupSize, rotated: isRotated))
         } else {
             view = QWWeightView(
                 blocks: blocks, n: n, k: k, bits: bits, groupSize: groupSize,
@@ -250,7 +266,8 @@ public enum QWCheckpointTensorLoader {
         }
         return PackSpan(off: off, bytes: bytes, rows: rows, cols: cols,
                         bits: e.hqBits, group: e.hqGroup, isIncumbent: e.isIncumbentHQ4,
-                        isSHVQ: e.isSHVQ, isW4A8: e.isW4A8, isW8A8: e.isW8A8)
+                        isSHVQ: e.isSHVQ, isW4A8: e.isW4A8, isW8A8: e.isW8A8,
+                        isSWAR: e.isSWAR, isRotated: e.isRotatedHQ)
     }
 
     public static func stackedSpan(_ pack: QWQuant.Pack, _ name: String) throws -> (span: PackSpan, n: Int, k: Int) {
@@ -270,7 +287,8 @@ public enum QWCheckpointTensorLoader {
         guard !ov else { throw QWCheckpointLoaderError.notHQ4(name) }
         let s = PackSpan(off: off, bytes: bytes, rows: n, cols: e.shape[2],
                          bits: e.hqBits, group: e.hqGroup, isIncumbent: e.isIncumbentHQ4,
-                         isSHVQ: e.isSHVQ, isW4A8: e.isW4A8, isW8A8: e.isW8A8)
+                         isSHVQ: e.isSHVQ, isW4A8: e.isW4A8, isW8A8: e.isW8A8,
+                         isSWAR: e.isSWAR, isRotated: e.isRotatedHQ)
         return (s, n, e.shape[2])
     }
 
@@ -280,13 +298,17 @@ public enum QWCheckpointTensorLoader {
         let t = QWTensorValue(region: QWMRegion(buffer: res.buffer, base: 0, length: res.mappedLength),
                               offset: res.subOffset, shape: QWTensorShape([s.bytes / 2], .f16))
         let rot = arena.hal.weightBasis.rotatesActivations
+        if s.isSWAR {
+            guard rot && s.isRotated else { return nil }
+            return QWWeightView(blocks: t, n: n, k: k, containerKind: .swar(bits: s.bits, group: s.group))
+        }
         if s.isW4A8 {
-            guard !rot else { return nil }
-            return QWWeightView(blocks: t, n: n, k: k, containerKind: .w4a8Swiz(group: s.group))
+            guard s.isRotated == rot else { return nil }
+            return QWWeightView(blocks: t, n: n, k: k, containerKind: .w4a8Swiz(group: s.group, rotated: s.isRotated))
         }
         if s.isW8A8 {
-            guard !rot else { return nil }
-            return QWWeightView(blocks: t, n: n, k: k, containerKind: .w8a8Swiz(group: s.group))
+            guard s.isRotated == rot else { return nil }
+            return QWWeightView(blocks: t, n: n, k: k, containerKind: .w8a8Swiz(group: s.group, rotated: s.isRotated))
         }
         return QWWeightView(blocks: t, n: n, k: k,
                             bits: s.bits, groupSize: s.group,
@@ -305,7 +327,9 @@ public enum QWCheckpointTensorLoader {
                   $0.bits == first.bits && $0.group == first.group
                       && $0.isIncumbent == first.isIncumbent && $0.isSHVQ == first.isSHVQ
                       && $0.isW4A8 == first.isW4A8 && $0.isW8A8 == first.isW8A8
-                      && (!first.isInt8NAX || $0.rows % 16 == 0)
+                      && $0.isSWAR == first.isSWAR
+                      && $0.isRotated == first.isRotated
+                      && (!(first.isInt8NAX || first.isSWAR) || $0.rows % 16 == 0)
               })
         else {
             throw QWCheckpointLoaderError.notHQ4("concatBank mismatched HQ formats")
@@ -324,11 +348,18 @@ public enum QWCheckpointTensorLoader {
             }
         }
         let rot = arena.hal.weightBasis.rotatesActivations
+        if first.isSWAR && !rot {
+            throw QWCheckpointLoaderError.notHQ4("concatBank SWAR requires rotated basis")
+        }
+        if first.isInt8NAX && first.isRotated != rot {
+            throw QWCheckpointLoaderError.notHQ4("concatBank Tile16 basis mismatch")
+        }
         return try makeWeightView(blocks: t, n: n, k: k,
                                   bits: first.bits, groupSize: first.group,
-                                  isRotated: rot, isIncumbentContainer: rot && first.isIncumbent,
+                                  isRotated: first.isInt8NAX ? first.isRotated : rot,
+                                  isIncumbentContainer: rot && first.isIncumbent,
                                   isSHVQ: rot && first.isSHVQ, isW4A8: first.isW4A8,
-                                  isW8A8: first.isW8A8, name: "concatBank")
+                                  isW8A8: first.isW8A8, isSWAR: first.isSWAR, name: "concatBank")
     }
 
     public static func hqBank(arena: QWArena, pack: QWQuant.Pack?, st: QWSafeTensorsContainer?,

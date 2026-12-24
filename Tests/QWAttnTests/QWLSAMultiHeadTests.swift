@@ -285,7 +285,8 @@ final class QWLSAMultiHeadTests: XCTestCase {
         }
 
         let numCoarseMid = (middleEnd + 3) / 4
-        if numMid > resolvedCoarseCap * 4 && numCoarseMid > resolvedCoarseCap {
+        let oneStageCap = max(resolvedCoarseCap * 4, 16_384)
+        if numMid > oneStageCap && numCoarseMid > resolvedCoarseCap {
             let totalCoarse = totalBlocks / 4
             let coarseQ4 = buildCoarseQ4Blocks(fineQ4: fineQ4, totalCoarse: totalCoarse)
             let cScores = evalDeq(poolQ4: coarseQ4, blkIds: Array(0..<totalCoarse))
@@ -591,13 +592,13 @@ final class QWLSAMultiHeadTests: XCTestCase {
         let op = try QWLSAOperator(
             hal: hal, geometry: geom, config: cfg, indexDim: 64,
             layerWeights: [.init(physicalLayer: 5, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: true)],
-            maxContext: 36_864, maxPrefillChunk: 512)
+            maxContext: 70_144, maxPrefillChunk: 512)
         XCTAssertEqual(op.region.length, QWLSAOperator.estimateRegionBytes(
-            geometry: geom, lsaConfig: cfg, attnLayers: [0], maxContext: 36_864,
+            geometry: geom, lsaConfig: cfg, attnLayers: [0], maxContext: 70_144,
             maxPrefillChunk: 512, indexDim: 64, isMultiHeadDirect: true))
 
-        // Stream 34,000 tokens (8500 blocks, numMid=8371 > 8192, numCoarseMid=2093 > 2048 => 2-stage!).
-        let totalTok = 34_000
+        // Stream 66,800 tokens (16700 blocks, numMid=16571 > 16384, numCoarseMid=4143 > 2048 => 2-stage!).
+        let totalTok = 66_800
         let bgPeriod = 64
         let bgPattern: [[[Float]]] = (0..<bgPeriod).map { p in
             (0..<8).map { g in

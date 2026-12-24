@@ -174,7 +174,7 @@ final class QWMTPTDraftHeadTests: XCTestCase {
         try Self.makeSparseW4A8Sidecar(at: path, n: QWModelGeometry.qwen38_27b.vocab, k: QWModelGeometry.qwen38_27b.hidden)
         let pack = try QWQuant.Pack(url: URL(fileURLWithPath: path), descriptor: .qwen38_27b, skipIdentityCheck: true)
         let head = try QWMTPTDraftHead(geometry: QWTestGeometry.g27, hal: hal, sidecar: pack)
-        XCTAssertEqual(head.view.containerKind, .w4a8Swiz(group: 256))
+        XCTAssertEqual(head.view.containerKind, .w4a8Swiz(group: 256, rotated: false))
         let k = QWModelGeometry.qwen38_27b.hidden
         let arena = try QWArena(hal: hal, weights: 1 << 16, activations: 4 << 20, kv: 1 << 12, gdnStates: 1 << 12)
         let x1 = try arena.activationsRegion().allocate(QWTensorShape([k], .f16))

@@ -79,12 +79,12 @@ final class FNMetalSparseAttnTests: XCTestCase {
             let kMeta = try act.allocate(QWTensorShape([T * nkv * 4], .f16))
             let vMeta = try act.allocate(QWTensorShape([T * nkv * 4], .f16))
             guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-            try QWGemm.encodeFnAttnPrepF32(enc, hal: Self.hal, src: src, qNorm: qNorm, kNorm: kNorm,
+            try QWQSAEncoders.encodeAttnPrepF32(enc, hal: Self.hal, src: src, qNorm: qNorm, kNorm: kNorm,
                                            cos: cosT, sin: sinT, q: q, k: k, v: v, gate: g,
                                            rows: T, heads: nh, kvHeads: nkv, rowStride: rowStride,
                                            kvMode: m, kMeta: kMeta, vMeta: vMeta)
             enc.memoryBarrier(scope: .buffers)
-            try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: Self.hal, q: q, k: k, v: v, gate: g,
+            try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: Self.hal, q: q, k: k, v: v, gate: g,
                                                   list: list, out: out, rows: T, heads: nh, kvHeads: nkv, pos0: 0,
                                                   kvMode: m, kMeta: kMeta, vMeta: vMeta)
             Self.hal.end(cb, enc)
@@ -164,7 +164,7 @@ final class FNMetalSparseAttnTests: XCTestCase {
         arena.write(pooled, from: ps16)
 
         guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-        try QWGemm.encodeFnQSASelect(enc, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+        try QWQSAEncoders.encodeQSASelect(enc, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                      rows: T, blockTopK: topK, pos0: pos0, scores: scores)
         Self.hal.end(cb, enc)
         cb.waitUntilCompleted()
@@ -256,7 +256,7 @@ final class FNMetalSparseAttnTests: XCTestCase {
         arena.copyIn(list, from: listV.withUnsafeBufferPointer { Data(buffer: $0) })
 
         guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-        try QWGemm.encodeFnAttnSparseGatedF32(enc, hal: Self.hal, q: q, k: k, v: v, gate: g, list: list, out: out,
+        try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: Self.hal, q: q, k: k, v: v, gate: g, list: list, out: out,
                                               rows: T, heads: nh, kvHeads: nkv, pos0: pos0)
         Self.hal.end(cb, enc)
         cb.waitUntilCompleted()
@@ -446,11 +446,11 @@ final class FNMetalSparseAttnTests: XCTestCase {
         arena.write(pooled, from: ps16)
 
         guard let (cb, enc) = Self.hal.begin() else { throw XCTSkip("no command buffer") }
-        let didCluster = try QWGemm.encodeFnLSAClusterRange(
+        let didCluster = try QWQSAEncoders.encodeLSAClusterRange(
             enc, hal: Self.hal, pooled: pooled, clusters: clusters, pos0: 0, count: totalTokens, indexDim: DI)
         XCTAssertTrue(didCluster)
         enc.memoryBarrier(scope: .buffers)
-        try QWGemm.encodeFnQSASelect(
+        try QWQSAEncoders.encodeQSASelect(
             enc, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
             rows: 3, blockTopK: topK, pos0: totalTokens - 3, scores: scores, lsaClusters: clusters)
         Self.hal.end(cb, enc)
@@ -513,8 +513,8 @@ final class FNMetalSparseAttnTests: XCTestCase {
         arena.write(idxQ, from: qSeed)
         arena.write(pooled, from: pSeed)
         guard let (cbInit, encInit) = Self.hal.begin() else { return }
-        _ = try QWGemm.encodeFnLSAClusterRange(encInit, hal: Self.hal, pooled: pooled, clusters: wardC, pos0: 0, count: maxT, indexDim: DI)
-        _ = try QWGemm.encodeFnLSAClusterRange(encInit, hal: Self.hal, pooled: pooled, clusters: emC, pos0: 0, count: maxT, indexDim: DI)
+        _ = try QWQSAEncoders.encodeLSAClusterRange(encInit, hal: Self.hal, pooled: pooled, clusters: wardC, pos0: 0, count: maxT, indexDim: DI)
+        _ = try QWQSAEncoders.encodeLSAClusterRange(encInit, hal: Self.hal, pooled: pooled, clusters: emC, pos0: 0, count: maxT, indexDim: DI)
         Self.hal.end(cbInit, encInit)
         cbInit.waitUntilCompleted()
 
@@ -531,28 +531,28 @@ final class FNMetalSparseAttnTests: XCTestCase {
             for r in 0..<8 {
                 if r % 2 == 0 {
                     wardD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: wardC)
                     })
                     flatD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: nil)
                     })
                     emD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: emC)
                     })
                 } else {
                     emD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: emC)
                     })
                     flatD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: nil)
                     })
                     wardD.append(try gpuMs(iters: 10) {
-                        try QWGemm.encodeFnQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
+                        try QWQSAEncoders.encodeQSASelect($0, hal: Self.hal, idxQ: idxQ, pooled: pooled, list: list,
                                                      rows: 1, blockTopK: topK, pos0: T - 1, scores: scores, lsaClusters: wardC)
                     })
                 }
@@ -640,10 +640,11 @@ final class FNMetalSparseAttnTests: XCTestCase {
             let rowBg = QWCoarsePoolIndex.batchGeometry(
                 pos0: pos0 + r, units: 1, budgetBlocks: 512, windowBlocks: 0,
                 hasSink: false, writeCount: false, probeClusters: 544)
+            let expectedPools = (0..<rowBg.numClusters).reduce(0) { $0 + ($1 % 17 == 0 ? 0 : 16) }
             let cntA = (0..<256).reduce(0) { $0 + Int(histA[r * 512 + $1]) }
             let cntB = (0..<256).reduce(0) { $0 + Int(histB[r * 512 + $1]) }
-            XCTAssertEqual(cntA, rowBg.numClusters, "ref hist count mismatch at row \(r)")
-            XCTAssertEqual(cntB, rowBg.numClusters, "tiled hist count mismatch at row \(r)")
+            XCTAssertEqual(cntA, expectedPools, "ref pool-weighted hist count mismatch at row \(r)")
+            XCTAssertEqual(cntB, expectedPools, "tiled pool-weighted hist count mismatch at row \(r)")
             for c in 0..<rowBg.numClusters {
                 let ua = scoresA[r * cStride + c], ub = scoresB[r * cStride + c]
                 if c % 17 == 0 {

@@ -12,12 +12,14 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
     public static let standard = QWToolCallEnvelope(openTag: "<tool_call>", closeTag: "</tool_call>")
     public static let ernie = QWToolCallEnvelope(openTag: "<ernie:tool_call>", closeTag: "</ernie:tool_call>")
     public static let gcml = QWToolCallEnvelope(openTag: "<｜GCML｜tool_calls>", closeTag: "</｜GCML｜tool_calls>")
+    public static let dsmlSpaced = QWToolCallEnvelope(openTag: "<｜DSML｜ calls>", closeTag: "</｜DSML｜ calls>")
     public static let mistral = QWToolCallEnvelope(openTag: "[TOOL_CALLS]", closeTag: "")
     public static let atem = QWToolCallEnvelope(openTag: "<atem:function_calls>", closeTag: "</atem:function_calls>")
     public static let knownEnvelopes: [QWToolCallEnvelope] = [
         .standard,
         .ernie,
         .gcml,
+        .dsmlSpaced,
         .mistral,
         .atem,
     ]
@@ -49,13 +51,16 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
         if templateSource.contains(gcml.openTag) {
             return .gcml
         }
+        if templateSource.contains(dsmlSpaced.openTag) {
+            return .dsmlSpaced
+        }
         if templateSource.contains(mistral.openTag) {
             return .mistral
         }
         if templateSource.contains(atem.openTag) {
             return .atem
         }
-        if let regex = try? NSRegularExpression(pattern: #"<｜[A-Za-z0-9_]+｜tool_calls?>"#),
+        if let regex = try? NSRegularExpression(pattern: #"<｜[A-Za-z0-9_]+｜\s*(?:tool_)?calls?>"#),
            let m = regex.firstMatch(
                in: templateSource,
                range: NSRange(templateSource.startIndex..<templateSource.endIndex, in: templateSource)
@@ -82,11 +87,13 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
 
 extension QWToolCallParser {
     private static let invokeTagPairs: [(open: String, close: String)] = [
+        ("<｜DSML｜ invoke", "</｜DSML｜ invoke>"),
         ("<｜GCML｜invoke", "</｜GCML｜invoke>"),
         ("<atem:invoke", "</atem:invoke>"),
         ("<invoke", "</invoke>"),
     ]
     private static let paramTagPairs: [(open: String, close: String)] = [
+        ("<｜DSML｜ parameter", "</｜DSML｜ parameter>"),
         ("<｜GCML｜parameter", "</｜GCML｜parameter>"),
         ("<atem:parameter", "</atem:parameter>"),
         ("<parameter", "</parameter>"),
@@ -132,7 +139,7 @@ extension QWToolCallParser {
            let call = parseSingleToolCall(inner: inner, schemas: schemas) {
             return [call]
         }
-        if inner.contains("<invoke") || inner.contains("<atem:invoke") || inner.contains("<｜GCML｜invoke") {
+        if invokeTagPairs.contains(where: { inner.contains($0.open) }) {
             let xmlCalls = parseXMLInvokeToolCalls(inner, schemas: schemas)
             if !xmlCalls.isEmpty { return xmlCalls }
         }
@@ -293,6 +300,9 @@ extension QWToolCallParser {
         schemaType: ToolSchemas.ParamType
     ) -> String {
         if stringAttr == true {
+            if schemaType == .boolean || schemaType == .integer || schemaType == .number || schemaType == .structured {
+                return jsonValue(raw, type: schemaType)
+            }
             return jsonLiteral(raw)
         }
         if stringAttr == false {

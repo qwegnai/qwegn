@@ -172,6 +172,9 @@ public final class QWHead {
               y.shape.dtype == .f32, y.shape.elementCount >= m * view.n else {
             throw QWHeadError.badShape("batched HQ4_G32 head x/y shape-dtype mismatch")
         }
+        if view.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x, y: y, rows: m, logitScale: logitScale, softcap: softcap, scratch: w4a8Scratch); return
+        }
         if view.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: view, x: x, y: y, rows: m,
@@ -183,7 +186,8 @@ public final class QWHead {
             || QWGemmAQ.naxF32KernelName(bits: view.bits, group: view.groupSize,
                                          isSHVQ: view.isSHVQ,
                                          useNAX: hal.caps.isMetal4TensorCapable) != nil
-        let allowSGHead = hal.caps.isMetal4TensorCapable || (hal.caps.supportsSimdgroupMMA && m >= 9)
+        let allowSGHead = hal.caps.isMetal4TensorCapable
+            || (hal.caps.supportsSimdgroupMMA && (m >= 9 || (view.isSHVQ && m >= 5)))
         if preferNAX && allowSGHead && (view.k % 64) == 0 && hasNaxKernel {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x, y16: x, y32: y, rows: m)
             if softcap > 0 || logitScale != 1.0 {
@@ -262,6 +266,9 @@ public final class QWHead {
                                  logitScale: Float = 1.0,
                                  w4a8Scratch: QWW4A8Scratch? = nil) throws {
         let view = weight
+        if view.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x, y: y, rows: 1, logitScale: logitScale, softcap: softcap, scratch: w4a8Scratch); return
+        }
         if view.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: view, x: x, y: y, rows: 1,
@@ -303,6 +310,9 @@ public final class QWHead {
         guard x.shape.elementCount == K, x.shape.dtype == .f16,
               y.shape.elementCount >= Self.yElems(N), y.shape.dtype == .f32 else {
             throw QWHeadError.badShape("x/y shape-dtype mismatch")
+        }
+        if w.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: w, x: x, y: y, rows: 1, logitScale: logitScale, softcap: softcap); return
         }
         if w.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
@@ -431,9 +441,11 @@ public final class QWHead {
                                 softcap: Float = 0.0,
                                 logitScale: Float = 1.0) throws {
         let K = w.k, N = w.n
-        let nTG = w.isInt8NAX
-            ? QWGemmW4A8.headArgmaxSlots(vocabN: N, useNAX: hal.caps.isMetal4TensorCapable)
-            : (N + 31) / 32
+        let nTG = w.isSWAR
+            ? QWGemmSWAR.headArgmaxSlots(vocabN: N, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+            : (w.isInt8NAX
+                ? QWGemmW4A8.headArgmaxSlots(vocabN: N, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+                : (N + 31) / 32)
         guard K == geometry.hidden,
               x.shape.elementCount == K, x.shape.dtype == .f16,
               y.shape.elementCount >= Self.yElems(N), y.shape.dtype == .f32,
@@ -442,12 +454,18 @@ public final class QWHead {
               token.shape.elementCount >= 1, token.shape.dtype == .i32 else {
             throw QWHeadError.badShape("encodeGreedyQ4g buffers mismatch (N=\(N), K=\(K))")
         }
-        if w.isInt8NAX {
-            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
-                enc, hal: hal, weight: w, x: x, y: writeLogits ? y : nil,
-                keysHi: keysHi, keysLo: keysLo, dummyY: token,
-                rows: 1, vocabN: N, logitScale: logitScale, softcap: softcap
-            )
+        if w.isSWAR || w.isInt8NAX {
+            let slots = w.isSWAR
+                ? try QWGemmSWAR.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: w, x: x, y: writeLogits ? y : nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: token,
+                    rows: 1, vocabN: N, logitScale: logitScale, softcap: softcap
+                )
+                : try QWGemmW4A8.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: w, x: x, y: writeLogits ? y : nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: token,
+                    rows: 1, vocabN: N, logitScale: logitScale, softcap: softcap
+                )
             var slots32 = UInt32(slots)
             enc.memoryBarrier(scope: .buffers)
             enc.setComputePipelineState(psoArgmaxFin)

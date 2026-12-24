@@ -89,7 +89,7 @@ struct QWVerifyWindow {
         func aligned(_ bytes: Int) -> Int { (bytes + 255) / 256 * 256 }
         let base = 2 * aligned(rows * geometry.hidden * 2) + aligned(rows * vocabulary * 4)
         let mhcStreams = geometry.mhcConfig?.streams ?? 2
-        let mhcCtrlCount = mhcStreams + mhcStreams * mhcStreams
+        let mhcCtrlCount = geometry.mhcConfig?.controlFloatsPerRow ?? (mhcStreams + mhcStreams * mhcStreams)
         let mhcExtra = (layerMajor && geometry.mhcConfig != nil)
             ? aligned(rows * mhcStreams * geometry.hidden * 4) + aligned(rows * mhcCtrlCount * 4)
             : 0
@@ -141,7 +141,7 @@ struct QWVerifyWindow {
             moeDn32 = nil
         }
         let mhcStreams = geometry.mhcConfig?.streams ?? 2
-        let mhcCtrlCount = mhcStreams + mhcStreams * mhcStreams
+        let mhcCtrlCount = geometry.mhcConfig?.controlFloatsPerRow ?? (mhcStreams + mhcStreams * mhcStreams)
         mhcStream = (layerMajor && geometry.mhcConfig != nil)
             ? try allocator.allocate(QWTensorShape([rows * mhcStreams * geometry.hidden], .f32))
             : nil

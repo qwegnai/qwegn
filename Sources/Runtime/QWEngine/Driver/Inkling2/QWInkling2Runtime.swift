@@ -440,13 +440,15 @@ final class QWInkling2Runtime: @unchecked Sendable {
             }
             let rem = targetLimit - pos
             let denseTailTokens = 64
+            let prefillSparseThresh = lsaOperator?.prefillSparseThreshold(
+                kvBits: session.globalAttnConfig.kvMode.bitsPerElement)
             let chunkSize: Int
             if rem > session.maxChunk {
                 let nChunks = (rem + session.maxChunk - 1) / session.maxChunk
                 chunkSize = min(session.maxChunk, max(64, ((rem + nChunks - 1) / nChunks + 63) & ~63))
-            } else if let lsa = lsaOperator,
+            } else if let prefillSparseThresh,
                       targetLimit == request.prompt.count,
-                      request.prompt.count > lsa.config.denseBypassThreshold,
+                      request.prompt.count > prefillSparseThresh,
                       rem > denseTailTokens {
                 chunkSize = rem - denseTailTokens
             } else {
@@ -455,7 +457,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
             let nextEnd = pos + chunkSize
             let chunk = Array(request.prompt[pos..<nextEnd])
             let isLast = (nextEnd == request.prompt.count)
-            let forceDenseTail = isLast && lsaOperator != nil && chunk.count <= denseTailTokens
+            let forceDenseTail = isLast && (prefillSparseThresh.map { request.prompt.count > $0 } ?? false)
+                && chunk.count <= denseTailTokens
             let tapDS = dsparkActive ? dspark : nil
             let tapDF = dflashActive ? dflash : nil
             let tapBuf = tapDS?.tapBuf ?? (tapDF != nil ? dflashTapBuf : nil)

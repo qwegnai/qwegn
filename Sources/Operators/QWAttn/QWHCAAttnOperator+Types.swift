@@ -8,8 +8,8 @@ extension QWHCAAttnOperator {
         public let wFusedIn: QWWeightView?
         public let qNormW: QWTensorValue
         public let kvNormW: QWTensorValue
-        public let compNormW: QWTensorValue
-        public let ape: QWTensorValue
+        public let compNormW: QWTensorValue?
+        public let ape: QWTensorValue?
         public let wQUpGate: QWWeightView?
         public let woA: QWWeightView?
         public let woARawF16: QWTensorValue?
@@ -18,12 +18,16 @@ extension QWHCAAttnOperator {
         public let attnSink: QWTensorValue?
         public let lsaWQIdx: QWTensorValue?
         public let lsaWKIdx: QWTensorValue?
+        public let indexerWQB: QWWeightView?
+        public let indexerWeightsProj: QWTensorValue?
+        public let indexerWK: QWTensorValue?
+        public let indexerKNormW: QWTensorValue?
 
         public init(wFusedIn: QWWeightView? = nil,
                     qNormW: QWTensorValue,
                     kvNormW: QWTensorValue,
-                    compNormW: QWTensorValue,
-                    ape: QWTensorValue,
+                    compNormW: QWTensorValue? = nil,
+                    ape: QWTensorValue? = nil,
                     wQUpGate: QWWeightView? = nil,
                     woA: QWWeightView? = nil,
                     woARawF16: QWTensorValue? = nil,
@@ -31,7 +35,11 @@ extension QWHCAAttnOperator {
                     vhaMix: QWTensorValue? = nil,
                     attnSink: QWTensorValue? = nil,
                     lsaWQIdx: QWTensorValue? = nil,
-                    lsaWKIdx: QWTensorValue? = nil) {
+                    lsaWKIdx: QWTensorValue? = nil,
+                    indexerWQB: QWWeightView? = nil,
+                    indexerWeightsProj: QWTensorValue? = nil,
+                    indexerWK: QWTensorValue? = nil,
+                    indexerKNormW: QWTensorValue? = nil) {
             self.wFusedIn = wFusedIn
             self.qNormW = qNormW
             self.kvNormW = kvNormW
@@ -45,11 +53,20 @@ extension QWHCAAttnOperator {
             self.attnSink = attnSink
             self.lsaWQIdx = lsaWQIdx
             self.lsaWKIdx = lsaWKIdx
+            self.indexerWQB = indexerWQB
+            self.indexerWeightsProj = indexerWeightsProj
+            self.indexerWK = indexerWK
+            self.indexerKNormW = indexerKNormW
         }
     }
 
     public struct LayerState: Sendable {
         public let hcaLayerIndex: Int
+        public let physicalLayer: Int
+        public let compressRatio: Int
+        public let isKVSource: Bool
+        public let kvSourceHcaLayer: Int
+        public let maxCompSlots: Int
         public let swaKV: QWTensorValue
         public let compKvPend: QWTensorValue
         public let compScorePend: QWTensorValue

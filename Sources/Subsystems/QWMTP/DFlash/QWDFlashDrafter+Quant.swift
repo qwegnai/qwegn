@@ -127,7 +127,7 @@ extension QWDFlashDrafter {
         views: [QWWeightView]
     ) throws -> [DrafterQuantKey: DrafterQuantPipelines] {
         var map: [DrafterQuantKey: DrafterQuantPipelines] = [:]
-        for w in views where !Self.usesQ4GMKernel(w) && !w.isInt8NAX {
+        for w in views where !Self.usesQ4GMKernel(w) && !w.isInt8NAX && !w.isSWAR {
             let key = DrafterQuantKey(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ)
             if map[key] != nil { continue }
             guard let decName = QWGemmAQ.decodeKernelName(bits: w.bits, group: w.groupSize, isSHVQ: w.isSHVQ),
@@ -218,6 +218,13 @@ extension QWDFlashDrafter {
         rows: Int,
         skipQuantA8: Bool = false
     ) throws {
+        if weight.isSWAR {
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: input, y: output,
+                rows: rows, scratch: w4a8Scratch, skipQuantA8: skipQuantA8
+            )
+            return
+        }
         if weight.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: weight, x: input, y: output,
@@ -297,6 +304,17 @@ extension QWDFlashDrafter {
         output: QWTensorValue,
         rows: Int
     ) throws {
+        if weight.isSWAR {
+            let clampSpec = config.swigluLimit > 0
+                ? QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)
+                : nil
+            try QWGemmSWAR.encodeSwiGLU(
+                enc, hal: hal, weight: weight, x: input, out16: output,
+                rows: rows, intermediate: config.intermediateSize,
+                swigluClamp: clampSpec, scratch: w4a8Scratch
+            )
+            return
+        }
         if weight.isInt8NAX {
             let clampSpec = config.swigluLimit > 0
                 ? QWSwiGLUClampSpec(limit: config.swigluLimit, postSilu: false)

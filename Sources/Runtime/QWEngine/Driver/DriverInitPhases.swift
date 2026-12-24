@@ -166,8 +166,8 @@ extension QWEngineDriver {
         )
         let isDFlash = resolvedCfg.mtpBackend == .dflash2 && startup.mtpDrafts > 0
         let headRotated: Bool = switch profile.headKind {
-        case .q4g(let isIncumbent, let isAQ4, _, _, _, let isW4A8, let isW8A8):
-            !isW4A8 && !isW8A8 && (isIncumbent || !isAQ4)
+        case .q4g(let isIncumbent, let isAQ4, _, _, _, let isW4A8, let isW8A8, _, let isRotated):
+            isRotated || (!isW4A8 && !isW8A8 && (isIncumbent || !isAQ4))
         case .f16, .bf16:
             false
         }
@@ -192,7 +192,7 @@ extension QWEngineDriver {
         let gdnNormSig = startup.geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
         let gdnGateSc = startup.geometry.gdnGatingConfig?.outputGateScale
 
-        if profile.containerKinds.contains(where: \.isInt8NAX) {
+        if profile.containerKinds.contains(where: { $0.isInt8NAX || $0.isSWAR }) {
             var maxK = max(
                 2 * startup.geometry.hidden,
                 max(startup.geometry.gdnZChannels,
@@ -202,12 +202,16 @@ extension QWEngineDriver {
                                 startup.geometry.qHeads * startup.geometry.headDim))))
             )
             if let pack = startup.pack {
-                for entry in pack.tensors.values where entry.isInt8NAX {
+                for entry in pack.tensors.values where entry.isInt8NAX || entry.isSWAR {
                     if let cols = entry.shape.last { maxK = max(maxK, cols) }
                 }
             }
+            let baseRows = min(max(16, startup.prefillChunkSize), 4096)
+            let moeDownRows = startup.geometry.expertsPerTok > 0 && startup.geometry.moeIntermediate > 0
+                ? (baseRows * startup.geometry.expertsPerTok * startup.geometry.moeIntermediate + max(1, maxK) - 1) / max(1, maxK)
+                : 0
             _ = try startup.hal.prepareW4A8Scratch(
-                maxRows: min(max(16, startup.prefillChunkSize), 4096),
+                maxRows: max(baseRows, moeDownRows),
                 maxK: maxK
             )
         }
@@ -334,14 +338,15 @@ extension QWEngineDriver {
             return QWSubAllocator(region: QWMRegion(buffer: parent.region.buffer,
                                                     base: parent.region.base + off, length: bytes))
         }
-        let trunkWindows = attnLayers.map { geometry.virtualLayerSlidingWindow($0) }
+        let effectiveLayers = attnLayers.isEmpty ? [0] : attnLayers
+        let trunkWindows = attnLayers.isEmpty ? [256] : attnLayers.map { geometry.virtualLayerSlidingWindow($0) }
         let effectiveTrunkBytes = trunkKVBytes > 0 ? trunkKVBytes
             : arena.kvRegion().freeBytes + (arena.kvVSub?.freeBytes ?? 0) + (arena.kvAuxSub?.freeBytes ?? 0)
-        let trunkWeights = resolvedTrunkPoolWeights(
+        let trunkWeights = attnLayers.isEmpty ? nil : resolvedTrunkPoolWeights(
             attnLayers: attnLayers, trunkKVBytes: effectiveTrunkBytes,
             kvMode: kvMode, geometry: geometry, maxTokens: maxTokens, prefillChunk: prefillChunk)
         guard mtpDrafts > 0 else {
-            let kv = try QWKVCache(hal: hal, arena: arena, layers: attnLayers, mode: kvMode,
+            let kv = try QWKVCache(hal: hal, arena: arena, layers: effectiveLayers, mode: kvMode,
                                    geometry: geometry, layerSlidingWindows: trunkWindows,
                                    layerPoolWeights: trunkWeights, maxTokens: maxTokens)
             return (kv, nil)
@@ -364,7 +369,7 @@ extension QWEngineDriver {
                                  layerSlidingWindows: windows, layerPoolWeights: weights,
                                  maxTokens: maxTokens)
         }
-        let kv = try makeSplitOrSingle(layers: attnLayers, totalBytes: trunkKVBytes,
+        let kv = try makeSplitOrSingle(layers: effectiveLayers, totalBytes: trunkKVBytes,
                                        windows: trunkWindows, weights: trunkWeights)
         let mtp = try makeSplitOrSingle(layers: [0], totalBytes: mtpKVBytes,
                                         windows: [0], weights: nil)
@@ -406,7 +411,8 @@ extension QWEngineDriver {
         let k16 = QWTensorValue(region: attnY16.region, offset: attnY16.offset + geometry.attnKRow0 * 2, shape: QWTensorShape([kvE], .f16))
         let v16 = QWTensorValue(region: attnY16.region, offset: attnY16.offset + geometry.attnVRow0 * 2, shape: QWTensorShape([kvE], .f16))
 
-        let maxGsCols = max(H, max(geometry.qLoraRank, geometry.hcaConfig?.qLoraRank ?? 0))
+        let engramCols = geometry.engramConfig.map { ($0.maxNgramSize - 1) * $0.nHeads * $0.headDim } ?? 0
+        let maxGsCols = max(H, max(engramCols, max(geometry.qLoraRank, geometry.hcaConfig?.qLoraRank ?? 0)))
         let maxGsICols = max(I, max(geometry.qHeads * geometry.vHeadDim,
                                     geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0))
         let attOutCols = max(qC, geometry.qHeads * geometry.vHeadDim)
@@ -446,7 +452,7 @@ extension QWEngineDriver {
                                 length: pCarveBytes),
             moe: geometry.numExperts > 0 ? try Self.makeMoEScratch(tv, rows: 1, geometry: geometry, useGroupedNAX: useGroupedNAX) : nil,
             mhcStream: try geometry.mhcConfig.map { try tv($0.streams * H, .f32) },
-            mhcControls: try geometry.mhcConfig.map { try tv($0.streams + $0.streams * $0.streams, .f32) },
+            mhcControls: try geometry.mhcConfig.map { try tv($0.controlFloatsPerRow, .f32) },
             fgb16: fgb16, qkvFgb16: qkvFgb16,
             shortConvIn16: try tv(scInCols, .f16),
             shortConvOut16: try tv(scOutCols, .f16),
@@ -468,7 +474,9 @@ extension QWEngineDriver {
         let pDn32 = try tv(maxT * H, .f32)
         let pDn16 = try tv(maxT * H, .f16)
         let pMhcStream = try geometry.mhcConfig.map { try tv(maxT * $0.streams * H, .f32) }
-        let pMhcControls = try geometry.mhcConfig.map { try tv(maxT * ($0.streams + $0.streams * $0.streams), .f32) }
+        let pMhcControls = try geometry.mhcConfig.map { try tv(maxT * $0.controlFloatsPerRow, .f32) }
+        let pImageMask: QWTensorValue? = (geometry.descriptor.moeRoutingConfig?.hasVisionExpertBias == true || geometry.engramConfig != nil)
+            ? try tv((maxT + 3) / 4, .i32) : nil
 
         // Attention/GDN transients and MLP/MoE transients never overlap within a layer.
         let aliasBranches = asub.regions.count == 1
@@ -561,7 +569,8 @@ extension QWEngineDriver {
             x32: pX32, o32: pO32,
             shortConvIn16: pShortConvIn16,
             shortConvOut16: pShortConvOut16,
-            attnGate16: pAttnGate16
+            attnGate16: pAttnGate16,
+            imageMask: pImageMask
         )
         return (sc, psc, pscStartOff)
     }

@@ -12,14 +12,14 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
 
 extension QWEngineDriver {
     func encodeMHCEnter(_ enc: any MTLComputeCommandEncoder,
-                        x: QWTensorValue, stream: QWTensorValue, rows: Int = 1) throws {
+                        x: QWTensorValue, stream: QWTensorValue,
+                        controls: QWTensorValue? = nil, rows: Int = 1) throws {
         guard let pso = psoMHCEnter else {
             throw QWEngineDriverError.state("qwg_mhc_enter_f16 pipeline is absent")
         }
@@ -29,8 +29,74 @@ extension QWEngineDriver {
         enc.setComputePipelineState(pso)
         enc.bindTensors(x, stream, startIndex: 0)
         enc.setBytes(&packedHidden, length: 4, index: 2)
+        (controls ?? stream).bind(enc, index: 3)
         enc.dispatchThreadgroups(MTLSize(width: (hidden + 255) / 256, height: rows, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    func needsFlushBeforeLayer(_ physicalLayer: Int) -> Bool {
+        guard layersW.indices.contains(physicalLayer) else { return false }
+        if layersW[physicalLayer].engram != nil { return true }
+        if let ds = dsparkDrafter, ds.config.captureBeforeLayer,
+           physicalLayer < ds.targetLayerSlotMap.count, ds.targetLayerSlotMap[physicalLayer] >= 0 {
+            return true
+        }
+        return false
+    }
+
+    func populatePrefillImageMask(start: Int, count: Int) -> (gpuMask: QWTensorValue?, hostMask: [UInt8]?) {
+        guard !activeVisualSpans.isEmpty, count > 0 else { return (nil, nil) }
+        var host = [UInt8](repeating: 0, count: count)
+        var anyImage = false
+        for span in activeVisualSpans {
+            let lo = max(start, span.tokenOffset)
+            let hi = min(start + count, span.tokenOffset + span.tokenCount)
+            guard lo < hi else { continue }
+            anyImage = true
+            for absPos in lo..<hi { host[absPos - start] = 1 }
+        }
+        guard anyImage else { return (nil, nil) }
+        guard let maskT = psc.imageMask else { return (nil, host) }
+        let dst = maskT.region.buffer.contents().advanced(by: maskT.region.base + maskT.offset)
+        withExtendedLifetime(maskT.region.buffer) {
+            host.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let src = raw.baseAddress {
+                    dst.copyMemory(from: src, byteCount: count)
+                }
+            }
+        }
+        return (maskT, host)
+    }
+
+    func encodeEngramIfNeeded(
+        _ enc: any MTLComputeCommandEncoder,
+        physicalLayer p: Int,
+        mhcStream: QWTensorValue,
+        imageMask: QWTensorValue?,
+        rows: Int
+    ) throws {
+        guard let egW = layersW[p].engram,
+              let egRT = engramRuntime,
+              let li = egRT.layerIndex(forPhysicalLayer: p),
+              let prefetch = activeEngramPrefetch else { return }
+        let staged = try prefetch.awaitLayer(li)
+        if egW.wkv.isRotated {
+            encodeFwht32Fast(enc, x: staged, count: rows * egRT.embedWidth)
+            enc.memoryBarrier(scope: .buffers)
+        }
+        let kvOut = prefixRows(egRT.kvScratch, rows: rows, cols: egW.wkv.n, dt: .f16)
+        if rows == 1 {
+            try gemvH16T4(enc, n: egW.wkv.n, k: egW.wkv.k, x: staged, gs: sc.gs, wQ4: egW.wkv, y16: kvOut)
+        } else {
+            try gemmBatchedH16(enc, m: rows, n: egW.wkv.n, k: egW.wkv.k, x: staged, wQ4: egW.wkv, y16: kvOut)
+        }
+        enc.memoryBarrier(scope: .buffers)
+        egRT.encodeGateAdd(
+            enc, mhcStream: mhcStream, kv: kvOut, qkWeight: egW.qkWeight,
+            imageMask: imageMask, rows: rows, hidden: geometry.hidden,
+            streams: geometry.mhcConfig?.streams ?? 4, eps: geometry.rmsEps
+        )
+        enc.memoryBarrier(scope: .buffers)
     }
 
     /// Rows per threadgroup in qwmhc_rows.metal (8 for C=4, 4 for C=2).

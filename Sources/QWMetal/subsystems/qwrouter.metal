@@ -43,15 +43,15 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
                           device const int*   latentLabels [[buffer(8)]],
                           device int*         groupIds     [[buffer(9)]],
                           constant uint&      numGroups    [[buffer(10)]],
+                          device const float* biasVL       [[buffer(11)]], device const uchar* imageMask [[buffer(12)]],
                           uint t    [[threadgroup_position_in_grid]],
                           uint lane [[thread_position_in_threadgroup]]) {
-    const bool doNorm = (normTopK & 1u) != 0u;
-    const bool hasBias = (normTopK & 2u) != 0u;
-    const bool splitFeature = (normTopK & 8u) != 0u;
-    const bool hasScaleParam = (normTopK & 16u) != 0u;
-    const bool useSigmoid = ((normTopK & 32u) != 0u) || hasBias || splitFeature;
-    const uint nGroup = (normTopK >> 8u) & 0xFFu;
-    const uint topkGroup = (normTopK >> 16u) & 0xFFu;
+    const bool doNorm = (normTopK & 1u) != 0u, hasBias = (normTopK & 2u) != 0u;
+    const bool splitFeature = (normTopK & 8u) != 0u, hasScaleParam = (normTopK & 16u) != 0u;
+    const bool useSqrtSoftplus = (normTopK & 64u) != 0u, hasBiasVL = (normTopK & 128u) != 0u;
+    const bool useSigmoid = !useSqrtSoftplus && (((normTopK & 32u) != 0u) || hasBias || splitFeature);
+    const bool useElem = useSigmoid || useSqrtSoftplus;
+    const uint nGroup = (normTopK >> 8u) & 0xFFu, topkGroup = (normTopK >> 16u) & 0xFFu;
     const bool groupTop2 = (normTopK & (1u << 24u)) != 0u;
     const uint logitStride = splitFeature ? (2u * E) : E;
     const uint JN = min((E + 31u) >> 5u, 32u);
@@ -62,7 +62,7 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
     uint validMask = 0u;
     float mx = -3.4e38f;
     bool hasFiniteLogit = false;
-    if (!useSigmoid) {
+    if (!useElem) {
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
             if (id < E) {
@@ -74,12 +74,13 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
             }
         }
     }
-    if (useSigmoid) {
+    if (useElem) {
+        device const float* activeBias = (hasBiasVL && imageMask[t] != 0u) ? biasVL : bias;
         for (uint j = 0u; j < JN; j++) {
             const uint id = lane + 32u * j;
             if (id < E) {
                 const float lv = logits[(size_t)t * logitStride + id];
-                float s = 1.0f / (1.0f + exp(-lv));
+                float s = useSqrtSoftplus ? qwg_sqrt_softplus(lv) : (1.0f / (1.0f + exp(-lv)));
                 bool sfOk = true;
                 if (splitFeature) {
                     const float lv1 = logits[(size_t)t * logitStride + E + id];
@@ -87,7 +88,7 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
                     sfOk = qw_is_finite_bits(lv1);
                 }
                 tgEx[id] = s;
-                const float score = hasBias ? (s + bias[id]) : s;
+                const float score = hasBias ? (s + activeBias[id]) : s;
                 tgP[id] = score;
                 if (qw_is_finite_bits(lv) && sfOk && qw_is_finite_bits(s) && qw_is_finite_bits(score)) {
                     validMask |= (1u << j);
@@ -214,7 +215,7 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
             const uint wj = w >> 5u;
             if (wj < 32u) takenMask |= (1u << wj);
         }
-        const float pw = (w < E) ? (useSigmoid ? tgEx[w] : tgP[w]) : 0.0f;
+        const float pw = (w < E) ? (useElem ? tgEx[w] : tgP[w]) : 0.0f;
         if (lane == 0u) {
             const size_t slot = (size_t)t * K + r;
             if (w < E) {
@@ -237,7 +238,7 @@ kernel void qwg_moe_route(device const float* logits     [[buffer(0)]],
         float acc = 0.0f;
         if (doNorm) {
             for (uint r = 0u; r < K; r++) acc += tgWsel[r];
-            if (useSigmoid) acc += 1e-20f;
+            if (useElem) acc += 1e-20f;
         }
         for (uint r = 0u; r < K; r++) {
             const size_t slot = (size_t)t * K + r;
@@ -322,18 +323,12 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
         return;
     }
 
-    const bool doNorm = (normTopK & 1u) != 0u;
-    const bool hasBias = (normTopK & 2u) != 0u;
-    const bool useSigmoid = ((normTopK & 32u) != 0u) || hasBias || splitFeature;
-    const uint nGroup = (normTopK >> 8u) & 0xFFu;
-    const uint topkGroup = (normTopK >> 16u) & 0xFFu;
+    const bool doNorm = (normTopK & 1u) != 0u, hasBias = (normTopK & 2u) != 0u;
+    const bool useElem = ((normTopK & 96u) != 0u) || hasBias || splitFeature;
+    const uint nGroup = (normTopK >> 8u) & 0xFFu, topkGroup = (normTopK >> 16u) & 0xFFu;
     const bool groupTop2 = (normTopK & (1u << 24u)) != 0u;
-    threadgroup float sMaxArr[16];
-    threadgroup float sSumArr[16];
-    threadgroup float sVal[2][16];
-    threadgroup uint  sIdx[2][16];
-    threadgroup float wsel[32];
-    threadgroup uint  sWinMask[2];
+    threadgroup float sMaxArr[16], sSumArr[16], sVal[2][16], wsel[32];
+    threadgroup uint  sIdx[2][16], sWinMask[2];
 
     const uint JN = min((E + 31u) >> 5u, 16u);
     const uint e0 = tid, e1 = tid + 512u;
@@ -344,9 +339,10 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
     const bool lvFinite1 = valid1 && qw_is_finite_bits(lv1);
     float p0 = -1e30f, p1 = -1e30f;
     bool cand0 = false, cand1 = false;
-    if (useSigmoid) {
+    if (useElem) {
+        const bool isSqrtSp = (normTopK & 64u) != 0u;
         {
-            float sig = lvFinite0 ? (1.0f / (1.0f + exp(-lv0))) : 0.0f;
+            float sig = lvFinite0 ? (isSqrtSp ? qwg_sqrt_softplus(lv0) : (1.0f / (1.0f + exp(-lv0)))) : 0.0f;
             bool sfOk = true;
             if (splitFeature && valid0) {
                 const float lvSecond = logits[E + e0];
@@ -358,7 +354,7 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
             p0 = cand0 ? score : -1e30f;
         }
         {
-            float sig = lvFinite1 ? (1.0f / (1.0f + exp(-lv1))) : 0.0f;
+            float sig = lvFinite1 ? (isSqrtSp ? qwg_sqrt_softplus(lv1) : (1.0f / (1.0f + exp(-lv1)))) : 0.0f;
             bool sfOk = true;
             if (splitFeature && valid1) {
                 const float lvSecond = logits[E + e1];
@@ -503,8 +499,8 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
                 } else {
                     idx[r] = int(w);
                 }
-                if (useSigmoid) {
-                    float s = 1.0f / (1.0f + exp(-logits[w]));
+                if (useElem) {
+                    float s = ((normTopK & 64u) != 0u) ? qwg_sqrt_softplus(logits[w]) : (1.0f / (1.0f + exp(-logits[w])));
                     if (splitFeature) s += 1.0f / (1.0f + exp(-logits[E + w]));
                     wsel[r] = s;
                 } else {
@@ -544,7 +540,7 @@ kernel void qwg_moe_route_decode(device const float* logits0    [[buffer(0)]],
         float acc = 0.0f;
         if (doNorm) {
             for (uint r = 0u; r < K; r++) acc += wsel[r];
-            if (useSigmoid) acc += 1e-20f;
+            if (useElem) acc += 1e-20f;
         }
         for (uint r = 0u; r < K; r++) {
             const int rawId = idx[r];

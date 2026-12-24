@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -413,7 +412,10 @@ extension QWEngineDriver {
         let prepareBlock = {
             try self.flight.withLock {
                 try self.requestGate.validate(permit)
-                let kvEnd = Self.suffixKVPrepareEnd(position: session.position, endPos: endPos, hasAnySlidingWindow: self.geometry.hasAnySlidingWindow)
+                let kvEnd = Self.suffixKVPrepareEnd(
+                    position: session.position, endPos: endPos,
+                    hasAnySlidingWindow: self.geometry.hasAnySlidingWindow || self.kvCache.hasSlidingWindow
+                )
                 try self.kvCache.prepareWrites(session.kv, positions: session.position..<kvEnd)
                 if let mtpCache = self.mtpCache, let handle = session.mtpKV {
                     let rows = mtpCache.written(handle)

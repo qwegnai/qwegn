@@ -174,7 +174,11 @@ METAL_FUNC float4 qwg_gemv_shvq_rowsN_impl(device const char* blocks,
         qwg_shvq_load_half32(x + col, xlo, xhi);
         const size_t groupOff = size_t(col / uint(GROUP)) * groupBytes;
         const uint byteInGroup = qwg_shvq_byte_in_group<BITS, GROUP>(col);
+#if __METAL_VERSION__ < 400
+        if (QW_LOW_GPR || BITS == 4) {
+#else
         if (QW_LOW_GPR) {
+#endif
             if constexpr (ROWS > 1u) {
                 #pragma clang loop unroll(disable)
                 for (uint r = 0u; r < ROWS; ++r) {

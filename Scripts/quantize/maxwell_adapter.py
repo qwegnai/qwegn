@@ -15,8 +15,15 @@ from pathlib import Path
 from ernie55_adapter import ShardReader, _hq_meta
 from hq_blocks import validate_source_quant_config
 from pack import pack_file, sha256, synthesize_base_chat_template
-from shvq import any_block_bytes, format_any_quant_spec, parse_any_quant_spec, quant_any_blocks
+from shvq import any_block_bytes, quant_any_blocks
 from verify import audit_pack, read_header
+from w4a8_tile16 import (
+    is_tile16_spec,
+    parse_tile16_spec,
+    resolve_any_or_tile16_spec,
+    tile16_eligible,
+    validate_tile16_basis_consistency,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "oracle"))
 from emit_pack_identity import MODEL_ID, geo_v2  # noqa: E402
@@ -157,6 +164,18 @@ def build_maxwell_expected_shapes(tc: dict) -> dict[str, list[int]]:
     return exp
 
 
+def _pick_spec(arr, spec, fmt: str):
+    if is_tile16_spec(spec) and not tile16_eligible(arr.shape, parse_tile16_spec(spec)[1]):
+        return "bf16", "bf16"
+    return spec, fmt
+
+
+def _yield_q(name: str, arr, spec, fmt: str, bump):
+    use_spec, use_fmt = _pick_spec(arr, spec, fmt)
+    bump(use_fmt)
+    return name, arr, use_spec
+
+
 def _stream_decoder_layer(
     reader: ShardReader, tc: dict, blk: str, *,
     is_moe: bool, include_indexer: bool, dense_spec, expert_spec, expert_down_spec,
@@ -185,20 +204,18 @@ def _stream_decoder_layer(
         yield blk + "mhc_ffn.weight", fw, "f32"
         yield blk + "mhc_ffn.bias", fb, "f32"
 
-    bump(dense_fmt, 4)
-    yield blk + "self_attn.q_proj.weight", reader.get(blk + "self_attn.q_proj.weight"), dense_spec
-    yield blk + "self_attn.k_proj.weight", reader.get(blk + "self_attn.k_proj.weight"), dense_spec
-    yield blk + "self_attn.v_proj.weight", reader.get(blk + "self_attn.v_proj.weight"), dense_spec
-    yield blk + "self_attn.o_proj.weight", reader.get(blk + "self_attn.o_proj.weight"), dense_spec
+    yield _yield_q(blk + "self_attn.q_proj.weight", reader.get(blk + "self_attn.q_proj.weight"), dense_spec, dense_fmt, bump)
+    yield _yield_q(blk + "self_attn.k_proj.weight", reader.get(blk + "self_attn.k_proj.weight"), dense_spec, dense_fmt, bump)
+    yield _yield_q(blk + "self_attn.v_proj.weight", reader.get(blk + "self_attn.v_proj.weight"), dense_spec, dense_fmt, bump)
+    yield _yield_q(blk + "self_attn.o_proj.weight", reader.get(blk + "self_attn.o_proj.weight"), dense_spec, dense_fmt, bump)
     bump("bf16", 2)
     yield blk + "self_attn.q_norm.weight", reader.get_first(blk + "self_attn.q_layernorm.weight", blk + "self_attn.q_norm.weight"), "bf16"
     yield blk + "self_attn.k_norm.weight", reader.get_first(blk + "self_attn.k_layernorm.weight", blk + "self_attn.k_norm.weight"), "bf16"
 
     if include_indexer:
-        bump(dense_fmt, 2)
         bump("bf16", 2)
-        yield blk + "self_attn.indexer.linear_q_proj.weight", reader.get(blk + "self_attn.indexer.linear_q_proj.weight"), dense_spec
-        yield blk + "self_attn.indexer.linear_k_proj.weight", reader.get(blk + "self_attn.indexer.linear_k_proj.weight"), dense_spec
+        yield _yield_q(blk + "self_attn.indexer.linear_q_proj.weight", reader.get(blk + "self_attn.indexer.linear_q_proj.weight"), dense_spec, dense_fmt, bump)
+        yield _yield_q(blk + "self_attn.indexer.linear_k_proj.weight", reader.get(blk + "self_attn.indexer.linear_k_proj.weight"), dense_spec, dense_fmt, bump)
         yield blk + "self_attn.indexer.q_layernorm.weight", reader.get(blk + "self_attn.indexer.q_layernorm.weight"), "bf16"
         yield blk + "self_attn.indexer.k_layernorm.weight", reader.get(blk + "self_attn.indexer.k_layernorm.weight"), "bf16"
 
@@ -209,10 +226,17 @@ def _stream_decoder_layer(
             blk + "block_sparse_moe.expert_bias", blk + "block_sparse_moe.e_score_correction_bias"
         ).to(torch.float32), "f32"
         if sh_inter > 0:
-            bump(dense_fmt, 3)
-            yield blk + "mlp.shared_experts.gate_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w1.weight"), dense_spec
-            yield blk + "mlp.shared_experts.up_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w3.weight"), dense_spec
-            yield blk + "mlp.shared_experts.down_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w2.weight"), dense_spec
+            yield _yield_q(blk + "mlp.shared_experts.gate_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w1.weight"), dense_spec, dense_fmt, bump)
+            yield _yield_q(blk + "mlp.shared_experts.up_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w3.weight"), dense_spec, dense_fmt, bump)
+            yield _yield_q(blk + "mlp.shared_experts.down_proj.weight", reader.get(blk + "block_sparse_moe.shared_expert.w2.weight"), dense_spec, dense_fmt, bump)
+        if is_tile16_spec(expert_spec) or is_tile16_spec(expert_down_spec):
+            for e in range(n_exp):
+                epfx = blk + f"block_sparse_moe.experts.{e}."
+                ep = blk + f"mlp.experts.{e}."
+                yield _yield_q(ep + "gate_proj.weight", reader.get(epfx + "w1.weight"), expert_spec, expert_fmt, bump)
+                yield _yield_q(ep + "up_proj.weight", reader.get(epfx + "w3.weight"), expert_spec, expert_fmt, bump)
+                yield _yield_q(ep + "down_proj.weight", reader.get(epfx + "w2.weight"), expert_down_spec, expert_down_fmt, bump)
+            return
         eb, eg, em5, eshvq = expert_spec
         edb, edg, edm5, edshvq = expert_down_spec
         step = max(1, expert_batch_size)
@@ -250,10 +274,9 @@ def _stream_decoder_layer(
                 yield ep + "down_proj.weight", dn_blocks[i], ("prepacked_hq4", [h, moe_inter], dn_meta)
             del gu_blocks, dn_blocks
     else:
-        bump(dense_fmt, 3)
-        yield blk + "mlp.gate_proj.weight", reader.get(blk + "block_sparse_moe.w1.weight"), dense_spec
-        yield blk + "mlp.up_proj.weight", reader.get(blk + "block_sparse_moe.w3.weight"), dense_spec
-        yield blk + "mlp.down_proj.weight", reader.get(blk + "block_sparse_moe.w2.weight"), dense_spec
+        yield _yield_q(blk + "mlp.gate_proj.weight", reader.get(blk + "block_sparse_moe.w1.weight"), dense_spec, dense_fmt, bump)
+        yield _yield_q(blk + "mlp.up_proj.weight", reader.get(blk + "block_sparse_moe.w3.weight"), dense_spec, dense_fmt, bump)
+        yield _yield_q(blk + "mlp.down_proj.weight", reader.get(blk + "block_sparse_moe.w2.weight"), dense_spec, dense_fmt, bump)
 
 
 def quantize_maxwell_model(
@@ -265,6 +288,7 @@ def quantize_maxwell_model(
     dense_quant: str | None = None,
     expert_quant: str | None = None,
     expert_down_quant: str | None = None,
+    head_quant: str | None = None,
     reuse_source_sha_from: Path | None = None,
     expert_batch_size: int = 64,
 ):
@@ -289,18 +313,19 @@ def quantize_maxwell_model(
         if not embedded_tpl:
             embedded_tpl = synthesize_base_chat_template(source)
 
-    dense_spec = parse_any_quant_spec(dense_quant or quant, default_group=group_size)
-    expert_spec = parse_any_quant_spec(expert_quant or quant, default_group=group_size)
-    expert_down_spec = parse_any_quant_spec(expert_down_quant or expert_quant or quant, default_group=group_size)
-    dense_fmt = format_any_quant_spec(*dense_spec)
-    expert_fmt = format_any_quant_spec(*expert_spec)
-    expert_down_fmt = format_any_quant_spec(*expert_down_spec)
+    dense_fmt, dense_spec = resolve_any_or_tile16_spec(dense_quant or quant, default_group=group_size)
+    expert_fmt, expert_spec = resolve_any_or_tile16_spec(expert_quant or quant, default_group=group_size)
+    expert_down_fmt, expert_down_spec = resolve_any_or_tile16_spec(expert_down_quant or expert_quant or quant, default_group=group_size)
+    head_fmt, head_spec = resolve_any_or_tile16_spec(head_quant, default_group=group_size) if head_quant else (None, None)
+    validate_tile16_basis_consistency(dense_spec, expert_spec, expert_down_spec, head_spec)
     if dense_fmt == expert_fmt == expert_down_fmt:
         quant_recorded = dense_fmt
     elif expert_fmt == expert_down_fmt:
         quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}"
     else:
         quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}__expdown_{expert_down_fmt}"
+    if head_fmt and head_fmt != dense_fmt:
+        quant_recorded = f"{quant_recorded}__head_{head_fmt}"
 
     reader = ShardReader(source, files, fp8_block_size=fp8_block_size)
     expected_shapes = build_maxwell_expected_shapes(tc)
@@ -342,8 +367,9 @@ def quantize_maxwell_model(
         yield "model.embed_tokens.weight", reader.get("model.embed_tokens.weight"), "bf16"
         yield "model.norm.weight", reader.get("model.norm.weight"), "bf16"
         if not bool(tc.get("tie_word_embeddings", False)):
-            bump(dense_fmt)
-            yield "lm_head.weight", reader.get("lm_head.weight"), dense_spec
+            h_spec = head_spec if head_spec is not None else dense_spec
+            h_fmt = head_fmt if head_fmt is not None else dense_fmt
+            yield _yield_q("lm_head.weight", reader.get("lm_head.weight"), h_spec, h_fmt, bump)
         if has_mhc:
             mw, mb = _fold_hc_head_pytorch(reader, "model.hc_head", streams, h)
             bump("f32", 2)
@@ -363,11 +389,10 @@ def quantize_maxwell_model(
         if int(tc.get("mtp_num_layers") or 0) >= 1:
             mpfx = "mtp_layers.0."
             bump("bf16", 3)
-            bump(dense_fmt, 2)
             yield mpfx + "enorm.weight", reader.get(mpfx + "enorm.weight"), "bf16"
             yield mpfx + "hnorm.weight", reader.get(mpfx + "hnorm.weight"), "bf16"
-            yield mpfx + "e_proj.weight", reader.get(mpfx + "e_proj.weight"), dense_spec
-            yield mpfx + "h_proj.weight", reader.get(mpfx + "h_proj.weight"), dense_spec
+            yield _yield_q(mpfx + "e_proj.weight", reader.get(mpfx + "e_proj.weight"), dense_spec, dense_fmt, bump)
+            yield _yield_q(mpfx + "h_proj.weight", reader.get(mpfx + "h_proj.weight"), dense_spec, dense_fmt, bump)
             yield mpfx + "final_layernorm.weight", reader.get(mpfx + "final_layernorm.weight"), "bf16"
             if has_mhc:
                 mw, mb = _fold_hc_head_pytorch(reader, mpfx + "hc_head", streams, h)

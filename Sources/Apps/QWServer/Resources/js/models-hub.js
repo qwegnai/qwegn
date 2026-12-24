@@ -138,6 +138,7 @@ function filteredModelsHubItems(items) {
       item.repoId || "",
       item.role || "",
       item.isNew ? "new" : "",
+      item.isRecentlyUpdated ? "updated" : "",
       item.updateAvailable ? "update" : "",
       ...(Array.isArray(item.capabilities) ? item.capabilities : [])
     ].join(" ").toLowerCase();
@@ -152,8 +153,8 @@ function filteredModelsHubItems(items) {
     if (item.installed && item.updateAvailable && item.role === "drafter") return 3;
     if (item.installed && item.role !== "drafter") return 4;
     if (item.installed && item.role === "drafter") return 5;
-    if (!item.installed && item.isNew && item.role !== "drafter") return 6;
-    if (!item.installed && item.isNew && item.role === "drafter") return 7;
+    if (!item.installed && (item.isNew || item.isRecentlyUpdated) && item.role !== "drafter") return 6;
+    if (!item.installed && (item.isNew || item.isRecentlyUpdated) && item.role === "drafter") return 7;
     if (!item.installed && item.role !== "drafter") return 8;
     return 9;
   };
@@ -282,6 +283,11 @@ function modelStickerHtml(item, activePull) {
     const tip = day ? `Published on qwegnai Hub (${day})` : "New on qwegnai Hub";
     return `<span class="model-sticker is-new mono" title="${escapeHtml(tip)}">New</span>`;
   }
+  if (!item.installed && item.isRecentlyUpdated) {
+    const day = formatShortIsoDate(item.lastModified);
+    const tip = day ? `Updated on qwegnai Hub (${day})` : "Recently updated on qwegnai Hub";
+    return `<span class="model-sticker is-updated mono" title="${escapeHtml(tip)}">Updated</span>`;
+  }
   return "";
 }
 
@@ -334,6 +340,10 @@ function renderModelHubCard(item, idx, payload) {
     : (item.repoId || "Local pack");
   const subTitle = item.installed && item.packPath ? item.packPath : (item.repoId || "");
   const sizeLabel = formatModelBytes(item.sizeBytes);
+  const revDay = formatShortIsoDate(item.lastModified);
+  const revPill = revDay
+    ? `<span class="model-rev-pill mono num" title="Latest Hugging Face revision (${escapeHtml(revDay)})">Rev ${escapeHtml(revDay)}</span>`
+    : "";
   const fitPill = umaFitBadgeHtml(item, payload.physicalMemoryBytes || 0);
   const stickerHtml = modelStickerHtml(item, activePull);
   const caps = (Array.isArray(item.capabilities) ? item.capabilities : [])
@@ -395,6 +405,7 @@ function renderModelHubCard(item, idx, payload) {
         </header>
         <div class="model-card-meta-row">
           <span class="model-size-pill mono num" title="Pack size">${escapeHtml(sizeLabel)}</span>
+          ${revPill}
           ${fitPill}
         </div>
         <div class="model-card-caps">${caps}</div>

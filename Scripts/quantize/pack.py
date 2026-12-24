@@ -16,8 +16,15 @@ from pack_ngram import (HEAD_DIM, NGRAM_BIN_NAME, NGRAM_ROW_BYTES, PLE_LOCATION_
                         _NG_RPS, _NG_SECTOR, audit_ngram_bin, build_ngram_bin,
                         copy_compat_assets, is_ple_ngram, resolve_tokenizer_dir,
                         scan_ple_and_router, write_ple_location_file)
-from shvq import (any_block_bytes, dequant_any_blocks, format_any_quant_spec,
-                  parse_any_quant_spec, quant_any_blocks)
+from pack_helpers import (
+    FLAT_ROOT_MARKERS, GEOMETRY, HQ8_DENY, HQ8_DENSE_SUFFIXES,
+    RAW_KINDS as _RAW_KINDS, as_bf16_u16 as _as_bf16_u16, as_f32 as _as_f32, as_u8 as _as_u8,
+    dequant_q4g, dequant_q8_0, expert_stack, geometry_hash_string, hq8_target,
+    quant_q4g, quant_q8_0, resolve_assets_dir, sha256_file as sha256,
+)
+from swar import is_swar_spec, pack_swar_entry, parse_swar_spec, swar_eligible
+from shvq import (any_block_bytes, dequant_any_blocks, parse_any_quant_spec, quant_any_blocks)
+from w4a8_tile16 import (is_tile16_spec, pack_tile16_entry, parse_tile16_spec, resolve_any_or_tile16_spec, tile16_eligible, validate_tile16_basis_consistency)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "oracle"))
 from emit_pack_identity import MODEL_ID, geo_v2  # noqa: E402
@@ -26,97 +33,6 @@ HQ8_PAYLOAD_BYTES = 32
 HQ8_SCALE_BYTES = 2
 Q4G_ALIGNMENT = 16384
 MAGIC = b"QWP1"
-
-# Flat model root markers (resolved identically to QWModelRoot.swift).
-FLAT_ROOT_MARKERS = ("config.json", NGRAM_BIN_NAME, PLE_LOCATION_NAME)
-
-
-def resolve_assets_dir(root: Path) -> Path:
-    """Resolve flat vs assets/ directory for a model root."""
-    for name in FLAT_ROOT_MARKERS:
-        if (root / name).is_file():
-            return root
-    return root / "assets"
-
-HQ8_DENY = re.compile(r"\.experts\.|ngram_embedding|linear_attn\.in_proj_(qkv|z)\.|^mtp\.")
-HQ8_DENSE_SUFFIXES = (
-    ".linear_attn.out_proj.weight", ".linear_attn.in_proj_a.weight", ".linear_attn.in_proj_b.weight",
-    ".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
-    ".self_attn.v_proj.weight", ".self_attn.o_proj.weight",
-    ".self_attn.indexer.index_qk_proj.weight", ".ple.key_proj.weight", ".ple.value_proj.weight",
-)
-
-
-def hq8_target(name: str) -> bool:
-    return not HQ8_DENY.search(name) and name.endswith(HQ8_DENSE_SUFFIXES)
-
-GEOMETRY = dict(hidden=5120, vocab=248320, intermediate=17408, num_layers=64,
-                q_heads=24, kv_heads=4, head_dim=256, gdn_qkv_channels=10240,
-                gdn_v_heads=48)
-
-
-def geometry_hash_string():
-    g = GEOMETRY
-    return (f"qwg-geo-v1:{g['hidden']}|{g['vocab']}|{g['intermediate']}|"
-            f"{g['num_layers']}|{g['q_heads']}|{g['kv_heads']}|"
-            f"{g['head_dim']}|{g['gdn_qkv_channels']}|{g['gdn_v_heads']}")
-
-
-def quant_q4g(w: np.ndarray) -> np.ndarray:
-    return quant_hq4_g32_m5(w)
-
-
-def dequant_q4g(blocks: np.ndarray) -> np.ndarray:
-    return dequant_hq4_g32_m5(blocks)
-
-
-def quant_q8_0(w: np.ndarray):
-    N, K = w.shape
-    g = w.reshape(N, K // GROUP, GROUP)
-    amax = np.abs(g).max(-1, keepdims=True).clip(1e-8)
-    scale = amax / 127.0
-    q = np.rint(g / scale).clip(-127, 127).astype(np.int8)
-    return q.reshape(N, K), scale[..., 0].astype(np.float16)
-
-
-def dequant_q8_0(q, scale):
-    N, K = q.shape
-    return (q.astype(np.float32).reshape(N, K // GROUP, GROUP)
-            * scale.astype(np.float32)[:, :, None]).reshape(N, K)
-
-
-def _as_bf16_u16(arr) -> np.ndarray:
-    import torch
-    if isinstance(arr, torch.Tensor):
-        return arr.detach().to(torch.bfloat16).view(torch.uint16).cpu().numpy()
-    return torch.from_numpy(np.ascontiguousarray(arr)).to(torch.bfloat16).view(torch.uint16).numpy()
-
-
-def _as_f32(arr) -> np.ndarray:
-    import torch
-    if isinstance(arr, torch.Tensor):
-        return np.ascontiguousarray(arr.detach().to(torch.float32).cpu().numpy(), dtype="<f4")
-    return np.ascontiguousarray(arr, dtype="<f4")
-
-
-def _as_u8(arr) -> np.ndarray:
-    import torch as _t
-    return (arr.detach().to(_t.uint8).contiguous().cpu().numpy()
-            if isinstance(arr, _t.Tensor) else np.ascontiguousarray(arr, dtype=np.uint8))
-
-
-_RAW_KINDS = {True: ("bf16", _as_bf16_u16), "bf16": ("bf16", _as_bf16_u16), "f32": ("f32", _as_f32), "u8": ("u8", _as_u8)}
-
-
-def expert_stack(name: str, shape) -> bool:
-    if len(shape) != 3 or ".experts." not in name:
-        return False
-    E, N, K = shape
-    if E <= 0 or N <= 0 or (N % 2) != 0 or K <= 0 or (K % GROUP) != 0:
-        raise ValueError(
-            f"{name}: expert stack shape {list(shape)} violates layout law "
-            f"(want E>=1, even N, K%{GROUP}==0)")
-    return True
 
 
 def pack_file(tensors, out_path: Path, provenance: dict,
@@ -161,14 +77,12 @@ def pack_file(tensors, out_path: Path, provenance: dict,
             if name in index:
                 raise ValueError(f"duplicate tensor: {name}")
             if isinstance(kind, tuple) and len(kind) == 3 and kind[0] == "prepacked_hq4":
-                _, shape, hq_meta = kind
-                pad_q4g()
-                entry = {"shape": list(shape), "hq4_off": off}
-                if hq_meta:
-                    entry["hq"] = dict(hq_meta)
-                f.write(memoryview(np.ascontiguousarray(arr)))
-                pad_q4g()
-                index[name] = entry
+                _, shape, hq_meta = kind; pad_q4g()
+                buf = np.ascontiguousarray(arr); entry = {"shape": list(shape), "hq4_off": off}
+                if hq_meta: entry["hq"] = dict(hq_meta)
+                if expert_stack(name, shape):
+                    entry["experts"], entry["e_hq4"] = int(shape[0]), int(buf.nbytes) // int(shape[0])
+                f.write(memoryview(buf)); pad_q4g(); index[name] = entry
                 continue
             shape = list(arr.shape if hasattr(arr, "shape") else np.asarray(arr).shape)
             if kind in _RAW_KINDS:
@@ -202,6 +116,16 @@ def pack_file(tensors, out_path: Path, provenance: dict,
                 raise ValueError(
                     f"{name}: unexpected rank-{len(shape)} shape {shape} — "
                     f"refuse to guess a layout")
+            if isinstance(kind, str) and is_swar_spec(kind):
+                pad_q4g()
+                entry, payload = pack_swar_entry(w, name, kind, is_expert, off)
+                f.write(memoryview(payload)); pad_q4g(); index[name] = entry
+                continue
+            if isinstance(kind, str) and is_tile16_spec(kind):
+                pad_q4g()
+                entry, payload = pack_tile16_entry(w, name, kind, is_expert, off)
+                f.write(memoryview(payload)); pad_q4g(); index[name] = entry
+                continue
             if kind is False or kind is None:
                 bits, req_group, is_m5, is_shvq = (4, 32, True, False)
             elif isinstance(kind, str):
@@ -301,14 +225,6 @@ def pack_file(tensors, out_path: Path, provenance: dict,
     return out_path
 
 
-def sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(16 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def is_raw_plane(name: str) -> bool:
     return (any(t in name for t in (
                 ".norm.", "_norm.", ".enorm.", ".hnorm.", "layernorm", "A_log", "dt_bias",
@@ -361,18 +277,13 @@ def resolve_snapshot_dir(root: Path) -> Path:
     return root
 
 
-def quantize_model(source: Path, destination: Path,
-                   reuse_ngram_from: Path | None = None,
-                   hybrid_hq8_from: Path | None = None,
-                   flat_root: bool = True,
-                   ngram_quant: str = "bf16",
-                   l1_hot: int = 0,
-                   quant: str = "hq4_g32_m5",
-                   group_size: int | None = None,
-                   dense_quant: str | None = None,
-                   expert_quant: str | None = None,
-                   expert_down_quant: str | None = None,
-                   source_id: str | None = None):
+def quantize_model(source: Path, destination: Path, reuse_ngram_from: Path | None = None,
+                   hybrid_hq8_from: Path | None = None, flat_root: bool = True,
+                   ngram_quant: str = "bf16", l1_hot: int = 0, quant: str = "hq4_g32_m5",
+                   group_size: int | None = None, dense_quant: str | None = None,
+                   sensitive_quant: str | None = None, mtp_quant: str | None = None,
+                   expert_quant: str | None = None, expert_down_quant: str | None = None,
+                   head_quant: str | None = None, source_id: str | None = None):
     import torch as _t
     from safetensors import safe_open
     from safetensors.torch import load_file
@@ -392,10 +303,11 @@ def quantize_model(source: Path, destination: Path,
         raise ValueError(f"no .safetensors under {source}")
     adapter_kw = dict(source=source, destination=destination, flat_root=flat_root, quant=quant, group_size=group_size,
                       dense_quant=dense_quant, expert_quant=expert_quant, expert_down_quant=expert_down_quant)
+    nemo_extra = dict(sensitive_quant=sensitive_quant, head_quant=head_quant, mtp_quant=mtp_quant, source_id=source_id)
     if not (source / "config.json").is_file() and (source / "params.json").is_file():
         pr = json.loads((source / "params.json").read_text())
         if "hybrid_layer_pattern" in pr and "gdp" in pr and "residual" in pr:
-            return getattr(__import__("nemochonk_adapter"), "quantize_nemochonk_model")(**adapter_kw, source_id=source_id)
+            return getattr(__import__("nemochonk_adapter"), "quantize_nemochonk_model")(**adapter_kw, **nemo_extra)
     config = json.loads((source / "config.json").read_text())
     tc0 = config["text_config"] if "text_config" in config else config
     _ADAPTERS = {
@@ -407,16 +319,19 @@ def quantize_model(source: Path, destination: Path,
         **dict.fromkeys(("bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text"), ("bailing_adapter", "quantize_bailing_model")),
         **dict.fromkeys(("lfm2", "lfm3", "lfm3_vl"), ("lfm_adapter", "quantize_lfm_model")),
         **dict.fromkeys(("lfm2_encoder", "d1_omni", "modernbert", "deberta_v2", "ministral3", "mistral3"), ("decision_adapter", "quantize_decision_model")),
+        **dict.fromkeys(("deepseek_v41", "deepseek_v41_text"), ("deepseek_v41_adapter", "quantize_deepseek_v41_model")),
     }
     if (adapter := _ADAPTERS.get(tc0.get("model_type") or config.get("model_type")) or (("decision_adapter", "quantize_decision_model") if (source / "decision.json").is_file() else None)):
-        return getattr(__import__(adapter[0]), adapter[1])(**adapter_kw)
-    dense_spec = parse_any_quant_spec(dense_quant or quant, default_group=group_size)
-    expert_spec = parse_any_quant_spec(expert_quant or quant, default_group=group_size)
-    expert_down_spec = parse_any_quant_spec(
-        expert_down_quant or expert_quant or quant, default_group=group_size)
-    dense_fmt = format_any_quant_spec(*dense_spec)
-    expert_fmt = format_any_quant_spec(*expert_spec)
-    expert_down_fmt = format_any_quant_spec(*expert_down_spec)
+        extra = (nemo_extra if adapter[0] == "nemochonk_adapter"
+                 else ({"source_id": source_id} if adapter[0] in ("decision_adapter", "lfm_adapter")
+                       else ({"head_quant": head_quant} if adapter[0] == "maxwell_adapter"
+                             else ({"head_quant": head_quant, "ngram_quant": ngram_quant, "source_id": source_id} if adapter[0] == "deepseek_v41_adapter" else {}))))
+        return getattr(__import__(adapter[0]), adapter[1])(**adapter_kw, **extra)
+    dense_fmt, dense_spec = resolve_any_or_tile16_spec(dense_quant or quant, default_group=group_size)
+    expert_fmt, expert_spec = resolve_any_or_tile16_spec(expert_quant or quant, default_group=group_size)
+    expert_down_fmt, expert_down_spec = resolve_any_or_tile16_spec(expert_down_quant or expert_quant or quant, default_group=group_size)
+    head_fmt, head_spec = resolve_any_or_tile16_spec(head_quant, default_group=group_size) if head_quant else (None, None)
+    validate_tile16_basis_consistency(dense_spec, head_spec, expert_spec if expert_quant else None, expert_down_spec if expert_down_quant else None)
     if hybrid_hq8_from is not None:
         quant_recorded = "hq8_hq4_hybrid_v1"
     elif dense_fmt == expert_fmt == expert_down_fmt:
@@ -425,6 +340,8 @@ def quantize_model(source: Path, destination: Path,
         quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}"
     else:
         quant_recorded = f"dense_{dense_fmt}__expert_{expert_fmt}__expdown_{expert_down_fmt}"
+    if hybrid_hq8_from is None and head_fmt and head_fmt != dense_fmt:
+        quant_recorded = f"{quant_recorded}__head_{head_fmt}"
     fp8_block_size = validate_source_quant_config(config)
     tok_dir = resolve_tokenizer_dir(source)
     embedded_chat_template = None
@@ -552,6 +469,7 @@ def quantize_model(source: Path, destination: Path,
                         continue
                     stats["expert_hq4"] += 1
                     spec = expert_down_spec if "down_proj" in name else expert_spec
+                    validate_tile16_basis_consistency(dense_spec, spec)
                     fmt = expert_down_fmt if "down_proj" in name else expert_fmt
                     stats[fmt] = stats.get(fmt, 0) + 1
                     yield name, arr, spec
@@ -561,6 +479,7 @@ def quantize_model(source: Path, destination: Path,
                         continue
                     stats["expert_hq4"] += 1
                     spec = expert_down_spec if "down_proj" in name else expert_spec
+                    validate_tile16_basis_consistency(dense_spec, spec)
                     fmt = expert_down_fmt if "down_proj" in name else expert_fmt
                     stats[fmt] = stats.get(fmt, 0) + 1
                     yield name, arr, spec
@@ -580,8 +499,20 @@ def quantize_model(source: Path, destination: Path,
                         stats["bf16"] += 1
                         yield name, arr, True
                 else:
-                    stats[dense_fmt] = stats.get(dense_fmt, 0) + 1
-                    yield name, arr, dense_spec
+                    use_fmt, use_spec = (head_fmt, head_spec) if (head_spec is not None and name.endswith("lm_head.weight")) else (dense_fmt, dense_spec)
+                    if is_swar_spec(use_spec) and not swar_eligible(name, arr.shape, *parse_swar_spec(use_spec)):
+                        if "in_proj_a" in name or "in_proj_b" in name:
+                            stats["hq8_g32"] = stats.get("hq8_g32", 0) + 1
+                            yield name, arr, "hq8_g32"
+                        else:
+                            stats["bf16"] += 1
+                            yield name, arr, True
+                    elif is_tile16_spec(use_spec) and not tile16_eligible(arr.shape, parse_tile16_spec(use_spec)[1]):
+                        stats["bf16"] += 1
+                        yield name, arr, True
+                    else:
+                        stats[use_fmt] = stats.get(use_fmt, 0) + 1
+                        yield name, arr, use_spec
             del tensors
             try:
                 import torch as _tmps
@@ -687,15 +618,18 @@ if __name__ == "__main__":
     ap.add_argument("--checkpoint", metavar="DIR")
     ap.add_argument("--post-pruning", action="store_true")
     ap.add_argument("--quant", default="hq4_g32_m5",
-                    help="quantization format (e.g. hq4_g32_m5, hq4, hq6, hq8, hq6_g64)")
+                    help="quantization format (hq4_g32_m5, hq*, shvq*, swar3, w4a8_g{64,128,256}, w8a8_g{64,128})")
     ap.add_argument("--group-size", type=int, default=None, choices=list(VALID_GROUPS),
                     help="default quantization group size (32, 64, 128, 256)")
     ap.add_argument("--dense-quant", default=None,
-                    help="override quantization format for 2D dense projections (e.g. hq8_g32)")
+                    help="override quantization format for 2D dense projections (e.g. hq8_g32, w4a8_g64)")
+    ap.add_argument("--sensitive-quant", default=None,
+                    help="override quant for sensitivity-critical projections (e.g. hq8a8_g64)")
     ap.add_argument("--expert-quant", default=None,
-                    help="override quantization format for MoE expert stacks (e.g. hq2_g128)")
-    ap.add_argument("--expert-down-quant", default=None,
-                    help="override quantization format for MoE expert down_proj (e.g. hq3_g128)")
+                    help="override quantization format for MoE expert stacks (e.g. hq2_g128, w4a8_g64)")
+    ap.add_argument("--expert-down-quant", default=None, help="override quant for MoE expert down_proj")
+    ap.add_argument("--head-quant", default=None, help="override quant for lm_head.weight (e.g. w8a8_g64)")
+    ap.add_argument("--mtp-quant", default=None, help="override quant for native MTP layers (e.g. hq8a8_g64)")
     ap.add_argument("--ngram-quant", default="bf16", choices=["bf16", "q8", "q4", "vq2", "vq2_g32", "vq4", "vq4_g32"],
                     help="QNGRAM PLE table format: bf16, q8, q4, or vq2_g32/vq4_g32")
     ap.add_argument("--l1-hot", type=int, default=0, help="QNGRAM header l1Hot row count")
@@ -727,8 +661,9 @@ if __name__ == "__main__":
                        hybrid_hq8_from=hybrid, flat_root=a.flat_root,
                        ngram_quant=a.ngram_quant, l1_hot=a.l1_hot,
                        quant=a.quant, group_size=a.group_size,
-                       dense_quant=a.dense_quant, expert_quant=a.expert_quant,
-                       expert_down_quant=a.expert_down_quant, source_id=a.source_id)
+                       dense_quant=a.dense_quant, sensitive_quant=a.sensitive_quant,
+                       expert_quant=a.expert_quant, expert_down_quant=a.expert_down_quant,
+                       head_quant=a.head_quant, mtp_quant=a.mtp_quant, source_id=a.source_id)
         sys.exit(0)
     if a.selfpack:
         N, K = 256, 1024

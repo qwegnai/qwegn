@@ -165,7 +165,7 @@ enum QWDecisionWeightLoader {
                let lin = try? loadLinear(name: embName, n: vocab, k: hidden, source: source, hal: hal, buffers: &buffers),
                !lin.needsRotation,
                case .quant(let view) = lin,
-               !view.containerKind.isSHVQ, !view.containerKind.isInt8NAX, view.containerKind.groupSize % 32 == 0,
+               !view.containerKind.isSHVQ, !view.containerKind.isInt8NAX, !view.containerKind.isSWAR, view.containerKind.groupSize % 32 == 0,
                hidden % view.containerKind.groupSize == 0 {
                 return .quant(view)
             }

@@ -312,10 +312,8 @@ extension QWMLAAttnOperator {
             let countSub = blockCountScratch.slice(byteOffset: rowStart * 4,
                                                    count: batchRows, dtype: .i32)
             if emeansCoarseEnabled,
-               let pipes = coarsePipelines,
-               let mlaCoarse = psoEmeansCoarse,
-               let csr = ls.coarseCSR,
-               let cScratch = coarseScratch {
+               let coarsePipeline,
+               let csr = ls.coarseCSR {
                 let bg = QWCoarsePoolIndex.batchGeometry(
                     pos0: pos0 + rowStart, units: batchRows, budgetBlocks: topKPools,
                     windowBlocks: windowBlocks, hasSink: false, writeCount: true,
@@ -325,53 +323,14 @@ extension QWMLAAttnOperator {
                         T: batchRows, pos0: pos0 + rowStart, indexDim: idxDim,
                         budgetBlocks: topKPools, windowBlocks: windowBlocks, hasSink: false,
                         writeCount: true, listStride: listStride, rowStep: 1, maxRow: batchRows,
-                        clusterStride: cScratch.clusterStride, probeClusters: probeClusters,
-                        candCap: cScratch.candCap, qChannels: effQChannels, idxHeads: effIdxHeads,
+                        clusterStride: coarsePipeline.scratch.clusterStride, probeClusters: probeClusters,
+                        candCap: coarsePipeline.scratch.candCap, qChannels: effQChannels, idxHeads: effIdxHeads,
                         poolShift: poolShift)
-                    let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
-                    enc.setComputePipelineState(mlaCoarse.scoreCoarse)
-                    qFullSub.bind(enc, index: 0)
-                    idxWSub.bind(enc, index: 1)
-                    csr.centroids.bind(enc, index: 2)
-                    csr.clusterSpans.bind(enc, index: 3)
-                    cScratch.cScore.bind(enc, index: 4)
-                    cScratch.uHist.bind(enc, index: 5)
-                    enc.setBytes(&ePrm, length: plen, index: 6)
-                    enc.dispatchThreadgroups(
-                        MTLSize(width: (bg.numClusters + 63) / 64, height: batchRows, depth: 1),
-                        threadsPerThreadgroup: tg256)
-                    QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
-                        enc, pipelines: pipes, csr: csr, scratch: cScratch,
-                        blockList: listSub, blockCount: countSub, params: &ePrm,
-                        numClusters: bg.numClusters, maxMiddlePools: bg.middleEnd,
-                        encodeScoreCands: { enc, maxCand, prm in
-                            enc.setComputePipelineState(mlaCoarse.scoreCands)
-                            qFullSub.bind(enc, index: 0)
-                            idxWSub.bind(enc, index: 1)
-                            ls.pooledKeys.bind(enc, index: 2)
-                            cScratch.candState.bind(enc, index: 3)
-                            cScratch.candPools.bind(enc, index: 4)
-                            cScratch.candU.bind(enc, index: 5)
-                            enc.setBytes(&prm, length: plen, index: 6)
-                            enc.dispatchThreadgroups(
-                                MTLSize(width: (maxCand + 63) / 64, height: batchRows, depth: 1),
-                                threadsPerThreadgroup: tg256)
-                        },
-                        encodeFlatFallback: { enc, prm in
-                            enc.setComputePipelineState(mlaCoarse.flatFallback)
-                            qFullSub.bind(enc, index: 0)
-                            idxWSub.bind(enc, index: 1)
-                            ls.pooledKeys.bind(enc, index: 2)
-                            cScratch.candState.bind(enc, index: 3)
-                            listSub.bind(enc, index: 4)
-                            countSub.bind(enc, index: 5)
-                            enc.setBytes(&prm, length: plen, index: 6)
-                            enc.dispatchThreadgroups(
-                                MTLSize(width: batchRows, height: 1, depth: 1),
-                                threadsPerThreadgroup: tg256)
-                        }
-                    )
-                    QWCoarsePoolIndex.barrierIfConcurrent(enc)
+                    coarsePipeline.encodeSelection(
+                        enc, query: qFullSub, idxWeights: idxWSub, pooledKeys: ls.pooledKeys,
+                        csr: csr, blockList: listSub, blockCount: countSub, params: &ePrm,
+                        batchUnits: batchRows, numClusters: bg.numClusters,
+                        middleEnd: bg.middleEnd, shouldPrune: true, postBarrier: true)
                     rowStart += batchRows
                     continue
                 }

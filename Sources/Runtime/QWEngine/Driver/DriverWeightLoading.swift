@@ -399,21 +399,24 @@ extension QWEngineDriver {
             return t
         }
         // ── W3: plane concatenation helper (pure plumbing, zero math change) ──
-        func resolvedPlaneLayout(_ firstName: String?, k: Int) -> (bits: Int, group: Int, incumbent: Bool, shvq: Bool, w4a8: Bool, w8a8: Bool, rowBytes: Int) {
+        func resolvedPlaneLayout(_ firstName: String?, k: Int) -> (bits: Int, group: Int, incumbent: Bool, shvq: Bool, w4a8: Bool, w8a8: Bool, swar: Bool, isRotated: Bool, rowBytes: Int) {
             if let firstName, let pk, let entry = try? pk.entry(resolveName(firstName)),
                PlaneLayout.resolve(entry) == .hq4 {
+                let rb = entry.isSWAR
+                    ? QWSWARBlock.rowBytes(bits: entry.hqBits, k: k)
+                    : (k / entry.hqGroup) * entry.hqBlockBytes
                 return (entry.hqBits, entry.hqGroup, entry.isIncumbentHQ4, entry.isSHVQ, entry.isW4A8, entry.isW8A8,
-                        (k / entry.hqGroup) * entry.hqBlockBytes)
+                        entry.isSWAR, entry.isRotatedHQ, rb)
             }
             if let firstName, firstName.contains(".experts.") && !firstName.contains("shared_expert") {
                 if firstName.contains("down_proj") || firstName.contains(".w2.") {
                     return (format.expertDownBits, format.expertDownGroupSize,
-                            format.expertDownIsIncumbentContainer, format.expertDownIsSHVQ, false, false,
-                            format.expertDownRowBytes(k: k))
+                            format.expertDownIsIncumbentContainer, format.expertDownIsSHVQ, false, false, false,
+                            hl.weightBasis.rotatesActivations, format.expertDownRowBytes(k: k))
                 }
                 return (format.expertBits, format.expertGroupSize,
-                        format.expertIsIncumbentContainer, format.expertIsSHVQ, false, false,
-                        format.expertRowBytes(k: k))
+                        format.expertIsIncumbentContainer, format.expertIsSHVQ, false, false, false,
+                        hl.weightBasis.rotatesActivations, format.expertRowBytes(k: k))
             }
             if let firstName, !firstName.contains("shared_expert"),
                (firstName.contains(".mlp.gate_proj") || firstName.contains(".mlp.up_proj")
@@ -421,15 +424,15 @@ extension QWEngineDriver {
                 || firstName.contains(".feed_forward.w2") || firstName.contains(".feed_forward.w3")) {
                 if firstName.contains("down_proj") || firstName.contains(".w2.") {
                     let s = format.denseMLPDownSpec
-                    return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false,
-                            format.denseMLPDownRowBytes(k: k))
+                    return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false, false,
+                            hl.weightBasis.rotatesActivations, format.denseMLPDownRowBytes(k: k))
                 }
                 let s = format.denseMLPSpec
-                return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false,
-                        format.denseMLPRowBytes(k: k))
+                return (s.bits, s.groupSize, s.isIncumbent, s.isSHVQ, false, false, false,
+                        hl.weightBasis.rotatesActivations, format.denseMLPRowBytes(k: k))
             }
             return (format.bits, format.groupSize, format.denseIsIncumbentContainer,
-                    format.denseIsSHVQ, false, false, format.rowBytes(k: k))
+                    format.denseIsSHVQ, false, false, false, hl.weightBasis.rotatesActivations, format.rowBytes(k: k))
         }
 
         mutating func concatPlane(_ tensors: [(name: String, n: Int)], k: Int,
@@ -479,11 +482,27 @@ extension QWEngineDriver {
             let totalN = tensors.reduce(0) { $0 + $1.n } + extraZeroRows
             let blocks = try concatPlane(tensors, k: k, key: \QWQTensorEntry.hq4Off, extraZeroRows: extraZeroRows)
             let maybeBig: QWWeightView?
-            if layout.w4a8 || layout.w8a8 {
-                guard !hl.weightBasis.rotatesActivations, tensors.allSatisfy({ $0.n % 16 == 0 }) else {
-                    throw QWEngineDriverError.weightMissing(tensors.first?.name ?? "concat", "W4A8/W8A8 concat requires standard basis and 16-row tile alignment")
+            if layout.swar {
+                guard hl.weightBasis.rotatesActivations, tensors.allSatisfy({ $0.n % 16 == 0 }) else {
+                    throw QWEngineDriverError.weightMissing(tensors.first?.name ?? "concat", "SWAR concat requires rotated basis and 16-row strip alignment")
                 }
-                let kind: QWWeightView.ContainerKind = layout.w8a8 ? .w8a8Swiz(group: layout.group) : .w4a8Swiz(group: layout.group)
+                maybeBig = QWWeightView(blocks: blocks, n: totalN, k: k, containerKind: .swar(bits: layout.bits, group: layout.group))
+            } else if layout.w4a8 || layout.w8a8 {
+                guard layout.isRotated == hl.weightBasis.rotatesActivations, tensors.allSatisfy({ $0.n % 16 == 0 }) else {
+                    throw QWEngineDriverError.weightMissing(tensors.first?.name ?? "concat", "Tile16 concat requires matching basis and 16-row tile alignment")
+                }
+                if let pk {
+                    for (name, _) in tensors {
+                        let e = try pk.entry(resolveName(name))
+                        guard e.isW4A8 == layout.w4a8, e.isW8A8 == layout.w8a8,
+                              e.hqGroup == layout.group, e.isRotatedHQ == layout.isRotated else {
+                            throw QWEngineDriverError.weightMissing(name, "Tile16 concat format or basis mismatch")
+                        }
+                    }
+                }
+                let kind: QWWeightView.ContainerKind = layout.w8a8
+                    ? .w8a8Swiz(group: layout.group, rotated: layout.isRotated)
+                    : .w4a8Swiz(group: layout.group, rotated: layout.isRotated)
                 maybeBig = QWWeightView(blocks: blocks, n: totalN, k: k, containerKind: kind)
             } else {
                 maybeBig = QWWeightView(blocks: blocks, n: totalN, k: k,

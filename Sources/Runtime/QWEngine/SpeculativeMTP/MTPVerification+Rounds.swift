@@ -12,7 +12,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -48,10 +47,13 @@ extension QWEngineDriver {
             }
         }
         let count = verifyWindow.rows - 1
-        if lsaOperator != nil,
-           session.position < lsaConfig.denseBypassThreshold,
-           session.position + verifyWindow.rows > lsaConfig.denseBypassThreshold {
-            return false
+        if lsaOperator != nil {
+            let decodeThresh = mtpVerifySparseThreshold(activeRows: 2, kvMode: kvMode)
+            let verifyThresh = mtpVerifySparseThreshold(activeRows: verifyWindow.rows, kvMode: kvMode)
+            if (session.position < decodeThresh && session.position + verifyWindow.rows > decodeThresh)
+                || (session.position < verifyThresh && session.position + verifyWindow.rows > verifyThresh) {
+                return false
+            }
         }
         let effConstraint = constraintOverride ?? activeConstraint?.constraint
         if isWeightFreeSpeculation {
@@ -252,7 +254,7 @@ extension QWEngineDriver {
                 && isUnconstrained && effectiveRelaxedMargin == 0
                 && dflashDrafter.map { $0.stochasticProposalBuffers != nil } ?? false
             if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
-               asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
+               engramRuntime == nil, asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
                count <= dsparkDrafter.config.maxDrafts, !QWDSparkDrafter.stageProfileEnabled,
                let table = mtpDeviceEmbedding {
                 guard let dsSlot = session.dsparkSlot else {
@@ -670,7 +672,10 @@ extension QWEngineDriver {
                 mlaOperator?.truncatePosition(session.position + retained)
                 hcaOperator?.truncatePosition(session.position + retained)
             }
-            if geometry.hasAnySlidingWindow {
+            if let eg = engramRuntime {
+                eg.commitTokens(Array(verifiedInputs.prefix(retained)), startPos: session.position, state: session.engramState)
+            }
+            if geometry.hasAnySlidingWindow || kvCache.hasSlidingWindow {
                 try kvCache.recycleExpiredWindowPages(
                     session.kv,
                     currentPosition: session.position + retained,

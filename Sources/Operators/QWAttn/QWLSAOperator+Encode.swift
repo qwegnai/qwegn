@@ -525,7 +525,8 @@ extension QWLSAOperator {
         let maxNumMiddle = max(0, maxMiddleEnd - 1)
         let maxTotalCoarse = maxTotalBlocks >> 2
         let maxNumCoarseMid = (maxMiddleEnd + 3) >> 2
-        let useTwoStage = (minNumMiddle > mhFineCandCap && minNumCoarseMid > mhCoarseCap)
+        let useTwoStage = (maxTotalBlocks > mhHeadScoreCols)
+            || (minNumMiddle > mhOneStageCap && minNumCoarseMid > mhCoarseCap)
         let bqTile = (batchUnits == 1) ? 1 : min(4, batchUnits)
 
         let sinkSub: QWTensorValue

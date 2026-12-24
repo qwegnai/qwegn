@@ -441,6 +441,29 @@ struct DFlashMLAAttnParams {
     uint validStart, pad1, pad2;
 };
 
+static inline void dflash_mla_attn_step(
+        device const half* ckv, device const half* kpe, uint kvChunks, uint ropePerLane, uint lane,
+        thread const float4 (&qAbsReg)[4], thread const float (&qRopeReg)[4],
+        thread float4 (&oAcc)[4], thread float& maxLogit, thread float& lsum, thread bool& hasLogit) {
+    float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dotPart = 0.0f;
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
+        ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
+        dotPart += dot(qAbsReg[c], ck[c]);
+    }
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
+    const float s = simd_sum(dotPart);
+    const float newMax = hasLogit ? max(maxLogit, s) : s;
+    const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
+    lsum = lsum * corr + prob;
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
+    maxLogit = newMax;
+    hasLogit = true;
+}
+
 // Matrix-absorbed MLA context + block attention -> uLat [M, qHeads, kvLoraRank].
 kernel void qwg_dflash_mla_attn(
         device const half* qAbs         [[buffer(0)]],
@@ -488,30 +511,42 @@ kernel void qwg_dflash_mla_attn(
     if (nSG == 1u) {
         for (uint absK = startK; absK < p.newOffset; ++absK) {
             const uint slot = absK % p.maxCacheSize;
-            device const half* ckv = kCache + (size_t)slot * p.kvLoraRank;
-            device const half* kpe = vCache + (size_t)slot * p.ropeDim;
-            float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float dotPart = 0.0f;
-            #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
-                ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
-                dotPart += dot(qAbsReg[c], ck[c]);
-            }
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
-            const float s = simd_sum(dotPart);
-            const float newMax = hasLogit ? max(maxLogit, s) : s;
-            const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
-            lsum = lsum * corr + prob;
-            #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
-            maxLogit = newMax;
-            hasLogit = true;
+            dflash_mla_attn_step(kCache + (size_t)slot * p.kvLoraRank, vCache + (size_t)slot * p.ropeDim,
+                                 kvChunks, ropePerLane, lane, qAbsReg, qRopeReg, oAcc, maxLogit, lsum, hasLogit);
         }
     } else {
+#if __METAL_VERSION__ < 400
+        constexpr uint kStep = 2u;
+        uint kRel = sg * 2u;
+        for (; kRel + 1u < ctxLen; kRel += nSG * 2u) {
+            const uint s0 = (startK + kRel + 0u) % p.maxCacheSize, s1 = (startK + kRel + 1u) % p.maxCacheSize;
+            half4 ck0[4], ck1[4];
+            float2 dot2 = float2(0.0f);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
+                const uint off = c * 128u + lane * 4u;
+                ck0[c] = *(device const half4*)(kCache + (size_t)s0 * p.kvLoraRank + off);
+                ck1[c] = *(device const half4*)(kCache + (size_t)s1 * p.kvLoraRank + off);
+                dot2 += float2(dot(qAbsReg[c], float4(ck0[c])), dot(qAbsReg[c], float4(ck1[c])));
+            }
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) {
+                const uint roff = r * 32u + lane;
+                dot2 += qRopeReg[r] * float2(float(vCache[(size_t)s0 * p.ropeDim + roff]), float(vCache[(size_t)s1 * p.ropeDim + roff]));
+            }
+            const float2 s2 = simd_sum(dot2);
+            const float blkMax = max(s2.x, s2.y), newMax = hasLogit ? max(maxLogit, blkMax) : blkMax;
+            const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
+            const float2 p2 = exp(s2 - newMax);
+            lsum = lsum * corr + (p2.x + p2.y);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + float4(ck0[c]) * p2.x + float4(ck1[c]) * p2.y;
+            maxLogit = newMax; hasLogit = true;
+        }
+#else
+        constexpr uint kStep = 4u;
         uint kRel = sg * 4u;
-        const uint stride4 = nSG * 4u;
-        for (; kRel + 3u < ctxLen; kRel += stride4) {
+        for (; kRel + 3u < ctxLen; kRel += nSG * 4u) {
             const uint s0 = (startK + kRel + 0u) % p.maxCacheSize, s1 = (startK + kRel + 1u) % p.maxCacheSize;
             const uint s2 = (startK + kRel + 2u) % p.maxCacheSize, s3 = (startK + kRel + 3u) % p.maxCacheSize;
             half4 ck0[4], ck1[4], ck2[4], ck3[4];
@@ -533,8 +568,7 @@ kernel void qwg_dflash_mla_attn(
                                              float(vCache[(size_t)s2 * p.ropeDim + roff]), float(vCache[(size_t)s3 * p.ropeDim + roff]));
             }
             const float4 s4 = simd_sum(dot4);
-            const float blkMax = max(max(s4.x, s4.y), max(s4.z, s4.w));
-            const float newMax = hasLogit ? max(maxLogit, blkMax) : blkMax;
+            const float blkMax = max(max(s4.x, s4.y), max(s4.z, s4.w)), newMax = hasLogit ? max(maxLogit, blkMax) : blkMax;
             const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f;
             const float4 p4 = exp(s4 - newMax);
             lsum = lsum * corr + (p4.x + p4.y + p4.z + p4.w);
@@ -542,54 +576,20 @@ kernel void qwg_dflash_mla_attn(
             for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
                 oAcc[c] = oAcc[c] * corr + float4(ck0[c]) * p4.x + float4(ck1[c]) * p4.y + float4(ck2[c]) * p4.z + float4(ck3[c]) * p4.w;
             }
-            maxLogit = newMax;
-            hasLogit = true;
+            maxLogit = newMax; hasLogit = true;
         }
-        for (uint rem = kRel; rem < ctxLen && rem < kRel + 4u; ++rem) {
+#endif
+        for (uint rem = kRel; rem < ctxLen && rem < kRel + kStep; ++rem) {
             const uint slot = (startK + rem) % p.maxCacheSize;
-            device const half* ckv = kCache + (size_t)slot * p.kvLoraRank;
-            device const half* kpe = vCache + (size_t)slot * p.ropeDim;
-            float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float dotPart = 0.0f;
-            #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
-                ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
-                dotPart += dot(qAbsReg[c], ck[c]);
-            }
-            #pragma unroll
-            for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
-            const float s = simd_sum(dotPart);
-            const float newMax = hasLogit ? max(maxLogit, s) : s;
-            const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
-            lsum = lsum * corr + prob;
-            #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
-            maxLogit = newMax;
-            hasLogit = true;
+            dflash_mla_attn_step(kCache + (size_t)slot * p.kvLoraRank, vCache + (size_t)slot * p.ropeDim,
+                                 kvChunks, ropePerLane, lane, qAbsReg, qRopeReg, oAcc, maxLogit, lsum, hasLogit);
         }
     }
 
     const uint pLimit = (p.isCausal != 0u) ? (m + 1u) : p.M;
     for (uint pIdx = sg; pIdx < pLimit; pIdx += nSG) {
-        device const half* ckv = propCKV + (size_t)pIdx * p.kvLoraRank;
-        device const half* kpe = propKPe + (size_t)pIdx * p.ropeDim;
-        float4 ck[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float dotPart = 0.0f;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) {
-            ck[c] = float4(*(device const half4*)(ckv + c * 128u + lane * 4u));
-            dotPart += dot(qAbsReg[c], ck[c]);
-        }
-        #pragma unroll
-        for (uint r = 0u; r < 4u; ++r) if (r < ropePerLane) dotPart += qRopeReg[r] * float(kpe[r * 32u + lane]);
-        const float s = simd_sum(dotPart);
-        const float newMax = hasLogit ? max(maxLogit, s) : s;
-        const float corr = hasLogit ? exp(maxLogit - newMax) : 0.0f, prob = exp(s - newMax);
-        lsum = lsum * corr + prob;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) if (c < kvChunks) oAcc[c] = oAcc[c] * corr + ck[c] * prob;
-        maxLogit = newMax;
-        hasLogit = true;
+        dflash_mla_attn_step(propCKV + (size_t)pIdx * p.kvLoraRank, propKPe + (size_t)pIdx * p.ropeDim,
+                             kvChunks, ropePerLane, lane, qAbsReg, qRopeReg, oAcc, maxLogit, lsum, hasLogit);
     }
 
     device half* uOut = uLat + ((size_t)m * p.qHeads + qh) * p.kvLoraRank;

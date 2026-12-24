@@ -123,7 +123,7 @@ extension QWWideResidualForward {
         }
         enc.memoryBarrier(scope: .buffers)
 
-        let oFlags: UInt32 = (weight.oProj.needsRotation ? 1 : 0) | (weight.oProj.needsRotation ? 0 : 2)
+        let oFlags: UInt32 = (weight.oProj.needsF16Input ? 1 : 0) | (weight.oProj.needsF16Input ? 0 : 2)
         var gp = QWGDPParams(
             T: UInt32(t),
             nQKHeads: UInt32(gdp.nQKHeads),

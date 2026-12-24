@@ -3,8 +3,11 @@
 
 #include <metal_stdlib>
 #include "qw_fastmath_safe.metalh"
+#include "qw_weight_basis.metalh"
 using namespace metal;
 
+// Standard Tile16_W4A8 stores half2(scale, offset) ((q + off) * scale); rotated Tile16_HQ4A8
+// stores half2(scale, bias) verbatim (q * scale + bias) via QW_TILE16_DIRECT_BIAS.
 template <uint SUBS>
 struct Tile16_W4A8 {
     uint2 qs[SUBS][32];
@@ -48,6 +51,27 @@ struct QWW4A8Params {
     float softcap;
 };
 
+struct QWW4A16Params {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  xStride;
+    uint  yStride;
+    uint  flags;
+    float scale;
+    float logitScale;
+    float softcap;
+};
+
+struct QWW4A16SwiGLUParams {
+    uint M;
+    uint I;
+    uint K;
+    uint xStride;
+    uint yStride;
+    uint flags;
+};
+
 struct QWW4A8GdnCtrlParams {
     uint rows;
     uint totalN;
@@ -55,6 +79,13 @@ struct QWW4A8GdnCtrlParams {
     uint vHeads;
     uint flags;
 };
+
+static inline bfloat qw_w4a8_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7F800000u) == 0x7F800000u) return bfloat(v);
+    u = u + 0x7FFFu + ((u >> 16u) & 1u);
+    return bfloat(as_type<float>(u & 0xFFFF0000u));
+}
 
 static inline float qw_w4a8_apply_epilogue(float v, uint epi, float scale, float logitScale, float cap) {
     if (epi == 1u) {
@@ -79,5 +110,21 @@ static inline void qw_w4a8_argmax_step(float v, uint row, thread uint& bh, threa
     if (kh > bh || (kh == bh && kl > bl)) {
         bh = kh;
         bl = kl;
+    }
+}
+
+METAL_FUNC void qw_w4a8_fwht32_rows_store(
+    threadgroup const float* tgAct,
+    device half* Y,
+    uint m0, uint M, uint n0, uint I, uint yStride,
+    uint numRows, uint sgid, uint numSG, uint lane)
+{
+    const uint validM = (m0 < M) ? min(numRows, M - m0) : 0u;
+    _Pragma("clang loop unroll(disable)")
+    for (uint r = sgid; r < validM; r += numSG) {
+        const float rot = qwg_fwht32_lane_always_f32(tgAct[r * 32u + lane], lane);
+        if (n0 + lane < I) {
+            Y[size_t(m0 + r) * yStride + n0 + lane] = half(rot);
+        }
     }
 }

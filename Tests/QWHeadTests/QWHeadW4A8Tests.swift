@@ -82,7 +82,7 @@ final class QWHeadW4A8Tests: XCTestCase {
         let wBytes = (vocabN / 16) * kg * tBytes
         let wT = try arena.weightsRegion().allocate(QWTensorShape([wBytes / 2], .f16))
         Self.packTile16(q: q, scale: sc, offset: off, n: vocabN, k: k, group: grp, into: arena.cpuPointer(of: wT))
-        let w = try XCTUnwrap(QWHeadWeight(blocks: wT, n: vocabN, k: k, containerKind: .w4a8Swiz(group: grp)))
+        let w = try XCTUnwrap(QWHeadWeight(blocks: wT, n: vocabN, k: k, containerKind: .w4a8Swiz(group: grp, rotated: false)))
         XCTAssertTrue(QWHead.supportsStage1SoftcapArgmax(.q4g(w)))
 
         let head = try QWHead(hal: hal, geometry: geom)
@@ -100,18 +100,28 @@ final class QWHeadW4A8Tests: XCTestCase {
         }
         let yFull = try arena.activationsRegion().allocate(QWTensorShape([maxM * vocabN], .f32))
         let yRow0 = try arena.activationsRegion().allocate(QWTensorShape([vocabN], .f32))
-        let slots = QWHead.batchedArgmaxSlots(vocabN)
+        let slots = QWGemmW4A8.headArgmaxSlots(vocabN: vocabN, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+        XCTAssertEqual(slots, (vocabN + 63) / 64)
         let keysHi = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
         let keysLo = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
         let tok1 = try arena.activationsRegion().allocate(QWTensorShape([1], .i32))
         let tok16 = try arena.activationsRegion().allocate(QWTensorShape([maxM], .i32))
+        let scr = try hal.prepareW4A8Scratch(maxRows: maxM, maxK: k)
+        let scrPtr = scr.buffer.contents().advanced(by: scr.xqOffset)
+        memset(scrPtr, 0x5A, k)
 
         let x0 = xT.slice(byteOffset: 0, count: k, dtype: .f16)
-        let (cb, enc) = try XCTUnwrap(hal.begin())
+        let (cb0, enc0) = try XCTUnwrap(hal.begin())
         try head.encodeGreedyQ4g(
-            enc, x: x0, w: w, y: yRow0, keysHi: keysHi, keysLo: keysLo, token: tok1,
+            enc0, x: x0, w: w, y: yRow0, keysHi: keysHi, keysLo: keysLo, token: tok1,
             writeLogits: true, softcap: softcap, logitScale: logitScale
         )
+        hal.end(cb0, enc0); cb0.waitUntilCompleted()
+        XCTAssertNil(cb0.error)
+        let sentinels = UnsafeBufferPointer(start: scrPtr.assumingMemoryBound(to: UInt8.self), count: k)
+        XCTAssertTrue(sentinels.allSatisfy { $0 == 0x5A }, "W4A16 greedy head must bypass qwg_quant_a8")
+
+        let (cb, enc) = try XCTUnwrap(hal.begin())
         try head.encode(enc, storage: .q4g(w), x: xT, y: yFull, M: maxM, softcap: softcap, logitScale: logitScale)
         try head.encodeBatchedGreedyArgmax(
             enc, storage: .q4g(w), x: xT, keysHi: keysHi, keysLo: keysLo, tokens: tok16,
@@ -126,9 +136,33 @@ final class QWHeadW4A8Tests: XCTestCase {
         let pT1 = arena.cpuPointer(of: tok1).assumingMemoryBound(to: Int32.self)
         let pT16 = arena.cpuPointer(of: tok16).assumingMemoryBound(to: Int32.self)
 
+        var bestY0 = -Float.infinity, bestCol0 = 0
         for c in 0..<vocabN {
-            XCTAssertEqual(pY0[c].bitPattern, pYF[c].bitPattern, "g=\(grp) Row 0 logit mismatch at col \(c)")
+            var acc: Double = 0
+            for g in 0..<kg {
+                var dot: Double = 0, xs: Double = 0
+                for j in 0..<grp {
+                    let xv = Double(Float(x[g * grp + j]))
+                    dot += Double(q[c * k + g * grp + j]) * xv
+                    xs += xv
+                }
+                acc += (dot + Double(Float(off[c * kg + g])) * xs) * Double(Float(sc[c * kg + g]))
+            }
+            var v = Float(acc) * logitScale
+            v = softcap * tanh(v / softcap)
+            XCTAssertEqual(pY0[c], v, accuracy: max(1e-4, abs(v) * 1e-4), "g=\(grp) A16 Row 0 logit mismatch at col \(c)")
+            if pY0[c] > bestY0 { bestY0 = pY0[c]; bestCol0 = c }
         }
+        XCTAssertEqual(Int(pT1[0]), bestCol0, "g=\(grp) M=1 A16 greedy argmax mismatch")
+        let tok1NoLogits = try arena.activationsRegion().allocate(QWTensorShape([1], .i32))
+        let (cbNL, encNL) = try XCTUnwrap(hal.begin())
+        try head.encodeGreedyQ4g(
+            encNL, x: x0, w: w, y: yRow0, keysHi: keysHi, keysLo: keysLo, token: tok1NoLogits,
+            writeLogits: false, softcap: softcap, logitScale: logitScale
+        )
+        hal.end(cbNL, encNL); cbNL.waitUntilCompleted()
+        XCTAssertNil(cbNL.error)
+        XCTAssertEqual(Int(arena.cpuPointer(of: tok1NoLogits).assumingMemoryBound(to: Int32.self)[0]), bestCol0, "g=\(grp) M=1 A16 no-logits argmax mismatch")
         for row in 0..<maxM {
             var bestVal = -Float.infinity
             var bestCol = 0
@@ -137,9 +171,6 @@ final class QWHeadW4A8Tests: XCTestCase {
                 if v > bestVal { bestVal = v; bestCol = c }
             }
             XCTAssertEqual(Int(pT16[row]), bestCol, "g=\(grp) M=16 argmax mismatch at row \(row)")
-            if row == 0 {
-                XCTAssertEqual(Int(pT1[0]), bestCol, "g=\(grp) M=1 greedy argmax mismatch")
-            }
         }
     }
 
@@ -193,7 +224,7 @@ final class QWHeadW4A8Tests: XCTestCase {
         let wBytes = (vocabN / 16) * kg * ((grp / 32) * 32 * 16 + 64)
         let wT = try arena.weightsRegion().allocate(QWTensorShape([wBytes / 2], .f16))
         Self.packTile16W8(q: q, scale: sc, bias: bi, n: vocabN, k: k, group: grp, into: arena.cpuPointer(of: wT))
-        let w = try XCTUnwrap(QWHeadWeight(blocks: wT, n: vocabN, k: k, containerKind: .w8a8Swiz(group: grp)))
+        let w = try XCTUnwrap(QWHeadWeight(blocks: wT, n: vocabN, k: k, containerKind: .w8a8Swiz(group: grp, rotated: false)))
         XCTAssertTrue(QWHead.supportsStage1SoftcapArgmax(.q4g(w)))
         let head = try QWHead(hal: hal, geometry: geom)
         let kind = QWHeadPipelineKind.from(headStorage: .q4g(w), headAQ4: false)
@@ -206,15 +237,24 @@ final class QWHeadW4A8Tests: XCTestCase {
         x.withUnsafeBytes { raw in arena.cpuPointer(of: xT).copyMemory(from: raw.baseAddress!, byteCount: raw.count) }
         let yFull = try arena.activationsRegion().allocate(QWTensorShape([maxM * vocabN], .f32))
         let yRow0 = try arena.activationsRegion().allocate(QWTensorShape([vocabN], .f32))
-        let slots = QWHead.batchedArgmaxSlots(vocabN)
+        let slots = QWGemmW4A8.headArgmaxSlots(vocabN: vocabN, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+        XCTAssertEqual(slots, (vocabN + 63) / 64)
         let keysHi = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
         let keysLo = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
         let tok1 = try arena.activationsRegion().allocate(QWTensorShape([1], .i32))
         let tok16 = try arena.activationsRegion().allocate(QWTensorShape([maxM], .i32))
+        let scr = try hal.prepareW4A8Scratch(maxRows: maxM, maxK: k)
+        let scrPtr = scr.buffer.contents().advanced(by: scr.xqOffset)
+        memset(scrPtr, 0x5A, k)
         let x0 = xT.slice(byteOffset: 0, count: k, dtype: .f16)
-        let (cb, enc) = try XCTUnwrap(hal.begin())
-        try head.encodeGreedyQ4g(enc, x: x0, w: w, y: yRow0, keysHi: keysHi, keysLo: keysLo, token: tok1,
+        let (cb0, enc0) = try XCTUnwrap(hal.begin())
+        try head.encodeGreedyQ4g(enc0, x: x0, w: w, y: yRow0, keysHi: keysHi, keysLo: keysLo, token: tok1,
                                  writeLogits: true, softcap: softcap, logitScale: logitScale)
+        hal.end(cb0, enc0); cb0.waitUntilCompleted()
+        XCTAssertNil(cb0.error)
+        let sentinels = UnsafeBufferPointer(start: scrPtr.assumingMemoryBound(to: UInt8.self), count: k)
+        XCTAssertTrue(sentinels.allSatisfy { $0 == 0x5A }, "W8A16 greedy head must bypass qwg_quant_a8")
+        let (cb, enc) = try XCTUnwrap(hal.begin())
         try head.encode(enc, storage: .q4g(w), x: xT, y: yFull, M: maxM, softcap: softcap, logitScale: logitScale)
         try head.encodeBatchedGreedyArgmax(enc, storage: .q4g(w), x: xT, keysHi: keysHi, keysLo: keysLo, tokens: tok16,
                                            M: maxM, N: vocabN, softcap: softcap, logitScale: logitScale, allowSinglePassM16: true)
@@ -225,12 +265,27 @@ final class QWHeadW4A8Tests: XCTestCase {
         let pYF = arena.cpuPointer(of: yFull).assumingMemoryBound(to: Float.self)
         let pT1 = arena.cpuPointer(of: tok1).assumingMemoryBound(to: Int32.self)
         let pT16 = arena.cpuPointer(of: tok16).assumingMemoryBound(to: Int32.self)
-        for c in 0..<vocabN { XCTAssertEqual(pY0[c].bitPattern, pYF[c].bitPattern) }
+        var bestY0 = -Float.infinity, bestCol0 = 0
+        for c in 0..<vocabN {
+            var acc: Double = 0
+            for g in 0..<kg {
+                var dot: Double = 0, xs: Double = 0
+                for j in 0..<grp {
+                    let xv = Double(Float(x[g * grp + j]))
+                    dot += Double(q[c * k + g * grp + j]) * xv
+                    xs += xv
+                }
+                acc += dot * Double(Float(sc[c * kg + g])) + Double(Float(bi[c * kg + g])) * xs
+            }
+            let v = softcap * tanh((Float(acc) * logitScale) / softcap)
+            XCTAssertEqual(pY0[c], v, accuracy: max(1e-4, abs(v) * 1e-4))
+            if pY0[c] > bestY0 { bestY0 = pY0[c]; bestCol0 = c }
+        }
+        XCTAssertEqual(Int(pT1[0]), bestCol0)
         for row in 0..<maxM {
             var bestVal = -Float.infinity, bestCol = 0
             for c in 0..<vocabN where pYF[row * vocabN + c] > bestVal { bestVal = pYF[row * vocabN + c]; bestCol = c }
             XCTAssertEqual(Int(pT16[row]), bestCol)
-            if row == 0 { XCTAssertEqual(Int(pT1[0]), bestCol) }
         }
     }
 

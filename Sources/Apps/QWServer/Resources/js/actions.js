@@ -62,7 +62,15 @@ function renderModelsCards() {
   }).join("");
 }
 
+let modelSwitchInFlight = false;
+
 async function selectAndApplyModel(name, packPath) {
+  if (modelSwitchInFlight) {
+    showToast("Model switch already in progress…");
+    return;
+  }
+  modelSwitchInFlight = true;
+  showToast(`Switching model to ${name}…`);
   try {
     const res = await fetch(`${API_BASE}/v1/settings`);
     if (!res.ok) throw new Error(`settings read HTTP ${res.status}`);
@@ -94,6 +102,8 @@ async function selectAndApplyModel(name, packPath) {
     if (document.getElementById("settings-form-host")) loadLiveSettings();
   } catch (e) {
     showToast("Failed to switch model: " + e.message, true);
+  } finally {
+    modelSwitchInFlight = false;
   }
 }
 
@@ -120,8 +130,8 @@ function buildSwitchModelModalContent(role) {
           const fit = typeof computeDecisionUmaFit === "function" ? computeDecisionUmaFit(m.sizeBytes, publishedModel) : null;
           return `
             <button type="button" class="btn switch-modal-row ${isActive ? "is-active" : ""}" data-load-decision-path="${escapeHtml(m.packPath || "")}" data-load-decision-vision="${m.hasVision ? "true" : "false"}" data-persist-decision="true" data-close-switch-modal="true">
-              <div style="min-width:0;flex:1;">
-                <div style="font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.name)}</div>
+              <div class="switch-modal-main">
+                <div class="switch-modal-title" title="${escapeHtml(m.name || "")}">${escapeHtml(m.name)}</div>
                 <div class="switch-modal-meta">
                   ${arch ? `<span class="dec-pill mono">${escapeHtml(arch)}</span>` : ""}
                   <span class="dec-pill mono">${m.hasVision ? "Vision" : "Text-Only"}</span>
@@ -154,8 +164,8 @@ function buildSwitchModelModalContent(role) {
         const sizeStr = m.sizeBytes > 0 && typeof formatDecisionBytes === "function" ? formatDecisionBytes(m.sizeBytes) : "";
         return `
           <button type="button" class="btn switch-modal-row ${isActive ? "is-active" : ""}" data-select-model-name="${escapeHtml(m.name || "")}" data-select-model-path="${escapeHtml(m.packPath || "")}" data-close-switch-modal="true">
-            <div style="min-width:0;flex:1;">
-              <div style="font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.name)}</div>
+            <div class="switch-modal-main">
+              <div class="switch-modal-title" title="${escapeHtml(m.name || "")}">${escapeHtml(m.name)}</div>
               <div class="switch-modal-meta">
                 ${sizeStr ? `<span class="dec-pill mono">${escapeHtml(sizeStr)}</span>` : ""}
                 ${ctx ? `<span class="dec-pill mono">${escapeHtml(ctx)}</span>` : ""}
@@ -186,6 +196,7 @@ function openSwitchModelModal(role) {
     if (titleEl) titleEl.textContent = view.title;
     if (subEl) subEl.textContent = view.sub;
     list.innerHTML = view.listHtml;
+    list.scrollTop = 0;
     if (footEl) footEl.innerHTML = view.footerHtml;
     if (!dialog.open && typeof dialog.showModal === "function") dialog.showModal();
   });

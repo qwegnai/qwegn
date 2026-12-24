@@ -320,12 +320,15 @@ extension TelemetryObservable {
         }
     }
 
-    func resolveConfiguredPackFallbackIfMissing() {
+    @discardableResult
+    func resolveConfiguredPackFallbackIfMissing() -> Bool {
         let configuredPack = settings.modelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !configuredPack.isEmpty,
               !FileManager.default.fileExists(atPath: configuredPack.expandingTildePath),
-              let fallback = QWServerSettings.scanModelsDirectory().first(where: { $0.supported }) else {
-            return
+              let fallback = QWServerSettings.scanModelsDirectory().first(where: {
+                  $0.supported && !$0.isDecisionCapable && !$0.packPath.isEmpty
+              }) else {
+            return false
         }
         QWServerLogger.shared.log(
             .warn,
@@ -333,6 +336,9 @@ extension TelemetryObservable {
         )
         self.settings.modelPackPath = fallback.packPath
         self.settings.modelName = fallback.name
+        let desc = QWServerSettings.loadPrimaryDescriptor(packPath: fallback.packPath)
+        self.settings.reconcileStaleDrafterSelection(for: desc)
+        return true
     }
 
     func checkServerHealth() async -> Bool {

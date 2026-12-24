@@ -128,10 +128,12 @@ public struct QWLayerDecodeContext {
     let weights: QWEngineDriver.LayerW
     /// Optional activation trace step index when `QW_TRACE_ACTIVATIONS=1`.
     let traceStep: Int?
+    /// True when pre-layer DSpark target taps should be captured during decode.
+    let seedDSparkTap: Bool
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
          session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
-         traceStep: Int? = nil) {
+         traceStep: Int? = nil, seedDSparkTap: Bool = false) {
         self.driver = driver
         self._enc = enc
         self.session = session
@@ -139,6 +141,7 @@ public struct QWLayerDecodeContext {
         self.layer = layer
         self.weights = weights
         self.traceStep = traceStep
+        self.seedDSparkTap = seedDSparkTap
     }
 }
 
@@ -168,13 +171,16 @@ public struct QWLayerPrefillContext {
     let traceStep: Int?
     /// True during layer-major streaming visits where only one layer is loaded at a time.
     let isIsolatedLayerVisit: Bool
+    /// Optional DSpark prefill capture slice for pre-layer tap capture.
+    let dsparkCapture: QWDSparkDrafter.PrefillCaptureSlice?
 
     init(driver: QWEngineDriver, enc: any MTLComputeCommandEncoder,
          session: QWEngineSession, position: Int, layer: Int, weights: QWEngineDriver.LayerW,
          rows: Int, mode: GDNPrefillMode,
          tapCapture: (sink: QWTapCaptureSink, slice: QWDFlashConfig.PrefillCaptureSlice)? = nil,
          traceStep: Int? = nil,
-         isIsolatedLayerVisit: Bool = false) {
+         isIsolatedLayerVisit: Bool = false,
+         dsparkCapture: QWDSparkDrafter.PrefillCaptureSlice? = nil) {
         self.driver = driver
         self._enc = enc
         self.session = session
@@ -186,5 +192,6 @@ public struct QWLayerPrefillContext {
         self.tapCapture = tapCapture
         self.traceStep = traceStep
         self.isIsolatedLayerVisit = isIsolatedLayerVisit
+        self.dsparkCapture = dsparkCapture
     }
 }

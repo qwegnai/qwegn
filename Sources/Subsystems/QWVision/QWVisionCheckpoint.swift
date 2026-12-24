@@ -99,6 +99,13 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
         ("vision_adapter.fc1.weight", ["model.vision_adapter.fc1.weight", "vision_adapter.fc1.weight"]),
         ("vision_adapter.fc2.weight", ["model.vision_adapter.fc2.weight", "vision_adapter.fc2.weight"]),
         ("vision_projection.weight", ["model.vision_projection.weight", "vision_projection.weight"]),
+        ("aligner.w1.weight", ["aligner.w1.weight"]),
+        ("aligner.w1.bias", ["aligner.w1.bias"]),
+        ("aligner.w2.weight", ["aligner.w2.weight"]),
+        ("aligner.w2.bias", ["aligner.w2.bias"]),
+        ("image_start", ["image_start"]),
+        ("image_end", ["image_end"]),
+        ("image_newline", ["image_newline"]),
     ]
 
     private static func detectPrefix(in keys: some Sequence<String>) -> String {

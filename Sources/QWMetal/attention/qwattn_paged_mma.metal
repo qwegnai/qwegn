@@ -235,6 +235,15 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
         for (uint d = 0u; d < NQ8_HALF; d++) oaccHi[d] = simdgroup_float8x8(0.0f);
     }
 
+    constexpr bool CACHE_Q = !SPLIT_OACC;
+    simdgroup_half8x8 qTile[CACHE_Q ? NQ8_HALF : 1u];
+    if constexpr (CACHE_Q) {
+        #pragma unroll
+        for (uint d = 0u; d < NQ8_HALF; d++) {
+            if (d < nq8) qTile[d] = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+        }
+    }
+
     float mrow = -1e30f;
     float lrow = 0.0f;
     const uint kLoadVec8 = 4u * QW_HEAD_DIM;
@@ -243,6 +252,8 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
     const uint nStart = kStartRaw & ~(QW_MMA_BK - 1u);
 
     for (uint n0 = nStart; n0 < kEnd; n0 += QW_MMA_BK) {
+        const uint page = n0 >> 8u;
+        const uint pk = (uint)ktab[page];
         for (uint e = tid; e < kLoadVec8; e += kThreads) {
             const uint VecPerRow = QW_HEAD_DIM >> 3u;
             const uint kr = (QW_HEAD_DIM == 256u) ? (e >> 5u) : (e / VecPerRow);
@@ -250,8 +261,7 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
             const uint absKey = n0 + kr;
             const uint ob = kr * STAGE_STRIDE + dim0;
             if (absKey < kEnd) {
-                const uint page = n0 >> 8u, slot = absKey & 255u;
-                const uint pk = (uint)ktab[page];
+                const uint slot = absKey & 255u;
                 if constexpr (MODE == 0u) {
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
                     device const half* sk = kpool + (uint64_t)pk * QW_PGEL + rowOff;
@@ -270,17 +280,35 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
-        for (uint d = 0u; d < nq8; d++) {
-            const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
-            simdgroup_half8x8 kf;
-            simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s0, qf, kf, s0);
-            simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s1, qf, kf, s1);
-            simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s2, qf, kf, s2);
-            simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s3, qf, kf, s3);
+        if constexpr (CACHE_Q) {
+            #pragma unroll
+            for (uint d = 0u; d < NQ8_HALF; d++) {
+                if (d < nq8) {
+                    const simdgroup_half8x8 qf = qTile[d];
+                    simdgroup_half8x8 kf;
+                    simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qf, kf, s0);
+                    simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s1, qf, kf, s1);
+                    simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s2, qf, kf, s2);
+                    simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s3, qf, kf, s3);
+                }
+            }
+        } else {
+            for (uint d = 0u; d < nq8; d++) {
+                const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+                simdgroup_half8x8 kf;
+                simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s0, qf, kf, s0);
+                simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s1, qf, kf, s1);
+                simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s2, qf, kf, s2);
+                simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s3, qf, kf, s3);
+            }
         }
 
         const uint maxRowPlus1 = pos + rowBase + 8u;
@@ -328,6 +356,7 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
         mrow = mnew;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint pvIdx = (uint)vtab[page];
         for (uint e = tid; e < kLoadVec8; e += kThreads) {
             const uint VecPerRow = QW_HEAD_DIM >> 3u;
             const uint kr = (QW_HEAD_DIM == 256u) ? (e >> 5u) : (e / VecPerRow);
@@ -335,8 +364,7 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_pair_body(
             const uint absKey = n0 + kr;
             const uint ob = kr * STAGE_STRIDE + dim0;
             if (absKey < kEnd) {
-                const uint page = n0 >> 8u, slot = absKey & 255u;
-                const uint pvIdx = (uint)vtab[page];
+                const uint slot = absKey & 255u;
                 if constexpr (MODE == 0u) {
                     const uint64_t rowOff = (uint64_t)slot * QW_ROW + (uint64_t)kvh * QW_HEAD_DIM + dim0;
                     device const half* sv = vpool + (uint64_t)pvIdx * QW_PGEL + rowOff;
@@ -439,6 +467,15 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
         for (uint d = 0u; d < NQ8_HALF; d++) oaccHi[d] = simdgroup_float8x8(0.0f);
     }
 
+    constexpr bool CACHE_Q = !SPLIT_OACC;
+    simdgroup_half8x8 qTile[CACHE_Q ? NQ8_HALF : 1u];
+    if constexpr (CACHE_Q) {
+        #pragma unroll
+        for (uint d = 0u; d < NQ8_HALF; d++) {
+            if (d < nq8) qTile[d] = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+        }
+    }
+
     float mrow = -1e30f;
     float lrow = 0.0f;
     const uint kLoadVec8 = 4u * QW_HEAD_DIM;
@@ -473,17 +510,35 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 st0(0.0f), st1(0.0f), st2(0.0f), st3(0.0f);
-        for (uint d = 0u; d < nq8; d++) {
-            const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
-            simdgroup_half8x8 kf;
-            simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(st0, qf, kf, st0);
-            simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(st1, qf, kf, st1);
-            simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(st2, qf, kf, st2);
-            simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(st3, qf, kf, st3);
+        if constexpr (CACHE_Q) {
+            #pragma unroll
+            for (uint d = 0u; d < NQ8_HALF; d++) {
+                if (d < nq8) {
+                    const simdgroup_half8x8 qf = qTile[d];
+                    simdgroup_half8x8 kf;
+                    simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(st0, qf, kf, st0);
+                    simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(st1, qf, kf, st1);
+                    simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(st2, qf, kf, st2);
+                    simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(st3, qf, kf, st3);
+                }
+            }
+        } else {
+            for (uint d = 0u; d < nq8; d++) {
+                const simdgroup_half8x8 qf = qw_paged_mma_load_q_tile(qdev, rl, cl, d, fullRowTile, rowLive);
+                simdgroup_half8x8 kf;
+                simdgroup_load(kf, kvbuf + 0u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(st0, qf, kf, st0);
+                simdgroup_load(kf, kvbuf + 1u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(st1, qf, kf, st1);
+                simdgroup_load(kf, kvbuf + 2u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(st2, qf, kf, st2);
+                simdgroup_load(kf, kvbuf + 3u * 8u * STAGE_STRIDE + d * 8u, STAGE_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(st3, qf, kf, st3);
+            }
         }
 
         const uint lastSlotInStep = s0 + QW_MMA_BK - 1u;

@@ -110,7 +110,7 @@ METAL_FUNC void qw_mla_absorb_quad_slice(device const char* kvBBlocks,
                                          uint headRowBase, uint r0, uint r1, uint col0,
                                          uint validM,
                                          constant MLAAbsorbParams& p,
-                                         threadgroup const float (&shQ)[8][256],
+                                         threadgroup const half (&shQ)[8][256],
                                          threadgroup const ShvqMlaTgLut& tgLut,
                                          thread float4 (&acc)[8]) {
     const uint inc = p.isIncumbent & 0xFFu;

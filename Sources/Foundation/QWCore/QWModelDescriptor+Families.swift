@@ -79,6 +79,9 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
     public let defaultMTPIsDense: Bool
     public let defaultMTPAttentionIsSparse: Bool?
     public let defaultIndexerKNormIsRMS: Bool
+    public let defaultMHCShiftedPreMix: Bool
+    public let defaultSharedKVHCA: Bool
+    public let defaultDSparkCaptureBeforeLayer: Bool
 
     public init(
         modelType: String,
@@ -116,7 +119,10 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         moeRouterEnableExpertBias: Bool = false,
         defaultMTPIsDense: Bool = false,
         defaultMTPAttentionIsSparse: Bool? = nil,
-        defaultIndexerKNormIsRMS: Bool = false
+        defaultIndexerKNormIsRMS: Bool = false,
+        defaultMHCShiftedPreMix: Bool = false,
+        defaultSharedKVHCA: Bool = false,
+        defaultDSparkCaptureBeforeLayer: Bool = false
     ) {
         self.modelType = modelType
         self.family = family
@@ -129,7 +135,7 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.defaultAllFullAttention = defaultAllFullAttention
             ?? [.qwen3Dense, .qwen3MoE, .qwen2Dense, .llamaDense, .mistralDense, .ministral3, .nanbeige].contains(family)
         self.defaultNormTopKProb = defaultNormTopKProb
-            ?? [.qwen38MoE, .qwen38FlashNext, .qwen4MoE, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4].contains(family)
+            ?? [.qwen38MoE, .qwen38FlashNext, .qwen4MoE, .glm5Next, .ernie55MoE, .maxwellMoE, .bailingMoeV3, .gigachat4, .deepseekV41].contains(family)
         self.requiresSparseMoEConfig = requiresSparseMoEConfig ?? (family == .qwen3MoE)
         self.disallowsMoEConfig = disallowsMoEConfig
             ?? [.qwen3Dense, .qwen2Dense, .llamaDense, .mistralDense, .ministral3, .qwen38Dense, .qwen4Dense, .senseNovaLoop, .nanbeige].contains(family)
@@ -158,6 +164,9 @@ public struct QWModelFamilySpec: Sendable, Hashable, Equatable {
         self.defaultMTPIsDense = defaultMTPIsDense
         self.defaultMTPAttentionIsSparse = defaultMTPAttentionIsSparse
         self.defaultIndexerKNormIsRMS = defaultIndexerKNormIsRMS
+        self.defaultMHCShiftedPreMix = defaultMHCShiftedPreMix
+        self.defaultSharedKVHCA = defaultSharedKVHCA
+        self.defaultDSparkCaptureBeforeLayer = defaultDSparkCaptureBeforeLayer
     }
 }
 
@@ -693,6 +702,70 @@ public final class QWModelFamilyRegistry: @unchecked Sendable {
             defaultVisionMean: [0.5, 0.5, 0.5],
             defaultVisionStd: [0.5, 0.5, 0.5],
             defaultPartialRotaryOne: true
+        ),
+        QWModelFamilySpec(
+            modelType: "deepseek_v41",
+            family: .deepseekV41,
+            defaultAttnOutputGate: false,
+            defaultExpertGateType: "sqrtsoftplus",
+            usesPlusOneRMSNorm: false,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: false,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: true,
+            maxSpeculativeDrafts: 5,
+            supportsExpertStreaming: true,
+            isOfficialSupported: true,
+            defaultSharedExpertHasGate: false,
+            defaultRopeInterleave: true,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 1,
+                imStartTokenId: 128803,
+                imEndTokenId: 1,
+                thinkTokenId: 128821,
+                endThinkTokenId: 128822,
+                extraStopTokenIds: [1],
+                usesChatTemplateIds: false
+            ),
+            defaultVisionMean: [0.5, 0.5, 0.5],
+            defaultVisionStd: [0.5, 0.5, 0.5],
+            defaultPartialRotaryOne: true,
+            moeRouterEnableExpertBias: true,
+            defaultMHCShiftedPreMix: true,
+            defaultSharedKVHCA: true,
+            defaultDSparkCaptureBeforeLayer: true
+        ),
+        QWModelFamilySpec(
+            modelType: "deepseek_v41_text",
+            family: .deepseekV41,
+            defaultAttnOutputGate: false,
+            defaultExpertGateType: "sqrtsoftplus",
+            usesPlusOneRMSNorm: false,
+            usesQwenChatTemplateIds: false,
+            defaultHasQKNorm: false,
+            defaultAllFullAttention: false,
+            defaultNormTopKProb: true,
+            maxSpeculativeDrafts: 5,
+            supportsExpertStreaming: true,
+            isOfficialSupported: true,
+            defaultSharedExpertHasGate: false,
+            defaultRopeInterleave: true,
+            defaultSpecialTokens: QWModelSpecialTokens(
+                eosTokenId: 1,
+                imStartTokenId: 128803,
+                imEndTokenId: 1,
+                thinkTokenId: 128821,
+                endThinkTokenId: 128822,
+                extraStopTokenIds: [1],
+                usesChatTemplateIds: false
+            ),
+            defaultVisionMean: [0.5, 0.5, 0.5],
+            defaultVisionStd: [0.5, 0.5, 0.5],
+            defaultPartialRotaryOne: true,
+            moeRouterEnableExpertBias: true,
+            defaultMHCShiftedPreMix: true,
+            defaultSharedKVHCA: true,
+            defaultDSparkCaptureBeforeLayer: true
         ),
     ]
 

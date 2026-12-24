@@ -207,7 +207,7 @@ extension QWWideResidualForward {
             && (numSplits > 1 ? (useSparse ? pSMQANaxSparseSplit : pSMQANaxDenseSplit) : (useSparse ? pSMQANaxSparseAttn : pSMQANaxDenseAttn)) != nil
         let rawChunk = max(1, (effectiveKeys + numSplits - 1) / numSplits)
         let splitChunk = (useNax && numSplits > 1) ? ((rawChunk + 31) & ~31) : rawChunk
-        let oFlags: UInt32 = (weight.oProj.needsRotation ? 1 : 0) | (weight.oProj.needsRotation ? 0 : 2)
+        let oFlags: UInt32 = (weight.oProj.needsF16Input ? 1 : 0) | (weight.oProj.needsF16Input ? 0 : 2)
         var ap = SMQAAttnParams(
             T: UInt32(t), pos0: UInt32(posOffset), qHeads: UInt32(qHeads), headDim: UInt32(headDim),
             topK: UInt32(smqa.indexTopK), listStride: UInt32(listStride),

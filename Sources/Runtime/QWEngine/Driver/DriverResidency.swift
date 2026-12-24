@@ -137,11 +137,22 @@ extension QWEngineDriver {
         guard isDFlash, mtpDrafts > 0 else { return (0, 0) }
         let slots = min(4, gdnSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions))
         if isDSparkBackend {
-            let fileBytes = draftPackPath.flatMap { path -> Int? in
-                guard !path.isEmpty else { return nil }
-                return (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int)
+            let resolvedURL: URL? = {
+                if let p = draftPackPath, !p.isEmpty { return URL(fileURLWithPath: p) }
+                if let tp = targetPackPath, !tp.isEmpty {
+                    return QWModelDescriptor.DSparkConfig.resolvePackURL(near: tp)
+                }
+                return nil
+            }()
+            let headURL = targetPackPath.flatMap { QWModelDescriptor.DSparkConfig.resolveDraftHeadURL(near: $0) }
+                ?? resolvedURL.flatMap { QWModelDescriptor.DSparkConfig.resolveDraftHeadURL(near: $0.path) }
+            let mainBytes = resolvedURL.flatMap {
+                (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int)
             } ?? 640_000_000
-            return (max(256 << 20, fileBytes), (96 << 20) + slots * (4 << 20))
+            let headBytes = headURL.flatMap {
+                (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int)
+            } ?? 0
+            return (max(256 << 20, mainBytes + headBytes), (1024 << 20) + slots * (4 << 20))
         }
         let rawPath = QWDFlashFootprint.resolveDrafterPackPath(
             targetDescriptor: descriptor,
@@ -312,25 +323,55 @@ extension QWEngineDriver {
         )
         let dflashDelta = QWDFlashFootprint.estimateFootprint(
             targetDescriptor: descriptor, targetPackPath: packPath, dflashPackPath: nil, isDFlash: isDFlash)
-        let weightsBytes = max(512 << 20, onDisk.weightsBytes - dflashDelta.nativeMTPWeightBytes + dflashDelta.dflashWeightBytes)
-            + onDisk.pleBytes
+        let rawWeightsBytes = max(512 << 20, onDisk.weightsBytes - dflashDelta.nativeMTPWeightBytes + dflashDelta.dflashWeightBytes)
 
         let alignedCap = QWCapacityPlan.steppedCapacity(clampedContext)
-        let hasNativeMTP = !isDFlash && descriptor.mtpLayers > 0
-        let fixedScratch = QWHyperStreamRuntime.fixedRuntimeScratchBytes(
-            descriptor: descriptor, hasMTP: hasNativeMTP, hasDFlash: isDFlash,
-            dflashScratchBytes: dflashDelta.dflashScratchBytes, capacity: alignedCap)
-        let prefillScratch = QWHyperStreamRuntime.prefillActivationBytes(
-            descriptor: descriptor, maxRows: min(max(256, prefillChunkSize), 1024), capacity: alignedCap)
-        let lsaClusterBytes = idxDim > 0 ? (qsaLayers * max(1, (alignedCap + 2047) / 2048) * 64 * idxDim * 2) : 0
-        let scratchBytes = fixedScratch + prefillScratch + lsaClusterBytes
-
-        let fixedBytes = weightsBytes + scratchBytes
         let reserveGiB = tuning.osReserveGiB ?? (Double(QWCapacityBudget.defaultOSReserveBytes(
             physicalBytes: physicalMemoryBytes
         )) / Double(1 << 30))
         let reserveBytes = max(0, Int((reserveGiB * Double(1 << 30)).rounded()))
         let availBytes = max(0, (physicalMemoryBytes ?? 0) - reserveBytes)
+
+        let perExpertEst = moeCount > 0 ? Int(Double(3 * descriptor.hidden * moeInter) * bytesPerParam) : 0
+        let totalExpertEst = moeCount > 0 ? min(rawWeightsBytes - (64 << 20), descriptor.numLayers * moeCount * perExpertEst) : 0
+        let topK = max(1, descriptor.expertsPerTok ?? 1)
+        let canStream = moeCount > 1 && totalExpertEst > 0 && perExpertEst > 0
+        let willStream = canStream && (
+            (tuning.residentExpertsPerLayer.map { $0 > 0 && $0 < moeCount } ?? false)
+                || (availBytes > 0 && rawWeightsBytes + onDisk.pleBytes > availBytes)
+        )
+        let hasNativeMTP = !isDFlash && descriptor.mtpLayers > 0 && !(willStream && mtpDrafts == 0)
+        let fixedScratch = QWHyperStreamRuntime.fixedRuntimeScratchBytes(
+            descriptor: descriptor, hasMTP: hasNativeMTP, hasDFlash: isDFlash,
+            dflashScratchBytes: dflashDelta.dflashScratchBytes, capacity: alignedCap,
+            maxSlots: willStream ? 1 : 4, hasVerifyStack: isDFlash || hasNativeMTP)
+        let prefillRows = willStream ? min(max(256, prefillChunkSize), 512) : min(max(256, prefillChunkSize), 1024)
+        let prefillScratch = QWHyperStreamRuntime.prefillActivationBytes(
+            descriptor: descriptor, maxRows: prefillRows, capacity: alignedCap)
+        let lsaClusterBytes = idxDim > 0 ? (qsaLayers * max(1, (alignedCap + 2047) / 2048) * 64 * idxDim * 2) : 0
+        let scratchBytes = fixedScratch + (willStream ? 0 : prefillScratch) + lsaClusterBytes
+        let weightsBytes: Int
+        if willStream {
+            let pleOverhead = descriptor.pleModuleIndices.isEmpty ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
+            let isTightHost = (physicalMemoryBytes ?? 0) > 0 && (physicalMemoryBytes ?? 0) <= (24 << 30)
+            let plan = FNGPUColdPlanning.plan(
+                totalWeightsBytes: rawWeightsBytes,
+                totalExpertBytes: totalExpertEst,
+                perExpertBytes: perExpertEst,
+                moeLayers: descriptor.numLayers,
+                totalExperts: moeCount,
+                topK: topK,
+                requestedResidentExperts: tuning.residentExpertsPerLayer,
+                availableBytes: availBytes,
+                fixedOverheadBytes: fixedScratch + pleOverhead + prefillScratch,
+                minKVBytes: alignedCap * perTokBytes,
+                safetyMarginBytes: isTightHost ? (1536 << 20) : (256 << 20))
+            weightsBytes = plan.effectiveWeightsBytes + pleOverhead
+        } else {
+            weightsBytes = rawWeightsBytes + onDisk.pleBytes
+        }
+
+        let fixedBytes = weightsBytes + scratchBytes
         let kvCap = availBytes > 0
             ? QWCapacityBudget.resolveKVCapacity(
                 alignedCap: alignedCap,

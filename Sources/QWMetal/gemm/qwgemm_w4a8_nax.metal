@@ -11,13 +11,41 @@
 #include "../include/qw_weight_basis.metalh"
 using namespace metal;
 
-template <uint BITS, uint SUBS, bool ALIGNED_M, int TM, int TN>
+template <uint BITS, uint SUBS, int TM, int TN>
+METAL_FUNC void qw_w4a8_nax_sub_step(
+    device const Tile16_IntNAX<BITS, SUBS>* W,
+    device const int8_t* xq_ptr,
+    uint K, uint g, uint sub, uint bTileBase, uint nTiles, uint lane,
+    thread NAXTile<int32_t, TM, TN>& Iacc)
+{
+    const uint Kg = K / (SUBS * 32u);
+    NAXTile<int8_t, TM, 2> Atile;
+    Atile.load(xq_ptr, int(K));
+
+    NAXTile<int8_t, TN, 2> Btile;
+    const_for_loop<0, TN, 1>([&](auto idx_n) {
+        const uint bt = bTileBase + idx_n.value;
+        if constexpr (BITS == 8u) {
+            const uint4 w = (bt < nTiles) ? W[size_t(bt) * Kg + g].qs[sub][lane] : uint4(0u);
+            Btile.template frag_at<idx_n.value, 0>() = as_type<vec<int8_t, 8>>(uint2(w.x, w.y));
+            Btile.template frag_at<idx_n.value, 1>() = as_type<vec<int8_t, 8>>(uint2(w.z, w.w));
+        } else {
+            const uint2 w = (bt < nTiles) ? W[size_t(bt) * Kg + g].qs[sub][lane] : uint2(0u);
+            Btile.template frag_at<idx_n.value, 0>() = as_type<vec<int8_t, 8>>(uint2(w.x & 0x0F0F0F0Fu, w.y & 0x0F0F0F0Fu));
+            Btile.template frag_at<idx_n.value, 1>() = as_type<vec<int8_t, 8>>(uint2((w.x >> 4u) & 0x0F0F0F0Fu, (w.y >> 4u) & 0x0F0F0F0Fu));
+        }
+    });
+
+    tile_matmad_nax(Iacc, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+}
+
+template <uint BITS, uint SUBS, int TM, int TN>
 METAL_FUNC void qw_w4a8_nax_kloop(
     device const Tile16_IntNAX<BITS, SUBS>* W,
     device const int8_t* xq_ptr,
     device const float* Xsc,
     device const float* Xsum,
-    uint M, uint K, uint gStart, uint gEnd, uint bTileBase, uint nTiles, short validM, short2 sc, uint lane,
+    uint M, uint K, uint gStart, uint gEnd, uint bTileBase, uint nTiles, short2 sc, uint lane,
     thread const uint* r_idx,
     thread NAXTile<float, TM, TN>& Dtile)
 {
@@ -28,30 +56,29 @@ METAL_FUNC void qw_w4a8_nax_kloop(
         NAXTile<int32_t, TM, TN> Iacc;
         Iacc.clear();
 
-        _Pragma("clang loop unroll_count(2)")
-        for (uint sub = 0; sub < SUBS; ++sub) {
-            NAXTile<int8_t, TM, 2> Atile;
-            if constexpr (ALIGNED_M) Atile.load(xq_ptr, int(K));
-            else Atile.load_safe(xq_ptr, int(K), short2(32, validM));
-            xq_ptr += 32;
-
-            NAXTile<int8_t, TN, 2> Btile;
-            const_for_loop<0, TN, 1>([&](auto idx_n) {
-                const uint bt = bTileBase + idx_n.value;
-                if constexpr (BITS == 8u) {
-                    const uint4 w = (bt < nTiles) ? W[size_t(bt) * Kg + g].qs[sub][lane] : uint4(0u);
-                    Btile.template frag_at<idx_n.value, 0>() = as_type<vec<int8_t, 8>>(uint2(w.x, w.y));
-                    Btile.template frag_at<idx_n.value, 1>() = as_type<vec<int8_t, 8>>(uint2(w.z, w.w));
-                } else {
-                    const uint2 w = (bt < nTiles) ? W[size_t(bt) * Kg + g].qs[sub][lane] : uint2(0u);
-                    Btile.template frag_at<idx_n.value, 0>() = as_type<vec<int8_t, 8>>(uint2(w.x & 0x0F0F0F0Fu, w.y & 0x0F0F0F0Fu));
-                    Btile.template frag_at<idx_n.value, 1>() = as_type<vec<int8_t, 8>>(uint2((w.x >> 4u) & 0x0F0F0F0Fu, (w.y >> 4u) & 0x0F0F0F0Fu));
-                }
-            });
-
-            tile_matmad_nax(Iacc, Atile, metal::bool_constant<false>{}, Btile, metal::bool_constant<true>{});
+        if constexpr (TM == 1 && TN == 1) {
+            _Pragma("clang loop unroll_count(2)")
+            for (uint sub = 0; sub < SUBS; ++sub) {
+                qw_w4a8_nax_sub_step<BITS, SUBS, TM, TN>(W, xq_ptr, K, g, sub, bTileBase, nTiles, lane, Iacc);
+                xq_ptr += 32;
+            }
+        } else {
+            _Pragma("clang loop unroll(disable)")
+            for (uint sub = 0; sub < SUBS; ++sub) {
+                qw_w4a8_nax_sub_step<BITS, SUBS, TM, TN>(W, xq_ptr, K, g, sub, bTileBase, nTiles, lane, Iacc);
+                xq_ptr += 32;
+            }
         }
 
+        const size_t gBase = size_t(g) * M;
+        float xscArr[TM * 2], xsArr[TM * 2];
+        _Pragma("clang loop unroll(full)")
+        for (int mm = 0; mm < TM; ++mm) {
+            const size_t gm0 = gBase + r_idx[mm * 2 + 0];
+            const size_t gm1 = gBase + r_idx[mm * 2 + 1];
+            xscArr[mm * 2 + 0] = Xsc[gm0]; xsArr[mm * 2 + 0] = Xsum[gm0];
+            xscArr[mm * 2 + 1] = Xsc[gm1]; xsArr[mm * 2 + 1] = Xsum[gm1];
+        }
         const_for_loop<0, TN, 1>([&](auto idx_n) {
             constexpr short nn = idx_n.value;
             const uint bt = bTileBase + nn;
@@ -60,30 +87,27 @@ METAL_FUNC void qw_w4a8_nax_kloop(
             const half2 h2 = as_type<half2>(raw.z), h3 = as_type<half2>(raw.w);
             const float sw[4] = {float(h0.x), float(h1.x), float(h2.x), float(h3.x)};
             const float sb[4] = {float(h0.y), float(h1.y), float(h2.y), float(h3.y)};
-            _Pragma("clang loop unroll(full)")
-            for (short mm = 0; mm < TM; ++mm) {
-                thread auto& d = Dtile.frag_at(mm, nn);
-                thread auto& iv = Iacc.frag_at(mm, nn);
-                _Pragma("clang loop unroll(full)")
-                for (short i = 0; i < 2; ++i) {
-                    const size_t gmIdx = size_t(g) * M + r_idx[mm * 2 + i];
-                    const float xsc = Xsc[gmIdx];
-                    const float xs  = Xsum[gmIdx];
-                    if constexpr (BITS == 8u) {
-                        const float xbs = xsc * xs;
-                        _Pragma("clang loop unroll(full)")
-                        for (short j = 0; j < 4; ++j) {
-                            d[i * 4 + j] = fma(float(iv[i * 4 + j]), sw[j] * xsc, fma(sb[j], xbs, d[i * 4 + j]));
-                        }
-                    } else {
-                        _Pragma("clang loop unroll(full)")
-                        for (short j = 0; j < 4; ++j) {
-                            const float grpDot = fma(sb[j], xs, float(iv[i * 4 + j]));
-                            d[i * 4 + j] = fma(grpDot, sw[j] * xsc, d[i * 4 + j]);
-                        }
+            const_for_loop<0, TM, 1>([&](auto idx_m) {
+                constexpr short mm = idx_m.value;
+                const float xsc0 = xscArr[mm * 2 + 0], xs0 = xsArr[mm * 2 + 0];
+                const float xsc1 = xscArr[mm * 2 + 1], xs1 = xsArr[mm * 2 + 1];
+                thread auto& d = Dtile.template frag_at<mm, nn>();
+                thread auto& iv = Iacc.template frag_at<mm, nn>();
+                if (BITS == 8u || QW_TILE16_DIRECT_BIAS) {
+                    const float xbs0 = xsc0 * xs0, xbs1 = xsc1 * xs1;
+                    _Pragma("clang loop unroll(full)")
+                    for (short j = 0; j < 4; ++j) {
+                        d[j]      = fma(float(iv[j]),      sw[j] * xsc0, fma(sb[j], xbs0, d[j]));
+                        d[4 + j]  = fma(float(iv[4 + j]),  sw[j] * xsc1, fma(sb[j], xbs1, d[4 + j]));
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (short j = 0; j < 4; ++j) {
+                        d[j]      = fma(fma(sb[j], xs0, float(iv[j])),      sw[j] * xsc0, d[j]);
+                        d[4 + j]  = fma(fma(sb[j], xs1, float(iv[4 + j])),  sw[j] * xsc1, d[4 + j]);
                     }
                 }
-            }
+            });
         });
     }
 }
@@ -122,11 +146,7 @@ METAL_FUNC void qw_w4a8_nax_gemm_impl(
 
     device const int8_t* xq_ptr = Xq + size_t(m0 + tm) * p.K;
     const uint nTiles = (p.N + 15u) >> 4u;
-    if (alignedM) {
-        qw_w4a8_nax_kloop<BITS, SUBS, true, TM, TN>(W, xq_ptr, Xsc, Xsum, p.M, p.K, 0u, Kg, bTileBase, nTiles, validM, sc, lane, r_idx, Dtile);
-    } else {
-        qw_w4a8_nax_kloop<BITS, SUBS, false, TM, TN>(W, xq_ptr, Xsc, Xsum, p.M, p.K, 0u, Kg, bTileBase, nTiles, validM, sc, lane, r_idx, Dtile);
-    }
+    qw_w4a8_nax_kloop<BITS, SUBS, TM, TN>(W, xq_ptr, Xsc, Xsum, p.M, p.K, 0u, Kg, bTileBase, nTiles, sc, lane, r_idx, Dtile);
 
     const uint epi = p.flags & 0xFFu;
     if (epi != 0u) {
@@ -148,6 +168,10 @@ METAL_FUNC void qw_w4a8_nax_gemm_impl(
         device float* out32 = (device float*)Y + size_t(m0 + tm) * p.yStride + (n0 + tn);
         if (alignedM && validN == SN) Dtile.store(out32, int(p.yStride));
         else Dtile.store_safe(out32, int(p.yStride), short2(validN, validM));
+    } else if ((p.flags & 0x400u) != 0u) {
+        device bfloat* outBF = (device bfloat*)Y + size_t(m0 + tm) * p.yStride + (n0 + tn);
+        if (alignedM && validN == SN) Dtile.store(outBF, int(p.yStride));
+        else Dtile.store_safe(outBF, int(p.yStride), short2(validN, validM));
     } else {
         device half* out16 = (device half*)Y + size_t(m0 + tm) * p.yStride + (n0 + tn);
         if (alignedM && validN == SN) Dtile.store(out16, int(p.yStride));
@@ -188,11 +212,7 @@ METAL_FUNC void qw_w4a8_nax_m16_wk2_impl(
         device const int8_t* xq_ptr = Xq + size_t(m0) * p.K + size_t(gStart) * GRP;
         const uint bTile = (n0 + tn) >> 4u;
         const uint nTiles = (p.N + 15u) >> 4u;
-        if (alignedM) {
-            qw_w4a8_nax_kloop<BITS, SUBS, true, 1, 1>(W, xq_ptr, Xsc, Xsum, p.M, p.K, gStart, gEnd, bTile, nTiles, validM, sc, lane, r_idx, Dtile);
-        } else {
-            qw_w4a8_nax_kloop<BITS, SUBS, false, 1, 1>(W, xq_ptr, Xsc, Xsum, p.M, p.K, gStart, gEnd, bTile, nTiles, validM, sc, lane, r_idx, Dtile);
-        }
+        qw_w4a8_nax_kloop<BITS, SUBS, 1, 1>(W, xq_ptr, Xsc, Xsum, p.M, p.K, gStart, gEnd, bTile, nTiles, sc, lane, r_idx, Dtile);
     }
 
     if (kSplit == 1u && n0 + tn < p.N) {
@@ -216,6 +236,10 @@ METAL_FUNC void qw_w4a8_nax_m16_wk2_impl(
             device float* out32 = (device float*)Y + size_t(m0) * p.yStride + (n0 + tn);
             if (alignedM && validN == 16) Dtile.store(out32, int(p.yStride));
             else Dtile.store_safe(out32, int(p.yStride), short2(validN, validM));
+        } else if ((p.flags & 0x400u) != 0u) {
+            device bfloat* outBF = (device bfloat*)Y + size_t(m0) * p.yStride + (n0 + tn);
+            if (alignedM && validN == 16) Dtile.store(outBF, int(p.yStride));
+            else Dtile.store_safe(outBF, int(p.yStride), short2(validN, validM));
         } else {
             device half* out16 = (device half*)Y + size_t(m0) * p.yStride + (n0 + tn);
             if (alignedM && validN == 16) Dtile.store(out16, int(p.yStride));
@@ -298,11 +322,7 @@ METAL_FUNC void qw_w4a8_nax_swiglu_impl(
 
         device const int8_t* xq_ptr = Xq + size_t(yRow + tm) * K;
         const uint nTiles = (isUp != 0u ? (2u * I) : I) >> 4u;
-        if (validM == SM) {
-            qw_w4a8_nax_kloop<BITS, SUBS, true, TM, TN>(W, xq_ptr, Xsc, Xsum, M, K, 0u, Kg, bTileBase, nTiles, validM, sc, lane, r_idx, Dtile);
-        } else {
-            qw_w4a8_nax_kloop<BITS, SUBS, false, TM, TN>(W, xq_ptr, Xsc, Xsum, M, K, 0u, Kg, bTileBase, nTiles, validM, sc, lane, r_idx, Dtile);
-        }
+        qw_w4a8_nax_kloop<BITS, SUBS, TM, TN>(W, xq_ptr, Xsc, Xsum, M, K, 0u, Kg, bTileBase, nTiles, sc, lane, r_idx, Dtile);
         Dtile.template store<half, BN_OUT, 1>(tgDst);
     }
 
@@ -312,7 +332,27 @@ METAL_FUNC void qw_w4a8_nax_swiglu_impl(
 
     threadgroup const half* tgGate = tgGU;
     threadgroup const half* tgUp   = tgGU + BM * BN_OUT;
-    if constexpr (BN_OUT == 64) {
+    if (QW_SWIGLU_ROTATE_OUT) {
+        constexpr uint numSG = uint(WM * WN);
+        _Pragma("clang loop unroll(disable)")
+        for (uint rr = sgid; rr < actualM; rr += numSG) {
+            device half* outRow = Y + size_t(yRow + rr) * yStride + yCol;
+            if constexpr (BN_OUT == 64) {
+                const float r0 = qwg_fwht32_lane_always_f32(
+                    qwg_swiglu_mul(float(tgGate[rr * 64u + lane]), float(tgUp[rr * 64u + lane])), lane);
+                if (lane < validCols) outRow[lane] = half(r0);
+                if (32u < validCols) {
+                    const float r1 = qwg_fwht32_lane_always_f32(
+                        qwg_swiglu_mul(float(tgGate[rr * 64u + 32u + lane]), float(tgUp[rr * 64u + 32u + lane])), lane);
+                    if (32u + lane < validCols) outRow[32u + lane] = half(r1);
+                }
+            } else {
+                const float r0 = qwg_fwht32_lane_always_f32(
+                    qwg_swiglu_mul(float(tgGate[rr * 32u + lane]), float(tgUp[rr * 32u + lane])), lane);
+                if (lane < validCols) outRow[lane] = half(r0);
+            }
+        }
+    } else if constexpr (BN_OUT == 64) {
         const uint col0 = (lid & 7u) * 8u;
         constexpr uint rowStep = uint(WM * WN * 4);
         _Pragma("clang loop unroll(disable)")
@@ -349,8 +389,6 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
 
     const uint tn = sgid * 16u;
     const short2 sc = BaseNAXFrag::get_coord();
-    const short validM = short(min(16u, p.M));
-    const bool alignedM = (validM == 16);
     const uint r_idx[2] = {min(uint(sc.y), p.M - 1u), min(uint(sc.y + 8), p.M - 1u)};
 
     NAXTile<float, 1, 1> Dtile;
@@ -359,11 +397,7 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
         const uint Kg = p.K / (SUBS * 32u);
         const uint bTile = (n0 + tn) >> 4u;
         const uint nTiles = (p.N + 15u) >> 4u;
-        if (alignedM) {
-            qw_w4a8_nax_kloop<BITS, SUBS, true, 1, 1>(W, Xq, Xsc, Xsum, p.M, p.K, 0u, Kg, bTile, nTiles, validM, sc, lane, r_idx, Dtile);
-        } else {
-            qw_w4a8_nax_kloop<BITS, SUBS, false, 1, 1>(W, Xq, Xsc, Xsum, p.M, p.K, 0u, Kg, bTile, nTiles, validM, sc, lane, r_idx, Dtile);
-        }
+        qw_w4a8_nax_kloop<BITS, SUBS, 1, 1>(W, Xq, Xsc, Xsum, p.M, p.K, 0u, Kg, bTile, nTiles, sc, lane, r_idx, Dtile);
         Dtile.template store<float, 64, 1>(tgLogits + tn);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -419,6 +453,16 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
     {                                                                           \
         qw_w4a8_nax_gemm_impl<BITS, SUBS, 16, 64, 1, 4>(W, Xq, Xsc, Xsum, Y, p, tgid, sgid, lane); \
     }                                                                           \
+    kernel void qwg_gemm_##PREFIX##_##TAG##_nax_m32(                            \
+        device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
+        device const int8_t* Xq [[buffer(1)]], device const float* Xsc [[buffer(2)]], \
+        device const float* Xsum [[buffer(3)]], device void* Y [[buffer(4)]],   \
+        constant QWW4A8Params& p [[buffer(5)]],                                 \
+        uint2 tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], \
+        uint lane [[thread_index_in_simdgroup]])                                \
+    {                                                                           \
+        qw_w4a8_nax_gemm_impl<BITS, SUBS, 32, 64, 2, 2>(W, Xq, Xsc, Xsum, Y, p, tgid, sgid, lane); \
+    }                                                                           \
     kernel void qwg_gemm_##PREFIX##_##TAG##_nax(                                \
         device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
         device const int8_t* Xq [[buffer(1)]], device const float* Xsc [[buffer(2)]], \
@@ -427,12 +471,7 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
         uint2 tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], \
         uint lane [[thread_index_in_simdgroup]])                                \
     {                                                                           \
-        const uint mode = p.flags >> 29u;                                       \
-        if (mode == 2u) {                                                       \
-            qw_w4a8_nax_gemm_impl<BITS, SUBS, 32, 64, 2, 2>(W, Xq, Xsc, Xsum, Y, p, tgid, sgid, lane); \
-        } else {                                                                \
-            qw_w4a8_nax_gemm_impl<BITS, SUBS, 64, 64, 2, 2>(W, Xq, Xsc, Xsum, Y, p, tgid, sgid, lane); \
-        }                                                                       \
+        qw_w4a8_nax_gemm_impl<BITS, SUBS, 64, 64, 2, 2>(W, Xq, Xsc, Xsum, Y, p, tgid, sgid, lane); \
     }                                                                           \
     kernel void qwg_gemm_##PREFIX##_##TAG##_swiglu_nax_m16(                     \
         device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
@@ -450,6 +489,18 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
             qw_w4a8_nax_swiglu_impl<BITS, SUBS, 16, 32, 1, 4>(W, Xq, Xsc, Xsum, Y, M, I, K, yStride, tgid, lid, sgid, lane, tgGU); \
         }                                                                       \
     }                                                                           \
+    kernel void qwg_gemm_##PREFIX##_##TAG##_swiglu_nax_m32(                     \
+        device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
+        device const int8_t* Xq [[buffer(1)]], device const float* Xsc [[buffer(2)]], \
+        device const float* Xsum [[buffer(3)]], device half* Y [[buffer(4)]],   \
+        constant uint4& miks [[buffer(5)]],                                     \
+        uint2 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]], \
+        uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+    {                                                                           \
+        threadgroup half tgGU[2048];                                            \
+        const uint M = miks.x & 0x00FFFFFFu, I = miks.y, K = miks.z, yStride = miks.w; \
+        qw_w4a8_nax_swiglu_impl<BITS, SUBS, 32, 32, 2, 2>(W, Xq, Xsc, Xsum, Y, M, I, K, yStride, tgid, lid, sgid, lane, tgGU); \
+    }                                                                           \
     kernel void qwg_gemm_##PREFIX##_##TAG##_swiglu_nax(                         \
         device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \
         device const int8_t* Xq [[buffer(1)]], device const float* Xsc [[buffer(2)]], \
@@ -459,12 +510,8 @@ METAL_FUNC void qw_w4a8_nax_head_argmax_impl(
         uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
     {                                                                           \
         threadgroup half tgGU[4096];                                            \
-        const uint M = miks.x & 0x00FFFFFFu, mode = miks.x >> 29u, I = miks.y, K = miks.z, yStride = miks.w; \
-        if (mode == 2u) {                                                       \
-            qw_w4a8_nax_swiglu_impl<BITS, SUBS, 32, 32, 2, 2>(W, Xq, Xsc, Xsum, Y, M, I, K, yStride, tgid, lid, sgid, lane, tgGU); \
-        } else {                                                                \
-            qw_w4a8_nax_swiglu_impl<BITS, SUBS, 64, 32, 2, 2>(W, Xq, Xsc, Xsum, Y, M, I, K, yStride, tgid, lid, sgid, lane, tgGU); \
-        }                                                                       \
+        const uint M = miks.x & 0x00FFFFFFu, I = miks.y, K = miks.z, yStride = miks.w; \
+        qw_w4a8_nax_swiglu_impl<BITS, SUBS, 64, 32, 2, 2>(W, Xq, Xsc, Xsum, Y, M, I, K, yStride, tgid, lid, sgid, lane, tgGU); \
     }                                                                           \
     kernel void qwg_head_##PREFIX##_##TAG##_nax_argmax(                         \
         device const Tile16_IntNAX<BITS, SUBS>* W [[buffer(0)]],                \

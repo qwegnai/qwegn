@@ -625,7 +625,12 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
         let hca = QWModelDescriptor.HCAConfig(
             compressRatios: [4], defaultCompressRatio: 4, qHeads: 16, kvHeads: 4, headDim: 128,
             qLoraRank: 512, kvLoraRank: 512, qkNopeHeadDim: 128, qkRopeHeadDim: 64,
-            vHeadDim: 128, oGroups: 8, oLoraRank: 512, slidingWindow: 1024, compressRopeTheta: 1e6
+            vHeadDim: 128, oGroups: 8, oLoraRank: 512, slidingWindow: 1024, compressRopeTheta: 1e6,
+            kvSourceLayerIds: [0], indexSourceLayerIds: [0], indexHeads: 32, indexHeadDim: 128, indexTopK: 512
+        )
+        let engram = QWModelDescriptor.EngramConfig(
+            layerIds: [1], numEmbeddings: [1024], maxNgramSize: 4, vocabSize: 1024,
+            nHeads: 8, headDim: 256, padTokenId: 2, compressedVocabSize: 512
         )
         func makeGeo(
             headDim: Int = 128,
@@ -651,7 +656,8 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
                 pleLayerIds: nil, pleEmbedDim: nil, pleConvKernel: nil,
                 ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil, makeNgramVocabDivisibleBy: nil, splitNgramParts: nil,
                 mtpLayers: 2, mtpUseDedicatedEmbeddings: false, eosTokenId: 2,
-                mhcConfig: mhc, hcaConfig: hca, blockSparseGQAConfig: mbsa, mlaConfig: mla, kdaConfig: kda,
+                mhcConfig: mhc, hcaConfig: hca, blockSparseGQAConfig: mbsa,
+                engramConfig: hca != nil ? engram : nil, mlaConfig: mla, kdaConfig: kda,
                 attentionSinkRelConfig: sinkRel, useSandwichNorm: useSandwichNorm,
                 gatedNormConfig: includeGatedNorm ? gatedNorm : nil,
                 normScaleConfig: normScaleConfig
@@ -680,12 +686,14 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
             .nativeAffine(bits: 4, group: 32), .nativeAffine(bits: 4, group: 64),
             .nativeAffine(bits: 8, group: 32), .nativeAffine(bits: 8, group: 64),
             .shvq(bits: 1, group: 32), .shvq(bits: 1, group: 64),
-            .shvq(bits: 15, group: 32), .shvq(bits: 15, group: 64),
+            .shvq(bits: 15, group: 32), .shvq(bits: 15, group: 64), .shvq(bits: 15, group: 128),
             .shvq(bits: 2, group: 32), .shvq(bits: 2, group: 64), .shvq(bits: 2, group: 128),
             .shvq(bits: 3, group: 32), .shvq(bits: 3, group: 64),
             .shvq(bits: 4, group: 32), .shvq(bits: 4, group: 64),
-            .w4a8Swiz(group: 64), .w4a8Swiz(group: 128), .w4a8Swiz(group: 256),
-            .w8a8Swiz(group: 64), .w8a8Swiz(group: 128),
+            .w4a8Swiz(group: 64, rotated: false), .w4a8Swiz(group: 128, rotated: false), .w4a8Swiz(group: 256, rotated: false),
+            .w8a8Swiz(group: 64, rotated: false), .w8a8Swiz(group: 128, rotated: false),
+            .w4a8Swiz(group: 64, rotated: true), .w4a8Swiz(group: 128, rotated: true), .w4a8Swiz(group: 256, rotated: true),
+            .w8a8Swiz(group: 64, rotated: true), .w8a8Swiz(group: 128, rotated: true), .swar(bits: 3, group: 64),
         ]
         let profiles: [QWRuntimeDoorPlanner.ActiveQuantProfile] = [
             .init(containerKinds: allContainers,

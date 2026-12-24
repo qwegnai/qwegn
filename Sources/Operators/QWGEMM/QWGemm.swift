@@ -152,6 +152,20 @@ public enum QWGemm {
         switch wQ4.containerKind {
         case .incumbentHQ4G32:
             break
+        case .swar:
+            guard y32 == nil else {
+                throw QWGemmError.badWeights("dual-store encodeH16 requires incumbent container")
+            }
+            if plan.epilogue == .siluMulPair {
+                try QWGemmSWAR.encodeSwiGLU(
+                    enc, hal: hal, weight: wQ4, x: x, out16: y16,
+                    rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp,
+                    rotateOut: fuseFwht32 && wQ4.isRotated
+                )
+            } else {
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y16, rows: 1)
+            }
+            return
         case .w4a8Swiz, .w8a8Swiz:
             guard y32 == nil else {
                 throw QWGemmError.badWeights("dual-store encodeH16 requires incumbent container")
@@ -159,7 +173,8 @@ public enum QWGemm {
             if plan.epilogue == .siluMulPair {
                 try QWGemmW4A8.encodeSwiGLU(
                     enc, hal: hal, weight: wQ4, x: x, out16: y16,
-                    rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp
+                    rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp,
+                    rotateOut: fuseFwht32 && wQ4.isRotated
                 )
             } else {
                 try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y16, rows: 1)
@@ -272,6 +287,20 @@ public enum QWGemm {
         switch wQ4.containerKind {
         case .incumbentHQ4G32:
             break
+        case .swar:
+            let mRows = (plan.backend == .handQ4gSkinny) ? (plan.kernel == "qwg_skinny_m3" ? 3 : 2) : 1
+            if plan.epilogue == .none {
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: wQ4, x: x, y: y, rows: mRows)
+                return
+            }
+            if plan.epilogue == .siluMulPair, y.shape.dtype == .f16 {
+                try QWGemmSWAR.encodeSwiGLU(
+                    enc, hal: hal, weight: wQ4, x: x, out16: y,
+                    rows: mRows, intermediate: wQ4.n / 2
+                )
+                return
+            }
+            throw QWGemmError.badWeights("non-incumbent silu_pair requires f16 output, got \(y.shape.dtype)")
         case .w4a8Swiz, .w8a8Swiz:
             let mRows = (plan.backend == .handQ4gSkinny) ? (plan.kernel == "qwg_skinny_m3" ? 3 : 2) : 1
             if plan.epilogue == .none {

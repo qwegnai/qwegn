@@ -599,7 +599,7 @@ final class QWDFlashKernelParityTests: XCTestCase {
             targetDescriptor: moeHCDesc, packPath: discovered, drafts: 7, selectorTopK: 16
         ))
 
-        var policy = QWDFlashAdaptivePolicy(isSparseMoE: true)
+        var policy = QWAdaptiveDraftPolicy(isSparseMoE: true)
         XCTAssertEqual(policy.selectDraftCount(maxDrafts: 7), 3)
         policy.observeRound(draftCount: 3, accepted: 1, roundMs: 31.0)
         XCTAssertTrue([1, 2, 3, 5, 7].contains(policy.selectDraftCount(maxDrafts: 7)))

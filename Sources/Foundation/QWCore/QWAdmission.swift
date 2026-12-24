@@ -209,16 +209,31 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         var rawBytes = 0
 
         if let hca = d.hcaConfig {
-            let hcaCount = d.compressedAttentionLayers.count
-            let perHCA = d.hidden * hca.qLoraRank
-                + hca.qLoraRank * hca.qHeads * hca.headDim
-                + (hca.gatedAttnUseQLora ? hca.qLoraRank : d.hidden) * (hca.oGroups * hca.oLoraRank)
-                + d.hidden * (hca.kvHeads * hca.headDim)
-                + 2 * d.hidden * hca.headDim
-                + hca.oGroups * hca.oLoraRank * ((hca.qHeads / max(1, hca.oGroups)) * hca.vHeadDim)
-                + d.hidden * (hca.oGroups * hca.oLoraRank)
-            trunkElems += hcaCount * perHCA
-            rawBytes += hcaCount * (hca.slidingWindow * hca.headDim * 4 + hca.qHeads * hca.qHeads * 4)
+            let hcaLayers = d.compressedAttentionLayers
+            for l in hcaLayers {
+                let ratio = hca.compressRatio(forLayer: l)
+                let gateElems = hca.hasOutputGate
+                    ? (hca.gatedAttnUseQLora ? hca.qLoraRank : d.hidden) * (hca.oGroups * hca.oLoraRank) : 0
+                let compElems = (hca.isKVSource(layer: l) && ratio > 0)
+                    ? ((ratio > 1 ? 2 : 1) * d.hidden * hca.headDim) : 0
+                let idxElems: Int = hca.isIndexSource(layer: l)
+                    ? (hca.qLoraRank * hca.indexHeads * hca.indexHeadDim
+                       + d.hidden * hca.indexHeads
+                       + (hca.isKVSource(layer: l) ? hca.headDim * hca.indexHeadDim : 0)) : 0
+                let perHCA = d.hidden * hca.qLoraRank
+                    + hca.qLoraRank * hca.qHeads * hca.headDim
+                    + gateElems + d.hidden * (hca.kvHeads * hca.headDim) + compElems + idxElems
+                    + hca.oGroups * hca.oLoraRank * ((hca.qHeads / max(1, hca.oGroups)) * hca.vHeadDim)
+                    + d.hidden * (hca.oGroups * hca.oLoraRank)
+                trunkElems += perHCA
+                if hca.hasCompressorAPE { rawBytes += hca.slidingWindow * hca.headDim * 4 }
+                if hca.useVHA { rawBytes += hca.qHeads * hca.qHeads * 4 }
+            }
+        }
+        if let eng = d.engramConfig {
+            let mhcMult = d.mhcConfig?.streams ?? 1
+            trunkElems += eng.layerIds.count * eng.projInputDim * d.hidden * (mhcMult + 1)
+            rawBytes += eng.layerIds.count * mhcMult * d.hidden * 4
         }
 
         let mlaCount = d.fullAttentionLayers.count
@@ -396,10 +411,22 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         if hcaLayers > 0 || d.hybridMLAConfig != nil || (d.mlaConfig != nil && !d.mlaUseNoPE) {
             var totalKV = 0
             if let hca = d.hcaConfig, hcaLayers > 0 {
-                let ratio = max(1, hca.defaultCompressRatio)
-                let compTokens = (contextTokens + ratio - 1) / ratio
                 let ringTokens = min(contextTokens, hca.slidingWindow)
-                totalKV += hcaLayers * (compTokens + ringTokens) * hca.kvHeads * hca.headDim * 2
+                if hca.hasSharedKV {
+                    for src in hca.kvSourceLayerIds {
+                        let ratio = max(1, hca.compressRatio(forLayer: src))
+                        let compTokens = (contextTokens + ratio - 1) / ratio
+                        totalKV += kvDtype.kvBytes(elements: compTokens * hca.kvHeads * hca.headDim)
+                        if hca.hasLearnedIndexer {
+                            totalKV += compTokens * hca.indexHeadDim * 2
+                        }
+                    }
+                    totalKV += hcaLayers * ringTokens * hca.kvHeads * hca.headDim * 2
+                } else {
+                    let ratio = max(1, hca.defaultCompressRatio)
+                    let compTokens = (contextTokens + ratio - 1) / ratio
+                    totalKV += hcaLayers * (compTokens + ringTokens) * hca.kvHeads * hca.headDim * 2
+                }
             }
             if let mla = d.mlaConfig ?? d.hybridMLAConfig.map({
                 QWModelDescriptor.MLAConfig(qHeads: $0.qHeads, qProjection: $0.qLoraRank > 0 ? .factored(rank: $0.qLoraRank) : .direct, kvLoraRank: $0.kvLoraRank, qkNopeHeadDim: $0.qkNopeHeadDim, qkRopeHeadDim: $0.qkRopeHeadDim, vHeadDim: $0.vHeadDim)

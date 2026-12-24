@@ -178,4 +178,96 @@ final class QWStartupModelPersistenceTests: XCTestCase {
         XCTAssertEqual(decDefaultStatus, 200)
         XCTAssertEqual(QWSettingsManager.shared.loadSettings(from: settingsURL).decisionModelPackPath, "/tmp/mock-dec-default")
     }
+
+    func testLastSessionStoreTracksLoadsAndUnloadsWithoutClearingSettingsDefaults() async throws {
+        let (dir, settingsURL) = try makeTempSettingsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (tok, tpl) = try makeTokenizerAndTemplate()
+
+        let cfg = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/primary-session.qwp",
+            modelName: "PrimarySessionTest",
+            maxContext: 2048,
+            host: "127.0.0.1",
+            port: 0
+        )
+        let backend = StubModelBackend(config: cfg)
+        let actor = QWEngineLifecycleActor(
+            config: cfg,
+            logger: QWServerLogger(level: .none),
+            decisionLoader: { packPath, computeUnit, _, _, _ in
+                let decBackend = StubDecisionBackend(
+                    decisionConfig: QWDecisionModelConfig.synthesizedVerbalizer(vocabSize: 258),
+                    maxContextLength: 2048
+                ) { _ in QWDecisionBackendOutput(slotOutputs: [], promptTokens: 2, latencyMs: 1.0) }
+                return QWLoadedDecisionSidecar(
+                    runner: QWDecisionRunner(tokenizer: tok, backend: decBackend),
+                    modelName: URL(fileURLWithPath: packPath).lastPathComponent,
+                    packPath: packPath,
+                    backendKind: "metal4",
+                    computeUnit: computeUnit.rawValue,
+                    estimatedBytes: 64 << 20
+                )
+            },
+            load: { _, _, _ in QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl) }
+        )
+        let server = QWHttpServer(
+            actor: actor, host: "127.0.0.1", port: 0,
+            logger: QWServerLogger(level: .none), settingsFileURL: settingsURL
+        )
+        try server.start()
+        defer { server.stop() }
+        setenv("QWG_ALLOW_UNREGISTERED_MODEL_PATHS", "1", 1)
+        defer { unsetenv("QWG_ALLOW_UNREGISTERED_MODEL_PATHS") }
+        let base = try XCTUnwrap(URL(string: "http://127.0.0.1:\(try XCTUnwrap(server.testListenPort))"))
+
+        let loadStatus = try await postJSON(base.appendingPathComponent("v1/models/load"))
+        XCTAssertEqual(loadStatus, 200)
+        let decLoadStatus = try await postJSON(
+            base.appendingPathComponent("v1/decisions/model/load"),
+            body: ["pack_path": "/tmp/mock-dec-session"]
+        )
+        XCTAssertEqual(decLoadStatus, 200)
+        let loadedSnap = try XCTUnwrap(QWLastSessionModelsStore.load(forSettingsURL: settingsURL))
+        XCTAssertEqual(loadedSnap.primaryPackPath, "/dummy/primary-session.qwp")
+        XCTAssertEqual(loadedSnap.decisionPackPath, "/tmp/mock-dec-session")
+
+        let unloadPrimaryStatus = try await postJSON(base.appendingPathComponent("v1/models/unload"))
+        XCTAssertEqual(unloadPrimaryStatus, 200)
+        let afterPrimaryUnload = try XCTUnwrap(QWLastSessionModelsStore.load(forSettingsURL: settingsURL))
+        XCTAssertNil(afterPrimaryUnload.primaryPackPath)
+        XCTAssertEqual(afterPrimaryUnload.decisionPackPath, "/tmp/mock-dec-session")
+        XCTAssertEqual(QWSettingsManager.shared.loadSettings(from: settingsURL).modelPackPath, "/dummy/primary-session.qwp")
+
+        let unloadDecStatus = try await postJSON(base.appendingPathComponent("v1/decisions/model/unload"))
+        XCTAssertEqual(unloadDecStatus, 200)
+        let afterDecisionUnload = try XCTUnwrap(QWLastSessionModelsStore.load(forSettingsURL: settingsURL))
+        XCTAssertNil(afterDecisionUnload.decisionPackPath)
+        XCTAssertEqual(QWSettingsManager.shared.loadSettings(from: settingsURL).decisionModelPackPath, "/tmp/mock-dec-session")
+
+        let ephemeralStatus = try await postJSON(base.appendingPathComponent("v1/models/load"), body: ["persist": false])
+        XCTAssertEqual(ephemeralStatus, 200)
+        let afterEphemeral = try XCTUnwrap(QWLastSessionModelsStore.load(forSettingsURL: settingsURL))
+        XCTAssertNil(afterEphemeral.primaryPackPath)
+    }
+
+    func testLegacyLazyLoadMigrationFlipsOnceAndRespectsLaterOptIn() throws {
+        let (dir, settingsURL) = try makeTempSettingsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var legacy = QWServerSettings()
+        legacy.lazyLoad = true
+        let manager = QWSettingsManager()
+        try manager.saveSettings(legacy, to: settingsURL)
+
+        manager.migrateLegacyLazyLoadDefaultIfNeeded(settingsURL: settingsURL)
+        XCTAssertFalse(manager.loadSettings(from: settingsURL).lazyLoad)
+        let marker = dir.appendingPathComponent(".migrated-eager-restore")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+
+        var explicitLazy = manager.loadSettings(from: settingsURL)
+        explicitLazy.lazyLoad = true
+        try manager.saveSettings(explicitLazy, to: settingsURL)
+        manager.migrateLegacyLazyLoadDefaultIfNeeded(settingsURL: settingsURL)
+        XCTAssertTrue(manager.loadSettings(from: settingsURL).lazyLoad)
+    }
 }

@@ -38,7 +38,7 @@ extension QWEngineDriver.WeightLoader {
 
     mutating func loadMoERouterAndScale(
         _ blk: String, experts: Int, coldE: Int
-    ) throws -> (router: QWTensorValue, bias: QWTensorValue?, scaleParam: QWTensorValue?, perm: [Int]?) {
+    ) throws -> (router: QWTensorValue, bias: QWTensorValue?, biasVL: QWTensorValue?, scaleParam: QWTensorValue?, perm: [Int]?) {
         let H = geometry.hidden
         let split = geometry.moeSplitFeatureRouting
         let routerRows = split ? (2 * experts) : experts
@@ -67,10 +67,13 @@ extension QWEngineDriver.WeightLoader {
         let scaleName = hasTensor(blk + "mlp.routed_scaling_factor_param")
             ? (blk + "mlp.routed_scaling_factor_param")
             : (blk + "block_sparse_moe.gate.routed_scaling_factor_param")
+        let biasVLName = blk + "mlp.gate.e_score_correction_bias_vl"
+        let hasBiasVL = geometry.descriptor.moeRoutingConfig?.hasVisionExpertBias == true && hasTensor(biasVLName)
 
         if canPermute {
             let rawR = try readRouterFloats()
             let rawB = try rawFloats(biasName, experts)
+            let rawBVL = hasBiasVL ? try rawFloats(biasVLName, experts) : nil
             let rawS = geometry.routedScalingFactorLearnable ? try rawFloats(scaleName, experts) : nil
             let rawLn2 = (try? rawFloats(blk + "post_attention_layernorm.weight", H))
                 ?? [Float](repeating: 1.0, count: H)
@@ -106,6 +109,12 @@ extension QWEngineDriver.WeightLoader {
             }
             let rT = try allocateF32(permR)
             let bT = try allocateF32(permB)
+            let bVLT: QWTensorValue?
+            if let rawBVL {
+                bVLT = try allocateF32(perm.map { rawBVL[$0] })
+            } else {
+                bVLT = nil
+            }
             let sT: QWTensorValue?
             if let rawS {
                 let permS = perm.map { rawS[$0] }
@@ -113,7 +122,7 @@ extension QWEngineDriver.WeightLoader {
             } else {
                 sT = nil
             }
-            return (rT, bT, sT, perm)
+            return (rT, bT, bVLT, sT, perm)
         }
 
         let rT: QWTensorValue
@@ -127,8 +136,9 @@ extension QWEngineDriver.WeightLoader {
             rT = try allocateF32(try readRouterFloats())
         }
         let bT = geometry.hasBiasCorrectedRouter ? try f32w(biasName, experts) : nil
+        let bVLT = hasBiasVL ? try f32w(biasVLName, experts) : nil
         let sT = geometry.routedScalingFactorLearnable ? try f32w(scaleName, experts) : nil
-        return (rT, bT, sT, nil)
+        return (rT, bT, bVLT, sT, nil)
     }
 
     mutating func loadLatentBottleneckIfNeeded(_ blk: String) throws -> QWMoEOperator.LatentBottleneck? {
@@ -255,18 +265,26 @@ extension QWEngineDriver.WeightLoader {
         let oGroups = max(1, hca.oGroups)
         let oLoraRank = hca.oLoraRank
         let groupIn = (qHeads / oGroups) * headDim
-        let compRatio = max(1, hca.defaultCompressRatio)
+        let ratio = hca.compressRatio(forLayer: layer)
+        let isKVSrc = hca.isKVSource(layer: layer)
+        let isIdxSrc = hca.isIndexSource(layer: layer)
+        let fusedInRows = qRank + (isKVSrc && ratio > 0 ? (ratio == 1 ? 2 * headDim : 3 * headDim) : headDim)
 
         let wFusedIn: QWWeightView
         if hasTensor(blk + "self_attn.fused_in_proj.weight") {
-            wFusedIn = try q4(blk + "self_attn.fused_in_proj.weight", n: qRank + 3 * headDim, k: h)
+            wFusedIn = try q4(blk + "self_attn.fused_in_proj.weight", n: fusedInRows, k: h)
         } else {
-            let (big, _) = try concatQ4([
+            var parts: [(String, Int)] = [
                 (blk + "self_attn.linear_q_down_proj.weight", qRank),
                 (blk + "self_attn.linear_kv_proj.weight", headDim),
-                (blk + "self_attn.core_attention.compressor.linear_wkv.weight", headDim),
-                (blk + "self_attn.core_attention.compressor.linear_wgate.weight", headDim)
-            ], k: h)
+            ]
+            if isKVSrc && ratio > 0 {
+                parts.append((blk + "self_attn.core_attention.compressor.linear_wkv.weight", headDim))
+                if ratio > 1 {
+                    parts.append((blk + "self_attn.core_attention.compressor.linear_wgate.weight", headDim))
+                }
+            }
+            let (big, _) = try concatQ4(parts, k: h)
             wFusedIn = big
         }
         let qNormW = try f16w(
@@ -279,27 +297,61 @@ extension QWEngineDriver.WeightLoader {
                 ? (blk + "self_attn.kv_norm.weight")
                 : (blk + "self_attn.kv_layernorm.weight"),
             headDim)
-        let compNormW = try f16w(
-            hasTensor(blk + "self_attn.comp_norm.weight")
-                ? (blk + "self_attn.comp_norm.weight")
-                : (blk + "self_attn.core_attention.compressor.norm.weight"),
-            headDim)
-        let ape = try f32w(
-            hasTensor(blk + "self_attn.compressor.ape")
-                ? (blk + "self_attn.compressor.ape")
-                : (blk + "self_attn.core_attention.compressor.ape"),
-            compRatio * headDim)
+        let compNormW: QWTensorValue?
+        let ape: QWTensorValue?
+        if isKVSrc && ratio > 0 {
+            compNormW = try f16w(
+                hasTensor(blk + "self_attn.comp_norm.weight")
+                    ? (blk + "self_attn.comp_norm.weight")
+                    : (blk + "self_attn.core_attention.compressor.norm.weight"),
+                headDim)
+            ape = hca.hasCompressorAPE ? try f32w(
+                hasTensor(blk + "self_attn.compressor.ape")
+                    ? (blk + "self_attn.compressor.ape")
+                    : (blk + "self_attn.core_attention.compressor.ape"),
+                ratio * headDim) : nil
+        } else {
+            compNormW = nil
+            ape = nil
+        }
 
+        let indexerWQB: QWWeightView?
+        let indexerWeightsProj: QWTensorValue?
+        let indexerWK: QWTensorValue?
+        let indexerKNormW: QWTensorValue?
+        if isIdxSrc && hca.hasLearnedIndexer {
+            let idxH = max(1, hca.indexHeads)
+            let idxD = max(32, hca.indexHeadDim)
+            indexerWQB = try q4(blk + "self_attn.indexer.wq_b.weight", n: idxH * idxD, k: qRank)
+            var wpFloats = try rawFloats(blk + "self_attn.indexer.weights_proj.weight", idxH * h)
+            if hl.weightBasis.rotatesActivations { Self.fwht32OrthoInPlace(&wpFloats) }
+            indexerWeightsProj = try allocateF16(wpFloats)
+            if isKVSrc {
+                indexerWK = try f16w(blk + "self_attn.indexer.wk.weight", idxD * headDim)
+                indexerKNormW = try f16w(blk + "self_attn.indexer.k_norm.weight", idxD)
+            } else {
+                indexerWK = nil
+                indexerKNormW = nil
+            }
+        } else {
+            indexerWQB = nil
+            indexerWeightsProj = nil
+            indexerWK = nil
+            indexerKNormW = nil
+        }
+
+        let qUpRows = qHeads * headDim + (hca.hasOutputGate ? oGroups * oLoraRank : 0)
         let wQUpGate: QWWeightView
         if hasTensor(blk + "self_attn.q_up_gate_proj.weight") {
-            wQUpGate = try q4(blk + "self_attn.q_up_gate_proj.weight",
-                              n: qHeads * headDim + oGroups * oLoraRank, k: qRank)
-        } else {
+            wQUpGate = try q4(blk + "self_attn.q_up_gate_proj.weight", n: qUpRows, k: qRank)
+        } else if hca.hasOutputGate {
             let (big, _) = try concatQ4([
                 (blk + "self_attn.linear_q_up_proj.weight", qHeads * headDim),
                 (blk + "self_attn.gate_proj.weight", oGroups * oLoraRank)
             ], k: qRank)
             wQUpGate = big
+        } else {
+            wQUpGate = try q4(blk + "self_attn.linear_q_up_proj.weight", n: qHeads * headDim, k: qRank)
         }
         let woA = try q4(
             hasTensor(blk + "self_attn.wo_a.weight")
@@ -323,7 +375,9 @@ extension QWEngineDriver.WeightLoader {
             wFusedIn: wFusedIn, qNormW: qNormW, kvNormW: kvNormW, compNormW: compNormW,
             ape: ape, wQUpGate: wQUpGate, woA: woA, woARawF16: nil, woB: woB,
             vhaMix: vhaMix, attnSink: attnSink,
-            lsaWQIdx: lsaPair?.wq, lsaWKIdx: lsaPair?.wk
+            lsaWQIdx: lsaPair?.wq, lsaWKIdx: lsaPair?.wk,
+            indexerWQB: indexerWQB, indexerWeightsProj: indexerWeightsProj,
+            indexerWK: indexerWK, indexerKNormW: indexerKNormW
         )
         let mhcW: QWEngineDriver.MHCLayerWeights?
         if let mhc = geometry.mhcConfig, layer >= mhc.start, layer < mhc.end {
@@ -331,10 +385,20 @@ extension QWEngineDriver.WeightLoader {
         } else {
             mhcW = nil
         }
+        let engramW: QWEngineDriver.EngramLayerWeights?
+        if let eg = geometry.engramConfig, eg.layerIds.contains(layer) {
+            let egCols = (eg.maxNgramSize - 1) * eg.nHeads * eg.headDim
+            let egStreams = geometry.mhcConfig?.streams ?? 4
+            let wkv = try q4(blk + "engram.wkv.weight", n: (egStreams + 1) * h, k: egCols)
+            let qkW = try f32w(blk + "engram.qk_weight", egStreams * h)
+            engramW = QWEngineDriver.EngramLayerWeights(wkv: wkv, qkWeight: qkW)
+        } else {
+            engramW = nil
+        }
         return QWEngineDriver.LayerW(
             ln1: ln1, ln2: ln2, gu: gu, down: down,
             kind: moe == nil ? .hca : .hcaMoe,
-            gdn: nil, attn: nil, moe: moe, mhc: mhcW, hca: hcaW
+            gdn: nil, attn: nil, moe: moe, mhc: mhcW, hca: hcaW, engram: engramW
         )
     }
 

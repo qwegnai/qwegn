@@ -19,6 +19,13 @@ def _resolve_hq_layout(entry):
         return GROUP, BLOCK_BYTES, "hq4_g32_m5"
     if not isinstance(hq, dict):
         raise ValueError(f"invalid hq metadata: {hq!r}")
+    if hq.get("vq") == "swar1":
+        if set(hq) != {"bits", "group", "vq"}:
+            raise ValueError(f"invalid swar1 metadata keys: {hq!r}")
+        bits, group = hq["bits"], hq["group"]
+        if type(bits) is not int or type(group) is not int or bits != 3 or group != 64:
+            raise ValueError(f"unsupported swar1 metadata: {hq!r}")
+        return group, 384, "swar3_g64"
     if hq.get("vq") == "shvq1":
         if set(hq) != {"bits", "group", "vq"}:
             raise ValueError(f"invalid shvq metadata keys: {hq!r}")
@@ -28,20 +35,22 @@ def _resolve_hq_layout(entry):
         if bits not in SHVQ_VALID_BITS or group not in SHVQ_VALID_GROUPS:
             raise ValueError(f"unsupported shvq metadata: {hq!r}")
         return group, shvq_block_bytes(bits, group), f"shvq{bits}_g{group}"
-    if hq.get("vq") == "w4a8":
+    if hq.get("vq") in ("w4a8", "hq4a8"):
+        vq = hq["vq"]
         if set(hq) != {"bits", "group", "vq"}:
-            raise ValueError(f"invalid w4a8 metadata keys: {hq!r}")
+            raise ValueError(f"invalid {vq} metadata keys: {hq!r}")
         bits, group = hq["bits"], hq["group"]
         if type(bits) is not int or type(group) is not int or bits != 4 or group not in (64, 128, 256):
-            raise ValueError(f"unsupported w4a8 metadata: {hq!r}")
-        return group, hq_block_bytes(4, group), f"w4a8_g{group}"
-    if hq.get("vq") == "w8a8":
+            raise ValueError(f"unsupported {vq} metadata: {hq!r}")
+        return group, hq_block_bytes(4, group), f"{vq}_g{group}"
+    if hq.get("vq") in ("w8a8", "hq8a8"):
+        vq = hq["vq"]
         if set(hq) != {"bits", "group", "vq"}:
-            raise ValueError(f"invalid w8a8 metadata keys: {hq!r}")
+            raise ValueError(f"invalid {vq} metadata keys: {hq!r}")
         bits, group = hq["bits"], hq["group"]
         if type(bits) is not int or type(group) is not int or bits != 8 or group not in (64, 128):
-            raise ValueError(f"unsupported w8a8 metadata: {hq!r}")
-        return group, hq_block_bytes(8, group), f"w8a8_g{group}"
+            raise ValueError(f"unsupported {vq} metadata: {hq!r}")
+        return group, hq_block_bytes(8, group), f"{vq}_g{group}"
     if hq.get("vq") == "aq":
         if set(hq) != {"bits", "group", "vq"}:
             raise ValueError(f"invalid aq metadata keys: {hq!r}")
@@ -89,7 +98,18 @@ def planes(entry):
         raise ValueError("raw tensor must be BF16, F32, or U8")
     if "experts" in entry:
         grp, bbytes, kind_tag = _resolve_hq_layout(entry)
-        is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_"))
+        if kind_tag == "swar3_g64":
+            from swar import swar_slab_bytes
+            if len(shape) != 3 or shape[1] % 16 or shape[2] % grp:
+                raise ValueError(f"invalid SWAR expert stack shape: {shape}")
+            E, N, K = shape
+            if entry["experts"] != E:
+                raise ValueError("experts count does not match shape[0]")
+            e_hq4 = swar_slab_bytes(3, N, K)
+            if entry.get("e_hq4") != e_hq4:
+                raise ValueError(f"expert e_hq4 {entry.get('e_hq4')} != {e_hq4} (SWAR)")
+            return [("hq4_off", E * e_hq4, "hq4")]
+        is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_", "hq4a8_", "hq8a8_"))
         if len(shape) != 3 or shape[1] % 2 or shape[2] % grp or (is_tile16 and shape[1] % 16):
             raise ValueError(f"invalid expert stack shape: {shape} for group {grp} ({kind_tag})")
         E, N, K = shape
@@ -109,7 +129,12 @@ def planes(entry):
         return [("hq8_off", n * k, "hq8"),
                 ("hq8_s_off", n * (k // GROUP) * 2, "hq8")]
     grp, bbytes, kind_tag = _resolve_hq_layout(entry)
-    is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_"))
+    if kind_tag == "swar3_g64":
+        from swar import swar_slab_bytes
+        if len(shape) != 2 or shape[0] % 16 or shape[1] % grp:
+            raise ValueError(f"invalid SWAR tensor shape: {shape}")
+        return [("hq4_off", swar_slab_bytes(3, shape[0], shape[1]), "hq4")]
+    is_tile16 = kind_tag.startswith(("w4a8_", "w8a8_", "hq4a8_", "hq8a8_"))
     if len(shape) != 2 or shape[1] % grp or (is_tile16 and shape[0] % 16):
         raise ValueError(f"invalid HQ tensor shape: {shape} for group {grp} ({kind_tag})")
     n, k = shape

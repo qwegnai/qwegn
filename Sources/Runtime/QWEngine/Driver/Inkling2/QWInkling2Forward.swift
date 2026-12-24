@@ -337,13 +337,12 @@ final class QWInkling2Forward: @unchecked Sendable {
         )
 
         let faEnc = try beginEncoder(.flashAttn)
-        try encodeAttentionBlock(
+        let ranSparse = try encodeAttentionBlock(
             faEnc, visit: visit, lw: lw, kv: kv, proj: proj, t: t, posOffset: posOffset,
             useLSA: useSlotLSA, forceDenseAttention: forceDenseAttention, treePlan: treePlan
         )
-        if QWLSAExactMassProbe.isEnabled, t == 1, useSlotLSA, !lw.isSliding, !forceDenseAttention,
+        if QWLSAExactMassProbe.isEnabled, t == 1, ranSparse,
            let lsa = lsaOperator, let fullAttnIdx = globalVisitToAttnIndex[visit],
-           posOffset >= lsa.config.denseBypassThreshold,
            QWLSAExactMassProbe.shouldProbe(
                arch: "sink-rel", layerIndex: fullAttnIdx, totalLayers: globalVisitToAttnIndex.count, pos: posOffset
            ),

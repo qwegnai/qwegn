@@ -545,6 +545,10 @@ func inspectReportDistinguishesHQAndAQKinds() throws {
             "w_hq8": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 8, "group": 32]],
             "w_aq4": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 32, "vq": "aq"]],
             "w_shvq": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 32, "vq": "shvq1"]],
+            "w_hq4a8": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 64, "vq": "hq4a8"]],
+            "w_hq8a8": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 8, "group": 64, "vq": "hq8a8"]],
+            "w_w4a8": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 4, "group": 64, "vq": "w4a8"]],
+            "w_swar3": ["shape": [32, 64], "hq4_off": 12, "hq": ["bits": 3, "group": 64, "vq": "swar1"]],
         ],
     ]
     let hdrData = try JSONSerialization.data(withJSONObject: headerObj, options: [.sortedKeys])
@@ -566,4 +570,66 @@ func inspectReportDistinguishesHQAndAQKinds() throws {
     #expect(kinds["w_hq8"] == "hq8_g32")
     #expect(kinds["w_aq4"] == "aq4_g32")
     #expect(kinds["w_shvq"] == "shvq4_g32")
+    #expect(kinds["w_hq4a8"] == "hq4a8_g64")
+    #expect(kinds["w_hq8a8"] == "hq8a8_g64")
+    #expect(kinds["w_w4a8"] == "w4a8_g64")
+    #expect(kinds["w_swar3"] == "swar3_g64")
+}
+
+@Test("isSupportedQuantSpec accepts HQ/SHVQ/Tile16 and rejects Q8/AQ/invalid specs")
+func supportedQuantSpecGrammar() {
+    let accepted = [
+        "q4g", "hq4_g32_m5", "hq8_g32", "shvq4_g64", "shvq15_g64",
+        "w4a8", "w4a8_g64", "w4a8_g128", "w4a8_g256",
+        "w8a8", "w8a8_g64", "w8a8_g128",
+        "W4A8_G64", "W8A8_G128",
+    ]
+    for spec in accepted {
+        #expect(QWCli.isSupportedQuantSpec(spec), "expected accepted: \(spec)")
+    }
+    let rejected = [
+        "q8", "q8_0", "aq4_g32", "w4a8_g32", "w8a8_g32", "w8a8_g256",
+        "hq5_g32", "hq8_g32_m5", "shvq5_g64", "",
+    ]
+    for spec in rejected {
+        #expect(!QWCli.isSupportedQuantSpec(spec), "expected rejected: \(spec)")
+    }
+}
+
+@Test("validateQuantSpecs enforces basis consistency across overrides")
+func quantSpecBasisConsistency() {
+    #expect(QWCli.validateQuantSpecs(quant: "w4a8_g64", headQuant: "w8a8_g64") == nil)
+    #expect(QWCli.validateQuantSpecs(quant: "hq4_g64", denseQuant: "hq8_g32", headQuant: "hq8_g32") == nil)
+    #expect(QWCli.validateQuantSpecs(quant: "w4a8_g64", headQuant: "hq8_g32") != nil)
+    #expect(QWCli.validateQuantSpecs(quant: "hq4_g32_m5", headQuant: "w8a8_g64") != nil)
+    #expect(QWCli.validateQuantSpecs(quant: "w4a8_g64", expertQuant: "shvq4_g64") != nil)
+}
+
+@Test("quantizePlan forwards Tile16 overrides, --head-quant, and --ngram-quant")
+func quantizePlanTile16Overrides() {
+    let scripts = URL(fileURLWithPath: "/tmp/repo/Scripts")
+    let out = URL(fileURLWithPath: "/tmp/out-pack")
+    let plan = QWCli.quantizePlan(
+        repo: "org/model",
+        outPack: out,
+        quant: "w4a8_g64",
+        scriptsDir: scripts,
+        denseQuant: "w4a8_g64",
+        expertQuant: "w4a8_g64",
+        expertDownQuant: "w4a8_g64",
+        headQuant: "w8a8_g64",
+        ngramQuant: "vq4_g32"
+    )
+    let tail = Array(plan.command.dropFirst(2))
+    let expected = [
+        "--model", "org/model",
+        "--out", "/tmp/out-pack",
+        "--quant", "w4a8_g64",
+        "--dense-quant", "w4a8_g64",
+        "--expert-quant", "w4a8_g64",
+        "--expert-down-quant", "w4a8_g64",
+        "--head-quant", "w8a8_g64",
+        "--ngram-quant", "vq4_g32",
+    ]
+    #expect(tail.elementsEqual(expected))
 }

@@ -15,7 +15,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWMTP
 import QWQuant
@@ -151,11 +150,22 @@ class DenseLayerKernel: @unchecked Sendable {
         if let mhc = lw.mhc, let mhcCfg = geometry.mhcConfig,
            let mhcStream = sc.mhcStream, let mhcControls = sc.mhcControls {
             let prevP = l > 0 ? (plan.indices.contains(l - 1) ? plan[l - 1] : (l - 1)) : -1
-            let hasDeferredPrevFFN = (p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1)
+            let flushHere = driver.needsFlushBeforeLayer(p)
+            let hasDeferredPrevFFN = !flushHere && (p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1)
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
             if p == mhcCfg.start {
-                try driver.encodeMHCEnter(enc, x: sc.x, stream: mhcStream, rows: 1)
+                try driver.encodeMHCEnter(enc, x: sc.x, stream: mhcStream, controls: mhcControls, rows: 1)
+            }
+            if lw.engram != nil {
+                try driver.encodeEngramIfNeeded(enc, physicalLayer: p, mhcStream: mhcStream, imageMask: nil, rows: 1)
+            }
+            if context.seedDSparkTap, driver.dsparkDrafter?.config.captureBeforeLayer == true {
+                driver.encodeDSparkTargetTapIfNeeded(
+                    enc, physicalLayer: p, nextPhysicalLayer: nextP,
+                    mhcStream: mhcStream, mhcControls: mhcControls,
+                    branchDn16: sc.dn16, residualX16: sc.x,
+                    srcRowOffset: 0, dstRowOffset: 0, rows: 1, beforeLayer: true)
             }
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                            gamma: lw.ln1, controls: mhcControls, out: sc.ln1,
@@ -194,7 +204,8 @@ class DenseLayerKernel: @unchecked Sendable {
             enc = driver.activeEnc ?? context.enc
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+            let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
+            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start) && !nextNeedsFlush
             if !deferPostFFN {
                 if isLeave, mhcCfg.hasExitHead, let exitH = driver.mhcExitHead {
                     try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: sc.dn16,
@@ -321,13 +332,28 @@ class DenseLayerKernel: @unchecked Sendable {
                 ? driver.prefixRows(psc.dn32, rows: T, cols: H, dt: .f32)
                 : driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16)
             let prevP = l > 0 ? (plan.indices.contains(l - 1) ? plan[l - 1] : (l - 1)) : -1
+            let flushHere = driver.needsFlushBeforeLayer(p)
             let hasDeferredPrevFFN = isolated
                 ? false
-                : ((p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1))
+                : (!flushHere && (p != mhcCfg.start) && (prevP >= mhcCfg.start && prevP < mhcCfg.end - 1))
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
             if p == mhcCfg.start {
-                try driver.encodeMHCEnter(enc, x: activeX, stream: mhcStream, rows: T)
+                try driver.encodeMHCEnter(enc, x: activeX, stream: mhcStream, controls: mhcControls, rows: T)
+            }
+            if !isolated, lw.engram != nil {
+                try driver.encodeEngramIfNeeded(
+                    enc, physicalLayer: p, mhcStream: mhcStream,
+                    imageMask: driver.activePrefillImageMask, rows: T)
+            }
+            if !isolated, let dCap = context.dsparkCapture,
+               driver.dsparkDrafter?.config.captureBeforeLayer == true {
+                driver.encodeDSparkTargetTapIfNeeded(
+                    enc, physicalLayer: p, nextPhysicalLayer: nextP,
+                    mhcStream: mhcStream, mhcControls: mhcControls,
+                    branchDn16: driver.prefixRows(psc.dn16, rows: T, cols: H, dt: .f16),
+                    residualX16: driver.prefixRows(psc.x, rows: T, cols: H, dt: .f16),
+                    srcRowOffset: dCap.localStart, dstRowOffset: 0, rows: dCap.captureRows, beforeLayer: true)
             }
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                            gamma: lw.ln1, controls: mhcControls, out: activeLn1,
@@ -350,7 +376,8 @@ class DenseLayerKernel: @unchecked Sendable {
             enc = driver.activeEnc ?? context.enc
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-            let deferPostFFN = isolated ? false : (!isLeave && nextIsMHC && (nextP != mhcCfg.start))
+            let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
+            let deferPostFFN = isolated ? false : (!isLeave && nextIsMHC && (nextP != mhcCfg.start) && !nextNeedsFlush)
             if !deferPostFFN {
                 if isLeave, mhcCfg.hasExitHead {
                     try driver.encodeMHCMerge(enc, stream: mhcStream, branchOut: activeDn,
@@ -562,7 +589,7 @@ class DenseLayerKernel: @unchecked Sendable {
                 ? psc.dn16
                 : try driver.sharedBatchMLP().downRows
             if p == mhcCfg.start {
-                try driver.encodeMHCEnter(curEnc, x: activeX, stream: mhcStream, rows: B)
+                try driver.encodeMHCEnter(curEnc, x: activeX, stream: mhcStream, controls: mhcControls, rows: B)
                 curEnc.memoryBarrier(scope: .buffers)
             }
             try driver.encodeMHCRouterNorm(
@@ -636,7 +663,8 @@ class DenseLayerKernel: @unchecked Sendable {
            let mhcStream = psc.mhcStream, let mhcControls = psc.mhcControls {
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+            let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
+            let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start) && !nextNeedsFlush
             if !deferPostFFN {
                 let activeDn = driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16)
                 if isLeave, mhcCfg.hasExitHead, let exitH = driver.mhcExitHead {

@@ -69,6 +69,9 @@ extension QWHyperStreamRuntime {
                 collectTensor(moe.gateAndSharedBF16)
                 collectWeight(moe.gateUp)
                 collectWeight(moe.down)
+                if let cgu = moe.coldGateUp { collectWeight(cgu) }
+                if let cdn = moe.coldDown { collectWeight(cdn) }
+                if let gm = moe.coldStreamer?.gpuSlotMap { candidates.append(gm) }
                 collectWeight(moe.sharedGateUp)
                 collectWeight(moe.sharedDown)
                 collectTensor(moe.sharedGateScalar)

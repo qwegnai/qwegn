@@ -316,4 +316,126 @@ final class QWEmeansDeterminismOverflowTests: XCTestCase {
             XCTAssertTrue(mlaAuto.emeansCoarseEnabled, "lsaMode=auto must enable MLA e-means coarse pruning (<41K flat bypass)")
         }
     }
+
+    private static func populateOutlierFixture(
+        numMacros: Int,
+        cPtr: UnsafeMutablePointer<UInt16>,
+        mPtr: UnsafeMutablePointer<UInt16>,
+        sPtr: UnsafeMutablePointer<UInt16>,
+        pPtr: UnsafeMutablePointer<UInt16>
+    ) -> [Int32] {
+        var outlierPools: [Int32] = []
+        outlierPools.reserveCapacity(numMacros * 8)
+        for m in 0..<numMacros {
+            var localOff = 0
+            for c in 0..<64 {
+                let gC = m * 64 + c
+                let isOutlier = c >= 56
+                let cnt = isOutlier ? 1 : (c < 48 ? 18 : 19)
+                sPtr[gC * 2] = UInt16(localOff)
+                sPtr[gC * 2 + 1] = UInt16(cnt)
+                let score: Float = isOutlier ? 0.95 : (m < 10 ? 0.70 : 0.30)
+                cPtr[gC * 64] = Float16(score).bitPattern
+                for k in 0..<cnt {
+                    let localPool = localOff + k
+                    mPtr[m * 1024 + localPool] = UInt16(localPool)
+                    let gp = m * 1024 + localPool
+                    if isOutlier { outlierPools.append(Int32(gp)) }
+                    pPtr[gp * 64] = Float16(isOutlier ? 2.0 : (m < 10 ? 1.0 : 0.1)).bitPattern
+                }
+                localOff += cnt
+            }
+        }
+        return outlierPools
+    }
+
+    func testPoolWeightedSelectionPreventsOutlierUnderflowFallback() throws {
+        try XCTSkipUnless(Self.hal.caps.isMetal4TensorCapable,
+                          "32 KiB-TG / multi-TG atomic e-means selector requires Metal 4 hardware")
+        let numMacros = 80, numClusters = 80 * 64, numPools = 80 * 1024
+        let candCap = 16_384, budget = 2048, window = 128, probe = 480, pos0 = numPools + window
+        let hal = Self.hal
+        let pipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
+        let psoCoarse = try hal.pipeline("qwg_emeans_lsa_score_coarse")
+        let psoCands = try hal.pipeline("qwg_emeans_lsa_score_cands")
+        let psoFallback = try hal.pipeline("qwg_emeans_lsa_flat_fallback")
+
+        let buf = hal.device.makeBuffer(length: 32 << 20, options: .storageModeShared)!
+        memset(buf.contents(), 0, buf.length)
+        let reg = QWMRegion(buffer: buf, base: 0, length: buf.length)
+        var cursor = 0
+        func alloc(_ shape: [Int], _ dtype: QWDType) -> QWTensorValue {
+            let tv = QWTensorValue(region: reg, offset: cursor, shape: QWTensorShape(shape, dtype))
+            cursor = (cursor + max(256, tv.bytes) + 255) & ~255
+            return tv
+        }
+        let qIdx = alloc([1, 64], .f16), pooled = alloc([numPools + window + 16, 64], .f16)
+        let centroids = alloc([numClusters, 64], .f16), members = alloc([numPools / 2], .i32)
+        let spans = alloc([numClusters], .i32), cScore = alloc([1, numClusters], .i32)
+        let uHist = alloc([1, 512], .i32), candState = alloc([2], .i32)
+        let candPools = alloc([1, candCap], .i32), candU = alloc([1, candCap], .i32)
+        let blockList = alloc([1, budget + window + 16], .i32), blockCount = alloc([1], .i32)
+
+        let ptr = reg.pointer
+        ptr.advanced(by: qIdx.offset).assumingMemoryBound(to: UInt16.self)[0] = Float16(1.0).bitPattern
+        let outlierPools = Self.populateOutlierFixture(
+            numMacros: numMacros,
+            cPtr: ptr.advanced(by: centroids.offset).assumingMemoryBound(to: UInt16.self),
+            mPtr: ptr.advanced(by: members.offset).assumingMemoryBound(to: UInt16.self),
+            sPtr: ptr.advanced(by: spans.offset).assumingMemoryBound(to: UInt16.self),
+            pPtr: ptr.advanced(by: pooled.offset).assumingMemoryBound(to: UInt16.self))
+
+        let csr = QWCoarsePoolIndex.LayerCSR(
+            centroids: centroids, memberPools: members, clusterSpans: spans, maxMacros: numMacros)
+        let scratch = QWCoarsePoolIndex.Scratch(
+            cScore: cScore, uHist: uHist, candState: candState, candPools: candPools, candU: candU,
+            maxBatchRows: 1, clusterStride: numClusters, candCap: candCap)
+        var prm = QWCoarsePoolIndex.SelectParams(
+            T: 1, pos0: pos0, indexDim: 64, budgetBlocks: budget, windowBlocks: window,
+            hasSink: false, writeCount: true, listStride: budget + window + 16, rowStep: 1, maxRow: 1,
+            clusterStride: numClusters, probeClusters: probe, candCap: candCap, poolShift: 0)
+        let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
+        let tpg = MTLSize(width: 256, height: 1, depth: 1)
+
+        guard let (cb1, enc1) = hal.begin() else { XCTFail("hal.begin"); return }
+        enc1.setComputePipelineState(psoCoarse)
+        qIdx.bind(enc1, index: 0); csr.centroids.bind(enc1, index: 1); csr.clusterSpans.bind(enc1, index: 2)
+        scratch.cScore.bind(enc1, index: 3); scratch.uHist.bind(enc1, index: 4)
+        enc1.setBytes(&prm, length: plen, index: 5)
+        enc1.dispatchThreadgroups(MTLSize(width: (numClusters + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+        enc1.setComputePipelineState(pipes.collect)
+        csr.memberPools.bind(enc1, index: 0); csr.clusterSpans.bind(enc1, index: 1); scratch.cScore.bind(enc1, index: 2)
+        scratch.uHist.bind(enc1, index: 3); scratch.candState.bind(enc1, index: 4); scratch.candPools.bind(enc1, index: 5)
+        enc1.setBytes(&prm, length: plen, index: 6)
+        enc1.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+        hal.end(cb1, enc1); cb1.waitUntilCompleted(); XCTAssertNil(cb1.error)
+
+        let cs = ptr.advanced(by: candState.offset).assumingMemoryBound(to: UInt32.self)
+        XCTAssertEqual(cs[1], 0, "640 tiny 1-pool outlier clusters must not trigger underflow fallback")
+        XCTAssertGreaterThanOrEqual(Int(cs[0]), probe * 12, "pool-weighted collect must reach target pool budget")
+        XCTAssertLessThanOrEqual(Int(cs[0]), candCap, "pool-weighted collect must stay within candCap")
+
+        guard let (cb2, enc2) = hal.begin() else { XCTFail("hal.begin 2"); return }
+        enc2.setComputePipelineState(psoCands)
+        qIdx.bind(enc2, index: 0); pooled.bind(enc2, index: 1); scratch.candState.bind(enc2, index: 2)
+        scratch.candPools.bind(enc2, index: 3); scratch.candU.bind(enc2, index: 4); enc2.setBytes(&prm, length: plen, index: 5)
+        enc2.dispatchThreadgroups(MTLSize(width: (candCap + 255) / 256, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+        enc2.setComputePipelineState(pipes.finalize)
+        blockList.bind(enc2, index: 0); blockCount.bind(enc2, index: 1); scratch.uHist.bind(enc2, index: 2)
+        scratch.candState.bind(enc2, index: 3); scratch.candPools.bind(enc2, index: 4); scratch.candU.bind(enc2, index: 5)
+        enc2.setBytes(&prm, length: plen, index: 6)
+        enc2.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+        enc2.setComputePipelineState(psoFallback)
+        qIdx.bind(enc2, index: 0); pooled.bind(enc2, index: 1); scratch.candState.bind(enc2, index: 2)
+        blockList.bind(enc2, index: 3); blockCount.bind(enc2, index: 4); enc2.setBytes(&prm, length: plen, index: 5)
+        enc2.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: tpg)
+        hal.end(cb2, enc2); cb2.waitUntilCompleted(); XCTAssertNil(cb2.error)
+
+        let cnt = Int(ptr.advanced(by: blockCount.offset).assumingMemoryBound(to: UInt32.self)[0])
+        XCTAssertEqual(cnt, budget + window)
+        let selected = Set(UnsafeBufferPointer(
+            start: ptr.advanced(by: blockList.offset).assumingMemoryBound(to: Int32.self), count: cnt))
+        for op in outlierPools { XCTAssertTrue(selected.contains(op), "outlier pool \(op) must survive") }
+        XCTAssertEqual(cs[0], 0); XCTAssertEqual(cs[1], 0)
+    }
 }

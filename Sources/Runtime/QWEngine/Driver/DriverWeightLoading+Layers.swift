@@ -39,6 +39,7 @@ extension QWEngineDriver.WeightLoader {
             let routed = try loadMoERouterAndScale(blk, experts: experts, coldE: coldE)
             let router = routed.router
             let routerBias = routed.bias
+            let routerBiasVL = routed.biasVL
             let routedScaleParam = routed.scaleParam
             let expertPerm = routed.perm
             let gu: QWWeightView
@@ -98,7 +99,9 @@ extension QWEngineDriver.WeightLoader {
                 let dnEntry = try? pk?.entry(resolveName(dnName))
                 let maybeGu: QWWeightView? = (guEntry?.isInt8NAX == true)
                     ? QWWeightView(blocks: guBlocks, n: resE * 2 * I, k: outDim,
-                                   containerKind: guEntry!.isW8A8 ? .w8a8Swiz(group: guEntry!.hqGroup) : .w4a8Swiz(group: guEntry!.hqGroup))
+                                   containerKind: guEntry!.isW8A8
+                                       ? .w8a8Swiz(group: guEntry!.hqGroup, rotated: guEntry!.isRotatedHQ)
+                                       : .w4a8Swiz(group: guEntry!.hqGroup, rotated: guEntry!.isRotatedHQ))
                     : QWWeightView(blocks: guBlocks, n: resE * 2 * I, k: outDim,
                                    bits: guEntry?.hqBits ?? format.expertBits,
                                    groupSize: guEntry?.hqGroup ?? format.expertGroupSize,
@@ -107,15 +110,19 @@ extension QWEngineDriver.WeightLoader {
                                    isSHVQ: guEntry?.isSHVQ ?? format.expertIsSHVQ)
                 let maybeDn: QWWeightView? = (dnEntry?.isInt8NAX == true)
                     ? QWWeightView(blocks: downBlocks, n: resE * outDim, k: I,
-                                   containerKind: dnEntry!.isW8A8 ? .w8a8Swiz(group: dnEntry!.hqGroup) : .w4a8Swiz(group: dnEntry!.hqGroup))
+                                   containerKind: dnEntry!.isW8A8
+                                       ? .w8a8Swiz(group: dnEntry!.hqGroup, rotated: dnEntry!.isRotatedHQ)
+                                       : .w4a8Swiz(group: dnEntry!.hqGroup, rotated: dnEntry!.isRotatedHQ))
                     : QWWeightView(blocks: downBlocks, n: resE * outDim, k: I,
                                    bits: dnEntry?.hqBits ?? format.expertDownBits,
                                    groupSize: dnEntry?.hqGroup ?? format.expertDownGroupSize,
                                    isRotated: hl.weightBasis.rotatesActivations,
                                    isIncumbentContainer: dnEntry?.isIncumbentHQ4 ?? format.expertDownIsIncumbentContainer,
                                    isSHVQ: dnEntry?.isSHVQ ?? format.expertDownIsSHVQ)
-                guard let guView = maybeGu, let downView = maybeDn else {
-                    throw QWEngineDriverError.weightMissing(guName, "moe bank view invalid")
+                guard let guView = maybeGu, let downView = maybeDn,
+                      guView.isRotated == hl.weightBasis.rotatesActivations,
+                      downView.isRotated == hl.weightBasis.rotatesActivations else {
+                    throw QWEngineDriverError.weightMissing(guName, "moe bank view invalid or basis mismatch")
                 }
                 gu = guView
                 down = downView
@@ -223,6 +230,7 @@ extension QWEngineDriver.WeightLoader {
                         sharedGateUp: sharedGateUp, sharedDown: sharedDown,
                         sharedGateScalar: sharedGateScalar,
                         routerBias: routerBias,
+                        routerBiasVL: routerBiasVL,
                         routedScaleParam: routedScaleParam,
                         splitFeatureRouting: geometry.moeSplitFeatureRouting,
                         latent: latent,
@@ -230,6 +238,7 @@ extension QWEngineDriver.WeightLoader {
                         coldGateUpB: coldBanksB?.gu, coldDownB: coldBanksB?.down,
                         coldStreamer: coldStreamer,
                         useSigmoidScore: geometry.descriptor.moeRoutingConfig?.scoreFunction == "sigmoid",
+                        useSqrtSoftplusScore: geometry.descriptor.moeRoutingConfig?.scoreFunction == "sqrtsoftplus",
                         nGroup: geometry.descriptor.moeRoutingConfig?.nGroup ?? 1,
                         topkGroup: geometry.descriptor.moeRoutingConfig?.topkGroup ?? 1,
                         groupTopM: geometry.descriptor.moeRoutingConfig?.groupTopM ?? 1,

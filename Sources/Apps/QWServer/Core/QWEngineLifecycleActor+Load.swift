@@ -340,5 +340,14 @@ extension QWEngineLifecycleActor {
         for waiter in waiters { waiter.resume(returning: result) }
     }
 
+    /// Registers callbacks invoked only on implicit request-driven loads (never explicit `persist: false` calls).
+    public func setSessionModelHooks(
+        onImplicitPrimaryLoaded: (@Sendable (String, String) -> Void)?,
+        onImplicitDecisionLoaded: (@Sendable (String, String, Bool) -> Void)?
+    ) {
+        self.onImplicitPrimaryLoaded = onImplicitPrimaryLoaded
+        self.onImplicitDecisionLoaded = onImplicitDecisionLoaded
+    }
+
     // handleChatCompletion and incremental wire encoding live in QWEngineLifecycleActor+Chat.swift.
 }

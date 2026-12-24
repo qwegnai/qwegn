@@ -289,7 +289,7 @@ final class QWMTPDraftEncoder {
         let draftViews: [QWWeightView] = [
             weights.fc, weights.qkvProj, weights.o, weights.gu.view, weights.down
         ] + (weights.mla.map { [$0.qBProj] } ?? [])
-        for v in draftViews where !v.isIncumbentContainer {
+        for v in draftViews where !v.isIncumbentContainer && !v.isInt8NAX {
             for optionalKernel in [
                 QWGemmAQ.decodeKernelName(bits: v.bits, group: v.groupSize, isSHVQ: v.isSHVQ),
                 QWGemmAQ.headArgmaxKernelName(bits: v.bits, group: v.groupSize, isSHVQ: v.isSHVQ),
@@ -302,7 +302,19 @@ final class QWMTPDraftEncoder {
         if let mtpSwiGLUClamp {
             _ = try hal.pipeline("qwg_gemv_q4g_silu_pair_h16", swigluClamp: mtpSwiGLUClamp)
         }
-        if !weights.gu.view.isIncumbentContainer,
+        var warmedInt8NAX: Set<String> = []
+        for v in draftViews where v.isInt8NAX {
+            let key = "\(v.bits):\(v.groupSize)"
+            guard warmedInt8NAX.insert(key).inserted else { continue }
+            let specs = QWGemmW4A8.requiredSpecs(
+                group: v.groupSize, bits: v.bits, useNAX: hal.caps.isMetal4TensorCapable,
+                swigluClamps: mtpSwiGLUClamp.map { [$0] } ?? []
+            )
+            for spec in specs {
+                _ = try hal.pipeline(spec.name, swigluClamp: spec.swigluClamp)
+            }
+        }
+        if !weights.gu.view.isIncumbentContainer && !weights.gu.view.isInt8NAX,
            let siluName = QWGemmAQ.siluPairKernelName(bits: weights.gu.view.bits,
                                                       group: weights.gu.view.groupSize,
                                                       isSHVQ: weights.gu.view.isSHVQ) {
@@ -625,6 +637,38 @@ final class QWMTPDraftEncoder {
             enc.memoryBarrier(scope: .buffers)
             try scratch.selector.encodeGreedy(enc, hal: hal, logits: scratch.draftLogits,
                                               ordering: .numericalDraft, destination: outToken)
+            return
+        }
+        if view.isInt8NAX {
+            let nTG = QWGemmW4A8.headArgmaxSlots(
+                vocabN: vocabulary, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+            let keyBytes = nTG * 4
+            guard view.n == vocabulary, view.k == geometry.hidden,
+                  scratch.partials.length >= 2 * keyBytes,
+                  outToken.shape.dtype == .i32, outToken.shape.elementCount == 1,
+                  (outToken.region.base + outToken.offset) % 4 == 0 else {
+                throw QWEngineDriverError.state("draft fused head argmax geometry is invalid")
+            }
+            let keysHi = QWTensorValue(region: scratch.partials, offset: 0,
+                                       shape: QWTensorShape([nTG], .i32))
+            let keysLo = QWTensorValue(region: scratch.partials, offset: keyBytes,
+                                       shape: QWTensorShape([nTG], .i32))
+            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
+                enc, hal: hal, weight: view, x: scratch.postNorm,
+                y: writeLogits ? scratch.draftLogits : nil,
+                keysHi: keysHi, keysLo: keysLo, dummyY: scratch.draftLogits,
+                rows: 1, vocabN: vocabulary,
+                logitScale: geometry.logitOutputMultiplier, softcap: softcap)
+            var slots32 = UInt32(slots)
+            let psoArgmaxFin = try hal.pipeline("qwg_head_argmax_fin")
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(psoArgmaxFin)
+            keysHi.bind(enc, index: 0)
+            keysLo.bind(enc, index: 1)
+            outToken.bind(enc, index: 2)
+            enc.setBytes(&slots32, length: 4, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: psoArgmaxFin.clampedSimdThreads(1024), height: 1, depth: 1))
             return
         }
         if !view.isIncumbentContainer {

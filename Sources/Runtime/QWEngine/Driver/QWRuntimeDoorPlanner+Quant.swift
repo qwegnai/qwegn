@@ -12,7 +12,7 @@ extension QWRuntimeDoorPlanner {
         public enum HeadKind: Sendable, Equatable {
             case f16
             case bf16
-            case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool, isW4A8: Bool = false, isW8A8: Bool = false)
+            case q4g(isIncumbent: Bool, isAQ4: Bool, bits: Int, group: Int, isSHVQ: Bool, isW4A8: Bool = false, isW8A8: Bool = false, isSWAR: Bool = false, isRotated: Bool = false)
 
             func headPipelineKind(includeBF16F16Fallback: Bool) -> QWHeadPipelineKind {
                 switch self {
@@ -20,7 +20,7 @@ extension QWRuntimeDoorPlanner {
                     return .f16
                 case .bf16:
                     return .bf16(includeF16Fallback: includeBF16F16Fallback)
-                case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8):
+                case .q4g(let isIncumbent, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8, let isSWAR, _):
                     return .q4g(
                         isIncumbent: isIncumbent,
                         isAQ4: isAQ4,
@@ -28,7 +28,8 @@ extension QWRuntimeDoorPlanner {
                         group: group,
                         isSHVQ: isSHVQ,
                         isW4A8: isW4A8,
-                        isW8A8: isW8A8
+                        isW8A8: isW8A8,
+                        isSWAR: isSWAR
                     )
                 }
             }
@@ -53,7 +54,7 @@ extension QWRuntimeDoorPlanner {
                 switch kind {
                 case .nativeAffine(4, 32), .rotatedHQ(4, 32):
                     return true
-                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq, .w4a8Swiz, .w8a8Swiz, .bf16, .f16:
+                case .incumbentHQ4G32, .nativeAffine, .rotatedHQ, .shvq, .w4a8Swiz, .w8a8Swiz, .swar, .bf16, .f16:
                     return false
                 }
             }
@@ -117,23 +118,27 @@ extension QWRuntimeDoorPlanner {
                             let isInc = kind.isIncumbentContainer
                             headKind = .q4g(
                                 isIncumbent: isInc,
-                                isAQ4: !isInc && !kind.isInt8NAX,
+                                isAQ4: !isInc && !kind.isInt8NAX && !kind.isSWAR,
                                 bits: kind.bits,
                                 group: kind.groupSize,
                                 isSHVQ: kind.isSHVQ,
                                 isW4A8: kind.isW4A8,
-                                isW8A8: kind.isW8A8
+                                isW8A8: kind.isW8A8,
+                                isSWAR: kind.isSWAR,
+                                isRotated: kind.isRotated
                             )
                         } else if isEmbedTokensTensor(name) {
                             let isInc = kind.isIncumbentContainer
                             embedHeadKind = .q4g(
                                 isIncumbent: isInc,
-                                isAQ4: !isInc && !kind.isInt8NAX,
+                                isAQ4: !isInc && !kind.isInt8NAX && !kind.isSWAR,
                                 bits: kind.bits,
                                 group: kind.groupSize,
                                 isSHVQ: kind.isSHVQ,
                                 isW4A8: kind.isW4A8,
-                                isW8A8: kind.isW8A8
+                                isW8A8: kind.isW8A8,
+                                isSWAR: kind.isSWAR,
+                                isRotated: kind.isRotated
                             )
                         }
                     } else if isLMHeadTensor(name) {

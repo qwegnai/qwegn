@@ -12,7 +12,15 @@ from hq_blocks import dequant_hq_blocks, hq_block_bytes
 from pack import GROUP, pack_file, resolve_snapshot_dir, sha256
 from shvq import format_any_quant_spec, parse_any_quant_spec
 from verify import audit_pack, read_header
-from w4a8_tile16 import pack_fractional_q4_to_aq4_g256, swizzle_fractional_q4_to_tile16_w4a8
+from w4a8_tile16 import (
+    dequant_tile16_w8a8,
+    is_tile16_spec,
+    pack_fractional_q4_to_aq4_g256,
+    parse_tile16_spec,
+    resolve_any_or_tile16_spec,
+    swizzle_fractional_q4_to_tile16_w4a8,
+    tile16_eligible,
+)
 
 _DFLASH_QAD_MODES = {
     "w4a8": "w4a8_g256",
@@ -21,10 +29,13 @@ _DFLASH_QAD_MODES = {
 }
 
 
-def _parse_dflash_quant_spec(spec_str: str) -> tuple[str, tuple | None]:
+def _parse_dflash_quant_spec(spec_str: str) -> tuple[str, object]:
     s = spec_str.strip().lower()
     if s in _DFLASH_QAD_MODES:
-        return _DFLASH_QAD_MODES[s], None
+        return _DFLASH_QAD_MODES[s], _DFLASH_QAD_MODES[s] if s != "aq4_g256" else None
+    if is_tile16_spec(spec_str):
+        fmt, spec = resolve_any_or_tile16_spec(spec_str)
+        return fmt, spec
     parsed = parse_any_quant_spec(spec_str)
     return format_any_quant_spec(*parsed), parsed
 
@@ -185,10 +196,20 @@ def _load_target_head_slice(
         hq = entry.get("hq") or {}
         bits = int(hq.get("bits") or 0)
         grp = int(hq.get("group") or 32)
-        if bits < 8 or hq.get("vq") == "shvq1":
+        vq = hq.get("vq")
+        if bits < 8 or vq in ("shvq1", "w4a8", "aq"):
             raise ValueError(
-                f"refusing lossy <8-bit QWP target lm_head ({bits}-bit) for draft_lm_head packing"
+                f"refusing lossy <8-bit QWP target lm_head ({bits}-bit, vq={vq}) for draft_lm_head packing"
             )
+        if vq == "w8a8":
+            t_b = (grp // 32) * 512 + 64
+            tiles_n = rows // 16
+            if rows % 16 != 0:
+                raise ValueError(f"w8a8 target lm_head slice rows={rows} must be a multiple of 16")
+            with qwp_path.open("rb") as fp:
+                fp.seek(int(entry["hq4_off"]))
+                blob = np.frombuffer(fp.read(tiles_n * (hidden_size // grp) * t_b), dtype=np.uint8).copy()
+            return torch.from_numpy(dequant_tile16_w8a8(blob, rows, hidden_size, grp)), rows, str(qwp_path)
         bbytes = hq_block_bytes(bits, grp)
         nb = hidden_size // grp
         with qwp_path.open("rb") as fp:
@@ -320,7 +341,7 @@ def quantize_dflash_model(
     mlp_canonical, mlp_spec = (
         _parse_dflash_quant_spec(mlp_quant) if mlp_quant is not None else (quant_canonical, spec)
     )
-    if has_qad_packed and (spec is not None or mlp_spec is not None):
+    if has_qad_packed and (quant_canonical not in ("w4a8_g256", "aq4_g256") or mlp_canonical not in ("w4a8_g256", "aq4_g256")):
         raise ValueError(
             f"fractional_q4 drafter checkpoint requires w4a8_g256 or aq4_g256 (got quant={quant!r}, mlp={mlp_quant!r})"
         )
@@ -328,8 +349,9 @@ def quantize_dflash_model(
         raise ValueError(
             f"{quant_canonical}/{mlp_canonical} requires a fractional_q4 drafter checkpoint with .weight_packed planes"
         )
-    head_spec = parse_any_quant_spec(draft_head_quant) if target_head_source is not None else None
-    head_canonical = format_any_quant_spec(*head_spec) if head_spec is not None else None
+    head_canonical, head_spec = (
+        resolve_any_or_tile16_spec(draft_head_quant) if target_head_source is not None else (None, None)
+    )
     quant_recorded = (
         quant_canonical
         if mlp_canonical == quant_canonical
@@ -423,8 +445,15 @@ def quantize_dflash_model(
                     stats["bf16"] += 1
                     yield name, arr, True
                 elif is_dflash_mlp_proj(name):
-                    stats[mlp_canonical] += 1
-                    yield name, arr, mlp_spec
+                    if is_tile16_spec(mlp_spec) and not tile16_eligible(arr.shape, parse_tile16_spec(mlp_spec)[1]):
+                        stats["bf16"] += 1
+                        yield name, arr, True
+                    else:
+                        stats[mlp_canonical] += 1
+                        yield name, arr, mlp_spec
+                elif is_tile16_spec(spec) and not tile16_eligible(arr.shape, parse_tile16_spec(spec)[1]):
+                    stats["bf16"] += 1
+                    yield name, arr, True
                 else:
                     stats[quant_canonical] += 1
                     yield name, arr, spec

@@ -72,7 +72,7 @@ public struct QWPullDiffSummary: Equatable, Sendable {
 
 /// Parses HF file trees and diffs local model folders against remote fingerprints.
 public enum QWPullDiff {
-    public static let defaultInlineHashCapBytes: Int64 = 256 * 1024
+    public static let defaultInlineHashCapBytes: Int64 = 8 * 1024 * 1024
 
     private struct ManifestFileEntry: Decodable {
         let bytes: Int64?

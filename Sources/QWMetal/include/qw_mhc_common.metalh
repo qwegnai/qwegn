@@ -7,13 +7,19 @@
 #include "qw_dequant.metalh"
 using namespace metal;
 
+template <uint C>
+inline uint qwg_mhc_ctrl_stride() {
+    return QW_MHC_SHIFTED ? (C + C * C + 2u * C) : (C + C * C);
+}
+
 // Controls from the C pre/post logits and the C*C mix logits (thread-local):
 // sigmoid pre/post, then Sinkhorn on the mix. Writes ctrl[0..C+C*C) and sPre[0..C).
 template <uint C>
 inline void qwg_mhc_controls(thread const float* tot, float totSS, uint width, float eps,
                              float preScale, uint realIterations,
                              device const float* routerB, device float* ctrl,
-                             threadgroup float* sPre, bool writeCtrl = true) {
+                             threadgroup float* sPre, bool writeCtrl = true,
+                             bool useSplitCurPre = false) {
     const float meanSq = totSS / float(width);
     const float effEps = (C == 4u) ? eps : 1.0e-6f;
     const float rstd = (C == 4u && QW_FC_MHC_ADDITIVE_EPS)
@@ -24,7 +30,13 @@ inline void qwg_mhc_controls(thread const float* tot, float totSS, uint width, f
     #pragma unroll
     for (uint c = 0u; c < C; ++c) {
         const float lPre = tot[c] * rstd + routerB[c];
-        sPre[c] = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
+        const float newPre = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
+        if (QW_MHC_SHIFTED) {
+            sPre[c] = ctrl[C + C * C + (useSplitCurPre ? C : 0u) + c];
+            if (writeCtrl) ctrl[C + C * C + c] = newPre;
+        } else {
+            sPre[c] = newPre;
+        }
         const float lPost = tot[C + c] * rstd + routerB[C + c];
         if (writeCtrl) ctrl[c] = 2.0f / (1.0f + exp(-lPost));
     }
@@ -88,7 +100,7 @@ inline void qwg_mhc_controls(thread const float* tot, float totSS, uint width, f
                 #pragma unroll
                 for (uint j = 0u; j < C; ++j) {
                     const float v = m[j * C + i];
-                    ctrl[C + i * C + j] = QW_FC_MHC_ADDITIVE_EPS ? v : float(half(v));
+                    ctrl[C + i * C + j] = (QW_FC_MHC_ADDITIVE_EPS || QW_MHC_SHIFTED) ? v : float(half(v));
                 }
             }
         }
@@ -168,13 +180,20 @@ inline void qwg_mhc_controls2_simd(threadgroup const float* tots, uint width, fl
 inline void qwg_mhc_controls4_simd(threadgroup const float* tots, uint width, float eps,
                                    float preScale, uint realIterations,
                                    device const float* routerB, device float* ctrl,
-                                   threadgroup float* sPre, uint lane, bool writeCtrl = true) {
+                                   threadgroup float* sPre, uint lane, bool writeCtrl = true,
+                                   bool useSplitCurPre = false) {
     const float meanSq = tots[0] / float(width);
     const float rstd = QW_FC_MHC_ADDITIVE_EPS ? (1.0f / (sqrt(meanSq) + eps)) : rsqrt(meanSq + eps);
     const float hcEps = QW_FC_MHC_HC_EPS;
     if (lane < 4u) {
         const float lPre = tots[1u + lane] * rstd + routerB[lane];
-        sPre[lane] = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
+        const float newPre = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
+        if (QW_MHC_SHIFTED) {
+            sPre[lane] = ctrl[20u + (useSplitCurPre ? 4u : 0u) + lane];
+            if (writeCtrl) ctrl[20u + lane] = newPre;
+        } else {
+            sPre[lane] = newPre;
+        }
         const float lPost = tots[5u + lane] * rstd + routerB[4u + lane];
         if (writeCtrl) ctrl[lane] = 2.0f / (1.0f + exp(-lPost));
     }
@@ -191,7 +210,7 @@ inline void qwg_mhc_controls4_simd(threadgroup const float* tots, uint width, fl
         cs += simd_shuffle_xor(cs, 8u);
         m *= 1.0f / (cs + hcEps);
     }
-    if (writeCtrl && lane < 16u) ctrl[4u + (e & 3u) * 4u + (e >> 2u)] = QW_FC_MHC_ADDITIVE_EPS ? m : float(half(m));
+    if (writeCtrl && lane < 16u) ctrl[4u + (e & 3u) * 4u + (e >> 2u)] = (QW_FC_MHC_ADDITIVE_EPS || QW_MHC_SHIFTED) ? m : float(half(m));
 }
 
 // Branch input: pre-weighted stream sum, RMS-normed with (1 + gamma), FWHT-rotated.

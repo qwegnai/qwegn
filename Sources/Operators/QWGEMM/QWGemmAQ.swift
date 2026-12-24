@@ -36,9 +36,8 @@ public enum QWGemmAQ {
         return "qwg_gemv_shvq\(bits)_g\(group)_dx_h16_t4_m4"
     }
 
-    /// The threads one decode threadgroup runs, and the rows it owns.
+    /// The threads one decode threadgroup runs by default.
     public static let decodeThreadsPerThreadgroup = 128
-    public static let decodeRowsPerThreadgroup = 16
 
     /// The MLP gate/up kernel for a `(bits, group)` pair.
     public static func siluPairKernelName(bits: Int, group: Int, isSHVQ: Bool = false) -> String? {
@@ -283,6 +282,7 @@ public enum QWGemmAQ {
         let yElemBytes = isBF16 ? 2 : 4
         let outFlag: UInt32 = isBF16 ? 0x2000_0000 : 0
         var rowOffset = 0
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && isSHVQ && bits == 4
         while rowOffset < rows {
             let chunk = min(8, rows - rowOffset)
             let xChunk = (rowOffset == 0 && chunk == rows)
@@ -297,10 +297,14 @@ public enum QWGemmAQ {
                 ? (UInt32(n) | 0x8000_0000 | (UInt32(chunk) << 24))
                 : (UInt32(n) | 0x4000_0000)) | outFlag
             enc.setBytes(&n32, length: 4, index: 4)
-            let groups = (n + decodeRowsPerThreadgroup - 1) / decodeRowsPerThreadgroup
-            enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: decodeThreadsPerThreadgroup,
-                                                                   height: 1, depth: 1))
+            let threads = shvq4TG
+                ? pso.clampedSimdThreads(256)
+                : decodeThreadsPerThreadgroup
+            let rowsPerTG = max(1, threads / 32) * 4
+            let groups = (n + rowsPerTG - 1) / rowsPerTG
+            enc.dispatchCheckedThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1),
+                                            pipeline: pso)
             rowOffset += chunk
         }
     }
@@ -351,17 +355,22 @@ public enum QWGemmAQ {
         var k32 = UInt32(k)
         enc.setBytes(&k32, length: 4, index: 5)
         var rowOffset = 0
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && isSHVQ && bits == 4
         while rowOffset < rows {
             let rem = rows - rowOffset
             let chunk = (rem > 8 && rem - 8 == 1) ? 5 : min(8, rem)
             let useM4 = isSHVQ && (chunk >= 2 && chunk <= 4) && (psoM4 != nil)
-            let useTwoRows = isSHVQ && ((chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8))
+            let useTwoRows = (shvq4TG && chunk == 1)
+                ? (n < hal.caps.gpuCores * 64)
+                : (isSHVQ && ((chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8)))
+            let activePSO: any MTLComputePipelineState
+            if let m4 = psoM4, useM4 {
+                activePSO = m4
+            } else {
+                activePSO = pso
+            }
             if useM4 != activeIsM4 {
-                if let m4 = psoM4, useM4 {
-                    enc.setComputePipelineState(m4)
-                } else {
-                    enc.setComputePipelineState(pso)
-                }
+                enc.setComputePipelineState(activePSO)
                 activeIsM4 = useM4
             }
             let xChunk = (rowOffset == 0 && chunk == rows)
@@ -380,11 +389,16 @@ public enum QWGemmAQ {
                 n32 = UInt32(n) | (useTwoRows ? 0xC000_0000 : 0x4000_0000) | (UInt32(chunk) << 24)
             }
             enc.setBytes(&n32, length: 4, index: 4)
-            let rowsPerTG = (!useM4 && useTwoRows) ? (decodeRowsPerThreadgroup / 2) : decodeRowsPerThreadgroup
+            let reqThreads = (n >= hal.caps.gpuCores * 256 && activePSO.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+            let threads = shvq4TG
+                ? activePSO.clampedSimdThreads(reqThreads)
+                : decodeThreadsPerThreadgroup
+            let simdPerTG = max(1, threads / 32)
+            let rowsPerTG = (!useM4 && useTwoRows) ? (simdPerTG * 2) : (simdPerTG * 4)
             let groups = (n + rowsPerTG - 1) / rowsPerTG
-            enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: decodeThreadsPerThreadgroup,
-                                                                   height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1),
+                                            pipeline: activePSO)
             rowOffset += chunk
         }
     }
@@ -427,17 +441,22 @@ public enum QWGemmAQ {
         var k32 = UInt32(k)
         enc.setBytes(&k32, length: 4, index: 5)
         var rowOffset = 0
+        let shvq4TG = !hal.caps.isMetal4TensorCapable && bits == 4
         while rowOffset < rows {
             let rem = rows - rowOffset
             let chunk = (rem > 8 && rem - 8 == 1) ? 5 : min(8, rem)
             let useM4 = (chunk >= 2 && chunk <= 4) && (psoM4 != nil)
-            let useTwoRows = (chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8)
+            let useTwoRows = (shvq4TG && chunk == 1)
+                ? (n < hal.caps.gpuCores * 64)
+                : ((chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8))
+            let activePSO: any MTLComputePipelineState
+            if let m4 = psoM4, useM4 {
+                activePSO = m4
+            } else {
+                activePSO = pso
+            }
             if useM4 != activeIsM4 {
-                if let m4 = psoM4, useM4 {
-                    enc.setComputePipelineState(m4)
-                } else {
-                    enc.setComputePipelineState(pso)
-                }
+                enc.setComputePipelineState(activePSO)
                 activeIsM4 = useM4
             }
             let xChunk = (rowOffset == 0 && chunk == rows)
@@ -453,11 +472,16 @@ public enum QWGemmAQ {
                 | (useTwoRows ? 0xE000_0000 : 0x6000_0000)
                 | (chunk >= 2 ? (UInt32(chunk) << 24) : 0)
             enc.setBytes(&n32, length: 4, index: 4)
-            let rowsPerTG = (!useM4 && useTwoRows) ? (decodeRowsPerThreadgroup / 2) : decodeRowsPerThreadgroup
+            let reqThreads = (n >= hal.caps.gpuCores * 256 && activePSO.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+            let threads = shvq4TG
+                ? activePSO.clampedSimdThreads(reqThreads)
+                : decodeThreadsPerThreadgroup
+            let simdPerTG = max(1, threads / 32)
+            let rowsPerTG = (!useM4 && useTwoRows) ? (simdPerTG * 2) : (simdPerTG * 4)
             let groups = (n + rowsPerTG - 1) / rowsPerTG
-            enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: decodeThreadsPerThreadgroup,
-                                                                   height: 1, depth: 1))
+            enc.dispatchCheckedThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                                            threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1),
+                                            pipeline: activePSO)
             rowOffset += chunk
         }
     }
@@ -514,6 +538,9 @@ public enum QWGemmAQ {
 
 extension QWGemm {
     public static func moeNaxSwigluKernelName(for bank: QWWeightView, useNAX: Bool = true) -> String? {
+        if bank.isSWAR {
+            return QWGemmSWAR.groupedGateUpSwiGLUKernelName(useNAX: useNAX)
+        }
         if bank.isInt8NAX {
             return useNAX ? QWGemmW4A8.naxGateUpSwiGLUKernelName(group: bank.groupSize, bits: bank.bits) : nil
         }
@@ -535,14 +562,25 @@ extension QWGemm {
         sortedTok: QWTensorValue? = nil,
         coldBank: QWWeightView? = nil,
         tileFilter: MoETileFilter = .all,
-        swigluClamp: QWSwiGLUClampSpec? = nil
+        swigluClamp: QWSwiGLUClampSpec? = nil,
+        tokens: Int? = nil,
+        skipQuantA8: Bool = false
     ) throws {
+        if bank.isSWAR {
+            try QWGemmSWAR.encodeMoEGateUpSwiGLU(
+                enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff,
+                tileE: tileE, tileR: tileR, tileCount: tileCount, out16: out16,
+                intermediate: intermediate, tilePlan: tilePlan, sortedTok: sortedTok,
+                coldBank: coldBank, tileFilter: tileFilter, swigluClamp: swigluClamp)
+            return
+        }
         if bank.isInt8NAX {
             try QWGemmW4A8.encodeMoEGateUpSwiGLUNax(
                 enc, hal: hal, xe: xe, bank: bank, expertOff: expertOff,
                 tileE: tileE, tileR: tileR, tileCount: tileCount, out16: out16,
                 intermediate: intermediate, tilePlan: tilePlan, sortedTok: sortedTok,
-                coldBank: coldBank, tileFilter: tileFilter, swigluClamp: swigluClamp)
+                coldBank: coldBank, tileFilter: tileFilter, swigluClamp: swigluClamp,
+                tokens: tokens, skipQuantA8: skipQuantA8)
             return
         }
         precondition(intermediate > 0 && intermediate % 32 == 0 && bank.k % 64 == 0,
@@ -580,10 +618,13 @@ extension QWGemm {
     }
 
     public static func denseSwiGLUNaxKernelName(for weight: QWWeightView, useNAX: Bool = true) -> String? {
+        if weight.isSWAR {
+            return useNAX ? "qwg_gemm_swar3_swiglu_nax" : "qwg_gemm_swar3_sg_swiglu"
+        }
         if weight.isInt8NAX {
             guard let tag = try? QWGemmW4A8.groupTag(weight.groupSize),
                   let pfx = QWGemmW4A8.formatPrefix(bits: weight.bits) else { return nil }
-            return useNAX ? "qwg_gemm_\(pfx)_\(tag)_swiglu_nax" : "qwg_gemv_\(pfx)_\(tag)_swiglu"
+            return useNAX ? "qwg_gemm_\(pfx)_\(tag)_swiglu_nax" : "qwg_gemm_\(pfx)_\(tag)_sg_swiglu"
         }
         return weight.isIncumbentContainer
             ? (useNAX ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu")
@@ -603,6 +644,15 @@ extension QWGemm {
         swigluClamp: QWSwiGLUClampSpec? = nil,
         w4a8Scratch: QWW4A8Scratch? = nil
     ) throws {
+        if weight.isSWAR {
+            try QWGemmSWAR.encodeSwiGLU(
+                enc, hal: hal, weight: weight, x: x16, out16: out16,
+                rows: rows, intermediate: intermediate,
+                xStride: xStride, yStride: yStride,
+                swigluClamp: swigluClamp, scratch: w4a8Scratch
+            )
+            return
+        }
         if weight.isInt8NAX {
             try QWGemmW4A8.encodeSwiGLU(
                 enc, hal: hal, weight: weight, x: x16, out16: out16,

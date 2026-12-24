@@ -16,6 +16,7 @@ def quantize_lfm_model(
     dense_quant: str | None = None,
     expert_quant: str | None = None,
     expert_down_quant: str | None = None,
+    source_id: str | None = None,
 ) -> Path:
     """Packs LFM2/LFM3/LFM3-VL checkpoints preserving ShortConv & decision heads."""
     _ = expert_quant, expert_down_quant
@@ -32,5 +33,5 @@ def quantize_lfm_model(
     )
     return pack_decision_or_lfm_model(
         source, destination, flat_root=flat_root, quant=quant, group_size=group_size,
-        dense_quant=dense_quant, squeeze_conv1d=True, is_decision_hint=is_decision,
+        dense_quant=dense_quant, squeeze_conv1d=True, is_decision_hint=is_decision, source_id=source_id,
     )

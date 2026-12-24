@@ -125,15 +125,16 @@ kernel void qwg_emeans_lsa_score_coarse(device const half*        qIdx         [
 
     const uint b = tg.x * 256u + tid;
     if (b < g.numClusters) {
+        const uint spanCnt = uint(clusterSpans[b].y);
         uint u = 0u;
-        if (clusterSpans[b].y > 0u) {
+        if (spanCnt > 0u) {
             device const half* cPtr = centroids + uint64_t(b) * p.indexDim;
             float dot = 0.0f;
             for (uint d = 0u; d < dLim; d++) dot = fma(qShared[d], float(cPtr[d]), dot);
             u = emeans_nonzero_score_u32(dot);
+            atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
         }
         cScore[uint64_t(unit) * p.clusterStride + b] = u;
-        atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint c = atomic_load_explicit(&hist[tid], memory_order_relaxed);
@@ -256,17 +257,18 @@ kernel void qwg_emeans_qsa_score_coarse(device const float*       idxQ         [
 
     const uint b = tg.x * 256u + tid;
     if (b < g.numClusters) {
+        const uint spanCnt = uint(clusterSpans[b].y);
         uint u = 0u;
-        if (clusterSpans[b].y > 0u) {
+        if (spanCnt > 0u) {
             device const half4* cb = (device const half4*)(centroids + uint64_t(b) * DI);
             const uint dim4 = DI >> 2u;
             const float sumReLU = useTGQ
                 ? emeans_qsa_relu_dot((threadgroup const float4*)qs, cb, NI, dim4)
                 : emeans_qsa_relu_dot((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), cb, NI, dim4);
             u = emeans_nonzero_score_u32(sumReLU * rsqrt(float(DI)));
+            atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
         }
         cScore[uint64_t(unit) * p.clusterStride + b] = u;
-        atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint c = atomic_load_explicit(&hist[tid], memory_order_relaxed);
@@ -423,9 +425,12 @@ kernel void qwg_emeans_mla_score_coarse(device const half*        mlaQFull     [
 
     if (cBase < g.numClusters && lane < 8u && cBase + lane < g.numClusters) {
         const uint b = cBase + lane;
-        const uint u = (clusterSpans[b].y > 0u) ? emeans_nonzero_score_u32(vTotal) : 0u;
+        const uint spanCnt = uint(clusterSpans[b].y);
+        const uint u = (spanCnt > 0u) ? emeans_nonzero_score_u32(vTotal) : 0u;
         cScore[uint64_t(unit) * p.clusterStride + b] = u;
-        atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+        if (spanCnt > 0u) {
+            atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint cnt = atomic_load_explicit(&hist[tid], memory_order_relaxed);
@@ -693,12 +698,14 @@ kernel void qwg_emeans_qsa_score_coarse_tiled(device const float*       idxQ    
     if (elemUnit < p.T) {
         const EmeansSelGeom ge = emeans_sel_geom(p, elemUnit);
         if (!ge.dense && gb < ge.numClusters) {
+            const uint spanCnt = uint(clusterSpans[gb].y);
             uint u = 0u;
-            if (clusterSpans[gb].y > 0u) {
+            if (spanCnt > 0u) {
                 u = emeans_nonzero_score_u32(scoreSum * rsqrt(float(DI)));
+                atomic_fetch_add_explicit((threadgroup atomic_uint*)&tgMem.hist[r][(u >> 24u) & 0xFFu],
+                                          spanCnt, memory_order_relaxed);
             }
             cScore[uint64_t(elemUnit) * p.clusterStride + gb] = u;
-            atomic_fetch_add_explicit((threadgroup atomic_uint*)&tgMem.hist[r][(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

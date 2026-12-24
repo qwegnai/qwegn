@@ -48,6 +48,9 @@ public final class FNGPUDecodeStack {
                  rowIds: QWTensorValue, dstOffsets: QWTensorValue, hash: GPUPLEHashTables?)?
     let cuts: [Int]
     let steps: [[Step]]
+    public let hasColdExperts: Bool
+    var coldEvents: ColdEventPipeline?
+    var coldEventOverlap: Bool = true
     public internal(set) var lastStreamTensor: QWTensorValue
     private var batchPositionsScratch: [Int] = []
     var lastDFlashPreprojGen: UInt64 = 0
@@ -60,6 +63,7 @@ public final class FNGPUDecodeStack {
     public init(arena: QWArena, ctx: FNGPUContext, slots: [Slot], hidden: Int, hc: Int,
                 rows: Int = 1, gpuPLETable: FNGPUPLETable? = nil) throws {
         self.arena = arena; self.ctx = ctx; self.slots = slots
+        self.hasColdExperts = slots.contains { $0.weights.moe?.coldStreamer != nil }
         self.width = hc * hidden
         self.rows = rows
         let act = arena.activationsRegion()
@@ -287,6 +291,7 @@ public final class FNGPUDecodeStack {
             openEnc?.endEncoding()
             if let g = pleGroup { g.wait() }
             for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
+            if hasColdExperts { coldEvents?.waitUntilIdle() }
             withExtendedLifetime(arena) {}
         }
         var cur = streamA, nxt = streamB
@@ -327,6 +332,10 @@ public final class FNGPUDecodeStack {
                 dflash?.invalidatePreprojectedContext()
                 enc.memoryBarrier(scope: .buffers)
             }
+            let coldCtx: FNGPUColdContext? = hasColdExperts
+                ? FNGPUColdContext(hal: ctx.hal, cb: cb, enc: enc, cbs: cbs, pleGroup: pleGroup,
+                                   coldEvents: coldEvents, coldEventOverlap: coldEventOverlap)
+                : nil
             for i in lo..<hi {
                 let slot = slots[i]
                 let inInj: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? =
@@ -340,9 +349,17 @@ public final class FNGPUDecodeStack {
                     tapSink: tapSink ?? dflash?.tapCaptureSink, layerIndex: i,
                     layerHasPLE: slot.weights.ple != nil, nextLayerHasPLE: nextHasPLE,
                     isLastLayer: i + 1 == slots.count, srcRowOffset: 0, rows: k)
-                try FNGPULayerPasses.layer(enc, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
-                                           attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut,
-                                           onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil)
+                if let coldCtx {
+                    coldCtx.cb = cb; coldCtx.enc = enc; coldCtx.openEnc = openEnc
+                    coldCtx.cbs = cbs; coldCtx.pleGroup = pleGroup
+                }
+                try FNGPULayerPasses.layerInOut(&enc, ctx: ctx, layer: slot.weights, s: slot.scratch, stream: cur, out: nxt,
+                                                attnState: slot.attn, pos: pos, inInject: inInj, deferOutInject: deferOut,
+                                                onAttnMixed: onAttnMixed, plePreRotated: gpuPLE != nil, coldCtx: coldCtx)
+                if let coldCtx {
+                    cb = coldCtx.cb; enc = coldCtx.enc; openEnc = coldCtx.openEnc
+                    cbs = coldCtx.cbs; pleGroup = coldCtx.pleGroup
+                }
                 if QWLSAExactMassProbe.isEnabled, k == 1 { try FNGPULayerPasses.probeQSAMassIfNeeded(slot: slot, layerIndex: i, totalLayers: slots.count, pos: pos, ctx: ctx, cb: &cb, enc: &enc, openEnc: &openEnc, cbs: &cbs) }
                 swap(&cur, &nxt)
                 if let tapSink, !deferToNextMixed {
@@ -436,6 +453,25 @@ public final class FNGPUDecodeStack {
         let waitStart = trace?.clock
         for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
         trace?.waitedForCompletion(since: waitStart)
+        if hasColdExperts, let pipe = coldEvents {
+            pipe.waitUntilIdle()
+            let res = pipe.takeStepResult()
+            if let failure = res.failure { throw failure }
+            pipe.tuneBridge()
+            if FNGPUColdContext.traceEnabled {
+                var hits = 0, misses = 0
+                for s in slots {
+                    if let st = s.weights.moe?.coldStreamer {
+                        hits += st.dynamicHits; misses += st.dynamicMisses
+                    }
+                }
+                let tot = max(1, hits + misses)
+                let msg = String(format: "[cold-io] pos=%d rows=%d staged=%d io=%.2fms wait=%.2fms cumHits=%d/%d (%.1f%%) bridge=%u\n",
+                                 pos, k, res.staged, res.ioUs / 1000.0, res.waitUs / 1000.0,
+                                 hits, tot, Double(hits) * 100.0 / Double(tot), pipe.bridgeIters)
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
+        }
         var gpuTotal = 0.0
         for cb in cbs {
             if cb.error != nil || cb.status == .error {
@@ -545,6 +581,7 @@ public final class FNGPUDecodeStack {
             openEnc?.endEncoding()
             if let g = pleGroup { g.wait() }
             for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
+            if hasColdExperts { coldEvents?.waitUntilIdle() }
             withExtendedLifetime(arena) {}
         }
         var cur = streamA, nxt = streamB
@@ -553,8 +590,8 @@ public final class FNGPUDecodeStack {
             guard let pair = ctx.hal.beginUnretained(.concurrent) else {
                 throw NSError(domain: "FNGPUDecodeStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
             }
-            let cb = pair.0
-            let enc = pair.1
+            var cb = pair.0
+            var enc = pair.1
             if ctx.hal.commandBufferDiagnosticsEnabled {
                 enc.label = "fn-batch-decode-\(lo)..\(hi)"
             }
@@ -570,6 +607,10 @@ public final class FNGPUDecodeStack {
                 }
                 enc.memoryBarrier(scope: .buffers)
             }
+            let coldCtx: FNGPUColdContext? = hasColdExperts
+                ? FNGPUColdContext(hal: ctx.hal, cb: cb, enc: enc, cbs: cbs, pleGroup: pleGroup,
+                                   coldEvents: coldEvents, coldEventOverlap: coldEventOverlap)
+                : nil
             for i in lo..<hi {
                 let slot = slots[i]
                 let inInj: (base: QWTensorValue, src: QWTensorValue, scale: QWTensorValue)? =
@@ -577,11 +618,20 @@ public final class FNGPUDecodeStack {
                     ? (slots[i - 1].scratch.h2, slots[i - 1].scratch.moeOut, slots[i - 1].scratch.injB)
                     : nil
                 let deferOut = (i + 1 < slots.count) ? (slots[i + 1].weights.ple == nil) : true
-                try FNGPULayerPasses.layerBatch(enc, ctx: ctx, layer: slot.weights, s: slot.scratch,
+                if let coldCtx {
+                    coldCtx.cb = cb; coldCtx.enc = enc; coldCtx.openEnc = openEnc
+                    coldCtx.cbs = cbs; coldCtx.pleGroup = pleGroup
+                }
+                try FNGPULayerPasses.layerBatch(&enc, ctx: ctx, layer: slot.weights, s: slot.scratch,
                                                 stream: cur, out: nxt, attnState: slot.attn,
                                                 activeSlots: activeSlots, positions: positions,
                                                 totalSlots: totalSlots, slotStates: &slotStates,
-                                                inInject: inInj, deferOutInject: deferOut, plePreRotated: gpuPLE != nil)
+                                                inInject: inInj, deferOutInject: deferOut,
+                                                plePreRotated: gpuPLE != nil, coldCtx: coldCtx)
+                if let coldCtx {
+                    cb = coldCtx.cb; enc = coldCtx.enc; openEnc = coldCtx.openEnc
+                    cbs = coldCtx.cbs; pleGroup = coldCtx.pleGroup
+                }
                 swap(&cur, &nxt)
             }
             if hi == slots.count {
@@ -601,6 +651,12 @@ public final class FNGPUDecodeStack {
         }
         lastStreamTensor = cur
         for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
+        if hasColdExperts, let pipe = coldEvents {
+            pipe.waitUntilIdle()
+            let res = pipe.takeStepResult()
+            if let failure = res.failure { throw failure }
+            pipe.tuneBridge()
+        }
         var gpuTotal = 0.0
         for cb in cbs {
             if cb.error != nil || cb.status == .error {

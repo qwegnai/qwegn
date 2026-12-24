@@ -49,6 +49,9 @@ struct QWWeightAllocationPlan {
                 if let per = entry.eHq4, entry.shape.count == 3, entry.shape[1] > 0 {
                     return per / entry.shape[1]
                 }
+                if entry.isSWAR {
+                    return QWSWARBlock.rowBytes(bits: entry.hqBits, k: k)
+                }
                 return (k / entry.hqGroup) * entry.hqBlockBytes
             }
             return fallback
@@ -104,6 +107,23 @@ struct QWWeightAllocationPlan {
             tensor(routerRows * h, routerDtype)
             if geometry.hasBiasCorrectedRouter {
                 tensor(geometry.numExperts, .f32)
+            }
+            if geometry.descriptor.moeRoutingConfig?.hasVisionExpertBias == true {
+                let vlName = blk + "mlp.gate.e_score_correction_bias_vl"
+                let hasVL: Bool
+                if let pack {
+                    let resolved = QWCheckpointTensorLoader.resolveName(
+                        vlName, defaultPrefix: QWEngineDriver.P,
+                        tieWordEmbeddings: geometry.descriptor.tieWordEmbeddings,
+                        rawExists: { (try? pack.entry($0)) != nil }
+                    )
+                    hasVL = (try? pack.entry(resolved)) != nil
+                } else {
+                    hasVL = geometry.descriptor.capabilities.contains(.vision)
+                }
+                if hasVL {
+                    tensor(geometry.numExperts, .f32)
+                }
             }
             if geometry.routedScalingFactorLearnable {
                 tensor(geometry.numExperts, .f32)
@@ -266,13 +286,31 @@ struct QWWeightAllocationPlan {
                 let oGroups = max(1, hca.oGroups)
                 let oLoraRank = hca.oLoraRank
                 let groupIn = (qHeads / oGroups) * headDim
-                let compRatio = max(1, hca.defaultCompressRatio)
-                q4(qRank + 3 * headDim, h, probes: [blk + "self_attn.fused_in_proj.weight", blk + "self_attn.linear_q_down_proj.weight"])
+                let ratio = hca.compressRatio(forLayer: layer)
+                let isKVSrc = hca.isKVSource(layer: layer)
+                let isIdxSrc = hca.isIndexSource(layer: layer)
+                let fusedInRows = qRank + (isKVSrc && ratio > 0 ? (ratio == 1 ? 2 * headDim : 3 * headDim) : headDim)
+                q4(fusedInRows, h, probes: [blk + "self_attn.fused_in_proj.weight", blk + "self_attn.linear_q_down_proj.weight"])
                 tensor(qRank, .f16)
                 tensor(headDim, .f16)
-                tensor(headDim, .f16)
-                tensor(compRatio * headDim, .f32)
-                q4(qHeads * headDim + oGroups * oLoraRank, qRank, probes: [blk + "self_attn.q_up_gate_proj.weight", blk + "self_attn.linear_q_up_proj.weight"])
+                if isKVSrc && ratio > 0 {
+                    tensor(headDim, .f16)
+                    if hca.hasCompressorAPE {
+                        tensor(ratio * headDim, .f32)
+                    }
+                }
+                if isIdxSrc && hca.hasLearnedIndexer {
+                    let idxH = max(1, hca.indexHeads)
+                    let idxD = max(32, hca.indexHeadDim)
+                    q4(idxH * idxD, qRank, probes: [blk + "self_attn.indexer.wq_b.weight"])
+                    tensor(idxH * h, .f16)
+                    if isKVSrc {
+                        tensor(idxD * headDim, .f16)
+                        tensor(idxD, .f16)
+                    }
+                }
+                let qUpRows = qHeads * headDim + (hca.hasOutputGate ? oGroups * oLoraRank : 0)
+                q4(qUpRows, qRank, probes: [blk + "self_attn.q_up_gate_proj.weight", blk + "self_attn.linear_q_up_proj.weight"])
                 q4(oGroups * oLoraRank, groupIn, probes: [blk + "self_attn.wo_a.weight", blk + "self_attn.linear_o_group_proj"])
                 q4(h, oGroups * oLoraRank, probes: [blk + "self_attn.o_proj.weight"])
                 if hca.useVHA {
@@ -340,6 +378,12 @@ struct QWWeightAllocationPlan {
             }
             if let mhc = geometry.mhcConfig, layer >= mhc.start, layer < mhc.end {
                 appendMHCWeights(mhc)
+            }
+            if let eg = geometry.engramConfig, eg.layerIds.contains(layer) {
+                let egCols = (eg.maxNgramSize - 1) * eg.nHeads * eg.headDim
+                let egStreams = geometry.mhcConfig?.streams ?? 4
+                q4((egStreams + 1) * h, egCols, probes: [blk + "engram.wkv.weight"])
+                tensor(egStreams * h, .f32)
             }
         }
         if let gn {
@@ -485,6 +529,25 @@ struct QWWeightAllocationPlan {
         }
         shapes = requests
         bytes = total
+    }
+
+    /// Exact bump-allocator bytes wasted at slab seams when `bytes > maxBufferLength`.
+    func seamSlackBytes(maxBufferLength maxBuf: Int) -> Int {
+        let alignedMax = max(256, (maxBuf / 256) * 256)
+        guard bytes > alignedMax else { return 0 }
+        let slabCap = QWArena.weightSlabCap(maxBufferLength: alignedMax)
+        var cursor = 0
+        var wasted = 0
+        for shape in shapes {
+            let elemBytes = (shape.dtype == .f16 || shape.dtype == .bf16) ? 2 : 4
+            let n = (shape.elementCount * elemBytes + 255) & ~255
+            if cursor > 0 && cursor + n > slabCap {
+                wasted += slabCap - cursor
+                cursor = 0
+            }
+            cursor += n
+        }
+        return wasted
     }
 
     func check(_ shape: QWTensorShape, at index: Int) throws {

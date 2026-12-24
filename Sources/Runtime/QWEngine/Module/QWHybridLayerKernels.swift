@@ -11,7 +11,6 @@ import QWRope
 import QWKV
 import QWAttn
 import QWGDN
-import QWMLP
 import QWHead
 import QWQuant
 
@@ -331,8 +330,12 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
                 w.dtBias.bind(enc, index: 10)
                 controlsBuf.bind(enc, index: 11)
                 controlsBuf.bind(enc, index: 12)
-                enc.dispatchThreadgroups(MTLSize(width: (geometry.gdnTotalN + 15) / 16, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                let shvq4TG = !driver.hal.caps.isMetal4TensorCapable && view.isSHVQ && view.bits == 4
+                let reqThreads = (geometry.gdnTotalN >= driver.hal.caps.gpuCores * 256 && pso.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
+                let threads = shvq4TG ? pso.clampedSimdThreads(reqThreads) : 128
+                let rowsPerTG = max(1, threads / 32) * 4
+                enc.dispatchThreadgroups(MTLSize(width: (geometry.gdnTotalN + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             }
             enc.memoryBarrier(scope: .buffers)
             let gdnStride = geometry.gdnTotalN
@@ -491,14 +494,14 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                                        layerIndex: fullAttnIdx, pos0: pos, rows: 1,
                                        partials: sc.partials)
         } else if layerSW == 0, let lsa = driver.lsaOperator,
-                  !(context.session.batchedDecodeTouched && pos < driver.lsaConfig.denseBypassThreshold) {
-            let isSparse = pos >= driver.lsaConfig.denseBypassThreshold
+                  !(context.session.batchedDecodeTouched && pos < lsa.config.denseBypassThreshold) {
+            let isSparse = pos >= lsa.decodeSparseThreshold(kvBits: views.k.mode.bitsPerElement)
             lsa.encodeIndexAndCluster(enc, qgate: sc.qR, kIn: sc.kR,
                                       fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1,
                                       qMode: isSparse ? .allRows : .none)
             if isSparse {
                 lsa.encodeSelectBlocks(enc, fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1)
-                let activeKeys = min(pos + 1, driver.lsaConfig.alignedBudget + 640)
+                let activeKeys = min(pos + 1, lsa.config.alignedBudget + 640)
                 try attnDecode.encodeSparse(
                     enc, qgate: sc.qR, kv: views,
                     knew: sc.kR, vnew: sc.v16,
@@ -664,14 +667,14 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
             }
         }
         let layerSW = geometry.virtualLayerSlidingWindow(l)
-        let isLSASparse = (layerSW == 0 && driver.lsaOperator != nil
-            && (pos + T) > driver.lsaConfig.denseBypassThreshold)
+        let prefillSparseThresh = driver.lsaOperator?.prefillSparseThreshold(kvBits: views.k.mode.bitsPerElement)
+            ?? driver.lsaConfig.denseBypassThreshold
+        let isLSASparse = (layerSW == 0 && driver.lsaOperator != nil && (pos + T) > prefillSparseThresh)
         let useNAX = driver.hal.caps.supportsSimdgroupMMA
             && driver.geometry.supportsNAXPagedAttnPrefill
             && driver.pagedAttnPrefill.supportsPrefill(mode: views.k.mode, sparse: isLSASparse)
         if layerSW == 0, let lsa = driver.lsaOperator {
-            let sparseActive = (pos + T) > driver.lsaConfig.denseBypassThreshold
-            let qMode: QWLSAOperator.IndexPrepQMode = !sparseActive
+            let qMode: QWLSAOperator.IndexPrepQMode = !isLSASparse
                 ? .none
                 : (useNAX ? .tiled32 : .allRows)
             lsa.encodeIndexAndCluster(
@@ -702,7 +705,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
                 layerIndex: fullAttnIdx, pos0: pos, rows: T,
                 partials: T == 1 ? driver.sc.partials : (T <= 8 ? driver.mtpSharedAttentionPartials : nil))
-        } else if layerSW == 0, let lsa = driver.lsaOperator, pos + T > driver.lsaConfig.denseBypassThreshold {
+        } else if isLSASparse, let lsa = driver.lsaOperator {
             driver.encodePagedKVWrite(enc, kv: views,
                                k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
                                v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),

@@ -644,9 +644,9 @@
         <h3 id="switch-dialog-title" style="margin:0;font-size:14px;">Switch Primary Model</h3>
         <p id="switch-dialog-sub" class="panel-sub" style="margin:3px 0 0;"></p>
       </div>
-      <button type="button" class="btn btn-sm" command="close" commandfor="modal-switch-model" autofocus onclick="closeSwitchModelModal()">Close</button>
+      <button type="button" class="btn btn-sm" style="flex-shrink:0;" command="close" commandfor="modal-switch-model" autofocus onclick="closeSwitchModelModal()">Close</button>
     </div>
-    <div id="modal-model-options" style="display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto;"></div>
+    <div id="modal-model-options" class="switch-modal-list"></div>
     <div id="modal-model-footer" class="switch-modal-foot"></div>
   </dialog>
 

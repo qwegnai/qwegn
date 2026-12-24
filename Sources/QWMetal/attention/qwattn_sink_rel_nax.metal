@@ -20,8 +20,8 @@ using namespace mlx::steel;
 #define QW_SR_BK          32u
 #define QW_SR_KU          16u
 #define QW_SR_HDIM        128u
-#define QW_SR_KV_STRIDE   136u
-#define QW_SR_REL_STRIDE  68u
+#define QW_SR_KV_STRIDE   132u
+#define QW_SR_REL_STRIDE  64u
 
 METAL_FUNC void qwg_sink_rel_load_q_frag(
     device const bfloat* qBF16, uint rowBase, uint head, uint nH, uint T,
@@ -214,33 +214,40 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_nax_body(
         if (n0 != nStart) threadgroup_barrier(mem_flags::mem_threadgroup);
         NAXTile<half, 1, 2> pt;
 
-        if constexpr (MODE == 0u) {
-            for (uint e = tid; e < 512u; e += kThreads) {
-                const uint kr = e >> 4u, vecIdx8 = e & 15u, absKey = n0 + kr;
-                const uint ob = kr * QW_SR_KV_STRIDE + (vecIdx8 << 3u);
-                uint4 k8(0u), v8(0u);
-                if (absKey >= kStartRaw && absKey < kEnd) {
-                    const uint slot = (p.sliding > 0u) ? (absKey % p.ringCap) : absKey;
-                    const size_t rowHead = size_t(slot) * p.nKV + kvh;
-                    const size_t off = rowHead * QW_SR_HDIM + (vecIdx8 << 3u);
-                    k8 = *(device const uint4*)(((device const half*)kCache) + off);
-                    v8 = *(device const uint4*)(((device const half*)vCache) + off);
+        {
+            const uint slotBase = (p.sliding > 0u) ? (n0 % p.ringCap) : n0;
+            if constexpr (MODE == 0u) {
+                for (uint e = tid; e < 512u; e += kThreads) {
+                    const uint kr = e >> 4u, vecIdx8 = e & 15u, absKey = n0 + kr;
+                    const uint ob = kr * QW_SR_KV_STRIDE + (vecIdx8 << 3u);
+                    uint4 k8(0u), v8(0u);
+                    if (absKey >= kStartRaw && absKey < kEnd) {
+                        uint slot = slotBase + kr;
+                        if (p.sliding > 0u && slot >= p.ringCap) slot -= p.ringCap;
+                        const size_t rowHead = size_t(slot) * p.nKV + kvh;
+                        const size_t off = rowHead * QW_SR_HDIM + (vecIdx8 << 3u);
+                        k8 = *(device const uint4*)(((device const half*)kCache) + off);
+                        v8 = *(device const uint4*)(((device const half*)vCache) + off);
+                    }
+                    *(threadgroup uint2*)(kvblk + ob) = k8.xy;
+                    *(threadgroup uint2*)(kvblk + ob + 4u) = k8.zw;
+                    *(threadgroup uint2*)(vblk + ob) = v8.xy;
+                    *(threadgroup uint2*)(vblk + ob + 4u) = v8.zw;
                 }
-                *(threadgroup uint4*)(kvblk + ob) = k8;
-                *(threadgroup uint4*)(vblk + ob) = v8;
-            }
-        } else {
-            for (uint e = tid; e < 1024u; e += kThreads) {
-                const uint kr = e >> 5u, vecIdx = e & 31u, absKey = n0 + kr;
-                const uint ob = kr * QW_SR_KV_STRIDE + (vecIdx << 2u);
-                half4 k4(0.0h), v4(0.0h);
-                if (absKey >= kStartRaw && absKey < kEnd) {
-                    const uint slot = (p.sliding > 0u) ? (absKey % p.ringCap) : absKey;
-                    k4 = qwg_sink_rel_read_kv4<MODE>(vecIdx, slot, kvh, p.nKV, QW_SR_HDIM, kCache, kMeta);
-                    v4 = qwg_sink_rel_read_kv4<MODE>(vecIdx, slot, kvh, p.nKV, QW_SR_HDIM, vCache, vMeta);
+            } else {
+                for (uint e = tid; e < 1024u; e += kThreads) {
+                    const uint kr = e >> 5u, vecIdx = e & 31u, absKey = n0 + kr;
+                    const uint ob = kr * QW_SR_KV_STRIDE + (vecIdx << 2u);
+                    half4 k4(0.0h), v4(0.0h);
+                    if (absKey >= kStartRaw && absKey < kEnd) {
+                        uint slot = slotBase + kr;
+                        if (p.sliding > 0u && slot >= p.ringCap) slot -= p.ringCap;
+                        k4 = qwg_sink_rel_read_kv4<MODE>(vecIdx, slot, kvh, p.nKV, QW_SR_HDIM, kCache, kMeta);
+                        v4 = qwg_sink_rel_read_kv4<MODE>(vecIdx, slot, kvh, p.nKV, QW_SR_HDIM, vCache, vMeta);
+                    }
+                    *(threadgroup half4*)(kvblk + ob) = k4;
+                    *(threadgroup half4*)(vblk + ob) = v4;
                 }
-                *(threadgroup half4*)(kvblk + ob) = k4;
-                *(threadgroup half4*)(vblk + ob) = v4;
             }
         }
 
@@ -250,6 +257,11 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_nax_body(
                               && (tileMinDist < p.relExtent);
         const int tileDStart = int(tileMinDist);
         const int tileDEnd = min(int(p.relExtent) - 1, int(p.posOffset + min(tile0 + QW_SR_BM, p.T)) - 1 - int(n0));
+        if (tileHasRel) {
+            qwg_sink_rel_stage_proj(
+                relProj, relStage, tid, kThreads, 0u, p.dRel, p.relExtent, tileDStart, tileDEnd
+            );
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         NAXTile<float, 1, 2> stile;
@@ -269,41 +281,31 @@ METAL_FUNC void qwg_attn_prefill_sink_rel_nax_body(
         }
 
         if (tileHasRel) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qwg_sink_rel_stage_proj(
-                relProj, relStage, tid, kThreads, 0u, p.dRel, p.relExtent, tileDStart, tileDEnd
-            );
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             const int stripMinQ = int(p.posOffset + rowBase);
             const int stripMaxQ = int(p.posOffset + min(rowBase + QW_SR_KU, p.T)) - 1;
             const int stripDStart = (stripMinQ > int(n0 + 31u)) ? (stripMinQ - int(n0 + 31u)) : 0;
             const int stripDEnd = min(int(p.relExtent) - 1, stripMaxQ - int(n0));
             const bool stripHasRel = (rowBase < p.T) && (stripDStart <= stripDEnd);
+            const uint colOff = uint(stripDStart - tileDStart);
+            const bool needB2 = (stripDEnd - stripDStart) >= 32;
             NAXTile<float, 1, 3> btile;
             btile.clear();
-            if (stripHasRel) {
-                const uint colOff = uint(stripDStart - tileDStart);
-                const bool needB2 = (stripDEnd - stripDStart) >= 32;
-                if (p.dRel <= 16u) {
-                    qwg_sink_rel_mma_bias(relStage, rf, colOff, needB2, btile);
-                } else {
-                    BaseNAXFrag::dtype_frag_t<bfloat> rfk;
-                    qwg_sink_rel_load_r_frag(rBF16, rowBase, head, p.nH, p.T, 0u, p.dRel, sc, rfk);
-                    qwg_sink_rel_mma_bias(relStage, rfk, colOff, needB2, btile);
+            for (uint dr0 = 0u; dr0 < p.dRel; dr0 += 16u) {
+                if (dr0 > 0u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    qwg_sink_rel_stage_proj(
+                        relProj, relStage, tid, kThreads, dr0, p.dRel, p.relExtent, tileDStart, tileDEnd
+                    );
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-            }
-            for (uint dr0 = 16u; dr0 < p.dRel; dr0 += 16u) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                qwg_sink_rel_stage_proj(
-                    relProj, relStage, tid, kThreads, dr0, p.dRel, p.relExtent, tileDStart, tileDEnd
-                );
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (stripHasRel) {
-                    const uint colOff = uint(stripDStart - tileDStart);
-                    const bool needB2 = (stripDEnd - stripDStart) >= 32;
-                    BaseNAXFrag::dtype_frag_t<bfloat> rfk;
-                    qwg_sink_rel_load_r_frag(rBF16, rowBase, head, p.nH, p.T, dr0, p.dRel, sc, rfk);
-                    qwg_sink_rel_mma_bias(relStage, rfk, colOff, needB2, btile);
+                    if (dr0 == 0u && p.dRel <= 16u) {
+                        qwg_sink_rel_mma_bias(relStage, rf, colOff, needB2, btile);
+                    } else {
+                        BaseNAXFrag::dtype_frag_t<bfloat> rfk;
+                        qwg_sink_rel_load_r_frag(rBF16, rowBase, head, p.nH, p.T, dr0, p.dRel, sc, rfk);
+                        qwg_sink_rel_mma_bias(relStage, rfk, colOff, needB2, btile);
+                    }
                 }
             }
             if (stripHasRel) {
@@ -436,9 +438,10 @@ kernel void qwg_attn_prefill_sink_rel_nax##SFX( \
     uint lane [[thread_index_in_simdgroup]], uint2 tg [[threadgroup_position_in_grid]]) { \
     threadgroup half kvblk[QW_SR_BK * QW_SR_KV_STRIDE]; \
     threadgroup half vblk[QW_SR_BK * QW_SR_KV_STRIDE]; \
+    threadgroup bfloat relStage[16u * QW_SR_REL_STRIDE]; \
     qwg_attn_prefill_sink_rel_nax_body<MODE>( \
         qBF16, rBF16, relProj, sinkBF16, gateBF16, kCache, vCache, kMeta, vMeta, outBF16, \
-        p, tid, sgi, lane, tg, &kvblk[0], &vblk[0], (threadgroup bfloat*)&kvblk[0]); \
+        p, tid, sgi, lane, tg, &kvblk[0], &vblk[0], &relStage[0]); \
 }
 QW_SINK_REL_PREFILL_ENTRY(_f16, 0u)
 QW_SINK_REL_PREFILL_ENTRY(_q8, 1u)

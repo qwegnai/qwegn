@@ -25,8 +25,9 @@ final class QWDSparkWeights: @unchecked Sendable {
         let qLoraRank: Int
         let oGroups: Int
         let oLoraRank: Int
+        let hasOutputGate: Bool
         var groupIn: Int { (qHeads / max(1, oGroups)) * headDim }
-        var qUpStride: Int { qHeads * headDim + oGroups * oLoraRank }
+        var qUpStride: Int { qHeads * headDim + (hasOutputGate ? oGroups * oLoraRank : 0) }
         var zOutStride: Int { oGroups * oLoraRank }
     }
 
@@ -93,7 +94,6 @@ final class QWDSparkWeights: @unchecked Sendable {
             try QWQuant.Pack(url: $0, descriptor: geometry.descriptor, skipIdentityCheck: true)
         }
         let headIO = headPack.map { PlaneIO(pack: $0, policy: LoadPolicy(descriptor: $0.descriptor)) }
-        let rot = hal.weightBasis.rotatesActivations
         let normShift = QWCheckpointTensorLoader.normGammaShift(
             normGammaIsPlusOne: geometry.normGammaIsPlusOne,
             isMLXCheckpoint: false
@@ -165,18 +165,8 @@ final class QWDSparkWeights: @unchecked Sendable {
                     shape: QWTensorShape([bytes / 2], .f16)
                 )
             }
-            let bits = entry.hqBits
-            let grp = entry.hqGroup
-            guard let view = QWWeightView(
-                blocks: bufTensor,
-                n: n,
-                k: k,
-                bits: bits,
-                groupSize: grp,
-                isRotated: rot,
-                isIncumbentContainer: rot && entry.isIncumbentHQ4,
-                isSHVQ: entry.isSHVQ
-            ) else {
+            guard let kind = QWCheckpointTensorLoader.containerKind(from: entry),
+                  let view = QWWeightView(blocks: bufTensor, n: n, k: k, containerKind: kind) else {
                 throw QWEngineDriverError.weightMissing(name, "invalid DSpark QWWeightView [\(n), \(k)]")
             }
             return view
@@ -365,14 +355,18 @@ final class QWDSparkWeights: @unchecked Sendable {
         let zOutStride = woAEntry.shape[0]
         let groupIn = woAEntry.shape[1]
         let targetHCA = geometry.hcaConfig
-        let qHeads = targetHCA?.qHeads ?? max(1, (qUpStride - zOutStride) / max(1, headDim))
+        let hasOutputGate = targetHCA?.hasOutputGate
+            ?? (qUpStride >= zOutStride + headDim && (qUpStride - zOutStride) % max(1, headDim) == 0)
+        let qHeads = targetHCA?.qHeads
+            ?? max(1, (hasOutputGate ? (qUpStride - zOutStride) : qUpStride) / max(1, headDim))
         let ropeDim = targetHCA?.qkRopeHeadDim ?? min(64, headDim)
         let nopeDim = headDim - ropeDim
         let oGroups = max(1, (qHeads * headDim) / max(1, groupIn))
         let oLoraRank = zOutStride / oGroups
         let attnGeo = DraftAttentionGeometry(
             qHeads: qHeads, headDim: headDim, nopeDim: nopeDim, ropeDim: ropeDim,
-            qLoraRank: qLoraRank, oGroups: oGroups, oLoraRank: oLoraRank
+            qLoraRank: qLoraRank, oGroups: oGroups, oLoraRank: oLoraRank,
+            hasOutputGate: hasOutputGate
         )
         self.attnGeometry = attnGeo
 
@@ -495,7 +489,7 @@ final class QWDSparkWeights: @unchecked Sendable {
                         sharedGU = try Self.concatQuantPair(
                             pack: pack, io: io, device: hal.device, buffers: &buffers,
                             firstName: gName, secondName: uName,
-                            firstRows: inferredShared, secondRows: inferredShared, k: H, rot: rot
+                            firstRows: inferredShared, secondRows: inferredShared, k: H
                         )
                     } else {
                         sharedGU = nil
@@ -517,24 +511,27 @@ final class QWDSparkWeights: @unchecked Sendable {
                 } else {
                     (expertsGU, expertsDn) = try Self.concatPerExpertStack(
                         pack: pack, io: io, device: hal.device, buffers: &buffers,
-                        layerPrefix: blk, experts: inferredExperts, inter: inferredInter, k: routedDim, rot: rot
+                        layerPrefix: blk, experts: inferredExperts, inter: inferredInter, k: routedDim
                     )
                 }
 
                 let routing = geometry.moeRoutingConfig
+                let moeExpertsPerTok = config.expertsPerTok ?? geometry.expertsPerTok
+                let isSqrtSoftplus = routing?.scoreFunction == "sqrtsoftplus"
                 moeW = QWEngineDriver.MoEW(
                     router: router,
                     gateUp: expertsGU,
                     down: expertsDn,
                     numExperts: inferredExperts,
-                    expertsPerTok: geometry.expertsPerTok,
+                    expertsPerTok: moeExpertsPerTok,
                     sharedGateUp: sharedGU,
                     sharedDown: sharedDn,
                     routerBias: routerBias,
                     routedScaleParam: routedScale,
                     splitFeatureRouting: split,
                     latent: latent,
-                    useSigmoidScore: geometry.hasBiasCorrectedRouter || routing?.scoreFunction == "sigmoid",
+                    useSigmoidScore: !isSqrtSoftplus && (geometry.hasBiasCorrectedRouter || routing?.scoreFunction == "sigmoid"),
+                    useSqrtSoftplusScore: isSqrtSoftplus,
                     nGroup: routing?.nGroup ?? 1,
                     topkGroup: routing?.topkGroup ?? 1,
                     groupTopM: routing?.groupTopM ?? 1,
@@ -553,7 +550,7 @@ final class QWDSparkWeights: @unchecked Sendable {
                     denseGU = try Self.concatQuantPair(
                         pack: pack, io: io, device: hal.device, buffers: &buffers,
                         firstName: gName, secondName: uName,
-                        firstRows: inferredInter, secondRows: inferredInter, k: H, rot: rot
+                        firstRows: inferredInter, secondRows: inferredInter, k: H
                     )
                 }
                 denseDn = try mapOrLoadQuantView(pack, io, name: blk + "mlp.down_proj.weight", n: H, k: inferredInter)
@@ -575,6 +572,24 @@ final class QWDSparkWeights: @unchecked Sendable {
         self.allBuffers = buffers
     }
 
+    var prewarmQuantViews: [QWWeightView] {
+        var views: [QWWeightView] = [mainProj]
+        if case .quantized(let dhView) = draftHead { views.append(dhView) }
+        for lw in layers {
+            views.append(contentsOf: [lw.qDownProj, lw.kvProj, lw.qUpGateProj, lw.woA, lw.oProj])
+            if let moe = lw.moe {
+                views.append(contentsOf: [moe.gateUp, moe.down])
+                if let sgu = moe.sharedGateUp { views.append(sgu) }
+                if let sdn = moe.sharedDown { views.append(sdn) }
+                if let fc1 = moe.latent?.fc1 { views.append(fc1) }
+                if let fc2 = moe.latent?.fc2 { views.append(fc2) }
+            }
+            if let gu = lw.denseGateUp { views.append(gu) }
+            if let dn = lw.denseDown { views.append(dn) }
+        }
+        return views
+    }
+
     private static func concatQuantPair(
         pack: QWQuant.Pack,
         io: PlaneIO,
@@ -584,16 +599,17 @@ final class QWDSparkWeights: @unchecked Sendable {
         secondName: String,
         firstRows: Int,
         secondRows: Int,
-        k: Int,
-        rot: Bool
+        k: Int
     ) throws -> QWWeightView {
         let e0 = try pack.entry(firstName)
         let e1 = try pack.entry(secondName)
         guard let l0 = PlaneLayout.resolve(e0), l0 == .hq4,
               let l1 = PlaneLayout.resolve(e1), l1 == .hq4,
               let b0 = l0.byteCount(e0), let b1 = l1.byteCount(e1),
-              e0.hqBits == e1.hqBits, e0.hqGroup == e1.hqGroup,
-              e0.isIncumbentHQ4 == e1.isIncumbentHQ4, e0.isSHVQ == e1.isSHVQ else {
+              let k0 = QWCheckpointTensorLoader.containerKind(from: e0),
+              let k1 = QWCheckpointTensorLoader.containerKind(from: e1),
+              k0 == k1,
+              (!k0.isSWAR && !k0.isInt8NAX) || (firstRows % 16 == 0 && secondRows % 16 == 0) else {
             throw QWEngineDriverError.weightMissing(firstName, "mismatched quant pair layout")
         }
         let totalBytes = b0 + b1
@@ -608,11 +624,7 @@ final class QWDSparkWeights: @unchecked Sendable {
             offset: 0,
             shape: QWTensorShape([totalBytes / 2], .f16)
         )
-        guard let view = QWWeightView(
-            blocks: tensor, n: firstRows + secondRows, k: k,
-            bits: e0.hqBits, groupSize: e0.hqGroup,
-            isRotated: rot, isIncumbentContainer: rot && e0.isIncumbentHQ4, isSHVQ: e0.isSHVQ
-        ) else {
+        guard let view = QWWeightView(blocks: tensor, n: firstRows + secondRows, k: k, containerKind: k0) else {
             throw QWEngineDriverError.weightMissing(firstName, "invalid concatenated QWWeightView")
         }
         return view
@@ -626,8 +638,7 @@ final class QWDSparkWeights: @unchecked Sendable {
         layerPrefix: String,
         experts: Int,
         inter: Int,
-        k: Int,
-        rot: Bool
+        k: Int
     ) throws -> (gateUp: QWWeightView, down: QWWeightView) {
         var guNames: [String] = []
         var dnNames: [String] = []
@@ -643,11 +654,11 @@ final class QWDSparkWeights: @unchecked Sendable {
         }
         let guView = try concatQuantSeries(
             pack: pack, io: io, device: device, buffers: &buffers,
-            names: guNames, n: experts * 2 * inter, k: k, rot: rot
+            names: guNames, n: experts * 2 * inter, k: k
         )
         let dnView = try concatQuantSeries(
             pack: pack, io: io, device: device, buffers: &buffers,
-            names: dnNames, n: experts * k, k: inter, rot: rot
+            names: dnNames, n: experts * k, k: inter
         )
         return (guView, dnView)
     }
@@ -659,19 +670,22 @@ final class QWDSparkWeights: @unchecked Sendable {
         buffers: inout [any MTLBuffer],
         names: [String],
         n: Int,
-        k: Int,
-        rot: Bool
+        k: Int
     ) throws -> QWWeightView {
         guard let first = names.first else {
             throw QWEngineDriverError.weightMissing("dspark.experts", "empty expert list")
         }
         let e0 = try pack.entry(first)
+        guard let k0 = QWCheckpointTensorLoader.containerKind(from: e0) else {
+            throw QWEngineDriverError.weightMissing(first, "unsupported expert container kind")
+        }
         var total = 0
         for name in names {
             let e = try pack.entry(name)
             guard let layout = PlaneLayout.resolve(e), layout == .hq4,
-                  let bytes = layout.byteCount(e) else {
-                throw QWEngineDriverError.weightMissing(name, "expected quantized expert tensor")
+                  let bytes = layout.byteCount(e),
+                  QWCheckpointTensorLoader.containerKind(from: e) == k0 else {
+                throw QWEngineDriverError.weightMissing(name, "expected matching quantized expert tensor")
             }
             total += bytes
         }
@@ -691,11 +705,7 @@ final class QWDSparkWeights: @unchecked Sendable {
             offset: 0,
             shape: QWTensorShape([total / 2], .f16)
         )
-        guard let view = QWWeightView(
-            blocks: tensor, n: n, k: k,
-            bits: e0.hqBits, groupSize: e0.hqGroup,
-            isRotated: rot, isIncumbentContainer: rot && e0.isIncumbentHQ4, isSHVQ: e0.isSHVQ
-        ) else {
+        guard let view = QWWeightView(blocks: tensor, n: n, k: k, containerKind: k0) else {
             throw QWEngineDriverError.weightMissing(first, "invalid expert stack QWWeightView")
         }
         return view

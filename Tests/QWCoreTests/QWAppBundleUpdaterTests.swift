@@ -74,6 +74,51 @@ final class QWAppBundleUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("PID=12345"))
         XCTAssertTrue(script.contains("/usr/bin/open '/Applications/Qwegn.app'"))
         XCTAssertTrue(script.contains("osascript"))
+        XCTAssertTrue(script.contains("trap '' HUP"))
+
+        let multiScript = QWAppBundleUpdater.buildDetachedSwapScript(
+            pidToWait: 111,
+            staged: staged,
+            targetAppURL: URL(fileURLWithPath: "/Applications/Qwegn.app"),
+            relaunchApp: true,
+            pidsToStop: [111, 222, 111, -1],
+            extraPidsToWait: [333],
+            preStopDelaySeconds: 0.5
+        )
+        XCTAssertTrue(multiScript.contains("sleep 0.50"))
+        XCTAssertTrue(multiScript.contains("for sp in 111 222; do"))
+        XCTAssertTrue(multiScript.contains("WAIT_PIDS=\"111 333 222\""))
+        XCTAssertTrue(multiScript.contains("sleep 0.3"))
+        XCTAssertTrue(multiScript.contains("/usr/bin/open '/Applications/Qwegn.app'"))
+    }
+
+    func testRunningMenuPIDVerifiesExecutableBasename() throws {
+        let dir = try makeTempDir()
+        let lockURL = dir.appendingPathComponent("qwg-menu.lock")
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        try "\(myPid)\n".write(to: lockURL, atomically: true, encoding: .utf8)
+        XCTAssertNil(QWEngineInstanceLock.runningMenuPID(lockFilePath: lockURL.path))
+
+        let tempLockURL = dir.appendingPathComponent("menu-acquire.lock")
+        let fd = try QWEngineInstanceLock.acquireLockFile(
+            at: tempLockURL.path,
+            fallbackPIDPath: nil,
+            alreadyRunning: { .menuAlreadyRunning(pid: $0) }
+        )
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertThrowsError(
+            try QWEngineInstanceLock.acquireLockFile(
+                at: tempLockURL.path,
+                fallbackPIDPath: nil,
+                alreadyRunning: { .menuAlreadyRunning(pid: $0) }
+            )
+        ) { error in
+            XCTAssertEqual(error as? QWEngineInstanceError, .menuAlreadyRunning(pid: myPid))
+        }
     }
 
     func testStageFromVerifiedDmgAndAtomicSwapUpdatesAppAndSymlinkedCLI() throws {

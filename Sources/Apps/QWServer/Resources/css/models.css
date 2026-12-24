@@ -113,6 +113,12 @@ article.model-card.has-update {
   color: var(--prefill);
 }
 
+.model-sticker.is-updated {
+  background: var(--active-soft);
+  border-color: rgba(52, 211, 153, 0.48);
+  color: var(--active);
+}
+
 .chip-btn.has-updates:not(.is-active) {
   border-color: rgba(240, 180, 41, 0.45);
   color: var(--prefill);
@@ -153,6 +159,18 @@ article.model-card.has-update {
   color: var(--ink);
   font-size: 11px;
   font-weight: 600;
+}
+
+.model-rev-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #0b0d11;
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .model-fit-pill {

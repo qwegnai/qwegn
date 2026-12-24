@@ -659,13 +659,24 @@ extension QWHttpServer {
             if sidecarPathOrUnitChanged || (sidecarVisionChanged && sidecarHasVisionTower) {
                 if sidecarPath.isEmpty {
                     _ = await actor.unloadDecisionSidecar()
+                    if persistSessionModels {
+                        QWLastSessionModelsStore.recordDecisionUnloaded(settingsURL: settingsFileURL)
+                    }
                 } else {
                     let unit = QWDecisionComputeUnit(rawValue: newSettings.decisionComputeUnit.lowercased()) ?? .auto
-                    _ = try await actor.loadDecisionSidecar(
+                    let loadedStatus = try await actor.loadDecisionSidecar(
                         packPath: sidecarPath,
                         computeUnit: unit,
                         loadVision: newSettings.decisionLoadVision
                     )
+                    if persistSessionModels {
+                        QWLastSessionModelsStore.recordDecisionLoaded(
+                            packPath: loadedStatus.packPath ?? sidecarPath,
+                            computeUnit: loadedStatus.computeUnit ?? unit.rawValue,
+                            loadVision: loadedStatus.visionEnabled ?? newSettings.decisionLoadVision,
+                            settingsURL: settingsFileURL
+                        )
+                    }
                 }
             }
             await actor.updateDecisionDefaults(

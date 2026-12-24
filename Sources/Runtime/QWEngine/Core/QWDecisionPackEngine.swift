@@ -121,10 +121,10 @@ public final class QWDecisionPackEngine: QWDecisionExecutionBackend, QWEmbedding
         self.topoAttn = try QWDecisionTopologyAttn(hal: hal)
         self.headOp = try QWDecisionHeadOperator(hal: hal)
         self.scratchArena = QWDecisionScratchArena(hal: hal)
-        if quantProfile.containers.contains(where: \.isInt8NAX) {
+        if quantProfile.containers.contains(where: { $0.isInt8NAX || $0.isSWAR }) {
             var maxK = max(geometry.hidden, max(geometry.intermediate, geometry.qHeads * geometry.headDim))
             if let pack = quantProfile.pack {
-                for entry in pack.tensors.values where entry.isInt8NAX {
+                for entry in pack.tensors.values where entry.isInt8NAX || entry.isSWAR {
                     if let cols = entry.shape.last { maxK = max(maxK, cols) }
                 }
             }

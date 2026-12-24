@@ -507,6 +507,34 @@ METAL_FUNC void fwht32_inplace(thread half (&v)[8], uint lane_id) {
     fwht32_f32_to_h8(f, v, lane_id);
 }
 
+/// Register-only 32-point normalized FWHT on 4 half elements per lane (8 lanes = 32 elems).
+METAL_FUNC void fwht32_h4_inplace(thread half (&v)[4], uint lane_id) {
+    if (!QW_FWHT_ROTATED) return;
+    const float f0 = float(v[0]), f1 = float(v[1]), f2 = float(v[2]), f3 = float(v[3]);
+    const float a0 = f0 + f1, a1 = f0 - f1;
+    const float a2 = f2 + f3, a3 = f2 - f3;
+    float f[4] = { a0 + a2, a1 + a3, a0 - a2, a1 - a3 };
+    const bool neg1 = (lane_id & 1u) != 0u;
+    const bool neg2 = (lane_id & 2u) != 0u;
+    const bool neg4 = (lane_id & 4u) != 0u;
+    constexpr float inv_sqrt32 = 0.17677669529663689f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p1 = simd_shuffle_xor(f[i], ushort(1));
+        f[i] = neg1 ? (p1 - f[i]) : (f[i] + p1);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p2 = simd_shuffle_xor(f[i], ushort(2));
+        f[i] = neg2 ? (p2 - f[i]) : (f[i] + p2);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float p4 = simd_shuffle_xor(f[i], ushort(4));
+        v[i] = half((neg4 ? (p4 - f[i]) : (f[i] + p4)) * inv_sqrt32);
+    }
+}
+
 /// Register-only 32-point normalized FWHT on 8 FP32 elements per lane, emitting a hi/lo FP16 split pair.
 METAL_FUNC void fwht32_f32_to_split_h8(thread float (&f)[8], thread half (&vHi)[8], thread half (&vLo)[8], uint lane_id) {
     fwht32_f32_inplace(f, lane_id);

@@ -259,12 +259,25 @@ enum QwgUpdateRunner {
                 expectedSHA256: pkg.sha256Hex,
                 targetAppURL: targetApp
             )
+            let selfPid = ProcessInfo.processInfo.processIdentifier
+            var stopPids: [Int32] = []
+            if let menuPid = QWEngineInstanceLock.runningMenuPID(), menuPid != selfPid {
+                stopPids.append(menuPid)
+            }
+            if let enginePid = runningEnginePIDProvider(), enginePid != selfPid, !stopPids.contains(enginePid) {
+                stopPids.append(enginePid)
+            }
+            await stopProcessesBeforeSwap(stopPids, timeoutSeconds: 5.0)
             try QWAppBundleUpdater.performAtomicSwapInPlace(staged: staged, targetAppURL: targetApp)
+            let relaunched = ProcessInfo.processInfo.environment["QWEGN_NO_RELAUNCH"] == "1"
+                ? false
+                : QWAppBundleUpdater.relaunchAppBundle(at: targetApp)
             if options.json {
                 try emitJSON(verifiedSnap, writer: stdoutWriter)
             } else {
                 stdoutWriter("Verified SHA-256: \(pkg.sha256Hex)")
-                stdoutWriter("Updated \(targetApp.path) (both Qwegn.app and symlinked qwg CLI updated).")
+                let suffix = relaunched ? "and relaunched " : ""
+                stdoutWriter("Updated \(suffix)\(targetApp.path) (both Qwegn.app and symlinked qwg CLI updated).")
             }
             return
         }
@@ -279,6 +292,19 @@ enum QwgUpdateRunner {
         } else {
             stdoutWriter("Verified SHA-256: \(pkg.sha256Hex)")
             stdoutWriter("Opened Installer.app for \(pkg.pkgURL.path)")
+        }
+    }
+
+    private static func stopProcessesBeforeSwap(_ pids: [Int32], timeoutSeconds: TimeInterval) async {
+        let active = pids.filter { $0 > 0 && kill($0, 0) == 0 }
+        guard !active.isEmpty else { return }
+        for pid in active {
+            _ = kill(pid, SIGTERM)
+        }
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if !active.contains(where: { kill($0, 0) == 0 }) { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
 

@@ -72,6 +72,53 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
         )
     }
 
+    private static func refA16Dot(
+        x: [Float], xOff: Int, q: [UInt8], qOff: Int,
+        sc: [Float16], off: [Float16], sOff: Int, k: Int, group: Int,
+        directBias: Bool = false
+    ) -> Float {
+        let kg = k / group
+        var total: Double = 0
+        for g in 0..<kg {
+            var dot: Double = 0
+            var xsum: Double = 0
+            let k0 = g * group
+            for i in 0..<group {
+                let xv = Double(x[xOff + k0 + i])
+                xsum += xv
+                dot += xv * Double(q[qOff + k0 + i])
+            }
+            if directBias {
+                total += dot * Double(sc[sOff + g]) + Double(off[sOff + g]) * xsum
+            } else {
+                total += (dot + Double(off[sOff + g]) * xsum) * Double(sc[sOff + g])
+            }
+        }
+        return Float(total)
+    }
+
+    private static func fwht32(_ v: [Float]) -> [Float] {
+        var out = v
+        let inv: Float = 1.0 / sqrt(32.0)
+        for off in stride(from: 0, to: out.count, by: 32) {
+            var h = 1
+            while h < 32 {
+                var i = 0
+                while i < 32 {
+                    for j in 0..<h {
+                        let a = out[off + i + j], b = out[off + i + j + h]
+                        out[off + i + j] = a + b
+                        out[off + i + j + h] = a - b
+                    }
+                    i += h * 2
+                }
+                h *= 2
+            }
+            for j in 0..<32 { out[off + j] *= inv }
+        }
+        return out
+    }
+
     private static func refA8Dot(
         x: [Float], xOff: Int, q: [UInt8], qOff: Int,
         sc: [Float16], off: [Float16], sOff: Int, k: Int, group: Int
@@ -103,7 +150,7 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
 
     private static func makeBank(
         dev: any MTLDevice, q: [UInt8], sc: [Float16], off: [Float16],
-        e: Int, n: Int, k: Int, group: Int
+        e: Int, n: Int, k: Int, group: Int, rotated: Bool = false
     ) throws -> QWWeightView {
         let tileBytes = (group / 32) * 32 * 8 + 64
         let totalBytes = e * (n / 16) * (k / group) * tileBytes
@@ -112,7 +159,7 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
         withExtendedLifetime(buf) {
             Self.packExpertTile16(q: q, scale: sc, offset: off, eCount: e, n: n, k: k, group: group, into: buf.contents())
         }
-        return try XCTUnwrap(QWWeightView(blocks: t, n: e * n, k: k, containerKind: .w4a8Swiz(group: group)))
+        return try XCTUnwrap(QWWeightView(blocks: t, n: e * n, k: k, containerKind: .w4a8Swiz(group: group, rotated: rotated)))
     }
 
     private static func fillWeights(
@@ -187,15 +234,15 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
                 let kgH = H / group, kgI = I / group
                 var act = [Float](repeating: 0, count: I)
                 for col in 0..<I {
-                    let gv = Self.refA8Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + col) * H,
-                                           sc: guW.sc, off: guW.off, sOff: (e * 2 * I + col) * kgH, k: H, group: group)
-                    let uv = Self.refA8Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + I + col) * H,
-                                           sc: guW.sc, off: guW.off, sOff: (e * 2 * I + I + col) * kgH, k: H, group: group)
+                    let gv = Self.refA16Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + col) * H,
+                                            sc: guW.sc, off: guW.off, sOff: (e * 2 * I + col) * kgH, k: H, group: group)
+                    let uv = Self.refA16Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + I + col) * H,
+                                            sc: guW.sc, off: guW.off, sOff: (e * 2 * I + I + col) * kgH, k: H, group: group)
                     act[col] = (gv / (1.0 + exp(-gv))) * uv
                 }
                 for row in 0..<H {
-                    let dv = Self.refA8Dot(x: act, xOff: 0, q: dnW.q, qOff: (e * H + row) * I,
-                                           sc: dnW.sc, off: dnW.off, sOff: (e * H + row) * kgI, k: I, group: group)
+                    let dv = Self.refA16Dot(x: act, xOff: 0, q: dnW.q, qOff: (e * H + row) * I,
+                                            sc: dnW.sc, off: dnW.off, sOff: (e * H + row) * kgI, k: I, group: group)
                     expected[row] += wtVals[p] * dv
                 }
             }
@@ -353,14 +400,93 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
         XCTAssertLessThan(maxDownErr, 2e-3, "NAX W4A8 down g\(group) T=\(tokens) fused=\(fusedSwiglu) maxDownErr=\(maxDownErr) \(worstDetail)")
     }
 
+    private func runDirectCase(group: Int, tokens: Int, rotated: Bool) throws {
+        let basis: QWWeightBasis = rotated ? .rotated : .standard
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: basis)
+        let dev = hal.device
+        let E = 8, K = 4, H = max(256, group * 2), I = max(128, group)
+        let guW = Self.fillWeights(seed: 71 + group, e: E, n: 2 * I, k: H, group: group)
+        let dnW = Self.fillWeights(seed: 83 + group, e: E, n: H, k: I, group: group)
+        let guBank = try Self.makeBank(dev: dev, q: guW.q, sc: guW.sc, off: guW.off, e: E, n: 2 * I, k: H, group: group, rotated: rotated)
+        let dnBank = try Self.makeBank(dev: dev, q: dnW.q, sc: dnW.sc, off: dnW.off, e: E, n: H, k: I, group: group, rotated: rotated)
+        let xVals: [Float] = (0..<(tokens * H)).map { i in sin(Float(i) * 0.17) * 0.4 }
+        let idsVals: [Int32] = (0..<(tokens * K)).map { i in Int32((i * 3 + 1) % E) }
+        let baseWts: [Float] = [0.4, 0.3, 0.2, 0.1]
+        let wtVals: [Float] = (0..<(tokens * K)).map { i in baseWts[((i % K) + (i / K)) % K] }
+        let shVals: [Float] = (0..<(tokens * H)).map { i in cos(Float(i) * 0.09) * 0.2 }
+        let gateVals: [Float] = (0..<tokens).map { t in 0.5 + 0.1 * Float(t % 4) }
+        let x = try Self.makeTensor(dev, count: tokens * H, dtype: .f32)
+        let ids = try Self.makeTensor(dev, count: tokens * K, dtype: .i32)
+        let wts = try Self.makeTensor(dev, count: tokens * K, dtype: .f32)
+        let shared = try Self.makeTensor(dev, count: tokens * H, dtype: .f32)
+        let gate = try Self.makeTensor(dev, count: tokens, dtype: .f32)
+        let act = try Self.makeTensor(dev, count: tokens * K * I, dtype: .f32)
+        let out = try Self.makeTensor(dev, count: tokens * H, dtype: .f32)
+        xVals.withUnsafeBytes { x.region.buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        idsVals.withUnsafeBytes { ids.region.buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        wtVals.withUnsafeBytes { wts.region.buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        shVals.withUnsafeBytes { shared.region.buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        gateVals.withUnsafeBytes { gate.region.buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: x, bank: guBank, ids: ids, out: act,
+                                        rowsPerExpert: 2 * I, routes: K, tokens: tokens, fuseSiluFwht: true)
+        try QWGemm.encodeMoEDownSharedCombineF32(enc, hal: hal, x: act, bank: dnBank, rowsPerRoute: H,
+                                                 routes: K, weights: wts, shared: shared, gate: gate,
+                                                 out: out, ids: ids, tokens: tokens)
+        hal.end(cb, enc); cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let outPtr = out.region.buffer.contents().assumingMemoryBound(to: Float.self)
+        let kgH = H / group, kgI = I / group
+        var maxAbsErr: Float = 0
+        var maxRelErr: Float = 0
+        for t in 0..<tokens {
+            var expected = (0..<H).map { gateVals[t] * shVals[t * H + $0] }
+            for r in 0..<K {
+                let p = t * K + r
+                let e = Int(idsVals[p])
+                var rawAct = (0..<I).map { col -> Float in
+                    let gv = Self.refA16Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + col) * H,
+                                            sc: guW.sc, off: guW.off, sOff: (e * 2 * I + col) * kgH, k: H, group: group, directBias: rotated)
+                    let uv = Self.refA16Dot(x: xVals, xOff: t * H, q: guW.q, qOff: (e * 2 * I + I + col) * H,
+                                            sc: guW.sc, off: guW.off, sOff: (e * 2 * I + I + col) * kgH, k: H, group: group, directBias: rotated)
+                    return (gv / (1.0 + exp(-gv))) * uv
+                }
+                if rotated { rawAct = Self.fwht32(rawAct) }
+                for row in 0..<H {
+                    expected[row] += wtVals[p] * Self.refA16Dot(
+                        x: rawAct, xOff: 0, q: dnW.q, qOff: (e * H + row) * I,
+                        sc: dnW.sc, off: dnW.off, sOff: (e * H + row) * kgI, k: I, group: group, directBias: rotated)
+                }
+            }
+            for row in 0..<H {
+                let err = abs(outPtr[t * H + row] - expected[row])
+                maxAbsErr = max(maxAbsErr, err)
+                maxRelErr = max(maxRelErr, err / max(1.0, abs(expected[row])))
+            }
+        }
+        if tokens == 1 {
+            XCTAssertLessThan(maxAbsErr, 1e-3, "direct T=1 W4A8 g\(group) rot=\(rotated) maxErr=\(maxAbsErr)")
+        }
+        XCTAssertLessThan(maxRelErr, 1e-4, "direct T=\(tokens) W4A8 g\(group) rot=\(rotated) maxRelErr=\(maxRelErr)")
+    }
+
     func testCompactG64AndG128() throws {
         try runCompactCase(group: 64, tokens: 1)
         try runCompactCase(group: 64, tokens: 8)
         try runCompactCase(group: 128, tokens: 1)
         try runCompactCase(group: 128, tokens: 8)
+        try runDirectCase(group: 64, tokens: 1, rotated: false)
+        try runDirectCase(group: 64, tokens: 1, rotated: true)
+        try runDirectCase(group: 64, tokens: 4, rotated: false)
+        try runDirectCase(group: 64, tokens: 4, rotated: true)
+        try runDirectCase(group: 64, tokens: 8, rotated: false)
+        try runDirectCase(group: 64, tokens: 8, rotated: true)
+        try runDirectCase(group: 128, tokens: 1, rotated: false)
+        try runDirectCase(group: 256, tokens: 1, rotated: false)
     }
 
     func testNaxG64AndG128() throws {
+        try runNaxCase(group: 64, tokens: 24, fusedSwiglu: true)
         try runNaxCase(group: 64, tokens: 64, fusedSwiglu: false)
         try runNaxCase(group: 64, tokens: 64, fusedSwiglu: true)
         try runNaxCase(group: 64, tokens: 96, fusedSwiglu: true)

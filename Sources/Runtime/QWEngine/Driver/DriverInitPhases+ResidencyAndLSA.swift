@@ -7,6 +7,7 @@ import QWAlloc
 import QWAttn
 import QWCore
 import QWHAL
+import QWHyperPLE
 import QWQuant
 
 extension QWEngineDriver {
@@ -101,6 +102,25 @@ extension QWEngineDriver {
         return (buf, indexDim, out)
     }
 
+    static func makeEngramRuntimeIfNeeded(
+        packPath: String,
+        hal: QWHal,
+        geometry: QWModelGeometry,
+        maxRows: Int,
+        tuning: QWEngineTuning
+    ) throws -> QWEngramRuntime? {
+        guard geometry.engramConfig != nil else { return nil }
+        var isDir: ObjCBool = false
+        let url = URL(fileURLWithPath: packPath.expandingTildePath)
+        let modelDir = (FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue)
+            ? url : url.deletingLastPathComponent()
+        let streamNgrams = tuning.streamNgramsExplicit ? tuning.streamNgrams : true
+        return try QWEngramRuntime(
+            modelDir: modelDir, hal: hal, geometry: geometry,
+            maxRows: max(maxRows, 16), streamNgrams: streamNgrams
+        )
+    }
+
     private func forEachResidentBuffer(_ visit: (any MTLBuffer, MTLResourceUsage) -> Void) {
         var seen: Set<ObjectIdentifier> = []
         func visitUnique(_ buf: any MTLBuffer, usage: MTLResourceUsage) {
@@ -114,6 +134,9 @@ extension QWEngineDriver {
         if let mla = mlaOperator { visitUnique(mla.region.buffer, usage: [.read, .write]) }
         if let mbsa = mbsaOperator { visitUnique(mbsa.region.buffer, usage: [.read, .write]) }
         if let hca = hcaOperator { visitUnique(hca.region.buffer, usage: [.read, .write]) }
+        if let eg = engramRuntime {
+            for b in eg.activeBuffers { visitUnique(b, usage: [.read, .write]) }
+        }
         if let hcaLsa = hcaLsaBuffer { visitUnique(hcaLsa, usage: .read) }
         if let mhc = mhcSplit { visitUnique(mhc.partials, usage: [.read, .write]) }
         if let w4a8 = hal.w4a8Scratch { visitUnique(w4a8.buffer, usage: [.read, .write]) }
@@ -180,6 +203,14 @@ extension QWEngineDriver {
                 if let q = hc.wQUpGate { visitUnique(q.blocks.region.buffer, usage: .read) }
                 if let oa = hc.woA { visitUnique(oa.blocks.region.buffer, usage: .read) }
                 if let ob = hc.woB { visitUnique(ob.blocks.region.buffer, usage: .read) }
+                if let qb = hc.indexerWQB { visitUnique(qb.blocks.region.buffer, usage: .read) }
+                if let wp = hc.indexerWeightsProj { visitUnique(wp.region.buffer, usage: .read) }
+                if let wk = hc.indexerWK { visitUnique(wk.region.buffer, usage: .read) }
+                if let kn = hc.indexerKNormW { visitUnique(kn.region.buffer, usage: .read) }
+            }
+            if let eg = lw.engram {
+                visitUnique(eg.wkv.blocks.region.buffer, usage: .read)
+                visitUnique(eg.qkWeight.region.buffer, usage: .read)
             }
             if let m = lw.moe {
                 if let lat = m.latent {

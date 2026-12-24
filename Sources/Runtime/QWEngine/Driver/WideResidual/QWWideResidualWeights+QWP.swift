@@ -180,6 +180,9 @@ extension QWWideResidualWeights {
         guard let kind = QWCheckpointTensorLoader.containerKind(from: entry), (slice.length % 2) == 0 else {
             throw QWWideResidualError.badState("unsupported QWP1 container for \(name)")
         }
+        guard !kind.isIncumbentContainer else {
+            throw QWWideResidualError.badState("WideResidual does not support legacy incumbent HQ4_G32_M5 container for \(name); pack with hq4_g32 or hq4a8_g64")
+        }
         let tv = slice.tv(count: slice.length / 2, dtype: .f16)
         guard let view = QWWeightView(blocks: tv, n: n, k: k, containerKind: kind) else {
             throw QWWideResidualError.badState("invalid QWWeightView (\(n)x\(k)) for \(name)")
@@ -196,6 +199,9 @@ extension QWWideResidualWeights {
         }
         guard let kind = QWCheckpointTensorLoader.containerKind(from: entry), (slice.length % 2) == 0 else {
             throw QWWideResidualError.badState("unsupported lm_head container")
+        }
+        guard !kind.isIncumbentContainer else {
+            throw QWWideResidualError.badState("WideResidual does not support legacy incumbent HQ4_G32_M5 container for lm_head.weight; pack with hq4_g32 or hq4a8_g64")
         }
         let tv = slice.tv(count: slice.length / 2, dtype: .f16)
         guard let hw = QWHeadWeight(blocks: tv, n: vocab, k: hidden, containerKind: kind) else {

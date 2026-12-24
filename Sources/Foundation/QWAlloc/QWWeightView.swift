@@ -13,8 +13,9 @@ public struct QWWeightView: Sendable {
         case shvq(bits: Int, group: Int)
         case rotatedHQ(bits: Int, group: Int)
         case nativeAffine(bits: Int, group: Int)
-        case w4a8Swiz(group: Int)
-        case w8a8Swiz(group: Int)
+        case w4a8Swiz(group: Int, rotated: Bool)
+        case w8a8Swiz(group: Int, rotated: Bool)
+        case swar(bits: Int, group: Int)
         case bf16
         case f16
 
@@ -22,7 +23,7 @@ public struct QWWeightView: Sendable {
             switch self {
             case .incumbentHQ4G32, .w4a8Swiz: return 4
             case .w8a8Swiz: return 8
-            case .shvq(let bits, _), .rotatedHQ(let bits, _), .nativeAffine(let bits, _):
+            case .shvq(let bits, _), .rotatedHQ(let bits, _), .nativeAffine(let bits, _), .swar(let bits, _):
                 return bits
             case .bf16, .f16: return 16
             }
@@ -31,8 +32,8 @@ public struct QWWeightView: Sendable {
         public var groupSize: Int {
             switch self {
             case .incumbentHQ4G32: return 32
-            case .w4a8Swiz(let group), .w8a8Swiz(let group): return group
-            case .shvq(_, let group), .rotatedHQ(_, let group), .nativeAffine(_, let group):
+            case .w4a8Swiz(let group, _), .w8a8Swiz(let group, _): return group
+            case .shvq(_, let group), .rotatedHQ(_, let group), .nativeAffine(_, let group), .swar(_, let group):
                 return group
             case .bf16, .f16: return 1
             }
@@ -40,8 +41,9 @@ public struct QWWeightView: Sendable {
 
         public var isRotated: Bool {
             switch self {
-            case .incumbentHQ4G32, .shvq, .rotatedHQ: return true
-            case .nativeAffine, .w4a8Swiz, .w8a8Swiz, .bf16, .f16: return false
+            case .incumbentHQ4G32, .shvq, .rotatedHQ, .swar: return true
+            case .w4a8Swiz(_, let rotated), .w8a8Swiz(_, let rotated): return rotated
+            case .nativeAffine, .bf16, .f16: return false
             }
         }
 
@@ -62,6 +64,11 @@ public struct QWWeightView: Sendable {
             return false
         }
 
+        public var isSWAR: Bool {
+            if case .swar = self { return true }
+            return false
+        }
+
         public var isInt8NAX: Bool { isW4A8 || isW8A8 }
 
         public var formatName: String {
@@ -74,10 +81,12 @@ public struct QWWeightView: Sendable {
                 return "HQ\(bits)_G\(group)"
             case .nativeAffine(let bits, let group):
                 return QWAQBlock.formatName(bits: bits, group: group)
-            case .w4a8Swiz(let group):
-                return "W4A8_G\(group)"
-            case .w8a8Swiz(let group):
-                return "W8A8_G\(group)"
+            case .w4a8Swiz(let group, let rotated):
+                return rotated ? "HQ4A8_G\(group)" : "W4A8_G\(group)"
+            case .w8a8Swiz(let group, let rotated):
+                return rotated ? "HQ8A8_G\(group)" : "W8A8_G\(group)"
+            case .swar(let bits, let group):
+                return QWSWARBlock.formatName(bits: bits, group: group)
             case .bf16:
                 return "BF16"
             case .f16:
@@ -89,6 +98,8 @@ public struct QWWeightView: Sendable {
             switch self {
             case .shvq(let bits, let group):
                 return QWSHVQBlock.rowBytes(bits: bits, group: group, k: k)
+            case .swar(let bits, _):
+                return QWSWARBlock.rowBytes(bits: bits, k: k)
             case .incumbentHQ4G32, .rotatedHQ, .nativeAffine, .w4a8Swiz, .w8a8Swiz:
                 return QWAQBlock.rowBytes(bits: bits, group: groupSize, k: k)
             case .bf16, .f16:
@@ -109,12 +120,15 @@ public struct QWWeightView: Sendable {
             case .nativeAffine(let bits, let group):
                 guard QWAQBlock.isSupported(bits: bits, group: group) else { return nil }
                 return QWAQBlock.bytesIfBlockSupported(bits: bits, group: group)
-            case .w4a8Swiz(let group):
+            case .w4a8Swiz(let group, _):
                 guard group == 64 || group == 128 || group == 256 else { return nil }
                 return QWAQBlock.bytesIfBlockSupported(bits: 4, group: group)
-            case .w8a8Swiz(let group):
+            case .w8a8Swiz(let group, _):
                 guard group == 64 || group == 128 else { return nil }
                 return QWAQBlock.bytesIfBlockSupported(bits: 8, group: group)
+            case .swar(let bits, let group):
+                guard QWSWARBlock.isSupported(bits: bits, group: group) else { return nil }
+                return QWSWARBlock.tileBytes(bits: bits)
             case .bf16, .f16:
                 return 2
             }
@@ -134,13 +148,14 @@ public struct QWWeightView: Sendable {
     public var isSHVQ: Bool { containerKind.isSHVQ }
     public var isW4A8: Bool { containerKind.isW4A8 }
     public var isW8A8: Bool { containerKind.isW8A8 }
+    public var isSWAR: Bool { containerKind.isSWAR }
     public var isInt8NAX: Bool { containerKind.isInt8NAX }
 
     /// The bytes this bank's rows take at the pair's native size.
     public var rowBytes: Int { containerKind.rowBytes(k: k) }
     /// The bytes the whole bank takes at the pair's native size.
     public var requiredBytes: Int {
-        let backingRows = containerKind.isInt8NAX ? (((n + 15) / 16) * 16) : n
+        let backingRows = (containerKind.isInt8NAX || containerKind.isSWAR) ? (((n + 15) / 16) * 16) : n
         return rowBytes * backingRows
     }
     /// Canonical container format name for logging and kernel routing.
@@ -148,10 +163,11 @@ public struct QWWeightView: Sendable {
 
     /// Designated container-typed initializer validating shape, group alignment, and backing bytes.
     public init?(blocks: QWTensorValue, n: Int, k: Int, containerKind: ContainerKind) {
-        let backingRows = containerKind.isInt8NAX ? (((n + 15) / 16) * 16) : n
+        let backingRows = (containerKind.isInt8NAX || containerKind.isSWAR) ? (((n + 15) / 16) * 16) : n
         guard n > 0, k > 0, k % containerKind.groupSize == 0,
-              let groupBytes = containerKind.validatedGroupBytes,
-              blocks.bytes >= backingRows * (k / containerKind.groupSize) * groupBytes
+              containerKind.validatedGroupBytes != nil,
+              (!containerKind.isSWAR || n % 16 == 0),
+              blocks.bytes >= backingRows * containerKind.rowBytes(k: k)
         else { return nil }
         self.blocks = blocks
         self.n = n

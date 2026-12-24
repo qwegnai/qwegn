@@ -224,7 +224,7 @@ extension QWDFlashDrafter {
         case .q4g(let hw):
             let w: QWWeightView
             if vocabRows < hw.n {
-                let backingRows = hw.isInt8NAX ? min(hw.n, ((vocabRows + 15) / 16) * 16) : vocabRows
+                let backingRows = (hw.isInt8NAX || hw.isSWAR) ? min(hw.n, ((vocabRows + 15) / 16) * 16) : vocabRows
                 let sliced = hw.blocks.slice(
                     byteOffset: 0, count: (backingRows * hw.rowBytes) / 2, dtype: .f16
                 )
