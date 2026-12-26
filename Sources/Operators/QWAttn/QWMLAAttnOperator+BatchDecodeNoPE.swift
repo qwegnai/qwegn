@@ -134,7 +134,8 @@ extension QWMLAAttnOperator {
                 )
                 encodeBatchSlotIndexerSelect(
                     enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: slot.state.pooledKeys,
-                    listRow: listRow, countRow: countRow, pos: slot.position,
+                    listRow: listRow, countRow: countRow,
+                    midPools: ((slot.position + 1) >> poolShift) - windowTokens,
                     effIdxHeads: idxHeads, idxP: &idxP
                 )
             }

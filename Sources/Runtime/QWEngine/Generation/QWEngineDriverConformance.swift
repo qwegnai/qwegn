@@ -243,7 +243,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         } else if reqBackend == "variational" || reqBackend == "relaxed" || reqBackend == "plm" {
             activeRelaxedMarginOverride = Float(max(0.0, request.speculative.mtpRelaxedMargin))
             mtpRelaxedMinProb = request.speculative.mtpRelaxedMinProb
-        } else if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" {
+        } else if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" || reqBackend == "dfly2" || reqBackend == "dfly" {
             activeRelaxedMarginOverride = 0.0
         } else {
             activeRelaxedMarginOverride = nil

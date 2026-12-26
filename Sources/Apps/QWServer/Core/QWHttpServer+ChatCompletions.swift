@@ -102,7 +102,8 @@ extension QWHttpServer {
                 allowReasoningTags: streamPolicy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
                 allowChannelProtocol: actor.isChannelProtocol() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
-                toolEnvelopes: actor.activeToolEnvelopes()
+                toolEnvelopes: actor.activeToolEnvelopes(),
+                thinkTags: actor.activeThinkTags()
             )
 
             final class StreamLogprobBox: @unchecked Sendable {
@@ -141,7 +142,8 @@ extension QWHttpServer {
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
-                            toolEnvelopes: self.actor.activeToolEnvelopes()
+                            toolEnvelopes: self.actor.activeToolEnvelopes(),
+                            thinkTags: self.actor.activeThinkTags()
                         )
                         session.armDeferredBegin {
                             sendChunk(ChatCompletionChunk(id: reqId, model: returnModelName, role: "assistant"))
@@ -270,7 +272,8 @@ extension QWHttpServer {
                 allowReasoningTags: !streamPolicy.isJsonResponseFormat || result.startsInThinking,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
                 allowChannelProtocol: actor.isChannelProtocol() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
-                toolEnvelopes: actor.activeToolEnvelopes()
+                toolEnvelopes: actor.activeToolEnvelopes(),
+                thinkTags: actor.activeThinkTags()
             )
             let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsed.toolCalls,

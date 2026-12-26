@@ -252,6 +252,9 @@ extension QWEngineDriver {
         } else if mtpBackend == nil && mtpDrafts > 0 && targetDescriptor?.dsparkConfig != nil
             && QWModelDescriptor.DSparkConfig.resolvePackURL(near: packPath) != nil {
             mtpBackendResolved = .dspark
+        } else if mtpBackend == nil && mtpDrafts > 0 && targetDescriptor?.dflyConfig != nil
+            && QWDFlyConfig.resolvePackURL(near: packPath) != nil {
+            mtpBackendResolved = .dfly2
         }
         let resolvedDSparkPackPath: String? = {
             guard mtpDrafts > 0 else { return nil }
@@ -271,6 +274,14 @@ extension QWEngineDriver {
             }
             guard let dsPath = resolvedDSparkPackPath, FileManager.default.fileExists(atPath: dsPath) else {
                 throw QWEngineDriverError.packMissing(resolvedDSparkPackPath ?? "dspark.qwp")
+            }
+        }
+        if mtpBackendResolved == .dfly2 && mtpDrafts > 0 {
+            guard targetDescriptor?.dflyConfig != nil else {
+                throw QWEngineDriverError.unsupportedModel("DFly2.1 backend requires dfly_* capabilities in config.json")
+            }
+            guard QWDFlyConfig.resolvePackURL(near: packPath) != nil else {
+                throw QWEngineDriverError.packMissing("dfly.qwp")
             }
         }
         let resolvedDSparkConfidenceSchedule: Bool = {

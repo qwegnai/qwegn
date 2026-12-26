@@ -407,7 +407,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             throw QWEngineDriverError.packMissing(packPath)
         }
 
-        let hasMTPDrafter = (startup.mtpWeightDrafts > 0 || resolvedCfg.mtpBackend == .dflash2 || resolvedCfg.mtpBackend == .dspark) && startup.mtpDrafts > 0
+        let hasMTPDrafter = (startup.mtpWeightDrafts > 0 || resolvedCfg.mtpBackend == .dflash2 || resolvedCfg.mtpBackend == .dspark || resolvedCfg.mtpBackend == .dfly2) && startup.mtpDrafts > 0
         let embHead = try Self.loadEmbeddingsAndHead(
             loader: &L, pack: startup.pack, stContainer: stContainer, packPath: packPath,
             hal: prelimHal, geometry: geometry, cfg: resolvedCfg,
@@ -497,31 +497,22 @@ public final class QWEngineDriver: @unchecked Sendable {
                                   sessionSlotCount: min(4, resolvedSlotCount),
                                   preopenedPack: earlyPlan.preparedDFlash.pack,
                                   preloadedConfig: earlyPlan.preparedDFlash.config) : nil
-        let dspark: QWDSparkDrafter?
-        if resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0, let dsCfg = geometry.dsparkConfig {
-            let dsURL = resolvedCfg.dflashDraftPackPath.isEmpty
-                ? QWModelDescriptor.DSparkConfig.resolvePackURL(near: packPath)
-                : URL(fileURLWithPath: resolvedCfg.dflashDraftPackPath)
-            guard let dsURL, FileManager.default.fileExists(atPath: dsURL.path) else {
-                throw QWEngineDriverError.packMissing(resolvedCfg.dflashDraftPackPath.isEmpty ? "dspark.qwp" : resolvedCfg.dflashDraftPackPath)
-            }
-            let headURL = QWModelDescriptor.DSparkConfig.resolveDraftHeadURL(near: packPath)
-                ?? QWModelDescriptor.DSparkConfig.resolveDraftHeadURL(near: dsURL.path)
-            dspark = try QWDSparkDrafter(
-                geometry: geometry, hal: prelimHal, config: dsCfg,
-                packURL: dsURL, draftHeadURL: headURL,
-                maxPrefillChunk: chunkRows, sessionSlotCount: min(4, resolvedSlotCount),
-                confidenceScheduleEnabled: resolvedCfg.dsparkConfidenceSchedule
-            )
-        } else {
-            dspark = nil
-        }
+        let dspark: QWDSparkDrafter? = (resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0)
+            ? try Self.makeDSparkDrafterIfEnabled(geometry: geometry, hal: prelimHal,
+                                                  overridePath: resolvedCfg.dflashDraftPackPath,
+                                                  confidenceSchedule: resolvedCfg.dsparkConfidenceSchedule,
+                                                  packPath: packPath, chunkRows: chunkRows, slotCount: resolvedSlotCount)
+            : nil
+        let dfly = try Self.makeDFlyDrafterIfEnabled(
+            backend: resolvedCfg.mtpBackend, mtpDrafts: startup.mtpDrafts, geometry: geometry,
+            hal: prelimHal, packPath: packPath, overridePath: resolvedCfg.dflashDraftPackPath,
+            kvMode: kvMode, slotCount: resolvedSlotCount)
         let tDrafter1 = ContinuousClock.now
         admission.totalSlots = resolvedSlotCount
         admission.freeSlots = try Self.buildGDNSlots(
             gsub: gsub, geometry: geometry, gdnLayerCount: gdnL.count,
             mtpDrafts: startup.mtpDrafts, dflashDrafter: dflash, dsparkDrafter: dspark,
-            slotCount: resolvedSlotCount)
+            dflyDrafter: dfly, slotCount: resolvedSlotCount)
 
         let lsaOp = try QWLSAOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, lsaConfig: lsaConfig, packPath: packPath,
@@ -542,10 +533,19 @@ public final class QWEngineDriver: @unchecked Sendable {
             indexerKNormIsRMS: mlaCfg?.indexerKNormIsRMS ?? false,
             softmaxScaleOverride: mlaCfg?.softmaxScale,
             oGateInQKV: decoder.layers.contains { $0.attn?.mla?.oGateInQKV == true }
-                || (geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
+                || (!decoder.layers.contains { $0.attn?.mla?.oGateProj != nil || $0.attn?.mla?.oGateF16 != nil }
+                    && geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
             mtpDenseOnly: needsMTPCache && (geometry.mtpConfig?.attentionIsSparse == false),
             hasSub2KVBL: earlyPlan.profile.hasSub2SHVQ,
-            yarnOverride: mlaYarnOverride)
+            yarnOverride: mlaYarnOverride,
+            layerQHeads: attnL.map { v in
+                let plan = geometry.descriptor.executionPlan
+                let p = (0..<plan.count).contains(v) ? plan[v] : v
+                return decoder.layers.indices.contains(p)
+                    ? (decoder.layers[p].attn?.mla?.layerQHeads ?? (mlaCfg?.qHeads ?? geometry.qHeads))
+                    : (mlaCfg?.qHeads ?? geometry.qHeads)
+            },
+            layerSlidingWindows: attnL.map { geometry.virtualLayerSlidingWindow($0) })
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, attnLayers: attnL,
             kvMode: kvMode, maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)
@@ -615,6 +615,7 @@ public final class QWEngineDriver: @unchecked Sendable {
             echoDrafter: mtpRes.echoDrafter,
             dflashDrafter: dflash,
             dsparkDrafter: dspark,
+            dflyDrafter: dfly,
             gdnReplayCheckpoint: mtpRes.gdnReplayCheckpoint,
             mtpPromptEmbeddings: mtpRes.mtpPromptEmbeddings,
             verifyWindow: mtpRes.verifyWindow,

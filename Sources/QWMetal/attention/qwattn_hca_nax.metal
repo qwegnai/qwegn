@@ -106,7 +106,7 @@ METAL_FUNC void qw_hca_attn_nax_run(
     } else {
         const uint totalComp = (p.compressRatio > 0u) ? ((pos + 1u) / p.compressRatio) : 0u;
         sparseComp = (p.useBlockList != 0u) && ((p.useBlockList > 1u) || (totalComp > p.compBudget));
-        nCompSlots = (p.compressRatio == 0u) ? 0u : (sparseComp ? uint(blockCount[t]) : totalComp);
+        nCompSlots = (p.compressRatio == 0u) ? 0u : (sparseComp ? uint(max(0, blockCount[t])) : totalComp);
         swaStart = (pos + 1u > p.slidingWindow) ? (pos + 1u - p.slidingWindow) : 0u;
         slots = nCompSlots + ((pos + 1u) - swaStart);
     }
@@ -181,11 +181,14 @@ METAL_FUNC void qw_hca_attn_nax_run(
                             src = swaKV + (size_t)(slot - nCompSlots) * HCA_NAX_DIM + dimCol;
                         }
                     } else if (slot < nCompSlots) {
-                        const uint cIdx = sparseComp ? uint(rowList[slot]) : slot;
-                        if (kvMode == 0u) {
-                            src = ((device const half*)compKV) + (size_t)cIdx * HCA_NAX_DIM + dimCol;
-                        } else {
-                            compRow = compKV + (size_t)cIdx * compRowBytes;
+                        const int rawC = sparseComp ? rowList[slot] : int(slot);
+                        if (rawC >= 0) {
+                            const uint cIdx = uint(rawC);
+                            if (kvMode == 0u) {
+                                src = ((device const half*)compKV) + (size_t)cIdx * HCA_NAX_DIM + dimCol;
+                            } else {
+                                compRow = compKV + (size_t)cIdx * compRowBytes;
+                            }
                         }
                     } else {
                         const uint swaPos = swaStart + (slot - nCompSlots);
@@ -228,7 +231,8 @@ METAL_FUNC void qw_hca_attn_nax_run(
             STEEL_PRAGMA_UNROLL
             for (short loc = 0; loc < 8; loc++) {
                 const uint slot = s0 + uint(f * 16 + sn + (loc & 3));
-                const float x = (slot < sEnd) ? s[f][loc] * scale2 : -1e30f;
+                const bool validScore = (slot < sEnd) && (DSPARK_SWA || !sparseComp || slot >= nCompSlots || rowList[slot] >= 0);
+                const float x = validScore ? s[f][loc] * scale2 : -1e30f;
                 s[f][loc] = x;
                 mnew[loc >> 2] = max(mnew[loc >> 2], x);
             }
@@ -246,7 +250,8 @@ METAL_FUNC void qw_hca_attn_nax_run(
             STEEL_PRAGMA_UNROLL
             for (short loc = 0; loc < 8; loc++) {
                 const float m = mnew[loc >> 2];
-                const float x = (m > -1e29f) ? fast::exp2(s[f][loc] - m) : 0.0f;
+                const float sv = s[f][loc];
+                const float x = (m > -1e29f && sv > -1e29f) ? fast::exp2(sv - m) : 0.0f;
                 pf[f][loc] = half(x);
                 psum[loc >> 2] += x;
             }

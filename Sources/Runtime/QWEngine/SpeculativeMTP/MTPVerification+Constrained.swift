@@ -145,4 +145,45 @@ extension QWEngineDriver {
             proposals: proposals, targets: targets, result: result, drawStart: drawStart, drawEnd: owner.stream.drawsConsumed)
         return (decision, witness, evidence)
     }
+
+    func clampUnconstrainedGreedyDecision(
+        _ decision: QWGreedyRoundDecision,
+        constraint: (any QWTokenConstraint)?
+    ) throws -> QWGreedyRoundDecision {
+        guard let constraint else { return decision }
+        if let probe = constraint.makeSpeculativeProbe() {
+            for idx in 0..<decision.tokens.count {
+                let tok = decision.tokens[idx]
+                let boundaryBefore = probe.speculationBoundaryToken
+                do {
+                    try probe.accept(tok)
+                } catch {
+                    if idx == 0 { throw error }
+                    return QWGreedyRoundDecision(
+                        acceptedDrafts: min(decision.acceptedDrafts, idx - 1),
+                        tokens: Array(decision.tokens.prefix(idx)),
+                        stopped: false, stoppedToken: nil)
+                }
+                if !probe.isUnconstrainedNow || (boundaryBefore != nil && tok == boundaryBefore) {
+                    if idx + 1 < decision.tokens.count || decision.stopped {
+                        return QWGreedyRoundDecision(
+                            acceptedDrafts: min(decision.acceptedDrafts, idx),
+                            tokens: Array(decision.tokens.prefix(idx + 1)),
+                            stopped: false, stoppedToken: nil)
+                    }
+                    break
+                }
+            }
+            return decision
+        }
+        if let boundaryTok = constraint.speculationBoundaryToken,
+           let idx = decision.tokens.firstIndex(of: boundaryTok),
+           idx + 1 < decision.tokens.count || decision.stopped {
+            return QWGreedyRoundDecision(
+                acceptedDrafts: min(decision.acceptedDrafts, idx),
+                tokens: Array(decision.tokens.prefix(idx + 1)),
+                stopped: false, stoppedToken: nil)
+        }
+        return decision
+    }
 }

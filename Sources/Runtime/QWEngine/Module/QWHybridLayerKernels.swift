@@ -406,18 +406,16 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 : driver.prefixRows(mla.qResidScratch, rows: 1, cols: mlaW.qBProj.k, dt: .f16)
             try driver.gemvH16T4(enc, n: mlaW.qBProj.n, k: mlaW.qBProj.k, x: qBInput, gs: sc.gs, wQ4: mlaW.qBProj, y16: qFullRow)
             mark("mla.attend")
+            let attOutRow = driver.prefixRows(sc.attOut, rows: 1, cols: w.o.k, dt: .f16)
             mla.encodeScoreSelectAbsorbAttendAndProjUV(
-                enc, mlaW: mlaW, kv: views,
-                attOut: sc.attOut,
-                fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1,
-                ln1: sc.ln1,
-                mropePositions: mropePos,
-                stage: QWEngineDriver.decodeProfileEnabled
-                    ? { name in driver.profileStage(name); return driver.activeEnc } : nil)
+                enc, mlaW: mlaW, kv: views, attOut: attOutRow,
+                fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1, ln1: sc.ln1, mropePositions: mropePos,
+                stage: QWEngineDriver.decodeProfileEnabled ? { name in driver.profileStage(name); return driver.activeEnc } : nil)
+            driver.captureDFlyIndexIfNeeded(enc, mla: mla, session: context.session, virtualLayer: l, srcRowOffset: 0, rows: 1)
             if QWLSAExactMassProbe.isEnabled { try driver.probeMLADSAMassIfNeeded(enc: &enc, fullAttnIdx: fullAttnIdx, pos: pos, views: views, mla: mla) }
             mark("mla.o_proj")
-            try driver.gemvH16T4(enc, n: H, k: geometry.qHeads * geometry.vHeadDim,
-                          x: sc.attOut, gs: sc.gs48, wQ4: w.o, y16: sc.o16)
+            try driver.gemvH16T4(enc, n: H, k: w.o.k,
+                          x: attOutRow, gs: sc.gs48, wQ4: w.o, y16: sc.o16)
             return
         }
         if context.weights.mhc == nil {
@@ -587,6 +585,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 ln1: activeLn1,
                 mropePositions: mropePos,
                 stage: QWEngineDriver.prefillProfileEnabled ? mark : nil)
+            driver.captureDFlyIndexIfNeeded(enc, mla: mla, session: context.session, virtualLayer: context.layer, srcRowOffset: T - 1, rows: 1)
             _ = mark("mla.o_proj")
             enc = driver.activeEnc ?? enc
             let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil)

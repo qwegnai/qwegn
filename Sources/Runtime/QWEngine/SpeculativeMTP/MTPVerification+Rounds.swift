@@ -46,6 +46,7 @@ extension QWEngineDriver {
                 return false
             }
         }
+        if dflyDrafter != nil { guard session.dflySlot != nil else { return false } }
         let count = verifyWindow.rows - 1
         if lsaOperator != nil {
             let decodeThresh = mtpVerifySparseThreshold(activeRows: 2, kvMode: kvMode)
@@ -115,14 +116,14 @@ extension QWEngineDriver {
         } ?? false
         let canOverlapPriorCommit = !mtpStageProfiling && !mtpVerificationProfiling
             && !QWDSparkDrafter.stageProfileEnabled && coldEvents == nil && mtpDeviceEmbedding != nil
-            && (dflashDrafter != nil || dsparkCanOverlap || echoDrafter != nil || mtpDraftEncoder != nil)
+            && (dflashDrafter != nil || dsparkCanOverlap || echoDrafter != nil || mtpDraftEncoder != nil || dflyDrafter != nil)
         var pendingCommitCB: (any MTLCommandBuffer)?
         if let cb = session.lastCommitCB {
             session.lastCommitCB = nil
             if canOverlapPriorCommit {
                 _ = syncCommitFailure(for: session, cb: cb.status == .error ? cb : nil)
                 pendingCommitCB = cb
-            } else if echoDrafter != nil || mtpDraftEncoder != nil || dflashDrafter != nil || dsparkDrafter != nil || isWeightFreeSpeculation {
+            } else if echoDrafter != nil || mtpDraftEncoder != nil || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil || isWeightFreeSpeculation {
                 cb.waitUntilCompleted()
                 _ = syncCommitFailure(for: session, cb: cb)
             } else {
@@ -139,15 +140,16 @@ extension QWEngineDriver {
         }
         let dflashReady = dflashDrafter == nil || (session.dflashSlot != nil && session.dflashCacheOffset == session.position)
         let dsparkReady = dsparkDrafter == nil || (session.dsparkSlot != nil && session.dsparkCacheOffset == session.position)
+        let dflyReady = dflyDrafter == nil || session.dflySlot != nil
         let hasValidMTPCache = (mtpCache != nil && session.mtpKV != nil)
-            || ((isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil) && mtpCache == nil && session.mtpKV == nil)
+            || ((isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil) && mtpCache == nil && session.mtpKV == nil)
         let rr = session.roundRecord
         guard (session.stochastic != nil) == stochastic,
               session.stochastic?.stream.isRoundActive != true,
               session.stochastic?.stream.drawsConsumed == (stochastic ? rr.samplerDrawIndex : nil),
               verifiedSession == nil, let verifyWindow,
-              (mtpDraftEncoder != nil || echoDrafter != nil || dflashDrafter != nil || dsparkDrafter != nil || isWeightFreeSpeculation),
-              dflashReady, dsparkReady, hasValidMTPCache,
+              (mtpDraftEncoder != nil || echoDrafter != nil || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil || isWeightFreeSpeculation),
+              dflashReady, dsparkReady, dflyReady, hasValidMTPCache,
               let hidden = session.trunkHidden, let pending = rr.pendingToken,
               !session.sessionFinished, !session.stateFailed, !session.verificationPending,
               session.trunkHiddenValid, session.position > 0, session.position <= ropeRows - verifyWindow.rows,
@@ -293,7 +295,7 @@ extension QWEngineDriver {
                 draftedPairs = verified.draftedPairs
             } else if !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
                !(mtpAdaptiveDepth && owner == nil && count > 1), asyncSpecAllowed,
-               dflashDrafter == nil, dsparkDrafter == nil, !isWeightFreeSpeculation,
+               dflashDrafter == nil, dsparkDrafter == nil, dflyDrafter == nil, !isWeightFreeSpeculation,
                let mtpCache, let handle = session.mtpKV, let views,
                let table = mtpDeviceEmbedding,
                let draftPlan = try prepareAsyncNeuralDraft(
@@ -322,7 +324,18 @@ extension QWEngineDriver {
                     try drainPendingCommitIfNeeded()
                 }
                 var syncGPUProposalBuffers: QWSparseProposalBuffers? = nil
-                if let dsparkDrafter {
+                if let dflyDrafter {
+                    guard let dfSlot = session.dflySlot else {
+                        try? drainPendingCommitIfNeeded()
+                        throw QWEngineDriverError.state("DFly2.1 slot unavailable for speculative round")
+                    }
+                    let proposed = try proposeDFlyRound(
+                        session: session, dflyDrafter: dflyDrafter, dflySlot: dfSlot,
+                        hidden: hidden, pending: pending, count: count,
+                        draftCompleted: draftCompleted)
+                    drafts = proposed.drafts; proposals = []; draftedPairs = proposed.draftedPairs
+                    try drainPendingCommitIfNeeded()
+                } else if let dsparkDrafter {
                     guard let dsSlot = session.dsparkSlot else {
                         try? drainPendingCommitIfNeeded()
                         throw QWEngineDriverError.state("DSpark slot unavailable for speculative round")
@@ -453,7 +466,7 @@ extension QWEngineDriver {
             let useConstrainedResolver = !isUnconstrained
                 && (activeConstraint.map { canSpeculateConstraint($0.constraint) } ?? false)
             if let owner {
-                let resolvedActive = useConstrainedResolver ? activeConstraint : nil
+                let resolvedActive = activeConstraint
                 if !proposals.isEmpty {
                     let resolved = try resolveGumbelRoundDecision(
                         window: window, session: session, owner: owner, pending: pending,
@@ -487,14 +500,8 @@ extension QWEngineDriver {
                     activeRows: drafts.count + 1, relaxedMargin: margin, relaxedMinProb: minProb)
                 rawDecision = withTargets.decision; rawTargetsForLease = withTargets.targets; evidence = nil
             }
-            if owner == nil, !useConstrainedResolver,
-               let boundaryTok = activeConstraint?.constraint.speculationBoundaryToken,
-               let idx = rawDecision.tokens.firstIndex(of: boundaryTok),
-               idx + 1 < rawDecision.tokens.count {
-                rawDecision = QWGreedyRoundDecision(
-                    acceptedDrafts: min(rawDecision.acceptedDrafts, idx),
-                    tokens: Array(rawDecision.tokens.prefix(idx + 1)),
-                    stopped: false, stoppedToken: nil)
+            if owner == nil, !useConstrainedResolver {
+                rawDecision = try clampUnconstrainedGreedyDecision(rawDecision, constraint: activeConstraint?.constraint)
             }
             let decision = rawDecision
             let lease = QWGreedyRoundLease(boundary: boundary, decision: decision,
@@ -524,7 +531,7 @@ extension QWEngineDriver {
         try requestGate.validate(permit)
         let profileStart = mtpStageProfiling ? DispatchTime.now().uptimeNanoseconds : nil
         let hasValidMTPCache = (mtpCache != nil && session.mtpKV != nil)
-            || ((isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil) && mtpCache == nil && session.mtpKV == nil)
+            || ((isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil) && mtpCache == nil && session.mtpKV == nil)
         guard (preparedStochasticWitness != nil) == stochastic,
               (session.stochastic != nil) == stochastic,
               verifiedSession === session, session.verificationPending,
@@ -644,6 +651,7 @@ extension QWEngineDriver {
         if let dsparkDrafter, let dsSlot = session.dsparkSlot, retained > 0 {
             try dsparkDrafter.encodeContextIngestCB(cb, driver: self, slot: dsSlot, pos0: session.position, rows: retained)
         }
+        try commitDFlyIndexIfNeeded(cb, session: session, retained: retained)
         if !mtpStageProfiling && !drain {
             session.lastCommitCB = cb
             cb.addCompletedHandler { [weak self, weak session] buffer in
@@ -670,6 +678,7 @@ extension QWEngineDriver {
                 try kvCache.rollback(session.kv, by: trunkRollback)
                 session.attnKVViews = try kvCache.layerViewsAll(session.kv, layers: attnLayers)
                 mlaOperator?.truncatePosition(session.position + retained)
+                lsaOperator?.truncatePosition(session.position + retained)
                 hcaOperator?.truncatePosition(session.position + retained)
             }
             if let eg = engramRuntime {

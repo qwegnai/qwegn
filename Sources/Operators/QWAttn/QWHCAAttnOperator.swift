@@ -586,7 +586,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             let pKeys: QWTensorValue? = (srcO.isKVSource && (needLsa || needLearnedIdx))
                 ? QWTensorValue(region: reg, offset: srcO.pooled, shape: QWTensorShape([slots, self.indexDim], .f16))
                 : nil
-            let compShape = kvMode == .f16
+            let compShape = effKVMode == .f16
                 ? QWTensorShape([slots, self.headDim], .f16)
                 : QWTensorShape([slots * (self.compRowBytes / 2)], .f16)
             builtLayers.append(LayerState(

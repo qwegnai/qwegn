@@ -36,7 +36,9 @@ extension QWEngineDriver {
         for sess in sessions {
             let neededPos = sess.position + 1
             if let existing = sess.mlaBatchState {
-                let limit = mla.isDecoupledDSA ? existing.maxBlocks : (existing.maxBlocks * 4)
+                let limit = mla.isDecoupledDSA
+                    ? ((mla.keyCompressorKind == .gatedSoftmaxFP32) ? existing.maxContext : existing.maxBlocks)
+                    : (existing.maxBlocks * 4)
                 if neededPos <= limit {
                     continue
                 }

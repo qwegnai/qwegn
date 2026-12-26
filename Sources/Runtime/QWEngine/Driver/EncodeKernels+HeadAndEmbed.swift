@@ -80,6 +80,10 @@ extension QWEngineDriver {
               let li = egRT.layerIndex(forPhysicalLayer: p),
               let prefetch = activeEngramPrefetch else { return }
         let staged = try prefetch.awaitLayer(li)
+        if let hn = egW.headNorms {
+            egRT.encodeHyV4HeadNorm(enc, embeds: staged, headNorms: hn, rows: rows)
+            enc.memoryBarrier(scope: .buffers)
+        }
         if egW.wkv.isRotated {
             encodeFwht32Fast(enc, x: staged, count: rows * egRT.embedWidth)
             enc.memoryBarrier(scope: .buffers)
@@ -91,11 +95,21 @@ extension QWEngineDriver {
             try gemmBatchedH16(enc, m: rows, n: egW.wkv.n, k: egW.wkv.k, x: staged, wQ4: egW.wkv, y16: kvOut)
         }
         enc.memoryBarrier(scope: .buffers)
-        egRT.encodeGateAdd(
-            enc, mhcStream: mhcStream, kv: kvOut, qkWeight: egW.qkWeight,
-            imageMask: imageMask, rows: rows, hidden: geometry.hidden,
-            streams: geometry.mhcConfig?.streams ?? 4, eps: geometry.rmsEps
-        )
+        if let kvBias = egW.kvBias, let nKey = egW.normKey, let nQuery = egW.normQuery,
+           let preG = egW.unifiedPreGamma, let perHC = egW.unifiedPerHCScales {
+            egRT.encodeHyV4GateAdd(
+                enc, mhcStream: mhcStream, kv: kvOut, kvBias: kvBias,
+                normKey: nKey, normQuery: nQuery, preGamma: preG, perHCScales: perHC,
+                imageMask: imageMask, rows: rows, hidden: geometry.hidden,
+                streams: geometry.mhcConfig?.streams ?? 4, eps: egRT.rmsnormEps
+            )
+        } else {
+            egRT.encodeGateAdd(
+                enc, mhcStream: mhcStream, kv: kvOut, qkWeight: egW.qkWeight,
+                imageMask: imageMask, rows: rows, hidden: geometry.hidden,
+                streams: geometry.mhcConfig?.streams ?? 4, eps: geometry.rmsEps
+            )
+        }
         enc.memoryBarrier(scope: .buffers)
     }
 

@@ -486,7 +486,6 @@ kernel void qwg_moe_swar3_down_nax(
     if (tm >= validM || n0 + tn >= p.n) return;
     const uint bTile = (n0 + tn) >> 4u;
     const uint vM = (bm == 64) ? min(32u, validM - tm) : validM;
-    const uint vN = (bm == 64) ? min(32u, p.n - (n0 + tn)) : min(16u, p.n - (n0 + tn));
     const uint lastRow = rowBase + tm + vM - 1u;
 
     const uint rTileBase = (bm == 64) ? (rowBase + tm) : rowBase;

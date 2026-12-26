@@ -45,6 +45,17 @@ extension QWEngineDriver {
                                   dflashCapture: QWDFlashConfig.PrefillCaptureSlice? = nil,
                                   dsparkCapture: QWDSparkDrafter.PrefillCaptureSlice? = nil) throws {
         if isWeightFreeSpeculation { return }
+        if dflyDrafter != nil {
+            if let dst = session.trunkHidden, count > 0, let blit = cb.makeBlitCommandEncoder() {
+                let rowBytes = min(geometry.hidden * 2, dst.bytes)
+                let srcOff = hidden.region.base + hidden.offset + max(0, count - 1) * rowBytes
+                blit.copy(from: hidden.region.buffer, sourceOffset: srcOff,
+                          to: dst.region.buffer, destinationOffset: dst.region.base + dst.offset,
+                          size: rowBytes)
+                blit.endEncoding()
+            }
+            return
+        }
         if dsparkDrafter != nil {
             if let dsparkDrafter, let dsSlot = session.dsparkSlot {
                 if let cap = dsparkCapture {
@@ -288,6 +299,9 @@ extension QWEngineDriver {
         }
         if dflashDrafter != nil, session.dflashSlot != nil {
             session.dflashCacheOffset = position + count
+        }
+        if dflyDrafter != nil, session.dflySlot != nil {
+            session.trunkHiddenValid = true
         }
         if dsparkDrafter != nil, session.dsparkSlot != nil {
             session.dsparkCacheOffset = position + count

@@ -15,6 +15,7 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
     public static let dsmlSpaced = QWToolCallEnvelope(openTag: "<｜DSML｜ calls>", closeTag: "</｜DSML｜ calls>")
     public static let mistral = QWToolCallEnvelope(openTag: "[TOOL_CALLS]", closeTag: "")
     public static let atem = QWToolCallEnvelope(openTag: "<atem:function_calls>", closeTag: "</atem:function_calls>")
+    public static let hyV4 = QWToolCallEnvelope(openTag: "<tool_calls:opensource>", closeTag: "</tool_calls:opensource>")
     public static let knownEnvelopes: [QWToolCallEnvelope] = [
         .standard,
         .ernie,
@@ -22,6 +23,7 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
         .dsmlSpaced,
         .mistral,
         .atem,
+        .hyV4,
     ]
 
     public init(openTag: String, closeTag: String) {
@@ -81,7 +83,48 @@ public struct QWToolCallEnvelope: Equatable, Hashable, Sendable {
         if templateSource.contains("<|ernie:im_start|>") && templateSource.contains("<ernie:global_setting>") {
             return .ernie
         }
+        if templateSource.contains("<｜hy_start") && templateSource.contains("<｜hy_middle") {
+            return .hyV4
+        }
         return .standard
+    }
+}
+
+extension QWChatStreamParser {
+    public static func isThinkCloseTag(_ s: String) -> Bool {
+        s.count > 3 && ((s.hasPrefix("</") && s.hasSuffix(">")) || (s.hasPrefix("[/") && s.hasSuffix("]")))
+    }
+
+    public static func thinkTags(prioritizing active: (open: String, close: String)?) -> [(open: String, close: String)] {
+        guard let active, !active.open.isEmpty, !active.close.isEmpty else { return defaultThinkTags }
+        var list = [active]
+        for pair in defaultThinkTags where pair.open != active.open || pair.close != active.close {
+            list.append(pair)
+        }
+        return list
+    }
+
+    public static func activeThinkTags(for active: (open: String, close: String)?) -> [(open: String, close: String)] {
+        guard let active, !active.open.isEmpty, !active.close.isEmpty else { return defaultThinkTags }
+        return [active]
+    }
+
+    /// Longest suffix of `text` that is a proper prefix of one of `tags`.
+    func heldMarkerSuffixCount(_ text: String, tags: [String]) -> Int {
+        Self.heldSuffix(text, tags: tags)
+    }
+
+    static func heldSuffix(_ text: String, tags: [String]) -> Int {
+        var best = 0
+        for tag in tags {
+            let maxLen = min(tag.count - 1, text.count)
+            guard maxLen > best else { continue }
+            for len in stride(from: maxLen, to: best, by: -1) where text.hasSuffix(String(tag.prefix(len))) {
+                best = len
+                break
+            }
+        }
+        return best
     }
 }
 
@@ -131,11 +174,20 @@ extension QWToolCallParser {
     }
 
     static func parseToolSegmentCalls(inner: String, schemas: ToolSchemas) -> [ToolCall] {
+        if inner.contains("<tool_call:opensource>") || inner.contains("<arg_key:opensource>") {
+            let calls = parseHyV4ToolCalls(inner, schemas: schemas)
+            if !calls.isEmpty { return calls }
+        }
         if inner.hasPrefix("{") && inner.hasSuffix("}"),
            let call = parseSingleToolCall(inner: inner, schemas: schemas) {
             return [call]
         }
-        if inner.contains("<function=") || inner.contains("<arg_key>"),
+        if inner.contains("<function=") {
+            let multi = parseMultiFunctionToolCalls(inner, schemas: schemas)
+            if !multi.isEmpty { return multi }
+            if let call = parseSingleToolCall(inner: inner, schemas: schemas) { return [call] }
+        }
+        if inner.contains("<arg_key>"),
            let call = parseSingleToolCall(inner: inner, schemas: schemas) {
             return [call]
         }
@@ -147,6 +199,60 @@ extension QWToolCallParser {
             return [call]
         }
         return parseXMLInvokeToolCalls(inner, schemas: schemas)
+    }
+
+    private static func parseMultiFunctionToolCalls(_ inner: String, schemas: ToolSchemas) -> [ToolCall] {
+        var calls: [ToolCall] = []
+        var cursor = inner.startIndex
+        while let open = inner[cursor...].range(of: "<function=") {
+            let block: String
+            if let (closeStart, closeEnd) = findBoundaryCloseTag(
+                in: inner, from: open.upperBound, closeTag: "</function>", nextOpenTag: "<function="
+            ) {
+                block = String(inner[open.lowerBound..<closeEnd])
+                cursor = closeEnd
+                _ = closeStart
+            } else {
+                block = String(inner[open.lowerBound...])
+                cursor = inner.endIndex
+            }
+            if let call = parseSingleToolCall(inner: block, schemas: schemas) {
+                calls.append(call)
+            }
+        }
+        return calls
+    }
+
+    private static func parseHyV4ToolCalls(_ inner: String, schemas: ToolSchemas) -> [ToolCall] {
+        var blocks: [String] = []
+        var cursor = inner.startIndex
+        let openTag = "<tool_call:opensource>"
+        let closeTag = "</tool_call:opensource>"
+        while let open = inner[cursor...].range(of: openTag) {
+            if let (end, after) = findBoundaryCloseTag(
+                in: inner, from: open.upperBound, closeTag: closeTag, nextOpenTag: openTag
+            ) {
+                blocks.append(String(inner[open.upperBound..<end]))
+                cursor = after
+            } else {
+                blocks.append(String(inner[open.upperBound...]))
+                cursor = inner.endIndex
+            }
+        }
+        if blocks.isEmpty {
+            let stripped = inner
+                .replacingOccurrences(of: openTag, with: "")
+                .replacingOccurrences(of: closeTag, with: "")
+            blocks = [stripped]
+        }
+        return blocks.compactMap { raw in
+            let normalized = raw
+                .replacingOccurrences(of: "<arg_key:opensource>", with: "<arg_key>")
+                .replacingOccurrences(of: "</arg_key:opensource>", with: "</arg_key>")
+                .replacingOccurrences(of: "<arg_value:opensource>", with: "<arg_value>")
+                .replacingOccurrences(of: "</arg_value:opensource>", with: "</arg_value>")
+            return parseSingleToolCall(inner: normalized, schemas: schemas)
+        }
     }
 
     static func isBalancedToolPayload(_ raw: Substring) -> Bool {
@@ -181,10 +287,31 @@ extension QWToolCallParser {
             return !inString && depth == 0
         }
         if trimmed.hasPrefix("<function=") && trimmed.hasSuffix("</function>") {
-            return trimmed.components(separatedBy: "<function=").count == 2
-                && trimmed.components(separatedBy: "</function>").count == 2
-                && trimmed.components(separatedBy: "<parameter=").count
-                    == trimmed.components(separatedBy: "</parameter>").count
+            let fnOpens = trimmed.components(separatedBy: "<function=").count - 1
+            let fnCloses = trimmed.components(separatedBy: "</function>").count - 1
+            let pOpens = trimmed.components(separatedBy: "<parameter=").count - 1
+            let pCloses = trimmed.components(separatedBy: "</parameter>").count - 1
+            return fnOpens >= 1 && fnOpens == fnCloses && pOpens == pCloses
+        }
+        if trimmed.contains("<tool_call:opensource>") {
+            let cOpens = trimmed.components(separatedBy: "<tool_call:opensource>").count - 1
+            let cCloses = trimmed.components(separatedBy: "</tool_call:opensource>").count - 1
+            let kOpens = trimmed.components(separatedBy: "<arg_key:opensource>").count - 1
+            let kCloses = trimmed.components(separatedBy: "</arg_key:opensource>").count - 1
+            let kBareCloses = trimmed.components(separatedBy: "</arg_key>").count - 1
+            let vOpens = trimmed.components(separatedBy: "<arg_value:opensource>").count - 1
+            let vCloses = trimmed.components(separatedBy: "</arg_value:opensource>").count - 1
+            let vBareCloses = trimmed.components(separatedBy: "</arg_value>").count - 1
+            let kBalanced = kOpens == kCloses || (kOpens > kCloses && kOpens <= kCloses + kBareCloses)
+            let vBalanced = vOpens == vCloses || (vOpens > vCloses && vOpens <= vCloses + vBareCloses)
+            return cOpens >= 1 && cOpens == cCloses && kBalanced && vBalanced
+        }
+        if trimmed.contains("<arg_key>") {
+            let kOpens = trimmed.components(separatedBy: "<arg_key>").count - 1
+            let kCloses = trimmed.components(separatedBy: "</arg_key>").count - 1
+            let vOpens = trimmed.components(separatedBy: "<arg_value>").count - 1
+            let vCloses = trimmed.components(separatedBy: "</arg_value>").count - 1
+            return kOpens == kCloses && vOpens == vCloses
         }
         return isBalancedXMLInvokePayload(raw)
     }
@@ -203,7 +330,23 @@ extension QWToolCallParser {
             return inString || depth > 0
         }
         if trimmed.hasPrefix("<function=") {
-            return trimmed.components(separatedBy: "<parameter=").count > trimmed.components(separatedBy: "</parameter>").count
+            return trimmed.components(separatedBy: "<function=").count > trimmed.components(separatedBy: "</function>").count
+                || trimmed.components(separatedBy: "<parameter=").count > trimmed.components(separatedBy: "</parameter>").count
+        }
+        if trimmed.contains("<tool_call:opensource>") || trimmed.contains("<arg_key:opensource>") {
+            let cOpens = trimmed.components(separatedBy: "<tool_call:opensource>").count - 1
+            let cCloses = trimmed.components(separatedBy: "</tool_call:opensource>").count - 1
+            let kOpens = trimmed.components(separatedBy: "<arg_key:opensource>").count - 1
+            let kCloses = trimmed.components(separatedBy: "</arg_key:opensource>").count - 1
+            let kBareCloses = trimmed.components(separatedBy: "</arg_key>").count - 1
+            let vOpens = trimmed.components(separatedBy: "<arg_value:opensource>").count - 1
+            let vCloses = trimmed.components(separatedBy: "</arg_value:opensource>").count - 1
+            let vBareCloses = trimmed.components(separatedBy: "</arg_value>").count - 1
+            return cOpens > cCloses || kOpens > kCloses + kBareCloses || vOpens > vCloses + vBareCloses
+        }
+        if trimmed.contains("<arg_key>") {
+            return trimmed.components(separatedBy: "<arg_key>").count > trimmed.components(separatedBy: "</arg_key>").count
+                || trimmed.components(separatedBy: "<arg_value>").count > trimmed.components(separatedBy: "</arg_value>").count
         }
         return hasUnclosedXMLInvoke(trimmed)
     }
@@ -234,7 +377,9 @@ extension QWToolCallParser {
 
     static func isBalancedXMLInvokePayload(_ raw: Substring) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for (iIdx, inv) in invokeTagPairs.enumerated() where trimmed.hasSuffix(inv.close) {
+        for (iIdx, inv) in invokeTagPairs.enumerated() {
+            let isPrefixed = inv.close != "</invoke>"
+            guard trimmed.hasSuffix(inv.close) || (isPrefixed && trimmed.hasSuffix("</invoke>")) else { continue }
             let prm = paramTagPairs[iIdx]
             let invokeOpens = trimmed.components(separatedBy: inv.open).count - 1
             let invokeCloses = trimmed.components(separatedBy: inv.close).count - 1
@@ -242,6 +387,13 @@ extension QWToolCallParser {
             let paramCloses = trimmed.components(separatedBy: prm.close).count - 1
             if invokeOpens >= 1 && invokeOpens == invokeCloses && paramOpens == paramCloses {
                 return true
+            }
+            if isPrefixed && invokeOpens >= 1 && (invokeOpens > invokeCloses || paramOpens > paramCloses) {
+                let bareInvokeCloses = trimmed.components(separatedBy: "</invoke>").count - 1
+                let bareParamCloses = trimmed.components(separatedBy: "</parameter>").count - 1
+                if invokeOpens <= invokeCloses + bareInvokeCloses && paramOpens <= paramCloses + bareParamCloses {
+                    return true
+                }
             }
         }
         return false
@@ -255,9 +407,44 @@ extension QWToolCallParser {
             let invokeCloses = trimmed.components(separatedBy: inv.close).count - 1
             let paramOpens = trimmed.components(separatedBy: prm.open).count - 1
             let paramCloses = trimmed.components(separatedBy: prm.close).count - 1
-            if invokeOpens > invokeCloses || paramOpens > paramCloses { return true }
+            if inv.close != "</invoke>" {
+                let bareInvokeCloses = trimmed.components(separatedBy: "</invoke>").count - 1
+                let bareParamCloses = trimmed.components(separatedBy: "</parameter>").count - 1
+                if invokeOpens > invokeCloses + bareInvokeCloses || paramOpens > paramCloses + bareParamCloses {
+                    return true
+                }
+            } else if invokeOpens > invokeCloses || paramOpens > paramCloses {
+                return true
+            }
         }
         return false
+    }
+
+    private static func findXMLBoundaryCloseTag(
+        in body: String,
+        from valStart: String.Index,
+        closeTags: [String],
+        nextOpenTag: String
+    ) -> (valEnd: String.Index, nextCursor: String.Index)? {
+        var earliest: (valEnd: String.Index, nextCursor: String.Index)?
+        for closeTag in closeTags {
+            var search = valStart
+            while let close = body[search...].range(of: closeTag) {
+                let after = body[close.upperBound...].drop(while: { $0.isWhitespace })
+                if after.isEmpty || after.hasPrefix(nextOpenTag) {
+                    if earliest.map({ close.lowerBound < $0.valEnd }) ?? true {
+                        earliest = (close.lowerBound, close.upperBound)
+                    }
+                    break
+                }
+                search = close.upperBound
+            }
+        }
+        if let earliest { return earliest }
+        if let nextOpen = body[valStart...].range(of: nextOpenTag) {
+            return (nextOpen.lowerBound, nextOpen.lowerBound)
+        }
+        return nil
     }
 
     static func parseXMLInvokeToolCalls(_ inner: String, schemas: ToolSchemas) -> [ToolCall] {
@@ -266,8 +453,12 @@ extension QWToolCallParser {
         while let match = nextNamedTag(in: inner, from: cursor, tagPairs: invokeTagPairs) {
             let body: String
             let nextCursor: String.Index
-            if let (end, after) = findBoundaryCloseTag(
-                in: inner, from: match.bodyStart, closeTag: match.closeTag, nextOpenTag: match.openTag
+            let closeTags = match.closeTag == "</invoke>" ? ["</invoke>"] : [match.closeTag, "</invoke>"]
+            if match.selfClosing {
+                body = ""
+                nextCursor = match.bodyStart
+            } else if let (end, after) = findXMLBoundaryCloseTag(
+                in: inner, from: match.bodyStart, closeTags: closeTags, nextOpenTag: match.openTag
             ) {
                 body = String(inner[match.bodyStart..<end])
                 nextCursor = after
@@ -341,14 +532,16 @@ extension QWToolCallParser {
         let openTag: String
         let closeTag: String
         let bodyStart: String.Index
+        let selfClosing: Bool
     }
 
     private static func extractXMLNamedParameters(in body: String) -> [NamedParameter] {
         var out: [NamedParameter] = []
         var cursor = body.startIndex
         while let match = nextNamedTag(in: body, from: cursor, tagPairs: paramTagPairs) {
-            if let (valEnd, nextCursor) = findBoundaryCloseTag(
-                in: body, from: match.bodyStart, closeTag: match.closeTag, nextOpenTag: match.openTag
+            let closeTags = match.closeTag == "</parameter>" ? ["</parameter>"] : [match.closeTag, "</parameter>"]
+            if let (valEnd, nextCursor) = findXMLBoundaryCloseTag(
+                in: body, from: match.bodyStart, closeTags: closeTags, nextOpenTag: match.openTag
             ) {
                 out.append(NamedParameter(
                     name: match.name,
@@ -395,6 +588,14 @@ extension QWToolCallParser {
                 while idx < text.endIndex, text[idx].isWhitespace { idx = text.index(after: idx) }
                 guard idx < text.endIndex else { validAttrs = false; break }
                 if text[idx] == ">" { break }
+                if text[idx] == "/" {
+                    let afterSlash = text.index(after: idx)
+                    if afterSlash < text.endIndex, text[afterSlash] == ">" {
+                        break
+                    }
+                    validAttrs = false
+                    break
+                }
                 guard let eqIdx = text[idx...].firstIndex(of: "=") else { validAttrs = false; break }
                 let attrKey = text[idx..<eqIdx].trimmingCharacters(in: .whitespaces)
                 let afterEq = text.index(after: eqIdx)
@@ -416,15 +617,31 @@ extension QWToolCallParser {
                 }
                 idx = text.index(after: quoteEnd)
             }
-            if validAttrs, idx < text.endIndex, text[idx] == ">",
+            if validAttrs, idx < text.endIndex,
                let name = parsedName, !name.isEmpty {
-                return NamedTagMatch(
-                    name: name,
-                    stringAttr: parsedStringAttr,
-                    openTag: hit.open,
-                    closeTag: hit.close,
-                    bodyStart: text.index(after: idx)
-                )
+                if text[idx] == ">" {
+                    return NamedTagMatch(
+                        name: name,
+                        stringAttr: parsedStringAttr,
+                        openTag: hit.open,
+                        closeTag: hit.close,
+                        bodyStart: text.index(after: idx),
+                        selfClosing: false
+                    )
+                }
+                if text[idx] == "/" {
+                    let afterSlash = text.index(after: idx)
+                    if afterSlash < text.endIndex, text[afterSlash] == ">" {
+                        return NamedTagMatch(
+                            name: name,
+                            stringAttr: parsedStringAttr,
+                            openTag: hit.open,
+                            closeTag: hit.close,
+                            bodyStart: text.index(after: afterSlash),
+                            selfClosing: true
+                        )
+                    }
+                }
             }
             search = hit.range.upperBound
         }

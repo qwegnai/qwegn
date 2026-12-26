@@ -29,6 +29,8 @@ struct MLADSALatentPrepParams {
     float kvAGatingWeight;
     float alphaQ;
     float alphaKV;
+    uint  kPeRingMask;
+    uint  kPendRingMask;
 };
 
 struct MLAQRopeIdxPrepParams {
@@ -209,6 +211,8 @@ kernel void qwg_mla_dsa_latent_prep(
     device const ushort*            qAGateDown  [[buffer(17)]],
     device const ushort*            kvAGateUp   [[buffer(18)]],
     device const ushort*            kvAGateDown [[buffer(19)]],
+    device half*                    kPending    [[buffer(20)]],
+    device int*                     mropePending [[buffer(21)]],
     threadgroup ushort*             shH         [[threadgroup(0)]],
     uint                            t           [[threadgroup_position_in_grid]],
     uint                            tid         [[thread_index_in_threadgroup]],
@@ -315,24 +319,29 @@ kernel void qwg_mla_dsa_latent_prep(
 
     for (uint base = 0u; base < p.kvLoraRank; base += 256u) {
         const uint idx = base + (sg * 32u + lane);
+        const bool inRange = (idx < p.kvLoraRank);
         float v = 0.0f;
-        if (hasKVAGated) {
-            v = qw_mla_prep_eval_gated(
-                idx, p.kvAGateRank, p.kvAGatingWeight, kvADownBF16, kvAGateDown, shH, shG1);
-        } else {
-            const float wKV = qw_mla_prep_load_w(kvANormW, idx, kvAWBF16);
-            const float scKV = kvAZeroCentered ? (1.0f + wKV) : wKV;
-            v = float(kvLat[idx]) * invRmsKV * scKV;
+        if (inRange) {
+            if (hasKVAGated) {
+                v = qw_mla_prep_eval_gated(
+                    idx, p.kvAGateRank, p.kvAGatingWeight, kvADownBF16, kvAGateDown, shH, shG1);
+            } else {
+                const float wKV = qw_mla_prep_load_w(kvANormW, idx, kvAWBF16);
+                const float scKV = kvAZeroCentered ? (1.0f + wKV) : wKV;
+                v = float(kvLat[idx]) * invRmsKV * scKV;
+            }
+            v *= alphaKV;
         }
-        v *= alphaKV;
         v = qwg_fwht32_lane_f32(v, lane);
         const uint col = idx & (halfRank - 1u);
-        device uchar* poolBytes = (base < halfRank) ? (device uchar*)kPool : (device uchar*)vPool;
-        const uint pageID = (base < halfRank) ? pageK : pageV;
+        device uchar* poolBytes = (idx < halfRank) ? (device uchar*)kPool : (device uchar*)vPool;
+        const uint pageID = (idx < halfRank) ? pageK : pageV;
 
         if (p.kvMode == 0u) {
-            device half* dst = ((device half*)poolBytes) + ((size_t)pageID * 256u + pageOff) * halfRank;
-            dst[col] = half(v);
+            if (inRange) {
+                device half* dst = ((device half*)poolBytes) + ((size_t)pageID * 256u + pageOff) * halfRank;
+                dst[col] = half(v);
+            }
         } else if (p.kvMode == 1u) {
             float maxAbs = simd_max(qw_finite_abs(v));
             if (lane == 0u) sgScratch[sg] = maxAbs;
@@ -343,13 +352,15 @@ kernel void qwg_mla_dsa_latent_prep(
                 if (lane == 0u) sgScratch[0] = float(half(max(qw_q8_sanitize_max(mVal) / 127.0f, 6.103515625e-5f)));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const half scH = half(sgScratch[0]);
-            const float invSc = (float(scH) > 0.0f) ? (1.0f / float(scH)) : 0.0f;
-            const size_t dataBytes = 256ul * halfRank;
-            const size_t pageBytes = dataBytes + 512ul;
-            device uchar* pageBase = poolBytes + (size_t)pageID * pageBytes;
-            ((device char*)(pageBase + (size_t)pageOff * halfRank))[col] = (char)(int)qw_q8_quant_f(v, invSc);
-            if (col == 0u) *((device half*)(pageBase + dataBytes + (size_t)pageOff * 2ul)) = scH;
+            if (inRange) {
+                const half scH = half(sgScratch[0]);
+                const float invSc = (float(scH) > 0.0f) ? (1.0f / float(scH)) : 0.0f;
+                const size_t dataBytes = 256ul * halfRank;
+                const size_t pageBytes = dataBytes + 512ul;
+                device uchar* pageBase = poolBytes + (size_t)pageID * pageBytes;
+                ((device char*)(pageBase + (size_t)pageOff * halfRank))[col] = (char)(int)qw_q8_quant_f(v, invSc);
+                if (col == 0u) *((device half*)(pageBase + dataBytes + (size_t)pageOff * 2ul)) = scH;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             const uint grp = sg >> 2u;
@@ -401,7 +412,8 @@ kernel void qwg_mla_dsa_latent_prep(
         const float rotPos = hasMRoPE ? float(mropePos[(size_t)ax * p.T + t]) : float(pos);
         const float ang = rotPos * invFreq[pairIdx];
         const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
-        device half* dstPe = kPeCache + (size_t)pos * p.ropeDim;
+        const uint kpIdx = (p.kPeRingMask != 0u) ? (pos & p.kPeRingMask) : pos;
+        device half* dstPe = kPeCache + (size_t)kpIdx * p.ropeDim;
         if (interleaveRope) {
             const float even = float(kPeRaw[2u * pairIdx]), odd = float(kPeRaw[2u * pairIdx + 1u]);
             dstPe[2u * pairIdx] = half(even * c - odd * s);
@@ -450,6 +462,18 @@ kernel void qwg_mla_dsa_latent_prep(
             shX[tid] = half(diffK * invStdK * wK + bK);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool deferKeyCompress = (p.ropeFlags & 16u) != 0u;
+        if (deferKeyCompress) {
+            const uint rSlot = pos & p.kPendRingMask;
+            if (tid < p.idxDim) {
+                kPending[(size_t)rSlot * p.idxDim + tid] = shX[tid];
+            }
+            if (tid < 3u) {
+                mropePending[(size_t)rSlot * 3u + tid] = hasMRoPE ? mropePos[(size_t)tid * p.T + t] : int(pos);
+            }
+            return;
+        }
 
         if (tid < halfRope) {
             const float x0 = float(shX[tid]), x1 = float(shX[tid + halfRope]);
@@ -511,7 +535,22 @@ kernel void qwg_mla_q_rope_idx_prep(
     if (idxH >= p.idxHeads || p.idxDim != 128u) return;
     device half* qi = row + p.qChannels + idxH * 128u;
     float4 v = float4(*(device const half4*)(qi + lane * 4u));
-    if (p.ropeDim == 64u) {
+    const bool trailingIdxRope = (p.ropeFlags & 8u) != 0u;
+    if (p.ropeDim == 64u && trailingIdxRope) {
+        if (lane >= 16u) {
+            const uint p0 = (lane - 16u) * 2u;
+            const uint p1 = p0 + 1u;
+            const uint ax0 = hasMRoPE ? ropeAxisMap[p0] : 0u;
+            const uint ax1 = hasMRoPE ? ropeAxisMap[p1] : 0u;
+            const float rp0 = hasMRoPE ? float(mropePos[(size_t)ax0 * p.T + t]) : float(pos);
+            const float rp1 = hasMRoPE ? float(mropePos[(size_t)ax1 * p.T + t]) : float(pos);
+            const float a0 = rp0 * invFreq[p0], a1 = rp1 * invFreq[p1];
+            const float c0 = cos(a0) * p.mscale, s0 = sin(a0) * p.mscale;
+            const float c1 = cos(a1) * p.mscale, s1 = sin(a1) * p.mscale;
+            v = float4(v.x * c0 - v.y * s0, v.y * c0 + v.x * s0,
+                       v.z * c1 - v.w * s1, v.w * c1 + v.z * s1);
+        }
+    } else if (p.ropeDim == 64u) {
         const float4 mate = simd_shuffle_xor(v, ushort(8));
         if (lane < 16u) {
             const uint baseFreq = (lane & 7u) * 4u;
@@ -523,4 +562,84 @@ kernel void qwg_mla_q_rope_idx_prep(
     }
     if (p.useHadamard != 0u) v = qw_mla_fwht128_ortho(v, lane);
     *(device half4*)(qi + lane * 4u) = half4(v);
+}
+
+// 3. FP32 gated-softmax KeyCompressor (`kpool` tokens -> 1 group key) with RMSNorm + trailing 3D M-RoPE.
+// Grid: (numGroups, 1, 1), Threadgroup: (128, 1, 1).
+kernel void qwg_mla_compress_keys_gated_f32(
+    device const half*              kPending     [[buffer(0)]],
+    device const int*               mropePending [[buffer(1)]],
+    device const float*             valueProj    [[buffer(2)]],
+    device const float*             gateProj     [[buffer(3)]],
+    device const float*             posBias      [[buffer(4)]],
+    device const float*             normW        [[buffer(5)]],
+    device const float*             invFreq      [[buffer(6)]],
+    device const uint*              ropeAxisMap  [[buffer(7)]],
+    device half*                    pooledKeys   [[buffer(8)]],
+    constant MLAKeyCompressParams&  p            [[buffer(9)]],
+    uint                            tg           [[threadgroup_position_in_grid]],
+    uint                            tid          [[thread_index_in_threadgroup]],
+    uint                            sg           [[simdgroup_index_in_threadgroup]],
+    uint                            lane         [[thread_index_in_simdgroup]]
+) {
+    if (tg >= p.numGroups || tid >= p.idxDim) return;
+    threadgroup float shX[4 * 128];
+    threadgroup float shOut[128];
+    threadgroup float sgSS[4];
+    const uint g = p.startGroup + tg;
+    const uint kp = min(p.kpool, 4u);
+    const uint d = tid;
+    for (uint s = 0u; s < kp; ++s) {
+        const uint rSlot = (g * kp + s) & p.ringMask;
+        shX[s * p.idxDim + d] = float(kPending[(size_t)rSlot * p.idxDim + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float gats[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    device const float* vRow = valueProj + (size_t)d * p.idxDim;
+    device const float* gRow = gateProj + (size_t)d * p.idxDim;
+    for (uint s = 0u; s < kp; ++s) {
+        float vv = 0.0f, gg = posBias[(size_t)s * p.idxDim + d];
+        for (uint k = 0u; k < p.idxDim; ++k) {
+            const float xk = shX[s * p.idxDim + k];
+            vv = fma(xk, vRow[k], vv);
+            gg = fma(xk, gRow[k], gg);
+        }
+        vals[s] = vv;
+        gats[s] = gg;
+    }
+    float gm = gats[0];
+    for (uint s = 1u; s < kp; ++s) gm = max(gm, gats[s]);
+    float gsum = 0.0f;
+    for (uint s = 0u; s < kp; ++s) { gats[s] = exp(gats[s] - gm); gsum += gats[s]; }
+    const float invG = 1.0f / gsum;
+    float pooled = 0.0f;
+    for (uint s = 0u; s < kp; ++s) pooled = fma(vals[s], gats[s] * invG, pooled);
+    shOut[d] = pooled;
+    float ss = simd_sum(pooled * pooled);
+    if (lane == 0u) sgSS[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rstd = rsqrt((sgSS[0] + sgSS[1] + sgSS[2] + sgSS[3]) / float(p.idxDim) + p.rmsEps);
+    shOut[d] = pooled * rstd * normW[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool hasMRoPE = (p.ropeFlags & 2u) != 0u;
+    const uint ropeStart = p.idxDim - p.ropeDim;
+    const uint halfRope = p.ropeDim >> 1u;
+    const uint slot0 = (g * kp) & p.ringMask;
+    float outV = shOut[d];
+    if (d >= ropeStart) {
+        const uint rel = d - ropeStart;
+        const uint pairIdx = rel >> 1u;
+        const uint ax = hasMRoPE ? ropeAxisMap[pairIdx] : 0u;
+        const float rp = float(mropePending[(size_t)slot0 * 3u + ax]);
+        const float ang = rp * invFreq[pairIdx];
+        const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
+        const float e = shOut[ropeStart + 2u * pairIdx];
+        const float o = shOut[ropeStart + 2u * pairIdx + 1u];
+        outV = ((rel & 1u) == 0u) ? (e * c - o * s) : (o * c + e * s);
+    }
+    pooledKeys[(size_t)g * p.idxDim + d] = half(outV);
+    (void)halfRope;
 }

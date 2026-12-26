@@ -64,7 +64,7 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
     const bool outIsF32 = (iterations & 0x20000000u) != 0u;
     const uint realIterations = iterations & 0x1FFFFFFFu;
-
+    const uint activeRows = (realIterations == 0u) ? (2u * C) : NUM_ROWS;
     device float* sBase = mhcStream + (size_t)t * width;
 
     if (hasMerge) {
@@ -108,8 +108,8 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
         ss += dot(v, v);
         #pragma unroll
         for (uint r = 0u; r < NUM_ROWS; ++r) {
-            device const float4* wr4 = (device const float4*)(routerW + (size_t)r * width);
-            acc[r] += dot(v, wr4[k4]);
+            if (r >= activeRows) break;
+            acc[r] += dot(v, ((device const float4*)(routerW + (size_t)r * width))[k4]);
         }
     }
 
@@ -230,6 +230,7 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
     const uint h = p * QW_MHC_PART_THREADS + (tid % QW_MHC_PART_THREADS);
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
+    const uint activeRows = ((iterations & 0x1FFFFFFFu) == 0u) ? (2u * C) : NUM_ROWS;
     device float* sBase = mhcStream + (size_t)t * width;
 
     float v[C];
@@ -272,12 +273,12 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
     #pragma unroll
     for (uint r = 0u; r < NUM_ROWS; ++r) {
         float a = 0.0f;
-        if (h < hidden && (r % QW_MHC_PART_RG) == rg) {
+        if (r < activeRows && h < hidden && (r % QW_MHC_PART_RG) == rg) {
             device const float* wr = routerW + (size_t)r * width + h;
             #pragma unroll
             for (uint c = 0u; c < C; ++c) a = fma(v[c], wr[c * hidden], a);
         }
-        acc[r] = ((r % QW_MHC_PART_RG) == rg) ? simd_sum(a) : 0.0f;
+        acc[r] = (r < activeRows && (r % QW_MHC_PART_RG) == rg) ? simd_sum(a) : 0.0f;
     }
     // Stream Gram entries let the finalize derive the branch RMS (pre^T G pre) without a
     // second full pass, so it can spread the branch norm over many threadgroups.

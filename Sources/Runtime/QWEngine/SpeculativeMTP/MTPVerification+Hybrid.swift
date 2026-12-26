@@ -331,7 +331,7 @@ extension QWEngineDriver {
     }
 
     var isWeightFreeSpeculation: Bool {
-        verifyWindow != nil && mtpDraftEncoder == nil && echoDrafter == nil && dflashDrafter == nil && dsparkDrafter == nil
+        verifyWindow != nil && mtpDraftEncoder == nil && echoDrafter == nil && dflashDrafter == nil && dsparkDrafter == nil && dflyDrafter == nil
     }
 
     func proposeWeightFreeDrafts(session: QWEngineSession, pending: Int, count: Int) -> [Int]? {
@@ -701,7 +701,7 @@ extension QWEngineDriver {
         let pairRewind: UInt64
         if let mtpCache, let handle = session.mtpKV {
             pairRewind = try mtpCache.rollbackGeneration(handle)
-        } else if isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil {
+        } else if isWeightFreeSpeculation || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil {
             pairRewind = 0
         } else {
             throw QWEngineDriverError.state("greedy round pair cache is absent")

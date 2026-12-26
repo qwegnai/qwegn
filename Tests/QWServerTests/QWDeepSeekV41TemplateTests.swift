@@ -129,6 +129,7 @@ final class QWDeepSeekV41TemplateTests: XCTestCase {
         XCTAssertTrue(tpl.escapesStringSpecialTokensForMedia)
         // Official DeepSeek-V4.1 template natively maps all 7 OpenAI reasoning efforts (none..max).
         XCTAssertNil(tpl.supportedReasoningEfforts)
+        XCTAssertTrue(tpl.handlesReasoningEffortInTemplate)
 
         let hello: [QWJson] = [.object([("role", .string("user")), ("content", .string("Hello"))])]
         var oSimple = QWChatTemplateOptions()
@@ -210,5 +211,95 @@ final class QWDeepSeekV41TemplateTests: XCTestCase {
         let tok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: obj))
         XCTAssertEqual(try tok.encode("Hi"), [256])
         XCTAssertEqual(try tok.decode([256]), "Hi")
+    }
+
+    func testSpacedDSMLAcceptsBareClosingTagsWhilePreservingLiteralCloseInString() throws {
+        let bookTool = try QWJson.parse("""
+        {"type":"function","function":{"name":"book_table","parameters":{"type":"object","properties":{"outdoor":{"type":"boolean"},"note":{"type":"string"}},"required":["outdoor"]}}}
+        """)
+        let bareClose = "<｜DSML｜ calls>\n"
+            + "<｜DSML｜ invoke name=\"book_table\">\n"
+            + "<｜DSML｜ parameter name=\"outdoor\" string=\"false\">true</parameter>\n"
+            + "</invoke>\n"
+            + "</｜DSML｜ calls>"
+        let parsed = QWToolCallParser.parse(
+            text: bareClose, tools: [bookTool], startsInThinking: false,
+            toolEnvelopes: [.dsmlSpaced, .standard]
+        )
+        XCTAssertEqual(parsed.toolCalls?.count, 1)
+        XCTAssertEqual(parsed.toolCalls?[0].function.name, "book_table")
+        XCTAssertEqual(parsed.toolCalls?[0].function.arguments, "{\"outdoor\":true}")
+
+        let literalInString = "<｜DSML｜ calls>\n"
+            + "<｜DSML｜ invoke name=\"book_table\">\n"
+            + "<｜DSML｜ parameter name=\"outdoor\" string=\"false\">true</｜DSML｜ parameter>\n"
+            + "<｜DSML｜ parameter name=\"note\" string=\"true\">literal </parameter> kept</｜DSML｜ parameter>\n"
+            + "</｜DSML｜ invoke>\n"
+            + "</｜DSML｜ calls>"
+        let litParsed = QWToolCallParser.parse(
+            text: literalInString, tools: [bookTool], startsInThinking: false,
+            toolEnvelopes: [.dsmlSpaced, .standard]
+        )
+        XCTAssertEqual(litParsed.toolCalls?.count, 1)
+        XCTAssertEqual(litParsed.toolCalls?[0].function.arguments, "{\"outdoor\":true,\"note\":\"literal </parameter> kept\"}")
+    }
+
+    func testCrossEnvelopeBareCloseTagMultiParamMultiInvokeAndLiteralSafety() throws {
+        let tool = try QWJson.parse("""
+        {"type":"function","function":{"name":"create_note","parameters":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}}}}}
+        """)
+        let families: [(env: QWToolCallEnvelope, invOpen: String, invClose: String, pOpen: String, pClose: String)] = [
+            (.dsmlSpaced, "<｜DSML｜ invoke", "</｜DSML｜ invoke>", "<｜DSML｜ parameter", "</｜DSML｜ parameter>"),
+            (.gcml, "<｜GCML｜invoke", "</｜GCML｜invoke>", "<｜GCML｜parameter", "</｜GCML｜parameter>"),
+            (.atem, "<atem:invoke", "</atem:invoke>", "<atem:parameter", "</atem:parameter>"),
+        ]
+        for fam in families {
+            let mixedClose = "\(fam.env.openTag)\n"
+                + "\(fam.invOpen) name=\"create_note\">\n"
+                + "\(fam.pOpen) name=\"title\" string=\"true\">Hi</parameter>\n"
+                + "\(fam.pOpen) name=\"body\" string=\"true\">World\(fam.pClose)\n"
+                + "\(fam.invClose)\n"
+                + "\(fam.env.closeTag)"
+            let pMixed = QWToolCallParser.parse(text: mixedClose, tools: [tool], toolEnvelopes: [fam.env])
+            XCTAssertEqual(pMixed.toolCalls?.count, 1, "mixed close count for \(fam.env.openTag)")
+            XCTAssertEqual(pMixed.toolCalls?[0].function.arguments, "{\"title\":\"Hi\",\"body\":\"World\"}", "mixed close for \(fam.env.openTag)")
+            XCTAssertTrue(QWToolCallParser.isBalancedToolPayload(Substring(mixedClose.dropFirst(fam.env.openTag.count).dropLast(fam.env.closeTag.count))))
+            XCTAssertFalse(QWToolCallParser.hasUnclosedLiteralContainer(Substring(mixedClose.dropFirst(fam.env.openTag.count).dropLast(fam.env.closeTag.count))))
+
+            let bothBare = "\(fam.env.openTag)\n"
+                + "\(fam.invOpen) name=\"create_note\">\n"
+                + "\(fam.pOpen) name=\"title\" string=\"true\">A</parameter>\n"
+                + "\(fam.pOpen) name=\"body\" string=\"true\">B</parameter>\n"
+                + "</invoke>\n"
+                + "\(fam.invOpen) name=\"create_note\">\n"
+                + "\(fam.pOpen) name=\"title\" string=\"true\">C</parameter>\n"
+                + "\(fam.pOpen) name=\"body\" string=\"true\">D\(fam.pClose)\n"
+                + "\(fam.invClose)\n"
+                + "\(fam.env.closeTag)"
+            let pBothBare = QWToolCallParser.parse(text: bothBare, tools: [tool], toolEnvelopes: [fam.env])
+            XCTAssertEqual(pBothBare.toolCalls?.count, 2, "both-bare invoke count for \(fam.env.openTag)")
+            XCTAssertEqual(pBothBare.toolCalls?[0].function.arguments, "{\"title\":\"A\",\"body\":\"B\"}", "invoke 1 for \(fam.env.openTag)")
+            XCTAssertEqual(pBothBare.toolCalls?[1].function.arguments, "{\"title\":\"C\",\"body\":\"D\"}", "invoke 2 for \(fam.env.openTag)")
+
+            let stream = QWChatStreamParser(startsInReasoning: false, allowToolCalls: true, toolEnvelopes: [fam.env])
+            _ = stream.feed(bothBare)
+            _ = stream.finish()
+            let sRes = stream.result(tools: [tool], truncated: false)
+            XCTAssertEqual(sRes.toolCalls?.count, 2, "stream bare-close count for \(fam.env.openTag)")
+
+            let literalEnd = "\(fam.env.openTag)\n"
+                + "\(fam.invOpen) name=\"create_note\">\n"
+                + "\(fam.pOpen) name=\"title\" string=\"true\">ends with </parameter>\(fam.pClose)\n"
+                + "\(fam.pOpen) name=\"body\" string=\"true\">literal </parameter> mid\(fam.pClose)\n"
+                + "\(fam.invClose)\n"
+                + "\(fam.env.closeTag)"
+            let pLit = QWToolCallParser.parse(text: literalEnd, tools: [tool], toolEnvelopes: [fam.env])
+            XCTAssertEqual(pLit.toolCalls?.count, 1, "literal end count for \(fam.env.openTag)")
+            XCTAssertEqual(
+                pLit.toolCalls?[0].function.arguments,
+                "{\"title\":\"ends with </parameter>\",\"body\":\"literal </parameter> mid\"}",
+                "literal </parameter> must survive for \(fam.env.openTag)"
+            )
+        }
     }
 }

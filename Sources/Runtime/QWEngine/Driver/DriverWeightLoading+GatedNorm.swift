@@ -144,11 +144,14 @@ extension QWEngineDriver.WeightLoader {
             let postAttnCandidates = [
                 blk + "post_operator_norm.weight",
                 blk + "post_self_attn_layernorm.weight",
+                blk + "self_attn.post_proj_norm.weight",
                 blk + "post_attention_layernorm.weight"
             ]
             let postFFNCandidates = [
                 blk + "post_ffn_norm.weight",
-                blk + "post_feedforward_layernorm.weight"
+                blk + "post_feedforward_layernorm.weight",
+                blk + "mlp.combine_output_norm.weight",
+                blk + "mlp.post_fc2_norm.weight"
             ]
             let postAttnName = postAttnCandidates.first(where: { hasTensor($0) }) ?? postAttnCandidates[0]
             let postFFNName = postFFNCandidates.first(where: { hasTensor($0) }) ?? postFFNCandidates[0]

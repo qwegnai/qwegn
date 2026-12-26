@@ -8,6 +8,7 @@ public enum QWMTPBackend: String, CaseIterable, Sendable, Codable {
     case variational
     case dflash2
     case dspark
+    case dfly2
 
     /// Parse a CLI/API name. Case-sensitive: only the exact lowercase
     /// product names are accepted. Unknown names throw — never silently
@@ -18,6 +19,7 @@ public enum QWMTPBackend: String, CaseIterable, Sendable, Codable {
         case "variational", "relaxed", "plm": return .variational
         case "dflash2", "dflash", "dspine": return .dflash2
         case "dspark": return .dspark
+        case "dfly2", "dfly": return .dfly2
         default: throw QWEngineError.badMTPBackend(name)
         }
     }
@@ -29,6 +31,7 @@ public enum QWMTPBackend: String, CaseIterable, Sendable, Codable {
         case .variational: return "variational:relaxed-argmax-quadratic-v1"
         case .dflash2: return "dflash2:block-diffusion-5L-w2048-conv2-top16"
         case .dspark: return "dspark:mhc-tap-swa128-markov-conf-v1"
+        case .dfly2: return "dfly2:kv-index-share-fuse012-lc128-v1"
         }
     }
 
@@ -39,6 +42,7 @@ public enum QWMTPBackend: String, CaseIterable, Sendable, Codable {
         case .variational: return "variational-relaxed-acceptance"
         case .dflash2: return "dflash2-block-speculative"
         case .dspark: return "dspark-block-speculative"
+        case .dfly2: return "dfly2-block-speculative"
         }
     }
 

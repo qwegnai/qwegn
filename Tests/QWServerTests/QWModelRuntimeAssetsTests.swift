@@ -165,6 +165,28 @@ final class QWModelRuntimeAssetsTests: XCTestCase {
             environment: [:]))
     }
 
+    func testHFTopKMinusOneNormalizesToDisabledAndRejectsSmallerNegatives() throws {
+        let root = try makeModelDirectory(#"{"do_sample":true,"temperature":0.9,"top_p":1,"top_k":-1}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let resolved = try QWServerConfigurationResolver.resolve(
+            cliConfigPath: root.appendingPathComponent("missing-settings.json").path,
+            cliPack: root.appendingPathComponent("model.qwp").path,
+            environment: [:])
+
+        XCTAssertEqual(resolved.temperature, 0.9)
+        XCTAssertEqual(resolved.topP, 1.0)
+        XCTAssertEqual(resolved.topK, 0)
+        XCTAssertEqual(resolved.sourceSummary["topK"], "model-config")
+
+        let badRoot = try makeModelDirectory(#"{"top_k":-2}"#)
+        defer { try? FileManager.default.removeItem(at: badRoot) }
+        XCTAssertThrowsError(try QWServerConfigurationResolver.resolve(
+            cliConfigPath: badRoot.appendingPathComponent("missing-settings.json").path,
+            cliPack: badRoot.appendingPathComponent("model.qwp").path,
+            environment: [:]))
+    }
+
     func testNullGenerationDefaultsAreTreatedAsUnset() throws {
         let root = try makeModelDirectory(#"{"temperature":null,"max_new_tokens":null,"max_length":null}"#)
         defer { try? FileManager.default.removeItem(at: root) }

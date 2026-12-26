@@ -541,19 +541,24 @@ public final class QWJSONTokenTable: @unchecked Sendable {
 /// The structured-output constraint for one request: optional thinking phase, optional
 /// tool-call choice, then the constrained JSON document followed by a stop token.
 public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked Sendable {
-    enum Phase { case thinking, choosing, json, free }
-    private enum PlainStringCacheKey: Hashable {
+    enum Phase { case thinking, choosing, json, toolCall, free }
+    enum PlainStringCacheKey {
         case unconstrained(isKey: Bool, sigLo: UInt64, sigHi: UInt64)
-        case exactFrame(frameID: ObjectIdentifier?, isKey: Bool)
+        case exactFrame(frame: QWJFrame?, isKey: Bool)
     }
 
+    private static let endThinkUTF8 = Array("</think>".utf8)
     private static let maxPlainCacheEntries = 8
 
     let table: QWJSONTokenTable
     let stopTokens: [Int]
     let stopTokenSet: Set<Int>
     let endThinkToken: Int?
+    let endThinkBytesList: [[UInt8]]
+    let recentThinkCap: Int
+    var recentThinkBytes: [UInt8] = []
     let toolCallOpenTokens: [Int]
+    let toolCallConstraint: QWToolCallConstraint?
     var toolPrefixMatched: Int = 0
     var phase: Phase
     var state: QWJState
@@ -562,17 +567,31 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
 
     public init(grammar: QWJSONGrammar, table: QWJSONTokenTable, stopTokens: Set<Int>,
                 startsInThinking: Bool = false, endThinkToken: Int? = nil,
-                toolCallToken: Int? = nil, toolCallOpenTokens: [Int]? = nil) {
+                endThinkCloseTag: String? = nil,
+                toolCallToken: Int? = nil, toolCallOpenTokens: [Int]? = nil,
+                toolCallConstraint: QWToolCallConstraint? = nil) {
         self.table = table
         let validStops = stopTokens.filter { $0 >= 0 && $0 < table.vocabulary }.sorted()
         self.stopTokens = validStops
         self.stopTokenSet = Set(validStops)
         self.endThinkToken = endThinkToken
+        var thinkTags: [[UInt8]] = []
+        if let tag = endThinkCloseTag, !tag.isEmpty {
+            thinkTags.append(Array(tag.utf8))
+        } else if let et = endThinkToken, et >= 0, et < table.vocabulary, let tb = table.bytes[et],
+                  let s = String(bytes: tb, encoding: .utf8), QWChatStreamParser.isThinkCloseTag(s) {
+            thinkTags.append(tb)
+        } else {
+            thinkTags.append(Self.endThinkUTF8)
+        }
+        self.endThinkBytesList = thinkTags
+        self.recentThinkCap = max(24, thinkTags.map(\.count).max() ?? 8)
         let resolvedOpen = (toolCallOpenTokens ?? (toolCallToken.map { [$0] } ?? []))
             .filter { $0 >= 0 && $0 < table.vocabulary }
         self.toolCallOpenTokens = resolvedOpen
+        self.toolCallConstraint = toolCallConstraint
         self.state = QWJState(root: grammar.root)
-        if startsInThinking && endThinkToken != nil {
+        if startsInThinking && (endThinkToken != nil || endThinkCloseTag != nil) {
             phase = .thinking
         } else {
             phase = !resolvedOpen.isEmpty ? .choosing : .json
@@ -584,7 +603,11 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         self.stopTokens = other.stopTokens
         self.stopTokenSet = other.stopTokenSet
         self.endThinkToken = other.endThinkToken
+        self.endThinkBytesList = other.endThinkBytesList
+        self.recentThinkCap = other.recentThinkCap
+        self.recentThinkBytes = other.recentThinkBytes
         self.toolCallOpenTokens = other.toolCallOpenTokens
+        self.toolCallConstraint = other.toolCallConstraint?.makeSpeculativeProbe() as? QWToolCallConstraint
         self.toolPrefixMatched = other.toolPrefixMatched
         self.phase = other.phase
         self.state = other.state
@@ -619,18 +642,18 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         var cur = state.frames
         while let frame = cur {
             guard depth < 8 else {
-                return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+                return .exactFrame(frame: state.frames, isKey: isKey)
             }
             let packed: UInt64
             switch frame.kind {
             case .object(let obj, _, _):
                 guard obj.allMask == 0, obj.requiredMask == 0, let add = obj.additional, add.id >= 0, add.id < 16_384 else {
-                    return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+                    return .exactFrame(frame: state.frames, isKey: isKey)
                 }
                 packed = (UInt64(add.id) << 2) | 1
             case .array(let arr, _):
                 guard arr.minItems == 0, arr.maxItems == nil, arr.itemsID >= 0, arr.itemsID < 16_384 else {
-                    return .exactFrame(frameID: state.frames.map(ObjectIdentifier.init), isKey: isKey)
+                    return .exactFrame(frame: state.frames, isKey: isKey)
                 }
                 packed = (UInt64(arr.itemsID) << 2) | 2
             }
@@ -674,6 +697,8 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         switch phase {
         case .thinking, .free:
             return false
+        case .toolCall:
+            return try toolCallConstraint?.writeAllowedTokens(into: &scratch) ?? false
         case .json, .choosing:
             if phase == .choosing && toolPrefixMatched > 0 && toolPrefixMatched < toolCallOpenTokens.count {
                 scratch.removeAll(keepingCapacity: true)
@@ -710,10 +735,26 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
         switch phase {
         case .free:
             return
+        case .toolCall:
+            try toolCallConstraint?.accept(token)
+            return
         case .thinking:
-            if token == endThinkToken {
+            if let et = endThinkToken, token == et {
                 toolPrefixMatched = 0
+                recentThinkBytes.removeAll(keepingCapacity: false)
                 phase = !toolCallOpenTokens.isEmpty ? .choosing : .json
+                return
+            }
+            if token >= 0, token < table.vocabulary, let bytes = table.bytes[token], !bytes.isEmpty {
+                recentThinkBytes.append(contentsOf: bytes)
+                if recentThinkBytes.count > recentThinkCap {
+                    recentThinkBytes.removeFirst(recentThinkBytes.count - recentThinkCap)
+                }
+                if endThinkBytesList.contains(where: { recentThinkBytes.suffix($0.count).elementsEqual($0) }) {
+                    toolPrefixMatched = 0
+                    recentThinkBytes.removeAll(keepingCapacity: false)
+                    phase = !toolCallOpenTokens.isEmpty ? .choosing : .json
+                }
             }
             return
         case .choosing, .json:
@@ -723,12 +764,12 @@ public final class QWStructuredOutputConstraint: QWTokenConstraint, @unchecked S
                         throw QWTokenConstraintError.rejectedToken(token)
                     }
                     toolPrefixMatched += 1
-                    if toolPrefixMatched >= toolCallOpenTokens.count { phase = .free }
+                    if toolPrefixMatched >= toolCallOpenTokens.count { enterToolBranch() }
                     return
                 }
                 if token == toolCallOpenTokens[0] {
                     if toolCallOpenTokens.count == 1 {
-                        phase = .free
+                        enterToolBranch()
                     } else {
                         toolPrefixMatched = 1
                     }

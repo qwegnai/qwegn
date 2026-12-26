@@ -343,13 +343,37 @@ extension QWJState {
     }
 }
 
+extension QWStructuredOutputConstraint.PlainStringCacheKey: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case let (.unconstrained(k1, lo1, hi1), .unconstrained(k2, lo2, hi2)):
+            return k1 == k2 && lo1 == lo2 && hi1 == hi2
+        case let (.exactFrame(f1, k1), .exactFrame(f2, k2)):
+            return f1 === f2 && k1 == k2
+        default:
+            return false
+        }
+    }
+}
+
 extension QWStructuredOutputConstraint {
+    func enterToolBranch() {
+        if let tc = toolCallConstraint {
+            tc.enterToolCallForDelegation()
+            phase = .toolCall
+        } else {
+            phase = .free
+        }
+    }
+
     public var allowsSpeculation: Bool {
-        QWConstrainedSpeculationGate.isEnabled || phase == .thinking || phase == .free
+        if phase == .toolCall { return toolCallConstraint?.allowsSpeculation ?? true }
+        return QWConstrainedSpeculationGate.isEnabled || phase == .thinking || phase == .free
     }
 
     public var isUnconstrainedNow: Bool {
-        phase == .thinking || phase == .free
+        if phase == .toolCall { return toolCallConstraint?.isUnconstrainedNow ?? true }
+        return phase == .thinking || phase == .free
     }
 
     public var speculationBoundaryToken: Int? {
@@ -357,6 +381,7 @@ extension QWStructuredOutputConstraint {
         case .thinking: return endThinkToken
         case .choosing:
             return toolPrefixMatched < toolCallOpenTokens.count ? toolCallOpenTokens[toolPrefixMatched] : nil
+        case .toolCall: return toolCallConstraint?.speculationBoundaryToken
         case .json, .free: return nil
         }
     }
@@ -367,6 +392,9 @@ extension QWStructuredOutputConstraint {
 
     public func proposeCanonicalDrafts(maxCount: Int) -> [Int] {
         guard QWConstrainedSpeculationGate.isEnabled, maxCount > 0 else { return [] }
+        if phase == .toolCall {
+            return toolCallConstraint?.proposeCanonicalDrafts(maxCount: maxCount) ?? []
+        }
         if phase == .choosing && toolPrefixMatched > 0 && toolPrefixMatched < toolCallOpenTokens.count {
             return Array(toolCallOpenTokens[toolPrefixMatched...].prefix(maxCount))
         }

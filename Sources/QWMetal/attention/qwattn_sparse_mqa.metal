@@ -431,7 +431,7 @@ METAL_FUNC void smqa_attn_step_impl(
     const uint splitIdx = tg.x;
     if (t >= p.T || splitIdx >= p.numSplits || p.qHeads > 16u || p.headDim > 256u) return;
 
-    const uint validTotal = SPARSE ? uint(topKCounts[t]) : (p.pos0 + t + 1u);
+    const uint validTotal = SPARSE ? uint(max(0, topKCounts[t])) : (p.pos0 + t + 1u);
     const uint jStart = splitIdx * p.splitChunk;
     const uint jEnd = min(validTotal, jStart + p.splitChunk);
 
@@ -458,7 +458,7 @@ METAL_FUNC void smqa_attn_step_impl(
     for (uint blk = jStart; blk < jEnd; blk += 4u) {
         const uint bCnt = min(4u, jEnd - blk);
         for (uint u = 0u; u < bCnt; ++u) {
-            const uint pos = SPARSE ? uint(rowList[blk + u]) : (blk + u);
+            const uint pos = SPARSE ? min(uint(max(rowList[blk + u], 0)), p.pos0 + t) : (blk + u);
             const uint pageId = uint(pageTable[pos >> 8u]);
             const uint pageOff = pos & 255u;
             if (tid < p.headDim) {

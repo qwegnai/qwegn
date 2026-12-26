@@ -100,10 +100,11 @@ kernel void qwg_mla_dsa_sparse_attn(
     for (uint blk = 0u; blk < slots; blk += 8u) {
         const uint nG = min(8u, slots - blk);
         const uint slot = blk + sg;
-        if (slot < slots) {
+        const int rawJ = (slot < slots && !isDenseStream && seqLen > denseLim) ? rowList[slot] : 0;
+        if (slot < slots && rawJ >= 0) {
             const uint j = isDenseStream
                 ? (startTok + slot)
-                : ((seqLen <= denseLim) ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
+                : ((seqLen <= denseLim) ? slot : min(uint(rawJ), seqLen - 1u));
             const uint pageSlot = j >> 8u, pageOff = j & 255u;
             const uint pageK = uint(kTable[pageSlot]), pageV = uint(vTable[pageSlot]);
             float s0 = 0.0f;
@@ -112,7 +113,8 @@ kernel void qwg_mla_dsa_sparse_attn(
                 s0 = fma(shQAbs[halfRank + col], qw_mla_read_kv_scalar((device const uchar*)vPool, pageV, pageOff, halfRank, col, p.kvMode), s0);
             }
             if (p.ropeDim > 0u) {
-                device const half* kp = kPeCache + (size_t)j * p.ropeDim;
+                const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
+                device const half* kp = kPeCache + (size_t)kpIdx * p.ropeDim;
                 for (uint r = lane; r < p.ropeDim; r += 32u) {
                     s0 = fma(shQRope[r], float(kp[r]), s0);
                 }
@@ -134,7 +136,7 @@ kernel void qwg_mla_dsa_sparse_attn(
         lsum *= corr;
         for (uint cChunk = 0u; cChunk < kChunks; ++cChunk) acc[cChunk] *= corr;
         for (uint g = 0u; g < nG; ++g) {
-            const float w = exp(shScore[g] - mNew);
+            const float w = (mNew > -1e29f && shScore[g] > -1e29f) ? exp(shScore[g] - mNew) : 0.0f;
             lsum += w;
             const uint j = shTokJ[g];
             const uint pageSlot = j >> 8u, pageOff = j & 255u;

@@ -312,8 +312,8 @@ function extractSmokeProbeParts(msg, body) {
   let reasoning = msg && typeof msg.reasoning_content === "string" ? msg.reasoning_content.trim() : "";
   const thinkChunks = [];
   if (rawContent) {
-    rawContent = rawContent.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
-      const trimmed = inner.trim();
+    rawContent = rawContent.replace(/(?:<think>([\s\S]*?)<\/think>|<think:opensource>([\s\S]*?)<\/think:opensource>|<ernie:think>([\s\S]*?)<\/ernie:think>|\[THINK\]([\s\S]*?)\[\/THINK\])/gi, (_, a, b, c, d) => {
+      const trimmed = (a ?? b ?? c ?? d ?? "").trim();
       if (trimmed) thinkChunks.push(trimmed);
       return "";
     }).trim();

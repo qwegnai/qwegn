@@ -12,6 +12,64 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
+## [Unreleased]
+
+## [0.57.1] - 2026-12-26
+
+Qwegn v0.57.1 adds native `Hy4.1-flash` support, the `DFly2.1` drafter, and GPU Gumbel-max batch decode. It also hardens cross-dialect tool constraints, prefix-cache isolation, and Metal build speed on Apple Silicon.
+
+### Headline Gains (M5 Max, Quiet GPU)
+
+| Highlight | `v0.57.1` Result | Measured Gain | Key Feature & Quality |
+| :--- | :--- | :--- | :--- |
+| **`Hy4.1-flash` + `DFly2.1`** | **`48.18 tok/s`** code · **`71.72`** factual | **`+37.7%`** code · **`2.24×`** factual | `282/282` `off` · `215/215` `xhigh` · `83/100` Code |
+| **`Hy4.1-flash` `65.6K` & Batch** | **`38.9 tok/s`** `65.6K` · **`118.18`** `B=8` | **`+64%`** `65.6K` · **`+4.44%`** `B=8` | GPU pure-temp `top_p=1, top_k=0` · `0` errors |
+| **`GigaChat4` `B=2` `DFlash-2`** | **`131.3 tok/s`** `B=2` | **`+27.7%`** vs `102.8 tok/s` | Zero `B=4` regression |
+| **Constraint & Cache Safety** | `100%` standard API | `7` tool envelopes hardened | Scoped headers, frame keys, Engram `mmap` |
+
+### Speed Gains
+
+- **`Hy4.1-flash` `B=2..8` batch & `65.6K` (`+64%`):** Enable `B=2..8` decode and Tier 1/2 MLA/MoE kernels (`38.9` vs `23.7 tok/s` at `65.6K`; `61.1` `B=4`).
+- **`Hy4.1-flash` `DFly2.1` decode (`+37.7%` code, `2.24×` factual):** Split `qwg_head_w4a8_g128_topk` across `64` groups and move `logit_correction` to `gemvH16T4` (`47.35` / `71.72 tok/s`).
+- **`GigaChat4` `B=2` `DFlash-2` (`+27.7%`):** Enable `B=2` batch decode on `DFlash` MoEs (`131.3` vs `102.8 tok/s`, zero `B=4` loss).
+- **GPU pure-temperature batch (`+4.44%` `B=8`):** Route `top_p=1.0, top_k=0` requests to GPU Gumbel-max (`118.18` vs `113.16 tok/s`, zero readback).
+- **`DFly2.1` shared-KV & Top-K (`+3.03%` `B=1`):** Share target KV across 4 draft slots and merge Stage-2 Top-K in parallel (`48.18 tok/s`).
+
+### Added
+
+- **`Hy4.1-flash` model family (`hy_v4_flash`, `hy_v4_flash_text`):** Add `iHC` routing, heterogeneous `32h/64h` Gated MLA, `LatentMoE`, and 4-layer `QNGRAM v3` Engram tables.
+- **`DFly2.1` speculative drafter (`dfly2`):** Add `dfly.qwp`, KV and index share, `fuse012`, `confidence_head`, and `mtpBackend=dfly2` auto-select.
+- **`Hy4.1-flash` SigLIP2 ViT (`QWHyV4Vision`):** Add 27-layer 2D-RoPE ViT with `vit.perceive` projector and `--load-vision` toggle (`28.5 ms`).
+- **`Hy4.1-flash` chat & tool protocol (`QWChatTemplate+HyV4`):** Match HF `SHA-256` goldens and parse `<think:opensource>` and `<tool_calls:opensource>` blocks.
+
+### Changed
+
+- **Metal `.air` cache & LPT builds:** Cache `.air` objects, schedule variants in one LPT queue, and add `QW_METALLIB_PRIMARY_ONLY=1`.
+- **`check_metallib_target.py` hash cache:** Stamp target checks on metallibs, ceilings, Metal sources, and toolchain so clean runs take `0.21s`.
+- **Build & test cadence (`Law 14`):** Run targeted `swift test` first, defer release builds, and omit extra `make metallib` prefixes.
+
+### Fixed
+
+- **Cross-dialect think tags & WebUI splitters:** Support `<think:opensource>`, `<ernie:think>`, and `[THINK]` across templates, constraints, parsers, and `/ui`.
+- **Cross-envelope tool constraints:** Harden zero-arg, multi-call, and delimiter checks, and isolate active close tags across seven envelopes.
+- **JSON plain-string frame cache key:** Retain `QWJFrame` references in `QWStructuredOutputConstraint` cache keys to stop stale mask reuse.
+- **`tools` + `response_format` delegation:** Delegate tool branches to `QWToolCallConstraint`, scope strict XML/HyV4 headers, and guard end tokens.
+- **Multi-parameter bare XML close tags:** Match the earliest boundary close tag across prefixed and bare `</parameter>` and `</invoke>` tags.
+- **Speculative mid-round constraints:** Step a constraint probe on GPU and greedy paths to stop mid-round grammar escapes.
+- **Sparse-attention & prefix-cache parity:** Decode indexer budgets, bypass coarse pool IDs, clamp empty tiles, and sync LSA, Engram, and `DSpark` state.
+- **Native effort budgets (`DeepSeek-V4.1` `65/88`, `ERNIE-5.5` `75/88`):** Skip the `256`-token low cap on effort templates and drop `\n\n` before tools.
+- **Prefixed XML close-tag fallback (`DeepSeek-V4.1` `292/292`):** Accept bare `</parameter>` and `</invoke>` tags when calls omit namespace prefixes.
+- **Turn-boundary prefix cache:** Match NFC-safe `normAddedPats` markers such as `<｜System｜>` so multi-turn prompts hit shared prefixes.
+- **Strict zero-arg tool schemas (`ERNIE-5.5`):** Block unexpected arguments on empty-schema tools across XML, DSML, and JSON envelopes.
+- **`DFly2.1` admission & residency:** Prefer `dflySlot`, size slots for concurrency, enforce Metal residency, apply YaRN RoPE, and check `dfly.qwp`.
+- **`QWServer` `no_think` & Hy4.1 tools:** Map `reasoning_effort="no_think"` to off and accept `<arg_key:opensource>` in `QWToolCallConstraint`.
+- **Non-sliding DSA `kPeRingMask`:** Guard `p.kPeRingMask == 0` in `qw_dfly2.metal` so non-wrapped DSA layers read `kPeCache[pos]`.
+- **`Hy4.1-flash` DSA budget & Engram cache:** Restore the `2048` budget, size `kPeRingCap`, bypass `emeans`, and save Engram prefix state (`5/5` needles).
+- **Quoted tool tags in think blocks (`215/215` `xhigh`):** Ignore tool-open tags inside reasoning blocks in `QWChatStreamParser` and `QWToolCallConstraint`.
+- **HF `top_k: -1` default sentinel:** Map `top_k: -1` to `0` in `QWModelRuntimeAssets` and bundle `generation_config.json`.
+- **`mhc` exit-head `rsqrt` parity (`ERNIE-5.5`):** Restore standard `rsqrt(totSS / float(width) + eps)` in `qwmhc.metal` exit head.
+- **Composite sparse state & Engram `mmap`:** Fail closed on non-owner state capture, reset `dflySlot` on cache miss, and gate `mmap` on UMA headroom.
+
 ## [0.57.0] - 2026-12-25
 
 Qwegn v0.57.0 adds native `DeepSeek-V4.1-Flash-1214` support and delivers major `Tile16` speedups for `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`. It also bundles `qwg-agent` Secrets Vault, native macOS Background Automations, and `RowStrip16_SWAR` quantization.

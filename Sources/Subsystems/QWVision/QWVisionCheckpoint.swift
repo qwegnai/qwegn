@@ -83,6 +83,7 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
         "vision.",
         "vision_tower.",
         "vision_encoder.",
+        "vit.",
     ]
 
     private static let externalMergerAliases: [(logical: String, candidates: [String])] = [

@@ -173,13 +173,19 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             let blk = QWStreamMaterializer.layerPrefix(source: source, layer: phys)
             return source.hasTensor("\(blk)self_attn.gate_proj.weight") || source.hasTensor("\(blk)attention.gate_proj.weight")
         }()
+        let firstMLAHasLinearGate: Bool = {
+            guard let l0 = allAttn.first, mlaCfg?.outputGateMode == .elementWiseFromHidden else { return false }
+            let phys = geometry.executionPlan.indices.contains(l0) ? geometry.executionPlan[l0] : l0
+            let blk = QWStreamMaterializer.layerPrefix(source: source, layer: phys)
+            return source.hasTensor("\(blk)self_attn.linear_gate.weight") || source.hasTensor("\(blk)attention.linear_gate.weight")
+        }()
         let mlaOp = try QWMLAAttnOperator.makeIfEnabled(
             hal: hal, geometry: geometry, attnLayers: attnL,
             maxContext: maxContext, maxPrefillChunk: maxChunk, lsaConfig: lsaOff,
             alphaQ: mlaCfg?.alphaQ ?? 1.0, alphaKV: mlaCfg?.alphaKV ?? 1.0,
             indexerKNormIsRMS: mlaCfg?.indexerKNormIsRMS ?? false,
             softmaxScaleOverride: mlaCfg?.softmaxScale,
-            oGateInQKV: firstMLAHasGate || (geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
+            oGateInQKV: firstMLAHasGate || (!firstMLAHasLinearGate && geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
             hasSub2KVBL: false)
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: hal, geometry: geometry, attnLayers: attnL,

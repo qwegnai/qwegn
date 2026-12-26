@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.57.0-green.svg" alt="Release v0.57.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.57.1-green.svg" alt="Release v0.57.1"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -35,7 +35,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.57.0 (Merry Christmas!):** Adds native **`DeepSeek-V4.1-Flash-1214`** support (40L HCA, Engram, DSpark MTP, 32L ViT, **`+13.0%` `B=3`**, **`+39.3%`** DSpark decode, **`0.0002`** KLD), **`Qwen4-35B-A3B` `Tile16`** gains (**`+42.2%`** prefill at **`5,682.2 tok/s`**, **`+23.1%`** `DSpine` at **`296.8 tok/s`**, **`340.8 tok/s`** Phase 2), **`Qwen3.8-Flash-Next` `Tile16`** HC + `T=1` MoE (**`+26.6%`** `DFlash-2` at **`184.4 tok/s`**), `RowStrip16_SWAR` (`SWAR_W3_G64`), HyperStream cold-expert offload, and **`qwg-agent`** upgrades (AES-GCM Secrets Vault, native macOS Background Automations, worktree-aware `run_shell` `cwd`, and multi-tab split-pane UI). See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.57.1:** Adds native **`Hy4.1-flash-QWP_4`** support (`42L` Latent-MoE, `DFly2.1` drafter at **`48.18 tok/s`** code / **`71.72 tok/s`** factual **`2.24×`**, **`38.9 tok/s`** `@65.6K` **`+64%`**, `282/282` `off` & `215/215` `xhigh` conformance, `83/100` Code-100), GPU pure-temperature `B=8` Gumbel-max sampling (**`+4.44%`**, **`118.18 tok/s`**), **`GigaChat4` `B=2` `DFlash-2`** (**`+27.7%`**, **`131.3 tok/s`**), cross-dialect think/tool constraint hardening, and per-file `.air` Metal build caching. See [CHANGELOG.md](CHANGELOG.md).
 
 <p align="center">
   <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.2 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
@@ -218,6 +218,7 @@ Official packs are listed with architecture cards and `llmprobe` fidelity suites
 | [`Qwen3.8-Flash-Next-QWP-Mixed`](https://huggingface.co/qwegnai/Qwen3.8-Flash-Next-QWP-Mixed) | 48L MoE (`12` QSA + `36` GDN, PLE, ViT) | `HQ8 + HQ4 + VQ2` (`98.4 GiB`) | **3,035 tok/s** | **177.2 tok/s** DF2 (`121.4` CLI · `125.9` `T=1` · `10/10` Code-10) | `1M` `e-means` (`1,888 / 63.7 tok/s`) | [Card](docs/models.md#qwen38-flash-next) |
 | [`Ling-3.2-air-QWP-Mixed`](https://huggingface.co/qwegnai/Ling-3.2-air-QWP-Mixed) | 42L `bailing_moe_v3_vl` (`35` KDA + `7` MLA, ViT) | `HQ8 + SHVQ3` (`52.2 GiB`) | **3,204 tok/s** (`3,128` `@4K`) | **118.5 tok/s** (`105.4` srv · `103.1` NextN) | `262K` (`3/3` needle `16.9K–137.4K`) | [Card](docs/models.md#ling-32-air) |
 | [`Edge0-145B-QWP-Mixed`](https://huggingface.co/qwegnai/Edge0-145B-QWP-Mixed) | 48L `145B` MoE + `VQ2` PLE | `HQ8 + HQ4 + VQ2` (`83.1 GiB`) | **2,413 tok/s** (`2,202` srv) | **142.3 tok/s** (`73.1` srv · `83/100` Code) | `1M` UMA (`1,612` `@358.7K` `3/3`) | [Card](docs/models.md#edge0-145b) |
+| [`Hy4.1-flash-QWP_4`](https://huggingface.co/qwegnai/Hy4.1-flash-QWP_4) | 42L `220.2B`/`11.3B` (`32H/64H` MLA-DSA, `8`-row `iHC`, `4L` Engram, ViT) | `Tile16 W4A8/W8A8 + VQ4_G32` (`101.1 GiB`) | `38.9 tok/s` `@65.6K` | **48.2 tok/s** `DFly2.1` (**`71.7`** factual · **`118.2`** `B=8` stoch) | `1M` (`282/282` `off` · `215/215` `xhigh` · `83/100` Code) | [Card](docs/models.md#hy41-flash) |
 | [`Muse-Glimmer-1.5-30B-QAT-QWP_4`](https://huggingface.co/qwegnai/Muse-Glimmer-1.5-30B-QAT-QWP_4) *(QAD)* | 52L dense (`39` SWA-`2048` + `13` global NoPE, ViT-G/14) | `Tile16_W4A8_G256` (`18.82 GiB` disk, `15.92 GiB` RSS w/ DF2) | **2,038.2 tok/s** (`113.7 TOPS`) | **170.59 tok/s** `DFlash-2` (**`7.77×`** · `490.7` peak) | `1M` `f16` KV (`3/3` NIAH · `79/100` Code · `100%` API) | [Card](docs/models.md) |
 | [`NemoChonk-Nano-95B-A7B-Preview-QWP_4`](https://huggingface.co/qwegnai/NemoChonk-Nano-95B-A7B-Preview-QWP_4) | `mistral_large5` (`WideResidual`, GDP, `SparseMQA`, `512` exp, Pixtral) | `MXFP4_G32 + Tile16 HQ4A8/HQ8A8` (`53.35 GiB`, `v0.57.0+`) | **2,682.9 tok/s** (`2,670.2` `@16K`) | **113.3 tok/s** srv (`105.6` CLI `d=3` · `78/100` Code · `-52.9%` KL) | `1M` `q4` KV (`17.3K` NIAH · `93.9%` fid) | [Card](docs/models.md#nemochonk-nano-95b) |
 | [`SenseNova-Loop-9B-QWP_4`](https://huggingface.co/qwegnai/SenseNova-Loop-9B-QWP_4) | 56L `2×` looped `F32` mHC + ViT | `HQ4_G32` (`7.4 GiB`) | **2,045 tok/s** | **165.7 tok/s** (`153.0` `B=4`) | `524K` YaRN (`49.4 tok/s` `@1M`) | [Card](docs/models.md#sensenova-loop-9b) |
@@ -316,7 +317,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.57.0},
+  version = {0.57.1},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

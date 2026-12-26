@@ -314,7 +314,8 @@ public enum OpenAIResponsesMapper {
         thinkingExplicitlyDisabled: Bool,
         allowInk2Markers: Bool = false,
         allowChannelProtocol: Bool = false,
-        toolEnvelopes: [QWToolCallEnvelope] = QWToolCallEnvelope.knownEnvelopes
+        toolEnvelopes: [QWToolCallEnvelope] = QWToolCallEnvelope.knownEnvelopes,
+        thinkTags: [(open: String, close: String)] = QWChatStreamParser.defaultThinkTags
     ) -> (OpenAIResponseResource, [ChatMessage]) {
         let isConstrainedJson = (chatReq.responseFormatType == "json_schema" || chatReq.responseFormatType == "json_object") && !hasActiveTools
         let effectiveStartsInThinking = result.startsInThinking && !thinkingExplicitlyDisabled
@@ -328,7 +329,8 @@ public enum OpenAIResponsesMapper {
             allowReasoningTags: effectiveAllowTags,
             allowInk2Markers: effectiveAllowInk2,
             allowChannelProtocol: effectiveAllowChannel,
-            toolEnvelopes: toolEnvelopes
+            toolEnvelopes: toolEnvelopes,
+            thinkTags: thinkTags
         )
         let cappedCalls = capToolCalls(
             parsed.toolCalls, parallelToolCalls: req.parallelToolCalls, maxToolCalls: req.maxToolCalls

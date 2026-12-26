@@ -595,17 +595,22 @@ function mergeToolCallChunks(existingCalls, deltaCalls) {
   return out;
 }
 
+const THINK_TAG_PAIRS = [["<think>", "</think>"], ["<think:opensource>", "</think:opensource>"], ["<ernie:think>", "</ernie:think>"], ["[THINK]", "[/THINK]"]];
 function splitInlineThinkTags(content, explicitReasoning, _) {
   const text = typeof content === "string" ? content : "";
   let extracted = typeof explicitReasoning === "string" ? explicitReasoning : "";
   let cleaned = ""; let cursor = 0;
   while (cursor < text.length) {
-    const openIdx = text.indexOf("<think>", cursor);
-    if (openIdx === -1) { cleaned += text.slice(cursor); break; }
-    cleaned += text.slice(cursor, openIdx);
-    const bodyStart = openIdx + 7; const closeIdx = text.indexOf("</think>", bodyStart);
+    let best = null;
+    for (const pair of THINK_TAG_PAIRS) {
+      const idx = text.indexOf(pair[0], cursor);
+      if (idx !== -1 && (!best || idx < best.idx)) best = { idx, open: pair[0], close: pair[1] };
+    }
+    if (!best) { cleaned += text.slice(cursor); break; }
+    cleaned += text.slice(cursor, best.idx);
+    const bodyStart = best.idx + best.open.length; const closeIdx = text.indexOf(best.close, bodyStart);
     if (closeIdx === -1) { extracted += text.slice(bodyStart); break; }
-    extracted += text.slice(bodyStart, closeIdx); cursor = closeIdx + 8;
+    extracted += text.slice(bodyStart, closeIdx); cursor = closeIdx + best.close.length;
   }
   return { reasoning: extracted.trim(), answer: cleaned.replace(/^\n+/, "") };
 }

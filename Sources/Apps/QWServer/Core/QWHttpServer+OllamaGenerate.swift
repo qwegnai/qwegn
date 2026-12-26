@@ -98,7 +98,8 @@ extension QWHttpServer {
                 allowToolCalls: false,
                 allowReasoningTags: policy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || policy.shouldThink),
-                allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || policy.shouldThink)
+                allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || policy.shouldThink),
+                thinkTags: actor.activeThinkTags()
             )
             let emitChunk: @Sendable (String) -> Void = { text in
                 guard !text.isEmpty else { return }
@@ -126,7 +127,8 @@ extension QWHttpServer {
                             readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
                             allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
-                            allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink)
+                            allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
+                            thinkTags: self.actor.activeThinkTags()
                         )
                         session.armDeferredBegin(startKeepalive: false)
                     },
@@ -189,7 +191,8 @@ extension QWHttpServer {
             truncated: result.truncated, allowToolCalls: false,
             allowReasoningTags: policy.allowReasoningTags,
             allowInk2Markers: actor.isInkling2Template() && (!policy.isJsonResponseFormat || result.startsInThinking),
-            allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || result.startsInThinking)
+            allowChannelProtocol: actor.isChannelProtocol() && (!policy.isJsonResponseFormat || result.startsInThinking),
+            thinkTags: actor.activeThinkTags()
         )
         let resp = OllamaGenerateResponse(
             model: replyModel,

@@ -216,11 +216,21 @@ METAL_FUNC void qw_mla_absorb_quad_slice(device const char* kvBBlocks,
             const float sc = float(*(device const half*)gp);
             const float bi = float(*(device const half*)(gp + 2));
             device const uchar* pay = (device const uchar*)(gp + 4);
-            const float4 q4 = float4(
-                float(qwg_aq_read_bits(pay, bitsI, inGroup + 0)),
-                float(qwg_aq_read_bits(pay, bitsI, inGroup + 1)),
-                float(qwg_aq_read_bits(pay, bitsI, inGroup + 2)),
-                float(qwg_aq_read_bits(pay, bitsI, inGroup + 3)));
+            float4 q4;
+            if (p.bits == 8u) {
+                q4 = float4(*(device const uchar4*)(pay + inGroup));
+            } else if (p.bits == 4u) {
+                const ushort packed = *(device const ushort*)(pay + (inGroup >> 1));
+                q4 = float4(
+                    float(packed & 0x000Fu), float((packed >> 4u) & 0x000Fu),
+                    float((packed >> 8u) & 0x000Fu), float((packed >> 12u) & 0x000Fu));
+            } else {
+                q4 = float4(
+                    float(qwg_aq_read_bits(pay, bitsI, inGroup + 0)),
+                    float(qwg_aq_read_bits(pay, bitsI, inGroup + 1)),
+                    float(qwg_aq_read_bits(pay, bitsI, inGroup + 2)),
+                    float(qwg_aq_read_bits(pay, bitsI, inGroup + 3)));
+            }
             const float4 w4 = fma(q4, float4(sc), float4(bi));
             #pragma unroll
             for (uint m = 0u; m < 8u; ++m) {

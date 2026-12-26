@@ -347,4 +347,63 @@ final class QWSpeculativeRoundResolverTests: XCTestCase {
         XCTAssertEqual(greedyBlock.selectDraftCount(maxDrafts: 7), cleanBlock.selectDraftCount(maxDrafts: 7))
         XCTAssertEqual(seededBlock.selectDraftCount(maxDrafts: 7), cleanBlock.selectDraftCount(maxDrafts: 7))
     }
+
+    func testGPUFastPathTruncatesOnMultiTokenConstraintTransitionAndDropsFollowingStop() throws {
+        final class MockMultiTokenBoundaryConstraint: QWTokenConstraint, @unchecked Sendable {
+            private var seen: [Int]
+            init(seen: [Int] = []) { self.seen = seen }
+            var allowsSpeculation: Bool { true }
+            var isUnconstrainedNow: Bool { !(seen.count >= 2 && seen[seen.count - 2] == 1 && seen[seen.count - 1] == 2) }
+            var speculationBoundaryToken: Int? { 99 }
+            func allowedTokens() throws -> [Int]? { isUnconstrainedNow ? nil : [7] }
+            func accept(_ token: Int) throws {
+                if !isUnconstrainedNow && token != 7 {
+                    throw QWTokenConstraintError.rejectedToken(token)
+                }
+                seen.append(token)
+            }
+            func makeSpeculativeProbe() -> (any QWTokenConstraint)? {
+                MockMultiTokenBoundaryConstraint(seen: seen)
+            }
+        }
+
+        let constraint = MockMultiTokenBoundaryConstraint()
+        let res1 = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: [.greedyToken(1), .greedyToken(2), .greedyToken(3)],
+            gpuResolution: QWGPUVerifyResolution(resolved: true, acceptedCount: 3, tokens: [1, 2, 3, 4]),
+            stream: QWMTPRandomStream(seed: 12),
+            maxNew: 5,
+            stopIDs: [50],
+            constraint: constraint,
+            targetDistribution: { _, _, _ in
+                XCTFail("GPU fast path should not evaluate targetDistribution")
+                return try QWSamplingDistribution.sparse(vocabulary: 64, ids: [0], weights: [1.0])
+            }
+        )
+        XCTAssertTrue(res1.usedGPUFastPath)
+        XCTAssertTrue(res1.constraintBoundaryReached)
+        XCTAssertEqual(res1.tokens, [1, 2])
+        XCTAssertEqual(res1.acceptedDrafts, 1)
+        XCTAssertFalse(res1.stopped)
+        XCTAssertNil(res1.stoppedToken)
+
+        let res2 = try QWSpeculativeRoundResolver.resolve(
+            draftProposals: [.greedyToken(1), .greedyToken(2)],
+            gpuResolution: QWGPUVerifyResolution(resolved: true, acceptedCount: 2, tokens: [1, 2, 50]),
+            stream: QWMTPRandomStream(seed: 13),
+            maxNew: 5,
+            stopIDs: [50],
+            constraint: MockMultiTokenBoundaryConstraint(),
+            targetDistribution: { _, _, _ in
+                XCTFail("GPU fast path should not evaluate targetDistribution")
+                return try QWSamplingDistribution.sparse(vocabulary: 64, ids: [0], weights: [1.0])
+            }
+        )
+        XCTAssertTrue(res2.usedGPUFastPath)
+        XCTAssertTrue(res2.constraintBoundaryReached)
+        XCTAssertEqual(res2.tokens, [1, 2])
+        XCTAssertEqual(res2.acceptedDrafts, 1)
+        XCTAssertFalse(res2.stopped)
+        XCTAssertNil(res2.stoppedToken)
+    }
 }

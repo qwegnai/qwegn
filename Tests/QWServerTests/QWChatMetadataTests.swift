@@ -613,6 +613,40 @@ final class QWChatMetadataTests: XCTestCase {
         let msWire = "system<|role_sep|>\nSys<|message_sep|>\n\nuser<|role_sep|>\nHi<|message_sep|>\n\nassistant<|role_sep|>\n"
         let msEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: msWire, tokenizer: msTok, packPath: "/dummy/ms.qwp")
         XCTAssertEqual(msEnc.tokens, try msTok.encode(msWire))
+
+        // Normalized non-special turn markers (DeepSeek-V4.1 style) must split cleanly and report systemPrefixTokenCount.
+        var dsVocab: [String: Int] = [:]
+        var dsExtra = 256
+        for b in 0..<256 {
+            let direct = (33...126).contains(b) || (161...172).contains(b) || (174...255).contains(b)
+            let cp = direct ? b : dsExtra
+            if !direct { dsExtra += 1 }
+            dsVocab[String(UnicodeScalar(cp)!)] = b
+        }
+        let dsObj: [String: Any] = [
+            "version": "1.0",
+            "normalizer": ["type": "Sequence", "normalizers": [] as [Any]],
+            "pre_tokenizer": [
+                "type": "Sequence",
+                "pretokenizers": [
+                    ["type": "Split", "pattern": ["Regex": "[^\\s]+"], "behavior": "Isolated", "invert": false],
+                    ["type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false],
+                ],
+            ],
+            "model": ["type": "BPE", "vocab": dsVocab, "merges": [[String]]()],
+            "added_tokens": [
+                ["id": 500, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false],
+                ["id": 501, "content": "<｜System｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+                ["id": 502, "content": "<｜User｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+                ["id": 503, "content": "<｜Assistant｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+            ],
+        ]
+        let dsTok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: dsObj))
+        let dsSys = "<｜begin▁of▁sentence｜><｜System｜>You are helpful."
+        let dsWire = dsSys + "<｜User｜>Hi<｜Assistant｜><think>"
+        let dsEnc = try actor.encodeWireIncrementallyWithSystemPrefix(wire: dsWire, tokenizer: dsTok, packPath: "/dummy/ds.qwp")
+        XCTAssertEqual(dsEnc.tokens, try dsTok.encode(dsWire))
+        XCTAssertEqual(dsEnc.systemPrefixTokenCount, try dsTok.encode(dsSys).count)
     }
 
     func testCacheReportingAllBranchesColdSSDEventsAndExplicitNoStreamNgrams() {

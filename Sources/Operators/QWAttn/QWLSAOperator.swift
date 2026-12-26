@@ -76,7 +76,13 @@ public final class QWLSAOperator: @unchecked Sendable {
     public let layers: [LayerState]
     public let loopReusePlan: QWLSALoopReusePlan
     /// Session whose indexer pools and Ward clusters the layers currently hold.
-    public weak var stateOwner: AnyObject?
+    public weak var stateOwner: AnyObject? {
+        didSet { coarsePipeline?.resetWatermarks() }
+    }
+
+    public func truncatePosition(_ validPosition: Int) {
+        coarsePipeline?.truncatePosition(validPosition, poolShift: 2)
+    }
 
     public let qIdxScratch: QWTensorValue
     public let scoreScratch: QWTensorValue

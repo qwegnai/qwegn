@@ -722,7 +722,7 @@ final class QWRuntimeDoorPlannerTests: XCTestCase {
                         let names = QWRuntimeDoorPlanner.planStandard(
                             geometry: geo, halCaps: caps, kvMode: kv, weightFormat: .hq4G32,
                             profile: profile, hasLSA: true, mtpDrafts: 4, isVariationalMTP: true,
-                            hasDSpark: true, hasEcho: true, dflashSpecs: [],
+                            hasDSpark: true, hasDFly: true, hasEcho: true, dflashSpecs: [],
                             swigluClamps: [QWSwiGLUClampSpec(limit: 7.0)],
                             gdnNormSigmoid: true, gdnGateScale: 2.0
                         ).map(\.name)

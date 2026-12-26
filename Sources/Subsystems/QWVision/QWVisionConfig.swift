@@ -12,6 +12,7 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
         case pixtral
         case museGlimmer
         case deepseekV41
+        case hyV4
     }
 
     public let dim: Int
@@ -143,8 +144,9 @@ public struct QWVisionConfig: Sendable, Equatable, Hashable {
             case .pixtralConv2d: .pixtral
             case .linearPatchProj: .museGlimmer
             case .deepseekV41ViT: .deepseekV41
+            case .hyV4SigLIP2: .hyV4
             }
-            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d || vt.patchEmbedKind == .linearPatchProj || vt.patchEmbedKind == .deepseekV41ViT)
+            let isFixedTemporal = (vt.patchEmbedKind == .unfoldedPatchProj || vt.patchEmbedKind == .siglip2NaFlex || vt.patchEmbedKind == .pixtralConv2d || vt.patchEmbedKind == .linearPatchProj || vt.patchEmbedKind == .deepseekV41ViT || vt.patchEmbedKind == .hyV4SigLIP2)
             let projH = vt.mergerIntermediateDim ?? (vt.merge * vt.merge * vt.hidden)
             self.init(
                 dim: vt.hidden,

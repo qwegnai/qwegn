@@ -576,10 +576,13 @@ extension QWModelDescriptor {
             let side = max(1, img / patch)
             pos = side * side
         } else if (rawVision?["rope_parameters"] as? [String: Any]) != nil
+                    || rawVision?["rope_2d_theta"] != nil
                     || vc.model_type == "lfm3_vl_vision"
                     || vc.model_type == "pixtral"
-                    || vc.model_type == "deepseek_v41_vision" {
-            // 2D RoPE vision towers (LFM3-VL, Pixtral, DeepSeek-V4.1) omit learned absolute pos embeddings.
+                    || vc.model_type == "deepseek_v41_vision"
+                    || vc.model_type == "hy_v4_flash"
+                    || vc.model_type == "hy_v4_vl_vision" {
+            // 2D RoPE vision towers omit learned absolute pos embeddings.
             pos = 0
         } else {
             throw DescriptorError.invariant("vision_config missing num_position_embeddings and image_size")
@@ -588,7 +591,8 @@ extension QWModelDescriptor {
         let merge = vc.spatial_merge_size ?? vc.merge_size ?? vc.downsample_factor ?? vc.downsample_ratio ?? defaultMerge
         let temporalDefault = (vc.model_type == "lfm3_vl_vision" || vc.model_type == "lfm2_vl_vision"
                                || vc.model_type == "siglip2_vision_model" || vc.model_type == "siglip_vision_model"
-                               || vc.model_type == "pixtral" || vc.model_type == "deepseek_v41_vision") ? 1 : 2
+                               || vc.model_type == "pixtral" || vc.model_type == "deepseek_v41_vision"
+                               || vc.model_type == "hy_v4_flash" || vc.model_type == "hy_v4_vl_vision") ? 1 : 2
         let isLinearPatchVision = (vc.model_type == "muse_glimmer_vision")
         return (vc.depth ?? vc.num_hidden_layers ?? 0,
                 vc.hidden_size ?? 0,

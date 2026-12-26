@@ -499,10 +499,13 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         ? ((p.windowTokens > 0u && seqLen > p.windowTokens) ? (seqLen - p.windowTokens) : 0u)
         : 0u;
     const uint denseLim = p.topK + p.windowTokens;
-    const uint slots = isDenseStream ? (seqLen - startTok) : min(min(seqLen, denseLim), 2560u);
+    uint slots = isDenseStream ? (seqLen - startTok) : min(min(seqLen, denseLim), 2560u);
     const float scale = (p.softmaxScale > 0.0f) ? p.softmaxScale : rsqrt(float(p.headDim));
     const bool directSeq = (!isDenseStream && seqLen <= denseLim);
     device const int* rowList = blockList + (size_t)t * p.listStride;
+    if (!isDenseStream && !directSeq) {
+        while (slots > 0u && rowList[slots - 1u] < 0) --slots;
+    }
 
     if (tid < MLA_MMA_HG) {
         const float sk = (p.hasSink != 0u) ? attnSink[h0 + tid] : -1e30f;
@@ -529,16 +532,19 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             const uint slot = s0 + r;
             half4 v = half4(0.0h);
             if (slot < slots) {
-                const uint j = isDenseStream
-                    ? (startTok + slot)
-                    : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
-                const uint pageSlot = j >> 8u, pageOff = j & 255u;
-                if (c4 < halfRank) {
-                    const uint pg = uint(kTable[pageSlot]);
-                    v = qw_mla_load_kv_half4((device const uchar*)kPool, pg, pageOff, c4, p.kvMode);
-                } else {
-                    const uint pg = uint(vTable[pageSlot]);
-                    v = qw_mla_load_kv_half4((device const uchar*)vPool, pg, pageOff, c4 - halfRank, p.kvMode);
+                const int rawJ = (isDenseStream || directSeq) ? 0 : rowList[slot];
+                if (rawJ >= 0) {
+                    const uint j = isDenseStream
+                        ? (startTok + slot)
+                        : (directSeq ? slot : min(uint(rawJ), seqLen - 1u));
+                    const uint pageSlot = j >> 8u, pageOff = j & 255u;
+                    if (c4 < halfRank) {
+                        const uint pg = uint(kTable[pageSlot]);
+                        v = qw_mla_load_kv_half4((device const uchar*)kPool, pg, pageOff, c4, p.kvMode);
+                    } else {
+                        const uint pg = uint(vTable[pageSlot]);
+                        v = qw_mla_load_kv_half4((device const uchar*)vPool, pg, pageOff, c4 - halfRank, p.kvMode);
+                    }
                 }
             }
             *(threadgroup half4*)(ks + r * MLA_MMA_KS + c4) = v;
@@ -561,10 +567,14 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
                     const uint slot = s0 + r;
                     half4 rv = half4(0.0h);
                     if (slot < slots) {
-                        const uint j = isDenseStream
-                            ? (startTok + slot)
-                            : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
-                        rv = *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + ropeOff + c4);
+                        const int rawJ = (isDenseStream || directSeq) ? 0 : rowList[slot];
+                        if (rawJ >= 0) {
+                            const uint j = isDenseStream
+                                ? (startTok + slot)
+                                : (directSeq ? slot : min(uint(rawJ), seqLen - 1u));
+                            const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
+                            rv = *(device const half4*)(kPeCache + (size_t)kpIdx * p.ropeDim + ropeOff + c4);
+                        }
                     }
                     *(threadgroup half4*)(kpsSp.kps + r * MLA_MMA_KPS + c4) = rv;
                 }
@@ -592,9 +602,11 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         uint hr = 0u, c0 = 0u;
         if (tid < 128u) {
             hr = tid >> 3u; c0 = (tid & 7u) * 2u;
-            const float a = (s0 + c0 < slots)
+            const bool okA = (s0 + c0 < slots) && (isDenseStream || directSeq || rowList[s0 + c0] >= 0);
+            const bool okB = (s0 + c0 + 1u < slots) && (isDenseStream || directSeq || rowList[s0 + c0 + 1u] >= 0);
+            const float a = okA
                 ? (kpsSp.s[hr * MLA_MMA_TK + c0] + kpsSp.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0]) * scale : -1e30f;
-            const float b = (s0 + c0 + 1u < slots)
+            const float b = okB
                 ? (kpsSp.s[hr * MLA_MMA_TK + c0 + 1u] + kpsSp.s[(MLA_MMA_HG + hr) * MLA_MMA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
@@ -602,8 +614,8 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
             mx = max(mx, simd_shuffle_xor(mx, 4u));
             const float mOld = mH[hr];
             const float mNew = max(mOld, mx);
-            const float pa = (mNew <= -1e29f) ? 0.0f : exp(a - mNew);
-            const float pb = (mNew <= -1e29f) ? 0.0f : exp(b - mNew);
+            const float pa = (mNew <= -1e29f || a <= -1e29f) ? 0.0f : exp(a - mNew);
+            const float pb = (mNew <= -1e29f || b <= -1e29f) ? 0.0f : exp(b - mNew);
             paH = half(pa);
             pbH = half(pb);
             float sm = pa + pb;

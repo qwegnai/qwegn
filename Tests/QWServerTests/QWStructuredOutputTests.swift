@@ -361,4 +361,57 @@ final class QWStructuredOutputTests: XCTestCase {
         let afterClose = try XCTUnwrap(try budget.allowedTokens())
         XCTAssertEqual(afterClose, [2, 3], "after { inside object, inner allows only } or key quote")
     }
+
+    func testPlainStringCacheDoesNotCollideOnRecycledStrictObjectFrames() throws {
+        let g = try grammar("""
+        {"type":"object","properties":{
+          "weather":{"type":"object","properties":{
+            "location":{"type":"string"},"temperature":{"type":"number"},"condition":{"type":"string"}
+          },"required":["location","temperature","condition"],"additionalProperties":false},
+          "market":{"type":"object","properties":{
+            "ticker":{"type":"string"},"price":{"type":"number"},"direction":{"type":"string"}
+          },"required":["ticker","price","direction"],"additionalProperties":false},
+          "action_items":{"type":"array","items":{"type":"string"}}
+        },"required":["weather","market","action_items"],"additionalProperties":false}
+        """)
+        let pieces: [String?] = [
+            "{", "}", "[", "]", "\"", ":", ",", "\",\"", "\"}", "\",",
+            "weather", "location", "temperature", "condition",
+            "market", "ticker", "price", "direction", "action_items",
+            "SF", "Sunny", "AAPL", "up", "hold", "1", "2", nil
+        ]
+        let table = QWJSONTokenTable(tokenBytes: pieces.map { $0.map { Array($0.utf8) } }, vocabulary: pieces.count)
+        let closeOpenNext = 7 // `","`
+        let eos = 26
+
+        weak var weakConstraint: QWStructuredOutputConstraint?
+        for _ in 0..<64 {
+            let c = QWStructuredOutputConstraint(grammar: g, table: table, stopTokens: [eos])
+            weakConstraint = c
+            // {"weather":{"location":"SF
+            for tok in [0, 4, 10, 4, 5, 0, 4, 11, 4, 5, 4, 19] {
+                _ = try c.allowedTokens()
+                try c.accept(tok)
+            }
+            let locAllowed = try XCTUnwrap(try c.allowedTokens())
+            XCTAssertTrue(locAllowed.contains(closeOpenNext), "location allows \",\" before temperature/condition")
+            // Close location via `","`, finish temperature, open condition value: `","temperature":1,"condition":"Sunny`
+            for tok in [7, 12, 4, 5, 24, 6, 4, 13, 4, 5, 4, 20] {
+                _ = try c.allowedTokens()
+                try c.accept(tok)
+            }
+            let condAllowed = try XCTUnwrap(try c.allowedTokens())
+            XCTAssertFalse(condAllowed.contains(closeOpenNext), "last strict property condition must reject \",\"")
+            let probe = try XCTUnwrap(c.makeSpeculativeProbe())
+            _ = try probe.allowedTokens()
+            // Close condition + weather, complete market and action_items: `"},"market":{"ticker":"AAPL","price":2,"direction":"up"},"action_items":["hold"]}`
+            for tok in [8, 6, 4, 14, 4, 5, 0, 4, 15, 4, 5, 4, 21, 7, 16, 4, 5, 25, 6, 4, 17, 4, 5, 4, 22, 8, 6, 4, 18, 4, 5, 2, 4, 23, 4, 3, 1] {
+                let allowed = try XCTUnwrap(try c.allowedTokens())
+                XCTAssertTrue(allowed.contains(tok), "token \(tok) must be allowed")
+                try c.accept(tok)
+            }
+            XCTAssertTrue(c.isComplete)
+        }
+        XCTAssertNil(weakConstraint, "plain-string frame cache must not retain constraint")
+    }
 }

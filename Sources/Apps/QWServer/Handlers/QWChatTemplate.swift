@@ -33,12 +33,14 @@ public struct QWChatTemplate: Sendable {
     public let isInkling2Template: Bool
     public let isChannelProtocol: Bool
     private let usesGlobalSettingProtocol: Bool
+    private let usesHyV4Protocol: Bool
     public let toolCallEnvelope: QWToolCallEnvelope
     public let thinkOpenTag: String?
     public let thinkCloseTag: String?
     public let supportsThinkingTags: Bool
     public let prefillsThinkingOpenTag: Bool
     public let supportedReasoningEfforts: Set<String>?
+    public let handlesReasoningEffortInTemplate: Bool
     public var usesStandardToolCallHint: Bool { !isInkling2Template && toolCallEnvelope == .standard }
 
     public init(source: String, tokenizerContext: [String: QWJson] = [:]) throws {
@@ -50,8 +52,11 @@ public struct QWChatTemplate: Sendable {
         self.isInkling2Template = source.contains("<|content_thinking|>") && source.contains("<|message_model|>")
         self.isChannelProtocol = source.contains("<|start|>") && source.contains("<|message|>") && source.contains("<|eom|>")
         self.usesGlobalSettingProtocol = source.contains("<|ernie:im_start|>") && source.contains("<ernie:global_setting>")
+        self.usesHyV4Protocol = source.contains("<｜hy_start") && source.contains("<｜hy_middle")
         self.toolCallEnvelope = QWToolCallEnvelope.detect(in: normalizedSource)
-        let detectedThink = Self.detectThinkTags(in: normalizedSource)
+        let detectedThink = self.usesHyV4Protocol
+            ? (open: "<think:opensource>", close: "</think:opensource>")
+            : Self.detectThinkTags(in: normalizedSource)
         self.thinkOpenTag = detectedThink?.open
         self.thinkCloseTag = detectedThink?.close
         self.supportsThinkingTags = Self.supportsThinkingTags(inNormalizedSource: normalizedSource, detectedThink: detectedThink)
@@ -60,9 +65,19 @@ public struct QWChatTemplate: Sendable {
                 source: normalizedSource, template: compiledTemplate, tokenizerContext: tokenizerContext
             )
         self.supportedReasoningEfforts = efforts
+        self.handlesReasoningEffortInTemplate = Self.detectHandlesReasoningEffort(
+            source: normalizedSource,
+            template: compiledTemplate,
+            tokenizerContext: tokenizerContext,
+            supportedEfforts: efforts,
+            usesGlobalSettingProtocol: self.usesGlobalSettingProtocol,
+            usesHyV4Protocol: self.usesHyV4Protocol
+        )
         self.prefillsThinkingOpenTag = Self.detectPrefillsThinkingOpenTag(
             template: compiledTemplate, tokenizerContext: tokenizerContext,
-            openTag: detectedThink?.open, supportedEfforts: efforts
+            openTag: detectedThink?.open, supportedEfforts: efforts,
+            usesGlobalSettingProtocol: self.usesGlobalSettingProtocol,
+            usesHyV4Protocol: self.usesHyV4Protocol
         )
     }
 
@@ -77,7 +92,8 @@ public struct QWChatTemplate: Sendable {
     ) -> Bool {
         let isInkling2 = normalized.contains("<|content_thinking|>") && normalized.contains("<|message_model|>")
         let isChannel = normalized.contains("<|start|>") && normalized.contains("<|message|>") && normalized.contains("<|eom|>")
-        return detectedThink != nil || isInkling2 || isChannel
+        let isHyV4 = normalized.contains("<｜hy_start") && normalized.contains("<｜hy_middle")
+        return detectedThink != nil || isInkling2 || isChannel || isHyV4
     }
 
     /// Probes `chat_template.jinja` or `tokenizer_config.json` in `packPath` without compiling Jinja or loading weights.
@@ -113,7 +129,7 @@ public struct QWChatTemplate: Sendable {
     }
 
     private static func detectThinkTags(in source: String) -> (open: String, close: String)? {
-        if let regex = try? NSRegularExpression(pattern: #"</?((?:[A-Za-z0-9_]+:)?think)>"#),
+        if let regex = try? NSRegularExpression(pattern: #"</?((?:[A-Za-z0-9_]+:)?think(?::[A-Za-z0-9_]+)?)>"#),
            let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)),
            let nameRange = Range(match.range(at: 1), in: source) {
             let tagName = String(source[nameRange])
@@ -129,9 +145,25 @@ public struct QWChatTemplate: Sendable {
         template: Template,
         tokenizerContext: [String: QWJson],
         openTag: String?,
-        supportedEfforts: Set<String>?
+        supportedEfforts: Set<String>?,
+        usesGlobalSettingProtocol: Bool,
+        usesHyV4Protocol: Bool
     ) -> Bool {
+        if usesHyV4Protocol { return true }
         guard let openTag, !openTag.isEmpty else { return false }
+        let effort = QWChatPolicyResolver.normalizeReasoningEffort(
+            "high", fallback: "xhigh", supportedEfforts: supportedEfforts
+        )
+        if usesGlobalSettingProtocol {
+            var opts = QWChatTemplateOptions()
+            opts.addGenerationPrompt = true
+            opts.enableThinking = .bool(true)
+            opts.reasoning = .bool(true)
+            opts.reasoningEffort = .string(effort)
+            let msg: QWJson = .object([("role", .string("user")), ("content", .string("hi"))])
+            guard let rendered = try? Self.renderErnie(messages: [msg], options: opts) else { return true }
+            return rendered.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(openTag)
+        }
         var ctx = tokenizerContext.mapValues(Self.value(from:))
         ctx["__qw_dict"] = .function(Self.pythonCompatibleDict)
         ctx["messages"] = .array([.object(["role": .string("user"), "content": .string("hi")])])
@@ -139,9 +171,7 @@ public struct QWChatTemplate: Sendable {
         ctx["tools"] = .undefined
         ctx["enable_thinking"] = .boolean(true)
         ctx["reasoning"] = .boolean(true)
-        ctx["reasoning_effort"] = .string(
-            QWChatPolicyResolver.normalizeReasoningEffort("high", fallback: "xhigh", supportedEfforts: supportedEfforts)
-        )
+        ctx["reasoning_effort"] = .string(effort)
         ctx["preserve_thinking"] = .undefined
         ctx["add_vision_id"] = .boolean(false)
         guard let rendered = try? template.render(ctx) else { return true }
@@ -193,6 +223,47 @@ public struct QWChatTemplate: Sendable {
             }
         }
         return (!accepted.isEmpty && accepted.count < candidates.count) ? accepted : nil
+    }
+
+    private static func detectHandlesReasoningEffort(
+        source: String,
+        template: Template,
+        tokenizerContext: [String: QWJson],
+        supportedEfforts: Set<String>?,
+        usesGlobalSettingProtocol: Bool,
+        usesHyV4Protocol: Bool
+    ) -> Bool {
+        if usesHyV4Protocol { return false }
+        if usesGlobalSettingProtocol { return true }
+        guard source.contains("reasoning_effort") else { return false }
+        let lowEff = QWChatPolicyResolver.normalizeReasoningEffort(
+            "low", fallback: "low", supportedEfforts: supportedEfforts
+        )
+        var highEff = QWChatPolicyResolver.normalizeReasoningEffort(
+            "high", fallback: "xhigh", supportedEfforts: supportedEfforts
+        )
+        if highEff == lowEff {
+            highEff = QWChatPolicyResolver.normalizeReasoningEffort(
+                "max", fallback: "xhigh", supportedEfforts: supportedEfforts
+            )
+        }
+        guard lowEff != highEff else { return false }
+        var base = tokenizerContext.mapValues(Self.value(from:))
+        base["__qw_dict"] = .function(Self.pythonCompatibleDict)
+        base["messages"] = .array([.object(["role": .string("user"), "content": .string("hi")])])
+        base["add_generation_prompt"] = .boolean(true)
+        base["tools"] = .undefined
+        base["enable_thinking"] = .boolean(true)
+        base["reasoning"] = .boolean(true)
+        base["preserve_thinking"] = .undefined
+        base["add_vision_id"] = .boolean(false)
+        var ctxLow = base; ctxLow["reasoning_effort"] = .string(lowEff)
+        var ctxHigh = base; ctxHigh["reasoning_effort"] = .string(highEff)
+        guard let rLow = try? template.render(ctxLow),
+              let rHigh = try? template.render(ctxHigh) else {
+            return false
+        }
+        return rLow != rHigh
     }
 
     /// Resolves `requested` (falling back to `fallback`) against `supportedReasoningEfforts` when declared by the template.
@@ -409,7 +480,10 @@ public struct QWChatTemplate: Sendable {
             return try renderInkling2(messages: messages, options: options)
         }
         if usesGlobalSettingProtocol {
-            return try renderErnie(messages: messages, options: options)
+            return try Self.renderErnie(messages: messages, options: options)
+        }
+        if usesHyV4Protocol {
+            return try renderHyV4(messages: messages, options: options)
         }
         var context = tokenizerContext.mapValues(Self.value(from:))
         context["__qw_dict"] = .function(Self.pythonCompatibleDict)

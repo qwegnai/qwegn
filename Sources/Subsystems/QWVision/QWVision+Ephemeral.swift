@@ -182,7 +182,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         defer { ck.releaseBacking() }
         let cfg = ck.config
         let validPos = cfg.architecture == .lfm3VL || cfg.architecture == .pixtral
-            || cfg.architecture == .museGlimmer || cfg.architecture == .deepseekV41
+            || cfg.architecture == .museGlimmer || cfg.architecture == .deepseekV41 || cfg.architecture == .hyV4
             || (cfg.numPosEmbeds > 0 && cfg.posSide * cfg.posSide == cfg.numPosEmbeds)
         guard cfg.dim > 0, cfg.heads > 0, cfg.kvHeads > 0, cfg.heads % cfg.kvHeads == 0,
               cfg.headDim * cfg.heads == cfg.dim, validPos else {
@@ -225,6 +225,13 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
                   ck.has("vision_adapter.fc1.weight"),
                   ck.has("vision_projection.weight") else {
                 throw QWVisionError.missingTensor("muse_glimmer vision tensors missing")
+            }
+            return
+        }
+        if cfg.architecture == .hyV4 {
+            guard ck.has("embeddings.patch_embedding.weight"),
+                  ck.has("layers.0.input_layernorm.weight") else {
+                throw QWVisionError.missingTensor("hy_v4 vision tensors missing")
             }
             return
         }
@@ -289,6 +296,7 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         case .pixtral: return .pixtral(QWPixtralVisionRef(weights: try QWPixtralVisionWeights(checkpoint: ck)))
         case .museGlimmer: return .museGlimmer(QWMuseGlimmerVisionRef(weights: try QWMuseGlimmerVisionWeights(checkpoint: ck)))
         case .deepseekV41: return .deepseekV41(QWDeepSeekV41VisionRef(weights: try QWDeepSeekV41VisionWeights(checkpoint: ck)))
+        case .hyV4: return .hyV4(QWHyV4VisionRef(weights: try QWHyV4VisionWeights(checkpoint: ck)))
         }
     }
 

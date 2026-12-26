@@ -77,29 +77,37 @@ static inline float2 qw_w4a16_tile16_dot_range(
 {
     constexpr uint GRP = SUBS * 32u;
     float acc0 = 0.0f, acc1 = 0.0f;
-    if constexpr (SUBS == 2u) {
+    if constexpr (SUBS == 2u || SUBS == 4u) {
         if (gStart < gEnd) {
-            uint4 w8_0 = uint4(0u), w8_1 = uint4(0u);
-            uint2 w4_0 = uint2(0u), w4_1 = uint2(0u);
-            if constexpr (BITS == 8u) { w8_0 = wRowTile[gStart].qs[0][lane]; w8_1 = wRowTile[gStart].qs[1][lane]; }
-            else { w4_0 = wRowTile[gStart].qs[0][lane]; w4_1 = wRowTile[gStart].qs[1][lane]; }
+            uint4 w8[SUBS]; uint2 w4[SUBS];
+            #pragma unroll
+            for (uint s = 0u; s < SUBS; ++s) {
+                if constexpr (BITS == 8u) w8[s] = wRowTile[gStart].qs[s][lane];
+                else w4[s] = wRowTile[gStart].qs[s][lane];
+            }
             half2 sb0 = wRowTile[gStart].sb[fm], sb1 = wRowTile[gStart].sb[fm + 8u];
             _Pragma("clang loop unroll(disable)")
             for (uint g = gStart; g < gEnd; ++g) {
-                uint4 nw8_0 = w8_0, nw8_1 = w8_1;
-                uint2 nw4_0 = w4_0, nw4_1 = w4_1;
+                uint4 nw8[SUBS]; uint2 nw4[SUBS];
                 half2 nsb0 = sb0, nsb1 = sb1;
                 if ((g + 1u) < gEnd) {
-                    if constexpr (BITS == 8u) { nw8_0 = wRowTile[g + 1u].qs[0][lane]; nw8_1 = wRowTile[g + 1u].qs[1][lane]; }
-                    else { nw4_0 = wRowTile[g + 1u].qs[0][lane]; nw4_1 = wRowTile[g + 1u].qs[1][lane]; }
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) {
+                        if constexpr (BITS == 8u) nw8[s] = wRowTile[g + 1u].qs[s][lane];
+                        else nw4[s] = wRowTile[g + 1u].qs[s][lane];
+                    }
                     nsb0 = wRowTile[g + 1u].sb[fm]; nsb1 = wRowTile[g + 1u].sb[fm + 8u];
                 }
                 float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
                 const size_t xOff = size_t(g) * GRP + fn;
-                qw_w4a16_accum_sub<BITS, SUBS, IN_F32>(w8_0, w4_0, xRow, xOff, dot0, dot1, xSum);
-                qw_w4a16_accum_sub<BITS, SUBS, IN_F32>(w8_1, w4_1, xRow, xOff + 32u, dot0, dot1, xSum);
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) {
+                    qw_w4a16_accum_sub<BITS, SUBS, IN_F32>(w8[s], w4[s], xRow, xOff + (s << 5u), dot0, dot1, xSum);
+                }
                 qw_w4a16_fold_sb<BITS>(dot0, dot1, xSum, sb0, sb1, acc0, acc1);
-                w8_0 = nw8_0; w8_1 = nw8_1; w4_0 = nw4_0; w4_1 = nw4_1; sb0 = nsb0; sb1 = nsb1;
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) { w8[s] = nw8[s]; w4[s] = nw4[s]; }
+                sb0 = nsb0; sb1 = nsb1;
             }
         }
     } else {
@@ -107,7 +115,7 @@ static inline float2 qw_w4a16_tile16_dot_range(
         for (uint g = gStart; g < gEnd; ++g) {
             float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
             const size_t gOff = size_t(g) * GRP + fn;
-            _Pragma("clang loop unroll(disable)")
+            #pragma unroll
             for (uint sub = 0u; sub < SUBS; ++sub) {
                 uint4 w8 = uint4(0u); uint2 w4 = uint2(0u);
                 if constexpr (BITS == 8u) w8 = wRowTile[g].qs[sub][lane];
@@ -448,7 +456,7 @@ static inline void qw_w4a16_tile16_dot_mr(
         #pragma unroll
         for (uint i = 0u; i < ROWS; ++i) { d0[i] = 0.0f; d1[i] = 0.0f; xs[i] = 0.0f; }
         const size_t gOff = size_t(g) * GRP + fn;
-        _Pragma("clang loop unroll(disable)")
+        #pragma unroll
         for (uint sub = 0u; sub < SUBS; ++sub) {
             uint4 w8 = uint4(0u); uint2 w4 = uint2(0u);
             if constexpr (BITS == 8u) w8 = wRowTile[g].qs[sub][lane]; else w4 = wRowTile[g].qs[sub][lane];

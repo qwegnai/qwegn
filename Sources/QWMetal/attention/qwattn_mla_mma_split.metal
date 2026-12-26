@@ -261,11 +261,14 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
         ? ((p.windowTokens > 0u && seqLen > p.windowTokens) ? (seqLen - p.windowTokens) : 0u)
         : 0u;
     const uint denseLim = p.topK + p.windowTokens;
-    const uint slots = isDenseStream ? (seqLen - startTok) : min(min(seqLen, denseLim), 2560u);
+    uint slots = isDenseStream ? (seqLen - startTok) : min(min(seqLen, denseLim), 2560u);
     const float baseScale = (p.softmaxScale > 0.0f) ? p.softmaxScale : rsqrt(float(p.headDim));
     const float scale2 = baseScale * 1.4426950408889634f;
     const bool directSeq = (!isDenseStream && seqLen <= denseLim);
     device const int* rowList = blockList + (size_t)t * p.listStride;
+    if (!isDenseStream && !directSeq) {
+        while (slots > 0u && rowList[slots - 1u] < 0) --slots;
+    }
 
     const uint chunk = (((slots + nSplit - 1u) / nSplit) + 15u) & ~15u;
     const uint sBegin = min(slots, z * chunk);
@@ -335,7 +338,8 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
                     const uint j = isDenseStream
                         ? (startTok + slot)
                         : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
-                    rv = *(device const half4*)(kPeCache + (size_t)j * p.ropeDim + ropeOff + c4);
+                    const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
+                    rv = *(device const half4*)(kPeCache + (size_t)kpIdx * p.ropeDim + ropeOff + c4);
                 }
                 *(threadgroup half4*)(kpsSp.kps + r * MLA_SPLIT_KPS + c4) = rv;
             }

@@ -87,7 +87,8 @@ public enum QWChatTurnPreparer {
             defaultMaxTokens: config.maxTokens,
             modelMaxLength: config.modelMaxLength,
             supportsThinkingTags: chatTemplate.supportsThinkingTags,
-            overrideMaxNewTokens: effectiveMaxNewTokens
+            overrideMaxNewTokens: effectiveMaxNewTokens,
+            templateHandlesReasoningEffort: chatTemplate.handlesReasoningEffortInTemplate
         )
         let hasActiveTools = streamPolicy.hasActiveTools
         let shouldThink = streamPolicy.shouldThink
@@ -213,13 +214,17 @@ public enum QWChatTurnPreparer {
         let toolCallEnvelope = chatTemplate.toolCallEnvelope
         let toolCallOpenTokens: [Int] = {
             guard hasActiveTools else { return [] }
-            if let single = tok.tokenId(for: toolCallEnvelope.openTag) ?? tok.tokenId(for: QWToolCallEnvelope.standard.openTag) {
+            if let single = tok.tokenId(for: toolCallEnvelope.openTag) {
                 return [single]
             }
             if (toolCallEnvelope != .standard || chatTemplate.rawSource.contains(toolCallEnvelope.openTag)),
                let multi = try? tok.encode(toolCallEnvelope.openTag, addSpecialTokens: false),
                !multi.isEmpty {
                 return multi
+            }
+            if toolCallEnvelope != .standard,
+               let fallback = tok.tokenId(for: QWToolCallEnvelope.standard.openTag) {
+                return [fallback]
             }
             return []
         }()
@@ -266,7 +271,7 @@ public enum QWChatTurnPreparer {
         let startsInThinking = shouldThink
             && (chatTemplate.thinkOpenTag.map { wire.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix($0) } ?? false)
         let endThinkCloseTag: String = {
-            if let piece = tok.piece(endThinkTokenId), piece.hasPrefix("</"), piece.hasSuffix(">") {
+            if let piece = tok.piece(endThinkTokenId), QWChatStreamParser.isThinkCloseTag(piece) {
                 return piece
             }
             return chatTemplate.thinkCloseTag ?? "</think>"
@@ -276,9 +281,30 @@ public enum QWChatTurnPreparer {
         if userTextContainsImEnd {
             stops.remove(imEndTokenId)
         }
+        let resolvedToolEndToken: Int? = tok.tokenId(for: toolCallEnvelope.closeTag)
+            ?? (toolCallEnvelope == .standard ? tok.tokenId(for: QWToolCallEnvelope.standard.closeTag) : nil)
+        let forceToolOnly = request.forcedToolChoiceName != nil && hasActiveTools && supportsTokenConstraints
+            && !toolCallEnvelope.closeTag.isEmpty && request.allActiveTools != nil && !toolCallOpenTokens.isEmpty
+        let canComposeTool = hasActiveTools && supportsTokenConstraints && !toolCallEnvelope.closeTag.isEmpty
+            && request.allActiveTools != nil && !toolCallOpenTokens.isEmpty
+        let table: QWJSONTokenTable? = (enforceJson || canComposeTool)
+            ? QWStructuredOutput.tokenTable(for: tok, vocabulary: vocabularySize)
+            : nil
+        var builtToolConstraint: QWToolCallConstraint?
+        if canComposeTool, let table, let tools = request.allActiveTools {
+            let requireNow = request.forcedToolChoiceName != nil
+            let startsThinkingForTool = requireNow ? startsInThinking : false
+            builtToolConstraint = QWToolCallConstraint(
+                tools: tools, forcedToolName: request.forcedToolChoiceName,
+                table: table, toolCallOpenTokens: toolCallOpenTokens,
+                toolCallEndToken: resolvedToolEndToken,
+                toolCallCloseTag: toolCallEnvelope.closeTag,
+                requireToolCall: requireNow,
+                startsInThinking: startsThinkingForTool, endThinkToken: endThinkTokenId,
+                endThinkCloseTag: endThinkCloseTag)
+        }
         var builtConstraint: QWStructuredOutputConstraint?
-        if enforceJson, let grammar {
-            let table = QWStructuredOutput.tokenTable(for: tok, vocabulary: vocabularySize)
+        if enforceJson, !forceToolOnly, let grammar, let table {
             var constraintStops = specialTokens.defaultStopTokenIds
             if chatTemplate.isInkling2Template, let endMsgId = tok.tokenId(for: "<|end_message|>") {
                 constraintStops.insert(endMsgId)
@@ -288,28 +314,15 @@ public enum QWChatTurnPreparer {
             let constraint = QWStructuredOutputConstraint(
                 grammar: grammar, table: table, stopTokens: constraintStops,
                 startsInThinking: startsInThinking, endThinkToken: constraintEndThink,
-                toolCallOpenTokens: toolCallOpenTokens)
+                endThinkCloseTag: endThinkCloseTag,
+                toolCallOpenTokens: toolCallOpenTokens,
+                toolCallConstraint: builtToolConstraint)
             if isAssistantPrefill, let lastMsg = request.messages.last {
                 try constraint.consumePrefix(lastMsg.extractTextContent())
             }
             builtConstraint = constraint
         }
         let jsonConstraint = builtConstraint
-        var builtToolConstraint: QWToolCallConstraint?
-        if jsonConstraint == nil, hasActiveTools, supportsTokenConstraints,
-           !toolCallEnvelope.closeTag.isEmpty,
-           let tools = request.allActiveTools, !toolCallOpenTokens.isEmpty {
-            let table = QWStructuredOutput.tokenTable(for: tok, vocabulary: vocabularySize)
-            builtToolConstraint = QWToolCallConstraint(
-                tools: tools, forcedToolName: request.forcedToolChoiceName,
-                table: table, toolCallOpenTokens: toolCallOpenTokens,
-                toolCallEndToken: tok.tokenId(for: toolCallEnvelope.closeTag)
-                    ?? tok.tokenId(for: QWToolCallEnvelope.standard.closeTag),
-                toolCallCloseTag: toolCallEnvelope.closeTag,
-                requireToolCall: request.forcedToolChoiceName != nil,
-                startsInThinking: startsInThinking, endThinkToken: endThinkTokenId,
-                endThinkCloseTag: endThinkCloseTag)
-        }
         let innerConstraint: (any QWTokenConstraint)? = jsonConstraint ?? builtToolConstraint
         let activeConstraint: (any QWTokenConstraint)?
         if let thinkingBudget, shouldThink {
@@ -322,7 +335,8 @@ public enum QWChatTurnPreparer {
                 vocabularySize: vocabularySize,
                 tokenizer: tok,
                 supportsTokenConstraints: supportsTokenConstraints,
-                inner: innerConstraint
+                inner: innerConstraint,
+                emitPostEndThinkNewlines: innerConstraint == nil
             ) ?? innerConstraint
         } else {
             activeConstraint = innerConstraint

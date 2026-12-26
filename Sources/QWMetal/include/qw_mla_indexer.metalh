@@ -27,6 +27,10 @@ METAL_FUNC uint qw_mla_idx_window_blocks(constant MLAIndexerParams& p) {
     return p.idxHeads >> 16u;
 }
 
+METAL_FUNC bool qw_mla_idx_expand_groups(constant MLAIndexerParams& p) {
+    return (p.idxHeads & 0x2000u) != 0u;
+}
+
 METAL_FUNC uint qwg_mla_float_to_sortable_u32(float f) {
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);

@@ -176,11 +176,11 @@ extension QWEngineDriver {
             hasMTPWeights = false
         }
         let resolvedDraftStrategy = (try? QWDraftStrategy.resolve(cfg.mtpDraftStrategy)) ?? .hybrid
-        let allowWeightFreeMTP = !hasMTPWeights && cfg.mtpBackend != .dflash2 && cfg.mtpBackend != .dspark && resolvedDraftStrategy == .ngram
-        let mtpDrafts = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || hasMTPWeights)
+        let allowWeightFreeMTP = !hasMTPWeights && cfg.mtpBackend != .dflash2 && cfg.mtpBackend != .dspark && cfg.mtpBackend != .dfly2 && resolvedDraftStrategy == .ngram
+        let mtpDrafts = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2 || hasMTPWeights)
             ? requestedMTPDrafts
             : (allowWeightFreeMTP ? min(requestedMTPDrafts, 15) : 0)
-        let mtpWeightDrafts = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark) ? 0 : (hasMTPWeights ? mtpDrafts : 0)
+        let mtpWeightDrafts = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2) ? 0 : (hasMTPWeights ? mtpDrafts : 0)
         try Self.validateGeometry(rawGeometry, kvMode: kvMode)
         let choice = try Self.weightFormatChoice(for: root, quantization: rawGeometry.descriptor.quantization,
                                                  geometry: rawGeometry, mtpDrafts: mtpWeightDrafts, pack: pack)
@@ -352,7 +352,7 @@ extension QWEngineDriver {
                                            descriptor: geometry.descriptor, skipIdentityCheck: true)
             mtpDraftHead = try QWMTPTDraftHead(geometry: geometry, hal: hal, sidecar: sidecar)
         } else if cfg.draftHeadEnabled, cfg.headIsQ4g, let pk = pack {
-            let skipDuplicateExternalHead = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark)
+            let skipDuplicateExternalHead = (cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2)
                 && !cfg.verifyHeadQ4Enabled
                 && cfg.environment["QW_MTP_DRAFT_HEAD"] == nil
             mtpDraftHead = skipDuplicateExternalHead
@@ -406,6 +406,7 @@ extension QWEngineDriver {
     static func buildGDNSlots(
         gsub: QWSubAllocator, geometry: QWModelGeometry, gdnLayerCount: Int,
         mtpDrafts: Int, dflashDrafter: QWDFlashDrafter?, dsparkDrafter: QWDSparkDrafter? = nil,
+        dflyDrafter: QWDFlyDrafter? = nil,
         slotCount: Int? = nil
     ) throws -> [GdnSlot] {
         var slots: [GdnSlot] = []
@@ -441,13 +442,15 @@ extension QWEngineDriver {
                 ? QWTensorShape([geometry.mhcConfig!.streams * H], .f32) : QWTensorShape([H], .f16)
             let dflashSlot = (dflashDrafter.map { slotIdx < $0.sessionSlots.count ? $0.sessionSlots[slotIdx] : nil }) ?? nil
             let dsparkSlot = (dsparkDrafter.map { slotIdx < $0.sessionSlots.count ? $0.sessionSlots[slotIdx] : nil }) ?? nil
+            let dflySlot = (dflyDrafter.map { slotIdx < $0.sessionSlots.count ? $0.sessionSlots[slotIdx] : nil }) ?? nil
             slots.append(GdnSlot(recSlab: recSlab, ringSlab: ringSlab,
                                  rec: recViews, ring: ringViews,
                                  trunkHidden: mtpDrafts > 0 ? try gsub.allocate(trunkHidShape) : nil,
                                  shortConvRingSlab: scRingSlab,
                                  shortConvRing: scRingViews,
                                  dflashSlot: dflashSlot,
-                                 dsparkSlot: dsparkSlot))
+                                 dsparkSlot: dsparkSlot,
+                                 dflySlot: dflySlot))
         }
         return slots
     }

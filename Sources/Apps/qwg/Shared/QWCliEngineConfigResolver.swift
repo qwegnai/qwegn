@@ -311,20 +311,29 @@ struct QWResolvedCliEngineConfig {
             } else if let dsCfg = runtimeAssets.descriptor.dsparkConfig,
                       QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil {
                 effectiveMtpDrafts = (resolvedBackend == .dspark) ? min(15, dsCfg.maxDrafts) : 0
+            } else if let dfCfg = runtimeAssets.descriptor.dflyConfig,
+                      QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil {
+                let defaultDFlyDrafts = (runtimeAssets.descriptor.numExperts ?? 0) >= 256 ? 3 : 7
+                effectiveMtpDrafts = (resolvedBackend == .dfly2) ? min(defaultDFlyDrafts, dfCfg.maxDrafts) : 0
             } else if !runtimeAssets.descriptor.capabilities.contains(.mtp) {
                 effectiveMtpDrafts = isWeightFreeLoopNgram ? effectivePair.settings.mtpDrafts : 0
             }
         }
         let dsparkPackPresent = runtimeAssets.descriptor.dsparkConfig != nil
             && QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil
+        let dflyPackPresent = runtimeAssets.descriptor.dflyConfig != nil
+            && QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil
         let autoSelectDSpark = resolvedBackend == nil && effectiveMtpDrafts > 0 && dsparkPackPresent
+        let autoSelectDFly = resolvedBackend == nil && effectiveMtpDrafts > 0 && !autoSelectDSpark && dflyPackPresent
         let resolvedBackendForConfig = resolvedBackend
             ?? (autoSelectDSpark ? .dspark
-                : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram
-                    ? (try? QWMTPBackend.resolve(name: effectivePair.settings.mtpBackend)) : nil))
+                : (autoSelectDFly ? .dfly2
+                    : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram
+                        ? (try? QWMTPBackend.resolve(name: effectivePair.settings.mtpBackend)) : nil)))
         let resolvedBackendNameForConfig = effectiveMtpBackend
             ?? (autoSelectDSpark ? "dspark"
-                : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram ? effectivePair.settings.mtpBackend : nil))
+                : (autoSelectDFly ? "dfly2"
+                    : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram ? effectivePair.settings.mtpBackend : nil)))
         let profileKV = effectivePair.profile?.values["kvMode"]?.stringValue
             ?? effectivePair.profile?.values["kv_mode"]?.stringValue
         let effectiveKVString = memoryPack?.artifact.kvMode ?? knobs.kvMode ?? profileKV ?? "q4"

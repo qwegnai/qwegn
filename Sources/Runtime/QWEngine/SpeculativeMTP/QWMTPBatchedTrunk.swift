@@ -39,8 +39,8 @@ struct QWMTPBatchedTrunk {
         let projCols = max(1, max(gdnCols, geometry.attnProjTotalN))
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         let outCols = max(1, max(geometry.gdnZChannels,
-                                 max(geometry.qHeads * geometry.headDim,
-                                     max(geometry.qHeads * geometry.vHeadDim, hcaOutCols))))
+                                 max(geometry.maxQHeads * geometry.headDim,
+                                     max(geometry.maxQHeads * geometry.vHeadDim, hcaOutCols))))
         let ctrlCols = max(1, 2 * geometry.gdnVHeads)
         return aligned(rows * projCols * 2) +
             aligned(rows * outCols * 2) + aligned(rows * ctrlCols * 4)
@@ -78,8 +78,8 @@ struct QWMTPBatchedTrunk {
         let projCols = max(1, max(gdnCols, geometry.attnProjTotalN))
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         let outCols = max(1, max(geometry.gdnZChannels,
-                                 max(geometry.qHeads * geometry.headDim,
-                                     max(geometry.qHeads * geometry.vHeadDim, hcaOutCols))))
+                                 max(geometry.maxQHeads * geometry.headDim,
+                                     max(geometry.maxQHeads * geometry.vHeadDim, hcaOutCols))))
         let projection = try allocator.allocate(QWTensorShape([rows * projCols], .f16))
         let inputs = try allocator.allocate(QWTensorShape([rows * outCols], .f16))
         let parameters = try allocator.allocate(QWTensorShape([rows * ctrlStride], .f32))
@@ -333,6 +333,12 @@ extension QWEngineDriver {
                 enc, mlaW: mlaW, kv: views, attOut: attnOut,
                 fullAttnLayer: fullAttnIdx, pos0: session.position, rows: activeRows,
                 ln1: activeNormalized, mropePositions: mropePos)
+            if let dfly = dflyDrafter, let dfSlot = session.dflySlot {
+                let physLayer = geometry.executionPlan.indices.contains(layer) ? geometry.executionPlan[layer] : layer
+                dfly.encodeCaptureIndexSnapshot(
+                    enc, mla: mla, slot: dfSlot, physicalLayer: physLayer,
+                    srcRowOffset: 0, dstSlotOffset: 0, rows: activeRows)
+            }
             enc.memoryBarrier(scope: .buffers)
             return
         }

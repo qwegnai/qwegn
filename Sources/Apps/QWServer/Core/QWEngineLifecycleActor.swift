@@ -73,6 +73,7 @@ public actor QWEngineLifecycleActor {
         var isInkling2Template: Bool = false
         var isChannelProtocol: Bool = false
         var toolCallEnvelope: QWToolCallEnvelope = .standard
+        var thinkTagPair: (open: String, close: String)? = nil
         var lastLoggedSamplingMessage: String?
         var mountedMemoryPack: QWEngineInfoResponse.MountedMemoryPackInfo? = nil
 
@@ -95,6 +96,7 @@ public actor QWEngineLifecycleActor {
             var nextIsInkling2Template = false
             var nextIsChannelProtocol = false
             var nextToolCallEnvelope: QWToolCallEnvelope = .standard
+            var nextThinkTagPair: (open: String, close: String)? = nil
             switch state {
             case .unloaded:
                 nextPhase = .unloaded
@@ -109,6 +111,9 @@ public actor QWEngineLifecycleActor {
                 nextIsInkling2Template = loaded.chatTemplate.isInkling2Template
                 nextIsChannelProtocol = loaded.chatTemplate.isChannelProtocol
                 nextToolCallEnvelope = loaded.chatTemplate.toolCallEnvelope
+                if let o = loaded.chatTemplate.thinkOpenTag, let c = loaded.chatTemplate.thinkCloseTag {
+                    nextThinkTagPair = (open: o, close: c)
+                }
             case .unloading:
                 nextPhase = .unloading
             case .failed(let message):
@@ -127,6 +132,7 @@ public actor QWEngineLifecycleActor {
                 self.isInkling2Template = nextIsInkling2Template
                 self.isChannelProtocol = nextIsChannelProtocol
                 self.toolCallEnvelope = nextToolCallEnvelope
+                self.thinkTagPair = nextThinkTagPair
             }
         }
 
@@ -163,6 +169,7 @@ public actor QWEngineLifecycleActor {
         func getIsInkling2Template() -> Bool { lock.withLock { isInkling2Template } }
         func getIsChannelProtocol() -> Bool { lock.withLock { isChannelProtocol } }
         func getToolCallEnvelope() -> QWToolCallEnvelope { lock.withLock { toolCallEnvelope } }
+        func getThinkTagPair() -> (open: String, close: String)? { lock.withLock { thinkTagPair } }
 
         func shouldLogSamplingMessage(_ message: String) -> Bool {
             lock.withLock {
@@ -602,6 +609,9 @@ public actor QWEngineLifecycleActor {
     nonisolated public func toolCallEnvelope() -> QWToolCallEnvelope { statusBox.getToolCallEnvelope() }
     nonisolated public func activeToolEnvelopes() -> [QWToolCallEnvelope] {
         QWToolCallEnvelope.envelopes(prioritizing: statusBox.getToolCallEnvelope())
+    }
+    nonisolated public func activeThinkTags() -> [(open: String, close: String)] {
+        QWChatStreamParser.activeThinkTags(for: statusBox.getThinkTagPair())
     }
     nonisolated public func getMountedMemoryPackInfo() -> QWEngineInfoResponse.MountedMemoryPackInfo? {
         statusBox.getMountedMemoryPackInfo()

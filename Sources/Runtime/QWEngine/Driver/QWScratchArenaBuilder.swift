@@ -199,7 +199,7 @@ enum QWScratchArenaBuilder {
         let persistentBytes = persistentF16 * 2 + persistentF32 * 4
 
         let attnScratchF16 = usesMLA ? 0 : (geometry.attnProjTotalN + 2 * kvE + qOut)
-        let attOutCols = max(qC, geometry.qHeads * geometry.vHeadDim)
+        let attOutCols = max(qC, geometry.maxQHeads * geometry.vHeadDim)
         let fgbC = geometry.gdnVectorDecay ? geometry.kdaFgbChannels : 0
         let gdnYF32 = geometry.gdnVectorDecay ? 0 : (2 * vh)
         let scInCols = geometry.shortConvLayerCount > 0
@@ -423,22 +423,18 @@ enum QWScratchArenaBuilder {
         )
         let chunk0 = max(32, min(QWPrefillLimits.maxRows, (prefillChunkSize / 32) * 32))
         let useNax0 = hal.caps.supportsSimdgroupMMA
-        let hasMTPDrafter0 = (mtpWeightDrafts > 0 || cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark) && mtpDrafts > 0
+        let hasMTPDrafter0 = (mtpWeightDrafts > 0 || cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2) && mtpDrafts > 0
         let needsMTPCache = mtpWeightDrafts > 0 && mtpDrafts > 0
         let modelCap0 = raw.maxPositionEmbeddings > 0 ? min(maxTokens, raw.maxPositionEmbeddings) : maxTokens
         let minFitTokens0 = min(modelCap0, max(16_384, min(maxTokens, 32_768)))
         let dflash0 = QWEngineDriver.dflashFootprintBytes(
-            draftPackPath: cfg.dflashDraftPackPath,
-            targetPackPath: pack?.url.path,
-            descriptor: raw.descriptor,
+            draftPackPath: cfg.dflashDraftPackPath, targetPackPath: pack?.url.path, descriptor: raw.descriptor,
             mtpDrafts: mtpDrafts,
-            isDFlash: cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark,
+            isDFlash: cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2,
             isDSpineBackend: cfg.dflashDraftPackPath.lowercased().contains("dspine"),
-            isDSparkBackend: cfg.mtpBackend == .dspark,
-            selectorTopK: cfg.dflashSelectorTopK,
-            physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
-            requestedSessions: requestedSessions
-        )
+            isDSparkBackend: cfg.mtpBackend == .dspark, isDFlyBackend: cfg.mtpBackend == .dfly2,
+            selectorTopK: cfg.dflashSelectorTopK, physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
+            requestedSessions: requestedSessions)
         let fullWPlan = try QWWeightAllocationPlan(
             geometry: raw, ropeRows: max(ropeRows, maxTokens),
             mtpDrafts: mtpWeightDrafts, headQ4g: cfg.headIsQ4g, maxMTPDrafts: maxMTP0,
@@ -537,17 +533,13 @@ enum QWScratchArenaBuilder {
             maxTokens: maxTokens, useGroupedNAX: useGroupedNAX,
             maxBufferLength: Int(hal.device.maxBufferLength)).actBytes
         let dflashFootprint = QWEngineDriver.dflashFootprintBytes(
-            draftPackPath: cfg.dflashDraftPackPath,
-            targetPackPath: pack?.url.path,
-            descriptor: geometry.descriptor,
+            draftPackPath: cfg.dflashDraftPackPath, targetPackPath: pack?.url.path, descriptor: geometry.descriptor,
             mtpDrafts: mtpDrafts,
-            isDFlash: cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark,
+            isDFlash: cfg.mtpBackend == .dflash2 || cfg.mtpBackend == .dspark || cfg.mtpBackend == .dfly2,
             isDSpineBackend: cfg.dflashDraftPackPath.lowercased().contains("dspine"),
-            isDSparkBackend: cfg.mtpBackend == .dspark,
-            selectorTopK: cfg.dflashSelectorTopK,
-            physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
-            requestedSessions: requestedSessions
-        )
+            isDSparkBackend: cfg.mtpBackend == .dspark, isDFlyBackend: cfg.mtpBackend == .dfly2,
+            selectorTopK: cfg.dflashSelectorTopK, physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
+            requestedSessions: requestedSessions)
         let fixed = FixedComponentFootprint.compute(
             geometry: geometry, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
             mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
@@ -620,8 +612,10 @@ enum QWScratchArenaBuilder {
             nativeWindow: geometry.maxPositionEmbeddings, requested: effectiveMaxTokens,
             perTokenBytes: perTokBytes, fixedBytes: fixedBytes + effectiveSwaKV,
             availableBytes: availBytes, yarnAllowed: true)
-        let formatSuffix = " weights_format=\(weightFormat.name) weights_bpw="
-            + String(format: "%.2f", weightFormat.effectiveBitsPerWeight(geometry: geometry))
+        let (displayFmtName, displayBpw) = QWEngineDriver.displayFormatAndBpw(
+            pack: pack, weightFormat: weightFormat, geometry: geometry)
+        let formatSuffix = " weights_format=\(displayFmtName) weights_bpw="
+            + String(format: "%.2f", displayBpw)
             + (weightFormatDeclineReason.map { " weights_declined=\($0)" } ?? "")
         let capLog = try QWEngineBootstrap.admit(
             weightsBytes: weightsBytes,
@@ -659,7 +653,7 @@ enum QWScratchArenaBuilder {
             ? baseGeometry.withResidentExperts(tuning.residentExpertsPerLayer) : baseGeometry
         let effDrafts = max(0, mtpDrafts)
         let lowerBackend = mtpBackend.lowercased()
-        let isDFlash = ["dflash2", "dflash", "dspine", "dspark"].contains(lowerBackend)
+        let isDFlash = ["dflash2", "dflash", "dspine", "dspark", "dfly2", "dfly"].contains(lowerBackend)
         let maxMTP = 15
         let mtpWeightDrafts = (descriptor.mtpLayers > 0 && !isDFlash) ? min(effDrafts, maxMTP) : 0
         let needsMTPCache = mtpWeightDrafts > 0 && effDrafts > 0
@@ -674,6 +668,7 @@ enum QWScratchArenaBuilder {
             draftPackPath: nil, targetPackPath: packPath, descriptor: descriptor, mtpDrafts: effDrafts,
             isDFlash: isDFlash, isDSpineBackend: lowerBackend == "dspine",
             isDSparkBackend: lowerBackend == "dspark",
+            isDFlyBackend: lowerBackend == "dfly2" || lowerBackend == "dfly",
             physicalMemoryBytes: physicalMemoryBytes)
         let rawFixed = FixedComponentFootprint.compute(
             geometry: rawGeometry, prefillChunkSize: chunkRows, maxTokens: clampedContext,

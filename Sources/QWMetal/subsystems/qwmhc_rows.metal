@@ -176,6 +176,8 @@ inline void qwg_mhc_rows4_vec4(device float*       mhcStream,
         for (uint r = 0u; r < R; ++r) acc[k][r] = 0.0f;
     }
     const uint q0 = sg * 3u;
+    const uint activeRows = (realIterations == 0u) ? 8u : 24u;
+    const bool hasQ0 = q0 < activeRows, hasQ1 = (q0 + 1u) < activeRows, hasQ2 = (q0 + 2u) < activeRows;
     device const float4* w4Q0 = (device const float4*)(routerW + (size_t)q0 * width);
     device const float4* w4Q1 = w4Q0 + width4;
     device const float4* w4Q2 = w4Q1 + width4;
@@ -217,8 +219,12 @@ inline void qwg_mhc_rows4_vec4(device float*       mhcStream,
             if (hActive) {
                 const size_t off0 = (size_t)(2u * p) * hidden4 + h4;
                 const size_t off1 = off0 + hidden4;
-                const float4 w0a = w4Q0[off0], w1a = w4Q1[off0], w2a = w4Q2[off0];
-                const float4 w0b = w4Q0[off1], w1b = w4Q1[off1], w2b = w4Q2[off1];
+                const float4 w0a = hasQ0 ? w4Q0[off0] : float4(0.0f);
+                const float4 w1a = hasQ1 ? w4Q1[off0] : float4(0.0f);
+                const float4 w2a = hasQ2 ? w4Q2[off0] : float4(0.0f);
+                const float4 w0b = hasQ0 ? w4Q0[off1] : float4(0.0f);
+                const float4 w1b = hasQ1 ? w4Q1[off1] : float4(0.0f);
+                const float4 w2b = hasQ2 ? w4Q2[off1] : float4(0.0f);
                 if (nRows == R) {
                     #pragma unroll
                     for (uint r = 0u; r < R; ++r) {
@@ -249,9 +255,9 @@ inline void qwg_mhc_rows4_vec4(device float*       mhcStream,
         const float d1 = simd_sum(acc[1][r]);
         const float d2 = simd_sum(acc[2][r]);
         if (lane == 0u) {
-            rowTots[r * 25u + 1u + q0 + 0u] = d0;
-            rowTots[r * 25u + 1u + q0 + 1u] = d1;
-            rowTots[r * 25u + 1u + q0 + 2u] = d2;
+            if (hasQ0) rowTots[r * 25u + 1u + q0 + 0u] = d0;
+            if (hasQ1) rowTots[r * 25u + 1u + q0 + 1u] = d1;
+            if (hasQ2) rowTots[r * 25u + 1u + q0 + 2u] = d2;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -317,6 +323,7 @@ inline void qwg_mhc_router_norm_rows_impl(device float*       mhcStream,
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
     const bool outIsF32 = (iterations & 0x20000000u) != 0u;
     const uint realIterations = iterations & 0x1FFFFFFFu;
+    const uint activeRows = (realIterations == 0u) ? (2u * C) : NUM_ROWS;
 
     if (hasMerge) {
         const bool vec4Merge = (hidden & 3u) == 0u;
@@ -389,6 +396,7 @@ inline void qwg_mhc_router_norm_rows_impl(device float*       mhcStream,
             }
             #pragma unroll
             for (uint q = 0u; q < NUM_ROWS; ++q) {
+                if (q >= activeRows) break;
                 const float4 w = ((device const float4*)(routerW + (size_t)q * width))[k4];
                 #pragma unroll
                 for (uint r = 0u; r < R; ++r) acc[r][q] += dot(v[r], w);
@@ -405,6 +413,7 @@ inline void qwg_mhc_router_norm_rows_impl(device float*       mhcStream,
             }
             #pragma unroll
             for (uint q = 0u; q < NUM_ROWS; ++q) {
+                if (q >= activeRows) break;
                 const float w = routerW[(size_t)q * width + k];
                 #pragma unroll
                 for (uint r = 0u; r < R; ++r) acc[r][q] = fma(v[r], w, acc[r][q]);

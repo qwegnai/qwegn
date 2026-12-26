@@ -177,6 +177,7 @@ extension QWInferenceModule {
         let isNgramStrategy = parameters.mtpDraftStrategy.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ngram"
         let isDFlashFamily = QWDFlashFootprint.isDFlashName(parameters.mtpBackend)
         let isDSparkRequested = parameters.mtpBackend?.lowercased() == "dspark"
+        let isDFlyRequested = ["dfly2", "dfly"].contains(parameters.mtpBackend?.lowercased() ?? "")
         if modelSwitch {
             if isDFlashFamily {
                 let packPath = resolveDFlashPackPath(
@@ -189,6 +190,8 @@ extension QWInferenceModule {
                 }
             } else if isDSparkRequested && descriptor.dsparkConfig == nil && (descriptor.hcCount != nil || descriptor.numExperts != nil) {
                 parameters.mtpBackend = "variational"
+            } else if isDFlyRequested && descriptor.dflyConfig == nil && (descriptor.hcCount != nil || descriptor.numExperts != nil) {
+                parameters.mtpBackend = "variational"
             }
             let stillDFlash = QWDFlashFootprint.isDFlashName(parameters.mtpBackend)
             let supportsWeightFreeNgramSwitch = !descriptor.capabilities.contains(.mtp)
@@ -198,10 +201,13 @@ extension QWInferenceModule {
         }
         let supportsWeightFreeNgram = Self.capabilities.contains(.speculative) && isNgramStrategy
         let isDSparkActive = parameters.mtpBackend?.lowercased() == "dspark"
+        let isDFlyActive = ["dfly2", "dfly"].contains(parameters.mtpBackend?.lowercased() ?? "")
         let supportsMTP = descriptor.capabilities.contains(.mtp)
             || descriptor.dsparkConfig != nil
+            || descriptor.dflyConfig != nil
             || QWDFlashFootprint.isDFlashName(parameters.mtpBackend)
             || (isDSparkActive && descriptor.dsparkConfig != nil)
+            || (isDFlyActive && descriptor.dflyConfig != nil)
             || supportsWeightFreeNgram
         let drafts = parameters.enabled && supportsMTP ? parameters.mtpDrafts : 0
         var backend: QWMTPBackend?

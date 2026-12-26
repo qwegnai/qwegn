@@ -666,6 +666,36 @@ METAL_FUNC void qwg_mla_proj_uv_impl(
             attOut[(size_t)tBase * outStride + h * p.vHeadDim + r] = half(rot);
             return;
         }
+        if (validM <= 4u) {
+            float myOut4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint pIdx = 0u; pIdx < 16u; ++pIdx) {
+                float4 wLo[4], wHi[4];
+                qw_mla_unpack_slice32_reg<SUB2>(kvBBlocks, baseRow + pIdx * 2u + subRow, col0, p, tgLut, wLo, wHi);
+                for (uint m = 0u; m < validM; ++m) {
+                    threadgroup const half* xg = &shU[m][col0];
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (uint w = 0u; w < 4u; ++w) {
+                        half4 lo, hi;
+                        qwg_load_half8(xg + w * 8u, lo, hi);
+                        s += dot(wLo[w], float4(lo)) + dot(wHi[w], float4(hi));
+                    }
+                    s += simd_shuffle_xor(s, ushort(8));
+                    s += simd_shuffle_xor(s, ushort(4));
+                    s += simd_shuffle_xor(s, ushort(2));
+                    s += simd_shuffle_xor(s, ushort(1));
+                    const float r0 = simd_broadcast(s, ushort(0));
+                    const float r1 = simd_broadcast(s, ushort(16));
+                    if (lane == pIdx * 2u)      myOut4[m] = r0;
+                    if (lane == pIdx * 2u + 1u) myOut4[m] = r1;
+                }
+            }
+            for (uint m = 0u; m < validM; ++m) {
+                const float rot = skipFwht ? myOut4[m] : qwg_fwht32_lane_f32(myOut4[m], lane);
+                attOut[(size_t)(tBase + m) * outStride + h * p.vHeadDim + r] = half(rot);
+            }
+            return;
+        }
         float myOut[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (uint pIdx = 0u; pIdx < 16u; ++pIdx) {
             float4 wLo[4], wHi[4];

@@ -276,7 +276,8 @@ extension QWEngineDriver {
                                     shortConvRingSlab: session.shortConvRingSlab,
                                     shortConvRing: session.shortConvRing,
                                     dflashSlot: session.dflashSlot,
-                                    dsparkSlot: session.dsparkSlot))
+                                    dsparkSlot: session.dsparkSlot,
+                                    dflySlot: session.dflySlot))
     }
 
     func retainCachedPrompt(_ session: QWEngineSession, prompt: [Int], mode: GDNPrefillMode,
@@ -296,7 +297,8 @@ extension QWEngineDriver {
                 + (session.shortConvRingSlab?.bytes ?? 0) + (session.trunkHidden?.bytes ?? 0) +
                 activeSparseIndexerStateBytes(position: session.position) +
                 (session.dflashSlot.map { $0.kSlab.bytes + $0.vSlab.bytes } ?? 0) +
-                (session.dsparkSlot?.ringBytes ?? 0)
+                (session.dsparkSlot?.ringBytes ?? 0) +
+                (session.dflySlot?.snapshotBytes ?? 0)
             let trunkWritten = kvCache.written(session.kv)
             let mtpWritten = session.mtpKV.flatMap { mtpCache?.written($0) } ?? 0
             let trunkKVBytes = kvCache.sharedPrefixBytes(tokenCount: trunkWritten)

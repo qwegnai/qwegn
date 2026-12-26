@@ -30,6 +30,27 @@ extension QWMLAAttnOperator {
         }
     }
 
+    /// FP32 gated-softmax KeyCompressor weights (`HYV4FlashKeyCompressor`, `kpool=4`).
+    public struct KeyCompressorWeights: Sendable {
+        public let valueProj: QWTensorValue
+        public let gateProj: QWTensorValue
+        public let posBias: QWTensorValue
+        public let normW: QWTensorValue
+        public let kpool: Int
+        public let rmsEps: Float
+
+        public init(valueProj: QWTensorValue, gateProj: QWTensorValue,
+                    posBias: QWTensorValue, normW: QWTensorValue,
+                    kpool: Int = 4, rmsEps: Float = 1e-5) {
+            self.valueProj = valueProj
+            self.gateProj = gateProj
+            self.posBias = posBias
+            self.normW = normW
+            self.kpool = kpool
+            self.rmsEps = rmsEps
+        }
+    }
+
     /// Per-session KV cache views, cursor position, and MLA/DSA state for `B = 1..8` batched decode waves.
     public struct DecodeBatchSlot: Sendable {
         public let kv: (k: QWKVLayerView, v: QWKVLayerView)
@@ -72,6 +93,8 @@ extension QWMLAAttnOperator {
         public let softmaxScaleOverride: Float?
         public let denseOnly: Bool
         public let oGateInQKV: Bool
+        public let keyCompressor: KeyCompressorWeights?
+        public let layerQHeads: Int
 
         public init(qANormW: QWTensorValue,
                     kvANormW: QWTensorValue,
@@ -95,7 +118,9 @@ extension QWMLAAttnOperator {
                     indexerKNormIsRMS: Bool? = nil,
                     softmaxScaleOverride: Float? = nil,
                     denseOnly: Bool = false,
-                    oGateInQKV: Bool = false) {
+                    oGateInQKV: Bool = false,
+                    keyCompressor: KeyCompressorWeights? = nil,
+                    layerQHeads: Int = 0) {
             self.qANormW = qANormW
             self.kvANormW = kvANormW
             self.kNormW = kNormW
@@ -119,6 +144,8 @@ extension QWMLAAttnOperator {
             self.softmaxScaleOverride = softmaxScaleOverride
             self.denseOnly = denseOnly
             self.oGateInQKV = oGateInQKV
+            self.keyCompressor = keyCompressor
+            self.layerQHeads = layerQHeads
         }
     }
 
@@ -130,6 +157,13 @@ extension QWMLAAttnOperator {
         public let kPeCache: QWTensorValue?
         public let coarseCSR: QWCoarsePoolIndex.LayerCSR?
         public let hasIndexer: Bool
+        public let qHeads: Int
+        public let isSliding: Bool
+        public let slidingWindow: Int
+        public let invFreqIndex: Int
+        public let kPeRingCap: Int
+        public let mropePosPending: QWTensorValue?
+        public let hasKeyCompressor: Bool
 
         public init(fullAttentionIndex: Int,
                     kPending: QWTensorValue,
@@ -137,7 +171,14 @@ extension QWMLAAttnOperator {
                     pooledKeys: QWTensorValue,
                     kPeCache: QWTensorValue?,
                     coarseCSR: QWCoarsePoolIndex.LayerCSR?,
-                    hasIndexer: Bool = true) {
+                    hasIndexer: Bool = true,
+                    qHeads: Int = 0,
+                    isSliding: Bool = false,
+                    slidingWindow: Int = 0,
+                    invFreqIndex: Int = 0,
+                    kPeRingCap: Int = 0,
+                    mropePosPending: QWTensorValue? = nil,
+                    hasKeyCompressor: Bool = false) {
             self.fullAttentionIndex = fullAttentionIndex
             self.kPending = kPending
             self.gatePending = gatePending
@@ -145,6 +186,13 @@ extension QWMLAAttnOperator {
             self.kPeCache = kPeCache
             self.coarseCSR = coarseCSR
             self.hasIndexer = hasIndexer
+            self.qHeads = qHeads
+            self.isSliding = isSliding
+            self.slidingWindow = slidingWindow
+            self.invFreqIndex = invFreqIndex
+            self.kPeRingCap = kPeRingCap
+            self.mropePosPending = mropePosPending
+            self.hasKeyCompressor = hasKeyCompressor
         }
     }
 
@@ -163,19 +211,27 @@ extension QWMLAAttnOperator {
         return false
     }
 
+    public func effectiveQHeads(for mlaW: LayerWeights, state: LayerState? = nil) -> Int {
+        if mlaW.layerQHeads > 0 { return mlaW.layerQHeads }
+        if let state, state.qHeads > 0 { return state.qHeads }
+        return qHeads
+    }
+
     /// Effective QKV/latent row stride (`[q_a; kv_a; k_pe; (wk); (o_gate)]`) for `mlaW`.
     public func latentStride(for mlaW: LayerWeights, state: LayerState? = nil) -> Int {
         let effDense = isLayerDenseOnly(mlaW, state: state)
         let effIdxDim = effDense ? 0 : idxDim
+        let effQHeads = effectiveQHeads(for: mlaW, state: state)
         let effOGateInQKV = oGateInQKV || mlaW.oGateInQKV
         let gateCols = effOGateInQKV
-            ? ((outputGateMode == .headWiseFromHidden) ? qHeads : (qHeads * vHeadDim))
+            ? ((outputGateMode == .headWiseFromHidden) ? effQHeads : (effQHeads * vHeadDim))
             : 0
         return qLoraRank + kvLoraRank + ropeDim + effIdxDim + gateCols
     }
 
     /// Effective main-attention query channels (excluding indexer `q_idx`) for `mlaW`.
-    public func qChannels(for mlaW: LayerWeights) -> Int {
+    public func qChannels(for mlaW: LayerWeights, state: LayerState? = nil) -> Int {
+        let effQHeads = effectiveQHeads(for: mlaW, state: state)
         let effOGateInQKV = oGateInQKV || mlaW.oGateInQKV
         let hasSeparateGate = effOGateInQKV || mlaW.oGateProj != nil || mlaW.oGateF16 != nil
             || outputGateMode == .headWiseFromHidden || outputGateMode == .elementWiseFromHidden
@@ -184,7 +240,7 @@ extension QWMLAAttnOperator {
             || mlaW.hasOGate
             || (geometry.mlaConfig == nil && geometry.attnOutputGate)
         )
-        return qHeads * (nopeDim + ropeDim + (hasInlineGate ? vHeadDim : 0))
+        return effQHeads * (nopeDim + ropeDim + (hasInlineGate ? vHeadDim : 0))
     }
 
     /// Effective `mlaQFullScratch` row stride (`[q_nope; q_rope; (inline_gate); (q_idx)]`) for `mlaW`.
@@ -192,7 +248,7 @@ extension QWMLAAttnOperator {
         let effDense = isLayerDenseOnly(mlaW, state: state)
         let effIdxHeads = effDense ? 0 : idxHeads
         let effIdxDim = effDense ? 0 : idxDim
-        return qChannels(for: mlaW) + effIdxHeads * effIdxDim
+        return qChannels(for: mlaW, state: state) + effIdxHeads * effIdxDim
     }
 
     /// Effective softmax scale (`> 0` override or `0.0` so Metal uses `rsqrt(float(headDim))`).

@@ -19,8 +19,14 @@ extension QWTokenizer {
         if case .tekken = mode, tekkenTable?.tokenId(forText: marker) != nil {
             return true
         }
-        guard let pat = rawAddedPats.first(where: { $0.pat == markerUTF8 }),
-              !pat.lstrip, !pat.rstrip, !pat.singleWord else {
+        let pat: AddedPattern? = rawAddedPats.first(where: { $0.pat == markerUTF8 }) ?? {
+            let nfcSafe = !usesNFC
+                || (marker == marker.precomposedStringWithCanonicalMapping
+                    && (marker.unicodeScalars.first?.properties.canonicalCombiningClass ?? .notReordered) == .notReordered)
+            guard nfcSafe else { return nil }
+            return normAddedPats.first(where: { $0.pat == markerUTF8 })
+        }()
+        guard let pat, !pat.lstrip, !pat.rstrip, !pat.singleWord else {
             return false
         }
         if afterEnd, case .metaspaceByteFallback(let rep, let scheme, _) = mode,
@@ -90,11 +96,13 @@ extension QWTokenizer {
         ) ?? fallback.imEndTokenId
         let think = valid(
             tokenId(for: "<think>")
+            ?? tokenId(for: "<think:opensource>")
             ?? tokenId(for: "<ernie:think>")
             ?? tokenId(for: "[THINK]")
         ) ?? fallback.thinkTokenId
         let endThink = valid(
             tokenId(for: "</think>")
+            ?? tokenId(for: "</think:opensource>")
             ?? tokenId(for: "</ernie:think>")
             ?? tokenId(for: "[/THINK]")
         ) ?? fallback.endThinkTokenId

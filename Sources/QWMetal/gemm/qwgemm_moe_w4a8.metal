@@ -56,43 +56,36 @@ METAL_FUNC float2 qw_moe_w4a16_tile16_dot_slice(
 {
     constexpr uint GRP = SUBS * 32u;
     float acc0 = 0.0f, acc1 = 0.0f;
-    if constexpr (SUBS == 2u) {
+    if constexpr (SUBS == 2u || SUBS == 4u) {
         if (gStart < gEnd) {
-            uint4 w8_0 = uint4(0u), w8_1 = uint4(0u);
-            uint2 w4_0 = uint2(0u), w4_1 = uint2(0u);
-            if constexpr (BITS == 8u) {
-                w8_0 = wRowTile[gStart].qs[0][lane];
-                w8_1 = wRowTile[gStart].qs[1][lane];
-            } else {
-                w4_0 = wRowTile[gStart].qs[0][lane];
-                w4_1 = wRowTile[gStart].qs[1][lane];
+            uint4 w8[SUBS]; uint2 w4[SUBS];
+            #pragma unroll
+            for (uint s = 0u; s < SUBS; ++s) {
+                if constexpr (BITS == 8u) w8[s] = wRowTile[gStart].qs[s][lane];
+                else w4[s] = wRowTile[gStart].qs[s][lane];
             }
-            half2 sb0 = wRowTile[gStart].sb[fm];
-            half2 sb1 = wRowTile[gStart].sb[fm + 8u];
+            half2 sb0 = wRowTile[gStart].sb[fm], sb1 = wRowTile[gStart].sb[fm + 8u];
             _Pragma("clang loop unroll(disable)")
             for (uint g = gStart; g < gEnd; ++g) {
-                const bool hasNext = (g + 1u) < gEnd;
-                uint4 nw8_0 = w8_0, nw8_1 = w8_1;
-                uint2 nw4_0 = w4_0, nw4_1 = w4_1;
+                uint4 nw8[SUBS]; uint2 nw4[SUBS];
                 half2 nsb0 = sb0, nsb1 = sb1;
-                if (hasNext) {
-                    if constexpr (BITS == 8u) {
-                        nw8_0 = wRowTile[g + 1u].qs[0][lane];
-                        nw8_1 = wRowTile[g + 1u].qs[1][lane];
-                    } else {
-                        nw4_0 = wRowTile[g + 1u].qs[0][lane];
-                        nw4_1 = wRowTile[g + 1u].qs[1][lane];
+                if ((g + 1u) < gEnd) {
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) {
+                        if constexpr (BITS == 8u) nw8[s] = wRowTile[g + 1u].qs[s][lane];
+                        else nw4[s] = wRowTile[g + 1u].qs[s][lane];
                     }
-                    nsb0 = wRowTile[g + 1u].sb[fm];
-                    nsb1 = wRowTile[g + 1u].sb[fm + 8u];
+                    nsb0 = wRowTile[g + 1u].sb[fm]; nsb1 = wRowTile[g + 1u].sb[fm + 8u];
                 }
                 float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
                 device const float* xf = xRow + size_t(g) * GRP + fn;
-                qw_moe_w4a16_accum_sub<BITS, SUBS>(w8_0, w4_0, xf, dot0, dot1, xSum);
-                qw_moe_w4a16_accum_sub<BITS, SUBS>(w8_1, w4_1, xf + 32u, dot0, dot1, xSum);
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) {
+                    qw_moe_w4a16_accum_sub<BITS, SUBS>(w8[s], w4[s], xf + (s << 5u), dot0, dot1, xSum);
+                }
                 qw_moe_w4a16_fold_sb<BITS>(dot0, dot1, xSum, sb0, sb1, acc0, acc1);
-                w8_0 = nw8_0; w8_1 = nw8_1;
-                w4_0 = nw4_0; w4_1 = nw4_1;
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) { w8[s] = nw8[s]; w4[s] = nw4[s]; }
                 sb0 = nsb0; sb1 = nsb1;
             }
         }
@@ -101,7 +94,7 @@ METAL_FUNC float2 qw_moe_w4a16_tile16_dot_slice(
         for (uint g = gStart; g < gEnd; ++g) {
             float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
             const size_t gOff = size_t(g) * GRP + fn;
-            _Pragma("clang loop unroll(disable)")
+            #pragma unroll
             for (uint sub = 0u; sub < SUBS; ++sub) {
                 uint4 w8 = uint4(0u);
                 uint2 w4 = uint2(0u);
@@ -120,6 +113,70 @@ METAL_FUNC float2 qw_moe_w4a16_tile16_dot_slice(
 }
 
 template <uint BITS, uint SUBS>
+METAL_FUNC float4 qw_moe_w4a16_tile16_dot_slice2(
+    device const Tile16_IntNAX<BITS, SUBS>* wRowTile,
+    device const float* xRowA, device const float* xRowB,
+    uint gStart, uint gEnd, uint lane, uint fm, uint fn)
+{
+    constexpr uint GRP = SUBS * 32u;
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    auto accumPair = [&](uint4 w8, uint2 w4, device const float* xfA, device const float* xfB,
+                         thread float& d0A, thread float& d1A, thread float& sA,
+                         thread float& d0B, thread float& d1B, thread float& sB) {
+        qw_moe_w4a16_accum_sub<BITS, SUBS>(w8, w4, xfA, d0A, d1A, sA);
+        qw_moe_w4a16_accum_sub<BITS, SUBS>(w8, w4, xfB, d0B, d1B, sB);
+    };
+    if constexpr (BITS == 4u && (SUBS == 2u || SUBS == 4u)) {
+        if (gStart < gEnd) {
+            uint2 w4[SUBS];
+            #pragma unroll
+            for (uint s = 0u; s < SUBS; ++s) w4[s] = wRowTile[gStart].qs[s][lane];
+            half2 sb0 = wRowTile[gStart].sb[fm], sb1 = wRowTile[gStart].sb[fm + 8u];
+            _Pragma("clang loop unroll(disable)")
+            for (uint g = gStart; g < gEnd; ++g) {
+                uint2 nw4[SUBS]; half2 nsb0 = sb0, nsb1 = sb1;
+                if ((g + 1u) < gEnd) {
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) nw4[s] = wRowTile[g + 1u].qs[s][lane];
+                    nsb0 = wRowTile[g + 1u].sb[fm]; nsb1 = wRowTile[g + 1u].sb[fm + 8u];
+                }
+                float d0A = 0.0f, d1A = 0.0f, sA = 0.0f, d0B = 0.0f, d1B = 0.0f, sB = 0.0f;
+                const size_t gOff = size_t(g) * GRP + fn;
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) {
+                    accumPair(uint4(0u), w4[s], xRowA + gOff + (s << 5u), xRowB + gOff + (s << 5u), d0A, d1A, sA, d0B, d1B, sB);
+                }
+                qw_moe_w4a16_fold_sb<BITS>(d0A, d1A, sA, sb0, sb1, a0, a1);
+                qw_moe_w4a16_fold_sb<BITS>(d0B, d1B, sB, sb0, sb1, b0, b1);
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) w4[s] = nw4[s];
+                sb0 = nsb0; sb1 = nsb1;
+            }
+        }
+    } else {
+        _Pragma("clang loop unroll(disable)")
+        for (uint g = gStart; g < gEnd; ++g) {
+            float d0A = 0.0f, d1A = 0.0f, sA = 0.0f, d0B = 0.0f, d1B = 0.0f, sB = 0.0f;
+            const size_t gOff = size_t(g) * GRP + fn;
+            #pragma unroll
+            for (uint s = 0u; s < SUBS; ++s) {
+                uint4 w8 = uint4(0u); uint2 w4 = uint2(0u);
+                if constexpr (BITS == 8u) w8 = wRowTile[g].qs[s][lane]; else w4 = wRowTile[g].qs[s][lane];
+                accumPair(w8, w4, xRowA + gOff + (s << 5u), xRowB + gOff + (s << 5u), d0A, d1A, sA, d0B, d1B, sB);
+            }
+            const half2 sb0 = wRowTile[g].sb[fm], sb1 = wRowTile[g].sb[fm + 8u];
+            qw_moe_w4a16_fold_sb<BITS>(d0A, d1A, sA, sb0, sb1, a0, a1);
+            qw_moe_w4a16_fold_sb<BITS>(d0B, d1B, sB, sb0, sb1, b0, b1);
+        }
+    }
+    a0 += simd_shuffle_xor(a0, ushort(1)); a0 += simd_shuffle_xor(a0, ushort(8));
+    a1 += simd_shuffle_xor(a1, ushort(1)); a1 += simd_shuffle_xor(a1, ushort(8));
+    b0 += simd_shuffle_xor(b0, ushort(1)); b0 += simd_shuffle_xor(b0, ushort(8));
+    b1 += simd_shuffle_xor(b1, ushort(1)); b1 += simd_shuffle_xor(b1, ushort(8));
+    return float4(a0, a1, b0, b1);
+}
+
+template <uint BITS, uint SUBS>
 METAL_FUNC float4 qw_moe_w4a16_tile16_swiglu_slice(
     device const Tile16_IntNAX<BITS, SUBS>* wG,
     device const Tile16_IntNAX<BITS, SUBS>* wU,
@@ -128,11 +185,53 @@ METAL_FUNC float4 qw_moe_w4a16_tile16_swiglu_slice(
 {
     constexpr uint GRP = SUBS * 32u;
     float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+    if constexpr (BITS == 4u && (SUBS == 2u || SUBS == 4u)) {
+        if (gStart < gEnd) {
+            uint2 wg[SUBS], wu[SUBS];
+            #pragma unroll
+            for (uint s = 0u; s < SUBS; ++s) { wg[s] = wG[gStart].qs[s][lane]; wu[s] = wU[gStart].qs[s][lane]; }
+            half2 sbg0 = wG[gStart].sb[fm], sbg1 = wG[gStart].sb[fm + 8u];
+            half2 sbu0 = wU[gStart].sb[fm], sbu1 = wU[gStart].sb[fm + 8u];
+            _Pragma("clang loop unroll(disable)")
+            for (uint g = gStart; g < gEnd; ++g) {
+                uint2 nwg[SUBS], nwu[SUBS];
+                half2 nsbg0 = sbg0, nsbg1 = sbg1, nsbu0 = sbu0, nsbu1 = sbu1;
+                if ((g + 1u) < gEnd) {
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) { nwg[s] = wG[g + 1u].qs[s][lane]; nwu[s] = wU[g + 1u].qs[s][lane]; }
+                    nsbg0 = wG[g + 1u].sb[fm]; nsbg1 = wG[g + 1u].sb[fm + 8u];
+                    nsbu0 = wU[g + 1u].sb[fm]; nsbu1 = wU[g + 1u].sb[fm + 8u];
+                }
+                float gd0 = 0.0f, gd1 = 0.0f, ud0 = 0.0f, ud1 = 0.0f, xSum = 0.0f;
+                const size_t gOff = size_t(g) * GRP + fn;
+                #pragma unroll
+                for (uint sub = 0u; sub < SUBS; ++sub) {
+                    device const float* xf = xRow + gOff + (sub << 5u);
+                    const float4 xLo = *(device const float4*)(xf);
+                    const float4 xHi = *(device const float4*)(xf + 16u);
+                    xSum += (xLo.x + xLo.y) + (xLo.z + xLo.w) + (xHi.x + xHi.y) + (xHi.z + xHi.w);
+                    gd0 += dot(float4(as_type<uchar4>(wg[sub].x & 0x0F0F0F0Fu)), xLo)
+                         + dot(float4(as_type<uchar4>((wg[sub].x >> 4u) & 0x0F0F0F0Fu)), xHi);
+                    gd1 += dot(float4(as_type<uchar4>(wg[sub].y & 0x0F0F0F0Fu)), xLo)
+                         + dot(float4(as_type<uchar4>((wg[sub].y >> 4u) & 0x0F0F0F0Fu)), xHi);
+                    ud0 += dot(float4(as_type<uchar4>(wu[sub].x & 0x0F0F0F0Fu)), xLo)
+                         + dot(float4(as_type<uchar4>((wu[sub].x >> 4u) & 0x0F0F0F0Fu)), xHi);
+                    ud1 += dot(float4(as_type<uchar4>(wu[sub].y & 0x0F0F0F0Fu)), xLo)
+                         + dot(float4(as_type<uchar4>((wu[sub].y >> 4u) & 0x0F0F0F0Fu)), xHi);
+                }
+                qw_moe_w4a16_fold_sb<BITS>(gd0, gd1, xSum, sbg0, sbg1, ga0, ga1);
+                qw_moe_w4a16_fold_sb<BITS>(ud0, ud1, xSum, sbu0, sbu1, ua0, ua1);
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) { wg[s] = nwg[s]; wu[s] = nwu[s]; }
+                sbg0 = nsbg0; sbg1 = nsbg1; sbu0 = nsbu0; sbu1 = nsbu1;
+            }
+        }
+    } else {
     _Pragma("clang loop unroll(disable)")
     for (uint g = gStart; g < gEnd; ++g) {
         float gd0 = 0.0f, gd1 = 0.0f, ud0 = 0.0f, ud1 = 0.0f, xSum = 0.0f;
         const size_t gOff = size_t(g) * GRP + fn;
-        _Pragma("clang loop unroll(disable)")
+        #pragma unroll
         for (uint sub = 0u; sub < SUBS; ++sub) {
             device const float* xf = xRow + gOff + (sub << 5u);
             const float4 xLo = *(device const float4*)(xf);
@@ -158,6 +257,7 @@ METAL_FUNC float4 qw_moe_w4a16_tile16_swiglu_slice(
         }
         qw_moe_w4a16_fold_sb<BITS>(gd0, gd1, xSum, wG[g].sb[fm], wG[g].sb[fm + 8u], ga0, ga1);
         qw_moe_w4a16_fold_sb<BITS>(ud0, ud1, xSum, wU[g].sb[fm], wU[g].sb[fm + 8u], ua0, ua1);
+    }
     }
     ga0 += simd_shuffle_xor(ga0, ushort(1)); ga0 += simd_shuffle_xor(ga0, ushort(8));
     ga1 += simd_shuffle_xor(ga1, ushort(1)); ga1 += simd_shuffle_xor(ga1, ushort(8));
@@ -316,15 +416,7 @@ METAL_FUNC void qw_moe_compact_w4a8_down_impl(
     const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
     const bool sortedOut = (p.flags & 2u) != 0u;
 
-    for (uint bi = 0u; bi < uint(cnt); ++bi) {
-        const uint idx = uint(off) + bi;
-        const uint pairSlot = sortedOut ? idx : uint(sortedPairIdx[idx]);
-        float2 acc = float2(0.0f);
-        if (validTile) {
-            acc = qw_moe_w4a16_tile16_dot_slice<BITS, SUBS>(
-                wExp + size_t(rowTile) * Kg, x + size_t(pairSlot) * p.K,
-                gStart, gEnd, lane, fm, fn);
-        }
+    auto reduceOut = [&](float2 acc, uint pairSlot) {
         if (fn == 0u) {
             const uint colOff = tileIdx * 16u + fm;
             tgPart[kSplit * 32u + colOff] = acc.x;
@@ -339,7 +431,33 @@ METAL_FUNC void qw_moe_compact_w4a8_down_impl(
             if (col0 < p.N) dnSlotOut[size_t(pairSlot) * p.N + col0] = v0;
             if (col0 + 8u < p.N) dnSlotOut[size_t(pairSlot) * p.N + col0 + 8u] = v1;
         }
-        if (bi + 1u < uint(cnt)) threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    for (uint bi = 0u; bi < uint(cnt); ) {
+        const uint idxA = uint(off) + bi;
+        const uint slotA = sortedOut ? idxA : uint(sortedPairIdx[idxA]);
+        if (bi + 1u < uint(cnt)) {
+            const uint idxB = idxA + 1u;
+            const uint slotB = sortedOut ? idxB : uint(sortedPairIdx[idxB]);
+            float4 accAB = float4(0.0f);
+            if (validTile) {
+                accAB = qw_moe_w4a16_tile16_dot_slice2<BITS, SUBS>(
+                    wExp + size_t(rowTile) * Kg, x + size_t(slotA) * p.K, x + size_t(slotB) * p.K,
+                    gStart, gEnd, lane, fm, fn);
+            }
+            reduceOut(accAB.xy, slotA);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            reduceOut(accAB.zw, slotB);
+            bi += 2u;
+        } else {
+            float2 acc = float2(0.0f);
+            if (validTile) {
+                acc = qw_moe_w4a16_tile16_dot_slice<BITS, SUBS>(
+                    wExp + size_t(rowTile) * Kg, x + size_t(slotA) * p.K, gStart, gEnd, lane, fm, fn);
+            }
+            reduceOut(acc, slotA);
+            bi += 1u;
+        }
+        if (bi < uint(cnt)) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -448,7 +566,7 @@ METAL_FUNC void qw_moe_w4a16_tile16_group_acc(
     thread float& acc0, thread float& acc1)
 {
     float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
-    _Pragma("clang loop unroll(disable)")
+    #pragma unroll
     for (uint sub = 0u; sub < SUBS; ++sub) {
         uint4 w8 = uint4(0u);
         uint2 w4 = uint2(0u);
@@ -497,7 +615,7 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
 
     float acc0 = 0.0f, acc1 = 0.0f;
     if (routes >= 4u) {
-        // Hoist route weight `wk` outside the K-group loop and reuse the prefetched G64 dot helper.
+        // Hoist route weight `wk` outside the K-group loop and reuse the prefetched G64/G128 dot helper.
         for (uint r = sgi; r < routes; r += 4u) {
             const int rawExpSigned = ids[t * routes + r];
             if (rawExpSigned < 0) continue;
@@ -512,35 +630,35 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
                 (isCold ? coldW : W) + size_t(expert) * expTiles + size_t(tileIdx) * Kg;
             device const float* xRow = x + size_t(tokenIndexedX ? t : (t * routes + r)) * K + fn;
             float r0 = 0.0f, r1 = 0.0f;
-            if constexpr (SUBS == 2u) {
-                uint4 w8_0 = uint4(0u), w8_1 = uint4(0u);
-                uint2 w4_0 = uint2(0u), w4_1 = uint2(0u);
-                if constexpr (BITS == 8u) {
-                    w8_0 = wRow[0].qs[0][lane]; w8_1 = wRow[0].qs[1][lane];
-                } else {
-                    w4_0 = wRow[0].qs[0][lane]; w4_1 = wRow[0].qs[1][lane];
+            if constexpr (SUBS == 2u || SUBS == 4u) {
+                uint4 w8[SUBS]; uint2 w4[SUBS];
+                #pragma unroll
+                for (uint s = 0u; s < SUBS; ++s) {
+                    if constexpr (BITS == 8u) w8[s] = wRow[0].qs[s][lane];
+                    else w4[s] = wRow[0].qs[s][lane];
                 }
                 half2 sb0 = wRow[0].sb[fm], sb1 = wRow[0].sb[fm + 8u];
                 _Pragma("clang loop unroll(disable)")
                 for (uint g = 0u; g < Kg; ++g) {
-                    const bool hasNext = (g + 1u) < Kg;
-                    uint4 nw8_0 = w8_0, nw8_1 = w8_1;
-                    uint2 nw4_0 = w4_0, nw4_1 = w4_1;
+                    uint4 nw8[SUBS]; uint2 nw4[SUBS];
                     half2 nsb0 = sb0, nsb1 = sb1;
-                    if (hasNext) {
-                        if constexpr (BITS == 8u) {
-                            nw8_0 = wRow[g + 1u].qs[0][lane]; nw8_1 = wRow[g + 1u].qs[1][lane];
-                        } else {
-                            nw4_0 = wRow[g + 1u].qs[0][lane]; nw4_1 = wRow[g + 1u].qs[1][lane];
+                    if ((g + 1u) < Kg) {
+                        #pragma unroll
+                        for (uint s = 0u; s < SUBS; ++s) {
+                            if constexpr (BITS == 8u) nw8[s] = wRow[g + 1u].qs[s][lane];
+                            else nw4[s] = wRow[g + 1u].qs[s][lane];
                         }
                         nsb0 = wRow[g + 1u].sb[fm]; nsb1 = wRow[g + 1u].sb[fm + 8u];
                     }
                     float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
                     device const float* xf = xRow + size_t(g) * GRP;
-                    qw_moe_w4a16_accum_sub<BITS, SUBS>(w8_0, w4_0, xf, dot0, dot1, xSum);
-                    qw_moe_w4a16_accum_sub<BITS, SUBS>(w8_1, w4_1, xf + 32u, dot0, dot1, xSum);
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) {
+                        qw_moe_w4a16_accum_sub<BITS, SUBS>(w8[s], w4[s], xf + (s << 5u), dot0, dot1, xSum);
+                    }
                     qw_moe_w4a16_fold_sb<BITS>(dot0, dot1, xSum, sb0, sb1, r0, r1);
-                    w8_0 = nw8_0; w8_1 = nw8_1; w4_0 = nw4_0; w4_1 = nw4_1;
+                    #pragma unroll
+                    for (uint s = 0u; s < SUBS; ++s) { w8[s] = nw8[s]; w4[s] = nw4[s]; }
                     sb0 = nsb0; sb1 = nsb1;
                 }
             } else {

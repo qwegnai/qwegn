@@ -56,8 +56,8 @@ struct QWMTPBatchedMLP {
         let mlaOut = maxMLAChannels(geometry: geometry)
         let maxOut = max(geometry.intermediate,
                          max(geometry.gdnZChannels,
-                             max(geometry.qHeads * geometry.headDim,
-                                 max(geometry.qHeads * geometry.vHeadDim,
+                             max(geometry.maxQHeads * geometry.headDim,
+                                 max(geometry.maxQHeads * geometry.vHeadDim,
                                      max(hcaOut, max(mbsaIdxCols, mlaOut))))))
         return max(1, maxOut / 128)
     }
@@ -101,8 +101,8 @@ struct QWMTPBatchedMLP {
         let mbsaIdxCols = geometry.mbsaIdxCols
         let mlaOutCols = Self.maxMLAChannels(geometry: geometry)
         let outChannels = max(geometry.gdnZChannels,
-                              max(geometry.qHeads * geometry.headDim,
-                                  max(geometry.qHeads * geometry.vHeadDim,
+                              max(geometry.maxQHeads * geometry.headDim,
+                                  max(geometry.maxQHeads * geometry.vHeadDim,
                                       max(hcaOutCols, max(mbsaIdxCols, mlaOutCols)))))
         sumViews = (0..<rows).map { row in
             QWTensorValue(region: sumStorage.region, offset: sumStorage.offset + row * Self.sumStride(geometry: geometry) * 4,
@@ -119,8 +119,8 @@ struct QWMTPBatchedMLP {
     func encodeProjection(_ enc: any MTLComputeCommandEncoder, input: QWTensorValue,
                           weight: QWWeightView, output: QWTensorValue, activeRows: Int? = nil) throws {
         let count = activeRows ?? rows
-        let attnOutCols = geometry.qHeads * geometry.headDim
-        let vOutCols = geometry.qHeads * geometry.vHeadDim
+        let attnOutCols = geometry.maxQHeads * geometry.headDim
+        let vOutCols = geometry.maxQHeads * geometry.vHeadDim
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         let hcaCfg = geometry.hcaConfig
         let hcaIn1 = hcaCfg.map { $0.qLoraRank + $0.headDim } ?? 0
@@ -159,30 +159,39 @@ struct QWMTPBatchedMLP {
         let dMlaRope = decMla?.qkRopeHeadDim ?? hMla?.qkRopeHeadDim ?? geometry.qkRopeHeadDim
         let dMlaV = decMla?.vHeadDim ?? hMla?.vHeadDim ?? geometry.vHeadDim
         let dMlaQHeads = decMla?.qHeads ?? hMla?.qHeads ?? geometry.qHeads
+        let dMlaSwaQHeads = decMla?.swaQHeads ?? dMlaQHeads
         let dMlaInlineGate = (decMla?.outputGateMode ?? (geometry.attnOutputGate ? .elementWiseFromQLora : .none))
             == .elementWiseFromQLora
         let dMlaHiddenGateCols = (decMla?.outputGateMode == .elementWiseFromHidden)
             ? (dMlaQHeads * dMlaV) : 0
+        let dMlaSwaHiddenGateCols = (decMla?.outputGateMode == .elementWiseFromHidden)
+            ? (dMlaSwaQHeads * dMlaV) : 0
         let hasDecMla = (decMla != nil || hMla != nil)
         let dMlaLatDense = hasDecMla ? ((dMlaDirectQ ? 0 : dMlaQRank) + dMlaKvRank + dMlaRope) : 0
         let dMlaLatSparse = hasDecMla ? (dMlaLatDense + dMlaIdxD) : 0
         let dMlaQBDense = hasDecMla ? (dMlaQHeads * (dMlaNope + dMlaRope + (dMlaInlineGate ? dMlaV : 0))) : 0
+        let dMlaQBSwa = hasDecMla ? (dMlaSwaQHeads * (dMlaNope + dMlaRope + (dMlaInlineGate ? dMlaV : 0))) : 0
         let dMlaQBSparse = hasDecMla ? (dMlaQBDense + dMlaIdxH * dMlaIdxD) : 0
         let dMlaKVBCols = hasDecMla ? (dMlaQHeads * (dMlaNope + dMlaV)) : 0
+        let dMlaKVBSwaCols = hasDecMla ? (dMlaSwaQHeads * (dMlaNope + dMlaV)) : 0
         let dMlaQBInCols = dMlaDirectQ ? geometry.hidden : dMlaQRank
         let kdaFgbCols = geometry.kdaFgbChannels
         let mbsaIdxCols = geometry.mbsaIdxCols
         let validDecMlaLat = hasDecMla && weight.k == geometry.hidden
             && (weight.n == dMlaLatDense || weight.n == dMlaLatSparse
                 || weight.n == dMlaLatDense + dMlaHiddenGateCols
-                || weight.n == dMlaLatSparse + dMlaHiddenGateCols)
+                || weight.n == dMlaLatSparse + dMlaHiddenGateCols
+                || weight.n == dMlaLatDense + dMlaSwaHiddenGateCols
+                || weight.n == dMlaLatSparse + dMlaSwaHiddenGateCols)
         let validDecMlaQB = hasDecMla && weight.k == dMlaQBInCols
-            && (weight.n == dMlaQBDense || weight.n == dMlaQBSparse)
-        let validDecMlaKVB = hasDecMla && weight.k == dMlaKvRank && weight.n == dMlaKVBCols
+            && (weight.n == dMlaQBDense || weight.n == dMlaQBSparse || weight.n == dMlaQBSwa)
+        let validDecMlaKVB = hasDecMla && weight.k == dMlaKvRank
+            && (weight.n == dMlaKVBCols || weight.n == dMlaKVBSwaCols)
         let validNoPEKVB = geometry.usesNoPEMLA && weight.k == geometry.kvLoraRank
             && weight.n == attnOutCols + vOutCols
         let validProj = (weight.n == geometry.hidden
                 && (weight.k == geometry.gdnZChannels || weight.k == attnOutCols
+                    || weight.k == dMlaQHeads * dMlaV || weight.k == dMlaSwaQHeads * dMlaV
                     || weight.k == vOutCols || weight.k == hcaOutCols))
             || ((weight.n == geometry.attnTotalN || weight.n == geometry.attnProjTotalN) && weight.k == geometry.hidden)
             || (mbsaIdxCols > 0 && weight.n == mbsaIdxCols && weight.k == geometry.hidden)

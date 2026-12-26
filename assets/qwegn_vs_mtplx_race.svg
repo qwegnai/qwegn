@@ -386,6 +386,6 @@
     <text x="65" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#7dd3fc">M5 MAX</text>
     <text x="65" y="45" text-anchor="middle" class="mono" font-size="13" fill="#94a3b8">128 GB</text>
     <text x="128" y="27" class="mono" font-size="13" font-weight="700" fill="#e2e8f0">Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory</text>
-    <text x="128" y="47" class="mono" font-size="13" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.57.0 vs MTPLX v3.0.1 · 0 Steady Allocs</text>
+    <text x="128" y="47" class="mono" font-size="13" fill="#94a3b8">585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+ · Qwegn v0.57.1 vs MTPLX v3.0.1 · 0 Steady Allocs</text>
   </g>
 </svg>

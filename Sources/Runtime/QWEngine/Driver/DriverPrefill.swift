@@ -129,7 +129,7 @@ extension QWEngineDriver {
                 row: T - 1, cols: H, flushGPU: false
             )
         }
-        if exportTapSink == nil, let mtpPromptEmbeddings, dflashDrafter == nil, dsparkDrafter == nil {
+        if exportTapSink == nil, let mtpPromptEmbeddings, dflashDrafter == nil, dsparkDrafter == nil, dflyDrafter == nil {
             let src = psc.x.region.buffer.contents().advanced(by: psc.x.region.base + psc.x.offset)
             let dst = mtpPromptEmbeddings.region.buffer.contents().advanced(by: mtpPromptEmbeddings.region.base + mtpPromptEmbeddings.offset)
             memcpy(dst, src, T * H * 2)
@@ -216,7 +216,8 @@ extension QWEngineDriver {
 
         let needsSeedingPass = (exportTapSink == nil) && (mtpPromptEmbeddings != nil
             || (dflashDrafter != nil && dflashCapture != nil)
-            || (dsparkDrafter != nil && dsparkCapture != nil))
+            || (dsparkDrafter != nil && dsparkCapture != nil)
+            || (dflyDrafter != nil))
         if needsSeedingPass {
             if T >= 1024 {
                 activeEnc = nil

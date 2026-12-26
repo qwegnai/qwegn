@@ -27,6 +27,9 @@ inline void qwg_mhc_controls(thread const float* tot, float totSS, uint width, f
         : rsqrt(meanSq + effEps);
     const float hcEps = (C == 4u) ? QW_FC_MHC_HC_EPS : 0.0f;
 
+    const bool isIHC = (C == 4u && realIterations == 0u);
+    const float postScale = isIHC ? QW_MHC_POST_SCALE : 2.0f;
+    const float postEps = isIHC ? hcEps : 0.0f;
     #pragma unroll
     for (uint c = 0u; c < C; ++c) {
         const float lPre = tot[c] * rstd + routerB[c];
@@ -38,7 +41,20 @@ inline void qwg_mhc_controls(thread const float* tot, float totSS, uint width, f
             sPre[c] = newPre;
         }
         const float lPost = tot[C + c] * rstd + routerB[C + c];
-        if (writeCtrl) ctrl[c] = 2.0f / (1.0f + exp(-lPost));
+        if (writeCtrl) ctrl[c] = postScale / (1.0f + exp(-lPost)) + postEps;
+    }
+
+    if (realIterations == 0u) {
+        if (writeCtrl) {
+            #pragma unroll
+            for (uint i = 0u; i < C; ++i) {
+                #pragma unroll
+                for (uint j = 0u; j < C; ++j) {
+                    ctrl[C + i * C + j] = (i == j) ? 1.0f : 0.0f;
+                }
+            }
+        }
+        return;
     }
 
     float m[C * C];
@@ -185,6 +201,7 @@ inline void qwg_mhc_controls4_simd(threadgroup const float* tots, uint width, fl
     const float meanSq = tots[0] / float(width);
     const float rstd = QW_FC_MHC_ADDITIVE_EPS ? (1.0f / (sqrt(meanSq) + eps)) : rsqrt(meanSq + eps);
     const float hcEps = QW_FC_MHC_HC_EPS;
+    const bool isIHC = (realIterations == 0u);
     if (lane < 4u) {
         const float lPre = tots[1u + lane] * rstd + routerB[lane];
         const float newPre = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
@@ -195,9 +212,15 @@ inline void qwg_mhc_controls4_simd(threadgroup const float* tots, uint width, fl
             sPre[lane] = newPre;
         }
         const float lPost = tots[5u + lane] * rstd + routerB[4u + lane];
-        if (writeCtrl) ctrl[lane] = 2.0f / (1.0f + exp(-lPost));
+        if (writeCtrl) {
+            ctrl[lane] = (isIHC ? QW_MHC_POST_SCALE : 2.0f) / (1.0f + exp(-lPost)) + (isIHC ? hcEps : 0.0f);
+        }
     }
     const uint e = lane & 15u;
+    if (isIHC) {
+        if (writeCtrl && lane < 16u) ctrl[4u + e] = ((e >> 2u) == (e & 3u)) ? 1.0f : 0.0f;
+        return;
+    }
     float m = tots[9u + e] * rstd + routerB[8u + e];
     m = exp(m - quad_max(m));
     m = m * (1.0f / quad_sum(m)) + hcEps;

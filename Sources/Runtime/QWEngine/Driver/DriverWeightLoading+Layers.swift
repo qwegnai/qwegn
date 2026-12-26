@@ -478,7 +478,8 @@ extension QWEngineDriver.WeightLoader {
                         ws.append(try loadDecoupledMLAAttnLayer(
                             blk: blk, layer: l, ln1: ln1, ln2: ln2,
                             gu: gu, down: down, moe: moe, geometry: geometry,
-                            gatedNorms: gatedNorms))
+                            gatedNorms: gatedNorms,
+                            postSelfAttnNorm: postSelfAttn, postFFNNorm: postFFN))
                         continue
                     }
                     let lKind = geometry.descriptor.layerTypes.indices.contains(l)

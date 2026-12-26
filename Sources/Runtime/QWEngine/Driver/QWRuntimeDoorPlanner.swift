@@ -103,6 +103,7 @@ public enum QWRuntimeDoorPlanner {
         mtpDrafts: Int,
         isVariationalMTP: Bool = false,
         hasDSpark: Bool,
+        hasDFly: Bool = false,
         hasEcho: Bool,
         dflashSpecs: [QWHalPipelineSpec],
         swigluClamps: [QWSwiGLUClampSpec],
@@ -225,6 +226,7 @@ public enum QWRuntimeDoorPlanner {
 
         specs.append(contentsOf: QWMTPDraftEncoder.requiredPipelineSpecs(needsMTP: needsMTP))
         if hasDSpark { specs.append(contentsOf: QWDSparkDrafter.requiredPipelineSpecs(halCaps: halCaps)) }
+        if hasDFly { specs.append(contentsOf: QWDFlyDrafter.requiredPipelineSpecs(kvMode: kvMode)) }
         if hasEcho { specs.append(contentsOf: QWEchoDraftEncoder.requiredPipelineSpecs()) }
 
         let includeBatchMLP = needsMTP || (geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil)

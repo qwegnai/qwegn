@@ -128,6 +128,8 @@ extension QWHal {
         fc.setConstantValue(&directBias, type: .bool, index: 246)
         var swRot = swigluRotated ?? weightBasis.rotatesActivations
         fc.setConstantValue(&swRot, type: .bool, index: 247)
+        var mhcPostScale = geometry.mhcConfig?.postScale ?? Float(2.0)
+        fc.setConstantValue(&mhcPostScale, type: .float, index: 248)
         return fc
     }
 

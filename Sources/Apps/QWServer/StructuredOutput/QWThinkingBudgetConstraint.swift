@@ -73,14 +73,14 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.table = table
         let resolvedBytes = tokenBytes ?? table?.bytes
         self.tokenBytes = resolvedBytes
-        var targets: [[UInt8]] = [Self.endThinkBytes]
+        var targets: [[UInt8]] = []
         if let tag = endThinkCloseTag, !tag.isEmpty {
-            let b = Array(tag.utf8)
-            if !targets.contains(b) { targets.append(b) }
+            targets.append(Array(tag.utf8))
         } else if validId, let tb = resolvedBytes, endThinkTokenId < tb.count, let bytes = tb[endThinkTokenId],
-                  let s = String(bytes: bytes, encoding: .utf8), s.hasPrefix("</"), s.hasSuffix(">"),
-                  !targets.contains(bytes) {
+                  let s = String(bytes: bytes, encoding: .utf8), QWChatStreamParser.isThinkCloseTag(s) {
             targets.append(bytes)
+        } else {
+            targets.append(Self.endThinkBytes)
         }
         self.endThinkCloseBytesList = targets
         let resolvedOpenThinkId = openThinkTokenId.flatMap {
@@ -139,7 +139,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         switch currentAllowedDecision() {
         case .forceNewline, .forceEndThink, .forcePostEndThink:
             return false
-        case .unconstrained, .forwardInner:
+        case .unconstrained, .forwardInner, .forwardInnerOrOpenThink:
             return inner?.allowsSpeculation ?? true
         }
     }
@@ -178,7 +178,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         switch currentAllowedDecision() {
         case .unconstrained:
             return []
-        case .forwardInner:
+        case .forwardInner, .forwardInnerOrOpenThink:
             return inner?.proposeCanonicalDrafts(maxCount: maxCount) ?? []
         case .forceNewline, .forceEndThink, .forcePostEndThink:
             guard let probe = cloneConcrete() else {
@@ -191,7 +191,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
                 case .forceNewline(let t): tok = t
                 case .forceEndThink: tok = endThinkTokenId
                 case .forcePostEndThink(let t): tok = t
-                case .unconstrained, .forwardInner:
+                case .unconstrained, .forwardInner, .forwardInnerOrOpenThink:
                     if out.count < maxCount {
                         out.append(contentsOf: probe.proposeCanonicalDrafts(maxCount: maxCount - out.count))
                     }
@@ -216,7 +216,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             if !hasValidEndThink || forceCloseTriggered { return (false, true, false, false) }
             return (false, true, (maxThinkingTokens - thinkingTokens) > 16, false)
         }
-        if state.awaitingOpen { return true }
+        if state.awaitingOpen { return inner?.isUnconstrainedNow ?? true }
         if state.forcingPost { return false }
         if state.inThinking { return state.allowSpec }
         return inner?.isUnconstrainedNow ?? true
@@ -241,12 +241,16 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         case forcePostEndThink(Int)
         case unconstrained
         case forwardInner
+        case forwardInnerOrOpenThink(Int)
     }
 
     private func currentAllowedDecision() -> AllowedDecision {
         lock.withLock {
             if awaitingThinkOpen {
-                return .unconstrained
+                if let openId = openThinkTokenId {
+                    return .forwardInnerOrOpenThink(openId)
+                }
+                return .forwardInner
             }
             if !inThinking {
                 if postEndThinkActive && postEndThinkIndex < postEndThinkTokenIds.count {
@@ -279,6 +283,13 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             return nil
         case .forwardInner:
             return try inner?.allowedTokens()
+        case .forwardInnerOrOpenThink(let openId):
+            guard var innerAllowed = try inner?.allowedTokens() else { return nil }
+            if !innerAllowed.contains(openId) {
+                innerAllowed.append(openId)
+                innerAllowed.sort()
+            }
+            return innerAllowed
         }
     }
 
@@ -300,6 +311,13 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             return false
         case .forwardInner:
             return try inner?.writeAllowedTokens(into: &scratch) ?? false
+        case .forwardInnerOrOpenThink(let openId):
+            guard try inner?.writeAllowedTokens(into: &scratch) ?? false else { return false }
+            if !scratch.contains(openId) {
+                scratch.append(openId)
+                scratch.sort()
+            }
+            return true
         }
     }
 

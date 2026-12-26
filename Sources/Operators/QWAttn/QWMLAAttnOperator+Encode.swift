@@ -66,19 +66,19 @@ extension QWMLAAttnOperator {
         enc.setBytes(&absP, length: MemoryLayout<AbsorbParams>.stride, index: 3)
         if absorbNAX {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: (kvLoraRank + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
+                MTLSize(width: (kvLoraRank + 63) / 64, height: (rows + 63) / 64, depth: Int(absP.qHeads)),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                 pipeline: pso
             )
         } else if absorbMMA {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: qHeads, height: (rows + 31) / 32, depth: kvLoraRank / 128),
+                MTLSize(width: Int(absP.qHeads), height: (rows + 31) / 32, depth: kvLoraRank / 128),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                 pipeline: pso
             )
         } else {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: qHeads, height: mTiles, depth: 1),
+                MTLSize(width: Int(absP.qHeads), height: mTiles, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: pso.clampedPowerOfTwoThreads(512, unit: 128), height: 1, depth: 1),
                 pipeline: pso
             )
@@ -121,19 +121,19 @@ extension QWMLAAttnOperator {
         enc.setBytes(&absP, length: MemoryLayout<AbsorbParams>.stride, index: 3)
         if projUVNAX {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: (vHeadDim + 63) / 64, height: (rows + 63) / 64, depth: qHeads),
+                MTLSize(width: (vHeadDim + 63) / 64, height: (rows + 63) / 64, depth: Int(absP.qHeads)),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                 pipeline: projPSO
             )
         } else if projUVMMA {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: qHeads, height: (rows + 31) / 32, depth: vHeadDim / 128),
+                MTLSize(width: Int(absP.qHeads), height: (rows + 31) / 32, depth: vHeadDim / 128),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
                 pipeline: projPSO
             )
         } else {
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: qHeads, height: mTiles, depth: 1),
+                MTLSize(width: Int(absP.qHeads), height: mTiles, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                 pipeline: projPSO
             )
@@ -144,8 +144,19 @@ extension QWMLAAttnOperator {
         if isDecoupledDSA {
             var total = 0
             for ls in layers {
-                if ls.hasIndexer { total += position * idxDim * 2 }
-                if ls.kPeCache != nil { total += position * ropeDim * 2 }
+                if ls.hasIndexer {
+                    let pRows = ls.hasKeyCompressor ? (position >> poolShift) : position
+                    total += pRows * idxDim * 2
+                    if ls.hasKeyCompressor {
+                        let kp = 1 << poolShift
+                        let openCount = position - (position / kp) * kp
+                        total += openCount * (idxDim * 2 + 12)
+                    }
+                }
+                if ls.kPeCache != nil {
+                    let peRows = ls.kPeRingCap > 0 ? min(position, ls.kPeRingCap) : position
+                    total += peRows * ropeDim * 2
+                }
             }
             return total
         }
@@ -165,7 +176,7 @@ extension QWMLAAttnOperator {
         let openStart = (position / 4) * 4
         var out = Data(capacity: indexerStateBytes(position: position))
         let base = region.pointer
-        for ls in layers {
+        for ls in layers where ls.hasIndexer {
             out.append(base.advanced(by: ls.pooledKeys.offset).assumingMemoryBound(to: UInt8.self),
                        count: pooledBytes)
             for ring in [ls.kPending, ls.gatePending] {
@@ -189,7 +200,7 @@ extension QWMLAAttnOperator {
         let base = region.pointer
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             var src = 0
-            for ls in layers {
+            for ls in layers where ls.hasIndexer {
                 base.advanced(by: ls.pooledKeys.offset)
                     .copyMemory(from: raw.baseAddress!.advanced(by: src), byteCount: pooledBytes)
                 src += pooledBytes
@@ -215,7 +226,7 @@ extension QWMLAAttnOperator {
         let rowBytes = idxDim * 2
         let ringBytes = 2 * ringCap * rowBytes
         var total = 0
-        for i in layers.indices {
+        for (i, ls) in layers.enumerated() where ls.hasIndexer {
             let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
             total += (pos / 4) * rowBytes + ringBytes
         }
@@ -231,7 +242,7 @@ extension QWMLAAttnOperator {
         let ringBytes = ringCap * rowBytes
         var out = Data(capacity: liveSessionStashBytes(trunkPosition: trunkPosition, mtpLayerIndex: mtpLayerIndex, mtpPosition: mtpPosition))
         let base = region.pointer
-        for (i, ls) in layers.enumerated() {
+        for (i, ls) in layers.enumerated() where ls.hasIndexer {
             let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
             precondition(pos / 4 <= maxBlocks)
             let pooledBytes = (pos / 4) * rowBytes
@@ -252,7 +263,7 @@ extension QWMLAAttnOperator {
               data.count == liveSessionStashBytes(trunkPosition: trunkPosition, mtpLayerIndex: mtpLayerIndex, mtpPosition: mtpPosition) else {
             return false
         }
-        for i in layers.indices {
+        for (i, ls) in layers.enumerated() where ls.hasIndexer {
             let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
             if pos / 4 > maxBlocks { return false }
         }
@@ -262,7 +273,7 @@ extension QWMLAAttnOperator {
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let srcBase = raw.baseAddress else { return }
             var src = 0
-            for (i, ls) in layers.enumerated() {
+            for (i, ls) in layers.enumerated() where ls.hasIndexer {
                 let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
                 let pooledBytes = (pos / 4) * rowBytes
                 if pooledBytes > 0 {

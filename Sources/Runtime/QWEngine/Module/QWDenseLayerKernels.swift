@@ -183,6 +183,13 @@ class DenseLayerKernel: @unchecked Sendable {
             }
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
+            if geometry.useSandwichNorm, let postAttn = lw.postSelfAttnNorm {
+                if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                try QWNorm.encodeArbitraryRMSNorm(
+                    enc, hal: driver.hal, x: sc.o16, gamma: postAttn, out: sc.o16,
+                    rows: 1, hidden: geometry.hidden, eps: geometry.postNormEps, hasUnitOffset: true)
+                if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            }
             let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: 1) ? sc.moe.map {
                 (xRot32: $0.xRot32, xPlain32: $0.xPlain32, skipRot32: false)
             } : nil
@@ -202,6 +209,13 @@ class DenseLayerKernel: @unchecked Sendable {
             }
             driver.profileStage("mhc.merge")
             enc = driver.activeEnc ?? context.enc
+            if geometry.useSandwichNorm, let postFFN = lw.postFFNNorm {
+                if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                try QWNorm.encodeArbitraryRMSNorm(
+                    enc, hal: driver.hal, x: sc.dn16, gamma: postFFN, out: sc.dn16,
+                    rows: 1, hidden: geometry.hidden, eps: geometry.postNormEps, hasUnitOffset: true)
+                if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+            }
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
             let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
@@ -358,10 +372,26 @@ class DenseLayerKernel: @unchecked Sendable {
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                            gamma: lw.ln1, controls: mhcControls, out: activeLn1,
                                            rows: T, mergeBranchOut: hasDeferredPrevFFN ? activeDn : nil)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.ln1, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "ln1", row: T - 1, cols: H)
+                enc = driver.activeEnc ?? context.enc
+            }
             driver.profileStage("attn." + Self.profileKind)
             try encodeAttentionPrefill(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.o16, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "attn", row: T - 1, cols: H)
+            }
             driver.profileStage("mhc.router_norm")
             enc = driver.activeEnc ?? context.enc
+            if geometry.useSandwichNorm, let postAttn = lw.postSelfAttnNorm, activeO.shape.dtype == .f16 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWNorm.encodeArbitraryRMSNorm(
+                    enc, hal: driver.hal, x: activeO, gamma: postAttn, out: activeO,
+                    rows: T, hidden: H, eps: geometry.postNormEps, hasUnitOffset: true)
+                enc.memoryBarrier(scope: .buffers)
+            }
             let moeBridge = driver.canFusePreMoENorm(weights: lw, rows: T, isolated: isolated) ? psc.moe.map {
                 (xRot32: driver.prefixRows($0.xRot32, rows: T, cols: H, dt: .f32),
                  xPlain32: driver.prefixRows($0.xPlain32, rows: T, cols: H, dt: .f32),
@@ -370,10 +400,26 @@ class DenseLayerKernel: @unchecked Sendable {
             try driver.encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
                                            gamma: lw.ln2, controls: mhcControls, out: activeLn2,
                                            rows: T, mergeBranchOut: activeO, moeBridge: moeBridge)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.ln2, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "ln2", row: T - 1, cols: H)
+                enc = driver.activeEnc ?? context.enc
+            }
             driver.profileStage("mlp." + Self.profileKind)
             try encodeMLPPrefill(context)
+            if let ts = context.traceStep {
+                try driver.traceActivationStage(psc.dn16, step: ts, phase: "prefill", pos: context.position + T - 1,
+                                                layer: l, physicalLayer: p, stage: "mlp", row: T - 1, cols: H)
+            }
             driver.profileStage("mhc.merge")
             enc = driver.activeEnc ?? context.enc
+            if geometry.useSandwichNorm, let postFFN = lw.postFFNNorm, activeDn.shape.dtype == .f16 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWNorm.encodeArbitraryRMSNorm(
+                    enc, hal: driver.hal, x: activeDn, gamma: postFFN, out: activeDn,
+                    rows: T, hidden: H, eps: geometry.postNormEps, hasUnitOffset: true)
+                enc.memoryBarrier(scope: .buffers)
+            }
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
             let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
@@ -592,6 +638,9 @@ class DenseLayerKernel: @unchecked Sendable {
                 try driver.encodeMHCEnter(curEnc, x: activeX, stream: mhcStream, controls: mhcControls, rows: B)
                 curEnc.memoryBarrier(scope: .buffers)
             }
+            if lw.engram != nil {
+                try driver.encodeEngramIfNeeded(curEnc, physicalLayer: p, mhcStream: mhcStream, imageMask: nil, rows: B)
+            }
             try driver.encodeMHCRouterNorm(
                 curEnc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                 gamma: lw.ln1, controls: mhcControls, out: activeLn1,
@@ -619,6 +668,13 @@ class DenseLayerKernel: @unchecked Sendable {
         } : nil
         if let mhc = lw.mhc, geometry.mhcConfig != nil,
            let mhcStream = psc.mhcStream, let mhcControls = psc.mhcControls {
+            if geometry.useSandwichNorm, let postAttn = lw.postSelfAttnNorm {
+                curEnc.memoryBarrier(scope: .buffers)
+                try QWNorm.encodeArbitraryRMSNorm(
+                    curEnc, hal: driver.hal, x: activeO16, gamma: postAttn, out: activeO16,
+                    rows: B, hidden: H, eps: geometry.postNormEps, hasUnitOffset: true)
+                curEnc.memoryBarrier(scope: .buffers)
+            }
             try driver.encodeMHCRouterNorm(
                 curEnc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
                 gamma: lw.ln2, controls: mhcControls, out: activeLn2,
@@ -661,12 +717,18 @@ class DenseLayerKernel: @unchecked Sendable {
         curEnc.memoryBarrier(scope: .buffers)
         if let _ = lw.mhc, let mhcCfg = geometry.mhcConfig,
            let mhcStream = psc.mhcStream, let mhcControls = psc.mhcControls {
+            let activeDn = driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16)
+            if geometry.useSandwichNorm, let postFFN = lw.postFFNNorm {
+                try QWNorm.encodeArbitraryRMSNorm(
+                    curEnc, hal: driver.hal, x: activeDn, gamma: postFFN, out: activeDn,
+                    rows: B, hidden: H, eps: geometry.postNormEps, hasUnitOffset: true)
+                curEnc.memoryBarrier(scope: .buffers)
+            }
             let isLeave = (p == mhcCfg.end - 1)
             let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
             let nextNeedsFlush = nextP.map { driver.needsFlushBeforeLayer($0) } ?? false
             let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start) && !nextNeedsFlush
             if !deferPostFFN {
-                let activeDn = driver.prefixRows(dnSource, rows: B, cols: H, dt: .f16)
                 if isLeave, mhcCfg.hasExitHead, let exitH = driver.mhcExitHead {
                     try driver.encodeMHCMerge(
                         curEnc, stream: mhcStream, branchOut: activeDn, controls: mhcControls,

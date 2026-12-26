@@ -10,6 +10,7 @@ import QWHead
 import QWGDN
 import QWKV
 import QWMTP
+import QWLoad
 import QWQuant
 
 extension QWEngineDriver {
@@ -130,12 +131,28 @@ extension QWEngineDriver {
         isDFlash: Bool,
         isDSpineBackend: Bool,
         isDSparkBackend: Bool = false,
+        isDFlyBackend: Bool = false,
         selectorTopK: Int? = nil,
         physicalMemoryBytes: Int?,
         requestedSessions: Int? = nil
     ) -> (weights: Int, scratch: Int) {
         guard isDFlash, mtpDrafts > 0 else { return (0, 0) }
         let slots = min(4, gdnSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions))
+        if isDFlyBackend {
+            let resolvedURL: URL? = {
+                if let p = draftPackPath, !p.isEmpty { return URL(fileURLWithPath: p) }
+                if let tp = targetPackPath, !tp.isEmpty { return QWDFlyConfig.resolvePackURL(near: tp) }
+                return nil
+            }()
+            let mainBytes = resolvedURL.flatMap {
+                (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int)
+            } ?? 1_050_000_000
+            let dfSlots = max(1, gdnSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions))
+            let snapBytes = descriptor.dflyConfig.map {
+                QWDFlySessionSlot.snapshotByteCount(config: $0) * dfSlots + (32 << 20)
+            } ?? (64 << 20)
+            return (mainBytes, snapBytes)
+        }
         if isDSparkBackend {
             let resolvedURL: URL? = {
                 if let p = draftPackPath, !p.isEmpty { return URL(fileURLWithPath: p) }
@@ -168,6 +185,27 @@ extension QWEngineDriver {
         }
         let defaultWeights = isDSpineBackend ? 1_920_000_000 : 1_480_000_000
         return (defaultWeights, 256 << 20)
+    }
+
+    static func displayFormatAndBpw(
+        pack: QWQuant.Pack?,
+        weightFormat: QWWeightFormat,
+        geometry: QWModelGeometry
+    ) -> (name: String, bpw: Double) {
+        if let pack,
+           let domExp = pack.tensors.first(where: { $0.key.contains(".experts.") && $0.value.isInt8NAX })?.value {
+            let bpw = Double(domExp.hqGroup * domExp.hqBits + 32) / Double(max(1, domExp.hqGroup))
+            var totalElems: Double = 0
+            var totalBytes: Double = 0
+            for entry in pack.tensors.values {
+                var count = 1
+                for dim in entry.shape { count *= dim }
+                totalElems += Double(count)
+                totalBytes += Double(PlaneLayout.resolve(entry)?.byteCount(entry) ?? 0)
+            }
+            return ("W\(domExp.hqBits)A8_G\(domExp.hqGroup)", totalElems > 0 ? (totalBytes * 8.0 / totalElems) : bpw)
+        }
+        return (weightFormat.name, weightFormat.effectiveBitsPerWeight(geometry: geometry))
     }
 
     /// The geometry and prefill chunk size fitting resident weights inside the UMA budget.

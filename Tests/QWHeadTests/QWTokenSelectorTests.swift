@@ -382,4 +382,38 @@ final class QWTokenSelectorTests: XCTestCase {
         XCTAssertThrowsError(try verifySel.readGPUVerifyResolution(draftCount: draftCount))
         XCTAssertEqual(act.steadyStateAllocs, 0)
     }
+
+    func testStochasticDraftPureTempWithAndWithoutRepetition() throws {
+        let hal = try makeHal()
+        let vocab = 1024
+        let bytes = QWTokenSelector.allocationBytes(vocabLimit: vocab, vocabulary: vocab, maxRows: 2)
+            + vocab * 4 + 256
+        let buf = try XCTUnwrap(hal.device.makeBuffer(length: bytes, options: .storageModeShared))
+        let alloc = QWSubAllocator(region: QWMRegion(buffer: buf, base: 0, length: bytes))
+        let selector = try QWTokenSelector(vocabLimit: vocab, allocator: alloc, vocabulary: vocab, maxRows: 2)
+        let logits = try alloc.allocate(QWTensorShape([vocab], .f32))
+        let dest = try alloc.allocate(QWTensorShape([1], .i32))
+        let lp = logits.region.pointer.advanced(by: logits.offset).assumingMemoryBound(to: Float.self)
+        for i in 0..<vocab { lp[i] = Float(i) * 0.001 }
+        lp[777] = 10.0
+
+        let pNoRep = QWStochasticSelectionParams(
+            temperature: 0.9, topK: vocab, topP: 1.0, repetitionPenalty: 1.0, seed: 42, philoxOffsetBase: 0)
+        try submit(hal) { enc in
+            try selector.encodeStochasticDraft(
+                enc, hal: hal, logits: logits, params: pNoRep, rows: 1, destination: dest)
+        }
+        let tok1 = try selector.completedTokens(from: dest, count: 1)[0]
+        XCTAssertTrue((0..<vocab).contains(tok1))
+
+        let pRep = QWStochasticSelectionParams(
+            temperature: 0.9, topK: vocab, topP: 1.0, repetitionPenalty: 1.15, seed: 42, philoxOffsetBase: 0)
+        try submit(hal) { enc in
+            try selector.encodeStochasticDraft(
+                enc, hal: hal, logits: logits, params: pRep, rows: 1, destination: dest,
+                repetitionHistoryByRow: [[777, 12, 34]])
+        }
+        let tok2 = try selector.completedTokens(from: dest, count: 1)[0]
+        XCTAssertTrue((0..<vocab).contains(tok2))
+    }
 }

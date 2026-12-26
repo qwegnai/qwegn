@@ -478,6 +478,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
 
     public static let defaultThinkTags: [(open: String, close: String)] = [
         ("<think>", "</think>"),
+        ("<think:opensource>", "</think:opensource>"),
         ("<ernie:think>", "</ernie:think>"),
         ("[THINK]", "[/THINK]"),
     ]
@@ -490,8 +491,9 @@ public final class QWChatStreamParser: @unchecked Sendable {
     private var allowChannelProtocol: Bool
     var toolEnvelopes: [QWToolCallEnvelope]
     var toolOpenTags: [String]
-    private let thinkOpenTags: [String]
-    private let thinkCloseTags: [String]
+    private var thinkOpenTags: [String]
+    private var thinkCloseTags: [String]
+    private var activeThinkCloseTag: String?
     var buffer = ""
     private var leadingPending = true
     private var contentEmitted = false
@@ -528,6 +530,7 @@ public final class QWChatStreamParser: @unchecked Sendable {
         self.toolOpenTags = toolEnvelopes.map(\.openTag)
         self.thinkOpenTags = thinkTags.map(\.open)
         self.thinkCloseTags = thinkTags.map(\.close)
+        self.activeThinkCloseTag = (startsInReasoning && allowReasoningTags && thinkTags.count == 1) ? thinkTags[0].close : nil
     }
 
     public func setStartsInReasoning(
@@ -535,7 +538,8 @@ public final class QWChatStreamParser: @unchecked Sendable {
         allowReasoningTags: Bool? = nil,
         allowInk2Markers: Bool? = nil,
         allowChannelProtocol: Bool? = nil,
-        toolEnvelopes: [QWToolCallEnvelope]? = nil
+        toolEnvelopes: [QWToolCallEnvelope]? = nil,
+        thinkTags: [(open: String, close: String)]? = nil
     ) {
         lock.withLock {
             guard buffer.isEmpty && _reasoning.isEmpty && _content.isEmpty && _toolText.isEmpty else { return }
@@ -546,7 +550,12 @@ public final class QWChatStreamParser: @unchecked Sendable {
                 self.toolEnvelopes = toolEnvelopes
                 self.toolOpenTags = toolEnvelopes.map(\.openTag)
             }
+            if let thinkTags, !thinkTags.isEmpty {
+                self.thinkOpenTags = thinkTags.map(\.open)
+                self.thinkCloseTags = thinkTags.map(\.close)
+            }
             mode = (startsInReasoning && self.allowReasoningTags) ? .reasoning : .content
+            activeThinkCloseTag = (startsInReasoning && self.allowReasoningTags && self.thinkCloseTags.count == 1) ? self.thinkCloseTags[0] : nil
         }
     }
 
@@ -561,24 +570,6 @@ public final class QWChatStreamParser: @unchecked Sendable {
         lock.withLock {
             drain(final: true)
         }
-    }
-
-    /// Longest suffix of `text` that is a proper prefix of one of `tags`.
-    func heldMarkerSuffixCount(_ text: String, tags: [String]) -> Int {
-        Self.heldSuffix(text, tags: tags)
-    }
-
-    private static func heldSuffix(_ text: String, tags: [String]) -> Int {
-        var best = 0
-        for tag in tags {
-            let maxLen = min(tag.count - 1, text.count)
-            guard maxLen > best else { continue }
-            for len in stride(from: maxLen, to: best, by: -1) where text.hasSuffix(String(tag.prefix(len))) {
-                best = len
-                break
-            }
-        }
-        return best
     }
 
     func emitSubstring(_ text: Substring, as targetMode: DeltaTarget, into out: inout [Delta]) {
@@ -674,31 +665,26 @@ public final class QWChatStreamParser: @unchecked Sendable {
                 if leadingPending {
                     buffer = String(buffer.drop(while: { $0.isWhitespace }))
                     if !final && allowInk2Markers && Self.heldSuffix(buffer, tags: inkTags) >= 2 { return out }
-                    if let openTag = thinkOpenTags.first(where: { buffer.hasPrefix($0) }) {
-                        buffer.removeFirst(openTag.count)
+                    if let idx = thinkOpenTags.firstIndex(where: { buffer.hasPrefix($0) }) {
+                        buffer.removeFirst(thinkOpenTags[idx].count)
+                        activeThinkCloseTag = thinkCloseTags[idx]
                         continue
                     }
                     if buffer.isEmpty { return out }
                     if !final && thinkOpenTags.contains(where: { $0.hasPrefix(buffer) }) { return out }
                     leadingPending = false
                 }
-                let close = Self.earliestTagRange(in: buffer, tags: thinkCloseTags)
-                let tool = allowToolCalls ? Self.earliestTagRange(in: buffer, tags: toolOpenTags) : nil
-                if let close, tool.map({ close.lowerBound < $0.lowerBound }) ?? true {
+                let activeCloseTags = activeThinkCloseTag.map { [$0] } ?? thinkCloseTags
+                if let close = Self.earliestTagRange(in: buffer, tags: activeCloseTags) {
                     emit(buffer[..<close.lowerBound], as: .reasoning, into: &out)
                     buffer = String(buffer[close.upperBound...])
                     mode = .content
                     leadingPending = false
                     sawReasoningClose = true
+                    activeThinkCloseTag = nil
                     continue
                 }
-                if let tool {
-                    emit(buffer[..<tool.lowerBound], as: .reasoning, into: &out)
-                    buffer = String(buffer[tool.lowerBound...])
-                    mode = .toolCall
-                    continue
-                }
-                let activeTags = (allowToolCalls ? (thinkCloseTags + toolOpenTags) : thinkCloseTags) + inkTags + chTags
+                let activeTags = activeCloseTags + inkTags + chTags
                 let hold = final ? 0 : Self.heldSuffix(buffer, tags: activeTags)
                 let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
                 emit(buffer[..<cut], as: .reasoning, into: &out)
@@ -710,9 +696,10 @@ public final class QWChatStreamParser: @unchecked Sendable {
                     if allowReasoningTags && !contentEmitted {
                         if let nonWS = buffer.firstIndex(where: { !$0.isWhitespace }) {
                             let afterWS = buffer[nonWS...]
-                            if let openTag = thinkOpenTags.first(where: { afterWS.hasPrefix($0) }) {
-                                buffer = String(afterWS.dropFirst(openTag.count))
+                            if let idx = thinkOpenTags.firstIndex(where: { afterWS.hasPrefix($0) }) {
+                                buffer = String(afterWS.dropFirst(thinkOpenTags[idx].count))
                                 mode = .reasoning
+                                activeThinkCloseTag = thinkCloseTags[idx]
                                 leadingPending = true
                                 continue
                             }

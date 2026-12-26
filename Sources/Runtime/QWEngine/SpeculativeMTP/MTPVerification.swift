@@ -495,11 +495,19 @@ extension QWEngineDriver {
             } : nil
             if let mhc = weights.mhc, geometry.mhcConfig != nil,
                let mhcStream = window.mhcStream, let mhcControls = window.mhcControls {
+                let attnBranch = prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
                 enc.memoryBarrier(scope: .buffers)
+                if geometry.useSandwichNorm, let postAttn = weights.postSelfAttnNorm {
+                    if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                    try QWNorm.encodeArbitraryRMSNorm(
+                        enc, hal: hal, x: attnBranch, gamma: postAttn, out: attnBranch,
+                        rows: activeRows, hidden: h, eps: geometry.postNormEps, hasUnitOffset: true)
+                    if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                }
                 try encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
                                         gamma: weights.ln2, controls: mhcControls, out: normalized,
                                         rows: activeRows,
-                                        mergeBranchOut: prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16),
+                                        mergeBranchOut: attnBranch,
                                         moeBridge: moeBridge)
                 enc.memoryBarrier(scope: .buffers)
             } else if let gn = weights.gatedNorms, geometry.useSandwichNorm {
@@ -575,6 +583,14 @@ extension QWEngineDriver {
             try beginStage(.norm)
             if let _ = weights.mhc, let mhcCfg = geometry.mhcConfig,
                let mhcStream = window.mhcStream, let mhcControls = window.mhcControls {
+                if geometry.useSandwichNorm, let postFFN = weights.postFFNNorm {
+                    let mlpBranch = prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
+                    if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                    try QWNorm.encodeArbitraryRMSNorm(
+                        enc, hal: hal, x: mlpBranch, gamma: postFFN, out: mlpBranch,
+                        rows: activeRows, hidden: h, eps: geometry.postNormEps, hasUnitOffset: true)
+                    if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
+                }
                 let isLeave = (p == mhcCfg.end - 1)
                 let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
                 let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)

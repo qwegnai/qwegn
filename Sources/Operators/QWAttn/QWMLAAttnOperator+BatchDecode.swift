@@ -40,6 +40,7 @@ extension QWMLAAttnOperator {
         let callLatStride = latentStride(for: mlaW, state: state)
         let kNormRMS = mlaW.indexerKNormIsRMS ?? indexerKNormIsRMS
         let ropeFlags: UInt32 = (ropeInterleave ? 1 : 0) | (hasMRoPE ? 2 : 0) | (kNormRMS ? 4 : 0)
+            | (state.hasKeyCompressor ? 16 : 0)
 
         var gatedFlags: UInt32 = 0
         let qAW = mlaW.qAGatedNorm?.weight ?? mlaW.qANormW
@@ -80,7 +81,9 @@ extension QWMLAAttnOperator {
             qAGatingWeight: mlaW.qAGatedNorm?.gatingWeight ?? 1.0,
             kvAGatingWeight: mlaW.kvAGatedNorm?.gatingWeight ?? 1.0,
             alphaQ: mlaW.alphaQ ?? alphaQ,
-            alphaKV: mlaW.alphaKV ?? alphaKV
+            alphaKV: mlaW.alphaKV ?? alphaKV,
+            kPeRingMask: UInt32(state.kPeRingCap > 0 ? (state.kPeRingCap - 1) : 0),
+            kPendRingMask: UInt32(state.hasKeyCompressor ? (ringCap - 1) : 0)
         )
     }
 
@@ -103,15 +106,21 @@ extension QWMLAAttnOperator {
             cursor = align256(cursor + max(256, bytes))
             return off
         }
-        var offs: [(kPend: Int, gatePend: Int, pooled: Int, kPe: Int, hasIdx: Bool)] = []
+        var offs: [(kPend: Int, gatePend: Int, mropePend: Int, pooled: Int, kPe: Int, kPeCap: Int, qH: Int, win: Int, isSWA: Bool, hasIdx: Bool, hasComp: Bool)] = []
         offs.reserveCapacity(layers.count)
         for ls in layers {
             let hasIdx = ls.hasIndexer
-            let kOff = (isDecoupledDSA || !hasIdx) ? 0 : reserve(ringCap * idxDim * 2)
+            let hasComp = ls.hasKeyCompressor
+            let isSWA = ls.isSliding
+            let lsWin = ls.slidingWindow
+            let lsQH = ls.qHeads > 0 ? ls.qHeads : qHeads
+            let kOff = ((!isDecoupledDSA || hasComp) && hasIdx) ? reserve(ringCap * idxDim * 2) : 0
             let gOff = (isDecoupledDSA || !hasIdx) ? 0 : reserve(ringCap * idxDim * 2)
+            let mpOff = hasComp ? reserve(ringCap * 3 * 4) : 0
             let pOff = hasIdx ? reserve(((blocks + 7) & ~7) * idxDim * 2) : reserve(0)
-            let peOff = (isDecoupledDSA && ropeDim > 0) ? reserve(((peCapRows + 7) & ~7) * ropeDim * 2) : 0
-            offs.append((kOff, gOff, pOff, peOff, hasIdx))
+            let lsPeCap = (isDecoupledDSA && ropeDim > 0) ? (isSWA ? max(1024, ls.kPeRingCap) : peCapRows) : 0
+            let peOff = lsPeCap > 0 ? reserve(((lsPeCap + 7) & ~7) * ropeDim * 2) : 0
+            offs.append((kOff, gOff, mpOff, pOff, peOff, lsPeCap, lsQH, lsWin, isSWA, hasIdx, hasComp))
         }
         let totalBytes = max(4096, cursor)
         guard let buf = hal.device.makeBuffer(length: totalBytes, options: .storageModeShared) else {
@@ -124,17 +133,27 @@ extension QWMLAAttnOperator {
         var built: [LayerState] = []
         built.reserveCapacity(layers.count)
         for (i, o) in offs.enumerated() {
-            let kPe: QWTensorValue? = (isDecoupledDSA && ropeDim > 0)
-                ? QWTensorValue(region: reg, offset: o.kPe, shape: QWTensorShape([peCapRows, ropeDim], .f16))
+            let kPe: QWTensorValue? = o.kPeCap > 0
+                ? QWTensorValue(region: reg, offset: o.kPe, shape: QWTensorShape([o.kPeCap, ropeDim], .f16))
+                : nil
+            let mp: QWTensorValue? = o.hasComp
+                ? QWTensorValue(region: reg, offset: o.mropePend, shape: QWTensorShape([ringCap, 3], .i32))
                 : nil
             built.append(LayerState(
                 fullAttentionIndex: i,
-                kPending: QWTensorValue(region: reg, offset: o.kPend, shape: QWTensorShape([isDecoupledDSA || !o.hasIdx ? 1 : ringCap, storedIdxCols], .f16)),
+                kPending: QWTensorValue(region: reg, offset: o.kPend, shape: QWTensorShape([(!isDecoupledDSA || o.hasComp) && o.hasIdx ? ringCap : 1, storedIdxCols], .f16)),
                 gatePending: QWTensorValue(region: reg, offset: o.gatePend, shape: QWTensorShape([isDecoupledDSA || !o.hasIdx ? 1 : ringCap, storedIdxCols], .f16)),
                 pooledKeys: QWTensorValue(region: reg, offset: o.pooled, shape: QWTensorShape([o.hasIdx ? blocks : 1, storedIdxCols], .f16)),
                 kPeCache: kPe,
                 coarseCSR: nil,
-                hasIndexer: o.hasIdx
+                hasIndexer: o.hasIdx,
+                qHeads: o.qH,
+                isSliding: o.isSWA,
+                slidingWindow: o.win,
+                invFreqIndex: layers[i].invFreqIndex,
+                kPeRingCap: o.isSWA ? o.kPeCap : 0,
+                mropePosPending: mp,
+                hasKeyCompressor: o.hasComp
             ))
         }
         return SessionState(region: reg, layers: built, maxContext: ctx, maxBlocks: blocks)
@@ -157,7 +176,9 @@ extension QWMLAAttnOperator {
         let capLimit = max(sessionState.maxBlocks, sessionState.maxContext)
         for (i, ls) in sessionState.layers.enumerated() {
             let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
-            let limit = isDecoupledDSA ? (ls.hasIndexer ? sessionState.maxBlocks : capLimit) : (sessionState.maxBlocks * 4)
+            let limit = isDecoupledDSA
+                ? ((ls.hasIndexer && !ls.hasKeyCompressor) ? sessionState.maxBlocks : capLimit)
+                : (sessionState.maxBlocks * 4)
             if pos > limit { return false }
         }
         withExtendedLifetime(sessionState.region.buffer) {
@@ -167,15 +188,28 @@ extension QWMLAAttnOperator {
                 if isDecoupledDSA {
                     for (i, ls) in sessionState.layers.enumerated() {
                         let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
-                        let idxBytes = ls.hasIndexer ? (pos * idxDim * 2) : 0
-                        let peBytes = pos * ropeDim * 2
-                        if idxBytes > 0 {
-                            base.advanced(by: ls.pooledKeys.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: idxBytes)
-                            src += idxBytes
+                        if ls.hasIndexer {
+                            let pRows = ls.hasKeyCompressor ? (pos >> poolShift) : pos
+                            let idxBytes = pRows * idxDim * 2
+                            if idxBytes > 0 {
+                                base.advanced(by: ls.pooledKeys.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: idxBytes)
+                                src += idxBytes
+                            }
+                            if ls.hasKeyCompressor, let mp = ls.mropePosPending {
+                                let kBytes = ringCap * idxDim * 2
+                                base.advanced(by: ls.kPending.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: kBytes)
+                                src += kBytes
+                                base.advanced(by: mp.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: ringCap * 12)
+                                src += ringCap * 12
+                            }
                         }
-                        if peBytes > 0, let kPe = ls.kPeCache {
-                            base.advanced(by: kPe.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: peBytes)
-                            src += peBytes
+                        if let kPe = ls.kPeCache {
+                            let peRows = ls.kPeRingCap > 0 ? min(pos, ls.kPeRingCap) : pos
+                            let peBytes = peRows * ropeDim * 2
+                            if peBytes > 0 {
+                                base.advanced(by: kPe.offset).copyMemory(from: srcBase.advanced(by: src), byteCount: peBytes)
+                                src += peBytes
+                            }
                         }
                     }
                 } else {
@@ -215,13 +249,23 @@ extension QWMLAAttnOperator {
             if isDecoupledDSA {
                 for (i, ls) in sessionState.layers.enumerated() {
                     let pos = max(0, (i == mtpLayerIndex) ? mtpPosition : trunkPosition)
-                    let idxBytes = ls.hasIndexer ? (pos * idxDim * 2) : 0
-                    let peBytes = pos * ropeDim * 2
-                    if idxBytes > 0 {
-                        out.append(base.advanced(by: ls.pooledKeys.offset).assumingMemoryBound(to: UInt8.self), count: idxBytes)
+                    if ls.hasIndexer {
+                        let pRows = ls.hasKeyCompressor ? (pos >> poolShift) : pos
+                        let idxBytes = pRows * idxDim * 2
+                        if idxBytes > 0 {
+                            out.append(base.advanced(by: ls.pooledKeys.offset).assumingMemoryBound(to: UInt8.self), count: idxBytes)
+                        }
+                        if ls.hasKeyCompressor, let mp = ls.mropePosPending {
+                            out.append(base.advanced(by: ls.kPending.offset).assumingMemoryBound(to: UInt8.self), count: ringCap * idxDim * 2)
+                            out.append(base.advanced(by: mp.offset).assumingMemoryBound(to: UInt8.self), count: ringCap * 12)
+                        }
                     }
-                    if peBytes > 0, let kPe = ls.kPeCache {
-                        out.append(base.advanced(by: kPe.offset).assumingMemoryBound(to: UInt8.self), count: peBytes)
+                    if let kPe = ls.kPeCache {
+                        let peRows = ls.kPeRingCap > 0 ? min(pos, ls.kPeRingCap) : pos
+                        let peBytes = peRows * ropeDim * 2
+                        if peBytes > 0 {
+                            out.append(base.advanced(by: kPe.offset).assumingMemoryBound(to: UInt8.self), count: peBytes)
+                        }
                     }
                 }
             } else {
@@ -312,10 +356,12 @@ extension QWMLAAttnOperator {
         enc.setBytes(&pos3, length: 3 * MemoryLayout<Int32>.stride, index: index)
     }
 
-    internal func slotPartials(slot b: Int) -> (partO: QWTensorValue, partML: QWTensorValue)? {
-        guard attnSplits > 1 else { return nil }
-        let oElems = attnSplits * qHeads * kvLoraRank
-        let mlElems = attnSplits * qHeads * 2
+    internal func slotPartials(slot b: Int, heads: Int? = nil, splits: Int? = nil) -> (partO: QWTensorValue, partML: QWTensorValue)? {
+        let effSplits = splits ?? attnSplits
+        let effHeads = heads ?? qHeads
+        guard effSplits > 1 else { return nil }
+        let oElems = effSplits * effHeads * kvLoraRank
+        let mlElems = effSplits * effHeads * 2
         guard (b + 1) * oElems <= partOScratch.shape.elementCount,
               (b + 1) * mlElems <= partMLScratch.shape.elementCount else { return nil }
         return (
@@ -355,18 +401,25 @@ extension QWMLAAttnOperator {
         }
 
         let refState = slots[0].state
+        let lsQHeads = effectiveQHeads(for: mlaW, state: refState)
+        let lsQRopeOffset = lsQHeads * nopeDim
+        let lsWin = refState.isSliding ? refState.slidingWindow : windowTokens
+        let lsInvFreq = (refState.invFreqIndex == 1 ? (swaInvFreqBuf ?? invFreqBuf) : invFreqBuf)
+        let lsKPeRingMask = UInt32(refState.kPeRingCap > 0 ? (refState.kPeRingCap - 1) : 0)
+        let lsSplits = (refState.isSliding && attnSplits > 4) ? 4 : attnSplits
         let effDense = isLayerDenseOnly(mlaW, state: refState)
         let effIdxHeads = effDense ? 0 : idxHeads
         let effIdxDim = effDense ? 0 : idxDim
         let effTopK = effDense ? 0 : topKPools
         let callLatStride = latentStride(for: mlaW, state: refState)
-        let callQChannels = qChannels(for: mlaW)
+        let callQChannels = qChannels(for: mlaW, state: refState)
         let callQFullStride = qFullStride(for: mlaW, state: refState)
         let effOGateInQKV = oGateInQKV || mlaW.oGateInQKV
         let H = geometry.hidden
         let tgHBytes = ((max(512, max(qLoraRank, kvLoraRank)) * 2 + 15) & ~15)
         let qAW = mlaW.qAGatedNorm?.weight ?? mlaW.qANormW
         let kvAW = mlaW.kvAGatedNorm?.weight ?? mlaW.kvANormW
+        var pendingCompress: [(b: Int, group: Int, hasMRoPE: Bool)] = []
 
         for b in 0..<B {
             let slot = slots[b]
@@ -387,7 +440,7 @@ extension QWMLAAttnOperator {
             kvAW.bind(enc, index: 2)
             mlaW.kNormW.bind(enc, index: 3)
             mlaW.kNormB.bind(enc, index: 4)
-            invFreqBuf.bind(enc, index: 5)
+            lsInvFreq.bind(enc, index: 5)
             qResRow.bind(enc, index: 6)
             slot.kv.k.pool.bindTo(enc, index: 7)
             slot.kv.v.pool.bindTo(enc, index: 8)
@@ -402,9 +455,17 @@ extension QWMLAAttnOperator {
             (mlaW.qAGatedNorm?.gateDown ?? qAW).bind(enc, index: 17)
             (mlaW.kvAGatedNorm?.gateUp ?? kvAW).bind(enc, index: 18)
             (mlaW.kvAGatedNorm?.gateDown ?? kvAW).bind(enc, index: 19)
+            ls.kPending.bind(enc, index: 20)
+            (ls.mropePosPending ?? mropePosScratch).bind(enc, index: 21)
             enc.setThreadgroupMemoryLength(tgHBytes, index: 0)
             enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            if ls.hasKeyCompressor, let compW = mlaW.keyCompressor, ls.mropePosPending != nil {
+                let kp = max(1, compW.kpool)
+                let startG = slot.position / kp
+                let endG = (slot.position + 1) / kp
+                if endG > startG { pendingCompress.append((b, startG, hasMRoPE)) }
+            }
 
             if !effDense, effIdxHeads > 0, effIdxDim > 0, let psoGateWeightsProj {
                 let ln1Row = ln1.slice(byteOffset: b * H * 2, count: H, dtype: .f16)
@@ -427,6 +488,29 @@ extension QWMLAAttnOperator {
             }
         }
         enc.memoryBarrier(scope: .buffers)
+        if !pendingCompress.isEmpty, let compW = mlaW.keyCompressor, let psoComp = psoCompressKeysGated {
+            let kp = max(1, compW.kpool)
+            enc.setComputePipelineState(psoComp)
+            for item in pendingCompress {
+                let ls = slots[item.b].state
+                guard let mpPend = ls.mropePosPending else { continue }
+                var cp = KeyCompressParams(
+                    startGroup: UInt32(item.group), numGroups: 1,
+                    idxDim: UInt32(idxDim), ropeDim: UInt32(ropeDim), kpool: UInt32(kp),
+                    ringMask: UInt32(ringCap - 1), ropeFlags: item.hasMRoPE ? 2 : 0,
+                    rmsEps: compW.rmsEps, mscale: ropeMscale
+                )
+                ls.kPending.bind(enc, index: 0); mpPend.bind(enc, index: 1)
+                compW.valueProj.bind(enc, index: 2); compW.gateProj.bind(enc, index: 3)
+                compW.posBias.bind(enc, index: 4); compW.normW.bind(enc, index: 5)
+                lsInvFreq.bind(enc, index: 6); ropeAxisMapBuf.bind(enc, index: 7)
+                ls.pooledKeys.bind(enc, index: 8)
+                enc.setBytes(&cp, length: MemoryLayout<KeyCompressParams>.stride, index: 9)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: min(128, max(32, idxDim)), height: 1, depth: 1))
+            }
+            enc.memoryBarrier(scope: .buffers)
+        }
 
         if !qFullPrecomputed {
             let qBIn = isDirectQ
@@ -446,7 +530,7 @@ extension QWMLAAttnOperator {
             || mlaW.oGateProj != nil
             || mlaW.oGateF16 != nil
         )
-        let extGateCols = outputGateMode == .headWiseFromHidden ? qHeads : (qHeads * vHeadDim)
+        let extGateCols = outputGateMode == .headWiseFromHidden ? lsQHeads : (lsQHeads * vHeadDim)
         if !externalGatePrecomputed, extGateMode {
             let ln1Rows = ln1.slice(byteOffset: 0, count: B * H, dtype: .f16)
             let gateOut = oGateScratch.slice(byteOffset: 0, count: B * extGateCols, dtype: .f16)
@@ -477,7 +561,7 @@ extension QWMLAAttnOperator {
         let needsPostEpilogue = (mlaW.vhaMix != nil) || hasAnyOGate
         var absP = AbsorbParams(
             T: UInt32(B),
-            qHeads: UInt32(qHeads),
+            qHeads: UInt32(lsQHeads),
             nopeDim: UInt32(nopeDim),
             vHeadDim: UInt32(vHeadDim),
             kvLoraRank: UInt32(kvLoraRank),
@@ -492,42 +576,47 @@ extension QWMLAAttnOperator {
         let sinkTensor = mlaW.attnSink ?? zeroSinkBuf
         let softScale = effectiveSoftmaxScale(for: mlaW)
         let supportsNAXRopeDim = (ropeDim == 0 || ropeDim == 32 || ropeDim == 64 || ropeDim == 128)
-        let split = (sparseAttnMMAEnabled && qHeads % 16 == 0 && kvLoraRank == 512 && supportsNAXRopeDim)
+        let split = (sparseAttnMMAEnabled && lsQHeads % 16 == 0 && kvLoraRank == 512 && supportsNAXRopeDim)
             ? psoDSASparseAttnSplit : nil
 
         for b in 0..<B {
             let slot = slots[b]
             let qFullRow = mlaQFullScratch.slice(byteOffset: b * callQFullStride * 2, count: callQFullStride, dtype: .f16)
             let hasMRoPE = hasSingleRowMRoPE(slot.mropePositions)
-            let ropeFlags: UInt32 = (ropeInterleave ? 1 : 0) | (hasMRoPE ? 2 : 0)
+            let ropeFlags: UInt32 = (ropeInterleave ? 1 : 0) | (hasMRoPE ? 2 : 0) | (refState.hasKeyCompressor ? 8 : 0)
             var qrP = QRopeIdxPrepParams(
-                T: 1, pos0: UInt32(slot.position), qHeads: UInt32(qHeads), idxHeads: UInt32(effIdxHeads),
-                ropeDim: UInt32(ropeDim), idxDim: UInt32(effIdxDim), qRopeOffset: UInt32(qRopeOffset),
+                T: 1, pos0: UInt32(slot.position), qHeads: UInt32(lsQHeads), idxHeads: UInt32(effIdxHeads),
+                ropeDim: UInt32(ropeDim), idxDim: UInt32(effIdxDim), qRopeOffset: UInt32(lsQRopeOffset),
                 qChannels: UInt32(callQChannels), qFullStride: UInt32(callQFullStride),
                 mscale: ropeMscale, useHadamard: useFastHadamard ? 1 : 0, ropeFlags: ropeFlags
             )
             guard let psoQRopeIdxPrep else { return }
             enc.setComputePipelineState(psoQRopeIdxPrep)
             qFullRow.bind(enc, index: 0)
-            invFreqBuf.bind(enc, index: 1)
+            lsInvFreq.bind(enc, index: 1)
             enc.setBytes(&qrP, length: MemoryLayout<QRopeIdxPrepParams>.stride, index: 2)
             bindSingleRowMRoPE(enc, positions: slot.mropePositions, index: 3)
             ropeAxisMapBuf.bind(enc, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: qHeads + effIdxHeads, height: 1, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: lsQHeads + effIdxHeads, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
         enc.memoryBarrier(scope: .buffers)
 
         for b in 0..<B {
             let slot = slots[b]
-            if !effDense, slot.position + 1 > effTopK + windowTokens {
+            if !effDense, slot.position + 1 > effTopK + lsWin {
+                guard lsWin <= 0xFFFF else { throw QWAttnError.badShape("MLA slidingWindow \(lsWin) exceeds 16 bits") }
                 let qFullRow = mlaQFullScratch.slice(byteOffset: b * callQFullStride * 2, count: callQFullStride, dtype: .f16)
                 let idxWRow = idxWeightsScratch.slice(byteOffset: b * max(1, effIdxHeads) * 4, count: max(1, effIdxHeads), dtype: .f32)
                 let listRow = blockListScratch.slice(byteOffset: b * listStride * 4, count: listStride, dtype: .i32)
                 let countRow = blockCountScratch.slice(byteOffset: b * 4, count: 1, dtype: .i32)
-                let packedIdxHeads: UInt32 = (poolShift == 2 && windowTokens == 0)
+                let expandFlag: UInt32 = slot.state.hasKeyCompressor ? 0x2000 : 0
+                let packedIdxHeads: UInt32 = (poolShift == 2 && lsWin == 0 && expandFlag == 0)
                     ? UInt32(effIdxHeads)
-                    : (UInt32(effIdxHeads & 0xFF) | 0x1000 | (UInt32(poolShift & 0xF) << 8) | (UInt32(windowTokens) << 16))
+                    : (UInt32(effIdxHeads & 0xFF) | 0x1000 | expandFlag | (UInt32(poolShift & 0xF) << 8) | (UInt32(lsWin) << 16))
+                let midPools = slot.state.hasKeyCompressor
+                    ? (slot.position >> poolShift)
+                    : (((slot.position + 1) >> poolShift) - lsWin)
                 var idxP = IndexerParams(
                     T: 1, pos0: UInt32(slot.position), qChannels: UInt32(callQChannels),
                     idxHeads: packedIdxHeads, idxDim: UInt32(effIdxDim),
@@ -535,12 +624,12 @@ extension QWMLAAttnOperator {
                 )
                 encodeBatchSlotIndexerSelect(
                     enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: slot.state.pooledKeys,
-                    listRow: listRow, countRow: countRow, pos: slot.position,
+                    listRow: listRow, countRow: countRow, midPools: midPools,
                     effIdxHeads: effIdxHeads, idxP: &idxP
                 )
             }
         }
-        let disjointDSA = slotPartials(slot: B - 1) != nil
+        let disjointDSA = slotPartials(slot: B - 1, heads: lsQHeads, splits: lsSplits) != nil
         var dsaCombines: [(b: Int, params: DSASparseAttnParams, partO: QWTensorValue, partML: QWTensorValue)] = []
         dsaCombines.reserveCapacity(B)
         for b in 0..<B {
@@ -548,19 +637,20 @@ extension QWMLAAttnOperator {
             let kPe = slot.state.kPeCache ?? mlaLatentScratch
             let qFullRow = mlaQFullScratch.slice(byteOffset: b * callQFullStride * 2, count: callQFullStride, dtype: .f16)
             let listRow = blockListScratch.slice(byteOffset: b * listStride * 4, count: listStride, dtype: .i32)
-            let qAbsRow = qAbsScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
-            let uLatRow = uLatScratch.slice(byteOffset: b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
+            let qAbsRow = qAbsScratch.slice(byteOffset: b * lsQHeads * kvLoraRank * 2, count: lsQHeads * kvLoraRank, dtype: .f16)
+            let uLatRow = uLatScratch.slice(byteOffset: b * lsQHeads * kvLoraRank * 2, count: lsQHeads * kvLoraRank, dtype: .f16)
             let kvCode = Self.kvModeCode(slot.kv.k.mode)
             var attnP = DSASparseAttnParams(
-                T: 1, pos0: UInt32(slot.position), qHeads: UInt32(qHeads), headDim: UInt32(nopeDim + ropeDim),
-                kvLoraRank: UInt32(kvLoraRank), topK: UInt32(effTopK), windowTokens: UInt32(windowTokens),
+                T: 1, pos0: UInt32(slot.position), qHeads: UInt32(lsQHeads), headDim: UInt32(nopeDim + ropeDim),
+                kvLoraRank: UInt32(kvLoraRank), topK: UInt32(effTopK), windowTokens: UInt32(lsWin),
                 listStride: UInt32(listStride), kvMode: kvCode, ropeDim: UInt32(ropeDim),
-                qRopeOffset: UInt32(qRopeOffset), qFullStride: UInt32(callQFullStride),
-                hasSink: mlaW.attnSink != nil ? 1 : 0, softmaxScale: softScale
+                qRopeOffset: UInt32(lsQRopeOffset), qFullStride: UInt32(callQFullStride),
+                hasSink: mlaW.attnSink != nil ? 1 : 0, softmaxScale: softScale,
+                kPeRingMask: lsKPeRingMask
             )
-            let useSplit = (split != nil && kvCode <= 2)
+            let useSplit = (split != nil && kvCode <= 2 && lsSplits > 1)
             guard let attendPSO = (useSplit ? split?.attend : psoDSASparseAttn) else { return }
-            let slotParts = useSplit ? (disjointDSA ? slotPartials(slot: b) : (partOScratch, partMLScratch)) : nil
+            let slotParts = useSplit ? (disjointDSA ? slotPartials(slot: b, heads: lsQHeads, splits: lsSplits) : (partOScratch, partMLScratch)) : nil
             enc.setComputePipelineState(attendPSO)
             qAbsRow.bind(enc, index: 0)
             slot.kv.k.pool.bindTo(enc, index: 1); slot.kv.v.pool.bindTo(enc, index: 2)
@@ -572,38 +662,38 @@ extension QWMLAAttnOperator {
                 parts.partML.bind(enc, index: 8)
                 qFullRow.bind(enc, index: 9); kPe.bind(enc, index: 10); sinkTensor.bind(enc, index: 11)
                 let tpg = split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128)
-                enc.dispatchThreadgroups(MTLSize(width: 1, height: qHeads / 16, depth: attnSplits),
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: lsQHeads / 16, depth: lsSplits),
                                          threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1))
                 if disjointDSA {
                     dsaCombines.append((b, attnP, parts.partO, parts.partML))
                 } else {
-                    var nSplitU = UInt32(attnSplits)
+                    var nSplitU = UInt32(lsSplits)
                     enc.memoryBarrier(scope: .buffers)
                     enc.setComputePipelineState(split.combine)
                     parts.partO.bind(enc, index: 0); parts.partML.bind(enc, index: 1); uLatRow.bind(enc, index: 2)
                     enc.setBytes(&attnP, length: MemoryLayout<DSASparseAttnParams>.stride, index: 3)
                     enc.setBytes(&nSplitU, length: 4, index: 4); sinkTensor.bind(enc, index: 5)
-                    enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                    enc.dispatchThreadgroups(MTLSize(width: lsQHeads, height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                     if b + 1 < B { enc.memoryBarrier(scope: .buffers) }
                 }
             } else {
                 qFullRow.bind(enc, index: 8); kPe.bind(enc, index: 9); sinkTensor.bind(enc, index: 10)
-                enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: lsQHeads, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
         }
         if !dsaCombines.isEmpty, let split {
-            var nSplitU = UInt32(attnSplits)
+            var nSplitU = UInt32(lsSplits)
             enc.memoryBarrier(scope: .buffers)
             enc.setComputePipelineState(split.combine)
             for item in dsaCombines {
                 var attnP = item.params
-                let uLatRow = uLatScratch.slice(byteOffset: item.b * qHeads * kvLoraRank * 2, count: qHeads * kvLoraRank, dtype: .f16)
+                let uLatRow = uLatScratch.slice(byteOffset: item.b * lsQHeads * kvLoraRank * 2, count: lsQHeads * kvLoraRank, dtype: .f16)
                 item.partO.bind(enc, index: 0); item.partML.bind(enc, index: 1); uLatRow.bind(enc, index: 2)
                 enc.setBytes(&attnP, length: MemoryLayout<DSASparseAttnParams>.stride, index: 3)
                 enc.setBytes(&nSplitU, length: 4, index: 4); sinkTensor.bind(enc, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: qHeads, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: lsQHeads, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             }
         }
@@ -633,10 +723,10 @@ extension QWMLAAttnOperator {
             } else {
                 gateSrc = mlaQFullScratch
                 resolvedGateStride = callQFullStride
-                resolvedGateOffset = qHeads * (nopeDim + ropeDim)
+                resolvedGateOffset = lsQHeads * (nopeDim + ropeDim)
             }
             var vgP = VHAGateParams(
-                T: UInt32(B), qHeads: UInt32(qHeads), vHeadDim: UInt32(vHeadDim),
+                T: UInt32(B), qHeads: UInt32(lsQHeads), vHeadDim: UInt32(vHeadDim),
                 gateStride: UInt32(resolvedGateStride), oGateOffset: UInt32(resolvedGateOffset),
                 hasVHA: mlaW.vhaMix != nil ? 1 : 0, hasOGate: gateCode
             )
@@ -655,15 +745,14 @@ extension QWMLAAttnOperator {
     internal func encodeBatchSlotIndexerSelect(
         _ enc: any MTLComputeCommandEncoder, qFullRow: QWTensorValue, idxWRow: QWTensorValue,
         pooledKeys: QWTensorValue, listRow: QWTensorValue, countRow: QWTensorValue,
-        pos: Int, effIdxHeads: Int, idxP: inout IndexerParams
+        midPools: Int, effIdxHeads: Int, idxP: inout IndexerParams
     ) {
         let tg256 = MTLSize(width: 256, height: 1, depth: 1)
         qFullRow.bind(enc, index: 0); idxWRow.bind(enc, index: 1)
         pooledKeys.bind(enc, index: 2); scoreScratch.bind(enc, index: 3)
         listRow.bind(enc, index: 4); countRow.bind(enc, index: 5)
         enc.setBytes(&idxP, length: MemoryLayout<IndexerParams>.stride, index: 6)
-        if let effSplit = (effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil {
-            let midPools = ((pos + 1) >> poolShift) - windowTokens
+        if let effSplit = (effIdxHeads == 16 || effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil {
             enc.setComputePipelineState(effSplit.score)
             enc.dispatchThreadgroups(MTLSize(width: max(1, (midPools + 63) / 64), height: 1, depth: 1), threadsPerThreadgroup: tg256)
             enc.memoryBarrier(scope: .buffers)

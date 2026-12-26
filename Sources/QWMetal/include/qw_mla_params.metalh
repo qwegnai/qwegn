@@ -43,4 +43,17 @@ struct MLADSASparseAttnParams {
     uint qFullStride;
     uint hasSink;
     float softmaxScale;
+    uint kPeRingMask;
+};
+
+struct MLAKeyCompressParams {
+    uint startGroup;
+    uint numGroups;
+    uint idxDim;
+    uint ropeDim;
+    uint kpool;
+    uint ringMask;
+    uint ropeFlags;
+    float rmsEps;
+    float mscale;
 };

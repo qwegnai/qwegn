@@ -288,6 +288,9 @@ final class QWVisionMetalAllTowersTests: XCTestCase {
         case .deepseekV41:
             expected = QWDeepSeekV41VisionRef(weights: try QWDeepSeekV41VisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
                 .encode(patches: patches, plan: grid.plan, posIds: grid.ropePositions)
+        case .hyV4:
+            expected = QWHyV4VisionRef(weights: try QWHyV4VisionWeights(checkpoint: try QWVisionCheckpoint(dir: dir.path)))
+                .encode(patches: patches, plan: grid.plan, posIds: grid.ropePositions)
         }
         let actual = try metal.encodeSync(patches: patches, grid: grid.plan, bins: grid.interpBins, posIds: grid.ropePositions)
         XCTAssertEqual(actual.count, expected.count)

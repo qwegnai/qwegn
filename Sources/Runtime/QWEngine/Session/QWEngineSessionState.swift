@@ -25,6 +25,7 @@ public struct QWEngineSessionSnapshot: Sendable {
     let dflashValidStart: Int
     let dsparkRingData: Data?
     let dsparkCacheOffset: Int
+    let dflyIndexData: Data?
     let sparseStateData: Data?
     let stochastic: QWStochasticState?
     let neuralDraftBackoff: QWSpeculationBackoff?
@@ -37,6 +38,7 @@ public struct QWEngineSessionSnapshot: Sendable {
          dflashKData: Data? = nil, dflashVData: Data? = nil, dflashCacheOffset: Int = 0,
          dflashValidStart: Int = 0,
          dsparkRingData: Data? = nil, dsparkCacheOffset: Int = 0,
+         dflyIndexData: Data? = nil,
          sparseStateData: Data? = nil,
          stochastic: QWStochasticState? = nil,
          neuralDraftBackoff: QWSpeculationBackoff? = nil) {
@@ -60,6 +62,7 @@ public struct QWEngineSessionSnapshot: Sendable {
         self.dflashValidStart = dflashValidStart
         self.dsparkRingData = dsparkRingData
         self.dsparkCacheOffset = dsparkCacheOffset
+        self.dflyIndexData = dflyIndexData
         self.sparseStateData = sparseStateData
         self.stochastic = stochastic
         self.neuralDraftBackoff = neuralDraftBackoff
@@ -97,6 +100,7 @@ enum QWEngineSessionState {
             dflashValidStart: session.dflashSlot?.validStart ?? 0,
             dsparkRingData: session.dsparkSlot?.snapshotData(),
             dsparkCacheOffset: session.dsparkCacheOffset,
+            dflyIndexData: session.dflySlot?.snapshotData(),
             sparseStateData: sparseStateData,
             stochastic: try session.stochastic?.frozenState(),
             neuralDraftBackoff: session.neuralDraftBackoff)
@@ -195,6 +199,13 @@ enum QWEngineSessionState {
             session.dsparkCacheOffset = snapshot.dsparkCacheOffset
         } else {
             session.dsparkCacheOffset = 0
+        }
+        if let dfSlot = session.dflySlot {
+            if let dData = snapshot.dflyIndexData, dfSlot.restoreSnapshot(dData) {
+                // Restored DFly2.1 index snapshot matching the adopted prefix.
+            } else {
+                dfSlot.reset()
+            }
         }
         session.trunkHiddenValid = snapshot.trunkHiddenValid
         session.neuralDraftBackoff = snapshot.neuralDraftBackoff

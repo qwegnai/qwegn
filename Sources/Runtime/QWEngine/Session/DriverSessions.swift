@@ -76,6 +76,7 @@ extension QWEngineDriver {
             if let dsSlot = slot.dsparkSlot {
                 memset(dsSlot.ringBuffer.contents(), 0, dsSlot.ringBytes)
             }
+            slot.dflySlot?.reset()
         }
         var trunkHandle: QWKVHandle?, mtpHandle: QWKVHandle?
         do {
@@ -100,6 +101,7 @@ extension QWEngineDriver {
                                     recSlab: slot.recSlab, ringSlab: slot.ringSlab,
                                     trunkHidden: slot.trunkHidden, dflashSlot: slot.dflashSlot,
                                     dsparkSlot: slot.dsparkSlot,
+                                    dflySlot: slot.dflySlot,
                                     shortConvRingSlab: slot.shortConvRingSlab,
                                     shortConvRing: slot.shortConvRing,
                                     isSparseMoE: geometry.numExperts > 1,
@@ -181,7 +183,8 @@ extension QWEngineDriver {
                                     shortConvRingSlab: session.shortConvRingSlab,
                                     shortConvRing: session.shortConvRing,
                                     dflashSlot: session.dflashSlot,
-                                    dsparkSlot: session.dsparkSlot))
+                                    dsparkSlot: session.dsparkSlot,
+                                    dflySlot: session.dflySlot))
     }
 
     /// Take an exact snapshot of session state (GDN rec + ring slabs, KV cursors, position).
@@ -218,6 +221,7 @@ extension QWEngineDriver {
         if hcaOperator != nil || mlaOperator != nil || lsaOperator != nil || mbsaOperator != nil {
             restoreMLAIndexerState(snapshot.sparseStateData, position: snapshot.position, into: session)
             mlaOperator?.truncatePosition(snapshot.position)
+            lsaOperator?.truncatePosition(snapshot.position)
             hcaOperator?.truncatePosition(snapshot.position)
         } else {
             session.engramState.truncate(to: snapshot.position)
@@ -253,7 +257,7 @@ extension QWEngineDriver {
     private static let qhmsHeaderBytes = 16
     private static let qhmsV2HeaderBytes = 20
 
-    private static func packCompositeSparseState(sub: Data, hca: Data, engram: Data? = nil) -> Data {
+    internal static func packCompositeSparseState(sub: Data, hca: Data, engram: Data? = nil) -> Data {
         if let engram {
             var out = Data(capacity: qhmsV2HeaderBytes + sub.count + hca.count + engram.count)
             let hdr: [UInt32] = [qhmsMagic, 2, UInt32(sub.count), UInt32(hca.count), UInt32(engram.count)]
@@ -273,7 +277,7 @@ extension QWEngineDriver {
         return out
     }
 
-    private static func unpackCompositeSparseState(_ data: Data) -> (sub: Data, hca: Data, engram: Data?)? {
+    internal static func unpackCompositeSparseState(_ data: Data) -> (sub: Data, hca: Data, engram: Data?)? {
         guard data.count >= qhmsHeaderBytes else { return nil }
         var hdr = [UInt32](repeating: 0, count: 4)
         _ = hdr.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
@@ -308,6 +312,7 @@ extension QWEngineDriver {
     private func captureLiveCompositeState(position: Int, engramState: QWEngramSessionState? = nil) -> Data {
         let sub = mlaOperator?.captureIndexerState(position: position)
             ?? lsaOperator?.captureIndexerState(position: position)
+            ?? mbsaOperator?.captureIndexerState(position: position)
             ?? Data()
         let hcaData = hcaOperator?.captureState(position: position) ?? Data()
         let egData: Data? = (engramRuntime != nil) ? (engramState?.snapshotData() ?? Data()) : nil
@@ -315,12 +320,15 @@ extension QWEngineDriver {
     }
 
     func activeSparseIndexerStateBytes(position: Int) -> Int {
-        if let hca = hcaOperator {
+        if hcaOperator != nil || engramRuntime != nil {
             let sub = mlaOperator?.indexerStateBytes(position: position)
                 ?? lsaOperator?.indexerStateBytes(position: position)
+                ?? mbsaOperator?.indexerStateBytes(position: position)
                 ?? 0
-            let egBytes = (engramRuntime != nil) ? (4 + position * MemoryLayout<Int32>.stride) : 0
-            return Self.qhmsHeaderBytes + sub + hca.stateBytes(position: position) + egBytes
+            let hcaBytes = hcaOperator?.stateBytes(position: position) ?? 0
+            let egBytes = (engramRuntime != nil) ? (position * MemoryLayout<Int32>.stride) : 0
+            let hdrBytes = (engramRuntime != nil) ? Self.qhmsV2HeaderBytes : Self.qhmsHeaderBytes
+            return hdrBytes + sub + hcaBytes + egBytes
         }
         if let mla = mlaOperator { return mla.indexerStateBytes(position: position) }
         if let lsa = lsaOperator { return lsa.indexerStateBytes(position: position) }
@@ -331,10 +339,20 @@ extension QWEngineDriver {
     /// MLA/LSA/HCA/MBSA pools live in the operator, so prefix capture copies them
     /// out and adoption writes them back; the session's GPU work must be done.
     func captureMLAIndexerState(_ session: QWEngineSession) -> Data? {
-        if let hca = hcaOperator {
-            if hca.stateOwner !== session,
-               let stash = session.mlaIndexerStash, stash.position == session.position {
-                return stash.data
+        if hcaOperator != nil || engramRuntime != nil {
+            let owner = hcaOperator?.stateOwner ?? mlaOperator?.stateOwner ?? lsaOperator?.stateOwner ?? mbsaOperator?.stateOwner
+            if owner !== session {
+                if let stash = session.mlaIndexerStash, stash.position == session.position {
+                    return stash.data
+                }
+                if hcaOperator == nil, mlaOperator != nil,
+                   session.mlaBatchState != nil || session.mlaLiveStash != nil {
+                    do { try claimMLAIndexerState(session) } catch { return nil }
+                } else {
+                    return nil
+                }
+            } else if hcaOperator == nil, mlaOperator != nil, session.mlaBatchState != nil {
+                do { try claimMLAIndexerState(session) } catch { return nil }
             }
             return captureLiveCompositeState(position: session.position, engramState: session.engramState)
         }
@@ -369,9 +387,11 @@ extension QWEngineDriver {
     }
 
     func validateMLAIndexerState(_ data: Data?, position: Int) throws {
-        if let hca = hcaOperator, position > 0 {
-            guard let data, let parts = Self.unpackCompositeSparseState(data),
-                  parts.hca.count == hca.stateBytes(position: position) else {
+        if (hcaOperator != nil || engramRuntime != nil), position > 0 {
+            guard let data, let parts = Self.unpackCompositeSparseState(data) else {
+                throw QWEngineDriverError.state("prefix lacks composite sparse/engram state for its position")
+            }
+            if let hca = hcaOperator, parts.hca.count != hca.stateBytes(position: position) {
                 throw QWEngineDriverError.state("prefix lacks HCA compressed/ring state for its position")
             }
             if let mla = mlaOperator {
@@ -381,6 +401,15 @@ extension QWEngineDriver {
             } else if let lsa = lsaOperator {
                 guard lsa.isValidIndexerState(parts.sub, position: position) else {
                     throw QWEngineDriverError.state("prefix lacks LSA indexer state inside composite frame")
+                }
+            } else if let mbsa = mbsaOperator {
+                guard parts.sub.count == mbsa.indexerStateBytes(position: position) else {
+                    throw QWEngineDriverError.state("prefix lacks MBSA indexer state inside composite frame")
+                }
+            }
+            if engramRuntime != nil {
+                guard let eg = parts.engram, eg.count == position * MemoryLayout<Int32>.stride else {
+                    throw QWEngineDriverError.state("prefix lacks Engram history state inside composite frame")
                 }
             }
             return
@@ -401,11 +430,17 @@ extension QWEngineDriver {
     }
 
     func restoreMLAIndexerState(_ data: Data?, position: Int, into session: QWEngineSession) {
-        if let hca = hcaOperator {
-            try? claimMLAIndexerState(session, restoring: false)
+        if hcaOperator != nil || engramRuntime != nil {
+            do {
+                try claimMLAIndexerState(session, restoring: false)
+            } catch {
+                session.stateFailed = true
+                return
+            }
             if position <= 0 {
                 mlaOperator?.truncatePosition(0)
-                hca.truncatePosition(0)
+                lsaOperator?.truncatePosition(0)
+                hcaOperator?.truncatePosition(0)
                 session.engramState.reset()
                 return
             }
@@ -415,7 +450,8 @@ extension QWEngineDriver {
             }
             if let mla = mlaOperator { _ = mla.restoreIndexerState(parts.sub, position: position) }
             if let lsa = lsaOperator { _ = lsa.restoreIndexerState(parts.sub, position: position) }
-            _ = hca.restoreState(parts.hca, position: position)
+            if let mbsa = mbsaOperator { _ = mbsa.restoreIndexerState(parts.sub, position: position) }
+            if let hca = hcaOperator { _ = hca.restoreState(parts.hca, position: position) }
             if let egData = parts.engram {
                 session.engramState.restoreSnapshot(egData)
             } else {
@@ -424,16 +460,17 @@ extension QWEngineDriver {
             return
         }
         if let mla = mlaOperator {
-            try? claimMLAIndexerState(session, restoring: false)
+            do { try claimMLAIndexerState(session, restoring: false) } catch { session.stateFailed = true; return }
             if position <= 0 { mla.truncatePosition(0); return }
             guard let data else { return }
             _ = mla.restoreIndexerState(data, position: position)
         } else if let lsa = lsaOperator {
-            try? claimMLAIndexerState(session, restoring: false)
-            guard position > 0, let data else { return }
+            do { try claimMLAIndexerState(session, restoring: false) } catch { session.stateFailed = true; return }
+            if position <= 0 { lsa.truncatePosition(0); return }
+            guard let data else { return }
             _ = lsa.restoreIndexerState(data, position: position)
         } else if let mbsa = mbsaOperator {
-            try? claimMLAIndexerState(session, restoring: false)
+            do { try claimMLAIndexerState(session, restoring: false) } catch { session.stateFailed = true; return }
             guard position > 0, let data else { return }
             _ = mbsa.restoreIndexerState(data, position: position)
         }
@@ -447,8 +484,9 @@ extension QWEngineDriver {
             let needsClaim = (hca.stateOwner !== session)
                 || (mlaOperator != nil && mlaOperator!.stateOwner !== session)
                 || (lsaOperator != nil && lsaOperator!.stateOwner !== session)
+                || (mbsaOperator != nil && mbsaOperator!.stateOwner !== session)
             guard needsClaim else { return }
-            if let prev = (hca.stateOwner ?? mlaOperator?.stateOwner ?? lsaOperator?.stateOwner) as? QWEngineSession,
+            if let prev = (hca.stateOwner ?? mlaOperator?.stateOwner ?? lsaOperator?.stateOwner ?? mbsaOperator?.stateOwner) as? QWEngineSession,
                !prev.sessionFinished, prev.position > 0 {
                 let prevCB = prev.lastCommitCB
                 prevCB?.waitUntilCompleted()
@@ -465,9 +503,11 @@ extension QWEngineDriver {
             hca.stateOwner = session
             mlaOperator?.stateOwner = session
             lsaOperator?.stateOwner = session
+            mbsaOperator?.stateOwner = session
             defer { session.mlaIndexerStash = nil }
             guard restoring, session.position > 0 else {
                 mlaOperator?.truncatePosition(session.position)
+                lsaOperator?.truncatePosition(session.position)
                 hca.truncatePosition(session.position)
                 return
             }
@@ -484,6 +524,10 @@ extension QWEngineDriver {
             if let lsa = lsaOperator, !lsa.restoreIndexerState(parts.sub, position: stash.position) {
                 session.stateFailed = true
                 throw QWEngineDriverError.state("LSA indexer state was not stashed inside composite frame")
+            }
+            if let mbsa = mbsaOperator, !mbsa.restoreIndexerState(parts.sub, position: stash.position) {
+                session.stateFailed = true
+                throw QWEngineDriverError.state("MBSA indexer state was not stashed inside composite frame")
             }
             return
         }
@@ -536,8 +580,12 @@ extension QWEngineDriver {
                                            mtpLayerIndex: mtpLayer, mtpPosition: live.mtpPosition) {
                 return
             }
-            guard let stash = session.mlaIndexerStash, stash.position == session.position,
-                  mla.restoreIndexerState(stash.data, position: stash.position) else {
+            guard let stash = session.mlaIndexerStash, stash.position == session.position else {
+                session.stateFailed = true
+                throw QWEngineDriverError.state("MLA indexer state was not stashed at the session position")
+            }
+            let subData = Self.unpackCompositeSparseState(stash.data)?.sub ?? stash.data
+            guard mla.restoreIndexerState(subData, position: stash.position) else {
                 session.stateFailed = true
                 throw QWEngineDriverError.state("MLA indexer state was not stashed at the session position")
             }

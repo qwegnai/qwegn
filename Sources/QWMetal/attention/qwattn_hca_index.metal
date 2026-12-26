@@ -251,6 +251,7 @@ kernel void qwg_hca_idx_topk(
     threadgroup uint shPrefixMask;
     threadgroup uint shRem;
     threadgroup uint shValidTot;
+    if (tid == 0u) shValidTot = 0u;
 
     // Count valid items first (handles short contexts and Mode-2 partial last block).
     uint myValid = 0u;

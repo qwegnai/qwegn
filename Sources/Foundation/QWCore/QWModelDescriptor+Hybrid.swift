@@ -569,7 +569,7 @@ extension QWModelDescriptor {
         let resolvedMoELayerFreq = t.moe_layer_freq ?? 1
         try inv(resolvedMoELayerFreq >= 1, "moe_layer_freq \(resolvedMoELayerFreq) < 1")
 
-        let rawNumExperts = t.num_experts ?? t.n_routed_experts
+        let rawNumExperts = t.num_experts ?? t.n_routed_experts ?? t.num_local_experts
         if let rawNumExperts {
             try inv(rawNumExperts >= 0, "num_experts \(rawNumExperts) < 0")
         }
@@ -617,6 +617,7 @@ extension QWModelDescriptor {
         }
         let hasDenseLayer: Bool = {
             guard resolvedNumExperts != nil else { return true }
+            if t.mlp_layer_types?.contains("dense") == true { return true }
             return (0..<t.num_hidden_layers).contains { layer in
                 if resolvedMLPOnly.contains(layer) || layer < resolvedFirstKDenseReplace { return true }
                 if resolvedDecoderSparseStep > 1 && (layer + 1) % resolvedDecoderSparseStep != 0 { return true }
@@ -725,13 +726,17 @@ extension QWModelDescriptor {
         text t: ConfigEnvelope.Text,
         inv: (Bool, String) throws -> Void
     ) throws -> ResolvedIndexerConfig {
-        let heads = t.indexer_n_heads ?? t.index_n_heads
-        let headDim = t.indexer_head_dim ?? t.index_head_dim
-        let budget = t.indexer_budget ?? t.index_topk
+        let heads = t.indexer_n_heads ?? t.index_n_heads ?? t.compressed_indexer_num_attention_heads
+        let headDim = t.indexer_head_dim ?? t.index_head_dim ?? t.compressed_indexer_head_dim
         let kvHeads = t.indexer_kv_heads ?? (heads != nil ? 1 : nil)
         let compressRatio = t.indexer_compress_ratio
+            ?? t.compressed_indexer_compress_ratio
             ?? t.index_kpool
             ?? (t.index_kpool_compress == true ? 4 : (heads != nil ? 1 : nil))
+        let budget = t.indexer_budget
+            ?? t.index_topk
+            ?? t.compressed_indexer_candidate_topk
+            ?? t.compressed_indexer_group_topk.map { $0 * max(1, compressRatio ?? 4) }
         if heads != nil {
             try inv(kvHeads != nil && headDim != nil && budget != nil && compressRatio != nil,
                     "indexer partially specified")

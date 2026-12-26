@@ -712,7 +712,7 @@ final class QWDSparkWeights: @unchecked Sendable {
     }
 }
 
-private final class ChunkedMetalSlab {
+final class ChunkedMetalSlab {
     private let device: any MTLDevice
     private let defaultChunkBytes = 8 << 20
     private(set) var buffers: [any MTLBuffer] = []

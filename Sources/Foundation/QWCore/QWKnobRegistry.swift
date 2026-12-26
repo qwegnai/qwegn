@@ -46,7 +46,7 @@ public enum QWKnobRegistry {
         QWKnobDescriptor(id: "mtpDrafts", tier: .normal, scope: .load,
                          kind: .int(0...15), defaultValue: .int(1), surfaces: normalSurfaces),
         QWKnobDescriptor(id: "mtpBackend", tier: .normal, scope: .load,
-                         kind: .string(allowed: ["standard", "variational", "dflash2", "dspine", "dspark"]), defaultValue: .string("variational"),
+                         kind: .string(allowed: ["standard", "variational", "dflash2", "dspine", "dspark", "dfly2"]), defaultValue: .string("variational"),
                          surfaces: normalSurfaces),
         QWKnobDescriptor(id: "mtpRelaxedMargin", tier: .normal, scope: .load,
                          kind: .double(0...10), defaultValue: .double(1.5),

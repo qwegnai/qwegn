@@ -18,7 +18,7 @@ run_gate() {
 }
 
 echo "== build (swift + metallib)"
-./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 &
+QW_METALLIB_PRIMARY_ONLY=0 ./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 &
 METALLIB_PID=$!
 
 set +e

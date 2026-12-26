@@ -42,6 +42,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case pixtral(PixtralMetalWeights)
         case museGlimmer(MuseGlimmerMetalWeights)
         case deepseekV41(DeepSeekV41MetalWeights)
+        case hyV4(HyV4MetalWeights)
 
         var bufferLength: Int {
             switch self {
@@ -52,6 +53,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .pixtral(let w): return w.buffer.length
             case .museGlimmer(let w): return w.buffer.length
             case .deepseekV41(let w): return w.buffer.length
+            case .hyV4(let w): return w.buffer.length
             }
         }
     }
@@ -64,6 +66,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
         case pixtral(QWPixtralVisionRef)
         case museGlimmer(QWMuseGlimmerVisionRef)
         case deepseekV41(QWDeepSeekV41VisionRef)
+        case hyV4(QWHyV4VisionRef)
 
         public var residentBytes: Int {
             switch self {
@@ -74,6 +77,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .pixtral(let r): return r.w.residentBytes
             case .museGlimmer(let r): return r.w.residentBytes
             case .deepseekV41(let r): return r.w.residentBytes
+            case .hyV4(let r): return r.w.residentBytes
             }
         }
 
@@ -91,6 +95,7 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             case .pixtral(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
             case .museGlimmer(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
             case .deepseekV41(let r): return r.encode(patches: patches, plan: grid, posIds: posIds)
+            case .hyV4(let r): return r.encode(patches: patches, plan: grid, posIds: posIds, bins: bins)
             }
         }
     }
@@ -275,6 +280,15 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
             let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
             self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
             self.tower = .deepseekV41(try Self.packDeepSeekV41(dw, device: resolvedHal.device))
+        case .hyV4:
+            let hw = try QWHyV4VisionWeights(checkpoint: ck)
+            self.fc2Out = hw.config.outDim
+            if useCPU {
+                self.hal = hal; self.pipelines = nil; self.cpuRef = .hyV4(QWHyV4VisionRef(weights: hw)); return
+            }
+            let resolvedHal = try hal ?? Self.createHal(config: cfg, packDir: ck.dir)
+            self.hal = resolvedHal; self.pipelines = try Self.loadPipelines(hal: resolvedHal)
+            self.tower = .hyV4(try Self.packHyV4(hw, device: resolvedHal.device))
         }
         ck.releaseBacking()
     }
@@ -366,6 +380,11 @@ public final class QWVisionMetalBackend: QWVisionBackend, @unchecked Sendable {
                 return try runDeepSeekV41Locked(
                     hal: hal, pipelines: pipelines, w: w,
                     patches: patches, grid: grid, posIds: posIds
+                )
+            case .hyV4(let w):
+                return try runHyV4Locked(
+                    hal: hal, pipelines: pipelines, w: w,
+                    patches: patches, grid: grid, posIds: posIds, bins: bins
                 )
             }
         }

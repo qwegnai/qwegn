@@ -432,7 +432,7 @@ public enum QWGemmW4A8 {
         enc.setBuffer(xBuffer, offset: xByteOffset, index: 1)
         enc.setBuffer(yBuffer, offset: yByteOffset, index: 2)
         let nTiles64 = (n + 63) / 64
-        let noKSplit = (!useM4 && nTiles64 >= hal.caps.gpuCores * 2)
+        let noKSplit = (!useM4 && nTiles64 >= hal.caps.gpuCores * 2 && k / group <= 16)
             || (k / group <= 8 && nTiles64 >= max(1, hal.caps.gpuCores / 2))
         let effFlags = noKSplit ? (flags | 0x800) : flags
         var params = A16Params(

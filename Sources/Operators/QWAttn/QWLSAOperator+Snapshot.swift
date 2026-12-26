@@ -213,6 +213,11 @@ extension QWLSAOperator {
         residentPos512 = baseAligned
     }
 
+    private func syncCoarseWatermarks(for position: Int) {
+        let macros = isEmeansCoarse ? (max(0, position) / clusterUnitTokens) : 0
+        coarsePipeline?.setWatermarks(macros)
+    }
+
     /// Restores all layers' LSA indexer and coarse cluster state at `position`, or returns false on size mismatch.
     public func restoreIndexerState(_ data: Data, position: Int) -> Bool {
         let unitTok = clusterUnitTokens
@@ -278,6 +283,7 @@ extension QWLSAOperator {
                         }
                     }
                 }
+                syncCoarseWatermarks(for: position)
                 return true
             }
         }
@@ -293,7 +299,10 @@ extension QWLSAOperator {
             let numUnits = isMultiHeadDirect ? 0 : (position / unitTok)
             let unitBytes = centPerUnit + memPerUnit + sizePerUnit
             let tailCopyNeeded = tailPooledBytes > 0 || tailCoarseBytes > 0 || openStart < position
-            guard tailCopyNeeded else { return true }
+            guard tailCopyNeeded else {
+                syncCoarseWatermarks(for: position)
+                return true
+            }
             data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 var src = 0
                 for idx in loopReusePlan.uniqueLeaderIndices {
@@ -317,6 +326,7 @@ extension QWLSAOperator {
                     src += numUnits * unitBytes
                 }
             }
+            syncCoarseWatermarks(for: position)
             return true
         }
         let pooledBytes = (position / 4) * poolBlkBytes
@@ -361,6 +371,7 @@ extension QWLSAOperator {
         if pinnedBasePos512 > 0 && position == pinnedBaseFullPosition {
             residentPos512 = pinnedBasePos512
         }
+        syncCoarseWatermarks(for: position)
         return true
     }
 }

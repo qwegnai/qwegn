@@ -137,6 +137,7 @@ extension QWHttpServer {
             let bgAllowInk2 = actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink)
             let bgAllowChannel = actor.isChannelProtocol() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink)
             let bgToolEnvelopes = actor.activeToolEnvelopes()
+            let bgThinkTags = actor.activeThinkTags()
             let parentNodeId = prevEntry?.sessionNodeId
             let bgTask = Task { [weak self] in
                 guard let self else { return }
@@ -147,6 +148,7 @@ extension QWHttpServer {
                     thinkingExplicitlyDisabled: thinkingExplicitlyDisabled, allowInk2Markers: bgAllowInk2,
                     allowChannelProtocol: bgAllowChannel,
                     toolEnvelopes: bgToolEnvelopes,
+                    thinkTags: bgThinkTags,
                     trace: effectiveTrace
                 )
             }
@@ -203,7 +205,8 @@ extension QWHttpServer {
             thinkingExplicitlyDisabled: thinkingExplicitlyDisabled,
             allowInk2Markers: actor.isInkling2Template(),
             allowChannelProtocol: actor.isChannelProtocol(),
-            toolEnvelopes: actor.activeToolEnvelopes()
+            toolEnvelopes: actor.activeToolEnvelopes(),
+            thinkTags: actor.activeThinkTags()
         )
         if shouldStore {
             let node = try? sessionTree.checkpoint(
@@ -259,6 +262,7 @@ extension QWHttpServer {
         allowInk2Markers: Bool,
         allowChannelProtocol: Bool,
         toolEnvelopes: [QWToolCallEnvelope],
+        thinkTags: [(open: String, close: String)],
         trace: QWRequestTraceContext? = nil
     ) async {
         do {
@@ -272,7 +276,8 @@ extension QWHttpServer {
                 thinkingExplicitlyDisabled: thinkingExplicitlyDisabled,
                 allowInk2Markers: allowInk2Markers,
                 allowChannelProtocol: allowChannelProtocol,
-                toolEnvelopes: toolEnvelopes
+                toolEnvelopes: toolEnvelopes,
+                thinkTags: thinkTags
             )
             let node = try? sessionTree.checkpoint(
                 parentId: parentSessionNodeId,
@@ -342,7 +347,8 @@ extension QWHttpServer {
                         allowReasoningTags: readyPolicy.allowReasoningTags,
                         allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                         allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
-                        toolEnvelopes: self.actor.activeToolEnvelopes()
+                        toolEnvelopes: self.actor.activeToolEnvelopes(),
+                        thinkTags: self.actor.activeThinkTags()
                     )
                     session.armDeferredBegin {
                         emitter.emitLifecycleEvent(type: "response.created", status: "in_progress")

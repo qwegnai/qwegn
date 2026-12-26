@@ -74,7 +74,7 @@ extension QWEngineDriver {
         guard pos < ropeRows else { throw QWEngineDriverError.posBeyondTable(pos) }
         guard token >= 0, token < geometry.vocab else { throw QWEngineDriverError.badToken(token) }
         try claimMLAIndexerState(session)
-        let seedMTP = (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil) && !session.batchedDecodeTouched
+        let seedMTP = (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil) && !session.batchedDecodeTouched
         let mtpRows = seedMTP ? try prepareMTPSeeding(session, count: 1) : 0
         if session.kv.tokenCapacity <= pos {
             try kvCache.grow(session.kv, to: pos + QWKVCache.pageTokens)
@@ -198,7 +198,7 @@ extension QWEngineDriver {
                                        writeLogits: session.stochastic != nil || activeCollectLogprobs
                                            || activeConstraint != nil || traceStep != nil)
         }
-        if seedMTP, (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil) {
+        if seedMTP, (mtpScratch != nil || dflashDrafter != nil || dsparkDrafter != nil || dflyDrafter != nil) {
             activeEnc = nil
             enc.endEncoding()
             let seedEmbeddings = mtpScratch?.embedding ?? sc.x

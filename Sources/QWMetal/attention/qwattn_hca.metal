@@ -562,7 +562,7 @@ kernel void qwg_hca_attn_mma(
     const uint pos = p.pos0 + t;
     const uint totalComp = (p.compressRatio > 0u) ? ((pos + 1u) / p.compressRatio) : 0u;
     const bool sparseComp = (p.useBlockList != 0u) && ((p.useBlockList > 1u) || (totalComp > p.compBudget));
-    const uint nCompSlots = (p.compressRatio == 0u) ? 0u : (sparseComp ? uint(blockCount[t]) : totalComp);
+    const uint nCompSlots = (p.compressRatio == 0u) ? 0u : (sparseComp ? uint(max(0, blockCount[t])) : totalComp);
     const uint swaStart = (pos + 1u > p.slidingWindow) ? (pos + 1u - p.slidingWindow) : 0u;
     const uint nSwaSlots = (pos + 1u) - swaStart;
     const uint slots = nCompSlots + nSwaSlots;
@@ -613,8 +613,10 @@ kernel void qwg_hca_attn_mma(
             half4 v = half4(0.0h);
             if (slot < sEnd) {
                 if (slot < nCompSlots) {
-                    const uint cIdx = sparseComp ? uint(rowList[slot]) : slot;
-                    v = qw_hca_load_comp4(compKV, cIdx, c4, hd, kvMode);
+                    const int rawC = sparseComp ? rowList[slot] : int(slot);
+                    if (rawC >= 0) {
+                        v = qw_hca_load_comp4(compKV, uint(rawC), c4, hd, kvMode);
+                    }
                 } else {
                     const uint swaPos = swaStart + (slot - nCompSlots);
                     v = *(device const half4*)(swaKV + (size_t)(swaPos & p.ringMask) * hd + c4);
@@ -646,9 +648,13 @@ kernel void qwg_hca_attn_mma(
         uint hr = 0u, c0 = 0u;
         if (tid < 128u) {
             hr = tid >> 3u; c0 = (tid & 7u) * 2u;
-            const float a = (s0 + c0 < sEnd)
+            const uint slotA = s0 + c0;
+            const uint slotB = s0 + c0 + 1u;
+            const bool okA = (slotA < sEnd) && (!sparseComp || slotA >= nCompSlots || rowList[slotA] >= 0);
+            const bool okB = (slotB < sEnd) && (!sparseComp || slotB >= nCompSlots || rowList[slotB] >= 0);
+            const float a = okA
                 ? (spBuf.s[hr * HCA_TK + c0] + spBuf.s[(HCA_HG + hr) * HCA_TK + c0]) * scale : -1e30f;
-            const float b = (s0 + c0 + 1u < sEnd)
+            const float b = okB
                 ? (spBuf.s[hr * HCA_TK + c0 + 1u] + spBuf.s[(HCA_HG + hr) * HCA_TK + c0 + 1u]) * scale : -1e30f;
             float mx = max(a, b);
             mx = max(mx, simd_shuffle_xor(mx, 1u));
@@ -656,8 +662,8 @@ kernel void qwg_hca_attn_mma(
             mx = max(mx, simd_shuffle_xor(mx, 4u));
             const float mOld = mH[hr];
             const float mNew = max(mOld, mx);
-            const float pa = (mNew <= -1e29f) ? 0.0f : exp(a - mNew);
-            const float pb = (mNew <= -1e29f) ? 0.0f : exp(b - mNew);
+            const float pa = (mNew <= -1e29f || a <= -1e29f) ? 0.0f : exp(a - mNew);
+            const float pb = (mNew <= -1e29f || b <= -1e29f) ? 0.0f : exp(b - mNew);
             paH = half(pa);
             pbH = half(pb);
             float sm = pa + pb;

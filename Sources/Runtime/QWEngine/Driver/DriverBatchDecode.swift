@@ -70,6 +70,7 @@ extension QWEngineDriver {
 
     var canRunBatchedDecode: Bool {
         hcaOperator == nil && echoDrafter == nil && mbsaOperator == nil
+            && (engramRuntime == nil || engramRuntime!.maxStagingRows >= QWBatchHeadScratch.maxBatchRows)
             && psc.maxChunk >= QWBatchHeadScratch.maxBatchRows
             && geometry.vocab > 0
             && (geometry.mhcConfig == nil || (psc.mhcStream != nil && psc.mhcControls != nil))
@@ -164,6 +165,18 @@ extension QWEngineDriver {
         let scratch = try headScratch ?? sharedBatchHeadScratch()
         try prepareLSASessionsForBatchStep(sessions)
         try prepareMLASessionsForBatchStep(sessions)
+        if let eg = engramRuntime {
+            activeEngramPrefetch = eg.beginBatchPrefetch(
+                tokens: tokens,
+                positions: sessions.map(\.position),
+                states: sessions.map(\.engramState),
+                commit: true
+            )
+        }
+        defer {
+            activeEngramPrefetch?.waitAll()
+            activeEngramPrefetch = nil
+        }
         try copyEmbedRows(tokens, start: 0, count: B, to: prefixRows(psc.x, rows: B, cols: geometry.hidden, dt: .f16))
         if geometry.sharedExpertIntermediate > 0 && !geometry.sharedExpertHasGate, let s = psc.moe {
             let gPtr = s.gate.region.pointer.advanced(by: s.gate.offset).assumingMemoryBound(to: Float.self)
@@ -410,6 +423,7 @@ extension QWEngineDriver {
                     hasSpeculative: stepIndices.contains { canSpeculateSlot(active[$0]) },
                     allowsSpeculativeBatch: geometry.numExperts == 0
                         || (dflashDrafter == nil && dsparkDrafter == nil)
+                        || (dsparkDrafter == nil && stepIndices.count >= 2)
                         || stepIndices.count >= 3
                 )
                 if useBatched {
@@ -436,8 +450,9 @@ extension QWEngineDriver {
                                 let effTopK = cfg.topK > 0 ? min(cfg.topK, geometry.vocab) : geometry.vocab
                                 let isPureT = cfg.topP >= 1.0 && effTopK >= geometry.vocab
                                 let repArr = cfg.repetitionPenalty == 1.0 ? [] : slot.session.activeRepetitionHistory()
-                                if !isPureT && repArr.count <= QWTokenSelector.maxRepetitionTokens,
-                                   let drawBase = try? owner.stream.reserveDraws(1) {
+                                let drawCount: UInt64 = isPureT ? UInt64(geometry.vocab) : 1
+                                if repArr.count <= QWTokenSelector.maxRepetitionTokens,
+                                   let drawBase = try? owner.stream.reserveDraws(drawCount) {
                                     let p = QWStochasticSelectionParams(
                                         temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
                                         repetitionPenalty: cfg.repetitionPenalty,

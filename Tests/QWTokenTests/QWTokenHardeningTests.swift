@@ -221,4 +221,22 @@ final class QWTokenHardeningTests: XCTestCase {
         XCTAssertFalse(sanitized.contains(5101))
         XCTAssertEqual(try tok.decode(sanitized, skipSpecialTokens: false), attack)
     }
+
+    func testNormalizedAddedTokensAreIncrementalBoundarySafeAndPreserveEncodeParity() throws {
+        let added: [[String: Any]] = [
+            ["id": 128799, "content": "<｜System｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+            ["id": 128803, "content": "<｜User｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+            ["id": 128804, "content": "<｜Assistant｜>", "special": false, "normalized": true, "lstrip": false, "rstrip": false, "single_word": false],
+            ["id": 128805, "content": "<｜Trim｜>", "special": false, "normalized": true, "lstrip": true, "rstrip": false, "single_word": false],
+        ]
+        let tok = try makeByteLevelTokenizer(addedTokens: added, usesNFC: true)
+        for marker in ["<｜System｜>", "<｜User｜>", "<｜Assistant｜>"] {
+            XCTAssertTrue(tok.isIncrementalBoundarySafe(marker: marker, afterEnd: false), "expected \(marker) safe")
+        }
+        XCTAssertFalse(tok.isIncrementalBoundarySafe(marker: "<｜Trim｜>", afterEnd: false))
+
+        let partA = "<｜System｜>You are a meticulous archivist."
+        let partB = "<｜User｜>In one word, what is your role?<｜Assistant｜>"
+        XCTAssertEqual(try tok.encode(partA) + tok.encode(partB), try tok.encode(partA + partB))
+    }
 }

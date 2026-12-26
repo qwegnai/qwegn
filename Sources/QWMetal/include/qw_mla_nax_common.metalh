@@ -192,7 +192,9 @@ METAL_FUNC void qwg_mla_nax_attend(
         for (short f = 0; f < 2; f++) {
             STEEL_PRAGMA_UNROLL
             for (short loc = 0; loc < 8; loc++) {
-                const float x = fast::exp2(s[f][loc] - mnew[loc >> 2]);
+                const float mv = mnew[loc >> 2];
+                const float sv = s[f][loc];
+                const float x = (mv > -1e29f && sv > -1e29f) ? fast::exp2(sv - mv) : 0.0f;
                 pf[f][loc] = half(x);
                 psum[loc >> 2] += x;
             }
@@ -244,15 +246,16 @@ METAL_FUNC void qw_mla_dsa_nax_load_slot(
     device const half* pool, device const uchar* poolBytes, device const int* table,
     device const half* kPeCache, uint ropeDim, uint nRopeFrags, uint halfRank,
     uint poolCol, uint q4Group, uint sg_d, short sn, short f, short i,
-    bool validSlot, uint tokJ,
+    bool validSlot, uint tokJ, uint kPeRingMask,
     thread mla_hfrag* kfF, thread mla_hfrag* krfR0, thread mla_hfrag* krfR1
 ) {
     if (ropeDim > 0u) {
+        const uint kpIdx = (kPeRingMask != 0u) ? (tokJ & kPeRingMask) : tokJ;
         for (short r = 0; r < 2; r++) {
             const uint col = uint(r) * 64u + sg_d * 16u + uint(sn);
             if (uint(r) < nRopeFrags && col < ropeDim) {
                 const half4 rv = validSlot
-                    ? *(device const half4*)(kPeCache + (size_t)tokJ * ropeDim + col)
+                    ? *(device const half4*)(kPeCache + (size_t)kpIdx * ropeDim + col)
                     : half4(0.0h);
                 thread mla_hfrag& dst = (r == 0) ? krfR0[f] : krfR1[f];
                 STEEL_PRAGMA_UNROLL
@@ -400,14 +403,15 @@ METAL_FUNC void qw_mla_dsa_nax_attend(
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < 2; i++) {
                 const uint slot = s0 + uint(f * 16 + sm + i * 8);
-                const bool validSlot = (slot < sEnd);
+                const int rawJ = (slot < sEnd && !isDenseStream && !isDensePrefix) ? rowList[slot] : 0;
+                const bool validSlot = (slot < sEnd) && (rawJ >= 0);
                 const uint tokJ = validSlot
                     ? (isDenseStream ? (startTok + slot)
-                                     : (isDensePrefix ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u)))
+                                     : (isDensePrefix ? slot : min(uint(rawJ), seqLen - 1u)))
                     : 0u;
                 qw_mla_dsa_nax_load_slot<KV_MODE>(
                     pool, poolBytes, table, kPeCache, p.ropeDim, nRopeFrags, halfRank,
-                    poolCol, q4Group, sg_d, sn, f, i, validSlot, tokJ,
+                    poolCol, q4Group, sg_d, sn, f, i, validSlot, tokJ, p.kPeRingMask,
                     kf[f], krf[0], krf[1]);
             }
         }
@@ -444,7 +448,8 @@ METAL_FUNC void qw_mla_dsa_nax_attend(
             STEEL_PRAGMA_UNROLL
             for (short loc = 0; loc < 8; loc++) {
                 const uint slot = s0 + uint(f * 16 + sn + (loc & 3));
-                const float x = (slot < sEnd) ? s[f][loc] * scale2 : -1e30f;
+                const bool validScore = (slot < sEnd) && (isDenseStream || isDensePrefix || rowList[slot] >= 0);
+                const float x = validScore ? s[f][loc] * scale2 : -1e30f;
                 s[f][loc] = x;
                 mnew[loc >> 2] = max(mnew[loc >> 2], x);
             }
@@ -461,7 +466,9 @@ METAL_FUNC void qw_mla_dsa_nax_attend(
         for (short f = 0; f < 2; f++) {
             STEEL_PRAGMA_UNROLL
             for (short loc = 0; loc < 8; loc++) {
-                const float x = fast::exp2(s[f][loc] - mnew[loc >> 2]);
+                const float mv = mnew[loc >> 2];
+                const float sv = s[f][loc];
+                const float x = (mv > -1e29f && sv > -1e29f) ? fast::exp2(sv - mv) : 0.0f;
                 pf[f][loc] = half(x);
                 psum[loc >> 2] += x;
             }

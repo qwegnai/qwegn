@@ -13,6 +13,7 @@ final class QWMTPEmbeddingTable {
     let vocabulary: Int
     let hidden: Int
     let tokens: any MTLBuffer
+    let isBF16: Bool = true
     private let pipeline: any MTLComputePipelineState
 
     init(hal: QWHal, path: String, offset: Int, vocabulary: Int, hidden: Int) throws {

@@ -56,6 +56,18 @@ struct QWWeightAllocationPlan {
             }
             return fallback
         }
+        func packEntry(_ probe: String) -> QWQTensorEntry? {
+            guard let pack else { return nil }
+            let resolved = QWCheckpointTensorLoader.resolveName(
+                probe, defaultPrefix: QWEngineDriver.P,
+                tieWordEmbeddings: geometry.descriptor.tieWordEmbeddings,
+                rawExists: { (try? pack.entry($0)) != nil }
+            )
+            return try? pack.entry(resolved)
+        }
+        func hasPackTensor(_ probe: String) -> Bool {
+            packEntry(probe) != nil
+        }
         func q4(_ n: Int, _ k: Int, probes: [String] = []) {
             tensor(n * (resolvedRowBytes(probes, k: k, fallback: format.rowBytes(k: k)) / 2), .f16)
         }
@@ -140,9 +152,11 @@ struct QWWeightAllocationPlan {
                 }
             }
             if let latL = geometry.moeLatentSize, latL > 0 {
-                q4(latL, h, probes: [blk + "mlp.fc1.weight", blk + "block_sparse_moe.fc1_latent_proj.weight"])
-                tensor(latL, .f16)
-                q4(h, latL, probes: [blk + "mlp.fc2.weight", blk + "block_sparse_moe.fc2_latent_proj.weight"])
+                q4(latL, h, probes: [blk + "mlp.fc1.weight", blk + "mlp.routed_expert_down_proj.weight", blk + "mlp.pre_expert_proj.weight", blk + "block_sparse_moe.fc1_latent_proj.weight"])
+                if pack == nil || hasPackTensor(blk + "mlp.latent_norm.weight") || hasPackTensor(blk + "block_sparse_moe.latent_norm.weight") {
+                    tensor(latL, .f16)
+                }
+                q4(h, latL, probes: [blk + "mlp.fc2.weight", blk + "mlp.routed_expert_up_proj.weight", blk + "mlp.post_expert_proj.weight", blk + "block_sparse_moe.fc2_latent_proj.weight"])
             }
             if geometry.sharedExpertIntermediate > 0 {
                 q4(2 * geometry.sharedExpertIntermediate, h, probes: [
@@ -187,10 +201,11 @@ struct QWWeightAllocationPlan {
                 q4(geometry.qHeads, h, probes: [blk + "self_attn.gate_proj.weight"])
             }
         }
-        func appendDecoupledMLAWeights(blk: String, denseOnly: Bool = false) {
+        func appendDecoupledMLAWeights(blk: String, denseOnly: Bool = false, layer: Int = -1) {
             let mla = geometry.mlaConfig
             let hmla = geometry.hybridMLAConfig
-            let qHeads = mla?.qHeads ?? hmla?.qHeads ?? geometry.qHeads
+            let isSWA = layer >= 0 && geometry.virtualLayerSlidingWindow(layer) > 0
+            let qHeads = (isSWA ? mla?.swaQHeads : nil) ?? mla?.qHeads ?? hmla?.qHeads ?? geometry.qHeads
             let qRank = mla?.qLoraRank ?? hmla?.qLoraRank ?? 0
             let kvRank = mla?.kvLoraRank ?? hmla?.kvLoraRank ?? geometry.kvLoraRank
             let nopeDim = mla?.qkNopeHeadDim ?? hmla?.qkNopeHeadDim ?? geometry.qkNopeHeadDim
@@ -201,7 +216,17 @@ struct QWWeightAllocationPlan {
             let gateMode = mla?.outputGateMode
                 ?? (geometry.attnOutputGate ? .elementWiseFromQLora : .none)
             let hasInlineGate = gateMode == .elementWiseFromQLora
+            let canFuseLG = {
+                guard let kvE = packEntry(blk + "self_attn.kv_a_proj_with_mqa.weight"),
+                      let lgE = packEntry(blk + "self_attn.linear_gate.weight") else { return false }
+                return kvE.isInt8NAX == lgE.isInt8NAX && kvE.isW8A8 == lgE.isW8A8
+                    && kvE.isSWAR == lgE.isSWAR && kvE.isRotatedHQ == lgE.isRotatedHQ
+                    && kvE.hqBits == lgE.hqBits && kvE.hqGroup == lgE.hqGroup
+                    && kvE.isSHVQ == lgE.isSHVQ && kvE.isIncumbentHQ4 == lgE.isIncumbentHQ4
+            }()
             let fuseOGateInQKV = (hmla == nil && gateMode == .elementWiseFromHidden)
+                && (hasPackTensor(blk + "self_attn.gate_proj.weight") || canFuseLG
+                    || (pack == nil && mla?.hasPostProjNorm != true))
             let idxH = hasIndexer ? max(1, geometry.indexerHeads) : 0
             let idxD = hasIndexer ? max(32, geometry.indexerHeadDim) : 0
             let qCh = qHeads * (nopeDim + ropeDim + (hasInlineGate ? vDim : 0))
@@ -229,13 +254,23 @@ struct QWWeightAllocationPlan {
             if gateMode == .headWiseFromHidden {
                 tensor(qHeads * h, .f16)
             } else if gateMode == .elementWiseFromHidden && !fuseOGateInQKV {
-                tensor(qHeads * vDim * h, .f16)
+                if hasPackTensor(blk + "self_attn.linear_gate.weight") || (pack == nil && mla?.hasPostProjNorm == true) {
+                    q4(qHeads * vDim, h, probes: [blk + "self_attn.linear_gate.weight"])
+                } else {
+                    tensor(qHeads * vDim * h, .f16)
+                }
             }
             if useVHA {
                 tensor(qHeads * qHeads, .f16)
             }
             if hasAttnSink {
                 tensor(qHeads, .f32)
+            }
+            if hasIndexer && mla?.keyCompressorKind == .gatedSoftmaxFP32 {
+                tensor(idxD * idxD, .f32)
+                tensor(idxD * idxD, .f32)
+                tensor(4 * idxD, .f32)
+                tensor(idxD, .f32)
             }
         }
         func appendMHCWeights(_ mhc: QWModelDescriptor.MHCConfig) {
@@ -340,7 +375,8 @@ struct QWWeightAllocationPlan {
                 } else if geometry.usesDecoupledRopeMLA {
                     appendDecoupledMLAWeights(
                         blk: blk,
-                        denseOnly: geometry.mlaConfig?.denseAttentionLayers.contains(layer) == true
+                        denseOnly: geometry.mlaConfig?.denseAttentionLayers.contains(layer) == true,
+                        layer: layer
                     )
                 } else {
                     appendGQAWeights(blk: blk, includeMBSA: true)
@@ -380,10 +416,21 @@ struct QWWeightAllocationPlan {
                 appendMHCWeights(mhc)
             }
             if let eg = geometry.engramConfig, eg.layerIds.contains(layer) {
-                let egCols = (eg.maxNgramSize - 1) * eg.nHeads * eg.headDim
+                let nHash = (eg.maxNgramSize - 1) * eg.nHeads
+                let egCols = nHash * eg.headDim
                 let egStreams = geometry.mhcConfig?.streams ?? 4
-                q4((egStreams + 1) * h, egCols, probes: [blk + "engram.wkv.weight"])
-                tensor(egStreams * h, .f32)
+                if eg.variant == .hyV4Flash {
+                    q4((egStreams + 1) * h, egCols, probes: [blk + "engram_layer.value_proj.weight"])
+                    tensor(h, .f32)
+                    tensor(nHash * eg.headDim, .f32)
+                    tensor((egStreams + 1) * h, .f32)
+                    tensor(egStreams * h, .f32)
+                    tensor(egStreams * h, .f32)
+                    tensor(egStreams * h, .f32)
+                } else {
+                    q4((egStreams + 1) * h, egCols, probes: [blk + "engram.wkv.weight"])
+                    tensor(egStreams * h, .f32)
+                }
             }
         }
         if let gn {
@@ -552,7 +599,8 @@ struct QWWeightAllocationPlan {
 
     func check(_ shape: QWTensorShape, at index: Int) throws {
         guard shapes.indices.contains(index), shapes[index] == shape else {
-            throw QWEngineDriverError.state("weight loader/plan mismatch at allocation \(index)")
+            let want = shapes.indices.contains(index) ? "\(shapes[index])" : "OOB(\(shapes.count))"
+            throw QWEngineDriverError.state("weight loader/plan mismatch at allocation \(index): got \(shape) != plan \(want)")
         }
     }
 

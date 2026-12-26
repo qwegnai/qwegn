@@ -55,7 +55,7 @@ extension QWEngineDriver {
         if reqBackend == "variational" || reqBackend == "relaxed" || reqBackend == "plm" {
             return (Float(max(0.0, request.speculative.mtpRelaxedMargin)), request.speculative.mtpRelaxedMinProb)
         }
-        if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" {
+        if reqBackend == "standard" || reqBackend == "dflash2" || reqBackend == "dspine" || reqBackend == "dspark" || reqBackend == "dfly2" || reqBackend == "dfly" {
             return (0.0, nil)
         }
         return (nil, nil)

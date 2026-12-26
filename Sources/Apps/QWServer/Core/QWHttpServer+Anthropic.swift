@@ -93,9 +93,11 @@ extension QWHttpServer {
             let streamParser = QWChatStreamParser(
                 startsInReasoning: streamPolicy.shouldThink && actor.prefillsThinkingOpenTag(),
                 allowToolCalls: streamPolicy.allowToolCalls,
+                allowReasoningTags: streamPolicy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
                 allowChannelProtocol: actor.isChannelProtocol() && (!streamPolicy.isJsonResponseFormat || streamPolicy.shouldThink),
-                toolEnvelopes: actor.activeToolEnvelopes()
+                toolEnvelopes: actor.activeToolEnvelopes(),
+                thinkTags: actor.activeThinkTags()
             )
 
             final class StreamBlockState: @unchecked Sendable {
@@ -199,9 +201,11 @@ extension QWHttpServer {
                         )
                         streamParser.setStartsInReasoning(
                             readyPolicy.shouldThink && self.actor.prefillsThinkingOpenTag(),
+                            allowReasoningTags: readyPolicy.allowReasoningTags,
                             allowInk2Markers: self.actor.isInkling2Template() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
                             allowChannelProtocol: self.actor.isChannelProtocol() && (!readyPolicy.isJsonResponseFormat || readyPolicy.shouldThink),
-                            toolEnvelopes: self.actor.activeToolEnvelopes()
+                            toolEnvelopes: self.actor.activeToolEnvelopes(),
+                            thinkTags: self.actor.activeThinkTags()
                         )
                         session.armDeferredBegin {
                             sendEvent("message_start", [
@@ -332,9 +336,11 @@ extension QWHttpServer {
                 startsInThinking: result.startsInThinking,
                 truncated: result.truncated,
                 allowToolCalls: streamPolicy.allowToolCalls,
+                allowReasoningTags: streamPolicy.allowReasoningTags,
                 allowInk2Markers: actor.isInkling2Template() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
                 allowChannelProtocol: actor.isChannelProtocol() && (!streamPolicy.isJsonResponseFormat || result.startsInThinking),
-                toolEnvelopes: actor.activeToolEnvelopes()
+                toolEnvelopes: actor.activeToolEnvelopes(),
+                thinkTags: actor.activeThinkTags()
             )
             let cappedCalls = QWChatPolicyResolver.capToolCalls(
                 parsedResult.toolCalls,

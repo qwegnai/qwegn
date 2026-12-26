@@ -98,7 +98,7 @@ extension QWModelDescriptor {
             stateKey: hasConv ? "conv" : nil
         ) : nil
 
-        let sandwich = (t.use_sandwich_norm == true) || (t.layernorm_type == "pre_post")
+        let sandwich = (t.use_sandwich_norm == true) || (t.sandwich_norm == true) || (t.layernorm_type == "pre_post")
         let isGatedNorm = (t.norm_type == "GatedNorm" || t.norm_type == "ZeroCenteredGatedNorm")
         let normKind: NormKind?
         if familySpec.usesLayerNormByDefault {

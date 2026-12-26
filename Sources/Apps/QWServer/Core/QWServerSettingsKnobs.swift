@@ -261,6 +261,22 @@ extension QWServerSettings {
                 entropyThreshold: 0.7,
                 dsparkConfidenceSchedule: true
             )
+        } else if let df = descriptor?.dflyConfig,
+                  !expanded.isEmpty,
+                  QWDFlyConfig.resolvePackURL(near: expanded) != nil,
+                  descriptor?.supportsNativeMTP != true {
+            let defaultDFlyDrafts = (descriptor?.numExperts ?? 0) >= 256 ? 3 : 7
+            speculativeParameters = QWSpeculativeParameters(
+                enabled: true,
+                mtpDrafts: min(defaultDFlyDrafts, df.maxDrafts),
+                mtpBackend: "dfly2",
+                mtpRelaxedMargin: 0.0,
+                mtpDraftStrategy: "hybrid",
+                mtpQuadraticSeeding: false,
+                adaptiveDepth: false,
+                entropyThreshold: 0.7,
+                dsparkConfidenceSchedule: false
+            )
         }
         maxContext = descriptor?.maxPositionEmbeddings ?? defaults.maxContext
         kvMode = defaults.kvMode

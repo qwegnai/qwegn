@@ -73,11 +73,14 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                 contextTokens: Int,
                 kvDtype: QWAdmissionDtype = .q4,
                 scratchPerSeq: Int,
-                workingSetCapBytes: Int) throws {
+                workingSetCapBytes: Int,
+                loadVision: Bool = false,
+                streamNgrams: Bool = true) throws {
         guard contextTokens > 0, scratchPerSeq >= 0, workingSetCapBytes > 0 else {
             throw QWAdmissionError.bad("admission: contextTokens/scratch/cap must be positive (scratch ≥ 0)")
         }
-        let model = try Self.modelResidentBytes(descriptor: descriptor)
+        let model = try Self.modelResidentBytes(
+            descriptor: descriptor, loadVision: loadVision, streamNgrams: streamNgrams)
         let perSeq = Self.perSequenceStateBytes(descriptor: descriptor,
                                                 kvDtype: kvDtype,
                                                 contextTokens: contextTokens,
@@ -113,17 +116,36 @@ public struct QWAdmissionPlan: Sendable, Equatable {
 
     /// Resident weights of the model: HQ4_G32_M5 for standard dense/MoE models, and
     /// config-derived mixed-precision (`HQ8_G32` trunk + `SHVQ` routed experts) for hybrid HCA / Latent-MoE models.
-    public static func modelResidentBytes(descriptor d: QWModelDescriptor) throws -> Int {
+    public static func modelResidentBytes(
+        descriptor d: QWModelDescriptor,
+        loadVision: Bool = false,
+        streamNgrams: Bool = true
+    ) throws -> Int {
+        var extra = 0
+        if loadVision, let vis = d.visionTowerConfig {
+            let vh = vis.hidden
+            let vi = vis.intermediate
+            let patchElems = 3 * vis.patch * vis.patch * max(1, vis.temporal) * vh
+            let posElems = vis.numPosEmbeds * vh
+            let layerElems = vis.depth * (4 * vh * vh + 2 * vh * vi + 4 * vh)
+            let mergeH = vis.mergerIntermediateDim ?? (vh * vis.merge * vis.merge)
+            let projElems = vh * vis.merge * vis.merge * mergeH + mergeH * vis.outDim
+            extra += (patchElems + posElems + layerElems + projElems) * 2
+        }
+        if !streamNgrams, let eng = d.engramConfig {
+            let rowBytes = max(1, (eng.headDim / 32) * 10)
+            extra += eng.numEmbeddings.reduce(0, +) * rowBytes
+        }
         if case .recurrentLoop(_, let ink) = d.executionTopology, ink != nil {
             return inkling2ModelResidentBytes(descriptor: d)
         }
         if let wr = d.wideResidualConfig {
-            return wideResidualModelResidentBytes(descriptor: d, wr: wr)
+            return wideResidualModelResidentBytes(descriptor: d, wr: wr) + extra
         }
         let hcaLayers = d.compressedAttentionLayers.count
         if hcaLayers > 0 || d.moeLatentSize != nil || d.hybridMLAConfig != nil
             || (d.mlaConfig != nil && !d.mlaUseNoPE) {
-            return try hybridModelResidentBytes(descriptor: d)
+            return try hybridModelResidentBytes(descriptor: d) + extra
         }
         let hq4 = { (elems: Int) in elems / QWHQ4Layout.group * QWHQ4Layout.blockBytes }
         var t = 0
@@ -167,7 +189,7 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                 t += ngramBase * tableCount * rowBytes
             }
         }
-        return t
+        return t + extra
     }
 
     private static func gdnLayerWeightElems(_ d: QWModelDescriptor) -> Int {
@@ -186,23 +208,42 @@ public struct QWAdmissionPlan: Sendable, Equatable {
 
     private static func hybridModelResidentBytes(descriptor d: QWModelDescriptor) throws -> Int {
         let hq8 = { (elems: Int) in (elems / 32) * 36 }
-        let parseSHVQ = { (tag: String?, fallbackBits: Int) -> (group: Int, blockBytes: Int) in
+        let parseExpertBlock = { (tag: String?, fallbackBits: Int) -> (group: Int, blockBytes: Int) in
+            if let raw = tag?.lowercased() {
+                if raw.hasPrefix("w4a8") || raw.hasPrefix("w8a8") {
+                    let bits = raw.hasPrefix("w4a8") ? 4 : 8
+                    let rest = raw.replacingOccurrences(of: "_", with: "")
+                    let parts = rest.split(separator: "g")
+                    let group = (parts.count == 2 ? Int(parts[1]) : nil) ?? 128
+                    return (group, 4 + (group * bits) / 8)
+                }
+                if raw.hasPrefix("aq4") || raw.hasPrefix("aq8") {
+                    let bits = raw.hasPrefix("aq4") ? 4 : 8
+                    let rest = raw.replacingOccurrences(of: "_", with: "")
+                    let parts = rest.split(separator: "g")
+                    let group = (parts.count == 2 ? Int(parts[1]) : nil) ?? 128
+                    return (group, 4 + (group * bits) / 8)
+                }
+                if raw.hasPrefix("shvq") {
+                    let suffix = raw.dropFirst(4).replacingOccurrences(of: "_", with: "")
+                    let parts = suffix.split(separator: "g")
+                    if parts.count == 2, let bits = Int(parts[0]), let group = Int(parts[1]),
+                       group > 0, group % 32 == 0,
+                       bits == 1 || bits == 15 || (2...4).contains(bits) {
+                        let payload = bits == 15 ? (group * 3) / 16 : (group * bits) / 8
+                        return (group, 2 + payload)
+                    }
+                }
+            }
+            if d.quantization?.method?.lowercased() == "compressed-tensors"
+                || (d.quantization?.bits == 4 && d.quantization?.groupSize == 128) {
+                return (128, 68)
+            }
             let fallbackPayload = fallbackBits == 15 ? (64 * 3) / 16 : (64 * fallbackBits) / 8
-            guard let raw = tag?.lowercased(), raw.hasPrefix("shvq") else {
-                return (64, 2 + fallbackPayload)
-            }
-            let suffix = raw.dropFirst(4).replacingOccurrences(of: "_", with: "")
-            let parts = suffix.split(separator: "g")
-            guard parts.count == 2, let bits = Int(parts[0]), let group = Int(parts[1]),
-                  group > 0, group % 32 == 0,
-                  bits == 1 || bits == 15 || (2...4).contains(bits) else {
-                return (64, 2 + fallbackPayload)
-            }
-            let payload = bits == 15 ? (group * 3) / 16 : (group * bits) / 8
-            return (group, 2 + payload)
+            return (64, 2 + fallbackPayload)
         }
-        let guSpec = parseSHVQ(d.quantization?.expertGateUp, 15)
-        let dnSpec = parseSHVQ(d.quantization?.expertDown, 3)
+        let guSpec = parseExpertBlock(d.quantization?.expertGateUp, 15)
+        let dnSpec = parseExpertBlock(d.quantization?.expertDown, 3)
 
         var bytes = d.vocab * d.hidden * 2 + hq8(d.vocab * d.hidden)
         var trunkElems = 0
@@ -240,25 +281,40 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         if let mla = d.mlaConfig, mlaCount > 0 {
             let idxH = d.indexerHeads ?? 0
             let idxD = d.indexerHeadDim ?? 0
-            let qElems = mla.qLoraRank > 0
-                ? (d.hidden * mla.qLoraRank + mla.qLoraRank * mla.qHeads * (mla.qkNopeHeadDim + mla.qkRopeHeadDim))
-                : (d.hidden * mla.qHeads * (mla.qkNopeHeadDim + mla.qkRopeHeadDim))
-            let gateElems: Int = {
-                switch mla.outputGateMode {
-                case .none: return 0
-                case .elementWiseFromQLora: return max(0, mla.qLoraRank) * mla.qHeads * mla.vHeadDim
-                case .elementWiseFromHidden: return d.hidden * mla.qHeads * mla.vHeadDim
-                case .headWiseFromHidden: return d.hidden * mla.qHeads
-                }
-            }()
-            let idxElems = (idxH > 0 && idxD > 0) ? (max(d.hidden, mla.qLoraRank) * idxH * idxD + d.hidden * idxD + d.hidden * idxH) : 0
-            let perMLA = qElems + gateElems
-                + d.hidden * (mla.kvLoraRank + mla.qkRopeHeadDim)
-                + mla.kvLoraRank * mla.qHeads * (mla.qkNopeHeadDim + mla.vHeadDim)
-                + d.hidden * (mla.qHeads * mla.vHeadDim)
-                + idxElems
-            trunkElems += mlaCount * perMLA
-            rawBytes += mlaCount * (mla.qHeads * mla.qHeads * 4)
+            let swaLayers = mla.swaQHeads != nil
+                ? d.fullAttentionLayers.filter { d.layerSlidingWindow($0) > 0 }.count
+                : 0
+            let dsaLayers = mlaCount - swaLayers
+            func mlaLayerElems(qHeads qH: Int, includeIndexer: Bool) -> Int {
+                let qElems = mla.qLoraRank > 0
+                    ? (d.hidden * mla.qLoraRank + mla.qLoraRank * qH * (mla.qkNopeHeadDim + mla.qkRopeHeadDim))
+                    : (d.hidden * qH * (mla.qkNopeHeadDim + mla.qkRopeHeadDim))
+                let gateElems: Int = {
+                    switch mla.outputGateMode {
+                    case .none: return 0
+                    case .elementWiseFromQLora: return max(0, mla.qLoraRank) * qH * mla.vHeadDim
+                    case .elementWiseFromHidden: return d.hidden * qH * mla.vHeadDim
+                    case .headWiseFromHidden: return d.hidden * qH
+                    }
+                }()
+                let idxElems = (includeIndexer && idxH > 0 && idxD > 0)
+                    ? (max(d.hidden, mla.qLoraRank) * idxH * idxD + d.hidden * idxD + d.hidden * idxH) : 0
+                let compElems = (includeIndexer && mla.keyCompressorKind == .gatedSoftmaxFP32 && idxD > 0)
+                    ? (2 * idxD * idxD + idxD) : 0
+                return qElems + gateElems
+                    + d.hidden * (mla.kvLoraRank + mla.qkRopeHeadDim)
+                    + mla.kvLoraRank * qH * (mla.qkNopeHeadDim + mla.vHeadDim)
+                    + d.hidden * (qH * mla.vHeadDim)
+                    + idxElems + compElems
+            }
+            if swaLayers > 0, let swaQH = mla.swaQHeads {
+                trunkElems += swaLayers * mlaLayerElems(qHeads: swaQH, includeIndexer: false)
+                rawBytes += swaLayers * (swaQH * swaQH * 4)
+            }
+            if dsaLayers > 0 {
+                trunkElems += dsaLayers * mlaLayerElems(qHeads: mla.qHeads, includeIndexer: true)
+                rawBytes += dsaLayers * (mla.qHeads * mla.qHeads * 4)
+            }
         }
 
         let gdnCount = d.linearAttentionLayers.count
@@ -431,11 +487,22 @@ public struct QWAdmissionPlan: Sendable, Equatable {
             if let mla = d.mlaConfig ?? d.hybridMLAConfig.map({
                 QWModelDescriptor.MLAConfig(qHeads: $0.qHeads, qProjection: $0.qLoraRank > 0 ? .factored(rank: $0.qLoraRank) : .direct, kvLoraRank: $0.kvLoraRank, qkNopeHeadDim: $0.qkNopeHeadDim, qkRopeHeadDim: $0.qkRopeHeadDim, vHeadDim: $0.vHeadDim)
             }), attnLayers > 0 {
-                let ckvBytes = kvDtype.kvBytes(elements: attnLayers * contextTokens * mla.kvLoraRank)
-                let ropeBytes = attnLayers * contextTokens * mla.qkRopeHeadDim * 2
+                let swaWinLayers = d.fullAttentionLayers.filter { d.layerSlidingWindow($0) > 0 }
+                let swaLayers = swaWinLayers.count
+                let dsaLayers = max(0, attnLayers - swaLayers)
+                let swaEffTokSum = swaWinLayers.reduce(0) { acc, l in
+                    var swaRing = 1024
+                    let minSwaRing = prefillChunk + d.layerSlidingWindow(l)
+                    while swaRing < minSwaRing { swaRing <<= 1 }
+                    return acc + min(contextTokens, swaRing)
+                }
+                let ckvBytes = kvDtype.kvBytes(elements: (dsaLayers * contextTokens + swaEffTokSum) * mla.kvLoraRank)
+                let ropeBytes = (dsaLayers * contextTokens + swaEffTokSum) * mla.qkRopeHeadDim * 2
                 let idxComp = max(1, d.indexerCompressRatio ?? 1)
                 let idxDim = d.indexerHeadDim ?? 0
-                let idxBytes = idxDim > 0 ? attnLayers * ((contextTokens + idxComp - 1) / idxComp) * idxDim * 2 : 0
+                let idxBytes = (idxDim > 0 && dsaLayers > 0)
+                    ? dsaLayers * ((contextTokens + idxComp - 1) / idxComp) * idxDim * 2
+                    : 0
                 totalKV += ckvBytes + ropeBytes + idxBytes
             }
             kv = totalKV

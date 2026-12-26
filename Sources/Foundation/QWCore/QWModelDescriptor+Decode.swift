@@ -193,6 +193,8 @@ extension QWModelDescriptor {
         let resolvedPartialRotary: Double
         if let prf = t.partial_rotary_factor ?? t.rope_parameters?.partial_rotary_factor
             ?? t.rope_parameters?.full_attention?.partial_rotary_factor
+            ?? t.rope_parameters?.deepseek_sparse_attention?.partial_rotary_factor
+            ?? t.rope_parameters?.indexed_attention?.partial_rotary_factor
             ?? t.rope_parameters?.sliding_attention?.partial_rotary_factor {
             resolvedPartialRotary = prf
         } else if let rp = t.rotary_percent {
@@ -210,6 +212,8 @@ extension QWModelDescriptor {
         let ropeTheta: Double
         if let explicitTheta = t.rope_theta ?? t.rope_parameters?.rope_theta
             ?? t.rope_parameters?.full_attention?.rope_theta
+            ?? t.rope_parameters?.deepseek_sparse_attention?.rope_theta
+            ?? t.rope_parameters?.indexed_attention?.rope_theta
             ?? t.global_rope_theta ?? t.local_rope_theta
             ?? dictDouble(rawRoot?["mtp_config"] as? [String: Any], "rope_theta") {
             ropeTheta = explicitTheta
@@ -221,7 +225,11 @@ extension QWModelDescriptor {
         try inv(resolvedPartialRotary > 0 && resolvedPartialRotary <= 1.0 && resolvedPartialRotary.isFinite,
                 "partial_rotary_factor \(resolvedPartialRotary) invalid")
         try inv(ropeTheta > 0 && ropeTheta.isFinite, "rope_theta \(ropeTheta) invalid")
-        let rawMropeSec = t.rope_parameters?.mrope_section ?? env.mrope_section
+        let rawMropeSec = t.rope_parameters?.mrope_section
+            ?? t.rope_parameters?.deepseek_sparse_attention?.mrope_section
+            ?? t.rope_parameters?.indexed_attention?.mrope_section
+            ?? t.rope_parameters?.sliding_attention?.mrope_section
+            ?? env.mrope_section
         if familySpec.defaultAllFullAttention && rawMropeSec != nil {
             throw DescriptorError.invariant("unsupported 'mrope_section'")
         }
@@ -266,7 +274,9 @@ extension QWModelDescriptor {
             idxRes.heads, idxRes.headDim, idxRes.budget, idxRes.kvHeads, idxRes.compressRatio
         )
         if let hc = t.hc_count { try inv(hc >= 2, "hc_count \(hc) < 2") }
-        if let pleIds = t.ple_layer_ids, !pleIds.isEmpty {
+        let isEngramPLE = (t.engram_layer_head_vocab_sizes != nil || t.ple_layer_head_vocab_sizes != nil)
+        let activeLinearPLEIds: [Int]? = isEngramPLE ? nil : t.ple_layer_ids
+        if let pleIds = activeLinearPLEIds, !pleIds.isEmpty {
             try inv((t.ngram_size ?? 0) >= 2, "PLE without ngram_size")
             let heads = (t.ngram_size ?? 0) > 0 ? ((t.ngram_size ?? 0) - 1) * (t.heads_per_ngram ?? 0) : -1
             try inv(heads > 0 && (t.ple_embed_dim ?? 0) % heads == 0,
@@ -304,10 +314,10 @@ extension QWModelDescriptor {
         var caps: Set<Capability> = []
         if env.vision_config != nil { caps.insert(.vision) }
         if resolvedNumExperts != nil { caps.insert(.moe) }
-        if (t.ple_layer_ids?.isEmpty == false) { caps.insert(.ple) }
+        if (activeLinearPLEIds?.isEmpty == false) { caps.insert(.ple) }
         if resolvedIdxHeads != nil { caps.insert(.qsaIndexer) }
         let parsedMHC = decodeMHCConfigHelper(text: t, env: env, familySpec: familySpec, resolvedNormEps: resolvedNormEps)
-        let parsedEngram = try decodeEngramConfig(text: t, numLayers: t.num_hidden_layers, inv: inv)
+        let parsedEngram = try decodeEngramConfig(text: t, numLayers: t.num_hidden_layers, resolvedNormEps: resolvedNormEps, inv: inv)
         if t.hc_count != nil || parsedMHC != nil { caps.insert(.hyperConnections) }
         let (resolvedMtpLayers, resolvedMtpLinear) = try resolveMTPGeometry(
             text: t, env: env, family: family, rawRoot: rawRoot, inv: inv
@@ -322,7 +332,11 @@ extension QWModelDescriptor {
             ropeTheta: ropeTheta, parsedYarn: parsedYarn, familySpec: familySpec, inv: inv
         )
 
-        let resolvedRopeInterleave = t.rope_interleave ?? familySpec.defaultRopeInterleave
+        let resolvedRopeInterleave = t.rope_interleave
+            ?? t.rope_parameters?.mrope_interleaved
+            ?? t.rope_parameters?.deepseek_sparse_attention?.mrope_interleaved
+            ?? t.rope_parameters?.indexed_attention?.mrope_interleaved
+            ?? familySpec.defaultRopeInterleave
         let resolvedIndexerRopeInterleave = t.indexer_rope_interleave ?? resolvedRopeInterleave
         let parsedHybridMLA: HybridMLAConfig? = try {
             guard hasHybridMLA else { return nil }
@@ -365,10 +379,15 @@ extension QWModelDescriptor {
         let mlaSparsity: MLAConfig.Sparsity = (resolvedIdxHeads != nil)
             ? ((t.index_kpool_compress == true) ? .keyPool : .dsa(slidingWindow: t.sliding_window ?? 0))
             : .dense(slidingWindow: t.sliding_window ?? 0)
-        let denseAttnLayerSet = try resolveDenseAttentionLayerSet(text: t, inv: inv)
+        var denseAttnLayerSet = try resolveDenseAttentionLayerSet(text: t, inv: inv)
+        if hasUnprefixedDecoupledMLA && t.use_dsa == true {
+            for (idx, kind) in normalizedLayerTypes.enumerated() where kind == "sliding_attention" {
+                denseAttnLayerSet.insert(idx)
+            }
+        }
         let granularity = (t.gated_attention_proj_granularity_type ?? "").lowercased()
         let gateDeclared = (t.output_gate_type != nil) || (granularity == "head_wise" || granularity == "element_wise")
-        let attnGate: Bool = t.attn_output_gate ?? t.use_gated_attn ?? t.gated_attention ?? (gateDeclared || familySpec.defaultAttnOutputGate)
+        let attnGate: Bool = t.attn_output_gate ?? t.use_gated_attn ?? t.gated_attention ?? t.gated_mla ?? (gateDeclared || familySpec.defaultAttnOutputGate)
         let parsedUnifiedMLA: MLAConfig? = try {
             if let h = parsedHybridMLA {
                 let qProj: MLAConfig.QProjection = h.qLoraRank > 0 ? .factored(rank: h.qLoraRank) : .direct
@@ -410,20 +429,27 @@ extension QWModelDescriptor {
             let qRank = t.q_lora_rank ?? 0
             let qProj: MLAConfig.QProjection = qRank > 0 ? .factored(rank: qRank) : .direct
             let outMode: MLAConfig.OutputGateMode = granularity == "head_wise" ? .headWiseFromHidden
-                : ((granularity == "element_wise" || t.gated_attention == true) ? .elementWiseFromHidden
+                : ((granularity == "element_wise" || t.gated_attention == true || t.gated_mla == true) ? .elementWiseFromHidden
                     : (attnGate ? (qProj == .direct ? .elementWiseFromHidden : .elementWiseFromQLora) : .none))
             let mlaTraits = try resolveMLAScalingAndNormTraits(
                 text: t, familySpec: familySpec, qLoraRank: qRank, kvLoraRank: kvLora, inv: inv
             )
+            let compKind: MLAConfig.KeyCompressorKind = (t.use_compressed_indexer == true) ? .gatedSoftmaxFP32 : .none
+            let swaTheta = t.rope_parameters?.sliding_attention?.rope_theta
+            let hasSink = (t.add_full_attention_sink_bias == true) || (t.learnable_sink == true)
             return MLAConfig(
                 qHeads: t.num_attention_heads, qProjection: qProj, kvLoraRank: kvLora,
                 qkNopeHeadDim: nope, qkRopeHeadDim: rope, vHeadDim: vDim,
                 rope: rope > 0 ? MLARopeConfig(dim: rope, theta: ropeTheta, interleave: resolvedRopeInterleave, mropeLayout: mropeLayout, yarn: parsedYarn) : nil,
                 sparsity: mlaSparsity, outputGateMode: outMode,
-                useVHA: t.use_vha_attention ?? false, hasAttnSinkBias: t.add_full_attention_sink_bias ?? false,
+                useVHA: t.use_vha_attention ?? false, hasAttnSinkBias: hasSink,
                 splitKvBProj: t.mqa_split_kv_b_proj ?? false, indexerUseFastHadamard: t.use_fast_hadamard ?? false,
                 alphaQ: mlaTraits.alphaQ, alphaKV: mlaTraits.alphaKV,
-                indexerKNormIsRMS: mlaTraits.indexerKNormIsRMS, denseAttentionLayers: denseAttnLayerSet
+                indexerKNormIsRMS: mlaTraits.indexerKNormIsRMS, denseAttentionLayers: denseAttnLayerSet,
+                swaQHeads: t.swa_num_attention_heads,
+                swaRopeTheta: swaTheta,
+                hasPostProjNorm: t.sandwich_norm ?? false,
+                keyCompressorKind: compKind
             )
         }()
 
@@ -505,7 +531,8 @@ extension QWModelDescriptor {
         let parsedSoftcap = try decodeFinalLogitSoftcapping(text: t, inkling2: parsedInk2, inv: inv)
         let parsedNormScale = try decodeNormScaleConfig(text: t, env: env, family: family, inv: inv)
 
-        let resolvedGateType = t.scoring_func ?? t.router_score_function ?? t.score_function ?? familySpec.defaultExpertGateType
+        let resolvedGateType = t.scoring_func ?? t.router_score_function ?? t.score_function
+            ?? (t.moe_router_use_sigmoid == true ? "sigmoid" : nil) ?? familySpec.defaultExpertGateType
         let vd = try resolveVisionDims(
             vc: env.vision_config,
             rawVision: rawRoot?["vision_config"] as? [String: Any],
@@ -533,6 +560,8 @@ extension QWModelDescriptor {
             text: t, env: env, familySpec: familySpec,
             normalizedLayerTypes: normalizedLayerTypes, activationKind: parsedAct, inv: inv
         )
+        let resolvedBiasSpace = t.router_bias_space
+            ?? ((t.moe_router_use_sigmoid == true && t.moe_router_enable_expert_bias == true && t.topk_method == nil) ? "prob" : "logit")
         let parsedMoERouting: MoERoutingConfig? = resolvedNumExperts != nil ? MoERoutingConfig(
             nGroup: resolvedNGroup, topkGroup: resolvedTopkGroup, groupTopM: resolvedGroupTopM,
             sharedExpertHasGate: resolvedSharedGate, scoreFunction: resolvedGateType ?? "softmax",
@@ -540,7 +569,7 @@ extension QWModelDescriptor {
             routedScalingFactor: resolvedRouteScale,
             routedScalingFactorLearnable: t.routed_scaling_factor_learnable ?? false,
             normTopKProb: resolvedNormTopK,
-            routerBiasSpace: t.router_bias_space ?? "logit",
+            routerBiasSpace: resolvedBiasSpace,
             latentNormEps: (t.latent_moe_use_norm == true) ? Float(resolvedNormEps) : nil,
             hasShortcutMoE: wideResidualTraits.wideResidual?.shortcutMoE ?? false,
             hasVisionExpertBias: hasVis && (t.topk_method == "noaux_tc" || resolvedEnableExpertBias)
@@ -570,6 +599,13 @@ extension QWModelDescriptor {
             ropeTheta: ropeTheta, vocab: t.vocab_size, numLayers: t.num_hidden_layers,
             defaultCaptureBeforeLayer: familySpec.defaultDSparkCaptureBeforeLayer, inv: inv
         )
+        let parsedDFly = try decodeDFlyConfig(
+            rawRoot: rawRoot,
+            numLayers: t.num_hidden_layers,
+            defaultIntermediate: t.intermediate_size ?? t.hidden_size * 3,
+            defaultEps: resolvedNormEps,
+            inv: inv
+        )
         let visType = env.vision_config?.model_type ?? ""
         let patchEmbedKind: VisionTowerConfig.PatchEmbedKind = switch visType {
         case "lfm3_vl_vision", "lfm2_vl_vision": .lfmHybridConv
@@ -577,6 +613,7 @@ extension QWModelDescriptor {
         case "pixtral": .pixtralConv2d
         case "muse_glimmer_vision": .linearPatchProj
         case "deepseek_v41_vision": .deepseekV41ViT
+        case "hy_v4_flash", "hy_v4_vl_vision": .hyV4SigLIP2
         default: parsedInk2?.vision != nil ? .unfoldedPatchProj : .conv3d
         }
         let visDefaultEps = (visType == "pixtral") ? 1e-5 : 1e-6
@@ -647,7 +684,7 @@ extension QWModelDescriptor {
             hcCount: t.hc_count, hcLowrank: t.hc_lowrank,
             gdnQKHeads: qkHeads, gdnVHeads: vHeads, gdnHeadDim: gHeadDim,
             gdnQKVChannels: qkv, gdnZChannels: z, gdnConvKernel: gConv,
-            pleLayerIds: t.ple_layer_ids, pleEmbedDim: t.ple_embed_dim, pleConvKernel: t.ple_conv_kernel_size,
+            pleLayerIds: activeLinearPLEIds, pleEmbedDim: t.ple_embed_dim, pleConvKernel: t.ple_conv_kernel_size,
             ngramSize: t.ngram_size, headsPerNgram: t.heads_per_ngram, ngramVocabSizeBase: t.ngram_vocab_size_base,
             makeNgramVocabDivisibleBy: t.make_ngram_vocab_size_divisible_by, splitNgramParts: t.split_ngram_parts,
             mtpLayers: resolvedMtpLayers, mtpUseDedicatedEmbeddings: t.mtp_use_dedicated_embeddings ?? false,
@@ -700,7 +737,7 @@ extension QWModelDescriptor {
             slidingWindow: resolvedSlidingWindow,
             layerSlidingWindows: resolvedLayerSlidingWindows,
             activationKind: parsedAct,
-            moeLatentSize: t.moe_latent_size,
+            moeLatentSize: t.moe_latent_size ?? t.routed_expert_hidden_size ?? t.moe_hidden_size,
             latentMoeUseNorm: t.latent_moe_use_norm ?? false,
             moeSplitFeatureRouting: t.moe_split_feature_routing ?? false,
             moeRouterEnableExpertBias: resolvedEnableExpertBias,
@@ -709,6 +746,7 @@ extension QWModelDescriptor {
             mtpSharedLastLayer: t.mtp_shared_last_layer ?? false,
             inkling2Config: parsedInk2,
             dsparkConfig: parsedDSpark,
+            dflyConfig: parsedDFly,
             engramConfig: parsedEngram,
             mlaConfig: parsedUnifiedMLA,
             kdaConfig: parsedKDAConfig,
@@ -733,7 +771,7 @@ extension QWModelDescriptor {
             finalLogitSoftcapping: parsedSoftcap,
             normScaleConfig: parsedNormScale,
             v2DigestHeadDim: resolvedV2DigestHeadDim,
-            ngramSeed: (t.ple_layer_ids?.isEmpty == false) ? (t.seed ?? 1234) : nil,
+            ngramSeed: (activeLinearPLEIds?.isEmpty == false) ? (t.seed ?? 1234) : nil,
             qwegnCompanionQWP: env.qwegn_companion_qwp, qwegnPLESourceDir: env.qwegn_ple_source_dir)
         let issues = descriptor.verifyInternalConsistency()
         if !issues.isEmpty { throw DescriptorError.invariant(issues.joined(separator: "; ")) }

@@ -294,7 +294,7 @@ public enum QWChatPolicyResolver {
         supportedEfforts: Set<String>? = nil
     ) -> String {
         if let allowed = supportedEfforts {
-            let activeAllowed = allowed.filter { $0 != "off" && $0 != "none" }
+            let activeAllowed = allowed.filter { $0 != "off" && $0 != "none" && $0 != "no_think" }
             if !activeAllowed.isEmpty {
                 func pick(_ candidate: String?) -> String? {
                     guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -312,7 +312,7 @@ public enum QWChatPolicyResolver {
                         preferences = ["high", "max", "xhigh", "medium", "low"]
                     case "medium", "mid", "med", "normal":
                         preferences = ["medium", "high", "low", "max", "xhigh"]
-                    case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "false", "disabled", "disable":
+                    case "low", "min", "minimal", "light", "fast", "quick", "none", "off", "no_think", "false", "disabled", "disable":
                         preferences = ["low", "medium", "high", "max", "xhigh"]
                     default:
                         preferences = []
@@ -354,7 +354,7 @@ public enum QWChatPolicyResolver {
         }
         if let effort = request.rawReasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !effort.isEmpty {
-            return !(effort == "none" || effort == "off" || effort == "false" || effort == "disabled" || effort == "disable")
+            return !(effort == "none" || effort == "off" || effort == "no_think" || effort == "false" || effort == "disabled" || effort == "disable")
         }
         if let budget = request.reasoningBudget { return budget > 0 }
         return defaultValue
@@ -373,7 +373,8 @@ public enum QWChatPolicyResolver {
         defaultEnableThinking: Bool,
         defaultMaxTokens: Int,
         modelMaxLength: Int? = nil,
-        overrideMaxNewTokens: Int? = nil
+        overrideMaxNewTokens: Int? = nil,
+        templateHandlesReasoningEffort: Bool = false
     ) -> QWChatThinkingPolicy {
         guard effectiveEnableThinking(for: request, defaultValue: defaultEnableThinking) else {
             return QWChatThinkingPolicy(shouldThink: false, thinkingBudget: nil)
@@ -386,6 +387,7 @@ public enum QWChatPolicyResolver {
         )
         let reserved = reservedThinkingBudget(maxNewTokens: maxNew)
         if request.reasoningBudget == nil,
+           !templateHandlesReasoningEffort,
            let raw = request.rawReasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            let cap = effortThinkingCaps[raw] {
             let budget = reserved.map { min(cap, $0) } ?? max(1, min(cap, maxNew / 2))
@@ -413,7 +415,8 @@ public enum QWChatPolicyResolver {
         modelMaxLength: Int? = nil,
         supportsThinkingTags: Bool,
         thinkingExplicitlyDisabled: Bool = false,
-        overrideMaxNewTokens: Int? = nil
+        overrideMaxNewTokens: Int? = nil,
+        templateHandlesReasoningEffort: Bool = false
     ) -> QWChatStreamPolicy {
         let hasActiveTools = !(request.allActiveTools?.isEmpty ?? true) && !request.isToolChoiceNone
         let fmtType = request.responseFormatType
@@ -423,7 +426,8 @@ public enum QWChatPolicyResolver {
             defaultEnableThinking: defaultEnableThinking,
             defaultMaxTokens: defaultMaxTokens,
             modelMaxLength: modelMaxLength,
-            overrideMaxNewTokens: overrideMaxNewTokens
+            overrideMaxNewTokens: overrideMaxNewTokens,
+            templateHandlesReasoningEffort: templateHandlesReasoningEffort
         )
         let shouldThink = thinking.shouldThink && supportsThinkingTags && !thinkingExplicitlyDisabled
         let thinkingBudget = (supportsThinkingTags && !thinkingExplicitlyDisabled) ? thinking.thinkingBudget : nil
@@ -488,13 +492,14 @@ public enum QWChatPolicyResolver {
         vocabularySize: Int,
         tokenizer: QWTokenizer,
         supportsTokenConstraints: Bool,
-        inner: (any QWTokenConstraint)?
+        inner: (any QWTokenConstraint)?,
+        emitPostEndThinkNewlines: Bool = true
     ) -> QWThinkingBudgetConstraint? {
         if tokenizer.tokenId(for: "<|content_thinking|>") != nil {
             return nil
         }
         let resolvedPiece = tokenizer.piece(endThinkTokenId)
-        let hasKnownEndThink = (resolvedPiece.map { $0.hasPrefix("</") && $0.hasSuffix(">") } ?? false)
+        let hasKnownEndThink = (resolvedPiece.map { QWChatStreamParser.isThinkCloseTag($0) } ?? false)
             || (endThinkCloseTag.flatMap { tokenizer.tokenId(for: $0) } != nil)
         guard supportsTokenConstraints,
               endThinkTokenId >= 0,
@@ -520,13 +525,15 @@ public enum QWChatPolicyResolver {
                     break
                 }
             }
-            if let encodedDoubleNL = try? tokenizer.encode("\n\n", addSpecialTokens: false),
-               (1...2).contains(encodedDoubleNL.count),
-               encodedDoubleNL.allSatisfy({ $0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId && $0 < tokenBytes.count }),
-               encodedDoubleNL.flatMap({ tokenBytes[$0] ?? [] }) == [0x0A, 0x0A] {
-                postEndThinkTokenIds = encodedDoubleNL
-            } else if let nl = newlineTokenId {
-                postEndThinkTokenIds = [nl, nl]
+            if emitPostEndThinkNewlines {
+                if let encodedDoubleNL = try? tokenizer.encode("\n\n", addSpecialTokens: false),
+                   (1...2).contains(encodedDoubleNL.count),
+                   encodedDoubleNL.allSatisfy({ $0 >= 0 && $0 < vocabularySize && $0 != endThinkTokenId && $0 < tokenBytes.count }),
+                   encodedDoubleNL.flatMap({ tokenBytes[$0] ?? [] }) == [0x0A, 0x0A] {
+                    postEndThinkTokenIds = encodedDoubleNL
+                } else if let nl = newlineTokenId {
+                    postEndThinkTokenIds = [nl, nl]
+                }
             }
             softCloseGraceTokens = min(32, max(8, maxThinkingTokens / 16))
         }
@@ -571,7 +578,8 @@ public enum QWChatPolicyResolver {
                vocabularySize: vocabularySize,
                tokenizer: tokenizer,
                supportsTokenConstraints: supportsTokenConstraints,
-               inner: prepared.innerConstraint
+               inner: prepared.innerConstraint,
+               emitPostEndThinkNewlines: prepared.innerConstraint == nil
            ) {
             return constraint
         }

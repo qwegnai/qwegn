@@ -161,6 +161,7 @@ public struct QWModelGeometry: Sendable, Equatable {
     }
 
     public var qHeads: Int { descriptor.qHeads }
+    public var maxQHeads: Int { max(qHeads, mlaConfig?.swaQHeads ?? 0) }
     public var kvHeads: Int { descriptor.kvHeads }
     public var headDim: Int { descriptor.headDim }
     public var attnOutputGate: Bool { descriptor.attnOutputGate }

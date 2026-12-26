@@ -35,7 +35,7 @@ RAW_SUBSTRS = (
     "v_scale",
 )
 F32_SUBSTRS = (".A_log", ".dt_bias", ".mhc_attn.", ".mhc_ffn.", "loop_gate")
-AQ_KEEP_SUBSTRS = ("hyper_connection", "ple.key_proj", "ple.value_proj", "wo_a", "linear_o_group_proj")
+AQ_KEEP_SUBSTRS = ("hyper_connection", "ple.key_proj", "ple.value_proj", "wo_a", "linear_o_group_proj", "kv_b_proj")
 GDN_AB_SUFFIXES = (".linear_attn.in_proj_a", ".linear_attn.in_proj_b")
 ZERO_CENTERED_RMSNORM_TYPES = {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
 ZERO_CENTERED_RMSNORM_SUFFIXES = (

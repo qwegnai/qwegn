@@ -123,7 +123,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
         (tc.get("qk_nope_head_dim") or 0) + (tc.get("qk_rope_head_dim") or 0)
     ) or (tc["hidden_size"] // tc["num_attention_heads"])
     rope_params = tc.get("rope_parameters") or {}
-    fa_rope = rope_params.get("full_attention") or {}
+    fa_rope = rope_params.get("full_attention") or rope_params.get("deepseek_sparse_attention") or {}
     sa_rope = rope_params.get("sliding_attention") or {}
     rot_f = tc.get("partial_rotary_factor")
     if rot_f is None:
@@ -150,6 +150,8 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
         gate_on = bool(tc["use_gated_attn"])
     elif "gated_attention" in tc and tc["gated_attention"] is not None:
         gate_on = bool(tc["gated_attention"])
+    elif "gated_mla" in tc and tc["gated_mla"] is not None:
+        gate_on = bool(tc["gated_mla"])
     else:
         gran = (tc.get("gated_attention_proj_granularity_type") or "").lower()
         gate_on = (tc.get("output_gate_type") is not None
@@ -221,6 +223,8 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
     idx_budget = tc.get("indexer_budget") if tc.get("indexer_budget") is not None else (tc.get("index_topk") or 0)
     idx_comp = tc.get("indexer_compress_ratio")
     if idx_comp is None:
+        idx_comp = tc.get("compressed_indexer_compress_ratio")
+    if idx_comp is None:
         idx_comp = 4 if tc.get("index_kpool_compress") else (1 if idx_heads else 0)
     fields.append("idx={},{},{},{},{}".format(idx_heads, idx_kv, idx_hd, idx_budget, idx_comp))
     eg = tc.get("scoring_func") or tc.get("router_score_function") or tc.get("score_function") or (
@@ -229,7 +233,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
                 "qwen4_exp", "qwen4_exp_text", "glm5_next", "glm5_next_text",
                 "ernie5_5_moe", "ernie5_5_moe_text", "maxwell_moe",
                 "bailing_moe_v3", "bailing_moe_v3_vl", "bailing_moe_v3_text",
-                "gigachat4", "mistral_large5",
+                "gigachat4", "mistral_large5", "hy_v4_flash", "hy_v4_flash_text",
             ) else "-"
         )
     )
@@ -250,7 +254,7 @@ def geo_v2(tc: dict, parent_mt: str | None = None, parent_cfg: dict | None = Non
         ",".join(str(i) for i in ple_ids), z("ple_embed_dim"), z("ple_conv_kernel_size"),
         z("ngram_size"), z("heads_per_ngram"), z("ngram_vocab_size_base"),
         z("make_ngram_vocab_size_divisible_by"), z("split_ngram_parts")))
-    moe_lat = tc.get("moe_latent_size") or 0
+    moe_lat = tc.get("moe_latent_size") or tc.get("routed_expert_hidden_size") or 0
     if moe_lat > 0:
         mtp_shared = 1 if tc.get("mtp_shared_last_layer") else 0
         multimax = 1 if tc.get("multimax") == "lm_head" else 0
@@ -305,6 +309,8 @@ MODEL_ID = {
     "muse_glimmer_text": "muse_glimmer",
     "deepseek_v41": "deepseek_v41",
     "deepseek_v41_text": "deepseek_v41",
+    "hy_v4_flash": "hy_v4_flash",
+    "hy_v4_flash_text": "hy_v4_flash",
 }
 
 def main() -> int:

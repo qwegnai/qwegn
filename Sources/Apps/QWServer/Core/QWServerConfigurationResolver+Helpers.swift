@@ -126,6 +126,12 @@ extension QWServerConfigurationResolver {
                 sources["mtpBackend"] = "auto (dspark.qwp)"
                 return "dspark"
             }
+            if !resolvedPack.isEmpty, let desc = targetDescriptor, desc.dflyConfig != nil,
+               QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil,
+               !desc.supportsNativeMTP, fileSettings.mtpBackend == "variational" {
+                sources["mtpBackend"] = "auto (dfly.qwp)"
+                return "dfly2"
+            }
             if !fileSettings.mtpBackend.isEmpty { sources["mtpBackend"] = "config-file"; return fileSettings.mtpBackend }
             return nil
         }()

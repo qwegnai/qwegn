@@ -115,7 +115,7 @@ METAL_FUNC void qwg_smqa_nax_impl(
     const uint h0 = uint(fm);
     const uint h1 = uint(fm + 8);
 
-    const uint validTotal = SPARSE ? uint(topKCounts[t]) : (p.pos0 + t + 1u);
+    const uint validTotal = SPARSE ? uint(max(0, topKCounts[t])) : (p.pos0 + t + 1u);
     const uint jStart = SPLIT ? (splitIdx * p.splitChunk) : 0u;
     const uint jEnd = SPLIT ? min(validTotal, jStart + p.splitChunk) : validTotal;
     if (jStart >= jEnd) {
@@ -175,7 +175,7 @@ METAL_FUNC void qwg_smqa_nax_impl(
         for (short r = 0; r < 4; ++r) {
             const uint kOff = 16u * uint(r >> 1) + uint(fm) + 8u * uint(r & 1);
             const uint jIdx = min(blk + kOff, jEnd - 1u);
-            const uint pos = SPARSE ? uint(rowList[jIdx]) : jIdx;
+            const uint pos = SPARSE ? min(uint(max(rowList[jIdx], 0)), p.pos0 + t) : jIdx;
             pageId[r] = uint(pageTable[pos >> 8u]);
             pageOff[r] = pos & 255u;
             km[r] = qwg_smqa_nax_meta_half<KV_MODE>(kPool, pageId[r], pageOff[r], dh);

@@ -215,6 +215,7 @@ extension QWEngineSessionState {
         let stateBytes = session.recSlab.bytes + session.ringSlab.bytes
             + (session.shortConvRingSlab?.bytes ?? 0) + (session.trunkHidden?.bytes ?? 0) +
             (mlaIndexerData?.count ?? 0) + (session.dflashSlot.map { $0.kSlab.bytes + $0.vSlab.bytes } ?? 0)
+            + (session.dsparkSlot?.ringBytes ?? 0)
         guard maxBytes >= stateBytes, session.position == cache.written(session.kv),
               mtpCache == nil || (session.roundRecord.consumedCount == session.position &&
                   session.roundRecord.absolutePosition == session.position &&

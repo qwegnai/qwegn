@@ -67,6 +67,7 @@ final class QWDriverStandardState: @unchecked Sendable {
     let echoDrafter: QWEchoDraftEncoder?
     let dflashDrafter: QWDFlashDrafter?
     let dsparkDrafter: QWDSparkDrafter?
+    let dflyDrafter: QWDFlyDrafter?
     let gdnReplayCheckpoint: QWGDNReplayCheckpoint?
     let mtpPromptEmbeddings: QWTensorValue?
     let verifyWindow: QWVerifyWindow?
@@ -136,6 +137,7 @@ final class QWDriverStandardState: @unchecked Sendable {
         echoDrafter: QWEchoDraftEncoder?,
         dflashDrafter: QWDFlashDrafter?,
         dsparkDrafter: QWDSparkDrafter?,
+        dflyDrafter: QWDFlyDrafter? = nil,
         gdnReplayCheckpoint: QWGDNReplayCheckpoint?,
         mtpPromptEmbeddings: QWTensorValue?,
         verifyWindow: QWVerifyWindow?,
@@ -201,6 +203,7 @@ final class QWDriverStandardState: @unchecked Sendable {
         self.echoDrafter = echoDrafter
         self.dflashDrafter = dflashDrafter
         self.dsparkDrafter = dsparkDrafter
+        self.dflyDrafter = dflyDrafter
         self.gdnReplayCheckpoint = gdnReplayCheckpoint
         self.mtpPromptEmbeddings = mtpPromptEmbeddings
         self.verifyWindow = verifyWindow
@@ -302,6 +305,7 @@ extension QWEngineDriver {
     var echoDrafter: QWEchoDraftEncoder? { standardState?.echoDrafter }
     var dflashDrafter: QWDFlashDrafter? { standardState?.dflashDrafter }
     var dsparkDrafter: QWDSparkDrafter? { standardState?.dsparkDrafter }
+    var dflyDrafter: QWDFlyDrafter? { standardState?.dflyDrafter }
     var gdnReplayCheckpoint: QWGDNReplayCheckpoint? { standardState?.gdnReplayCheckpoint }
     var mtpPromptEmbeddings: QWTensorValue? { standardState?.mtpPromptEmbeddings }
     var verifyWindow: QWVerifyWindow? { standardState?.verifyWindow }

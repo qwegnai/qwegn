@@ -450,11 +450,16 @@ extension QWEngineDriver.WeightLoader {
             )
         }
         let hcPrefix = prefix.replacingOccurrences(of: "mhc_", with: "hc_")
-        var fnFloats = try rawFloats(blk + hcPrefix + "_fn", wElems)
-        if hasTensor(blk + hcPrefix + "_scale") {
-            let sc = try rawFloats(blk + hcPrefix + "_scale", 3)
+        let rawSub = prefix == "mhc_attn" ? "hc_attn_layer.hc_pre." : "hc_mlp_layer.hc_pre."
+        let fnKey = hasTensor(blk + hcPrefix + "_fn") ? (blk + hcPrefix + "_fn") : (blk + rawSub + "hc_fn")
+        let scKey = hasTensor(blk + hcPrefix + "_scale") ? (blk + hcPrefix + "_scale") : (blk + rawSub + "hc_scale")
+        let bsKey = hasTensor(blk + hcPrefix + "_base") ? (blk + hcPrefix + "_base") : (blk + rawSub + "hc_base")
+        var fnFloats = try rawFloats(fnKey, wElems)
+        if hasTensor(scKey) {
+            let scCount = mhc.fixedIdentity ? 2 : 3
+            let sc = try rawFloats(scKey, scCount)
             for r in 0..<routerRows {
-                let s: Float = (r < c) ? sc[0] : ((r < 2 * c) ? sc[1] : sc[2])
+                let s: Float = (r < c) ? sc[0] : ((r < 2 * c) ? sc[1] : sc[min(2, sc.count - 1)])
                 let rowStart = r * width
                 for k in 0..<width { fnFloats[rowStart + k] *= s }
             }
@@ -464,7 +469,7 @@ extension QWEngineDriver.WeightLoader {
         fnFloats.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             wDst.copyMemory(from: raw.baseAddress!, byteCount: wElems * 4)
         }
-        let bTensor = try f32wOrDequant(blk + hcPrefix + "_base", routerRows)
+        let bTensor = try f32wOrDequant(bsKey, routerRows)
         return (wTensor, bTensor)
     }
 

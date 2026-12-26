@@ -168,12 +168,37 @@ public enum QWSpeculativeRoundResolver {
         var rawTokens = gpu.tokens
         var accepted = gpu.acceptedCount
         var boundaryReached = false
-        if let boundaryTok = constraint?.speculationBoundaryToken,
-           let idx = rawTokens.firstIndex(of: boundaryTok) {
-            boundaryReached = true
-            if idx + 1 < rawTokens.count {
-                rawTokens = Array(rawTokens.prefix(idx + 1))
-                accepted = min(accepted, idx)
+        if let constraint {
+            if let probe = constraint.makeSpeculativeProbe() {
+                for idx in 0..<rawTokens.count {
+                    let tok = rawTokens[idx]
+                    if stopIDs.contains(tok) { break }
+                    let boundaryBefore = probe.speculationBoundaryToken
+                    do {
+                        try probe.accept(tok)
+                    } catch {
+                        if idx == 0 { throw error }
+                        boundaryReached = true
+                        rawTokens = Array(rawTokens.prefix(idx))
+                        accepted = min(accepted, idx - 1)
+                        break
+                    }
+                    if !probe.isUnconstrainedNow || (boundaryBefore != nil && tok == boundaryBefore) {
+                        boundaryReached = true
+                        if idx + 1 < rawTokens.count {
+                            rawTokens = Array(rawTokens.prefix(idx + 1))
+                            accepted = min(accepted, idx)
+                        }
+                        break
+                    }
+                }
+            } else if let boundaryTok = constraint.speculationBoundaryToken,
+                      let idx = rawTokens.firstIndex(of: boundaryTok) {
+                boundaryReached = true
+                if idx + 1 < rawTokens.count {
+                    rawTokens = Array(rawTokens.prefix(idx + 1))
+                    accepted = min(accepted, idx)
+                }
             }
         }
         var emitted: [Int] = []

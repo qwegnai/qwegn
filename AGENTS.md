@@ -62,9 +62,17 @@ the owner's private `docs/agent-retrospective-*.md`.
 13. **One SwiftPM in flight per checkout** (shared `.build` lock); run tests
     serially (GPU bundles are not parallel-safe); wake on completion events,
     never sleep-poll loops.
-14. **Test economy.** No unit test loads a real model pack; keep unit runs
-    under ~4 minutes; perf gates live in `make perf`, not the test suite (any GPU microbenchmark inside `Tests/` must be gated with `XCTSkipUnless(ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1", ...)`);
-    full `make ci` at milestones, targeted suites in between.
+14. **Test & build cadence economy.** No unit test loads a real model pack; keep
+    unit runs under ~4 minutes; perf gates live in `make perf`, not the test
+    suite (any GPU microbenchmark inside `Tests/` must be gated with
+    `XCTSkipUnless(ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1", ...)`).
+    Inner-loop iteration: during pure Swift edits, run `swift test --filter <Suite>`
+    directly without `make lint` or `swift build -c release`; during single-kernel
+    Metal edits on local M5, use `QW_METALLIB_PRIMARY_ONLY=1 ./Scripts/build_metallib.sh`
+    with `swift test --filter <Suite>`. Defer `swift build -c release` until
+    targeted `swift test` passes. Never run `make metallib && python3 Scripts/check_metallib_target.py`
+    right before `make lint` (`make lint` already runs both); run `make lint`
+    once at the gate and full `make ci` at milestones.
 15. **Config-sourced truth & capability-wide generalization.** Geometry,
     context caps, and quant metadata come from the model's own config/assets
     under `~/.qwg/models` — never hardcoded, never capped below native

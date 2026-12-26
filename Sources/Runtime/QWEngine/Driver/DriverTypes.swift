@@ -175,6 +175,22 @@ extension QWEngineDriver {
     struct EngramLayerWeights: @unchecked Sendable {
         let wkv: QWWeightView
         let qkWeight: QWTensorValue
+        let headNorms: QWTensorValue?
+        let kvBias: QWTensorValue?
+        let normKey: QWTensorValue?
+        let normQuery: QWTensorValue?
+        let unifiedPreGamma: QWTensorValue?
+        let unifiedPerHCScales: QWTensorValue?
+
+        init(wkv: QWWeightView, qkWeight: QWTensorValue,
+             headNorms: QWTensorValue? = nil, kvBias: QWTensorValue? = nil,
+             normKey: QWTensorValue? = nil, normQuery: QWTensorValue? = nil,
+             unifiedPreGamma: QWTensorValue? = nil, unifiedPerHCScales: QWTensorValue? = nil) {
+            self.wkv = wkv; self.qkWeight = qkWeight
+            self.headNorms = headNorms; self.kvBias = kvBias
+            self.normKey = normKey; self.normQuery = normQuery
+            self.unifiedPreGamma = unifiedPreGamma; self.unifiedPerHCScales = unifiedPerHCScales
+        }
     }
     struct GatedLayerNorms: @unchecked Sendable {
         let input: QWGatedNormWeights
@@ -456,6 +472,7 @@ extension QWEngineDriver {
         var shortConvRing: [QWTensorValue] = []
         var dflashSlot: QWDFlashSessionSlot? = nil
         var dsparkSlot: QWDSparkDrafter.SessionSlot? = nil
+        var dflySlot: QWDFlySessionSlot? = nil
     }
 }
 

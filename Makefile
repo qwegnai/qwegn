@@ -44,7 +44,7 @@ init: ## Check the toolchain, create the Python venv, and generate the goldens
 	  touch $(STAMP) || { echo "FAIL: pip install did not complete; fix it and re-run make init"; rm -f $(STAMP); exit 1; }; \
 	fi
 	@echo "== 3/4 metallib: compiling Sources/QWMetal kernels"
-	@./Scripts/build_metallib.sh >/dev/null
+	@QW_METALLIB_PRIMARY_ONLY=0 ./Scripts/build_metallib.sh >/dev/null
 	@echo "== 4/4 goldens: generating the synthetic test fixtures (no model weights)"
 	@$(MAKE) --no-print-directory goldens
 	@echo "init: done. Next: make ci"
@@ -90,7 +90,7 @@ lint: ## Style, geometry, DAG, capability-seam, skill, test-determinism, and ker
 	@python3 Scripts/lint_dead_code.py --check-test-only --check-webui --strict
 	@python3 Scripts/lint_metal_constant_luts.py
 	@python3 Scripts/test_kernel_inventory.py
-	@./Scripts/build_metallib.sh >/dev/null
+	@QW_METALLIB_PRIMARY_ONLY=0 ./Scripts/build_metallib.sh >/dev/null
 	@python3 Scripts/check_metallib_target.py
 	@python3 Scripts/lint_metal_dispatches.py
 	@python3 Scripts/lint_kernels.py

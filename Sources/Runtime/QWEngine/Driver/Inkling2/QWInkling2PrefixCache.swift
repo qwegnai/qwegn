@@ -275,6 +275,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             }
         }
         if slot.slotIndex == 0, let lsa = lsaOperator {
+            lsa.stateOwner = stateOwner
             if pos > 0 {
                 guard let lsaData = entry.lsaIndexerData,
                       lsa.restoreIndexerState(lsaData, position: pos) else {
@@ -283,7 +284,6 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             } else {
                 _ = lsa.restoreIndexerState(Data(), position: 0)
             }
-            lsa.stateOwner = stateOwner
         }
         let convDst = slot.convStatesSlab.contents()
         let convBytes = entry.convData.count

@@ -5,7 +5,7 @@ import Foundation
 import QWToken
 
 extension QWChatTemplate {
-    func renderErnie(messages: [QWJson], options: QWChatTemplateOptions) throws -> String {
+    static func renderErnie(messages: [QWJson], options: QWChatTemplateOptions) throws -> String {
         guard !messages.isEmpty else { throw QWChatTemplateError.emptyConversation }
         let thinkingOff: Bool = {
             switch options.enableThinking {

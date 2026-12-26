@@ -263,7 +263,18 @@ public struct QWModelRuntimeAssets: Sendable {
         if let topP, !topP.isFinite || topP <= 0 || topP > 1 {
             throw Error.badGenerationValue("\(path):top_p")
         }
-        if let topK, topK < 0 { throw Error.badGenerationValue("\(path):top_k") }
+        let normalizedTopK: Int?
+        if let topK {
+            if topK == -1 {
+                normalizedTopK = 0
+            } else if topK < 0 {
+                throw Error.badGenerationValue("\(path):top_k")
+            } else {
+                normalizedTopK = topK
+            }
+        } else {
+            normalizedTopK = nil
+        }
         if let repetitionPenalty,
            !repetitionPenalty.isFinite || repetitionPenalty <= 0 {
             throw Error.badGenerationValue("\(path):repetition_penalty")
@@ -275,7 +286,7 @@ public struct QWModelRuntimeAssets: Sendable {
             throw Error.badGenerationValue("\(path):max_length")
         }
         return QWModelGenerationDefaults(
-            temperature: temperature, doSample: doSample, topP: topP, topK: topK,
+            temperature: temperature, doSample: doSample, topP: topP, topK: normalizedTopK,
             repetitionPenalty: repetitionPenalty, maxNewTokens: maxNewTokens,
             maxLength: maxLength)
     }

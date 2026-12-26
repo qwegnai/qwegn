@@ -64,6 +64,7 @@ extension QWMoEOperator {
         let minGroupedRows = hasFallbackF32Scratch ? Self.groupedNaxMinRows(experts: E, topK: K) : 9
         let useFusedMoE = Self.canFuseMoEGateUpNaxSwiglu(hal: hal, weights: w, intermediate: I)
         let canGroupedNax = supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
+            && ((!w.gateUp.isInt8NAX && !w.down.isInt8NAX) || hal.caps.isMetal4TensorCapable)
             && L % 64 == 0 && (2 * I) % 64 == 0
             && s.expOff != nil && s.sortedPair != nil && s.sortedTok != nil
             && s.invPerm != nil && s.tileE != nil && s.tileR != nil
@@ -111,11 +112,13 @@ extension QWMoEOperator {
         let xe16ForNax: QWTensorValue?
         switch input {
         case .f16Normed(let x16):
-            (xPlain, xRot) = try Self.resolveF16NormedBridgeInputs(
+            let bridge = try Self.resolveF16NormedBridgeInputs(
                 enc, hal: hal, x16: x16, scratch: s, router: w.router,
                 rows: T, hidden: H, routerCols: routerCols,
                 isGroupedNax: isGroupedNax, skipRot32: skipRot32,
                 exactFP32Router: w.exactFP32Router)
+            xPlain = bridge.xPlain
+            xRot = (hal.weightBasis == .standard && skipRot32) ? bridge.xPlain : bridge.xRot
             xe16ForNax = x16
         case .f32PreRotated(let plain, let rotated, let precast16):
             xPlain = plain
@@ -175,7 +178,7 @@ extension QWMoEOperator {
                 if Self.canFuseSharedSwiGLUNax(hal: hal, weights: w, shPrecast16: shPrecast16, shAct16: shAct16),
                    let x16Sh = shPrecast16, let out16Sh = shAct16 {
                     try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
-                                                    rows: T, intermediate: ISh)
+                                                    rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
                     barrier()
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: s.actSh32 ?? s.shared,
                                                   y: s.shared, naxX16: out16Sh, naxY16: naxY,
@@ -217,7 +220,7 @@ extension QWMoEOperator {
                 enc, hal: hal, weights: w, xe: xLat16, expOff: expOff,
                 tileE: tileE, tileR: tileR, tileCount: tileCount,
                 gu16: s.gu16, dnHi: dnHi, intermediate: I, pairs: T * K,
-                tilePlan: tilePlan, sortedTok: sortedTok, barrier: barrier)
+                tilePlan: tilePlan, sortedTok: sortedTok, tokens: T, barrier: barrier)
             barrier()
             if !concurrentBarriers, let nextEnc = profileStage?("moe.experts_nax_down") { enc = nextEnc }
             try QWGemm.encodeMoENaxSplitF32(enc, hal: hal, xHi: dnHi, xLo: dnHi, bank: w.down,
@@ -271,10 +274,18 @@ extension QWMoEOperator {
         let useFusedShFallback = Self.canFuseSharedSwiGLUNax(hal: hal, weights: w, shPrecast16: shPrecast16, shAct16: shAct16)
         let fuseSh = !useFusedShFallback && T <= 8 && ISh > 0 && ISh <= 4096 && (ISh % 8 == 0)
             && w.sharedGateUp != nil && s.guSh32 != nil && s.actSh32 != nil
+        let useW4A8ShSwiGLU = !useFusedShFallback && ISh > 0 && (ISh % 16 == 0)
+            && (w.sharedGateUp?.isInt8NAX == true) && (w.sharedDown?.isInt8NAX == true)
+            && T <= QWGemmW4A8.directA16MaxRows(useNAX: hal.caps.isMetal4TensorCapable)
+            && s.actSh32 != nil
         if let shGU = w.sharedGateUp, ISh > 0 {
             if useFusedShFallback, let x16Sh = shPrecast16, let out16Sh = shAct16 {
                 try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
-                                                rows: T, intermediate: ISh)
+                                                rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
+            } else if useW4A8ShSwiGLU, let actSh = s.actSh32 {
+                let shAct16Buf = actSh.slice(byteOffset: 0, count: T * ISh, dtype: .f16)
+                try QWGemmW4A8.encodeSwiGLU(enc, hal: hal, weight: shGU, x: xRot, out16: shAct16Buf,
+                                            rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
             } else if let guSh = s.guSh32 {
                 try encodeDenseFallback(weight: shGU, x: xRot, y: guSh, rows: T,
                                         naxScratch: naxScratchH ?? shPrecast16, precast16: shPrecast16)
@@ -284,9 +295,9 @@ extension QWMoEOperator {
 
         try QWGemm.encodeFnMoeRoute(enc, hal: hal, logits: s.logits, idx: s.idx, wts: s.wts,
                                     rows: T, experts: E, topK: K, normTopK: w.normTopK,
-                                    guSh: fuseSh ? s.guSh32 : nil,
-                                    actSh: fuseSh ? s.actSh32 : nil,
-                                    sharedIntermediate: fuseSh ? ISh : 0,
+                                    guSh: (fuseSh && !useW4A8ShSwiGLU) ? s.guSh32 : nil,
+                                    actSh: (fuseSh && !useW4A8ShSwiGLU) ? s.actSh32 : nil,
+                                    sharedIntermediate: (fuseSh && !useW4A8ShSwiGLU) ? ISh : 0,
                                     bias: w.routerBias,
                                     expertBudget: w.moeSpecExpertBudget,
                                     splitFeature: w.splitFeatureRouting,
@@ -294,9 +305,13 @@ extension QWMoEOperator {
                                     useSigmoid: w.useSigmoidScore, nGroup: w.nGroup,
                                     topkGroup: w.topkGroup, groupTopM: w.groupTopM,
                                     sharedSwigluClamp: w.sharedSwigluClamp)
-        try QWGemm.encodeLatentNormH32F32(enc, hal: hal, x: ls.bufA32, gamma: nil,
-                                          out32: ls.bufB32, rows: T, latent: L)
-        barrier()
+        let skipEntryLatentNorm = !w.gateUp.isRotated
+        let routedIn32 = skipEntryLatentNorm ? ls.bufA32 : ls.bufB32
+        if !skipEntryLatentNorm {
+            try QWGemm.encodeLatentNormH32F32(enc, hal: hal, x: ls.bufA32, gamma: nil,
+                                              out32: ls.bufB32, rows: T, latent: L)
+            barrier()
+        }
 
         let fuseRoutedGU = I > 0 && (I % 32 == 0)
         if !concurrentBarriers, let nextEnc = profileStage?("moe.shared_down") { enc = nextEnc }
@@ -304,6 +319,10 @@ extension QWMoEOperator {
             if useFusedShFallback, let out16Sh = shAct16 {
                 try encodeDenseFallback(weight: shDown, x: s.actSh32 ?? s.shared, y: s.shared, rows: T,
                                         naxScratch: out16Sh, precast16: out16Sh)
+            } else if useW4A8ShSwiGLU, let actSh = s.actSh32 {
+                let shAct16Buf = actSh.slice(byteOffset: 0, count: T * ISh, dtype: .f16)
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: shDown, x: shAct16Buf,
+                                                y: s.shared, rows: T)
             } else if let guSh = s.guSh32, let actSh = s.actSh32 {
                 if !fuseSh {
                     try QWGemm.encodeSiluMulF32(enc, hal: hal, gu: guSh, act: actSh, rows: T,
@@ -326,7 +345,8 @@ extension QWMoEOperator {
         let actForCompact: QWTensorValue? = (s.act32.shape.elementCount >= neededAct32)
             ? s.act32
             : s.dnHi.flatMap { $0.bytes >= neededAct32 * 4 ? $0.slice(byteOffset: 0, count: neededAct32, dtype: .f32) : nil }
-        let canCompactQWP = T >= 2 && T <= 16
+        let minCompact = w.gateUp.isInt8NAX ? 4 : 2
+        let canCompactQWP = T >= minCompact && T <= 16
             && QWGemm.supportsCompactQWP(gateUp: w.gateUp, down: w.down)
             && E >= 1 && E <= 1024 && L > 0 && L % 32 == 0 && I > 0 && I % 32 == 0
             && w.gateUp.k == L && w.down.k == I
@@ -347,7 +367,7 @@ extension QWMoEOperator {
             if !concurrentBarriers, let nextEnc = profileStage?("moe.experts_gate_up") { enc = nextEnc }
             try QWGemm.encodeMoEQWPCompactRoutedCombine(
                 enc, hal: hal,
-                x: ls.bufB32, gateUp: w.gateUp, down: w.down,
+                x: routedIn32, gateUp: w.gateUp, down: w.down,
                 ids: s.idx, weights: s.wts,
                 shared: s.shared, gate: s.gate, out: ls.bufA32,
                 expertOff: expOff, activeExperts: actExp, activeIndirect: actInd,
@@ -369,7 +389,7 @@ extension QWMoEOperator {
                 ? s.act32
                 : s.dnHi!.slice(byteOffset: 0, count: neededAct32, dtype: .f32)
             if !concurrentBarriers, let nextEnc = profileStage?("moe.experts_gate_up") { enc = nextEnc }
-            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: ls.bufB32, bank: w.gateUp, ids: s.idx,
+            try QWGemm.encodeMoEGateUpF32R1(enc, hal: hal, x: routedIn32, bank: w.gateUp, ids: s.idx,
                                             out: fuseRoutedGU ? actBuf32 : guBuf32,
                                             rowsPerExpert: 2 * I, routes: K, tokens: T,
                                             fuseSiluFwht: fuseRoutedGU,

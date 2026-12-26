@@ -162,6 +162,10 @@ extension QWEngineDriver {
         if let ds = dsparkDrafter {
             for b in ds.activeBuffers { visitUnique(b, usage: [.read, .write]) }
         }
+        if let dfly = dflyDrafter {
+            for b in dfly.activeBuffers { visitUnique(b, usage: [.read, .write]) }
+            for b in dfly.weights.allBuffers { visitUnique(b, usage: .read) }
+        }
         if let echo = echoDrafter { visitUnique(echo.region.buffer, usage: [.read, .write]) }
         if let ew = echoWeights {
             for b in ew.residentBuffers { visitUnique(b, usage: .read) }

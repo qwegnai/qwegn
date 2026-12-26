@@ -53,6 +53,7 @@ extension QWMLAAttnOperator {
         if isDSA {
             names.append(contentsOf: [
                 "qwg_mla_dsa_latent_prep", "qwg_mla_q_rope_idx_prep",
+                "qwg_mla_compress_keys_gated_f32",
                 "qwg_mla_dsa_sparse_attn", "qwg_mla_dsa_sparse_attn_combine",
                 "qwg_mla_dsa_sparse_attn_mma", "qwg_mla_dsa_sparse_attn_mma_split",
                 "qwg_mla_dsa_sparse_attn_nax", "qwg_mla_dsa_sparse_attn_nax_h32",

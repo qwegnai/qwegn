@@ -84,7 +84,12 @@ extension QWToolCallParser {
 
             let header = afterFirstOpen[cursor..<argsRange.lowerBound]
             if let nextOpen = header.range(of: mistralOpenTag) {
-                incomplete = true
+                let (zeroName, zeroId) = parseMistralHeader(header[..<nextOpen.lowerBound])
+                if !zeroName.isEmpty && !zeroName.contains(" ") {
+                    calls.append(makeMistralCall(name: zeroName, callId: zeroId, rawJSON: "{}", schemas: schemas))
+                } else {
+                    incomplete = true
+                }
                 cursor = nextOpen.upperBound
                 continue
             }

@@ -119,6 +119,11 @@ extension QWModelDescriptor {
             case elementWiseFromHidden
         }
 
+        public enum KeyCompressorKind: String, Sendable, Hashable, Codable, Equatable {
+            case none
+            case gatedSoftmaxFP32
+        }
+
         public let qHeads: Int
         public let qProjection: QProjection
         public let kvLoraRank: Int
@@ -137,6 +142,10 @@ extension QWModelDescriptor {
         public let indexerKNormIsRMS: Bool
         public let softmaxScale: Float
         public let denseAttentionLayers: Set<Int>
+        public let swaQHeads: Int?
+        public let swaRopeTheta: Double?
+        public let hasPostProjNorm: Bool
+        public let keyCompressorKind: KeyCompressorKind
 
         public static func defaultSoftmaxScale(
             qkNopeHeadDim: Int,
@@ -170,7 +179,11 @@ extension QWModelDescriptor {
             alphaKV: Float = 1.0,
             indexerKNormIsRMS: Bool = false,
             softmaxScale: Float? = nil,
-            denseAttentionLayers: Set<Int> = []
+            denseAttentionLayers: Set<Int> = [],
+            swaQHeads: Int? = nil,
+            swaRopeTheta: Double? = nil,
+            hasPostProjNorm: Bool = false,
+            keyCompressorKind: KeyCompressorKind = .none
         ) {
             self.qHeads = qHeads
             self.qProjection = qProjection
@@ -194,6 +207,10 @@ extension QWModelDescriptor {
                 yarn: rope?.yarn
             )
             self.denseAttentionLayers = denseAttentionLayers
+            self.swaQHeads = swaQHeads
+            self.swaRopeTheta = swaRopeTheta
+            self.hasPostProjNorm = hasPostProjNorm
+            self.keyCompressorKind = keyCompressorKind
         }
 
         public var qLoraRank: Int {
@@ -443,6 +460,7 @@ extension QWModelDescriptor {
             case pixtralConv2d
             case linearPatchProj
             case deepseekV41ViT
+            case hyV4SigLIP2
         }
 
         public let depth: Int

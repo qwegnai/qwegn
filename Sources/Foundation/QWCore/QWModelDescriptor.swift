@@ -39,6 +39,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
         case mistralLarge5 = "mistral_large5"
         case museGlimmer = "muse_glimmer"
         case deepseekV41 = "deepseek_v41"
+        case hyV4Flash = "hy_v4_flash"
     }
 
     public enum Capability: String, Sendable, Hashable, CaseIterable, Codable {
@@ -100,11 +101,13 @@ public struct QWModelDescriptor: Sendable, Hashable {
         public let hasExitHead: Bool
         public let shiftedPreMix: Bool
         public let additiveEps: Bool
+        public let postScale: Float
 
         public init(start: Int, end: Int, streams: Int = 2, iterations: Int = 20,
                     fixedIdentity: Bool = false, preScale: Float = 1.0,
                     hcEps: Float? = nil, hasExitHead: Bool = false,
-                    shiftedPreMix: Bool = false, additiveEps: Bool? = nil) {
+                    shiftedPreMix: Bool = false, additiveEps: Bool? = nil,
+                    postScale: Float = 1.0) {
             self.start = start
             self.end = end
             self.streams = streams
@@ -115,10 +118,11 @@ public struct QWModelDescriptor: Sendable, Hashable {
             self.hasExitHead = hasExitHead
             self.shiftedPreMix = shiftedPreMix
             self.additiveEps = additiveEps ?? hasExitHead
+            self.postScale = postScale
         }
 
         private enum CodingKeys: String, CodingKey {
-            case start, end, streams, iterations, fixedIdentity, preScale, hcEps, hasExitHead, shiftedPreMix, additiveEps
+            case start, end, streams, iterations, fixedIdentity, preScale, hcEps, hasExitHead, shiftedPreMix, additiveEps, postScale
         }
 
         public init(from decoder: Decoder) throws {
@@ -134,6 +138,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
             hasExitHead = exit
             shiftedPreMix = try c.decodeIfPresent(Bool.self, forKey: .shiftedPreMix) ?? false
             additiveEps = try c.decodeIfPresent(Bool.self, forKey: .additiveEps) ?? exit
+            postScale = try c.decodeIfPresent(Float.self, forKey: .postScale) ?? 1.0
         }
 
         public var controlFloatsPerRow: Int {
@@ -173,6 +178,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public let mtpSharedLastLayer: Bool
     public internal(set) var inkling2Config: Inkling2Config?
     public let dsparkConfig: DSparkConfig?
+    public let dflyConfig: QWDFlyConfig?
     public let engramConfig: EngramConfig?
 
     public let mlaConfig: MLAConfig?
@@ -389,6 +395,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
                 mtpSharedLastLayer: Bool = false,
                 inkling2Config: Inkling2Config? = nil,
                 dsparkConfig: DSparkConfig? = nil,
+                dflyConfig: QWDFlyConfig? = nil,
                 engramConfig: EngramConfig? = nil,
                 mlaConfig: MLAConfig? = nil,
                 kdaConfig: KDAConfig? = nil,
@@ -439,6 +446,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
         self.v2DigestHeadDim = v2DigestHeadDim ?? headDim
         self.inkling2Config = inkling2Config
         self.dsparkConfig = dsparkConfig
+        self.dflyConfig = dflyConfig
         self.engramConfig = engramConfig
         self.envelopeModelType = envelopeModelType
         self.capabilities = capabilities
@@ -574,6 +582,7 @@ public struct QWModelDescriptor: Sendable, Hashable {
     public var maxSpeculativeDrafts: Int {
         if role == .speculativeDrafter { return 0 }
         if let ds = dsparkConfig { return ds.maxDrafts }
+        if let df = dflyConfig { return df.maxDrafts }
         if usesMultiStreamHC || hasPLE { return 3 }
         if let spec = QWModelFamilyRegistry.shared.spec(forModelType: modelType) {
             return spec.maxSpeculativeDrafts

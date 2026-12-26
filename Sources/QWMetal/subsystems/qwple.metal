@@ -394,3 +394,89 @@ kernel void qwg_engram_gate_add_f32(device float*       mhcStream [[buffer(0)]],
         mhcStream[hBase + d] = fma(g, float(kv[vBase + d]), mhcStream[hBase + d]);
     }
 }
+
+// Per-head RMSNorm across Hy4.1 Engram hash embeddings `[T, nHashCols, headDim]`.
+// Grid: (nHashCols, T, 1), TG: (128, 1, 1).
+kernel void qwg_engram_hyv4_head_norm_f16(device half*        embeds    [[buffer(0)]],
+                                          device const float* headNorms [[buffer(1)]],
+                                          constant uint&      nCols     [[buffer(2)]],
+                                          constant uint&      headDim   [[buffer(3)]],
+                                          constant float&     eps       [[buffer(4)]],
+                                          uint2 tg   [[threadgroup_position_in_grid]],
+                                          uint  tid  [[thread_index_in_threadgroup]],
+                                          uint  sg   [[simdgroup_index_in_threadgroup]],
+                                          uint  lane [[thread_index_in_simdgroup]]) {
+    const uint col = tg.x, t = tg.y;
+    device half* row = embeds + ((size_t)t * nCols + col) * headDim;
+    device const float* nw = headNorms + (size_t)col * headDim;
+    threadgroup float pSS[4];
+    float ss = 0.0f;
+    for (uint d = tid; d < headDim; d += 128u) {
+        const float v = float(row[d]);
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) pSS[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rstd = rsqrt((pSS[0] + pSS[1] + pSS[2] + pSS[3]) / float(headDim) + eps);
+    for (uint d = tid; d < headDim; d += 128u) {
+        row[d] = half(float(row[d]) * rstd * nw[d]);
+    }
+}
+
+// Hy4.1 Engram gate + unified_rmsnorm + unified_per_hc_scales add into mhcStream.
+// kv layout: [T, hc + 1, H] (`key_projs[0..hc-1]`, then `value_proj`).
+// Grid: (hc, T, 1), TG: (256, 1, 1). flags bit0: zero output when imageMask[t] != 0.
+kernel void qwg_engram_hyv4_gate_add_f32(device float*       mhcStream    [[buffer(0)]],
+                                         device const half*  kv           [[buffer(1)]],
+                                         device const float* kvBias       [[buffer(2)]],
+                                         device const float* normKey      [[buffer(3)]],
+                                         device const float* normQuery    [[buffer(4)]],
+                                         device const float* preGamma     [[buffer(5)]],
+                                         device const float* perHCScales  [[buffer(6)]],
+                                         device const uchar* imageMask    [[buffer(7)]],
+                                         constant uint&      H            [[buffer(8)]],
+                                         constant uint&      hc           [[buffer(9)]],
+                                         constant float&     eps          [[buffer(10)]],
+                                         constant uint&      flags        [[buffer(11)]],
+                                         uint2 tg  [[threadgroup_position_in_grid]],
+                                         uint  tid [[thread_index_in_threadgroup]]) {
+    const uint c = tg.x, t = tg.y;
+    if ((flags & 1u) != 0u && imageMask[t] != 0u) return;
+    const size_t hBase = ((size_t)t * hc + c) * H;
+    const size_t kvRow = (size_t)t * (hc + 1u) * H;
+    const size_t kBase = kvRow + (size_t)c * H;
+    const size_t vBase = kvRow + (size_t)hc * H;
+    const size_t cOff = (size_t)c * H;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    threadgroup float pH[8], pK[8], pV[8], pD[8], tgOut[2];
+    float hSq = 0.0f, kSq = 0.0f, vSq = 0.0f, dAcc = 0.0f;
+    for (uint d = tid; d < H; d += 256u) {
+        const float hv = mhcStream[hBase + d];
+        const float kvC = float(kv[kBase + d]) + kvBias[cOff + d];
+        const float vv = float(kv[vBase + d]) + kvBias[(size_t)hc * H + d];
+        hSq = fma(hv, hv, hSq);
+        kSq = fma(kvC, kvC, kSq);
+        vSq = fma(vv, vv, vSq);
+        dAcc = fma((hv * normQuery[cOff + d]) * normKey[cOff + d], kvC, dAcc);
+    }
+    hSq = simd_sum(hSq); kSq = simd_sum(kSq); vSq = simd_sum(vSq); dAcc = simd_sum(dAcc);
+    if (lane == 0u) { pH[sg] = hSq; pK[sg] = kSq; pV[sg] = vSq; pD[sg] = dAcc; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float totH = 0.0f, totK = 0.0f, totV = 0.0f, totD = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) { totH += pH[i]; totK += pK[i]; totV += pV[i]; totD += pD[i]; }
+        const float rstd = rsqrt(totH / float(H) + eps) * rsqrt(totK / float(H) + eps);
+        const float dotVal = totD * rstd * rsqrt(float(H));
+        const float gate = copysign(sqrt(max(fabs(dotVal), 1e-6f)), dotVal);
+        tgOut[0] = 1.0f / (1.0f + exp(-gate));
+        tgOut[1] = rsqrt(totV / float(H) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float g = tgOut[0], vRstd = tgOut[1];
+    for (uint d = tid; d < H; d += 256u) {
+        const float vv = float(kv[vBase + d]) + kvBias[(size_t)hc * H + d];
+        const float mainSig = preGamma[d] * (vv * vRstd);
+        mhcStream[hBase + d] = fma(g + perHCScales[cOff + d], mainSig, mhcStream[hBase + d]);
+    }
+}

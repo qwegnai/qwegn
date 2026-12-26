@@ -79,6 +79,7 @@ enum QwgServeRestore {
     ) throws {
         let isDFlash2 = ["dflash2", "dflash", "dspine"].contains(resolved.mtpBackend?.lowercased() ?? "")
         let isDSpark = resolved.mtpBackend?.lowercased() == "dspark"
+        let isDFly = ["dfly2", "dfly"].contains(resolved.mtpBackend?.lowercased() ?? "")
         let packSource = resolved.sourceSummary["pack"] ?? ""
         let isExplicit = (packSource == "cli" || packSource == "env")
         let shouldValidate = !resolved.modelPackPath.isEmpty && (
@@ -100,6 +101,13 @@ enum QwgServeRestore {
                 }
                 guard QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolved.modelPackPath) != nil else {
                     throw QWEngineError.packMissing("dspark.qwp")
+                }
+            } else if resolved.speculativeDecodingEnabled && isDFly && resolved.mtpDrafts > 0 {
+                guard runtimeAssets.descriptor.dflyConfig != nil else {
+                    throw QWEngineError.unsupportedModel("DFly2.1 requires dfly_* capabilities in config.json")
+                }
+                guard QWDFlyConfig.resolvePackURL(near: resolved.modelPackPath) != nil else {
+                    throw QWEngineError.packMissing("dfly.qwp")
                 }
             }
         } catch {

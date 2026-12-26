@@ -151,7 +151,7 @@ extension QWEngineDriver {
         let hcaOutCols = geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0
         return max((geometry.hidden + 127) / 128,
                    max((geometry.gdnZChannels + 127) / 128,
-                       max((geometry.qHeads * geometry.vHeadDim + 127) / 128,
+                       max((geometry.maxQHeads * geometry.vHeadDim + 127) / 128,
                            (hcaOutCols + 127) / 128)))
     }
 
@@ -559,22 +559,23 @@ extension QWEngineDriver {
             ?? (geometry.attnOutputGate ? .elementWiseFromQLora : .none)
         let hmla = geometry.hybridMLAConfig
         let fuseOGateInQKV = (hmla == nil && gateMode == .elementWiseFromHidden)
-        let inlineGate = (gateMode == .elementWiseFromQLora) ? geometry.qHeads * geometry.vHeadDim : 0
+        let maxQH = geometry.maxQHeads
+        let inlineGate = (gateMode == .elementWiseFromQLora) ? maxQH * geometry.vHeadDim : 0
         let extGateCols = gateMode == .headWiseFromHidden
-            ? geometry.qHeads
-            : (gateMode == .elementWiseFromHidden ? geometry.qHeads * geometry.vHeadDim : 0)
-        let yVhaCols = geometry.usesDecoupledRopeMLA ? (geometry.qHeads * geometry.vHeadDim) : 0
-        let extraQ = geometry.usesNoPEMLA ? 0 : (geometry.qHeads * ropeDim + inlineGate)
+            ? maxQH
+            : (gateMode == .elementWiseFromHidden ? maxQH * geometry.vHeadDim : 0)
+        let yVhaCols = geometry.usesDecoupledRopeMLA ? (maxQH * geometry.vHeadDim) : 0
+        let extraQ = geometry.usesNoPEMLA ? 0 : (maxQH * ropeDim + inlineGate)
         let latentStride = (geometry.mlaHasDirectQ ? 0 : geometry.qLoraRank)
-            + geometry.kvLoraRank + ropeDim + idxDim + (fuseOGateInQKV ? geometry.qHeads * geometry.vHeadDim : 0)
-        let qFullStride = geometry.qHeads * nopeDim + extraQ + idxHeads * idxDim
+            + geometry.kvLoraRank + ropeDim + idxDim + (fuseOGateInQKV ? maxQH * geometry.vHeadDim : 0)
+        let qFullStride = maxQH * nopeDim + extraQ + idxHeads * idxDim
         let perLayerRings = (geometry.usesDecoupledRopeMLA || !hasIndexer)
             ? 0
             : (activeAttnLayers * 2 * ringCap * idxDim * 2)
         let perTokChunk = (latentStride + geometry.qLoraRank + qFullStride
-            + 2 * geometry.qHeads * geometry.kvLoraRank + extGateCols + yVhaCols) * 2
+            + 2 * maxQH * geometry.kvLoraRank + extGateCols + yVhaCols) * 2
             + idxHeads * 4 + (hasIndexer ? 1024 * 4 : 0) + 16
-        let splitPartials = min(maxT, 64) * 16 * geometry.qHeads * (geometry.kvLoraRank * 2 + 8)
+        let splitPartials = min(maxT, 64) * 16 * maxQH * (geometry.kvLoraRank * 2 + 8)
         let indexerWorkspace = hasIndexer ? (72 << 20) : (2 << 20)
         return perLayerRings + maxT * perTokChunk + splitPartials + indexerWorkspace
     }

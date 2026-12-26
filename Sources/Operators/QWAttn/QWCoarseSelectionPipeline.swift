@@ -170,6 +170,11 @@ final class QWCoarseSelectionPipeline: @unchecked Sendable {
         for i in watermarks.indices { watermarks[i] = 0 }
     }
 
+    func setWatermarks(_ macroCount: Int) {
+        let clamped = max(0, macroCount)
+        for i in watermarks.indices { watermarks[i] = clamped }
+    }
+
     func truncatePosition(_ validPosition: Int, poolShift: Int) {
         let maxMacro = max(0, validPosition) / QWCoarsePoolIndex.macroChunkTokens(poolShift: poolShift)
         for i in watermarks.indices where watermarks[i] > maxMacro {

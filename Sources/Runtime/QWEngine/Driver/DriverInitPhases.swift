@@ -187,6 +187,7 @@ extension QWEngineDriver {
             && attnCount > 0
             && startup.geometry.lsaInputDim > 0
         let hasDSpark = resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0
+        let hasDFly = resolvedCfg.mtpBackend == .dfly2 && startup.mtpDrafts > 0
         let hasEcho = startup.mtpDrafts > 0 && startup.geometry.usesAnyMLA
         let swigluClamps = startup.geometry.swigluClampConfig?.distinctSpecs() ?? []
         let gdnNormSig = startup.geometry.gdnGatingConfig.map { $0.outputNormAct == .sigmoid }
@@ -226,6 +227,7 @@ extension QWEngineDriver {
                 mtpDrafts: startup.mtpDrafts,
                 isVariationalMTP: resolvedCfg.mtpBackend == .variational,
                 hasDSpark: hasDSpark,
+                hasDFly: hasDFly,
                 hasEcho: hasEcho,
                 dflashSpecs: preparedDFlash.specs,
                 swigluClamps: swigluClamps,
@@ -413,9 +415,9 @@ extension QWEngineDriver {
 
         let engramCols = geometry.engramConfig.map { ($0.maxNgramSize - 1) * $0.nHeads * $0.headDim } ?? 0
         let maxGsCols = max(H, max(engramCols, max(geometry.qLoraRank, geometry.hcaConfig?.qLoraRank ?? 0)))
-        let maxGsICols = max(I, max(geometry.qHeads * geometry.vHeadDim,
+        let maxGsICols = max(I, max(geometry.maxQHeads * geometry.vHeadDim,
                                     geometry.hcaConfig.map { max(1, $0.oGroups) * $0.oLoraRank } ?? 0))
-        let attOutCols = max(qC, geometry.qHeads * geometry.vHeadDim)
+        let attOutCols = max(qC, geometry.maxQHeads * geometry.vHeadDim)
         let scInCols = geometry.shortConvLayerCount > 0
             ? ((geometry.shortConvConfig?.isGated ?? true) ? 3 * H : H) : 0
         let scOutCols = geometry.shortConvLayerCount > 0 ? H : 0

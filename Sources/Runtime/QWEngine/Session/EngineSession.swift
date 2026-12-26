@@ -45,6 +45,7 @@ public final class QWEngineSession: @unchecked Sendable {
     var moeDraftProbs: [Float] = []
     var neuralDraftBackoff: QWSpeculationBackoff? = nil
     let dsparkSlot: QWDSparkDrafter.SessionSlot?
+    let dflySlot: QWDFlySessionSlot?
     public internal(set) var dsparkCacheOffset: Int = 0
     var dsparkRoundStartNs: UInt64?
     var trunkHiddenValid = false
@@ -121,6 +122,7 @@ public final class QWEngineSession: @unchecked Sendable {
          ring: [QWTensorValue], recSlab: QWTensorValue, ringSlab: QWTensorValue,
          trunkHidden: QWTensorValue? = nil, dflashSlot: QWDFlashSessionSlot? = nil,
          dsparkSlot: QWDSparkDrafter.SessionSlot? = nil,
+         dflySlot: QWDFlySessionSlot? = nil,
          shortConvRingSlab: QWTensorValue? = nil,
          shortConvRing: [QWTensorValue] = [],
          isSparseMoE: Bool = false,
@@ -134,6 +136,7 @@ public final class QWEngineSession: @unchecked Sendable {
         self.trunkHidden = trunkHidden
         self.dflashSlot = dflashSlot
         self.dsparkSlot = dsparkSlot
+        self.dflySlot = dflySlot
         self.dflashPolicy = geometry.map {
             QWAdaptiveDraftPolicy(
                 mode: .blockDiffusion(isSparseMoE: isSparseMoE), geometry: $0,

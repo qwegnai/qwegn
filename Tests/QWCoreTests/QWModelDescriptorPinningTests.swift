@@ -13,7 +13,7 @@ final class QWModelDescriptorPinningTests: XCTestCase {
     }
 
     func testAll14FamiliesKeepBitIdenticalGeometryDigestV2AndTraitDefaults() throws {
-        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 26)
+        XCTAssertEqual(QWModelDescriptor.Family.allCases.count, 27)
         XCTAssertEqual(
             QWModelDescriptor.qwen38_27b.geometryDigestV2Hex,
             "9d6adc557a95b06707e353ac6379c9daa0ab1e597a86d779fbe4a0cd9e1b2a36"

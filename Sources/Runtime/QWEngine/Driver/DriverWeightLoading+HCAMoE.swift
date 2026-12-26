@@ -144,17 +144,16 @@ extension QWEngineDriver.WeightLoader {
     mutating func loadLatentBottleneckIfNeeded(_ blk: String) throws -> QWMoEOperator.LatentBottleneck? {
         guard let latL = geometry.moeLatentSize, latL > 0 else { return nil }
         let H = geometry.hidden
-        let fc1Name = hasTensor(blk + "mlp.fc1.weight")
-            ? (blk + "mlp.fc1.weight")
-            : (blk + "block_sparse_moe.fc1_latent_proj.weight")
-        let lnName = hasTensor(blk + "mlp.latent_norm.weight")
-            ? (blk + "mlp.latent_norm.weight")
-            : (blk + "block_sparse_moe.latent_norm.weight")
-        let fc2Name = hasTensor(blk + "mlp.fc2.weight")
-            ? (blk + "mlp.fc2.weight")
-            : (blk + "block_sparse_moe.fc2_latent_proj.weight")
+        let fc1Candidates = [blk + "mlp.fc1.weight", blk + "mlp.routed_expert_down_proj.weight",
+                             blk + "mlp.pre_expert_proj.weight", blk + "block_sparse_moe.fc1_latent_proj.weight"]
+        let lnCandidates = [blk + "mlp.latent_norm.weight", blk + "block_sparse_moe.latent_norm.weight"]
+        let fc2Candidates = [blk + "mlp.fc2.weight", blk + "mlp.routed_expert_up_proj.weight",
+                             blk + "mlp.post_expert_proj.weight", blk + "block_sparse_moe.fc2_latent_proj.weight"]
+        let fc1Name = fc1Candidates.first(where: { hasTensor($0) }) ?? fc1Candidates[0]
+        let lnName = lnCandidates.first(where: { hasTensor($0) })
+        let fc2Name = fc2Candidates.first(where: { hasTensor($0) }) ?? fc2Candidates[0]
         let fc1 = try q4(fc1Name, n: latL, k: H)
-        let normGamma = try f16wNorm(lnName, latL)
+        let normGamma = try lnName.map { try f16wNorm($0, latL) }
         let fc2 = try q4(fc2Name, n: H, k: latL)
         return QWMoEOperator.LatentBottleneck(
             fc1: fc1, normGamma: normGamma, normEps: geometry.rmsEps,
@@ -216,7 +215,7 @@ extension QWEngineDriver.WeightLoader {
     mutating func loadMHCOrContractedHC(
         _ blk: String, mhc: QWModelDescriptor.MHCConfig
     ) throws -> QWEngineDriver.MHCLayerWeights {
-        if hasTensor(blk + "mhc_attn.weight") || hasTensor(blk + "hc_attn_fn") {
+        if hasTensor(blk + "mhc_attn.weight") || hasTensor(blk + "hc_attn_fn") || hasTensor(blk + "hc_attn_layer.hc_pre.hc_fn") {
             return try loadMHC(blk, mhc: mhc)
         }
         func loadHCSub(_ sub: String) throws -> (w: QWTensorValue, b: QWTensorValue) {
@@ -385,16 +384,7 @@ extension QWEngineDriver.WeightLoader {
         } else {
             mhcW = nil
         }
-        let engramW: QWEngineDriver.EngramLayerWeights?
-        if let eg = geometry.engramConfig, eg.layerIds.contains(layer) {
-            let egCols = (eg.maxNgramSize - 1) * eg.nHeads * eg.headDim
-            let egStreams = geometry.mhcConfig?.streams ?? 4
-            let wkv = try q4(blk + "engram.wkv.weight", n: (egStreams + 1) * h, k: egCols)
-            let qkW = try f32w(blk + "engram.qk_weight", egStreams * h)
-            engramW = QWEngineDriver.EngramLayerWeights(wkv: wkv, qkWeight: qkW)
-        } else {
-            engramW = nil
-        }
+        let engramW = try loadEngramLayerWeightsIfNeeded(blk: blk, layer: layer, geometry: geometry)
         return QWEngineDriver.LayerW(
             ln1: ln1, ln2: ln2, gu: gu, down: down,
             kind: moe == nil ? .hca : .hcaMoe,
@@ -402,10 +392,51 @@ extension QWEngineDriver.WeightLoader {
         )
     }
 
+    mutating func loadEngramLayerWeightsIfNeeded(
+        blk: String, layer: Int, geometry: QWModelGeometry
+    ) throws -> QWEngineDriver.EngramLayerWeights? {
+        guard let eg = geometry.engramConfig, eg.layerIds.contains(layer) else { return nil }
+        let h = geometry.hidden
+        let egCols = (eg.maxNgramSize - 1) * eg.nHeads * eg.headDim
+        let egStreams = geometry.mhcConfig?.streams ?? 4
+        if eg.variant == .hyV4Flash {
+            let ep = blk + "engram_layer."
+            guard hasTensor(ep + "value_proj.weight") else { return nil }
+            var wSpecs: [(name: String, n: Int)] = []
+            var biasAll: [Float] = []
+            for c in 0..<egStreams {
+                wSpecs.append((ep + "key_projs.\(c).weight", h))
+                biasAll.append(contentsOf: try rawFloats(ep + "key_projs.\(c).bias", h))
+            }
+            wSpecs.append((ep + "value_proj.weight", h))
+            biasAll.append(contentsOf: try rawFloats(ep + "value_proj.bias", h))
+            let (wkv, _) = try concatQ4(wSpecs, k: egCols)
+            let nHash = (eg.maxNgramSize - 1) * eg.nHeads
+            var headNorms: [Float] = [], nKeys: [Float] = [], nQueries: [Float] = [], perHC: [Float] = []
+            for col in 0..<nHash { headNorms.append(contentsOf: try rawFloats(ep + "lookup_per_head_norms.\(col).weight", eg.headDim)) }
+            for c in 0..<egStreams {
+                nKeys.append(contentsOf: try rawFloats(ep + "norm_key.\(c).weight", h))
+                nQueries.append(contentsOf: try rawFloats(ep + "norm_query.\(c).weight", h))
+                perHC.append(contentsOf: try rawFloats(ep + "unified_per_hc_scales.\(c)", h))
+            }
+            let preG = try f32w(ep + "unified_pre_gamma", h)
+            return QWEngineDriver.EngramLayerWeights(
+                wkv: wkv, qkWeight: preG,
+                headNorms: try allocateF32(headNorms), kvBias: try allocateF32(biasAll),
+                normKey: try allocateF32(nKeys), normQuery: try allocateF32(nQueries),
+                unifiedPreGamma: preG, unifiedPerHCScales: try allocateF32(perHC)
+            )
+        }
+        let wkv = try q4(blk + "engram.wkv.weight", n: (egStreams + 1) * h, k: egCols)
+        let qkW = try f32w(blk + "engram.qk_weight", egStreams * h)
+        return QWEngineDriver.EngramLayerWeights(wkv: wkv, qkWeight: qkW)
+    }
+
     mutating func loadDecoupledMLAAttnWeights(
         blk: String,
         geometry: QWModelGeometry,
-        denseOnly: Bool = false
+        denseOnly: Bool = false,
+        layer: Int = -1
     ) throws -> QWEngineDriver.AttnW {
         let mla = geometry.mlaConfig
         let hmla = geometry.hybridMLAConfig
@@ -413,7 +444,8 @@ extension QWEngineDriver.WeightLoader {
             throw QWEngineDriverError.badConfig("missing mlaConfig on decoupled MLA layer")
         }
         let h = geometry.hidden
-        let qHeads = mla?.qHeads ?? hmla?.qHeads ?? geometry.qHeads
+        let isSWA = layer >= 0 && geometry.virtualLayerSlidingWindow(layer) > 0
+        let qHeads = (isSWA ? mla?.swaQHeads : nil) ?? mla?.qHeads ?? hmla?.qHeads ?? geometry.qHeads
         let qRank = mla?.qLoraRank ?? hmla?.qLoraRank ?? 0
         let kvRank = mla?.kvLoraRank ?? hmla?.kvLoraRank ?? geometry.kvLoraRank
         let nopeDim = mla?.qkNopeHeadDim ?? hmla?.qkNopeHeadDim ?? geometry.qkNopeHeadDim
@@ -438,7 +470,18 @@ extension QWEngineDriver.WeightLoader {
         let idxPfx = hasTensor(ap + "indexer.wk.weight")
             ? (ap + "indexer.")
             : (ap + "core_attention.indexer.")
-        let fuseOGateInQKV = outputGateMode == .elementWiseFromHidden && hasTensor(ap + "gate_proj.weight")
+        let hasGateProj = hasTensor(ap + "gate_proj.weight")
+        let hasLinearGate = hasTensor(ap + "linear_gate.weight")
+        let canFuseLinearGate = hasLinearGate && {
+            guard let p = pk,
+                  let kvE = try? p.entry(resolveName(ap + "kv_a_proj_with_mqa.weight")),
+                  let lgE = try? p.entry(resolveName(ap + "linear_gate.weight")) else { return false }
+            return kvE.isInt8NAX == lgE.isInt8NAX && kvE.isW8A8 == lgE.isW8A8
+                && kvE.isSWAR == lgE.isSWAR && kvE.isRotatedHQ == lgE.isRotatedHQ
+                && kvE.hqBits == lgE.hqBits && kvE.hqGroup == lgE.hqGroup
+                && kvE.isSHVQ == lgE.isSHVQ && kvE.isIncumbentHQ4 == lgE.isIncumbentHQ4
+        }()
+        let fuseOGateInQKV = outputGateMode == .elementWiseFromHidden && (hasGateProj || canFuseLinearGate)
         let hasExternalOGate = outputGateMode == .headWiseFromHidden
             || (outputGateMode == .elementWiseFromHidden && !fuseOGateInQKV)
 
@@ -451,7 +494,7 @@ extension QWEngineDriver.WeightLoader {
             qkvSpecs.append((idxPfx + "wk.weight", idxD))
         }
         if fuseOGateInQKV {
-            qkvSpecs.append((ap + "gate_proj.weight", qHeads * vDim))
+            qkvSpecs.append((hasGateProj ? (ap + "gate_proj.weight") : (ap + "linear_gate.weight"), qHeads * vDim))
         }
         let (qkvProj, qkvSub) = try concatQ4(qkvSpecs, k: h)
 
@@ -550,37 +593,56 @@ extension QWEngineDriver.WeightLoader {
         let o = try q4(oName, n: h, k: qHeads * vDim)
 
         let oGateF16: QWTensorValue?
-        if hasExternalOGate {
+        let oGateProj: QWWeightView?
+        if hasExternalOGate && hasTensor(ap + "linear_gate.weight") {
+            oGateProj = try q4(ap + "linear_gate.weight", n: qHeads * vDim, k: h)
+            oGateF16 = nil
+        } else if hasExternalOGate {
             let gateCols = outputGateMode == .headWiseFromHidden ? qHeads : (qHeads * vDim)
             var gateFloats = try rawFloats(ap + "g_proj.weight", gateCols * h)
             if hl.weightBasis.rotatesActivations {
                 Self.fwht32OrthoInPlace(&gateFloats)
             }
             oGateF16 = try allocateF16(gateFloats)
+            oGateProj = nil
         } else {
             oGateF16 = nil
+            oGateProj = nil
         }
 
         let vhaMix = useVHA ? try loadVHAMix(blk: blk, qHeads: qHeads) : nil
-        let attnSink = hasAttnSink ? try f32w(
-            hasTensor(ap + "attn_sink")
-                ? (ap + "attn_sink")
-                : (ap + "core_attention.softmax_offset"),
-            qHeads) : nil
+        let sinkKey = hasTensor(ap + "attn_sink") ? (ap + "attn_sink")
+            : (hasTensor(ap + "learnable_sink_param") ? (ap + "learnable_sink_param")
+                : (ap + "core_attention.softmax_offset"))
+        let attnSink = hasAttnSink ? try f32w(sinkKey, qHeads) : nil
         let flashWeights = hasIndexer
             ? try loadFlashIndexerWeights(blk: blk, ap: ap, idxPfx: idxPfx, idxH: idxH, hidden: h)
             : nil
+        var keyCompW: QWMLAAttnOperator.KeyCompressorWeights? = nil
+        if hasIndexer, mla?.keyCompressorKind == .gatedSoftmaxFP32 {
+            let cp = ap + "compressed_indexer."
+            if hasTensor(cp + "value_proj.weight") {
+                keyCompW = QWMLAAttnOperator.KeyCompressorWeights(
+                    valueProj: try f32w(cp + "value_proj.weight", idxD * idxD),
+                    gateProj: try f32w(cp + "gate_proj.weight", idxD * idxD),
+                    posBias: try f32w(cp + "position_bias", 4 * idxD),
+                    normW: try f32w(cp + "norm.weight", idxD),
+                    kpool: 4, rmsEps: geometry.rmsEps
+                )
+            }
+        }
 
         let mlaW = QWMLAAttnOperator.LayerWeights(
             qANormW: qANormW, kvANormW: kvANormW, kNormW: kNormW, kNormB: kNormB,
             wGateWeights: wGateWeights, ape: nil, qBProj: qBProj, kvBProj: kvBProj,
             vhaMix: vhaMix, attnSink: attnSink, hasOGate: hasOGate, oGateF16: oGateF16,
-            flashGateW: flashWeights?.gate, flashBias: flashWeights?.bias,
+            oGateProj: oGateProj, flashGateW: flashWeights?.gate, flashBias: flashWeights?.bias,
             qAGatedNorm: qAGatedNorm, kvAGatedNorm: kvAGatedNorm,
             alphaQ: mla?.alphaQ, alphaKV: mla?.alphaKV,
             indexerKNormIsRMS: mla?.indexerKNormIsRMS,
             softmaxScaleOverride: mla?.softmaxScale,
-            denseOnly: denseOnly, oGateInQKV: fuseOGateInQKV
+            denseOnly: denseOnly, oGateInQKV: fuseOGateInQKV,
+            keyCompressor: keyCompW, layerQHeads: qHeads
         )
         return QWEngineDriver.AttnW(
             qkvProj: qkvProj, q: qkvSub[0], k: qkvSub[min(1, qkvSub.count - 1)],
@@ -589,102 +651,31 @@ extension QWEngineDriver.WeightLoader {
         )
     }
 
-    private func loadFlashIndexerWeights(
-        blk: String, ap: String, idxPfx: String, idxH: Int, hidden: Int
-    ) throws -> (gate: QWTensorValue, bias: QWTensorValue)? {
-        guard let containerURL = pk?.url ?? st?.url else { return nil }
-        let fiURL = containerURL.deletingLastPathComponent().appendingPathComponent("flashindexer.qwp")
-        guard FileManager.default.fileExists(atPath: fiURL.path) else { return nil }
-        let fiPack = try QWQuant.Pack(url: fiURL, descriptor: geometry.descriptor, skipIdentityCheck: true)
-
-        var prefixes = [idxPfx, ap + "indexer.", ap + "core_attention.indexer."]
-        if let range = blk.range(of: "layers.") {
-            let suffix = String(blk[range.lowerBound...])
-            prefixes.append("model.\(suffix)self_attn.indexer.")
-            prefixes.append("model.\(suffix)self_attn.core_attention.indexer.")
-        }
-        var matched: String?
-        for prefix in prefixes where (try? fiPack.entry(prefix + "linear_gate.weight")) != nil
-            && (try? fiPack.entry(prefix + "flashindexer_bias")) != nil {
-            matched = prefix
-            break
-        }
-        guard let pfx = matched else { return nil }
-
-        let gateName = pfx + "linear_gate.weight"
-        let biasName = pfx + "flashindexer_bias"
-        let readPackFloats: (String, Int) throws -> [Float] = { name, expected in
-            let entry = try fiPack.entry(name)
-            let out = entry.rawOff != nil ? try fiPack.rawBf16(name) : try fiPack.dequantQ4g(name)
-            guard out.count == expected else {
-                throw QWEngineDriverError.weightMissing(name, "shape \(out.count) ≠ \(expected)")
-            }
-            return out
-        }
-
-        var gateFloats = try readPackFloats(gateName, idxH * hidden)
-        if hl.weightBasis.rotatesActivations {
-            Self.fwht32OrthoInPlace(&gateFloats)
-        }
-        let biasFloats = try readPackFloats(biasName, idxH)
-
-        let gateBytes = max(256, (gateFloats.count * 2 + 255) & ~255)
-        guard let gateBuf = hl.device.makeBuffer(length: gateBytes, options: .storageModeShared) else {
-            throw QWAllocError.outOfSpace(region: "flashindexer-gate", asked: gateBytes, free: 0)
-        }
-        gateBuf.label = "flashindexer-gate-\(blk)"
-        let gatePtr = gateBuf.contents().bindMemory(to: Float16.self, capacity: gateFloats.count)
-        for i in 0..<gateFloats.count {
-            gatePtr[i] = Float16(gateFloats[i])
-        }
-        let gateTensor = QWTensorValue(
-            region: QWMRegion(buffer: gateBuf, base: 0, length: gateBytes),
-            offset: 0,
-            shape: QWTensorShape([idxH, hidden], .f16)
-        )
-
-        let biasBytes = max(256, (biasFloats.count * 4 + 255) & ~255)
-        guard let biasBuf = hl.device.makeBuffer(length: biasBytes, options: .storageModeShared) else {
-            throw QWAllocError.outOfSpace(region: "flashindexer-bias", asked: biasBytes, free: 0)
-        }
-        biasBuf.label = "flashindexer-bias-\(blk)"
-        let biasDst = biasBuf.contents()
-        withExtendedLifetime(biasBuf) {
-            biasFloats.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                if let src = raw.baseAddress {
-                    biasDst.copyMemory(from: src, byteCount: biasFloats.count * 4)
-                }
-            }
-        }
-        let biasTensor = QWTensorValue(
-            region: QWMRegion(buffer: biasBuf, base: 0, length: biasBytes),
-            offset: 0,
-            shape: QWTensorShape([idxH], .f32)
-        )
-        return (gateTensor, biasTensor)
-    }
-
     mutating func loadDecoupledMLAAttnLayer(
         blk: String, layer: Int,
         ln1: QWTensorValue, ln2: QWTensorValue,
         gu: QWMLPWeight, down: QWWeightView,
         moe: QWEngineDriver.MoEW?,
         geometry: QWModelGeometry,
-        gatedNorms: QWEngineDriver.GatedLayerNorms? = nil
+        gatedNorms: QWEngineDriver.GatedLayerNorms? = nil,
+        postSelfAttnNorm: QWTensorValue? = nil,
+        postFFNNorm: QWTensorValue? = nil
     ) throws -> QWEngineDriver.LayerW {
         let denseOnly = geometry.mlaConfig?.denseAttentionLayers.contains(layer) == true
-        let attnW = try loadDecoupledMLAAttnWeights(blk: blk, geometry: geometry, denseOnly: denseOnly)
+        let attnW = try loadDecoupledMLAAttnWeights(blk: blk, geometry: geometry, denseOnly: denseOnly, layer: layer)
         let mhcW: QWEngineDriver.MHCLayerWeights?
         if let mhc = geometry.mhcConfig, layer >= mhc.start, layer < mhc.end {
             mhcW = try loadMHCOrContractedHC(blk, mhc: mhc)
         } else {
             mhcW = nil
         }
+        let engramW = try loadEngramLayerWeightsIfNeeded(blk: blk, layer: layer, geometry: geometry)
         return QWEngineDriver.LayerW(
             ln1: ln1, ln2: ln2, gu: gu, down: down,
             kind: moe == nil ? .fullAttention : .moe,
             gdn: nil, attn: attnW, moe: moe, mhc: mhcW,
-            gatedNorms: gatedNorms
+            engram: engramW, gatedNorms: gatedNorms,
+            postSelfAttnNorm: postSelfAttnNorm, postFFNNorm: postFFNNorm
         )
     }
 
@@ -722,7 +713,7 @@ extension QWEngineDriver.WeightLoader {
 
     mutating func loadMHCExitHeadIfNeeded() throws -> QWEngineDriver.MHCExitHeadWeights? {
         guard let mhc = geometry.mhcConfig, mhc.hasExitHead else { return nil }
-        let prefix = hasTensor(QWEngineDriver.P + "hc_head.hc_head_fn")
+        let prefix = (hasTensor(QWEngineDriver.P + "hc_head.hc_head_fn") || hasTensor(QWEngineDriver.P + "hc_head.weight"))
             ? (QWEngineDriver.P + "hc_head")
             : (QWEngineDriver.P + "mhc_contract")
         let pair = try loadExitHeadPair(prefix: prefix, streams: mhc.streams)

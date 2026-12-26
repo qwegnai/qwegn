@@ -19,6 +19,8 @@ extension QWModelDescriptor {
             let llama_4_scaling_beta: Double?
             var full_attention: RopeParameters? = nil
             var sliding_attention: RopeParameters? = nil
+            var deepseek_sparse_attention: RopeParameters? = nil
+            var indexed_attention: RopeParameters? = nil
         }
         final class RopeScaling: Decodable {
             let type: String?
@@ -290,6 +292,11 @@ extension QWModelDescriptor {
             var indexer_n_heads: Int? = nil
             var index_n_heads: Int? = nil
             var index_kpool_compress: Bool? = nil
+            var compressed_indexer_num_attention_heads: Int? = nil
+            var compressed_indexer_head_dim: Int? = nil
+            var compressed_indexer_compress_ratio: Int? = nil
+            var compressed_indexer_group_topk: Int? = nil
+            var compressed_indexer_candidate_topk: Int? = nil
             var index_kpool_always_select_tail: Bool? = nil
             var index_share_for_mtp_iteration: Bool? = nil
             var indexer_rope_interleave: Bool? = nil
@@ -301,11 +308,39 @@ extension QWModelDescriptor {
             var engram_layer_ids: [Int]? = nil
             var engram_num_embeddings: [Int]? = nil
             var engram_max_ngram_size: Int? = nil
-            var engram_vocab_size: Int? = nil
+            var engram_vocab_size: JSONIntOrList? = nil
             var engram_n_heads: Int? = nil
             var engram_head_dim: Int? = nil
             var engram_pad_token_id: Int? = nil
+            var engram_pad_id: Int? = nil
             var engram_compressed_vocab_size: Int? = nil
+            var engram_n_embed_per_ngram: Int? = nil
+            var engram_n_head_per_ngram: Int? = nil
+            var engram_layer_head_vocab_sizes: [String: [[Int]]]? = nil
+            var engram_seed: Int? = nil
+            var ple_layer_head_vocab_sizes: [String: [[Int]]]? = nil
+            var ple_embed_dim_per_ngram: Int? = nil
+            var ple_lookup_table_size: Int? = nil
+            var ple_pad_id: Int? = nil
+            var num_local_experts: Int? = nil
+            var moe_hidden_size: Int? = nil
+            var routed_expert_hidden_size: Int? = nil
+            var mlp_layer_types: [String]? = nil
+            var enable_ihc: Bool? = nil
+            var hc_magnitude: Float? = nil
+            var learnable_sink: Bool? = nil
+            var learnable_sink_init: Float? = nil
+            var gated_mla: Bool? = nil
+            var gating_type: String? = nil
+            var sandwich_norm: Bool? = nil
+            var moe_router_use_sigmoid: Bool? = nil
+            var swa_num_attention_heads: Int? = nil
+            var swa_qk_head_dim: Int? = nil
+            var swa_qk_nope_head_dim: Int? = nil
+            var swa_qk_rope_head_dim: Int? = nil
+            var swa_v_head_dim: Int? = nil
+            var use_compressed_indexer: Bool? = nil
+            var use_dsa: Bool? = nil
             var hc_count: Int? = nil
             var hc_lowrank: Int? = nil
             var enable_hyper_connections: Bool? = nil

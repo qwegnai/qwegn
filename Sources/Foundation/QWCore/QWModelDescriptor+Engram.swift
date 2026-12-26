@@ -5,6 +5,11 @@ extension QWModelDescriptor {
 
     /// Multi-layer Engram n-gram hash table configuration (0-based physical `layerIds`).
     public struct EngramConfig: Sendable, Hashable, Codable, Equatable {
+        public enum Variant: String, Sendable, Hashable, Codable, Equatable {
+            case deepseek
+            case hyV4Flash
+        }
+
         public let layerIds: [Int]
         public let numEmbeddings: [Int]
         public let maxNgramSize: Int
@@ -13,10 +18,20 @@ extension QWModelDescriptor {
         public let headDim: Int
         public let padTokenId: Int
         public let compressedVocabSize: Int
+        public let variant: Variant
+        public let seed: Int
+        public let fp8RoundTrip: Bool
+        public let perHeadNorm: Bool
+        public let hasProjBias: Bool
+        public let hasUnifiedPerHCScales: Bool
+        public let imageBreaksHistory: Bool
+        public let rmsnormEps: Float
+        public let lookupTableSize: Int?
+        public let headVocabSizesByLayer: [String: [[Int]]]?
 
         /// Total hash columns per token per Engram layer: `(maxNgramSize - 1) * nHeads`.
         public var hashColsPerLayer: Int { max(0, maxNgramSize - 1) * nHeads }
-        /// Flattened input width into `engram.wkv`: `hashColsPerLayer * headDim`.
+        /// Flattened input width into `engram.wkv` / `engram.value_proj`: `hashColsPerLayer * headDim`.
         public var projInputDim: Int { hashColsPerLayer * headDim }
 
         public init(
@@ -27,7 +42,17 @@ extension QWModelDescriptor {
             nHeads: Int,
             headDim: Int,
             padTokenId: Int = 2,
-            compressedVocabSize: Int
+            compressedVocabSize: Int,
+            variant: Variant = .deepseek,
+            seed: Int = 0,
+            fp8RoundTrip: Bool = false,
+            perHeadNorm: Bool = false,
+            hasProjBias: Bool = false,
+            hasUnifiedPerHCScales: Bool = false,
+            imageBreaksHistory: Bool = true,
+            rmsnormEps: Float = 1e-6,
+            lookupTableSize: Int? = nil,
+            headVocabSizesByLayer: [String: [[Int]]]? = nil
         ) {
             self.layerIds = layerIds
             self.numEmbeddings = numEmbeddings
@@ -37,14 +62,71 @@ extension QWModelDescriptor {
             self.headDim = headDim
             self.padTokenId = padTokenId
             self.compressedVocabSize = compressedVocabSize
+            self.variant = variant
+            self.seed = seed
+            self.fp8RoundTrip = fp8RoundTrip
+            self.perHeadNorm = perHeadNorm
+            self.hasProjBias = hasProjBias
+            self.hasUnifiedPerHCScales = hasUnifiedPerHCScales
+            self.imageBreaksHistory = imageBreaksHistory
+            self.rmsnormEps = rmsnormEps
+            self.lookupTableSize = lookupTableSize
+            self.headVocabSizesByLayer = headVocabSizesByLayer
         }
     }
 
     internal static func decodeEngramConfig(
         text t: ConfigEnvelope.Text,
         numLayers: Int,
+        resolvedNormEps: Double = 1e-5,
         inv: (Bool, String) throws -> Void
     ) throws -> EngramConfig? {
+        let hvMap = t.engram_layer_head_vocab_sizes ?? t.ple_layer_head_vocab_sizes
+        if let hvMap, !hvMap.isEmpty {
+            let rawIds = t.engram_layer_ids ?? t.ple_layer_ids ?? []
+            try inv(!rawIds.isEmpty, "hyV4Flash engram requires non-empty layer ids")
+            let zeroIds = rawIds.map { $0 - 1 }
+            try inv(zeroIds.allSatisfy { (0..<numLayers).contains($0) },
+                    "1-based engram_layer_ids \(rawIds) out of range 1...\(numLayers)")
+            try inv(Set(zeroIds).count == zeroIds.count, "engram_layer_ids \(rawIds) must be unique")
+            let maxNg = t.engram_max_ngram_size ?? t.ngram_size ?? 3
+            let nHeads = t.engram_n_head_per_ngram ?? t.engram_n_heads ?? t.heads_per_ngram ?? 8
+            let embedPerNg = t.engram_n_embed_per_ngram ?? t.ple_embed_dim_per_ngram ?? 768
+            try inv(maxNg >= 2 && nHeads > 0 && embedPerNg % nHeads == 0,
+                    "invalid hyV4Flash engram dimensions maxNg=\(maxNg) nHeads=\(nHeads) embed=\(embedPerNg)")
+            let hDim = embedPerNg / nHeads
+            try inv(hDim > 0 && hDim % 32 == 0, "engram headDim \(hDim) must be positive multiple of 32")
+            var counts: [Int] = []
+            for lid in rawIds {
+                guard let orders = hvMap[String(lid)] else {
+                    throw DescriptorError.invariant("missing engram_layer_head_vocab_sizes['\(lid)']")
+                }
+                counts.append(orders.flatMap { $0 }.reduce(0, +))
+            }
+            let vocabSz = t.engram_vocab_size?.value ?? (counts.first ?? 0)
+            let padId = t.engram_pad_id ?? t.ple_pad_id ?? t.engram_pad_token_id ?? t.pad_token_id ?? 120002
+            let compVocab = t.engram_compressed_vocab_size ?? t.ple_lookup_table_size ?? t.vocab_size
+            return EngramConfig(
+                layerIds: zeroIds,
+                numEmbeddings: counts,
+                maxNgramSize: maxNg,
+                vocabSize: vocabSz,
+                nHeads: nHeads,
+                headDim: hDim,
+                padTokenId: padId,
+                compressedVocabSize: compVocab,
+                variant: .hyV4Flash,
+                seed: t.engram_seed ?? t.seed ?? 0,
+                fp8RoundTrip: true,
+                perHeadNorm: true,
+                hasProjBias: true,
+                hasUnifiedPerHCScales: true,
+                imageBreaksHistory: false,
+                rmsnormEps: Float(resolvedNormEps),
+                lookupTableSize: t.ple_lookup_table_size,
+                headVocabSizesByLayer: hvMap
+            )
+        }
         guard let ids = t.engram_layer_ids, !ids.isEmpty else { return nil }
         let counts = t.engram_num_embeddings ?? []
         try inv(counts.count == ids.count, "engram_num_embeddings count \(counts.count) != engram_layer_ids count \(ids.count)")
@@ -52,7 +134,7 @@ extension QWModelDescriptor {
         try inv(Set(ids).count == ids.count, "engram_layer_ids \(ids) must be unique")
         try inv(counts.allSatisfy { $0 > 0 }, "engram_num_embeddings must be positive")
         let maxNg = t.engram_max_ngram_size ?? 4
-        let vocabSz = t.engram_vocab_size ?? 0
+        let vocabSz = t.engram_vocab_size?.value ?? 0
         let nHeads = t.engram_n_heads ?? 8
         let hDim = t.engram_head_dim ?? 256
         let padId = t.engram_pad_token_id ?? t.pad_token_id ?? 2
@@ -177,6 +259,20 @@ extension QWModelDescriptor {
         familySpec: QWModelFamilySpec,
         resolvedNormEps: Double
     ) -> MHCConfig? {
+        if t.enable_ihc == true {
+            return MHCConfig(
+                start: 0, end: t.num_hidden_layers,
+                streams: max(2, t.hc_mult ?? t.num_residual_streams ?? 4),
+                iterations: 0,
+                fixedIdentity: true,
+                preScale: 1.0,
+                hcEps: t.hc_eps ?? 1e-6,
+                hasExitHead: true,
+                shiftedPreMix: false,
+                additiveEps: false,
+                postScale: t.hc_magnitude ?? 2.0
+            )
+        }
         let impliedShifted = (t.mhc == nil && env.mhc == nil && t.enable_hyper_connections != true
                               && (t.hc_mult ?? 0) > 1)
         let rawMHCVal = t.mhc ?? env.mhc
@@ -229,6 +325,19 @@ extension QWModelDescriptor {
         }
         if let ds = d.dsparkConfig, ds.captureBeforeLayer || ds.numRoutedExperts != nil {
             f.append("dspark_ext=\(ds.captureBeforeLayer ? 1 : 0),\(ds.numRoutedExperts ?? 0),\(ds.expertsPerTok ?? 0)")
+        }
+        if let mhc = d.mhcConfig, mhc.postScale != 1.0 || mhc.fixedIdentity {
+            f.append("ihc=\(mhc.fixedIdentity ? 1 : 0),0x\(String(mhc.postScale.bitPattern, radix: 16, uppercase: false))")
+        }
+        if let mla = d.mlaConfig, mla.swaQHeads != nil || mla.swaRopeTheta != nil || mla.hasPostProjNorm || mla.keyCompressorKind != .none {
+            let swaT = mla.swaRopeTheta.map { "0x" + String($0.bitPattern, radix: 16, uppercase: false) } ?? "-"
+            f.append("mla_het=\(mla.swaQHeads ?? 0),\(swaT),\(mla.hasPostProjNorm ? 1 : 0),\(mla.keyCompressorKind.rawValue)")
+        }
+        if let eng = d.engramConfig, eng.variant != .deepseek {
+            f.append("engram_v=\(eng.variant.rawValue),\(eng.seed),\(eng.fp8RoundTrip ? 1 : 0),\(eng.perHeadNorm ? 1 : 0),\(eng.hasProjBias ? 1 : 0),\(eng.hasUnifiedPerHCScales ? 1 : 0),\(eng.imageBreaksHistory ? 1 : 0)")
+        }
+        if let df = d.dflyConfig {
+            f.append("dfly=\(df.numLayers),\(df.blockSize),\(df.targetKVLayers.map(String.init).joined(separator: ",")),\(df.mtpFusion),\(df.enableLogitCorrection ? 1 : 0),\(df.logitCorrectionRank)")
         }
     }
 }

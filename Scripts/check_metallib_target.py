@@ -399,13 +399,45 @@ def build_hi_fc_metallib(m3_bytes: bytes, mod_list_off: int, funcs: list[Metalli
     return out_lib
 
 
-def compute_agx_cache_key(m3_lib: Path, full: bool, script_path: Path = Path(__file__)) -> str:
+def compute_agx_cache_key(m3_lib: Path, full: bool, script_path: Path = Path(__file__),
+                          toolchain_id: str = "") -> str:
     h = hashlib.sha256()
     h.update(b"full" if full else b"critical")
+    if toolchain_id:
+        h.update(toolchain_id.encode("utf-8"))
     h.update(m3_lib.read_bytes())
     h.update(script_path.read_bytes())
     if CEILINGS_PATH.is_file():
         h.update(CEILINGS_PATH.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def detect_toolchain_id() -> str:
+    xb = subprocess.run(["xcodebuild", "-version"], capture_output=True, text=True)
+    sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-build-version"],
+                         capture_output=True, text=True)
+    return f"{xb.stdout.strip()}|{sdk.stdout.strip()}"
+
+
+def compute_target_check_cache_key(full: bool, toolchain_id: str,
+                                   script_path: Path = Path(__file__)) -> str | None:
+    libs = [*METALLIBS, *M3_METALLIBS]
+    if any(not p.is_file() for p in libs):
+        return None
+    h = hashlib.sha256()
+    h.update(b"full" if full else b"critical")
+    h.update(toolchain_id.encode("utf-8"))
+    h.update(script_path.read_bytes())
+    if CEILINGS_PATH.is_file():
+        h.update(CEILINGS_PATH.read_bytes())
+    for p in libs:
+        h.update(p.name.encode("utf-8"))
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+    metal_dir = ROOT / "Sources" / "QWMetal"
+    for ext in ("*.metal", "*.metalh", "*.h"):
+        for p in sorted(metal_dir.rglob(ext)):
+            h.update(p.relative_to(ROOT).as_posix().encode("utf-8"))
+            h.update(hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()[:16]
 
 
@@ -502,7 +534,7 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         return "metal-tt unavailable (skipped)"
     metallib_tool = find_metal_tool("metallib", check_version=False)
     cache_dir = ROOT / ".build" / "metallib_cache"
-    cache_key = compute_agx_cache_key(m3_lib, full=full)
+    cache_key = compute_agx_cache_key(m3_lib, full=full, toolchain_id=detect_toolchain_id())
     stamp = cache_dir / f"agx_tt_{cache_key}.ok"
     if stamp.is_file():
         return f"AGX M1-M5 {'full' if full else 'critical'} cache hit ({cache_key})"
@@ -651,8 +683,17 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify metallib platform targets and AGX codegen.")
     parser.add_argument("--full", action="store_true", help="Compile all kernel_m3 kernels across M1-M4.")
+    parser.add_argument("--force", action="store_true", help="Bypass cached target-check stamp.")
     args = parser.parse_args(argv)
     full = args.full or (os.environ.get("QW_METALLIB_TT_FULL") == "1")
+    force = args.force or (os.environ.get("QW_FORCE_METALLIB") == "1")
+
+    cache_dir = ROOT / ".build" / "metallib_cache"
+    top_key = compute_target_check_cache_key(full=full, toolchain_id=detect_toolchain_id())
+    top_stamp = cache_dir / f"target_check_{top_key}.ok" if top_key else None
+    if not force and top_stamp is not None and top_stamp.is_file():
+        print(top_stamp.read_text(encoding="utf-8").strip())
+        return 0
 
     readobj = find_metal_tool("metal-readobj")
     metal_cc = find_metal_tool("metal")
@@ -664,10 +705,14 @@ def main(argv: list[str] | None = None) -> int:
     guarded = check_mpp_source_guards()
     barriers = check_constant_barrier_flags()
     agx_summary = check_m3_agx_backend_codegen(M3_METALLIBS[0], readobj, metal_cc, full=full)
-    print(
+    msg = (
         f"metallib target: PASS ({', '.join(summaries)}; 26.0 guard + {guarded} MPP files + "
         f"{barriers} constant barriers; {agx_summary})"
     )
+    if top_stamp is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        top_stamp.write_text(msg + "\n", encoding="utf-8")
+    print(msg)
     return 0
 
 
