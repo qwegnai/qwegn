@@ -17,6 +17,80 @@ run_gate() {
   fi
 }
 
+dump_test_failure() {
+  local label="$1"
+  local status="$2"
+  local log="$3"
+  local since_epoch="$4"
+  echo "FAIL: $label exit $status"
+  echo "=== failure summary (non-progress tail) ==="
+  grep -vE '^\[[0-9]+/[0-9]+\] Testing ' "$log" | tail -n 150 || true
+  sleep 2
+  python3 - "$since_epoch" <<'PY' || true
+import glob, json, os, subprocess, sys
+since = float(sys.argv[1]) - 5.0
+dirs = [
+    os.path.expanduser("~/Library/Logs/DiagnosticReports"),
+    os.path.expanduser("~/Library/Logs/DiagnosticReports/Retired"),
+    "/Library/Logs/DiagnosticReports",
+]
+hits = []
+for d in dirs:
+    for p in glob.glob(os.path.join(d, "*.ips")):
+        try:
+            st = os.stat(p)
+            if st.st_mtime >= since:
+                hits.append((st.st_mtime, p))
+        except OSError:
+            pass
+if not hits:
+    print("=== macOS crash reports: none found ===")
+    sys.exit(0)
+hits.sort()
+for _, path in hits[-3:]:
+    print(f"=== macOS crash report: {os.path.basename(path)} ===")
+    try:
+        raw = open(path, "r", encoding="utf-8", errors="replace").read()
+        nl = raw.find("\n")
+        body = json.loads(raw[nl + 1:] if nl >= 0 else raw)
+    except Exception as e:
+        print(f"parse error: {e}")
+        continue
+    print("procName:", body.get("procName"), "pid:", body.get("pid"))
+    print("exception:", json.dumps(body.get("exception")))
+    print("termination:", json.dumps(body.get("termination")))
+    if "vmRegionInfo" in body:
+        print("vmRegionInfo:", body.get("vmRegionInfo"))
+    ft = body.get("faultingThread", 0)
+    imgs = body.get("usedImages", [])
+    threads = body.get("threads", [])
+    print(f"faultingThread: {ft} (total threads: {len(threads)})")
+    if 0 <= ft < len(threads):
+        frames = threads[ft].get("frames", [])
+        for idx, fr in enumerate(frames[:35]):
+            ii = fr.get("imageIndex", -1)
+            img = imgs[ii] if 0 <= ii < len(imgs) else {}
+            iname = img.get("name", "?")
+            sym = fr.get("symbol")
+            loc = fr.get("symbolLocation")
+            off = fr.get("imageOffset", 0)
+            if not sym and img.get("path") and img.get("base"):
+                try:
+                    addr = hex(int(img["base"]) + int(off))
+                    out = subprocess.check_output(
+                        ["atos", "-o", img["path"], "-l", hex(int(img["base"])), addr],
+                        stderr=subprocess.DEVNULL, timeout=3, text=True
+                    ).strip()
+                    if out:
+                        sym = out
+                except Exception:
+                    pass
+            print(f"  #{idx:02d} {iname} +0x{off:x} {sym or '?'} +{loc if loc is not None else '?'}")
+PY
+  echo "=== full test log ==="
+  cat "$log"
+}
+
 echo "== build (swift + tests + metallib)"
 QW_METALLIB_PRIMARY_ONLY=0 ./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 &
 METALLIB_PID=$!
@@ -79,6 +153,7 @@ if [ "$lint_failed" -ne 0 ]; then
 fi
 
 echo "== test (parallel host/CPU/UI suites)"
+host_test_start="$(date +%s)"
 set +e
 swift test --skip-build --parallel \
   --filter QWCoreTests \
@@ -92,8 +167,7 @@ swift test --skip-build --parallel \
 tstatus=$?
 set -e
 if [ "$tstatus" -ne 0 ]; then
-  echo "FAIL: swift test (parallel) exit $tstatus"
-  cat "$CI_TMP_DIR/test_parallel.log"
+  dump_test_failure "swift test (parallel)" "$tstatus" "$CI_TMP_DIR/test_parallel.log" "$host_test_start"
   exit "$tstatus"
 fi
 tail -5 "$CI_TMP_DIR/test_parallel.log"
