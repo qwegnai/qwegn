@@ -33,9 +33,14 @@ final class StubDashboardServer {
                     .utf8)
                 response.append(Data("Content-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8))
                 response.append(body)
-                connection.send(content: response, completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
+                connection.send(
+                    content: response,
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { _ in
+                        connection.cancel()
+                    }
+                )
             }
         }
         listener.start(queue: DispatchQueue.global(qos: .userInitiated))

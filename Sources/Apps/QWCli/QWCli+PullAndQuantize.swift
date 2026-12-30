@@ -89,6 +89,7 @@ extension QWCli {
         venvDir: URL = QWPaths.pythonVenvDirectoryURL,
         supportRoot: URL = QWPaths.supportDirectoryURL,
         rebuild: Bool = false,
+        skipPipInstall: Bool? = nil,
         onProgress: (String) -> Void = { print($0) }
     ) throws -> URL {
         let fm = FileManager.default
@@ -105,7 +106,8 @@ extension QWCli {
         try fm.createDirectory(at: venvDir.deletingLastPathComponent(), withIntermediateDirectories: true)
         let bootstrap = try findBootstrapPython(fm: fm)
         try runProcess(executable: bootstrap, arguments: ["-m", "venv", venvDir.path])
-        if ProcessInfo.processInfo.environment["QWEGN_SKIP_PIP_INSTALL"] != "1" {
+        let shouldSkipPip = skipPipInstall ?? (ProcessInfo.processInfo.environment["QWEGN_SKIP_PIP_INSTALL"] == "1")
+        if !shouldSkipPip {
             try runProcess(executable: pip.path, arguments: ["install", "-q", "--upgrade", "pip"])
             let reqFile = supportRoot.appendingPathComponent("requirements.txt")
             var installedFromReqs = false

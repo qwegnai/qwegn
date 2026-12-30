@@ -45,9 +45,12 @@ func npyWriterByteParity() throws {
         Case(golden: "npy_ref_2x3x4.npy",
              values: (0..<24).map { Float($0) }, shape: [2, 3, 4]),
     ]
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("qwg_npy_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
     for c in cases {
-        let out = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("swift_\(c.golden)")
+        let out = tmpDir.appendingPathComponent("swift_\(c.golden)")
         try QWCli.writeNpy(c.values, shape: c.shape, to: out)
         let got = try Data(contentsOf: out)
         let want = try Data(contentsOf: fx.appendingPathComponent(c.golden))
@@ -163,7 +166,9 @@ func dequantRoundTrip() throws {
         d = d.deletingLastPathComponent()
     }
     guard let packURL else { Issue.record("selfpack.qwp missing"); return }
-    let out = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("dq_roundtrip.npy")
+    let out = FileManager.default.temporaryDirectory
+        .appendingPathComponent("dq_roundtrip_\(UUID().uuidString).npy")
+    defer { try? FileManager.default.removeItem(at: out) }
     try QWCli.dequantToNpy(packURL: packURL, tensor: "w_test", out: out)
     let raw = try Data(contentsOf: out)
     // header ≡ 0 mod 64 (alignment law), body = 256×1024 f32
@@ -264,7 +269,8 @@ func multimodalInputOptionsValidation() throws {
     }
 
     // Existing temp file passes validation
-    let tmpFile = NSTemporaryDirectory() + "test_qwg_media.png"
+    let tmpFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("test_qwg_media_\(UUID().uuidString).png").path
     FileManager.default.createFile(atPath: tmpFile, contents: Data([0x00, 0x01]))
     defer { try? FileManager.default.removeItem(atPath: tmpFile) }
 
@@ -282,12 +288,9 @@ func lazyPythonVenvLifecycle() throws {
     let supportRoot = tmp.appendingPathComponent("share/qwegn", isDirectory: true)
     try fm.createDirectory(at: supportRoot, withIntermediateDirectories: true)
 
-    setenv("QWEGN_SKIP_PIP_INSTALL", "1", 1)
-    defer { unsetenv("QWEGN_SKIP_PIP_INSTALL") }
-
     var lines: [String] = []
     let py1 = try QWCli.ensurePythonEnvironment(
-        venvDir: venvDir, supportRoot: supportRoot, rebuild: false,
+        venvDir: venvDir, supportRoot: supportRoot, rebuild: false, skipPipInstall: true,
         onProgress: { lines.append($0) }
     )
     #expect(lines == ["Creating Python environment…"])
@@ -296,7 +299,7 @@ func lazyPythonVenvLifecycle() throws {
 
     // Second call reuses the existing venv silently.
     let py2 = try QWCli.ensurePythonEnvironment(
-        venvDir: venvDir, supportRoot: supportRoot, rebuild: false,
+        venvDir: venvDir, supportRoot: supportRoot, rebuild: false, skipPipInstall: true,
         onProgress: { lines.append($0) }
     )
     #expect(py2 == py1)
@@ -316,7 +319,7 @@ func lazyPythonVenvLifecycle() throws {
     let sentinel = venvDir.appendingPathComponent("stale_marker")
     try Data("x".utf8).write(to: sentinel)
     _ = try QWCli.ensurePythonEnvironment(
-        venvDir: venvDir, supportRoot: supportRoot, rebuild: true,
+        venvDir: venvDir, supportRoot: supportRoot, rebuild: true, skipPipInstall: true,
         onProgress: { lines.append($0) }
     )
     #expect(lines == ["Creating Python environment…", "Creating Python environment…"])
